@@ -1,2 +1,2 @@
 # RustyBug
-A small debugger written in rust
+A small toy debugger written in rust
