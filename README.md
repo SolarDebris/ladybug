@@ -1,5 +1,6 @@
 # RustyBug
-A small toy debugger written in rust
+A small toy debugger written in rust that may or may not be
+expanded upon later.
 
 
 The goals of this project are to have:
