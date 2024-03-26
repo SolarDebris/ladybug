@@ -37,16 +37,9 @@ debugging. If you've read this far, you'll probably notice that a lot of these m
   #### Info
   
 
-  #### 
-  - c
-  - 
+  #### Scripting
+  The scripting will have bindings in python3 (and possibly Go).
+  
 
-The goals of this project are to have:
-  - multiple debugger instances with its own context
-  - scripting cababilities through python or C
-  - multiple architecture support through qemu
-  - record and replay
-
-Probably not going to happen
 
 ## BUILDING
