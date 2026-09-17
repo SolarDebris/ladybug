@@ -28,8 +28,11 @@ impl Insn {
 
     /// `41 54` style byte column, padded to a fixed width so columns line up.
     pub fn byte_column(&self, width: usize) -> String {
-        let hex: String =
-            self.bytes.iter().map(|b| format!("{b:02x} ")).collect::<String>();
+        let hex: String = self
+            .bytes
+            .iter()
+            .map(|b| format!("{b:02x} "))
+            .collect::<String>();
         format!("{hex:<width$}")
     }
 
@@ -44,7 +47,13 @@ impl Insn {
 
 impl std::fmt::Display for Insn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#018x}  {}  {}", self.addr, self.byte_column(24), self.text())
+        write!(
+            f,
+            "{:#018x}  {}  {}",
+            self.addr,
+            self.byte_column(24),
+            self.text()
+        )
     }
 }
 
@@ -103,7 +112,9 @@ impl Disassembler {
 
     /// Decode exactly one instruction, or `None` if the bytes do not form one.
     pub fn one(&self, code: &[u8], addr: u64) -> Option<Insn> {
-        self.disasm(code, addr, 1).ok().and_then(|v| v.into_iter().next())
+        self.disasm(code, addr, 1)
+            .ok()
+            .and_then(|v| v.into_iter().next())
     }
 }
 
@@ -124,7 +135,11 @@ pub fn hexdump(addr: u64, data: &[u8]) -> String {
         }
         out.push_str(" |");
         for b in chunk {
-            out.push(if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' });
+            out.push(if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '.'
+            });
         }
         out.push_str("|\n");
     }
@@ -205,7 +220,10 @@ mod tests {
     #[test]
     fn hexdump_layout() {
         let dump = hexdump(0x1000, b"ladybug!");
-        assert!(dump.starts_with("0x0000000000001000  6c 61 64 79 62 75 67 21"), "{dump}");
+        assert!(
+            dump.starts_with("0x0000000000001000  6c 61 64 79 62 75 67 21"),
+            "{dump}"
+        );
         assert!(dump.trim_end().ends_with("|ladybug!|"), "{dump}");
         // A short row still lines the ASCII column up with a full one.
         let full = hexdump(0, &[0x41; 16]);

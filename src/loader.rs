@@ -76,11 +76,19 @@ impl Image {
 
     /// Highest address the image touches.
     pub fn end(&self) -> u64 {
-        self.segments.iter().map(|s| s.end()).max().unwrap_or(self.entry)
+        self.segments
+            .iter()
+            .map(|s| s.end())
+            .max()
+            .unwrap_or(self.entry)
     }
 
     pub fn lowest(&self) -> u64 {
-        self.segments.iter().map(|s| s.addr).min().unwrap_or(self.entry)
+        self.segments
+            .iter()
+            .map(|s| s.addr)
+            .min()
+            .unwrap_or(self.entry)
     }
 }
 
@@ -129,7 +137,7 @@ pub fn flat_image(bytes: &[u8], addr: u64) -> Image {
 }
 
 fn need(bytes: &[u8], off: usize, len: usize, what: &str) -> io::Result<()> {
-    if off.checked_add(len).map_or(true, |end| end > bytes.len()) {
+    if off.checked_add(len).is_none_or(|end| end > bytes.len()) {
         return Err(io::Error::other(format!(
             "truncated ELF: {what} at offset {off:#x} needs {len} bytes, file is {:#x}",
             bytes.len()
@@ -156,7 +164,9 @@ pub fn parse_elf(bytes: &[u8]) -> io::Result<Image> {
     need(bytes, 0, 20, "ELF header")?;
     let class = bytes[4];
     if bytes[5] != ELFDATA2LSB {
-        return Err(io::Error::other("only little-endian ELF images are supported"));
+        return Err(io::Error::other(
+            "only little-endian ELF images are supported",
+        ));
     }
     let machine = u16le(bytes, 18);
     match (class, machine) {
@@ -172,7 +182,12 @@ pub fn parse_elf(bytes: &[u8]) -> io::Result<Image> {
 
     let (entry, phoff, phentsize, phnum) = if is64 {
         need(bytes, 0, 64, "ELF64 header")?;
-        (u64le(bytes, 24), u64le(bytes, 32) as usize, u16le(bytes, 54) as usize, u16le(bytes, 56) as usize)
+        (
+            u64le(bytes, 24),
+            u64le(bytes, 32) as usize,
+            u16le(bytes, 54) as usize,
+            u16le(bytes, 56) as usize,
+        )
     } else {
         need(bytes, 0, 52, "ELF32 header")?;
         (
@@ -329,7 +344,10 @@ mod tests {
     fn big_endian_elf_is_rejected() {
         let mut bytes = elf64(0, 0, &[0x90], 1);
         bytes[5] = 2; // ELFDATA2MSB
-        assert!(parse(&bytes, 0).unwrap_err().to_string().contains("little-endian"));
+        assert!(parse(&bytes, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("little-endian"));
     }
 
     #[test]

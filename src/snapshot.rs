@@ -45,7 +45,9 @@ impl Writer {
         self.u64(s.base);
         self.u32(s.limit);
         self.u16(s.selector);
-        for b in [s.type_, s.present, s.dpl, s.db, s.s, s.l, s.g, s.avl, s.unusable] {
+        for b in [
+            s.type_, s.present, s.dpl, s.db, s.s, s.l, s.g, s.avl, s.unusable,
+        ] {
             self.u8(b);
         }
     }
@@ -103,7 +105,11 @@ impl<'a> Reader<'a> {
         })
     }
     fn dtable(&mut self) -> io::Result<kvm_dtable> {
-        Ok(kvm_dtable { base: self.u64()?, limit: self.u16()?, padding: [0; 3] })
+        Ok(kvm_dtable {
+            base: self.u64()?,
+            limit: self.u16()?,
+            padding: [0; 3],
+        })
     }
 }
 
@@ -166,11 +172,24 @@ impl Snapshot {
             *slot = r.u64()?;
         }
         let regs = kvm_regs {
-            rax: gp[0], rbx: gp[1], rcx: gp[2], rdx: gp[3],
-            rsi: gp[4], rdi: gp[5], rsp: gp[6], rbp: gp[7],
-            r8: gp[8], r9: gp[9], r10: gp[10], r11: gp[11],
-            r12: gp[12], r13: gp[13], r14: gp[14], r15: gp[15],
-            rip: gp[16], rflags: gp[17],
+            rax: gp[0],
+            rbx: gp[1],
+            rcx: gp[2],
+            rdx: gp[3],
+            rsi: gp[4],
+            rdi: gp[5],
+            rsp: gp[6],
+            rbp: gp[7],
+            r8: gp[8],
+            r9: gp[9],
+            r10: gp[10],
+            r11: gp[11],
+            r12: gp[12],
+            r13: gp[13],
+            r14: gp[14],
+            r15: gp[15],
+            rip: gp[16],
+            rflags: gp[17],
         };
 
         let mut sregs = kvm_sregs {
@@ -204,7 +223,12 @@ impl Snapshot {
             let len = r.u64()? as usize;
             regions.push((gpa, r.take(len)?.to_vec()));
         }
-        Ok(Snapshot { cpu_bits, regs, sregs, regions })
+        Ok(Snapshot {
+            cpu_bits,
+            regs,
+            sregs,
+            regions,
+        })
     }
 
     /// Copy the snapshot's RAM back into `mem`.
@@ -226,31 +250,44 @@ mod tests {
     use super::*;
 
     fn sample() -> Snapshot {
-        let mut sregs = kvm_sregs::default();
-        sregs.cs = kvm_segment {
-            base: 0,
-            limit: 0xffff_ffff,
-            selector: 0x08,
-            type_: 0xb,
-            present: 1,
-            dpl: 0,
-            db: 0,
-            s: 1,
-            l: 1,
-            g: 1,
-            avl: 0,
-            unusable: 0,
-            padding: 0,
+        let mut sregs = kvm_sregs {
+            cs: kvm_segment {
+                base: 0,
+                limit: 0xffff_ffff,
+                selector: 0x08,
+                type_: 0xb,
+                present: 1,
+                dpl: 0,
+                db: 0,
+                s: 1,
+                l: 1,
+                g: 1,
+                avl: 0,
+                unusable: 0,
+                padding: 0,
+            },
+            cr0: 0x8005_0033,
+            cr3: 0x9000,
+            efer: 0x500,
+            gdt: kvm_dtable {
+                base: 0x500,
+                limit: 31,
+                padding: [0; 3],
+            },
+            ..Default::default()
         };
-        sregs.cr3 = 0x9000;
-        sregs.cr0 = 0x8005_0033;
-        sregs.efer = 0x500;
-        sregs.gdt = kvm_dtable { base: 0x500, limit: 31, padding: [0; 3] };
         sregs.interrupt_bitmap[2] = 0xdead;
 
         Snapshot {
             cpu_bits: 64,
-            regs: kvm_regs { rax: 1, rbx: 2, rip: 0x10_0000, rflags: 0x202, r15: 0xf, ..Default::default() },
+            regs: kvm_regs {
+                rax: 1,
+                rbx: 2,
+                rip: 0x10_0000,
+                rflags: 0x202,
+                r15: 0xf,
+                ..Default::default()
+            },
             sregs,
             regions: vec![(0, vec![0xab; 4096]), (0x1_0000_0000, vec![0xcd; 16])],
         }
@@ -280,21 +317,30 @@ mod tests {
     fn bad_magic_is_rejected() {
         let mut b = sample().to_bytes();
         b[0] = b'X';
-        assert!(Snapshot::from_bytes(&b).unwrap_err().to_string().contains("bad magic"));
+        assert!(Snapshot::from_bytes(&b)
+            .unwrap_err()
+            .to_string()
+            .contains("bad magic"));
     }
 
     #[test]
     fn version_mismatch_is_rejected() {
         let mut b = sample().to_bytes();
         b[8..12].copy_from_slice(&99u32.to_le_bytes());
-        assert!(Snapshot::from_bytes(&b).unwrap_err().to_string().contains("version 99"));
+        assert!(Snapshot::from_bytes(&b)
+            .unwrap_err()
+            .to_string()
+            .contains("version 99"));
     }
 
     #[test]
     fn truncation_is_an_error_not_a_panic() {
         let b = sample().to_bytes();
         for cut in [0, 7, 12, 100, 300, b.len() - 1] {
-            assert!(Snapshot::from_bytes(&b[..cut]).is_err(), "{cut} bytes should not parse");
+            assert!(
+                Snapshot::from_bytes(&b[..cut]).is_err(),
+                "{cut} bytes should not parse"
+            );
         }
     }
 
@@ -304,7 +350,10 @@ mod tests {
         let mut b = s.to_bytes();
         // The region count sits just before the two region records.
         let count_off = b.len() - (8 + 8 + 4096) - (8 + 8 + 16) - 4;
-        assert_eq!(u32::from_le_bytes(b[count_off..count_off + 4].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(b[count_off..count_off + 4].try_into().unwrap()),
+            2
+        );
         b[count_off..count_off + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         // Parsing must fail on the missing data rather than reserving for four
         // billion regions up front.

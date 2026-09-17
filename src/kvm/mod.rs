@@ -29,16 +29,23 @@ impl Kvm {
     }
 
     pub fn open_with_path(path: &str) -> io::Result<Self> {
-        let fd = OpenOptions::new().read(true).write(true).open(path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "opening {path}: {e}. Is KVM available (nested virtualisation \
+        let fd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "opening {path}: {e}. Is KVM available (nested virtualisation \
                      enabled, `kvm_intel`/`kvm_amd` loaded) and are you in the `kvm` group?"
-                ),
-            )
-        })?;
-        let kvm = Kvm { fd, vcpu_mmap_size: 0 };
+                    ),
+                )
+            })?;
+        let kvm = Kvm {
+            fd,
+            vcpu_mmap_size: 0,
+        };
 
         let version = ioctl(kvm.as_raw_fd(), KVM_GET_API_VERSION)?;
         if version != KVM_API_VERSION {
@@ -47,7 +54,10 @@ impl Kvm {
             )));
         }
         let size = ioctl(kvm.as_raw_fd(), KVM_GET_VCPU_MMAP_SIZE)? as usize;
-        Ok(Kvm { fd: kvm.fd, vcpu_mmap_size: size })
+        Ok(Kvm {
+            fd: kvm.fd,
+            vcpu_mmap_size: size,
+        })
     }
 
     pub fn api_version(&self) -> io::Result<i32> {
@@ -65,13 +75,35 @@ impl Kvm {
     }
 
     /// `KVM_GET_SUPPORTED_CPUID`: the host CPUID leaves KVM will let a guest see.
-    pub fn supported_cpuid(&self, max_entries: usize) -> io::Result<Vec<kvm_cpuid_entry2>> {
-        let mut buf = CpuidBuffer::new(max_entries);
-        buf.set_nent(max_entries as u32);
-        // SAFETY: the buffer is laid out as a kvm_cpuid2 with `max_entries`
-        // trailing entries, which is what nent claims.
-        unsafe { ioctl_ptr(self.as_raw_fd(), KVM_GET_SUPPORTED_CPUID, buf.as_mut_ptr())? };
-        Ok(buf.entries().to_vec())
+    ///
+    /// `hint` is where the buffer starts. When it is too small the kernel
+    /// returns `E2BIG` after writing the count it needs into `nent`, so the
+    /// call is retried at that size.
+    pub fn supported_cpuid(&self, hint: usize) -> io::Result<Vec<kvm_cpuid_entry2>> {
+        let mut capacity = hint.max(1);
+        for _ in 0..4 {
+            let mut buf = CpuidBuffer::new(capacity);
+            buf.set_nent(capacity as u32);
+            // SAFETY: the buffer is laid out as a kvm_cpuid2 with `capacity`
+            // trailing entries, which is what nent claims.
+            let r =
+                unsafe { ioctl_ptr(self.as_raw_fd(), KVM_GET_SUPPORTED_CPUID, buf.as_mut_ptr()) };
+            match r {
+                Ok(_) => return Ok(buf.entries().to_vec()),
+                Err(e) if e.raw_os_error() == Some(libc::E2BIG) => {
+                    let needed = buf.raw_nent() as usize;
+                    capacity = if needed > capacity {
+                        needed
+                    } else {
+                        capacity * 2
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other(
+            "KVM_GET_SUPPORTED_CPUID kept reporting E2BIG however much room it was given",
+        ))
     }
 
     /// `KVM_CREATE_VM`.
@@ -80,7 +112,10 @@ impl Kvm {
         // SAFETY: the kernel just handed us this descriptor and nothing else
         // owns it.
         let fd = unsafe { File::from_raw_fd(raw) };
-        Ok(Vm { fd, vcpu_mmap_size: self.vcpu_mmap_size })
+        Ok(Vm {
+            fd,
+            vcpu_mmap_size: self.vcpu_mmap_size,
+        })
     }
 }
 
@@ -193,7 +228,12 @@ impl VCpu {
         if run == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(VCpu { fd, id, run: run as *mut u8, run_size })
+        Ok(VCpu {
+            fd,
+            id,
+            run: run as *mut u8,
+            run_size,
+        })
     }
 
     pub fn id(&self) -> u64 {
@@ -269,8 +309,10 @@ impl VCpu {
     pub fn io_data(&self, io: &KvmRunIo) -> io::Result<&[u8]> {
         let off = io.data_offset as usize;
         let len = io.size as usize * io.count as usize;
-        if off.checked_add(len).map_or(true, |end| end > self.run_size) {
-            return Err(io::Error::other("PIO data buffer outside the kvm_run mapping"));
+        if off.checked_add(len).is_none_or(|end| end > self.run_size) {
+            return Err(io::Error::other(
+                "PIO data buffer outside the kvm_run mapping",
+            ));
         }
         // SAFETY: bounds checked against the mapping length just above.
         Ok(unsafe { std::slice::from_raw_parts(self.run.add(off), len) })
@@ -280,8 +322,10 @@ impl VCpu {
     pub fn io_data_mut(&mut self, io: &KvmRunIo) -> io::Result<&mut [u8]> {
         let off = io.data_offset as usize;
         let len = io.size as usize * io.count as usize;
-        if off.checked_add(len).map_or(true, |end| end > self.run_size) {
-            return Err(io::Error::other("PIO data buffer outside the kvm_run mapping"));
+        if off.checked_add(len).is_none_or(|end| end > self.run_size) {
+            return Err(io::Error::other(
+                "PIO data buffer outside the kvm_run mapping",
+            ));
         }
         // SAFETY: bounds checked against the mapping length just above.
         Ok(unsafe { std::slice::from_raw_parts_mut(self.run.add(off), len) })
@@ -354,7 +398,10 @@ impl VCpu {
 
     /// Walk the guest's own page tables: virtual address -> physical address.
     pub fn translate(&self, gva: u64) -> io::Result<kvm_translation> {
-        let mut t = kvm_translation { linear_address: gva, ..Default::default() };
+        let mut t = kvm_translation {
+            linear_address: gva,
+            ..Default::default()
+        };
         // SAFETY: payload type matches the request number.
         unsafe { ioctl_ref(self.as_raw_fd(), KVM_TRANSLATE, &mut t)? };
         Ok(t)
@@ -382,7 +429,11 @@ impl VCpu {
     pub fn get_msrs(&self, indices: &[u32]) -> io::Result<Vec<kvm_msr_entry>> {
         let entries: Vec<kvm_msr_entry> = indices
             .iter()
-            .map(|&index| kvm_msr_entry { index, reserved: 0, data: 0 })
+            .map(|&index| kvm_msr_entry {
+                index,
+                reserved: 0,
+                data: 0,
+            })
             .collect();
         let mut buf = MsrBuffer::new(&entries);
         // SAFETY: as above.
@@ -425,17 +476,24 @@ impl CpuidBuffer {
     const ENTRY: usize = std::mem::size_of::<kvm_cpuid_entry2>();
 
     fn new(capacity: usize) -> Self {
-        CpuidBuffer { bytes: vec![0u8; Self::HEADER + capacity * Self::ENTRY], capacity }
+        CpuidBuffer {
+            bytes: vec![0u8; Self::HEADER + capacity * Self::ENTRY],
+            capacity,
+        }
     }
 
     fn set_nent(&mut self, nent: u32) {
         self.bytes[..4].copy_from_slice(&nent.to_ne_bytes());
     }
 
+    /// The count field as the kernel left it, unclamped. After `E2BIG` this is
+    /// how many entries it wants.
+    fn raw_nent(&self) -> u32 {
+        u32::from_ne_bytes(self.bytes[..4].try_into().unwrap())
+    }
+
     fn nent(&self) -> usize {
-        let mut n = [0u8; 4];
-        n.copy_from_slice(&self.bytes[..4]);
-        (u32::from_ne_bytes(n) as usize).min(self.capacity)
+        (self.raw_nent() as usize).min(self.capacity)
     }
 
     fn entries(&self) -> &[kvm_cpuid_entry2] {
@@ -483,7 +541,10 @@ impl MsrBuffer {
             bytes[off..off + 4].copy_from_slice(&e.index.to_ne_bytes());
             bytes[off + 8..off + 16].copy_from_slice(&e.data.to_ne_bytes());
         }
-        MsrBuffer { bytes, count: entries.len() }
+        MsrBuffer {
+            bytes,
+            count: entries.len(),
+        }
     }
 
     fn entries(&self) -> &[kvm_msr_entry] {
@@ -527,10 +588,30 @@ mod tests {
     }
 
     #[test]
+    fn raw_nent_is_unclamped_so_e2big_can_be_acted_on() {
+        let mut buf = CpuidBuffer::new(2);
+        buf.set_nent(37);
+        assert_eq!(
+            buf.raw_nent(),
+            37,
+            "the kernel's requested size must survive"
+        );
+        assert_eq!(buf.nent(), 2, "but slicing still stays in bounds");
+    }
+
+    #[test]
     fn msr_buffer_layout() {
         let entries = [
-            kvm_msr_entry { index: 0xc000_0080, reserved: 0, data: 0x500 },
-            kvm_msr_entry { index: 0x174, reserved: 0, data: 0x10 },
+            kvm_msr_entry {
+                index: 0xc000_0080,
+                reserved: 0,
+                data: 0x500,
+            },
+            kvm_msr_entry {
+                index: 0x174,
+                reserved: 0,
+                data: 0x10,
+            },
         ];
         let buf = MsrBuffer::new(&entries);
         assert_eq!(u32::from_ne_bytes(buf.bytes[..4].try_into().unwrap()), 2);

@@ -33,7 +33,12 @@ impl MemoryRegion {
         if addr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(MemoryRegion { slot, guest_phys_addr, size, host_addr: addr as *mut u8 })
+        Ok(MemoryRegion {
+            slot,
+            guest_phys_addr,
+            size,
+            host_addr: addr as *mut u8,
+        })
     }
 
     pub fn host_addr(&self) -> u64 {
@@ -190,7 +195,9 @@ impl GuestMemory {
 }
 
 fn unmapped(gpa: u64) -> io::Error {
-    io::Error::other(format!("guest physical address {gpa:#x} is not backed by RAM"))
+    io::Error::other(format!(
+        "guest physical address {gpa:#x} is not backed by RAM"
+    ))
 }
 
 #[cfg(test)]

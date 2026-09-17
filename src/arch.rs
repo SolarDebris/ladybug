@@ -103,7 +103,9 @@ impl std::str::FromStr for CpuMode {
             "real" | "16" | "rm" => Ok(CpuMode::Real),
             "protected" | "prot" | "32" | "pm" => Ok(CpuMode::Protected),
             "long" | "64" | "lm" => Ok(CpuMode::Long),
-            other => Err(format!("unknown cpu mode {other:?} (real, protected, long)")),
+            other => Err(format!(
+                "unknown cpu mode {other:?} (real, protected, long)"
+            )),
         }
     }
 }
@@ -185,7 +187,11 @@ pub fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 pub fn segment_from_gdt(entry: u64, index: u8) -> kvm_segment {
     let g = ((entry & 0x0080_0000_0000_0000) >> 55) as u8;
     let raw_limit = (((entry & 0x000f_0000_0000_0000) >> 32) | (entry & 0xffff)) as u32;
-    let limit = if g == 1 { (raw_limit << 12) | 0xfff } else { raw_limit };
+    let limit = if g == 1 {
+        (raw_limit << 12) | 0xfff
+    } else {
+        raw_limit
+    };
     kvm_segment {
         base: ((entry & 0xff00_0000_0000_0000) >> 32)
             | ((entry & 0x0000_00ff_0000_0000) >> 16)
@@ -246,7 +252,12 @@ pub fn boot_gdt(mode: CpuMode) -> [u64; 4] {
 }
 
 /// Write the GDT into guest memory and point `sregs.gdt` at it.
-fn install_gdt(mem: &GuestMemory, sregs: &mut kvm_sregs, layout: &BootLayout, gdt: &[u64]) -> io::Result<()> {
+fn install_gdt(
+    mem: &GuestMemory,
+    sregs: &mut kvm_sregs,
+    layout: &BootLayout,
+    gdt: &[u64],
+) -> io::Result<()> {
     for (i, entry) in gdt.iter().enumerate() {
         mem.write_u64(layout.gdt_addr + (i * 8) as u64, *entry)?;
     }
@@ -257,7 +268,11 @@ fn install_gdt(mem: &GuestMemory, sregs: &mut kvm_sregs, layout: &BootLayout, gd
     };
     // An empty IDT: any exception the guest takes becomes a triple fault, which
     // surfaces to us as KVM_EXIT_SHUTDOWN instead of vanishing into a handler.
-    sregs.idt = kvm_dtable { base: layout.idt_addr, limit: 0, padding: [0; 3] };
+    sregs.idt = kvm_dtable {
+        base: layout.idt_addr,
+        limit: 0,
+        padding: [0; 3],
+    };
     Ok(())
 }
 
@@ -275,10 +290,30 @@ pub fn setup_real_mode(sregs: &mut kvm_sregs, entry: u64) -> (u16, u16) {
     sregs.fs = real_mode_segment(segment, false);
     sregs.gs = real_mode_segment(segment, false);
     sregs.ss = real_mode_segment(segment, false);
-    sregs.tr = kvm_segment { type_: 0xb, present: 1, s: 0, limit: 0xffff, ..Default::default() };
-    sregs.ldt = kvm_segment { type_: 0x2, present: 1, s: 0, limit: 0xffff, ..Default::default() };
-    sregs.gdt = kvm_dtable { base: 0, limit: 0xffff, padding: [0; 3] };
-    sregs.idt = kvm_dtable { base: 0, limit: 0xffff, padding: [0; 3] };
+    sregs.tr = kvm_segment {
+        type_: 0xb,
+        present: 1,
+        s: 0,
+        limit: 0xffff,
+        ..Default::default()
+    };
+    sregs.ldt = kvm_segment {
+        type_: 0x2,
+        present: 1,
+        s: 0,
+        limit: 0xffff,
+        ..Default::default()
+    };
+    sregs.gdt = kvm_dtable {
+        base: 0,
+        limit: 0xffff,
+        padding: [0; 3],
+    };
+    sregs.idt = kvm_dtable {
+        base: 0,
+        limit: 0xffff,
+        padding: [0; 3],
+    };
 
     sregs.cr0 = CR0_ET | CR0_NE;
     sregs.cr3 = 0;
@@ -307,7 +342,10 @@ pub fn setup_protected_mode(
     sregs.gs = data;
     sregs.ss = data;
     sregs.tr = tss;
-    sregs.ldt = kvm_segment { unusable: 1, ..Default::default() };
+    sregs.ldt = kvm_segment {
+        unusable: 1,
+        ..Default::default()
+    };
 
     sregs.cr0 = CR0_PE | CR0_ET | CR0_NE;
     sregs.cr3 = 0;
@@ -336,7 +374,10 @@ pub fn setup_long_mode(
     sregs.gs = data;
     sregs.ss = data;
     sregs.tr = tss;
-    sregs.ldt = kvm_segment { unusable: 1, ..Default::default() };
+    sregs.ldt = kvm_segment {
+        unusable: 1,
+        ..Default::default()
+    };
 
     build_identity_page_tables(mem, layout)?;
 
@@ -502,7 +543,11 @@ pub fn format_rflags(rflags: u64) -> String {
         (1 << 10, "DF"),
         (1 << 11, "OF"),
     ];
-    let set: Vec<&str> = FLAGS.iter().filter(|(b, _)| rflags & b != 0).map(|(_, n)| *n).collect();
+    let set: Vec<&str> = FLAGS
+        .iter()
+        .filter(|(b, _)| rflags & b != 0)
+        .map(|(_, n)| *n)
+        .collect();
     format!("[{}]", set.join(" "))
 }
 
@@ -595,7 +640,10 @@ mod tests {
     fn identity_map_is_walkable() {
         let mem = test_mem();
         // Map 1 GiB so the tables fit in our 16 MiB of test RAM.
-        let layout = BootLayout { identity_map_size: 1 << 30, ..Default::default() };
+        let layout = BootLayout {
+            identity_map_size: 1 << 30,
+            ..Default::default()
+        };
         build_identity_page_tables(&mem, &layout).unwrap();
 
         for gva in [0u64, 0x1000, 0x7c00, 0x10_0000, 0x3fff_ffff] {
@@ -606,13 +654,19 @@ mod tests {
             );
         }
         // Past the mapped region there is no PDPT entry.
-        assert_eq!(walk_page_tables(&mem, layout.pml4_addr(), 1 << 30).unwrap(), None);
+        assert_eq!(
+            walk_page_tables(&mem, layout.pml4_addr(), 1 << 30).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn identity_map_uses_2mib_leaves() {
         let mem = test_mem();
-        let layout = BootLayout { identity_map_size: 1 << 30, ..Default::default() };
+        let layout = BootLayout {
+            identity_map_size: 1 << 30,
+            ..Default::default()
+        };
         build_identity_page_tables(&mem, &layout).unwrap();
 
         let pml4e = mem.read_u64(layout.pml4_addr()).unwrap();
@@ -630,7 +684,10 @@ mod tests {
         // 48 KiB of RAM cannot hold a 4 GiB identity map's six table pages
         // starting at 0x9000.
         let mem = GuestMemory::new(48 * 1024).unwrap();
-        let layout = BootLayout { identity_map_size: 4 << 30, ..Default::default() };
+        let layout = BootLayout {
+            identity_map_size: 4 << 30,
+            ..Default::default()
+        };
         let err = build_identity_page_tables(&mem, &layout).unwrap_err();
         assert!(err.to_string().contains("do not fit"), "{err}");
     }
@@ -638,7 +695,10 @@ mod tests {
     #[test]
     fn long_mode_sregs_are_consistent() {
         let mem = test_mem();
-        let layout = BootLayout { identity_map_size: 1 << 30, ..Default::default() };
+        let layout = BootLayout {
+            identity_map_size: 1 << 30,
+            ..Default::default()
+        };
         let mut sregs = kvm_sregs::default();
         setup_long_mode(&mem, &mut sregs, &layout).unwrap();
 
@@ -670,7 +730,11 @@ mod tests {
         let layout = BootLayout::default();
         let mut sregs = kvm_sregs::default();
         setup_protected_mode(&mem, &mut sregs, &layout).unwrap();
-        assert_eq!(mem.read_u64(layout.gdt_addr).unwrap(), 0, "null descriptor first");
+        assert_eq!(
+            mem.read_u64(layout.gdt_addr).unwrap(),
+            0,
+            "null descriptor first"
+        );
         assert_eq!(
             mem.read_u64(layout.gdt_addr + 8).unwrap(),
             gdt_entry(0xc09b, 0, 0xfffff)
@@ -687,15 +751,23 @@ mod tests {
         .unwrap();
         assert_eq!(regs[0], 0x1000);
         // L0 set, RW0 = 00, LEN0 = 00, plus LE|GE.
-        assert_eq!(regs[7], 0b11_0000_0001 | 0);
+        assert_eq!(regs[7], 0b11_0000_0001);
         assert_eq!((regs[7] >> 16) & 0xf, 0b0000);
     }
 
     #[test]
     fn write_watchpoint_encoding() {
         let regs = encode_debugregs(&[
-            HwBreakpoint { addr: 0x2000, kind: WatchKind::Write, len: 4 },
-            HwBreakpoint { addr: 0x3000, kind: WatchKind::ReadWrite, len: 8 },
+            HwBreakpoint {
+                addr: 0x2000,
+                kind: WatchKind::Write,
+                len: 4,
+            },
+            HwBreakpoint {
+                addr: 0x3000,
+                kind: WatchKind::ReadWrite,
+                len: 8,
+            },
         ])
         .unwrap();
         assert_eq!(regs[0], 0x2000);
@@ -710,22 +782,38 @@ mod tests {
 
     #[test]
     fn bad_watchpoints_are_rejected() {
-        assert!(encode_debugregs(&[HwBreakpoint {
-            addr: 0x2001,
-            kind: WatchKind::Write,
-            len: 4
-        }])
-        .is_err(), "misaligned watchpoint");
+        assert!(
+            encode_debugregs(&[HwBreakpoint {
+                addr: 0x2001,
+                kind: WatchKind::Write,
+                len: 4
+            }])
+            .is_err(),
+            "misaligned watchpoint"
+        );
 
-        assert!(encode_debugregs(&[HwBreakpoint {
-            addr: 0x2000,
-            kind: WatchKind::Write,
-            len: 3
-        }])
-        .is_err(), "length must be a power of two up to 8");
+        assert!(
+            encode_debugregs(&[HwBreakpoint {
+                addr: 0x2000,
+                kind: WatchKind::Write,
+                len: 3
+            }])
+            .is_err(),
+            "length must be a power of two up to 8"
+        );
 
-        let five = vec![HwBreakpoint { addr: 0, kind: WatchKind::Execute, len: 1 }; 5];
-        assert!(encode_debugregs(&five).is_err(), "only four debug registers exist");
+        let five = vec![
+            HwBreakpoint {
+                addr: 0,
+                kind: WatchKind::Execute,
+                len: 1
+            };
+            5
+        ];
+        assert!(
+            encode_debugregs(&five).is_err(),
+            "only four debug registers exist"
+        );
     }
 
     #[test]
@@ -746,12 +834,18 @@ mod tests {
 
     #[test]
     fn boot_layout_page_table_sizing() {
-        let l = BootLayout { identity_map_size: 4 << 30, ..Default::default() };
+        let l = BootLayout {
+            identity_map_size: 4 << 30,
+            ..Default::default()
+        };
         assert_eq!(l.num_page_directories(), 4);
         assert_eq!(l.page_table_bytes(), 6 * 4096);
         assert_eq!(l.pd_addr(0), l.pdpt_addr() + 0x1000);
 
-        let small = BootLayout { identity_map_size: 1 << 20, ..Default::default() };
+        let small = BootLayout {
+            identity_map_size: 1 << 20,
+            ..Default::default()
+        };
         assert_eq!(small.num_page_directories(), 1, "always at least one PD");
     }
 }

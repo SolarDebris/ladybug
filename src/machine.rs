@@ -285,12 +285,18 @@ impl Machine {
                 .map_err(io::Error::other)?;
         }
         if cfg.debugcon {
-            pio.register(PORT_DEBUGCON, 1, Box::new(DebugCon::new(Box::new(io::stdout()))))
-                .map_err(io::Error::other)?;
+            pio.register(
+                PORT_DEBUGCON,
+                1,
+                Box::new(DebugCon::new(Box::new(io::stdout()))),
+            )
+            .map_err(io::Error::other)?;
         }
-        pio.register(PORT_DEBUG_EXIT, 1, Box::new(DebugExit)).map_err(io::Error::other)?;
+        pio.register(PORT_DEBUG_EXIT, 1, Box::new(DebugExit))
+            .map_err(io::Error::other)?;
         if cfg.ctrl_port {
-            pio.register(PORT_CTRL, 1, Box::new(CtrlPort)).map_err(io::Error::other)?;
+            pio.register(PORT_CTRL, 1, Box::new(CtrlPort))
+                .map_err(io::Error::other)?;
         }
 
         let mut mmio = MmioBus::new();
@@ -327,14 +333,19 @@ impl Machine {
     /// Put the vCPU into the configured mode with a clean register file.
     pub fn reset_cpu(&mut self) -> io::Result<()> {
         let mut sregs = self.vcpu.get_sregs()?;
-        let mut regs = kvm_regs { rflags: arch::RFLAGS_RESERVED1, ..Default::default() };
+        let mut regs = kvm_regs {
+            rflags: arch::RFLAGS_RESERVED1,
+            ..Default::default()
+        };
 
         match self.cfg.mode {
             CpuMode::Real => {
                 let (_, offset) = arch::setup_real_mode(&mut sregs, 0);
                 regs.rip = offset as u64;
             }
-            CpuMode::Protected => arch::setup_protected_mode(&self.mem, &mut sregs, &self.cfg.layout)?,
+            CpuMode::Protected => {
+                arch::setup_protected_mode(&self.mem, &mut sregs, &self.cfg.layout)?
+            }
             CpuMode::Long => {
                 // The identity map deliberately covers more than RAM: a mapped
                 // page over a hole produces an MMIO exit we can answer, while
@@ -359,7 +370,10 @@ impl Machine {
     /// Write an image into guest RAM and point the vCPU at it.
     pub fn load(&mut self, image: &Image) -> io::Result<()> {
         for seg in &image.segments {
-            if !self.mem.is_backed(seg.addr, seg.data.len() + seg.zero_len as usize) {
+            if !self
+                .mem
+                .is_backed(seg.addr, seg.data.len() + seg.zero_len as usize)
+            {
                 return Err(io::Error::other(format!(
                     "segment at {:#x} (+{:#x}) does not fit in {} MiB of guest RAM",
                     seg.addr,
@@ -390,7 +404,9 @@ impl Machine {
             CpuMode::Protected => &[(l.gdt_addr, 32)],
             CpuMode::Long => &[(l.gdt_addr, 32), (l.page_table_base, l.page_table_bytes())],
         };
-        ranges.iter().any(|(base, size)| addr < base + size && *base < addr + len)
+        ranges
+            .iter()
+            .any(|(base, size)| addr < base + size && *base < addr + len)
     }
 
     /// Set the instruction pointer, rebuilding the real-mode segment if needed.
@@ -537,7 +553,13 @@ impl Machine {
         }
         let phys = self.to_physical(addr);
         let original = self.mem.read_u8(phys)?;
-        self.breakpoints.insert(addr, SwBreakpoint { original, inserted: false });
+        self.breakpoints.insert(
+            addr,
+            SwBreakpoint {
+                original,
+                inserted: false,
+            },
+        );
         self.insert_breakpoint(addr)?;
         Ok(())
     }
@@ -763,7 +785,9 @@ impl Machine {
     fn handle_mmio(&mut self) -> io::Result<()> {
         let m = self.vcpu.mmio_exit();
         let rip = self.vcpu.get_regs().map(|r| r.rip).unwrap_or(0);
-        let out = self.mmio.dispatch(m.phys_addr, m.len, m.is_write != 0, &m.data, rip);
+        let out = self
+            .mmio
+            .dispatch(m.phys_addr, m.len, m.is_write != 0, &m.data, rip);
         if m.is_write == 0 {
             let n = (m.len as usize).min(8);
             self.vcpu.set_mmio_data(&out[..n]);
@@ -808,7 +832,12 @@ impl Machine {
         let hit = (dbg.dr6 & 0xf) as u32;
         if hit != 0 {
             let slot = hit.trailing_zeros() as usize;
-            let addr = self.cfg.watchpoints.get(slot).map(|w| w.addr).unwrap_or(dbg.pc);
+            let addr = self
+                .cfg
+                .watchpoints
+                .get(slot)
+                .map(|w| w.addr)
+                .unwrap_or(dbg.pc);
             return Ok(Some(StopReason::Watchpoint { addr, slot }));
         }
 
@@ -873,8 +902,13 @@ impl Machine {
         ));
         out.push_str(&format!(
             "cs {:#06x} ds {:#06x} es {:#06x} fs {:#06x} gs {:#06x} ss {:#06x}  cs.base {:#x}\n",
-            s.cs.selector, s.ds.selector, s.es.selector, s.fs.selector, s.gs.selector,
-            s.ss.selector, s.cs.base
+            s.cs.selector,
+            s.ds.selector,
+            s.es.selector,
+            s.fs.selector,
+            s.gs.selector,
+            s.ss.selector,
+            s.cs.base
         ));
         out.push_str(&format!(
             "cr0 {:#x}  cr2 {:#x}  cr3 {:#x}  cr4 {:#x}  efer {:#x}  [{}-bit]\n",
@@ -941,7 +975,6 @@ impl Machine {
         }
         Ok(())
     }
-
 }
 
 /// Registers that changed between two snapshots, as `name=value` pairs.
@@ -1010,12 +1043,24 @@ mod tests {
 
     #[test]
     fn register_diff_lists_only_changes() {
-        let a = kvm_regs { rax: 1, rip: 0x10, ..Default::default() };
-        let b = kvm_regs { rax: 2, rbx: 9, rip: 0x17, ..Default::default() };
+        let a = kvm_regs {
+            rax: 1,
+            rip: 0x10,
+            ..Default::default()
+        };
+        let b = kvm_regs {
+            rax: 2,
+            rbx: 9,
+            rip: 0x17,
+            ..Default::default()
+        };
         let d = diff_regs(&a, &b);
         assert!(d.contains("rax=0x2"), "{d}");
         assert!(d.contains("rbx=0x9"), "{d}");
-        assert!(!d.contains("rip"), "rip changes every step and would be noise: {d}");
+        assert!(
+            !d.contains("rip"),
+            "rip changes every step and would be noise: {d}"
+        );
         assert_eq!(diff_regs(&a, &a), "");
     }
 

@@ -32,10 +32,8 @@ pub const IOC_READ: u32 = 2;
 
 /// Encode a request number from its four fields.
 pub const fn ioc(dir: u32, ty: u32, nr: u32, size: u32) -> u64 {
-    ((dir << IOC_DIRSHIFT)
-        | (ty << IOC_TYPESHIFT)
-        | (nr << IOC_NRSHIFT)
-        | (size << IOC_SIZESHIFT)) as u64
+    ((dir << IOC_DIRSHIFT) | (ty << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT) | (size << IOC_SIZESHIFT))
+        as u64
 }
 
 /// `_IO(ty, nr)` -- no payload.

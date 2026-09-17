@@ -156,7 +156,10 @@ impl PioBus {
 }
 
 fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+    data.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +302,11 @@ impl fmt::Display for MmioAccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let dir = if self.is_write { "write" } else { "read " };
         let bytes = hex_bytes(&self.data[..self.len.min(8) as usize]);
-        write!(f, "[mmio] {dir} {:#012x} ({} bytes) {bytes}  rip={:#x}", self.addr, self.len, self.rip)
+        write!(
+            f,
+            "[mmio] {dir} {:#012x} ({} bytes) {bytes}  rip={:#x}",
+            self.addr, self.len, self.rip
+        )
     }
 }
 
@@ -318,7 +325,10 @@ pub struct MmioBus {
 
 impl MmioBus {
     pub fn new() -> Self {
-        MmioBus { log_limit: 1 << 20, ..Default::default() }
+        MmioBus {
+            log_limit: 1 << 20,
+            ..Default::default()
+        }
     }
 
     pub fn add_region(&mut self, base: u64, len: u64, name: &str, policy: MmioPolicy) {
@@ -337,11 +347,20 @@ impl MmioBus {
     }
 
     fn index_for(&self, addr: u64) -> Option<usize> {
-        self.regions.iter().position(|r| addr >= r.base && addr < r.base + r.len)
+        self.regions
+            .iter()
+            .position(|r| addr >= r.base && addr < r.base + r.len)
     }
 
     /// Answer an MMIO exit. Returns the bytes to hand back for a read.
-    pub fn dispatch(&mut self, addr: u64, len: u32, is_write: bool, data: &[u8], rip: u64) -> [u8; 8] {
+    pub fn dispatch(
+        &mut self,
+        addr: u64,
+        len: u32,
+        is_write: bool,
+        data: &[u8],
+        rip: u64,
+    ) -> [u8; 8] {
         let n = (len as usize).min(8);
         let mut out = [0u8; 8];
 
@@ -374,9 +393,19 @@ impl MmioBus {
         // guest somewhere confusing.
 
         let mut record = [0u8; 8];
-        let src = if is_write { &data[..n.min(data.len())] } else { &out[..n] };
+        let src = if is_write {
+            &data[..n.min(data.len())]
+        } else {
+            &out[..n]
+        };
         record[..src.len()].copy_from_slice(src);
-        let access = MmioAccess { addr, len, is_write, data: record, rip };
+        let access = MmioAccess {
+            addr,
+            len,
+            is_write,
+            data: record,
+            rip,
+        };
         if self.trace {
             eprintln!("{access}");
         }
@@ -419,13 +448,15 @@ mod tests {
     #[test]
     fn overlapping_registrations_are_refused() {
         let mut bus = PioBus::new();
-        bus.register(0x3f8, 8, Box::new(DebugCon::new(Box::new(Sink::default())))).unwrap();
+        bus.register(0x3f8, 8, Box::new(DebugCon::new(Box::new(Sink::default()))))
+            .unwrap();
         let err = bus
             .register(0x3fc, 8, Box::new(DebugCon::new(Box::new(Sink::default()))))
             .unwrap_err();
         assert!(err.contains("overlaps"), "{err}");
         // A range that merely abuts is fine.
-        bus.register(0x400, 8, Box::new(DebugCon::new(Box::new(Sink::default())))).unwrap();
+        bus.register(0x400, 8, Box::new(DebugCon::new(Box::new(Sink::default()))))
+            .unwrap();
     }
 
     #[test]
@@ -450,15 +481,24 @@ mod tests {
     #[test]
     fn debug_exit_stops_the_machine_with_a_status() {
         let mut bus = PioBus::new();
-        bus.register(PORT_DEBUG_EXIT, 1, Box::new(DebugExit)).unwrap();
-        assert_eq!(bus.write(PORT_DEBUG_EXIT, &[3]), Some(VmSignal::Shutdown { status: 3 }));
+        bus.register(PORT_DEBUG_EXIT, 1, Box::new(DebugExit))
+            .unwrap();
+        assert_eq!(
+            bus.write(PORT_DEBUG_EXIT, &[3]),
+            Some(VmSignal::Shutdown { status: 3 })
+        );
     }
 
     #[test]
     fn debugcon_writes_straight_through() {
         let sink = Sink::default();
         let mut bus = PioBus::new();
-        bus.register(PORT_DEBUGCON, 1, Box::new(DebugCon::new(Box::new(sink.clone())))).unwrap();
+        bus.register(
+            PORT_DEBUGCON,
+            1,
+            Box::new(DebugCon::new(Box::new(sink.clone()))),
+        )
+        .unwrap();
         bus.write(PORT_DEBUGCON, b"h");
         bus.write(PORT_DEBUGCON, b"i");
         assert_eq!(&*sink.0.lock().unwrap(), b"hi");
@@ -482,7 +522,12 @@ mod tests {
     #[test]
     fn mmio_backing_region_round_trips() {
         let mut bus = MmioBus::new();
-        bus.add_region(0xfebf_0000, 0x1000, "nic", MmioPolicy::Backing(vec![0; 0x1000]));
+        bus.add_region(
+            0xfebf_0000,
+            0x1000,
+            "nic",
+            MmioPolicy::Backing(vec![0; 0x1000]),
+        );
         bus.dispatch(0xfebf_0010, 4, true, &[0xef, 0xbe, 0xad, 0xde], 0x1000);
         let out = bus.dispatch(0xfebf_0010, 4, false, &[], 0x1004);
         assert_eq!(&out[..4], &[0xef, 0xbe, 0xad, 0xde]);

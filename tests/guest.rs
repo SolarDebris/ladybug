@@ -36,7 +36,8 @@ fn machine(mode: CpuMode, code: &[u8], load: u64) -> Machine {
         ..Default::default()
     };
     let mut m = Machine::new(cfg).expect("creating the VM");
-    m.load(&loader::flat_image(code, load)).expect("loading the image");
+    m.load(&loader::flat_image(code, load))
+        .expect("loading the image");
     m
 }
 
@@ -47,7 +48,11 @@ fn long_mode_guest_runs_and_halts() {
     let code = [0x48, 0xc7, 0xc0, 0x2a, 0, 0, 0, 0xf4];
     let mut m = machine(CpuMode::Long, &code, LOAD);
     assert_eq!(m.run().unwrap(), StopReason::Halted);
-    assert_eq!(m.regs().unwrap().rax, 0x2a, "the guest really executed the mov");
+    assert_eq!(
+        m.regs().unwrap().rax,
+        0x2a,
+        "the guest really executed the mov"
+    );
     assert_eq!(m.current_bits().unwrap(), 64);
 }
 
@@ -161,7 +166,7 @@ fn a_breakpoint_stops_before_its_instruction() {
     // mov rax, 1 ; mov rax, 2 ; hlt
     let code = [
         0x48, 0xc7, 0xc0, 0x01, 0, 0, 0, // +0
-        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0, // +7
+        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0,    // +7
         0xf4, // +14
     ];
     let mut m = machine(CpuMode::Long, &code, LOAD);
@@ -169,13 +174,21 @@ fn a_breakpoint_stops_before_its_instruction() {
 
     let stop = m.run().unwrap();
     assert_eq!(stop, StopReason::Breakpoint { addr: LOAD + 7 });
-    assert_eq!(m.regs().unwrap().rax, 1, "the first mov ran, the second did not");
+    assert_eq!(
+        m.regs().unwrap().rax,
+        1,
+        "the first mov ran, the second did not"
+    );
     assert_eq!(m.regs().unwrap().rip, LOAD + 7);
 
     // Resuming must step over the int3 and put it back, not loop on it.
     assert_eq!(m.resume().unwrap(), StopReason::Halted);
     assert_eq!(m.regs().unwrap().rax, 2);
-    assert_eq!(m.breakpoints(), vec![LOAD + 7], "the breakpoint is still armed");
+    assert_eq!(
+        m.breakpoints(),
+        vec![LOAD + 7],
+        "the breakpoint is still armed"
+    );
 }
 
 #[test]
@@ -245,8 +258,18 @@ fn a_write_watchpoint_fires() {
     m.load(&loader::flat_image(&code, LOAD)).unwrap();
 
     let stop = m.run().unwrap();
-    assert_eq!(stop, StopReason::Watchpoint { addr: 0x20_0000, slot: 0 });
-    assert_eq!(m.memory().read_u32(0x20_0000).unwrap(), 0x41, "a watchpoint is a trap");
+    assert_eq!(
+        stop,
+        StopReason::Watchpoint {
+            addr: 0x20_0000,
+            slot: 0
+        }
+    );
+    assert_eq!(
+        m.memory().read_u32(0x20_0000).unwrap(),
+        0x41,
+        "a watchpoint is a trap"
+    );
 }
 
 #[test]
@@ -297,7 +320,11 @@ fn snapshot_and_restore_rewind_the_guest() {
     assert_eq!(m.regs().unwrap().rax, 1);
     assert_eq!(m.regs().unwrap().rip, LOAD + 7);
     assert_eq!(m.resume().unwrap(), StopReason::Halted);
-    assert_eq!(m.regs().unwrap().rax, 2, "the replay produced the same result");
+    assert_eq!(
+        m.regs().unwrap().rax,
+        2,
+        "the replay produced the same result"
+    );
 }
 
 #[test]
@@ -327,7 +354,10 @@ fn the_guest_can_drive_the_tracer_through_the_control_port() {
     let mut m = machine(CpuMode::Long, &code, LOAD);
     assert!(!m.tracing());
     assert_eq!(m.run().unwrap(), StopReason::Halted);
-    assert!(!m.tracing(), "the guest turned tracing back off before halting");
+    assert!(
+        !m.tracing(),
+        "the guest turned tracing back off before halting"
+    );
     assert_eq!(m.stats().pio_exits, 2);
 }
 

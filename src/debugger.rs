@@ -14,14 +14,23 @@ pub enum Command {
     Step(u64),
     Regs,
     /// `x <addr> <len>`
-    Examine { addr: Option<u64>, len: usize },
+    Examine {
+        addr: Option<u64>,
+        len: usize,
+    },
     /// `disas <addr> <count>`
-    Disassemble { addr: Option<u64>, count: usize },
+    Disassemble {
+        addr: Option<u64>,
+        count: usize,
+    },
     Break(u64),
     DeleteBreak(u64),
     ListBreaks,
     /// `set <addr> <hex bytes>`
-    Write { addr: u64, bytes: Vec<u8> },
+    Write {
+        addr: u64,
+        bytes: Vec<u8>,
+    },
     Trace(bool),
     Snapshot(String),
     Restore(String),
@@ -94,7 +103,9 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         }),
         "b" | "break" => {
             let a = args.first().ok_or("usage: b <addr>")?;
-            parse_addr(a)?.map(Command::Break).ok_or_else(|| "usage: b <addr>".to_string())
+            parse_addr(a)?
+                .map(Command::Break)
+                .ok_or_else(|| "usage: b <addr>".to_string())
         }
         "db" | "delete" => {
             let a = args.first().ok_or("usage: db <addr>")?;
@@ -107,7 +118,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             let a = args.first().ok_or("usage: set <addr> <hex bytes>")?;
             let addr = parse_addr(a)?.ok_or("usage: set <addr> <hex bytes>")?;
             let hex: String = args[1..].concat();
-            if hex.is_empty() || hex.len() % 2 != 0 {
+            if hex.is_empty() || !hex.len().is_multiple_of(2) {
                 return Err("bytes must be an even number of hex digits".to_string());
             }
             let bytes = hex::decode(&hex).map_err(|e| format!("bad hex: {e}"))?;
@@ -220,12 +231,10 @@ pub fn repl(machine: &mut Machine, mut stop: StopReason) -> io::Result<Option<St
                 Ok(()) => eprintln!("breakpoint at {addr:#x}"),
                 Err(e) => eprintln!("cannot break at {addr:#x}: {e}"),
             },
-            Command::DeleteBreak(addr) => {
-                match machine.remove_breakpoint(addr)? {
-                    true => eprintln!("removed breakpoint at {addr:#x}"),
-                    false => eprintln!("no breakpoint at {addr:#x}"),
-                }
-            }
+            Command::DeleteBreak(addr) => match machine.remove_breakpoint(addr)? {
+                true => eprintln!("removed breakpoint at {addr:#x}"),
+                false => eprintln!("no breakpoint at {addr:#x}"),
+            },
             Command::ListBreaks => {
                 let bps = machine.breakpoints();
                 if bps.is_empty() {
@@ -250,18 +259,18 @@ pub fn repl(machine: &mut Machine, mut stop: StopReason) -> io::Result<Option<St
                 },
                 Err(e) => eprintln!("cannot snapshot: {e}"),
             },
-            Command::Restore(path) => match std::fs::read(&path)
-                .and_then(|b| crate::snapshot::Snapshot::from_bytes(&b))
-            {
-                Ok(s) => match machine.restore(&s) {
-                    Ok(()) => {
-                        eprintln!("restored {path}");
-                        machine.print_context(4)?;
-                    }
-                    Err(e) => eprintln!("cannot restore: {e}"),
-                },
-                Err(e) => eprintln!("cannot read {path}: {e}"),
-            },
+            Command::Restore(path) => {
+                match std::fs::read(&path).and_then(|b| crate::snapshot::Snapshot::from_bytes(&b)) {
+                    Ok(s) => match machine.restore(&s) {
+                        Ok(()) => {
+                            eprintln!("restored {path}");
+                            machine.print_context(4)?;
+                        }
+                        Err(e) => eprintln!("cannot restore: {e}"),
+                    },
+                    Err(e) => eprintln!("cannot read {path}: {e}"),
+                }
+            }
             Command::Quit => return Ok(None),
             Command::Help => eprintln!("{HELP}"),
             Command::Repeat => {}
@@ -321,11 +330,17 @@ mod tests {
     fn examine_defaults_to_rip() {
         assert_eq!(
             parse_command("x").unwrap(),
-            Command::Examine { addr: None, len: 64 }
+            Command::Examine {
+                addr: None,
+                len: 64
+            }
         );
         assert_eq!(
             parse_command("x 0x7c00 32").unwrap(),
-            Command::Examine { addr: Some(0x7c00), len: 32 }
+            Command::Examine {
+                addr: Some(0x7c00),
+                len: 32
+            }
         );
     }
 
@@ -333,32 +348,50 @@ mod tests {
     fn disassemble_defaults() {
         assert_eq!(
             parse_command("d").unwrap(),
-            Command::Disassemble { addr: None, count: 8 }
+            Command::Disassemble {
+                addr: None,
+                count: 8
+            }
         );
         assert_eq!(
             parse_command("disas 0x1000 3").unwrap(),
-            Command::Disassemble { addr: Some(0x1000), count: 3 }
+            Command::Disassemble {
+                addr: Some(0x1000),
+                count: 3
+            }
         );
     }
 
     #[test]
     fn breakpoint_commands() {
         assert_eq!(parse_command("b 0x1000").unwrap(), Command::Break(0x1000));
-        assert_eq!(parse_command("db 0x1000").unwrap(), Command::DeleteBreak(0x1000));
+        assert_eq!(
+            parse_command("db 0x1000").unwrap(),
+            Command::DeleteBreak(0x1000)
+        );
         assert_eq!(parse_command("bl").unwrap(), Command::ListBreaks);
         assert!(parse_command("b").is_err(), "a breakpoint needs an address");
-        assert!(parse_command("b rip").is_err(), "`rip` is not a breakpoint address");
+        assert!(
+            parse_command("b rip").is_err(),
+            "`rip` is not a breakpoint address"
+        );
     }
 
     #[test]
     fn writing_memory_takes_hex_bytes() {
         assert_eq!(
             parse_command("set 0x1000 90 90 cc").unwrap(),
-            Command::Write { addr: 0x1000, bytes: vec![0x90, 0x90, 0xcc] }
+            Command::Write {
+                addr: 0x1000,
+                bytes: vec![0x90, 0x90, 0xcc]
+            }
         );
         assert_eq!(
             parse_command("set 0x1000 9090").unwrap(),
-            Command::Write { addr: 0x1000, bytes: vec![0x90, 0x90] }
+            Command::Write {
+                addr: 0x1000,
+                bytes: vec![0x90, 0x90]
+            }
         );
         assert!(parse_command("set 0x1000 9").is_err(), "odd digit count");
         assert!(parse_command("set 0x1000 zz").is_err(), "not hex");

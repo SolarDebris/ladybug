@@ -20,6 +20,9 @@ pub struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+// `Run` carries far more options than the others. This enum is built once per
+// process, so the size difference costs nothing worth boxing for.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Boot an image and run it.
     Run(RunArgs),
@@ -201,7 +204,8 @@ pub fn parse_size(s: &str) -> Result<usize, String> {
         _ => (s, 1),
     };
     let n = parse_addr(body)? as usize;
-    n.checked_mul(mult).ok_or_else(|| format!("{s:?} is too large"))
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("{s:?} is too large"))
 }
 
 /// Parse an address in hex (`0x...`) or decimal, allowing `_` separators.
@@ -266,11 +270,18 @@ pub fn parse_mmio_region(s: &str) -> Result<MmioRegionSpec, String> {
         }
         Some(p) if p.starts_with("fixed=") => MmioPolicy::Fixed(parse_addr(&p[6..])?),
         Some(other) => {
-            return Err(format!("unknown MMIO policy {other:?} (zero, ram, fixed=VALUE)"))
+            return Err(format!(
+                "unknown MMIO policy {other:?} (zero, ram, fixed=VALUE)"
+            ))
         }
     };
     let name = parts.get(3).copied().unwrap_or("mmio").to_string();
-    Ok(MmioRegionSpec { base, len, name, policy })
+    Ok(MmioRegionSpec {
+        base,
+        len,
+        name,
+        policy,
+    })
 }
 
 #[cfg(test)]
@@ -349,7 +360,10 @@ mod tests {
     fn bad_mmio_specs_are_rejected() {
         assert!(parse_mmio_region("0x1000").is_err(), "no length");
         assert!(parse_mmio_region("0x1000:0").is_err(), "zero length");
-        assert!(parse_mmio_region("0x1000:8:teleport").is_err(), "unknown policy");
+        assert!(
+            parse_mmio_region("0x1000:8:teleport").is_err(),
+            "unknown policy"
+        );
         // A `ram` region is really allocated, so it must stay sane.
         assert!(parse_mmio_region("0x1000:4G:ram").is_err());
     }
@@ -373,7 +387,9 @@ mod tests {
             "boot.bin",
         ])
         .unwrap();
-        let Command::Run(args) = cli.command else { panic!("expected a run") };
+        let Command::Run(args) = cli.command else {
+            panic!("expected a run")
+        };
         assert_eq!(args.memory, 128 << 20);
         assert_eq!(args.mode, CpuMode::Real);
         assert!(args.trace);
@@ -386,7 +402,9 @@ mod tests {
     #[test]
     fn run_defaults_are_sensible() {
         let cli = Cli::try_parse_from(["ladybug", "run", "kernel.elf"]).unwrap();
-        let Command::Run(args) = cli.command else { panic!("expected a run") };
+        let Command::Run(args) = cli.command else {
+            panic!("expected a run")
+        };
         assert_eq!(args.memory, 64 << 20);
         assert_eq!(args.mode, CpuMode::Long);
         assert!(!args.trace);
@@ -400,11 +418,20 @@ mod tests {
     #[test]
     fn boot_structure_addresses_can_be_moved() {
         let cli = Cli::try_parse_from([
-            "ladybug", "run", "--pt-base", "0x200000", "--gdt-addr", "0x800",
-            "--identity-map", "1G", "k.bin",
+            "ladybug",
+            "run",
+            "--pt-base",
+            "0x200000",
+            "--gdt-addr",
+            "0x800",
+            "--identity-map",
+            "1G",
+            "k.bin",
         ])
         .unwrap();
-        let Command::Run(args) = cli.command else { panic!("expected a run") };
+        let Command::Run(args) = cli.command else {
+            panic!("expected a run")
+        };
         assert_eq!(args.pt_base, 0x200000);
         assert_eq!(args.gdt_addr, 0x800);
         assert_eq!(args.identity_map, 1 << 30);
@@ -416,7 +443,9 @@ mod tests {
             "ladybug", "disas", "--bits", "16", "--base", "0x7c00", "-n", "10", "mbr.bin",
         ])
         .unwrap();
-        let Command::Disas(args) = cli.command else { panic!("expected disas") };
+        let Command::Disas(args) = cli.command else {
+            panic!("expected disas")
+        };
         assert_eq!(args.bits, 16);
         assert_eq!(args.base, 0x7c00);
         assert_eq!(args.count, 10);

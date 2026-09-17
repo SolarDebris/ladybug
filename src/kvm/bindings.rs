@@ -29,8 +29,11 @@ pub const KVM_GET_SUPPORTED_CPUID: u64 = iowr(KVMIO, 0x05, 8);
 // ---------------------------------------------------------------------------
 
 pub const KVM_CREATE_VCPU: u64 = io(KVMIO, 0x41);
-pub const KVM_SET_USER_MEMORY_REGION: u64 =
-    iow(KVMIO, 0x46, std::mem::size_of::<kvm_userspace_memory_region>() as u32);
+pub const KVM_SET_USER_MEMORY_REGION: u64 = iow(
+    KVMIO,
+    0x46,
+    std::mem::size_of::<kvm_userspace_memory_region>() as u32,
+);
 pub const KVM_SET_TSS_ADDR: u64 = io(KVMIO, 0x47);
 pub const KVM_SET_IDENTITY_MAP_ADDR: u64 = iow(KVMIO, 0x48, 8);
 pub const KVM_CREATE_IRQCHIP: u64 = io(KVMIO, 0x60);
@@ -216,7 +219,8 @@ pub struct kvm_sregs {
     pub cr8: u64,
     pub efer: u64,
     pub apic_base: u64,
-    pub interrupt_bitmap: [u64; (KVM_NR_INTERRUPTS + 63) / 64],
+    /// `(KVM_NR_INTERRUPTS + 63) / 64` in the header: one bit per vector.
+    pub interrupt_bitmap: [u64; KVM_NR_INTERRUPTS.div_ceil(64)],
 }
 
 #[repr(C)]
@@ -245,16 +249,10 @@ pub struct kvm_guest_debug {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone)]
 pub struct kvm_pit_config {
     pub flags: u32,
     pub pad: [u32; 15],
-}
-
-impl Default for kvm_pit_config {
-    fn default() -> Self {
-        Self { flags: 0, pad: [0; 15] }
-    }
 }
 
 #[repr(C)]

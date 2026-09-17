@@ -91,7 +91,9 @@ impl Serial {
 
     /// Move whatever is waiting on the shared queue into the receive FIFO.
     fn pump(&mut self) {
-        let Some(src) = self.input.clone() else { return };
+        let Some(src) = self.input.clone() else {
+            return;
+        };
         let mut q = match src.lock() {
             Ok(q) => q,
             // A panicking reader thread should not take the VM down with it.
@@ -314,7 +316,10 @@ mod tests {
         s.write(REG_DATA, b'q');
         assert_eq!(s.read(REG_LSR) & LSR_DATA_READY, LSR_DATA_READY);
         assert_eq!(s.read(REG_DATA), b'q');
-        assert!(sink.0.lock().unwrap().is_empty(), "loopback must not reach the console");
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "loopback must not reach the console"
+        );
     }
 
     #[test]

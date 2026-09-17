@@ -164,7 +164,11 @@ fn finish(machine: &Machine, args: &RunArgs, stop: &StopReason) -> io::Result<()
         if let Some(bytes) = machine.captured_serial() {
             std::fs::write(path, &bytes)?;
             if !args.quiet {
-                eprintln!("ladybug: wrote {} serial bytes to {}", bytes.len(), path.display());
+                eprintln!(
+                    "ladybug: wrote {} serial bytes to {}",
+                    bytes.len(),
+                    path.display()
+                );
             }
         }
     }
@@ -198,8 +202,14 @@ fn cmd_info() -> io::Result<u8> {
     let kvm = Kvm::new()?;
     println!("KVM API version:      {}", kvm.api_version()?);
     println!("vCPU mmap size:       {} bytes", kvm.vcpu_mmap_size());
-    println!("max vCPUs:            {}", kvm.check_extension(KVM_CAP_MAX_VCPUS));
-    println!("max memory slots:     {}", kvm.check_extension(KVM_CAP_NR_MEMSLOTS));
+    println!(
+        "max vCPUs:            {}",
+        kvm.check_extension(KVM_CAP_MAX_VCPUS)
+    );
+    println!(
+        "max memory slots:     {}",
+        kvm.check_extension(KVM_CAP_NR_MEMSLOTS)
+    );
 
     let caps: [(&str, u64); 7] = [
         ("user memory", KVM_CAP_USER_MEMORY),
@@ -267,8 +277,10 @@ fn cmd_snapshot(args: SnapshotArgs) -> io::Result<u8> {
     println!("rip    {:#018x}", snap.regs.rip);
     println!("rsp    {:#018x}", snap.regs.rsp);
     println!("rflags {:#010x}", snap.regs.rflags);
-    println!("cr0 {:#x}  cr3 {:#x}  cr4 {:#x}  efer {:#x}",
-        snap.sregs.cr0, snap.sregs.cr3, snap.sregs.cr4, snap.sregs.efer);
+    println!(
+        "cr0 {:#x}  cr3 {:#x}  cr4 {:#x}  efer {:#x}",
+        snap.sregs.cr0, snap.sregs.cr3, snap.sregs.cr4, snap.sregs.efer
+    );
     println!("\nmemory regions:");
     for (gpa, data) in &snap.regions {
         println!("  {gpa:#014x}  {} MiB", data.len() >> 20);
