@@ -6,6 +6,14 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+/// A queue another thread (a stdin reader, say) can push console input into.
+pub type SharedInput = Arc<Mutex<VecDeque<u8>>>;
+
+/// A buffer the console transcript is mirrored into, readable from outside the
+/// device bus.
+pub type SharedLog = Arc<Mutex<Vec<u8>>>;
 
 pub const COM1_BASE: u16 = 0x3f8;
 pub const COM2_BASE: u16 = 0x2f8;
@@ -53,8 +61,8 @@ pub struct Serial {
     divisor: u16,
     overrun: bool,
     /// Everything the guest has transmitted, kept for `--serial-capture`.
-    log: Vec<u8>,
-    capture: bool,
+    log: Option<SharedLog>,
+    input: Option<SharedInput>,
 }
 
 impl Serial {
@@ -71,8 +79,32 @@ impl Serial {
             fcr: 0,
             divisor: 12, // 9600 baud at the usual 1.8432 MHz clock
             overrun: false,
-            log: Vec::new(),
-            capture: false,
+            log: None,
+            input: None,
+        }
+    }
+
+    /// Take receive data from `src`, which another thread may fill.
+    pub fn attach_input(&mut self, src: SharedInput) {
+        self.input = Some(src);
+    }
+
+    /// Move whatever is waiting on the shared queue into the receive FIFO.
+    fn pump(&mut self) {
+        let Some(src) = self.input.clone() else { return };
+        let mut q = match src.lock() {
+            Ok(q) => q,
+            // A panicking reader thread should not take the VM down with it.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while self.rx.len() < 16 {
+            match q.pop_front() {
+                Some(b) => self.rx.push_back(b),
+                None => break,
+            }
+        }
+        if !q.is_empty() && self.rx.len() >= 16 {
+            self.overrun = true;
         }
     }
 
@@ -80,13 +112,9 @@ impl Serial {
         self.base
     }
 
-    /// Keep a copy of everything the guest transmits.
-    pub fn set_capture(&mut self, on: bool) {
-        self.capture = on;
-    }
-
-    pub fn captured(&self) -> &[u8] {
-        &self.log
+    /// Mirror everything the guest transmits into `log`.
+    pub fn attach_capture(&mut self, log: SharedLog) {
+        self.log = Some(log);
     }
 
     /// Make `data` available to the guest's receive register.
@@ -117,11 +145,13 @@ impl Serial {
     }
 
     /// Does the device currently want to raise its interrupt line?
-    pub fn interrupt_pending(&self) -> bool {
+    pub fn interrupt_pending(&mut self) -> bool {
+        self.pump();
         (self.ier & IER_RX_DATA != 0 && !self.rx.is_empty()) || (self.ier & IER_THR_EMPTY != 0)
     }
 
     pub fn read(&mut self, offset: u16) -> u8 {
+        self.pump();
         match offset {
             REG_DATA if self.dlab() => self.divisor as u8,
             REG_DATA => {
@@ -171,8 +201,10 @@ impl Serial {
                     self.queue_input(&[value]);
                     return;
                 }
-                if self.capture {
-                    self.log.push(value);
+                if let Some(log) = &self.log {
+                    if let Ok(mut l) = log.lock() {
+                        l.push(value);
+                    }
                 }
                 let _ = self.out.write_all(&[value]);
                 if value == b'\n' {
@@ -306,12 +338,26 @@ mod tests {
     }
 
     #[test]
+    fn attached_input_is_pulled_in_on_demand() {
+        let (mut s, _) = serial();
+        let q: SharedInput = Arc::new(Mutex::new(VecDeque::new()));
+        s.attach_input(q.clone());
+        assert_eq!(s.read(REG_LSR) & LSR_DATA_READY, 0);
+        q.lock().unwrap().extend(b"zz");
+        assert_eq!(s.read(REG_LSR) & LSR_DATA_READY, LSR_DATA_READY);
+        assert_eq!(s.read(REG_DATA), b'z');
+        assert_eq!(s.read(REG_DATA), b'z');
+        assert_eq!(s.read(REG_LSR) & LSR_DATA_READY, 0);
+    }
+
+    #[test]
     fn capture_records_the_console() {
         let (mut s, _) = serial();
-        s.set_capture(true);
+        let log: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        s.attach_capture(log.clone());
         for b in b"log" {
             s.write(REG_DATA, *b);
         }
-        assert_eq!(s.captured(), b"log");
+        assert_eq!(&*log.lock().unwrap(), b"log");
     }
 }

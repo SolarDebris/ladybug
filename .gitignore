@@ -17,3 +17,8 @@ Cargo.lock
 # Added by cargo
 
 /target
+
+# Built example guests
+examples/*.o
+examples/*.elf
+examples/*.bin
