@@ -1,0 +1,344 @@
+//! Rendering IR as text, in the shape QEMU's `-d op` output takes.
+//!
+//! This is not a nicety. Nearly every bug in a lifter is visible the moment
+//! you can read what it emitted, and nearly invisible until then.
+
+const std = @import("std");
+
+const op = @import("op.zig");
+const block_mod = @import("block.zig");
+const Block = block_mod.Block;
+const Inst = op.Inst;
+const TempRef = op.TempRef;
+const MemOp = op.MemOp;
+
+/// Name a temporary the way a dump should show it: globals by name, constants
+/// by value, the rest by index.
+pub fn writeTemp(w: *std.Io.Writer, b: Block, ref: TempRef) !void {
+    if (ref.isNone()) {
+        try w.writeAll("<none>");
+        return;
+    }
+    if (ref.index() >= b.temps.items.len) {
+        try w.print("<bad t{d}>", .{ref.index()});
+        return;
+    }
+    const t = b.temp(ref);
+    switch (t.kind) {
+        .global => try w.writeAll(t.name),
+        .constant => try w.print("$0x{x}", .{t.value}),
+        .local => try w.print("loc{d}", .{ref.index()}),
+        .temp => try w.print("t{d}", .{ref.index()}),
+    }
+}
+
+/// The mnemonic for a memory operation, TCG-style: `ld8u`, `st16`, `ld`.
+///
+/// A full-width access is unsuffixed, matching TCG, so the common case stays
+/// short.
+fn writeMemMnemonic(w: *std.Io.Writer, base: []const u8, mem: MemOp, is_load: bool) !void {
+    try w.writeAll(base);
+    if (mem.size == .q) return;
+    const bits: u16 = @as(u16, mem.size.bytes()) * 8;
+    if (is_load) {
+        try w.print("{d}{c}", .{ bits, @as(u8, if (mem.signed) 's' else 'u') });
+    } else {
+        try w.print("{d}", .{bits});
+    }
+}
+
+/// One instruction, without a trailing newline.
+pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
+    const shape = op.shapeOf(inst.op);
+
+    // Mnemonic, with the memory width folded in and the type suffix appended.
+    switch (inst.op) {
+        .ld => try writeMemMnemonic(w, "ld", inst.mem, true),
+        .st => try writeMemMnemonic(w, "st", inst.mem, false),
+        .guest_ld => try writeMemMnemonic(w, "guest_ld", inst.mem, true),
+        .guest_st => try writeMemMnemonic(w, "guest_st", inst.mem, false),
+        else => try w.writeAll(inst.op.name()),
+    }
+    if (inst.op.isTyped()) try w.writeAll(inst.ty.suffix());
+
+    var wrote_operand = false;
+    const sep = struct {
+        fn write(writer: *std.Io.Writer, first: *bool) !void {
+            try writer.writeAll(if (first.*) " " else ",");
+            first.* = false;
+        }
+    }.write;
+    var first = true;
+
+    if (shape.dst) {
+        try sep(w, &first);
+        try writeTemp(w, b, inst.dst);
+        wrote_operand = true;
+    }
+    for (inst.args[0..shape.args]) |a| {
+        try sep(w, &first);
+        try writeTemp(w, b, a);
+        wrote_operand = true;
+    }
+
+    // `ld`/`st` address the CPU state, which TCG shows as an offset from the
+    // environment pointer. Spelling it `env` makes the distinction from a
+    // guest access obvious at a glance.
+    if (shape.imm and (inst.op == .ld or inst.op == .st)) {
+        try sep(w, &first);
+        try w.print("env,$0x{x}", .{inst.imm});
+    } else if (shape.imm) {
+        try sep(w, &first);
+        try w.print("$0x{x}", .{inst.imm});
+    }
+
+    if (shape.field) {
+        try sep(w, &first);
+        try w.print("$0x{x},$0x{x}", .{ inst.field.pos, inst.field.len });
+    }
+    if (shape.cond) {
+        try sep(w, &first);
+        try w.writeAll(inst.cond.name());
+    }
+    if (shape.label) {
+        try sep(w, &first);
+        try w.print("$L{d}", .{inst.label.index()});
+    }
+}
+
+/// A whole block: a header line naming the guest range, then the instructions.
+pub fn writeBlock(w: *std.Io.Writer, b: Block) !void {
+    try w.print("---- block {x:0>16}..{x:0>16}  ({d} insts, {d} temps)\n", .{
+        b.pc,
+        b.pc_end,
+        b.insts.items.len,
+        b.temps.items.len,
+    });
+    for (b.insts.items) |inst| {
+        // Labels sit flush left so blocks stand out, as TCG prints them.
+        if (inst.op == .set_label) {
+            try w.print("$L{d}:\n", .{inst.label.index()});
+            continue;
+        }
+        try w.writeAll(" ");
+        try writeInst(w, b, inst);
+        try w.writeByte('\n');
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn instText(buf: []u8, b: Block, inst: Inst) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try writeInst(&w, b, inst);
+    return w.buffered();
+}
+
+fn blockText(buf: []u8, b: Block) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try writeBlock(&w, b);
+    return w.buffered();
+}
+
+test "temporaries print by kind" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+
+    const rax = try b.addGlobal("rax", .i64, 0);
+    const t = try b.newTemp(.i64);
+    const loc = try b.newLocal(.i64);
+    const c = try b.constant(.i64, 0x2a);
+
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeTemp(&w, b, rax);
+    try w.writeByte(' ');
+    try writeTemp(&w, b, t);
+    try w.writeByte(' ');
+    try writeTemp(&w, b, loc);
+    try w.writeByte(' ');
+    try writeTemp(&w, b, c);
+    try testing.expectEqualStrings("rax t1 loc2 $0x2a", w.buffered());
+}
+
+test "an out-of-range temporary prints rather than crashing the dump" {
+    // A dump is what you reach for when something is already wrong, so it has
+    // to survive a malformed block.
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeTemp(&w, b, TempRef.from(99));
+    try testing.expectEqualStrings("<bad t99>", w.buffered());
+}
+
+test "arithmetic prints as three-address code" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const rax = try b.addGlobal("rax", .i64, 0);
+    const t0 = try b.newTemp(.i64);
+    const one = try b.constant(.i64, 1);
+
+    var buf: [128]u8 = undefined;
+    try b.binop(.add, .i64, t0, rax, one);
+    try testing.expectEqualStrings("add_i64 t1,rax,$0x1", try instText(&buf, b, b.insts.items[0]));
+
+    try b.unop(.neg, .i32, t0, t0);
+    try testing.expectEqualStrings("neg_i32 t1,t1", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "bitwise ops print with their usual names" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i64);
+    var buf: [128]u8 = undefined;
+
+    try b.binop(.bit_and, .i64, t0, t0, t0);
+    try testing.expectEqualStrings("and_i64 t0,t0,t0", try instText(&buf, b, b.insts.items[0]));
+    try b.binop(.bit_xor, .i64, t0, t0, t0);
+    try testing.expectEqualStrings("xor_i64 t0,t0,t0", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "movi prints its immediate" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i64);
+    try b.movi(.i64, t0, 0x2a);
+
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("movi_i64 t0,$0x2a", try instText(&buf, b, b.insts.items[0]));
+}
+
+test "CPU-state access prints as an offset from env" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i64);
+    var buf: [128]u8 = undefined;
+
+    try b.loadState(.i64, t0, 0x10, .{ .size = .q });
+    try testing.expectEqualStrings("ld_i64 t0,env,$0x10", try instText(&buf, b, b.insts.items[0]));
+
+    // A narrow access folds its width into the mnemonic, as TCG does.
+    try b.loadState(.i64, t0, 0x8, .{ .size = .l, .signed = true });
+    try testing.expectEqualStrings("ld32s_i64 t0,env,$0x8", try instText(&buf, b, b.insts.items[1]));
+
+    try b.storeState(.i64, t0, 0x18, .{ .size = .w });
+    try testing.expectEqualStrings("st16_i64 t0,env,$0x18", try instText(&buf, b, b.insts.items[2]));
+}
+
+test "guest memory access is visibly distinct from CPU state" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i64);
+    const addr = try b.newTemp(.i64);
+    var buf: [128]u8 = undefined;
+
+    try b.guestLoad(.i64, t0, addr, .{ .size = .l });
+    try testing.expectEqualStrings("guest_ld32u_i64 t0,t1", try instText(&buf, b, b.insts.items[0]));
+
+    try b.guestStore(.i64, addr, t0, .{ .size = .q });
+    try testing.expectEqualStrings("guest_st_i64 t1,t0", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "bitfield ops print their position and length" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const rax = try b.addGlobal("rax", .i64, 0);
+    const t0 = try b.newTemp(.i64);
+    var buf: [128]u8 = undefined;
+
+    // What a write to `al` looks like.
+    try b.deposit(.i64, rax, rax, t0, 0, 8);
+    try testing.expectEqualStrings("deposit_i64 rax,rax,t1,$0x0,$0x8", try instText(&buf, b, b.insts.items[0]));
+
+    // ...and a read of `ah`.
+    try b.extract(.i64, t0, rax, 8, 8, false);
+    try testing.expectEqualStrings("extract_i64 t1,rax,$0x8,$0x8", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "conditions print last, as TCG shows them" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i64);
+    const t1 = try b.newTemp(.i64);
+    const l = try b.newLabel();
+    var buf: [128]u8 = undefined;
+
+    try b.setcond(.i64, .ltu, t0, t0, t1);
+    try testing.expectEqualStrings("setcond_i64 t0,t0,t1,ltu", try instText(&buf, b, b.insts.items[0]));
+
+    try b.movcond(.i64, .eq, t0, t0, t1, t0, t1);
+    try testing.expectEqualStrings("movcond_i64 t0,t0,t1,t0,t1,eq", try instText(&buf, b, b.insts.items[1]));
+
+    try b.brcond(.i64, .ne, t0, t1, l);
+    try testing.expectEqualStrings("brcond_i64 t0,t1,ne,$L0", try instText(&buf, b, b.insts.items[2]));
+}
+
+test "control flow prints without a type suffix" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const l = try b.newLabel();
+    var buf: [64]u8 = undefined;
+
+    try b.br(l);
+    try testing.expectEqualStrings("br $L0", try instText(&buf, b, b.insts.items[0]));
+
+    try b.exitTb(0x7);
+    try testing.expectEqualStrings("exit_tb $0x7", try instText(&buf, b, b.insts.items[1]));
+
+    try b.call(3);
+    try testing.expectEqualStrings("call $0x3", try instText(&buf, b, b.insts.items[2]));
+}
+
+test "a whole block reads like TCG output" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    b.pc = 0x10_0000;
+    b.pc_end = 0x10_0008;
+
+    const rax = try b.addGlobal("rax", .i64, 0);
+    const t0 = try b.newTemp(.i64);
+    try b.movi(.i64, t0, 0x2a);
+    try b.mov(.i64, rax, t0);
+    try b.exitTb(0);
+    try b.verify();
+
+    var buf: [512]u8 = undefined;
+    const text = try blockText(&buf, b);
+    try testing.expectEqualStrings(
+        \\---- block 0000000000100000..0000000000100008  (3 insts, 2 temps)
+        \\ movi_i64 t1,$0x2a
+        \\ mov_i64 rax,t1
+        \\ exit_tb $0x0
+        \\
+    , text);
+}
+
+test "labels sit flush left so blocks stand out" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i64);
+    const zero = try b.constant(.i64, 0);
+    const loop = try b.newLabel();
+
+    try b.movi(.i64, t0, 3);
+    try b.setLabel(loop);
+    try b.binop(.sub, .i64, t0, t0, try b.constant(.i64, 1));
+    try b.brcond(.i64, .ne, t0, zero, loop);
+    try b.exitTb(0);
+    try b.verify();
+
+    var buf: [512]u8 = undefined;
+    const text = try blockText(&buf, b);
+    try testing.expectEqualStrings(
+        \\---- block 0000000000000000..0000000000000000  (5 insts, 3 temps)
+        \\ movi_i64 t0,$0x3
+        \\$L0:
+        \\ sub_i64 t0,t0,$0x1
+        \\ brcond_i64 t0,$0x0,ne,$L0
+        \\ exit_tb $0x0
+        \\
+    , text);
+}

@@ -1,0 +1,43 @@
+//! ladybug's intermediate representation.
+//!
+//! Guest code can be *lifted* into this rather than only being watched. KVM
+//! runs a guest on the real CPU, which is fast but nearly opaque: you see the
+//! exits and nothing in between. Lifting to an IR costs you native speed and
+//! buys total visibility -- every value an instruction computes, every byte it
+//! touches, and the ability to rewrite a block before it runs.
+//!
+//! The two are meant to be used together: KVM to reach an interesting state
+//! quickly, a snapshot to hand over, and the IR to study what happens there.
+//!
+//! The design follows QEMU's TCG closely enough that its `-d op` output and
+//! ladybug's read the same way. See `op.zig` for why the instruction set looks
+//! the way it does.
+
+pub const op = @import("ir/op.zig");
+pub const print = @import("ir/print.zig");
+
+const block_mod = @import("ir/block.zig");
+
+// The names worth having at the top level.
+pub const Block = block_mod.Block;
+pub const Temp = block_mod.Temp;
+pub const TempKind = block_mod.TempKind;
+pub const Label = block_mod.Label;
+
+pub const Opcode = op.Opcode;
+pub const Inst = op.Inst;
+pub const Type = op.Type;
+pub const Cond = op.Cond;
+pub const MemOp = op.MemOp;
+pub const Field = op.Field;
+pub const TempRef = op.TempRef;
+pub const LabelRef = op.LabelRef;
+
+pub const writeBlock = print.writeBlock;
+pub const writeInst = print.writeInst;
+
+test {
+    _ = op;
+    _ = block_mod;
+    _ = print;
+}

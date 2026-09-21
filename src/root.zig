@@ -15,6 +15,7 @@ pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const dump = @import("dump.zig");
+pub const ir = @import("ir.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 
@@ -34,6 +35,7 @@ test {
     _ = machine;
     _ = snapshot;
     _ = dump;
+    _ = ir;
     _ = debugger;
     _ = cli;
     std.testing.refAllDecls(@This());
