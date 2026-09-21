@@ -14,8 +14,8 @@ an OS.
 
 ## 1. Where things stand
 
-**M1 through M4 are done.** ladybug boots a guest, shows you what it touches,
-lets you stop it where you want, and rewinds it.
+**M1 through M5 are done.** ladybug boots a guest, shows you what it touches,
+lets you stop it where you want, rewinds it, and now has an IR to lift it into.
 
 | Module | State |
 |---|---|
@@ -31,16 +31,20 @@ lets you stop it where you want, and rewinds it.
 | `machine.zig` | exit loop, breakpoints, watchpoints, stepping, tracing |
 | `snapshot.zig` | whole-machine save and restore |
 | `debugger.zig` | the interactive REPL |
-| `dump.zig` | hexdumps |
+| `ir/op.zig` | the IR instruction set and its validator |
+| `ir/block.zig` | temporaries, labels, translation blocks, the builder |
+| `ir/print.zig` | TCG-shaped textual dumps |
 | `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
 | `examples/` | three freestanding guests |
 
-`zig build test` runs 197 tests: 161 pass, and 36 in `tests/guest.zig` skip
-because this container has no `/dev/kvm`. Those thirty-six are the ones that
-prove anything about KVM, so **everything so far is verified by construction,
-not by execution** -- see §7.
+`zig build test` runs 238 tests: 202 pass, and 36 in `tests/guest.zig` skip
+because this container has no `/dev/kvm`.
 
-Only `disas` is still a stub, and it is the whole of M5.
+The KVM half is **verified by construction, not by execution** -- see §7. The
+IR half is not in that position: none of it needs `/dev/kvm`, so its tests
+genuinely run.
+
+Nothing is lifted into the IR yet; that is M7, and it needs the decoder.
 
 ## 2. Why Zig, concretely
 
@@ -187,7 +191,9 @@ the disassembler and so waits for M5.
 - A snapshot round-trips through a file and through `ladybug snapshot`.
 - Breakpoints survive a restore (the snapshot's memory has no `int3` in it).
 
-### M5 — The IR core
+### M5 — The IR core ✅
+
+Built, and fully exercised by tests -- none of it needs KVM.
 
 A TCG-style intermediate representation: guest code gets *lifted* into it
 rather than only being watched.
@@ -349,6 +355,13 @@ documentation, and they should not have to be rediscovered.
 - **`Io.Reader.takeDelimiter` peeks rather than consumes.** On `StreamTooLong`
   the oversized line is still in the buffer, so a REPL that just reports the
   error and loops will spin on it forever. Discard through the delimiter.
+- **Sign-extend from the operand width before a signed IR comparison.** Values
+  are carried as `u64` whatever their type, so a signed compare on an `i32` that
+  skips the extension treats every negative number as a large positive one.
+  That is precisely how a lifted comparison silently inverts, and it is
+  invisible in a dump.
+- **Print IR constants with an `0x` prefix.** A bare `$20` reads as twenty. It
+  cost nothing to fix and would have cost an hour to diagnose.
 
 ---
 

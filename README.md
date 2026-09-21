@@ -10,9 +10,12 @@ than being interpreted. No BIOS, no firmware, no device tree — ladybug puts th
 vCPU straight into the mode you asked for, drops your image in memory, and
 starts executing at the first byte.
 
-## Status: a working hypervisor with a debugger
+## Status: a hypervisor with a debugger, and an IR taking shape
 
-The rewrite from Rust to Zig is through **M4**.
+ladybug has two halves that are meant to be used together.
+
+**The hypervisor** runs a guest on the real CPU through KVM. Fast, and
+everything you need to get a program *to* an interesting state:
 
 ```
 ladybug run blob.bin                        # 64-bit, loaded at 1 MiB
@@ -22,19 +25,40 @@ ladybug run fw.bin --mmio 0xfebf0000:0x1000:ram:nic --mmio-trace
 ladybug run blob.bin --trace-regs --max-steps 200
 ladybug run blob.bin -b 0x100007            # stops and drops into the debugger
 ladybug run blob.bin --snapshot after.snap  # ...and save the machine
-ladybug snapshot after.snap                 # what is in one
-ladybug info                                # what this host's KVM can do
 ```
 
-Working: all three CPU modes, flat and ELF images, a 16550A serial port, a
-debug console, an exit port, MMIO regions with per-region policies, port I/O
-and MMIO tracing, instruction tracing with register deltas, software
-breakpoints, hardware watchpoints, single-stepping, whole-machine snapshots,
-and an interactive debugger.
+All three CPU modes, flat and ELF images, a 16550A serial port, a debug
+console, MMIO regions with per-region policies, port I/O and MMIO tracing,
+instruction tracing, software breakpoints, hardware watchpoints,
+single-stepping, whole-machine snapshots, and an interactive debugger.
 
-Next and last on the plan: disassembly (M5). Until then a trace line shows the
-bytes at RIP rather than one instruction's worth, and the debugger has no
-`disas` command.
+**The IR** is where a program gets taken apart. KVM shows you the exits and
+nothing between them; you cannot ask what value an instruction computed, taint
+a byte and watch it spread, or rewrite a block before it runs. Lifting to an IR
+costs native speed and buys all of that.
+
+Modelled on QEMU's TCG, closely enough that its `-d op` output and ladybug's
+read the same way:
+
+```
+---- block 0000000000100000..0000000000100014  (10 insts, 9 temps)
+ movi_i64 rax,$0x1
+$L0:
+ extract_i64 t4,rax,$0x0,$0x20
+ extract_i64 t5,rbx,$0x0,$0x20
+ add_i32 t4,t4,t5
+ ext32u_i64 rax,t4
+ guest_ld8u_i64 t6,rsi
+ setcond_i32 zf,t4,$0xa,eq
+ brcond_i64 zf,$0x0,eq,$L0
+ exit_tb $0x0
+```
+
+The IR core is built: the instruction set, temporaries and translation blocks,
+and the dump above. The interpreter is M6, and lifting x86 into it is M7 —
+until then nothing produces IR except by hand. A snapshot is the intended
+handover point between the two halves: run under KVM to reach the interesting
+state, then lift and interpret from there.
 
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
@@ -42,7 +66,8 @@ before touching this code.
 **A caveat worth reading**: the tests that boot a real guest live in
 `tests/guest.zig` and skip themselves where `/dev/kvm` is missing, which is the
 case in the container this was written in. They are the only tests that prove
-the KVM layer works. Run them on a machine with KVM before trusting it:
+the KVM layer works — the IR's tests need nothing and genuinely run. Before
+trusting the hypervisor half:
 
 ```
 zig build test --summary all          # look for "skip" in the output
@@ -200,6 +225,10 @@ src/devices/debug.zig    exit port, debug console, control port
 src/snapshot.zig         whole-machine save and restore
 src/debugger.zig         the interactive REPL
 src/dump.zig             hexdumps
+src/ir.zig               the intermediate representation
+src/ir/op.zig            opcodes, operands, validation
+src/ir/block.zig         temporaries, labels, translation blocks
+src/ir/print.zig         TCG-shaped dumps
 src/kvm.zig              the KVM layer
 src/kvm/abi.zig          ABI: structs, ioctl numbers, exit reasons
 src/kvm/abi_verify.zig   cross-check against linux/kvm.h
