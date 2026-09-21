@@ -13,6 +13,9 @@ pub const arch = @import("arch/x86_64.zig");
 pub const loader = @import("loader.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
+pub const snapshot = @import("snapshot.zig");
+pub const dump = @import("dump.zig");
+pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 
 pub const GuestMemory = mem.GuestMemory;
@@ -29,6 +32,9 @@ test {
     _ = loader;
     _ = devices;
     _ = machine;
+    _ = snapshot;
+    _ = dump;
+    _ = debugger;
     _ = cli;
     std.testing.refAllDecls(@This());
 }

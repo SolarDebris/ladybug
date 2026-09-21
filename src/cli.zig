@@ -127,6 +127,11 @@ pub const RunOptions = struct {
     mmio_trace: bool = false,
     quiet: bool = false,
     dump_regs: bool = false,
+    interactive: bool = false,
+    /// Write a snapshot here when the guest stops.
+    snapshot_out: []const u8 = "",
+    /// Start from this snapshot instead of from the loaded image.
+    restore_in: []const u8 = "",
 
     mmio_buf: [MAX_MMIO_REGIONS]MmioSpec = undefined,
     mmio_len: usize = 0,
@@ -150,10 +155,10 @@ pub const RunOptions = struct {
         return self.watch_buf[0..self.watch_len];
     }
 
-    /// A breakpoint or watchpoint means the user wants to stop and look, which
-    /// only makes sense with the debugger attached.
+    /// A breakpoint or watchpoint means the user wants to stop and look, so
+    /// the debugger comes up whether or not `-i` was given.
     pub fn wantsDebugger(self: *const RunOptions) bool {
-        return self.break_len > 0 or self.watch_len > 0;
+        return self.interactive or self.break_len > 0 or self.watch_len > 0;
     }
 
     /// The `BootLayout` these options describe.
@@ -189,6 +194,12 @@ pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptio
             opts.quiet = true;
         } else if (eq(arg, "", "--dump-regs")) {
             opts.dump_regs = true;
+        } else if (eq(arg, "-i", "--interactive")) {
+            opts.interactive = true;
+        } else if (eq(arg, "", "--snapshot")) {
+            opts.snapshot_out = try next(args, &i, diag);
+        } else if (eq(arg, "", "--restore")) {
+            opts.restore_in = try next(args, &i, diag);
         } else if (eq(arg, "", "--no-serial")) {
             opts.no_serial = true;
         } else if (eq(arg, "", "--pio-trace")) {
@@ -529,6 +540,27 @@ test "there are only four debug registers" {
         "-w", "0x1000", "-w", "0x2000", "-w",    "0x3000",
         "-w", "0x4000", "-w", "0x5000", "i.bin",
     }));
+}
+
+test "snapshot and interactive switches parse" {
+    const opts = try run(&.{
+        "-i", "--snapshot", "out.snap", "--restore", "in.snap", "i.bin",
+    });
+    try testing.expect(opts.interactive);
+    try testing.expectEqualStrings("out.snap", opts.snapshot_out);
+    try testing.expectEqualStrings("in.snap", opts.restore_in);
+    try testing.expect(opts.wantsDebugger());
+
+    try testing.expectError(ParseError.MissingValue, run(&.{ "i.bin", "--snapshot" }));
+}
+
+test "a breakpoint brings up the debugger without -i" {
+    const with_break = try run(&.{ "-b", "0x1000", "i.bin" });
+    try testing.expect(with_break.wantsDebugger());
+    try testing.expect(!with_break.interactive);
+
+    const plain = try run(&.{"i.bin"});
+    try testing.expect(!plain.wantsDebugger());
 }
 
 test "tracing switches parse" {

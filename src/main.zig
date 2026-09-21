@@ -44,6 +44,10 @@ const usage =
     \\  -b, --break ADDR       software breakpoint; may be repeated
     \\  -w, --watch SPEC       hardware watchpoint: ADDR[:x|w|rw[:LEN]]
     \\                         defaults to a 4-byte write watch; four at most
+    \\  -i, --interactive      break into the debugger before the first
+    \\                         instruction
+    \\      --snapshot FILE    write a snapshot when the guest stops
+    \\      --restore FILE     start from a snapshot instead of the image
     \\
     \\devices:
     \\      --no-serial        do not attach a 16550A at 0x3f8
@@ -62,8 +66,7 @@ const usage =
     \\a status, 0xf0 ladybug control. Writing 1 or 2 to the control port turns
     \\tracing on and off from inside the guest, 3 dumps registers, and 4 stops.
     \\
-    \\A breakpoint stops the guest and prints its state. Resuming from one
-    \\interactively needs the debugger, which is not built yet.
+    \\A breakpoint or -i brings up the debugger; type `help` at its prompt.
     \\
 ;
 
@@ -126,12 +129,13 @@ fn dispatch(
         },
         .run => cmdRun(gpa, io, rest, out, err),
         .info => cmdInfo(gpa, out, err),
-        .disas, .snapshot => blk: {
-            try err.print(
-                \\ladybug: '{t}' is not implemented yet -- it lands in a later milestone.
-                \\See PLAN.md for what is built and what is next.
+        .snapshot => cmdSnapshot(gpa, io, rest, out, err),
+        .disas => blk: {
+            try err.writeAll(
+                \\ladybug: 'disas' is not implemented yet -- it needs the disassembler,
+                \\which lands in M5. See PLAN.md.
                 \\
-            , .{command});
+            );
             break :blk EXIT_UNIMPLEMENTED;
         },
     };
@@ -185,13 +189,6 @@ fn cmdRun(
     };
     defer m.deinit();
 
-    if (opts.wantsDebugger()) {
-        try err.writeAll(
-            "ladybug: note: the guest will stop at the first breakpoint and print its " ++
-                "state; resuming interactively needs the debugger, which is not built yet\n",
-        );
-    }
-
     for (opts.mmio()) |spec| {
         const policy: ladybug.devices.MmioPolicy = switch (spec.policy) {
             .zero => .zero,
@@ -225,8 +222,42 @@ fn cmdRun(
         try err.flush();
     }
 
+    if (opts.restore_in.len > 0) {
+        const bytes = Io.Dir.cwd().readFileAlloc(io, opts.restore_in, gpa, .unlimited) catch |e| {
+            try err.print("ladybug: cannot read '{s}': {t}\n", .{ opts.restore_in, e });
+            return 1;
+        };
+        defer gpa.free(bytes);
+        var snap = ladybug.snapshot.Snapshot.fromBytes(gpa, bytes) catch |e| {
+            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ opts.restore_in, e });
+            return 1;
+        };
+        defer snap.deinit();
+        try m.restore(snap);
+        if (!opts.quiet) {
+            try err.print("ladybug: restored {s} ({d} MiB of RAM, rip 0x{x})\n", .{
+                opts.restore_in,
+                snap.memorySize() >> 20,
+                snap.regs.rip,
+            });
+        }
+    }
+
     machine.installInterruptHandler();
-    const stop = try m.run();
+
+    // A breakpoint, a watchpoint or -i means the user wants to stop and look,
+    // so hand the machine to the debugger rather than running it off a cliff.
+    const stop = if (opts.wantsDebugger()) blk: {
+        try m.arm();
+        const first: machine.StopReason = if (opts.interactive)
+            .{ .step = {} }
+        else
+            try m.resumeGuest();
+        break :blk try ladybug.debugger.repl(&m, gpa, io, first, err) orelse {
+            out.flush() catch {};
+            return 0; // the user quit
+        };
+    } else try m.run();
 
     // Get the guest's last line out before ladybug's summary, or the two
     // interleave confusingly in a terminal.
@@ -260,7 +291,61 @@ fn cmdRun(
     };
     if (opts.dump_regs or wants_registers) try m.writeRegisters(err);
 
+    if (opts.snapshot_out.len > 0) {
+        var snap = try m.snapshot(gpa);
+        defer snap.deinit();
+        const bytes = try snap.toBytes(gpa);
+        defer gpa.free(bytes);
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.snapshot_out, .data = bytes }) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.snapshot_out, e });
+            return 1;
+        };
+        if (!opts.quiet) {
+            try err.print("ladybug: wrote {d} bytes of snapshot to {s}\n", .{
+                bytes.len,
+                opts.snapshot_out,
+            });
+        }
+    }
+
     return stop.exitCode();
+}
+
+fn cmdSnapshot(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    if (args.len != 1) {
+        try err.writeAll("ladybug: usage: ladybug snapshot <file>\n");
+        return 2;
+    }
+    const bytes = Io.Dir.cwd().readFileAlloc(io, args[0], gpa, .unlimited) catch |e| {
+        try err.print("ladybug: cannot read '{s}': {t}\n", .{ args[0], e });
+        return 1;
+    };
+    defer gpa.free(bytes);
+
+    var snap = ladybug.snapshot.Snapshot.fromBytes(gpa, bytes) catch |e| {
+        try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ args[0], e });
+        return 1;
+    };
+    defer snap.deinit();
+
+    try out.print("ladybug snapshot: {d}-bit guest\n", .{snap.cpu_bits});
+    try out.print("rip    {x:0>16}\n", .{snap.regs.rip});
+    try out.print("rsp    {x:0>16}\n", .{snap.regs.rsp});
+    try out.print("rflags {x:0>8}\n", .{snap.regs.rflags});
+    try out.print("cr0 0x{x}  cr3 0x{x}  cr4 0x{x}  efer 0x{x}\n", .{
+        snap.sregs.cr0, snap.sregs.cr3, snap.sregs.cr4, snap.sregs.efer,
+    });
+    try out.print("\nmemory regions ({d} MiB total):\n", .{snap.memorySize() >> 20});
+    for (snap.regions) |r| {
+        try out.print("  0x{x:0>12}  {d} MiB\n", .{ r.addr, r.bytes.len >> 20 });
+    }
+    return 0;
 }
 
 /// What the guest touched that nothing was listening to -- usually the most

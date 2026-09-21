@@ -13,6 +13,7 @@ const abi = kvm.abi;
 const arch = @import("arch/x86_64.zig");
 const loader = @import("loader.zig");
 const devices = @import("devices.zig");
+const Snapshot = @import("snapshot.zig").Snapshot;
 const GuestMemory = @import("mem.zig").GuestMemory;
 const Signal = devices.Signal;
 
@@ -512,6 +513,16 @@ pub const Machine = struct {
         bp.inserted = true;
     }
 
+    /// Put every breakpoint's `int3` back.
+    fn insertAllBreakpoints(self: *Machine) !void {
+        for (self.breakpoints.keys()) |addr| try self.insertBreakpoint(addr);
+    }
+
+    /// Take every breakpoint's `int3` out, leaving the bookkeeping in place.
+    fn liftAllBreakpoints(self: *Machine) !void {
+        for (self.breakpoints.keys()) |addr| try self.liftBreakpoint(addr);
+    }
+
     fn liftBreakpoint(self: *Machine, addr: u64) !void {
         const bp = self.breakpoints.getPtr(addr) orelse return;
         if (!bp.inserted) return;
@@ -686,6 +697,60 @@ pub const Machine = struct {
         // The step existed only to get past a breakpoint, or to trace. Either
         // way the guest carries on.
         return null;
+    }
+
+    // -- snapshots ----------------------------------------------------------
+
+    /// Capture registers and all of guest RAM. Caller owns the result.
+    ///
+    /// Breakpoints are lifted for the capture and put back afterwards, so the
+    /// snapshot holds the guest's own code. A file that baked in ladybug's
+    /// `int3` bytes would trap in a later session at addresses nothing marked.
+    pub fn snapshot(self: *Machine, gpa: Allocator) !Snapshot {
+        try self.liftAllBreakpoints();
+        const captured = self.capture(gpa);
+        try self.insertAllBreakpoints();
+        return captured;
+    }
+
+    fn capture(self: *Machine, gpa: Allocator) !Snapshot {
+        var regions = try gpa.alloc(Snapshot.Region, self.memory.regions.len);
+        var filled: usize = 0;
+        errdefer {
+            for (regions[0..filled]) |r| gpa.free(r.bytes);
+            gpa.free(regions);
+        }
+        for (self.memory.regions, 0..) |region, i| {
+            regions[i] = .{
+                .addr = region.guest_phys_addr,
+                .bytes = try gpa.dupe(u8, region.host),
+            };
+            filled = i + 1;
+        }
+
+        return .{
+            .cpu_bits = try self.currentBits(),
+            .regs = try self.vcpu.getRegs(),
+            .sregs = try self.vcpu.getSregs(),
+            .regions = regions,
+            .gpa = gpa,
+        };
+    }
+
+    /// Put a captured state back, and re-arm the breakpoints on top of it.
+    pub fn restore(self: *Machine, snap: Snapshot) !void {
+        try snap.restoreMemory(&self.memory);
+        try self.vcpu.setSregs(snap.sregs);
+        try self.vcpu.setRegs(snap.regs);
+
+        self.prev_regs = null;
+        self.stepping_off = null;
+        self.trace_pending = true;
+
+        // The snapshot's memory has no `int3` in it, so every breakpoint is
+        // now lifted whether the bookkeeping thought so or not.
+        for (self.breakpoints.values()) |*bp| bp.inserted = false;
+        try self.insertAllBreakpoints();
     }
 
     /// One line of instruction trace.

@@ -16,6 +16,7 @@ const ladybug = @import("ladybug");
 const machine = ladybug.machine;
 const loader = ladybug.loader;
 const devices = ladybug.devices;
+const Snapshot = ladybug.snapshot.Snapshot;
 const Machine = machine.Machine;
 const StopReason = machine.StopReason;
 const testing = std.testing;
@@ -758,4 +759,167 @@ test "a device exit does not produce a duplicate trace line" {
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cap.trace.buffered(), "\n"), '\n');
     while (it.next()) |_| lines += 1;
     try testing.expectEqual(4, lines);
+}
+
+// ---------------------------------------------------------------------------
+// M4: snapshots
+// ---------------------------------------------------------------------------
+
+test "a snapshot rewinds the guest and replays identically" {
+    // mov rax,1 (+0) ; mov rax,2 (+7) ; hlt (+14)
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try testing.expectEqual(StopReason.step, try m.step());
+    try testing.expectEqual(1, (try m.getRegs()).rax);
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+
+    // Run to the end...
+    try testing.expectEqual(StopReason.halted, try m.resumeGuest());
+    try testing.expectEqual(2, (try m.getRegs()).rax);
+
+    // ...then go back and do it again, with the same outcome.
+    try m.restore(snap);
+    try testing.expectEqual(1, (try m.getRegs()).rax);
+    try testing.expectEqual(LOAD + 7, (try m.getRegs()).rip);
+    try testing.expectEqual(StopReason.halted, try m.resumeGuest());
+    try testing.expectEqual(2, (try m.getRegs()).rax);
+}
+
+test "a snapshot round-trips through a file" {
+    const code = [_]u8{ 0x48, 0xc7, 0xc0, 0x09, 0, 0, 0, 0xf4 };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try testing.expectEqual(StopReason.step, try m.step());
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+    const bytes = try snap.toBytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+
+    var reloaded = try Snapshot.fromBytes(testing.allocator, bytes);
+    defer reloaded.deinit();
+    try testing.expectEqual(9, reloaded.regs.rax);
+    try testing.expectEqual(64, reloaded.cpu_bits);
+    try testing.expectEqual(m.memory.size(), reloaded.memorySize());
+
+    try m.restore(reloaded);
+    try testing.expectEqual(9, (try m.getRegs()).rax);
+    try testing.expectEqual(StopReason.halted, try m.resumeGuest());
+}
+
+test "a snapshot captures the guest's code, not ladybug's breakpoints" {
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try m.addBreakpoint(LOAD + 7);
+    // The int3 is really in guest RAM...
+    try testing.expectEqual(0xcc, try m.memory.readInt(u8, LOAD + 7));
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+
+    // ...but the snapshot holds the guest's own opcode. A file that baked in
+    // the int3 would trap in a later session at an address nothing marked.
+    const region = snap.regions[0];
+    try testing.expectEqual(0x48, region.bytes[LOAD + 7]);
+
+    // And the breakpoint is still armed afterwards.
+    try testing.expectEqual(0xcc, try m.memory.readInt(u8, LOAD + 7));
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.run());
+}
+
+test "breakpoints survive a restore" {
+    // mov rcx,3 (+0) ; loop: dec rcx (+7) ; jnz loop (+10) ; hlt (+12)
+    const code = [_]u8{
+        0x48, 0xc7, 0xc1, 0x03, 0,    0,    0,
+        0x48, 0xff, 0xc9, 0x75, 0xfb, 0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try m.addBreakpoint(LOAD + 7);
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.run());
+    try testing.expectEqual(3, (try m.getRegs()).rcx);
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+
+    // Carry on to the next iteration, then rewind.
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.resumeGuest());
+    try testing.expectEqual(2, (try m.getRegs()).rcx);
+
+    try m.restore(snap);
+    try testing.expectEqual(3, (try m.getRegs()).rcx);
+    // The snapshot's memory has no int3 in it, so restore has to re-plant it.
+    try testing.expectEqual(0xcc, try m.memory.readInt(u8, LOAD + 7));
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.resumeGuest());
+    try testing.expectEqual(2, (try m.getRegs()).rcx);
+}
+
+test "restoring mid-step-off does not strand a lifted breakpoint" {
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+
+    // Stopping at a breakpoint leaves its int3 lifted, pending the step off.
+    try m.addBreakpoint(LOAD + 7);
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.run());
+    try testing.expectEqual(0x48, try m.memory.readInt(u8, LOAD + 7)); // lifted
+
+    // Restoring from that state must re-arm rather than leave it lifted.
+    try m.restore(snap);
+    try testing.expectEqual(0xcc, try m.memory.readInt(u8, LOAD + 7));
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.resumeGuest());
+}
+
+test "a snapshot captures every memory region" {
+    var m = try machineOrSkip(.{ .mem_size = 32 << 20, .mode = .long });
+    defer m.deinit();
+
+    var image = try loader.flatImage(testing.allocator, &.{0xf4}, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try m.memory.write(0x40_0000, "far away");
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(m.memory.regions.len, snap.regions.len);
+    try testing.expectEqual(m.memory.size(), snap.memorySize());
+
+    // Clobber it, then put it back.
+    try m.memory.write(0x40_0000, "clobbered");
+    try m.restore(snap);
+    try testing.expectEqualSlices(u8, "far away", try m.memory.slice(0x40_0000, 8));
 }
