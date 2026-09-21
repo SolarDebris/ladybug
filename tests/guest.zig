@@ -463,3 +463,299 @@ test "a real mode guest can print through the serial port" {
     m.flushDevices();
     try testing.expectEqualStrings("R", cap.out.buffered());
 }
+
+// ---------------------------------------------------------------------------
+// M3: stepping, breakpoints and watchpoints
+// ---------------------------------------------------------------------------
+
+test "a breakpoint stops before its instruction and resumes correctly" {
+    // mov rax,1 (+0, 7 bytes) ; mov rax,2 (+7, 7 bytes) ; hlt (+14)
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try m.addBreakpoint(LOAD + 7);
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.run());
+
+    // The first mov ran; the second has not.
+    try testing.expectEqual(1, (try m.getRegs()).rax);
+    try testing.expectEqual(LOAD + 7, (try m.getRegs()).rip);
+
+    // Resuming must step off the int3 and put it back, not trap on it forever.
+    try testing.expectEqual(StopReason.halted, try m.resumeGuest());
+    try testing.expectEqual(2, (try m.getRegs()).rax);
+    try testing.expectEqualSlices(u64, &.{LOAD + 7}, m.breakpointList());
+}
+
+test "a breakpoint inside a loop fires every iteration" {
+    // mov rcx,3 (+0) ; loop: dec rcx (+7) ; jnz loop (+10) ; hlt (+12)
+    const code = [_]u8{
+        0x48, 0xc7, 0xc1, 0x03, 0,    0,    0,
+        0x48, 0xff, 0xc9, 0x75, 0xfb, 0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try m.addBreakpoint(LOAD + 7);
+
+    // rcx is 3, then 2, then 1 as the loop unwinds.
+    for ([_]u64{ 3, 2, 1 }) |expected| {
+        try testing.expectEqual(StopReason{ .breakpoint = LOAD + 7 }, try m.run());
+        try testing.expectEqual(expected, (try m.getRegs()).rcx);
+    }
+    // And the guest still runs to completion afterwards.
+    try testing.expectEqual(StopReason.halted, try m.resumeGuest());
+    try testing.expectEqual(0, (try m.getRegs()).rcx);
+}
+
+test "a removed breakpoint puts the guest's own byte back" {
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc0, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try m.addBreakpoint(LOAD + 7);
+    // The int3 really is in guest memory...
+    try testing.expectEqual(0xcc, try m.memory.readInt(u8, LOAD + 7));
+
+    try testing.expect(try m.removeBreakpoint(LOAD + 7));
+    // ...and the original opcode comes back.
+    try testing.expectEqual(0x48, try m.memory.readInt(u8, LOAD + 7));
+    try testing.expectEqual(0, m.breakpointList().len);
+    try testing.expect(!try m.removeBreakpoint(LOAD + 7)); // idempotent
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+    try testing.expectEqual(2, (try m.getRegs()).rax);
+}
+
+test "single stepping advances one instruction at a time" {
+    // mov rax,1 (+0) ; mov rbx,2 (+7) ; hlt (+14)
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc3, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try testing.expectEqual(StopReason.step, try m.step());
+    try testing.expectEqual(LOAD + 7, (try m.getRegs()).rip);
+    try testing.expectEqual(1, (try m.getRegs()).rax);
+    try testing.expectEqual(0, (try m.getRegs()).rbx); // the second mov has not run
+
+    try testing.expectEqual(StopReason.step, try m.step());
+    try testing.expectEqual(LOAD + 14, (try m.getRegs()).rip);
+    try testing.expectEqual(2, (try m.getRegs()).rbx);
+
+    // Stepping onto the hlt stops for the hlt, not for the step.
+    try testing.expectEqual(StopReason.halted, try m.step());
+}
+
+test "a write watchpoint fires after the store lands" {
+    // mov rbx,0x200000 (+0, 7 bytes) ; mov dword [rbx],0x41 (+7, 6 bytes) ; hlt
+    const code = [_]u8{
+        0x48, 0xc7, 0xc3, 0x00, 0x00, 0x20, 0x00,
+        0xc7, 0x03, 0x41, 0x00, 0x00, 0x00, 0xf4,
+    };
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .watchpoints = &.{.{ .addr = 0x20_0000, .kind = .write, .len = 4 }},
+    });
+    defer m.deinit();
+
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    const stop = try m.run();
+    try testing.expectEqual(
+        StopReason{ .watchpoint = .{ .addr = 0x20_0000, .slot = 0 } },
+        stop,
+    );
+    // A data breakpoint is a trap, not a fault: the write has already landed.
+    try testing.expectEqual(0x41, try m.memory.readInt(u32, 0x20_0000));
+
+    try testing.expectEqual(StopReason.halted, try m.resumeGuest());
+}
+
+test "tracing produces a line per instruction" {
+    var out_buf: [256]u8 = undefined;
+    var trace_buf: [4096]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .trace = true,
+        .trace_regs = true,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // mov rax,1 ; mov rbx,2 ; hlt -- three instructions, so three lines.
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x01, 0, 0, 0,
+        0x48, 0xc7, 0xc3, 0x02, 0, 0, 0,
+        0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+
+    const text = cap.trace.buffered();
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    while (it.next()) |_| lines += 1;
+    try testing.expectEqual(3, lines);
+
+    // Each line starts with the linear address of the instruction.
+    try testing.expect(std.mem.indexOf(u8, text, "0000000000100000") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "0000000000100007") != null);
+    // The register deltas annotate the lines after the first.
+    try testing.expect(std.mem.indexOf(u8, text, "rax=0x1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "rbx=0x2") != null);
+}
+
+test "the step budget bounds a spin loop once tracing is on" {
+    var out_buf: [64]u8 = undefined;
+    var trace_buf: [8192]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .trace = true,
+        .max_steps = 20,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // jmp $ -- produces no exits of its own, so only single-stepping can
+    // count it. This is the case neither M1 nor M2 could bound.
+    var image = try loader.flatImage(testing.allocator, &.{ 0xeb, 0xfe }, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.limit_reached, try m.run());
+    try testing.expectEqual(20, m.stats.steps);
+}
+
+test "guest memory is reachable through linear addresses" {
+    var g = try guest(.long, &.{0xf4}, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+    const m = &g[0];
+
+    try m.writeLinear(0x30_0000, "marker");
+    const back = try m.readLinear(0x30_0000, 6);
+    try testing.expectEqualSlices(u8, "marker", back);
+
+    // ladybug's map is the identity, so the translation is a no-op here --
+    // but it is going through KVM_TRANSLATE, not assuming.
+    try testing.expectEqual(0x30_0000, m.toPhysical(0x30_0000));
+}
+
+test "an int3 the guest planted itself is still reported" {
+    // int3 (+0) ; nop (+1) ; hlt (+2). The int3 is the guest's own, so there
+    // is no byte of ours to restore -- but it must not be ignored either.
+    const code = [_]u8{ 0xcc, 0x90, 0xf4 };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+
+    // A breakpoint somewhere else, so that software breakpoints are enabled
+    // at all; KVM only reports #BP to us when they are.
+    try g[0].addBreakpoint(LOAD + 2);
+    try testing.expectEqual(StopReason{ .breakpoint = LOAD }, try g[0].run());
+}
+
+test "the guest can drive the tracer through the control port" {
+    var out_buf: [64]u8 = undefined;
+    var trace_buf: [4096]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // mov dx,0xf0 (+0) ; mov al,1 (+4) ; out dx,al (+6) -> trace on
+    // nop (+7) ; nop (+8)
+    // mov al,2 (+9) ; out dx,al (+11) -> trace off
+    // nop (+12) ; hlt (+13)
+    const code = [_]u8{
+        0x66, 0xba, 0xf0, 0x00,
+        0xb0, 0x01, 0xee, 0x90,
+        0x90, 0xb0, 0x02, 0xee,
+        0x90, 0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expect(!m.tracing());
+    try testing.expectEqual(StopReason.halted, try m.run());
+    try testing.expect(!m.tracing()); // the guest turned it back off
+
+    const text = cap.trace.buffered();
+    // The traced window covers the two nops and the mov/out that ends it, and
+    // nothing before the first `out`.
+    try testing.expect(std.mem.indexOf(u8, text, "0000000000100007") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "0000000000100008") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "0000000000100000") == null);
+    // ...and nothing after tracing was turned off again.
+    try testing.expect(std.mem.indexOf(u8, text, "000000000010000c") == null);
+}
+
+test "a device exit does not produce a duplicate trace line" {
+    var out_buf: [64]u8 = undefined;
+    var trace_buf: [4096]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .trace = true,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // mov dx,0x3f8 (+0) ; mov al,'x' (+4) ; out dx,al (+6) ; hlt (+7)
+    // Four instructions, so four trace lines -- the `out` exits to us without
+    // retiring anything extra.
+    const code = [_]u8{ 0x66, 0xba, 0xf8, 0x03, 0xb0, 'x', 0xee, 0xf4 };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cap.trace.buffered(), "\n"), '\n');
+    while (it.next()) |_| lines += 1;
+    try testing.expectEqual(4, lines);
+}

@@ -49,6 +49,14 @@ pub fn clearInterrupt() void {
 const KERNEL_TSS_ADDR: u64 = 0xfffb_d000;
 const KERNEL_IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 
+/// The one-byte breakpoint instruction.
+const INT3: u8 = 0xcc;
+/// The exception vector KVM reports in `kvm_run.debug.arch.exception` for a
+/// breakpoint trap. A single step reports #DB (1) instead.
+const VECTOR_BP: u32 = 3;
+/// How many bytes of code a trace line shows.
+const TRACE_BYTES: usize = 8;
+
 pub const Config = struct {
     mem_size: usize = 64 << 20,
     mode: arch.CpuMode = .long,
@@ -81,6 +89,20 @@ pub const Config = struct {
     mmio_trace: bool = false,
     /// Keep every MMIO access for the end-of-run report.
     mmio_record: bool = false,
+
+    /// Print a line for every instruction as it executes.
+    trace: bool = false,
+    /// With `trace`, also print the registers that changed.
+    trace_regs: bool = false,
+    /// Stop after this many instructions retire. Zero means no limit. Unlike
+    /// `max_exits` this does bound a spin loop, because tracing single-steps.
+    max_steps: u64 = 0,
+
+    /// Addresses to plant software breakpoints at before the first instruction.
+    breakpoints: []const u64 = &.{},
+    /// Hardware breakpoints and watchpoints. At most four; the machine copies
+    /// them, and rejects an invalid set at construction rather than mid-run.
+    watchpoints: []const arch.HwBreakpoint = &.{},
     /// Stop after this many VM exits. Zero means no limit.
     ///
     /// Not yet exposed on the command line: it is checked between exits, and
@@ -108,6 +130,12 @@ pub const StopReason = union(enum) {
     entry_failure: struct { reason: u64, cpu: u32 },
     /// KVM hit something it could not emulate.
     internal_error: u32,
+    /// Execution reached a software breakpoint. Payload is its linear address.
+    breakpoint: u64,
+    /// A hardware watchpoint fired.
+    watchpoint: struct { addr: u64, slot: usize },
+    /// A single step completed.
+    step,
     /// An exit ladybug does not handle yet.
     unhandled: abi.Exit,
 
@@ -117,7 +145,16 @@ pub const StopReason = union(enum) {
             .halted => 0,
             .shutdown => |status| std.math.lossyCast(u8, status),
             .triple_fault, .entry_failure, .internal_error, .unhandled => 1,
-            .interrupted, .limit_reached => 0,
+            .interrupted, .limit_reached, .breakpoint, .watchpoint, .step => 0,
+        };
+    }
+
+    /// Can the guest carry on from here? The debugger stops can; the others
+    /// mean the guest is finished.
+    pub fn isResumable(self: StopReason) bool {
+        return switch (self) {
+            .breakpoint, .watchpoint, .step, .limit_reached, .interrupted => true,
+            else => false,
         };
     }
 
@@ -138,6 +175,9 @@ pub const StopReason = union(enum) {
                 "KVM internal error, suberror {d} (often an instruction KVM cannot emulate)",
                 .{suberror},
             ),
+            .breakpoint => |addr| try w.print("breakpoint at 0x{x}", .{addr}),
+            .watchpoint => |wp| try w.print("watchpoint {d} at 0x{x}", .{ wp.slot, wp.addr }),
+            .step => try w.writeAll("single step"),
             .unhandled => |reason| try w.print(
                 "unhandled exit {s} ({d}) -- not implemented until a later milestone",
                 .{ reason.name(), @intFromEnum(reason) },
@@ -148,8 +188,19 @@ pub const StopReason = union(enum) {
 
 pub const Stats = struct {
     exits: u64 = 0,
+    /// Instructions retired under single-step. Only counts while tracing or
+    /// stepping, since that is the only time KVM reports each one.
+    steps: u64 = 0,
     pio_exits: u64 = 0,
     mmio_exits: u64 = 0,
+};
+
+/// A software breakpoint: an `int3` written over the guest's own byte.
+const SwBreakpoint = struct {
+    /// The byte that was there before, to put back.
+    original: u8,
+    /// False while the breakpoint is lifted to step off it.
+    inserted: bool,
 };
 
 pub const Machine = struct {
@@ -162,6 +213,28 @@ pub const Machine = struct {
     mmio: devices.MmioBus,
     cfg: Config,
     stats: Stats = .{},
+
+    /// Planted software breakpoints, keyed by linear address. Ordered, so
+    /// listing them is stable.
+    breakpoints: std.AutoArrayHashMapUnmanaged(u64, SwBreakpoint) = .empty,
+    /// Hardware breakpoints, copied from the config so the slot a watchpoint
+    /// fired in can be turned back into an address.
+    watchpoints: []arch.HwBreakpoint = &.{},
+    /// The breakpoint whose `int3` is lifted while we step off it.
+    stepping_off: ?u64 = null,
+    /// Single-step even when not tracing, for `step`.
+    step_mode: bool = false,
+    /// Tracing, which the guest can also turn on through the control port.
+    trace: bool = false,
+    /// Registers as of the previous trace line, for `--trace-regs`.
+    prev_regs: ?abi.kvm_regs = null,
+    /// Whether the next loop iteration should emit a trace line.
+    ///
+    /// Set when an instruction retires (a #DB) and at the start of a run. A
+    /// device exit does *not* retire an instruction -- KVM has already stepped
+    /// RIP past the `out` and comes back to us for the data -- so without this
+    /// every port access would print its successor twice.
+    trace_pending: bool = true,
 
     pub fn init(gpa: Allocator, cfg: Config) !Machine {
         var sys = try kvm.Kvm.open();
@@ -240,8 +313,16 @@ pub const Machine = struct {
         mmio.trace_out = cfg.trace_out;
         mmio.record = cfg.mmio_record;
 
+        // Reject an impossible watchpoint set now rather than at the first
+        // KVM_RUN, where the error would be a bare EINVAL.
+        _ = arch.encodeDebugRegs(cfg.watchpoints) catch |e| return e;
+        const watchpoints = try gpa.dupe(arch.HwBreakpoint, cfg.watchpoints);
+        errdefer gpa.free(watchpoints);
+
         var self = Machine{
             .gpa = gpa,
+            .watchpoints = watchpoints,
+            .trace = cfg.trace,
             .kvm_sys = sys,
             .vm = vm,
             .vcpu = vcpu,
@@ -255,6 +336,8 @@ pub const Machine = struct {
     }
 
     pub fn deinit(self: *Machine) void {
+        self.breakpoints.deinit(self.gpa);
+        self.gpa.free(self.watchpoints);
         self.pio.deinit();
         self.mmio.deinit();
         self.vcpu.deinit();
@@ -373,19 +456,149 @@ pub const Machine = struct {
         return s.cs.base +% r.rip;
     }
 
-    /// Run until something stops the guest.
+    // -- breakpoints --------------------------------------------------------
+
+    /// Translate a linear address using the guest's own paging. Falls back to
+    /// the identity when paging is off or KVM declines to walk it.
+    pub fn toPhysical(self: Machine, linear: u64) u64 {
+        if (self.vcpu.translate(linear)) |t| {
+            if (t.valid != 0) return t.physical_address;
+        } else |_| {}
+        return linear;
+    }
+
+    /// Read guest memory through a linear address.
+    pub fn readLinear(self: Machine, linear: u64, len: usize) ![]u8 {
+        return self.memory.readClamped(self.toPhysical(linear), len);
+    }
+
+    /// Write guest memory through a linear address.
+    pub fn writeLinear(self: Machine, linear: u64, data: []const u8) !void {
+        return self.memory.write(self.toPhysical(linear), data);
+    }
+
+    /// Plant a software breakpoint at a linear address.
+    pub fn addBreakpoint(self: *Machine, addr: u64) !void {
+        if (self.breakpoints.contains(addr)) return;
+        const original = try self.memory.readInt(u8, self.toPhysical(addr));
+        try self.breakpoints.put(self.gpa, addr, .{ .original = original, .inserted = false });
+        try self.insertBreakpoint(addr);
+    }
+
+    /// Remove a breakpoint, putting the guest's own byte back.
+    pub fn removeBreakpoint(self: *Machine, addr: u64) !bool {
+        const entry = self.breakpoints.fetchSwapRemove(addr) orelse return false;
+        if (entry.value.inserted) {
+            try self.memory.writeInt(u8, self.toPhysical(addr), entry.value.original);
+        }
+        if (self.stepping_off == addr) self.stepping_off = null;
+        return true;
+    }
+
+    /// The addresses currently breakpointed.
+    pub fn breakpointList(self: Machine) []const u64 {
+        return self.breakpoints.keys();
+    }
+
+    fn insertBreakpoint(self: *Machine, addr: u64) !void {
+        const bp = self.breakpoints.getPtr(addr) orelse return;
+        if (bp.inserted) return;
+        const phys = self.toPhysical(addr);
+        // Re-read rather than trusting the byte recorded earlier: the guest may
+        // have rewritten its own code, and putting back a stale byte would
+        // corrupt it.
+        bp.original = try self.memory.readInt(u8, phys);
+        try self.memory.writeInt(u8, phys, INT3);
+        bp.inserted = true;
+    }
+
+    fn liftBreakpoint(self: *Machine, addr: u64) !void {
+        const bp = self.breakpoints.getPtr(addr) orelse return;
+        if (!bp.inserted) return;
+        try self.memory.writeInt(u8, self.toPhysical(addr), bp.original);
+        bp.inserted = false;
+    }
+
+    /// Push the current debug configuration down to KVM.
+    fn applyGuestDebug(self: *Machine) !void {
+        var control: u32 = abi.GUESTDBG.ENABLE;
+        if (self.breakpoints.count() > 0) control |= abi.GUESTDBG.USE_SW_BP;
+        // Stepping off a breakpoint needs single-step even when the user is
+        // running at full speed.
+        if (self.trace or self.step_mode or self.stepping_off != null) {
+            control |= abi.GUESTDBG.SINGLESTEP;
+        }
+
+        var debugreg: [8]u64 = @splat(0);
+        if (self.watchpoints.len > 0) {
+            control |= abi.GUESTDBG.USE_HW_BP;
+            debugreg = try arch.encodeDebugRegs(self.watchpoints);
+        }
+        try self.vcpu.setGuestDebug(control, debugreg);
+    }
+
+    // -- running ------------------------------------------------------------
+
+    /// Turn instruction tracing on or off. The guest can do this itself
+    /// through the control port, to skip past setup it does not care about.
+    pub fn setTracing(self: *Machine, on: bool) void {
+        self.trace = on;
+        // Show the instruction tracing was turned on at, not the one after.
+        if (on) self.trace_pending = true;
+    }
+
+    pub fn tracing(self: Machine) bool {
+        return self.trace;
+    }
+
+    /// Plant the breakpoints the configuration asked for. Called by `run`;
+    /// call it directly when starting under a debugger, so they are in place
+    /// before the first instruction.
+    pub fn arm(self: *Machine) !void {
+        for (self.cfg.breakpoints) |addr| try self.addBreakpoint(addr);
+    }
+
+    /// Arm and run until something stops the guest.
+    pub fn run(self: *Machine) !StopReason {
+        try self.arm();
+        return self.resumeGuest();
+    }
+
+    /// Continue a stopped guest at full speed.
+    pub fn resumeGuest(self: *Machine) !StopReason {
+        self.step_mode = false;
+        return self.execute();
+    }
+
+    /// Execute one instruction.
+    pub fn step(self: *Machine) !StopReason {
+        self.step_mode = true;
+        defer self.step_mode = false;
+        return self.execute();
+    }
+
+    /// The exit loop.
     ///
     /// Does not clear the interrupt flag on entry: a Ctrl-C that lands between
     /// installing the handler and getting here is a request to stop, and
     /// swallowing it would leave the user pressing a key that does nothing. A
     /// caller that wants to resume after an interrupt calls `clearInterrupt`
-    /// itself, which is what the debugger will do in M4.
-    pub fn run(self: *Machine) !StopReason {
+    /// itself.
+    fn execute(self: *Machine) !StopReason {
         while (true) {
             if (interrupted()) return .interrupted;
             if (self.cfg.max_exits != 0 and self.stats.exits >= self.cfg.max_exits) {
                 return .limit_reached;
             }
+            if (self.cfg.max_steps != 0 and self.stats.steps >= self.cfg.max_steps) {
+                return .limit_reached;
+            }
+
+            if (self.trace and self.trace_pending) {
+                try self.traceLine();
+                self.trace_pending = false;
+            }
+            try self.applyGuestDebug();
 
             try self.vcpu.enter();
             self.stats.exits += 1;
@@ -398,6 +611,9 @@ pub const Machine = struct {
                 .mmio => {
                     self.stats.mmio_exits += 1;
                     try self.handleMmio();
+                },
+                .debug => {
+                    if (try self.handleDebug()) |stop| return stop;
                 },
                 .hlt => return .halted,
                 .shutdown => return .triple_fault,
@@ -421,6 +637,82 @@ pub const Machine = struct {
                 else => |reason| return .{ .unhandled = reason },
             }
         }
+    }
+
+    /// Handle a debug exit: a planted `int3`, a single step, or a watchpoint.
+    fn handleDebug(self: *Machine) !?StopReason {
+        const dbg = self.vcpu.debugExit();
+
+        // #BP -- an int3. KVM reports `pc` at the int3 itself, not past it, so
+        // RIP needs no adjustment beyond undoing the segment base.
+        if (dbg.exception == VECTOR_BP) {
+            const addr = dbg.pc;
+            if (self.breakpoints.contains(addr)) {
+                // Put the guest's byte back and leave RIP on it, so resuming
+                // runs the real instruction instead of trapping again.
+                try self.liftBreakpoint(addr);
+                self.stepping_off = addr;
+                var regs = try self.vcpu.getRegs();
+                regs.rip = addr -% (try self.vcpu.getSregs()).cs.base;
+                try self.vcpu.setRegs(regs);
+            }
+            // An int3 the guest planted itself is still a breakpoint worth
+            // stopping on; it just has no byte of ours to restore.
+            return .{ .breakpoint = addr };
+        }
+
+        // #DB -- a single step, or a hardware breakpoint. An instruction
+        // retired, so the next loop iteration has something new to show.
+        self.stats.steps += 1;
+        self.trace_pending = true;
+
+        // Re-arm before anything below can return. A watchpoint firing on the
+        // very instruction we stepped off would otherwise leave the breakpoint
+        // permanently disarmed.
+        if (self.stepping_off) |addr| {
+            self.stepping_off = null;
+            try self.insertBreakpoint(addr);
+        }
+
+        // DR6 bits 0-3 say which debug address register fired.
+        const hit: u4 = @truncate(dbg.dr6 & 0xf);
+        if (hit != 0) {
+            const slot: usize = @ctz(hit);
+            const addr = if (slot < self.watchpoints.len) self.watchpoints[slot].addr else dbg.pc;
+            return .{ .watchpoint = .{ .addr = addr, .slot = slot } };
+        }
+
+        if (self.step_mode) return .step;
+        // The step existed only to get past a breakpoint, or to trace. Either
+        // way the guest carries on.
+        return null;
+    }
+
+    /// One line of instruction trace.
+    ///
+    /// Without a disassembler this shows the bytes *at* RIP rather than one
+    /// instruction's worth -- instruction boundaries arrive with the
+    /// disassembler. The address and the register deltas are the useful part
+    /// in the meantime.
+    fn traceLine(self: *Machine) !void {
+        const w = self.cfg.trace_out orelse return;
+        const regs = try self.vcpu.getRegs();
+        const linear = try self.linearRip(regs);
+
+        try w.print("{x:0>16}  ", .{linear});
+        if (self.readLinear(linear, TRACE_BYTES)) |bytes| {
+            for (bytes) |b| try w.print("{x:0>2} ", .{b});
+            for (bytes.len..TRACE_BYTES) |_| try w.writeAll("   ");
+        } else |_| {
+            try w.splatByteAll(' ', TRACE_BYTES * 3);
+        }
+
+        if (self.cfg.trace_regs) {
+            if (self.prev_regs) |prev| try writeRegDiff(w, prev, regs);
+            self.prev_regs = regs;
+        }
+        try w.writeByte('\n');
+        w.flush() catch {};
     }
 
     /// Answer a port I/O exit. Returns a stop reason if a device asked for one.
@@ -473,20 +765,14 @@ pub const Machine = struct {
                 return null;
             },
             .set_trace => |on| {
-                log.warn(
-                    "the guest asked to turn instruction tracing {s} through the control port, " ++
-                        "but tracing arrives in M3",
-                    .{if (on) "on" else "off"},
-                );
+                self.setTracing(on);
                 return null;
             },
             .breakpoint => {
-                log.warn(
-                    "the guest asked to break in through the control port, " ++
-                        "but the debugger arrives in M4",
-                    .{},
-                );
-                return null;
+                // A guest asking to break in is the same stop as reaching a
+                // breakpoint, reported at wherever it asked from.
+                const regs = try self.vcpu.getRegs();
+                return .{ .breakpoint = try self.linearRip(regs) };
             },
         }
     }
@@ -535,6 +821,31 @@ pub const Machine = struct {
     }
 };
 
+/// Write the registers that changed between two snapshots as `name=value`.
+///
+/// RIP is deliberately left out: it changes on every instruction, so including
+/// it would make every line look like a change and bury the real ones.
+pub fn writeRegDiff(w: *std.Io.Writer, prev: abi.kvm_regs, now: abi.kvm_regs) !void {
+    const fields = [_]struct { []const u8, u64, u64 }{
+        .{ "rax", prev.rax, now.rax },          .{ "rbx", prev.rbx, now.rbx },
+        .{ "rcx", prev.rcx, now.rcx },          .{ "rdx", prev.rdx, now.rdx },
+        .{ "rsi", prev.rsi, now.rsi },          .{ "rdi", prev.rdi, now.rdi },
+        .{ "rsp", prev.rsp, now.rsp },          .{ "rbp", prev.rbp, now.rbp },
+        .{ "r8", prev.r8, now.r8 },             .{ "r9", prev.r9, now.r9 },
+        .{ "r10", prev.r10, now.r10 },          .{ "r11", prev.r11, now.r11 },
+        .{ "r12", prev.r12, now.r12 },          .{ "r13", prev.r13, now.r13 },
+        .{ "r14", prev.r14, now.r14 },          .{ "r15", prev.r15, now.r15 },
+        .{ "rflags", prev.rflags, now.rflags },
+    };
+    var first = true;
+    for (fields) |f| {
+        if (f[1] == f[2]) continue;
+        if (!first) try w.writeByte(' ');
+        try w.print("{s}=0x{x}", .{ f[0], f[2] });
+        first = false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -574,6 +885,55 @@ test "an entry failure explains where to look" {
     const text = try describeToBuf(.{ .entry_failure = .{ .reason = 0x80000021, .cpu = 0 } }, &buf);
     try testing.expect(std.mem.indexOf(u8, text, "80000021") != null);
     try testing.expect(std.mem.indexOf(u8, text, "CR0/CR4/EFER") != null);
+}
+
+test "the debugger stop reasons describe themselves" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "breakpoint at 0x100007",
+        try describeToBuf(.{ .breakpoint = 0x10_0007 }, &buf),
+    );
+    try testing.expectEqualStrings(
+        "watchpoint 1 at 0x200000",
+        try describeToBuf(.{ .watchpoint = .{ .addr = 0x20_0000, .slot = 1 } }, &buf),
+    );
+    try testing.expectEqualStrings("single step", try describeToBuf(.{ .step = {} }, &buf));
+}
+
+test "debugger stops are resumable and successful; terminal ones are not" {
+    try testing.expect((StopReason{ .breakpoint = 0 }).isResumable());
+    try testing.expect((StopReason{ .step = {} }).isResumable());
+    try testing.expect((StopReason{ .watchpoint = .{ .addr = 0, .slot = 0 } }).isResumable());
+    try testing.expect((StopReason{ .interrupted = {} }).isResumable());
+    try testing.expect(!(StopReason{ .halted = {} }).isResumable());
+    try testing.expect(!(StopReason{ .triple_fault = {} }).isResumable());
+
+    // Stopping at a breakpoint is not a failure of the run.
+    try testing.expectEqual(0, (StopReason{ .breakpoint = 0x1000 }).exitCode());
+}
+
+test "a register diff lists only what changed" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    // kvm_regs mirrors the C struct, so it has no field defaults.
+    const before = std.mem.zeroInit(abi.kvm_regs, .{ .rax = 1, .rip = 0x10, .rflags = 0x2 });
+    const after = std.mem.zeroInit(abi.kvm_regs, .{ .rax = 2, .rbx = 9, .rip = 0x17, .rflags = 0x2 });
+    try writeRegDiff(&w, before, after);
+    const text = w.buffered();
+
+    try testing.expect(std.mem.indexOf(u8, text, "rax=0x2") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "rbx=0x9") != null);
+    // RIP changes every instruction; including it would bury the real changes.
+    try testing.expect(std.mem.indexOf(u8, text, "rip") == null);
+}
+
+test "an unchanged register file diffs to nothing" {
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const regs = std.mem.zeroInit(abi.kvm_regs, .{ .rax = 5 });
+    try writeRegDiff(&w, regs, regs);
+    try testing.expectEqual(0, w.buffered().len);
 }
 
 test "the interrupt flag round-trips" {

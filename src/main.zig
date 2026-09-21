@@ -37,6 +37,14 @@ const usage =
     \\      --dump-regs        print registers when the guest stops
     \\  -q, --quiet            only print what the guest prints
     \\
+    \\debugging:
+    \\  -t, --trace            print a line for every instruction
+    \\      --trace-regs       ...and the registers that changed
+    \\      --max-steps N      stop after N instructions
+    \\  -b, --break ADDR       software breakpoint; may be repeated
+    \\  -w, --watch SPEC       hardware watchpoint: ADDR[:x|w|rw[:LEN]]
+    \\                         defaults to a 4-byte write watch; four at most
+    \\
     \\devices:
     \\      --no-serial        do not attach a 16550A at 0x3f8
     \\      --pio-trace        log every port I/O access
@@ -51,7 +59,11 @@ const usage =
     \\`ladybug run ... > guest.log` keeps them apart.
     \\
     \\Ports a guest can use: 0x3f8 serial, 0xe9 debug console, 0xf4 exit with
-    \\a status, 0xf0 ladybug control (1 trace on, 2 off, 3 dump registers).
+    \\a status, 0xf0 ladybug control. Writing 1 or 2 to the control port turns
+    \\tracing on and off from inside the guest, 3 dumps registers, and 4 stops.
+    \\
+    \\A breakpoint stops the guest and prints its state. Resuming from one
+    \\interactively needs the debugger, which is not built yet.
     \\
 ;
 
@@ -156,6 +168,11 @@ fn cmdRun(
         .stack = opts.stack,
         .layout = opts.layout(),
         .max_exits = opts.max_exits,
+        .max_steps = opts.max_steps,
+        .trace = opts.trace,
+        .trace_regs = opts.trace_regs,
+        .breakpoints = opts.breakpoints(),
+        .watchpoints = opts.watchpoints(),
         .serial = !opts.no_serial,
         .guest_out = out,
         .trace_out = err,
@@ -167,6 +184,13 @@ fn cmdRun(
         return 1;
     };
     defer m.deinit();
+
+    if (opts.wantsDebugger()) {
+        try err.writeAll(
+            "ladybug: note: the guest will stop at the first breakpoint and print its " ++
+                "state; resuming interactively needs the debugger, which is not built yet\n",
+        );
+    }
 
     for (opts.mmio()) |spec| {
         const policy: ladybug.devices.MmioPolicy = switch (spec.policy) {
@@ -212,8 +236,9 @@ fn cmdRun(
     if (!opts.quiet) {
         try err.writeAll("\nladybug: ");
         try stop.describe(err);
-        try err.print(" after {d} exits ({d} pio, {d} mmio)\n", .{
+        try err.print(" after {d} exits ({d} instructions, {d} pio, {d} mmio)\n", .{
             m.stats.exits,
+            m.stats.steps,
             m.stats.pio_exits,
             m.stats.mmio_exits,
         });
@@ -225,13 +250,15 @@ fn cmdRun(
 
     if (opts.pio_trace or opts.mmio_trace) try reportDevices(&m, err);
 
-    // A stop that means something went wrong is far easier to diagnose with
-    // the register file in front of you.
-    const failed = switch (stop) {
+    // Two cases want the register file without being asked: a stop that means
+    // something went wrong, and a stop the user deliberately set up in order to
+    // look at the machine. Printing nothing at a breakpoint would be useless.
+    const wants_registers = switch (stop) {
         .triple_fault, .entry_failure, .internal_error, .unhandled => true,
+        .breakpoint, .watchpoint, .step => true,
         else => false,
     };
-    if (opts.dump_regs or failed) try m.writeRegisters(err);
+    if (opts.dump_regs or wants_registers) try m.writeRegisters(err);
 
     return stop.exitCode();
 }
@@ -316,6 +343,15 @@ fn explainMachineError(err: *Io.Writer, e: anyerror) !void {
         ),
         error.NoUserMemoryCapability => try err.writeAll(
             "ladybug: this KVM lacks KVM_CAP_USER_MEMORY, which ladybug requires.\n",
+        ),
+        error.TooManyBreakpoints => try err.writeAll(
+            "ladybug: x86 has only four debug registers, so at most four watchpoints.\n",
+        ),
+        error.MisalignedWatch => try err.writeAll(
+            "ladybug: a data watchpoint must be aligned to its own length.\n",
+        ),
+        error.BadWatchLength => try err.writeAll(
+            "ladybug: a watchpoint length must be 1, 2, 4 or 8 bytes.\n",
         ),
         else => try err.print("ladybug: {t}\n", .{e}),
     }

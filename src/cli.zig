@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const arch = @import("arch/x86_64.zig");
+const HwBreakpoint = arch.HwBreakpoint;
 
 pub const Command = enum {
     run,
@@ -61,7 +62,21 @@ pub const ParseError = error{
     MmioRegionTooLarge,
     /// More `--mmio` regions than ladybug tracks from the command line.
     TooManyMmioRegions,
+    /// A `--watch` kind that is not x, w or rw.
+    BadWatchKind,
+    /// A `--watch` length that is not 1, 2, 4 or 8.
+    BadWatchLength,
+    /// A data watchpoint that is not aligned to its own length.
+    MisalignedWatch,
+    /// More `--break` addresses than ladybug tracks from the command line.
+    TooManyBreakpoints,
+    /// More than four `--watch` points: x86 has only four debug registers.
+    TooManyWatchpoints,
 };
+
+/// The most `--break` addresses a single command line may declare. Past this,
+/// you want a script driving the library rather than a shell command.
+pub const MAX_BREAKPOINTS: usize = 32;
 
 /// The most `--mmio` regions a single command line may declare. Well past any
 /// realistic use, and it keeps argument parsing allocation-free.
@@ -104,6 +119,9 @@ pub const RunOptions = struct {
     pt_base: u64 = 0x9000,
     identity_map: u64 = 4 << 30,
     max_exits: u64 = 0,
+    max_steps: u64 = 0,
+    trace: bool = false,
+    trace_regs: bool = false,
     no_serial: bool = false,
     pio_trace: bool = false,
     mmio_trace: bool = false,
@@ -112,10 +130,30 @@ pub const RunOptions = struct {
 
     mmio_buf: [MAX_MMIO_REGIONS]MmioSpec = undefined,
     mmio_len: usize = 0,
+    break_buf: [MAX_BREAKPOINTS]u64 = undefined,
+    break_len: usize = 0,
+    watch_buf: [arch.NUM_DEBUG_REGS]HwBreakpoint = undefined,
+    watch_len: usize = 0,
 
     /// The MMIO regions this command line declared.
     pub fn mmio(self: *const RunOptions) []const MmioSpec {
         return self.mmio_buf[0..self.mmio_len];
+    }
+
+    /// The software breakpoint addresses this command line declared.
+    pub fn breakpoints(self: *const RunOptions) []const u64 {
+        return self.break_buf[0..self.break_len];
+    }
+
+    /// The hardware watchpoints this command line declared.
+    pub fn watchpoints(self: *const RunOptions) []const HwBreakpoint {
+        return self.watch_buf[0..self.watch_len];
+    }
+
+    /// A breakpoint or watchpoint means the user wants to stop and look, which
+    /// only makes sense with the debugger attached.
+    pub fn wantsDebugger(self: *const RunOptions) bool {
+        return self.break_len > 0 or self.watch_len > 0;
     }
 
     /// The `BootLayout` these options describe.
@@ -159,6 +197,21 @@ pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptio
             opts.mmio_trace = true;
         } else if (eq(arg, "", "--max-exits")) {
             opts.max_exits = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--max-steps")) {
+            opts.max_steps = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "-t", "--trace")) {
+            opts.trace = true;
+        } else if (eq(arg, "", "--trace-regs")) {
+            opts.trace = true;
+            opts.trace_regs = true;
+        } else if (eq(arg, "-b", "--break")) {
+            if (opts.break_len >= MAX_BREAKPOINTS) return ParseError.TooManyBreakpoints;
+            opts.break_buf[opts.break_len] = try parseAddr(try next(args, &i, diag));
+            opts.break_len += 1;
+        } else if (eq(arg, "-w", "--watch")) {
+            if (opts.watch_len >= arch.NUM_DEBUG_REGS) return ParseError.TooManyWatchpoints;
+            opts.watch_buf[opts.watch_len] = try parseWatch(try next(args, &i, diag));
+            opts.watch_len += 1;
         } else if (eq(arg, "", "--mmio")) {
             if (opts.mmio_len >= MAX_MMIO_REGIONS) return ParseError.TooManyMmioRegions;
             opts.mmio_buf[opts.mmio_len] = try parseMmio(try next(args, &i, diag));
@@ -254,6 +307,48 @@ pub fn parseMmio(spec: []const u8) ParseError!MmioSpec {
     };
 }
 
+/// Parse `ADDR[:x|w|rw[:LEN]]`.
+///
+/// Defaults to a four-byte write watch, which is what you almost always want
+/// when chasing "who is clobbering this". An execute watch is always one byte,
+/// because the hardware cannot express anything else.
+pub fn parseWatch(spec: []const u8) ParseError!HwBreakpoint {
+    var it = std.mem.splitScalar(u8, spec, ':');
+    const addr = try parseAddr(it.next() orelse "");
+
+    const kind_word = it.next() orelse "";
+    const kind: arch.WatchKind = if (kind_word.len == 0 or
+        std.mem.eql(u8, kind_word, "w") or std.mem.eql(u8, kind_word, "write"))
+        .write
+    else if (std.mem.eql(u8, kind_word, "x") or std.mem.eql(u8, kind_word, "exec"))
+        .execute
+    else if (std.mem.eql(u8, kind_word, "rw") or std.mem.eql(u8, kind_word, "read"))
+        .read_write
+    else
+        return ParseError.BadWatchKind;
+
+    const len_word = it.next() orelse "";
+    const len: u8 = if (kind == .execute)
+        1
+    else if (len_word.len == 0)
+        4
+    else
+        std.math.cast(u8, try parseAddr(len_word)) orelse return ParseError.BadWatchLength;
+
+    // Check the hardware's constraints here as well as in encodeDebugRegs, so
+    // the message can name the argument that is wrong instead of surfacing as
+    // a bare error after the image has already been read.
+    if (kind != .execute) {
+        switch (len) {
+            1, 2, 4, 8 => {},
+            else => return ParseError.BadWatchLength,
+        }
+        if (addr % len != 0) return ParseError.MisalignedWatch;
+    }
+
+    return .{ .addr = addr, .kind = kind, .len = len };
+}
+
 /// A human-readable reason for a parse failure.
 pub fn explain(err: ParseError) []const u8 {
     return switch (err) {
@@ -269,6 +364,11 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.EmptyMmioRegion => "an MMIO region cannot be zero bytes",
         ParseError.MmioRegionTooLarge => "a ram MMIO region is backed by host memory and is capped",
         ParseError.TooManyMmioRegions => "too many --mmio regions",
+        ParseError.BadWatchKind => "unknown watch kind (x, w, rw)",
+        ParseError.BadWatchLength => "a watch length must be 1, 2, 4 or 8 bytes",
+        ParseError.MisalignedWatch => "a data watchpoint must be aligned to its own length",
+        ParseError.TooManyBreakpoints => "too many --break addresses",
+        ParseError.TooManyWatchpoints => "x86 has only four debug registers",
     };
 }
 
@@ -371,6 +471,81 @@ test "device and trace switches parse" {
     try testing.expectEqual(500, opts.max_exits);
 }
 
+test "watchpoints default to a four-byte write watch" {
+    const w = try parseWatch("0x2000");
+    try testing.expectEqual(0x2000, w.addr);
+    try testing.expectEqual(arch.WatchKind.write, w.kind);
+    try testing.expectEqual(4, w.len);
+}
+
+test "watch kinds and lengths parse" {
+    const x = try parseWatch("0x1000:x");
+    try testing.expectEqual(arch.WatchKind.execute, x.kind);
+    try testing.expectEqual(1, x.len); // the hardware allows nothing else
+
+    // ...even if a length is given, since it cannot be honoured.
+    const x4 = try parseWatch("0x1000:x:4");
+    try testing.expectEqual(1, x4.len);
+
+    const rw = try parseWatch("0x3000:rw:8");
+    try testing.expectEqual(arch.WatchKind.read_write, rw.kind);
+    try testing.expectEqual(8, rw.len);
+
+    try testing.expectError(ParseError.BadWatchKind, parseWatch("0x1000:sideways"));
+}
+
+test "the hardware's watchpoint constraints are checked while parsing" {
+    // A data watchpoint has to be aligned to its own length...
+    try testing.expectError(ParseError.MisalignedWatch, parseWatch("0x2001:w:4"));
+    try testing.expectError(ParseError.MisalignedWatch, parseWatch("0x2002:rw:8"));
+    // ...and the length field can only express 1, 2, 4 and 8.
+    try testing.expectError(ParseError.BadWatchLength, parseWatch("0x2000:w:3"));
+    try testing.expectError(ParseError.BadWatchLength, parseWatch("0x2000:w:16"));
+
+    // An execute watch is exempt: it is always one byte, so any address goes.
+    const x = try parseWatch("0x2001:x");
+    try testing.expectEqual(0x2001, x.addr);
+    try testing.expectEqual(1, x.len);
+
+    // Aligned cases are accepted.
+    _ = try parseWatch("0x2000:w:4");
+    _ = try parseWatch("0x2002:w:2");
+    _ = try parseWatch("0x2001:w:1");
+}
+
+test "breakpoints and watchpoints accumulate" {
+    const opts = try run(&.{
+        "-b", "0x7c00",    "--break",   "0x7c1f",
+        "-w", "0x500:w:2", "image.bin",
+    });
+    try testing.expectEqualSlices(u64, &.{ 0x7c00, 0x7c1f }, opts.breakpoints());
+    try testing.expectEqual(1, opts.watchpoints().len);
+    try testing.expectEqual(2, opts.watchpoints()[0].len);
+    try testing.expect(opts.wantsDebugger());
+}
+
+test "there are only four debug registers" {
+    try testing.expectError(ParseError.TooManyWatchpoints, run(&.{
+        "-w", "0x1000", "-w", "0x2000", "-w",    "0x3000",
+        "-w", "0x4000", "-w", "0x5000", "i.bin",
+    }));
+}
+
+test "tracing switches parse" {
+    const t = try run(&.{ "-t", "i.bin" });
+    try testing.expect(t.trace);
+    try testing.expect(!t.trace_regs);
+
+    // --trace-regs implies tracing; asking for the deltas without the lines
+    // they annotate would print nothing.
+    const tr = try run(&.{ "--trace-regs", "i.bin" });
+    try testing.expect(tr.trace);
+    try testing.expect(tr.trace_regs);
+
+    const s = try run(&.{ "--max-steps", "200", "i.bin" });
+    try testing.expectEqual(200, s.max_steps);
+}
+
 test "defaults are the documented ones" {
     const opts = try run(&.{"kernel.bin"});
     try testing.expectEqual(64 << 20, opts.memory);
@@ -381,6 +556,11 @@ test "defaults are the documented ones" {
     try testing.expectEqual(4 << 30, opts.identity_map);
     try testing.expectEqual(0, opts.max_exits);
     try testing.expectEqual(0, opts.mmio().len);
+    try testing.expectEqual(0, opts.breakpoints().len);
+    try testing.expectEqual(0, opts.watchpoints().len);
+    try testing.expectEqual(0, opts.max_steps);
+    try testing.expect(!opts.trace);
+    try testing.expect(!opts.wantsDebugger());
     try testing.expect(!opts.quiet);
     try testing.expect(!opts.no_serial);
 }

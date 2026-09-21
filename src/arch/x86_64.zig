@@ -390,6 +390,84 @@ pub fn walkPageTables(mem: *const GuestMemory, cr3: u64, gva: u64) !?u64 {
     return null;
 }
 
+/// What a hardware breakpoint traps on.
+pub const WatchKind = enum {
+    /// Trap before the instruction at the address executes.
+    execute,
+    /// Trap after a write to the address lands.
+    write,
+    /// Trap after a read or a write.
+    read_write,
+
+    fn rwBits(self: WatchKind) u64 {
+        return switch (self) {
+            .execute => 0b00,
+            .write => 0b01,
+            .read_write => 0b11,
+        };
+    }
+};
+
+/// A debug-register breakpoint request.
+pub const HwBreakpoint = struct {
+    addr: u64,
+    kind: WatchKind,
+    /// 1, 2, 4 or 8 bytes. Must be 1 for an execute breakpoint.
+    len: u8,
+};
+
+/// x86 has four debug address registers, so four hardware breakpoints.
+pub const NUM_DEBUG_REGS: usize = 4;
+
+pub const DebugRegError = error{
+    /// More than four breakpoints requested.
+    TooManyBreakpoints,
+    /// A length that is not 1, 2, 4 or 8.
+    BadWatchLength,
+    /// A data breakpoint must be aligned to its own length.
+    MisalignedWatch,
+};
+
+/// Encode breakpoints into the `debugreg[8]` array KVM expects: DR0-DR3 hold
+/// the addresses and index 7 is the DR7 control word.
+///
+/// The encodings are the Intel ones and are easy to get backwards: the R/W
+/// field is 00 execute, 01 write, 11 read-or-write, and the length field is 00
+/// one byte, 01 two, 11 four, 10 eight -- note that four and eight are *not* in
+/// numeric order.
+pub fn encodeDebugRegs(bps: []const HwBreakpoint) DebugRegError![8]u64 {
+    if (bps.len > NUM_DEBUG_REGS) return DebugRegError.TooManyBreakpoints;
+
+    var regs: [8]u64 = @splat(0);
+    // LE/GE: exact data-breakpoint reporting. Modern parts ignore these, but
+    // the SDM still recommends setting them and they cost nothing.
+    var dr7: u64 = (1 << 8) | (1 << 9);
+
+    for (bps, 0..) |bp, i| {
+        const len_bits: u64 = switch (bp.kind) {
+            .execute => 0b00, // an execute breakpoint is always one byte
+            else => switch (bp.len) {
+                1 => 0b00,
+                2 => 0b01,
+                8 => 0b10,
+                4 => 0b11,
+                else => return DebugRegError.BadWatchLength,
+            },
+        };
+        if (bp.kind != .execute and bp.addr % bp.len != 0) {
+            return DebugRegError.MisalignedWatch;
+        }
+
+        regs[i] = bp.addr;
+        dr7 |= @as(u64, 1) << @intCast(2 * i); // local enable
+        dr7 |= bp.kind.rwBits() << @intCast(16 + 4 * i);
+        dr7 |= len_bits << @intCast(18 + 4 * i);
+    }
+
+    regs[7] = dr7;
+    return regs;
+}
+
 /// Render RFLAGS as the usual `[ZF CF ...]` shorthand into `buf`.
 pub fn formatRflags(rflags: u64, buf: []u8) []const u8 {
     const flags = [_]struct { u64, []const u8 }{
@@ -597,6 +675,61 @@ test "rflags decoding" {
     try testing.expectEqualStrings("[PF ZF IF]", formatRflags(0x246, &buf));
     try testing.expectEqualStrings("[]", formatRflags(0x2, &buf));
     try testing.expectEqualStrings("[CF]", formatRflags(0x3, &buf));
+}
+
+test "an execute breakpoint encodes as one byte" {
+    const regs = try encodeDebugRegs(&.{.{ .addr = 0x1000, .kind = .execute, .len = 1 }});
+    try testing.expectEqual(0x1000, regs[0]);
+    // L0 set, RW0 = 00, LEN0 = 00, plus LE and GE.
+    try testing.expectEqual(0b11_0000_0001, regs[7]);
+    try testing.expectEqual(0b00, (regs[7] >> 16) & 0b11);
+    try testing.expectEqual(0b00, (regs[7] >> 18) & 0b11);
+}
+
+test "write and read/write watchpoints encode their length" {
+    const regs = try encodeDebugRegs(&.{
+        .{ .addr = 0x2000, .kind = .write, .len = 4 },
+        .{ .addr = 0x3000, .kind = .read_write, .len = 8 },
+    });
+    try testing.expectEqual(0x2000, regs[0]);
+    try testing.expectEqual(0x3000, regs[1]);
+    try testing.expectEqual(1, regs[7] & 0b1); // L0
+    try testing.expectEqual(1, (regs[7] >> 2) & 0b1); // L1
+    try testing.expectEqual(0b01, (regs[7] >> 16) & 0b11); // RW0 = write
+    try testing.expectEqual(0b11, (regs[7] >> 18) & 0b11); // LEN0 = 4 bytes
+    try testing.expectEqual(0b11, (regs[7] >> 20) & 0b11); // RW1 = read/write
+    try testing.expectEqual(0b10, (regs[7] >> 22) & 0b11); // LEN1 = 8 bytes
+}
+
+test "an execute breakpoint ignores a length it cannot honour" {
+    // The hardware has no way to express a multi-byte execute breakpoint, so
+    // the length field must come out as one byte rather than being rejected.
+    const regs = try encodeDebugRegs(&.{.{ .addr = 0x1000, .kind = .execute, .len = 4 }});
+    try testing.expectEqual(0b00, (regs[7] >> 18) & 0b11);
+}
+
+test "bad watchpoints are rejected" {
+    try testing.expectError(DebugRegError.MisalignedWatch, encodeDebugRegs(
+        &.{.{ .addr = 0x2001, .kind = .write, .len = 4 }},
+    ));
+    try testing.expectError(DebugRegError.BadWatchLength, encodeDebugRegs(
+        &.{.{ .addr = 0x2000, .kind = .write, .len = 3 }},
+    ));
+    const five = [_]HwBreakpoint{.{ .addr = 0, .kind = .execute, .len = 1 }} ** 5;
+    try testing.expectError(DebugRegError.TooManyBreakpoints, encodeDebugRegs(&five));
+}
+
+test "all four debug registers can be used at once" {
+    const regs = try encodeDebugRegs(&.{
+        .{ .addr = 0x1000, .kind = .execute, .len = 1 },
+        .{ .addr = 0x2000, .kind = .write, .len = 1 },
+        .{ .addr = 0x3000, .kind = .write, .len = 2 },
+        .{ .addr = 0x4000, .kind = .read_write, .len = 4 },
+    });
+    for (0..4) |i| {
+        try testing.expectEqual(1, (regs[7] >> @intCast(2 * i)) & 1);
+    }
+    try testing.expectEqual(0x4000, regs[3]);
 }
 
 test "cpu mode parsing and defaults" {
