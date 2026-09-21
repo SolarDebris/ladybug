@@ -1,0 +1,258 @@
+# Porting ladybug to Zig
+
+The Rust implementation is gone as of `b0cd7c7`; it stays readable in git
+history at `2bfc2ef` if you want to compare an approach. This is the plan for
+rebuilding it in Zig, what lands in what order, and what each stage has to
+prove before the next one starts.
+
+The target is unchanged: **a KVM-backed hypervisor for reverse engineering** —
+drop a blob of x86 code in memory, run it on the real CPU, and watch everything
+it does. Quick to set up, like `qemu`, but built to observe rather than to boot
+an OS.
+
+---
+
+## 1. Where things stand
+
+Done, and verified:
+
+- `build.zig` / `build.zig.zon` targeting **Zig 0.16.0**, with `run` and `test` steps.
+- `src/kvm/abi.zig` — the full KVM ABI for x86_64: structures, ioctl numbers,
+  exit reasons, capabilities, guest-debug bits.
+- `src/kvm/abi_verify.zig` — cross-checks all of it against the kernel's own
+  `linux/kvm.h`. Enabled automatically wherever the headers exist.
+- `src/main.zig` — CLI skeleton; commands parse, unbuilt ones exit 3.
+- `examples/` — three freestanding guests, carried over unchanged from the Rust
+  tree because they are plain x86 assembly with no host-language ties.
+
+`zig build test` runs 24 tests and passes.
+
+Nothing else exists yet. `run`, `info`, `disas` and `snapshot` are stubs.
+
+---
+
+## 2. Why Zig, concretely
+
+Not a matter of taste — there are specific things this project gets:
+
+**Comptime ioctl numbers.** `std.os.linux.IOCTL.IOR(KVMIO, 0x81, kvm_regs)`
+folds `@sizeOf(kvm_regs)` into the request number at compile time. In Rust the
+size was hand-encoded, so a struct and its ioctl number could drift apart
+independently. Here they cannot.
+
+**The ABI is checked against the kernel, not against my arithmetic.**
+`@cImport`ing `linux/kvm.h` in a test costs nothing at runtime and turns "I
+transcribed this correctly" into something the compiler proves. The Rust
+version asserted sizes against literals I worked out by hand — fine until the
+hand is wrong. Both now agree, which is a real cross-validation.
+
+**No dependency tree, no build.rs.** The Rust build pulled in capstone, clap,
+libc and ~20 transitive crates, and compiled C via `cc`. Zig builds C itself
+when we need it and needs nothing when we don't.
+
+**extern structs and raw pointers are ordinary.** Most of a VMM is shared
+memory with the kernel. Rust made that correct but ceremonious — every
+`kvm_run` field access sat behind an `unsafe` block and a safety comment.
+
+What it costs, stated plainly:
+
+- **No borrow checker.** Guest memory is an `mmap` the kernel also writes to.
+  Rust's ownership rules documented that for free; here it is discipline and
+  comments. This is the main thing to be careful about.
+- **A moving language.** Three APIs used in the foundation changed in 0.16
+  alone: the `main()` signature, `std.fs` → `std.Io.Dir`, and
+  `refAllDeclsRecursive`. Expect a fix-up pass on each Zig release.
+- **No capstone crate, no clap.** Argument parsing is ours now (already
+  started). Disassembly is an open question — see §6.
+
+---
+
+## 3. Ground rules
+
+These hold for every stage.
+
+1. **No libc in the shipped binary.** Syscalls go through `std.os.linux` /
+   `std.posix`. libc is linked only by the ABI verification test.
+2. **Nothing hand-encoded that the compiler can derive.** Sizes, offsets and
+   ioctl numbers come from the types.
+3. **Explicit allocators.** Every function that allocates takes an
+   `std.mem.Allocator`. The CLI uses the process arena; the library never
+   assumes one, because a fuzzing harness will call it in a loop.
+4. **Errors are error sets, not strings.** A typed error plus a `diagnostic`
+   for context, rather than Rust's `io::Error::other(format!(...))`. The
+   caller should be able to branch on "no KVM" vs "guest state rejected".
+5. **Every stage ends with something runnable.** No stage is "plumbing only".
+6. **KVM-dependent tests skip loudly.** Zig has `error.SkipZigTest`; a skipped
+   test must say so, because a green run in a container without `/dev/kvm`
+   proves nothing.
+
+---
+
+## 4. Stages
+
+Each stage lists what gets built and what it has to demonstrate. The
+acceptance criteria are the point — they are what "done" means.
+
+### M1 — Boot a guest and stop it
+
+The smallest thing that is really a hypervisor.
+
+| Module | What it does |
+|---|---|
+| `kvm/system.zig` | open `/dev/kvm`, version check, `CHECK_EXTENSION`, create VM |
+| `kvm/vm.zig` | memory slots, TSS/identity-map addresses, create vCPU |
+| `kvm/vcpu.zig` | `KVM_RUN`, regs/sregs, the mmap'd `kvm_run` page |
+| `mem.zig` | guest RAM as anonymous mappings, split around the MMIO hole |
+| `arch/x86_64.zig` | CR/EFER bits, GDT, long mode, 2 MiB identity map |
+| `loader.zig` | flat binaries |
+| `machine.zig` | exit loop handling `HLT`, `SHUTDOWN`, `FAIL_ENTRY` |
+
+**Acceptance**
+
+- `ladybug run blob.bin` where the blob is `mov rax, 42; hlt` stops with
+  `Halted` and `rax == 42`.
+- `ud2` with no IDT reports a triple fault, with registers, rather than hanging.
+- Page-table construction and GDT encoding are unit-tested without `/dev/kvm`.
+- `tests/guest.zig` boots a guest for real, and *says* when it skips.
+
+### M2 — Make it observable
+
+This is the stage that makes it a reverse-engineering tool rather than a
+minimal VMM.
+
+- `devices/bus.zig` — port I/O and MMIO dispatch; unclaimed ports read `0xff`
+  and are counted, undeclared MMIO reads zero and is logged.
+- `devices/serial.zig` — 16550A at `0x3f8`.
+- `devices/debug.zig` — `isa-debug-exit` at `0xf4`, debugcon at `0xe9`, and the
+  ladybug control port at `0xf0` that lets a guest turn tracing on from inside.
+- Real and protected mode in `arch/x86_64.zig`.
+- ELF32/ELF64 in `loader.zig`, placed at physical addresses.
+- `--mmio BASE:LEN[:zero|ram|fixed=V[:NAME]]`.
+
+**Acceptance**
+
+- All three `examples/*.bin` run and produce their output.
+- `examples/mmio64.bin` with `--mmio-trace` logs four accesses with the right
+  addresses, widths and direction.
+- `--mode real` runs `boot16.bin` from `0x7c00`.
+
+### M3 — Debugging
+
+- Single-step and instruction tracing, with the disassembler width re-derived
+  from CR0/EFER/CS each step so a mode switch stays readable.
+- Software breakpoints: `int3`, save the original byte, step off and re-arm.
+- Hardware watchpoints via DR0–DR3/DR7.
+- Guest memory read/write through `KVM_TRANSLATE`.
+
+**Acceptance**
+
+- A breakpoint inside a loop fires on every iteration and the guest still
+  completes.
+- A write watchpoint stops *after* the store lands (it is a trap, not a fault).
+- Single-stepping three instructions leaves `rip` and registers exactly where
+  stepping each one individually would.
+
+### M4 — Snapshots and the REPL
+
+- `snapshot.zig` — registers plus all of RAM, written field by field so a file
+  survives kernels whose `kvm_sregs` differs.
+- `debugger.zig` — the gdb-flavoured REPL (`c`, `s`, `r`, `x`, `d`, `b`, `bl`,
+  `set`, `t`, `snap`, `restore`, `q`).
+
+**Acceptance**
+
+- Snapshot mid-run, run to completion, restore, run again — same result.
+- A snapshot round-trips through a file and through `ladybug snapshot`.
+- Breakpoints survive a restore (the snapshot's memory has no `int3` in it).
+
+### M5 — Disassembly
+
+Deliberately last, because **nothing else depends on it**. Breakpoints use
+`int3` and stepping uses KVM, so no part of the core needs instruction
+lengths — disassembly is purely how output is presented. See §6 for the
+decision that has to be made first.
+
+### M6 — Past parity
+
+Where the Rust version stopped: multiple vCPUs; a usable interrupt path on the
+in-kernel irqchip; ELF symbols in traces; a gdb remote stub so IDA/Ghidra/Binary
+Ninja can drive the guest; scripting.
+
+---
+
+## 5. Lessons carried over
+
+These cost real time to find the first time. They are not obvious from the KVM
+documentation, and they should not have to be rediscovered.
+
+- **`kvm_segment.limit` is the scaled byte limit, not the raw descriptor
+  field.** KVM does `if (var.g) var.limit >>= 12` when it builds a descriptor,
+  so a flat segment is `limit = 0xffff_ffff, g = 1`. Firecracker passes
+  `0xfffff` and gets away with it only because 64-bit mode ignores segment
+  limits; that shortcut breaks in 32-bit protected mode.
+- **Do not create the in-kernel irqchip by default.** With it, `hlt` blocks the
+  vCPU in the kernel; without it, `hlt` comes back as `KVM_EXIT_HLT`, which is
+  what an RE tool wants. Keep it behind `--irqchip`.
+- **Identity-map past the end of RAM, on purpose.** A mapped page over a hole
+  produces an MMIO exit that can be answered and logged; an unmapped one
+  produces a page fault the guest cannot survive with no IDT. Clamping the map
+  to RAM size silently breaks every MMIO feature.
+- **A `#BP` exit reports `debug.pc` at the `int3`, not after it.** So RIP needs
+  no adjustment when reporting a breakpoint — but the original byte does need
+  restoring before resuming.
+- **Re-arm a stepped-off breakpoint before any early return** in the `#DB`
+  handler. A watchpoint firing on the same instruction otherwise leaves the
+  breakpoint permanently disarmed.
+- **`KVM_RUN` returning `EINTR` is a normal exit**, with `exit_reason` already
+  set to `KVM_EXIT_INTR`. Treat it as success.
+- **`KVM_GET_SUPPORTED_CPUID` returns `E2BIG`** on hosts with more leaves than
+  the buffer holds, writing the count it needs into `nent`. Grow and retry, or
+  the guest gets no CPUID at all.
+- **Set the TSS and identity-map addresses before creating any vCPU**, and put
+  them outside guest RAM. Intel hosts without unrestricted guest mode need
+  them, and they cannot be set later.
+- **An empty IDT is a feature.** Unhandled exceptions become triple faults,
+  which surface as a clean stop with registers instead of vanishing into a
+  handler.
+
+---
+
+## 6. Open decisions
+
+**Disassembly (blocks M5, nothing earlier).** The Rust version got this free
+from the capstone crate. Options:
+
+| Option | For | Against |
+|---|---|---|
+| Link system capstone | trivial to wire | external dep; breaks `zig build` and cross-compiles where it is missing |
+| Vendor capstone, build the C in `build.zig` | hermetic, cross-compiles, the idiomatic Zig answer | build glue to write and maintain; large C dependency |
+| Write an x86-64 decoder in Zig | no dependencies, exactly the subset we need | x86 is enormous; easy to get subtly wrong |
+
+Leaning towards vendoring, with output degrading to a hexdump when it is
+disabled — so `--trace` is still useful in a build without it. Worth deciding
+before M5 starts, not now.
+
+**Zig version.** Everything here targets 0.16.0 and will not compile on 0.15 or
+earlier — the `main()` signature alone differs. If your local Zig is older,
+that needs settling before M1, since it changes essentially every file. The
+toolchain is also installable with `pip install ziglang` if that is easier than
+a system package.
+
+**Multi-vCPU threading model.** Not needed before M6, but it shapes whether
+device state goes behind a mutex now or later. Current assumption: single vCPU,
+single thread, no locking, revisit at M6.
+
+---
+
+## 7. Risks
+
+- **KVM cannot be exercised in the development container** — no `/dev/kvm`,
+  because it is itself a VM without nested virtualisation. Everything that
+  touches a real guest has to be verified on hardware. This was true of the
+  Rust version too, and it is the single biggest source of "passes but has
+  never run".
+- **`zig build test` going green means less than it looks like** while the
+  guest tests skip. Check for skip messages, and run
+  `zig build test --summary all` on a KVM host before believing a stage is done.
+- **Zig release churn** will break the build periodically. Pinning
+  `minimum_zig_version` makes the failure legible rather than mysterious.
