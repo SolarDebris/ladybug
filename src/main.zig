@@ -4,6 +4,12 @@ const std = @import("std");
 const Io = std.Io;
 const ladybug = @import("ladybug");
 
+const cli = ladybug.cli;
+const loader = ladybug.loader;
+const machine = ladybug.machine;
+const kvm = ladybug.kvm;
+const abi = kvm.abi;
+
 const usage =
     \\ladybug -- a hypervisor for reverse engineering and security research
     \\
@@ -12,112 +18,249 @@ const usage =
     \\commands:
     \\  run <image>     boot an image and run it
     \\  info            report what this host's KVM supports
-    \\  disas <file>    disassemble a file without running it
-    \\  snapshot <file> describe a snapshot
+    \\  disas <file>    disassemble a file without running it   (not yet built)
+    \\  snapshot <file> describe a snapshot                     (not yet built)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
     \\
+    \\run options:
+    \\  -m, --memory SIZE      guest RAM: 64M, 1G, 0x4000000     [default: 64M]
+    \\      --mode MODE        real | protected | long           [default: long]
+    \\      --load ADDR        where to put a flat image
+    \\      --entry ADDR       start here instead of the entry point
+    \\      --stack ADDR       initial stack pointer
+    \\      --gdt-addr ADDR    where to build the GDT            [default: 0x500]
+    \\      --pt-base ADDR     where to build the page tables    [default: 0x9000]
+    \\      --identity-map SZ  how much to identity map          [default: 4G]
+    \\      --dump-regs        print registers when the guest stops
+    \\  -q, --quiet            only print what the guest prints
+    \\
+    \\A flat image is loaded at 0x7c00 in real mode, 1 MiB otherwise.
+    \\
 ;
 
-pub const Command = enum {
-    run,
-    info,
-    disas,
-    snapshot,
-    help,
-    version,
-
-    /// Map an argv word to a command. Returns null for anything unrecognised.
-    pub fn parse(word: []const u8) ?Command {
-        const table = .{
-            .{ "run", Command.run },
-            .{ "info", Command.info },
-            .{ "disas", Command.disas },
-            .{ "disassemble", Command.disas },
-            .{ "snapshot", Command.snapshot },
-            .{ "help", Command.help },
-            .{ "-h", Command.help },
-            .{ "--help", Command.help },
-            .{ "version", Command.version },
-            .{ "-V", Command.version },
-            .{ "--version", Command.version },
-        };
-        inline for (table) |entry| {
-            if (std.mem.eql(u8, word, entry[0])) return entry[1];
-        }
-        return null;
-    }
-};
-
-/// Exit status for a command that exists but has not been built yet. Distinct
-/// from 1 (the guest or the tool failed) and 2 (bad usage).
+/// Exit status for a command that exists but is not built yet. Distinct from
+/// 1 (the guest or the tool failed) and 2 (bad usage).
 const EXIT_UNIMPLEMENTED: u8 = 3;
 
 pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
+    const gpa = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(gpa);
     const io = init.io;
 
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const out = &stdout_writer.interface;
-    defer out.flush() catch {};
+    var out_buf: [4096]u8 = undefined;
+    var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
+    const out = &out_file.interface;
 
-    if (args.len < 2) {
-        try out.writeAll(usage);
-        try out.flush();
-        std.process.exit(2);
-    }
+    var err_buf: [4096]u8 = undefined;
+    var err_file: Io.File.Writer = .init(.stderr(), io, &err_buf);
+    const err = &err_file.interface;
 
-    const command = Command.parse(args[1]) orelse {
-        try out.flush();
-        std.debug.print("ladybug: unknown command '{s}'\n\n{s}", .{ args[1], usage });
-        std.process.exit(2);
+    const code = dispatch(gpa, io, args, out, err) catch |e| blk: {
+        err.print("ladybug: {t}\n", .{e}) catch {};
+        break :blk @as(u8, 1);
     };
 
-    switch (command) {
-        .help => try out.writeAll(usage),
-        .version => try out.print("ladybug {s}\n", .{ladybug.version}),
-        .run, .info, .disas, .snapshot => {
-            try out.flush();
-            std.debug.print(
-                \\ladybug: '{s}' is not implemented yet.
-                \\
-                \\The project is being rewritten in Zig; see PLAN.md for the
-                \\staged plan and what lands when. The KVM ABI layer
-                \\(src/kvm/abi.zig) is in place and verified against the
-                \\kernel headers -- run `zig build test` to see that.
-                \\
-            , .{@tagName(command)});
-            std.process.exit(EXIT_UNIMPLEMENTED);
+    out.flush() catch {};
+    err.flush() catch {};
+    std.process.exit(code);
+}
+
+fn dispatch(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const [:0]const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    if (args.len < 2) {
+        try err.writeAll(usage);
+        return 2;
+    }
+
+    const command = cli.Command.parse(args[1]) orelse {
+        try err.print("ladybug: unknown command '{s}'\n\n{s}", .{ args[1], usage });
+        return 2;
+    };
+
+    // The rest of argv, as plain slices for the parser.
+    var rest = try gpa.alloc([]const u8, args.len - 2);
+    for (args[2..], 0..) |a, i| rest[i] = a;
+
+    return switch (command) {
+        .help => blk: {
+            try out.writeAll(usage);
+            break :blk 0;
         },
+        .version => blk: {
+            try out.print("ladybug {s}\n", .{ladybug.version});
+            break :blk 0;
+        },
+        .run => cmdRun(gpa, io, rest, err),
+        .info => cmdInfo(gpa, out, err),
+        .disas, .snapshot => blk: {
+            try err.print(
+                \\ladybug: '{t}' is not implemented yet -- it lands in a later milestone.
+                \\See PLAN.md for what is built and what is next.
+                \\
+            , .{command});
+            break :blk EXIT_UNIMPLEMENTED;
+        },
+    };
+}
+
+fn cmdRun(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    err: *Io.Writer,
+) !u8 {
+    var diag = cli.Diagnostic{};
+    const opts = cli.parseRun(args, &diag) catch |e| {
+        try err.print("ladybug: {s}", .{cli.explain(e)});
+        if (diag.arg.len > 0) try err.print(": '{s}'", .{diag.arg});
+        if (diag.value.len > 0) try err.print(" '{s}'", .{diag.value});
+        try err.print("\n\n{s}", .{usage});
+        return 2;
+    };
+
+    const load_addr = opts.load orelse opts.mode.defaultLoadAddr();
+    var image = loader.loadFile(gpa, io, opts.image, load_addr) catch |e| {
+        try err.print("ladybug: cannot read '{s}': {t}\n", .{ opts.image, e });
+        return 1;
+    };
+    defer image.deinit();
+
+    var m = machine.Machine.init(gpa, .{
+        .mem_size = opts.memory,
+        .mode = opts.mode,
+        .load_addr = opts.load,
+        .entry = opts.entry,
+        .stack = opts.stack,
+        .layout = opts.layout(),
+    }) catch |e| {
+        try explainMachineError(err, e);
+        return 1;
+    };
+    defer m.deinit();
+
+    m.load(image) catch |e| {
+        try err.print("ladybug: cannot load '{s}': {t}\n", .{ opts.image, e });
+        return 1;
+    };
+
+    if (!opts.quiet) {
+        const regs = try m.getRegs();
+        try err.print("ladybug: {s} image, {d}-bit, {d} MiB RAM, entry 0x{x}\n", .{
+            image.format.name(),
+            opts.mode.bits(),
+            opts.memory >> 20,
+            try m.linearRip(regs),
+        });
+        try err.flush();
+    }
+
+    machine.installInterruptHandler();
+    const stop = try m.run();
+
+    if (!opts.quiet) {
+        try err.writeAll("\nladybug: ");
+        try stop.describe(err);
+        try err.print(" after {d} exits\n", .{m.stats.exits});
+    }
+
+    // A stop that means something went wrong is far easier to diagnose with
+    // the register file in front of you.
+    const failed = switch (stop) {
+        .triple_fault, .entry_failure, .internal_error, .unhandled => true,
+        else => false,
+    };
+    if (opts.dump_regs or failed) try m.writeRegisters(err);
+
+    return stop.exitCode();
+}
+
+fn cmdInfo(gpa: std.mem.Allocator, out: *Io.Writer, err: *Io.Writer) !u8 {
+    var sys = kvm.Kvm.open() catch |e| {
+        try explainMachineError(err, e);
+        return 1;
+    };
+    defer sys.deinit();
+
+    try out.print("KVM API version:      {d}\n", .{try sys.apiVersion()});
+    try out.print("vCPU mmap size:       {d} bytes\n", .{sys.vcpu_mmap_size});
+    try out.print("max vCPUs:            {d}\n", .{sys.checkExtension(abi.CAP.MAX_VCPUS)});
+    try out.print("max memory slots:     {d}\n", .{sys.checkExtension(abi.CAP.NR_MEMSLOTS)});
+
+    const caps = [_]struct { []const u8, u32 }{
+        .{ "user memory", abi.CAP.USER_MEMORY },
+        .{ "set TSS address", abi.CAP.SET_TSS_ADDR },
+        .{ "extended CPUID", abi.CAP.EXT_CPUID },
+        .{ "guest debug", abi.CAP.SET_GUEST_DEBUG },
+        .{ "in-kernel irqchip", abi.CAP.IRQCHIP },
+        .{ "xsave", abi.CAP.XSAVE },
+        .{ "immediate exit", abi.CAP.IMMEDIATE_EXIT },
+    };
+    try out.writeAll("\ncapabilities:\n");
+    for (caps) |cap| {
+        try out.print("  {s: <20} {s}\n", .{ cap[0], if (sys.checkExtension(cap[1]) != 0) "yes" else "NO" });
+    }
+
+    if (sys.supportedCpuid(gpa, 128)) |entries| {
+        defer gpa.free(entries);
+        try out.print("\nCPUID leaves the guest may see: {d}\n", .{entries.len});
+        for (entries) |e| {
+            if (e.function != 0x8000_0001) continue;
+            try out.print("  long mode:           {s}\n", .{if (e.edx & (1 << 29) != 0) "yes" else "NO"});
+        }
+    } else |e| {
+        try out.print("\ncould not query supported CPUID: {t}\n", .{e});
+    }
+    return 0;
+}
+
+/// Turn the errors that mean "you cannot run a VM here" into something that
+/// says what to do about it.
+fn explainMachineError(err: *Io.Writer, e: anyerror) !void {
+    switch (e) {
+        error.KvmUnavailable => try err.writeAll(
+            \\ladybug: /dev/kvm is not available on this host.
+            \\
+            \\  - Inside a VM, nested virtualisation has to be enabled on the host.
+            \\  - On bare metal, check that kvm_intel or kvm_amd is loaded, and that
+            \\    virtualisation is enabled in the firmware.
+            \\
+        ),
+        error.KvmPermissionDenied => try err.writeAll(
+            \\ladybug: permission denied opening /dev/kvm.
+            \\
+            \\  Add yourself to the kvm group and log back in:
+            \\      sudo usermod -aG kvm "$USER"
+            \\
+        ),
+        error.ApiVersionMismatch => try err.writeAll(
+            "ladybug: this kernel reports a KVM API version ladybug does not speak.\n",
+        ),
+        error.NoUserMemoryCapability => try err.writeAll(
+            "ladybug: this KVM lacks KVM_CAP_USER_MEMORY, which ladybug requires.\n",
+        ),
+        else => try err.print("ladybug: {t}\n", .{e}),
     }
 }
 
-test "command words map to commands" {
-    try std.testing.expectEqual(Command.run, Command.parse("run").?);
-    try std.testing.expectEqual(Command.info, Command.parse("info").?);
-    try std.testing.expectEqual(Command.disas, Command.parse("disas").?);
-    try std.testing.expectEqual(Command.disas, Command.parse("disassemble").?);
-    try std.testing.expectEqual(Command.snapshot, Command.parse("snapshot").?);
-}
+// ---------------------------------------------------------------------------
 
-test "help and version have both long and short spellings" {
-    try std.testing.expectEqual(Command.help, Command.parse("-h").?);
-    try std.testing.expectEqual(Command.help, Command.parse("--help").?);
-    try std.testing.expectEqual(Command.version, Command.parse("-V").?);
-    try std.testing.expectEqual(Command.version, Command.parse("--version").?);
-}
-
-test "unknown words are rejected rather than guessed at" {
-    try std.testing.expect(Command.parse("frobnicate") == null);
-    try std.testing.expect(Command.parse("") == null);
-    try std.testing.expect(Command.parse("RUN") == null);
-}
+const testing = std.testing;
 
 test "the usage text lists every command a user can type" {
     for ([_][]const u8{ "run", "info", "disas", "snapshot" }) |name| {
-        try std.testing.expect(std.mem.indexOf(u8, usage, name) != null);
+        try testing.expect(std.mem.indexOf(u8, usage, name) != null);
+    }
+}
+
+test "the usage text documents the run options the parser accepts" {
+    for ([_][]const u8{ "--memory", "--mode", "--load", "--entry", "--stack", "--pt-base" }) |opt| {
+        try testing.expect(std.mem.indexOf(u8, usage, opt) != null);
     }
 }

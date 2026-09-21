@@ -6,15 +6,27 @@
 
 const std = @import("std");
 
-pub const kvm = struct {
-    pub const abi = @import("kvm/abi.zig");
-};
+pub const kvm = @import("kvm.zig");
+
+pub const mem = @import("mem.zig");
+pub const arch = @import("arch/x86_64.zig");
+pub const loader = @import("loader.zig");
+pub const machine = @import("machine.zig");
+pub const cli = @import("cli.zig");
+
+pub const GuestMemory = mem.GuestMemory;
+pub const CpuMode = arch.CpuMode;
 
 pub const version = "0.1.0-dev";
 
 test {
-    // Referencing the module pulls its `test` blocks into this compilation, so
+    // Referencing each module pulls its `test` blocks into this compilation, so
     // `zig build test` covers the whole library rather than just this file.
-    _ = kvm.abi;
+    _ = kvm;
+    _ = mem;
+    _ = arch;
+    _ = loader;
+    _ = machine;
+    _ = cli;
     std.testing.refAllDecls(@This());
 }

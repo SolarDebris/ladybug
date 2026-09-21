@@ -34,6 +34,18 @@ pub fn build(b: *std.Build) void {
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
+    // The tests that actually boot a guest. They skip themselves where
+    // /dev/kvm is missing, and say so.
+    const guest_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/guest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ladybug", .module = mod }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(guest_tests).step);
+
     // Cross-check the hand-written KVM ABI against the kernel's own headers.
     //
     // This needs libc and linux/kvm.h, which a machine that only consumes

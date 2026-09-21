@@ -1,0 +1,288 @@
+//! Command-line parsing.
+//!
+//! Kept apart from `main.zig` so the parsing is testable without running a
+//! guest -- an option that silently parses to the wrong address is the kind of
+//! bug that wastes an afternoon of reverse engineering.
+
+const std = @import("std");
+const arch = @import("arch/x86_64.zig");
+
+pub const Command = enum {
+    run,
+    info,
+    disas,
+    snapshot,
+    help,
+    version,
+
+    pub fn parse(word: []const u8) ?Command {
+        const table = .{
+            .{ "run", Command.run },
+            .{ "info", Command.info },
+            .{ "disas", Command.disas },
+            .{ "disassemble", Command.disas },
+            .{ "snapshot", Command.snapshot },
+            .{ "help", Command.help },
+            .{ "-h", Command.help },
+            .{ "--help", Command.help },
+            .{ "version", Command.version },
+            .{ "-V", Command.version },
+            .{ "--version", Command.version },
+        };
+        inline for (table) |entry| {
+            if (std.mem.eql(u8, word, entry[0])) return entry[1];
+        }
+        return null;
+    }
+};
+
+pub const ParseError = error{
+    /// An option that takes a value was the last argument.
+    MissingValue,
+    /// Not an option ladybug knows.
+    UnknownOption,
+    /// The value is not a number ladybug can read.
+    BadNumber,
+    /// A size with a suffix that does not fit a usize.
+    SizeTooLarge,
+    /// Not one of real/protected/long.
+    BadCpuMode,
+    /// `run` needs an image to run.
+    MissingImage,
+    /// More than one non-option argument.
+    TooManyImages,
+};
+
+/// Context for an error message: which argument was being handled.
+pub const Diagnostic = struct {
+    arg: []const u8 = "",
+    value: []const u8 = "",
+};
+
+pub const RunOptions = struct {
+    image: []const u8 = "",
+    memory: usize = 64 << 20,
+    mode: arch.CpuMode = .long,
+    load: ?u64 = null,
+    entry: ?u64 = null,
+    stack: ?u64 = null,
+    gdt_addr: u64 = 0x500,
+    pt_base: u64 = 0x9000,
+    identity_map: u64 = 4 << 30,
+    quiet: bool = false,
+    dump_regs: bool = false,
+
+    /// The `BootLayout` these options describe.
+    pub fn layout(self: RunOptions) arch.BootLayout {
+        return .{
+            .gdt_addr = self.gdt_addr,
+            .idt_addr = self.gdt_addr + 0x20,
+            .page_table_base = self.pt_base,
+            .identity_map_size = self.identity_map,
+        };
+    }
+};
+
+/// Parse the arguments after `run`.
+pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptions {
+    var opts = RunOptions{};
+    var have_image = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        diag.arg = arg;
+
+        // A lone "-" or anything not starting with "-" is the image.
+        if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "-")) {
+            if (have_image) return ParseError.TooManyImages;
+            opts.image = arg;
+            have_image = true;
+            continue;
+        }
+
+        if (eq(arg, "-q", "--quiet")) {
+            opts.quiet = true;
+        } else if (eq(arg, "", "--dump-regs")) {
+            opts.dump_regs = true;
+        } else if (eq(arg, "-m", "--memory")) {
+            opts.memory = try parseSize(usize, try next(args, &i, diag));
+        } else if (eq(arg, "", "--mode")) {
+            const word = try next(args, &i, diag);
+            opts.mode = arch.CpuMode.parse(word) orelse return ParseError.BadCpuMode;
+        } else if (eq(arg, "", "--load")) {
+            opts.load = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--entry")) {
+            opts.entry = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--stack")) {
+            opts.stack = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--gdt-addr")) {
+            opts.gdt_addr = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--pt-base")) {
+            opts.pt_base = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--identity-map")) {
+            opts.identity_map = try parseSize(u64, try next(args, &i, diag));
+        } else {
+            return ParseError.UnknownOption;
+        }
+    }
+
+    if (!have_image) return ParseError.MissingImage;
+    return opts;
+}
+
+fn eq(arg: []const u8, short: []const u8, long: []const u8) bool {
+    if (short.len > 0 and std.mem.eql(u8, arg, short)) return true;
+    return long.len > 0 and std.mem.eql(u8, arg, long);
+}
+
+fn next(args: []const []const u8, i: *usize, diag: *Diagnostic) ParseError![]const u8 {
+    if (i.* + 1 >= args.len) return ParseError.MissingValue;
+    i.* += 1;
+    diag.value = args[i.*];
+    return args[i.*];
+}
+
+/// Parse an address or count: decimal, or `0x`/`0b`/`0o` prefixed, with `_`
+/// separators allowed.
+pub fn parseAddr(s: []const u8) ParseError!u64 {
+    if (s.len == 0) return ParseError.BadNumber;
+    return std.fmt.parseInt(u64, s, 0) catch ParseError.BadNumber;
+}
+
+/// Parse a size, optionally suffixed `K`, `M` or `G`.
+pub fn parseSize(comptime T: type, s: []const u8) ParseError!T {
+    if (s.len == 0) return ParseError.BadNumber;
+    const last = s[s.len - 1];
+    const multiplier: u64 = switch (last) {
+        'k', 'K' => 1 << 10,
+        'm', 'M' => 1 << 20,
+        'g', 'G' => 1 << 30,
+        else => 1,
+    };
+    const body = if (multiplier == 1) s else s[0 .. s.len - 1];
+    const n = try parseAddr(body);
+    const total = std.math.mul(u64, n, multiplier) catch return ParseError.SizeTooLarge;
+    return std.math.cast(T, total) orelse ParseError.SizeTooLarge;
+}
+
+/// A human-readable reason for a parse failure.
+pub fn explain(err: ParseError) []const u8 {
+    return switch (err) {
+        ParseError.MissingValue => "option needs a value",
+        ParseError.UnknownOption => "unknown option",
+        ParseError.BadNumber => "not a number",
+        ParseError.SizeTooLarge => "size is too large",
+        ParseError.BadCpuMode => "not a cpu mode (real, protected, long)",
+        ParseError.MissingImage => "no image given",
+        ParseError.TooManyImages => "more than one image given",
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn run(args: []const []const u8) ParseError!RunOptions {
+    var diag = Diagnostic{};
+    return parseRun(args, &diag);
+}
+
+test "command words map to commands" {
+    try testing.expectEqual(Command.run, Command.parse("run").?);
+    try testing.expectEqual(Command.info, Command.parse("info").?);
+    try testing.expectEqual(Command.disas, Command.parse("disassemble").?);
+    try testing.expectEqual(Command.help, Command.parse("--help").?);
+    try testing.expectEqual(Command.version, Command.parse("-V").?);
+    try testing.expectEqual(null, Command.parse("frobnicate"));
+    try testing.expectEqual(null, Command.parse("RUN"));
+}
+
+test "addresses take hex, decimal and separators" {
+    try testing.expectEqual(0x7c00, try parseAddr("0x7c00"));
+    try testing.expectEqual(31744, try parseAddr("31744"));
+    try testing.expectEqual(0xdeadbeef, try parseAddr("0xdead_beef"));
+    try testing.expectError(ParseError.BadNumber, parseAddr("0xzz"));
+    try testing.expectError(ParseError.BadNumber, parseAddr(""));
+}
+
+test "sizes take suffixes" {
+    try testing.expectEqual(1024, try parseSize(usize, "1024"));
+    try testing.expectEqual(64 * 1024, try parseSize(usize, "64K"));
+    try testing.expectEqual(128 << 20, try parseSize(usize, "128M"));
+    try testing.expectEqual(2 << 30, try parseSize(usize, "2g"));
+    try testing.expectEqual(0x1000, try parseSize(usize, "0x1000"));
+}
+
+test "absurd sizes are rejected rather than wrapping" {
+    try testing.expectError(ParseError.SizeTooLarge, parseSize(usize, "0xffffffffffffffffG"));
+    try testing.expectError(ParseError.BadNumber, parseSize(usize, "banana"));
+    try testing.expectError(ParseError.BadNumber, parseSize(usize, ""));
+}
+
+test "a typical run command parses" {
+    const opts = try run(&.{ "-m", "128M", "--mode", "real", "--load", "0x7c00", "boot.bin" });
+    try testing.expectEqual(128 << 20, opts.memory);
+    try testing.expectEqual(arch.CpuMode.real, opts.mode);
+    try testing.expectEqual(0x7c00, opts.load.?);
+    try testing.expectEqualStrings("boot.bin", opts.image);
+}
+
+test "defaults are the documented ones" {
+    const opts = try run(&.{"kernel.bin"});
+    try testing.expectEqual(64 << 20, opts.memory);
+    try testing.expectEqual(arch.CpuMode.long, opts.mode);
+    try testing.expectEqual(null, opts.load);
+    try testing.expectEqual(0x9000, opts.pt_base);
+    try testing.expectEqual(0x500, opts.gdt_addr);
+    try testing.expectEqual(4 << 30, opts.identity_map);
+    try testing.expect(!opts.quiet);
+}
+
+test "the image can come before or after the options" {
+    const before = try run(&.{ "image.bin", "-q" });
+    const after = try run(&.{ "-q", "image.bin" });
+    try testing.expectEqualStrings("image.bin", before.image);
+    try testing.expectEqualStrings("image.bin", after.image);
+    try testing.expect(before.quiet and after.quiet);
+}
+
+test "boot structure addresses can be moved" {
+    const opts = try run(&.{ "--pt-base", "0x200000", "--gdt-addr", "0x800", "--identity-map", "1G", "k.bin" });
+    try testing.expectEqual(0x200000, opts.pt_base);
+    try testing.expectEqual(0x800, opts.gdt_addr);
+    try testing.expectEqual(1 << 30, opts.identity_map);
+
+    const l = opts.layout();
+    try testing.expectEqual(0x200000, l.page_table_base);
+    try testing.expectEqual(0x800, l.gdt_addr);
+    try testing.expectEqual(0x820, l.idt_addr);
+    try testing.expectEqual(1 << 30, l.identity_map_size);
+}
+
+test "bad usage is reported, not guessed at" {
+    try testing.expectError(ParseError.MissingImage, run(&.{"-q"}));
+    try testing.expectError(ParseError.MissingValue, run(&.{ "image.bin", "-m" }));
+    try testing.expectError(ParseError.UnknownOption, run(&.{ "--teleport", "image.bin" }));
+    try testing.expectError(ParseError.BadCpuMode, run(&.{ "--mode", "sideways", "image.bin" }));
+    try testing.expectError(ParseError.TooManyImages, run(&.{ "a.bin", "b.bin" }));
+    try testing.expectError(ParseError.BadNumber, run(&.{ "--load", "nowhere", "image.bin" }));
+}
+
+test "the diagnostic names the argument that failed" {
+    var diag = Diagnostic{};
+    try testing.expectError(ParseError.UnknownOption, parseRun(&.{ "--teleport", "x.bin" }, &diag));
+    try testing.expectEqualStrings("--teleport", diag.arg);
+
+    diag = Diagnostic{};
+    try testing.expectError(ParseError.BadNumber, parseRun(&.{ "--load", "nowhere", "x.bin" }, &diag));
+    try testing.expectEqualStrings("--load", diag.arg);
+    try testing.expectEqualStrings("nowhere", diag.value);
+}
+
+test "every parse error has an explanation" {
+    inline for (@typeInfo(ParseError).error_set.?) |e| {
+        const err = @field(ParseError, e.name);
+        try testing.expect(explain(err).len > 0);
+    }
+}
