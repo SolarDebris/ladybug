@@ -14,7 +14,8 @@ an OS.
 
 ## 1. Where things stand
 
-**M1 and M2 are done.** ladybug boots a guest and shows you what it touches.
+**M1, M2 and M3 are done.** ladybug boots a guest, shows you what it touches,
+and lets you stop it where you want.
 
 | Module | State |
 |---|---|
@@ -22,21 +23,23 @@ an OS.
 | `kvm/ioctl.zig` | errno mapped to a typed error set |
 | `kvm/system.zig`, `vm.zig`, `vcpu.zig` | the three file descriptors |
 | `mem.zig` | guest RAM, split around the MMIO hole |
-| `arch/x86_64.zig` | real/protected/long mode, GDT, identity map |
+| `arch/x86_64.zig` | real/protected/long mode, GDT, identity map, DR7 |
 | `loader.zig` | flat images, ELF32/ELF64 at physical addresses |
 | `devices.zig` | port I/O and MMIO buses |
 | `devices/serial.zig` | 16550A at 0x3f8 |
 | `devices/debug.zig` | exit port, debug console, control port |
-| `machine.zig` | exit loop: `hlt`, triple fault, failed entry, PIO, MMIO |
+| `machine.zig` | exit loop, breakpoints, watchpoints, stepping, tracing |
 | `cli.zig`, `main.zig` | `run` and `info` |
 | `examples/` | three freestanding guests |
 
-`zig build test` runs 137 tests: 118 pass, and 19 in `tests/guest.zig` skip
-because this container has no `/dev/kvm`. Those nineteen are the ones that
-prove anything about KVM, so **M1 and M2 are verified by construction, not by
+`zig build test` runs 163 tests: 133 pass, and 30 in `tests/guest.zig` skip
+because this container has no `/dev/kvm`. Those thirty are the ones that prove
+anything about KVM, so **everything so far is verified by construction, not by
 execution** -- see §7.
 
-`disas` and `snapshot` are still stubs.
+`disas` and `snapshot` are still stubs, and there is no interactive debugger
+yet: a breakpoint stops the guest and prints its state, but resuming from one
+by hand waits for M4.
 
 ## 2. Why Zig, concretely
 
@@ -147,7 +150,10 @@ a run on a KVM host.
   addresses, widths and direction.
 - `--mode real` runs `boot16.bin` from `0x7c00`.
 
-### M3 — Debugging
+### M3 — Debugging ✅
+
+Built; the acceptance criteria below are covered by `tests/guest.zig`,
+pending a run on a KVM host.
 
 - Single-step and instruction tracing, with the disassembler width re-derived
   from CR0/EFER/CS each step so a mode switch stays readable.
@@ -242,6 +248,18 @@ documentation, and they should not have to be rediscovered.
 - **A closed tagged union beats an interface for devices.** The set is ours and
   small; dispatch becomes a switch, and no one has to answer who owns the
   device object or keeps the vtable alive.
+- **A device exit does not retire an instruction.** KVM has already stepped RIP
+  past the `out` and comes back only for the data, so a tracer that prints a
+  line per loop iteration prints the *next* instruction twice around every port
+  access. Gate trace output on an instruction actually having retired -- a #DB
+  -- not on going round the loop.
+- **Check the hardware's watchpoint rules where the argument can be named.**
+  Alignment and length are enforced in `encodeDebugRegs` because that is the
+  real invariant, but doing it *only* there means the user sees a bare error
+  long after the argument that caused it scrolled away.
+- **Leave RIP out of a register delta.** It changes on every instruction, so
+  including it makes every trace line look like a change and buries the ones
+  that matter.
 
 ---
 

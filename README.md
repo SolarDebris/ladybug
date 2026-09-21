@@ -10,28 +10,29 @@ than being interpreted. No BIOS, no firmware, no device tree — ladybug puts th
 vCPU straight into the mode you asked for, drops your image in memory, and
 starts executing at the first byte.
 
-## Status: it boots a guest and shows you what it touches
+## Status: it boots a guest, and you can debug it
 
-The rewrite from Rust to Zig is through **M2**. ladybug opens `/dev/kvm`, builds
-a VM, puts the CPU in real, protected or long mode, loads a flat or ELF image,
-runs it, and answers everything it touches that is not RAM.
+The rewrite from Rust to Zig is through **M3**.
 
 ```
-ladybug run blob.bin                  # 64-bit, loaded at 1 MiB
-ladybug run --mode real boot.bin      # 16-bit, loaded at 0x7c00
-ladybug run kernel.elf                # ELF, at its physical addresses
+ladybug run blob.bin                        # 64-bit, loaded at 1 MiB
+ladybug run --mode real boot.bin            # 16-bit, loaded at 0x7c00
+ladybug run kernel.elf                      # ELF, at its physical addresses
 ladybug run fw.bin --mmio 0xfebf0000:0x1000:ram:nic --mmio-trace
-ladybug info                          # what this host's KVM can do
+ladybug run blob.bin --trace-regs --max-steps 200
+ladybug run blob.bin -b 0x100007 -w 0x200000:w:4
+ladybug info                                # what this host's KVM can do
 ```
 
 Working: all three CPU modes, flat and ELF images, a 16550A serial port, a
 debug console, an exit port, MMIO regions with per-region policies, port I/O
-and MMIO tracing, and a count of every port the guest touched that nothing was
-listening to.
+and MMIO tracing, instruction tracing with register deltas, software
+breakpoints, hardware watchpoints, and single-stepping.
 
-Next: instruction tracing, breakpoints and watchpoints (M3), then snapshots and
-the debugger (M4). An exit ladybug does not handle yet is reported as such
-rather than ignored.
+A breakpoint stops the guest and prints its state. Resuming from one
+interactively needs the debugger, which is M4; snapshots come with it, and
+disassembly in M5 — until then a trace line shows the bytes at RIP rather than
+one instruction's worth.
 
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
@@ -110,6 +111,10 @@ A freestanding guest needs no driver to be useful here:
 | `0xe9` | Debug console: one byte in, one byte out. The cheapest `printf` there is. |
 | `0xf4` | Write a byte to stop the machine with that status. |
 | `0xf0` | Control port: 1 trace on, 2 off, 3 dump registers, 4 break in. Reads back `LBUG`. |
+
+Writing 1 to the control port is how you skip past setup you do not care
+about: run at full speed until the guest reaches the interesting part, then
+trace only from there.
 
 Anything else reads as `0xff`, the way an unpopulated ISA bus does, and is
 counted and reported. MMIO is declared with `--mmio`; undeclared MMIO reads as
