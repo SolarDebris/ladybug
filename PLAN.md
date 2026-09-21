@@ -187,18 +187,92 @@ the disassembler and so waits for M5.
 - A snapshot round-trips through a file and through `ladybug snapshot`.
 - Breakpoints survive a restore (the snapshot's memory has no `int3` in it).
 
-### M5 — Disassembly
+### M5 — The IR core
 
-Deliberately last, because **nothing else depends on it**. Breakpoints use
-`int3` and stepping uses KVM, so no part of the core needs instruction
-lengths — disassembly is purely how output is presented. See §6 for the
-decision that has to be made first.
+A TCG-style intermediate representation: guest code gets *lifted* into it
+rather than only being watched.
 
-### M6 — Past parity
+This is a change of direction, and worth being explicit about why. KVM runs the
+guest on the real CPU, which is fast but nearly opaque: you see the exits and
+nothing between them. You cannot ask what value an instruction computed, taint
+a byte and watch it spread, or rewrite a basic block before it runs. An IR
+gives you all of that, at the cost of executing in software.
 
-Where the Rust version stopped: multiple vCPUs; a usable interrupt path on the
-in-kernel irqchip; ELF symbols in traces; a gdb remote stub so IDA/Ghidra/Binary
-Ninja can drive the guest; scripting.
+The two are complementary, not a replacement. KVM stays the way to get a guest
+*to* an interesting state quickly; the IR is how you study what happens there.
+A snapshot is the natural handover point between them.
+
+Modelled on QEMU's TCG, closely enough that anyone who knows `-d op` output can
+read ladybug's:
+
+- `ir/op.zig` — the opcode set, operand model and a per-opcode validator.
+  RISC-like and typed `i32`/`i64`, with narrower widths handled by explicit
+  extension and bitfield ops the way TCG does it.
+- `ir/block.zig` — temporaries (globals bound to guest CPU state, block-scoped
+  temps, constants), labels, translation blocks, and the builder that emits
+  into them.
+- `ir/print.zig` — a textual dump in TCG's shape. Not a nicety: being able to
+  read the IR is how every bug in the lifter gets found.
+
+**Acceptance**
+
+- A block built by hand round-trips to text that reads like TCG output.
+- The validator rejects every malformed operand shape it is shown.
+- Guest memory access is a distinct op from CPU-state access, so that every
+  guest load and store is a single place to hook.
+
+### M6 — The IR interpreter
+
+Execute the IR directly, TCI-style. No host JIT: the reverse-engineering value
+is in instrumentation, not in speed, and a code generator is a project of its
+own that would not make ladybug better at its job.
+
+**Acceptance**
+
+- A hand-built block computing arithmetic leaves the right values in its
+  globals.
+- Branches, labels and conditional moves do what the IR says.
+- Guest loads and stores go through `GuestMemory` and respect its bounds.
+
+### M7 — The x86 frontend
+
+Decode x86 and lift it to the IR. The decoder settles the question §6 used to
+ask: a native Zig decoder for the dependency-free default, with capstone
+linkable behind `-Dcapstone` for full fidelity on awkward binaries, and the
+native decoder differentially tested against capstone in the test suite the way
+`abi_verify.zig` is tested against `linux/kvm.h`.
+
+This is also what finally fills in `ladybug disas`, and lets a trace line show
+one instruction rather than the bytes at RIP.
+
+**Acceptance**
+
+- The three `examples/` guests lift to IR that reads correctly.
+- The native decoder agrees with capstone on instruction length and mnemonic
+  across a corpus, or says it cannot decode rather than guessing.
+- Interpreting the lifted IR of a small guest gives the same registers as
+  running it under KVM.
+
+### M8 — IR optimisation
+
+Constant folding, dead code elimination and liveness, as TCG does. Worth having
+less for speed than because a folded, pruned block is dramatically easier to
+read when you are trying to understand what code does.
+
+**Acceptance**
+
+- Folding turns a chain of constant arithmetic into one `movi`.
+- Dead code elimination removes temps nothing reads, and never removes a store
+  or a guest access.
+- An optimised block computes what the unoptimised one computed, checked by
+  running both under the interpreter.
+
+### M9 — Past parity
+
+Multiple vCPUs; a usable interrupt path on the in-kernel irqchip; ELF symbols
+in traces; a gdb remote stub so IDA/Ghidra/Binary Ninja can drive the guest;
+scripting. Plus what the IR unlocks that KVM alone cannot: taint tracking,
+coverage for a fuzzer, and block-level rewriting.
 
 ---
 
@@ -280,30 +354,31 @@ documentation, and they should not have to be rediscovered.
 
 ## 6. Open decisions
 
-**Disassembly (blocks M5, nothing earlier).** The Rust version got this free
-from the capstone crate. Options:
+**Disassembly — settled.** A native Zig decoder is the default so that a build
+needs nothing installed and cross-compiles, with capstone linkable behind
+`-Dcapstone` for full fidelity. The native decoder is differentially tested
+against capstone, the same pattern `abi_verify.zig` uses against the kernel
+headers. Vendoring capstone as a Zig package was the original preference and is
+not viable here: the egress policy blocks the tarball.
 
-| Option | For | Against |
-|---|---|---|
-| Link system capstone | trivial to wire | external dep; breaks `zig build` and cross-compiles where it is missing |
-| Vendor capstone, build the C in `build.zig` | hermetic, cross-compiles, the idiomatic Zig answer | build glue to write and maintain; large C dependency |
-| Write an x86-64 decoder in Zig | no dependencies, exactly the subset we need | x86 is enormous; easy to get subtly wrong |
+**How far the IR goes.** The interpreter is the only backend planned. A host
+code generator would make ladybug faster at emulation and no better at
+reverse engineering, and it is a large, ongoing commitment. Revisit only if
+emulation speed becomes the thing standing in the way.
 
-Leaning towards vendoring, with output degrading to a hexdump when it is
-disabled — so `--trace` is still useful in a build without it. Worth deciding
-before M5 starts, not now.
+**Where KVM and the IR meet.** Assumed: a snapshot. Run under KVM to reach an
+interesting state, snapshot, then lift and interpret from there. That keeps the
+two halves independent, but it does mean the IR needs to read guest state from
+a snapshot as well as from a live machine.
 
-**Zig version.** Everything here targets 0.16.0 and will not compile on 0.15 or
-earlier — the `main()` signature alone differs. If your local Zig is older,
-that needs settling before M1, since it changes essentially every file. The
-toolchain is also installable with `pip install ziglang` if that is easier than
-a system package.
+**Zig version.** Everything targets 0.16.0 and will not compile on 0.15 or
+earlier. If your local Zig is older, that needs settling, since it changes
+essentially every file. The toolchain is installable with `pip install ziglang`
+if that is easier than a system package.
 
-**Multi-vCPU threading model.** Not needed before M6, but it shapes whether
+**Multi-vCPU threading model.** Not needed before M9, but it shapes whether
 device state goes behind a mutex now or later. Current assumption: single vCPU,
-single thread, no locking, revisit at M6.
-
----
+single thread, no locking.
 
 ## 7. Risks
 
