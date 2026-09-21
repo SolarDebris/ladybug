@@ -35,8 +35,8 @@ test "kvm_userspace_memory_region" {
 
 test "kvm_regs" {
     try expectLayout(abi.kvm_regs, c.struct_kvm_regs, &.{
-        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp",
-        "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
+        "rax", "rbx",    "rcx", "rdx", "rsi", "rdi", "rsp", "rbp",
+        "r8",  "r9",     "r10", "r11", "r12", "r13", "r14", "r15",
         "rip", "rflags",
     });
 }
@@ -51,9 +51,9 @@ test "kvm_segment and kvm_dtable" {
 
 test "kvm_sregs" {
     try expectLayout(abi.kvm_sregs, c.struct_kvm_sregs, &.{
-        "cs",  "ds",  "es",  "fs",  "gs",   "ss",   "tr",        "ldt",
-        "gdt", "idt", "cr0", "cr2", "cr3",  "cr4",  "cr8",       "efer",
-        "apic_base",  "interrupt_bitmap",
+        "cs",        "ds",               "es",  "fs",  "gs",  "ss",  "tr",  "ldt",
+        "gdt",       "idt",              "cr0", "cr2", "cr3", "cr4", "cr8", "efer",
+        "apic_base", "interrupt_bitmap",
     });
 }
 
