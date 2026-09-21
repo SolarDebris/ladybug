@@ -14,8 +14,8 @@ an OS.
 
 ## 1. Where things stand
 
-**M1, M2 and M3 are done.** ladybug boots a guest, shows you what it touches,
-and lets you stop it where you want.
+**M1 through M4 are done.** ladybug boots a guest, shows you what it touches,
+lets you stop it where you want, and rewinds it.
 
 | Module | State |
 |---|---|
@@ -29,17 +29,18 @@ and lets you stop it where you want.
 | `devices/serial.zig` | 16550A at 0x3f8 |
 | `devices/debug.zig` | exit port, debug console, control port |
 | `machine.zig` | exit loop, breakpoints, watchpoints, stepping, tracing |
-| `cli.zig`, `main.zig` | `run` and `info` |
+| `snapshot.zig` | whole-machine save and restore |
+| `debugger.zig` | the interactive REPL |
+| `dump.zig` | hexdumps |
+| `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
 | `examples/` | three freestanding guests |
 
-`zig build test` runs 163 tests: 133 pass, and 30 in `tests/guest.zig` skip
-because this container has no `/dev/kvm`. Those thirty are the ones that prove
-anything about KVM, so **everything so far is verified by construction, not by
-execution** -- see §7.
+`zig build test` runs 197 tests: 161 pass, and 36 in `tests/guest.zig` skip
+because this container has no `/dev/kvm`. Those thirty-six are the ones that
+prove anything about KVM, so **everything so far is verified by construction,
+not by execution** -- see §7.
 
-`disas` and `snapshot` are still stubs, and there is no interactive debugger
-yet: a breakpoint stops the guest and prints its state, but resuming from one
-by hand waits for M4.
+Only `disas` is still a stub, and it is the whole of M5.
 
 ## 2. Why Zig, concretely
 
@@ -169,7 +170,11 @@ pending a run on a KVM host.
 - Single-stepping three instructions leaves `rip` and registers exactly where
   stepping each one individually would.
 
-### M4 — Snapshots and the REPL
+### M4 — Snapshots and the REPL ✅
+
+Built; the acceptance criteria below are covered by `tests/guest.zig`,
+pending a run on a KVM host. The REPL ships without `disas`, which needs
+the disassembler and so waits for M5.
 
 - `snapshot.zig` — registers plus all of RAM, written field by field so a file
   survives kernels whose `kvm_sregs` differs.
@@ -260,6 +265,16 @@ documentation, and they should not have to be rediscovered.
 - **Leave RIP out of a register delta.** It changes on every instruction, so
   including it makes every trace line look like a change and buries the ones
   that matter.
+- **A snapshot must not capture the debugger's own `int3` bytes.** Lift the
+  breakpoints before the capture and re-plant them after, and re-plant again
+  after a restore -- the file holds the guest's code, so a restore leaves every
+  breakpoint lifted whatever the bookkeeping believes.
+- **Do not hand out slices into a scratch buffer** from a command parser. The
+  repeat-on-blank-line feature holds a command long past the line it was parsed
+  from, so arguments have to be owned by value.
+- **`Io.Reader.takeDelimiter` peeks rather than consumes.** On `StreamTooLong`
+  the oversized line is still in the buffer, so a REPL that just reports the
+  error and loops will spin on it forever. Discard through the delimiter.
 
 ---
 
