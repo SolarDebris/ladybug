@@ -14,7 +14,7 @@ an OS.
 
 ## 1. Where things stand
 
-**M1 is done.** ladybug boots a guest.
+**M1 and M2 are done.** ladybug boots a guest and shows you what it touches.
 
 | Module | State |
 |---|---|
@@ -23,15 +23,18 @@ an OS.
 | `kvm/system.zig`, `vm.zig`, `vcpu.zig` | the three file descriptors |
 | `mem.zig` | guest RAM, split around the MMIO hole |
 | `arch/x86_64.zig` | real/protected/long mode, GDT, identity map |
-| `loader.zig` | flat images (ELF in M2) |
-| `machine.zig` | exit loop: `hlt`, triple fault, failed entry |
+| `loader.zig` | flat images, ELF32/ELF64 at physical addresses |
+| `devices.zig` | port I/O and MMIO buses |
+| `devices/serial.zig` | 16550A at 0x3f8 |
+| `devices/debug.zig` | exit port, debug console, control port |
+| `machine.zig` | exit loop: `hlt`, triple fault, failed entry, PIO, MMIO |
 | `cli.zig`, `main.zig` | `run` and `info` |
-| `examples/` | three freestanding guests, carried over from the Rust tree |
+| `examples/` | three freestanding guests |
 
-`zig build test` runs 83 tests: 74 pass, and 9 in `tests/guest.zig` skip
-because this container has no `/dev/kvm`. Those nine are the ones that prove
-anything about KVM, so **M1 is verified by construction, not by execution** --
-see §7.
+`zig build test` runs 137 tests: 118 pass, and 19 in `tests/guest.zig` skip
+because this container has no `/dev/kvm`. Those nineteen are the ones that
+prove anything about KVM, so **M1 and M2 are verified by construction, not by
+execution** -- see §7.
 
 `disas` and `snapshot` are still stubs.
 
@@ -120,10 +123,11 @@ below are covered by `tests/guest.zig`, pending a run on a KVM host.
 - Page-table construction and GDT encoding are unit-tested without `/dev/kvm`.
 - `tests/guest.zig` boots a guest for real, and *says* when it skips.
 
-### M2 — Make it observable
+### M2 — Make it observable ✅
 
-This is the stage that makes it a reverse-engineering tool rather than a
-minimal VMM.
+The stage that makes it a reverse-engineering tool rather than a minimal VMM.
+Built; the acceptance criteria below are covered by `tests/guest.zig`, pending
+a run on a KVM host.
 
 - `devices/bus.zig` — port I/O and MMIO dispatch; unclaimed ports read `0xff`
   and are counted, undeclared MMIO reads zero and is logged.
@@ -228,6 +232,16 @@ documentation, and they should not have to be rediscovered.
 - **Zig will not let a local shadow a method name**, which is a real nuisance
   for `regs`/`sregs`. Naming the accessors `getRegs`/`getSregs` to match the
   vCPU wrappers reads better than renaming every local anyway.
+- **Flush device output before printing a stop summary.** The guest writes to
+  a buffered stdout and ladybug to stderr; without a flush the guest's last
+  line lands *after* "guest halted", which reads as though it never ran.
+- **`objcopy -O binary` bases the output at the lowest allocated section**, not
+  at the lowest program header. For the examples that is `.text` at 1 MiB, so
+  the flat images and ladybug's default load addresses agree -- but it is worth
+  checking rather than assuming when a link script grows a section.
+- **A closed tagged union beats an interface for devices.** The set is ours and
+  small; dispatch becomes a switch, and no one has to answer who owns the
+  device object or keeps the vtable alive.
 
 ---
 

@@ -10,22 +10,28 @@ than being interpreted. No BIOS, no firmware, no device tree — ladybug puts th
 vCPU straight into the mode you asked for, drops your image in memory, and
 starts executing at the first byte.
 
-## Status: it boots a guest
+## Status: it boots a guest and shows you what it touches
 
-The rewrite from Rust to Zig is at **M1** — ladybug opens `/dev/kvm`, builds a
-VM, puts the CPU in real, protected or long mode, loads a flat image and runs
-it until it stops.
+The rewrite from Rust to Zig is through **M2**. ladybug opens `/dev/kvm`, builds
+a VM, puts the CPU in real, protected or long mode, loads a flat or ELF image,
+runs it, and answers everything it touches that is not RAM.
 
 ```
 ladybug run blob.bin                  # 64-bit, loaded at 1 MiB
 ladybug run --mode real boot.bin      # 16-bit, loaded at 0x7c00
+ladybug run kernel.elf                # ELF, at its physical addresses
+ladybug run fw.bin --mmio 0xfebf0000:0x1000:ram:nic --mmio-trace
 ladybug info                          # what this host's KVM can do
 ```
 
-A guest that executes `hlt` stops cleanly; one that faults with no IDT comes
-back as a triple fault with its register file printed. Port I/O, MMIO, the
-serial console, breakpoints, tracing and snapshots are the next milestones —
-an exit ladybug does not handle yet is reported as such rather than ignored.
+Working: all three CPU modes, flat and ELF images, a 16550A serial port, a
+debug console, an exit port, MMIO regions with per-region policies, port I/O
+and MMIO tracing, and a count of every port the guest touched that nothing was
+listening to.
+
+Next: instruction tracing, breakpoints and watchpoints (M3), then snapshots and
+the debugger (M4). An exit ladybug does not handle yet is reported as such
+rather than ignored.
 
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
@@ -94,6 +100,22 @@ Request numbers come from `std.os.linux.IOCTL.IOR`/`IOW`/`IOWR`, which fold
 `@sizeOf` of the payload type in at comptime — so an ioctl number cannot drift
 from its struct the way a hand-encoded size can.
 
+## Talking to ladybug from inside a guest
+
+A freestanding guest needs no driver to be useful here:
+
+| Port | Effect |
+|---|---|
+| `0x3f8` | 16550A serial. Guest output goes to ladybug's stdout. |
+| `0xe9` | Debug console: one byte in, one byte out. The cheapest `printf` there is. |
+| `0xf4` | Write a byte to stop the machine with that status. |
+| `0xf0` | Control port: 1 trace on, 2 off, 3 dump registers, 4 break in. Reads back `LBUG`. |
+
+Anything else reads as `0xff`, the way an unpopulated ISA bus does, and is
+counted and reported. MMIO is declared with `--mmio`; undeclared MMIO reads as
+zero and is still logged, because all-ones at a device address tends to be
+taken for a pointer and sends the guest somewhere confusing.
+
 ## Examples
 
 `examples/` holds three freestanding guests, kept from the Rust tree because
@@ -118,7 +140,10 @@ src/root.zig             library root -- the binary is a thin shell over this
 src/machine.zig          memory + vCPU + the exit loop
 src/mem.zig              guest physical memory
 src/arch/x86_64.zig      CPU modes, GDT, page tables
-src/loader.zig           getting images into the guest
+src/loader.zig           flat and ELF images
+src/devices.zig          port I/O and MMIO buses
+src/devices/serial.zig   16550A UART
+src/devices/debug.zig    exit port, debug console, control port
 src/kvm.zig              the KVM layer
 src/kvm/abi.zig          ABI: structs, ioctl numbers, exit reasons
 src/kvm/abi_verify.zig   cross-check against linux/kvm.h
