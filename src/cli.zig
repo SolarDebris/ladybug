@@ -51,6 +51,40 @@ pub const ParseError = error{
     MissingImage,
     /// More than one non-option argument.
     TooManyImages,
+    /// An `--mmio` spec that is not BASE:LEN[:POLICY[:NAME]].
+    BadMmioSpec,
+    /// An `--mmio` policy word ladybug does not know.
+    BadMmioPolicy,
+    /// A zero-length MMIO region.
+    EmptyMmioRegion,
+    /// A `ram` MMIO region larger than ladybug will allocate.
+    MmioRegionTooLarge,
+    /// More `--mmio` regions than ladybug tracks from the command line.
+    TooManyMmioRegions,
+};
+
+/// The most `--mmio` regions a single command line may declare. Well past any
+/// realistic use, and it keeps argument parsing allocation-free.
+pub const MAX_MMIO_REGIONS: usize = 16;
+
+/// A `ram` region is really allocated, so a typo in the length must not ask
+/// for the whole address space.
+pub const MAX_MMIO_RAM_BYTES: u64 = 64 << 20;
+
+/// An MMIO region as written on the command line. The backing store for a
+/// `ram` region is allocated by the caller, which keeps this parser free of
+/// ownership questions.
+pub const MmioSpec = struct {
+    base: u64,
+    len: u64,
+    policy: Policy,
+    name: []const u8,
+
+    pub const Policy = union(enum) {
+        zero,
+        fixed: u64,
+        ram,
+    };
 };
 
 /// Context for an error message: which argument was being handled.
@@ -69,8 +103,20 @@ pub const RunOptions = struct {
     gdt_addr: u64 = 0x500,
     pt_base: u64 = 0x9000,
     identity_map: u64 = 4 << 30,
+    max_exits: u64 = 0,
+    no_serial: bool = false,
+    pio_trace: bool = false,
+    mmio_trace: bool = false,
     quiet: bool = false,
     dump_regs: bool = false,
+
+    mmio_buf: [MAX_MMIO_REGIONS]MmioSpec = undefined,
+    mmio_len: usize = 0,
+
+    /// The MMIO regions this command line declared.
+    pub fn mmio(self: *const RunOptions) []const MmioSpec {
+        return self.mmio_buf[0..self.mmio_len];
+    }
 
     /// The `BootLayout` these options describe.
     pub fn layout(self: RunOptions) arch.BootLayout {
@@ -105,6 +151,18 @@ pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptio
             opts.quiet = true;
         } else if (eq(arg, "", "--dump-regs")) {
             opts.dump_regs = true;
+        } else if (eq(arg, "", "--no-serial")) {
+            opts.no_serial = true;
+        } else if (eq(arg, "", "--pio-trace")) {
+            opts.pio_trace = true;
+        } else if (eq(arg, "", "--mmio-trace")) {
+            opts.mmio_trace = true;
+        } else if (eq(arg, "", "--max-exits")) {
+            opts.max_exits = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--mmio")) {
+            if (opts.mmio_len >= MAX_MMIO_REGIONS) return ParseError.TooManyMmioRegions;
+            opts.mmio_buf[opts.mmio_len] = try parseMmio(try next(args, &i, diag));
+            opts.mmio_len += 1;
         } else if (eq(arg, "-m", "--memory")) {
             opts.memory = try parseSize(usize, try next(args, &i, diag));
         } else if (eq(arg, "", "--mode")) {
@@ -166,6 +224,36 @@ pub fn parseSize(comptime T: type, s: []const u8) ParseError!T {
     return std.math.cast(T, total) orelse ParseError.SizeTooLarge;
 }
 
+/// Parse `BASE:LEN[:zero|ram|fixed=VALUE[:NAME]]`.
+pub fn parseMmio(spec: []const u8) ParseError!MmioSpec {
+    var it = std.mem.splitScalar(u8, spec, ':');
+    const base_word = it.next() orelse return ParseError.BadMmioSpec;
+    const len_word = it.next() orelse return ParseError.BadMmioSpec;
+
+    const base = try parseAddr(base_word);
+    const len = try parseSize(u64, len_word);
+    if (len == 0) return ParseError.EmptyMmioRegion;
+
+    const policy_word = it.next() orelse "";
+    const policy: MmioSpec.Policy = if (policy_word.len == 0 or std.mem.eql(u8, policy_word, "zero"))
+        .zero
+    else if (std.mem.eql(u8, policy_word, "ram")) blk: {
+        if (len > MAX_MMIO_RAM_BYTES) return ParseError.MmioRegionTooLarge;
+        break :blk .ram;
+    } else if (std.mem.startsWith(u8, policy_word, "fixed="))
+        .{ .fixed = try parseAddr(policy_word["fixed=".len..]) }
+    else
+        return ParseError.BadMmioPolicy;
+
+    const name = it.next() orelse "";
+    return .{
+        .base = base,
+        .len = len,
+        .policy = policy,
+        .name = if (name.len > 0) name else "mmio",
+    };
+}
+
 /// A human-readable reason for a parse failure.
 pub fn explain(err: ParseError) []const u8 {
     return switch (err) {
@@ -176,6 +264,11 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.BadCpuMode => "not a cpu mode (real, protected, long)",
         ParseError.MissingImage => "no image given",
         ParseError.TooManyImages => "more than one image given",
+        ParseError.BadMmioSpec => "expected BASE:LEN[:POLICY[:NAME]]",
+        ParseError.BadMmioPolicy => "unknown MMIO policy (zero, ram, fixed=VALUE)",
+        ParseError.EmptyMmioRegion => "an MMIO region cannot be zero bytes",
+        ParseError.MmioRegionTooLarge => "a ram MMIO region is backed by host memory and is capped",
+        ParseError.TooManyMmioRegions => "too many --mmio regions",
     };
 }
 
@@ -228,6 +321,56 @@ test "a typical run command parses" {
     try testing.expectEqualStrings("boot.bin", opts.image);
 }
 
+test "mmio regions default to reading zero" {
+    const r = try parseMmio("0xfee00000:4K");
+    try testing.expectEqual(0xfee0_0000, r.base);
+    try testing.expectEqual(4096, r.len);
+    try testing.expectEqualStrings("mmio", r.name);
+    try testing.expectEqual(MmioSpec.Policy.zero, r.policy);
+}
+
+test "mmio policies parse" {
+    const ram = try parseMmio("0x1000:0x100:ram:nic");
+    try testing.expectEqualStrings("nic", ram.name);
+    try testing.expectEqual(MmioSpec.Policy.ram, ram.policy);
+
+    const fixed = try parseMmio("0x1000:8:fixed=0xff");
+    try testing.expectEqual(0xff, fixed.policy.fixed);
+
+    // An explicit empty policy field still means zero.
+    const zero = try parseMmio("0x1000:8::named");
+    try testing.expectEqual(MmioSpec.Policy.zero, zero.policy);
+    try testing.expectEqualStrings("named", zero.name);
+}
+
+test "bad mmio specs are rejected" {
+    try testing.expectError(ParseError.BadMmioSpec, parseMmio("0x1000"));
+    try testing.expectError(ParseError.EmptyMmioRegion, parseMmio("0x1000:0"));
+    try testing.expectError(ParseError.BadMmioPolicy, parseMmio("0x1000:8:teleport"));
+    // A ram region is really allocated, so it stays capped.
+    try testing.expectError(ParseError.MmioRegionTooLarge, parseMmio("0x1000:4G:ram"));
+    try testing.expectError(ParseError.BadNumber, parseMmio("nowhere:8"));
+}
+
+test "mmio regions accumulate on the command line" {
+    const opts = try run(&.{
+        "--mmio",    "0x1000:0x100:ram:nic",
+        "--mmio",    "0xfee00000:4K",
+        "image.bin",
+    });
+    try testing.expectEqual(2, opts.mmio().len);
+    try testing.expectEqualStrings("nic", opts.mmio()[0].name);
+    try testing.expectEqual(0xfee0_0000, opts.mmio()[1].base);
+}
+
+test "device and trace switches parse" {
+    const opts = try run(&.{ "--no-serial", "--pio-trace", "--mmio-trace", "--max-exits", "500", "i.bin" });
+    try testing.expect(opts.no_serial);
+    try testing.expect(opts.pio_trace);
+    try testing.expect(opts.mmio_trace);
+    try testing.expectEqual(500, opts.max_exits);
+}
+
 test "defaults are the documented ones" {
     const opts = try run(&.{"kernel.bin"});
     try testing.expectEqual(64 << 20, opts.memory);
@@ -236,7 +379,10 @@ test "defaults are the documented ones" {
     try testing.expectEqual(0x9000, opts.pt_base);
     try testing.expectEqual(0x500, opts.gdt_addr);
     try testing.expectEqual(4 << 30, opts.identity_map);
+    try testing.expectEqual(0, opts.max_exits);
+    try testing.expectEqual(0, opts.mmio().len);
     try testing.expect(!opts.quiet);
+    try testing.expect(!opts.no_serial);
 }
 
 test "the image can come before or after the options" {

@@ -15,6 +15,7 @@ const ladybug = @import("ladybug");
 
 const machine = ladybug.machine;
 const loader = ladybug.loader;
+const devices = ladybug.devices;
 const Machine = machine.Machine;
 const StopReason = machine.StopReason;
 const testing = std.testing;
@@ -188,4 +189,277 @@ test "the identity map really maps device addresses, not just RAM" {
             return error.TestUnexpectedResult;
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// M2: devices
+// ---------------------------------------------------------------------------
+
+/// A machine whose guest output and traces land in caller-owned buffers.
+const Captured = struct {
+    out: std.Io.Writer,
+    trace: std.Io.Writer,
+
+    fn init(out_buf: []u8, trace_buf: []u8) Captured {
+        return .{
+            .out = std.Io.Writer.fixed(out_buf),
+            .trace = std.Io.Writer.fixed(trace_buf),
+        };
+    }
+};
+
+test "a guest can print to the serial port" {
+    var out_buf: [256]u8 = undefined;
+    var trace_buf: [256]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // mov dx, 0x3f8 ; mov al,'L' ; out dx,al ; mov al,'B' ; out dx,al ; hlt
+    const code = [_]u8{
+        0x66, 0xba, 0xf8, 0x03,
+        0xb0, 'L',  0xee, 0xb0,
+        'B',  0xee, 0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+    m.flushDevices();
+    try testing.expectEqualStrings("LB", cap.out.buffered());
+    try testing.expectEqual(2, m.stats.pio_exits);
+}
+
+test "a guest can print to the debug console" {
+    var out_buf: [256]u8 = undefined;
+    var trace_buf: [256]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // mov dx, 0xe9 ; mov al,'h' ; out dx,al ; mov al,'i' ; out dx,al ; hlt
+    const code = [_]u8{
+        0x66, 0xba, 0xe9, 0x00,
+        0xb0, 'h',  0xee, 0xb0,
+        'i',  0xee, 0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+    try testing.expectEqualStrings("hi", cap.out.buffered());
+}
+
+test "writing the debug exit port stops the machine with a status" {
+    // mov dx, 0xf4 ; mov al, 7 ; out dx, al ; hlt
+    const code = [_]u8{ 0x66, 0xba, 0xf4, 0x00, 0xb0, 0x07, 0xee, 0xf4 };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+
+    try testing.expectEqual(StopReason{ .shutdown = 7 }, try g[0].run());
+    try testing.expectEqual(1, g[0].stats.pio_exits);
+    // The hlt after it never ran.
+}
+
+test "the control port can dump registers from inside the guest" {
+    var out_buf: [256]u8 = undefined;
+    var trace_buf: [2048]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .long,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // mov rax, 0x1234 ; mov dx, 0xf0 ; mov al, 3 ; out dx, al ; hlt
+    const code = [_]u8{
+        0x48, 0xc7, 0xc0, 0x34, 0x12, 0x00, 0x00,
+        0x66, 0xba, 0xf0, 0x00, 0xb0, 0x03, 0xee,
+        0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+    const text = cap.trace.buffered();
+    try testing.expect(std.mem.indexOf(u8, text, "rax") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "64-bit") != null);
+}
+
+test "a declared MMIO region answers reads with what was written" {
+    var m = try machineOrSkip(.{ .mem_size = 32 << 20, .mode = .long, .mmio_record = true });
+    defer m.deinit();
+
+    const backing = try testing.allocator.alloc(u8, 0x1000);
+    @memset(backing, 0);
+    try m.addMmioRegion(0xfebf_0000, 0x1000, "test-device", .{ .backing = backing });
+
+    // movabs rbx, 0xfebf0000 ; mov dword [rbx], 0xdeadbeef ; mov eax, [rbx] ; hlt
+    const code = [_]u8{
+        0x48, 0xbb, 0x00, 0x00, 0xbf, 0xfe, 0x00, 0x00, 0x00, 0x00,
+        0xc7, 0x03, 0xef, 0xbe, 0xad, 0xde, 0x8b, 0x03, 0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+
+    // The backing store gave the value back, so the guest read what it wrote.
+    try testing.expectEqual(0xdead_beef, (try m.getRegs()).rax);
+    try testing.expectEqual(2, m.stats.mmio_exits);
+
+    const log = m.mmio.log.items;
+    try testing.expectEqual(2, log.len);
+    try testing.expect(log[0].is_write);
+    try testing.expectEqual(0xfebf_0000, log[0].addr);
+    try testing.expectEqual(4, log[0].len);
+    try testing.expectEqualSlices(u8, &.{ 0xef, 0xbe, 0xad, 0xde }, log[0].data[0..4]);
+    try testing.expect(!log[1].is_write);
+    // The trace records where the guest was when it touched the device, which
+    // is the whole point of watching MMIO.
+    try testing.expect(log[1].rip > LOAD);
+}
+
+test "an undeclared MMIO address reads as zero and is still logged" {
+    var m = try machineOrSkip(.{ .mem_size = 32 << 20, .mode = .long, .mmio_record = true });
+    defer m.deinit();
+
+    // movabs rbx, 0xfee00000 ; mov eax, [rbx] ; hlt
+    const code = [_]u8{
+        0x48, 0xbb, 0x00, 0x00, 0xe0, 0xfe, 0x00, 0x00, 0x00, 0x00,
+        0x8b, 0x03, 0xf4,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+    try testing.expectEqual(0, (try m.getRegs()).rax);
+    try testing.expectEqual(1, m.mmio.log.items.len);
+    try testing.expectEqual(0xfee0_0000, m.mmio.log.items[0].addr);
+}
+
+test "a port with no device reads as all ones and is counted" {
+    // mov dx, 0x1234 ; in al, dx ; hlt
+    const code = [_]u8{ 0x66, 0xba, 0x34, 0x12, 0xec, 0xf4 };
+    var g = try guest(.long, &code, LOAD);
+    defer g[0].deinit();
+    defer g[1].deinit();
+
+    try testing.expectEqual(StopReason.halted, try g[0].run());
+    try testing.expectEqual(0xff, (try g[0].getRegs()).rax & 0xff);
+    try testing.expectEqual(1, g[0].pio.unhandled.get(0x1234).?);
+}
+
+test "the exit budget stops a guest that loops on a device" {
+    var m = try machineOrSkip(.{ .mem_size = 32 << 20, .mode = .long, .max_exits = 10 });
+    defer m.deinit();
+
+    // movabs rbx, 0xfebf0000 ; loop: mov eax,[rbx] ; jmp loop
+    // Every read is an MMIO exit the loop answers and resumes from, so the
+    // budget is what ends it. This is the case M1 could not express.
+    const code = [_]u8{
+        0x48, 0xbb, 0x00, 0x00, 0xbf, 0xfe, 0x00, 0x00, 0x00, 0x00,
+        0x8b, 0x03, 0xeb, 0xfc,
+    };
+    var image = try loader.flatImage(testing.allocator, &code, LOAD);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.limit_reached, try m.run());
+    try testing.expectEqual(10, m.stats.exits);
+}
+
+test "an ELF image runs from its physical addresses" {
+    var m = try machineOrSkip(.{ .mem_size = 32 << 20, .mode = .long });
+    defer m.deinit();
+
+    // mov rax, 0x2a ; hlt, wrapped in a minimal ELF64 at 0x200000.
+    const code = [_]u8{ 0x48, 0xc7, 0xc0, 0x2a, 0, 0, 0, 0xf4 };
+    const bytes = try buildTestElf(testing.allocator, 0x20_0000, &code);
+    var image = try loader.parseOwned(testing.allocator, bytes, 0);
+    defer image.deinit();
+
+    try testing.expectEqual(loader.Format.elf64, image.format);
+    try m.load(image);
+    try testing.expectEqual(StopReason.halted, try m.run());
+    try testing.expectEqual(0x2a, (try m.getRegs()).rax);
+}
+
+/// A minimal ELF64 with one executable PT_LOAD segment at `addr`.
+fn buildTestElf(gpa: std.mem.Allocator, addr: u64, code: []const u8) ![]u8 {
+    const elf = std.elf;
+    const phoff = @sizeOf(elf.Elf64_Ehdr);
+    const content_off: usize = 128;
+    const buf = try gpa.alloc(u8, content_off + code.len);
+    @memset(buf, 0);
+
+    var eh = std.mem.zeroes(elf.Elf64_Ehdr);
+    @memcpy(eh.e_ident[0..4], elf.MAGIC);
+    eh.e_ident[elf.EI.CLASS] = elf.ELFCLASS64;
+    eh.e_ident[elf.EI.DATA] = elf.ELFDATA2LSB;
+    eh.e_type = @enumFromInt(2);
+    eh.e_machine = .X86_64;
+    eh.e_entry = addr;
+    eh.e_phoff = phoff;
+    eh.e_phentsize = @sizeOf(elf.Elf64_Phdr);
+    eh.e_phnum = 1;
+    @memcpy(buf[0..@sizeOf(elf.Elf64_Ehdr)], std.mem.asBytes(&eh));
+
+    var ph = std.mem.zeroes(elf.Elf64_Phdr);
+    ph.p_type = elf.PT_LOAD;
+    ph.p_flags = elf.PF_R | elf.PF_X;
+    ph.p_offset = content_off;
+    ph.p_vaddr = addr;
+    ph.p_paddr = addr;
+    ph.p_filesz = code.len;
+    ph.p_memsz = code.len;
+    @memcpy(buf[phoff..][0..@sizeOf(elf.Elf64_Phdr)], std.mem.asBytes(&ph));
+
+    @memcpy(buf[content_off..], code);
+    return buf;
+}
+
+test "a real mode guest can print through the serial port" {
+    var out_buf: [64]u8 = undefined;
+    var trace_buf: [64]u8 = undefined;
+    var cap = Captured.init(&out_buf, &trace_buf);
+
+    var m = try machineOrSkip(.{
+        .mem_size = 32 << 20,
+        .mode = .real,
+        .guest_out = &cap.out,
+        .trace_out = &cap.trace,
+    });
+    defer m.deinit();
+
+    // 16-bit: mov dx, 0x3f8 ; mov al, 'R' ; out dx, al ; hlt
+    const code = [_]u8{ 0xba, 0xf8, 0x03, 0xb0, 'R', 0xee, 0xf4 };
+    var image = try loader.flatImage(testing.allocator, &code, 0x7c00);
+    defer image.deinit();
+    try m.load(image);
+
+    try testing.expectEqual(StopReason.halted, try m.run());
+    m.flushDevices();
+    try testing.expectEqualStrings("R", cap.out.buffered());
 }

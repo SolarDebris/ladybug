@@ -33,10 +33,25 @@ const usage =
     \\      --gdt-addr ADDR    where to build the GDT            [default: 0x500]
     \\      --pt-base ADDR     where to build the page tables    [default: 0x9000]
     \\      --identity-map SZ  how much to identity map          [default: 4G]
+    \\      --max-exits N      stop after N VM exits
     \\      --dump-regs        print registers when the guest stops
     \\  -q, --quiet            only print what the guest prints
     \\
-    \\A flat image is loaded at 0x7c00 in real mode, 1 MiB otherwise.
+    \\devices:
+    \\      --no-serial        do not attach a 16550A at 0x3f8
+    \\      --pio-trace        log every port I/O access
+    \\      --mmio-trace       log every MMIO access
+    \\      --mmio SPEC        declare an MMIO region; may be repeated
+    \\                         BASE:LEN[:zero|ram|fixed=VALUE[:NAME]]
+    \\
+    \\A flat image is loaded at 0x7c00 in real mode, 1 MiB otherwise; an ELF
+    \\image goes to the physical addresses in its program headers.
+    \\
+    \\The guest's own output goes to stdout, everything else to stderr, so
+    \\`ladybug run ... > guest.log` keeps them apart.
+    \\
+    \\Ports a guest can use: 0x3f8 serial, 0xe9 debug console, 0xf4 exit with
+    \\a status, 0xf0 ladybug control (1 trace on, 2 off, 3 dump registers).
     \\
 ;
 
@@ -97,7 +112,7 @@ fn dispatch(
             try out.print("ladybug {s}\n", .{ladybug.version});
             break :blk 0;
         },
-        .run => cmdRun(gpa, io, rest, err),
+        .run => cmdRun(gpa, io, rest, out, err),
         .info => cmdInfo(gpa, out, err),
         .disas, .snapshot => blk: {
             try err.print(
@@ -114,6 +129,7 @@ fn cmdRun(
     gpa: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
+    out: *Io.Writer,
     err: *Io.Writer,
 ) !u8 {
     var diag = cli.Diagnostic{};
@@ -139,11 +155,35 @@ fn cmdRun(
         .entry = opts.entry,
         .stack = opts.stack,
         .layout = opts.layout(),
+        .max_exits = opts.max_exits,
+        .serial = !opts.no_serial,
+        .guest_out = out,
+        .trace_out = err,
+        .pio_trace = opts.pio_trace,
+        .mmio_trace = opts.mmio_trace,
+        .mmio_record = opts.mmio_trace,
     }) catch |e| {
         try explainMachineError(err, e);
         return 1;
     };
     defer m.deinit();
+
+    for (opts.mmio()) |spec| {
+        const policy: ladybug.devices.MmioPolicy = switch (spec.policy) {
+            .zero => .zero,
+            .fixed => |v| .{ .fixed = v },
+            .ram => blk: {
+                // The parser caps this length, so the allocation cannot be absurd.
+                const buf = try gpa.alloc(u8, @intCast(spec.len));
+                @memset(buf, 0);
+                break :blk .{ .backing = buf };
+            },
+        };
+        m.addMmioRegion(spec.base, spec.len, spec.name, policy) catch |e| {
+            try err.print("ladybug: cannot declare MMIO region at 0x{x}: {t}\n", .{ spec.base, e });
+            return 1;
+        };
+    }
 
     m.load(image) catch |e| {
         try err.print("ladybug: cannot load '{s}': {t}\n", .{ opts.image, e });
@@ -164,11 +204,26 @@ fn cmdRun(
     machine.installInterruptHandler();
     const stop = try m.run();
 
+    // Get the guest's last line out before ladybug's summary, or the two
+    // interleave confusingly in a terminal.
+    m.flushDevices();
+    out.flush() catch {};
+
     if (!opts.quiet) {
         try err.writeAll("\nladybug: ");
         try stop.describe(err);
-        try err.print(" after {d} exits\n", .{m.stats.exits});
+        try err.print(" after {d} exits ({d} pio, {d} mmio)\n", .{
+            m.stats.exits,
+            m.stats.pio_exits,
+            m.stats.mmio_exits,
+        });
     }
+
+    if (m.outputFailed()) {
+        try err.writeAll("ladybug: warning: some of the guest's output could not be written\n");
+    }
+
+    if (opts.pio_trace or opts.mmio_trace) try reportDevices(&m, err);
 
     // A stop that means something went wrong is far easier to diagnose with
     // the register file in front of you.
@@ -179,6 +234,23 @@ fn cmdRun(
     if (opts.dump_regs or failed) try m.writeRegisters(err);
 
     return stop.exitCode();
+}
+
+/// What the guest touched that nothing was listening to -- usually the most
+/// interesting thing a first run tells you about an unfamiliar binary.
+fn reportDevices(m: *machine.Machine, err: *Io.Writer) !void {
+    if (m.pio.unhandled.count() > 0) {
+        try err.writeAll("ladybug: ports with no device:\n");
+        var it = m.pio.unhandled.iterator();
+        while (it.next()) |entry| {
+            try err.print("  0x{x:0>4}  {d} access(es)\n", .{ entry.key_ptr.*, entry.value_ptr.* });
+        }
+    }
+    for (m.mmio.regions.items) |r| {
+        try err.print("ladybug: mmio {s} at 0x{x}: {d} read(s), {d} write(s)\n", .{
+            r.name, r.base, r.reads, r.writes,
+        });
+    }
 }
 
 fn cmdInfo(gpa: std.mem.Allocator, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -260,7 +332,11 @@ test "the usage text lists every command a user can type" {
 }
 
 test "the usage text documents the run options the parser accepts" {
-    for ([_][]const u8{ "--memory", "--mode", "--load", "--entry", "--stack", "--pt-base" }) |opt| {
+    for ([_][]const u8{
+        "--memory",    "--mode", "--load",       "--entry",     "--stack",
+        "--pt-base",   "--mmio", "--mmio-trace", "--pio-trace", "--no-serial",
+        "--max-exits",
+    }) |opt| {
         try testing.expect(std.mem.indexOf(u8, usage, opt) != null);
     }
 }

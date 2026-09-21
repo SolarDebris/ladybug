@@ -11,6 +11,7 @@ pub const kvm = @import("kvm.zig");
 pub const mem = @import("mem.zig");
 pub const arch = @import("arch/x86_64.zig");
 pub const loader = @import("loader.zig");
+pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
 pub const cli = @import("cli.zig");
 
@@ -26,6 +27,7 @@ test {
     _ = mem;
     _ = arch;
     _ = loader;
+    _ = devices;
     _ = machine;
     _ = cli;
     std.testing.refAllDecls(@This());

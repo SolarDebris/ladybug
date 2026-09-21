@@ -1,8 +1,8 @@
 //! The machine: memory, a vCPU, and the loop that runs it.
 //!
-//! M1 handles the exits that mean "the guest stopped": `hlt`, a triple fault,
-//! a failed entry, and KVM giving up. Port I/O and MMIO arrive in M2, and are
-//! reported as unhandled until then rather than being silently ignored.
+//! Handles the exits that mean "the guest stopped" -- `hlt`, a triple fault, a
+//! failed entry, KVM giving up -- and the ones that mean "the guest touched a
+//! device": port I/O and MMIO, which are answered and then resumed.
 
 const std = @import("std");
 const posix = std.posix;
@@ -12,7 +12,9 @@ const kvm = @import("kvm.zig");
 const abi = kvm.abi;
 const arch = @import("arch/x86_64.zig");
 const loader = @import("loader.zig");
+const devices = @import("devices.zig");
 const GuestMemory = @import("mem.zig").GuestMemory;
+const Signal = devices.Signal;
 
 const log = std.log.scoped(.ladybug);
 
@@ -59,6 +61,26 @@ pub const Config = struct {
     /// Create the in-kernel PIC/IOAPIC and PIT. Off by default, so that `hlt`
     /// comes back as an exit instead of blocking the vCPU in the kernel.
     irqchip: bool = false,
+
+    /// Attach a 16550A at 0x3f8.
+    serial: bool = true,
+    /// Attach the bochs-style debug console at 0xe9.
+    debugcon: bool = true,
+    /// Attach ladybug's control port at 0xf0.
+    ctrl_port: bool = true,
+
+    /// Where the guest's own output goes: the serial port and debug console.
+    guest_out: ?*std.Io.Writer = null,
+    /// Where ladybug's traces and register dumps go. Kept separate so that
+    /// redirecting stdout captures the guest and nothing else.
+    trace_out: ?*std.Io.Writer = null,
+
+    /// Log every port I/O access.
+    pio_trace: bool = false,
+    /// Log every MMIO access.
+    mmio_trace: bool = false,
+    /// Keep every MMIO access for the end-of-run report.
+    mmio_record: bool = false,
     /// Stop after this many VM exits. Zero means no limit.
     ///
     /// Not yet exposed on the command line: it is checked between exits, and
@@ -126,6 +148,8 @@ pub const StopReason = union(enum) {
 
 pub const Stats = struct {
     exits: u64 = 0,
+    pio_exits: u64 = 0,
+    mmio_exits: u64 = 0,
 };
 
 pub const Machine = struct {
@@ -134,6 +158,8 @@ pub const Machine = struct {
     vm: kvm.Vm,
     vcpu: kvm.VCpu,
     memory: GuestMemory,
+    pio: devices.PioBus,
+    mmio: devices.MmioBus,
     cfg: Config,
     stats: Stats = .{},
 
@@ -186,12 +212,42 @@ pub const Machine = struct {
             }
         }
 
+        var pio = devices.PioBus.init(gpa);
+        errdefer pio.deinit();
+        pio.trace = cfg.pio_trace;
+        pio.trace_out = cfg.trace_out;
+
+        if (cfg.serial) {
+            try pio.register(
+                devices.serial.COM1_BASE,
+                devices.serial.NUM_REGS,
+                .{ .serial = devices.Serial.init(cfg.guest_out) },
+            );
+        }
+        if (cfg.debugcon) {
+            try pio.register(devices.debug.PORT_DEBUGCON, 1, .{ .debugcon = .{ .out = cfg.guest_out } });
+        }
+        // The exit port is not optional: without it a guest has no way to stop
+        // with a status, only to `hlt`.
+        try pio.register(devices.debug.PORT_DEBUG_EXIT, 1, .{ .debug_exit = .{} });
+        if (cfg.ctrl_port) {
+            try pio.register(devices.debug.PORT_CTRL, 1, .{ .ctrl = .{} });
+        }
+
+        var mmio = devices.MmioBus.init(gpa);
+        errdefer mmio.deinit();
+        mmio.trace = cfg.mmio_trace;
+        mmio.trace_out = cfg.trace_out;
+        mmio.record = cfg.mmio_record;
+
         var self = Machine{
             .gpa = gpa,
             .kvm_sys = sys,
             .vm = vm,
             .vcpu = vcpu,
             .memory = memory,
+            .pio = pio,
+            .mmio = mmio,
             .cfg = cfg,
         };
         try self.resetCpu();
@@ -199,11 +255,25 @@ pub const Machine = struct {
     }
 
     pub fn deinit(self: *Machine) void {
+        self.pio.deinit();
+        self.mmio.deinit();
         self.vcpu.deinit();
         self.memory.deinit();
         self.vm.deinit();
         self.kvm_sys.deinit();
         self.* = undefined;
+    }
+
+    /// Declare a span of the physical address space that is not RAM. The
+    /// machine takes ownership of any backing store in `policy`.
+    pub fn addMmioRegion(
+        self: *Machine,
+        base: u64,
+        len: u64,
+        name: []const u8,
+        policy: devices.MmioPolicy,
+    ) !void {
+        try self.mmio.addRegion(base, len, name, policy);
     }
 
     /// Put the vCPU into the configured mode with a clean register file.
@@ -321,6 +391,14 @@ pub const Machine = struct {
             self.stats.exits += 1;
 
             switch (self.vcpu.exitReason()) {
+                .io => {
+                    self.stats.pio_exits += 1;
+                    if (try self.handleIo()) |stop| return stop;
+                },
+                .mmio => {
+                    self.stats.mmio_exits += 1;
+                    try self.handleMmio();
+                },
                 .hlt => return .halted,
                 .shutdown => return .triple_fault,
                 .intr => return .interrupted,
@@ -343,6 +421,98 @@ pub const Machine = struct {
                 else => |reason| return .{ .unhandled = reason },
             }
         }
+    }
+
+    /// Answer a port I/O exit. Returns a stop reason if a device asked for one.
+    fn handleIo(self: *Machine) !?StopReason {
+        const exit = self.vcpu.ioExit();
+        const size: usize = exit.size;
+        const count: usize = exit.count;
+        if (size == 0 or count == 0) return null;
+
+        const buf = try self.vcpu.ioData(exit);
+        if (exit.direction == abi.IO_OUT) {
+            // A string OUT repeats the same port with successive chunks.
+            var stop: ?StopReason = null;
+            for (0..count) |i| {
+                const chunk = buf[i * size ..][0..size];
+                if (self.pio.write(exit.port, chunk)) |signal| {
+                    if (try self.handleSignal(signal)) |s| stop = s;
+                }
+            }
+            return stop;
+        }
+
+        for (0..count) |i| {
+            self.pio.read(exit.port, buf[i * size ..][0..size]);
+        }
+        return null;
+    }
+
+    /// Answer an MMIO exit, handing back the bytes a read produced.
+    fn handleMmio(self: *Machine) !void {
+        const exit = self.vcpu.mmioExit();
+        // RIP makes a trace far more useful; a failure to read it is not worth
+        // aborting the run over.
+        const rip = if (self.vcpu.getRegs()) |r| r.rip else |_| 0;
+
+        const out = self.mmio.dispatch(exit.phys_addr, exit.len, exit.is_write != 0, &exit.data, rip);
+        if (exit.is_write == 0) {
+            self.vcpu.setMmioData(out[0..@min(exit.len, 8)]);
+        }
+    }
+
+    fn handleSignal(self: *Machine, signal: Signal) !?StopReason {
+        switch (signal) {
+            .shutdown => |status| return .{ .shutdown = status },
+            .dump_regs => {
+                if (self.cfg.trace_out) |w| {
+                    try self.writeRegisters(w);
+                    w.flush() catch {};
+                }
+                return null;
+            },
+            .set_trace => |on| {
+                log.warn(
+                    "the guest asked to turn instruction tracing {s} through the control port, " ++
+                        "but tracing arrives in M3",
+                    .{if (on) "on" else "off"},
+                );
+                return null;
+            },
+            .breakpoint => {
+                log.warn(
+                    "the guest asked to break in through the control port, " ++
+                        "but the debugger arrives in M4",
+                    .{},
+                );
+                return null;
+            },
+        }
+    }
+
+    /// Flush anything a device has buffered. Call before reporting a stop, or
+    /// the guest's last line of output appears after ladybug's summary.
+    pub fn flushDevices(self: *Machine) void {
+        for (self.pio.entries.items) |*e| {
+            switch (e.device) {
+                .serial => |*dev| dev.flush(),
+                else => {},
+            }
+        }
+    }
+
+    /// True if any device failed to write the guest's output, so the caller
+    /// can say so rather than leaving the user wondering what was lost.
+    pub fn outputFailed(self: *Machine) bool {
+        for (self.pio.entries.items) |*e| {
+            switch (e.device) {
+                .serial => |*dev| if (dev.write_failed) return true,
+                .debugcon => |*dev| if (dev.write_failed) return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     /// The register file, the way a debugger prints it.
