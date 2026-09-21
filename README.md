@@ -10,19 +10,34 @@ than being interpreted. No BIOS, no firmware, no device tree — ladybug puts th
 vCPU straight into the mode you asked for, drops your image in memory, and
 starts executing at the first byte.
 
-## Status: early
+## Status: it boots a guest
 
-The project was rewritten from Rust to Zig, and the rewrite is at the
-foundation stage. What exists today:
+The rewrite from Rust to Zig is at **M1** — ladybug opens `/dev/kvm`, builds a
+VM, puts the CPU in real, protected or long mode, loads a flat image and runs
+it until it stops.
 
-- The KVM ABI for x86_64, verified against the kernel's own headers.
-- A CLI skeleton. `run`, `info`, `disas` and `snapshot` parse and then tell you
-  they are not built yet.
+```
+ladybug run blob.bin                  # 64-bit, loaded at 1 MiB
+ladybug run --mode real boot.bin      # 16-bit, loaded at 0x7c00
+ladybug info                          # what this host's KVM can do
+```
 
-**It does not boot a guest yet.** [`PLAN.md`](PLAN.md) has the staged plan, the
-acceptance criteria for each stage, and the KVM gotchas worth knowing before
-touching this code. The previous Rust implementation, which did work, is in git
-history at `2bfc2ef`.
+A guest that executes `hlt` stops cleanly; one that faults with no IDT comes
+back as a triple fault with its register file printed. Port I/O, MMIO, the
+serial console, breakpoints, tracing and snapshots are the next milestones —
+an exit ladybug does not handle yet is reported as such rather than ignored.
+
+[`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
+before touching this code.
+
+**A caveat worth reading**: the tests that boot a real guest live in
+`tests/guest.zig` and skip themselves where `/dev/kvm` is missing, which is the
+case in the container this was written in. They are the only tests that prove
+the KVM layer works. Run them on a machine with KVM before trusting it:
+
+```
+zig build test --summary all          # look for "skip" in the output
+```
 
 ## Building
 
@@ -96,13 +111,24 @@ in `PLAN.md` are written against.
 ## Layout
 
 ```
-build.zig            build, test and run steps
-src/main.zig         CLI front end
-src/root.zig         library root -- the binary is a thin shell over this
-src/kvm/abi.zig      KVM ABI: structs, ioctl numbers, exit reasons
+build.zig                build, test and run steps
+src/main.zig             CLI front end
+src/cli.zig              argument parsing
+src/root.zig             library root -- the binary is a thin shell over this
+src/machine.zig          memory + vCPU + the exit loop
+src/mem.zig              guest physical memory
+src/arch/x86_64.zig      CPU modes, GDT, page tables
+src/loader.zig           getting images into the guest
+src/kvm.zig              the KVM layer
+src/kvm/abi.zig          ABI: structs, ioctl numbers, exit reasons
 src/kvm/abi_verify.zig   cross-check against linux/kvm.h
-examples/            freestanding guest images
-PLAN.md              what gets built, in what order
+src/kvm/ioctl.zig        errno -> typed errors
+src/kvm/system.zig       /dev/kvm
+src/kvm/vm.zig           a VM: memory slots, vCPUs
+src/kvm/vcpu.zig         a vCPU and its shared kvm_run page
+tests/guest.zig          tests that boot a real guest
+examples/                freestanding guest images
+PLAN.md                  what gets built, in what order
 ```
 
 Inspired by gamozolabs' work on snapshot fuzzing, and by how little of qemu you

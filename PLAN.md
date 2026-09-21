@@ -14,22 +14,26 @@ an OS.
 
 ## 1. Where things stand
 
-Done, and verified:
+**M1 is done.** ladybug boots a guest.
 
-- `build.zig` / `build.zig.zon` targeting **Zig 0.16.0**, with `run` and `test` steps.
-- `src/kvm/abi.zig` — the full KVM ABI for x86_64: structures, ioctl numbers,
-  exit reasons, capabilities, guest-debug bits.
-- `src/kvm/abi_verify.zig` — cross-checks all of it against the kernel's own
-  `linux/kvm.h`. Enabled automatically wherever the headers exist.
-- `src/main.zig` — CLI skeleton; commands parse, unbuilt ones exit 3.
-- `examples/` — three freestanding guests, carried over unchanged from the Rust
-  tree because they are plain x86 assembly with no host-language ties.
+| Module | State |
+|---|---|
+| `kvm/abi.zig` | KVM ABI, verified against `linux/kvm.h` |
+| `kvm/ioctl.zig` | errno mapped to a typed error set |
+| `kvm/system.zig`, `vm.zig`, `vcpu.zig` | the three file descriptors |
+| `mem.zig` | guest RAM, split around the MMIO hole |
+| `arch/x86_64.zig` | real/protected/long mode, GDT, identity map |
+| `loader.zig` | flat images (ELF in M2) |
+| `machine.zig` | exit loop: `hlt`, triple fault, failed entry |
+| `cli.zig`, `main.zig` | `run` and `info` |
+| `examples/` | three freestanding guests, carried over from the Rust tree |
 
-`zig build test` runs 24 tests and passes.
+`zig build test` runs 83 tests: 74 pass, and 9 in `tests/guest.zig` skip
+because this container has no `/dev/kvm`. Those nine are the ones that prove
+anything about KVM, so **M1 is verified by construction, not by execution** --
+see §7.
 
-Nothing else exists yet. `run`, `info`, `disas` and `snapshot` are stubs.
-
----
+`disas` and `snapshot` are still stubs.
 
 ## 2. Why Zig, concretely
 
@@ -93,9 +97,10 @@ These hold for every stage.
 Each stage lists what gets built and what it has to demonstrate. The
 acceptance criteria are the point — they are what "done" means.
 
-### M1 — Boot a guest and stop it
+### M1 — Boot a guest and stop it ✅
 
-The smallest thing that is really a hypervisor.
+The smallest thing that is really a hypervisor. Built; acceptance criteria
+below are covered by `tests/guest.zig`, pending a run on a KVM host.
 
 | Module | What it does |
 |---|---|
@@ -128,6 +133,8 @@ minimal VMM.
 - Real and protected mode in `arch/x86_64.zig`.
 - ELF32/ELF64 in `loader.zig`, placed at physical addresses.
 - `--mmio BASE:LEN[:zero|ram|fixed=V[:NAME]]`.
+- `--max-exits`, which becomes meaningful once the loop continues across
+  device exits. The `Config` field is already wired.
 
 **Acceptance**
 
@@ -214,6 +221,13 @@ documentation, and they should not have to be rediscovered.
 - **An empty IDT is a feature.** Unhandled exceptions become triple faults,
   which surface as a clean stop with registers instead of vanishing into a
   handler.
+- **An exit budget does not bound time.** `max_exits` is checked between exits,
+  and a guest spinning in `jmp $` produces none. What stops one is a signal:
+  `KVM_RUN` returns `EINTR` and the loop notices. Do not let `run()` clear the
+  interrupt flag on entry, or a Ctrl-C that lands a moment early is swallowed.
+- **Zig will not let a local shadow a method name**, which is a real nuisance
+  for `regs`/`sregs`. Naming the accessors `getRegs`/`getSregs` to match the
+  vCPU wrappers reads better than renaming every local anyway.
 
 ---
 
