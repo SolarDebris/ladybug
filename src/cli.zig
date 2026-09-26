@@ -214,6 +214,9 @@ pub const EmuOptions = struct {
     mmio_models: []const u8 = "",
     /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
     stop_on_reset: bool = false,
+    /// `--start`: reach this point (without consuming --input) before running
+    /// with the input, to replay a fuzz finding.
+    start: ?StartSpec = null,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -261,6 +264,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.mmio_models = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
             opts.stop_on_reset = true;
+        } else if (std.mem.eql(u8, a, "--start")) {
+            opts.start = try parseStart(try next(args, &i, diag));
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {

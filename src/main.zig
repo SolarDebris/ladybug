@@ -35,6 +35,7 @@ const usage =
     \\      --console-in FILE  UART receive data (separate from --input)
     \\      --mmio-models FILE per-site MMIO models (Fuzzware-style)
     \\      --stop-on-reset    stop at SYSRESETREQ instead of warm-resetting
+    \\      --start SPEC       reach entry|pc=ADDR|mmio=NAME before --input
     \\      --semihosting      treat BKPT 0xAB as semihosting (or set
     \\                         "semihosting": true in the machine file)
     \\      --stop-on-fault    stop at the first fault instead of delivering
@@ -403,12 +404,15 @@ fn cmdEmu(
     };
     defer s.destroy();
 
+    // The fuzz input: read now, but fed only after any --start point, so a
+    // crash input replays exactly what `fuzz` ran (the boot before the start
+    // point must not consume it).
+    var input: []const u8 = "";
     if (opts.input.len > 0) {
-        const input = Io.Dir.cwd().readFileAlloc(io, opts.input, gpa, .limited(1 << 30)) catch |e| {
+        input = Io.Dir.cwd().readFileAlloc(io, opts.input, gpa, .limited(1 << 30)) catch |e| {
             try err.print("ladybug: cannot read input '{s}': {t}\n", .{ opts.input, e });
             return EXIT_SETUP;
         };
-        s.sys.space.input.reset(input);
     }
     if (opts.console_in.len > 0) {
         const data = Io.Dir.cwd().readFileAlloc(io, opts.console_in, gpa, .limited(1 << 30)) catch |e| {
@@ -419,13 +423,35 @@ fn cmdEmu(
     }
     if (opts.trace) s.engine.trace_out = err;
 
+    // Boot, reach the start point if any (without the input), then feed it.
+    if (s.boot()) |stop| {
+        out.flush() catch {};
+        try err.writeAll("stop: ");
+        try stop.describe(err);
+        try err.writeByte('\n');
+        return if (stop.isFault()) EXIT_GUEST_FAULT else 0;
+    }
+    if (opts.start) |st| {
+        s.reachStart(switch (st) {
+            .pc => |p| p,
+            else => null,
+        }, switch (st) {
+            .mmio => |name| name,
+            else => null,
+        }, 50_000_000) catch |e| {
+            try err.print("ladybug: could not reach the start point: {t}\n", .{e});
+            return EXIT_SETUP;
+        };
+    }
+    if (input.len > 0) s.sys.space.input.reset(input);
+
     var stats: ladybug.emu.mmio_stats.MmioStats = undefined;
     if (opts.mmio_stats) {
         stats = ladybug.emu.mmio_stats.MmioStats.init(gpa, &s.sys.space);
         try s.sys.space.addHook(stats.hook());
     }
 
-    const stop = s.boot() orelse s.run(opts.max_insns) catch |e| {
+    const stop = s.run(opts.max_insns) catch |e| {
         out.flush() catch {};
         try err.print("ladybug: internal error while running: {t}\n", .{e});
         return EXIT_SETUP;

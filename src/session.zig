@@ -270,6 +270,27 @@ pub const Session = struct {
         return self.engine.run(max_insns);
     }
 
+    pub const StartError = error{StartUnreached} || Engine.RunError;
+
+    /// Run from the current state until a start point is reached, without
+    /// consuming the fuzz input -- so `emu` can replay a fuzz crash: reach the
+    /// same snapshot point the fuzzer did, then feed the input and continue.
+    /// `pc` stops at a block boundary; `region` at the first read of a named
+    /// region.
+    pub fn reachStart(self: *Session, pc: ?u64, region: ?[]const u8, max_insns: u64) StartError!void {
+        if (pc) |target| {
+            self.engine.stop_at = target;
+            defer self.engine.stop_at = null;
+            if (try self.engine.run(max_insns) != .requested) return error.StartUnreached;
+        } else if (region) |name| {
+            const r = self.sys.space.regionNamed(name) orelse return error.StartUnreached;
+            var trig = RegionTrigger{ .lo = r.base, .hi = r.end(), .engine = &self.engine };
+            try self.sys.space.addHook(.{ .ctx = &trig, .func = RegionTrigger.hook });
+            defer _ = self.sys.space.hooks.pop();
+            if (try self.engine.run(max_insns) != .requested) return error.StartUnreached;
+        }
+    }
+
     /// A fuzzer over this session's machine. It boots and snapshots on
     /// `prime`; the session must not be run separately while it is in use.
     pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) Allocator.Error!*emu.fuzz.Fuzzer {
@@ -280,6 +301,25 @@ pub const Session = struct {
         const sys: *emu.system.System = @ptrCast(@alignCast(ctx.?));
         sys.onBlock(pc);
     }
+
+    /// A one-shot hook that stops the engine at the first read of a region,
+    /// for the `mmio` start point.
+    const RegionTrigger = struct {
+        lo: u64,
+        hi: u64,
+        engine: *Engine,
+        armed: bool = true,
+        fn hook(ctx: ?*anyopaque, access: emu.space.Access) ?u64 {
+            const self: *RegionTrigger = @ptrCast(@alignCast(ctx.?));
+            if (self.armed and access.kind == .read and access.phase == .before and
+                access.addr >= self.lo and access.addr < self.hi)
+            {
+                self.armed = false;
+                self.engine.requestStop();
+            }
+            return null;
+        }
+    };
 
     /// Pre-lookup hook: apply data injections. Runs before the block is
     /// fetched, so an injection that sets the PC redirects correctly.

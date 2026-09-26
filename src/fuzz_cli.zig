@@ -109,7 +109,40 @@ fn primed(
     return fz;
 }
 
+const fuzz_usage =
+    \\ladybug fuzz -- snapshot fuzzing of firmware
+    \\
+    \\usage: ladybug fuzz --machine M.json [options] <firmware> [@@]
+    \\
+    \\one mode is required:
+    \\      --corpus DIR       seed inputs (standalone loop)
+    \\      --out DIR          where finds and crashes are written
+    \\      --afl              act as an AFL++ forkserver (testcase is @@)
+    \\
+    \\options:
+    \\  -M, --machine FILE     the machine description (required)
+    \\      --plugin FILE      load a peripheral plugin; may be repeated
+    \\      --start SPEC        snapshot at entry|pc=ADDR|mmio=NAME [default: entry]
+    \\      --max-insns N       instructions per input before a hang [default: 1000000]
+    \\      --iters N          standalone: stop after N execs (0 = forever)
+    \\      --map-size N        coverage map size (power of two) [default: 64K]
+    \\      --mmio-models FILE per-site MMIO models, loaded and appended
+    \\      --semihosting      treat BKPT 0xAB as semihosting
+    \\
+    \\An input is a crash (a guest fault), a hang (over --max-insns), or ok.
+    \\`--start` must name a point the boot deterministically reaches; the input
+    \\is fed only from there, so `ladybug emu --input CRASH` replays a find.
+    \\Under AFL, set afl-fuzz -t above a normal run but under a runaway one.
+    \\
+;
+
 pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try out.writeAll(fuzz_usage);
+            return 0;
+        }
+    }
     var diag = cli.Diagnostic{};
     const opts = cli.parseFuzz(args, &diag) catch |e| {
         try err.print("ladybug: {s}", .{cli.explain(e)});

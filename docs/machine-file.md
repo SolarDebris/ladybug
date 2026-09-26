@@ -77,6 +77,17 @@ so a register you only need to stub needs no plugin:
   "base": "0x40000000", "size": "0x100", "args": { "value": "0xffffffff" } }
 ```
 
+## Fuzzing the unmapped space
+
+With `"unmapped": "fuzz"`, a read of an address nothing maps returns bytes from
+the fuzz input (`--input`, or AFL's testcase). Without a model file each read
+consumes its access width, little-endian (a 4-byte read takes 4 bytes). With
+`--mmio-models FILE`, each access site `(pc, addr)` draws through its own
+model and consumes the *model's* width, not the access width -- so a status
+register modelled as one tested bit consumes one byte, keeping a mutation
+local to one register. Newly seen sites are appended to the file. See the
+Fuzzing section of the README.
+
 ## Periodic interrupt trigger
 
 Interrupt-driven firmware often waits in a main loop for a peripheral ladybug
