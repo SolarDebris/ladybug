@@ -34,6 +34,11 @@ pub const Source = union(enum) {
     fixed: u64,
     /// This many bytes from the input stream, little-endian.
     input: u8,
+    /// How many bytes this injection's `write`s consumed from the input --
+    /// the real length, for `r0 = len` at a `recv()` return.
+    written,
+    /// How many bytes are left in the input stream.
+    input_remaining,
 };
 
 pub const SetReg = struct { reg: u8, source: Source };
@@ -67,31 +72,45 @@ pub const Injector = struct {
     pub fn apply(self: *Injector, pc: u64) void {
         for (self.injections) |inj| {
             if (inj.pc != pc) continue;
+            // Writes first, so a `written` register set reflects them.
+            var written: u64 = 0;
+            for (inj.writes) |w| written += self.applyWrite(w);
             for (inj.sets) |s| {
-                self.regs.set(self.regs.ctx, s.reg, self.value(s.source));
-            }
-            for (inj.writes) |w| {
-                self.applyWrite(w);
+                self.regs.set(self.regs.ctx, s.reg, self.value(s.source, written));
             }
         }
     }
 
-    fn value(self: *Injector, src: Source) u64 {
+    fn value(self: *Injector, src: Source, written: u64) u64 {
         return switch (src) {
             .fixed => |v| v,
-            .input => |n| self.input.take(n) catch 0,
+            .input => |n| blk: {
+                // Read up to n bytes without ending the run if short.
+                var v: u64 = 0;
+                for (0..n) |i| {
+                    const b = self.input.nextByteSoft() orelse break;
+                    v |= @as(u64, b) << @intCast(i * 8);
+                }
+                break :blk v;
+            },
+            .written => written,
+            .input_remaining => self.input.remaining(),
         };
     }
 
-    fn applyWrite(self: *Injector, w: WriteMem) void {
+    /// Write up to `len` bytes and return how many landed. From the input,
+    /// it writes what remains without latching exhaustion -- a short input
+    /// injects a short buffer, it does not end the run.
+    fn applyWrite(self: *Injector, w: WriteMem) u64 {
         var i: u64 = 0;
         while (i < w.len) : (i += 1) {
             const byte: u8 = if (w.from_input)
-                @truncate(self.input.take(1) catch 0)
+                (self.input.nextByteSoft() orelse break)
             else
                 w.fill;
-            self.space.writeBytes(w.addr + i, &.{byte}) catch return;
+            self.space.writeBytes(w.addr + i, &.{byte}) catch break;
         }
+        return i;
     }
 };
 
@@ -104,7 +123,7 @@ test "an injection sets registers and writes memory from the input" {
     defer s.deinit();
     try s.addRam("sram", 0x2000_0000, 0x1000);
     var input = InputStream{};
-    input.reset(&.{ 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb });
+    input.reset(&.{ 0xaa, 0xbb, 0x11, 0x22, 0x33, 0x44 });
 
     const Regs = struct {
         var vals: [16]u64 = @splat(0);
@@ -139,10 +158,42 @@ test "an injection sets registers and writes memory from the input" {
     inj.apply(0x100);
     try testing.expectEqual(0, Regs.vals[0]);
 
+    // Writes run first: the 2-byte write consumes aa,bb; then r0 takes the
+    // next four (11,22,33,44) and r1 is fixed.
     inj.apply(0x800);
     try testing.expectEqual(0x4433_2211, Regs.vals[0]);
     try testing.expectEqual(0x40, Regs.vals[1]);
     try testing.expectEqual(0xaa, try s.load(0x2000_0000, 1, .little));
     try testing.expectEqual(0xbb, try s.load(0x2000_0001, 1, .little));
     try testing.expectEqual(0xcccccc, try s.load(0x2000_0010, 3, .little));
+}
+
+test "a short input injects what it has and does not end the run" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x1000);
+    var input = InputStream{};
+    input.reset(&.{ 1, 2, 3 }); // only 3 bytes
+
+    const Regs = struct {
+        var vals: [16]u64 = @splat(0);
+        fn set(ctx: *anyopaque, reg: u8, value: u64) void {
+            _ = ctx;
+            vals[reg] = value;
+        }
+    };
+    Regs.vals = @splat(0);
+    var dummy: u8 = 0;
+    const injections = [_]Injection{.{
+        .pc = 0x800,
+        .sets = &.{.{ .reg = 0, .source = .written }},
+        .writes = &.{.{ .addr = 0x2000_0000, .len = 16, .from_input = true }},
+    }};
+    var inj = Injector{ .injections = &injections, .space = &s, .input = &input, .regs = .{ .ctx = &dummy, .set = Regs.set } };
+    inj.apply(0x800);
+    // Three bytes written; r0 is the real length, and the input never latched.
+    try testing.expectEqual(3, Regs.vals[0]);
+    try testing.expect(!input.exhausted);
+    try testing.expectEqual(1, try s.load(0x2000_0000, 1, .little));
+    try testing.expectEqual(0, try s.load(0x2000_0003, 1, .little));
 }

@@ -276,6 +276,8 @@ fn parseSource(v: std.json.Value) Error!inject.Source {
             if (std.mem.eql(u8, sv, "input16")) return .{ .input = 2 };
             if (std.mem.eql(u8, sv, "input32")) return .{ .input = 4 };
             if (std.mem.eql(u8, sv, "input64")) return .{ .input = 8 };
+            if (std.mem.eql(u8, sv, "written")) return .written;
+            if (std.mem.eql(u8, sv, "input_remaining")) return .input_remaining;
             return .{ .fixed = parseNumber(sv) orelse return Error.BadValue };
         },
         else => return Error.BadValue,

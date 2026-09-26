@@ -86,6 +86,19 @@ pub const InputStream = struct {
     pub fn reset(self: *InputStream, data: []const u8) void {
         self.* = .{ .data = data };
     }
+
+    /// Bytes left in the stream.
+    pub fn remaining(self: *const InputStream) usize {
+        return self.data.len - self.pos;
+    }
+
+    /// One byte, or null at end -- without latching `exhausted`. For data
+    /// injection, where running short of input is not the end of the run.
+    pub fn nextByteSoft(self: *InputStream) ?u8 {
+        if (self.pos >= self.data.len) return null;
+        defer self.pos += 1;
+        return self.data[self.pos];
+    }
 };
 
 pub const Region = struct {

@@ -122,6 +122,10 @@ pub const Fault = struct {
     name: []const u8,
     /// The faulting encoding, for an UNDEFINSTR stop message.
     insn: u32 = 0,
+    /// For a memory-fault stop message: the access direction and error, so a
+    /// store to ROM is not reported as an unmapped read.
+    mem_kind: interp.AccessKind = .read,
+    mem_err: interp.MemError = error.Unmapped,
 
     // CFSR bit positions (MMFSR 7:0, BFSR 15:8, UFSR 31:16).
     pub const IACCVIOL = 1 << 0;
@@ -365,12 +369,10 @@ pub const Cpu = struct {
     }
 
     fn faultStop(f: Fault) Stop {
-        return switch (f.exception) {
-            else => switch (f.cfsr) {
-                Fault.UNDEFINSTR => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
-                Fault.INVSTATE, Fault.INVPC => .{ .invalid_state = .{ .pc = f.pc, .target = f.addr orelse 0 } },
-                else => .{ .mem_fault = .{ .pc = f.pc, .addr = f.addr orelse 0, .kind = .read, .err = error.Unmapped } },
-            },
+        return switch (f.cfsr) {
+            Fault.UNDEFINSTR => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
+            Fault.INVSTATE, Fault.INVPC => .{ .invalid_state = .{ .pc = f.pc, .target = f.addr orelse 0 } },
+            else => .{ .mem_fault = .{ .pc = f.pc, .addr = f.addr orelse 0, .kind = f.mem_kind, .err = f.mem_err } },
         };
     }
 
@@ -385,7 +387,6 @@ pub const Cpu = struct {
     /// A load or store fault, from the engine. The CPU is already at the
     /// faulting instruction.
     pub fn onMemFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64, err: interp.MemError) ?Stop {
-        _ = kind; // a fetch is handled by onFetchFault
         // An alignment fault is a UsageFault; a bus error (nothing there, or a
         // write to ROM) is a BusFault.
         if (err == error.Unaligned) {
@@ -394,6 +395,8 @@ pub const Cpu = struct {
                 .cfsr = Fault.UNALIGNED,
                 .pc = @truncate(at),
                 .name = "usagefault (unaligned access)",
+                .mem_kind = kind,
+                .mem_err = err,
             });
         }
         return self.deliverFault(.{
@@ -402,6 +405,8 @@ pub const Cpu = struct {
             .pc = @truncate(at),
             .addr = @truncate(addr),
             .name = "busfault (precise data access)",
+            .mem_kind = kind,
+            .mem_err = err,
         });
     }
 
