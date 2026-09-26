@@ -12,6 +12,7 @@ pub const engine = @import("emu/engine.zig");
 pub const plugin = @import("emu/plugin.zig");
 pub const machine_file = @import("emu/machine_file.zig");
 pub const system = @import("emu/system.zig");
+pub const inject = @import("emu/inject.zig");
 pub const fuzz = @import("emu/fuzz.zig");
 
 pub const AddressSpace = space.AddressSpace;
@@ -27,4 +28,5 @@ test {
     _ = machine_file;
     _ = system;
     _ = fuzz;
+    _ = inject;
 }

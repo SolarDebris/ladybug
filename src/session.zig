@@ -70,6 +70,7 @@ pub const Session = struct {
     cpu: *armv7m.Cpu,
     engine: Engine,
     image: loader.Image,
+    injector: ?emu.inject.Injector = null,
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
@@ -174,9 +175,20 @@ pub const Session = struct {
         }
 
         self.engine = Engine.init(gpa, self.cpu, &self.sys.space);
-        self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
         self.engine.timer = self.sys.timerSource();
         self.sys.setClock(&self.engine.env.retired);
+
+        if (self.desc.injections.len > 0) {
+            self.injector = .{
+                .injections = self.desc.injections,
+                .space = &self.sys.space,
+                .input = &self.sys.space.input,
+                .regs = self.cpu.regSink(),
+            };
+            self.engine.on_block = .{ .ctx = self, .func = onBlockWithInject };
+        } else {
+            self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+        }
         return self;
     }
 
@@ -211,5 +223,13 @@ pub const Session = struct {
     fn onBlock(ctx: ?*anyopaque, pc: u64) void {
         const sys: *emu.system.System = @ptrCast(@alignCast(ctx.?));
         sys.onBlock(pc);
+    }
+
+    /// Block hook when the machine has injections: run them, then the
+    /// plugins' own block hooks.
+    fn onBlockWithInject(ctx: ?*anyopaque, pc: u64) void {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        if (self.injector) |*inj| inj.apply(pc);
+        self.sys.onBlock(pc);
     }
 };

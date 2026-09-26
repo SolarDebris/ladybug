@@ -29,6 +29,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const UnmappedPolicy = @import("space.zig").UnmappedPolicy;
+const inject = @import("inject.zig");
 
 pub const MemKind = enum { ram, rom, alias };
 
@@ -68,6 +69,8 @@ pub const Machine = struct {
     vector_table: u64,
     peripherals: []Peripheral,
     unmapped: UnmappedPolicy,
+    /// Data-injection points (see `inject.zig`). Empty if the file has none.
+    injections: []inject.Injection = &.{},
     /// Interrupt controller shape, for architectures that have one. Null
     /// means the architecture's default.
     nvic_irqs: ?u32 = null,
@@ -259,9 +262,103 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         };
     }
     m.peripherals = out;
+    m.injections = try parseInjections(a, obj, diag);
 
     m.arena = arena;
     return m;
+}
+
+fn parseSource(v: std.json.Value) Error!inject.Source {
+    switch (v) {
+        .integer => |n| return .{ .fixed = std.math.cast(u64, n) orelse return Error.BadValue },
+        .string => |sv| {
+            if (std.mem.eql(u8, sv, "input8")) return .{ .input = 1 };
+            if (std.mem.eql(u8, sv, "input16")) return .{ .input = 2 };
+            if (std.mem.eql(u8, sv, "input32")) return .{ .input = 4 };
+            if (std.mem.eql(u8, sv, "input64")) return .{ .input = 8 };
+            return .{ .fixed = parseNumber(sv) orelse return Error.BadValue };
+        },
+        else => return Error.BadValue,
+    }
+}
+
+fn parseInjections(a: Allocator, obj: std.json.ObjectMap, diag: *Diagnostic) Error![]inject.Injection {
+    const arr = switch (obj.get("injections") orelse return &.{}) {
+        .array => |arr| arr.items,
+        else => {
+            diag.set("injections", .{});
+            return Error.BadValue;
+        },
+    };
+    const out = try a.alloc(inject.Injection, arr.len);
+    for (arr, 0..) |item, i| {
+        const o = asObject(item) orelse {
+            diag.set("injections[{d}]", .{i});
+            return Error.BadValue;
+        };
+        const pc = try number(o.get("pc") orelse {
+            diag.set("injections[{d}].pc", .{i});
+            return Error.MissingField;
+        }) orelse {
+            diag.set("injections[{d}].pc", .{i});
+            return Error.BadValue;
+        };
+
+        var sets: []inject.SetReg = &.{};
+        if (o.get("set")) |sv| {
+            const list = switch (sv) {
+                .array => |l| l.items,
+                else => {
+                    diag.set("injections[{d}].set", .{i});
+                    return Error.BadValue;
+                },
+            };
+            const sout = try a.alloc(inject.SetReg, list.len);
+            for (list, 0..) |se, k| {
+                const so = asObject(se) orelse return Error.BadValue;
+                const reg = try number(so.get("reg") orelse return Error.MissingField) orelse return Error.BadValue;
+                sout[k] = .{
+                    .reg = std.math.cast(u8, reg) orelse return Error.BadValue,
+                    .source = try parseSource(so.get("value") orelse return Error.MissingField),
+                };
+            }
+            sets = sout;
+        }
+
+        var writes: []inject.WriteMem = &.{};
+        if (o.get("write")) |wv| {
+            const list = switch (wv) {
+                .array => |l| l.items,
+                else => {
+                    diag.set("injections[{d}].write", .{i});
+                    return Error.BadValue;
+                },
+            };
+            const wout = try a.alloc(inject.WriteMem, list.len);
+            for (list, 0..) |we, k| {
+                const wo = asObject(we) orelse return Error.BadValue;
+                const addr = try number(wo.get("addr") orelse return Error.MissingField) orelse return Error.BadValue;
+                const len = try number(wo.get("len") orelse return Error.MissingField) orelse return Error.BadValue;
+                const from = wo.get("from") orelse std.json.Value{ .string = "input" };
+                var w = inject.WriteMem{ .addr = addr, .len = len, .from_input = false };
+                switch (from) {
+                    .string => |fs| {
+                        if (std.mem.eql(u8, fs, "input")) {
+                            w.from_input = true;
+                        } else {
+                            w.fill = @truncate(parseNumber(fs) orelse return Error.BadValue);
+                        }
+                    },
+                    .integer => |n| w.fill = @truncate(std.math.cast(u64, n) orelse return Error.BadValue),
+                    else => return Error.BadValue,
+                }
+                wout[k] = w;
+            }
+            writes = wout;
+        }
+        out[i] = .{ .pc = pc, .sets = sets, .writes = writes };
+    }
+    return out;
 }
 
 fn asObject(v: std.json.Value) ?std.json.ObjectMap {
@@ -462,4 +559,28 @@ test "several interrupt lines map in order" {
     , &diag);
     defer m.deinit();
     try testing.expectEqualSlices(u32, &.{ 3, 0x21 }, m.peripherals[0].irqs);
+}
+
+test "injections parse from the machine file" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "injections": [
+        \\    { "pc": "0x8001234",
+        \\      "set": [ { "reg": 0, "value": "input32" }, { "reg": 1, "value": "0x40" } ],
+        \\      "write": [ { "addr": "0x20001000", "len": 64, "from": "input" },
+        \\                 { "addr": "0x20002000", "len": 4, "from": "0xff" } ] } ] }
+    , &diag);
+    defer m.deinit();
+    try testing.expectEqual(1, m.injections.len);
+    const inj = m.injections[0];
+    try testing.expectEqual(0x8001234, inj.pc);
+    try testing.expectEqual(2, inj.sets.len);
+    try testing.expectEqual(inject.Source{ .input = 4 }, inj.sets[0].source);
+    try testing.expectEqual(inject.Source{ .fixed = 0x40 }, inj.sets[1].source);
+    try testing.expectEqual(2, inj.writes.len);
+    try testing.expect(inj.writes[0].from_input);
+    try testing.expectEqual(64, inj.writes[0].len);
+    try testing.expect(!inj.writes[1].from_input);
+    try testing.expectEqual(0xff, inj.writes[1].fill);
 }

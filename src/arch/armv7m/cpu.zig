@@ -870,6 +870,16 @@ pub const Cpu = struct {
     }
 
     /// Where the machine's peripherals send their interrupt lines.
+    /// A register sink for data injection: r0..r15 by index.
+    pub fn regSink(self: *Cpu) emu.inject.RegSink {
+        return .{ .ctx = self, .set = regSet };
+    }
+
+    fn regSet(ctx: *anyopaque, reg: u8, value: u64) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (reg < 16) self.state.r[reg] = @truncate(value);
+    }
+
     pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
         return .{ .ctx = self, .func = irqLine };
     }
