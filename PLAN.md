@@ -435,6 +435,13 @@ precisely, because a harness diffs against it:
   (26:25 and 15:10), the T bit (24, always set) and the exception number --
   i.e. what unicorn reports for `UC_ARM_REG_XPSR`.
 
+When an instruction takes a synchronous exception, its trace line shows the
+state *after* exception entry: `pc` is the instruction's own address, and the
+registers, `sp`, `lr` (EXC_RETURN) and `xpsr` are the post-stacking values, as
+QEMU's `-d cpu` shows them. SVC is taken synchronously for this reason; a fault
+redirects without the faulting instruction retiring, so it produces no trace
+line of its own.
+
 A run ends with one `stop: <reason>` line on stderr. Also `ladybug disas --arch
 armv7m`.
 

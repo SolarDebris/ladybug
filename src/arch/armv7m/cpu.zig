@@ -645,13 +645,20 @@ pub const Cpu = struct {
     fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const s = &self.state;
-        if (self.nvic.canPreempt(nvic_mod.SVCALL, s.primask, s.faultmask, s.basepri)) {
-            self.nvic.pend(nvic_mod.SVCALL);
-        } else if (self.nvic.canPreempt(nvic_mod.HARDFAULT, s.primask, s.faultmask, s.basepri)) {
+        // SVC is synchronous: take the exception now, not at the next block
+        // boundary, so the instruction retires with the frame stacked and PC
+        // at the handler -- the state QEMU's trace shows for it. r[15] is
+        // already the return address (the next instruction).
+        var target: u32 = nvic_mod.SVCALL;
+        if (!self.nvic.canPreempt(nvic_mod.SVCALL, s.primask, s.faultmask, s.basepri)) {
             // An SVC that cannot be taken escalates to HardFault.
+            if (!self.nvic.canPreempt(nvic_mod.HARDFAULT, s.primask, s.faultmask, s.basepri)) {
+                return self.stopWith(.{ .lockup = @truncate(args[0]) });
+            }
             self.nvic.hfsr |= 1 << 30; // FORCED
-            self.nvic.pend(nvic_mod.HARDFAULT);
-        } else return self.stopWith(.{ .lockup = args[0] });
+            target = nvic_mod.HARDFAULT;
+        }
+        if (self.exceptionEntry(target)) |stop| return self.stopWith(stop);
         return 0;
     }
 
