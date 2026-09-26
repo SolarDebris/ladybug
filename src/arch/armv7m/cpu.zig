@@ -968,7 +968,8 @@ pub const Cpu = struct {
         return .{ .ctx = self, .func = irqLine };
     }
 
-    fn irqLine(ctx: ?*anyopaque, irq: u32, level: bool) void {
+    fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
+        _ = source;
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         self.nvic.setLine(irq, level);
     }

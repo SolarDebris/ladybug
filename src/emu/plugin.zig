@@ -202,7 +202,9 @@ pub const Plugin = struct {
 /// interrupt controller -- for Cortex-M, the NVIC.
 pub const IrqSink = struct {
     ctx: ?*anyopaque = null,
-    func: ?*const fn (ctx: ?*anyopaque, irq: u32, level: bool) void = null,
+    /// `source` identifies the driving device, so several devices sharing one
+    /// machine interrupt are wired-OR rather than overwriting each other.
+    func: ?*const fn (ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void = null,
 };
 
 /// What the host side of one device instance can reach.
@@ -347,7 +349,10 @@ pub const Instance = struct {
         // machine file. An unmapped line is not wired to anything.
         if (line >= self.host.irq_lines.len) return;
         const sink = self.host.irq;
-        if (sink.func) |f| f(sink.ctx, self.host.irq_lines[line], level != 0);
+        // The device instance is the source token; each line is a distinct
+        // source so a device driving two lines to one IRQ is handled too.
+        const source = @intFromPtr(self) ^ (@as(usize, line) << 48);
+        if (sink.func) |f| f(sink.ctx, source, self.host.irq_lines[line], level != 0);
     }
 
     fn memRead(host: ?*anyopaque, addr: u64, buf: ?*anyopaque, len: usize) callconv(.c) c_int {
@@ -551,8 +556,9 @@ test "a device's interrupt lines are mapped to the machine's" {
     const Seen = struct {
         var irq: u32 = 0;
         var level: bool = false;
-        fn f(ctx: ?*anyopaque, i: u32, l: bool) void {
+        fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
             _ = ctx;
+            _ = source;
             irq = i;
             level = l;
         }

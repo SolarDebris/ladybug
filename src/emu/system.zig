@@ -93,8 +93,13 @@ pub const System = struct {
     peripherals: std.ArrayList(Peripheral) = .empty,
     /// Built-in MMIO models (`"plugin": "builtin"`), owned here.
     natives: std.ArrayList(*native_mmio.NativeMmio) = .empty,
-    /// Where peripherals' interrupt lines go.
+    /// The sink peripherals drive: wired-OR routing that combines several
+    /// sources on one machine interrupt before forwarding downstream.
     irq: IrqSink = .{},
+    /// The interrupt controller the wired-OR forwards to (the NVIC).
+    downstream: IrqSink = .{},
+    /// (source, irq) pairs currently driven high, for the wired-OR.
+    irq_high: std.ArrayList(struct { source: usize, irq: u32 }) = .empty,
     clock: Clock = .{},
     /// Owned copies of plugin paths, since `Plugin.path` borrows.
     paths: std.ArrayList([:0]u8) = .empty,
@@ -107,6 +112,7 @@ pub const System = struct {
     ) Error!*System {
         const self = try gpa.create(System);
         self.* = .{ .gpa = gpa, .space = AddressSpace.init(gpa) };
+        self.irq = .{ .ctx = self, .func = wiredOr };
         errdefer self.destroy();
 
         self.space.policy = desc.unmapped;
@@ -183,6 +189,7 @@ pub const System = struct {
         self.peripherals.deinit(gpa);
         for (self.natives.items) |n| n.destroy();
         self.natives.deinit(gpa);
+        self.irq_high.deinit(gpa);
         // After the instances: a plugin's code must outlive its objects.
         for (self.plugins.items) |*p| p.unload();
         self.plugins.deinit(gpa);
@@ -196,6 +203,48 @@ pub const System = struct {
     /// the engine's. The counter must outlive the system.
     pub fn setClock(self: *System, retired: *const u64) void {
         self.clock.src = retired;
+    }
+
+    /// Install the interrupt controller the wired-OR forwards to.
+    pub fn setIrqSink(self: *System, sink: IrqSink) void {
+        self.downstream = sink;
+    }
+
+    /// Wired-OR routing: a machine interrupt is high while any source holds
+    /// it high. On a rising or falling edge of the OR, forward to the NVIC.
+    fn wiredOr(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
+        const self: *System = @ptrCast(@alignCast(ctx.?));
+        const before = self.orLevel(irq);
+        if (level) {
+            if (!self.hasSource(source, irq))
+                self.irq_high.append(self.gpa, .{ .source = source, .irq = irq }) catch {};
+        } else {
+            var i: usize = 0;
+            while (i < self.irq_high.items.len) {
+                const e = self.irq_high.items[i];
+                if (e.source == source and e.irq == irq) {
+                    _ = self.irq_high.swapRemove(i);
+                } else i += 1;
+            }
+        }
+        const after = self.orLevel(irq);
+        if (after != before) {
+            if (self.downstream.func) |f| f(self.downstream.ctx, source, irq, after);
+        }
+    }
+
+    fn orLevel(self: *System, irq: u32) bool {
+        for (self.irq_high.items) |e| {
+            if (e.irq == irq) return true;
+        }
+        return false;
+    }
+
+    fn hasSource(self: *System, source: usize, irq: u32) bool {
+        for (self.irq_high.items) |e| {
+            if (e.source == source and e.irq == irq) return true;
+        }
+        return false;
     }
 
     /// Put every peripheral back in its power-on state.
@@ -478,13 +527,14 @@ test "a timer plugin schedules, ticks, raises its IRQ, and snapshots its deadlin
     const Seen = struct {
         var line: u32 = 999;
         var level: bool = false;
-        fn f(ctx: ?*anyopaque, irq: u32, lvl: bool) void {
+        fn f(ctx: ?*anyopaque, source: usize, irq: u32, lvl: bool) void {
             _ = ctx;
+            _ = source;
             line = irq;
             level = lvl;
         }
     };
-    sys.irq = .{ .func = Seen.f };
+    sys.setIrqSink(.{ .func = Seen.f });
 
     // Program period 100 and start.
     try sys.space.store(0x4000_0004, 4, .little, 100);
@@ -543,4 +593,46 @@ test "a builtin MMIO model needs no plugin" {
     try testing.expectEqual(0x20, try sys.space.load(0x4000_1000, 4, .little));
     try sys.space.store(0x4000_2004, 4, .little, 0x1234);
     try testing.expectEqual(0x1234, try sys.space.load(0x4000_2004, 4, .little));
+}
+
+test "two sources on one IRQ are wired-OR" {
+    const sys = try testing.allocator.create(System);
+    sys.* = .{ .gpa = testing.allocator, .space = AddressSpace.init(testing.allocator) };
+    sys.irq = .{ .ctx = sys, .func = System.wiredOr };
+    defer {
+        sys.irq_high.deinit(testing.allocator);
+        sys.space.deinit();
+        testing.allocator.destroy(sys);
+    }
+    const Down = struct {
+        var level: bool = false;
+        var edges: u32 = 0;
+        fn f(ctx: ?*anyopaque, source: usize, irq: u32, lvl: bool) void {
+            _ = ctx;
+            _ = source;
+            _ = irq;
+            level = lvl;
+            edges += 1;
+        }
+    };
+    Down.edges = 0;
+    sys.setIrqSink(.{ .func = Down.f });
+
+    const a: usize = 0xAAAA;
+    const b: usize = 0xBBBB;
+    // A raises IRQ 5: one rising edge.
+    System.wiredOr(sys, a, 5, true);
+    try testing.expect(Down.level);
+    try testing.expectEqual(1, Down.edges);
+    // B raises the same IRQ: no edge, still high.
+    System.wiredOr(sys, b, 5, true);
+    try testing.expectEqual(1, Down.edges);
+    // A lowers: B still holds it, no edge.
+    System.wiredOr(sys, a, 5, false);
+    try testing.expect(Down.level);
+    try testing.expectEqual(1, Down.edges);
+    // B lowers: now a falling edge.
+    System.wiredOr(sys, b, 5, false);
+    try testing.expect(!Down.level);
+    try testing.expectEqual(2, Down.edges);
 }

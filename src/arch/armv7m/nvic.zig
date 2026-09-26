@@ -268,6 +268,16 @@ pub const Nvic = struct {
         }
     }
 
+    /// After an ICPR write, re-pend any interrupt in the cleared word whose
+    /// level line is still asserted.
+    fn rependHeldLevels(self: *Nvic, word: u32, bits: u32) void {
+        for (0..32) |b| {
+            if (bits & (@as(u32, 1) << @intCast(b)) == 0) continue;
+            const n = IRQ0 + word * 32 + @as(u32, @intCast(b));
+            if (self.valid(n) and self.level.isSet(n)) self.pending.set(n);
+        }
+    }
+
     fn prioBytes(self: Nvic, first: u32) u32 {
         var v: u32 = 0;
         for (0..4) |i| {
@@ -345,7 +355,12 @@ pub const Nvic = struct {
             0x100...0x13c => self.applyBits(&self.enabled, (off - 0x100) / 4, v, true),
             0x180...0x1bc => self.applyBits(&self.enabled, (off - 0x180) / 4, v, false),
             0x200...0x23c => self.applyBits(&self.pending, (off - 0x200) / 4, v, true),
-            0x280...0x2bc => self.applyBits(&self.pending, (off - 0x280) / 4, v, false),
+            0x280...0x2bc => {
+                self.applyBits(&self.pending, (off - 0x280) / 4, v, false);
+                // A level-sensitive line still asserted stays pending: clearing
+                // it via ICPR while the source holds it high re-pends at once.
+                self.rependHeldLevels((off - 0x280) / 4, v);
+            },
             0x400...0x5ec => self.setPrioBytes(IRQ0 + (off - 0x400), value, mask),
             0xd04 => {
                 if (v & (1 << 31) != 0) self.pend(NMI);
@@ -468,4 +483,18 @@ test "a peripheral's level-sensitive line pends and can be lowered" {
     try testing.expect(!n.level.isSet(IRQ0 + 2));
     // Lowering the line does not un-pend: the NVIC latched it.
     try testing.expect(n.pending.isSet(IRQ0 + 2));
+}
+
+test "ICPR does not un-pend an interrupt whose line is still held high" {
+    var n = Nvic{};
+    n.setLine(3, true); // IRQ3 high -> pending
+    try testing.expect(n.pending.isSet(IRQ0 + 3));
+    // Clear pending via ICPR (word 0, bit 3) while the line is still high.
+    _ = n.write(0x280, 4, 1 << 3);
+    // It re-pends, because the source still asserts it.
+    try testing.expect(n.pending.isSet(IRQ0 + 3));
+    // Once the line drops, ICPR clears it for good.
+    n.setLine(3, false);
+    _ = n.write(0x280, 4, 1 << 3);
+    try testing.expect(!n.pending.isSet(IRQ0 + 3));
 }
