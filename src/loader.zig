@@ -24,6 +24,8 @@ pub const Error = error{
     UnsupportedElf,
     /// Not an x86 image.
     NotX86,
+    /// An ELF for a different architecture from the one asked for.
+    WrongMachine,
     /// A segment claims more bytes in the file than it has in memory.
     InconsistentSegment,
     /// Nothing to load.
@@ -120,14 +122,27 @@ pub const MAX_IMAGE_BYTES: usize = 1 << 30;
 /// Read a file and interpret it: ELF if it looks like ELF, otherwise a flat
 /// image loaded at `flat_addr`.
 pub fn loadFile(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64) !Image {
+    return loadFileFor(gpa, io, path, flat_addr, .x86);
+}
+
+/// The architectures an ELF image may be for. The KVM half runs x86; the
+/// emulator starts with 32-bit ARM.
+pub const ElfArch = enum { x86, arm };
+
+/// As `loadFile`, for an image of the given architecture.
+pub fn loadFileFor(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64, arch: ElfArch) !Image {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(MAX_IMAGE_BYTES));
     errdefer gpa.free(bytes);
-    return parseOwned(gpa, bytes, flat_addr);
+    return parseOwnedFor(gpa, bytes, flat_addr, arch);
 }
 
 /// Take ownership of `bytes` and interpret them as an image.
 pub fn parseOwned(gpa: Allocator, bytes: []u8, flat_addr: u64) !Image {
-    if (looksLikeElf(bytes)) return parseElf(gpa, bytes);
+    return parseOwnedFor(gpa, bytes, flat_addr, .x86);
+}
+
+pub fn parseOwnedFor(gpa: Allocator, bytes: []u8, flat_addr: u64, arch: ElfArch) !Image {
+    if (looksLikeElf(bytes)) return parseElfFor(gpa, bytes, arch);
 
     const segments = try gpa.alloc(Segment, 1);
     errdefer gpa.free(segments);
@@ -156,6 +171,13 @@ fn readStruct(comptime T: type, bytes: []const u8, off: usize, what: []const u8)
 /// Parse a little-endian x86 ELF32 or ELF64 image, taking its `PT_LOAD`
 /// segments at their physical addresses.
 pub fn parseElf(gpa: Allocator, bytes: []u8) !Image {
+    return parseElfFor(gpa, bytes, .x86);
+}
+
+/// As `parseElf`, for an image of the given architecture. Embedded images
+/// use physical addresses for the same reason the KVM ones do: firmware is
+/// linked to run from flash, and `p_paddr` is where flash is.
+pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
     if (bytes.len < elf.EI.NIDENT) return Error.TruncatedElf;
     if (bytes[elf.EI.DATA] != elf.ELFDATA2LSB) return Error.UnsupportedElf;
 
@@ -174,6 +196,7 @@ pub fn parseElf(gpa: Allocator, bytes: []u8) !Image {
 
     if (is64) {
         const eh = try readStruct(elf.Elf64_Ehdr, bytes, 0, "ELF64 header");
+        if (arch != .x86) return Error.WrongMachine;
         if (eh.e_machine != .X86_64) return Error.NotX86;
         entry = eh.e_entry;
         phoff = @intCast(eh.e_phoff);
@@ -181,7 +204,10 @@ pub fn parseElf(gpa: Allocator, bytes: []u8) !Image {
         phnum = eh.e_phnum;
     } else {
         const eh = try readStruct(elf.Elf32_Ehdr, bytes, 0, "ELF32 header");
-        if (eh.e_machine != .@"386") return Error.NotX86;
+        switch (arch) {
+            .x86 => if (eh.e_machine != .@"386") return Error.NotX86,
+            .arm => if (eh.e_machine != .ARM) return Error.WrongMachine,
+        }
         entry = eh.e_entry;
         phoff = eh.e_phoff;
         phentsize = eh.e_phentsize;

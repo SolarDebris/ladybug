@@ -10,6 +10,7 @@ const HwBreakpoint = arch.HwBreakpoint;
 
 pub const Command = enum {
     run,
+    emu,
     info,
     disas,
     snapshot,
@@ -19,6 +20,7 @@ pub const Command = enum {
     pub fn parse(word: []const u8) ?Command {
         const table = .{
             .{ "run", Command.run },
+            .{ "emu", Command.emu },
             .{ "info", Command.info },
             .{ "disas", Command.disas },
             .{ "disassemble", Command.disas },
@@ -72,6 +74,12 @@ pub const ParseError = error{
     TooManyBreakpoints,
     /// More than four `--watch` points: x86 has only four debug registers.
     TooManyWatchpoints,
+    /// `emu` needs `--machine`.
+    MissingMachine,
+    /// More `--plugin` options than ladybug tracks from the command line.
+    TooManyPlugins,
+    /// `disas --arch` names an architecture ladybug cannot decode.
+    UnknownArch,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -171,6 +179,100 @@ pub const RunOptions = struct {
         };
     }
 };
+
+/// The most `--plugin` options one command line may give.
+pub const MAX_PLUGINS: usize = 16;
+
+pub const EmuOptions = struct {
+    image: []const u8 = "",
+    machine: []const u8 = "",
+    trace: bool = false,
+    /// Stop after this many instructions retire. Null is no limit.
+    max_insns: ?u64 = null,
+    /// A file of bytes for the fuzz input stream: what unmapped reads return
+    /// under the `fuzz` policy, and what a UART told to use it receives.
+    input: []const u8 = "",
+    plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
+    plugin_len: usize = 0,
+
+    pub fn plugins(self: *const EmuOptions) []const []const u8 {
+        return self.plugin_buf[0..self.plugin_len];
+    }
+};
+
+/// Parse the arguments after `emu`:
+///
+///     --machine FILE [--plugin FILE]... [--trace] [--max-insns N] [--input FILE] IMAGE
+pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptions {
+    var opts = EmuOptions{};
+    var have_image = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        diag.* = .{ .arg = a };
+        if (std.mem.eql(u8, a, "--machine") or std.mem.eql(u8, a, "-M")) {
+            opts.machine = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--plugin")) {
+            const p = try next(args, &i, diag);
+            if (opts.plugin_len == MAX_PLUGINS) return ParseError.TooManyPlugins;
+            opts.plugin_buf[opts.plugin_len] = p;
+            opts.plugin_len += 1;
+        } else if (std.mem.eql(u8, a, "--trace") or std.mem.eql(u8, a, "-t")) {
+            opts.trace = true;
+        } else if (std.mem.eql(u8, a, "--max-insns")) {
+            opts.max_insns = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--input")) {
+            opts.input = try next(args, &i, diag);
+        } else if (a.len > 1 and a[0] == '-') {
+            return ParseError.UnknownOption;
+        } else {
+            if (have_image) return ParseError.TooManyImages;
+            opts.image = a;
+            have_image = true;
+        }
+    }
+    diag.* = .{};
+    if (opts.machine.len == 0) return ParseError.MissingMachine;
+    if (!have_image) return ParseError.MissingImage;
+    return opts;
+}
+
+pub const DisasArch = enum { armv7m };
+
+pub const DisasOptions = struct {
+    image: []const u8 = "",
+    arch: DisasArch = .armv7m,
+    base: u64 = 0,
+};
+
+/// Parse the arguments after `disas`: `--arch armv7m [--base ADDR] FILE`.
+pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasOptions {
+    var opts = DisasOptions{};
+    var have_image = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        diag.* = .{ .arg = a };
+        if (std.mem.eql(u8, a, "--arch")) {
+            const v = try next(args, &i, diag);
+            // Accept the names people actually type for Cortex-M code.
+            if (std.mem.eql(u8, v, "armv7m") or std.mem.eql(u8, v, "thumb") or std.mem.eql(u8, v, "cortex-m")) {
+                opts.arch = .armv7m;
+            } else return ParseError.UnknownArch;
+        } else if (std.mem.eql(u8, a, "--base")) {
+            opts.base = try parseAddr(try next(args, &i, diag));
+        } else if (a.len > 1 and a[0] == '-') {
+            return ParseError.UnknownOption;
+        } else {
+            if (have_image) return ParseError.TooManyImages;
+            opts.image = a;
+            have_image = true;
+        }
+    }
+    diag.* = .{};
+    if (!have_image) return ParseError.MissingImage;
+    return opts;
+}
 
 /// Parse the arguments after `run`.
 pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptions {
@@ -380,6 +482,9 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.MisalignedWatch => "a data watchpoint must be aligned to its own length",
         ParseError.TooManyBreakpoints => "too many --break addresses",
         ParseError.TooManyWatchpoints => "x86 has only four debug registers",
+        ParseError.MissingMachine => "emu needs --machine FILE",
+        ParseError.TooManyPlugins => "too many --plugin options",
+        ParseError.UnknownArch => "unknown architecture (armv7m)",
     };
 }
 
@@ -643,4 +748,31 @@ test "every parse error has an explanation" {
         const err = @field(ParseError, e.name);
         try testing.expect(explain(err).len > 0);
     }
+}
+
+test "emu parses the contract's options" {
+    var diag = Diagnostic{};
+    const o = try parseEmu(&.{
+        "--machine", "m.json",      "--plugin", "a.so",   "--plugin", "b.so",
+        "--trace",   "--max-insns", "1000",     "fw.elf",
+    }, &diag);
+    try testing.expectEqualStrings("m.json", o.machine);
+    try testing.expectEqual(2, o.plugins().len);
+    try testing.expectEqualStrings("b.so", o.plugins()[1]);
+    try testing.expect(o.trace);
+    try testing.expectEqual(1000, o.max_insns.?);
+    try testing.expectEqualStrings("fw.elf", o.image);
+
+    try testing.expectError(ParseError.MissingMachine, parseEmu(&.{"fw.elf"}, &diag));
+    try testing.expectError(ParseError.MissingImage, parseEmu(&.{ "--machine", "m.json" }, &diag));
+    try testing.expectError(ParseError.UnknownOption, parseEmu(&.{ "--machine", "m", "--bogus", "x" }, &diag));
+    try testing.expectEqualStrings("--bogus", diag.arg);
+}
+
+test "disas parses an architecture and a base" {
+    var diag = Diagnostic{};
+    const o = try parseDisas(&.{ "--arch", "armv7m", "--base", "0x8000", "fw.bin" }, &diag);
+    try testing.expectEqual(0x8000, o.base);
+    try testing.expectEqualStrings("fw.bin", o.image);
+    try testing.expectError(ParseError.UnknownArch, parseDisas(&.{ "--arch", "sparc", "x" }, &diag));
 }

@@ -16,13 +16,25 @@ const usage =
     \\usage: ladybug <command> [options]
     \\
     \\commands:
-    \\  run <image>     boot an image and run it
+    \\  run <image>     boot an x86 image under KVM and run it
+    \\  emu <firmware>  emulate firmware on a machine described in JSON
     \\  info            report what this host's KVM supports
-    \\  disas <file>    disassemble a file without running it   (not yet built)
+    \\  disas <file>    disassemble a file without running it
     \\  snapshot <file> describe a snapshot                     (not yet built)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
+    \\
+    \\emu options:
+    \\  -M, --machine FILE     the machine description (required)
+    \\      --plugin FILE      load a peripheral plugin; may be repeated
+    \\  -t, --trace            one line per instruction, on stderr
+    \\      --max-insns N      stop after N instructions
+    \\      --input FILE       bytes for the fuzz input stream
+    \\
+    \\disas options:
+    \\      --arch ARCH        armv7m (Thumb-2)                  [default: armv7m]
+    \\      --base ADDR        address of a flat file's first byte
     \\
     \\run options:
     \\  -m, --memory SIZE      guest RAM: 64M, 1G, 0x4000000     [default: 64M]
@@ -130,14 +142,8 @@ fn dispatch(
         .run => cmdRun(gpa, io, rest, out, err),
         .info => cmdInfo(gpa, out, err),
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
-        .disas => blk: {
-            try err.writeAll(
-                \\ladybug: 'disas' is not implemented yet -- it needs the disassembler,
-                \\which lands in M5. See PLAN.md.
-                \\
-            );
-            break :blk EXIT_UNIMPLEMENTED;
-        },
+        .disas => cmdDisas(gpa, io, rest, out, err),
+        .emu => cmdEmu(gpa, io, rest, out, err),
     };
 }
 
@@ -309,6 +315,55 @@ fn cmdRun(
     }
 
     return stop.exitCode();
+}
+
+fn usageError(err: *Io.Writer, e: cli.ParseError, diag: cli.Diagnostic) !u8 {
+    try err.print("ladybug: {s}", .{cli.explain(e)});
+    if (diag.arg.len > 0) try err.print(": '{s}'", .{diag.arg});
+    if (diag.value.len > 0) try err.print(" '{s}'", .{diag.value});
+    try err.print("\n\n{s}", .{usage});
+    return 2;
+}
+
+fn cmdDisas(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    var diag = cli.Diagnostic{};
+    const opts = cli.parseDisas(args, &diag) catch |e| return usageError(err, e, diag);
+
+    var image = loader.loadFileFor(gpa, io, opts.image, opts.base, .arm) catch |e| {
+        try err.print("ladybug: cannot read '{s}': {t}\n", .{ opts.image, e });
+        return 1;
+    };
+    defer image.deinit();
+
+    const armv7m = ladybug.armv7m;
+    for (image.segments) |seg| {
+        // An ELF's data segments are not code; a flat file is all code.
+        if (image.format != .flat and !seg.executable) continue;
+        try armv7m.disas.listing(out, seg.data, @truncate(seg.addr));
+    }
+    return 0;
+}
+
+fn cmdEmu(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    _ = gpa;
+    _ = io;
+    _ = out;
+    var diag = cli.Diagnostic{};
+    _ = cli.parseEmu(args, &diag) catch |e| return usageError(err, e, diag);
+    try err.writeAll("ladybug: 'emu' is not wired up yet\n");
+    return EXIT_UNIMPLEMENTED;
 }
 
 fn cmdSnapshot(

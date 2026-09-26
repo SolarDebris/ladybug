@@ -1,0 +1,1386 @@
+//! Thumb and Thumb-2 decoding, for ARMv7-M.
+//!
+//! Turns one or two halfwords into an `Insn`: what operation, on which
+//! registers, with what operand. Stateless apart from `in_it`, which the
+//! architecture makes part of decoding -- a 16-bit `ADDS` inside an IT block
+//! is `ADD`, without the S -- so the caller has to say.
+//!
+//! The decoder does not know what an instruction *does*; that is `lift.zig`.
+//! Keeping the two apart is what lets `ladybug disas` reuse this, and lets the
+//! decoder be tested against capstone on its own.
+//!
+//! References are to the ARMv7-M Architecture Reference Manual (DDI 0403),
+//! section A5 for the encoding tables.
+
+const std = @import("std");
+
+pub const Cond = enum(u4) {
+    eq = 0,
+    ne = 1,
+    cs = 2,
+    cc = 3,
+    mi = 4,
+    pl = 5,
+    vs = 6,
+    vc = 7,
+    hi = 8,
+    ls = 9,
+    ge = 10,
+    lt = 11,
+    gt = 12,
+    le = 13,
+    al = 14,
+    /// Only meaningful as an IT block's base condition; never decoded as a
+    /// branch condition.
+    nv = 15,
+
+    pub fn name(self: Cond) []const u8 {
+        return if (self == .al) "" else @tagName(self);
+    }
+};
+
+pub const ShiftType = enum(u3) { lsl, lsr, asr, ror, rrx };
+
+/// A shift by an immediate, already decoded: `lsr #0` in the encoding is
+/// `lsr #32` here, and `ror #0` is `rrx`.
+pub const Shift = struct {
+    t: ShiftType = .lsl,
+    n: u8 = 0,
+
+    pub fn isNone(self: Shift) bool {
+        return self.t == .lsl and self.n == 0;
+    }
+};
+
+/// The flexible second operand of a data-processing instruction.
+pub const Operand2 = union(enum) {
+    none,
+    /// A (possibly rotated) immediate. `carry` is the shifter carry-out a
+    /// rotated modified immediate produces; null means C is unchanged.
+    imm: struct { value: u32, carry: ?u1 = null },
+    /// A register, shifted by an immediate.
+    reg: struct { rm: u4, shift: Shift = .{} },
+    /// A register shifted by the bottom byte of another: `lsl r0, r1, r2`.
+    reg_shift: struct { rm: u4, rs: u4, t: ShiftType },
+};
+
+/// A load or store's addressing.
+pub const Mem = struct {
+    rn: u4 = 0,
+    /// Offset form: an immediate (already signed by U), or a register
+    /// shifted left.
+    offset: union(enum) {
+        imm: i32,
+        reg: struct { rm: u4, lsl: u2 = 0 },
+    } = .{ .imm = 0 },
+    /// P: apply the offset before the access. False is post-indexed.
+    index: bool = true,
+    /// W: write the address back to `rn`.
+    wback: bool = false,
+    /// Bytes accessed: 1, 2, 4, or 8 for the doubleword pair.
+    size: u8 = 4,
+    signed: bool = false,
+    /// PC-relative, from `Align(PC, 4)`.
+    literal: bool = false,
+    /// The unprivileged (`ldrt`, `strt`...) form. Accesses as if from
+    /// thread mode; without an MPU that is no different, but a listing
+    /// should still say which instruction it was.
+    unpriv: bool = false,
+};
+
+pub const Op = enum {
+    // Data processing.
+    @"and",
+    eor,
+    orr,
+    orn,
+    bic,
+    mov,
+    mvn,
+    add,
+    adc,
+    sub,
+    sbc,
+    rsb,
+    cmp,
+    cmn,
+    tst,
+    teq,
+    /// Shifts are `mov` with an operand-2 shift, but print by their own name.
+    lsl,
+    lsr,
+    asr,
+    ror,
+    rrx,
+    // Multiply and divide.
+    mul,
+    mla,
+    mls,
+    umull,
+    smull,
+    umlal,
+    smlal,
+    udiv,
+    sdiv,
+    // Bit manipulation.
+    clz,
+    rbit,
+    rev,
+    rev16,
+    revsh,
+    sxtb,
+    sxth,
+    uxtb,
+    uxth,
+    sxtab,
+    sxtah,
+    uxtab,
+    uxtah,
+    bfi,
+    bfc,
+    ubfx,
+    sbfx,
+    ssat,
+    usat,
+    movw,
+    movt,
+    adr,
+    // Loads and stores.
+    ldr,
+    ldrb,
+    ldrh,
+    ldrsb,
+    ldrsh,
+    ldrd,
+    str,
+    strb,
+    strh,
+    strd,
+    ldrex,
+    ldrexb,
+    ldrexh,
+    strex,
+    strexb,
+    strexh,
+    clrex,
+    ldm,
+    ldmdb,
+    stm,
+    stmdb,
+    push,
+    pop,
+    // Branches.
+    b,
+    bl,
+    bx,
+    blx,
+    cbz,
+    cbnz,
+    tbb,
+    tbh,
+    // Hints, barriers and system.
+    it,
+    nop,
+    yield,
+    wfe,
+    wfi,
+    sev,
+    dmb,
+    dsb,
+    isb,
+    pld,
+    svc,
+    bkpt,
+    udf,
+    mrs,
+    msr,
+    cpsie,
+    cpsid,
+    /// Nothing ARMv7-M defines, or something ladybug does not implement.
+    undefined,
+};
+
+pub const Insn = struct {
+    op: Op,
+    /// 2 or 4 bytes.
+    len: u8,
+    /// The encoding: one halfword, or `hw1 << 16 | hw2`.
+    raw: u32,
+    /// Branch condition for a conditional `b`; `al` for everything else.
+    /// An IT block's condition is the lifter's business, not the decoder's.
+    cond: Cond = .al,
+    /// Sets the flags.
+    s: bool = false,
+    rd: u4 = 0,
+    rn: u4 = 0,
+    /// `rt` for loads and stores; the accumulator for `mla`/`mls`; RdHi for
+    /// the long multiplies (where `rd` is RdLo).
+    ra: u4 = 0,
+    /// Second transfer register for `ldrd`/`strd`, and `rm` for ops that take
+    /// a plain register outside operand 2 (multiplies, extends, `clz`).
+    rm: u4 = 0,
+    op2: Operand2 = .none,
+    mem: Mem = .{},
+    /// Branch offset (as a two's-complement i32), immediate, SYSm, lsb,
+    /// rotation or IT firstcond, depending on `op`.
+    imm: u32 = 0,
+    /// Bitfield width, MSR mask, or IT mask.
+    imm2: u32 = 0,
+    /// Register list for ldm/stm/push/pop.
+    list: u16 = 0,
+    wback: bool = false,
+
+    pub fn offset(self: Insn) i32 {
+        return @bitCast(self.imm);
+    }
+};
+
+pub const PC: u4 = 15;
+pub const LR: u4 = 14;
+pub const SP: u4 = 13;
+
+/// Is this halfword the first of a 32-bit instruction?
+pub fn is32(hw1: u16) bool {
+    return (hw1 >> 11) >= 0b11101;
+}
+
+fn bits(x: u32, comptime hi: u5, comptime lo: u5) u32 {
+    const width = hi - lo + 1;
+    const mask: u32 = if (width == 32) 0xffff_ffff else (@as(u32, 1) << width) - 1;
+    return (x >> lo) & mask;
+}
+
+fn bit(x: u32, comptime n: u5) u1 {
+    return @truncate(x >> n);
+}
+
+fn reg(x: u32, comptime lo: u5) u4 {
+    return @truncate(x >> lo);
+}
+
+/// A 3-bit register field, as most 16-bit encodings have: r0-r7 only.
+fn r3(x: u32, comptime lo: u5) u4 {
+    return @intCast((x >> lo) & 7);
+}
+
+fn sext(value: u32, comptime width: u6) u32 {
+    const shift: u5 = @intCast(32 - width);
+    return @bitCast(@as(i32, @bitCast(value << shift)) >> shift);
+}
+
+pub fn decodeImmShift(t: u2, imm5: u5) Shift {
+    return switch (t) {
+        0 => .{ .t = .lsl, .n = imm5 },
+        1 => .{ .t = .lsr, .n = if (imm5 == 0) 32 else imm5 },
+        2 => .{ .t = .asr, .n = if (imm5 == 0) 32 else imm5 },
+        3 => if (imm5 == 0) .{ .t = .rrx, .n = 1 } else .{ .t = .ror, .n = imm5 },
+    };
+}
+
+/// ThumbExpandImm_C: the value, and the carry-out if the encoding rotates.
+pub fn thumbExpandImm(imm12: u32) Operand2 {
+    const imm8 = imm12 & 0xff;
+    if (bits(imm12, 11, 10) == 0) {
+        const v: u32 = switch (bits(imm12, 9, 8)) {
+            0 => imm8,
+            1 => imm8 | (imm8 << 16),
+            2 => (imm8 << 8) | (imm8 << 24),
+            else => imm8 | (imm8 << 8) | (imm8 << 16) | (imm8 << 24),
+        };
+        return .{ .imm = .{ .value = v } };
+    }
+    const unrotated: u32 = 0x80 | (imm12 & 0x7f);
+    const rot: u5 = @intCast(bits(imm12, 11, 7));
+    const v = std.math.rotr(u32, unrotated, rot);
+    return .{ .imm = .{ .value = v, .carry = @truncate(v >> 31) } };
+}
+
+/// Decode one instruction. `hw2` is ignored for a 16-bit encoding.
+pub fn decode(hw1: u16, hw2: u16, in_it: bool) Insn {
+    if (is32(hw1)) return decode32(hw1, hw2);
+    return decode16(hw1, in_it);
+}
+
+fn undef(raw: u32, len: u8) Insn {
+    return .{ .op = .undefined, .len = len, .raw = raw };
+}
+
+// -- 16-bit ------------------------------------------------------------------
+
+fn decode16(hw: u16, in_it: bool) Insn {
+    const x: u32 = hw;
+    var i = Insn{ .op = .undefined, .len = 2, .raw = x };
+    // Outside an IT block, the 16-bit data-processing forms set flags.
+    const s = !in_it;
+
+    switch (bits(x, 15, 10)) {
+        // Shift (immediate), add, subtract, move, compare. A5.2.1
+        0b000000...0b001111 => {
+            const opc = bits(x, 13, 9);
+            switch (opc) {
+                0b00000...0b01011 => {
+                    // LSL/LSR/ASR (immediate); LSL #0 is MOVS.
+                    const t: u2 = @intCast(bits(x, 12, 11));
+                    const imm5: u5 = @intCast(bits(x, 10, 6));
+                    i.rd = r3(x, 0);
+                    i.s = s;
+                    if (t == 0 and imm5 == 0) {
+                        i.op = .mov;
+                        i.op2 = .{ .reg = .{ .rm = r3(x, 3) } };
+                    } else {
+                        i.op = switch (t) {
+                            0 => .lsl,
+                            1 => .lsr,
+                            else => .asr,
+                        };
+                        i.op2 = .{ .reg = .{ .rm = r3(x, 3), .shift = decodeImmShift(t, imm5) } };
+                    }
+                },
+                0b01100, 0b01101 => {
+                    i.op = if (opc == 0b01100) .add else .sub;
+                    i.s = s;
+                    i.rd = r3(x, 0);
+                    i.rn = r3(x, 3);
+                    i.op2 = .{ .reg = .{ .rm = r3(x, 6) } };
+                },
+                0b01110, 0b01111 => {
+                    i.op = if (opc == 0b01110) .add else .sub;
+                    i.s = s;
+                    i.rd = r3(x, 0);
+                    i.rn = r3(x, 3);
+                    i.op2 = .{ .imm = .{ .value = bits(x, 8, 6) } };
+                },
+                else => {
+                    const rdn = r3(x, 8);
+                    const imm8 = bits(x, 7, 0);
+                    i.op2 = .{ .imm = .{ .value = imm8 } };
+                    switch (bits(x, 12, 11)) {
+                        0 => {
+                            i.op = .mov;
+                            i.s = s;
+                            i.rd = rdn;
+                        },
+                        1 => {
+                            i.op = .cmp;
+                            i.s = true;
+                            i.rn = rdn;
+                        },
+                        2 => {
+                            i.op = .add;
+                            i.s = s;
+                            i.rd = rdn;
+                            i.rn = rdn;
+                        },
+                        else => {
+                            i.op = .sub;
+                            i.s = s;
+                            i.rd = rdn;
+                            i.rn = rdn;
+                        },
+                    }
+                },
+            }
+        },
+        // Data processing. A5.2.2
+        0b010000 => {
+            const rdn = r3(x, 0);
+            const rm = r3(x, 3);
+            i.s = s;
+            i.rd = rdn;
+            i.rn = rdn;
+            i.op2 = .{ .reg = .{ .rm = rm } };
+            switch (bits(x, 9, 6)) {
+                0b0000 => i.op = .@"and",
+                0b0001 => i.op = .eor,
+                0b0010, 0b0011, 0b0100, 0b0111 => {
+                    const t: ShiftType = switch (bits(x, 9, 6)) {
+                        0b0010 => .lsl,
+                        0b0011 => .lsr,
+                        0b0100 => .asr,
+                        else => .ror,
+                    };
+                    i.op = switch (t) {
+                        .lsl => .lsl,
+                        .lsr => .lsr,
+                        .asr => .asr,
+                        else => .ror,
+                    };
+                    i.op2 = .{ .reg_shift = .{ .rm = rdn, .rs = rm, .t = t } };
+                },
+                0b0101 => i.op = .adc,
+                0b0110 => i.op = .sbc,
+                0b1000 => {
+                    i.op = .tst;
+                    i.s = true;
+                },
+                0b1001 => {
+                    // RSBS Rd, Rn, #0 -- NEG.
+                    i.op = .rsb;
+                    i.rn = rm;
+                    i.op2 = .{ .imm = .{ .value = 0 } };
+                },
+                0b1010 => {
+                    i.op = .cmp;
+                    i.s = true;
+                },
+                0b1011 => {
+                    i.op = .cmn;
+                    i.s = true;
+                },
+                0b1100 => i.op = .orr,
+                0b1101 => {
+                    // MULS Rdm, Rn, Rdm
+                    i.op = .mul;
+                    i.rn = rm;
+                    i.rm = rdn;
+                    i.op2 = .none;
+                },
+                0b1110 => i.op = .bic,
+                0b1111 => {
+                    i.op = .mvn;
+                    i.rn = 0;
+                },
+                else => unreachable,
+            }
+        },
+        // Special data instructions and branch and exchange. A5.2.3
+        0b010001 => {
+            const rdn: u4 = @intCast((bits(x, 7, 7) << 3) | bits(x, 2, 0));
+            const rm = reg(x, 3);
+            switch (bits(x, 9, 8)) {
+                0 => {
+                    i.op = .add;
+                    i.rd = rdn;
+                    i.rn = rdn;
+                    i.op2 = .{ .reg = .{ .rm = rm } };
+                },
+                1 => {
+                    i.op = .cmp;
+                    i.s = true;
+                    i.rn = rdn;
+                    i.op2 = .{ .reg = .{ .rm = rm } };
+                },
+                2 => {
+                    i.op = .mov;
+                    i.rd = rdn;
+                    i.op2 = .{ .reg = .{ .rm = rm } };
+                },
+                else => {
+                    // Bits 2:0 should be zero. Bit 2 set is ARMv8-M's BXNS;
+                    // bits 1:0 are ignored, as capstone and the hardware do.
+                    if (bit(x, 2) != 0) return undef(x, 2);
+                    i.op = if (bit(x, 7) == 1) .blx else .bx;
+                    i.rm = rm;
+                },
+            }
+        },
+        // LDR (literal)
+        0b010010, 0b010011 => {
+            i.op = .ldr;
+            i.ra = r3(x, 8);
+            i.mem = .{ .rn = PC, .offset = .{ .imm = @intCast(bits(x, 7, 0) << 2) }, .literal = true };
+        },
+        // Load/store single data item, register offset. A5.2.4
+        0b010100...0b010111 => {
+            const ops = [_]struct { Op, u8, bool }{
+                .{ .str, 4, false }, .{ .strh, 2, false }, .{ .strb, 1, false }, .{ .ldrsb, 1, true },
+                .{ .ldr, 4, false }, .{ .ldrh, 2, false }, .{ .ldrb, 1, false }, .{ .ldrsh, 2, true },
+            };
+            const e = ops[bits(x, 11, 9)];
+            i.op = e[0];
+            i.ra = r3(x, 0);
+            i.mem = .{ .rn = r3(x, 3), .offset = .{ .reg = .{ .rm = r3(x, 6) } }, .size = e[1], .signed = e[2] };
+        },
+        // Load/store, immediate offset.
+        0b011000...0b011111 => {
+            const load = bit(x, 11) == 1;
+            const byte = bit(x, 12) == 1;
+            const imm5 = bits(x, 10, 6);
+            i.op = if (byte) (if (load) .ldrb else .strb) else (if (load) .ldr else .str);
+            i.ra = r3(x, 0);
+            i.mem = .{
+                .rn = r3(x, 3),
+                .offset = .{ .imm = @intCast(if (byte) imm5 else imm5 << 2) },
+                .size = if (byte) 1 else 4,
+            };
+        },
+        0b100000...0b100011 => {
+            i.op = if (bit(x, 11) == 1) .ldrh else .strh;
+            i.ra = r3(x, 0);
+            i.mem = .{ .rn = r3(x, 3), .offset = .{ .imm = @intCast(bits(x, 10, 6) << 1) }, .size = 2 };
+        },
+        0b100100...0b100111 => {
+            i.op = if (bit(x, 11) == 1) .ldr else .str;
+            i.ra = r3(x, 8);
+            i.mem = .{ .rn = SP, .offset = .{ .imm = @intCast(bits(x, 7, 0) << 2) } };
+        },
+        // ADR
+        0b101000, 0b101001 => {
+            i.op = .adr;
+            i.rd = r3(x, 8);
+            i.imm = bits(x, 7, 0) << 2;
+        },
+        // ADD (SP plus immediate)
+        0b101010, 0b101011 => {
+            i.op = .add;
+            i.rd = r3(x, 8);
+            i.rn = SP;
+            i.op2 = .{ .imm = .{ .value = bits(x, 7, 0) << 2 } };
+        },
+        // Miscellaneous 16-bit instructions. A5.2.5
+        0b101100...0b101111 => return decodeMisc16(x),
+        // STM / LDM
+        0b110000...0b110011 => {
+            const rn = r3(x, 8);
+            const list: u16 = @intCast(bits(x, 7, 0));
+            if (list == 0) return undef(x, 2);
+            i.rn = rn;
+            i.list = list;
+            if (bit(x, 11) == 1) {
+                i.op = .ldm;
+                // Writeback unless the base is in the list.
+                i.wback = (list >> rn) & 1 == 0;
+            } else {
+                i.op = .stm;
+                i.wback = true;
+            }
+        },
+        // Conditional branch, and supervisor call. A5.2.6
+        0b110100...0b110111 => {
+            const cond = bits(x, 11, 8);
+            if (cond == 0b1110) {
+                i.op = .udf;
+                i.imm = bits(x, 7, 0);
+            } else if (cond == 0b1111) {
+                i.op = .svc;
+                i.imm = bits(x, 7, 0);
+            } else {
+                i.op = .b;
+                i.cond = @enumFromInt(cond);
+                i.imm = sext(bits(x, 7, 0) << 1, 9);
+            }
+        },
+        // Unconditional branch
+        0b111000, 0b111001 => {
+            i.op = .b;
+            i.imm = sext(bits(x, 10, 0) << 1, 12);
+        },
+        else => {},
+    }
+    return i;
+}
+
+fn decodeMisc16(x: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 2, .raw = x };
+    const opc = bits(x, 11, 5);
+    switch (opc) {
+        0b0000000...0b0000011 => {
+            i.op = .add;
+            i.rd = SP;
+            i.rn = SP;
+            i.op2 = .{ .imm = .{ .value = bits(x, 6, 0) << 2 } };
+        },
+        0b0000100...0b0000111 => {
+            i.op = .sub;
+            i.rd = SP;
+            i.rn = SP;
+            i.op2 = .{ .imm = .{ .value = bits(x, 6, 0) << 2 } };
+        },
+        0b0001000...0b0001111, 0b0011000...0b0011111, 0b1001000...0b1001111, 0b1011000...0b1011111 => {
+            i.op = if (bit(x, 11) == 1) .cbnz else .cbz;
+            i.rn = r3(x, 0);
+            i.imm = (bits(x, 9, 9) << 6) | (bits(x, 7, 3) << 1);
+        },
+        0b0010000...0b0010111 => {
+            i.op = switch (bits(x, 7, 6)) {
+                0 => .sxth,
+                1 => .sxtb,
+                2 => .uxth,
+                else => .uxtb,
+            };
+            i.rd = r3(x, 0);
+            i.rm = r3(x, 3);
+        },
+        0b0100000...0b0101111 => {
+            i.op = .push;
+            i.list = @intCast(bits(x, 7, 0) | (bits(x, 8, 8) << 14));
+            if (i.list == 0) return undef(x, 2);
+        },
+        0b0110011 => {
+            // CPS: bit 4 is `im`, bits 1:0 are I and F.
+            if (bits(x, 3, 3) != 0 or bits(x, 2, 2) != 0) return undef(x, 2);
+            i.op = if (bit(x, 4) == 1) .cpsid else .cpsie;
+            i.imm = bits(x, 1, 0);
+        },
+        0b1010000...0b1010111 => {
+            i.op = switch (bits(x, 7, 6)) {
+                0 => .rev,
+                1 => .rev16,
+                3 => .revsh,
+                else => return undef(x, 2),
+            };
+            i.rd = r3(x, 0);
+            i.rm = r3(x, 3);
+        },
+        0b1100000...0b1101111 => {
+            i.op = .pop;
+            i.list = @intCast(bits(x, 7, 0) | (bits(x, 8, 8) << 15));
+            if (i.list == 0) return undef(x, 2);
+        },
+        0b1110000...0b1110111 => {
+            i.op = .bkpt;
+            i.imm = bits(x, 7, 0);
+        },
+        0b1111000...0b1111111 => {
+            const mask = bits(x, 3, 0);
+            if (mask != 0) {
+                // A base condition of 1111 is UNPREDICTABLE.
+                if (bits(x, 7, 4) == 0b1111) return undef(x, 2);
+                i.op = .it;
+                i.imm = bits(x, 7, 4);
+                i.imm2 = mask;
+            } else {
+                i.op = switch (bits(x, 7, 4)) {
+                    0 => .nop,
+                    1 => .yield,
+                    2 => .wfe,
+                    3 => .wfi,
+                    4 => .sev,
+                    // Unallocated hints execute as NOP.
+                    else => .nop,
+                };
+            }
+        },
+        else => {},
+    }
+    return i;
+}
+
+// -- 32-bit ------------------------------------------------------------------
+
+fn decode32(h1: u16, h2: u16) Insn {
+    const hw1: u32 = h1;
+    const hw2: u32 = h2;
+    const raw = (hw1 << 16) | hw2;
+    const op1 = bits(hw1, 12, 11);
+    const op2 = bits(hw1, 10, 4);
+
+    return switch (op1) {
+        0b01 => if (bits(op2, 6, 5) == 0b00)
+            (if (bit(op2, 2) == 0) ldmStm(hw1, hw2, raw) else dualExclusiveTable(hw1, hw2, raw))
+        else if (bits(op2, 6, 5) == 0b01)
+            dpShiftedReg(hw1, hw2, raw)
+        else
+            undef(raw, 4), // coprocessor
+        0b10 => if (bit(hw2, 15) == 0)
+            (if (bit(op2, 5) == 0) dpModifiedImm(hw1, hw2, raw) else dpPlainImm(hw1, hw2, raw))
+        else
+            branchMisc(hw1, hw2, raw),
+        0b11 => if (bits(op2, 6, 4) == 0b000 or bits(op2, 6, 4) == 0b001)
+            loadStoreSingle(hw1, hw2, raw)
+        else if (bits(op2, 6, 4) == 0b010)
+            dpRegister(hw1, hw2, raw)
+        else if (bits(op2, 6, 3) == 0b0110)
+            multiply(hw1, hw2, raw)
+        else if (bits(op2, 6, 3) == 0b0111)
+            longMultiply(hw1, hw2, raw)
+        else
+            undef(raw, 4),
+        else => unreachable,
+    };
+}
+
+fn ldmStm(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const opc = bits(hw1, 8, 7);
+    const load = bit(hw1, 4) == 1;
+    const w = bit(hw1, 5) == 1;
+    const rn = reg(hw1, 0);
+    const list: u16 = @intCast(hw2);
+    i.rn = rn;
+    i.list = list;
+    i.wback = w;
+    switch (opc) {
+        0b01 => {
+            if (load and w and rn == SP) {
+                i.op = .pop;
+                i.wback = false;
+            } else i.op = if (load) .ldm else .stm;
+        },
+        0b10 => {
+            if (!load and w and rn == SP) {
+                i.op = .push;
+                i.wback = false;
+            } else i.op = if (load) .ldmdb else .stmdb;
+        },
+        else => return undef(raw, 4),
+    }
+    return i;
+}
+
+fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const p = bit(hw1, 8) == 1;
+    const u = bit(hw1, 7) == 1;
+    const w = bit(hw1, 5) == 1;
+    const load = bit(hw1, 4) == 1;
+    const rn = reg(hw1, 0);
+
+    if (p or w) {
+        const imm: i32 = @intCast(bits(hw2, 7, 0) << 2);
+        i.op = if (load) .ldrd else .strd;
+        i.ra = reg(hw2, 12);
+        i.rm = reg(hw2, 8);
+        i.mem = .{
+            .rn = rn,
+            .offset = .{ .imm = if (u) imm else -imm },
+            .index = p,
+            .wback = w,
+            .size = 8,
+            .literal = rn == PC,
+        };
+        return i;
+    }
+    switch (bits(hw1, 8, 7)) {
+        0b00 => {
+            // LDREX / STREX, word, imm8*4. SP or PC as a transfer or status
+            // register is UNPREDICTABLE (and is ARMv8-M's TT when it is PC).
+            i.op = if (load) .ldrex else .strex;
+            i.ra = reg(hw2, 12);
+            i.rd = reg(hw2, 8);
+            if (i.ra >= SP or (!load and i.rd >= SP)) return undef(raw, 4);
+            i.mem = .{ .rn = rn, .offset = .{ .imm = @intCast(bits(hw2, 7, 0) << 2) } };
+        },
+        0b01 => {
+            const op3 = bits(hw2, 7, 4);
+            i.rn = rn;
+            if (load) {
+                switch (op3) {
+                    0b0000 => {
+                        i.op = .tbb;
+                        i.rm = reg(hw2, 0);
+                    },
+                    0b0001 => {
+                        i.op = .tbh;
+                        i.rm = reg(hw2, 0);
+                    },
+                    0b0100, 0b0101 => {
+                        i.op = if (op3 == 0b0100) .ldrexb else .ldrexh;
+                        i.ra = reg(hw2, 12);
+                        i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
+                    },
+                    else => return undef(raw, 4),
+                }
+            } else {
+                switch (op3) {
+                    0b0100, 0b0101 => {
+                        i.op = if (op3 == 0b0100) .strexb else .strexh;
+                        i.ra = reg(hw2, 12);
+                        i.rd = reg(hw2, 0);
+                        i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
+                    },
+                    else => return undef(raw, 4),
+                }
+            }
+        },
+        else => return undef(raw, 4),
+    }
+    return i;
+}
+
+/// The data-processing opcode shared by the shifted-register and
+/// modified-immediate forms (A5.3.1, A5.3.11), with the Rd==PC / Rn==PC
+/// aliases resolved.
+fn dpCommon(i: *Insn, opc: u32, s: bool, rn: u4, rd: u4) bool {
+    i.s = s;
+    i.rn = rn;
+    i.rd = rd;
+    switch (opc) {
+        0b0000 => i.op = if (rd == PC and s) .tst else .@"and",
+        0b0001 => i.op = .bic,
+        0b0010 => i.op = if (rn == PC) .mov else .orr,
+        0b0011 => i.op = if (rn == PC) .mvn else .orn,
+        0b0100 => i.op = if (rd == PC and s) .teq else .eor,
+        0b1000 => i.op = if (rd == PC and s) .cmn else .add,
+        0b1010 => i.op = .adc,
+        0b1011 => i.op = .sbc,
+        0b1101 => i.op = if (rd == PC and s) .cmp else .sub,
+        0b1110 => i.op = .rsb,
+        else => return false,
+    }
+    return true;
+}
+
+fn dpShiftedReg(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const imm5: u5 = @intCast((bits(hw2, 14, 12) << 2) | bits(hw2, 7, 6));
+    const t: u2 = @intCast(bits(hw2, 5, 4));
+    const shift = decodeImmShift(t, imm5);
+    if (!dpCommon(&i, bits(hw1, 8, 5), bit(hw1, 4) == 1, reg(hw1, 0), reg(hw2, 8))) return undef(raw, 4);
+    i.op2 = .{ .reg = .{ .rm = reg(hw2, 0), .shift = shift } };
+    // MOV with a shift prints as the shift.
+    if (i.op == .mov and !shift.isNone()) {
+        i.op = switch (shift.t) {
+            .lsl => .lsl,
+            .lsr => .lsr,
+            .asr => .asr,
+            .ror => .ror,
+            .rrx => .rrx,
+        };
+    }
+    return i;
+}
+
+fn dpModifiedImm(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const imm12 = (bits(hw1, 10, 10) << 11) | (bits(hw2, 14, 12) << 8) | bits(hw2, 7, 0);
+    if (!dpCommon(&i, bits(hw1, 8, 5), bit(hw1, 4) == 1, reg(hw1, 0), reg(hw2, 8))) return undef(raw, 4);
+    i.op2 = thumbExpandImm(imm12);
+    return i;
+}
+
+fn dpPlainImm(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const rn = reg(hw1, 0);
+    const rd = reg(hw2, 8);
+    const imm12 = (bits(hw1, 10, 10) << 11) | (bits(hw2, 14, 12) << 8) | bits(hw2, 7, 0);
+    const imm16 = (bits(hw1, 3, 0) << 12) | imm12;
+    const lsb = (bits(hw2, 14, 12) << 2) | bits(hw2, 7, 6);
+    const low5 = bits(hw2, 4, 0);
+    i.rd = rd;
+    i.rn = rn;
+    switch (bits(hw1, 8, 4)) {
+        0b00000 => {
+            if (rn == PC) {
+                i.op = .adr;
+                i.imm = imm12;
+            } else {
+                i.op = .add;
+                i.op2 = .{ .imm = .{ .value = imm12 } };
+            }
+        },
+        0b01010 => {
+            if (rn == PC) {
+                i.op = .adr;
+                i.imm = @bitCast(-@as(i32, @intCast(imm12)));
+            } else {
+                i.op = .sub;
+                i.op2 = .{ .imm = .{ .value = imm12 } };
+            }
+        },
+        0b00100 => {
+            i.op = .movw;
+            i.imm = imm16;
+        },
+        0b01100 => {
+            i.op = .movt;
+            i.imm = imm16;
+        },
+        0b10100, 0b11100 => {
+            i.op = if (bits(hw1, 8, 4) == 0b10100) .sbfx else .ubfx;
+            i.imm = lsb;
+            i.imm2 = low5 + 1;
+        },
+        0b10110 => {
+            if (low5 < lsb) return undef(raw, 4);
+            i.op = if (rn == PC) .bfc else .bfi;
+            i.imm = lsb;
+            i.imm2 = low5 - lsb + 1;
+        },
+        0b10000, 0b10010, 0b11000, 0b11010 => {
+            // SSAT/USAT, with an optional shift (sh ? ASR : LSL).
+            i.op = if (bit(hw1, 7) == 0) .ssat else .usat;
+            const sh: u2 = @intCast(bits(hw1, 5, 5) << 1);
+            const imm5: u5 = @intCast(lsb);
+            if (sh == 2 and imm5 == 0) return undef(raw, 4); // SSAT16/USAT16
+            i.op2 = .{ .reg = .{ .rm = rn, .shift = decodeImmShift(sh, imm5) } };
+            i.imm2 = if (i.op == .ssat) low5 + 1 else low5;
+        },
+        else => return undef(raw, 4),
+    }
+    return i;
+}
+
+fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const s = bits(hw1, 10, 10);
+    const j1 = bits(hw2, 13, 13);
+    const j2 = bits(hw2, 11, 11);
+    const op = bits(hw1, 10, 4);
+
+    switch (bits(hw2, 14, 12)) {
+        0b000, 0b010 => {
+            if (bits(op, 5, 3) != 0b111) {
+                // B<c>.W, T3.
+                i.op = .b;
+                i.cond = @enumFromInt(bits(hw1, 9, 6));
+                const imm = (s << 20) | (j2 << 19) | (j1 << 18) | (bits(hw1, 5, 0) << 12) | (bits(hw2, 10, 0) << 1);
+                i.imm = sext(imm, 21);
+                return i;
+            }
+            if (bits(hw2, 14, 12) == 0b010) {
+                if (op == 0b1111111) {
+                    i.op = .udf;
+                    i.imm = (bits(hw1, 3, 0) << 12) | bits(hw2, 11, 0);
+                }
+                return i;
+            }
+            switch (op) {
+                0b0111000, 0b0111001 => {
+                    // MSR: 1111 0011 100 0 Rn | 10 0 0 mask 0 0 SYSm.
+                    if (bit(hw1, 4) != 0 or bits(hw2, 9, 8) != 0 or bit(hw2, 13) != 0) return undef(raw, 4);
+                    if (!validSysm(bits(hw2, 7, 0))) return undef(raw, 4);
+                    i.op = .msr;
+                    i.rn = reg(hw1, 0);
+                    i.imm = bits(hw2, 7, 0);
+                    i.imm2 = bits(hw2, 11, 10);
+                },
+                0b0111010 => i.op = switch (bits(hw2, 7, 0)) {
+                    1 => .yield,
+                    2 => .wfe,
+                    3 => .wfi,
+                    4 => .sev,
+                    else => .nop,
+                },
+                0b0111011 => i.op = switch (bits(hw2, 7, 4)) {
+                    0b0010 => .clrex,
+                    0b0100 => .dsb,
+                    0b0101 => .dmb,
+                    0b0110 => .isb,
+                    else => .undefined,
+                },
+                0b0111110, 0b0111111 => {
+                    // MRS: 1111 0011 1110 1111 | 10 0 0 Rd SYSm.
+                    if (hw1 & 0x1f != 0xf or bit(hw2, 13) != 0) return undef(raw, 4);
+                    if (!validSysm(bits(hw2, 7, 0))) return undef(raw, 4);
+                    i.op = .mrs;
+                    i.rd = reg(hw2, 8);
+                    i.imm = bits(hw2, 7, 0);
+                },
+                else => {},
+            }
+        },
+        0b001, 0b011, 0b101, 0b111 => {
+            const bit_i1 = ~(j1 ^ s) & 1;
+            const bit_i2 = ~(j2 ^ s) & 1;
+            const imm = (s << 24) | (bit_i1 << 23) | (bit_i2 << 22) | (bits(hw1, 9, 0) << 12) | (bits(hw2, 10, 0) << 1);
+            i.op = if (bit(hw2, 14) == 1) .bl else .b;
+            i.imm = sext(imm, 25);
+        },
+        else => {}, // BLX (immediate) does not exist on M-profile.
+    }
+    return i;
+}
+
+/// The special registers MRS and MSR can name on ARMv7-M. Anything else is
+/// UNPREDICTABLE, and treated as undefined rather than guessed at.
+fn validSysm(sysm: u32) bool {
+    return switch (sysm) {
+        0...3, 5...7, 8, 9, 16...20 => true,
+        else => false,
+    };
+}
+
+fn loadStoreSingle(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const signed = bit(hw1, 8) == 1;
+    const pos12 = bit(hw1, 7) == 1;
+    const size_bits = bits(hw1, 6, 5);
+    const load = bit(hw1, 4) == 1;
+    const rn = reg(hw1, 0);
+    const rt = reg(hw2, 12);
+
+    if (size_bits == 0b11) return undef(raw, 4);
+    if (!load and signed) return undef(raw, 4);
+    const size: u8 = @as(u8, 1) << @intCast(size_bits);
+    if (signed and size == 4) return undef(raw, 4);
+
+    i.op = if (load) switch (size) {
+        1 => if (signed) .ldrsb else .ldrb,
+        2 => if (signed) .ldrsh else .ldrh,
+        else => .ldr,
+    } else switch (size) {
+        1 => .strb,
+        2 => .strh,
+        else => .str,
+    };
+    i.ra = rt;
+    i.mem = .{ .rn = rn, .size = size, .signed = signed };
+
+    if (load and rn == PC) {
+        const imm: i32 = @intCast(bits(hw2, 11, 0));
+        i.mem.offset = .{ .imm = if (pos12) imm else -imm };
+        i.mem.literal = true;
+    } else if (pos12) {
+        i.mem.offset = .{ .imm = @intCast(bits(hw2, 11, 0)) };
+    } else if (bit(hw2, 11) == 1) {
+        const imm: i32 = @intCast(bits(hw2, 7, 0));
+        const p = bit(hw2, 10) == 1;
+        const u = bit(hw2, 9) == 1;
+        const w = bit(hw2, 8) == 1;
+        if (!p and !w) return undef(raw, 4);
+        i.mem.offset = .{ .imm = if (u) imm else -imm };
+        i.mem.index = p;
+        i.mem.wback = w;
+        i.mem.unpriv = p and u and !w;
+    } else if (bits(hw2, 11, 6) == 0) {
+        i.mem.offset = .{ .reg = .{ .rm = reg(hw2, 0), .lsl = @intCast(bits(hw2, 5, 4)) } };
+    } else return undef(raw, 4);
+
+    // A byte or halfword load to PC is a preload hint -- in the offset
+    // forms only. With writeback, or the unprivileged form, it is still a
+    // load (an UNPREDICTABLE one).
+    if (load and rt == PC and size != 4 and !i.mem.wback and !i.mem.unpriv) {
+        i.op = .pld;
+    }
+    return i;
+}
+
+fn dpRegister(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    if (bits(hw2, 15, 12) != 0b1111) return undef(raw, 4);
+    const op1 = bits(hw1, 7, 4);
+    const op2 = bits(hw2, 7, 4);
+    const rn = reg(hw1, 0);
+    const rd = reg(hw2, 8);
+    const rm = reg(hw2, 0);
+    i.rd = rd;
+    i.rn = rn;
+    i.rm = rm;
+
+    if (op2 == 0 and op1 < 0b1000) {
+        const t: ShiftType = switch (op1 >> 1) {
+            0 => .lsl,
+            1 => .lsr,
+            2 => .asr,
+            else => .ror,
+        };
+        i.op = switch (t) {
+            .lsl => .lsl,
+            .lsr => .lsr,
+            .asr => .asr,
+            else => .ror,
+        };
+        i.s = op1 & 1 == 1;
+        i.op2 = .{ .reg_shift = .{ .rm = rn, .rs = rm, .t = t } };
+        return i;
+    }
+    if (op1 < 0b1000 and bit(op2, 3) == 1) {
+        // Extend (and add). Rotation in bits 5:4, in bytes.
+        i.imm = bits(hw2, 5, 4) * 8;
+        const add = rn != PC;
+        i.op = switch (op1) {
+            0b0000 => if (add) .sxtah else .sxth,
+            0b0001 => if (add) .uxtah else .uxth,
+            0b0100 => if (add) .sxtab else .sxtb,
+            0b0101 => if (add) .uxtab else .uxtb,
+            else => return undef(raw, 4),
+        };
+        return i;
+    }
+    if (bits(op1, 3, 2) == 0b10 and bits(op2, 3, 2) == 0b10) {
+        // Miscellaneous: Rn and Rm name the same register.
+        i.op = switch (op1 & 3) {
+            0b01 => switch (op2 & 3) {
+                0 => .rev,
+                1 => .rev16,
+                2 => .rbit,
+                else => .revsh,
+            },
+            0b11 => if (op2 & 3 == 0) .clz else return undef(raw, 4),
+            else => return undef(raw, 4),
+        };
+        return i;
+    }
+    return undef(raw, 4);
+}
+
+fn multiply(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    if (bits(hw1, 6, 4) != 0) return undef(raw, 4);
+    i.rn = reg(hw1, 0);
+    i.ra = reg(hw2, 12);
+    i.rd = reg(hw2, 8);
+    i.rm = reg(hw2, 0);
+    i.op = switch (bits(hw2, 5, 4)) {
+        0 => if (i.ra == PC) .mul else .mla,
+        1 => .mls,
+        else => return undef(raw, 4),
+    };
+    return i;
+}
+
+fn longMultiply(hw1: u32, hw2: u32, raw: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    const op1 = bits(hw1, 6, 4);
+    const op2 = bits(hw2, 7, 4);
+    i.rn = reg(hw1, 0);
+    i.rm = reg(hw2, 0);
+    i.rd = reg(hw2, 12); // RdLo
+    i.ra = reg(hw2, 8); // RdHi
+    i.op = switch (op1) {
+        0b000 => if (op2 == 0) .smull else return undef(raw, 4),
+        0b001 => if (op2 == 0b1111) .sdiv else return undef(raw, 4),
+        0b010 => if (op2 == 0) .umull else return undef(raw, 4),
+        0b011 => if (op2 == 0b1111) .udiv else return undef(raw, 4),
+        0b100 => if (op2 == 0) .smlal else return undef(raw, 4),
+        0b110 => if (op2 == 0) .umlal else return undef(raw, 4),
+        else => return undef(raw, 4),
+    };
+    if (i.op == .sdiv or i.op == .udiv) i.rd = reg(hw2, 8);
+    return i;
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn d16(hw: u16) Insn {
+    return decode(hw, 0, false);
+}
+
+fn d32(hw1: u16, hw2: u16) Insn {
+    return decode(hw1, hw2, false);
+}
+
+test "16-bit data processing, with flags outside an IT block only" {
+    // movs r0, #42
+    var i = d16(0x202a);
+    try testing.expectEqual(Op.mov, i.op);
+    try testing.expect(i.s);
+    try testing.expectEqual(42, i.op2.imm.value);
+    // ...and the same encoding inside an IT block does not set flags.
+    i = decode(0x202a, 0, true);
+    try testing.expect(!i.s);
+
+    // adds r1, r2, r3
+    i = d16(0x18d1);
+    try testing.expectEqual(Op.add, i.op);
+    try testing.expectEqual(1, i.rd);
+    try testing.expectEqual(2, i.rn);
+    try testing.expectEqual(3, i.op2.reg.rm);
+
+    // lsls r0, r1, #2
+    i = d16(0x0088);
+    try testing.expectEqual(Op.lsl, i.op);
+    try testing.expectEqual(Shift{ .t = .lsl, .n = 2 }, i.op2.reg.shift);
+
+    // lsrs r0, r1, #32 is encoded with imm5 == 0
+    i = d16(0x0808);
+    try testing.expectEqual(Shift{ .t = .lsr, .n = 32 }, i.op2.reg.shift);
+
+    // negs r0, r1 (rsbs r0, r1, #0)
+    i = d16(0x4248);
+    try testing.expectEqual(Op.rsb, i.op);
+    try testing.expectEqual(1, i.rn);
+    try testing.expectEqual(0, i.op2.imm.value);
+
+    // muls r0, r1, r0
+    i = d16(0x4348);
+    try testing.expectEqual(Op.mul, i.op);
+    try testing.expectEqual(1, i.rn);
+    try testing.expectEqual(0, i.rm);
+}
+
+test "high-register forms and branch-exchange" {
+    // mov r8, sp
+    var i = d16(0x46e8);
+    try testing.expectEqual(Op.mov, i.op);
+    try testing.expectEqual(8, i.rd);
+    try testing.expectEqual(SP, i.op2.reg.rm);
+    try testing.expect(!i.s);
+    // bx lr
+    i = d16(0x4770);
+    try testing.expectEqual(Op.bx, i.op);
+    try testing.expectEqual(LR, i.rm);
+    // blx r3
+    i = d16(0x4798);
+    try testing.expectEqual(Op.blx, i.op);
+    try testing.expectEqual(3, i.rm);
+}
+
+test "16-bit loads and stores" {
+    // ldr r0, [pc, #8]
+    var i = d16(0x4802);
+    try testing.expectEqual(Op.ldr, i.op);
+    try testing.expect(i.mem.literal);
+    try testing.expectEqual(8, i.mem.offset.imm);
+    // str r1, [r2, #4]
+    i = d16(0x6051);
+    try testing.expectEqual(Op.str, i.op);
+    try testing.expectEqual(1, i.ra);
+    try testing.expectEqual(2, i.mem.rn);
+    try testing.expectEqual(4, i.mem.offset.imm);
+    // ldrsh r0, [r1, r2]
+    i = d16(0x5e88);
+    try testing.expectEqual(Op.ldrsh, i.op);
+    try testing.expect(i.mem.signed);
+    try testing.expectEqual(2, i.mem.offset.reg.rm);
+    // ldr r0, [sp, #16]
+    i = d16(0x9804);
+    try testing.expectEqual(SP, i.mem.rn);
+    try testing.expectEqual(16, i.mem.offset.imm);
+}
+
+test "push, pop, cbz, it and hints" {
+    // push {r4, lr}
+    var i = d16(0xb510);
+    try testing.expectEqual(Op.push, i.op);
+    try testing.expectEqual(0x4010, i.list);
+    // pop {r4, pc}
+    i = d16(0xbd10);
+    try testing.expectEqual(Op.pop, i.op);
+    try testing.expectEqual(0x8010, i.list);
+    // cbz r0, +8  (target = pc + 4 + 8)
+    i = d16(0xb120);
+    try testing.expectEqual(Op.cbz, i.op);
+    try testing.expectEqual(8, i.imm);
+    // ite eq
+    i = d16(0xbf0c);
+    try testing.expectEqual(Op.it, i.op);
+    try testing.expectEqual(0, i.imm);
+    try testing.expectEqual(0xc, i.imm2);
+    // wfi
+    try testing.expectEqual(Op.wfi, d16(0xbf30).op);
+    // cpsid i
+    i = d16(0xb672);
+    try testing.expectEqual(Op.cpsid, i.op);
+    try testing.expectEqual(2, i.imm);
+}
+
+test "16-bit branches" {
+    // b.n -4 (e7fe is `b .`)
+    var i = d16(0xe7fe);
+    try testing.expectEqual(Op.b, i.op);
+    try testing.expectEqual(-4, i.offset());
+    // bne -8
+    i = d16(0xd1fa);
+    try testing.expectEqual(Cond.ne, i.cond);
+    try testing.expectEqual(-12, i.offset());
+    // svc #1
+    i = d16(0xdf01);
+    try testing.expectEqual(Op.svc, i.op);
+    try testing.expectEqual(1, i.imm);
+}
+
+test "32-bit branches and bl" {
+    // bl +0x100  -> f000 f880
+    var i = d32(0xf000, 0xf880);
+    try testing.expectEqual(Op.bl, i.op);
+    try testing.expectEqual(0x100, i.offset());
+    // bl -4 -> f7ff fffe
+    i = d32(0xf7ff, 0xfffe);
+    try testing.expectEqual(-4, i.offset());
+    // beq.w +0x200 -> f000 8100
+    i = d32(0xf000, 0x8100);
+    try testing.expectEqual(Op.b, i.op);
+    try testing.expectEqual(Cond.eq, i.cond);
+    try testing.expectEqual(0x200, i.offset());
+}
+
+test "modified immediates expand, and report a carry only when rotated" {
+    try testing.expectEqual(Operand2{ .imm = .{ .value = 0xab } }, thumbExpandImm(0x0ab));
+    try testing.expectEqual(Operand2{ .imm = .{ .value = 0x00ab00ab } }, thumbExpandImm(0x1ab));
+    try testing.expectEqual(Operand2{ .imm = .{ .value = 0xabababab } }, thumbExpandImm(0x3ab));
+    // 0x80000000 is 1:0000000 rotated right by 8.
+    try testing.expectEqual(Operand2{ .imm = .{ .value = 0x8000_0000, .carry = 1 } }, thumbExpandImm(0x400));
+}
+
+test "32-bit data processing" {
+    // mov.w r0, #0x100 -> f44f 7080
+    var i = d32(0xf44f, 0x7080);
+    try testing.expectEqual(Op.mov, i.op);
+    try testing.expectEqual(0x100, i.op2.imm.value);
+    // movw r1, #0x1234 -> f241 2134
+    i = d32(0xf241, 0x2134);
+    try testing.expectEqual(Op.movw, i.op);
+    try testing.expectEqual(1, i.rd);
+    try testing.expectEqual(0x1234, i.imm);
+    // movt r1, #0x4000 -> f2c4 0100
+    i = d32(0xf2c4, 0x0100);
+    try testing.expectEqual(Op.movt, i.op);
+    try testing.expectEqual(0x4000, i.imm);
+    // cmp.w r0, #1 -> f1b0 0f01
+    i = d32(0xf1b0, 0x0f01);
+    try testing.expectEqual(Op.cmp, i.op);
+    // add.w r0, r1, r2, lsl #2 -> eb01 0082
+    i = d32(0xeb01, 0x0082);
+    try testing.expectEqual(Op.add, i.op);
+    try testing.expectEqual(Shift{ .t = .lsl, .n = 2 }, i.op2.reg.shift);
+    // ubfx r0, r1, #4, #8 -> f3c1 1007
+    i = d32(0xf3c1, 0x1007);
+    try testing.expectEqual(Op.ubfx, i.op);
+    try testing.expectEqual(4, i.imm);
+    try testing.expectEqual(8, i.imm2);
+    // bfi r0, r1, #8, #4 -> f361 200b
+    i = d32(0xf361, 0x200b);
+    try testing.expectEqual(Op.bfi, i.op);
+    try testing.expectEqual(8, i.imm);
+    try testing.expectEqual(4, i.imm2);
+}
+
+test "32-bit multiply, divide and misc" {
+    // udiv r0, r1, r2 -> fbb1 f0f2
+    var i = d32(0xfbb1, 0xf0f2);
+    try testing.expectEqual(Op.udiv, i.op);
+    try testing.expectEqual(0, i.rd);
+    try testing.expectEqual(1, i.rn);
+    try testing.expectEqual(2, i.rm);
+    // umull r0, r1, r2, r3 -> fba2 0103
+    i = d32(0xfba2, 0x0103);
+    try testing.expectEqual(Op.umull, i.op);
+    try testing.expectEqual(0, i.rd);
+    try testing.expectEqual(1, i.ra);
+    // mla r0, r1, r2, r3 -> fb01 3002
+    i = d32(0xfb01, 0x3002);
+    try testing.expectEqual(Op.mla, i.op);
+    try testing.expectEqual(3, i.ra);
+    // clz r0, r1 -> fab1 f081
+    i = d32(0xfab1, 0xf081);
+    try testing.expectEqual(Op.clz, i.op);
+    try testing.expectEqual(1, i.rm);
+}
+
+test "32-bit loads, stores and table branches" {
+    // ldr.w r0, [r1, #0x100] -> f8d1 0100
+    var i = d32(0xf8d1, 0x0100);
+    try testing.expectEqual(Op.ldr, i.op);
+    try testing.expectEqual(0x100, i.mem.offset.imm);
+    // ldr r0, [r1], #4 -> f851 0b04
+    i = d32(0xf851, 0x0b04);
+    try testing.expect(!i.mem.index);
+    try testing.expect(i.mem.wback);
+    try testing.expectEqual(4, i.mem.offset.imm);
+    // str r0, [r1, #-4]! -> f841 0d04
+    i = d32(0xf841, 0x0d04);
+    try testing.expectEqual(Op.str, i.op);
+    try testing.expectEqual(-4, i.mem.offset.imm);
+    try testing.expect(i.mem.index and i.mem.wback);
+    // ldrd r0, r1, [sp, #8] -> e9dd 0102
+    i = d32(0xe9dd, 0x0102);
+    try testing.expectEqual(Op.ldrd, i.op);
+    try testing.expectEqual(8, i.mem.offset.imm);
+    // tbb [pc, r0] -> e8df f000
+    i = d32(0xe8df, 0xf000);
+    try testing.expectEqual(Op.tbb, i.op);
+    try testing.expectEqual(PC, i.rn);
+    // push.w {r4-r11, lr} -> e92d 4ff0
+    i = d32(0xe92d, 0x4ff0);
+    try testing.expectEqual(Op.push, i.op);
+    try testing.expectEqual(0x4ff0, i.list);
+}
+
+test "system instructions" {
+    // mrs r0, primask -> f3ef 8010
+    var i = d32(0xf3ef, 0x8010);
+    try testing.expectEqual(Op.mrs, i.op);
+    try testing.expectEqual(16, i.imm);
+    // msr basepri, r0 -> f380 8811
+    i = d32(0xf380, 0x8811);
+    try testing.expectEqual(Op.msr, i.op);
+    try testing.expectEqual(17, i.imm);
+    // dsb sy -> f3bf 8f4f
+    try testing.expectEqual(Op.dsb, d32(0xf3bf, 0x8f4f).op);
+    // udf.w -> f7f0 a000
+    try testing.expectEqual(Op.udf, d32(0xf7f0, 0xa000).op);
+}
