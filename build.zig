@@ -12,11 +12,13 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(timer_plugin);
     // Never installed: exists so a test can prove the loader refuses it.
     const bad_abi_plugin = addPlugin(b, "lb_bad_abi", "tests/plugins/bad_abi.c", target, optimize);
+    const v2_plugin = addPlugin(b, "lb_v2", "tests/plugins/v2_plugin.c", target, optimize);
 
     const build_options = b.addOptions();
     build_options.addOptionPath("uart_plugin", uart_plugin.getEmittedBin());
     build_options.addOptionPath("bad_abi_plugin", bad_abi_plugin.getEmittedBin());
     build_options.addOptionPath("timer_plugin", timer_plugin.getEmittedBin());
+    build_options.addOptionPath("v2_plugin", v2_plugin.getEmittedBin());
 
     // The example Cortex-M firmware, built here with Zig's own clang so
     // `zig build test` needs no external toolchain and never skips the

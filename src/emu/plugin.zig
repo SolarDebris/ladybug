@@ -17,6 +17,12 @@ const InputStream = space_mod.InputStream;
 const AddressSpace = space_mod.AddressSpace;
 
 pub const ABI_VERSION: u32 = 3;
+/// The oldest plugin ABI this host still accepts. Every version from here to
+/// `ABI_VERSION` only appended fields to the end of the structs, so an older
+/// plugin loads: the host reads just its `struct_size` bytes and treats the
+/// fields it does not have as absent (a NULL callback). A future
+/// incompatible change bumps both this and `ABI_VERSION`.
+pub const ABI_MIN_COMPAT: u32 = 1;
 pub const INIT_SYMBOL = "ladybug_plugin_init";
 
 pub const HostApi = extern struct {
@@ -47,9 +53,10 @@ pub const Peripheral = extern struct {
     restore: ?*const fn (dev: ?*anyopaque, buf: ?*const anyopaque, len: usize) callconv(.c) c_int,
     tick: ?*const fn (dev: ?*anyopaque, now: u64) callconv(.c) void,
 
-    /// The size of the fields ladybug must be able to read: everything up to
-    /// and including `write`. `save`/`restore`/`tick` were appended later in
-    /// spirit and are read only if the plugin's struct covers them.
+    /// The smallest a plugin's `lb_peripheral` may be: through `write`, the
+    /// last field every ABI version has. `save`/`restore`/`tick` were
+    /// appended later and are read only when the plugin's `struct_size`
+    /// covers them.
     pub const MIN_SIZE = @offsetOf(Peripheral, "save");
 
     fn has(self: *const Peripheral, comptime field: []const u8) bool {
@@ -128,7 +135,7 @@ pub const Plugin = struct {
         const desc = init_fn() orelse return LoadError.InitFailed;
 
         diag.plugin_abi = desc.abi_version;
-        if (desc.abi_version != ABI_VERSION) return LoadError.AbiMismatch;
+        if (desc.abi_version < ABI_MIN_COMPAT or desc.abi_version > ABI_VERSION) return LoadError.AbiMismatch;
         if (desc.struct_size < @sizeOf(Desc)) return LoadError.Malformed;
         if (desc.name == null) return LoadError.Malformed;
         const self = Plugin{ .handle = handle, .desc = desc, .path = path };
@@ -528,4 +535,17 @@ test "a device's interrupt lines are mapped to the machine's" {
     Seen.irq = 0;
     inst.api.irq_set(inst.api.host, 1, 1);
     try testing.expectEqual(0, Seen.irq);
+}
+
+test "a v2 plugin loads on a v3 host" {
+    const path: [:0]const u8 = pathZ(build_options.v2_plugin);
+    if (path.len == 0) return error.SkipZigTest;
+    var diag = Diagnostic{};
+    var p = try Plugin.load(path, &diag);
+    defer p.unload();
+    try testing.expectEqualStrings("v2demo", p.name());
+    const per = p.findPeripheral("old").?;
+    // It has no tick; save/restore are present (v2 added them).
+    try testing.expect(!per.has("tick"));
+    try testing.expect(per.has("save"));
 }

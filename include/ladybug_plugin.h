@@ -43,7 +43,12 @@
 extern "C" {
 #endif
 
+/* The current ABI version. Versions only ever append fields to the end of the
+ * structs below, so a host accepts any plugin from LB_PLUGIN_ABI_MIN_COMPAT up
+ * to its own version: it reads only the plugin's struct_size bytes and treats
+ * later fields as absent. A future incompatible change bumps both. */
 #define LB_PLUGIN_ABI_VERSION 3u
+#define LB_PLUGIN_ABI_MIN_COMPAT 1u
 
 /* Mark the init function visible even under -fvisibility=hidden, which
  * would otherwise hide it from dlsym. */

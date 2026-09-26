@@ -11,6 +11,7 @@
  * raises interrupt line 0, counts, and schedules the next -- so it fires even
  * while the CPU is in WFI, which is the point of `schedule`.
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +26,9 @@ typedef struct timer {
 } timer;
 
 static void arm(timer *t) {
-    if (t->running && t->period)
+    /* schedule was added in ABI 3; only call it if the host provides it. */
+    if (t->running && t->period &&
+        t->host->struct_size >= offsetof(lb_host_api, schedule) + sizeof(void *))
         t->host->schedule(t->host->host, t->host->icount(t->host->host) + t->period);
 }
 
