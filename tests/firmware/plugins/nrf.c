@@ -18,8 +18,10 @@
  *            a write to TXD is sent and sets EVENTS_TXDRDY. UARTE:
  *            TASKS_STARTTX reads TXD.MAXCNT bytes from TXD.PTR by DMA, sends
  *            them, and sets TXSTARTED, ENDTX and TXD.AMOUNT.
- *            Args: { "rx": "fuzz" }: after STARTRX (legacy UART), bytes of
- *            the fuzz input arrive in RXD one at a time with RXDRDY.
+ *            Args: { "rx": "fuzz" | "console" }: after STARTRX (legacy UART),
+ *            bytes arrive in RXD one at a time with RXDRDY, from the fuzz
+ *            input (whose end ends the run) or from `--console-in` (whose end
+ *            does not).
  *   "rng"    RNG: while started (TASKS_START), EVENTS_VALRDY reads 1 again
  *            as soon as it is cleared, and VALUE gives a new byte (xorshift)
  *            on every read.
@@ -65,7 +67,7 @@ enum kind { K_CLOCK, K_UART, K_RNG, K_RTC, K_INSTANT, K_TWI, K_TIMER, K_NVMC };
 typedef struct nrf {
     const lb_host_api *host;
     enum kind kind;
-    int rx_fuzz;
+    int rx_fuzz;              /* RX source: 0 none, 1 fuzz stream, 2 console */
     uint32_t insns_per_tick;
     uint32_t twi_tab[16][3];
     int twi_n;
@@ -77,22 +79,16 @@ typedef struct nrf {
     uint64_t rtc_prev_ticks;
     uint32_t rx_started, rx_taken;
     uint64_t rx_next_icount;
-    uint64_t tick_now;        /* latest `now` seen in tick(): see clk() */
     uint32_t rx_gap;
     uint32_t page_size, flash_size;
 } nrf;
 
 #define R(n, off) ((n)->c.regs[(off) / 4])
 
-/* The device's view of the clock. ladybug's icount() counts retired
- * instructions only, so while the core sleeps in WFI and ladybug jumps to a
- * scheduled deadline, tick(now) reports a `now` that icount() does not reach
- * (observed at 907bf77). Take the larger of the two. */
-static uint64_t clk_of(const lb_host_api *h, uint64_t tick_now) {
-    uint64_t ic = h->icount(h->host);
-    return ic > tick_now ? ic : tick_now;
-}
-#define CLK(n) clk_of((n)->host, (n)->tick_now)
+/* The device's clock is ladybug's virtual clock, icount(): instructions
+ * retired plus time skipped while asleep in WFI (one virtual clock since
+ * 8c10d2d; earlier hosts needed max(icount, tick's now) here). */
+#define CLK(n) ((n)->host->icount((n)->host->host))
 #define EVENT(n, off) R(n, off)
 #define INTEN(n) R(n, 0x300)
 
@@ -110,7 +106,17 @@ static void uart_rx_refill(nrf *n) {
     if (now < n->rx_next_icount) return;       /* the wire is slow */
     n->rx_next_icount = now + n->rx_gap;
     uint64_t b;
-    if (n->host->fuzz_input(n->host->host, 1, &b) != 0) return;
+    if (n->rx_fuzz == 2) {
+        uint8_t c;
+        if (n->host->struct_size < offsetof(lb_host_api, console_read) + sizeof(void *) ||
+            n->host->console_read(n->host->host, &c) != 0) {
+            n->rx_started = 0;               /* console drained: stop polling */
+            return;
+        }
+        b = c;
+    } else if (n->host->fuzz_input(n->host->host, 1, &b) != 0) {
+        return;
+    }
     n->c.regs[0x518 / 4] = (uint32_t)b & 0xff;
     n->c.regs[0x108 / 4] = 1;
     if (getenv("LBT_TRACE")) lbt_logf(n->host, "rx byte 0x%02x at icount %llu", (unsigned)(b & 0xff),
@@ -268,7 +274,7 @@ static void reschedule(nrf *n) {
 
 static void nrf_tick(void *dev, uint64_t now) {
     nrf *n = dev;
-    if (now > n->tick_now) n->tick_now = now;
+    (void)now;
     if (n->kind == K_TIMER) timer_update(n);
     else if (n->kind == K_RTC) rtc_update(n);
     nrf_irq(n);
@@ -295,7 +301,8 @@ static void *mk(const lb_host_api *host, const char *args, enum kind k) {
     n->host = host;
     n->kind = k;
     char s[16];
-    n->rx_fuzz = lbt_str(args, "rx", s, sizeof s) && strcmp(s, "fuzz") == 0;
+    if (lbt_str(args, "rx", s, sizeof s))
+        n->rx_fuzz = strcmp(s, "fuzz") == 0 ? 1 : strcmp(s, "console") == 0 ? 2 : 0;
     n->insns_per_tick = (uint32_t)lbt_num(args, "insns_per_tick", 488);
     n->rx_gap = (uint32_t)lbt_num(args, "rx_gap", 2000);
     n->page_size = (uint32_t)lbt_num(args, "page_size", 1024);

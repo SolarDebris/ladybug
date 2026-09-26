@@ -188,7 +188,9 @@ class Oracle:
 
         sp, pc = struct.unpack("<II", uc.mem_read(board.vtor, 8))
         self.entry = pc
-        uc.reg_write(A.UC_ARM_REG_SP, sp)
+        # ARMv7-M: the MSP loaded from the vector table has bits [1:0] forced
+        # to 0 (QEMU: initial_msp & 0xfffffffc). P2IM CNC's table says 0x2001ffff.
+        uc.reg_write(A.UC_ARM_REG_SP, sp & 0xFFFFFFFC)
         uc.reg_write(A.UC_ARM_REG_LR, RESET_LR)
         uc.reg_write(A.UC_ARM_REG_XPSR, RESET_XPSR)
 

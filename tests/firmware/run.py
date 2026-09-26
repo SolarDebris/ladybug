@@ -115,6 +115,10 @@ def discover(args) -> list[Case]:
             with open(cj) as f:
                 corpus = json.load(f)
             for e in corpus["images"]:
+                # m10f/product entries are catalogue + fuzz-scoreboard, driven
+                # by their own scripts, not the differential harness.
+                if e.get("group") in ("m10f", "product"):
+                    continue
                 if e.get("arch", "armv7m") not in ("armv7m", "armv6m", "armv7em"):
                     continue
                 img = os.path.join(ROOT, "firmware", e["image"])
@@ -509,6 +513,13 @@ def classify(case, lb, orc_res, verbose):
             ends_ok = True
         if stop.startswith("max-insns") and len(lb_lines) < len(orc):
             ends_ok = False
+        # ladybug slept in WFI for good; QEMU sometimes wakes from WFI and
+        # keeps cycling through the same `wfi; b .` loop. Nothing new runs.
+        if not ends_ok and stop.startswith("wfi") and len(orc) > len(lb_lines) and lb_lines:
+            wfi_pc = int(lb_lines[-1][3:11], 16)
+            tail = {int(l[3:11], 16) for l in orc[len(lb_lines):]}
+            if tail <= {wfi_pc, wfi_pc + 2}:
+                ends_ok = True
     if i is None or ends_ok:
         detail.append(f"{len(lb_lines)} instructions agree (pc-mode {pc_mode}); "
                       f"ladybug stop: {stop}; oracle stop: {orc_res['stop']}")

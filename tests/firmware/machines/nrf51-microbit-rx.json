@@ -1,6 +1,6 @@
 {
   "name": "nrf51-microbit-rx",
-  "description": "BBC micro:bit v1 (nRF51822-QFAA, Cortex-M0), as qemu-system-arm -M microbit: 256K flash, 16K RAM. CLOCK/UART/RTC0/RTC1/RNG from tests/firmware/plugins/nrf.c; FICR reports 256 pages of 1K; NVMC always ready. Flash is modelled as RAM: firmware programs it through the NVMC (MicroPython's file system), and a plugin cannot intercept stores to a ROM region.",
+  "description": "BBC micro:bit v1 with UART0 receiving from --console-in (typed REPL input).",
   "arch": "armv7m",
   "cpu": "cortex-m0",
   "memory": [
@@ -42,8 +42,8 @@
       "size": "0x1000",
       "irq": 2,
       "args": {
-        "rx": "fuzz",
-        "rx_gap": 200000
+        "rx": "console",
+        "rx_gap": 20000
       }
     },
     {

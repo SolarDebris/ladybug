@@ -242,6 +242,12 @@ def run_batch(a, snips, active, wd, stopped, oracle_skip, results):
                 break
             if gi in results:
                 continue
+            m = re.search(r"xpsr=([0-9a-f]{8})", lt[addr])
+            if m and int(m.group(1), 16) & 0x1FF:
+                # ladybug took an exception on this instruction (faults are
+                # delivered since 170676f): not a wrong result but an
+                # instruction it rejects. Record it and rebuild without it.
+                break
             results[gi] = "ok" if lt[addr] == ot[addr] else (lt[addr], ot[addr])
             progressed = True
         rb = syms.get("readback")
@@ -261,6 +267,11 @@ def run_batch(a, snips, active, wd, stopped, oracle_skip, results):
         first_missing = next(k for addr, k in sorted(at.items()) if active[k] not in results)
         gi = active[first_missing]
         reason = lt.get("stop", "?")
+        fa = sorted(at)[first_missing]
+        if fa in lt:
+            m = re.search(r"xpsr=([0-9a-f]{8})", lt[fa])
+            if m and int(m.group(1), 16) & 0x1FF:
+                reason = f"fault delivered (exception {int(m.group(1), 16) & 0x1FF})"
         if (sorted(at)[first_missing]) not in ot:
             oracle_skip.append(gi)
         else:

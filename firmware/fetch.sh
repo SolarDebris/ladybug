@@ -3,6 +3,7 @@
 #
 #   firmware/fetch.sh            Cortex-M corpus (default)
 #   firmware/fetch.sh --linux    also the MIPS32 / ARM A32 Linux images
+#   firmware/fetch.sh --products fetch the product-device firmware
 #   firmware/fetch.sh --verify   only re-check hashes of what is present
 #
 # Everything lands in firmware/images/, which is git-ignored: these are
@@ -23,10 +24,12 @@ LX="$IMG/linux"
 mkdir -p "$DL" "$SRC" "$CM"
 
 WANT_LINUX=0
+WANT_PRODUCTS=0
 VERIFY_ONLY=0
 for a in "$@"; do
     case "$a" in
         --linux) WANT_LINUX=1 ;;
+        --products) WANT_PRODUCTS=1 ;;
         --verify) VERIFY_ONLY=1 ;;
         -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "unknown option $a" >&2; exit 2 ;;
@@ -119,6 +122,36 @@ if [[ $WANT_LINUX == 1 ]]; then
     fetch "$OW/ath79/generic/openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin" \
           4e22524a1a59090d8f316ad48b13a61ab46f748d9b6215ec0926f9747369fcd5 \
           "$LX/openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin"
+fi
+
+# ---------------------------------------------------------------- products
+
+if [[ $WANT_PRODUCTS == 1 ]]; then
+    PD="$DL/products"
+    mkdir -p "$PD" "$IMG/products"
+    # Bitcraze Crazyflie 2.x (STM32F405), GPL-3.0.
+    fetch https://github.com/bitcraze/crazyflie-firmware/releases/download/2026.08/cf2-2026.08.bin \
+          9b745fe76da30e071ba8e04e6a8535d1dbd747d7ce6ca72d2d3ccf8c18978298 \
+          "$PD/cf2-2026.08.bin"
+    # PineTime InfiniTime 1.16.1 (nRF52832), GPL-3.0. mcuboot app image.
+    fetch https://github.com/InfiniTimeOrg/InfiniTime/releases/download/1.16.1/pinetime-mcuboot-app-dfu-1.16.1.zip \
+          dcc13be8b03fd8c77c34fc957b78e11d89e968c55e0dfb4de0b9f5d61da07bb7 \
+          "$PD/pinetime-mcuboot-app-dfu-1.16.1.zip"
+    # Ubertooth One 2020-12-R1 (LPC1759), GPL-2.0.
+    fetch https://github.com/greatscottgadgets/ubertooth/releases/download/2020-12-R1/ubertooth-2020-12-R1.tar.xz \
+          93a4ce7af8eddcc299d65aff8dd3a0455293022f7fea4738b286353f833bf986 \
+          "$PD/ubertooth-2020-12-R1.tar.xz"
+    if [[ $VERIFY_ONLY == 0 ]]; then
+        say "normalise product firmware to ELF"
+        unzip -o -q "$PD/pinetime-mcuboot-app-dfu-1.16.1.zip" -d "$PD/infinitime"
+        tar -xJf "$PD/ubertooth-2020-12-R1.tar.xz" -C "$PD"
+        # strip InfiniTime's 32-byte mcuboot header; app links at 0x8000
+        tail -c +33 "$PD/infinitime/pinetime-mcuboot-app-image-1.16.1.bin" > "$PD/infinitime-app.bin"
+        mkelf --base 0x08000000 "$PD/cf2-2026.08.bin" "$IMG/products/crazyflie-cf2.elf"
+        mkelf --base 0x00008000 "$PD/infinitime-app.bin" "$IMG/products/infinitime-pinetime.elf"
+        mkelf --base 0x00004000 "$PD/ubertooth-2020-12-R1/ubertooth-one-firmware-bin/bluetooth_rxtx.bin" \
+              "$IMG/products/ubertooth-btrxtx.elf"
+    fi
 fi
 
 say "done: $(find "$IMG" -maxdepth 2 -type f \( -name '*.elf' -o -name '*.bin' -o -name '*.hex' \) | wc -l) image files under $IMG"

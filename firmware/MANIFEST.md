@@ -319,6 +319,43 @@ with ladybug @ 290b0e0 (`ladybug emu --machine tests/firmware/machines/<m>.json 
 
 The `+plugins` entries in `corpus.json` compare UART output for the first four.
 
+## M10f acceptance scoreboard
+
+Documented Fuzzware/P2IM bugs in real firmware, to measure how many a ladybug fuzzing version reaches. Machine files (`tests/firmware/fuzz/machines/m10f-*.json`, from `tests/firmware/fuzz/gen_m10f.py`) carry only the memory map and `"unmapped": "fuzz"`; the periodic interrupt trigger and per-site MMIO models these interrupt-driven radio-parsing firmwares need are exactly what M10f adds. "Fuzzware s" is Fuzzware's example time-to-crash (seconds); a crashing input ships per CVE sample (POC dir) but is encoded against Fuzzware's MMIO models, not ladybug's stream.
+
+| Target | Board / stack | Bug | Root cause | Fuzzware s | Crash input | ladybug reaches |
+|---|---|---|---|---|---|---|
+| m10f-cve-2020-10064 | SAM4E sam4e_xpro / Zephyr | 802.15.4 frame-size underflow | ieee802154_validate_frame / 6lo.c | 12,572 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2020-10065 | STM32L475 disco_l475_iot1 / Zephyr | BT HCI-over-SPI buffer overflow | bt_recv | 16,841 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2020-10066 | STM32L475 disco_l475_iot1 / Zephyr | BT HCI error-handling | hci_cmd_done | 6,691 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3319 | SAM (Zephyr 802.15.4) | 802.15.4 DATA-frame address validation | ieee802154_recv | 8,898 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3320 | SAM (Zephyr 802.15.4) | 802.15.4 ACK frame type confusion | ieee802154_reassemble | 110,718 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3321 | SAM (Zephyr 802.15.4) | 802.15.4 header-size integer underflow | next_timeout | 602,888 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3322 | SAM (Zephyr 802.15.4) | 802.15.4 single-fragment reassembly crash | ieee802154_reassemble | 174,680 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3323 | SAM (Zephyr 802.15.4) | 6LoWPAN IPHC header integer underflow | calc_chksum / uncompress_IPHC_header | 81,753 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3329 | nRF52840 / Zephyr BT | BT host HCI buflen handshake | add_to_waitq_locked | 16,207 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2021-3330 | SAM (Zephyr 802.15.4) | 802.15.4 fragment reassembly sorting | reassembly list iteration | 89,221 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2020-12140 | TI CC2538DK / Contiki-NG | L2CAP frame-size check | input epilogue | 7,031 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-cve-2020-12141 | TI CC2538DK / Contiki-NG | SNMP BER string decode | snmp_ber_decode_type | 16,881 | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-p2im-cnc | STM32F429 / GRBL | stack OOB write (crash #11) / input validation (#18) | GRBL gcode parser | - | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-p2im-heat_press | ATSAM3X8E / Arduino | buffer overflow (crash #13) | serial command handler | - | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-p2im-plc | STM32F429 / Modbus PLC | missing bounds check (crashes #14-17) | Modbus request handler | - | yes | not yet (needs IRQ trigger + MMIO models) |
+| m10f-p2im-soldering_iron | STM32F103 / TS100 FreeRTOS | expired pointer use (crash #19) | input handling | - | yes | not yet (needs IRQ trigger + MMIO models) |
+
+At c5e97ad, empty-input boots reach `input-exhausted` for every CVE sample and `lockup` for P2IM CNC (a HardFault from unmodelled peripherals); none reach the documented bug, for the reasons in `tests/firmware/fuzz/README.md`.
+
+## Product firmware (real devices, beyond dev-board demos)
+
+Publicly redistributed open-source product firmware, fetched by `fetch.sh --products`, run with `ladybug emu --mmio-stats`.
+
+| Firmware | Device / SoC | Licence | Stop reason | Cause |
+|---|---|---|---|---|
+| crazyflie-cf2 | Bitcraze Crazyflie 2.x / STM32F405 | GPL-3.0 | busfault (precise data access) at 0x0801bb92 addr=0x2, then lockup | early startup reads an unmodelled peripheral -> null deref (missing peripheral) |
+| infinitime-pinetime | PineTime InfiniTime 1.16.1 / nRF52832 | GPL-3.0 | halt at 0x3766c (spins) | reaches a wait loop; furthest of the three, nRF plugins drive CLOCK/RTC/TIMER |
+| ubertooth-btrxtx | Ubertooth One 2020-12-R1 / LPC1759 | GPL-2.0 | max-insns (its main loop) | spins polling GPIO FIO port 0x2009c05c (missing GPIO/USB model) |
+
+Catalogued for later frontends (not fetched): Flipper Zero (STM32WB, GPL-3.0 — release ships no flat firmware asset), Proxmark3 (AT91SAM7 / ARM7TDMI — A32/ARMv4T frontend), QMK keyboard builds (STM32F303/F103).
+
 ## Later rounds: MIPS32 and ARM A32 (catalogue only)
 
 Fetched with `fetch.sh --linux` into `images/linux/`. Not in `corpus.json`
