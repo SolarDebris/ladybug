@@ -21,8 +21,13 @@
 //!     fn onMemFault(self, kind, addr, pc, err) ?Stop   deliver or stop on a
 //!                                             load/store fault
 //!     fn onFetchFault(self, pc) ?Stop         deliver or stop on a fetch fault
-//!     fn beforeBlock(self: *Arch, space: *AddressSpace, retired: u64) ?Stop
-//!                                             interrupts, timers, sleep
+//!     fn beforeBlock(self: *Arch, space: *AddressSpace, now: u64) ?Stop
+//!                                             advance timers, take a pending
+//!                                             exception; returns a hard stop
+//!     fn isSleeping(self: *Arch) bool         is the core in WFI/idle?
+//!     fn wakeDeadline(self: *Arch, now) ?u64  clock of the next self-wake
+//!                                             (SysTick), or null
+//!     fn sleepStop(self: *Arch) Stop          the stop when nothing can wake
 //!     fn writeTrace(self: *Arch, w: *Io.Writer, pc: u64) !void
 //!
 //! Adding an architecture means writing that type. If one ever needs a change
@@ -281,31 +286,36 @@ pub fn Engine(comptime Arch: type) type {
             self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.trace_out) |w| w.flush() catch {};
 
-            // Bound on how many times a plugin timer may wake a sleeping CPU
-            // without it making progress, so a misbehaving timer plugin
-            // cannot spin the loop forever.
+            // Bound on how many times a sleeping CPU may be woken and go back to
+            // sleep without running a block, so a misbehaving timer cannot
+            // spin the loop forever.
             var idle_wakes: u32 = 0;
             while (true) {
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
+                // One machine clock: instructions retired plus time skipped
+                // while asleep. Everything -- SysTick, plugin icount, plugin
+                // deadlines -- is measured against it.
                 self.clock = self.env.retired + self.sleep_offset;
                 if (self.timer) |t| t.service(t.ctx, self.clock);
-                if (self.arch.beforeBlock(self.space, self.clock)) |stop| {
-                    // The CPU wants to sleep. If a plugin timer is pending,
-                    // jump the clock to it, tick it, and re-evaluate -- so a
-                    // sleeping CPU still wakes on a plugin interrupt and the
-                    // plugin sees the clock at its deadline.
-                    if ((stop == .wfi or stop == .halt) and idle_wakes < (1 << 20)) {
-                        if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {
-                            if (d > self.clock) self.sleep_offset += d - self.clock;
-                            self.clock = self.env.retired + self.sleep_offset;
-                            t.service(t.ctx, self.clock);
-                            idle_wakes += 1;
-                            continue;
-                        };
-                    }
-                    return stop;
+                if (self.arch.beforeBlock(self.space, self.clock)) |stop| return stop;
+
+                if (self.arch.isSleeping()) {
+                    // Skip the clock ahead to the soonest wake event -- the
+                    // core's own SysTick or a plugin deadline, whichever is
+                    // first -- then loop: the next beforeBlock ages SysTick by
+                    // the skip and services timers at the new clock. If
+                    // nothing can wake it, the run stops here.
+                    var wake: ?u64 = self.arch.wakeDeadline(self.clock);
+                    if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {
+                        wake = if (wake) |w| @min(w, d) else d;
+                    };
+                    const w = wake orelse return self.arch.sleepStop();
+                    if (idle_wakes >= (1 << 20)) return self.arch.sleepStop();
+                    if (w > self.clock) self.sleep_offset += w - self.clock;
+                    idle_wakes += 1;
+                    continue;
                 }
                 if (self.env.budget) |left| if (left == 0) return .max_insns;
                 idle_wakes = 0; // the CPU is awake and about to run a block
@@ -435,11 +445,24 @@ const Toy = struct {
         _ = self;
         return .{ .unmapped_fetch = at };
     }
-    pub fn beforeBlock(self: *Toy, space: *AddressSpace, retired: u64) ?Stop {
+    pub fn beforeBlock(self: *Toy, space: *AddressSpace, now: u64) ?Stop {
         _ = self;
         _ = space;
-        _ = retired;
+        _ = now;
         return null;
+    }
+    pub fn isSleeping(self: *Toy) bool {
+        _ = self;
+        return false;
+    }
+    pub fn wakeDeadline(self: *Toy, now: u64) ?u64 {
+        _ = self;
+        _ = now;
+        return null;
+    }
+    pub fn sleepStop(self: *Toy) Stop {
+        _ = self;
+        return .{ .halt = 0 };
     }
     pub fn writeTrace(self: *Toy, w: *std.Io.Writer, at: u64) !void {
         try w.print("pc={x} r0={x}\n", .{ at, self.state.r0 });

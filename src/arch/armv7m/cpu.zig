@@ -433,50 +433,46 @@ pub const Cpu = struct {
 
     /// Between blocks: advance SysTick, take any exception that should
     /// preempt, and deal with a sleeping core.
-    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, retired: u64) ?Stop {
+    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64) ?Stop {
         _ = space;
         if (self.deferred_stop) |s| {
             self.deferred_stop = null;
             return s;
         }
-        const delta = retired -| self.last_retired;
-        self.last_retired = retired;
+        // SysTick is derived from the one machine clock: it advances by the
+        // clock delta, which the engine moves forward both when instructions
+        // retire and when it skips a sleep ahead. So a WFI skipped to a
+        // plugin deadline still ages SysTick by the right amount.
+        const delta = now -| self.last_retired;
+        self.last_retired = now;
         if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
 
+        // Take a pending exception that can preempt; this wakes the core.
         if (self.takeException()) |s| return s;
-
-        if (self.sleeping != .awake) {
-            // Can anything wake this sleep -- a pending interrupt that can
-            // preempt the current priority, or a future SysTick that can?
-            // A pending-but-unpreemptable interrupt (a lower-priority IRQ
-            // while in a fault handler) does not count, so a HardFault that
-            // spins with SysTick pending is caught rather than looping to the
-            // budget.
-            const s = &self.state;
-            const woken_by_pending = if (self.nvic.bestPending()) |n|
-                self.nvic.group(self.nvic.priority(n)) < self.nvic.executionPriority(s.primask, s.faultmask, s.basepri)
-            else
-                false;
-            const systick_wakes = self.nvic.systick.ticksUntilInterrupt() != null and
-                self.nvic.canPreempt(nvic_mod.SYSTICK, s.primask, s.faultmask, s.basepri);
-
-            if (!woken_by_pending and !systick_wakes) {
-                // Nothing will wake it. A handler spinning like this is a
-                // stuck fault; thread mode is an idle halt (or wfi).
-                if (self.state.ipsr != 0) return .{ .fault_loop = self.sleep_pc };
-                return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
-            }
-            if (!self.nvic.anyPending()) {
-                // Skip straight to the SysTick that will wake us; sleeping
-                // costs no instructions.
-                if (self.nvic.systick.ticksUntilInterrupt()) |ticks| {
-                    if (self.nvic.systick.advance(ticks)) self.nvic.pend(nvic_mod.SYSTICK);
-                }
-                if (self.takeException()) |s2| return s2;
-            }
-            self.sleeping = .awake;
-        }
         return null;
+    }
+
+    /// Is the core in WFI/idle, i.e. it wants the engine to skip ahead rather
+    /// than run a block?
+    pub fn isSleeping(self: *Cpu) bool {
+        return self.sleeping != .awake;
+    }
+
+    /// The clock value at which SysTick would next raise a preemptable
+    /// interrupt, or null if it cannot wake the core. The engine takes the
+    /// minimum of this and any plugin deadline.
+    pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
+        const s = &self.state;
+        if (!self.nvic.canPreempt(nvic_mod.SYSTICK, s.primask, s.faultmask, s.basepri)) return null;
+        const ticks = self.nvic.systick.ticksUntilInterrupt() orelse return null;
+        return now + ticks;
+    }
+
+    /// The stop to report when a sleeping core has nothing that can wake it:
+    /// a stuck fault handler, or an idle halt/wfi in thread mode.
+    pub fn sleepStop(self: *Cpu) Stop {
+        if (self.state.ipsr != 0) return .{ .fault_loop = self.sleep_pc };
+        return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
     }
 
     fn takeException(self: *Cpu) ?Stop {
