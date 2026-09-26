@@ -545,7 +545,13 @@ pub const Cpu = struct {
         const psr = self.xpsr() | (@as(u32, @intFromBool(realign)) << 9);
         const words = [8]u32{ s.r[0], s.r[1], s.r[2], s.r[3], s.r[12], s.r[14], ret, psr };
         for (words, 0..) |w, i| {
-            if (!self.write32(frame +% @as(u32, @intCast(i)) *% 4, w)) return .{ .lockup = ret };
+            if (!self.write32(frame +% @as(u32, @intCast(i)) *% 4, w)) {
+                // A fault while stacking is a derived BusFault (STKERR); with
+                // no room to take it during entry it forces a lockup.
+                self.nvic.cfsr |= Fault.STKERR;
+                self.nvic.hfsr |= 1 << 30; // FORCED
+                return .{ .lockup = ret };
+            }
         }
 
         s.r[14] = if (s.ipsr != 0) 0xffff_fff1 else if (s.control & 2 != 0) 0xffff_fffd else 0xffff_fff9;
@@ -565,8 +571,18 @@ pub const Cpu = struct {
         self.nvic.active.set(n);
         self.nvic.pending.unset(n);
 
-        const vector = self.read32(self.nvic.vtor +% n *% 4) orelse return .{ .lockup = ret };
-        if (vector & 1 == 0) return .{ .invalid_state = .{ .pc = ret, .target = vector } };
+        const vector = self.read32(self.nvic.vtor +% n *% 4) orelse {
+            self.nvic.hfsr |= 1 << 1; // VECTTBL
+            return .{ .lockup = ret };
+        };
+        // A vector with bit 0 clear would enter ARM state, which ARMv7-M does
+        // not have: INVSTATE. There is no room to take another exception
+        // mid-entry, so it forces a lockup with the bit recorded.
+        if (vector & 1 == 0) {
+            self.nvic.cfsr |= Fault.INVSTATE;
+            self.nvic.hfsr |= 1 << 30; // FORCED
+            return .{ .lockup = ret };
+        }
         s.r[15] = vector & ~@as(u32, 1);
         return null;
     }
@@ -586,7 +602,11 @@ pub const Cpu = struct {
         // In handler mode r13 is MSP and other_sp is PSP.
         const frame = if (kind == 0xd) s.other_sp else s.r[13];
         var w: [8]u32 = undefined;
-        for (&w, 0..) |*v, i| v.* = self.read32(frame +% @as(u32, @intCast(i)) *% 4) orelse return .{ .lockup = at };
+        for (&w, 0..) |*v, i| v.* = self.read32(frame +% @as(u32, @intCast(i)) *% 4) orelse {
+            self.nvic.cfsr |= Fault.UNSTKERR;
+            self.nvic.hfsr |= 1 << 30; // FORCED
+            return .{ .lockup = at };
+        };
         const new_sp = frame +% 0x20 +% (if (w[7] & (1 << 9) != 0) @as(u32, 4) else 0);
 
         s.r[0] = w[0];
