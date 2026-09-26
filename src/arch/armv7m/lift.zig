@@ -178,6 +178,11 @@ const L = struct {
         return self.b.newTemp(.i32);
     }
 
+    /// A temporary that survives a branch or label within the instruction.
+    fn local(self: *L) !TempRef {
+        return self.b.newLocal(.i32);
+    }
+
     fn tmp64(self: *L) !TempRef {
         return self.b.newTemp(.i64);
     }
@@ -419,13 +424,19 @@ const L = struct {
             .mul, .mla, .mls, .umull, .smull, .umlal, .smlal, .udiv, .sdiv => self.multiply(),
             .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
             .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
-            .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh, .ldrex, .ldrexb, .ldrexh => self.load(),
-            .str, .strb, .strh, .strex, .strexb, .strexh => self.store(),
+            .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh => self.load(),
+            .ldrex, .ldrexb, .ldrexh => self.loadExclusive(),
+            .str, .strb, .strh => self.store(),
+            .strex, .strexb, .strexh => self.storeExclusive(),
             .ldrd, .strd => self.dual(),
             .ldm, .ldmdb, .pop => self.loadMultiple(),
             .stm, .stmdb, .push => self.storeMultiple(),
             .b, .bl, .bx, .blx, .cbz, .cbnz, .tbb, .tbh => self.branch(),
-            .it, .nop, .yield, .sev, .wfe, .pld, .clrex, .dmb, .dsb => .next,
+            .clrex => blk: {
+                try self.call(.clrex, null, &.{}, .{});
+                break :blk .next;
+            },
+            .it, .nop, .yield, .sev, .wfe, .pld, .dmb, .dsb => .next,
             // ISB: whatever came before must be visible to the next fetch,
             // so end the block.
             .isb => .end,
@@ -647,13 +658,7 @@ const L = struct {
         const i = self.i;
         const a = try self.address();
         const v = try self.tmp();
-        var mo = memop(i.mem.size, i.mem.signed);
-        // Exclusive loads must be aligned.
-        mo.align_required = switch (i.op) {
-            .ldrex, .ldrexh => true,
-            else => false,
-        };
-        try self.b.guestLoad(.i32, v, a.addr, mo);
+        try self.b.guestLoad(.i32, v, a.addr, memop(i.mem.size, i.mem.signed));
         // The access is done; now commit.
         if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
         if (i.ra == 15) return self.bxTo(v);
@@ -664,18 +669,39 @@ const L = struct {
         const i = self.i;
         const a = try self.address();
         const v = try self.reg(i.ra);
-        var mo = memop(i.mem.size, false);
-        mo.align_required = switch (i.op) {
-            .strex, .strexh => true,
-            else => false,
-        };
-        try self.b.guestStore(.i32, a.addr, v, mo);
+        try self.b.guestStore(.i32, a.addr, v, memop(i.mem.size, false));
         if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
-        // A single core never loses its reservation: STREX always succeeds.
-        switch (i.op) {
-            .strex, .strexb, .strexh => return self.writeReg(i.rd, try self.c(0)),
-            else => return .next,
-        }
+        return .next;
+    }
+
+    /// LDREX{,B,H}: an aligned load that arms the local exclusive monitor.
+    fn loadExclusive(self: *L) !Flow {
+        const i = self.i;
+        const addr = try self.reg(i.mem.rn);
+        const v = try self.tmp();
+        var mo = memop(i.mem.size, false);
+        mo.align_required = i.mem.size != 1;
+        try self.b.guestLoad(.i32, v, addr, mo);
+        try self.call(.excl_set, null, &.{ addr, try self.c(i.mem.size) }, .{});
+        return self.writeReg(i.ra, v);
+    }
+
+    /// STREX{,B,H}: store only if the monitor still holds this address, and
+    /// set Rd to 0 on success or 1 on failure.
+    fn storeExclusive(self: *L) !Flow {
+        const i = self.i;
+        const addr = try self.reg(i.mem.rn);
+        const status = try self.local();
+        try self.call(.excl_check, status, &.{ addr, try self.c(i.mem.size) }, .{});
+        const skip = try self.b.newLabel();
+        // status 0 means the reservation was lost: skip the store.
+        try self.b.brcond(.i32, .eq, status, try self.c(0), skip);
+        var mo = memop(i.mem.size, false);
+        mo.align_required = i.mem.size != 1;
+        try self.b.guestStore(.i32, addr, try self.reg(i.ra), mo);
+        try self.b.setLabel(skip);
+        // Rd = 1 - status: 0 on success, 1 on failure.
+        return self.writeReg(i.rd, try self.bin(.bit_xor, status, try self.c(1)));
     }
 
     fn dual(self: *L) !Flow {

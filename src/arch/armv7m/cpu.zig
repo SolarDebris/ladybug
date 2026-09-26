@@ -75,6 +75,13 @@ pub const HelperId = enum(u32) {
     ssat,
     /// (value, bits) -> saturated, unsigned; sets Q.
     usat,
+    /// (addr, size): arm the local exclusive monitor for a LDREX.
+    excl_set,
+    /// (addr, size) -> 1 if a STREX to this address is allowed, else 0;
+    /// clears the monitor either way.
+    excl_check,
+    /// (): CLREX clears the monitor.
+    clrex,
 };
 
 pub const Config = struct {
@@ -149,6 +156,11 @@ pub const Cpu = struct {
     /// Set when a helper delivered an exception (changed PC to a handler),
     /// so the engine leaves PC alone and just ends the block.
     redirect: bool = false,
+    /// The local exclusive monitor: the address a LDREX tagged, and whether
+    /// it is still armed. A STREX succeeds only against a matching tag;
+    /// CLREX, and taking or returning from any exception, clear it.
+    excl_valid: bool = false,
+    excl_addr: u32 = 0,
     /// Retired-instruction count at the last `beforeBlock`, to time SysTick.
     last_retired: u64 = 0,
 
@@ -180,6 +192,8 @@ pub const Cpu = struct {
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u32,
         last_retired: u64,
+        excl_valid: bool,
+        excl_addr: u32,
     };
 
     pub fn saveCore(self: *const Cpu) Core {
@@ -191,6 +205,8 @@ pub const Cpu = struct {
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
             .last_retired = self.last_retired,
+            .excl_valid = self.excl_valid,
+            .excl_addr = self.excl_addr,
         };
     }
 
@@ -209,6 +225,8 @@ pub const Cpu = struct {
         self.sleeping = core.sleeping;
         self.sleep_pc = core.sleep_pc;
         self.last_retired = core.last_retired;
+        self.excl_valid = core.excl_valid;
+        self.excl_addr = core.excl_addr;
     }
 
     /// Power-on reset: SP and PC from the vector table, as the hardware does.
@@ -220,6 +238,7 @@ pub const Cpu = struct {
         self.deferred_stop = null;
         self.sleeping = .awake;
         self.last_retired = 0;
+        self.excl_valid = false;
 
         const vt = self.cfg.vector_table;
         const sp = self.read32(vt) orelse return .{ .lockup = vt };
@@ -273,7 +292,8 @@ pub const Cpu = struct {
     }
 
     const helper_table = [_]interp.Helper{
-        hBxWritePc, hUndefined, hSvc, hWfi, hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
+        hBxWritePc, hUndefined, hSvc,   hWfi, hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
+        hExclSet,   hExclCheck, hClrex,
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -499,6 +519,7 @@ pub const Cpu = struct {
         s.control &= ~@as(u32, 2);
         s.ipsr = n;
         s.itstate = 0;
+        self.excl_valid = false; // taking an exception clears the monitor
         self.nvic.active.set(n);
         self.nvic.pending.unset(n);
 
@@ -517,6 +538,7 @@ pub const Cpu = struct {
             return .{ .invalid_state = .{ .pc = at, .target = exc_return } };
         }
         self.nvic.active.unset(n);
+        self.excl_valid = false; // returning from an exception clears it
         // A level-sensitive line still asserted pends again.
         if (n >= nvic_mod.IRQ0 and self.nvic.level.isSet(n)) self.nvic.pending.set(n);
 
@@ -733,6 +755,29 @@ pub const Cpu = struct {
         const r = std.math.clamp(v, 0, hi);
         if (r != v) self.state.qf = 1;
         return @as(u32, @intCast(r));
+    }
+
+    fn hExclSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.excl_valid = true;
+        self.excl_addr = @truncate(args[0]);
+        return 0;
+    }
+
+    fn hExclCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const addr: u32 = @truncate(args[0]);
+        // A STREX passes only against a live tag for the same address, and
+        // clears the monitor whether it passes or not.
+        const ok = self.excl_valid and self.excl_addr == addr;
+        self.excl_valid = false;
+        return @intFromBool(ok);
+    }
+
+    fn hClrex(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        from(ctx).excl_valid = false;
+        return 0;
     }
 
     // -- semihosting -------------------------------------------------------

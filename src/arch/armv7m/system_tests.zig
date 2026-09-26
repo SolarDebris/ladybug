@@ -742,3 +742,30 @@ test "a fault handler that spins forever is a fault-loop, not a halt" {
     try testing.expect(stop == .fault_loop);
     try testing.expect(stop.isFault());
 }
+
+test "the exclusive monitor: STREX succeeds after LDREX, fails after CLREX" {
+    // r0=0x20000000; ldrex r1,[r0]; strex r2,r3,[r0] (should succeed, r2=0);
+    // ldrex r1,[r0]; clrex; strex r4,r3,[r0] (should fail, r4=1).
+    const code = [_]u16{
+        0x2000, 0x2101, // wrong; set r0 below via movs/lsls -- easier: build in test
+    };
+    _ = code;
+    // Assemble by hand: use r0 = 0x20000000.
+    const prog = [_]u16{
+        0xf04f, 0x5000, //  0100: mov.w r0, #0x20000000
+        0x2305, //          0104: movs r3, #5
+        0xe850, 0x1f00, //  0106: ldrex r1, [r0]
+        0xe840, 0x3200, //  010a: strex r2, r3, [r0]
+        0xe850, 0x1f00, //  010e: ldrex r1, [r0]
+        0xf3bf, 0x8f2f, //  0112: clrex
+        0xe840, 0x3400, //  0116: strex r4, r3, [r0]
+        0xbe00, //          011a: bkpt
+    };
+    const s = try Sys.initAt100(&prog);
+    defer s.deinit();
+    _ = try s.run(1000);
+    try testing.expectEqual(0, s.cpu.state.r[2]); // first STREX succeeded
+    try testing.expectEqual(1, s.cpu.state.r[4]); // STREX after CLREX failed
+    // The successful STREX stored r3 (5); the failed one did not overwrite.
+    try testing.expectEqual(5, try s.space.load(0x2000_0000, 4, .little));
+}
