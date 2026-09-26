@@ -10,11 +10,21 @@ than being interpreted. No BIOS, no firmware, no device tree — ladybug puts th
 vCPU straight into the mode you asked for, drops your image in memory, and
 starts executing at the first byte.
 
-## Status: a hypervisor with a debugger, and an IR taking shape
+## Status: an emulator for embedded firmware, and a KVM hypervisor
 
-ladybug has two halves that are meant to be used together.
+ladybug emulates embedded-device firmware for reverse engineering -- ARM
+Cortex-M today, with more architectures to come -- and, on an x86 host, also
+runs x86 guests on the real CPU through KVM. The two share an IR and a
+snapshot format.
 
-**The hypervisor** runs a guest on the real CPU through KVM. Fast, and
+**The emulator** lifts guest code to an IR and interprets it against a machine
+you describe in JSON, with peripherals from runtime plugins. It runs firmware
+KVM cannot -- ARM, and later MIPS and RISC-V -- and is built for fuzzing (see
+below). The Cortex-M model is complete enough that a firmware's trace matches
+`qemu-system-arm` instruction for instruction. See
+[The emulator](#the-emulator-embedded-firmware).
+
+**The hypervisor** runs an x86 guest on the real CPU through KVM. Fast, and
 everything you need to get a program *to* an interesting state:
 
 ```
@@ -126,12 +136,65 @@ bytes from the fuzz input. `plugins/uart.c` is a PL011 in 150 lines; `zig
 build` compiles it to `zig-out/lib/liblb_uart.so`, where `ladybug emu` finds
 it by name.
 
-**Built for fuzzing from the start**: every guest access goes through one
-hook point, the engine keeps an AFL-style edge-coverage map, and a snapshot
-of the address space restores in time proportional to the pages written
-since.
-
 `ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2.
+
+## Fuzzing firmware
+
+Fuzzing is built in, not bolted on: every guest access goes through one hook,
+the engine keeps an AFL-style edge-coverage map, and a snapshot of the machine
+(memory, device state and the CPU) restores in time proportional to the pages
+an input dirtied -- a few page copies after a long boot. `ladybug fuzz` boots
+once to a start point, snapshots there, and then per input restores, feeds the
+input in, runs, and classifies the result (crash / hang / ok).
+
+**Where the input goes.** Firmware reads its attacker-controlled bytes in one
+of two ways, and ladybug feeds both from the same stream:
+
+- *Through a peripheral it does not model.* Set `"unmapped": "fuzz"` in the
+  machine file (or point a register at a `fuzz` model): every read of an
+  unmodelled device returns the next bytes of the input. This is the
+  Fuzzware/P2IM approach.
+- *Through a buffer a driver fills.* Add an injection: at the pc where, say,
+  `recv()` returns, write the input into the packet buffer and set `r0` to its
+  length.
+
+```json
+"injections": [
+  { "pc": "0x08001a20",
+    "set":   [ { "reg": 0, "value": "input32" } ],
+    "write": [ { "addr": "0x20004000", "len": 256, "from": "input" } ] }
+]
+```
+
+**A standalone run**, needing nothing installed:
+
+```
+ladybug fuzz --machine machines/board.json --corpus seeds/ --out findings/ firmware.elf
+  2000 execs, 27310/s, 41 edges, 0 crashes, 0 hangs
+  ...
+done: 50000 execs, 63 edges, 3 queue finds, 1 crashes
+```
+
+New-coverage inputs land in `findings/queue/`, crashes in `findings/crashes/`.
+
+**Under AFL++**, for real campaigns -- ladybug is the forkserver, AFL does the
+scheduling, mutation and triage, with coverage shared through its own memory:
+
+```
+afl-fuzz -i seeds/ -o out/ -- ladybug fuzz --afl --machine machines/board.json firmware.elf @@
+```
+
+**When it gets stuck**, `--mmio-stats` shows which register the firmware is
+polling and what it reads back, so you can model the one that gates progress
+-- often with a built-in `constant`, `set` or `passthrough` model in the
+machine file, no plugin needed:
+
+```
+ladybug emu --machine machines/board.json --mmio-stats firmware.elf
+mmio-stats: address     w   reads  writes  first-pc   values
+  0x40004018  4    9210       0  0x08000c22  0x90
+  0x4000c000  4       0       6  0x08000118
+```
 
 ## Building
 
