@@ -26,6 +26,13 @@ pub const Error = error{
     VersionMismatch,
     /// The file ends in the middle of something.
     Truncated,
+    /// A field holds a value no snapshot could have: a CPU width other than
+    /// 16, 32 or 64.
+    BadField,
+    /// A region is not where this machine has RAM, or does not fit. Checked
+    /// for every region before any is written, so a bad file leaves memory
+    /// untouched.
+    DoesNotFit,
 };
 
 /// A captured machine state.
@@ -55,8 +62,12 @@ pub const Snapshot = struct {
         return total;
     }
 
-    /// Copy the snapshot's RAM back into `mem`.
+    /// Copy the snapshot's RAM back into `mem`. All or nothing: every
+    /// region is checked against the machine's memory before any is written.
     pub fn restoreMemory(self: Snapshot, mem: *const GuestMemory) !void {
+        for (self.regions) |r| {
+            if (!mem.isBacked(r.addr, r.bytes.len)) return Error.DoesNotFit;
+        }
         for (self.regions) |r| try mem.write(r.addr, r.bytes);
     }
 
@@ -105,6 +116,7 @@ pub const Snapshot = struct {
         const version = try r.int(u32);
         if (version != VERSION) return Error.VersionMismatch;
         const cpu_bits = try r.int(u32);
+        if (cpu_bits != 16 and cpu_bits != 32 and cpu_bits != 64) return Error.BadField;
 
         var gp: [18]u64 = undefined;
         for (&gp) |*slot| slot.* = try r.int(u64);
@@ -399,4 +411,19 @@ test "restoring writes the captured memory back" {
     try snap.restoreMemory(&mem);
     try testing.expectEqualStrings("restored", try mem.slice(0x1000, 8));
     try testing.expectEqual(8, snap.memorySize());
+}
+
+test "a snapshot with an impossible CPU width is refused" {
+    var snap = Snapshot{
+        .cpu_bits = 64,
+        .regs = std.mem.zeroes(abi.kvm_regs),
+        .sregs = std.mem.zeroes(abi.kvm_sregs),
+        .regions = &.{},
+        .gpa = testing.allocator,
+    };
+    const bytes = try snap.toBytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+    // cpu_bits follows the magic and the version.
+    std.mem.writeInt(u32, bytes[MAGIC.len + 4 ..][0..4], 48, .little);
+    try testing.expectError(Error.BadField, Snapshot.fromBytes(testing.allocator, bytes));
 }
