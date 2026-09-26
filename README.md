@@ -184,6 +184,13 @@ scheduling, mutation and triage, with coverage shared through its own memory:
 afl-fuzz -i seeds/ -o out/ -- ladybug fuzz --afl --machine machines/board.json firmware.elf @@
 ```
 
+A crash becomes a signal AFL saves; a run that exceeds `--max-insns`
+(default 1,000,000) blocks so AFL's `-t` timeout records it as a hang -- so
+set `--max-insns` above a normal run but well under a runaway one. The
+coverage map size follows `AFL_MAP_SIZE`. The forkserver currently forks per
+input; a snapshot restore still makes each child cheap, but persistent mode
+(reusing one process) is future work.
+
 **When it gets stuck**, `--mmio-stats` shows which register the firmware is
 polling and what it reads back, so you can model the one that gates progress
 -- often with a built-in `constant`, `set` or `passthrough` model in the

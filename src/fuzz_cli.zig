@@ -31,6 +31,7 @@ const c = struct {
     extern "c" fn raise(sig: c_int) c_int;
     extern "c" fn _exit(code: c_int) noreturn;
     extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
+    extern "c" fn pause() c_int;
 };
 
 /// Monotonic nanoseconds, for the exec-rate report.
@@ -270,13 +271,20 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
     // hand (no __AFL_SHM_ID), a local map is used and the one testcase is
     // executed and reported -- handy for checking a harness before launching
     // afl-fuzz.
+    // AFL tells the map size through AFL_MAP_SIZE; default to its historical
+    // 64 KiB. Round down to a power of two so coverage indexing never writes
+    // past the shared memory.
+    var map_size: usize = AFL_MAP_SIZE;
+    if (envInt("AFL_MAP_SIZE")) |n| {
+        if (n > 0) map_size = std.math.floorPowerOfTwo(usize, @intCast(n));
+    }
     var map: ?[]u8 = null;
     if (envInt("__AFL_SHM_ID")) |shm_id| {
         const shm = c.shmat(shm_id, null, 0) orelse {
             try err.writeAll("ladybug: could not attach the AFL coverage shared memory\n");
             return 3;
         };
-        map = @as([*]u8, @ptrCast(shm))[0..AFL_MAP_SIZE];
+        map = @as([*]u8, @ptrCast(shm))[0..map_size];
     }
 
     var session: *session_mod.Session = undefined;
@@ -304,12 +312,24 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
         if (pid < 0) return 3;
         if (pid == 0) {
             // Child: one execution, then a status AFL understands.
-            const r = fz.exec(input) catch c._exit(0);
-            if (r.outcome == .crash) {
-                _ = c.raise(SIGABRT);
-                c._exit(1);
+            //   crash -> a signal, so AFL saves it as a crash
+            //   hang  -> block so AFL's own timeout classifies it as a hang
+            //   error -> logged, then a plain exit (not a false crash)
+            const r = fz.exec(input) catch {
+                _ = linux.write(2, "ladybug: fuzz exec error\n", 25);
+                c._exit(2);
+            };
+            switch (r.outcome) {
+                .crash => {
+                    _ = c.raise(SIGABRT);
+                    c._exit(1);
+                },
+                .hang => {
+                    _ = c.pause(); // AFL's -t timeout fires and records a hang
+                    c._exit(0);
+                },
+                .ok => c._exit(0),
             }
-            c._exit(0);
         }
         // Parent: hand AFL the child pid, wait, hand back the status.
         std.mem.writeInt(u32, &word, @intCast(pid), .little);
