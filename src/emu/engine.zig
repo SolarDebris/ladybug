@@ -139,6 +139,15 @@ pub const BlockHook = struct {
     func: *const fn (ctx: ?*anyopaque, pc: u64) void,
 };
 
+/// Plugin timers. `service` ticks every peripheral whose deadline has passed
+/// `now`; `wakeSoonest` ticks the soonest pending one (used to wake a
+/// sleeping CPU) and returns whether anything was ticked.
+pub const TimerSource = struct {
+    ctx: *anyopaque,
+    service: *const fn (ctx: *anyopaque, now: u64) void,
+    wakeSoonest: *const fn (ctx: *anyopaque) bool,
+};
+
 pub fn Engine(comptime Arch: type) type {
     return struct {
         const Self = @This();
@@ -158,6 +167,8 @@ pub fn Engine(comptime Arch: type) type {
         on_block: ?BlockHook = null,
         /// One line per retired instruction, in the architecture's format.
         trace_out: ?*std.Io.Writer = null,
+        /// Plugin timers, if any.
+        timer: ?TimerSource = null,
         /// When set, `run` stops with `.requested` at the next block that
         /// starts here, before running it. How a fuzzer reaches a snapshot
         /// point; block-granular, so it must be a block start (an address the
@@ -247,12 +258,28 @@ pub fn Engine(comptime Arch: type) type {
             self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.trace_out) |w| w.flush() catch {};
 
+            // Bound on how many times a plugin timer may wake a sleeping CPU
+            // without it making progress, so a misbehaving timer plugin
+            // cannot spin the loop forever.
+            var idle_wakes: u32 = 0;
             while (true) {
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
-                if (self.arch.beforeBlock(self.space, self.env.retired)) |stop| return stop;
+                if (self.timer) |t| t.service(t.ctx, self.env.retired);
+                if (self.arch.beforeBlock(self.space, self.env.retired)) |stop| {
+                    // The CPU wants to sleep. A pending plugin timer can wake
+                    // it: tick the soonest and re-evaluate.
+                    if ((stop == .wfi or stop == .halt) and idle_wakes < (1 << 20)) {
+                        if (self.timer) |t| if (t.wakeSoonest(t.ctx)) {
+                            idle_wakes += 1;
+                            continue;
+                        };
+                    }
+                    return stop;
+                }
                 if (self.env.budget) |left| if (left == 0) return .max_insns;
+                idle_wakes = 0; // the CPU is awake and about to run a block
 
                 if (self.space.code_written) self.flush();
 

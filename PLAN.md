@@ -349,7 +349,11 @@ Built. Every acceptance criterion below has a test that loads the real,
 state save/restore for snapshots, device-local interrupt lines mapped by the
 machine file (`"irq"` / `"irqs"`), DMA and an instruction-count clock in the
 host API, a peripheral array strided by `struct_size` so appending a field is
-compatible within a version, and a visibility macro for the init symbol.
+compatible within a version, and a visibility macro for the init symbol. ABI 3
+adds `schedule`/`tick` so a plugin can drive a timer interrupt that fires even
+while the CPU sleeps in WFI (the engine jumps the clock to the soonest plugin
+deadline); the pending deadline is part of the device snapshot. `plugins/timer.c`
+is the worked example.
 
 - `src/emu/space.zig`: regions (RAM, ROM, MMIO, alias), the single access hook,
   dirty-page tracking, snapshot and restore.

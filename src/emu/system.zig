@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const space_mod = @import("space.zig");
 const AddressSpace = space_mod.AddressSpace;
 const machine_file = @import("machine_file.zig");
+const engine_mod = @import("engine.zig");
 const plugin_mod = @import("plugin.zig");
 const Plugin = plugin_mod.Plugin;
 const Instance = plugin_mod.Instance;
@@ -133,7 +134,7 @@ pub const System = struct {
                 .input = &self.space.input,
                 .irq_lines = p.irqs,
                 .space = &self.space,
-                .clock = self.clock.ptr(),
+                .clock = &self.clock.src,
                 .instance_name = p.name,
             }, p.args_json);
             errdefer inst.destroy(gpa);
@@ -171,22 +172,77 @@ pub const System = struct {
 
     /// Every peripheral's state, for a snapshot: one entry per peripheral,
     /// null where the plugin cannot save (it is reset on restore instead).
+    /// Each peripheral's pending timer deadline is captured too.
     pub fn saveDevices(self: *System, gpa: Allocator) Allocator.Error!DeviceState {
-        const blobs = try gpa.alloc(?[]u8, self.peripherals.items.len);
+        const n = self.peripherals.items.len;
+        const blobs = try gpa.alloc(?[]u8, n);
         var done: usize = 0;
         errdefer {
             for (blobs[0..done]) |b| if (b) |x| gpa.free(x);
             gpa.free(blobs);
         }
+        const deadlines = try gpa.alloc(?u64, n);
+        errdefer gpa.free(deadlines);
         for (self.peripherals.items, 0..) |p, i| {
             blobs[i] = try p.instance.save(gpa);
             done = i + 1;
+            deadlines[i] = p.instance.deadline;
         }
-        return .{ .gpa = gpa, .blobs = blobs };
+        return .{ .gpa = gpa, .blobs = blobs, .deadlines = deadlines };
     }
 
     pub fn restoreDevices(self: *System, state: *const DeviceState) Instance.RestoreError!void {
-        for (self.peripherals.items, state.blobs) |p, b| try p.instance.restore(b);
+        for (self.peripherals.items, state.blobs, state.deadlines) |p, b, d| {
+            try p.instance.restore(b);
+            p.instance.deadline = d;
+        }
+    }
+
+    /// Tick every peripheral whose timer deadline has arrived (<= now). Called
+    /// by the engine before each block.
+    pub fn serviceTimers(self: *System, now: u64) void {
+        for (self.peripherals.items) |p| {
+            if (p.instance.deadline) |d| {
+                if (d <= now) p.instance.tick(now);
+            }
+        }
+    }
+
+    /// The soonest pending timer deadline across all peripherals, or null.
+    pub fn nextDeadline(self: *System) ?u64 {
+        var soonest: ?u64 = null;
+        for (self.peripherals.items) |p| {
+            if (p.instance.deadline) |d| {
+                if (soonest == null or d < soonest.?) soonest = d;
+            }
+        }
+        return soonest;
+    }
+
+    /// During WFI: tick the peripheral with the soonest deadline (jumping the
+    /// clock to it), so a sleeping CPU still wakes on a plugin timer. Returns
+    /// true if anything was ticked.
+    pub fn wakeSoonestTimer(self: *System) bool {
+        var soonest: ?*Instance = null;
+        for (self.peripherals.items) |p| {
+            const d = p.instance.deadline orelse continue;
+            if (soonest == null or d < soonest.?.deadline.?) soonest = p.instance;
+        }
+        const inst = soonest orelse return false;
+        inst.tick(inst.deadline.?);
+        return true;
+    }
+
+    /// The engine's timer source for this system.
+    pub fn timerSource(self: *System) engine_mod.TimerSource {
+        return .{ .ctx = self, .service = timerService, .wakeSoonest = timerWake };
+    }
+
+    fn timerService(ctx: *anyopaque, now: u64) void {
+        serviceTimers(@ptrCast(@alignCast(ctx)), now);
+    }
+    fn timerWake(ctx: *anyopaque) bool {
+        return wakeSoonestTimer(@ptrCast(@alignCast(ctx)));
     }
 
     /// Plugins' block hooks, for the engine to call.
@@ -250,10 +306,12 @@ pub const System = struct {
 pub const DeviceState = struct {
     gpa: Allocator,
     blobs: []?[]u8,
+    deadlines: []?u64,
 
     pub fn deinit(self: *DeviceState) void {
         for (self.blobs) |b| if (b) |x| self.gpa.free(x);
         self.gpa.free(self.blobs);
+        self.gpa.free(self.deadlines);
         self.* = undefined;
     }
 };
@@ -349,4 +407,67 @@ test "device state saves and restores through the system" {
     try sys.space.store(0x4000_c024, 4, .little, 0x66);
     try sys.restoreDevices(&saved);
     try testing.expectEqual(0x55, try sys.space.load(0x4000_c024, 4, .little));
+}
+
+test "a timer plugin schedules, ticks, raises its IRQ, and snapshots its deadline" {
+    const timer_path: []const u8 = build_options.timer_plugin;
+    if (timer_path.len == 0) return error.SkipZigTest;
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [ { "name": "sram", "kind": "ram", "base": 0, "size": "4K" } ],
+        \\  "peripherals": [ { "name": "t0", "plugin": "timer", "model": "systimer", "base": "0x40000000", "size": "0x1000", "irq": 7 } ] }
+    , &mdiag);
+    defer desc.deinit();
+    var diag = Diagnostic{};
+    const sys = try System.create(testing.allocator, &desc, .{ .plugin_paths = &.{timer_path} }, &diag);
+    defer sys.destroy();
+
+    // A clock the plugin reads through icount().
+    var clock: u64 = 0;
+    sys.setClock(&clock);
+    // Catch the IRQ line the timer raises.
+    const Seen = struct {
+        var line: u32 = 999;
+        var level: bool = false;
+        fn f(ctx: ?*anyopaque, irq: u32, lvl: bool) void {
+            _ = ctx;
+            line = irq;
+            level = lvl;
+        }
+    };
+    sys.irq = .{ .func = Seen.f };
+
+    // Program period 100 and start.
+    try sys.space.store(0x4000_0004, 4, .little, 100);
+    try sys.space.store(0x4000_0000, 4, .little, 1);
+    // It scheduled a tick at now(0)+100.
+    try testing.expectEqual(100, sys.nextDeadline().?);
+
+    // Nothing is due before 100.
+    clock = 50;
+    sys.serviceTimers(clock);
+    try testing.expectEqual(100, sys.nextDeadline().?);
+    // At 100 it ticks: raises IRQ 7 (line 0 mapped by "irq": 7) and reschedules.
+    clock = 100;
+    sys.serviceTimers(clock);
+    try testing.expectEqual(7, Seen.line);
+    try testing.expect(Seen.level);
+    try testing.expectEqual(200, sys.nextDeadline().?);
+
+    // The deadline is part of the snapshot.
+    var saved = try sys.saveDevices(testing.allocator);
+    defer saved.deinit();
+    sys.peripherals.items[0].instance.deadline = null;
+    try sys.restoreDevices(&saved);
+    try testing.expectEqual(200, sys.nextDeadline().?);
+
+    // wakeSoonest ticks the soonest pending timer regardless of `now` (the
+    // WFI path); the plugin reschedules relative to the current clock.
+    clock = 200;
+    _ = sys.wakeSoonestTimer();
+    try testing.expectEqual(300, sys.nextDeadline().?);
+    // Two ticks have fired (one via serviceTimers, one via wakeSoonest);
+    // reading COUNT clears the IRQ line.
+    try testing.expectEqual(2, try sys.space.load(0x4000_0008, 4, .little));
+    try testing.expect(!Seen.level);
 }

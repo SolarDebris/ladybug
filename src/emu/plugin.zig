@@ -16,7 +16,7 @@ const Device = space_mod.Device;
 const InputStream = space_mod.InputStream;
 const AddressSpace = space_mod.AddressSpace;
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const INIT_SYMBOL = "ladybug_plugin_init";
 
 pub const HostApi = extern struct {
@@ -30,6 +30,7 @@ pub const HostApi = extern struct {
     mem_read: *const fn (host: ?*anyopaque, addr: u64, buf: ?*anyopaque, len: usize) callconv(.c) c_int,
     mem_write: *const fn (host: ?*anyopaque, addr: u64, buf: ?*const anyopaque, len: usize) callconv(.c) c_int,
     icount: *const fn (host: ?*anyopaque) callconv(.c) u64,
+    schedule: *const fn (host: ?*anyopaque, deadline: u64) callconv(.c) void,
 };
 
 /// Pointers a plugin supplies are optional here, even where the header
@@ -44,10 +45,11 @@ pub const Peripheral = extern struct {
     write: ?*const fn (dev: ?*anyopaque, offset: u64, size: u32, value: u64) callconv(.c) void,
     save: ?*const fn (dev: ?*anyopaque, buf: ?*anyopaque, cap: usize) callconv(.c) usize,
     restore: ?*const fn (dev: ?*anyopaque, buf: ?*const anyopaque, len: usize) callconv(.c) c_int,
+    tick: ?*const fn (dev: ?*anyopaque, now: u64) callconv(.c) void,
 
     /// The size of the fields ladybug must be able to read: everything up to
-    /// and including `write`. `save`/`restore` were appended later in spirit
-    /// and are read only if the plugin's struct covers them.
+    /// and including `write`. `save`/`restore`/`tick` were appended later in
+    /// spirit and are read only if the plugin's struct covers them.
     pub const MIN_SIZE = @offsetOf(Peripheral, "save");
 
     fn has(self: *const Peripheral, comptime field: []const u8) bool {
@@ -203,8 +205,10 @@ pub const Host = struct {
     irq_lines: []const u32 = &.{},
     /// Guest memory, for DMA. Null refuses every DMA request.
     space: ?*AddressSpace = null,
-    /// Instructions retired: the clock `icount` reports. Null reads as 0.
-    clock: ?*const u64 = null,
+    /// Indirection to the machine's clock source (the engine's retired
+    /// counter), which is wired up after instances are created -- so a
+    /// pointer to the source pointer, read at call time. Null reads as 0.
+    clock: ?*const ?*const u64 = null,
     /// For log lines, so a user can tell two UARTs apart.
     instance_name: []const u8 = "",
 };
@@ -218,6 +222,9 @@ pub const Instance = struct {
     dev: ?*anyopaque,
     api: HostApi,
     host: Host,
+    /// The clock value this device asked to be `tick`ed at, or null. Part of
+    /// the device's saved state, so a fuzzer's restore keeps pending timers.
+    deadline: ?u64 = null,
 
     pub const CreateError = error{
         /// The plugin's `create` returned NULL.
@@ -247,6 +254,7 @@ pub const Instance = struct {
                 .mem_read = memRead,
                 .mem_write = memWrite,
                 .icount = icount,
+                .schedule = schedule,
             },
         };
         self.api.host = self;
@@ -260,7 +268,17 @@ pub const Instance = struct {
     }
 
     pub fn reset(self: *Instance) void {
+        self.deadline = null;
         if (self.periph.reset) |r| r(self.dev);
+    }
+
+    /// Deliver the scheduled callback, clearing the pending deadline first so
+    /// the plugin can set a new one from inside `tick`.
+    pub fn tick(self: *Instance, now: u64) void {
+        self.deadline = null;
+        if (self.periph.has("tick")) {
+            if (self.periph.tick) |f| f(self.dev, now);
+        }
     }
 
     /// The device's state, for a snapshot. Null if the plugin cannot save
@@ -337,8 +355,14 @@ pub const Instance = struct {
 
     fn icount(host: ?*anyopaque) callconv(.c) u64 {
         const self = from(host);
-        const c = self.host.clock orelse return 0;
-        return c.*;
+        const pp = self.host.clock orelse return 0;
+        const p = pp.* orelse return 0;
+        return p.*;
+    }
+
+    fn schedule(host: ?*anyopaque, deadline: u64) callconv(.c) void {
+        const self = from(host);
+        self.deadline = if (deadline == 0) null else deadline;
     }
 
     fn consoleWrite(host: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {

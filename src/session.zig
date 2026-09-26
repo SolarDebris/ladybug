@@ -175,6 +175,7 @@ pub const Session = struct {
 
         self.engine = Engine.init(gpa, self.cpu, &self.sys.space);
         self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+        self.engine.timer = self.sys.timerSource();
         self.sys.setClock(&self.engine.env.retired);
         return self;
     }

@@ -43,7 +43,7 @@
 extern "C" {
 #endif
 
-#define LB_PLUGIN_ABI_VERSION 2u
+#define LB_PLUGIN_ABI_VERSION 3u
 
 /* Mark the init function visible even under -fvisibility=hidden, which
  * would otherwise hide it from dlsym. */
@@ -92,6 +92,15 @@ typedef struct lb_host_api {
     /* Guest instructions retired so far: the machine's clock. A timer model
      * computes elapsed time from differences in this. */
     uint64_t (*icount)(void *host);
+
+    /* Ask to be called back through the peripheral's `tick` when the clock
+     * (icount) reaches `deadline`. Replaces any earlier request from this
+     * device. A timer peripheral that fires every N instructions calls this
+     * with icount()+N, raises its IRQ from `tick`, and schedules the next
+     * one. The callback fires even while the CPU is in WFI -- ladybug jumps
+     * the clock forward to it -- so a firmware that sleeps waiting for a
+     * timer still makes progress. Pass 0 to cancel. */
+    void (*schedule)(void *host, uint64_t deadline);
 } lb_host_api;
 
 /* One peripheral model. A plugin may provide several. */
@@ -122,6 +131,11 @@ typedef struct lb_peripheral {
      * then resets it on restore instead. */
     size_t (*save)(void *dev, void *buf, size_t cap);
     int (*restore)(void *dev, const void *buf, size_t len);
+
+    /* The scheduled callback (see host `schedule`). `now` is the clock value
+     * that triggered it, which is at or past the requested deadline. May be
+     * NULL for a device with no timers. */
+    void (*tick)(void *dev, uint64_t now);
 } lb_peripheral;
 
 /* Optional instrumentation a plugin may attach to the whole machine. */
