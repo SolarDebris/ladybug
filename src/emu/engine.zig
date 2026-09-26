@@ -62,6 +62,9 @@ pub const Stop = union(enum) {
     /// The guest asked the system to reset (AIRCR.SYSRESETREQ). Reported
     /// rather than performed, so a run ends where the firmware thinks it has.
     reset_request: u64,
+    /// A caller asked the run to stop at a block boundary (`Engine.stopAt`).
+    /// Not a guest event: a fuzzer uses it to reach a snapshot point.
+    requested: u64,
     /// The CPU cannot continue: a fault while handling a fault.
     lockup: u64,
     /// The fuzz input ran out. The normal end of a fuzz run.
@@ -72,7 +75,7 @@ pub const Stop = union(enum) {
     pub fn isFault(self: Stop) bool {
         return switch (self) {
             .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state => true,
-            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request => false,
+            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested => false,
         };
     }
 
@@ -90,6 +93,7 @@ pub const Stop = union(enum) {
             .bkpt => |b| try w.print("bkpt 0x{x:0>2} at pc=0x{x:0>8}", .{ b.imm, b.pc }),
             .invalid_state => |v| try w.print("invalid-state branch to 0x{x:0>8} at pc=0x{x:0>8}", .{ v.target, v.pc }),
             .reset_request => |pc| try w.print("reset-request at pc=0x{x:0>8}", .{pc}),
+            .requested => |pc| try w.print("requested at pc=0x{x:0>8}", .{pc}),
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
             .input_exhausted => try w.writeAll("input-exhausted"),
         }
@@ -136,6 +140,14 @@ pub fn Engine(comptime Arch: type) type {
         on_block: ?BlockHook = null,
         /// One line per retired instruction, in the architecture's format.
         trace_out: ?*std.Io.Writer = null,
+        /// When set, `run` stops with `.requested` at the next block that
+        /// starts here, before running it. How a fuzzer reaches a snapshot
+        /// point; block-granular, so it must be a block start (an address the
+        /// guest branches to), which a function entry or a loop head is.
+        stop_at: ?u64 = null,
+        /// Set by `requestStop` (e.g. from a memory hook): `run` stops at the
+        /// next block boundary, before running it.
+        stop_requested: bool = false,
         /// The longest block the frontend is asked for.
         max_block_insns: u32 = 64,
 
@@ -167,6 +179,12 @@ pub fn Engine(comptime Arch: type) type {
             self.cache.clearRetainingCapacity();
             self.space.clearCodePages();
             self.stats.flushes += 1;
+        }
+
+        /// Ask the current or next `run` to stop at the next block boundary.
+        /// Safe to call from a memory hook: it takes effect between blocks.
+        pub fn requestStop(self: *Self) void {
+            self.stop_requested = true;
         }
 
         /// Instructions retired since the engine was created.
@@ -219,6 +237,10 @@ pub fn Engine(comptime Arch: type) type {
                 if (self.space.code_written) self.flush();
 
                 const pc = self.arch.pc();
+                if (self.stop_requested or (self.stop_at != null and self.stop_at.? == pc)) {
+                    self.stop_requested = false;
+                    return .{ .requested = pc };
+                }
                 const block = self.lookup(pc, self.arch.mode()) catch |e| switch (e) {
                     error.FetchFault => return .{ .unmapped_fetch = pc },
                     else => |other| return other,

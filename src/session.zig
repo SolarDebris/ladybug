@@ -199,6 +199,12 @@ pub const Session = struct {
         return self.engine.run(max_insns);
     }
 
+    /// A fuzzer over this session's machine. It boots and snapshots on
+    /// `prime`; the session must not be run separately while it is in use.
+    pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) Allocator.Error!emu.fuzz.Fuzzer {
+        return emu.fuzz.Fuzzer.init(self.gpa, self.sys, self.cpu, &self.engine, opts);
+    }
+
     fn onBlock(ctx: ?*anyopaque, pc: u64) void {
         const sys: *emu.system.System = @ptrCast(@alignCast(ctx.?));
         sys.onBlock(pc);

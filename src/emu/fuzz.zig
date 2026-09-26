@@ -1,0 +1,466 @@
+//! The fuzz loop, in the library.
+//!
+//! A fuzzer boots the machine once to a chosen start point, snapshots
+//! everything that changes -- memory, device state, and the CPU core -- and
+//! then, for each input, restores that snapshot, feeds the input in, runs to
+//! a stop, and reports what happened and what new code it reached.
+//!
+//! Restoring is cheap on purpose: only the pages an input dirtied are copied
+//! back (see `emu/space.zig`), and the translation-block cache is kept unless
+//! the input wrote over code. So a short input after a long boot costs a
+//! handful of page copies, which is what makes a high exec rate possible.
+//!
+//! This is the engine under `ladybug fuzz` and under the AFL forkserver; it
+//! is also usable directly from a harness that wants to drive execution and
+//! read coverage itself.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const armv7m = @import("../arch/armv7m.zig");
+const Cpu = armv7m.Cpu;
+const engine_mod = @import("engine.zig");
+const Engine = engine_mod.Engine(Cpu);
+const Stop = engine_mod.Stop;
+const system_mod = @import("system.zig");
+const System = system_mod.System;
+const space_mod = @import("space.zig");
+const AddressSpace = space_mod.AddressSpace;
+const coverage_mod = @import("coverage.zig");
+const Coverage = coverage_mod.Coverage;
+
+/// Where to snapshot the machine before the fuzzed part begins.
+pub const StartPoint = union(enum) {
+    /// Right after reset, before any instruction. The whole firmware is
+    /// fuzzed.
+    entry,
+    /// The first time execution reaches this address. Block-granular, so it
+    /// must be a block start -- a function entry or a loop head, which is the
+    /// usual harness point ("fuzz from `handle_packet`").
+    pc: u64,
+    /// The first read from this memory region (by name). Block-granular: the
+    /// snapshot is taken at the block boundary just after that read, so the
+    /// driver's setup is inside the snapshot and the fuzzed reads follow.
+    mmio_read: []const u8,
+};
+
+/// What an execution amounted to, from a fuzzer's point of view.
+pub const Outcome = enum {
+    /// The guest stopped in a way that means nothing is wrong: halt, sleep,
+    /// a breakpoint, the input running out.
+    ok,
+    /// A fault: an unmapped fetch, a bad access, an undefined instruction, a
+    /// lockup, a branch that leaves Thumb state. What a fuzzer is hunting.
+    crash,
+    /// The instruction budget ran out: a hang, or just a slow input.
+    hang,
+
+    pub fn of(stop: Stop) Outcome {
+        return switch (stop) {
+            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state => .crash,
+            .max_insns => .hang,
+            else => .ok,
+        };
+    }
+};
+
+pub const ExecResult = struct {
+    stop: Stop,
+    outcome: Outcome,
+    /// Instructions this input retired.
+    retired: u64,
+    /// Coverage buckets this input hit that no earlier input had. Nonzero
+    /// means the input reached something new.
+    new_edges: usize,
+    /// Pages copied back at the start of this exec. The cost of the restore,
+    /// and the thing a snapshot fuzzer wants small.
+    pages_restored: usize,
+};
+
+pub const Stats = struct {
+    execs: u64 = 0,
+    crashes: u64 = 0,
+    hangs: u64 = 0,
+    /// Distinct coverage buckets hit across every input so far.
+    edges: usize = 0,
+};
+
+pub const Options = struct {
+    start: StartPoint = .entry,
+    /// Instructions one input may run before it counts as a hang.
+    max_insns: u64 = 1_000_000,
+    /// Instructions the boot to the start point may take.
+    boot_max_insns: u64 = 50_000_000,
+    /// Coverage map size, a power of two. AFL's default is 1 << 16.
+    map_size: usize = coverage_mod.DEFAULT_MAP_SIZE,
+};
+
+pub const Error = error{
+    /// The machine could not be booted to the start point: it faulted, or
+    /// never reached it within `boot_max_insns`.
+    BootFailed,
+    /// `prime` was not called, or it failed.
+    NotPrimed,
+} || Engine.RunError || Allocator.Error;
+
+/// One captured machine state: memory, devices and the CPU core.
+const Snapshot = struct {
+    mem: space_mod.Snapshot,
+    devices: system_mod.DeviceState,
+    core: Cpu.Core,
+
+    fn deinit(self: *Snapshot) void {
+        self.mem.deinit();
+        self.devices.deinit();
+    }
+};
+
+/// A one-shot memory hook that stops the engine at the first read of a
+/// region, for the `mmio_read` start point.
+const RegionTrigger = struct {
+    lo: u64,
+    hi: u64,
+    engine: *Engine,
+    armed: bool = true,
+
+    fn hook(ctx: ?*anyopaque, access: space_mod.Access) ?u64 {
+        const self: *RegionTrigger = @ptrCast(@alignCast(ctx.?));
+        if (self.armed and access.kind == .read and access.phase == .before and
+            access.addr >= self.lo and access.addr < self.hi)
+        {
+            self.armed = false;
+            self.engine.requestStop();
+        }
+        return null;
+    }
+};
+
+pub const Fuzzer = struct {
+    gpa: Allocator,
+    sys: *System,
+    cpu: *Cpu,
+    engine: *Engine,
+    opts: Options,
+
+    /// This input's edges; wired into the engine.
+    cov: Coverage,
+    map: []u8,
+    /// Buckets ever hit, AFL-style, for counting new coverage. One byte per
+    /// bucket: a bit per count-class.
+    virgin: []u8,
+
+    snapshot: ?Snapshot = null,
+    stats: Stats = .{},
+
+    pub fn init(gpa: Allocator, sys: *System, cpu: *Cpu, engine: *Engine, opts: Options) Allocator.Error!Fuzzer {
+        const size = std.math.ceilPowerOfTwo(usize, @max(opts.map_size, 2)) catch opts.map_size;
+        const map = try gpa.alloc(u8, size);
+        errdefer gpa.free(map);
+        @memset(map, 0);
+        const virgin = try gpa.alloc(u8, size);
+        errdefer gpa.free(virgin);
+        @memset(virgin, 0);
+        return .{
+            .gpa = gpa,
+            .sys = sys,
+            .cpu = cpu,
+            .engine = engine,
+            .opts = opts,
+            .cov = Coverage.init(map),
+            .map = map,
+            .virgin = virgin,
+        };
+    }
+
+    pub fn deinit(self: *Fuzzer) void {
+        if (self.snapshot) |*s| s.deinit();
+        self.gpa.free(self.map);
+        self.gpa.free(self.virgin);
+        self.* = undefined;
+    }
+
+    /// The shared coverage map, for AFL. Its bytes are this exec's edge hit
+    /// counts; a forkserver hands AFL a view of exactly this.
+    pub fn coverageMap(self: *Fuzzer) []u8 {
+        return self.map;
+    }
+
+    /// Boot to the start point and snapshot there. Call once before `exec`.
+    pub fn prime(self: *Fuzzer) Error!void {
+        if (self.cpu.reset()) |_| return Error.BootFailed;
+        self.engine.coverage = &self.cov;
+
+        switch (self.opts.start) {
+            .entry => {},
+            .pc => |target| {
+                self.engine.stop_at = target;
+                defer self.engine.stop_at = null;
+                const stop = try self.engine.run(self.opts.boot_max_insns);
+                if (stop != .requested) return Error.BootFailed;
+            },
+            .mmio_read => |name| {
+                const region = self.sys.space.regionNamed(name) orelse return Error.BootFailed;
+                var trig = RegionTrigger{ .lo = region.base, .hi = region.end(), .engine = self.engine };
+                try self.sys.space.addHook(.{ .ctx = &trig, .func = RegionTrigger.hook });
+                defer self.removeLastHook();
+                const stop = try self.engine.run(self.opts.boot_max_insns);
+                if (stop != .requested) return Error.BootFailed;
+            },
+        }
+
+        var snap = Snapshot{
+            .mem = try self.sys.space.snapshot(self.gpa),
+            .devices = try self.sys.saveDevices(self.gpa),
+            .core = self.cpu.saveCore(),
+        };
+        errdefer snap.deinit();
+        self.snapshot = snap;
+    }
+
+    fn removeLastHook(self: *Fuzzer) void {
+        const hooks = &self.sys.space.hooks;
+        if (hooks.items.len > 0) _ = hooks.pop();
+    }
+
+    /// Restore the snapshot, run one input, and report. The input is the
+    /// fuzz stream: what unmapped reads return under the `fuzz` policy, and
+    /// what a peripheral asking for `fuzz_input` receives.
+    pub fn exec(self: *Fuzzer, input: []const u8) Error!ExecResult {
+        const snap = &(self.snapshot orelse return Error.NotPrimed);
+
+        const pages = self.sys.space.restore(&snap.mem) catch return Error.NotPrimed;
+        self.sys.restoreDevices(&snap.devices) catch {};
+        self.cpu.restoreCore(snap.core);
+        self.sys.space.input.reset(input);
+        if (self.sys.space.code_written) self.engine.flush();
+
+        self.cov.reset();
+        const before = self.engine.retired();
+        const stop = try self.engine.run(self.opts.max_insns);
+        const retired = self.engine.retired() - before;
+
+        const new_edges = self.foldCoverage();
+        const outcome = Outcome.of(stop);
+        self.stats.execs += 1;
+        switch (outcome) {
+            .crash => self.stats.crashes += 1,
+            .hang => self.stats.hangs += 1,
+            .ok => {},
+        }
+        return .{
+            .stop = stop,
+            .outcome = outcome,
+            .retired = retired,
+            .new_edges = new_edges,
+            .pages_restored = pages,
+        };
+    }
+
+    /// Fold this exec's map into the cumulative one, returning how many
+    /// buckets were newly reached. AFL's hit-count classes, so a loop that
+    /// runs more times can count as new coverage.
+    fn foldCoverage(self: *Fuzzer) usize {
+        var new: usize = 0;
+        for (self.map, self.virgin) |count, *seen| {
+            if (count == 0) continue;
+            const bit = classBit(count);
+            if (seen.* & bit == 0) {
+                if (seen.* == 0) self.stats.edges += 1;
+                seen.* |= bit;
+                new += 1;
+            }
+        }
+        return new;
+    }
+};
+
+/// AFL's count buckets: 1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+.
+fn classBit(count: u8) u8 {
+    return switch (count) {
+        0 => 0,
+        1 => 1 << 0,
+        2 => 1 << 1,
+        3 => 1 << 2,
+        4...7 => 1 << 3,
+        8...15 => 1 << 4,
+        16...31 => 1 << 5,
+        32...127 => 1 << 6,
+        else => 1 << 7,
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+const machine_file = @import("machine_file.zig");
+
+/// A machine built in memory, with `code` in flash and RAM to run in. No
+/// plugins, so no clang needed: the test firmware reads the fuzz stream from
+/// an unmapped address under the `fuzz` policy.
+const Harness = struct {
+    sys: *System,
+    cpu: *Cpu,
+    engine: Engine,
+    desc: machine_file.Machine,
+
+    fn init(code: []const u16) !*Harness {
+        const self = try testing.allocator.create(Harness);
+        errdefer testing.allocator.destroy(self);
+
+        var mdiag = machine_file.Diagnostic{};
+        self.desc = try machine_file.parse(testing.allocator,
+            \\{ "arch": "armv7m", "unmapped": "fuzz",
+            \\  "memory": [
+            \\    { "name": "flash", "kind": "rom", "base": 0, "size": "64K" },
+            \\    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "64K" }
+            \\  ] }
+        , &mdiag);
+        errdefer self.desc.deinit();
+
+        var sdiag = system_mod.Diagnostic{};
+        self.sys = try System.create(testing.allocator, &self.desc, .{}, &sdiag);
+        errdefer self.sys.destroy();
+        try self.sys.space.writeBytes(0, std.mem.sliceAsBytes(code));
+
+        self.cpu = try Cpu.create(testing.allocator, &self.sys.space, .{});
+        errdefer self.cpu.destroy(testing.allocator);
+        self.sys.irq = self.cpu.irqSink();
+
+        self.engine = Engine.init(testing.allocator, self.cpu, &self.sys.space);
+        self.engine.on_block = .{ .ctx = self.sys, .func = onBlockTest };
+        self.sys.setClock(&self.engine.env.retired);
+        return self;
+    }
+
+    fn onBlockTest(ctx: ?*anyopaque, pc: u64) void {
+        const sys: *System = @ptrCast(@alignCast(ctx.?));
+        sys.onBlock(pc);
+    }
+
+    fn deinit(self: *Harness) void {
+        self.engine.deinit();
+        self.cpu.destroy(testing.allocator);
+        self.sys.destroy();
+        self.desc.deinit();
+        testing.allocator.destroy(self);
+    }
+};
+
+// reset: read a byte from 0x60000000 (unmapped -> fuzz); if it is 'A', hit an
+// undefined instruction; otherwise spin. The classic byte-triggered crash.
+const crash_on_A = [_]u16{
+    0x8000, 0x2000, // vt: initial SP
+    0x000a, 0x0000, // vt: reset = 0xa | thumb... wait, set below
+    0xf240, 0x0100, // movw r1, #0
+    0xf2c6, 0x0100, // movt r1, #0x6000
+    0x7808, // ldrb r0, [r1]
+    0x2841, // cmp r0, #0x41
+    0xd100, // bne +0
+    0xde00, // udf #0
+    0xe7fe, // b .
+};
+
+test "the fuzzer finds a byte-triggered crash and restores cheaply" {
+    var code = crash_on_A;
+    code[2] = 0x0009; // reset vector = 0x08 | thumb bit -> 0x09
+    const h = try Harness.init(&code);
+    defer h.deinit();
+
+    var fz = try Fuzzer.init(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    defer fz.deinit();
+    try fz.prime();
+
+    // Every byte but 'A' spins (halt); 'A' hits the undefined instruction.
+    const ok = try fz.exec("B");
+    try testing.expectEqual(Outcome.ok, ok.outcome);
+    try testing.expect(ok.new_edges > 0);
+
+    const crash = try fz.exec("A");
+    try testing.expectEqual(Outcome.crash, crash.outcome);
+    try testing.expect(crash.stop == .undefined_instruction);
+    // A new path, so new edges the 'B' run did not take.
+    try testing.expect(crash.new_edges > 0);
+
+    // The same input again is not new coverage.
+    const again = try fz.exec("A");
+    try testing.expectEqual(0, again.new_edges);
+
+    // This firmware writes no memory, so a restore copies nothing back.
+    try testing.expectEqual(0, again.pages_restored);
+    try testing.expectEqual(3, fz.stats.execs);
+    try testing.expectEqual(2, fz.stats.crashes);
+    try testing.expect(fz.stats.edges > 0);
+}
+
+// reset: store the fuzz byte into SRAM, then read it back and crash on 'Z'.
+// Exercises dirty-page restore between inputs.
+test "an input that writes memory restores only the pages it touched" {
+    // movw r1,#0 ; movt r1,#0x6000 ; ldrb r0,[r1]      ; read fuzz byte
+    // movw r2,#0 ; movt r2,#0x2000 ; strb r0,[r2]      ; store to SRAM
+    // ldrb r3,[r2] ; cmp r3,#0x5a ; bne skip ; udf ; skip: b .
+    var code = [_]u16{
+        0x8000, 0x2000, // SP
+        0x0009, 0x0000, // reset = 0x08|1
+        0xf240, 0x0100, 0xf2c6, 0x0100, // r1 = 0x60000000
+        0x7808, // ldrb r0,[r1]
+        0xf240, 0x0200, 0xf2c2, 0x0200, // r2 = 0x20000000
+        0x7010, // strb r0,[r2]
+        0x7813, // ldrb r3,[r2]
+        0x2b5a, // cmp r3,#0x5a
+        0xd100, // bne +0
+        0xde00, // udf
+        0xe7fe, // b .
+    };
+    _ = &code;
+    const h = try Harness.init(&code);
+    defer h.deinit();
+    var fz = try Fuzzer.init(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    defer fz.deinit();
+    try fz.prime();
+
+    const a = try fz.exec("Z");
+    try testing.expectEqual(Outcome.crash, a.outcome);
+    // One SRAM page was written, so restore copies exactly one back.
+    const b = try fz.exec("Q");
+    try testing.expectEqual(Outcome.ok, b.outcome);
+    try testing.expectEqual(1, b.pages_restored);
+    // And the byte from the crashing input did not survive into this one.
+    try testing.expectEqual('Q', try h.sys.space.load(0x2000_0000, 1, .little));
+}
+
+test "starting at a pc snapshots there, so earlier code runs once" {
+    // movs r4,#7 ; b start ; start: read fuzz byte, crash on 'A'. `start` is
+    // a branch target, so it is a block boundary the pc start point can stop
+    // at.
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: SP
+        0x000a, 0x0000, // 0004: reset = 0x08|1... set below
+        0x2407, // 0008: movs r4, #7
+        0xe7ff, // 000a: b 0xc
+        0xf240, 0x0100, // 000c: movw r1, #0
+        0xf2c6, 0x0100, // 0010: movt r1, #0x6000
+        0x7808, // 0014: ldrb r0, [r1]
+        0x2841, // 0016: cmp r0, #0x41
+        0xd100, // 0018: bne 0x1c
+        0xde00, // 001a: udf #0
+        0xe7fe, // 001c: b .
+    };
+    var c = code;
+    c[2] = 0x0009; // reset = 0x08 | thumb
+    const h = try Harness.init(&c);
+    defer h.deinit();
+    var fz = try Fuzzer.init(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000, .start = .{ .pc = 0x0c } });
+    defer fz.deinit();
+    try fz.prime();
+    // r4 was set before the snapshot point and is part of it.
+    try testing.expectEqual(7, h.cpu.state.r[4]);
+    const crash = try fz.exec("A");
+    try testing.expectEqual(Outcome.crash, crash.outcome);
+}
+
+test "count classes bucket the way AFL's do" {
+    try testing.expectEqual(0, classBit(0));
+    try testing.expectEqual(1, classBit(1));
+    try testing.expectEqual(1 << 3, classBit(5));
+    try testing.expectEqual(1 << 7, classBit(200));
+}

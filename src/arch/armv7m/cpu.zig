@@ -124,6 +124,41 @@ pub const Cpu = struct {
         gpa.destroy(self);
     }
 
+    /// Everything that changes as the guest runs -- registers, the NVIC, the
+    /// sleep and stop state -- with no pointers or configuration. A fuzzer
+    /// captures this once and puts it back before every input.
+    pub const Core = struct {
+        state: State,
+        nvic: Nvic,
+        stop: ?Stop,
+        deferred_stop: ?Stop,
+        sleeping: @FieldType(Cpu, "sleeping"),
+        sleep_pc: u32,
+        last_retired: u64,
+    };
+
+    pub fn saveCore(self: *const Cpu) Core {
+        return .{
+            .state = self.state,
+            .nvic = self.nvic,
+            .stop = self.stop,
+            .deferred_stop = self.deferred_stop,
+            .sleeping = self.sleeping,
+            .sleep_pc = self.sleep_pc,
+            .last_retired = self.last_retired,
+        };
+    }
+
+    pub fn restoreCore(self: *Cpu, core: Core) void {
+        self.state = core.state;
+        self.nvic = core.nvic;
+        self.stop = core.stop;
+        self.deferred_stop = core.deferred_stop;
+        self.sleeping = core.sleeping;
+        self.sleep_pc = core.sleep_pc;
+        self.last_retired = core.last_retired;
+    }
+
     /// Power-on reset: SP and PC from the vector table, as the hardware does.
     /// Returns a stop if the vector table makes that impossible.
     pub fn reset(self: *Cpu) ?Stop {
