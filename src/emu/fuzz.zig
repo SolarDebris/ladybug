@@ -370,7 +370,7 @@ const Harness = struct {
 
         self.cpu = try Cpu.create(testing.allocator, &self.sys.space, .{ .stop_on_fault = true });
         errdefer self.cpu.destroy(testing.allocator);
-        self.sys.irq = self.cpu.irqSink();
+        self.sys.setIrqSink(self.cpu.irqSink());
 
         self.engine = Engine.init(testing.allocator, self.cpu, &self.sys.space);
         self.engine.on_block = .{ .ctx = self.sys, .func = onBlockTest };

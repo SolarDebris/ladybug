@@ -163,8 +163,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     const known = [_][]const u8{
         "name",        "description",  "arch",        "cpu",            "memory",
         "flash",       "vector_table", "peripherals", "injections",     "unmapped",
-        "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits",
-        "interrupts",
+        "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits", "interrupts",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
