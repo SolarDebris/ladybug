@@ -1,0 +1,646 @@
+//! Command-line parsing.
+//!
+//! Kept apart from `main.zig` so the parsing is testable without running a
+//! guest -- an option that silently parses to the wrong address is the kind of
+//! bug that wastes an afternoon of reverse engineering.
+
+const std = @import("std");
+const arch = @import("arch/x86_64.zig");
+const HwBreakpoint = arch.HwBreakpoint;
+
+pub const Command = enum {
+    run,
+    info,
+    disas,
+    snapshot,
+    help,
+    version,
+
+    pub fn parse(word: []const u8) ?Command {
+        const table = .{
+            .{ "run", Command.run },
+            .{ "info", Command.info },
+            .{ "disas", Command.disas },
+            .{ "disassemble", Command.disas },
+            .{ "snapshot", Command.snapshot },
+            .{ "help", Command.help },
+            .{ "-h", Command.help },
+            .{ "--help", Command.help },
+            .{ "version", Command.version },
+            .{ "-V", Command.version },
+            .{ "--version", Command.version },
+        };
+        inline for (table) |entry| {
+            if (std.mem.eql(u8, word, entry[0])) return entry[1];
+        }
+        return null;
+    }
+};
+
+pub const ParseError = error{
+    /// An option that takes a value was the last argument.
+    MissingValue,
+    /// Not an option ladybug knows.
+    UnknownOption,
+    /// The value is not a number ladybug can read.
+    BadNumber,
+    /// A size with a suffix that does not fit a usize.
+    SizeTooLarge,
+    /// Not one of real/protected/long.
+    BadCpuMode,
+    /// `run` needs an image to run.
+    MissingImage,
+    /// More than one non-option argument.
+    TooManyImages,
+    /// An `--mmio` spec that is not BASE:LEN[:POLICY[:NAME]].
+    BadMmioSpec,
+    /// An `--mmio` policy word ladybug does not know.
+    BadMmioPolicy,
+    /// A zero-length MMIO region.
+    EmptyMmioRegion,
+    /// A `ram` MMIO region larger than ladybug will allocate.
+    MmioRegionTooLarge,
+    /// More `--mmio` regions than ladybug tracks from the command line.
+    TooManyMmioRegions,
+    /// A `--watch` kind that is not x, w or rw.
+    BadWatchKind,
+    /// A `--watch` length that is not 1, 2, 4 or 8.
+    BadWatchLength,
+    /// A data watchpoint that is not aligned to its own length.
+    MisalignedWatch,
+    /// More `--break` addresses than ladybug tracks from the command line.
+    TooManyBreakpoints,
+    /// More than four `--watch` points: x86 has only four debug registers.
+    TooManyWatchpoints,
+};
+
+/// The most `--break` addresses a single command line may declare. Past this,
+/// you want a script driving the library rather than a shell command.
+pub const MAX_BREAKPOINTS: usize = 32;
+
+/// The most `--mmio` regions a single command line may declare. Well past any
+/// realistic use, and it keeps argument parsing allocation-free.
+pub const MAX_MMIO_REGIONS: usize = 16;
+
+/// A `ram` region is really allocated, so a typo in the length must not ask
+/// for the whole address space.
+pub const MAX_MMIO_RAM_BYTES: u64 = 64 << 20;
+
+/// An MMIO region as written on the command line. The backing store for a
+/// `ram` region is allocated by the caller, which keeps this parser free of
+/// ownership questions.
+pub const MmioSpec = struct {
+    base: u64,
+    len: u64,
+    policy: Policy,
+    name: []const u8,
+
+    pub const Policy = union(enum) {
+        zero,
+        fixed: u64,
+        ram,
+    };
+};
+
+/// Context for an error message: which argument was being handled.
+pub const Diagnostic = struct {
+    arg: []const u8 = "",
+    value: []const u8 = "",
+};
+
+pub const RunOptions = struct {
+    image: []const u8 = "",
+    memory: usize = 64 << 20,
+    mode: arch.CpuMode = .long,
+    load: ?u64 = null,
+    entry: ?u64 = null,
+    stack: ?u64 = null,
+    gdt_addr: u64 = 0x500,
+    pt_base: u64 = 0x9000,
+    identity_map: u64 = 4 << 30,
+    max_exits: u64 = 0,
+    max_steps: u64 = 0,
+    trace: bool = false,
+    trace_regs: bool = false,
+    no_serial: bool = false,
+    pio_trace: bool = false,
+    mmio_trace: bool = false,
+    quiet: bool = false,
+    dump_regs: bool = false,
+    interactive: bool = false,
+    /// Write a snapshot here when the guest stops.
+    snapshot_out: []const u8 = "",
+    /// Start from this snapshot instead of from the loaded image.
+    restore_in: []const u8 = "",
+
+    mmio_buf: [MAX_MMIO_REGIONS]MmioSpec = undefined,
+    mmio_len: usize = 0,
+    break_buf: [MAX_BREAKPOINTS]u64 = undefined,
+    break_len: usize = 0,
+    watch_buf: [arch.NUM_DEBUG_REGS]HwBreakpoint = undefined,
+    watch_len: usize = 0,
+
+    /// The MMIO regions this command line declared.
+    pub fn mmio(self: *const RunOptions) []const MmioSpec {
+        return self.mmio_buf[0..self.mmio_len];
+    }
+
+    /// The software breakpoint addresses this command line declared.
+    pub fn breakpoints(self: *const RunOptions) []const u64 {
+        return self.break_buf[0..self.break_len];
+    }
+
+    /// The hardware watchpoints this command line declared.
+    pub fn watchpoints(self: *const RunOptions) []const HwBreakpoint {
+        return self.watch_buf[0..self.watch_len];
+    }
+
+    /// A breakpoint or watchpoint means the user wants to stop and look, so
+    /// the debugger comes up whether or not `-i` was given.
+    pub fn wantsDebugger(self: *const RunOptions) bool {
+        return self.interactive or self.break_len > 0 or self.watch_len > 0;
+    }
+
+    /// The `BootLayout` these options describe.
+    pub fn layout(self: RunOptions) arch.BootLayout {
+        return .{
+            .gdt_addr = self.gdt_addr,
+            .idt_addr = self.gdt_addr + 0x20,
+            .page_table_base = self.pt_base,
+            .identity_map_size = self.identity_map,
+        };
+    }
+};
+
+/// Parse the arguments after `run`.
+pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptions {
+    var opts = RunOptions{};
+    var have_image = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        diag.arg = arg;
+
+        // A lone "-" or anything not starting with "-" is the image.
+        if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "-")) {
+            if (have_image) return ParseError.TooManyImages;
+            opts.image = arg;
+            have_image = true;
+            continue;
+        }
+
+        if (eq(arg, "-q", "--quiet")) {
+            opts.quiet = true;
+        } else if (eq(arg, "", "--dump-regs")) {
+            opts.dump_regs = true;
+        } else if (eq(arg, "-i", "--interactive")) {
+            opts.interactive = true;
+        } else if (eq(arg, "", "--snapshot")) {
+            opts.snapshot_out = try next(args, &i, diag);
+        } else if (eq(arg, "", "--restore")) {
+            opts.restore_in = try next(args, &i, diag);
+        } else if (eq(arg, "", "--no-serial")) {
+            opts.no_serial = true;
+        } else if (eq(arg, "", "--pio-trace")) {
+            opts.pio_trace = true;
+        } else if (eq(arg, "", "--mmio-trace")) {
+            opts.mmio_trace = true;
+        } else if (eq(arg, "", "--max-exits")) {
+            opts.max_exits = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--max-steps")) {
+            opts.max_steps = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "-t", "--trace")) {
+            opts.trace = true;
+        } else if (eq(arg, "", "--trace-regs")) {
+            opts.trace = true;
+            opts.trace_regs = true;
+        } else if (eq(arg, "-b", "--break")) {
+            if (opts.break_len >= MAX_BREAKPOINTS) return ParseError.TooManyBreakpoints;
+            opts.break_buf[opts.break_len] = try parseAddr(try next(args, &i, diag));
+            opts.break_len += 1;
+        } else if (eq(arg, "-w", "--watch")) {
+            if (opts.watch_len >= arch.NUM_DEBUG_REGS) return ParseError.TooManyWatchpoints;
+            opts.watch_buf[opts.watch_len] = try parseWatch(try next(args, &i, diag));
+            opts.watch_len += 1;
+        } else if (eq(arg, "", "--mmio")) {
+            if (opts.mmio_len >= MAX_MMIO_REGIONS) return ParseError.TooManyMmioRegions;
+            opts.mmio_buf[opts.mmio_len] = try parseMmio(try next(args, &i, diag));
+            opts.mmio_len += 1;
+        } else if (eq(arg, "-m", "--memory")) {
+            opts.memory = try parseSize(usize, try next(args, &i, diag));
+        } else if (eq(arg, "", "--mode")) {
+            const word = try next(args, &i, diag);
+            opts.mode = arch.CpuMode.parse(word) orelse return ParseError.BadCpuMode;
+        } else if (eq(arg, "", "--load")) {
+            opts.load = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--entry")) {
+            opts.entry = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--stack")) {
+            opts.stack = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--gdt-addr")) {
+            opts.gdt_addr = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--pt-base")) {
+            opts.pt_base = try parseAddr(try next(args, &i, diag));
+        } else if (eq(arg, "", "--identity-map")) {
+            opts.identity_map = try parseSize(u64, try next(args, &i, diag));
+        } else {
+            return ParseError.UnknownOption;
+        }
+    }
+
+    if (!have_image) return ParseError.MissingImage;
+    return opts;
+}
+
+fn eq(arg: []const u8, short: []const u8, long: []const u8) bool {
+    if (short.len > 0 and std.mem.eql(u8, arg, short)) return true;
+    return long.len > 0 and std.mem.eql(u8, arg, long);
+}
+
+fn next(args: []const []const u8, i: *usize, diag: *Diagnostic) ParseError![]const u8 {
+    if (i.* + 1 >= args.len) return ParseError.MissingValue;
+    i.* += 1;
+    diag.value = args[i.*];
+    return args[i.*];
+}
+
+/// Parse an address or count: decimal, or `0x`/`0b`/`0o` prefixed, with `_`
+/// separators allowed.
+pub fn parseAddr(s: []const u8) ParseError!u64 {
+    if (s.len == 0) return ParseError.BadNumber;
+    return std.fmt.parseInt(u64, s, 0) catch ParseError.BadNumber;
+}
+
+/// Parse a size, optionally suffixed `K`, `M` or `G`.
+pub fn parseSize(comptime T: type, s: []const u8) ParseError!T {
+    if (s.len == 0) return ParseError.BadNumber;
+    const last = s[s.len - 1];
+    const multiplier: u64 = switch (last) {
+        'k', 'K' => 1 << 10,
+        'm', 'M' => 1 << 20,
+        'g', 'G' => 1 << 30,
+        else => 1,
+    };
+    const body = if (multiplier == 1) s else s[0 .. s.len - 1];
+    const n = try parseAddr(body);
+    const total = std.math.mul(u64, n, multiplier) catch return ParseError.SizeTooLarge;
+    return std.math.cast(T, total) orelse ParseError.SizeTooLarge;
+}
+
+/// Parse `BASE:LEN[:zero|ram|fixed=VALUE[:NAME]]`.
+pub fn parseMmio(spec: []const u8) ParseError!MmioSpec {
+    var it = std.mem.splitScalar(u8, spec, ':');
+    const base_word = it.next() orelse return ParseError.BadMmioSpec;
+    const len_word = it.next() orelse return ParseError.BadMmioSpec;
+
+    const base = try parseAddr(base_word);
+    const len = try parseSize(u64, len_word);
+    if (len == 0) return ParseError.EmptyMmioRegion;
+
+    const policy_word = it.next() orelse "";
+    const policy: MmioSpec.Policy = if (policy_word.len == 0 or std.mem.eql(u8, policy_word, "zero"))
+        .zero
+    else if (std.mem.eql(u8, policy_word, "ram")) blk: {
+        if (len > MAX_MMIO_RAM_BYTES) return ParseError.MmioRegionTooLarge;
+        break :blk .ram;
+    } else if (std.mem.startsWith(u8, policy_word, "fixed="))
+        .{ .fixed = try parseAddr(policy_word["fixed=".len..]) }
+    else
+        return ParseError.BadMmioPolicy;
+
+    const name = it.next() orelse "";
+    return .{
+        .base = base,
+        .len = len,
+        .policy = policy,
+        .name = if (name.len > 0) name else "mmio",
+    };
+}
+
+/// Parse `ADDR[:x|w|rw[:LEN]]`.
+///
+/// Defaults to a four-byte write watch, which is what you almost always want
+/// when chasing "who is clobbering this". An execute watch is always one byte,
+/// because the hardware cannot express anything else.
+pub fn parseWatch(spec: []const u8) ParseError!HwBreakpoint {
+    var it = std.mem.splitScalar(u8, spec, ':');
+    const addr = try parseAddr(it.next() orelse "");
+
+    const kind_word = it.next() orelse "";
+    const kind: arch.WatchKind = if (kind_word.len == 0 or
+        std.mem.eql(u8, kind_word, "w") or std.mem.eql(u8, kind_word, "write"))
+        .write
+    else if (std.mem.eql(u8, kind_word, "x") or std.mem.eql(u8, kind_word, "exec"))
+        .execute
+    else if (std.mem.eql(u8, kind_word, "rw") or std.mem.eql(u8, kind_word, "read"))
+        .read_write
+    else
+        return ParseError.BadWatchKind;
+
+    const len_word = it.next() orelse "";
+    const len: u8 = if (kind == .execute)
+        1
+    else if (len_word.len == 0)
+        4
+    else
+        std.math.cast(u8, try parseAddr(len_word)) orelse return ParseError.BadWatchLength;
+
+    // Check the hardware's constraints here as well as in encodeDebugRegs, so
+    // the message can name the argument that is wrong instead of surfacing as
+    // a bare error after the image has already been read.
+    if (kind != .execute) {
+        switch (len) {
+            1, 2, 4, 8 => {},
+            else => return ParseError.BadWatchLength,
+        }
+        if (addr % len != 0) return ParseError.MisalignedWatch;
+    }
+
+    return .{ .addr = addr, .kind = kind, .len = len };
+}
+
+/// A human-readable reason for a parse failure.
+pub fn explain(err: ParseError) []const u8 {
+    return switch (err) {
+        ParseError.MissingValue => "option needs a value",
+        ParseError.UnknownOption => "unknown option",
+        ParseError.BadNumber => "not a number",
+        ParseError.SizeTooLarge => "size is too large",
+        ParseError.BadCpuMode => "not a cpu mode (real, protected, long)",
+        ParseError.MissingImage => "no image given",
+        ParseError.TooManyImages => "more than one image given",
+        ParseError.BadMmioSpec => "expected BASE:LEN[:POLICY[:NAME]]",
+        ParseError.BadMmioPolicy => "unknown MMIO policy (zero, ram, fixed=VALUE)",
+        ParseError.EmptyMmioRegion => "an MMIO region cannot be zero bytes",
+        ParseError.MmioRegionTooLarge => "a ram MMIO region is backed by host memory and is capped",
+        ParseError.TooManyMmioRegions => "too many --mmio regions",
+        ParseError.BadWatchKind => "unknown watch kind (x, w, rw)",
+        ParseError.BadWatchLength => "a watch length must be 1, 2, 4 or 8 bytes",
+        ParseError.MisalignedWatch => "a data watchpoint must be aligned to its own length",
+        ParseError.TooManyBreakpoints => "too many --break addresses",
+        ParseError.TooManyWatchpoints => "x86 has only four debug registers",
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn run(args: []const []const u8) ParseError!RunOptions {
+    var diag = Diagnostic{};
+    return parseRun(args, &diag);
+}
+
+test "command words map to commands" {
+    try testing.expectEqual(Command.run, Command.parse("run").?);
+    try testing.expectEqual(Command.info, Command.parse("info").?);
+    try testing.expectEqual(Command.disas, Command.parse("disassemble").?);
+    try testing.expectEqual(Command.help, Command.parse("--help").?);
+    try testing.expectEqual(Command.version, Command.parse("-V").?);
+    try testing.expectEqual(null, Command.parse("frobnicate"));
+    try testing.expectEqual(null, Command.parse("RUN"));
+}
+
+test "addresses take hex, decimal and separators" {
+    try testing.expectEqual(0x7c00, try parseAddr("0x7c00"));
+    try testing.expectEqual(31744, try parseAddr("31744"));
+    try testing.expectEqual(0xdeadbeef, try parseAddr("0xdead_beef"));
+    try testing.expectError(ParseError.BadNumber, parseAddr("0xzz"));
+    try testing.expectError(ParseError.BadNumber, parseAddr(""));
+}
+
+test "sizes take suffixes" {
+    try testing.expectEqual(1024, try parseSize(usize, "1024"));
+    try testing.expectEqual(64 * 1024, try parseSize(usize, "64K"));
+    try testing.expectEqual(128 << 20, try parseSize(usize, "128M"));
+    try testing.expectEqual(2 << 30, try parseSize(usize, "2g"));
+    try testing.expectEqual(0x1000, try parseSize(usize, "0x1000"));
+}
+
+test "absurd sizes are rejected rather than wrapping" {
+    try testing.expectError(ParseError.SizeTooLarge, parseSize(usize, "0xffffffffffffffffG"));
+    try testing.expectError(ParseError.BadNumber, parseSize(usize, "banana"));
+    try testing.expectError(ParseError.BadNumber, parseSize(usize, ""));
+}
+
+test "a typical run command parses" {
+    const opts = try run(&.{ "-m", "128M", "--mode", "real", "--load", "0x7c00", "boot.bin" });
+    try testing.expectEqual(128 << 20, opts.memory);
+    try testing.expectEqual(arch.CpuMode.real, opts.mode);
+    try testing.expectEqual(0x7c00, opts.load.?);
+    try testing.expectEqualStrings("boot.bin", opts.image);
+}
+
+test "mmio regions default to reading zero" {
+    const r = try parseMmio("0xfee00000:4K");
+    try testing.expectEqual(0xfee0_0000, r.base);
+    try testing.expectEqual(4096, r.len);
+    try testing.expectEqualStrings("mmio", r.name);
+    try testing.expectEqual(MmioSpec.Policy.zero, r.policy);
+}
+
+test "mmio policies parse" {
+    const ram = try parseMmio("0x1000:0x100:ram:nic");
+    try testing.expectEqualStrings("nic", ram.name);
+    try testing.expectEqual(MmioSpec.Policy.ram, ram.policy);
+
+    const fixed = try parseMmio("0x1000:8:fixed=0xff");
+    try testing.expectEqual(0xff, fixed.policy.fixed);
+
+    // An explicit empty policy field still means zero.
+    const zero = try parseMmio("0x1000:8::named");
+    try testing.expectEqual(MmioSpec.Policy.zero, zero.policy);
+    try testing.expectEqualStrings("named", zero.name);
+}
+
+test "bad mmio specs are rejected" {
+    try testing.expectError(ParseError.BadMmioSpec, parseMmio("0x1000"));
+    try testing.expectError(ParseError.EmptyMmioRegion, parseMmio("0x1000:0"));
+    try testing.expectError(ParseError.BadMmioPolicy, parseMmio("0x1000:8:teleport"));
+    // A ram region is really allocated, so it stays capped.
+    try testing.expectError(ParseError.MmioRegionTooLarge, parseMmio("0x1000:4G:ram"));
+    try testing.expectError(ParseError.BadNumber, parseMmio("nowhere:8"));
+}
+
+test "mmio regions accumulate on the command line" {
+    const opts = try run(&.{
+        "--mmio",    "0x1000:0x100:ram:nic",
+        "--mmio",    "0xfee00000:4K",
+        "image.bin",
+    });
+    try testing.expectEqual(2, opts.mmio().len);
+    try testing.expectEqualStrings("nic", opts.mmio()[0].name);
+    try testing.expectEqual(0xfee0_0000, opts.mmio()[1].base);
+}
+
+test "device and trace switches parse" {
+    const opts = try run(&.{ "--no-serial", "--pio-trace", "--mmio-trace", "--max-exits", "500", "i.bin" });
+    try testing.expect(opts.no_serial);
+    try testing.expect(opts.pio_trace);
+    try testing.expect(opts.mmio_trace);
+    try testing.expectEqual(500, opts.max_exits);
+}
+
+test "watchpoints default to a four-byte write watch" {
+    const w = try parseWatch("0x2000");
+    try testing.expectEqual(0x2000, w.addr);
+    try testing.expectEqual(arch.WatchKind.write, w.kind);
+    try testing.expectEqual(4, w.len);
+}
+
+test "watch kinds and lengths parse" {
+    const x = try parseWatch("0x1000:x");
+    try testing.expectEqual(arch.WatchKind.execute, x.kind);
+    try testing.expectEqual(1, x.len); // the hardware allows nothing else
+
+    // ...even if a length is given, since it cannot be honoured.
+    const x4 = try parseWatch("0x1000:x:4");
+    try testing.expectEqual(1, x4.len);
+
+    const rw = try parseWatch("0x3000:rw:8");
+    try testing.expectEqual(arch.WatchKind.read_write, rw.kind);
+    try testing.expectEqual(8, rw.len);
+
+    try testing.expectError(ParseError.BadWatchKind, parseWatch("0x1000:sideways"));
+}
+
+test "the hardware's watchpoint constraints are checked while parsing" {
+    // A data watchpoint has to be aligned to its own length...
+    try testing.expectError(ParseError.MisalignedWatch, parseWatch("0x2001:w:4"));
+    try testing.expectError(ParseError.MisalignedWatch, parseWatch("0x2002:rw:8"));
+    // ...and the length field can only express 1, 2, 4 and 8.
+    try testing.expectError(ParseError.BadWatchLength, parseWatch("0x2000:w:3"));
+    try testing.expectError(ParseError.BadWatchLength, parseWatch("0x2000:w:16"));
+
+    // An execute watch is exempt: it is always one byte, so any address goes.
+    const x = try parseWatch("0x2001:x");
+    try testing.expectEqual(0x2001, x.addr);
+    try testing.expectEqual(1, x.len);
+
+    // Aligned cases are accepted.
+    _ = try parseWatch("0x2000:w:4");
+    _ = try parseWatch("0x2002:w:2");
+    _ = try parseWatch("0x2001:w:1");
+}
+
+test "breakpoints and watchpoints accumulate" {
+    const opts = try run(&.{
+        "-b", "0x7c00",    "--break",   "0x7c1f",
+        "-w", "0x500:w:2", "image.bin",
+    });
+    try testing.expectEqualSlices(u64, &.{ 0x7c00, 0x7c1f }, opts.breakpoints());
+    try testing.expectEqual(1, opts.watchpoints().len);
+    try testing.expectEqual(2, opts.watchpoints()[0].len);
+    try testing.expect(opts.wantsDebugger());
+}
+
+test "there are only four debug registers" {
+    try testing.expectError(ParseError.TooManyWatchpoints, run(&.{
+        "-w", "0x1000", "-w", "0x2000", "-w",    "0x3000",
+        "-w", "0x4000", "-w", "0x5000", "i.bin",
+    }));
+}
+
+test "snapshot and interactive switches parse" {
+    const opts = try run(&.{
+        "-i", "--snapshot", "out.snap", "--restore", "in.snap", "i.bin",
+    });
+    try testing.expect(opts.interactive);
+    try testing.expectEqualStrings("out.snap", opts.snapshot_out);
+    try testing.expectEqualStrings("in.snap", opts.restore_in);
+    try testing.expect(opts.wantsDebugger());
+
+    try testing.expectError(ParseError.MissingValue, run(&.{ "i.bin", "--snapshot" }));
+}
+
+test "a breakpoint brings up the debugger without -i" {
+    const with_break = try run(&.{ "-b", "0x1000", "i.bin" });
+    try testing.expect(with_break.wantsDebugger());
+    try testing.expect(!with_break.interactive);
+
+    const plain = try run(&.{"i.bin"});
+    try testing.expect(!plain.wantsDebugger());
+}
+
+test "tracing switches parse" {
+    const t = try run(&.{ "-t", "i.bin" });
+    try testing.expect(t.trace);
+    try testing.expect(!t.trace_regs);
+
+    // --trace-regs implies tracing; asking for the deltas without the lines
+    // they annotate would print nothing.
+    const tr = try run(&.{ "--trace-regs", "i.bin" });
+    try testing.expect(tr.trace);
+    try testing.expect(tr.trace_regs);
+
+    const s = try run(&.{ "--max-steps", "200", "i.bin" });
+    try testing.expectEqual(200, s.max_steps);
+}
+
+test "defaults are the documented ones" {
+    const opts = try run(&.{"kernel.bin"});
+    try testing.expectEqual(64 << 20, opts.memory);
+    try testing.expectEqual(arch.CpuMode.long, opts.mode);
+    try testing.expectEqual(null, opts.load);
+    try testing.expectEqual(0x9000, opts.pt_base);
+    try testing.expectEqual(0x500, opts.gdt_addr);
+    try testing.expectEqual(4 << 30, opts.identity_map);
+    try testing.expectEqual(0, opts.max_exits);
+    try testing.expectEqual(0, opts.mmio().len);
+    try testing.expectEqual(0, opts.breakpoints().len);
+    try testing.expectEqual(0, opts.watchpoints().len);
+    try testing.expectEqual(0, opts.max_steps);
+    try testing.expect(!opts.trace);
+    try testing.expect(!opts.wantsDebugger());
+    try testing.expect(!opts.quiet);
+    try testing.expect(!opts.no_serial);
+}
+
+test "the image can come before or after the options" {
+    const before = try run(&.{ "image.bin", "-q" });
+    const after = try run(&.{ "-q", "image.bin" });
+    try testing.expectEqualStrings("image.bin", before.image);
+    try testing.expectEqualStrings("image.bin", after.image);
+    try testing.expect(before.quiet and after.quiet);
+}
+
+test "boot structure addresses can be moved" {
+    const opts = try run(&.{ "--pt-base", "0x200000", "--gdt-addr", "0x800", "--identity-map", "1G", "k.bin" });
+    try testing.expectEqual(0x200000, opts.pt_base);
+    try testing.expectEqual(0x800, opts.gdt_addr);
+    try testing.expectEqual(1 << 30, opts.identity_map);
+
+    const l = opts.layout();
+    try testing.expectEqual(0x200000, l.page_table_base);
+    try testing.expectEqual(0x800, l.gdt_addr);
+    try testing.expectEqual(0x820, l.idt_addr);
+    try testing.expectEqual(1 << 30, l.identity_map_size);
+}
+
+test "bad usage is reported, not guessed at" {
+    try testing.expectError(ParseError.MissingImage, run(&.{"-q"}));
+    try testing.expectError(ParseError.MissingValue, run(&.{ "image.bin", "-m" }));
+    try testing.expectError(ParseError.UnknownOption, run(&.{ "--teleport", "image.bin" }));
+    try testing.expectError(ParseError.BadCpuMode, run(&.{ "--mode", "sideways", "image.bin" }));
+    try testing.expectError(ParseError.TooManyImages, run(&.{ "a.bin", "b.bin" }));
+    try testing.expectError(ParseError.BadNumber, run(&.{ "--load", "nowhere", "image.bin" }));
+}
+
+test "the diagnostic names the argument that failed" {
+    var diag = Diagnostic{};
+    try testing.expectError(ParseError.UnknownOption, parseRun(&.{ "--teleport", "x.bin" }, &diag));
+    try testing.expectEqualStrings("--teleport", diag.arg);
+
+    diag = Diagnostic{};
+    try testing.expectError(ParseError.BadNumber, parseRun(&.{ "--load", "nowhere", "x.bin" }, &diag));
+    try testing.expectEqualStrings("--load", diag.arg);
+    try testing.expectEqualStrings("nowhere", diag.value);
+}
+
+test "every parse error has an explanation" {
+    inline for (@typeInfo(ParseError).error_set.?) |e| {
+        const err = @field(ParseError, e.name);
+        try testing.expect(explain(err).len > 0);
+    }
+}
