@@ -1,0 +1,605 @@
+//! The Cortex-M CPU: register state, exceptions, and the engine interface.
+//!
+//! The IR works on `State`, a plain struct whose fields are the IR globals.
+//! Anything too awkward to express as IR -- exception entry and return, the
+//! special registers, semihosting -- is a helper here, called from lifted
+//! code through `call`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../../ir.zig");
+const interp = ir.interp;
+const emu = @import("../../emu.zig");
+const AddressSpace = emu.space.AddressSpace;
+const Stop = emu.engine.Stop;
+const TranslateError = emu.engine.TranslateError;
+
+const nvic_mod = @import("nvic.zig");
+const Nvic = nvic_mod.Nvic;
+const lift = @import("lift.zig");
+
+/// The architectural state the IR sees. Each field is a 32-bit IR global at
+/// its offset. The flags are one field each holding 0 or 1, rather than
+/// packed into a PSR, so lifted code can set and test them with plain moves
+/// and compares.
+pub const State = extern struct {
+    /// r0-r12, then r13 (the *current* stack pointer, MSP or PSP), r14 (LR)
+    /// and r15 (the address of the next instruction to run).
+    r: [16]u32 = @splat(0),
+    nf: u32 = 0,
+    zf: u32 = 0,
+    cf: u32 = 0,
+    vf: u32 = 0,
+    qf: u32 = 0,
+    /// ITSTATE: firstcond[3:1] in bits 7:5, then the 5-bit advancing mask.
+    /// Zero outside an IT block.
+    itstate: u32 = 0,
+    /// The exception being handled; 0 in thread mode.
+    ipsr: u32 = 0,
+    primask: u32 = 0,
+    faultmask: u32 = 0,
+    basepri: u32 = 0,
+    /// Bit 0 nPRIV, bit 1 SPSEL (thread mode uses PSP).
+    control: u32 = 0,
+    /// Whichever of MSP and PSP is not in r13 right now.
+    other_sp: u32 = 0,
+};
+
+/// Helpers, in the order of `helper_table`. The lifter emits `call` with
+/// these indices.
+pub const HelperId = enum(u32) {
+    /// (target, pc): an interworking branch -- BX, BLX, POP/LDR into PC. Takes
+    /// the exception-return path for EXC_RETURN values in handler mode.
+    bx_write_pc,
+    /// (pc, encoding): stop on an instruction ladybug cannot run.
+    undefined_insn,
+    /// (pc): SVC. The lifter has already pointed PC at the next instruction.
+    svc,
+    /// (pc): WFI. Likewise.
+    wfi,
+    /// (pc): a branch to itself -- the idle loop at the end of so much
+    /// firmware. Treated as a WFI that halts if nothing can ever interrupt.
+    idle,
+    /// (pc, imm): BKPT, and semihosting through BKPT 0xAB.
+    bkpt,
+    /// (sysm) -> value: MRS.
+    mrs,
+    /// (sysm, mask, value): MSR.
+    msr,
+    /// (bits, disable): CPSIE/CPSID.
+    cps,
+    /// (x) -> reversed bits.
+    rbit,
+    /// (value, bits) -> saturated, signed; sets Q.
+    ssat,
+    /// (value, bits) -> saturated, unsigned; sets Q.
+    usat,
+};
+
+pub const Config = struct {
+    /// Where the vector table is at reset (VTOR).
+    vector_table: u32 = 0,
+    /// External interrupts the NVIC implements.
+    num_irq: u32 = 64,
+    /// Implemented priority bits (3 on the Stellaris parts, 8 at most).
+    prio_bits: u4 = 8,
+    /// Where semihosting output goes.
+    console: ?*std.Io.Writer = null,
+};
+
+pub const Cpu = struct {
+    state: State = .{},
+    nvic: Nvic = .{},
+    space: *AddressSpace,
+    cfg: Config,
+    /// Why a helper stopped the guest, for the engine's `takeStop`.
+    stop: ?Stop = null,
+    /// A stop that has to wait for a block boundary: a reset request from
+    /// an SCS write, which happens inside a store.
+    deferred_stop: ?Stop = null,
+    sleeping: enum { awake, wfi, idle } = .awake,
+    sleep_pc: u32 = 0,
+    /// Retired-instruction count at the last `beforeBlock`, to time SysTick.
+    last_retired: u64 = 0,
+
+    /// Make a CPU and map its System Control Space into `space`. Heap
+    /// allocated, because the SCS device and the helpers hold pointers to it.
+    pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
+        const self = try gpa.create(Cpu);
+        errdefer gpa.destroy(self);
+        self.* = .{ .space = space, .cfg = cfg };
+        self.nvic.num_irq = @min(cfg.num_irq, nvic_mod.NUM_EXCEPTIONS - nvic_mod.IRQ0);
+        const bits: u4 = @min(@max(cfg.prio_bits, 1), 8);
+        self.nvic.prio_mask = @truncate(@as(u16, 0xff) << @intCast(8 - bits));
+        try space.addMmio("scs", nvic_mod.SCS_BASE, nvic_mod.SCS_SIZE, .{ .ctx = self, .read = scsRead, .write = scsWrite });
+        return self;
+    }
+
+    pub fn destroy(self: *Cpu, gpa: Allocator) void {
+        gpa.destroy(self);
+    }
+
+    /// Power-on reset: SP and PC from the vector table, as the hardware does.
+    /// Returns a stop if the vector table makes that impossible.
+    pub fn reset(self: *Cpu) ?Stop {
+        self.state = .{};
+        self.nvic.reset(self.cfg.vector_table);
+        self.stop = null;
+        self.deferred_stop = null;
+        self.sleeping = .awake;
+        self.last_retired = 0;
+
+        const vt = self.cfg.vector_table;
+        const sp = self.read32(vt) orelse return .{ .lockup = vt };
+        const entry = self.read32(vt + 4) orelse return .{ .lockup = vt + 4 };
+        self.state.r[13] = sp & ~@as(u32, 3);
+        self.state.r[14] = 0xffff_ffff;
+        self.state.r[15] = entry & ~@as(u32, 1);
+        // A reset vector without the Thumb bit faults on the first
+        // instruction; there is nothing before it to recover.
+        if (entry & 1 == 0) return .{ .invalid_state = .{ .pc = vt + 4, .target = entry } };
+        return null;
+    }
+
+    fn read32(self: *Cpu, addr: u32) ?u32 {
+        const v = self.space.load(addr, 4, .little) catch return null;
+        return @truncate(v);
+    }
+
+    fn write32(self: *Cpu, addr: u32, value: u32) bool {
+        self.space.store(addr, 4, .little, value) catch return false;
+        return true;
+    }
+
+    // -- the engine's interface ------------------------------------------------
+
+    pub fn stateBytes(self: *Cpu) []u8 {
+        return std.mem.asBytes(&self.state);
+    }
+
+    pub fn pc(self: *Cpu) u64 {
+        return self.state.r[15];
+    }
+
+    pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
+        self.state.r[15] = @truncate(at);
+        self.state.itstate = @truncate(extra);
+    }
+
+    /// Decoding depends on the IT state, so it is part of the block cache key.
+    pub fn mode(self: *Cpu) u32 {
+        return self.state.itstate;
+    }
+
+    pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u32, max_insns: u32, b: *ir.Block) TranslateError!void {
+        _ = self;
+        return lift.translate(space, @truncate(at), @truncate(m), max_insns, b);
+    }
+
+    const helper_table = [_]interp.Helper{
+        hBxWritePc, hUndefined, hSvc, hWfi, hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
+    };
+
+    pub fn helpers(self: *Cpu) []const interp.Helper {
+        _ = self;
+        return &helper_table;
+    }
+
+    pub fn takeStop(self: *Cpu) ?Stop {
+        defer self.stop = null;
+        return self.stop;
+    }
+
+    /// Between blocks: advance SysTick, take any exception that should
+    /// preempt, and deal with a sleeping core.
+    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, retired: u64) ?Stop {
+        _ = space;
+        if (self.deferred_stop) |s| {
+            self.deferred_stop = null;
+            return s;
+        }
+        const delta = retired -| self.last_retired;
+        self.last_retired = retired;
+        if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
+
+        if (self.takeException()) |s| return s;
+
+        if (self.sleeping != .awake) {
+            // WFI wakes on anything pending and enabled, even if PRIMASK
+            // keeps it from being taken.
+            if (!self.nvic.anyPending()) {
+                // Nothing now; if SysTick will interrupt, skip straight to
+                // it rather than stopping. Time is instructions here, so
+                // sleeping costs none of them.
+                const ticks = self.nvic.systick.ticksUntilInterrupt() orelse {
+                    return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
+                };
+                if (self.nvic.systick.advance(ticks)) self.nvic.pend(nvic_mod.SYSTICK);
+                if (self.takeException()) |s| return s;
+            }
+            self.sleeping = .awake;
+        }
+        return null;
+    }
+
+    fn takeException(self: *Cpu) ?Stop {
+        const s = &self.state;
+        const n = self.nvic.preempting(s.primask, s.faultmask, s.basepri) orelse return null;
+        self.sleeping = .awake;
+        return self.exceptionEntry(n);
+    }
+
+    /// One line of `--trace`: the contract in PLAN.md, M9.
+    pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
+        const r = self.state.r;
+        try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
+        for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });
+        try w.print(" sp={x:0>8} lr={x:0>8} xpsr={x:0>8}\n", .{ r[13], r[14], self.xpsr() });
+    }
+
+    // -- the PSR and banked stack pointers ---------------------------------
+
+    fn apsr(self: *Cpu) u32 {
+        const s = self.state;
+        return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27);
+    }
+
+    /// The full xPSR: flags, IT/ICI bits, the T bit (always set -- ARMv7-M
+    /// has no ARM state) and the exception number.
+    pub fn xpsr(self: *Cpu) u32 {
+        const it = self.state.itstate & 0xff;
+        return self.apsr() | ((it & 3) << 25) | (1 << 24) | ((it >> 2) << 10) | (self.state.ipsr & 0x1ff);
+    }
+
+    fn setXpsr(self: *Cpu, v: u32) void {
+        const s = &self.state;
+        s.nf = (v >> 31) & 1;
+        s.zf = (v >> 30) & 1;
+        s.cf = (v >> 29) & 1;
+        s.vf = (v >> 28) & 1;
+        s.qf = (v >> 27) & 1;
+        s.itstate = ((v >> 25) & 3) | (((v >> 10) & 0x3f) << 2);
+        s.ipsr = v & 0x1ff;
+    }
+
+    fn usingPsp(self: *Cpu) bool {
+        return self.state.ipsr == 0 and self.state.control & 2 != 0;
+    }
+
+    fn msp(self: *Cpu) u32 {
+        return if (self.usingPsp()) self.state.other_sp else self.state.r[13];
+    }
+
+    fn psp(self: *Cpu) u32 {
+        return if (self.usingPsp()) self.state.r[13] else self.state.other_sp;
+    }
+
+    fn setMsp(self: *Cpu, v: u32) void {
+        if (self.usingPsp()) self.state.other_sp = v else self.state.r[13] = v;
+    }
+
+    fn setPsp(self: *Cpu, v: u32) void {
+        if (self.usingPsp()) self.state.r[13] = v else self.state.other_sp = v;
+    }
+
+    // -- exceptions --------------------------------------------------------
+
+    /// Take exception `n`: stack the frame, switch to handler mode on MSP,
+    /// and jump to the vector. A fault while doing any of that is a lockup.
+    pub fn exceptionEntry(self: *Cpu, n: u32) ?Stop {
+        const s = &self.state;
+        const sp = s.r[13];
+        // With CCR.STKALIGN the frame is 8-byte aligned, and stacked xPSR bit
+        // 9 records whether a word of padding was inserted.
+        const realign = self.nvic.ccr & (1 << 9) != 0 and sp & 4 != 0;
+        const frame = (sp -% 0x20) & ~@as(u32, if (realign) 4 else 0);
+        const ret = s.r[15];
+        const psr = self.xpsr() | (@as(u32, @intFromBool(realign)) << 9);
+        const words = [8]u32{ s.r[0], s.r[1], s.r[2], s.r[3], s.r[12], s.r[14], ret, psr };
+        for (words, 0..) |w, i| {
+            if (!self.write32(frame + @as(u32, @intCast(i)) * 4, w)) return .{ .lockup = ret };
+        }
+
+        s.r[14] = if (s.ipsr != 0) 0xffff_fff1 else if (s.control & 2 != 0) 0xffff_fffd else 0xffff_fff9;
+        // Handler mode always runs on MSP. If thread mode was on PSP, the
+        // frame went onto PSP and MSP comes out of the bank.
+        if (s.ipsr == 0 and s.control & 2 != 0) {
+            const main = s.other_sp;
+            s.other_sp = frame;
+            s.r[13] = main;
+        } else {
+            s.r[13] = frame;
+        }
+        s.control &= ~@as(u32, 2);
+        s.ipsr = n;
+        s.itstate = 0;
+        self.nvic.active.set(n);
+        self.nvic.pending.unset(n);
+
+        const vector = self.read32(self.nvic.vtor + n * 4) orelse return .{ .lockup = ret };
+        if (vector & 1 == 0) return .{ .invalid_state = .{ .pc = ret, .target = vector } };
+        s.r[15] = vector & ~@as(u32, 1);
+        return null;
+    }
+
+    /// Return from the current exception through `exc_return`.
+    fn exceptionReturn(self: *Cpu, exc_return: u32, at: u32) ?Stop {
+        const s = &self.state;
+        const n = s.ipsr;
+        const kind = exc_return & 0xf;
+        if (exc_return | 0xf != 0xffff_ffff or (kind != 0x1 and kind != 0x9 and kind != 0xd)) {
+            return .{ .invalid_state = .{ .pc = at, .target = exc_return } };
+        }
+        self.nvic.active.unset(n);
+        // A level-sensitive line still asserted pends again.
+        if (n >= nvic_mod.IRQ0 and self.nvic.level.isSet(n)) self.nvic.pending.set(n);
+
+        // In handler mode r13 is MSP and other_sp is PSP.
+        const frame = if (kind == 0xd) s.other_sp else s.r[13];
+        var w: [8]u32 = undefined;
+        for (&w, 0..) |*v, i| v.* = self.read32(frame + @as(u32, @intCast(i)) * 4) orelse return .{ .lockup = at };
+        const new_sp = frame + 0x20 + (if (w[7] & (1 << 9) != 0) @as(u32, 4) else 0);
+
+        s.r[0] = w[0];
+        s.r[1] = w[1];
+        s.r[2] = w[2];
+        s.r[3] = w[3];
+        s.r[12] = w[4];
+        s.r[14] = w[5];
+        s.r[15] = w[6] & ~@as(u32, 1);
+        self.setXpsr(w[7]);
+
+        switch (kind) {
+            0xd => {
+                const main = s.r[13];
+                s.r[13] = new_sp;
+                s.other_sp = main;
+                s.control |= 2;
+            },
+            0x9 => {
+                s.r[13] = new_sp;
+                s.control &= ~@as(u32, 2);
+            },
+            else => s.r[13] = new_sp,
+        }
+        return null;
+    }
+
+    // -- helpers -----------------------------------------------------------
+
+    fn from(ctx: ?*anyopaque) *Cpu {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
+        self.stop = s;
+        return interp.HelperError.Stop;
+    }
+
+    fn hBxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const target: u32 = @truncate(args[0]);
+        const at: u32 = @truncate(args[1]);
+        if (self.state.ipsr != 0 and target >> 28 == 0xf) {
+            if (self.exceptionReturn(target, at)) |s| return self.stopWith(s);
+            return 0;
+        }
+        // Interworking to an even address would leave Thumb state, which
+        // ARMv7-M does not have: INVSTATE on real hardware.
+        if (target & 1 == 0) return self.stopWith(.{ .invalid_state = .{ .pc = at, .target = target } });
+        self.state.r[15] = target & ~@as(u32, 1);
+        return 0;
+    }
+
+    fn hUndefined(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = @truncate(args[1]) } });
+    }
+
+    fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const s = &self.state;
+        if (self.nvic.canPreempt(nvic_mod.SVCALL, s.primask, s.faultmask, s.basepri)) {
+            self.nvic.pend(nvic_mod.SVCALL);
+        } else if (self.nvic.canPreempt(nvic_mod.HARDFAULT, s.primask, s.faultmask, s.basepri)) {
+            // An SVC that cannot be taken escalates to HardFault.
+            self.nvic.hfsr |= 1 << 30; // FORCED
+            self.nvic.pend(nvic_mod.HARDFAULT);
+        } else return self.stopWith(.{ .lockup = args[0] });
+        return 0;
+    }
+
+    fn hWfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.sleeping = .wfi;
+        self.sleep_pc = @truncate(args[0]);
+        return 0;
+    }
+
+    fn hIdle(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.sleeping = .idle;
+        self.sleep_pc = @truncate(args[0]);
+        return 0;
+    }
+
+    fn hBkpt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[0]);
+        const imm: u32 = @truncate(args[1]);
+        if (imm == 0xab) {
+            if (self.semihost(at)) |s| return self.stopWith(s);
+            return 0;
+        }
+        return self.stopWith(.{ .bkpt = .{ .pc = at, .imm = imm } });
+    }
+
+    fn hMrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const s = &self.state;
+        return switch (args[0]) {
+            0, 2 => self.apsr(),
+            1, 3 => self.apsr() | (s.ipsr & 0x1ff),
+            5, 7 => s.ipsr & 0x1ff,
+            6 => 0, // EPSR reads as zero through MRS
+            8 => self.msp(),
+            9 => self.psp(),
+            16 => s.primask & 1,
+            17, 18 => s.basepri & 0xff,
+            19 => s.faultmask & 1,
+            20 => s.control & 3,
+            else => 0,
+        };
+    }
+
+    fn hMsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const s = &self.state;
+        const mask: u32 = @truncate(args[1]);
+        const v: u32 = @truncate(args[2]);
+        switch (args[0]) {
+            0...3 => if (mask & 2 != 0) {
+                s.nf = (v >> 31) & 1;
+                s.zf = (v >> 30) & 1;
+                s.cf = (v >> 29) & 1;
+                s.vf = (v >> 28) & 1;
+                s.qf = (v >> 27) & 1;
+            },
+            8 => self.setMsp(v & ~@as(u32, 3)),
+            9 => self.setPsp(v & ~@as(u32, 3)),
+            16 => s.primask = v & 1,
+            17 => s.basepri = v & self.nvic.prio_mask,
+            18 => {
+                const nv = v & self.nvic.prio_mask;
+                if (nv != 0 and (s.basepri == 0 or nv < s.basepri)) s.basepri = nv;
+            },
+            19 => s.faultmask = v & 1,
+            20 => {
+                const new_spsel = v & 2;
+                // SPSEL is only writable in thread mode, and changing it swaps
+                // which stack r13 is.
+                if (s.ipsr == 0 and new_spsel != s.control & 2) {
+                    const cur = s.r[13];
+                    s.r[13] = s.other_sp;
+                    s.other_sp = cur;
+                    s.control = (s.control & ~@as(u32, 2)) | new_spsel;
+                }
+                s.control = (s.control & ~@as(u32, 1)) | (v & 1);
+            },
+            else => {},
+        }
+        return 0;
+    }
+
+    fn hCps(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const bits = args[0];
+        const on: u32 = @intFromBool(args[1] != 0);
+        if (bits & 2 != 0) self.state.primask = on;
+        if (bits & 1 != 0) self.state.faultmask = on;
+        return 0;
+    }
+
+    fn hRbit(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = ctx;
+        return @bitReverse(@as(u32, @truncate(args[0])));
+    }
+
+    fn hSsat(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const v: i64 = @as(i32, @bitCast(@as(u32, @truncate(args[0]))));
+        const n: u6 = @intCast(args[1]);
+        const hi: i64 = (@as(i64, 1) << (n - 1)) - 1;
+        const lo: i64 = -(@as(i64, 1) << (n - 1));
+        const r = std.math.clamp(v, lo, hi);
+        if (r != v) self.state.qf = 1;
+        return @as(u32, @bitCast(@as(i32, @intCast(r))));
+    }
+
+    fn hUsat(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const v: i64 = @as(i32, @bitCast(@as(u32, @truncate(args[0]))));
+        const n: u6 = @intCast(args[1]);
+        const hi: i64 = (@as(i64, 1) << n) - 1;
+        const r = std.math.clamp(v, 0, hi);
+        if (r != v) self.state.qf = 1;
+        return @as(u32, @intCast(r));
+    }
+
+    // -- semihosting -------------------------------------------------------
+
+    /// ARM semihosting through BKPT 0xAB: r0 is the operation, r1 its
+    /// argument. Enough for firmware that prints with newlib's rdimon or
+    /// ends a test with SYS_EXIT. Returns a stop for an exit.
+    fn semihost(self: *Cpu, at: u32) ?Stop {
+        const s = &self.state;
+        const arg = s.r[1];
+        var result: u32 = 0;
+        switch (s.r[0]) {
+            0x01 => result = 1, // SYS_OPEN: every file is the console
+            0x02 => result = 0, // SYS_CLOSE
+            0x03 => { // SYS_WRITEC
+                if (self.space.load(arg, 1, .little)) |c| self.consoleWrite(&.{@truncate(c)}) else |_| {}
+            },
+            0x04 => { // SYS_WRITE0
+                var a = arg;
+                var n: usize = 0;
+                while (n < 1 << 16) : (n += 1) {
+                    const c = self.space.load(a, 1, .little) catch break;
+                    if (c == 0) break;
+                    self.consoleWrite(&.{@truncate(c)});
+                    a +%= 1;
+                }
+            },
+            0x05 => { // SYS_WRITE: {handle, buffer, length}
+                const ptr = self.read32(arg +% 4) orelse 0;
+                const len = self.read32(arg +% 8) orelse 0;
+                var i: u32 = 0;
+                while (i < len and i < 1 << 20) : (i += 1) {
+                    const c = self.space.load(ptr +% i, 1, .little) catch break;
+                    self.consoleWrite(&.{@truncate(c)});
+                }
+                result = 0;
+            },
+            0x06 => result = self.read32(arg +% 8) orelse 0, // SYS_READ: nothing read
+            0x09 => result = 1, // SYS_ISTTY
+            0x0c, 0x11, 0x13 => result = 0, // SYS_FLEN, SYS_TIME, SYS_ERRNO
+            0x10 => result = @truncate(self.last_retired / 100), // SYS_CLOCK, centiseconds-ish
+            0x18, 0x20 => return .{ .halt = at }, // SYS_EXIT, SYS_EXIT_EXTENDED
+            else => result = 0xffff_ffff,
+        }
+        s.r[0] = result;
+        return null;
+    }
+
+    fn consoleWrite(self: *Cpu, bytes: []const u8) void {
+        const w = self.cfg.console orelse return;
+        w.writeAll(bytes) catch {};
+        w.flush() catch {};
+    }
+
+    // -- the SCS as a device ---------------------------------------------
+
+    fn scsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        return self.nvic.read(@truncate(offset), size, self.state.ipsr);
+    }
+
+    fn scsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        switch (self.nvic.write(@truncate(offset), size, @truncate(value))) {
+            .none => {},
+            .reset_request => self.deferred_stop = .{ .reset_request = self.state.r[15] },
+        }
+    }
+
+    /// Where the machine's peripherals send their interrupt lines.
+    pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
+        return .{ .ctx = self, .func = irqLine };
+    }
+
+    fn irqLine(ctx: ?*anyopaque, irq: u32, level: bool) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        self.nvic.setLine(irq, level);
+    }
+};

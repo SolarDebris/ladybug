@@ -1,0 +1,542 @@
+//! Hand-written tests of the Cortex-M system model: exceptions, the NVIC,
+//! SysTick, sleep, the special registers, semihosting, and the stops.
+//!
+//! unicorn models none of this faithfully, so the expected values here are
+//! worked out from the architecture manual, and each test says how. The
+//! programs are real code: assembled and linked at address 0 by
+//! `tools/thumb_blob.py`, with this vector table in front of each:
+//!
+//!     .word 0x20008000
+//!     .word reset, 0, hardfault, 0, 0, 0, 0, 0, 0, 0, svc_handler, 0, 0, pendsv, systick
+//!     .word irq0, irq1
+
+const std = @import("std");
+const testing = std.testing;
+
+const emu = @import("../../emu.zig");
+const AddressSpace = emu.space.AddressSpace;
+const Engine = emu.engine.Engine;
+const Stop = emu.engine.Stop;
+const Cpu = @import("cpu.zig").Cpu;
+
+/// A machine with `code` in flash at 0 (vector table first), run until it
+/// stops.
+const Sys = struct {
+    space: AddressSpace,
+    cpu: *Cpu,
+    engine: Engine(Cpu),
+    console_buf: [256]u8 = undefined,
+    console: std.Io.Writer,
+
+    fn init(code: []const u16) !*Sys {
+        const self = try testing.allocator.create(Sys);
+        errdefer testing.allocator.destroy(self);
+        self.console = std.Io.Writer.fixed(&self.console_buf);
+        self.space = AddressSpace.init(testing.allocator);
+        errdefer self.space.deinit();
+        try self.space.addRom("flash", 0, 0x10000);
+        try self.space.addRam("sram", 0x2000_0000, 0x10000);
+        try self.space.writeBytes(0, std.mem.sliceAsBytes(code));
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .console = &self.console });
+        errdefer self.cpu.destroy(testing.allocator);
+        if (self.cpu.reset() != null) return error.ResetFailed;
+        self.engine = Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
+        return self;
+    }
+
+    /// As `init`, for a bare program at 0x100 with just SP and PC in the
+    /// vector table.
+    fn initAt100(code: []const u16) !*Sys {
+        var image: [0x100 / 2 + 64]u16 = @splat(0);
+        image[0] = 0x8000;
+        image[1] = 0x2000;
+        image[2] = 0x0101;
+        @memcpy(image[0x80..][0..code.len], code);
+        return init(image[0 .. 0x80 + code.len]);
+    }
+
+    fn run(self: *Sys, max: ?u64) !Stop {
+        return self.engine.run(max);
+    }
+
+    fn deinit(self: *Sys) void {
+        self.engine.deinit();
+        self.cpu.destroy(testing.allocator);
+        self.space.deinit();
+        testing.allocator.destroy(self);
+    }
+};
+
+test "SVC takes the exception, stacks a frame the handler can edit, and returns" {
+    // Source (tools/thumb_blob.py, with the vector table in the file header):
+    //   .thumb_func
+    //   reset:
+    //     movs r0, #1
+    //     movs r1, #2
+    //     svc #5
+    //     adds r0, #10
+    //     bkpt #0
+    //   .thumb_func
+    //   svc_handler:
+    //     mrs r3, ipsr
+    //     ldr r2, [sp]
+    //     adds r2, #100
+    //     str r2, [sp]
+    //     mov r4, lr
+    //     bx lr
+    //   .thumb_func
+    //   hardfault:
+    //   .thumb_func
+    //   pendsv:
+    //   .thumb_func
+    //   systick:
+    //   .thumb_func
+    //   irq0:
+    //   .thumb_func
+    //   irq1:
+    //     bkpt #0xee
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: .word 0x20008000
+        0x0049, 0x0000, // 0004: .word 0x00000049
+        0x0000, 0x0000, // 0008: .word 0x00000000
+        0x0061, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 000c: .word 0x00000061
+        0x0053, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 002c: .word 0x00000053
+        0x0061, 0x0000, // 0038: .word 0x00000061
+        0x0061, 0x0000, // 003c: .word 0x00000061
+        0x0061, 0x0000, // 0040: .word 0x00000061
+        0x0061, 0x0000, // 0044: .word 0x00000061
+        0x2001, // 0048: movs r0, #0x1
+        0x2102, // 004a: movs r1, #0x2
+        0xdf05, // 004c: svc #0x5
+        0x300a, // 004e: adds r0, #0xa
+        0xbe00, // 0050: bkpt #0x0
+        0xf3ef, 0x8505, // 0052: mrs r5, ipsr
+        0x9a00, // 0056: ldr r2, [sp]
+        0x3264, // 0058: adds r2, #0x64
+        0x9200, // 005a: str r2, [sp]
+        0x4674, // 005c: mov r4, lr
+        0x4770, // 005e: bx lr
+        0xbeee, // 0060: bkpt #0xee
+    };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x50, .imm = 0 } }, try s.run(1000));
+    const r = s.cpu.state.r;
+    // The handler saw IPSR 11 (SVCall) and EXC_RETURN "thread, MSP" -- in
+    // r5 and r4, which the return leaves alone...
+    try testing.expectEqual(11, r[5]);
+    try testing.expectEqual(0xffff_fff9, r[4]);
+    // ...and read the stacked r0 (1) and wrote back 101, which the return
+    // unstacked; the instruction after the SVC then added 10.
+    try testing.expectEqual(111, r[0]);
+    try testing.expectEqual(2, r[1]);
+    // r2 was the handler's scratch, but r0-r3 come back from the frame.
+    try testing.expectEqual(0, r[2]);
+    // The frame is gone and the core is back in thread mode.
+    try testing.expectEqual(0x2000_8000, r[13]);
+    try testing.expectEqual(0x0100_0000, s.cpu.xpsr());
+}
+
+test "SysTick interrupts wake WFI, and a WFI nothing can wake stops the run" {
+    // Source (tools/thumb_blob.py, with the vector table in the file header):
+    //   .thumb_func
+    //   reset:
+    //     ldr r0, =0xe000e010
+    //     movs r1, #99
+    //     str r1, [r0, #4]
+    //     movs r1, #0
+    //     str r1, [r0, #8]
+    //     movs r1, #7
+    //     str r1, [r0]
+    //     movs r5, #0
+    //   loop:
+    //     wfi
+    //     cmp r5, #3
+    //     bne loop
+    //     movs r1, #0
+    //     str r1, [r0]
+    //     wfi
+    //   .thumb_func
+    //   systick:
+    //     adds r5, #1
+    //     bx lr
+    //   .thumb_func
+    //   hardfault:
+    //   .thumb_func
+    //   svc_handler:
+    //   .thumb_func
+    //   pendsv:
+    //   .thumb_func
+    //   irq0:
+    //   .thumb_func
+    //   irq1:
+    //     bkpt #0xee
+    //   .ltorg
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: .word 0x20008000
+        0x0049, 0x0000, // 0004: .word 0x00000049
+        0x0000, 0x0000, // 0008: .word 0x00000000
+        0x0069, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 000c: .word 0x00000069
+        0x0069, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 002c: .word 0x00000069
+        0x0069, 0x0000, // 0038: .word 0x00000069
+        0x0065, 0x0000, // 003c: .word 0x00000065
+        0x0069, 0x0000, // 0040: .word 0x00000069
+        0x0069, 0x0000, // 0044: .word 0x00000069
+        0x4808, // 0048: ldr r0, [pc, #0x20] @ 0x6c <svc_handler+0x4>
+        0x2163, // 004a: movs r1, #0x63
+        0x6041, // 004c: str r1, [r0, #0x4]
+        0x2100, // 004e: movs r1, #0x0
+        0x6081, // 0050: str r1, [r0, #0x8]
+        0x2107, // 0052: movs r1, #0x7
+        0x6001, // 0054: str r1, [r0]
+        0x2500, // 0056: movs r5, #0x0
+        0xbf30, // 0058: wfi
+        0x2d03, // 005a: cmp r5, #0x3
+        0xd1fc, // 005c: bne 0x58 <loop> @ imm = #-0x8
+        0x2100, // 005e: movs r1, #0x0
+        0x6001, // 0060: str r1, [r0]
+        0xbf30, // 0062: wfi
+        0x3501, // 0064: adds r5, #0x1
+        0x4770, // 0066: bx lr
+        0xbeee, // 0068: bkpt #0xee
+        0x0000, // 006a: movs r0, r0
+        0xe010, 0xe000, // 006c: .word 0xe000e010
+    };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    // Three ticks later the loop exits, turns SysTick off, and sleeps again
+    // with nothing left to wake it.
+    try testing.expectEqual(Stop{ .wfi = 0x62 }, try s.run(100_000));
+    try testing.expectEqual(3, s.cpu.state.r[5]);
+}
+
+test "the NVIC takes pended interrupts in priority order once unmasked" {
+    // Source (tools/thumb_blob.py, with the vector table in the file header):
+    //   .thumb_func
+    //   reset:
+    //     ldr r0, =0xe000e100
+    //     movs r1, #3
+    //     str r1, [r0]            @ enable IRQ0 and IRQ1
+    //     ldr r0, =0xe000e400
+    //     movs r1, #0x80
+    //     strb r1, [r0]           @ IRQ0 priority 0x80
+    //     movs r1, #0x40
+    //     strb r1, [r0, #1]       @ IRQ1 priority 0x40 (more urgent)
+    //     movs r6, #0
+    //     cpsid i
+    //     ldr r0, =0xe000ef00
+    //     movs r1, #0
+    //     str r1, [r0]            @ STIR: pend IRQ0
+    //     movs r1, #1
+    //     str r1, [r0]            @ STIR: pend IRQ1
+    //     movs r7, #1             @ still masked: runs before either handler
+    //     cpsie i
+    //     bkpt #0
+    //   .thumb_func
+    //   irq0:
+    //     lsls r6, r6, #4
+    //     adds r6, #1             @ IRQ0 runs second
+    //     bx lr
+    //   .thumb_func
+    //   irq1:
+    //     lsls r6, r6, #4
+    //     adds r6, #2             @ IRQ1 runs first
+    //     bx lr
+    //   .thumb_func
+    //   hardfault:
+    //   .thumb_func
+    //   svc_handler:
+    //   .thumb_func
+    //   pendsv:
+    //   .thumb_func
+    //   systick:
+    //     bkpt #0xee
+    //   .ltorg
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: .word 0x20008000
+        0x0049, 0x0000, // 0004: .word 0x00000049
+        0x0000, 0x0000, // 0008: .word 0x00000000
+        0x0079, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 000c: .word 0x00000079
+        0x0079, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 002c: .word 0x00000079
+        0x0079, 0x0000, // 0038: .word 0x00000079
+        0x0079, 0x0000, // 003c: .word 0x00000079
+        0x006d, 0x0000, // 0040: .word 0x0000006d
+        0x0073, 0x0000, // 0044: .word 0x00000073
+        0x480c, // 0048: ldr r0, [pc, #0x30] @ 0x7c <systick+0x4>
+        0x2103, // 004a: movs r1, #0x3
+        0x6001, // 004c: str r1, [r0]
+        0x480c, // 004e: ldr r0, [pc, #0x30] @ 0x80 <systick+0x8>
+        0x2180, // 0050: movs r1, #0x80
+        0x7001, // 0052: strb r1, [r0]
+        0x2140, // 0054: movs r1, #0x40
+        0x7041, // 0056: strb r1, [r0, #0x1]
+        0x2600, // 0058: movs r6, #0x0
+        0xb672, // 005a: cpsid i
+        0x4809, // 005c: ldr r0, [pc, #0x24] @ 0x84 <systick+0xc>
+        0x2100, // 005e: movs r1, #0x0
+        0x6001, // 0060: str r1, [r0]
+        0x2101, // 0062: movs r1, #0x1
+        0x6001, // 0064: str r1, [r0]
+        0x2701, // 0066: movs r7, #0x1
+        0xb662, // 0068: cpsie i
+        0xbe00, // 006a: bkpt #0x0
+        0x0136, // 006c: lsls r6, r6, #0x4
+        0x3601, // 006e: adds r6, #0x1
+        0x4770, // 0070: bx lr
+        0x0136, // 0072: lsls r6, r6, #0x4
+        0x3602, // 0074: adds r6, #0x2
+        0x4770, // 0076: bx lr
+        0xbeee, // 0078: bkpt #0xee
+        0x0000, // 007a: movs r0, r0
+        0xe100, 0xe000, // 007c: .word 0xe000e100
+        0xe400, 0xe000, // 0080: .word 0xe000e400
+        0xef00, 0xe000, // 0084: .word 0xe000ef00
+    };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x6a, .imm = 0 } }, try s.run(1000));
+    // r7 was set while PRIMASK held both off; then IRQ1 (priority 0x40) ran
+    // before IRQ0 (0x80), each shifting r6 left a nibble and adding its id.
+    try testing.expectEqual(1, s.cpu.state.r[7]);
+    try testing.expectEqual(0x21, s.cpu.state.r[6]);
+    try testing.expect(s.cpu.nvic.active.count() == 0);
+}
+
+test "special registers: PRIMASK, BASEPRI, switching to PSP, and APSR" {
+    // Source (tools/thumb_blob.py, with the vector table in the file header):
+    //   .thumb_func
+    //   reset:
+    //     cpsid i
+    //     mrs r0, primask
+    //     cpsie i
+    //     mrs r1, primask
+    //     movs r2, #0x40
+    //     msr basepri, r2
+    //     mrs r3, basepri
+    //     ldr r5, =0x20004000
+    //     msr psp, r5
+    //     movs r4, #2
+    //     msr control, r4
+    //     mov r6, sp
+    //     mrs r7, msp
+    //     mrs r8, control
+    //     ldr r9, =0xa0000000
+    //     msr apsr_nzcvq, r9
+    //     bkpt #0
+    //   .thumb_func
+    //   hardfault:
+    //   .thumb_func
+    //   svc_handler:
+    //   .thumb_func
+    //   pendsv:
+    //   .thumb_func
+    //   systick:
+    //   .thumb_func
+    //   irq0:
+    //   .thumb_func
+    //   irq1:
+    //     bkpt #0xee
+    //   .ltorg
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: .word 0x20008000
+        0x0049, 0x0000, // 0004: .word 0x00000049
+        0x0000, 0x0000, // 0008: .word 0x00000000
+        0x007f, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 000c: .word 0x0000007f
+        0x007f, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 002c: .word 0x0000007f
+        0x007f, 0x0000, // 0038: .word 0x0000007f
+        0x007f, 0x0000, // 003c: .word 0x0000007f
+        0x007f, 0x0000, // 0040: .word 0x0000007f
+        0x007f, 0x0000, // 0044: .word 0x0000007f
+        0xb672, // 0048: cpsid i
+        0xf3ef, 0x8010, // 004a: mrs r0, primask
+        0xb662, // 004e: cpsie i
+        0xf3ef, 0x8110, // 0050: mrs r1, primask
+        0x2240, // 0054: movs r2, #0x40
+        0xf382, 0x8811, // 0056: msr basepri, r2
+        0xf3ef, 0x8311, // 005a: mrs r3, basepri
+        0x4d08, // 005e: ldr r5, [pc, #0x20] @ 0x80 <systick+0x2>
+        0xf385, 0x8809, // 0060: msr psp, r5
+        0x2402, // 0064: movs r4, #0x2
+        0xf384, 0x8814, // 0066: msr control, r4
+        0x466e, // 006a: mov r6, sp
+        0xf3ef, 0x8708, // 006c: mrs r7, msp
+        0xf3ef, 0x8814, // 0070: mrs r8, control
+        0xf04f, 0x4920, // 0074: mov.w r9, #0xa0000000
+        0xf389, 0x8800, // 0078: msr apsr_nzcvq, r9
+        0xbe00, // 007c: bkpt #0x0
+        0xbeee, // 007e: bkpt #0xee
+        0x4000, 0x2000, // 0080: .word 0x20004000
+    };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x7c, .imm = 0 } }, try s.run(1000));
+    const r = s.cpu.state.r;
+    try testing.expectEqual(1, r[0]); // PRIMASK after cpsid i
+    try testing.expectEqual(0, r[1]); // ...and after cpsie i
+    try testing.expectEqual(0x40, r[3]); // BASEPRI
+    // CONTROL.SPSEL=1 in thread mode: SP is now the PSP, MSP is banked.
+    try testing.expectEqual(0x2000_4000, r[6]);
+    try testing.expectEqual(0x2000_8000, r[7]);
+    try testing.expectEqual(2, r[8]);
+    try testing.expectEqual(0x2000_4000, r[13]);
+    // MSR APSR_nzcvq set N and C.
+    try testing.expectEqual(0xa100_0000, s.cpu.xpsr());
+}
+
+test "semihosting prints through SYS_WRITE0 and stops on SYS_EXIT" {
+    // Source (tools/thumb_blob.py, with the vector table in the file header):
+    //   .thumb_func
+    //   reset:
+    //     movs r0, #4
+    //     adr r1, msg
+    //     bkpt #0xab
+    //     movs r0, #0x18
+    //     ldr r1, =0x20026
+    //     bkpt #0xab
+    //     bkpt #0
+    //   .align 2
+    //   msg: .asciz "hi\n"
+    //   .align 2
+    //   .thumb_func
+    //   hardfault:
+    //   .thumb_func
+    //   svc_handler:
+    //   .thumb_func
+    //   pendsv:
+    //   .thumb_func
+    //   systick:
+    //   .thumb_func
+    //   irq0:
+    //   .thumb_func
+    //   irq1:
+    //     bkpt #0xee
+    //   .ltorg
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: .word 0x20008000
+        0x0049, 0x0000, // 0004: .word 0x00000049
+        0x0000, 0x0000, // 0008: .word 0x00000000
+        0x005d, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 000c: .word 0x0000005d
+        0x005d, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 002c: .word 0x0000005d
+        0x005d, 0x0000, // 0038: .word 0x0000005d
+        0x005d, 0x0000, // 003c: .word 0x0000005d
+        0x005d, 0x0000, // 0040: .word 0x0000005d
+        0x005d, 0x0000, // 0044: .word 0x0000005d
+        0x2004, // 0048: movs r0, #0x4
+        0xa103, // 004a: adr r1, #12 <reset+0x9>
+        0xbeab, // 004c: bkpt #0xab
+        0x2018, // 004e: movs r0, #0x18
+        0x4903, // 0050: ldr r1, [pc, #0xc] @ 0x60 <systick+0x4>
+        0xbeab, // 0052: bkpt #0xab
+        0xbe00, // 0054: bkpt #0x0
+        0xbf00, // 0056: nop
+        0x6968, 0x000a, // 0058: .word 0x000a6968
+        0xbeee, // 005c: bkpt #0xee
+        0x0000, // 005e: movs r0, r0
+        0x0026, 0x0002, // 0060: .word 0x00020026
+    };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .halt = 0x52 }, try s.run(1000));
+    try testing.expectEqualStrings("hi\n", s.console.buffered());
+}
+
+test "a branch to itself with nothing to interrupt it halts" {
+    const code = [_]u16{
+        0xe7fe, // 0100: b .
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .halt = 0x100 }, try s.run(1000));
+}
+
+test "an undefined instruction stops at its own address" {
+    const code = [_]u16{
+        0x2001, // 0100: movs r0, #1
+        0xde01, // 0102: udf #1
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .undefined_instruction = .{ .pc = 0x102, .insn = 0xde01 } }, try s.run(1000));
+    try testing.expectEqual(0x102, s.cpu.state.r[15]);
+    try testing.expectEqual(1, s.cpu.state.r[0]);
+}
+
+test "a budget that runs out inside an IT block resumes correctly" {
+    const code = [_]u16{
+        0x2000, // 0100: movs r0, #0
+        0x2800, // 0102: cmp r0, #0
+        0xbf04, // 0104: itt eq
+        0x3001, // 0106: addeq r0, #1
+        0x3001, // 0108: addeq r0, #1
+        0xbe00, // 010a: bkpt #0
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    // Four instructions: up to and including the first addeq.
+    try testing.expectEqual(Stop.max_insns, try s.run(4));
+    try testing.expectEqual(0x108, s.cpu.state.r[15]);
+    try testing.expectEqual(1, s.cpu.state.r[0]);
+    // ITT EQ is ITSTATE 0x04; one instruction in, it has advanced to 0x08:
+    // still in the block, still "eq". Without restoring it, the second
+    // addeq would run unconditionally -- or with the wrong condition.
+    try testing.expectEqual(0x08, s.cpu.state.itstate);
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x10a, .imm = 0 } }, try s.run(null));
+    try testing.expectEqual(2, s.cpu.state.r[0]);
+    try testing.expectEqual(0, s.cpu.state.itstate);
+}
+
+test "a faulting POP changes no registers" {
+    const code = [_]u16{
+        0x4802, // 0100: ldr r0, [pc, #8]
+        0x4685, // 0102: mov sp, r0
+        0x2407, // 0104: movs r4, #7
+        0xbd10, // 0106: pop {r4, pc}
+        0xbe00, // 0108: bkpt #0
+        0x0000, // 010a: (padding)
+        0xfffc, 0x2000, // 010c: .word 0x2000fffc
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    s.space.policy = .fault;
+    // r4 comes from the last word of SRAM; PC from the word after, which is
+    // not there.
+    const stop = try s.run(1000);
+    try testing.expectEqual(0x106, stop.mem_fault.pc);
+    try testing.expectEqual(0x2001_0000, stop.mem_fault.addr);
+    // The instruction is undone, as far as registers go: SP and r4 are what
+    // they were before it, so it could be restarted.
+    try testing.expectEqual(0x2000_fffc, s.cpu.state.r[13]);
+    try testing.expectEqual(7, s.cpu.state.r[4]);
+    try testing.expectEqual(0x106, s.cpu.state.r[15]);
+}
+
+test "an interworking branch to an even address is an invalid-state stop" {
+    const code = [_]u16{
+        0x2000, // 0100: movs r0, #0
+        0x4700, // 0102: bx r0
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .invalid_state = .{ .pc = 0x102, .target = 0 } }, try s.run(1000));
+}
+
+test "the trace shows each instruction's registers after it retires" {
+    const code = [_]u16{
+        0x2001, // 0100: movs r0, #1
+        0x3801, // 0102: subs r0, #1
+        0xbe00, // 0104: bkpt #0
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    s.engine.trace_out = &w;
+    _ = try s.run(1000);
+    try testing.expectEqualStrings(
+        "pc=00000100 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 " ++
+            "r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=20008000 lr=ffffffff xpsr=01000000\n" ++
+            "pc=00000102 r0=00000000 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 " ++
+            "r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=20008000 lr=ffffffff xpsr=61000000\n",
+        w.buffered(),
+    );
+}

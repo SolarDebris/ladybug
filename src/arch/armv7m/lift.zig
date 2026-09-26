@@ -1,0 +1,819 @@
+//! Lifting Thumb-2 to the IR.
+//!
+//! One translation block is a run of instructions from `start` until a
+//! branch, a write to PC, an instruction that must end the block (MSR, CPS,
+//! SVC, WFI, ISB), or `max_insns`. Each instruction begins with
+//! `insn_start pc, itstate`, so a stop inside the block can put both back.
+//!
+//! The rules every instruction here follows (PLAN.md, "IR rules"):
+//!
+//! - Compute into temps; write registers only after the last guest access
+//!   that can fault. A faulting `POP {r4, pc}` leaves SP and r4 alone.
+//! - If the instruction changes ITSTATE, the new value is written right after
+//!   its `insn_start`, so every exit and every retire hook sees the state
+//!   *after* the instruction, and the `insn_start` extra word has the state
+//!   *before* it for a restart.
+//! - A condition from an IT block skips the body with a forward branch that
+//!   never crosses an `insn_start`.
+
+const std = @import("std");
+const ir = @import("../../ir.zig");
+const Block = ir.Block;
+const TempRef = ir.TempRef;
+const LabelRef = ir.LabelRef;
+const Opcode = ir.Opcode;
+const emu = @import("../../emu.zig");
+const AddressSpace = emu.space.AddressSpace;
+const TranslateError = emu.engine.TranslateError;
+
+const decode = @import("decode.zig");
+const Insn = decode.Insn;
+const Cond = decode.Cond;
+const Shift = decode.Shift;
+const ShiftType = decode.ShiftType;
+const cpu = @import("cpu.zig");
+const State = cpu.State;
+const HelperId = cpu.HelperId;
+
+const G = struct {
+    r: [16]TempRef,
+    nf: TempRef,
+    zf: TempRef,
+    cf: TempRef,
+    vf: TempRef,
+    itstate: TempRef,
+};
+
+const reg_names = [16][]const u8{ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc" };
+
+fn globals(b: *Block) !G {
+    var g: G = undefined;
+    for (0..16) |i| {
+        g.r[i] = try b.addGlobal(reg_names[i], .i32, @offsetOf(State, "r") + @as(u32, @intCast(i)) * 4);
+    }
+    g.nf = try b.addGlobal("NF", .i32, @offsetOf(State, "nf"));
+    g.zf = try b.addGlobal("ZF", .i32, @offsetOf(State, "zf"));
+    g.cf = try b.addGlobal("CF", .i32, @offsetOf(State, "cf"));
+    g.vf = try b.addGlobal("VF", .i32, @offsetOf(State, "vf"));
+    g.itstate = try b.addGlobal("itstate", .i32, @offsetOf(State, "itstate"));
+    return g;
+}
+
+fn fetch16(space: *AddressSpace, addr: u32) ?u16 {
+    const v = space.fetch(addr, 2, .little) catch return null;
+    return @truncate(v);
+}
+
+/// ITSTATE after one instruction of the block has executed.
+pub fn advanceIt(it: u8) u8 {
+    if (it & 0x7 == 0) return 0;
+    return (it & 0xe0) | ((it << 1) & 0x1f);
+}
+
+/// Lift a block starting at `start`, with ITSTATE `it0`.
+pub fn translate(space: *AddressSpace, start: u32, it0: u8, max_insns: u32, b: *Block) TranslateError!void {
+    const g = try globals(b);
+    var pc = start;
+    var it = it0;
+    var n: u32 = 0;
+
+    while (n < max_insns) {
+        const hw1 = fetch16(space, pc) orelse {
+            if (n == 0) return TranslateError.FetchFault;
+            break;
+        };
+        var hw2: u16 = 0;
+        var len: u32 = 2;
+        if (decode.is32(hw1)) {
+            hw2 = fetch16(space, pc + 2) orelse {
+                if (n == 0) return TranslateError.FetchFault;
+                break;
+            };
+            len = 4;
+        }
+        const in_it = it & 0xf != 0;
+        const insn = decode.decode(hw1, hw2, in_it);
+        const next = pc +% len;
+        const it_next: u8 = if (insn.op == .it and !in_it) @truncate((insn.imm << 4) | insn.imm2) else advanceIt(it);
+
+        try b.insnStart(pc, it);
+        if (it_next != it) try b.movi(.i32, g.itstate, it_next);
+        n += 1;
+
+        var l = L{ .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it };
+
+        // An IT block's condition wraps the whole body. (A base condition of
+        // `al` is legal and means "always"; `nv` is decoded as undefined.)
+        const cond: Cond = if (in_it) @enumFromInt(it >> 4) else .al;
+        var skip: ?LabelRef = null;
+        if (cond != .al) {
+            skip = try b.newLabel();
+            const t = try l.condTemp(cond);
+            try b.brcond(.i32, .eq, t, try l.c(0), skip.?);
+        }
+
+        const flow = try l.liftOne();
+
+        if (skip) |lbl| {
+            try b.setLabel(lbl);
+            if (flow != .next) {
+                // Either path ends the block: the body jumped, or must end
+                // it anyway; the skipped path goes on to the next insn.
+                try b.movi(.i32, g.r[15], next);
+                try b.exitTb(0);
+                b.pc_end = next;
+                return;
+            }
+        } else switch (flow) {
+            .next => {},
+            .jumped => {
+                b.pc_end = next;
+                return;
+            },
+            .end => {
+                try b.movi(.i32, g.r[15], next);
+                try b.exitTb(0);
+                b.pc_end = next;
+                return;
+            },
+        }
+
+        pc = next;
+        it = it_next;
+    }
+    try b.movi(.i32, g.r[15], pc);
+    try b.exitTb(0);
+    b.pc_end = pc;
+}
+
+const Flow = enum {
+    /// Carry on with the next instruction in the block.
+    next,
+    /// The body wrote PC and exited; the block is over.
+    jumped,
+    /// The block must end after this instruction (it changed something the
+    /// engine has to see between blocks), with PC at the next instruction.
+    end,
+};
+
+const Operand = struct { v: TempRef, c: ?TempRef = null };
+
+const L = struct {
+    b: *Block,
+    g: *const G,
+    pc: u32,
+    next: u32,
+    i: Insn,
+    in_it: bool,
+
+    fn c(self: *L, v: u32) !TempRef {
+        return self.b.constant(.i32, v);
+    }
+
+    fn c64(self: *L, v: u64) !TempRef {
+        return self.b.constant(.i64, v);
+    }
+
+    fn tmp(self: *L) !TempRef {
+        return self.b.newTemp(.i32);
+    }
+
+    fn tmp64(self: *L) !TempRef {
+        return self.b.newTemp(.i64);
+    }
+
+    /// Read a register. PC reads as the instruction's address plus 4.
+    fn reg(self: *L, r: u4) !TempRef {
+        if (r == 15) return self.c(self.pc +% 4);
+        return self.g.r[r];
+    }
+
+    fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+        const d = try self.tmp();
+        try self.b.binop(o, .i32, d, a, x);
+        return d;
+    }
+
+    fn un(self: *L, o: Opcode, a: TempRef) !TempRef {
+        const d = try self.tmp();
+        try self.b.unop(o, .i32, d, a);
+        return d;
+    }
+
+    fn bin64(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+        const d = try self.tmp64();
+        try self.b.binop(o, .i64, d, a, x);
+        return d;
+    }
+
+    fn widen(self: *L, a: TempRef, signed: bool) !TempRef {
+        const d = try self.tmp64();
+        try self.b.unop(if (signed) .ext_i32_i64 else .extu_i32_i64, .i64, d, a);
+        return d;
+    }
+
+    fn low(self: *L, a: TempRef) !TempRef {
+        const d = try self.tmp();
+        try self.b.unop(.extrl_i64_i32, .i32, d, a);
+        return d;
+    }
+
+    fn high(self: *L, a: TempRef) !TempRef {
+        const d = try self.tmp();
+        try self.b.unop(.extrh_i64_i32, .i32, d, a);
+        return d;
+    }
+
+    fn bit(self: *L, a: TempRef, pos: u8) !TempRef {
+        const d = try self.tmp();
+        try self.b.extract(.i32, d, a, pos, 1, false);
+        return d;
+    }
+
+    fn setcondT(self: *L, cond: ir.Cond, a: TempRef, x: TempRef) !TempRef {
+        const d = try self.tmp();
+        try self.b.setcond(.i32, cond, d, a, x);
+        return d;
+    }
+
+    fn movcondT(self: *L, cond: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
+        const d = try self.tmp();
+        try self.b.movcond(.i32, cond, d, a, x, yes, no);
+        return d;
+    }
+
+    fn call(self: *L, id: HelperId, dst: ?TempRef, args: []const TempRef, flags: ir.op.CallFlags) !void {
+        try self.b.callHelper(@intFromEnum(id), .i32, dst, args, flags);
+    }
+
+    fn exitTo(self: *L, target: u32) !Flow {
+        try self.b.movi(.i32, self.g.r[15], target);
+        try self.b.exitTb(0);
+        return .jumped;
+    }
+
+    /// BranchWritePC: a computed branch that does not interwork.
+    fn branchTo(self: *L, v: TempRef) !Flow {
+        const aligned = try self.bin(.bit_and, v, try self.c(0xffff_fffe));
+        try self.b.mov(.i32, self.g.r[15], aligned);
+        try self.b.exitTb(0);
+        return .jumped;
+    }
+
+    /// BXWritePC / LoadWritePC: interworking, and exception return.
+    fn bxTo(self: *L, v: TempRef) !Flow {
+        try self.call(.bx_write_pc, null, &.{ v, try self.c(self.pc) }, .{});
+        try self.b.exitTb(0);
+        return .jumped;
+    }
+
+    fn writeReg(self: *L, r: u4, v: TempRef) !Flow {
+        if (r == 15) return self.branchTo(v);
+        try self.b.mov(.i32, self.g.r[r], v);
+        return .next;
+    }
+
+    fn undefined_(self: *L) !Flow {
+        try self.call(.undefined_insn, null, &.{ try self.c(self.pc), try self.c(self.i.raw) }, .{});
+        return self.exitTo(self.next);
+    }
+
+    // -- conditions and flags ----------------------------------------------
+
+    /// 1 if `cond` holds on the current flags, else 0.
+    fn condTemp(self: *L, cond: Cond) !TempRef {
+        const g = self.g;
+        const one = try self.c(1);
+        return switch (cond) {
+            .eq => g.zf,
+            .ne => self.bin(.bit_xor, g.zf, one),
+            .cs => g.cf,
+            .cc => self.bin(.bit_xor, g.cf, one),
+            .mi => g.nf,
+            .pl => self.bin(.bit_xor, g.nf, one),
+            .vs => g.vf,
+            .vc => self.bin(.bit_xor, g.vf, one),
+            .hi => self.bin(.bit_andc, g.cf, g.zf),
+            .ls => self.bin(.bit_xor, try self.bin(.bit_andc, g.cf, g.zf), one),
+            .ge => self.setcondT(.eq, g.nf, g.vf),
+            .lt => self.setcondT(.ne, g.nf, g.vf),
+            .gt => self.bin(.bit_andc, try self.setcondT(.eq, g.nf, g.vf), g.zf),
+            .le => self.bin(.bit_xor, try self.bin(.bit_andc, try self.setcondT(.eq, g.nf, g.vf), g.zf), one),
+            .al, .nv => one,
+        };
+    }
+
+    fn setNZ(self: *L, res: TempRef) !void {
+        try self.b.binop(.shr, .i32, self.g.nf, res, try self.c(31));
+        try self.b.setcond(.i32, .eq, self.g.zf, res, try self.c(0));
+    }
+
+    /// AddWithCarry(a, x, cin), setting NZCV if `s`.
+    fn addc(self: *L, a: TempRef, x: TempRef, cin: TempRef, s: bool) !TempRef {
+        if (!s) {
+            const sum = try self.bin(.add, a, x);
+            return self.bin(.add, sum, cin);
+        }
+        const wide = try self.bin64(.add, try self.bin64(.add, try self.widen(a, false), try self.widen(x, false)), try self.widen(cin, false));
+        const res = try self.low(wide);
+        const carry = try self.high(wide);
+        const ov = try self.bin(.shr, try self.bin(.bit_and, try self.bin(.bit_xor, a, res), try self.bin(.bit_xor, x, res)), try self.c(31));
+        // All inputs are consumed; now commit the flags.
+        try self.b.mov(.i32, self.g.cf, carry);
+        try self.b.mov(.i32, self.g.vf, ov);
+        try self.setNZ(res);
+        return res;
+    }
+
+    // -- the shifter -------------------------------------------------------
+
+    fn shiftImm(self: *L, rm: TempRef, sh: Shift, want_carry: bool) !Operand {
+        const n = sh.n;
+        switch (sh.t) {
+            .lsl => {
+                if (n == 0) return .{ .v = rm };
+                return .{ .v = try self.bin(.shl, rm, try self.c(n)), .c = if (want_carry) try self.bit(rm, @intCast(32 - @as(u16, n))) else null };
+            },
+            .lsr => {
+                if (n == 32) return .{ .v = try self.c(0), .c = if (want_carry) try self.bit(rm, 31) else null };
+                return .{ .v = try self.bin(.shr, rm, try self.c(n)), .c = if (want_carry) try self.bit(rm, @intCast(n - 1)) else null };
+            },
+            .asr => {
+                if (n == 32) return .{ .v = try self.bin(.sar, rm, try self.c(31)), .c = if (want_carry) try self.bit(rm, 31) else null };
+                return .{ .v = try self.bin(.sar, rm, try self.c(n)), .c = if (want_carry) try self.bit(rm, @intCast(n - 1)) else null };
+            },
+            .ror => {
+                const v = try self.bin(.rotr, rm, try self.c(n));
+                return .{ .v = v, .c = if (want_carry) try self.bit(v, 31) else null };
+            },
+            .rrx => {
+                const shifted = try self.bin(.shr, rm, try self.c(1));
+                const v = try self.tmp();
+                try self.b.deposit(.i32, v, shifted, self.g.cf, 31, 1);
+                return .{ .v = v, .c = if (want_carry) try self.bit(rm, 0) else null };
+            },
+        }
+    }
+
+    /// A shift by the bottom byte of a register: counts of 32 and more are
+    /// meaningful here (unlike the IR's shifts, which wrap), so work in 64
+    /// bits with the count clamped.
+    fn shiftReg(self: *L, rm: TempRef, rs: TempRef, st: ShiftType, want_carry: bool) !Operand {
+        const amt = try self.bin(.bit_and, rs, try self.c(0xff));
+        const zero = try self.c(0);
+        var v: TempRef = undefined;
+        var cy: ?TempRef = null;
+        switch (st) {
+            .lsl, .lsr => {
+                const capped = try self.movcondT(.gtu, amt, try self.c(33), try self.c(33), amt);
+                const cap64 = try self.widen(capped, false);
+                const r64 = try self.widen(rm, false);
+                if (st == .lsl) {
+                    const s = try self.bin64(.shl, r64, cap64);
+                    v = try self.low(s);
+                    if (want_carry) cy = try self.bin(.bit_and, try self.high(s), try self.c(1));
+                } else {
+                    v = try self.low(try self.bin64(.shr, r64, cap64));
+                    if (want_carry) {
+                        const s = try self.bin64(.shr, try self.bin64(.shl, r64, try self.c64(1)), cap64);
+                        cy = try self.bin(.bit_and, try self.low(s), try self.c(1));
+                    }
+                }
+            },
+            .asr => {
+                const capped = try self.movcondT(.gtu, amt, try self.c(32), try self.c(32), amt);
+                const cap64 = try self.widen(capped, false);
+                const s64 = try self.widen(rm, true);
+                v = try self.low(try self.bin64(.sar, s64, cap64));
+                if (want_carry) {
+                    const s = try self.bin64(.sar, try self.bin64(.shl, s64, try self.c64(1)), cap64);
+                    cy = try self.bin(.bit_and, try self.low(s), try self.c(1));
+                }
+            },
+            .ror, .rrx => {
+                v = try self.bin(.rotr, rm, try self.bin(.bit_and, amt, try self.c(31)));
+                if (want_carry) cy = try self.bit(v, 31);
+            },
+        }
+        // A shift by zero leaves the carry alone.
+        if (cy) |x| cy = try self.movcondT(.eq, amt, zero, self.g.cf, x);
+        return .{ .v = v, .c = cy };
+    }
+
+    fn operand2(self: *L, want_carry: bool) !Operand {
+        return switch (self.i.op2) {
+            .none => .{ .v = try self.c(0) },
+            .imm => |im| .{ .v = try self.c(im.value), .c = if (want_carry and im.carry != null) try self.c(im.carry.?) else null },
+            .reg => |r| self.shiftImm(try self.reg(r.rm), r.shift, want_carry),
+            .reg_shift => |r| self.shiftReg(try self.reg(r.rm), try self.reg(r.rs), r.t, want_carry),
+        };
+    }
+
+    // -- instruction classes -----------------------------------------------
+
+    fn liftOne(self: *L) !Flow {
+        const i = self.i;
+        return switch (i.op) {
+            .@"and", .eor, .orr, .orn, .bic, .mov, .mvn, .lsl, .lsr, .asr, .ror, .rrx, .tst, .teq => self.logical(),
+            .add, .adc, .sub, .sbc, .rsb, .cmp, .cmn => self.arith(),
+            .mul, .mla, .mls, .umull, .smull, .umlal, .smlal, .udiv, .sdiv => self.multiply(),
+            .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
+            .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
+            .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh, .ldrex, .ldrexb, .ldrexh => self.load(),
+            .str, .strb, .strh, .strex, .strexb, .strexh => self.store(),
+            .ldrd, .strd => self.dual(),
+            .ldm, .ldmdb, .pop => self.loadMultiple(),
+            .stm, .stmdb, .push => self.storeMultiple(),
+            .b, .bl, .bx, .blx, .cbz, .cbnz, .tbb, .tbh => self.branch(),
+            .it, .nop, .yield, .sev, .wfe, .pld, .clrex, .dmb, .dsb => .next,
+            // ISB: whatever came before must be visible to the next fetch,
+            // so end the block.
+            .isb => .end,
+            .wfi => blk: {
+                try self.b.movi(.i32, self.g.r[15], self.next);
+                try self.call(.wfi, null, &.{try self.c(self.pc)}, .{});
+                try self.b.exitTb(0);
+                break :blk .jumped;
+            },
+            .svc => blk: {
+                // The exception returns to the next instruction.
+                try self.b.movi(.i32, self.g.r[15], self.next);
+                try self.call(.svc, null, &.{try self.c(self.pc)}, .{});
+                try self.b.exitTb(0);
+                break :blk .jumped;
+            },
+            .bkpt => blk: {
+                try self.call(.bkpt, null, &.{ try self.c(self.pc), try self.c(i.imm) }, .{});
+                break :blk .next;
+            },
+            .mrs => blk: {
+                const v = try self.tmp();
+                try self.call(.mrs, v, &.{try self.c(i.imm)}, .{ .writes_globals = false });
+                break :blk self.writeReg(i.rd, v);
+            },
+            .msr => blk: {
+                // May unmask an interrupt; the engine has to look.
+                try self.call(.msr, null, &.{ try self.c(i.imm), try self.c(i.imm2), try self.reg(i.rn) }, .{});
+                break :blk .end;
+            },
+            .cpsie, .cpsid => blk: {
+                try self.call(.cps, null, &.{ try self.c(i.imm), try self.c(@intFromBool(i.op == .cpsid)) }, .{});
+                break :blk .end;
+            },
+            .udf, .undefined => self.undefined_(),
+        };
+    }
+
+    fn logical(self: *L) !Flow {
+        const i = self.i;
+        const o = try self.operand2(i.s);
+        const res: TempRef = switch (i.op) {
+            .mov, .lsl, .lsr, .asr, .ror, .rrx => o.v,
+            .mvn => try self.un(.bit_not, o.v),
+            .@"and", .tst => try self.bin(.bit_and, try self.reg(i.rn), o.v),
+            .eor, .teq => try self.bin(.bit_xor, try self.reg(i.rn), o.v),
+            .orr => try self.bin(.bit_or, try self.reg(i.rn), o.v),
+            .orn => try self.bin(.bit_orc, try self.reg(i.rn), o.v),
+            .bic => try self.bin(.bit_andc, try self.reg(i.rn), o.v),
+            else => unreachable,
+        };
+        if (i.s) {
+            try self.setNZ(res);
+            if (o.c) |cy| try self.b.mov(.i32, self.g.cf, cy);
+        }
+        if (i.op == .tst or i.op == .teq) return .next;
+        return self.writeReg(i.rd, res);
+    }
+
+    fn arith(self: *L) !Flow {
+        const i = self.i;
+        const o = try self.operand2(false);
+        const rn = try self.reg(i.rn);
+        const s = i.s and i.rd != 15;
+        const res = switch (i.op) {
+            .add, .cmn => try self.addc(rn, o.v, try self.c(0), s),
+            .adc => try self.addc(rn, o.v, self.g.cf, s),
+            .sub, .cmp => try self.addc(rn, try self.un(.bit_not, o.v), try self.c(1), s),
+            .sbc => try self.addc(rn, try self.un(.bit_not, o.v), self.g.cf, s),
+            .rsb => try self.addc(try self.un(.bit_not, rn), o.v, try self.c(1), s),
+            else => unreachable,
+        };
+        if (i.op == .cmp or i.op == .cmn) return .next;
+        return self.writeReg(i.rd, res);
+    }
+
+    fn multiply(self: *L) !Flow {
+        const i = self.i;
+        const rn = try self.reg(i.rn);
+        const rm = try self.reg(i.rm);
+        switch (i.op) {
+            .mul, .mla, .mls => {
+                const p = try self.bin(.mul, rn, rm);
+                const res = switch (i.op) {
+                    .mul => p,
+                    .mla => try self.bin(.add, p, try self.reg(i.ra)),
+                    .mls => try self.bin(.sub, try self.reg(i.ra), p),
+                    else => unreachable,
+                };
+                if (i.s) try self.setNZ(res);
+                return self.writeReg(i.rd, res);
+            },
+            .udiv, .sdiv => {
+                // Division by zero gives zero: CCR.DIV_0_TRP is not modelled.
+                return self.writeReg(i.rd, try self.bin(if (i.op == .udiv) .divu else .divs, rn, rm));
+            },
+            .umull, .smull, .umlal, .smlal => {
+                const lo = try self.tmp();
+                const hi = try self.tmp();
+                const signed = i.op == .smull or i.op == .smlal;
+                try self.b.op2(if (signed) .muls2 else .mulu2, .i32, lo, hi, &.{ rn, rm });
+                var rlo = lo;
+                var rhi = hi;
+                if (i.op == .umlal or i.op == .smlal) {
+                    rlo = try self.tmp();
+                    rhi = try self.tmp();
+                    try self.b.op2(.add2, .i32, rlo, rhi, &.{ lo, hi, try self.reg(i.rd), try self.reg(i.ra) });
+                }
+                // RdLo is `rd`, RdHi is `ra`.
+                _ = try self.writeReg(i.rd, rlo);
+                return self.writeReg(i.ra, rhi);
+            },
+            else => unreachable,
+        }
+    }
+
+    fn bitops(self: *L) !Flow {
+        const i = self.i;
+        const rm = try self.reg(i.rm);
+        const res: TempRef = switch (i.op) {
+            .clz => try self.un(.clz, rm),
+            .rbit => blk: {
+                const d = try self.tmp();
+                try self.call(.rbit, d, &.{rm}, .{ .pure = true, .reads_globals = false, .writes_globals = false });
+                break :blk d;
+            },
+            .rev => try self.un(.bswap32, rm),
+            .rev16 => try self.bin(
+                .bit_or,
+                try self.bin(.bit_and, try self.bin(.shr, rm, try self.c(8)), try self.c(0x00ff_00ff)),
+                try self.bin(.bit_and, try self.bin(.shl, rm, try self.c(8)), try self.c(0xff00_ff00)),
+            ),
+            .revsh => try self.un(.ext16s, try self.un(.bswap16, rm)),
+            else => blk: {
+                const rotated = if (i.imm != 0) try self.bin(.rotr, rm, try self.c(i.imm)) else rm;
+                const ext: Opcode = switch (i.op) {
+                    .sxtb, .sxtab => .ext8s,
+                    .sxth, .sxtah => .ext16s,
+                    .uxtb, .uxtab => .ext8u,
+                    else => .ext16u,
+                };
+                const e = try self.un(ext, rotated);
+                break :blk switch (i.op) {
+                    .sxtab, .sxtah, .uxtab, .uxtah => try self.bin(.add, try self.reg(i.rn), e),
+                    else => e,
+                };
+            },
+        };
+        return self.writeReg(i.rd, res);
+    }
+
+    fn fields(self: *L) !Flow {
+        const i = self.i;
+        switch (i.op) {
+            .bfi, .bfc => {
+                const src = if (i.op == .bfi) try self.reg(i.rn) else try self.c(0);
+                const d = try self.tmp();
+                try self.b.deposit(.i32, d, try self.reg(i.rd), src, @intCast(i.imm), @intCast(i.imm2));
+                return self.writeReg(i.rd, d);
+            },
+            .ubfx, .sbfx => {
+                if (i.imm + i.imm2 > 32) return self.undefined_();
+                const d = try self.tmp();
+                try self.b.extract(.i32, d, try self.reg(i.rn), @intCast(i.imm), @intCast(i.imm2), i.op == .sbfx);
+                return self.writeReg(i.rd, d);
+            },
+            .ssat, .usat => {
+                const o = try self.operand2(false);
+                const d = try self.tmp();
+                try self.call(if (i.op == .ssat) .ssat else .usat, d, &.{ o.v, try self.c(i.imm2) }, .{ .reads_globals = false });
+                return self.writeReg(i.rd, d);
+            },
+            .movw => return self.writeReg(i.rd, try self.c(i.imm)),
+            .movt => {
+                const d = try self.tmp();
+                try self.b.deposit(.i32, d, try self.reg(i.rd), try self.c(i.imm), 16, 16);
+                return self.writeReg(i.rd, d);
+            },
+            .adr => return self.writeReg(i.rd, try self.c(((self.pc +% 4) & ~@as(u32, 3)) +% i.imm)),
+            else => unreachable,
+        }
+    }
+
+    // -- memory ------------------------------------------------------------
+
+    const Addr = struct { addr: TempRef, wb: ?TempRef };
+
+    fn address(self: *L) !Addr {
+        const m = self.i.mem;
+        if (m.literal) {
+            const base = (self.pc +% 4) & ~@as(u32, 3);
+            const off: u32 = @bitCast(m.offset.imm);
+            return .{ .addr = try self.c(base +% off), .wb = null };
+        }
+        const base = try self.reg(m.rn);
+        const offaddr = switch (m.offset) {
+            .imm => |off| if (off == 0) base else try self.bin(.add, base, try self.c(@bitCast(off))),
+            .reg => |r| try self.bin(.add, base, if (r.lsl == 0) try self.reg(r.rm) else try self.bin(.shl, try self.reg(r.rm), try self.c(r.lsl))),
+        };
+        return .{ .addr = if (m.index) offaddr else base, .wb = if (m.wback) offaddr else null };
+    }
+
+    fn memop(size: u8, signed: bool) ir.MemOp {
+        return .{
+            .size = switch (size) {
+                1 => .b,
+                2 => .w,
+                else => .l,
+            },
+            .signed = signed,
+        };
+    }
+
+    fn load(self: *L) !Flow {
+        const i = self.i;
+        const a = try self.address();
+        const v = try self.tmp();
+        var mo = memop(i.mem.size, i.mem.signed);
+        // Exclusive loads must be aligned.
+        mo.align_required = switch (i.op) {
+            .ldrex, .ldrexh => true,
+            else => false,
+        };
+        try self.b.guestLoad(.i32, v, a.addr, mo);
+        // The access is done; now commit.
+        if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+        if (i.ra == 15) return self.bxTo(v);
+        return self.writeReg(i.ra, v);
+    }
+
+    fn store(self: *L) !Flow {
+        const i = self.i;
+        const a = try self.address();
+        const v = try self.reg(i.ra);
+        var mo = memop(i.mem.size, false);
+        mo.align_required = switch (i.op) {
+            .strex, .strexh => true,
+            else => false,
+        };
+        try self.b.guestStore(.i32, a.addr, v, mo);
+        if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+        // A single core never loses its reservation: STREX always succeeds.
+        switch (i.op) {
+            .strex, .strexb, .strexh => return self.writeReg(i.rd, try self.c(0)),
+            else => return .next,
+        }
+    }
+
+    fn dual(self: *L) !Flow {
+        const i = self.i;
+        const a = try self.address();
+        const a2 = try self.bin(.add, a.addr, try self.c(4));
+        if (i.op == .ldrd) {
+            const v1 = try self.tmp();
+            const v2 = try self.tmp();
+            try self.b.guestLoad(.i32, v1, a.addr, .{ .size = .l });
+            try self.b.guestLoad(.i32, v2, a2, .{ .size = .l });
+            if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+            _ = try self.writeReg(i.ra, v1);
+            return self.writeReg(i.rm, v2);
+        }
+        try self.b.guestStore(.i32, a.addr, try self.reg(i.ra), .{ .size = .l });
+        try self.b.guestStore(.i32, a2, try self.reg(i.rm), .{ .size = .l });
+        if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+        return .next;
+    }
+
+    fn loadMultiple(self: *L) !Flow {
+        const i = self.i;
+        const rn: u4 = if (i.op == .pop) 13 else i.rn;
+        const wback = i.op == .pop or i.wback;
+        const count: u32 = @popCount(i.list);
+        const base = try self.reg(rn);
+        const start = if (i.op == .ldmdb) try self.bin(.sub, base, try self.c(count * 4)) else base;
+
+        // Every load first, into temps; only then touch registers.
+        var vals: [16]TempRef = undefined;
+        var k: u32 = 0;
+        for (0..16) |r| {
+            if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+            const addr = if (k == 0) start else try self.bin(.add, start, try self.c(k * 4));
+            vals[r] = try self.tmp();
+            try self.b.guestLoad(.i32, vals[r], addr, .{ .size = .l });
+            k += 1;
+        }
+        if (wback) {
+            const nb = if (i.op == .ldmdb) start else try self.bin(.add, base, try self.c(count * 4));
+            try self.b.mov(.i32, self.g.r[rn], nb);
+        }
+        for (0..15) |r| {
+            if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+            try self.b.mov(.i32, self.g.r[r], vals[r]);
+        }
+        if (i.list & 0x8000 != 0) return self.bxTo(vals[15]);
+        return .next;
+    }
+
+    fn storeMultiple(self: *L) !Flow {
+        const i = self.i;
+        const rn: u4 = if (i.op == .push) 13 else i.rn;
+        const wback = i.op == .push or i.wback;
+        const count: u32 = @popCount(i.list);
+        const base = try self.reg(rn);
+        const start = if (i.op == .stm) base else try self.bin(.sub, base, try self.c(count * 4));
+        var k: u32 = 0;
+        for (0..16) |r| {
+            if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+            const addr = if (k == 0) start else try self.bin(.add, start, try self.c(k * 4));
+            try self.b.guestStore(.i32, addr, try self.reg(@intCast(r)), .{ .size = .l });
+            k += 1;
+        }
+        if (wback) {
+            const nb = if (i.op == .stm) try self.bin(.add, base, try self.c(count * 4)) else start;
+            try self.b.mov(.i32, self.g.r[rn], nb);
+        }
+        return .next;
+    }
+
+    // -- branches ----------------------------------------------------------
+
+    /// Branch to `target` if `t` is nonzero, else fall through to the next
+    /// instruction. Both paths leave the block.
+    fn condBranch(self: *L, flag: TempRef, target: u32) !Flow {
+        const taken = try self.b.newLabel();
+        try self.b.brcond(.i32, .ne, flag, try self.c(0), taken);
+        try self.b.movi(.i32, self.g.r[15], self.next);
+        try self.b.exitTb(0);
+        try self.b.setLabel(taken);
+        return self.exitTo(target);
+    }
+
+    fn branch(self: *L) !Flow {
+        const i = self.i;
+        const target = self.pc +% 4 +% i.imm;
+        switch (i.op) {
+            .b => {
+                if (i.cond != .al) return self.condBranch(try self.condTemp(i.cond), target);
+                // `b .` with nothing else in the block is the idle loop at the
+                // end of firmware: sleep until an interrupt, or halt if none
+                // can ever come.
+                if (target == self.pc and !self.in_it) {
+                    try self.call(.idle, null, &.{try self.c(self.pc)}, .{});
+                }
+                return self.exitTo(target);
+            },
+            .bl => {
+                try self.b.movi(.i32, self.g.r[14], self.next | 1);
+                return self.exitTo(target);
+            },
+            .bx => return self.bxTo(try self.reg(i.rm)),
+            .blx => {
+                // Read the target before LR changes: `blx lr` is legal.
+                const dest = try self.tmp();
+                try self.b.mov(.i32, dest, try self.reg(i.rm));
+                try self.b.movi(.i32, self.g.r[14], self.next | 1);
+                return self.bxTo(dest);
+            },
+            .cbz, .cbnz => {
+                const flag = try self.setcondT(if (i.op == .cbz) .eq else .ne, try self.reg(i.rn), try self.c(0));
+                return self.condBranch(flag, target);
+            },
+            .tbb, .tbh => {
+                const base = try self.reg(i.rn);
+                const idx = try self.reg(i.rm);
+                const addr = if (i.op == .tbb) try self.bin(.add, base, idx) else try self.bin(.add, base, try self.bin(.shl, idx, try self.c(1)));
+                const v = try self.tmp();
+                try self.b.guestLoad(.i32, v, addr, .{ .size = if (i.op == .tbb) .b else .w });
+                const dest = try self.bin(.add, try self.c(self.pc +% 4), try self.bin(.shl, v, try self.c(1)));
+                try self.b.mov(.i32, self.g.r[15], dest);
+                try self.b.exitTb(0);
+                return .jumped;
+            },
+            else => unreachable,
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+test "ITSTATE advances through a block and clears at its end" {
+    // ITTE EQ encodes firstcond 0000, mask 0110: ITSTATE starts at 0x06 and
+    // each instruction shifts the low five bits left. The condition for each
+    // instruction is ITSTATE[7:4]: eq, eq, then ne for the else.
+    var it: u8 = 0x06;
+    it = advanceIt(it);
+    try std.testing.expectEqual(0x0c, it);
+    it = advanceIt(it);
+    try std.testing.expectEqual(0x18, it);
+    it = advanceIt(it);
+    try std.testing.expectEqual(0, it);
+}
