@@ -20,6 +20,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `vector_table` | The Cortex-M vector table base (VTOR at reset). Default 0. Override with `--vector-table`. |
 | `peripherals` | The peripherals (below). Optional. |
 | `injections` | Data-injection points for fuzzing (below). Optional. |
+| `interrupts` | A periodic interrupt trigger (below). Optional. |
 | `unmapped` | What an access to unmapped space does: `"log"` (read 0, log it — the default), `"fault"`, or `"fuzz"` (reads come from the fuzz input). |
 | `semihosting` | `true` to treat `BKPT 0xAB` as ARM semihosting. Default false. Also `--semihosting`. |
 | `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M; set false for M0-class. |
@@ -75,6 +76,23 @@ so a register you only need to stub needs no plugin:
 { "name": "status", "plugin": "builtin", "model": "constant",
   "base": "0x40000000", "size": "0x100", "args": { "value": "0xffffffff" } }
 ```
+
+## Periodic interrupt trigger
+
+Interrupt-driven firmware often waits in a main loop for a peripheral ladybug
+does not model. `interrupts` fires an IRQ periodically to keep it moving, as
+Fuzzware does:
+
+```json
+"interrupts": { "mode": "round-robin", "every": 1000, "irqs": [5, 6] }
+```
+
+- `mode`: `round-robin` cycles the IRQs in turn; `fuzzed` draws which one from
+  the fuzz input.
+- `every`: instructions between firings.
+- `irqs`: the IRQ numbers (0-based, as `"irq"` uses) to fire; omit for every
+  enabled IRQ. The trigger pends the interrupt; the NVIC takes it when its
+  priority allows.
 
 ## Data injection
 

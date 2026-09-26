@@ -33,6 +33,14 @@ const inject = @import("inject.zig");
 
 pub const MemKind = enum { ram, rom, alias };
 
+/// The `"interrupts"` block: a periodic IRQ trigger.
+pub const Interrupts = struct {
+    round_robin: bool = true,
+    every: u64 = 1000,
+    /// Specific IRQs (exception numbers) to cycle, or empty for all enabled.
+    irqs: []const u32 = &.{},
+};
+
 pub const MemRegion = struct {
     name: []const u8,
     kind: MemKind,
@@ -81,6 +89,8 @@ pub const Machine = struct {
     /// Map the Cortex-M bit-band alias windows (SRAM and peripheral). On by
     /// default for ARMv7-M; set `"bitband": false` for an M0/M0+ target.
     bitband: bool = true,
+    /// A periodic interrupt trigger, or null.
+    interrupts: ?Interrupts = null,
 
     pub fn deinit(self: *Machine) void {
         self.arena.deinit();
@@ -154,6 +164,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "name",        "description",  "arch",        "cpu",            "memory",
         "flash",       "vector_table", "peripherals", "injections",     "unmapped",
         "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits",
+        "interrupts",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -205,6 +216,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             return Error.BadValue;
         },
     };
+    if (obj.get("interrupts")) |v| m.interrupts = try parseInterrupts(a, v, diag);
 
     if (try optString(obj, "unmapped", diag)) |p| {
         m.unmapped = UnmappedPolicy.parse(p) orelse {
@@ -314,6 +326,54 @@ fn parseSource(v: std.json.Value) Error!inject.Source {
         },
         else => return Error.BadValue,
     }
+}
+
+fn parseInterrupts(a: Allocator, v: std.json.Value, diag: *Diagnostic) Error!Interrupts {
+    const o = asObject(v) orelse {
+        diag.set("interrupts", .{});
+        return Error.BadValue;
+    };
+    var it = Interrupts{};
+    if (o.get("mode")) |mv| {
+        const mode = switch (mv) {
+            .string => |str| str,
+            else => {
+                diag.set("interrupts.mode", .{});
+                return Error.BadValue;
+            },
+        };
+        if (std.mem.eql(u8, mode, "fuzzed")) {
+            it.round_robin = false;
+        } else if (std.mem.eql(u8, mode, "round-robin")) {
+            it.round_robin = true;
+        } else {
+            diag.set("interrupts.mode", .{});
+            return Error.BadValue;
+        }
+    }
+    if (o.get("every")) |ev| it.every = try number(ev) orelse {
+        diag.set("interrupts.every", .{});
+        return Error.BadValue;
+    };
+    if (o.get("irqs")) |iv| {
+        const list = switch (iv) {
+            .array => |arr| arr.items,
+            else => {
+                diag.set("interrupts.irqs", .{});
+                return Error.BadValue;
+            },
+        };
+        const out = try a.alloc(u32, list.len);
+        for (list, 0..) |item, i| {
+            const irq = try number(item) orelse {
+                diag.set("interrupts.irqs[{d}]", .{i});
+                return Error.BadValue;
+            };
+            out[i] = 16 + @as(u32, @intCast(irq));
+        }
+        it.irqs = out;
+    }
+    return it;
 }
 
 fn parseInjections(a: Allocator, obj: std.json.ObjectMap, diag: *Diagnostic) Error![]inject.Injection {
@@ -626,4 +686,17 @@ test "injections parse from the machine file" {
     try testing.expectEqual(64, inj.writes[0].len);
     try testing.expect(!inj.writes[1].from_input);
     try testing.expectEqual(0xff, inj.writes[1].fill);
+}
+
+test "an interrupts block parses into a trigger" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "interrupts": { "mode": "round-robin", "every": 500, "irqs": [0, 5] } }
+    , &diag);
+    defer m.deinit();
+    const it = m.interrupts.?;
+    try testing.expect(it.round_robin);
+    try testing.expectEqual(500, it.every);
+    try testing.expectEqualSlices(u32, &.{ 16, 21 }, it.irqs);
 }

@@ -86,6 +86,19 @@ pub const HelperId = enum(u32) {
     div0,
 };
 
+/// A periodic interrupt trigger: fires an IRQ every `every` instructions, to
+/// drive interrupt-driven firmware that would otherwise spin in a main loop
+/// waiting for a peripheral ladybug does not model. Fuzzware does the same.
+pub const IrqTrigger = struct {
+    pub const Mode = enum { round_robin, fuzzed };
+    mode: Mode = .round_robin,
+    /// Instructions between firings.
+    every: u64 = 1000,
+    /// The IRQs (exception numbers, IRQ0 = 16) to cycle through. Empty means
+    /// every currently enabled IRQ.
+    irqs: []const u32 = &.{},
+};
+
 pub const Config = struct {
     /// Where the vector table is at reset (VTOR).
     vector_table: u32 = 0,
@@ -95,6 +108,8 @@ pub const Config = struct {
     prio_bits: u4 = 8,
     /// Where semihosting output goes.
     console: ?*std.Io.Writer = null,
+    /// A periodic interrupt trigger, or null.
+    irq_trigger: ?IrqTrigger = null,
     /// Treat `BKPT 0xAB` as an ARM semihosting call. Off by default, as in
     /// QEMU: production firmware can contain that encoding for its own
     /// reasons, and turning it into console output or an exit would be wrong.
@@ -169,6 +184,12 @@ pub const Cpu = struct {
     excl_addr: u32 = 0,
     /// Cached CCR.UNALIGN_TRP, kept in sync by `syncUnalign`.
     unalign_trap: bool = false,
+    /// The periodic interrupt trigger, if the machine has one.
+    trigger: ?IrqTrigger = null,
+    /// Clock of the next trigger firing, and the round-robin cursor. Part of
+    /// the snapshot, so a fuzzer's restore is deterministic.
+    trigger_next: u64 = 0,
+    trigger_cursor: u32 = 0,
     /// Retired-instruction count at the last `beforeBlock`, to time SysTick.
     last_retired: u64 = 0,
 
@@ -182,6 +203,7 @@ pub const Cpu = struct {
         const bits: u4 = @min(@max(cfg.prio_bits, 1), 8);
         self.nvic.prio_mask = @truncate(@as(u16, 0xff) << @intCast(8 - bits));
         try space.addMmio("scs", nvic_mod.SCS_BASE, nvic_mod.SCS_SIZE, .{ .ctx = self, .read = scsRead, .write = scsWrite });
+        self.trigger = cfg.irq_trigger;
         return self;
     }
 
@@ -202,6 +224,8 @@ pub const Cpu = struct {
         last_retired: u64,
         excl_valid: bool,
         excl_addr: u32,
+        trigger_next: u64,
+        trigger_cursor: u32,
     };
 
     pub fn saveCore(self: *const Cpu) Core {
@@ -215,6 +239,8 @@ pub const Cpu = struct {
             .last_retired = self.last_retired,
             .excl_valid = self.excl_valid,
             .excl_addr = self.excl_addr,
+            .trigger_next = self.trigger_next,
+            .trigger_cursor = self.trigger_cursor,
         };
     }
 
@@ -235,6 +261,8 @@ pub const Cpu = struct {
         self.last_retired = core.last_retired;
         self.excl_valid = core.excl_valid;
         self.excl_addr = core.excl_addr;
+        self.trigger_next = core.trigger_next;
+        self.trigger_cursor = core.trigger_cursor;
         // The NVIC was just replaced wholesale, so any state cached out of it
         // must be re-derived, or a restored run diverges from a fresh one.
         self.syncUnalign();
@@ -251,6 +279,8 @@ pub const Cpu = struct {
         self.last_retired = 0;
         self.excl_valid = false;
         self.syncUnalign();
+        self.trigger_cursor = 0;
+        self.trigger_next = if (self.trigger) |t| t.every else 0;
 
         const vt = self.cfg.vector_table;
         const sp = self.read32(vt) orelse return .{ .lockup = vt };
@@ -447,9 +477,50 @@ pub const Cpu = struct {
         self.last_retired = now;
         if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
 
+        // Periodic interrupt trigger: pend an IRQ every `every` instructions,
+        // to keep interrupt-driven firmware moving.
+        if (self.trigger) |t| {
+            while (now >= self.trigger_next) {
+                self.fireTrigger(t);
+                self.trigger_next += t.every;
+            }
+        }
+
         // Take a pending exception that can preempt; this wakes the core.
         if (self.takeException()) |s| return s;
         return null;
+    }
+
+    /// Pend the next IRQ the trigger selects: the next enabled one in
+    /// round-robin, or one drawn from the fuzz input.
+    fn fireTrigger(self: *Cpu, t: IrqTrigger) void {
+        const pool = t.irqs;
+        if (pool.len == 0) {
+            // Every enabled IRQ, in ascending order from the cursor.
+            const max = nvic_mod.IRQ0 + self.nvic.num_irq;
+            var i: u32 = 0;
+            while (i < self.nvic.num_irq) : (i += 1) {
+                const n = nvic_mod.IRQ0 + (self.trigger_cursor + i) % self.nvic.num_irq;
+                if (n < max and self.nvic.enabled.isSet(n)) {
+                    self.nvic.pend(n);
+                    self.trigger_cursor = (n - nvic_mod.IRQ0 + 1) % self.nvic.num_irq;
+                    return;
+                }
+            }
+            return; // nothing enabled to fire
+        }
+        const pick = switch (t.mode) {
+            .round_robin => blk: {
+                const n = pool[self.trigger_cursor % pool.len];
+                self.trigger_cursor = (self.trigger_cursor + 1) % @as(u32, @intCast(pool.len));
+                break :blk n;
+            },
+            .fuzzed => blk: {
+                const byte = self.space.input.nextByteSoft() orelse 0;
+                break :blk pool[byte % pool.len];
+            },
+        };
+        self.nvic.pend(pick);
     }
 
     /// Is the core in WFI/idle, i.e. it wants the engine to skip ahead rather
@@ -462,10 +533,17 @@ pub const Cpu = struct {
     /// interrupt, or null if it cannot wake the core. The engine takes the
     /// minimum of this and any plugin deadline.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
+        var wake: ?u64 = null;
         const s = &self.state;
-        if (!self.nvic.canPreempt(nvic_mod.SYSTICK, s.primask, s.faultmask, s.basepri)) return null;
-        const ticks = self.nvic.systick.ticksUntilInterrupt() orelse return null;
-        return now + ticks;
+        if (self.nvic.canPreempt(nvic_mod.SYSTICK, s.primask, s.faultmask, s.basepri)) {
+            if (self.nvic.systick.ticksUntilInterrupt()) |ticks| wake = now + ticks;
+        }
+        // The periodic trigger will also wake a sleeping core.
+        if (self.trigger != null) {
+            const d = @max(self.trigger_next, now);
+            wake = if (wake) |w| @min(w, d) else d;
+        }
+        return wake;
     }
 
     /// The stop to report when a sleeping core has nothing that can wake it:

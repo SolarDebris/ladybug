@@ -161,6 +161,11 @@ pub const Session = struct {
             .semihosting = opts.semihosting orelse self.desc.semihosting,
             .stop_on_fault = opts.stop_on_fault,
             .fault_log = opts.fault_log,
+            .irq_trigger = if (self.desc.interrupts) |it| .{
+                .mode = if (it.round_robin) .round_robin else .fuzzed,
+                .every = it.every,
+                .irqs = it.irqs,
+            } else null,
         }) catch |e| {
             diag.set("cannot map the Cortex-M system control space: {t}", .{e});
             return Error.SetupFailed;
