@@ -1,0 +1,206 @@
+//! A firmware session: a machine file, its plugins, a CPU, the firmware
+//! loaded, and an engine ready to run it.
+//!
+//! Everything `ladybug emu` and `ladybug fuzz` do before the first
+//! instruction, as a library call. A harness drives a `Session` the same
+//! way the CLI does, and a setup failure comes back as one error with a
+//! message ready to show -- so a caller can tell "the machine could not be
+//! built" (exit status 3) apart from anything the guest did.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const emu = @import("emu.zig");
+const armv7m = @import("arch/armv7m.zig");
+const loader = @import("loader.zig");
+
+pub const Engine = emu.engine.Engine(armv7m.Cpu);
+pub const Stop = emu.engine.Stop;
+
+pub const Options = struct {
+    machine_path: []const u8,
+    image_path: []const u8,
+    /// Plugins to load up front (`--plugin`).
+    plugins: []const []const u8 = &.{},
+    /// Where to look for plugins named without a path. Empty means next to
+    /// the running binary (`<exe>/../lib`, `<exe>`) and the machine file.
+    search_dirs: []const []const u8 = &.{},
+    /// Guest console output (UART TX, semihosting).
+    console: ?*Io.Writer = null,
+    /// Diagnostics: unmapped-access lines, plugin log lines.
+    log_out: ?*Io.Writer = null,
+    /// Override the machine file's `"semihosting"`.
+    semihosting: ?bool = null,
+};
+
+/// Why setup failed, as one line for the user.
+pub const Diagnostic = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn message(self: *const Diagnostic) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        var w = Io.Writer.fixed(&self.buf);
+        w.print(fmt, args) catch {};
+        self.len = w.buffered().len;
+    }
+};
+
+pub const Error = error{
+    /// The machine could not be built or the firmware not loaded; see the
+    /// diagnostic. Distinct from anything the guest does.
+    SetupFailed,
+} || Allocator.Error;
+
+/// Heap-allocated and never moved: the engine and the plugins hold pointers
+/// into it.
+pub const Session = struct {
+    gpa: Allocator,
+    text: []u8,
+    desc: emu.machine_file.Machine,
+    sys: *emu.system.System,
+    cpu: *armv7m.Cpu,
+    engine: Engine,
+    image: loader.Image,
+    search_buf: [3][]const u8 = undefined,
+    /// The default plugin search directories, when this session made them.
+    owned_dirs: [2][]u8 = .{ &.{}, &.{} },
+
+    pub fn create(gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!*Session {
+        const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
+        self.gpa = gpa;
+        self.owned_dirs = .{ &.{}, &.{} };
+        errdefer for (self.owned_dirs) |d| gpa.free(d);
+
+        self.text = Io.Dir.cwd().readFileAlloc(io, opts.machine_path, gpa, .limited(1 << 20)) catch |e| {
+            diag.set("cannot read machine file '{s}': {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
+        errdefer gpa.free(self.text);
+
+        var mdiag = emu.machine_file.Diagnostic{};
+        self.desc = emu.machine_file.parse(gpa, self.text, &mdiag) catch |e| {
+            if (mdiag.fieldName().len > 0) {
+                diag.set("{s}: {t} at '{s}'", .{ opts.machine_path, e, mdiag.fieldName() });
+            } else diag.set("{s}: {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
+        errdefer self.desc.deinit();
+
+        if (!std.mem.eql(u8, self.desc.arch, "armv7m")) {
+            diag.set("{s}: architecture '{s}' is not supported yet (armv7m is)", .{ opts.machine_path, self.desc.arch });
+            return Error.SetupFailed;
+        }
+        const flash = self.desc.flashRegion() orelse {
+            diag.set("{s}: no flash region to load a flat image into", .{opts.machine_path});
+            return Error.SetupFailed;
+        };
+
+        const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
+        var search = opts.search_dirs;
+        var lib_dir: []const u8 = "";
+        if (search.len == 0) {
+            const exe_dir = std.process.executableDirPathAlloc(io, gpa) catch try gpa.dupe(u8, ".");
+            self.owned_dirs[0] = exe_dir;
+            const lib = try std.fs.path.join(gpa, &.{ exe_dir, "..", "lib" });
+            self.owned_dirs[1] = lib;
+            lib_dir = lib;
+            self.search_buf = .{ lib_dir, exe_dir, machine_dir };
+            search = &self.search_buf;
+        }
+
+        var sdiag = emu.system.Diagnostic{};
+        self.sys = emu.system.System.create(gpa, &self.desc, .{
+            .plugin_paths = opts.plugins,
+            .search_dirs = search,
+            .machine_dir = machine_dir,
+            .console = opts.console,
+            .log_out = opts.log_out,
+        }, &sdiag) catch |e| {
+            const subject = sdiag.subjectText();
+            switch (e) {
+                error.PluginLoadFailed => if (sdiag.plugin.plugin_abi != 0 and sdiag.plugin.plugin_abi != emu.plugin.ABI_VERSION) {
+                    diag.set("plugin {s}: built for plugin ABI {d}, ladybug speaks {d}", .{ subject, sdiag.plugin.plugin_abi, emu.plugin.ABI_VERSION });
+                } else {
+                    diag.set("plugin {s}: {s}", .{ subject, sdiag.plugin.text() });
+                },
+                error.PluginNotFound => diag.set("plugin '{s}' not found: pass it with --plugin, or put lib{s}.so in {s}", .{ subject, subject, lib_dir }),
+                else => diag.set("{t} ({s})", .{ e, subject }),
+            }
+            return Error.SetupFailed;
+        };
+        errdefer self.sys.destroy();
+
+        self.cpu = armv7m.Cpu.create(gpa, &self.sys.space, .{
+            .vector_table = @truncate(self.desc.vector_table),
+            .num_irq = self.desc.nvic_irqs orelse 64,
+            .prio_bits = @intCast(self.desc.nvic_prio_bits orelse 8),
+            .console = opts.console,
+            .semihosting = opts.semihosting orelse self.desc.semihosting,
+        }) catch |e| {
+            diag.set("cannot map the Cortex-M system control space: {t}", .{e});
+            return Error.SetupFailed;
+        };
+        errdefer self.cpu.destroy(gpa);
+        self.sys.irq = self.cpu.irqSink();
+
+        self.image = loader.loadFileFor(gpa, io, opts.image_path, flash.base, .arm) catch |e| {
+            diag.set("cannot load '{s}': {t}", .{ opts.image_path, e });
+            return Error.SetupFailed;
+        };
+        errdefer self.image.deinit();
+        for (self.image.segments) |seg| {
+            self.sys.space.writeBytes(seg.addr, seg.data) catch |e| {
+                diag.set("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ opts.image_path, seg.addr, seg.data.len, e });
+                return Error.SetupFailed;
+            };
+            if (seg.zero_len > 0) {
+                const n = std.math.cast(usize, seg.zero_len) orelse return error.OutOfMemory;
+                const zeros = try gpa.alloc(u8, n);
+                defer gpa.free(zeros);
+                @memset(zeros, 0);
+                self.sys.space.writeBytes(seg.addr + seg.data.len, zeros) catch |e| {
+                    diag.set("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ opts.image_path, seg.addr + seg.data.len, e });
+                    return Error.SetupFailed;
+                };
+            }
+        }
+
+        self.engine = Engine.init(gpa, self.cpu, &self.sys.space);
+        self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+        self.sys.setClock(&self.engine.env.retired);
+        return self;
+    }
+
+    pub fn destroy(self: *Session) void {
+        const gpa = self.gpa;
+        self.engine.deinit();
+        self.image.deinit();
+        self.cpu.destroy(gpa);
+        self.sys.destroy();
+        self.desc.deinit();
+        gpa.free(self.text);
+        for (self.owned_dirs) |d| gpa.free(d);
+        gpa.destroy(self);
+    }
+
+    /// Reset the CPU to the vector table. A non-null result means it could
+    /// not even start (a bad vector table).
+    pub fn boot(self: *Session) ?Stop {
+        return self.cpu.reset();
+    }
+
+    pub fn run(self: *Session, max_insns: ?u64) Engine.RunError!Stop {
+        return self.engine.run(max_insns);
+    }
+
+    fn onBlock(ctx: ?*anyopaque, pc: u64) void {
+        const sys: *emu.system.System = @ptrCast(@alignCast(ctx.?));
+        sys.onBlock(pc);
+    }
+};

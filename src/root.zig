@@ -18,6 +18,7 @@ pub const snapshot = @import("snapshot.zig");
 pub const dump = @import("dump.zig");
 pub const ir = @import("ir.zig");
 pub const emu = @import("emu.zig");
+pub const session = @import("session.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 
@@ -40,6 +41,7 @@ test {
     _ = dump;
     _ = ir;
     _ = emu;
+    _ = session;
     _ = debugger;
     _ = cli;
     std.testing.refAllDecls(@This());

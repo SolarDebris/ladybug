@@ -103,7 +103,13 @@ ladybug emu --machine M.json [--plugin P.so]... [--trace] [--max-insns N] [--inp
   itself nothing can interrupt), `wfi` (sleeping with nothing to wake it),
   `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
   `mem-fault`, `invalid-state`, `lockup`, `reset-request`, `input-exhausted`.
-  Exit status 1 for the faults, 0 otherwise, 2 for bad usage.
+- Exit status: **0** a clean stop, **1** a guest fault (what a fuzzer counts
+  as a crash), **2** bad usage, **3** ladybug could not set up or run the
+  machine -- a bad machine file, a plugin that will not load, firmware that
+  does not fit. A harness never mistakes a broken setup for a crashing input.
+- Semihosting (`BKPT 0xAB`) is off unless the machine file says
+  `"semihosting": true` or you pass `--semihosting`, as in QEMU: production
+  firmware can contain that encoding for its own reasons.
 - `--input FILE` is the fuzz input stream: what unmapped reads return under
   `"unmapped": "fuzz"`, and what a UART with `"rx": "fuzz"` receives.
 

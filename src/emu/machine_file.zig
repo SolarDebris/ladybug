@@ -72,6 +72,9 @@ pub const Machine = struct {
     /// means the architecture's default.
     nvic_irqs: ?u32 = null,
     nvic_prio_bits: ?u32 = null,
+    /// Treat the architecture's semihosting trap as a host call. Off unless
+    /// the file says so.
+    semihosting: bool = false,
 
     pub fn deinit(self: *Machine) void {
         self.arena.deinit();
@@ -159,6 +162,14 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         }
         m.nvic_prio_bits = @intCast(v);
     }
+
+    if (obj.get("semihosting")) |v| m.semihosting = switch (v) {
+        .bool => |b| b,
+        else => {
+            diag.set("semihosting", .{});
+            return Error.BadValue;
+        },
+    };
 
     if (try optString(obj, "unmapped", diag)) |p| {
         m.unmapped = UnmappedPolicy.parse(p) orelse {

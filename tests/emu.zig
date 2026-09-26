@@ -11,8 +11,6 @@ const build_options = @import("build_options");
 const testing = std.testing;
 
 const emu = ladybug.emu;
-const armv7m = ladybug.armv7m;
-const loader = ladybug.loader;
 
 const Run = struct {
     stop: emu.engine.Stop,
@@ -20,48 +18,36 @@ const Run = struct {
 };
 
 /// Build `machine` with the example plugin, load `firmware`, run it, and
-/// collect what the guest printed.
+/// collect what the guest printed -- through `Session`, as the CLI does.
 fn runFirmware(machine: []const u8, firmware: []const u8, out: *std.Io.Writer, max: ?u64) !Run {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, machine, gpa, .limited(1 << 20));
-    defer gpa.free(text);
-    var mdiag = emu.machine_file.Diagnostic{};
-    var desc = try emu.machine_file.parse(gpa, text, &mdiag);
-    defer desc.deinit();
-
-    var image = loader.loadFileFor(gpa, io, firmware, desc.flashRegion().?.base, .arm) catch |e| switch (e) {
-        error.FileNotFound => {
-            std.debug.print("\n    SKIPPED: {s} not built (make -C examples/cortex-m). This test proves nothing here.\n", .{firmware});
-            return error.SkipZigTest;
-        },
-        else => return e,
+    std.Io.Dir.cwd().access(testing.io, firmware, .{}) catch {
+        std.debug.print("\n    SKIPPED: {s} not built (make -C examples/cortex-m). This test proves nothing here.\n", .{firmware});
+        return error.SkipZigTest;
     };
-    defer image.deinit();
-
     const plugin_path: []const u8 = build_options.uart_plugin;
-    var sdiag = emu.system.Diagnostic{};
-    const sys = try emu.system.System.create(gpa, &desc, .{ .plugin_paths = &.{plugin_path}, .console = out }, &sdiag);
-    defer sys.destroy();
-
-    const cpu = try armv7m.Cpu.create(gpa, &sys.space, .{
-        .vector_table = @truncate(desc.vector_table),
-        .num_irq = desc.nvic_irqs orelse 64,
-        .prio_bits = @intCast(desc.nvic_prio_bits orelse 8),
+    var diag = ladybug.session.Diagnostic{};
+    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = machine,
+        .image_path = firmware,
+        .plugins = &.{plugin_path},
         .console = out,
-    });
-    defer cpu.destroy(gpa);
-    sys.irq = cpu.irqSink();
+    }, &diag) catch |e| {
+        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+        return e;
+    };
+    defer s.destroy();
+    if (s.boot()) |stop| return .{ .stop = stop, .retired = 0 };
+    const stop = try s.run(max);
+    return .{ .stop = stop, .retired = s.engine.retired() };
+}
 
-    for (image.segments) |seg| try sys.space.writeBytes(seg.addr, seg.data);
-
-    var engine = emu.engine.Engine(armv7m.Cpu).init(gpa, cpu, &sys.space);
-    defer engine.deinit();
-    sys.setClock(&engine.env.retired);
-    if (cpu.reset()) |s| return .{ .stop = s, .retired = 0 };
-    const stop = try engine.run(max);
-    return .{ .stop = stop, .retired = engine.retired() };
+test "a broken setup is one error with a message, not a guest stop" {
+    var diag = ladybug.session.Diagnostic{};
+    try testing.expectError(error.SetupFailed, ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = "machines/does-not-exist.json",
+        .image_path = "examples/cortex-m/hello.elf",
+    }, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "does-not-exist") != null);
 }
 
 test "hello.elf prints hello through the UART plugin and halts" {

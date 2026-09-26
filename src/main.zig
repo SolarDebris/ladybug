@@ -31,6 +31,8 @@ const usage =
     \\  -t, --trace            one line per instruction, on stderr
     \\      --max-insns N      stop after N instructions
     \\      --input FILE       bytes for the fuzz input stream
+    \\      --semihosting      treat BKPT 0xAB as semihosting (or set
+    \\                         "semihosting": true in the machine file)
     \\
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2)                  [default: armv7m]
@@ -71,6 +73,8 @@ const usage =
     \\A flat image is loaded at 0x7c00 in real mode, 1 MiB otherwise; an ELF
     \\image goes to the physical addresses in its program headers.
     \\
+    \\emu exit status: 0 clean stop, 1 guest fault, 2 usage, 3 setup error.
+    \\
     \\The guest's own output goes to stdout, everything else to stderr, so
     \\`ladybug run ... > guest.log` keeps them apart.
     \\
@@ -82,9 +86,17 @@ const usage =
     \\
 ;
 
-/// Exit status for a command that exists but is not built yet. Distinct from
-/// 1 (the guest or the tool failed) and 2 (bad usage).
-const EXIT_UNIMPLEMENTED: u8 = 3;
+/// Exit statuses, as a harness sees them:
+///   0  the guest stopped cleanly (halt, wfi, budget, breakpoint...)
+///   1  the guest faulted -- to a fuzzer, a crash
+///   2  bad command line
+///   3  ladybug could not set up or run the machine: a bad machine file, a
+///      plugin that will not load, firmware that does not fit, an internal
+///      error. Never the input's fault, so never a crash.
+const EXIT_GUEST_FAULT: u8 = 1;
+const EXIT_SETUP: u8 = 3;
+/// A command that exists but is not built yet counts as a setup error.
+const EXIT_UNIMPLEMENTED: u8 = EXIT_SETUP;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -357,129 +369,47 @@ fn cmdEmu(
     out: *Io.Writer,
     err: *Io.Writer,
 ) !u8 {
-    const emu = ladybug.emu;
-    const armv7m = ladybug.armv7m;
-
     var diag = cli.Diagnostic{};
     const opts = cli.parseEmu(args, &diag) catch |e| return usageError(err, e, diag);
 
-    // The machine description. It owns every name the system borrows, so it
-    // is declared first and freed last.
-    const text = Io.Dir.cwd().readFileAlloc(io, opts.machine, gpa, .limited(1 << 20)) catch |e| {
-        try err.print("ladybug: cannot read machine file '{s}': {t}\n", .{ opts.machine, e });
-        return 1;
-    };
-    var mdiag = emu.machine_file.Diagnostic{};
-    var desc = emu.machine_file.parse(gpa, text, &mdiag) catch |e| {
-        try err.print("ladybug: {s}: {t}", .{ opts.machine, e });
-        if (mdiag.fieldName().len > 0) try err.print(" at '{s}'", .{mdiag.fieldName()});
-        try err.writeByte('\n');
-        return 1;
-    };
-    defer desc.deinit();
-
-    if (!std.mem.eql(u8, desc.arch, "armv7m")) {
-        try err.print("ladybug: {s}: architecture '{s}' is not supported yet (armv7m is)\n", .{ opts.machine, desc.arch });
-        return 1;
-    }
-    const flash = desc.flashRegion() orelse {
-        try err.print("ladybug: {s}: no flash region to load a flat image into\n", .{opts.machine});
-        return 1;
-    };
-
-    // Plugins named without a path are looked for next to the binary (where
-    // `zig build` installs them, zig-out/lib), then next to the machine file.
-    const exe_dir = std.process.executableDirPathAlloc(io, gpa) catch ".";
-    const lib_dir = try std.fs.path.join(gpa, &.{ exe_dir, "..", "lib" });
-    const machine_dir = std.fs.path.dirname(opts.machine) orelse ".";
-
-    var sdiag = emu.system.Diagnostic{};
-    const sys = emu.system.System.create(gpa, &desc, .{
-        .plugin_paths = opts.plugins(),
-        .search_dirs = &.{ lib_dir, exe_dir, machine_dir },
-        .machine_dir = machine_dir,
+    var sdiag = ladybug.session.Diagnostic{};
+    const s = ladybug.session.Session.create(gpa, io, .{
+        .machine_path = opts.machine,
+        .image_path = opts.image,
+        .plugins = opts.plugins(),
         .console = out,
         .log_out = err,
-    }, &sdiag) catch |e| {
-        try err.print("ladybug: {t}", .{e});
-        if (sdiag.subjectText().len > 0) try err.print(" ({s})", .{sdiag.subjectText()});
-        switch (e) {
-            error.PluginLoadFailed => {
-                if (sdiag.plugin.plugin_abi != 0 and sdiag.plugin.plugin_abi != emu.plugin.ABI_VERSION) {
-                    try err.print(": built for plugin ABI {d}, ladybug speaks {d}", .{ sdiag.plugin.plugin_abi, emu.plugin.ABI_VERSION });
-                } else if (sdiag.plugin.text().len > 0) {
-                    try err.print(": {s}", .{sdiag.plugin.text()});
-                }
-            },
-            error.PluginNotFound => try err.print(": pass it with --plugin, or put lib<name>.so in {s}", .{lib_dir}),
-            else => {},
-        }
-        try err.writeByte('\n');
-        return 1;
+        .semihosting = if (opts.semihosting) true else null,
+    }, &sdiag) catch |e| switch (e) {
+        error.SetupFailed => {
+            try err.print("ladybug: {s}\n", .{sdiag.message()});
+            return EXIT_SETUP;
+        },
+        else => return e,
     };
-    defer sys.destroy();
-
-    const cpu = armv7m.Cpu.create(gpa, &sys.space, .{
-        .vector_table = @truncate(desc.vector_table),
-        .num_irq = desc.nvic_irqs orelse 64,
-        .prio_bits = @intCast(desc.nvic_prio_bits orelse 8),
-        .console = out,
-    }) catch |e| {
-        try err.print("ladybug: cannot map the Cortex-M system control space: {t}\n", .{e});
-        return 1;
-    };
-    defer cpu.destroy(gpa);
-    sys.irq = cpu.irqSink();
-
-    // The firmware: ELF segments at their physical addresses, or a flat image
-    // at the start of flash.
-    var image = loader.loadFileFor(gpa, io, opts.image, flash.base, .arm) catch |e| {
-        try err.print("ladybug: cannot load '{s}': {t}\n", .{ opts.image, e });
-        return 1;
-    };
-    defer image.deinit();
-    for (image.segments) |seg| {
-        sys.space.writeBytes(seg.addr, seg.data) catch |e| {
-            try err.print("ladybug: '{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}\n", .{ opts.image, seg.addr, seg.data.len, e });
-            return 1;
-        };
-        if (seg.zero_len > 0) {
-            const zeros = try gpa.alloc(u8, std.math.cast(usize, seg.zero_len) orelse return error.OutOfMemory);
-            @memset(zeros, 0);
-            sys.space.writeBytes(seg.addr + seg.data.len, zeros) catch |e| {
-                try err.print("ladybug: '{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}\n", .{ opts.image, seg.addr + seg.data.len, e });
-                return 1;
-            };
-        }
-    }
+    defer s.destroy();
 
     if (opts.input.len > 0) {
         const input = Io.Dir.cwd().readFileAlloc(io, opts.input, gpa, .limited(1 << 30)) catch |e| {
             try err.print("ladybug: cannot read input '{s}': {t}\n", .{ opts.input, e });
-            return 1;
+            return EXIT_SETUP;
         };
-        sys.space.input.reset(input);
+        s.sys.space.input.reset(input);
     }
+    if (opts.trace) s.engine.trace_out = err;
 
-    var engine = emu.engine.Engine(armv7m.Cpu).init(gpa, cpu, &sys.space);
-    defer engine.deinit();
-    if (opts.trace) engine.trace_out = err;
-    engine.on_block = .{ .ctx = sys, .func = onBlock };
-    sys.setClock(&engine.env.retired);
-
-    const stop = cpu.reset() orelse try engine.run(opts.max_insns);
+    const stop = s.boot() orelse s.run(opts.max_insns) catch |e| {
+        out.flush() catch {};
+        try err.print("ladybug: internal error while running: {t}\n", .{e});
+        return EXIT_SETUP;
+    };
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
     try err.writeAll("stop: ");
     try stop.describe(err);
     try err.writeByte('\n');
-    return if (stop.isFault()) 1 else 0;
-}
-
-fn onBlock(ctx: ?*anyopaque, pc: u64) void {
-    const sys: *ladybug.emu.system.System = @ptrCast(@alignCast(ctx.?));
-    sys.onBlock(pc);
+    return if (stop.isFault()) EXIT_GUEST_FAULT else 0;
 }
 
 fn cmdSnapshot(

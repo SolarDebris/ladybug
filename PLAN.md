@@ -405,7 +405,11 @@ Built and run: `examples/cortex-m/hello` prints `hello` through the UART
 plugin on both machine files, and its trace matches `qemu-system-arm -M
 lm3s6965evb` for every one of its 63 instructions (`tools/qemu_trace_diff.py`).
 `tests/emu.zig` keeps it that way. Exit status: 0 for a clean stop, 1 for a
-guest fault or a setup error, 2 for bad usage. ladybug resets the flags with
+guest fault (a fuzzer's crash), 2 for bad usage, 3 for a setup or internal
+error -- so a broken harness is never mistaken for a crashing input. The setup
+lives in the library as `session.zig`, which the CLI and the fuzzer share.
+Semihosting is opt-in (`"semihosting": true`, or `--semihosting`), as in
+QEMU. ladybug resets the flags with
 Z set, as QEMU and unicorn do (they are UNKNOWN architecturally), so traces
 agree from the first line.
 

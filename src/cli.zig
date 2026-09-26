@@ -192,6 +192,8 @@ pub const EmuOptions = struct {
     /// A file of bytes for the fuzz input stream: what unmapped reads return
     /// under the `fuzz` policy, and what a UART told to use it receives.
     input: []const u8 = "",
+    /// `--semihosting`: overrides the machine file's setting to on.
+    semihosting: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -223,6 +225,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.max_insns = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--input")) {
             opts.input = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--semihosting")) {
+            opts.semihosting = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {

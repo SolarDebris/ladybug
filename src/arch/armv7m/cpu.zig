@@ -86,6 +86,10 @@ pub const Config = struct {
     prio_bits: u4 = 8,
     /// Where semihosting output goes.
     console: ?*std.Io.Writer = null,
+    /// Treat `BKPT 0xAB` as an ARM semihosting call. Off by default, as in
+    /// QEMU: production firmware can contain that encoding for its own
+    /// reasons, and turning it into console output or an exit would be wrong.
+    semihosting: bool = false,
 };
 
 pub const Cpu = struct {
@@ -431,7 +435,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const at: u32 = @truncate(args[0]);
         const imm: u32 = @truncate(args[1]);
-        if (imm == 0xab) {
+        if (imm == 0xab and self.cfg.semihosting) {
             if (self.semihost(at)) |s| return self.stopWith(s);
             return 0;
         }

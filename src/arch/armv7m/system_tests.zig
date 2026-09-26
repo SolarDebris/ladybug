@@ -37,7 +37,7 @@ const Sys = struct {
         try self.space.addRom("flash", 0, 0x10000);
         try self.space.addRam("sram", 0x2000_0000, 0x10000);
         try self.space.writeBytes(0, std.mem.sliceAsBytes(code));
-        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .console = &self.console });
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .console = &self.console, .semihosting = true });
         errdefer self.cpu.destroy(testing.allocator);
         if (self.cpu.reset() != null) return error.ResetFailed;
         self.engine = Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
@@ -539,4 +539,15 @@ test "the trace shows each instruction's registers after it retires" {
             "r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=20008000 lr=ffffffff xpsr=61000000\n",
         w.buffered(),
     );
+}
+
+test "without semihosting, BKPT 0xAB is an ordinary breakpoint" {
+    const code = [_]u16{
+        0x2004, // 0100: movs r0, #4
+        0xbeab, // 0102: bkpt #0xab
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    s.cpu.cfg.semihosting = false;
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x102, .imm = 0xab } }, try s.run(1000));
 }
