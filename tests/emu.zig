@@ -42,8 +42,8 @@ fn runFirmware(machine: []const u8, firmware: []const u8, out: *std.Io.Writer, m
 
     const plugin_path: []const u8 = build_options.uart_plugin;
     var sdiag = emu.system.Diagnostic{};
-    var sys = try emu.system.System.init(gpa, &desc, .{ .plugin_paths = &.{plugin_path}, .console = out }, &sdiag);
-    defer sys.deinit();
+    const sys = try emu.system.System.create(gpa, &desc, .{ .plugin_paths = &.{plugin_path}, .console = out }, &sdiag);
+    defer sys.destroy();
 
     const cpu = try armv7m.Cpu.create(gpa, &sys.space, .{
         .vector_table = @truncate(desc.vector_table),
@@ -52,12 +52,13 @@ fn runFirmware(machine: []const u8, firmware: []const u8, out: *std.Io.Writer, m
         .console = out,
     });
     defer cpu.destroy(gpa);
-    sys.irq.* = cpu.irqSink();
+    sys.irq = cpu.irqSink();
 
     for (image.segments) |seg| try sys.space.writeBytes(seg.addr, seg.data);
 
     var engine = emu.engine.Engine(armv7m.Cpu).init(gpa, cpu, &sys.space);
     defer engine.deinit();
+    sys.setClock(&engine.env.retired);
     if (cpu.reset()) |s| return .{ .stop = s, .retired = 0 };
     const stop = try engine.run(max);
     return .{ .stop = stop, .retired = engine.retired() };

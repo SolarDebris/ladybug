@@ -62,31 +62,46 @@ pub const Diagnostic = struct {
 pub const Peripheral = struct {
     name: []const u8,
     base: u64,
-    irq: ?u32,
     instance: *Instance,
 };
 
+/// The machine's clock, as plugins see it through `icount`. Points at the
+/// engine's retired-instruction count once there is an engine; reads 0
+/// before.
+pub const Clock = struct {
+    src: ?*const u64 = null,
+    zero: u64 = 0,
+
+    fn ptr(self: *const Clock) *const u64 {
+        return self.src orelse &self.zero;
+    }
+};
+
+/// Heap-allocated through `create`, and never moved: device instances hold
+/// pointers into it (the fuzz input, the interrupt sink, the clock).
+///
+/// Borrows every name and argument string from the `machine_file.Machine`
+/// it was built from, which must outlive it.
 pub const System = struct {
     gpa: Allocator,
     space: AddressSpace,
     plugins: std.ArrayList(Plugin) = .empty,
     peripherals: std.ArrayList(Peripheral) = .empty,
-    /// Where peripherals' interrupt lines go. Heap-allocated so its address
-    /// is stable: every instance holds a pointer to it.
-    irq: *IrqSink,
+    /// Where peripherals' interrupt lines go.
+    irq: IrqSink = .{},
+    clock: Clock = .{},
     /// Owned copies of plugin paths, since `Plugin.path` borrows.
     paths: std.ArrayList([:0]u8) = .empty,
 
-    pub fn init(
+    pub fn create(
         gpa: Allocator,
         desc: *const machine_file.Machine,
         opts: Options,
         diag: *Diagnostic,
-    ) Error!System {
-        const irq = try gpa.create(IrqSink);
-        irq.* = .{};
-        var self = System{ .gpa = gpa, .space = AddressSpace.init(gpa), .irq = irq };
-        errdefer self.deinit();
+    ) Error!*System {
+        const self = try gpa.create(System);
+        self.* = .{ .gpa = gpa, .space = AddressSpace.init(gpa) };
+        errdefer self.destroy();
 
         self.space.policy = desc.unmapped;
         self.space.log_out = opts.log_out;
@@ -110,38 +125,68 @@ pub const System = struct {
                 diag.set(p.model);
                 return Error.ModelNotFound;
             };
+            try self.peripherals.ensureUnusedCapacity(gpa, 1);
             const inst = try Instance.create(gpa, model, .{
                 .console = opts.console,
                 .log_out = opts.log_out,
-                .irq = self.irq,
+                .irq = &self.irq,
                 .input = &self.space.input,
+                .irq_lines = p.irqs,
+                .space = &self.space,
+                .clock = self.clock.ptr(),
                 .instance_name = p.name,
             }, p.args_json);
             errdefer inst.destroy(gpa);
             diag.set(p.name);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
-            try self.peripherals.append(gpa, .{ .name = p.name, .base = p.base, .irq = p.irq, .instance = inst });
+            self.peripherals.appendAssumeCapacity(.{ .name = p.name, .base = p.base, .instance = inst });
         }
         diag.subject_len = 0;
         return self;
     }
 
-    pub fn deinit(self: *System) void {
-        for (self.peripherals.items) |p| p.instance.destroy(self.gpa);
-        self.peripherals.deinit(self.gpa);
+    pub fn destroy(self: *System) void {
+        const gpa = self.gpa;
+        for (self.peripherals.items) |p| p.instance.destroy(gpa);
+        self.peripherals.deinit(gpa);
         // After the instances: a plugin's code must outlive its objects.
         for (self.plugins.items) |*p| p.unload();
-        self.plugins.deinit(self.gpa);
-        for (self.paths.items) |p| self.gpa.free(p);
-        self.paths.deinit(self.gpa);
+        self.plugins.deinit(gpa);
+        for (self.paths.items) |p| gpa.free(p);
+        self.paths.deinit(gpa);
         self.space.deinit();
-        self.gpa.destroy(self.irq);
-        self.* = undefined;
+        gpa.destroy(self);
+    }
+
+    /// Point the plugins' clock at a retired-instruction counter, normally
+    /// the engine's. The counter must outlive the system.
+    pub fn setClock(self: *System, retired: *const u64) void {
+        self.clock.src = retired;
     }
 
     /// Put every peripheral back in its power-on state.
     pub fn reset(self: *System) void {
         for (self.peripherals.items) |p| p.instance.reset();
+    }
+
+    /// Every peripheral's state, for a snapshot: one entry per peripheral,
+    /// null where the plugin cannot save (it is reset on restore instead).
+    pub fn saveDevices(self: *System, gpa: Allocator) Allocator.Error!DeviceState {
+        const blobs = try gpa.alloc(?[]u8, self.peripherals.items.len);
+        var done: usize = 0;
+        errdefer {
+            for (blobs[0..done]) |b| if (b) |x| gpa.free(x);
+            gpa.free(blobs);
+        }
+        for (self.peripherals.items, 0..) |p, i| {
+            blobs[i] = try p.instance.save(gpa);
+            done = i + 1;
+        }
+        return .{ .gpa = gpa, .blobs = blobs };
+    }
+
+    pub fn restoreDevices(self: *System, state: *const DeviceState) Instance.RestoreError!void {
+        for (self.peripherals.items, state.blobs) |p, b| try p.instance.restore(b);
     }
 
     /// Plugins' block hooks, for the engine to call.
@@ -154,11 +199,15 @@ pub const System = struct {
 
     fn loadPlugin(self: *System, path: []const u8, diag: *Diagnostic) Error!*Plugin {
         diag.set(path);
+        // Make room first, so nothing can fail between dlopen and keeping
+        // the handle -- a failure there would leak the loaded object.
+        try self.paths.ensureUnusedCapacity(self.gpa, 1);
+        try self.plugins.ensureUnusedCapacity(self.gpa, 1);
         const z = try self.gpa.dupeZ(u8, path);
         errdefer self.gpa.free(z);
         const p = Plugin.load(z, &diag.plugin) catch return Error.PluginLoadFailed;
-        try self.paths.append(self.gpa, z);
-        try self.plugins.append(self.gpa, p);
+        self.paths.appendAssumeCapacity(z);
+        self.plugins.appendAssumeCapacity(p);
         return &self.plugins.items[self.plugins.items.len - 1];
     }
 
@@ -194,6 +243,18 @@ pub const System = struct {
         }
         diag.set(ref);
         return Error.PluginNotFound;
+    }
+};
+
+/// Saved peripheral state, from `System.saveDevices`.
+pub const DeviceState = struct {
+    gpa: Allocator,
+    blobs: []?[]u8,
+
+    pub fn deinit(self: *DeviceState) void {
+        for (self.blobs) |b| if (b) |x| self.gpa.free(x);
+        self.gpa.free(self.blobs);
+        self.* = undefined;
     }
 };
 
@@ -233,11 +294,11 @@ test "a system assembles memory and plugin peripherals from a machine file" {
     var diag = Diagnostic{};
     // The plugin is found by searching its directory for `liblb_uart.so`,
     // the way the CLI finds it next to the ladybug binary.
-    var sys = try System.init(testing.allocator, &desc, .{
+    const sys = try System.create(testing.allocator, &desc, .{
         .search_dirs = &.{std.fs.path.dirname(uart_path).?},
         .console = &out,
     }, &diag);
-    defer sys.deinit();
+    defer sys.destroy();
 
     try sys.space.store(0x4000_c000, 4, .little, 'o');
     try sys.space.store(0x4000_c000, 4, .little, 'k');
@@ -254,7 +315,7 @@ test "a peripheral naming a missing plugin or model is reported" {
     , &mdiag);
     defer desc.deinit();
     var diag = Diagnostic{};
-    try testing.expectError(Error.PluginNotFound, System.init(testing.allocator, &desc, .{}, &diag));
+    try testing.expectError(Error.PluginNotFound, System.create(testing.allocator, &desc, .{}, &diag));
     try testing.expectEqualStrings("nonesuch", diag.subjectText());
 
     const uart_path: []const u8 = build_options.uart_plugin;
@@ -264,7 +325,28 @@ test "a peripheral naming a missing plugin or model is reported" {
         \\  "peripherals": [ { "name": "x", "plugin": "uart", "model": "nope", "base": 0, "size": 4 } ] }
     , &mdiag);
     defer desc2.deinit();
-    try testing.expectError(Error.ModelNotFound, System.init(testing.allocator, &desc2, .{
+    try testing.expectError(Error.ModelNotFound, System.create(testing.allocator, &desc2, .{
         .plugin_paths = &.{uart_path},
     }, &diag));
+}
+
+test "device state saves and restores through the system" {
+    const uart_path: []const u8 = build_options.uart_plugin;
+    if (uart_path.len == 0) return error.SkipZigTest;
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "uart", "model": "pl011", "base": "0x4000c000", "size": "0x1000" } ] }
+    , &mdiag);
+    defer desc.deinit();
+    var diag = Diagnostic{};
+    const sys = try System.create(testing.allocator, &desc, .{ .plugin_paths = &.{uart_path} }, &diag);
+    defer sys.destroy();
+
+    try sys.space.store(0x4000_c024, 4, .little, 0x55); // IBRD
+    var saved = try sys.saveDevices(testing.allocator);
+    defer saved.deinit();
+    try sys.space.store(0x4000_c024, 4, .little, 0x66);
+    try sys.restoreDevices(&saved);
+    try testing.expectEqual(0x55, try sys.space.load(0x4000_c024, 4, .little));
 }

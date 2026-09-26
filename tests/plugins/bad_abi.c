@@ -11,4 +11,4 @@ static const lb_plugin plugin = {
     .hooks = 0,
 };
 
-const lb_plugin *ladybug_plugin_init(void) { return &plugin; }
+LB_EXPORT const lb_plugin *ladybug_plugin_init(void) { return &plugin; }

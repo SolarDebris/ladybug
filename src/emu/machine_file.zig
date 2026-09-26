@@ -50,7 +50,9 @@ pub const Peripheral = struct {
     model: []const u8,
     base: u64,
     size: u64,
-    irq: ?u32 = null,
+    /// Machine interrupt numbers for the device's lines 0, 1, ...: from
+    /// `"irq": 5` (one line) or `"irqs": [5, 6]`.
+    irqs: []const u32 = &.{},
     /// The "args" object, serialised back to JSON for the plugin.
     args_json: [:0]const u8,
 };
@@ -212,20 +214,36 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             const s = std.json.Stringify.valueAlloc(a, args, .{}) catch return error.OutOfMemory;
             break :blk try a.dupeZ(u8, s);
         } else "{}";
-        const irq: ?u32 = if (p.get("irq")) |v| std.math.cast(u32, try number(v) orelse {
-            diag.set("peripherals[{d}].irq", .{i});
-            return Error.BadValue;
-        }) orelse {
-            diag.set("peripherals[{d}].irq", .{i});
-            return Error.BadValue;
-        } else null;
+        var irqs: []u32 = &.{};
+        if (p.get("irq")) |v| {
+            irqs = try a.alloc(u32, 1);
+            irqs[0] = std.math.cast(u32, try number(v) orelse 1 << 32) orelse {
+                diag.set("peripherals[{d}].irq", .{i});
+                return Error.BadValue;
+            };
+        } else if (p.get("irqs")) |v| {
+            const list = switch (v) {
+                .array => |arr| arr.items,
+                else => {
+                    diag.set("peripherals[{d}].irqs", .{i});
+                    return Error.BadValue;
+                },
+            };
+            irqs = try a.alloc(u32, list.len);
+            for (list, 0..) |entry, k| {
+                irqs[k] = std.math.cast(u32, try number(entry) orelse 1 << 32) orelse {
+                    diag.set("peripherals[{d}].irqs[{d}]", .{ i, k });
+                    return Error.BadValue;
+                };
+            }
+        }
         out[i] = .{
             .name = try reqStringAt(p, "name", "peripherals", i, diag),
             .plugin = try reqStringAt(p, "plugin", "peripherals", i, diag),
             .model = try reqStringAt(p, "model", "peripherals", i, diag),
             .base = try reqNumberAt(p, "base", "peripherals", i, diag),
             .size = try reqNumberAt(p, "size", "peripherals", i, diag),
-            .irq = irq,
+            .irqs = irqs,
             .args_json = args_json,
         };
     }
@@ -369,7 +387,7 @@ test "a machine file parses into regions and peripherals" {
     const p = m.peripherals[0];
     try testing.expectEqualStrings("pl011", p.model);
     try testing.expectEqual(0x4000_c000, p.base);
-    try testing.expectEqual(5, p.irq.?);
+    try testing.expectEqualSlices(u32, &.{5}, p.irqs);
     try testing.expectEqualStrings("{\"rx\":\"fuzz\"}", p.args_json);
 
     try testing.expectEqualStrings("flash", m.flashRegion().?.name);
@@ -423,4 +441,14 @@ test "every shipped machine file parses and has a flash region" {
         try testing.expect(m.flashRegion() != null);
         try testing.expect(m.peripherals.len > 0);
     }
+}
+
+test "several interrupt lines map in order" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "t", "plugin": "p", "model": "m", "base": 0, "size": 4, "irqs": [3, "0x21"] } ] }
+    , &diag);
+    defer m.deinit();
+    try testing.expectEqualSlices(u32, &.{ 3, 0x21 }, m.peripherals[0].irqs);
 }

@@ -14,28 +14,45 @@ const Allocator = std.mem.Allocator;
 const space_mod = @import("space.zig");
 const Device = space_mod.Device;
 const InputStream = space_mod.InputStream;
+const AddressSpace = space_mod.AddressSpace;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const INIT_SYMBOL = "ladybug_plugin_init";
 
 pub const HostApi = extern struct {
     abi_version: u32,
     struct_size: u32,
     host: ?*anyopaque,
-    irq_set: *const fn (host: ?*anyopaque, irq: u32, level: c_int) callconv(.c) void,
+    irq_set: *const fn (host: ?*anyopaque, line: u32, level: c_int) callconv(.c) void,
     console_write: *const fn (host: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void,
     log: *const fn (host: ?*anyopaque, message: [*:0]const u8) callconv(.c) void,
     fuzz_input: *const fn (host: ?*anyopaque, size: u32, out: *u64) callconv(.c) c_int,
+    mem_read: *const fn (host: ?*anyopaque, addr: u64, buf: ?*anyopaque, len: usize) callconv(.c) c_int,
+    mem_write: *const fn (host: ?*anyopaque, addr: u64, buf: ?*const anyopaque, len: usize) callconv(.c) c_int,
+    icount: *const fn (host: ?*anyopaque) callconv(.c) u64,
 };
 
+/// Pointers a plugin supplies are optional here, even where the header
+/// says they must be set, so the loader can check rather than crash.
 pub const Peripheral = extern struct {
     struct_size: u32,
-    name: [*:0]const u8,
+    name: ?[*:0]const u8,
     create: ?*const fn (host: *const HostApi, args_json: [*:0]const u8) callconv(.c) ?*anyopaque,
     destroy: ?*const fn (dev: ?*anyopaque) callconv(.c) void,
     reset: ?*const fn (dev: ?*anyopaque) callconv(.c) void,
     read: ?*const fn (dev: ?*anyopaque, offset: u64, size: u32) callconv(.c) u64,
     write: ?*const fn (dev: ?*anyopaque, offset: u64, size: u32, value: u64) callconv(.c) void,
+    save: ?*const fn (dev: ?*anyopaque, buf: ?*anyopaque, cap: usize) callconv(.c) usize,
+    restore: ?*const fn (dev: ?*anyopaque, buf: ?*const anyopaque, len: usize) callconv(.c) c_int,
+
+    /// The size of the fields ladybug must be able to read: everything up to
+    /// and including `write`. `save`/`restore` were appended later in spirit
+    /// and are read only if the plugin's struct covers them.
+    pub const MIN_SIZE = @offsetOf(Peripheral, "save");
+
+    fn has(self: *const Peripheral, comptime field: []const u8) bool {
+        return self.struct_size >= @offsetOf(Peripheral, field) + @sizeOf(@FieldType(Peripheral, field));
+    }
 };
 
 pub const Hooks = extern struct {
@@ -47,9 +64,11 @@ pub const Hooks = extern struct {
 pub const Desc = extern struct {
     abi_version: u32,
     struct_size: u32,
-    name: [*:0]const u8,
+    name: ?[*:0]const u8,
     num_peripherals: u32,
-    peripherals: [*]const Peripheral,
+    /// Strided by the first element's `struct_size`, not by
+    /// `@sizeOf(Peripheral)`: see `Plugin.peripheral`.
+    peripherals: ?[*]const u8,
     hooks: ?*const Hooks,
 };
 
@@ -109,11 +128,21 @@ pub const Plugin = struct {
         diag.plugin_abi = desc.abi_version;
         if (desc.abi_version != ABI_VERSION) return LoadError.AbiMismatch;
         if (desc.struct_size < @sizeOf(Desc)) return LoadError.Malformed;
-        for (desc.peripherals[0..desc.num_peripherals]) |p| {
-            if (p.struct_size < @sizeOf(Peripheral)) return LoadError.Malformed;
-            if (p.read == null or p.write == null or p.create == null) return LoadError.Malformed;
+        if (desc.name == null) return LoadError.Malformed;
+        const self = Plugin{ .handle = handle, .desc = desc, .path = path };
+        if (desc.num_peripherals > 0) {
+            if (desc.peripherals == null) return LoadError.Malformed;
+            // The stride is the first element's size; every element must
+            // agree, and must be big enough to hold what ladybug reads.
+            const step = self.stride();
+            if (step < Peripheral.MIN_SIZE or step % @alignOf(Peripheral) != 0) return LoadError.Malformed;
+            for (0..desc.num_peripherals) |i| {
+                const p = self.peripheral(i);
+                if (p.struct_size != step) return LoadError.Malformed;
+                if (p.name == null or p.read == null or p.write == null or p.create == null) return LoadError.Malformed;
+            }
         }
-        return .{ .handle = handle, .desc = desc, .path = path };
+        return self;
     }
 
     pub fn unload(self: *Plugin) void {
@@ -122,16 +151,29 @@ pub const Plugin = struct {
     }
 
     pub fn name(self: Plugin) []const u8 {
-        return std.mem.span(self.desc.name);
+        return std.mem.span(self.desc.name.?);
     }
 
-    pub fn peripherals(self: Plugin) []const Peripheral {
-        return self.desc.peripherals[0..self.desc.num_peripherals];
+    fn stride(self: Plugin) usize {
+        const first: *align(1) const u32 = @ptrCast(self.desc.peripherals.?);
+        return first.*;
+    }
+
+    /// Peripheral `i`, found by the plugin's own stride. A plugin built
+    /// against a later minor revision has a longer struct; indexing by
+    /// ladybug's `@sizeOf` would land in the middle of its second element.
+    pub fn peripheral(self: Plugin, i: usize) *const Peripheral {
+        return @ptrCast(@alignCast(self.desc.peripherals.? + i * self.stride()));
+    }
+
+    pub fn peripheralCount(self: Plugin) usize {
+        return self.desc.num_peripherals;
     }
 
     pub fn findPeripheral(self: Plugin, model: []const u8) ?*const Peripheral {
-        for (self.peripherals()) |*p| {
-            if (std.mem.eql(u8, std.mem.span(p.name), model)) return p;
+        for (0..self.peripheralCount()) |i| {
+            const p = self.peripheral(i);
+            if (std.mem.eql(u8, std.mem.span(p.name.?), model)) return p;
         }
         return null;
     }
@@ -156,6 +198,13 @@ pub const Host = struct {
     log_out: ?*std.Io.Writer = null,
     irq: *IrqSink,
     input: *InputStream,
+    /// Machine interrupt numbers for the device's lines 0, 1, ... Borrowed;
+    /// must outlive the instance.
+    irq_lines: []const u32 = &.{},
+    /// Guest memory, for DMA. Null refuses every DMA request.
+    space: ?*AddressSpace = null,
+    /// Instructions retired: the clock `icount` reports. Null reads as 0.
+    clock: ?*const u64 = null,
     /// For log lines, so a user can tell two UARTs apart.
     instance_name: []const u8 = "",
 };
@@ -195,6 +244,9 @@ pub const Instance = struct {
                 .console_write = consoleWrite,
                 .log = logLine,
                 .fuzz_input = fuzzInput,
+                .mem_read = memRead,
+                .mem_write = memWrite,
+                .icount = icount,
             },
         };
         self.api.host = self;
@@ -209,6 +261,32 @@ pub const Instance = struct {
 
     pub fn reset(self: *Instance) void {
         if (self.periph.reset) |r| r(self.dev);
+    }
+
+    /// The device's state, for a snapshot. Null if the plugin cannot save
+    /// it, in which case restoring means resetting. Caller owns the bytes.
+    pub fn save(self: *Instance, gpa: Allocator) Allocator.Error!?[]u8 {
+        if (!self.periph.has("save")) return null;
+        const f = self.periph.save orelse return null;
+        const need = f(self.dev, null, 0);
+        const buf = try gpa.alloc(u8, need);
+        errdefer gpa.free(buf);
+        // A device whose state grew between the two calls is a plugin bug;
+        // take what fits rather than overrun.
+        const got = f(self.dev, buf.ptr, buf.len);
+        return buf[0..@min(got, buf.len)];
+    }
+
+    pub const RestoreError = error{
+        /// The plugin did not recognise its own saved state.
+        RestoreRefused,
+    };
+
+    /// Put a saved state back; null (nothing saved) means reset.
+    pub fn restore(self: *Instance, blob: ?[]const u8) RestoreError!void {
+        const b = blob orelse return self.reset();
+        const f = (if (self.periph.has("restore")) self.periph.restore else null) orelse return self.reset();
+        if (f(self.dev, b.ptr, b.len) != 0) return RestoreError.RestoreRefused;
     }
 
     /// The address space's view of this device.
@@ -230,10 +308,37 @@ pub const Instance = struct {
         return @ptrCast(@alignCast(host.?));
     }
 
-    fn irqSet(host: ?*anyopaque, irq: u32, level: c_int) callconv(.c) void {
+    fn irqSet(host: ?*anyopaque, line: u32, level: c_int) callconv(.c) void {
         const self = from(host);
+        // The device's line numbering, mapped to the machine's through the
+        // machine file. An unmapped line is not wired to anything.
+        if (line >= self.host.irq_lines.len) return;
         const sink = self.host.irq;
-        if (sink.func) |f| f(sink.ctx, irq, level != 0);
+        if (sink.func) |f| f(sink.ctx, self.host.irq_lines[line], level != 0);
+    }
+
+    fn memRead(host: ?*anyopaque, addr: u64, buf: ?*anyopaque, len: usize) callconv(.c) c_int {
+        const self = from(host);
+        const space = self.host.space orelse return 1;
+        if (len == 0) return 0;
+        const dst: [*]u8 = @ptrCast(buf orelse return 1);
+        space.readBytes(addr, dst[0..len]) catch return 1;
+        return 0;
+    }
+
+    fn memWrite(host: ?*anyopaque, addr: u64, buf: ?*const anyopaque, len: usize) callconv(.c) c_int {
+        const self = from(host);
+        const space = self.host.space orelse return 1;
+        if (len == 0) return 0;
+        const src: [*]const u8 = @ptrCast(buf orelse return 1);
+        space.writeBytes(addr, src[0..len]) catch return 1;
+        return 0;
+    }
+
+    fn icount(host: ?*anyopaque) callconv(.c) u64 {
+        const self = from(host);
+        const c = self.host.clock orelse return 0;
+        return c.*;
     }
 
     fn consoleWrite(host: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
@@ -350,4 +455,53 @@ test "a plugin built against another ABI version is refused" {
     var diag = Diagnostic{};
     try testing.expectError(LoadError.AbiMismatch, Plugin.load(p, &diag));
     try testing.expectEqual(99, diag.plugin_abi);
+}
+
+test "a UART's state survives a save and restore" {
+    var diag = Diagnostic{};
+    var p = try Plugin.load(try examplePath(), &diag);
+    defer p.unload();
+    var sink = IrqSink{};
+    var input = InputStream{};
+    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{ .irq = &sink, .input = &input }, "{}");
+    defer inst.destroy(testing.allocator);
+    const dev = inst.device();
+
+    dev.write(dev.ctx, 0x24, 4, 0x1234); // IBRD
+    const saved = (try inst.save(testing.allocator)).?;
+    defer testing.allocator.free(saved);
+    dev.write(dev.ctx, 0x24, 4, 0x9999);
+    try inst.restore(saved);
+    try testing.expectEqual(0x1234, dev.read(dev.ctx, 0x24, 4));
+    try testing.expectError(Instance.RestoreError.RestoreRefused, inst.restore("junk"));
+}
+
+test "a device's interrupt lines are mapped to the machine's" {
+    var diag = Diagnostic{};
+    var p = try Plugin.load(try examplePath(), &diag);
+    defer p.unload();
+    const Seen = struct {
+        var irq: u32 = 0;
+        var level: bool = false;
+        fn f(ctx: ?*anyopaque, i: u32, l: bool) void {
+            _ = ctx;
+            irq = i;
+            level = l;
+        }
+    };
+    var sink = IrqSink{ .func = Seen.f };
+    var input = InputStream{};
+    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{
+        .irq = &sink,
+        .input = &input,
+        .irq_lines = &.{33},
+    }, "{}");
+    defer inst.destroy(testing.allocator);
+    // Line 0 is IRQ 33; line 1 is not wired and goes nowhere.
+    inst.api.irq_set(inst.api.host, 0, 1);
+    try testing.expectEqual(33, Seen.irq);
+    try testing.expect(Seen.level);
+    Seen.irq = 0;
+    inst.api.irq_set(inst.api.host, 1, 1);
+    try testing.expectEqual(0, Seen.irq);
 }

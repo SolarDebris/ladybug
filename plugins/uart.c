@@ -10,6 +10,11 @@
  * Machine file args (all optional):
  *   { "rx": "none" | "fuzz" }
  *
+ * Interrupt line 0 is the PL011's combined interrupt: raised while any
+ * enabled (IMSC) raw interrupt (RIS) is pending. Transmit is instant, so the
+ * TX interrupt is pending whenever it is enabled -- which is what makes
+ * interrupt-driven transmit loops in firmware make progress.
+ *
  * Built by `zig build` into zig-out/lib/liblb_uart.so.
  */
 #include <stdint.h>
@@ -34,6 +39,10 @@
 #define UART_ICR   0x044
 #define UART_ID    0xfe0 /* 0xfe0..0xffc: peripheral and cell IDs */
 
+/* Interrupt bits, in RIS/MIS/IMSC/ICR. */
+#define INT_RX (1u << 4)
+#define INT_TX (1u << 5)
+
 /* Flag register bits. */
 #define FR_RXFE (1u << 4)
 #define FR_TXFF (1u << 5)
@@ -43,11 +52,23 @@
  * satisfied. */
 static const uint8_t luminary_id[8] = {0x11, 0x00, 0x18, 0x01, 0x0d, 0xf0, 0x05, 0xb1};
 
+/* Everything a snapshot has to capture: the registers. Kept apart from the
+ * host pointer so save/restore can copy it whole. */
+typedef struct uart_regs {
+    uint32_t ibrd, fbrd, lcrh, cr, ifls, imsc, ris;
+} uart_regs;
+
+#define UART_STATE_MAGIC 0x4c313130u /* "L110": a PL011 blob, this layout */
+
 typedef struct uart {
     const lb_host_api *host;
     int rx_fuzz;
-    uint32_t ibrd, fbrd, lcrh, cr, ifls, imsc, ris;
+    uart_regs r;
 } uart;
+
+static void update_irq(uart *u) {
+    u->host->irq_set(u->host->host, 0, (u->r.ris & u->r.imsc) != 0);
+}
 
 static int has_value(const char *json, const char *key, const char *value) {
     /* The args are tiny and flat; a substring match on "key": "value" (with
@@ -60,8 +81,9 @@ static int has_value(const char *json, const char *key, const char *value) {
 
 static void uart_reset(void *dev) {
     uart *u = dev;
-    u->ibrd = u->fbrd = u->lcrh = u->ifls = u->imsc = u->ris = 0;
-    u->cr = 0x300; /* TXE | RXE, as the PL011 resets */
+    memset(&u->r, 0, sizeof u->r);
+    u->r.cr = 0x300;     /* TXE | RXE, as the PL011 resets */
+    u->r.ris = INT_TX;   /* the transmit FIFO is empty */
 }
 
 static void *uart_create(const lb_host_api *host, const char *args_json) {
@@ -71,6 +93,28 @@ static void *uart_create(const lb_host_api *host, const char *args_json) {
     u->rx_fuzz = has_value(args_json, "rx", "fuzz");
     uart_reset(u);
     return u;
+}
+
+static size_t uart_save(void *dev, void *buf, size_t cap) {
+    uart *u = dev;
+    size_t need = sizeof(uint32_t) + sizeof u->r;
+    if (cap >= need) {
+        uint32_t magic = UART_STATE_MAGIC;
+        memcpy(buf, &magic, sizeof magic);
+        memcpy((char *)buf + sizeof magic, &u->r, sizeof u->r);
+    }
+    return need;
+}
+
+static int uart_restore(void *dev, const void *buf, size_t len) {
+    uart *u = dev;
+    uint32_t magic;
+    if (len != sizeof magic + sizeof u->r) return 1;
+    memcpy(&magic, buf, sizeof magic);
+    if (magic != UART_STATE_MAGIC) return 1;
+    memcpy(&u->r, (const char *)buf + sizeof magic, sizeof u->r);
+    update_irq(u);
+    return 0;
 }
 
 static void uart_destroy(void *dev) { free(dev); }
@@ -93,14 +137,14 @@ static uint64_t uart_read(void *dev, uint64_t offset, uint32_t size) {
         if (!u->rx_fuzz) fr |= FR_RXFE;
         return fr;
     }
-    case UART_IBRD: return u->ibrd;
-    case UART_FBRD: return u->fbrd;
-    case UART_LCRH: return u->lcrh;
-    case UART_CR:   return u->cr;
-    case UART_IFLS: return u->ifls;
-    case UART_IMSC: return u->imsc;
-    case UART_RIS:  return u->ris;
-    case UART_MIS:  return u->ris & u->imsc;
+    case UART_IBRD: return u->r.ibrd;
+    case UART_FBRD: return u->r.fbrd;
+    case UART_LCRH: return u->r.lcrh;
+    case UART_CR:   return u->r.cr;
+    case UART_IFLS: return u->r.ifls;
+    case UART_IMSC: return u->r.imsc;
+    case UART_RIS:  return u->r.ris;
+    case UART_MIS:  return u->r.ris & u->r.imsc;
     default:        return 0;
     }
 }
@@ -114,13 +158,17 @@ static void uart_write(void *dev, uint64_t offset, uint32_t size, uint64_t value
         u->host->console_write(u->host->host, &c, 1);
         break;
     }
-    case UART_IBRD: u->ibrd = (uint32_t)value; break;
-    case UART_FBRD: u->fbrd = (uint32_t)value; break;
-    case UART_LCRH: u->lcrh = (uint32_t)value; break;
-    case UART_CR:   u->cr = (uint32_t)value; break;
-    case UART_IFLS: u->ifls = (uint32_t)value; break;
-    case UART_IMSC: u->imsc = (uint32_t)value; break;
-    case UART_ICR:  u->ris &= ~(uint32_t)value; break;
+    case UART_IBRD: u->r.ibrd = (uint32_t)value; break;
+    case UART_FBRD: u->r.fbrd = (uint32_t)value; break;
+    case UART_LCRH: u->r.lcrh = (uint32_t)value; break;
+    case UART_CR:   u->r.cr = (uint32_t)value; break;
+    case UART_IFLS: u->r.ifls = (uint32_t)value; break;
+    case UART_IMSC: u->r.imsc = (uint32_t)value & 0x7ff; update_irq(u); break;
+    case UART_ICR:
+        /* TX is re-asserted at once: the FIFO is still empty. */
+        u->r.ris = (u->r.ris & ~(uint32_t)value) | INT_TX;
+        update_irq(u);
+        break;
     default: break;
     }
 }
@@ -134,6 +182,8 @@ static const lb_peripheral peripherals[] = {
         .reset = uart_reset,
         .read = uart_read,
         .write = uart_write,
+        .save = uart_save,
+        .restore = uart_restore,
     },
 };
 
@@ -146,4 +196,4 @@ static const lb_plugin plugin = {
     .hooks = NULL,
 };
 
-const lb_plugin *ladybug_plugin_init(void) { return &plugin; }
+LB_EXPORT const lb_plugin *ladybug_plugin_init(void) { return &plugin; }

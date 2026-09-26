@@ -394,7 +394,7 @@ fn cmdEmu(
     const machine_dir = std.fs.path.dirname(opts.machine) orelse ".";
 
     var sdiag = emu.system.Diagnostic{};
-    var sys = emu.system.System.init(gpa, &desc, .{
+    const sys = emu.system.System.create(gpa, &desc, .{
         .plugin_paths = opts.plugins(),
         .search_dirs = &.{ lib_dir, exe_dir, machine_dir },
         .machine_dir = machine_dir,
@@ -417,7 +417,7 @@ fn cmdEmu(
         try err.writeByte('\n');
         return 1;
     };
-    defer sys.deinit();
+    defer sys.destroy();
 
     const cpu = armv7m.Cpu.create(gpa, &sys.space, .{
         .vector_table = @truncate(desc.vector_table),
@@ -429,7 +429,7 @@ fn cmdEmu(
         return 1;
     };
     defer cpu.destroy(gpa);
-    sys.irq.* = cpu.irqSink();
+    sys.irq = cpu.irqSink();
 
     // The firmware: ELF segments at their physical addresses, or a flat image
     // at the start of flash.
@@ -464,7 +464,8 @@ fn cmdEmu(
     var engine = emu.engine.Engine(armv7m.Cpu).init(gpa, cpu, &sys.space);
     defer engine.deinit();
     if (opts.trace) engine.trace_out = err;
-    engine.on_block = .{ .ctx = &sys, .func = onBlock };
+    engine.on_block = .{ .ctx = sys, .func = onBlock };
+    sys.setClock(&engine.env.retired);
 
     const stop = cpu.reset() orelse try engine.run(opts.max_insns);
 

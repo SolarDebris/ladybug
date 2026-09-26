@@ -6,16 +6,29 @@
  * provides. ladybug loads it with dlopen at run time, so a machine can use a
  * peripheral that was never compiled into ladybug -- the thing QEMU cannot do.
  *
- * Stability rules:
+ * Compatibility:
  *
- *   - LB_PLUGIN_ABI_VERSION changes whenever a struct here changes shape or a
- *     function changes meaning. ladybug refuses a plugin built against another
- *     version, naming both, rather than calling through a mismatched struct.
- *   - Every struct ladybug hands a plugin, and every struct a plugin hands
- *     back, carries its own size. A later ABI may append fields; a reader
- *     checks the size before touching anything past what it knows.
+ *   - LB_PLUGIN_ABI_VERSION is a major version. It changes only when a
+ *     struct changes incompatibly (a field moves, changes type or meaning).
+ *     ladybug refuses a plugin built for a different major version, naming
+ *     both, rather than call through a mismatched struct.
+ *   - Within a version, structs only grow at the end. Every struct carries
+ *     its own size, and whoever reads one touches only the fields that size
+ *     covers: an older plugin's shorter `lb_peripheral` is read correctly by
+ *     a newer ladybug, and an older ladybug ignores fields it does not know.
+ *     The `peripherals` array is strided by its first element's
+ *     `struct_size`, not by the reader's sizeof, for the same reason.
  *   - All callbacks run on ladybug's thread, one at a time. A plugin needs no
  *     locking unless it starts threads of its own.
+ *
+ * Lifetimes:
+ *
+ *   - The `lb_plugin` returned by `ladybug_plugin_init`, and everything it
+ *     points to (names, the peripherals array, hooks), must stay valid until
+ *     the plugin is unloaded; a static const struct is the usual answer.
+ *   - `args_json` is valid only for the duration of `create`. Copy what you
+ *     need.
+ *   - The `lb_host_api` passed to `create` is valid until `destroy` returns.
  *
  * Values cross the ABI as the logical value of the access: a 4-byte read of a
  * register returns the register's value, whatever the guest's endianness.
@@ -30,7 +43,15 @@
 extern "C" {
 #endif
 
-#define LB_PLUGIN_ABI_VERSION 1u
+#define LB_PLUGIN_ABI_VERSION 2u
+
+/* Mark the init function visible even under -fvisibility=hidden, which
+ * would otherwise hide it from dlsym. */
+#if defined(_WIN32)
+#define LB_EXPORT __declspec(dllexport)
+#else
+#define LB_EXPORT __attribute__((visibility("default")))
+#endif
 
 /* Services ladybug provides to a peripheral. Passed to `create`; valid until
  * `destroy` returns. `host` is ladybug's context for this device instance and
@@ -40,10 +61,13 @@ typedef struct lb_host_api {
     uint32_t struct_size;
     void *host;
 
-    /* Raise (level != 0) or lower an interrupt line on the machine's
-     * interrupt controller. For Cortex-M, `irq` is the external interrupt
-     * number (IRQ0 is exception 16). */
-    void (*irq_set)(void *host, uint32_t irq, int level);
+    /* Raise (level != 0) or lower one of this device's interrupt lines.
+     * `line` is the device's own numbering: 0 is its first line. The machine
+     * file maps each line to an interrupt on the machine's controller
+     * ("irq": 5 for one line, "irqs": [5, 6] for several), so a model never
+     * needs to know which IRQ it is wired to. A line the machine file did
+     * not map is ignored. */
+    void (*irq_set)(void *host, uint32_t line, int level);
 
     /* Output the guest meant for a human: a UART's TX, a debug console.
      * ladybug routes it to its own stdout, so it stays in order with
@@ -53,10 +77,21 @@ typedef struct lb_host_api {
     /* A diagnostic line from the plugin, shown on ladybug's stderr. */
     void (*log)(void *host, const char *message);
 
-    /* The next `size` bytes of the fuzz input, little-endian, into *out.
-     * Returns 0 on success and nonzero once the input is exhausted -- the
-     * way a peripheral model lets a fuzzer decide what it returns. */
+    /* The next `size` bytes (1 to 8) of the fuzz input, little-endian, into
+     * *out. Returns 0 on success and nonzero once the input is exhausted --
+     * which also ends the run at the next block boundary, so a model need
+     * not handle it beyond returning something. */
     int (*fuzz_input)(void *host, uint32_t size, uint64_t *out);
+
+    /* DMA: read or write guest physical memory (RAM and ROM only, not other
+     * devices; no hooks fire). Return 0 on success, nonzero if any byte of
+     * the range is not memory. */
+    int (*mem_read)(void *host, uint64_t addr, void *buf, size_t len);
+    int (*mem_write)(void *host, uint64_t addr, const void *buf, size_t len);
+
+    /* Guest instructions retired so far: the machine's clock. A timer model
+     * computes elapsed time from differences in this. */
+    uint64_t (*icount)(void *host);
 } lb_host_api;
 
 /* One peripheral model. A plugin may provide several. */
@@ -77,6 +112,16 @@ typedef struct lb_peripheral {
      * 4 or 8. */
     uint64_t (*read)(void *dev, uint64_t offset, uint32_t size);
     void (*write)(void *dev, uint64_t offset, uint32_t size, uint64_t value);
+
+    /* Snapshot support, for fuzzing: a restored machine must be exactly the
+     * machine that was saved, device state included. `save` writes the
+     * device's state into `buf` (up to `cap` bytes) and returns how many
+     * bytes it needs -- called with cap 0 to ask. `restore` puts a saved
+     * state back and returns 0, or nonzero if the blob is not one it wrote.
+     * Both may be NULL for a device with no state worth saving; ladybug
+     * then resets it on restore instead. */
+    size_t (*save)(void *dev, void *buf, size_t cap);
+    int (*restore)(void *dev, const void *buf, size_t len);
 } lb_peripheral;
 
 /* Optional instrumentation a plugin may attach to the whole machine. */
@@ -87,8 +132,7 @@ typedef struct lb_hooks {
     void (*on_block)(void *ctx, uint64_t pc);
 } lb_hooks;
 
-/* What `ladybug_plugin_init` returns. Must stay valid until the plugin is
- * unloaded; a static const struct is the usual answer. */
+/* What `ladybug_plugin_init` returns. */
 typedef struct lb_plugin {
     uint32_t abi_version; /* LB_PLUGIN_ABI_VERSION as the plugin saw it */
     uint32_t struct_size; /* sizeof(lb_plugin) as the plugin saw it */
@@ -103,7 +147,7 @@ typedef struct lb_plugin {
 typedef const lb_plugin *(*lb_plugin_init_fn)(void);
 #define LB_PLUGIN_INIT_SYMBOL "ladybug_plugin_init"
 
-const lb_plugin *ladybug_plugin_init(void);
+LB_EXPORT const lb_plugin *ladybug_plugin_init(void);
 
 #ifdef __cplusplus
 }

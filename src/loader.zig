@@ -7,8 +7,9 @@
 //! ELF images are placed at their *physical* addresses, which is what a
 //! freestanding kernel built with a linker script expects. A reverse
 //! engineering tool gets fed malformed files as a matter of course, so every
-//! field read here is bounds-checked and every inconsistency is an error with
-//! a reason rather than a panic.
+//! field read here is bounds-checked and every inconsistency is a typed error
+//! rather than a panic. The error names the kind of problem (truncated,
+//! inconsistent, out of range); it does not yet say which header or segment.
 
 const std = @import("std");
 const elf = std.elf;

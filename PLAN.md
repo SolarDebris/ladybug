@@ -107,11 +107,13 @@ What it costs, stated plainly:
 
 These hold for every stage.
 
-1. **libc is linked for `dlopen`, and for nothing else.** Peripheral plugins
-   are shared objects loaded at runtime, and loading one needs the system
-   dynamic linker, which means libc. That is the only libc facility ladybug
-   uses: syscalls still go through `std.os.linux` / `std.posix`, and nothing
-   in the core may reach for a libc function because it happens to be linked.
+1. **libc is linked for `dlopen`.** Peripheral plugins are shared objects
+   loaded at runtime, and loading one needs the system dynamic linker, which
+   means libc. ladybug calls no libc function itself apart from `dl*`. Be
+   aware that with libc linked, the standard library's `std.posix` layer
+   routes through libc on its own; the KVM ioctls deliberately use
+   `std.os.linux` directly, and must decode errors with `linux.errno` (see
+   §5).
    (Until M6 this rule read "no libc in the shipped binary"; plugins are the
    one thing worth that trade.)
 2. **Nothing hand-encoded that the compiler can derive.** Sizes, offsets and
@@ -343,9 +345,11 @@ it can be):
 ### M7 — Address space, machine files and plugins ✅
 
 Built. Every acceptance criterion below has a test that loads the real,
-`zig build`-compiled plugin. Plugins cannot yet save and restore their own
-state across a snapshot; `struct_size` leaves room to add that without an ABI
-break.
+`zig build`-compiled plugin. The ABI is at version 2 after review: device
+state save/restore for snapshots, device-local interrupt lines mapped by the
+machine file (`"irq"` / `"irqs"`), DMA and an instruction-count clock in the
+host API, a peripheral array strided by `struct_size` so appending a field is
+compatible within a version, and a visibility macro for the init symbol.
 
 - `src/emu/space.zig`: regions (RAM, ROM, MMIO, alias), the single access hook,
   dirty-page tracking, snapshot and restore.
