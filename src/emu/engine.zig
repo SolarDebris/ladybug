@@ -14,6 +14,11 @@
 //!                  max_insns: u32, out: *ir.Block) TranslateError!void
 //!     fn helpers(self: *Arch) []const interp.Helper
 //!     fn takeStop(self: *Arch) ?Stop          why a helper stopped the guest
+//!     fn redirected(self: *Arch) bool         did the last helper deliver an
+//!                                             exception (change PC itself)?
+//!     fn onMemFault(self, kind, addr, pc) ?Stop   deliver or stop on a
+//!                                             load/store fault
+//!     fn onFetchFault(self, pc) ?Stop         deliver or stop on a fetch fault
 //!     fn beforeBlock(self: *Arch, space: *AddressSpace, retired: u64) ?Stop
 //!                                             interrupts, timers, sleep
 //!     fn writeTrace(self: *Arch, w: *Io.Writer, pc: u64) !void
@@ -69,6 +74,10 @@ pub const Stop = union(enum) {
     /// A caller asked the run to stop at a block boundary (`Engine.stopAt`).
     /// Not a guest event: a fuzzer uses it to reach a snapshot point.
     requested: u64,
+    /// A fault handler that cannot make progress: an exception handler
+    /// spinning on itself with nothing pending, the classic "stuck in
+    /// HardFault" a fuzzer wants to catch.
+    fault_loop: u64,
     /// The CPU cannot continue: a fault while handling a fault.
     lockup: u64,
     /// The fuzz input ran out. The normal end of a fuzz run.
@@ -80,6 +89,7 @@ pub const Stop = union(enum) {
         return switch (self) {
             .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .lifter_error => true,
             .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested => false,
+            .fault_loop => true,
         };
     }
 
@@ -99,6 +109,7 @@ pub const Stop = union(enum) {
             .reset_request => |pc| try w.print("reset-request at pc=0x{x:0>8}", .{pc}),
             .requested => |pc| try w.print("requested at pc=0x{x:0>8}", .{pc}),
             .lifter_error => |pc| try w.print("lifter-error at pc=0x{x:0>8}", .{pc}),
+            .fault_loop => |pc| try w.print("fault-loop at pc=0x{x:0>8}", .{pc}),
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
             .input_exhausted => try w.writeAll("input-exhausted"),
         }
@@ -250,10 +261,15 @@ pub fn Engine(comptime Arch: type) type {
                     self.stop_requested = false;
                     return .{ .requested = pc };
                 }
-                const block = self.lookup(pc, self.arch.mode()) catch |e| switch (e) {
-                    error.FetchFault => return .{ .unmapped_fetch = pc },
-                    error.LifterError => return .{ .lifter_error = pc },
-                    else => |other| return other,
+                const block = self.lookup(pc, self.arch.mode()) catch |e| {
+                    switch (e) {
+                        error.FetchFault => {
+                            if (self.arch.onFetchFault(pc)) |s| return s;
+                            continue; // delivered as an exception
+                        },
+                        error.LifterError => return .{ .lifter_error = pc },
+                        else => return e,
+                    }
                 };
 
                 if (self.coverage) |c| c.visit(pc);
@@ -271,17 +287,22 @@ pub fn Engine(comptime Arch: type) type {
                         return .max_insns;
                     },
                     .helper_stop => |at| {
-                        // The helper knows why; the engine knows where. A
-                        // helper that stopped without saying why is a bug in
-                        // it, reported rather than hidden.
+                        // A helper that redirected control -- delivered an
+                        // exception, set PC to a handler -- leaves PC alone
+                        // and the block just ends here.
+                        if (self.arch.redirected()) continue;
                         const why = self.arch.takeStop();
                         self.arch.restoreState(at.pc, at.extra);
                         return why orelse .{ .undefined_instruction = .{ .pc = at.pc, .insn = 0 } };
                     },
                     .mem_fault => |f| {
-                        self.arch.restoreState(f.at.pc, f.at.extra);
                         if (f.err == error.InputExhausted) return .input_exhausted;
-                        return .{ .mem_fault = .{ .pc = f.at.pc, .addr = f.addr, .kind = f.kind, .err = f.err } };
+                        // Put the CPU at the faulting instruction, then let the
+                        // architecture deliver the fault as an exception or
+                        // stop the run.
+                        self.arch.restoreState(f.at.pc, f.at.extra);
+                        if (self.arch.onMemFault(f.kind, f.addr, f.at.pc)) |s| return s;
+                        // delivered; carry on into the handler
                     },
                 }
             }
@@ -332,6 +353,18 @@ const Toy = struct {
         const at = self.stopped_at orelse return null;
         self.stopped_at = null;
         return .{ .halt = at };
+    }
+    pub fn redirected(self: *Toy) bool {
+        _ = self;
+        return false;
+    }
+    pub fn onMemFault(self: *Toy, kind: AccessKind, addr: u64, at: u64) ?Stop {
+        _ = self;
+        return .{ .mem_fault = .{ .pc = at, .addr = addr, .kind = kind, .err = error.Unmapped } };
+    }
+    pub fn onFetchFault(self: *Toy, at: u64) ?Stop {
+        _ = self;
+        return .{ .unmapped_fetch = at };
     }
     pub fn beforeBlock(self: *Toy, space: *AddressSpace, retired: u64) ?Stop {
         _ = self;

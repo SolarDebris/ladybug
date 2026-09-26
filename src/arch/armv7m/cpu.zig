@@ -90,6 +90,48 @@ pub const Config = struct {
     /// QEMU: production firmware can contain that encoding for its own
     /// reasons, and turning it into console output or an exit would be wrong.
     semihosting: bool = false,
+    /// Stop the run at the first fault instead of delivering it as an
+    /// exception. What a reverse engineer usually wants -- to look at where
+    /// the firmware went wrong -- rather than watch it run its fault handler.
+    /// The fault is logged either way. Off by default (deliver like hardware).
+    stop_on_fault: bool = false,
+    /// Where a one-line note about each fault goes.
+    fault_log: ?*std.Io.Writer = null,
+};
+
+/// A synchronous fault, ready to record and deliver.
+pub const Fault = struct {
+    /// The fault exception: MemManage, BusFault or UsageFault.
+    exception: u32,
+    /// The CFSR bit(s) to set.
+    cfsr: u32,
+    /// The faulting instruction's address, for the stop message and the log.
+    pc: u32,
+    /// The access address, for MMFAR/BFAR, if this is a fault with one.
+    addr: ?u32 = null,
+    /// A short name for the log line.
+    name: []const u8,
+    /// The faulting encoding, for an UNDEFINSTR stop message.
+    insn: u32 = 0,
+
+    // CFSR bit positions (MMFSR 7:0, BFSR 15:8, UFSR 31:16).
+    pub const IACCVIOL = 1 << 0;
+    pub const DACCVIOL = 1 << 1;
+    pub const MUNSTKERR = 1 << 3;
+    pub const MSTKERR = 1 << 4;
+    pub const MMARVALID = 1 << 7;
+    pub const IBUSERR = 1 << 8;
+    pub const PRECISERR = 1 << 9;
+    pub const IMPRECISERR = 1 << 10;
+    pub const UNSTKERR = 1 << 11;
+    pub const STKERR = 1 << 12;
+    pub const BFARVALID = 1 << 15;
+    pub const UNDEFINSTR = 1 << 16;
+    pub const INVSTATE = 1 << 17;
+    pub const INVPC = 1 << 18;
+    pub const NOCP = 1 << 19;
+    pub const UNALIGNED = 1 << 24;
+    pub const DIVBYZERO = 1 << 25;
 };
 
 pub const Cpu = struct {
@@ -104,6 +146,9 @@ pub const Cpu = struct {
     deferred_stop: ?Stop = null,
     sleeping: enum { awake, wfi, idle } = .awake,
     sleep_pc: u32 = 0,
+    /// Set when a helper delivered an exception (changed PC to a handler),
+    /// so the engine leaves PC alone and just ends the block.
+    redirect: bool = false,
     /// Retired-instruction count at the last `beforeBlock`, to time SysTick.
     last_retired: u64 = 0,
 
@@ -147,6 +192,13 @@ pub const Cpu = struct {
             .sleep_pc = self.sleep_pc,
             .last_retired = self.last_retired,
         };
+    }
+
+    /// Did the last helper deliver an exception rather than stop? Cleared by
+    /// the read, for the engine to poll once per helper stop.
+    pub fn redirected(self: *Cpu) bool {
+        defer self.redirect = false;
+        return self.redirect;
     }
 
     pub fn restoreCore(self: *Cpu, core: Core) void {
@@ -234,6 +286,91 @@ pub const Cpu = struct {
         return self.stop;
     }
 
+    /// Record a fault, then either stop (if `stop_on_fault`) or deliver it as
+    /// an exception. Returns a Stop to end the run (stop mode, or a lockup),
+    /// or null when it was delivered and execution continues in the handler.
+    ///
+    /// The faulting instruction's address must already be in `r[15]`, so the
+    /// stacked return address is right and a handler that returns re-runs it.
+    pub fn deliverFault(self: *Cpu, f: Fault) ?Stop {
+        self.nvic.cfsr |= f.cfsr;
+        if (f.addr) |a| {
+            if (f.exception == nvic_mod.MEMMANAGE) {
+                self.nvic.mmfar = a;
+                self.nvic.cfsr |= Fault.MMARVALID;
+            } else if (f.exception == nvic_mod.BUSFAULT) {
+                self.nvic.bfar = a;
+                self.nvic.cfsr |= Fault.BFARVALID;
+            }
+        }
+        self.logFault(f);
+
+        if (self.cfg.stop_on_fault) return faultStop(f);
+
+        const st = &self.state;
+        // Escalate to HardFault if the specific handler is off, or cannot
+        // preempt the current priority.
+        var target = f.exception;
+        if (!self.nvic.faultEnabled(target) or
+            !self.nvic.canPreempt(target, st.primask, st.faultmask, st.basepri))
+        {
+            self.nvic.hfsr |= 1 << 30; // FORCED
+            target = nvic_mod.HARDFAULT;
+        }
+        // A fault that HardFault itself cannot take -- already in HardFault or
+        // NMI -- locks the processor up.
+        if (target == nvic_mod.HARDFAULT and
+            !self.nvic.canPreempt(nvic_mod.HARDFAULT, st.primask, st.faultmask, st.basepri))
+        {
+            return .{ .lockup = f.pc };
+        }
+        if (self.exceptionEntry(target)) |s| return s;
+        return null; // delivered
+    }
+
+    fn faultStop(f: Fault) Stop {
+        return switch (f.exception) {
+            else => switch (f.cfsr) {
+                Fault.UNDEFINSTR => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
+                Fault.INVSTATE, Fault.INVPC => .{ .invalid_state = .{ .pc = f.pc, .target = f.addr orelse 0 } },
+                else => .{ .mem_fault = .{ .pc = f.pc, .addr = f.addr orelse 0, .kind = .read, .err = error.Unmapped } },
+            },
+        };
+    }
+
+    fn logFault(self: *Cpu, f: Fault) void {
+        const w = self.cfg.fault_log orelse return;
+        w.print("fault: {s} at pc=0x{x:0>8}", .{ f.name, f.pc }) catch {};
+        if (f.addr) |a| w.print(" addr=0x{x:0>8}", .{a}) catch {};
+        w.writeByte('\n') catch {};
+        w.flush() catch {};
+    }
+
+    /// A load or store fault, from the engine. The CPU is already at the
+    /// faulting instruction.
+    pub fn onMemFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64) ?Stop {
+        _ = kind; // a fetch is handled by onFetchFault
+        return self.deliverFault(.{
+            .exception = nvic_mod.BUSFAULT,
+            .cfsr = Fault.PRECISERR,
+            .pc = @truncate(at),
+            .addr = @truncate(addr),
+            .name = "busfault (precise data access)",
+        });
+    }
+
+    /// A fetch from an address with nothing mapped: a prefetch BusFault. The
+    /// CPU is at that address.
+    pub fn onFetchFault(self: *Cpu, at: u64) ?Stop {
+        self.state.r[15] = @truncate(at);
+        return self.deliverFault(.{
+            .exception = nvic_mod.BUSFAULT,
+            .cfsr = Fault.IBUSERR,
+            .pc = @truncate(at),
+            .name = "busfault (instruction fetch)",
+        });
+    }
+
     /// Between blocks: advance SysTick, take any exception that should
     /// preempt, and deal with a sleeping core.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, retired: u64) ?Stop {
@@ -256,6 +393,11 @@ pub const Cpu = struct {
                 // it rather than stopping. Time is instructions here, so
                 // sleeping costs none of them.
                 const ticks = self.nvic.systick.ticksUntilInterrupt() orelse {
+                    // A tight loop in a handler with nothing left to preempt
+                    // it is a stuck fault handler -- the "spinning in
+                    // HardFault" a fuzzer most wants to catch. Report it as a
+                    // fault, not a clean halt.
+                    if (self.state.ipsr != 0) return .{ .fault_loop = self.sleep_pc };
                     return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
                 };
                 if (self.nvic.systick.advance(ticks)) self.nvic.pend(nvic_mod.SYSTICK);
@@ -429,14 +571,38 @@ pub const Cpu = struct {
             return 0;
         }
         // Interworking to an even address would leave Thumb state, which
-        // ARMv7-M does not have: INVSTATE on real hardware.
-        if (target & 1 == 0) return self.stopWith(.{ .invalid_state = .{ .pc = at, .target = target } });
+        // ARMv7-M does not have: INVSTATE. Architecturally the branch
+        // completes and the fault is taken on the next fetch, so the stacked
+        // return address is the (bad) target.
+        if (target & 1 == 0) {
+            self.state.r[15] = target;
+            if (self.deliverFault(.{
+                .exception = nvic_mod.USAGEFAULT,
+                .cfsr = Fault.INVSTATE,
+                .pc = at,
+                .addr = target,
+                .name = "usagefault (invalid state)",
+            })) |s| return self.stopWith(s);
+            self.redirect = true;
+            return interp.HelperError.Stop;
+        }
         self.state.r[15] = target & ~@as(u32, 1);
         return 0;
     }
 
     fn hUndefined(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        return from(ctx).stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = @truncate(args[1]) } });
+        const self = from(ctx);
+        const fpc: u32 = @truncate(args[0]);
+        self.state.r[15] = fpc; // stacked return = the faulting instruction
+        if (self.deliverFault(.{
+            .exception = nvic_mod.USAGEFAULT,
+            .cfsr = Fault.UNDEFINSTR,
+            .pc = fpc,
+            .insn = @truncate(args[1]),
+            .name = "usagefault (undefined instruction)",
+        })) |s| return self.stopWith(s);
+        self.redirect = true;
+        return interp.HelperError.Stop;
     }
 
     fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {

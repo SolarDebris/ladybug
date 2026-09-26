@@ -34,6 +34,8 @@ const usage =
     \\      --input FILE       bytes for the fuzz input stream
     \\      --semihosting      treat BKPT 0xAB as semihosting (or set
     \\                         "semihosting": true in the machine file)
+    \\      --stop-on-fault    stop at the first fault instead of delivering
+    \\                         it (faults are logged to stderr either way)
     \\
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2)                  [default: armv7m]
@@ -382,6 +384,8 @@ fn cmdEmu(
         .console = out,
         .log_out = err,
         .semihosting = if (opts.semihosting) true else null,
+        .stop_on_fault = opts.stop_on_fault,
+        .fault_log = err,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});

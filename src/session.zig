@@ -32,6 +32,10 @@ pub const Options = struct {
     log_out: ?*Io.Writer = null,
     /// Override the machine file's `"semihosting"`.
     semihosting: ?bool = null,
+    /// Stop at the first fault instead of delivering it as an exception.
+    stop_on_fault: bool = false,
+    /// Where per-fault notes go (stderr for `ladybug emu`).
+    fault_log: ?*Io.Writer = null,
 };
 
 /// Why setup failed, as one line for the user.
@@ -142,6 +146,8 @@ pub const Session = struct {
             .prio_bits = @intCast(self.desc.nvic_prio_bits orelse 8),
             .console = opts.console,
             .semihosting = opts.semihosting orelse self.desc.semihosting,
+            .stop_on_fault = opts.stop_on_fault,
+            .fault_log = opts.fault_log,
         }) catch |e| {
             diag.set("cannot map the Cortex-M system control space: {t}", .{e});
             return Error.SetupFailed;

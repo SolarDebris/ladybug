@@ -18,6 +18,9 @@ const Set = std.StaticBitSet(NUM_EXCEPTIONS);
 pub const RESET = 1;
 pub const NMI = 2;
 pub const HARDFAULT = 3;
+pub const MEMMANAGE = 4;
+pub const BUSFAULT = 5;
+pub const USAGEFAULT = 6;
 pub const SVCALL = 11;
 pub const PENDSV = 14;
 pub const SYSTICK = 15;
@@ -178,6 +181,17 @@ pub const Nvic = struct {
         // System exceptions ladybug raises are always enabled; the
         // configurable faults (4-6) are not raised at all yet.
         return n < IRQ0 or self.enabled.isSet(n);
+    }
+
+    /// Is the configurable fault handler for exception `n` enabled in SHCSR?
+    /// MEMFAULTENA bit 16, BUSFAULTENA bit 17, USGFAULTENA bit 18.
+    pub fn faultEnabled(self: Nvic, n: u32) bool {
+        return switch (n) {
+            MEMMANAGE => self.shcsr & (1 << 16) != 0,
+            BUSFAULT => self.shcsr & (1 << 17) != 0,
+            USAGEFAULT => self.shcsr & (1 << 18) != 0,
+            else => true,
+        };
     }
 
     /// The most urgent pending, enabled exception, whatever the current

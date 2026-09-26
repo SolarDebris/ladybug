@@ -202,6 +202,8 @@ pub const EmuOptions = struct {
     input: []const u8 = "",
     /// `--semihosting`: overrides the machine file's setting to on.
     semihosting: bool = false,
+    /// `--stop-on-fault`: stop at the first fault instead of delivering it.
+    stop_on_fault: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 

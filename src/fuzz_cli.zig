@@ -79,6 +79,9 @@ fn primed(
         .console = null,
         .log_out = null,
         .semihosting = if (opts.semihosting) true else null,
+        // A fuzzer wants the first fault reported as a crash, not run
+        // through a fault handler.
+        .stop_on_fault = true,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});

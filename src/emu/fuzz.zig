@@ -354,7 +354,7 @@ const Harness = struct {
         errdefer self.sys.destroy();
         try self.sys.space.writeBytes(0, std.mem.sliceAsBytes(code));
 
-        self.cpu = try Cpu.create(testing.allocator, &self.sys.space, .{});
+        self.cpu = try Cpu.create(testing.allocator, &self.sys.space, .{ .stop_on_fault = true });
         errdefer self.cpu.destroy(testing.allocator);
         self.sys.irq = self.cpu.irqSink();
 

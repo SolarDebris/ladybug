@@ -17,7 +17,9 @@ const emu = @import("../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const Engine = emu.engine.Engine;
 const Stop = emu.engine.Stop;
-const Cpu = @import("cpu.zig").Cpu;
+const cpu_mod = @import("cpu.zig");
+const Cpu = cpu_mod.Cpu;
+const Fault = cpu_mod.Fault;
 
 /// A machine with `code` in flash at 0 (vector table first), run until it
 /// stops.
@@ -37,7 +39,7 @@ const Sys = struct {
         try self.space.addRom("flash", 0, 0x10000);
         try self.space.addRam("sram", 0x2000_0000, 0x10000);
         try self.space.writeBytes(0, std.mem.sliceAsBytes(code));
-        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .console = &self.console, .semihosting = true });
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .console = &self.console, .semihosting = true, .stop_on_fault = true });
         errdefer self.cpu.destroy(testing.allocator);
         if (self.cpu.reset() != null) return error.ResetFailed;
         self.engine = Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
@@ -617,4 +619,126 @@ test "a VTOR near the top wraps the vector fetch, not panics" {
     s.cpu.nvic.pending.set(16);
     // beforeBlock takes the exception; the vector fetch wraps to unmapped.
     _ = try s.run(1000);
+}
+
+// Fault delivery (default mode). The Sys harness runs with stop_on_fault, so
+// these build a CPU that delivers.
+
+const DeliverSys = struct {
+    space: AddressSpace,
+    cpu: *Cpu,
+    engine: Engine(Cpu),
+
+    fn init(code: []const u16) !*DeliverSys {
+        const self = try testing.allocator.create(DeliverSys);
+        errdefer testing.allocator.destroy(self);
+        self.space = AddressSpace.init(testing.allocator);
+        errdefer self.space.deinit();
+        try self.space.addRom("flash", 0, 0x10000);
+        try self.space.addRam("sram", 0x2000_0000, 0x10000);
+        try self.space.writeBytes(0, std.mem.sliceAsBytes(code));
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{});
+        errdefer self.cpu.destroy(testing.allocator);
+        if (self.cpu.reset() != null) return error.ResetFailed;
+        self.engine = Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
+        return self;
+    }
+    fn deinit(self: *DeliverSys) void {
+        self.engine.deinit();
+        self.cpu.destroy(testing.allocator);
+        self.space.deinit();
+        testing.allocator.destroy(self);
+    }
+};
+
+test "an enabled UsageFault handler runs on an undefined instruction" {
+    // Vector table: SP, reset=0x100, and UsageFault (exception 6) = 0x180.
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101; // reset
+    image[3] = 0x0000;
+    image[12] = 0x0181; // UsageFault vector (word 6 -> halfword 12) = 0x180 | thumb
+    // reset: enable USGFAULTENA (SHCSR bit 18), then udf. Build the SCB write
+    // without a literal pool.
+    const reset = [_]u16{
+        0xf04f, 0x4060, // mov.w r0, #0xe000e000
+        0xf2c0, 0x0d24, // movt via addw? -- instead use add to reach 0xe000ed24
+    };
+    _ = reset;
+    // Simpler: drive SHCSR directly, then run a udf at 0x100.
+    image[0x80] = 0xde05; // udf #5
+    image[0x81] = 0xbe00; // bkpt (handler returns here after skipping? no)
+    // UsageFault handler at 0x180: bkpt #0x99 so we can see it ran.
+    image[0xc0] = 0xbe99;
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    s.cpu.nvic.shcsr |= 1 << 18; // USGFAULTENA
+    const stop = try s.engine.run(1000);
+    // The handler ran: we stopped at its bkpt, in handler mode (IPSR 6),
+    // with CFSR.UNDEFINSTR recorded.
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x180, .imm = 0x99 } }, stop);
+    try testing.expectEqual(6, s.cpu.state.ipsr);
+    try testing.expect(s.cpu.nvic.cfsr & Fault.UNDEFINSTR != 0);
+}
+
+test "an undefined instruction with no handler escalates to HardFault" {
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[6] = 0x0181; // HardFault vector (word 3 -> halfword 6) = 0x180
+    image[0x80] = 0xde05; // udf #5, no UsageFault handler enabled
+    image[0xc0] = 0xbe99; // HardFault handler: bkpt
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    const stop = try s.engine.run(1000);
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x180, .imm = 0x99 } }, stop);
+    try testing.expectEqual(3, s.cpu.state.ipsr); // HardFault
+    try testing.expect(s.cpu.nvic.hfsr & (1 << 30) != 0); // FORCED
+}
+
+test "a fault while in HardFault locks up" {
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[6] = 0x0181; // HardFault vector
+    image[0x80] = 0xde05; // udf -> HardFault
+    image[0xc0] = 0xde06; // HardFault handler immediately faults again
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    try testing.expect((try s.engine.run(1000)) == .lockup);
+}
+
+test "stop-on-fault reports the fault and does not enter a handler" {
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[12] = 0x0181; // even an enabled UsageFault handler is not run
+    image[0x80] = 0xde05;
+    image[0xc0] = 0xbe99;
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    s.cpu.cfg.stop_on_fault = true;
+    s.cpu.nvic.shcsr |= 1 << 18;
+    const stop = try s.engine.run(1000);
+    try testing.expectEqual(Stop{ .undefined_instruction = .{ .pc = 0x100, .insn = 0xde05 } }, stop);
+    try testing.expectEqual(0, s.cpu.state.ipsr); // still thread mode
+}
+
+test "a fault handler that spins forever is a fault-loop, not a halt" {
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[6] = 0x0181; // HardFault vector
+    image[0x80] = 0xde05; // udf -> HardFault (no handler enabled)
+    image[0xc0] = 0xe7fe; // HardFault handler: b .  (stuck)
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    const stop = try s.engine.run(100_000);
+    try testing.expect(stop == .fault_loop);
+    try testing.expect(stop.isFault());
 }
