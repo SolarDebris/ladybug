@@ -212,6 +212,8 @@ pub const EmuOptions = struct {
     console_in: []const u8 = "",
     /// `--mmio-models FILE`: per-site MMIO model file.
     mmio_models: []const u8 = "",
+    /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
+    stop_on_reset: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -257,6 +259,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.console_in = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--mmio-models")) {
             opts.mmio_models = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
+            opts.stop_on_reset = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {

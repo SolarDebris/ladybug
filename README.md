@@ -113,8 +113,10 @@ ladybug emu --machine M.json [--plugin P.so]... [--trace] [--max-insns N] [--inp
   or a branch to itself nothing can interrupt), `wfi` (sleeping with nothing
   to wake it), `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
   `mem-fault`, `invalid-state`, `lockup`, `fault-loop` (a fault handler
-  spinning with nothing to preempt it), `reset-request`, `input-exhausted`,
-  and `lifter-error`. The faults among these count as a crash (exit 1).
+  spinning with nothing to preempt it), `reset-loop` (the guest reset itself
+  too many times), `input-exhausted`, and `lifter-error`. The faults among
+  these count as a crash (exit 1). A SYSRESETREQ warm-resets the machine by
+  default (RAM kept); `--stop-on-reset` stops instead (`reset-request`).
 - Exit status: **0** a clean stop, **1** a guest fault (what a fuzzer counts
   as a crash), **2** bad usage, **3** ladybug could not set up or run the
   machine -- a bad machine file, a plugin that will not load, firmware that

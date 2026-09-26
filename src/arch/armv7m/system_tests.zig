@@ -834,3 +834,60 @@ test "restoreCore re-syncs cached CCR.UNALIGN_TRP" {
     s.cpu.restoreCore(core);
     try testing.expect(s.cpu.trapUnalignedPtr().*);
 }
+
+test "SYSRESETREQ warm-resets, keeping RAM, until a boot loop is detected" {
+    // reset: RAM[0x20000000]++ ; if it reached 3, bkpt; else SYSRESETREQ.
+    // The counter survives the warm reset (RAM is kept), so it reaches 3.
+    const code = [_]u16{
+        0x8000, 0x2000,
+        0x0009, 0x0000, // reset = 0x08 | thumb
+        0xf240, 0x0000, 0xf2c2, 0x0000, // r0 = 0x20000000
+        0x6801, // ldr r1,[r0]
+        0x3101, // adds r1,#1
+        0x6001, // str r1,[r0]
+        0x2903, // cmp r1,#3
+        0xda09, // bge done
+        0xf64e, 0x520c, 0xf2ce, 0x0200, // r2 = 0xe000ed0c (AIRCR)
+        0xf240, 0x0304, 0xf2c0, 0x53fa, // r3 = 0x05fa0004 (SYSRESETREQ)
+        0x6013, // str r3,[r2]
+        0xe7fe, // b .
+        0xbe00, // done: bkpt
+    };
+    // Load at 0 with the vector table; reset vector already 0x09.
+    var image: [0x40]u16 = @splat(0);
+    @memcpy(image[0..code.len], &code);
+    const engine_mod = @import("../../emu.zig").engine;
+
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRom("flash", 0, 0x1000);
+    try space.addRam("sram", 0x2000_0000, 0x1000);
+    try space.writeBytes(0, std.mem.sliceAsBytes(&image));
+    const cpu = try Cpu.create(testing.allocator, &space, .{});
+    defer cpu.destroy(testing.allocator);
+    var engine = engine_mod.Engine(Cpu).init(testing.allocator, cpu, &space);
+    defer engine.deinit();
+
+    // A reset hook that warm-resets, as Session does.
+    const Reset = struct {
+        var count: u32 = 0;
+        cpu: *Cpu,
+        space: *AddressSpace,
+        fn hook(ctx: ?*anyopaque, pc: u64) ?engine_mod.Stop {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            count += 1;
+            if (count > 100) return .{ .reset_loop = pc };
+            return self.cpu.reset();
+        }
+    };
+    Reset.count = 0;
+    var reset_ctx = Reset{ .cpu = cpu, .space = &space };
+    engine.on_reset = .{ .ctx = &reset_ctx, .func = Reset.hook };
+    _ = cpu.reset();
+
+    const stop = try engine.run(10000);
+    try testing.expectEqual(engine_mod.Stop{ .bkpt = .{ .pc = 0x2e, .imm = 0 } }, stop);
+    // Two warm resets happened (counter 1 -> 2 -> 3), then bkpt.
+    try testing.expectEqual(2, Reset.count);
+    try testing.expectEqual(3, try space.load(0x2000_0000, 4, .little));
+}

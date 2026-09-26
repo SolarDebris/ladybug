@@ -89,13 +89,15 @@ pub const Stop = union(enum) {
     lockup: u64,
     /// The fuzz input ran out. The normal end of a fuzz run.
     input_exhausted,
+    /// The guest reset itself too many times: a boot loop.
+    reset_loop: u64,
 
     /// Did the guest stop in a way that points at a bug, in it or in
     /// ladybug, rather than finishing or being stopped on purpose?
     pub fn isFault(self: Stop) bool {
         return switch (self) {
             .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .lifter_error => true,
-            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested => false,
+            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested, .reset_loop => false,
             .fault_loop => true,
         };
     }
@@ -119,6 +121,7 @@ pub const Stop = union(enum) {
             .fault_loop => |pc| try w.print("fault-loop at pc=0x{x:0>8}", .{pc}),
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
             .input_exhausted => try w.writeAll("input-exhausted"),
+            .reset_loop => |pc| try w.print("reset-loop at pc=0x{x:0>8}", .{pc}),
         }
     }
 };
@@ -144,6 +147,11 @@ pub const TranslateError = error{
 pub const BlockHook = struct {
     ctx: ?*anyopaque = null,
     func: *const fn (ctx: ?*anyopaque, pc: u64) void,
+};
+
+pub const ResetHook = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, pc: u64) ?Stop,
 };
 
 /// Plugin timers. `service` ticks every peripheral whose deadline has passed
@@ -177,6 +185,11 @@ pub fn Engine(comptime Arch: type) type {
         /// control flow (data injection setting the PC). The pc is re-read
         /// after it runs.
         on_pc: ?BlockHook = null,
+        /// Called when the guest requests a system reset (SYSRESETREQ). It
+        /// performs the warm reset and returns null to continue, or a Stop to
+        /// end the run (stop-on-reset, or a reset loop). With no hook, a reset
+        /// request stops the run.
+        on_reset: ?ResetHook = null,
         /// One line per retired instruction, in the architecture's format.
         trace_out: ?*std.Io.Writer = null,
         /// Plugin timers, if any.
@@ -299,7 +312,15 @@ pub fn Engine(comptime Arch: type) type {
                 // deadlines -- is measured against it.
                 self.clock = self.env.retired + self.sleep_offset;
                 if (self.timer) |t| t.service(t.ctx, self.clock);
-                if (self.arch.beforeBlock(self.space, self.clock)) |stop| return stop;
+                if (self.arch.beforeBlock(self.space, self.clock)) |stop| {
+                    if (stop == .reset_request) {
+                        if (self.on_reset) |h| {
+                            if (h.func(h.ctx, stop.reset_request)) |s| return s;
+                            continue; // warm reset done; keep running
+                        }
+                    }
+                    return stop;
+                }
 
                 if (self.arch.isSleeping()) {
                     // Skip the clock ahead to the soonest wake event -- the

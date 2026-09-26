@@ -34,6 +34,7 @@ const usage =
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input)
     \\      --mmio-models FILE per-site MMIO models (Fuzzware-style)
+    \\      --stop-on-reset    stop at SYSRESETREQ instead of warm-resetting
     \\      --semihosting      treat BKPT 0xAB as semihosting (or set
     \\                         "semihosting": true in the machine file)
     \\      --stop-on-fault    stop at the first fault instead of delivering
@@ -392,6 +393,7 @@ fn cmdEmu(
         .fault_log = err,
         .vector_table = opts.vector_table,
         .mmio_models = opts.mmio_models,
+        .stop_on_reset = opts.stop_on_reset,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});

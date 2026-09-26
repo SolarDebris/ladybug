@@ -41,6 +41,8 @@ pub const Options = struct {
     /// Per-site MMIO model file (`--mmio-models`). Loaded if it exists;
     /// discovered sites are appended on `saveModels`.
     mmio_models: []const u8 = "",
+    /// Stop at a SYSRESETREQ instead of performing a warm reset.
+    stop_on_reset: bool = false,
 };
 
 /// Why setup failed, as one line for the user.
@@ -77,6 +79,7 @@ pub const Session = struct {
     image: loader.Image,
     models: ?emu.mmio_model.Registry = null,
     models_path: []const u8 = "",
+    resets: u32 = 0,
     injector: ?emu.inject.Injector = null,
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
@@ -163,7 +166,7 @@ pub const Session = struct {
             return Error.SetupFailed;
         };
         errdefer self.cpu.destroy(gpa);
-        self.sys.irq = self.cpu.irqSink();
+        self.sys.setIrqSink(self.cpu.irqSink());
 
         self.image = loader.loadFileFor(gpa, io, opts.image_path, flash.base, .arm) catch |e| {
             diag.set("cannot load '{s}': {t}", .{ opts.image_path, e });
@@ -200,6 +203,7 @@ pub const Session = struct {
         self.sys.setClock(&self.engine.clock);
 
         self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+        if (!opts.stop_on_reset) self.engine.on_reset = .{ .ctx = self, .func = onReset };
         if (self.desc.injections.len > 0) {
             self.injector = .{
                 .injections = self.desc.injections,
@@ -236,7 +240,25 @@ pub const Session = struct {
     /// Reset the CPU to the vector table. A non-null result means it could
     /// not even start (a bad vector table).
     pub fn boot(self: *Session) ?Stop {
+        self.sys.reset(); // power-on reset of every peripheral
         return self.cpu.reset();
+    }
+
+    /// The largest number of guest-requested warm resets before ladybug
+    /// assumes a boot loop and stops.
+    pub const RESET_BUDGET: u32 = 100;
+
+    /// Perform a warm reset: the CPU re-reads the vector table and every
+    /// peripheral resets, but RAM and ROM are kept -- as SYSRESETREQ does on
+    /// hardware. Returns a stop after too many (a boot loop), or if the reset
+    /// itself fails.
+    fn onReset(ctx: ?*anyopaque, pc: u64) ?Stop {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        self.resets += 1;
+        if (self.resets > RESET_BUDGET) return .{ .reset_loop = @truncate(pc) };
+        self.sys.reset();
+        if (self.cpu.reset()) |s| return s;
+        return null;
     }
 
     pub fn run(self: *Session, max_insns: ?u64) Engine.RunError!Stop {
