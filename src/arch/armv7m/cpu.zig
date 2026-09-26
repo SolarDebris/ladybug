@@ -135,6 +135,10 @@ pub const Cpu = struct {
         const entry = self.read32(vt + 4) orelse return .{ .lockup = vt + 4 };
         self.state.r[13] = sp & ~@as(u32, 3);
         self.state.r[14] = 0xffff_ffff;
+        // The flags are UNKNOWN at reset. QEMU (and unicorn, built on it)
+        // come up with Z set, so ladybug does too: a trace diffed against
+        // either then agrees from the first instruction.
+        self.state.zf = 1;
         self.state.r[15] = entry & ~@as(u32, 1);
         // A reset vector without the Thumb bit faults on the first
         // instruction; there is nothing before it to recover.

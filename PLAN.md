@@ -54,6 +54,8 @@ lets you stop it where you want, rewinds it, and now has an IR to lift it into.
 | `include/ladybug_plugin.h` | the plugin ABI, version 1 |
 | `plugins/uart.c` | example PL011 UART plugin |
 | `machines/` | `cortex-m-generic.json`, `lm3s6965evb.json` |
+| `arch/armv7m/` | Cortex-M decoder, disassembler, lifter, CPU and NVIC |
+| `examples/cortex-m/` | `hello`, built with clang and ld.lld |
 | `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
 | `examples/` | three freestanding guests |
 
@@ -391,7 +393,15 @@ CLZ/REV, MRS/MSR/CPSID/CPSIE, SVC, WFI/WFE, BKPT. Exception entry and return
   against `unicorn` where the answer is not obvious by hand.
 - An exception taken and returned from leaves every register where it was.
 
-### M9 — `ladybug emu`, end to end
+### M9 — `ladybug emu`, end to end ✅
+
+Built and run: `examples/cortex-m/hello` prints `hello` through the UART
+plugin on both machine files, and its trace matches `qemu-system-arm -M
+lm3s6965evb` for every one of its 63 instructions (`tools/qemu_trace_diff.py`).
+`tests/emu.zig` keeps it that way. Exit status: 0 for a clean stop, 1 for a
+guest fault or a setup error, 2 for bad usage. ladybug resets the flags with
+Z set, as QEMU and unicorn do (they are UNKNOWN architecturally), so traces
+agree from the first line.
 
 ```
 ladybug emu --machine <machine.json> [--plugin <file.so>]... [--trace] [--max-insns N] <firmware.elf|.bin>

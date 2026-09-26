@@ -76,6 +76,57 @@ are the only tests that prove the KVM layer works, so on a new machine:
 zig build test --summary all          # look for "skip" in the output
 ```
 
+## The emulator: embedded firmware
+
+For firmware KVM cannot run -- ARM Cortex-M today, MIPS and RISC-V next --
+ladybug lifts each block to its IR and interprets it, against a machine you
+describe in JSON with peripherals loaded from plugins at run time:
+
+```
+make -C examples/cortex-m
+ladybug emu --machine machines/lm3s6965evb.json examples/cortex-m/hello.elf
+hello
+stop: halt at pc=0x00000140
+```
+
+```
+ladybug emu --machine M.json [--plugin P.so]... [--trace] [--max-insns N] [--input FILE] FIRMWARE
+```
+
+- An ELF loads at its physical addresses; a flat `.bin` at the machine's
+  flash. Boot is the Cortex-M way: SP and PC from the vector table.
+- `--trace` prints one line per retired instruction on stderr, registers as
+  they are after it:
+  `pc=00000084 r0=00000004 ... r12=00000000 sp=20010000 lr=ffffffff xpsr=01000000`.
+  Guest output goes to stdout, so the two separate cleanly.
+- The run ends with a `stop:` line: `halt` (a semihosting exit, or a branch to
+  itself nothing can interrupt), `wfi` (sleeping with nothing to wake it),
+  `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
+  `mem-fault`, `invalid-state`, `lockup`, `reset-request`, `input-exhausted`.
+  Exit status 1 for the faults, 0 otherwise, 2 for bad usage.
+- `--input FILE` is the fuzz input stream: what unmapped reads return under
+  `"unmapped": "fuzz"`, and what a UART with `"rx": "fuzz"` receives.
+
+**Machines** are JSON (`machines/`): memory regions (RAM, ROM, aliases), the
+vector table, the NVIC's shape, peripherals, and what an unmapped access does
+(`log`, `fault` or `fuzz`). `lm3s6965evb.json` follows the board QEMU models,
+so the two can be compared -- `tools/qemu_trace_diff.py` does that, instruction
+by instruction, and the example firmware matches it exactly.
+
+**Peripherals are plugins**: shared objects speaking the C ABI in
+`include/ladybug_plugin.h`, loaded with `dlopen`. A plugin registers MMIO
+read/write callbacks and can raise interrupts, print to the console, and pull
+bytes from the fuzz input. `plugins/uart.c` is a PL011 in 150 lines; `zig
+build` compiles it to `zig-out/lib/liblb_uart.so`, where `ladybug emu` finds
+it by name.
+
+**Built for fuzzing from the start**: every guest access goes through one
+hook point, the engine keeps an AFL-style edge-coverage map, and a snapshot
+of the address space restores in time proportional to the pages written
+since.
+
+`ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2.
+
 ## Building
 
 Needs **Zig 0.16.0**. Earlier versions will not compile this — the `main()`
@@ -215,6 +266,21 @@ in `PLAN.md` are written against.
 
 ```
 build.zig                build, test and run steps
+include/ladybug_plugin.h the peripheral plugin C ABI
+plugins/uart.c           example PL011 UART plugin
+machines/                JSON machine descriptions
+src/emu.zig              the emulator
+src/emu/space.zig        address space: RAM, ROM, MMIO, aliases, one hook
+src/emu/engine.zig       block cache, run loop, the frontend interface
+src/emu/coverage.zig     AFL-style edge coverage
+src/emu/plugin.zig       plugin loader
+src/emu/machine_file.zig machine descriptions
+src/emu/system.zig       a machine file, assembled
+src/arch/armv7m/         Cortex-M: decode, disas, lift, cpu, nvic
+src/ir/interp.zig        the IR interpreter
+tools/                   decoder/lifter differential tests, QEMU trace diff
+tests/emu.zig            the emulator end to end
+examples/cortex-m/       example firmware
 src/main.zig             CLI front end
 src/cli.zig              argument parsing
 src/root.zig             library root -- the binary is a thin shell over this

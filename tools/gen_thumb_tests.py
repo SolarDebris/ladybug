@@ -268,9 +268,9 @@ def run_unicorn(data, bkpt, mems):
     uc.mem_write(BASE, data)
     uc.reg_write(AC.UC_ARM_REG_SP, 0x20008000)
     uc.reg_write(AC.UC_ARM_REG_LR, 0xffffffff)
-    # unicorn does not zero the flags at start-up (its Z reads as set), so
-    # define the state ladybug resets to: flags clear, Thumb bit set.
-    uc.reg_write(AC.UC_ARM_REG_XPSR, 0x01000000)
+    # unicorn starts with Z set, as QEMU does, and as ladybug's reset does
+    # to match them; say so explicitly rather than relying on it.
+    uc.reg_write(AC.UC_ARM_REG_XPSR, 0x41000000)
     uc.emu_start(BASE | 1, BASE + bkpt)
     regs = [uc.reg_read(getattr(AC, f"UC_ARM_REG_R{i}")) for i in range(13)]
     regs += [uc.reg_read(AC.UC_ARM_REG_SP), uc.reg_read(AC.UC_ARM_REG_LR)]

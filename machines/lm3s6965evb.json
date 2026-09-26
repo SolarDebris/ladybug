@@ -14,5 +14,7 @@
     { "name": "uart1", "plugin": "uart", "model": "pl011", "base": "0x4000d000", "size": "0x1000", "irq": 6 },
     { "name": "uart2", "plugin": "uart", "model": "pl011", "base": "0x4000e000", "size": "0x1000", "irq": 33 }
   ],
+  "nvic_irqs": 64,
+  "nvic_prio_bits": 3,
   "unmapped": "log"
 }

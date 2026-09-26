@@ -14,6 +14,9 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOptionPath("uart_plugin", uart_plugin.getEmittedBin());
     build_options.addOptionPath("bad_abi_plugin", bad_abi_plugin.getEmittedBin());
+    // One module for everything that imports it: two modules over the same
+    // generated file is a compile error.
+    const build_options_mod = build_options.createModule();
 
     // libc is linked for dlopen, and for nothing else -- see PLAN.md, ground
     // rule 1. Everything else still goes through std.os.linux.
@@ -22,7 +25,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .link_libc = true,
     });
-    mod.addOptions("build_options", build_options);
+    mod.addImport("build_options", build_options_mod);
 
     const exe = b.addExecutable(.{
         .name = "ladybug",
@@ -62,6 +65,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(guest_tests).step);
 
+    // The emulator end to end: a machine file, the real UART plugin and the
+    // example firmware. Skips (loudly) if the firmware has not been built.
+    const emu_tests_mod = b.createModule(.{
+        .root_source_file = b.path("tests/emu.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ladybug", .module = mod }},
+    });
+    emu_tests_mod.addImport("build_options", build_options_mod);
+    const emu_tests = b.addTest(.{ .root_module = emu_tests_mod });
+    test_step.dependOn(&b.addRunArtifact(emu_tests).step);
+
     // Cross-check the hand-written plugin ABI against the public header. Unlike
     // the KVM check this needs nothing from the system, so it always runs.
     const plugin_verify_mod = b.createModule(.{
@@ -71,7 +87,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     plugin_verify_mod.addIncludePath(b.path("include"));
-    plugin_verify_mod.addOptions("build_options", build_options);
+    plugin_verify_mod.addImport("build_options", build_options_mod);
     const plugin_verify = b.addTest(.{ .root_module = plugin_verify_mod });
     test_step.dependOn(&b.addRunArtifact(plugin_verify).step);
 

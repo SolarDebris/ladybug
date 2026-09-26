@@ -66,6 +66,10 @@ pub const Machine = struct {
     vector_table: u64,
     peripherals: []Peripheral,
     unmapped: UnmappedPolicy,
+    /// Interrupt controller shape, for architectures that have one. Null
+    /// means the architecture's default.
+    nvic_irqs: ?u32 = null,
+    nvic_prio_bits: ?u32 = null,
 
     pub fn deinit(self: *Machine) void {
         self.arena.deinit();
@@ -105,8 +109,11 @@ pub const Diagnostic = struct {
     }
 
     fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.field, fmt, args) catch self.field[0..];
-        self.field_len = s.len;
+        // A field name too long for the buffer is cut short, never padded
+        // with whatever the buffer held before.
+        var w = std.Io.Writer.fixed(&self.field);
+        w.print(fmt, args) catch {};
+        self.field_len = w.buffered().len;
     }
 };
 
@@ -138,6 +145,18 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         .peripherals = &.{},
         .unmapped = .log,
     };
+
+    if (try optNumber(obj, "nvic_irqs", diag)) |v| m.nvic_irqs = std.math.cast(u32, v) orelse {
+        diag.set("nvic_irqs", .{});
+        return Error.BadValue;
+    };
+    if (try optNumber(obj, "nvic_prio_bits", diag)) |v| {
+        if (v == 0 or v > 8) {
+            diag.set("nvic_prio_bits", .{});
+            return Error.BadValue;
+        }
+        m.nvic_prio_bits = @intCast(v);
+    }
 
     if (try optString(obj, "unmapped", diag)) |p| {
         m.unmapped = UnmappedPolicy.parse(p) orelse {
