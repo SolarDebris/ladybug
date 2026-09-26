@@ -489,7 +489,11 @@ const L = struct {
         const i = self.i;
         const o = try self.operand2(false);
         const rn = try self.reg(i.rn);
-        const s = i.s and i.rd != 15;
+        // CMP and CMN always set flags; their 32-bit encodings are the
+        // flag-setting forms with Rd == PC, so Rd is no guide for them. For
+        // the rest, Rd == PC with S is UNPREDICTABLE and treated as a branch
+        // that leaves the flags alone.
+        const s = i.s and (i.rd != 15 or i.op == .cmp or i.op == .cmn);
         const res = switch (i.op) {
             .add, .cmn => try self.addc(rn, o.v, try self.c(0), s),
             .adc => try self.addc(rn, o.v, self.g.cf, s),

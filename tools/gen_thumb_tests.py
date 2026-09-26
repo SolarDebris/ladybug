@@ -84,6 +84,19 @@ teq r0, r0
 ands r7, r0, #0x80000000
 bkpt #0
 """),
+    ("32-bit compares set the flags", [], """
+mvn lr, #0
+cmp.w lr, #0x3440000
+mrs r0, apsr
+movs r1, #5
+cmn.w r1, #5
+mrs r2, apsr
+cmp.w r1, r1, lsl #1
+mrs r3, apsr
+teq.w r1, #0x80000000
+mrs r4, apsr
+bkpt #0
+"""),
     ("multiply and divide", [], """
 movs r0, #7
 mvn r1, #2
