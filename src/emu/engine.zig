@@ -167,6 +167,10 @@ pub fn Engine(comptime Arch: type) type {
         coverage: ?*Coverage = null,
         /// Called on entry to every block, before it runs.
         on_block: ?BlockHook = null,
+        /// Called with the pc before the block is looked up, so it may change
+        /// control flow (data injection setting the PC). The pc is re-read
+        /// after it runs.
+        on_pc: ?BlockHook = null,
         /// One line per retired instruction, in the architecture's format.
         trace_out: ?*std.Io.Writer = null,
         /// Plugin timers, if any.
@@ -295,6 +299,7 @@ pub fn Engine(comptime Arch: type) type {
 
                 if (self.space.code_written) self.flush();
 
+                if (self.on_pc) |h| h.func(h.ctx, self.arch.pc());
                 const pc = self.arch.pc();
                 if (self.stop_requested or (self.stop_at != null and self.stop_at.? == pc)) {
                     self.stop_requested = false;

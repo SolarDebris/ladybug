@@ -358,7 +358,8 @@ fn parseInjections(a: Allocator, obj: std.json.ObjectMap, diag: *Diagnostic) Err
             }
             writes = wout;
         }
-        out[i] = .{ .pc = pc, .sets = sets, .writes = writes };
+        // Thumb addresses carry bit 0 set; the block pc has it clear.
+        out[i] = .{ .pc = pc & ~@as(u64, 1), .sets = sets, .writes = writes };
     }
     return out;
 }

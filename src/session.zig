@@ -178,6 +178,7 @@ pub const Session = struct {
         self.engine.timer = self.sys.timerSource();
         self.sys.setClock(&self.engine.env.retired);
 
+        self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
         if (self.desc.injections.len > 0) {
             self.injector = .{
                 .injections = self.desc.injections,
@@ -185,9 +186,7 @@ pub const Session = struct {
                 .input = &self.sys.space.input,
                 .regs = self.cpu.regSink(),
             };
-            self.engine.on_block = .{ .ctx = self, .func = onBlockWithInject };
-        } else {
-            self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+            self.engine.on_pc = .{ .ctx = self, .func = onPcInject };
         }
         return self;
     }
@@ -225,11 +224,10 @@ pub const Session = struct {
         sys.onBlock(pc);
     }
 
-    /// Block hook when the machine has injections: run them, then the
-    /// plugins' own block hooks.
-    fn onBlockWithInject(ctx: ?*anyopaque, pc: u64) void {
+    /// Pre-lookup hook: apply data injections. Runs before the block is
+    /// fetched, so an injection that sets the PC redirects correctly.
+    fn onPcInject(ctx: ?*anyopaque, pc: u64) void {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         if (self.injector) |*inj| inj.apply(pc);
-        self.sys.onBlock(pc);
     }
 };
