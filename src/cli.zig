@@ -232,7 +232,9 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
         } else if (std.mem.eql(u8, a, "--trace") or std.mem.eql(u8, a, "-t")) {
             opts.trace = true;
         } else if (std.mem.eql(u8, a, "--max-insns")) {
-            opts.max_insns = try parseAddr(try next(args, &i, diag));
+            // Zero means no limit, matching --max-exits on the KVM side.
+            const n = try parseAddr(try next(args, &i, diag));
+            opts.max_insns = if (n == 0) null else n;
         } else if (std.mem.eql(u8, a, "--input")) {
             opts.input = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--semihosting")) {

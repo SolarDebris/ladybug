@@ -14,6 +14,15 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOptionPath("uart_plugin", uart_plugin.getEmittedBin());
     build_options.addOptionPath("bad_abi_plugin", bad_abi_plugin.getEmittedBin());
+
+    // The example Cortex-M firmware, built here with Zig's own clang so
+    // `zig build test` needs no external toolchain and never skips the
+    // end-to-end tests. The ELF is loaded at its physical addresses; the flat
+    // image exercises loading a raw `.bin` at flash.
+    const hello_elf = buildCortexMFirmware(b);
+    const hello_bin = hello_elf.addObjCopy(.{ .format = .bin });
+    build_options.addOptionPath("hello_elf", hello_elf.getEmittedBin());
+    build_options.addOptionPath("hello_bin", hello_bin.getOutput());
     // One module for everything that imports it: two modules over the same
     // generated file is a compile error.
     const build_options_mod = build_options.createModule();
@@ -38,6 +47,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    b.installArtifact(hello_elf);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -137,4 +147,33 @@ fn addPlugin(
     m.addCSourceFile(.{ .file = b.path(source), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     m.addIncludePath(b.path("include"));
     return b.addLibrary(.{ .name = name, .linkage = .dynamic, .root_module = m });
+}
+
+/// Build examples/cortex-m/hello.c as a Cortex-M ELF, using Zig's bundled
+/// clang. No external clang or ld.lld needed.
+fn buildCortexMFirmware(b: *std.Build) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .thumb,
+        .os_tag = .freestanding,
+        .abi = .eabi,
+        .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m3 },
+    });
+    // ReleaseSmall and no sanitizers, so nothing pulls in Zig's runtime or
+    // unwind tables that would not fit in flash.
+    const m = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+        .single_threaded = true,
+        .sanitize_c = .off,
+        .stack_check = false,
+    });
+    m.addCSourceFile(.{
+        .file = b.path("examples/cortex-m/hello.c"),
+        .flags = &.{ "-ffreestanding", "-nostdlib", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-Wall" },
+    });
+    const exe = b.addExecutable(.{ .name = "hello", .root_module = m });
+    exe.setLinkerScript(b.path("examples/cortex-m/link.ld"));
+    exe.entry = .{ .symbol_name = "reset_handler" };
+    return exe;
 }

@@ -942,12 +942,15 @@ fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
                     4 => .sev,
                     else => .nop,
                 },
-                0b0111011 => i.op = switch (bits(hw2, 7, 4)) {
-                    0b0010 => .clrex,
-                    0b0100 => .dsb,
-                    0b0101 => .dmb,
-                    0b0110 => .isb,
-                    else => .undefined,
+                0b0111011 => {
+                    i.op = switch (bits(hw2, 7, 4)) {
+                        0b0010 => .clrex,
+                        0b0100 => .dsb,
+                        0b0101 => .dmb,
+                        0b0110 => .isb,
+                        else => .undefined,
+                    };
+                    i.imm = bits(hw2, 3, 0); // barrier option
                 },
                 0b0111110, 0b0111111 => {
                     // MRS: 1111 0011 1110 1111 | 10 0 0 Rd SYSm.

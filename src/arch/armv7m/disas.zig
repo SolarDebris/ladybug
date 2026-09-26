@@ -182,7 +182,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .mrs => try w.print(" {s}, {s}", .{ reg_names[i.rd], sysmName(i.imm) }),
         .msr => try w.print(" {s}, {s}", .{ sysmName(i.imm), reg_names[i.rn] }),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),
-        .dmb, .dsb => try w.writeAll(" sy"),
+        .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
         .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex => {},
         .undefined => try w.print(" 0x{x}", .{i.raw}),
     }
@@ -215,6 +215,21 @@ pub fn listing(w: *std.Io.Writer, bytes: []const u8, base: u32) !void {
     if (off < bytes.len and bytes.len - off == 1) {
         try w.print("{x:0>8}:  {x:0>2}         .byte 0x{x:0>2}\n", .{ base +% @as(u32, @intCast(off)), bytes[off], bytes[off] });
     }
+}
+
+/// The memory-barrier option field, as the assembler spells it.
+pub fn barrierOption(opt: u32) []const u8 {
+    return switch (opt) {
+        0xf => "sy",
+        0xe => "st",
+        0xb => "ish",
+        0xa => "ishst",
+        0x7 => "nsh",
+        0x6 => "nshst",
+        0x3 => "osh",
+        0x2 => "oshst",
+        else => "sy",
+    };
 }
 
 pub fn sysmName(sysm: u32) []const u8 {
@@ -264,4 +279,6 @@ test "instructions format in unified syntax" {
     // One of each length, checked against cstool.
     try testing.expectEqualStrings("itt eq", try text(&buf, 0xbf04, 0, 0));
     try testing.expectEqualStrings("ittt ne", try text(&buf, 0xbf1e, 0, 0));
+    try testing.expectEqualStrings("dmb ish", try text(&buf, 0xf3bf, 0x8f5b, 0));
+    try testing.expectEqualStrings("dmb sy", try text(&buf, 0xf3bf, 0x8f5f, 0));
 }

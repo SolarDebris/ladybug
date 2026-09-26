@@ -84,6 +84,10 @@ pub const VerifyError = error{
     /// A forward branch jumps over an `insn_start`, which would make the
     /// retired-instruction count and the budget wrong.
     BranchSkipsInsnStart,
+    /// The block has more temporaries than `verify` can check the lifetimes
+    /// of without allocating. A real lifted block is far smaller; this is a
+    /// runaway lifter, rejected rather than waved through.
+    TooManyTemps,
 } || op.ValidationError;
 
 pub const Block = struct {
@@ -430,7 +434,7 @@ pub const Block = struct {
         // instructions uses well under this; a larger one goes unchecked
         // here rather than failing.
         var gen_buf: [4096]u32 = undefined;
-        if (n > gen_buf.len) return;
+        if (n > gen_buf.len) return VerifyError.TooManyTemps;
         const gens = gen_buf[0..n];
         @memset(gens, std.math.maxInt(u32));
 

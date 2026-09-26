@@ -27,4 +27,10 @@ SECTIONS {
         *(COMMON)
         _ebss = .;
     } > SRAM
+
+    /* No C++ exceptions or stack unwinding on a freestanding target. */
+    /DISCARD/ : {
+        *(.ARM.exidx*)
+        *(.ARM.extab*)
+    }
 }
