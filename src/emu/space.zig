@@ -191,6 +191,10 @@ pub const AddressSpace = struct {
     regions: std.ArrayList(Region) = .empty,
     policy: UnmappedPolicy = .log,
     input: InputStream = .{},
+    /// A second, non-terminating input stream: console/UART receive data,
+    /// fed by `--console-in`. Running out of it is not the end of the run
+    /// (unlike the fuzz `input`), so an interactive firmware just waits.
+    console_in: InputStream = .{},
     hooks: std.ArrayList(Hook) = .empty,
     /// Where `log` policy lines go. Null drops them; the counters still count.
     log_out: ?*std.Io.Writer = null,

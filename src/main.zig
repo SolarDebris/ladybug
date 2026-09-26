@@ -32,6 +32,7 @@ const usage =
     \\  -t, --trace            one line per instruction, on stderr
     \\      --max-insns N      stop after N instructions
     \\      --input FILE       bytes for the fuzz input stream
+    \\      --console-in FILE  UART receive data (separate from --input)
     \\      --semihosting      treat BKPT 0xAB as semihosting (or set
     \\                         "semihosting": true in the machine file)
     \\      --stop-on-fault    stop at the first fault instead of delivering
@@ -404,6 +405,13 @@ fn cmdEmu(
             return EXIT_SETUP;
         };
         s.sys.space.input.reset(input);
+    }
+    if (opts.console_in.len > 0) {
+        const data = Io.Dir.cwd().readFileAlloc(io, opts.console_in, gpa, .limited(1 << 30)) catch |e| {
+            try err.print("ladybug: cannot read console input '{s}': {t}\n", .{ opts.console_in, e });
+            return EXIT_SETUP;
+        };
+        s.sys.space.console_in.reset(data);
     }
     if (opts.trace) s.engine.trace_out = err;
 

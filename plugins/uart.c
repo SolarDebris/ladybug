@@ -63,6 +63,7 @@ typedef struct uart_regs {
 typedef struct uart {
     const lb_host_api *host;
     int rx_fuzz;
+    int rx_console;
     uart_regs r;
 } uart;
 
@@ -91,6 +92,7 @@ static void *uart_create(const lb_host_api *host, const char *args_json) {
     if (!u) return NULL;
     u->host = host;
     u->rx_fuzz = has_value(args_json, "rx", "fuzz");
+    u->rx_console = has_value(args_json, "rx", "console");
     uart_reset(u);
     return u;
 }
@@ -128,13 +130,16 @@ static uint64_t uart_read(void *dev, uint64_t offset, uint32_t size) {
         if (u->rx_fuzz) {
             uint64_t v = 0;
             if (u->host->fuzz_input(u->host->host, 1, &v) == 0) return v & 0xff;
+        } else if (u->rx_console) {
+            uint8_t c = 0;
+            if (u->host->console_read(u->host->host, &c) == 0) return c;
         }
         return 0;
     case UART_FR: {
         /* Transmit is instant, so the FIFO is always empty and never full.
-         * Receive has data only when the fuzzer is feeding it. */
+         * Receive is empty unless a source is feeding it. */
         uint32_t fr = FR_TXFE;
-        if (!u->rx_fuzz) fr |= FR_RXFE;
+        if (!u->rx_fuzz && !u->rx_console) fr |= FR_RXFE;
         return fr;
     }
     case UART_IBRD: return u->r.ibrd;

@@ -156,6 +156,7 @@ pub const System = struct {
                 .log_out = opts.log_out,
                 .irq = &self.irq,
                 .input = &self.space.input,
+                .console_in = &self.space.console_in,
                 .irq_lines = p.irqs,
                 .space = &self.space,
                 .clock = &self.clock.src,

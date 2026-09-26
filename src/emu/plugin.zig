@@ -37,6 +37,10 @@ pub const HostApi = extern struct {
     mem_write: *const fn (host: ?*anyopaque, addr: u64, buf: ?*const anyopaque, len: usize) callconv(.c) c_int,
     icount: *const fn (host: ?*anyopaque) callconv(.c) u64,
     schedule: *const fn (host: ?*anyopaque, deadline: u64) callconv(.c) void,
+    /// One byte of console receive data (from --console-in) into *out.
+    /// Returns 0 on success, nonzero when none is available -- which, unlike
+    /// fuzz_input, does not end the run. For a UART whose rx is "console".
+    console_read: *const fn (host: ?*anyopaque, out: *u8) callconv(.c) c_int,
 };
 
 /// Pointers a plugin supplies are optional here, even where the header
@@ -216,6 +220,9 @@ pub const Host = struct {
     /// counter), which is wired up after instances are created -- so a
     /// pointer to the source pointer, read at call time. Null reads as 0.
     clock: ?*const ?*const u64 = null,
+    /// Console receive stream (`--console-in`), for a UART whose rx is
+    /// "console". Non-terminating: EOF is "no data", not the end of the run.
+    console_in: ?*InputStream = null,
     /// For log lines, so a user can tell two UARTs apart.
     instance_name: []const u8 = "",
 };
@@ -262,6 +269,7 @@ pub const Instance = struct {
                 .mem_write = memWrite,
                 .icount = icount,
                 .schedule = schedule,
+                .console_read = consoleRead,
             },
         };
         self.api.host = self;
@@ -372,6 +380,13 @@ pub const Instance = struct {
         self.deadline = if (deadline == 0) null else deadline;
     }
 
+    fn consoleRead(host: ?*anyopaque, out: *u8) callconv(.c) c_int {
+        const self = from(host);
+        const stream = self.host.console_in orelse return 1;
+        out.* = stream.nextByteSoft() orelse return 1;
+        return 0;
+    }
+
     fn consoleWrite(host: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
         const self = from(host);
         const w = self.host.console orelse return;
@@ -472,6 +487,28 @@ test "a UART told to receive from the fuzzer reads the input stream" {
     try testing.expectEqual('A', dev.read(dev.ctx, 0, 4));
     try testing.expectEqual('B', dev.read(dev.ctx, 0, 4));
     try testing.expectEqual(0, dev.read(dev.ctx, 0, 4));
+}
+
+test "a UART told to receive from the console reads --console-in" {
+    var diag = Diagnostic{};
+    var p = try Plugin.load(try examplePath(), &diag);
+    defer p.unload();
+    var sink = IrqSink{};
+    var input = InputStream{};
+    var console = InputStream{};
+    console.reset("Hi");
+    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{
+        .irq = &sink,
+        .input = &input,
+        .console_in = &console,
+    }, "{\"rx\": \"console\"}");
+    defer inst.destroy(testing.allocator);
+    const dev = inst.device();
+    try testing.expectEqual('H', dev.read(dev.ctx, 0, 4));
+    try testing.expectEqual('i', dev.read(dev.ctx, 0, 4));
+    // Running out of console data returns 0 but does NOT latch exhausted.
+    try testing.expectEqual(0, dev.read(dev.ctx, 0, 4));
+    try testing.expect(!console.exhausted);
 }
 
 test "a missing file is an open failure with dlerror's text" {

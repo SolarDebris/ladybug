@@ -106,6 +106,12 @@ typedef struct lb_host_api {
      * the clock forward to it -- so a firmware that sleeps waiting for a
      * timer still makes progress. Pass 0 to cancel. */
     void (*schedule)(void *host, uint64_t deadline);
+
+    /* One byte of console receive data (from --console-in) into *out.
+     * Returns 0 on success, nonzero when none is available -- which, unlike
+     * fuzz_input, does not end the run. For a UART whose rx is "console".
+     * Added in ABI 3; guard with struct_size before calling. */
+    int (*console_read)(void *host, uint8_t *out);
 } lb_host_api;
 
 /* One peripheral model. A plugin may provide several. */
