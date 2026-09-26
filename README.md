@@ -109,10 +109,12 @@ ladybug emu --machine M.json [--plugin P.so]... [--trace] [--max-insns N] [--inp
   they are after it:
   `pc=00000084 r0=00000004 ... r12=00000000 sp=20010000 lr=ffffffff xpsr=01000000`.
   Guest output goes to stdout, so the two separate cleanly.
-- The run ends with a `stop:` line: `halt` (a semihosting exit, or a branch to
-  itself nothing can interrupt), `wfi` (sleeping with nothing to wake it),
-  `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
-  `mem-fault`, `invalid-state`, `lockup`, `reset-request`, `input-exhausted`.
+- The run ends with a `stop:` line. The reasons: `halt` (a semihosting exit,
+  or a branch to itself nothing can interrupt), `wfi` (sleeping with nothing
+  to wake it), `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
+  `mem-fault`, `invalid-state`, `lockup`, `fault-loop` (a fault handler
+  spinning with nothing to preempt it), `reset-request`, `input-exhausted`,
+  and `lifter-error`. The faults among these count as a crash (exit 1).
 - Exit status: **0** a clean stop, **1** a guest fault (what a fuzzer counts
   as a crash), **2** bad usage, **3** ladybug could not set up or run the
   machine -- a bad machine file, a plugin that will not load, firmware that

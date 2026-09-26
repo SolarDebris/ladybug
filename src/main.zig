@@ -37,6 +37,7 @@ const usage =
     \\      --stop-on-fault    stop at the first fault instead of delivering
     \\                         it (faults are logged to stderr either way)
     \\      --mmio-stats       print per-register MMIO access stats at exit
+    \\      --vector-table ADDR  override the machine file's vector table
     \\
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2)                  [default: armv7m]
@@ -387,6 +388,7 @@ fn cmdEmu(
         .semihosting = if (opts.semihosting) true else null,
         .stop_on_fault = opts.stop_on_fault,
         .fault_log = err,
+        .vector_table = opts.vector_table,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});

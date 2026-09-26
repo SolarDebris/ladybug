@@ -36,6 +36,8 @@ pub const Options = struct {
     stop_on_fault: bool = false,
     /// Where per-fault notes go (stderr for `ladybug emu`).
     fault_log: ?*Io.Writer = null,
+    /// Override the machine file's vector table base.
+    vector_table: ?u64 = null,
 };
 
 /// Why setup failed, as one line for the user.
@@ -142,7 +144,7 @@ pub const Session = struct {
         errdefer self.sys.destroy();
 
         self.cpu = armv7m.Cpu.create(gpa, &self.sys.space, .{
-            .vector_table = @truncate(self.desc.vector_table),
+            .vector_table = @truncate(opts.vector_table orelse self.desc.vector_table),
             .num_irq = self.desc.nvic_irqs orelse 64,
             .prio_bits = @intCast(self.desc.nvic_prio_bits orelse 8),
             .console = opts.console,

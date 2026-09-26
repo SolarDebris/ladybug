@@ -206,6 +206,8 @@ pub const EmuOptions = struct {
     stop_on_fault: bool = false,
     /// `--mmio-stats`: record and print per-register MMIO access statistics.
     mmio_stats: bool = false,
+    /// `--vector-table ADDR`: override the machine file's vector table base.
+    vector_table: ?u64 = null,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -245,6 +247,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.stop_on_fault = true;
         } else if (std.mem.eql(u8, a, "--mmio-stats")) {
             opts.mmio_stats = true;
+        } else if (std.mem.eql(u8, a, "--vector-table")) {
+            opts.vector_table = try parseAddr(try next(args, &i, diag));
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
