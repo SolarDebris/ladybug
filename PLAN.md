@@ -319,6 +319,25 @@ addresses), `clz`, per-access endianness, and `call` with operands and a result.
   an access nothing maps comes back as a typed stop, not a crash.
 - Two blocks run in sequence mark the edge between them in the bitmap.
 
+**IR rules the lifters follow** (settled in review, enforced by `verify` where
+it can be):
+
+- Every guest instruction starts with `insn_start pc, extra`. `extra` is the
+  state needed to restart the instruction (ARM's IT state); every mid-block
+  stop hands `(pc, extra)` to the architecture's `restoreState`.
+- A forward branch never jumps over an `insn_start`, or the retired count and
+  the budget go wrong. `verify` rejects it.
+- **Precise exceptions:** an instruction computes into temps and commits to
+  globals only after its last guest access that can fault. A fault then
+  leaves the architectural state exactly as it was before the instruction,
+  apart from memory an earlier store in the same instruction already wrote --
+  which is what the hardware does too (STM is restartable, not atomic).
+- A `temp` dies at a branch or label; a value that must cross one is a
+  `local`. Every temp is written before it is read. Both are checked.
+- Types are checked: an op's operands are of its type, and widths meet only
+  through `extu_i32_i64` / `ext_i32_i64` / `extrl_i64_i32` / `extrh_i64_i32`.
+- A block ends in `br` or `exit_tb`, never a `brcond`.
+
 ### M7 — Address space, machine files and plugins ✅
 
 Built. Every acceptance criterion below has a test that loads the real,
@@ -376,8 +395,17 @@ from its second. `--trace` writes one line per retired instruction to stderr:
 pc=XXXXXXXX r0=XXXXXXXX ... r12=XXXXXXXX sp=XXXXXXXX lr=XXXXXXXX xpsr=XXXXXXXX
 ```
 
-with the registers as they are *after* the instruction at `pc` retires. A run
-ends with one `stop: <reason>` line on stderr. Also `ladybug disas --arch
+with the registers as they are *after* the instruction at `pc` retires. Pinned
+precisely, because a harness diffs against it:
+
+- `pc` is the address of the retired instruction, Thumb bit clear.
+- Every value is lowercase, zero-padded `%08x`.
+- `sp` is the current stack pointer (MSP or PSP, whichever is active).
+- `xpsr` is the full architectural xPSR -- N Z C V Q, the IT/ICI bits
+  (26:25 and 15:10), the T bit (24, always set) and the exception number --
+  i.e. what unicorn reports for `UC_ARM_REG_XPSR`.
+
+A run ends with one `stop: <reason>` line on stderr. Also `ladybug disas --arch
 armv7m`.
 
 **Acceptance**

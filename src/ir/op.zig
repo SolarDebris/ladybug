@@ -130,6 +130,10 @@ pub const MemOp = struct {
     /// lifter sets it on every access, and an MMIO device still sees the
     /// logical value. Ignored by `ld`/`st`, which address ladybug's own state.
     endian: std.builtin.Endian = .little,
+    /// The access must be naturally aligned, or it faults. For LDREX on ARM,
+    /// every access on a Cortex-M0, and MIPS's address-error exceptions.
+    /// Ignored by `ld`/`st`.
+    align_required: bool = false,
 
     pub const Size = enum(u8) {
         b = 1,
@@ -245,6 +249,30 @@ pub const Opcode = enum {
     /// As `extract`, but sign-extended.
     sextract,
 
+    // -- conversion between widths ------------------------------------------
+    /// `dst:i64 = zero-extend(a:i32)`. Printed without a type suffix, as the
+    /// widths are in the name.
+    extu_i32_i64,
+    /// `dst:i64 = sign-extend(a:i32)`.
+    ext_i32_i64,
+    /// `dst:i32 = low half of a:i64`.
+    extrl_i64_i32,
+    /// `dst:i32 = high half of a:i64`.
+    extrh_i64_i32,
+
+    // -- double-width arithmetic ------------------------------------------
+    /// `dst2:dst = (a1:a0) + (b1:b0)`, each operand a pair of halves: args
+    /// are al, ah, bl, bh. How a lifter carries through a 64-bit add on a
+    /// 32-bit guest (ADDS/ADC chains) without inventing flags.
+    add2,
+    /// As `add2`, subtracting.
+    sub2,
+    /// `dst2:dst = a * b`, unsigned, the full double-width product. UMULL,
+    /// and MIPS's MULTU into HI/LO.
+    mulu2,
+    /// Signed `mulu2`.
+    muls2,
+
     // -- extension ----------------------------------------------------------
     ext8s,
     ext8u,
@@ -262,6 +290,10 @@ pub const Opcode = enum {
     /// Count leading zeros within the type's width. A zero input gives the
     /// width, which is what ARM's CLZ and MIPS's CLZ both want.
     clz,
+    /// Count trailing zeros; a zero input gives the width.
+    ctz,
+    /// Population count.
+    ctpop,
 
     // -- conditions ---------------------------------------------------------
     /// `dst = (a cond b) ? 1 : 0`
@@ -328,6 +360,8 @@ pub const Opcode = enum {
     pub fn isTyped(self: Opcode) bool {
         return switch (self) {
             .set_label, .br, .exit_tb, .insn_start, .call => false,
+            // The widths are part of the name.
+            .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => false,
             else => true,
         };
     }
@@ -348,6 +382,10 @@ pub const Shape = struct {
     /// `dst` may or may not be set, and `args` holds anywhere from zero to
     /// `args` operands, packed. Only `call` is shaped like this.
     variadic: bool = false,
+    /// Writes `dst2` as well as `dst`: the high half of a double-width result.
+    dst2: bool = false,
+    /// Carries `extra`: `insn_start`'s per-instruction state words.
+    extra: bool = false,
 };
 
 pub fn shapeOf(op: Opcode) Shape {
@@ -363,8 +401,11 @@ pub fn shapeOf(op: Opcode) Shape {
         .extract, .sextract => .{ .dst = true, .args = 1, .field = true },
 
         .ext8s, .ext8u, .ext16s, .ext16u, .ext32s, .ext32u => .{ .dst = true, .args = 1 },
+        .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => .{ .dst = true, .args = 1 },
+        .add2, .sub2 => .{ .dst = true, .dst2 = true, .args = 4 },
+        .mulu2, .muls2 => .{ .dst = true, .dst2 = true, .args = 2 },
         .bswap16, .bswap32, .bswap64 => .{ .dst = true, .args = 1 },
-        .clz => .{ .dst = true, .args = 1 },
+        .clz, .ctz, .ctpop => .{ .dst = true, .args = 1 },
 
         .setcond => .{ .dst = true, .args = 2, .cond = true },
         .movcond => .{ .dst = true, .args = 4, .cond = true },
@@ -372,7 +413,7 @@ pub fn shapeOf(op: Opcode) Shape {
         .set_label, .br => .{ .label = true },
         .brcond => .{ .args = 2, .cond = true, .label = true },
         .exit_tb => .{ .imm = true },
-        .insn_start => .{ .imm = true },
+        .insn_start => .{ .imm = true, .extra = true },
 
         .ld => .{ .dst = true, .mem = true, .imm = true },
         .st => .{ .args = 1, .mem = true, .imm = true },
@@ -394,6 +435,26 @@ pub const ValidationError = error{
     BadArgCount,
     /// A label on an op that does not branch, or none on one that does.
     BadLabel,
+    /// A bitfield of zero length, or one reaching past the type's width.
+    BadField,
+    /// An op that does not exist at this width: `ext32s_i32`, `bswap64_i32`.
+    BadType,
+    /// A memory access wider than the value it moves: `guest_ld64` into an
+    /// i32.
+    BadMemOp,
+};
+
+/// Flags a `call` carries about what the helper may do. The interpreter
+/// ignores them; they are for an optimiser, which must otherwise assume the
+/// worst.
+pub const CallFlags = packed struct {
+    /// No side effects at all: the result depends only on the arguments, and
+    /// an unused call can be deleted.
+    pure: bool = false,
+    /// Reads guest CPU state directly, so globals must be in memory first.
+    reads_globals: bool = true,
+    /// Writes guest CPU state directly, so cached globals are stale after.
+    writes_globals: bool = true,
 };
 
 /// One IR instruction.
@@ -405,6 +466,8 @@ pub const Inst = struct {
     op: Opcode,
     ty: Type = .i64,
     dst: TempRef = .none,
+    /// The high half of a double-width result (`add2`, `mulu2`...).
+    dst2: TempRef = .none,
     args: [MAX_ARGS]TempRef = @splat(.none),
     cond: Cond = .always,
     label: LabelRef = .none,
@@ -412,8 +475,15 @@ pub const Inst = struct {
     field: Field = .{},
     /// A constant whose meaning depends on the opcode: the value for `movi`,
     /// the CPU-state offset for `ld`/`st`, the return value for `exit_tb`, the
-    /// helper index for `call`.
+    /// helper index for `call`, the guest address for `insn_start`.
     imm: u64 = 0,
+    /// `insn_start` only: architecture state that is fixed for the
+    /// instruction and needed to restart it -- ARM's IT-block state, a MIPS
+    /// delay-slot flag. Handed back with every mid-block stop so the
+    /// architecture can put it back, as TCG's `insn_start` extra words are.
+    extra: u64 = 0,
+    /// `call` only.
+    flags: CallFlags = .{},
 
     /// How many source operands are actually set.
     pub fn argCount(self: Inst) usize {
@@ -430,6 +500,8 @@ pub const Inst = struct {
 
         if (shape.label != !self.label.isNone()) return ValidationError.BadLabel;
 
+        if (shape.dst2 != !self.dst2.isNone()) return ValidationError.BadDestination;
+
         if (shape.variadic) {
             // Any number up to the limit, but still packed: a hole means a
             // builder filled in the wrong slot.
@@ -443,6 +515,16 @@ pub const Inst = struct {
         }
 
         if (shape.dst != !self.dst.isNone()) return ValidationError.BadDestination;
+
+        if (shape.field) {
+            const f = self.field;
+            if (f.len == 0 or @as(u16, f.pos) + f.len > self.ty.bits()) return ValidationError.BadField;
+        }
+        switch (self.op) {
+            .ext32s, .ext32u, .bswap64 => if (self.ty == .i32) return ValidationError.BadType,
+            .ld, .st, .guest_ld, .guest_st => if (self.mem.size.bytes() * 8 > self.ty.bits()) return ValidationError.BadMemOp,
+            else => {},
+        }
 
         // Operands must be packed into the low slots, so a hole means a
         // builder filled in the wrong one.
@@ -462,9 +544,14 @@ pub const Inst = struct {
 
     /// Does removing this instruction change anything observable? Used by dead
     /// code elimination, which must never drop a store or a guest access.
+    ///
+    /// Note what this does *not* say: an arithmetic op writing a global is
+    /// "side-effect free" here, but the global outlives the block, so a
+    /// dead-code pass must treat every global destination as live.
     pub fn hasSideEffects(self: Inst) bool {
         return switch (self.op) {
-            .st, .guest_st, .guest_ld, .call, .br, .brcond, .exit_tb, .set_label, .insn_start => true,
+            .st, .guest_st, .guest_ld, .br, .brcond, .exit_tb, .set_label, .insn_start => true,
+            .call => !self.flags.pure,
             else => false,
         };
     }
@@ -668,4 +755,41 @@ test "insn_start carries only an address and is never dead code" {
 
 test "clz is a unary op" {
     try (Inst{ .op = .clz, .ty = .i32, .dst = TempRef.from(0), .args = .{ TempRef.from(1), .none, .none, .none } }).validate();
+}
+
+test "the validator catches bitfields that do not fit the type" {
+    const ok = Inst{ .op = .extract, .ty = .i32, .dst = TempRef.from(0), .args = .{ TempRef.from(1), .none, .none, .none }, .field = .{ .pos = 24, .len = 8 } };
+    try ok.validate();
+    var bad = ok;
+    bad.field = .{ .pos = 25, .len = 8 };
+    try testing.expectError(ValidationError.BadField, bad.validate());
+    bad.field = .{ .pos = 0, .len = 0 };
+    try testing.expectError(ValidationError.BadField, bad.validate());
+    bad.field = .{ .pos = 200, .len = 8 };
+    bad.ty = .i64;
+    try testing.expectError(ValidationError.BadField, bad.validate());
+}
+
+test "the validator catches ops that do not exist at a width" {
+    const u = Inst{ .op = .ext32s, .ty = .i32, .dst = TempRef.from(0), .args = .{ TempRef.from(1), .none, .none, .none } };
+    try testing.expectError(ValidationError.BadType, u.validate());
+    const q = Inst{ .op = .guest_ld, .ty = .i32, .dst = TempRef.from(0), .args = .{ TempRef.from(1), .none, .none, .none }, .mem = .{ .size = .q } };
+    try testing.expectError(ValidationError.BadMemOp, q.validate());
+}
+
+test "double-width ops need both destinations" {
+    const m = Inst{ .op = .mulu2, .ty = .i32, .dst = TempRef.from(0), .dst2 = TempRef.from(1), .args = .{ TempRef.from(2), TempRef.from(3), .none, .none } };
+    try m.validate();
+    var no_hi = m;
+    no_hi.dst2 = .none;
+    try testing.expectError(ValidationError.BadDestination, no_hi.validate());
+    var stray = Inst{ .op = .add, .dst = TempRef.from(0), .dst2 = TempRef.from(1), .args = .{ TempRef.from(2), TempRef.from(3), .none, .none } };
+    try testing.expectError(ValidationError.BadDestination, stray.validate());
+    stray.dst2 = .none;
+    try stray.validate();
+}
+
+test "a pure call may be dropped, an impure one may not" {
+    try testing.expect((Inst{ .op = .call }).hasSideEffects());
+    try testing.expect(!(Inst{ .op = .call, .flags = .{ .pure = true } }).hasSideEffects());
 }

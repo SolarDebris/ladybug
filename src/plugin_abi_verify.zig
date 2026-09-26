@@ -4,7 +4,7 @@
 //! the Zig side agrees with it rather than trusting a transcription.
 
 const std = @import("std");
-const plugin = @import("plugin.zig");
+const plugin = @import("emu/plugin.zig");
 const c = @cImport(@cInclude("ladybug_plugin.h"));
 
 fn expectSameLayout(comptime Zig: type, comptime C: type) !void {

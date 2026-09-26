@@ -5,13 +5,16 @@
 //!
 //!     fn stateBytes(self: *Arch) []u8        the CPU state IR globals address
 //!     fn pc(self: *Arch) u64
-//!     fn setPc(self: *Arch, pc: u64) void
+//!     fn restoreState(self: *Arch, pc: u64, extra: u64) void
+//!                                             put the CPU back at the start of
+//!                                             an instruction after a mid-block
+//!                                             stop, from its insn_start
 //!     fn mode(self: *Arch) u32               anything that changes decoding
 //!     fn translate(self: *Arch, space: *AddressSpace, pc: u64, mode: u32,
 //!                  max_insns: u32, out: *ir.Block) TranslateError!void
 //!     fn helpers(self: *Arch) []const interp.Helper
 //!     fn takeStop(self: *Arch) ?Stop          why a helper stopped the guest
-//!     fn beforeBlock(self: *Arch, space: *AddressSpace) ?Stop
+//!     fn beforeBlock(self: *Arch, space: *AddressSpace, retired: u64) ?Stop
 //!                                             interrupts, timers, sleep
 //!     fn writeTrace(self: *Arch, w: *Io.Writer, pc: u64) !void
 //!
@@ -53,6 +56,12 @@ pub const Stop = union(enum) {
     halt: u64,
     /// A breakpoint instruction.
     bkpt: struct { pc: u64, imm: u32 },
+    /// A branch to an address the CPU cannot execute from: on ARMv7-M, an
+    /// interworking branch to an even address, which would leave Thumb state.
+    invalid_state: struct { pc: u64, target: u64 },
+    /// The guest asked the system to reset (AIRCR.SYSRESETREQ). Reported
+    /// rather than performed, so a run ends where the firmware thinks it has.
+    reset_request: u64,
     /// The CPU cannot continue: a fault while handling a fault.
     lockup: u64,
     /// The fuzz input ran out. The normal end of a fuzz run.
@@ -62,8 +71,8 @@ pub const Stop = union(enum) {
     /// ladybug, rather than finishing or being stopped on purpose?
     pub fn isFault(self: Stop) bool {
         return switch (self) {
-            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup => true,
-            .max_insns, .wfi, .halt, .bkpt, .input_exhausted => false,
+            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state => true,
+            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request => false,
         };
     }
 
@@ -79,6 +88,8 @@ pub const Stop = union(enum) {
             .wfi => |pc| try w.print("wfi at pc=0x{x:0>8}", .{pc}),
             .halt => |pc| try w.print("halt at pc=0x{x:0>8}", .{pc}),
             .bkpt => |b| try w.print("bkpt 0x{x:0>2} at pc=0x{x:0>8}", .{ b.imm, b.pc }),
+            .invalid_state => |v| try w.print("invalid-state branch to 0x{x:0>8} at pc=0x{x:0>8}", .{ v.target, v.pc }),
+            .reset_request => |pc| try w.print("reset-request at pc=0x{x:0>8}", .{pc}),
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
             .input_exhausted => try w.writeAll("input-exhausted"),
         }
@@ -91,6 +102,7 @@ fn faultName(e: AccessError) []const u8 {
         error.ReadOnly => "read-only",
         error.InputExhausted => "input-exhausted",
         error.Straddle => "straddles regions",
+        error.Unaligned => "unaligned",
     };
 }
 
@@ -134,7 +146,7 @@ pub fn Engine(comptime Arch: type) type {
                 .gpa = gpa,
                 .arch = arch,
                 .space = space,
-                .env = .{ .state = arch.stateBytes(), .space = space, .helper_ctx = arch },
+                .env = .{ .state = arch.stateBytes(), .memory = space.memory(), .helper_ctx = arch },
             };
         }
 
@@ -198,7 +210,10 @@ pub fn Engine(comptime Arch: type) type {
             defer if (self.trace_out) |w| w.flush() catch {};
 
             while (true) {
-                if (self.arch.beforeBlock(self.space)) |stop| return stop;
+                // A plugin that read past the end of the fuzz input could not
+                // report it through the C ABI; the latch catches it here.
+                if (self.space.input.exhausted) return .input_exhausted;
+                if (self.arch.beforeBlock(self.space, self.env.retired)) |stop| return stop;
                 if (self.env.budget) |left| if (left == 0) return .max_insns;
 
                 if (self.space.code_written) self.flush();
@@ -213,19 +228,28 @@ pub fn Engine(comptime Arch: type) type {
                 if (self.on_block) |h| h.func(h.ctx, pc);
                 self.stats.blocks_run += 1;
 
+                // Every mid-block stop puts the CPU back at the start of the
+                // instruction it stopped in, with that instruction's
+                // `insn_start` state -- so a run resumed from here, or a
+                // snapshot taken here, restarts it correctly.
                 switch (try interp.run(block, &self.env, self.scratch.items)) {
                     .exit_tb => {},
                     .budget => |at| {
-                        self.arch.setPc(at);
+                        self.arch.restoreState(at.pc, at.extra);
                         return .max_insns;
                     },
                     .helper_stop => |at| {
-                        return self.arch.takeStop() orelse .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+                        // The helper knows why; the engine knows where. A
+                        // helper that stopped without saying why is a bug in
+                        // it, reported rather than hidden.
+                        const why = self.arch.takeStop();
+                        self.arch.restoreState(at.pc, at.extra);
+                        return why orelse .{ .undefined_instruction = .{ .pc = at.pc, .insn = 0 } };
                     },
                     .mem_fault => |f| {
-                        self.arch.setPc(f.pc);
+                        self.arch.restoreState(f.at.pc, f.at.extra);
                         if (f.err == error.InputExhausted) return .input_exhausted;
-                        return .{ .mem_fault = .{ .pc = f.pc, .addr = f.addr, .kind = f.kind, .err = f.err } };
+                        return .{ .mem_fault = .{ .pc = f.at.pc, .addr = f.addr, .kind = f.kind, .err = f.err } };
                     },
                 }
             }
@@ -254,7 +278,8 @@ const Toy = struct {
     pub fn pc(self: *Toy) u64 {
         return self.state.pc;
     }
-    pub fn setPc(self: *Toy, v: u64) void {
+    pub fn restoreState(self: *Toy, v: u64, extra: u64) void {
+        _ = extra;
         self.state.pc = @intCast(v);
     }
     pub fn mode(self: *Toy) u32 {
@@ -276,9 +301,10 @@ const Toy = struct {
         self.stopped_at = null;
         return .{ .halt = at };
     }
-    pub fn beforeBlock(self: *Toy, space: *AddressSpace) ?Stop {
+    pub fn beforeBlock(self: *Toy, space: *AddressSpace, retired: u64) ?Stop {
         _ = self;
         _ = space;
+        _ = retired;
         return null;
     }
     pub fn writeTrace(self: *Toy, w: *std.Io.Writer, at: u64) !void {
@@ -298,7 +324,7 @@ const Toy = struct {
             };
             const opc: u8 = @truncate(word >> 8);
             const arg: u8 = @truncate(word);
-            try b.insnStart(at);
+            try b.insnStart(at, 0);
             at += 2;
             switch (opc) {
                 1 => try b.binop(.add, .i32, r0, r0, try b.constant(.i32, arg)),
@@ -308,9 +334,9 @@ const Toy = struct {
                     b.pc_end = at;
                     return;
                 },
-                3 => try b.callHelper(0, null, &.{try b.constant(.i32, at - 2)}),
+                3 => try b.callHelper(0, .i32, null, &.{try b.constant(.i32, at - 2)}, .{}),
                 4 => try b.guestStore(.i32, try b.constant(.i32, 0x100 + @as(u64, arg)), r0, .{ .size = .l }),
-                else => try b.callHelper(0, null, &.{try b.constant(.i32, at - 2)}),
+                else => try b.callHelper(0, .i32, null, &.{try b.constant(.i32, at - 2)}, .{}),
             }
         }
         try b.movi(.i32, pcg, at);

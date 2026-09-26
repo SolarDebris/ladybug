@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
     // Cross-check the hand-written plugin ABI against the public header. Unlike
     // the KVM check this needs nothing from the system, so it always runs.
     const plugin_verify_mod = b.createModule(.{
-        .root_source_file = b.path("src/emu/plugin_abi_verify.zig"),
+        .root_source_file = b.path("src/plugin_abi_verify.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

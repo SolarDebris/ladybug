@@ -58,6 +58,27 @@ fn writeEndian(w: *std.Io.Writer, mem: MemOp) !void {
 pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
     const shape = op.shapeOf(inst.op);
 
+    // A call reads like one: `call_i32 t0=$0x5(t1,t2)`, or `call $0x5()`
+    // with no result. Listing the result among the arguments, as a plain
+    // operand list would, makes it impossible to tell which is which.
+    if (inst.op == .call) {
+        try w.writeAll("call");
+        if (!inst.dst.isNone()) {
+            try w.writeAll(inst.ty.suffix());
+            try w.writeByte(' ');
+            try writeTemp(w, b, inst.dst);
+            try w.writeByte('=');
+        } else try w.writeByte(' ');
+        try w.print("$0x{x}(", .{inst.imm});
+        for (inst.args[0..inst.argCount()], 0..) |a, i| {
+            if (i != 0) try w.writeByte(',');
+            try writeTemp(w, b, a);
+        }
+        try w.writeByte(')');
+        if (inst.flags.pure) try w.writeAll(" pure");
+        return;
+    }
+
     // Mnemonic, with the memory width folded in and the type suffix appended.
     switch (inst.op) {
         .ld => try writeMemMnemonic(w, "ld", inst.mem, true),
@@ -88,6 +109,10 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
         try writeTemp(w, b, inst.dst);
         wrote_operand = true;
     }
+    if (shape.dst2) {
+        try sep(w, &first);
+        try writeTemp(w, b, inst.dst2);
+    }
     const nargs = if (shape.variadic) inst.argCount() else shape.args;
     for (inst.args[0..nargs]) |a| {
         try sep(w, &first);
@@ -105,6 +130,7 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
         try sep(w, &first);
         try w.print("$0x{x}", .{inst.imm});
     }
+    if (shape.extra) try w.print(",$0x{x}", .{inst.extra});
 
     if (shape.field) {
         try sep(w, &first);
@@ -199,8 +225,9 @@ test "arithmetic prints as three-address code" {
     try b.binop(.add, .i64, t0, rax, one);
     try testing.expectEqualStrings("add_i64 t1,rax,$0x1", try instText(&buf, b, b.insts.items[0]));
 
-    try b.unop(.neg, .i32, t0, t0);
-    try testing.expectEqualStrings("neg_i32 t1,t1", try instText(&buf, b, b.insts.items[1]));
+    const t32 = try b.newTemp(.i32);
+    try b.unop(.neg, .i32, t32, t32);
+    try testing.expectEqualStrings("neg_i32 t3,t3", try instText(&buf, b, b.insts.items[1]));
 }
 
 test "bitwise ops print with their usual names" {
@@ -303,7 +330,7 @@ test "control flow prints without a type suffix" {
     try testing.expectEqualStrings("exit_tb $0x7", try instText(&buf, b, b.insts.items[1]));
 
     try b.call(3);
-    try testing.expectEqualStrings("call $0x3", try instText(&buf, b, b.insts.items[2]));
+    try testing.expectEqualStrings("call $0x3()", try instText(&buf, b, b.insts.items[2]));
 }
 
 test "a whole block reads like TCG output" {
@@ -333,7 +360,7 @@ test "a whole block reads like TCG output" {
 test "labels sit flush left so blocks stand out" {
     var b = Block.init(testing.allocator);
     defer b.deinit();
-    const t0 = try b.newTemp(.i64);
+    const t0 = try b.newLocal(.i64);
     const zero = try b.constant(.i64, 0);
     const loop = try b.newLabel();
 
@@ -348,10 +375,10 @@ test "labels sit flush left so blocks stand out" {
     const text = try blockText(&buf, b);
     try testing.expectEqualStrings(
         \\---- block 0000000000000000..0000000000000000  (5 insts, 3 temps)
-        \\ movi_i64 t0,$0x3
+        \\ movi_i64 loc0,$0x3
         \\$L0:
-        \\ sub_i64 t0,t0,$0x1
-        \\ brcond_i64 t0,$0x0,ne,$L0
+        \\ sub_i64 loc0,loc0,$0x1
+        \\ brcond_i64 loc0,$0x0,ne,$L0
         \\ exit_tb $0x0
         \\
     , text);
@@ -377,16 +404,29 @@ test "a helper call prints the operands it has" {
     const t1 = try b.newTemp(.i32);
     var buf: [128]u8 = undefined;
 
-    try b.callHelper(5, t0, &.{t1});
-    try testing.expectEqualStrings("call t0,t1,$0x5", try instText(&buf, b, b.insts.items[0]));
-    try b.callHelper(6, null, &.{ t0, t1 });
-    try testing.expectEqualStrings("call t0,t1,$0x6", try instText(&buf, b, b.insts.items[1]));
+    try b.callHelper(5, .i32, t0, &.{t1}, .{});
+    try testing.expectEqualStrings("call_i32 t0=$0x5(t1)", try instText(&buf, b, b.insts.items[0]));
+    try b.callHelper(6, .i32, null, &.{ t0, t1 }, .{ .pure = true });
+    try testing.expectEqualStrings("call $0x6(t0,t1) pure", try instText(&buf, b, b.insts.items[1]));
 }
 
-test "insn_start prints the guest address" {
+test "insn_start prints the guest address and its extra word" {
     var b = Block.init(testing.allocator);
     defer b.deinit();
     var buf: [64]u8 = undefined;
-    try b.insnStart(0x800_0100);
-    try testing.expectEqualStrings("insn_start $0x8000100", try instText(&buf, b, b.insts.items[0]));
+    try b.insnStart(0x800_0100, 0x18);
+    try testing.expectEqualStrings("insn_start $0x8000100,$0x18", try instText(&buf, b, b.insts.items[0]));
+}
+
+test "double-width and conversion ops print TCG's way" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const lo = try b.newTemp(.i32);
+    const hi = try b.newTemp(.i32);
+    const w = try b.newTemp(.i64);
+    var buf: [96]u8 = undefined;
+    try b.op2(.mulu2, .i32, lo, hi, &.{ lo, hi });
+    try testing.expectEqualStrings("mulu2_i32 t0,t1,t0,t1", try instText(&buf, b, b.insts.items[0]));
+    try b.unop(.extu_i32_i64, .i64, w, lo);
+    try testing.expectEqualStrings("extu_i32_i64 t2,t0", try instText(&buf, b, b.insts.items[1]));
 }

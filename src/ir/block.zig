@@ -16,7 +16,8 @@ const MemOp = op.MemOp;
 const TempRef = op.TempRef;
 const LabelRef = op.LabelRef;
 
-/// How long a temporary lives, following TCG's distinction.
+/// How long a temporary lives, following TCG's distinction. `verify`
+/// enforces it, so an optimiser may rely on it.
 pub const TempKind = enum {
     /// Bound to a field of the guest CPU state. Outlives the block: a write
     /// to one is a write to the machine.
@@ -24,7 +25,8 @@ pub const TempKind = enum {
     /// Lives for the whole block, across branches. For a value the lifter has
     /// to carry past a label.
     local,
-    /// Dies at the next branch or label. The common case.
+    /// Dies at the next branch or label: reading one there without writing
+    /// it again first is an error. The common case.
     temp,
     /// An immediate. Read-only, and interned so that the same value is the
     /// same temporary.
@@ -56,6 +58,10 @@ pub const Error = error{
     LabelAlreadyPlaced,
     /// A write to a constant, which has no storage.
     ConstantIsReadOnly,
+    /// An operand refers to a temporary or label the block does not have.
+    TempOutOfRange,
+    /// An operand's type is not the one the op works at.
+    TypeMismatch,
 } || op.ValidationError || Allocator.Error;
 
 pub const VerifyError = error{
@@ -63,10 +69,21 @@ pub const VerifyError = error{
     LabelNeverPlaced,
     /// An operand refers to a temporary the block does not have.
     TempOutOfRange,
-    /// The block runs off the end instead of branching or exiting.
+    /// The block does not end in `br` or `exit_tb`. A trailing `brcond`
+    /// counts as running off the end: its not-taken path has nowhere to go.
     MissingTerminator,
     /// The block has no instructions at all.
     EmptyBlock,
+    /// A write to a constant.
+    ConstantIsReadOnly,
+    /// An operand's type is not the one the op works at.
+    TypeMismatch,
+    /// A temp read before anything wrote it -- or, for a `temp` (not a
+    /// `local`), read after a branch or label that ended its life.
+    UseBeforeDef,
+    /// A forward branch jumps over an `insn_start`, which would make the
+    /// retired-instruction count and the budget wrong.
+    BranchSkipsInsnStart,
 } || op.ValidationError;
 
 pub const Block = struct {
@@ -132,6 +149,46 @@ pub const Block = struct {
         return self.temps.items[ref.index()];
     }
 
+    fn inRange(self: *const Block, ref: TempRef) bool {
+        return ref.isNone() or ref.index() < self.temps.items.len;
+    }
+
+    /// Check an instruction's operands against the temp table: in range,
+    /// not writing a constant, and of the types the op works at.
+    fn checkOperands(self: *const Block, inst: Inst) (error{ TempOutOfRange, ConstantIsReadOnly, TypeMismatch })!void {
+        if (!self.inRange(inst.dst) or !self.inRange(inst.dst2)) return error.TempOutOfRange;
+        for (inst.args) |a| if (!self.inRange(a)) return error.TempOutOfRange;
+        for ([_]TempRef{ inst.dst, inst.dst2 }) |d| {
+            if (!d.isNone() and self.temps.items[d.index()].isConst()) return error.ConstantIsReadOnly;
+        }
+
+        const ty = inst.ty;
+        const T = struct {
+            fn is(b: *const Block, ref: TempRef, want: Type) bool {
+                return ref.isNone() or b.temps.items[ref.index()].ty == want;
+            }
+        };
+        switch (inst.op) {
+            .set_label, .br, .exit_tb, .insn_start => {},
+            .extu_i32_i64, .ext_i32_i64 => {
+                if (!T.is(self, inst.dst, .i64) or !T.is(self, inst.args[0], .i32)) return error.TypeMismatch;
+            },
+            .extrl_i64_i32, .extrh_i64_i32 => {
+                if (!T.is(self, inst.dst, .i32) or !T.is(self, inst.args[0], .i64)) return error.TypeMismatch;
+            },
+            // The address may be either width -- it is the address space's,
+            // not the value's -- but the value must match the op.
+            .guest_ld => if (!T.is(self, inst.dst, ty)) return error.TypeMismatch,
+            .guest_st => if (!T.is(self, inst.args[1], ty)) return error.TypeMismatch,
+            // Helper arguments are the helper's business.
+            .call => if (!T.is(self, inst.dst, ty)) return error.TypeMismatch,
+            else => {
+                if (!T.is(self, inst.dst, ty) or !T.is(self, inst.dst2, ty)) return error.TypeMismatch;
+                for (inst.args) |a| if (!T.is(self, a, ty)) return error.TypeMismatch;
+            },
+        }
+    }
+
     // -- labels -------------------------------------------------------------
 
     pub fn newLabel(self: *Block) !LabelRef {
@@ -141,20 +198,24 @@ pub const Block = struct {
 
     /// Place a label here.
     pub fn setLabel(self: *Block, label: LabelRef) !void {
+        if (label.isNone() or label.index() >= self.labels.items.len) return Error.TempOutOfRange;
         const l = &self.labels.items[label.index()];
         if (l.at != null) return Error.LabelAlreadyPlaced;
-        l.at = self.insts.items.len;
+        const at = self.insts.items.len;
+        // Emit first: if the append fails, the label must not be left marked
+        // as placed at an instruction that does not exist.
         try self.emit(.{ .op = .set_label, .label = label });
+        l.at = at;
     }
 
     // -- emitting -----------------------------------------------------------
 
-    /// Append an instruction, checking it against its opcode's shape first.
-    pub fn emit(self: *Block, inst: Inst) !void {
+    /// Append an instruction, checking it against its opcode's shape and the
+    /// types of its operands first.
+    pub fn emit(self: *Block, inst: Inst) Error!void {
         try inst.validate();
-        if (!inst.dst.isNone() and self.temp(inst.dst).isConst()) {
-            return Error.ConstantIsReadOnly;
-        }
+        try self.checkOperands(inst);
+        if (!inst.label.isNone() and inst.label.index() >= self.labels.items.len) return Error.TempOutOfRange;
         try self.insts.append(self.gpa, inst);
     }
 
@@ -284,22 +345,35 @@ pub const Block = struct {
     }
 
     /// `dst = helper(args...)`, or just `helper(args...)` with no result.
-    pub fn callHelper(self: *Block, helper: u64, dst: ?TempRef, args: []const TempRef) !void {
-        var inst = Inst{ .op = .call, .imm = helper, .dst = dst orelse .none };
+    /// The result, if any, is of type `ty`.
+    pub fn callHelper(self: *Block, helper: u64, ty: Type, dst: ?TempRef, args: []const TempRef, flags: op.CallFlags) !void {
+        var inst = Inst{ .op = .call, .ty = ty, .imm = helper, .dst = dst orelse .none, .flags = flags };
         if (args.len > op.MAX_ARGS) return op.ValidationError.BadArgCount;
         for (args, 0..) |a, i| inst.args[i] = a;
         try self.emit(inst);
     }
 
-    /// Mark the start of the guest instruction at `pc`.
-    pub fn insnStart(self: *Block, pc: u64) !void {
-        try self.emit(.{ .op = .insn_start, .imm = pc });
+    /// Mark the start of the guest instruction at `pc`. `extra` is the state
+    /// the architecture needs to restart it (see `Inst.extra`).
+    pub fn insnStart(self: *Block, pc: u64, extra: u64) !void {
+        try self.emit(.{ .op = .insn_start, .imm = pc, .extra = extra });
+    }
+
+    /// A double-width result: `hi:lo = op(args)`, for `add2`, `sub2`,
+    /// `mulu2` and `muls2`.
+    pub fn op2(self: *Block, o: op.Opcode, ty: Type, lo: TempRef, hi: TempRef, args: []const TempRef) !void {
+        var inst = Inst{ .op = o, .ty = ty, .dst = lo, .dst2 = hi };
+        if (args.len > op.MAX_ARGS) return op.ValidationError.BadArgCount;
+        for (args, 0..) |a, i| inst.args[i] = a;
+        try self.emit(inst);
     }
 
     // -- checking -----------------------------------------------------------
 
-    /// Where a label resolves to, or null if it was never placed.
+    /// Where a label resolves to, or null if it was never placed (or does
+    /// not exist).
     pub fn labelTarget(self: Block, label: LabelRef) ?usize {
+        if (label.isNone() or label.index() >= self.labels.items.len) return null;
         return self.labels.items[label.index()].at;
     }
 
@@ -309,25 +383,75 @@ pub const Block = struct {
     /// A lifter bug usually shows up here rather than as a wrong answer, which
     /// is the point of having it.
     pub fn verify(self: Block) VerifyError!void {
-        if (self.insts.items.len == 0) return VerifyError.EmptyBlock;
+        const insts = self.insts.items;
+        if (insts.len == 0) return VerifyError.EmptyBlock;
 
-        for (self.insts.items) |inst| {
+        for (insts) |inst| {
             try inst.validate();
-            if (!inst.dst.isNone() and inst.dst.index() >= self.temps.items.len) {
-                return VerifyError.TempOutOfRange;
-            }
-            for (inst.args) |a| {
-                if (!a.isNone() and a.index() >= self.temps.items.len) {
-                    return VerifyError.TempOutOfRange;
-                }
-            }
+            self.checkOperands(inst) catch |e| return switch (e) {
+                error.TempOutOfRange => VerifyError.TempOutOfRange,
+                error.ConstantIsReadOnly => VerifyError.ConstantIsReadOnly,
+                error.TypeMismatch => VerifyError.TypeMismatch,
+            };
             if (!inst.label.isNone() and self.labelTarget(inst.label) == null) {
                 return VerifyError.LabelNeverPlaced;
             }
         }
 
-        if (!self.insts.items[self.insts.items.len - 1].isTerminator()) {
-            return VerifyError.MissingTerminator;
+        switch (insts[insts.len - 1].op) {
+            .br, .exit_tb => {},
+            else => return VerifyError.MissingTerminator,
+        }
+
+        // A forward branch must not jump over an `insn_start`: the
+        // interpreter counts instructions as it passes them, so skipping one
+        // would retire fewer than ran and let a budget overshoot.
+        for (insts, 0..) |inst, i| {
+            if (inst.label.isNone() or inst.op == .set_label) continue;
+            const to = self.labelTarget(inst.label).?;
+            if (to <= i) continue;
+            for (insts[i + 1 .. to]) |between| {
+                if (between.op == .insn_start) return VerifyError.BranchSkipsInsnStart;
+            }
+        }
+
+        try self.checkLifetimes();
+    }
+
+    /// Every temp is written before it is read, in instruction order; and a
+    /// `temp` (as opposed to a `local`) is written again after any branch or
+    /// label before it is read. Checked in linear order, which is stricter
+    /// than dominance but is what a lifter produces anyway.
+    fn checkLifetimes(self: Block) VerifyError!void {
+        const n = self.temps.items.len;
+        // Generation per temp: the basic-block number it was last written in,
+        // or maxInt for never. Locals only need "ever written".
+        // A fixed buffer keeps `verify` allocation-free. A lifted block of 64
+        // instructions uses well under this; a larger one goes unchecked
+        // here rather than failing.
+        var gen_buf: [4096]u32 = undefined;
+        if (n > gen_buf.len) return;
+        const gens = gen_buf[0..n];
+        @memset(gens, std.math.maxInt(u32));
+
+        var bb: u32 = 0;
+        for (self.insts.items) |inst| {
+            for (inst.args) |a| {
+                if (a.isNone()) continue;
+                const t = self.temps.items[a.index()];
+                switch (t.kind) {
+                    .global, .constant => {},
+                    .local => if (gens[a.index()] == std.math.maxInt(u32)) return VerifyError.UseBeforeDef,
+                    .temp => if (gens[a.index()] != bb) return VerifyError.UseBeforeDef,
+                }
+            }
+            for ([_]TempRef{ inst.dst, inst.dst2 }) |d| {
+                if (!d.isNone()) gens[d.index()] = bb;
+            }
+            switch (inst.op) {
+                .set_label, .br, .brcond => bb += 1,
+                else => {},
+            }
         }
     }
 };
@@ -493,15 +617,17 @@ test "the builder covers the operand shapes the lifter will need" {
     try b.movcond(.i64, .ne, t0, t0, one, t1, one);
     try b.loadState(.i64, t0, 0, .{ .size = .q });
     try b.storeState(.i64, t0, 8, .{ .size = .q });
+    try b.movi(.i64, addr, 0x1000);
     try b.guestLoad(.i64, t0, addr, .{ .size = .l, .signed = true });
     try b.guestStore(.i64, addr, t0, .{ .size = .w });
     try b.call(7);
     try b.setLabel(loop);
+    try b.movi(.i64, t0, 3);
     try b.brcond(.i64, .ltu, t0, one, loop);
     try b.exitTb(0);
 
     try b.verify();
-    try testing.expectEqual(15, b.insts.items.len);
+    try testing.expectEqual(17, b.insts.items.len);
 }
 
 test "a block records the guest range it came from" {
@@ -512,4 +638,76 @@ test "a block records the guest range it came from" {
     try b.exitTb(0);
     try b.verify();
     try testing.expectEqual(8, b.pc_end - b.pc);
+}
+
+test "a block ending in a conditional branch runs off the end" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t = try b.newTemp(.i32);
+    const l = try b.newLabel();
+    try b.setLabel(l);
+    try b.movi(.i32, t, 1);
+    try b.brcond(.i32, .ne, t, try b.constant(.i32, 0), l);
+    try testing.expectError(VerifyError.MissingTerminator, b.verify());
+}
+
+test "operand types must match the op" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const a = try b.newTemp(.i32);
+    const w = try b.newTemp(.i64);
+    try b.movi(.i32, a, 1);
+    try testing.expectError(Error.TypeMismatch, b.binop(.add, .i64, w, a, a));
+    // A conversion op is how widths meet.
+    try b.unop(.extu_i32_i64, .i64, w, a);
+    try testing.expectError(Error.TypeMismatch, b.unop(.extu_i32_i64, .i64, a, w));
+}
+
+test "a temp read before it is written is caught" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t = try b.newTemp(.i32);
+    const g = try b.addGlobal("r0", .i32, 0);
+    try b.mov(.i32, g, t);
+    try b.exitTb(0);
+    try testing.expectError(VerifyError.UseBeforeDef, b.verify());
+}
+
+test "a temp dies at a label, a local does not" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const g = try b.addGlobal("r0", .i32, 0);
+    const t = try b.newTemp(.i32);
+    const loc = try b.newLocal(.i32);
+    const l = try b.newLabel();
+    try b.movi(.i32, t, 1);
+    try b.movi(.i32, loc, 1);
+    try b.setLabel(l);
+    try b.mov(.i32, g, loc);
+    try b.exitTb(0);
+    try b.verify();
+
+    // Now read the temp across the label.
+    b.insts.items[b.insts.items.len - 2].args[0] = t;
+    try testing.expectError(VerifyError.UseBeforeDef, b.verify());
+}
+
+test "a forward branch may not skip an instruction boundary" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const l = try b.newLabel();
+    try b.insnStart(0x100, 0);
+    try b.br(l);
+    try b.insnStart(0x102, 0);
+    try b.setLabel(l);
+    try b.exitTb(0);
+    try testing.expectError(VerifyError.BranchSkipsInsnStart, b.verify());
+}
+
+test "an out-of-range destination is refused at emit, not a panic" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    try testing.expectError(Error.TempOutOfRange, b.emit(.{ .op = .movi, .ty = .i64, .dst = TempRef.from(5) }));
+    try testing.expectError(Error.TempOutOfRange, b.setLabel(LabelRef.from(3)));
+    try testing.expect(b.labelTarget(LabelRef.from(3)) == null);
 }

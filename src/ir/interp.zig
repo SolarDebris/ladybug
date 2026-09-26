@@ -15,15 +15,53 @@ const std = @import("std");
 
 const op = @import("op.zig");
 const block_mod = @import("block.zig");
-const space_mod = @import("../emu/space.zig");
 
 const Block = block_mod.Block;
 const Inst = op.Inst;
 const Type = op.Type;
 const TempRef = op.TempRef;
-const AddressSpace = space_mod.AddressSpace;
-const AccessError = space_mod.AccessError;
-const AccessKind = space_mod.AccessKind;
+
+/// The ways a guest access can fail. Defined here, at the bottom of the
+/// stack, so the IR does not depend on any particular address space; the
+/// emulator's address space returns exactly these.
+pub const MemError = error{
+    /// Nothing is mapped there (and the policy says to fault).
+    Unmapped,
+    /// A write to read-only memory.
+    ReadOnly,
+    /// A fuzz input stream ran out.
+    InputExhausted,
+    /// An access straddling two regions.
+    Straddle,
+    /// A misaligned access that the op requires to be aligned.
+    Unaligned,
+};
+
+pub const AccessKind = enum {
+    fetch,
+    read,
+    write,
+
+    pub fn name(self: AccessKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// What the interpreter tells memory about an access beyond its address:
+/// which guest instruction made it, and the op's size, signedness and byte
+/// order. A hook or a taint tracker wants all of it.
+pub const AccessInfo = struct {
+    pc: u64,
+    mem: op.MemOp,
+};
+
+/// Guest memory, as the interpreter sees it. `load` returns the value
+/// zero-extended from the access size; the interpreter sign-extends.
+pub const Memory = struct {
+    ctx: *anyopaque,
+    load: *const fn (ctx: *anyopaque, addr: u64, info: AccessInfo) MemError!u64,
+    store: *const fn (ctx: *anyopaque, addr: u64, info: AccessInfo, value: u64) MemError!void,
+};
 
 /// Returned by a helper that wants the guest to stop. The helper records why
 /// in its own context; the interpreter only reports where.
@@ -44,7 +82,7 @@ pub const Env = struct {
     /// The guest CPU state. Globals are byte offsets into this, and `ld`/`st`
     /// address it directly.
     state: []u8,
-    space: *AddressSpace,
+    memory: Memory,
     helpers: []const Helper = &.{},
     helper_ctx: ?*anyopaque = null,
     on_retire: ?RetireHook = null,
@@ -56,15 +94,23 @@ pub const Env = struct {
     retired: u64 = 0,
 };
 
+/// Where in the guest a stop happened: the `insn_start` of the instruction
+/// that was running (or, for a budget stop, about to run).
+pub const Loc = struct {
+    pc: u64,
+    /// The `insn_start`'s extra word, for the architecture to restore.
+    extra: u64 = 0,
+};
+
 pub const Exit = union(enum) {
     /// The block ended normally through `exit_tb`, with its immediate.
     exit_tb: u64,
-    /// A helper stopped the guest during the instruction at `pc`.
-    helper_stop: u64,
-    /// A guest access failed during the instruction at `pc`.
-    mem_fault: struct { pc: u64, addr: u64, kind: AccessKind, err: AccessError },
-    /// The budget ran out. `pc` is the first instruction *not* run.
-    budget: u64,
+    /// A helper stopped the guest during this instruction.
+    helper_stop: Loc,
+    /// A guest access failed during this instruction.
+    mem_fault: struct { at: Loc, addr: u64, kind: AccessKind, err: MemError },
+    /// The budget ran out; this instruction is the first *not* run.
+    budget: Loc,
 };
 
 pub const Error = error{
@@ -85,8 +131,13 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     const temps = block.temps.items;
     const insts = block.insts.items;
     if (scratch.len < temps.len) return Error.ScratchTooSmall;
+    // `verify` guarantees every temp is written before it is read, but an
+    // unverified block could still read one. Zeroing makes that read the
+    // same every time instead of whatever the previous block left, which a
+    // fuzzer comparing runs depends on.
+    @memset(scratch[0..temps.len], 0);
 
-    var cur_pc: u64 = block.pc;
+    var cur: Loc = .{ .pc = block.pc };
     // Whether an instruction has started and not yet been reported retired.
     var in_insn = false;
 
@@ -97,10 +148,10 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
 
         switch (inst.op) {
             .insn_start => {
-                if (in_insn) retire(env, cur_pc);
-                cur_pc = inst.imm;
+                if (in_insn) retire(env, cur.pc);
+                cur = .{ .pc = inst.imm, .extra = inst.extra };
                 if (env.budget) |*left| {
-                    if (left.* == 0) return .{ .budget = cur_pc };
+                    if (left.* == 0) return .{ .budget = cur };
                     left.* -= 1;
                 }
                 in_insn = true;
@@ -113,7 +164,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (inst.cond.eval(a, b, inst.ty)) ip = try target(block, inst);
             },
             .exit_tb => {
-                if (in_insn) retire(env, cur_pc);
+                if (in_insn) retire(env, cur.pc);
                 return .{ .exit_tb = inst.imm };
             },
 
@@ -129,16 +180,23 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .guest_ld => {
                 const addr = try get(block, env, scratch, inst.args[0]);
                 const size = inst.mem.size.bytes();
-                const raw = env.space.load(addr, size, inst.mem.endian) catch |e|
-                    return .{ .mem_fault = .{ .pc = cur_pc, .addr = addr, .kind = .read, .err = e } };
+                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+                const raw = access: {
+                    if (inst.mem.align_required and addr % size != 0) break :access MemError.Unaligned;
+                    break :access env.memory.load(env.memory.ctx, addr, info);
+                } catch |e| return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
                 const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
                 try set(block, env, scratch, inst.dst, v, inst.ty);
             },
             .guest_st => {
                 const addr = try get(block, env, scratch, inst.args[0]);
                 const v = try get(block, env, scratch, inst.args[1]);
-                env.space.store(addr, inst.mem.size.bytes(), inst.mem.endian, v) catch |e|
-                    return .{ .mem_fault = .{ .pc = cur_pc, .addr = addr, .kind = .write, .err = e } };
+                const size = inst.mem.size.bytes();
+                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+                (access: {
+                    if (inst.mem.align_required and addr % size != 0) break :access MemError.Unaligned;
+                    break :access env.memory.store(env.memory.ctx, addr, info, v);
+                }) catch |e| return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
             },
 
             .call => {
@@ -147,8 +205,14 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const n = inst.argCount();
                 for (inst.args[0..n], 0..) |a, i| vals[i] = try get(block, env, scratch, a);
                 const r = env.helpers[@intCast(inst.imm)](env.helper_ctx, vals[0..n]) catch
-                    return .{ .helper_stop = cur_pc };
+                    return .{ .helper_stop = cur };
                 if (!inst.dst.isNone()) try set(block, env, scratch, inst.dst, r, inst.ty);
+            },
+
+            .add2, .sub2, .mulu2, .muls2 => {
+                const r = try compute2(block, env, scratch, inst);
+                try set(block, env, scratch, inst.dst, r[0], inst.ty);
+                try set(block, env, scratch, inst.dst2, r[1], inst.ty);
             },
 
             else => {
@@ -160,8 +224,34 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // `Block.verify` guarantees a terminator, so falling off the end means an
     // unverified block. Treat it as an exit rather than inventing an error:
     // the effects so far are real.
-    if (in_insn) retire(env, cur_pc);
+    if (in_insn) retire(env, cur.pc);
     return .{ .exit_tb = 0 };
+}
+
+/// The double-width ops: `.{ low, high }`.
+fn compute2(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error![2]u64 {
+    const ty = inst.ty;
+    const m = ty.mask();
+    const bits: u7 = @intCast(ty.bits());
+    var v: [op.MAX_ARGS]u64 = undefined;
+    const n = op.shapeOf(inst.op).args;
+    for (0..n) |i| v[i] = (try get(block, env, scratch, inst.args[i])) & m;
+
+    const wide: u128 = switch (inst.op) {
+        .add2, .sub2 => blk: {
+            const a = @as(u128, v[1]) << bits | v[0];
+            const b = @as(u128, v[3]) << bits | v[2];
+            break :blk if (inst.op == .add2) a +% b else a -% b;
+        },
+        .mulu2 => @as(u128, v[0]) * @as(u128, v[1]),
+        .muls2 => blk: {
+            const a: i128 = op.signExtend(v[0], ty);
+            const b: i128 = op.signExtend(v[1], ty);
+            break :blk @bitCast(a * b);
+        },
+        else => unreachable,
+    };
+    return .{ @as(u64, @truncate(wide)) & m, @as(u64, @truncate(wide >> bits)) & m };
 }
 
 fn retire(env: *Env, pc: u64) void {
@@ -252,6 +342,14 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
         .bswap64 => @byteSwap(a),
 
         .clz => if (a == 0) bits else @as(u64, @clz(a)) - (64 - @as(u64, bits)),
+        .ctz => if (a == 0) bits else @ctz(a),
+        .ctpop => @popCount(a),
+
+        // Conversions: the source is the other width, so re-read it untruncated.
+        .extu_i32_i64 => (try get(block, env, scratch, inst.args[0])) & 0xffff_ffff,
+        .ext_i32_i64 => signExtendBits((try get(block, env, scratch, inst.args[0])) & 0xffff_ffff, 32),
+        .extrl_i64_i32 => (try get(block, env, scratch, inst.args[0])) & 0xffff_ffff,
+        .extrh_i64_i32 => (try get(block, env, scratch, inst.args[0])) >> 32,
 
         .setcond => @intFromBool(inst.cond.eval(a, b, ty)),
         .movcond => blk: {
@@ -262,6 +360,7 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
 
         // Handled by `run` before reaching here.
         .set_label, .br, .brcond, .exit_tb, .insn_start, .ld, .st, .guest_ld, .guest_st, .call => unreachable,
+        .add2, .sub2, .mulu2, .muls2 => unreachable,
     };
 }
 
@@ -314,7 +413,8 @@ fn set(block: *const Block, env: *Env, scratch: []u64, ref: TempRef, value: u64,
 
 fn loadState(env: *Env, offset: u64, mem: op.MemOp) Error!u64 {
     const n = mem.size.bytes();
-    if (offset + n > env.state.len) return Error.StateOutOfRange;
+    const end = std.math.add(u64, offset, n) catch return Error.StateOutOfRange;
+    if (end > env.state.len) return Error.StateOutOfRange;
     const bytes = env.state[@intCast(offset)..][0..n];
     var v: u64 = 0;
     for (bytes, 0..) |byte, i| v |= @as(u64, byte) << @intCast(i * 8);
@@ -323,7 +423,8 @@ fn loadState(env: *Env, offset: u64, mem: op.MemOp) Error!u64 {
 
 fn storeState(env: *Env, offset: u64, mem: op.MemOp, value: u64) Error!void {
     const n = mem.size.bytes();
-    if (offset + n > env.state.len) return Error.StateOutOfRange;
+    const end = std.math.add(u64, offset, n) catch return Error.StateOutOfRange;
+    if (end > env.state.len) return Error.StateOutOfRange;
     const bytes = env.state[@intCast(offset)..][0..n];
     for (bytes, 0..) |*byte, i| byte.* = @truncate(value >> @intCast(i * 8));
 }
@@ -341,24 +442,57 @@ const TestState = extern struct {
     wide: u64 = 0,
 };
 
+/// 4 KiB of little-endian memory at 0x1000; anything else is unmapped.
+/// The interpreter's tests use this rather than the emulator's address
+/// space, which lives above the IR and is tested on its own.
+const TestMemory = struct {
+    bytes: [0x1000]u8 = @splat(0),
+
+    fn load(ctx: *anyopaque, addr: u64, info: AccessInfo) MemError!u64 {
+        const self: *TestMemory = @ptrCast(@alignCast(ctx));
+        const n = info.mem.size.bytes();
+        if (addr < 0x1000 or addr + n > 0x2000) return MemError.Unmapped;
+        const b = self.bytes[@intCast(addr - 0x1000)..][0..n];
+        var v: u64 = 0;
+        for (0..n) |i| {
+            const byte: u64 = b[if (info.mem.endian == .little) i else n - 1 - i];
+            v |= byte << @intCast(i * 8);
+        }
+        return v;
+    }
+
+    fn store(ctx: *anyopaque, addr: u64, info: AccessInfo, value: u64) MemError!void {
+        const self: *TestMemory = @ptrCast(@alignCast(ctx));
+        const n = info.mem.size.bytes();
+        if (addr < 0x1000 or addr + n > 0x2000) return MemError.Unmapped;
+        const b = self.bytes[@intCast(addr - 0x1000)..][0..n];
+        for (0..n) |i| b[if (info.mem.endian == .little) i else n - 1 - i] = @truncate(value >> @intCast(i * 8));
+    }
+
+    fn memory(self: *TestMemory) Memory {
+        return .{ .ctx = self, .load = load, .store = store };
+    }
+
+    fn readU32(self: *TestMemory, addr: u64) u32 {
+        return std.mem.readInt(u32, self.bytes[@intCast(addr - 0x1000)..][0..4], .little);
+    }
+};
+
 const Fixture = struct {
     state: TestState = .{},
-    space: AddressSpace,
+    mem: TestMemory = .{},
     scratch: [64]u64 = undefined,
 
     fn init() !Fixture {
-        var s = AddressSpace.init(testing.allocator);
-        errdefer s.deinit();
-        try s.addRam("ram", 0x1000, 0x1000);
-        return .{ .space = s };
+        return .{};
     }
 
     fn deinit(self: *Fixture) void {
-        self.space.deinit();
+        _ = self;
     }
 
     fn env(self: *Fixture) Env {
-        return .{ .state = std.mem.asBytes(&self.state), .space = &self.space };
+        return .{ .state = std.mem.asBytes(&self.state), .memory = self.mem.memory() };
     }
 };
 
@@ -516,7 +650,7 @@ test "guest loads and stores go through the address space" {
 
     var e = f.env();
     _ = try run(&b, &e, &f.scratch);
-    try testing.expectEqual(0x8081_8283, try f.space.load(0x1010, 4, .little));
+    try testing.expectEqual(0x8081_8283, f.mem.readU32(0x1010));
     try testing.expectEqual(0xffff_ff83, f.state.r2);
     try testing.expectEqual(0x8382_8180, f.state.r3);
 }
@@ -524,24 +658,26 @@ test "guest loads and stores go through the address space" {
 test "an access outside the address space is a typed stop at the right pc" {
     var f = try Fixture.init();
     defer f.deinit();
-    f.space.policy = .fault;
     var b = Block.init(testing.allocator);
     defer b.deinit();
     const r = try globals(&b);
 
-    try b.insnStart(0x100);
+    try b.insnStart(0x100, 0);
     try b.movi(.i32, r[0], 1);
-    try b.insnStart(0x102);
+    try b.insnStart(0x102, 0x5a);
     try b.guestLoad(.i32, r[1], try b.constant(.i32, 0x9000), .{ .size = .l });
-    try b.insnStart(0x104);
+    try b.insnStart(0x104, 0);
     try b.movi(.i32, r[2], 1);
     try b.exitTb(0);
 
     var e = f.env();
     const exit = try run(&b, &e, &f.scratch);
-    try testing.expectEqual(0x102, exit.mem_fault.pc);
+    try testing.expectEqual(0x102, exit.mem_fault.at.pc);
+    // The extra word comes back with the stop, for the architecture to
+    // restore (on ARM, the IT state).
+    try testing.expectEqual(0x5a, exit.mem_fault.at.extra);
     try testing.expectEqual(0x9000, exit.mem_fault.addr);
-    try testing.expectEqual(AccessError.Unmapped, exit.mem_fault.err);
+    try testing.expectEqual(MemError.Unmapped, exit.mem_fault.err);
     // The instruction before the fault really ran, and the one after did not.
     try testing.expectEqual(1, f.state.r0);
     try testing.expectEqual(0, f.state.r2);
@@ -555,14 +691,14 @@ test "the budget stops exactly at an instruction boundary" {
     defer b.deinit();
     const r = try globals(&b);
     for (0..4) |i| {
-        try b.insnStart(0x200 + i * 2);
+        try b.insnStart(0x200 + i * 2, i);
         try b.binop(.add, .i32, r[0], r[0], try b.constant(.i32, 1));
     }
     try b.exitTb(0);
 
     var e = f.env();
     e.budget = 3;
-    try testing.expectEqual(Exit{ .budget = 0x206 }, try run(&b, &e, &f.scratch));
+    try testing.expectEqual(Exit{ .budget = .{ .pc = 0x206, .extra = 3 } }, try run(&b, &e, &f.scratch));
     try testing.expectEqual(3, f.state.r0);
     try testing.expectEqual(3, e.retired);
 }
@@ -573,9 +709,9 @@ test "the retire hook sees each instruction after its effects land" {
     var b = Block.init(testing.allocator);
     defer b.deinit();
     const r = try globals(&b);
-    try b.insnStart(0x10);
+    try b.insnStart(0x10, 0);
     try b.movi(.i32, r[0], 1);
-    try b.insnStart(0x12);
+    try b.insnStart(0x12, 0);
     try b.movi(.i32, r[0], 2);
     try b.exitTb(0);
 
@@ -618,20 +754,20 @@ test "helpers get their operands, return a value, and can stop the guest" {
     };
     const helpers = [_]Helper{ H.sum, H.stop };
 
-    try b.insnStart(0x40);
-    try b.callHelper(0, r[0], &.{ try b.constant(.i32, 3), try b.constant(.i32, 4) });
-    try b.insnStart(0x42);
-    try b.callHelper(1, null, &.{});
+    try b.insnStart(0x40, 0);
+    try b.callHelper(0, .i32, r[0], &.{ try b.constant(.i32, 3), try b.constant(.i32, 4) }, .{ .pure = true });
+    try b.insnStart(0x42, 0);
+    try b.callHelper(1, .i32, null, &.{}, .{});
     try b.exitTb(0);
 
     var e = f.env();
     e.helpers = &helpers;
-    try testing.expectEqual(Exit{ .helper_stop = 0x42 }, try run(&b, &e, &f.scratch));
+    try testing.expectEqual(Exit{ .helper_stop = .{ .pc = 0x42 } }, try run(&b, &e, &f.scratch));
     try testing.expectEqual(7, f.state.r0);
 
     var bad = Block.init(testing.allocator);
     defer bad.deinit();
-    try bad.callHelper(9, null, &.{});
+    try bad.callHelper(9, .i32, null, &.{}, .{});
     try bad.exitTb(0);
     try testing.expectError(Error.NoSuchHelper, run(&bad, &e, &f.scratch));
 }
@@ -660,4 +796,89 @@ test "CPU-state access and 64-bit globals" {
     try oob.loadState(.i64, t2, 4096, .{});
     try oob.exitTb(0);
     try testing.expectError(Error.StateOutOfRange, run(&oob, &e, &f.scratch));
+}
+
+test "double-width multiply and add give both halves" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+
+    // UMULL: 0xffffffff * 0xffffffff = 0xfffffffe_00000001
+    try b.op2(.mulu2, .i32, r[0], r[1], &.{ try b.constant(.i32, 0xffff_ffff), try b.constant(.i32, 0xffff_ffff) });
+    // SMULL: -2 * 3 = -6
+    try b.op2(.muls2, .i32, r[2], r[3], &.{ try b.constant(.i32, 0xffff_fffe), try b.constant(.i32, 3) });
+    try b.exitTb(0);
+    var e = f.env();
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(0x0000_0001, f.state.r0);
+    try testing.expectEqual(0xffff_fffe, f.state.r1);
+    try testing.expectEqual(0xffff_fffa, f.state.r2);
+    try testing.expectEqual(0xffff_ffff, f.state.r3);
+
+    // 64-bit add on 32-bit halves: 0x00000001_ffffffff + 1 carries.
+    var b2 = Block.init(testing.allocator);
+    defer b2.deinit();
+    const q = try globals(&b2);
+    try b2.op2(.add2, .i32, q[0], q[1], &.{
+        try b2.constant(.i32, 0xffff_ffff), try b2.constant(.i32, 1),
+        try b2.constant(.i32, 1),           try b2.constant(.i32, 0),
+    });
+    try b2.exitTb(0);
+    _ = try run(&b2, &e, &f.scratch);
+    try testing.expectEqual(0, f.state.r0);
+    try testing.expectEqual(2, f.state.r1);
+}
+
+test "width conversions move values between i32 and i64" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    const wide = try b.addGlobal("wide", .i64, @offsetOf(TestState, "wide"));
+    const t = try b.newTemp(.i64);
+    try b.unop(.ext_i32_i64, .i64, t, try b.constant(.i32, 0x8000_0000));
+    try b.mov(.i64, wide, t);
+    try b.unop(.extrh_i64_i32, .i32, r[0], t);
+    try b.unop(.extrl_i64_i32, .i32, r[1], t);
+    try b.unop(.ctz, .i32, r[2], try b.constant(.i32, 0x100));
+    try b.unop(.ctpop, .i32, r[3], try b.constant(.i32, 0xf0f0));
+    try b.exitTb(0);
+    var e = f.env();
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(0xffff_ffff_8000_0000, f.state.wide);
+    try testing.expectEqual(0xffff_ffff, f.state.r0);
+    try testing.expectEqual(0x8000_0000, f.state.r1);
+    try testing.expectEqual(8, f.state.r2);
+    try testing.expectEqual(8, f.state.r3);
+}
+
+test "an access that must be aligned faults when it is not" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    try b.insnStart(0x10, 0);
+    try b.guestLoad(.i32, r[0], try b.constant(.i32, 0x1002), .{ .size = .l, .align_required = true });
+    try b.exitTb(0);
+    var e = f.env();
+    const exit = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(MemError.Unaligned, exit.mem_fault.err);
+}
+
+test "a CPU-state offset that would overflow is an error, not a panic" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t = try b.newTemp(.i64);
+    try b.loadState(.i64, t, std.math.maxInt(u32), .{});
+    try b.exitTb(0);
+    // `loadState` takes a u32 offset; reach the u64 edge by hand.
+    b.insts.items[0].imm = std.math.maxInt(u64) - 2;
+    var e = f.env();
+    try testing.expectError(Error.StateOutOfRange, run(&b, &e, &f.scratch));
 }
