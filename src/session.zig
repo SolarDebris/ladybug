@@ -136,7 +136,9 @@ pub const Session = struct {
                 } else {
                     diag.set("plugin {s}: {s}", .{ subject, sdiag.plugin.text() });
                 },
-                error.PluginNotFound => diag.set("plugin '{s}' not found: pass it with --plugin, or put lib{s}.so in {s}", .{ subject, subject, lib_dir }),
+                error.PluginNotFound => diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so in {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, lib_dir }),
+                error.ModelNotFound => diag.set("no peripheral model {s}", .{subject}),
+                error.BadBuiltin => diag.set("built-in model '{s}' is misconfigured", .{subject}),
                 else => diag.set("{t} ({s})", .{ e, subject }),
             }
             return Error.SetupFailed;

@@ -147,7 +147,13 @@ pub const System = struct {
             }
             const plug = try self.resolvePlugin(p.plugin, opts, diag);
             const model = plug.findPeripheral(p.model) orelse {
-                diag.set(p.model);
+                var w = std.Io.Writer.fixed(&diag.subject);
+                w.print("'{s}' in plugin '{s}' (has:", .{ p.model, plug.name() }) catch {};
+                for (0..plug.peripheralCount()) |k| {
+                    w.print(" {s}", .{std.mem.span(plug.peripheral(k).name.?)}) catch {};
+                }
+                w.writeByte(')') catch {};
+                diag.subject_len = w.buffered().len;
                 return Error.ModelNotFound;
             };
             try self.peripherals.ensureUnusedCapacity(gpa, 1);

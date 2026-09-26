@@ -1,0 +1,101 @@
+# The machine-file schema
+
+A ladybug machine is described in JSON: the CPU, the memory map, the
+peripherals, and how the unmapped address space behaves. `ladybug emu
+--machine board.json firmware.elf` reads it. Examples are in
+[`machines/`](../machines/).
+
+Numbers may be JSON integers or strings, and a string may be decimal, `0x`
+hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
+
+## Top-level fields
+
+| Field | Meaning |
+|---|---|
+| `name` | A label for the board. Optional. |
+| `arch` | The architecture. `"armv7m"` today. Required. |
+| `cpu` | The CPU model, e.g. `"cortex-m3"`. Informational. |
+| `memory` | The memory regions (below). Required. |
+| `flash` | Which region a flat `.bin` image loads into. Defaults to the first `rom`. |
+| `vector_table` | The Cortex-M vector table base (VTOR at reset). Default 0. Override with `--vector-table`. |
+| `peripherals` | The peripherals (below). Optional. |
+| `injections` | Data-injection points for fuzzing (below). Optional. |
+| `unmapped` | What an access to unmapped space does: `"log"` (read 0, log it — the default), `"fault"`, or `"fuzz"` (reads come from the fuzz input). |
+| `semihosting` | `true` to treat `BKPT 0xAB` as ARM semihosting. Default false. Also `--semihosting`. |
+| `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M; set false for M0-class. |
+| `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64. |
+| `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8. |
+
+## Memory regions
+
+Each entry in `memory`:
+
+```json
+{ "name": "flash", "kind": "rom",   "base": "0x00000000", "size": "256K" }
+{ "name": "sram",  "kind": "ram",   "base": "0x20000000", "size": "64K" }
+{ "name": "boot",  "kind": "alias", "base": "0x0",        "size": "0x1000", "target": "0x08000000" }
+```
+
+- `kind` is `ram` (zeroed, writable), `rom` (erased to 0xff, guest writes
+  fault), or `alias` (another view of the region at `target`).
+- `base`, `size` and (for an alias) `target` are addresses.
+
+A flat `.bin` loads at the `flash` region's base; an ELF loads each segment at
+its physical address, which must land in a mapped region.
+
+## Peripherals
+
+Each entry in `peripherals` maps a device into the address space:
+
+```json
+{ "name": "uart0", "plugin": "uart", "model": "pl011",
+  "base": "0x4000c000", "size": "0x1000", "irq": 5, "args": { "rx": "console" } }
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | A label (used in logs and `--mmio-stats`). |
+| `plugin` | The plugin to load (a name, a path, or `"builtin"`). See resolution rules in [`docs/plugins.md`](plugins.md). |
+| `model` | Which peripheral model within that plugin. |
+| `base`, `size` | Where the device is mapped. |
+| `irq` / `irqs` | The machine interrupt(s) the device's lines 0, 1, ... map to. |
+| `args` | An object passed to the plugin's `create`. |
+
+### Built-in models
+
+With `"plugin": "builtin"`, `model` names a model ladybug implements itself,
+so a register you only need to stub needs no plugin:
+
+- `constant` — every read returns `args.value`; writes ignored.
+- `set` — reads cycle through `args.values` (round-robin); writes ignored.
+- `passthrough` — reads return what was written (byte-granular); like RAM but
+  as MMIO, so `--mmio-stats` and access hooks see it.
+
+```json
+{ "name": "status", "plugin": "builtin", "model": "constant",
+  "base": "0x40000000", "size": "0x100", "args": { "value": "0xffffffff" } }
+```
+
+## Data injection
+
+`injections` write attacker-controlled data at a chosen pc, for harnessing
+firmware whose input does not arrive through a modelled peripheral (a
+`recv()` that fills a buffer). Each entry:
+
+```json
+{ "pc": "0x08001a20",
+  "set":   [ { "reg": 0, "value": "input32" }, { "reg": 1, "value": "0x40" } ],
+  "write": [ { "addr": "0x20004000", "len": 256, "from": "input" } ] }
+```
+
+- `pc` is where the injection fires (the Thumb bit is ignored). It should be a
+  block boundary — a function entry or a return address.
+- `set` writes registers: `reg` 0–15, `value` a number, `input8`/`input16`/
+  `input32`/`input64` (that many bytes from the fuzz input), `written` (the
+  bytes this injection's writes consumed — the real length for `r0 = len`), or
+  `input_remaining`.
+- `write` fills memory: `addr`, `len`, and `from` = `"input"` (that many
+  bytes, or fewer if the input is short — which does not end the run) or a
+  fill byte like `"0xff"`.
+
+Writes run before register sets, so a `written` register reflects them.

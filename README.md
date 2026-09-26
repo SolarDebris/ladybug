@@ -132,7 +132,9 @@ so the two can be compared -- `tools/qemu_trace_diff.py` does that, instruction
 by instruction, and the example firmware matches it exactly.
 
 **Peripherals are plugins**: shared objects speaking the C ABI in
-`include/ladybug_plugin.h`, loaded with `dlopen`. A plugin registers MMIO
+`include/ladybug_plugin.h`, loaded with `dlopen` (see
+[`docs/plugins.md`](docs/plugins.md) and
+[`docs/machine-file.md`](docs/machine-file.md)). A plugin registers MMIO
 read/write callbacks and can raise interrupts, print to the console, and pull
 bytes from the fuzz input. `plugins/uart.c` is a PL011 in 150 lines; `zig
 build` compiles it to `zig-out/lib/liblb_uart.so`, where `ladybug emu` finds
