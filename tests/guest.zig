@@ -169,27 +169,30 @@ test "registers can be dumped without a guest running" {
 
 test "the identity map really maps device addresses, not just RAM" {
     // The map covers 4 GiB by default while RAM is 32 MiB. A guest read from
-    // an address above RAM must reach KVM as an MMIO exit -- which M1 reports
-    // as unhandled -- rather than faulting. If the map were clamped to RAM,
-    // this would be a triple fault instead, and every MMIO feature in M2 would
-    // be dead on arrival.
+    // an address above RAM must reach KVM as an MMIO exit rather than
+    // faulting. If the map were clamped to RAM, this would be a triple fault
+    // instead, and every MMIO feature would be dead on arrival.
+    //
+    // This test was written in M1, when an MMIO exit ended the run as
+    // `unhandled`. Since M2 the exit is answered (undeclared MMIO reads zero)
+    // and the guest carries on to its `hlt`, so the evidence is the exit
+    // counter and the zero that landed in eax -- not the stop reason.
     const code = [_]u8{
-        // movabs rbx, 0xfebf0000 ; mov eax, [rbx] ; hlt
-        0x48, 0xbb, 0x00, 0x00, 0xbf, 0xfe, 0x00, 0x00, 0x00, 0x00,
+        // mov eax, 0x55 ; movabs rbx, 0xfebf0000 ; mov eax, [rbx] ; hlt
+        0xb8, 0x55, 0x00, 0x00, 0x00,
+        0x48, 0xbb, 0x00, 0x00, 0xbf,
+        0xfe, 0x00, 0x00, 0x00, 0x00,
         0x8b, 0x03, 0xf4,
     };
     var g = try guest(.long, &code, LOAD);
     defer g[0].deinit();
     defer g[1].deinit();
 
-    const stop = try g[0].run();
-    switch (stop) {
-        .unhandled => |reason| try testing.expectEqual(ladybug.kvm.abi.Exit.mmio, reason),
-        else => {
-            std.debug.print("\n    expected an MMIO exit, got {any}\n", .{stop});
-            return error.TestUnexpectedResult;
-        },
-    }
+    try testing.expectEqual(StopReason.halted, try g[0].run());
+    try testing.expectEqual(1, g[0].stats.mmio_exits);
+    // The load really completed through the MMIO path: eax was overwritten
+    // with what undeclared MMIO reads as.
+    try testing.expectEqual(0, (try g[0].getRegs()).rax);
 }
 
 // ---------------------------------------------------------------------------

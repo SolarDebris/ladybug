@@ -609,6 +609,11 @@ pub const Machine = struct {
                 try self.traceLine();
                 self.trace_pending = false;
             }
+            // Lift the breakpoint being stepped off only now, at the last
+            // moment before entry. Anything between the stop and here -- a
+            // snapshot, a restore -- is free to re-plant every `int3`, and
+            // the step still runs the guest's own instruction.
+            if (self.stepping_off) |addr| try self.liftBreakpoint(addr);
             try self.applyGuestDebug();
 
             try self.vcpu.enter();
@@ -744,13 +749,20 @@ pub const Machine = struct {
         try self.vcpu.setRegs(snap.regs);
 
         self.prev_regs = null;
-        self.stepping_off = null;
         self.trace_pending = true;
 
         // The snapshot's memory has no `int3` in it, so every breakpoint is
         // now lifted whether the bookkeeping thought so or not.
         for (self.breakpoints.values()) |*bp| bp.inserted = false;
         try self.insertAllBreakpoints();
+
+        // A snapshot taken at a breakpoint restores to sitting *on* it, and
+        // continuing from there has to run the instruction rather than trap
+        // on it again -- the same thing gdb does when continuing from a PC
+        // that carries a breakpoint. Without this a restored guest parked on
+        // a breakpoint could never make progress.
+        const linear = try self.linearRip(snap.regs);
+        self.stepping_off = if (self.breakpoints.contains(linear)) linear else null;
     }
 
     /// One line of instruction trace.

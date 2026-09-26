@@ -63,11 +63,9 @@ state, then lift and interpret from there.
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
 
-**A caveat worth reading**: the tests that boot a real guest live in
-`tests/guest.zig` and skip themselves where `/dev/kvm` is missing, which is the
-case in the container this was written in. They are the only tests that prove
-the KVM layer works — the IR's tests need nothing and genuinely run. Before
-trusting the hypervisor half:
+The tests that boot a real guest live in `tests/guest.zig` and skip themselves
+where `/dev/kvm` is missing. They have been run on a KVM host and pass; they
+are the only tests that prove the KVM layer works, so on a new machine:
 
 ```
 zig build test --summary all          # look for "skip" in the output

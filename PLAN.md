@@ -37,12 +37,10 @@ lets you stop it where you want, rewinds it, and now has an IR to lift it into.
 | `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
 | `examples/` | three freestanding guests |
 
-`zig build test` runs 238 tests: 202 pass, and 36 in `tests/guest.zig` skip
-because this container has no `/dev/kvm`.
-
-The KVM half is **verified by construction, not by execution** -- see §7. The
-IR half is not in that position: none of it needs `/dev/kvm`, so its tests
-genuinely run.
+`zig build test` runs 238 tests, and all of them pass -- including the 36 in
+`tests/guest.zig` that boot a real guest. The KVM half was first exercised on a
+KVM host after M5; that run found two genuine failures, both now fixed (see §7
+and the lessons in §5).
 
 Nothing is lifted into the IR yet; that is M7, and it needs the decoder.
 
@@ -111,7 +109,7 @@ acceptance criteria are the point — they are what "done" means.
 ### M1 — Boot a guest and stop it ✅
 
 The smallest thing that is really a hypervisor. Built; acceptance criteria
-below are covered by `tests/guest.zig`, pending a run on a KVM host.
+below are covered by `tests/guest.zig`, which passes on a KVM host.
 
 | Module | What it does |
 |---|---|
@@ -134,8 +132,8 @@ below are covered by `tests/guest.zig`, pending a run on a KVM host.
 ### M2 — Make it observable ✅
 
 The stage that makes it a reverse-engineering tool rather than a minimal VMM.
-Built; the acceptance criteria below are covered by `tests/guest.zig`, pending
-a run on a KVM host.
+Built; the acceptance criteria below are covered by `tests/guest.zig`, which
+passes on a KVM host.
 
 - `devices/bus.zig` — port I/O and MMIO dispatch; unclaimed ports read `0xff`
   and are counted, undeclared MMIO reads zero and is logged.
@@ -158,7 +156,7 @@ a run on a KVM host.
 ### M3 — Debugging ✅
 
 Built; the acceptance criteria below are covered by `tests/guest.zig`,
-pending a run on a KVM host.
+which passes on a KVM host.
 
 - Single-step and instruction tracing, with the disassembler width re-derived
   from CR0/EFER/CS each step so a mode switch stays readable.
@@ -177,7 +175,7 @@ pending a run on a KVM host.
 ### M4 — Snapshots and the REPL ✅
 
 Built; the acceptance criteria below are covered by `tests/guest.zig`,
-pending a run on a KVM host. The REPL ships without `disas`, which needs
+which passes on a KVM host. The REPL ships without `disas`, which needs
 the disassembler and so waits for M5.
 
 - `snapshot.zig` — registers plus all of RAM, written field by field so a file
@@ -360,6 +358,12 @@ documentation, and they should not have to be rediscovered.
   skips the extension treats every negative number as a large positive one.
   That is precisely how a lifted comparison silently inverts, and it is
   invisible in a dump.
+- **Lift a stepped-off breakpoint at entry, not at the stop.** Anything
+  between a breakpoint stop and the next `KVM_RUN` -- a snapshot, a restore --
+  may re-plant every `int3`, including the one under RIP. Lifting it lazily,
+  just before entry, makes that harmless. And a restore that lands on a
+  breakpoint address has to step over it on continue, as gdb does, or the guest
+  can never get past it.
 - **Print IR constants with an `0x` prefix.** A bare `$20` reads as twenty. It
   cost nothing to fix and would have cost an hour to diagnose.
 
@@ -395,13 +399,12 @@ single thread, no locking.
 
 ## 7. Risks
 
-- **KVM cannot be exercised in the development container** — no `/dev/kvm`,
-  because it is itself a VM without nested virtualisation. Everything that
-  touches a real guest has to be verified on hardware. This was true of the
-  Rust version too, and it is the single biggest source of "passes but has
-  never run".
-- **`zig build test` going green means less than it looks like** while the
-  guest tests skip. Check for skip messages, and run
-  `zig build test --summary all` on a KVM host before believing a stage is done.
+- **KVM was not exercised until after M5.** The first four milestones were
+  written in a container without `/dev/kvm`, and the first real run found two
+  failures: a test still expecting M1's "MMIO exit ends the run" behaviour, and
+  a real bug where a snapshot or restore taken while parked on a breakpoint
+  re-planted the `int3` under RIP, so continuing trapped on the same
+  instruction forever. Both are fixed. The lesson stands: a skip is not a pass,
+  and `zig build test --summary all` on a KVM host is what counts.
 - **Zig release churn** will break the build periodically. Pinning
   `minimum_zig_version` makes the failure legible rather than mysterious.
