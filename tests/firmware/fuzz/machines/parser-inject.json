@@ -1,0 +1,36 @@
+{
+  "name": "parser-inject",
+  "description": "Fuzz only parse(): snapshot at its entry, write the input into a scratch RAM buffer and point r0 at it, so the fuzzer skips the UART read loop and drives the parser directly.",
+  "arch": "armv7m",
+  "cpu": "cortex-m3",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x00000000",
+      "size": "64K"
+    },
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "64K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [],
+  "unmapped": "fuzz",
+  "injections": [
+    {
+      "pc": "0x00000068",
+      "write": [
+        {
+          "addr": "0x20000000",
+          "len": 64,
+          "from": "input"
+        }
+      ]
+    }
+  ]
+}

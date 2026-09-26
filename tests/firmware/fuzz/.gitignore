@@ -1,0 +1,5 @@
+# Fuzzing artefacts and built binaries are not committed.
+*.elf
+*.o
+findings/
+out/
