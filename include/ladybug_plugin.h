@@ -8,10 +8,11 @@
  *
  * Compatibility:
  *
- *   - LB_PLUGIN_ABI_VERSION is a major version. It changes only when a
- *     struct changes incompatibly (a field moves, changes type or meaning).
- *     ladybug refuses a plugin built for a different major version, naming
- *     both, rather than call through a mismatched struct.
+ *   - LB_PLUGIN_ABI_VERSION grows only by appending fields to the end of the
+ *     structs below. The host accepts any plugin from LB_PLUGIN_ABI_MIN_COMPAT
+ *     up to its own version, reading only the plugin's struct_size bytes and
+ *     treating later fields as absent. A future incompatible change (a field
+ *     that moves or changes meaning) would bump MIN_COMPAT too.
  *   - Within a version, structs only grow at the end. Every struct carries
  *     its own size, and whoever reads one touches only the fields that size
  *     covers: an older plugin's shorter `lb_peripheral` is read correctly by

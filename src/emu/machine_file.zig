@@ -107,6 +107,9 @@ pub const Error = error{
     BadValue,
     /// "flash" names a region the file does not have.
     UnknownRegion,
+    /// A top-level key the parser does not recognise -- most likely a typo,
+    /// which would otherwise silently fall back to a default.
+    UnknownKey,
 } || Allocator.Error;
 
 /// Where a parse failed, for the message the user sees.
@@ -144,6 +147,25 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         diag.set("(document)", .{});
         return Error.BadValue;
     };
+
+    // Reject an unknown top-level key rather than ignoring it: a typo like
+    // "unmaped" would otherwise silently leave the default in place.
+    const known = [_][]const u8{
+        "name",        "description",  "arch",        "cpu",            "memory",
+        "flash",       "vector_table", "peripherals", "injections",     "unmapped",
+        "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits",
+    };
+    var kit = obj.iterator();
+    while (kit.next()) |entry| {
+        var ok = false;
+        for (known) |k| {
+            if (std.mem.eql(u8, entry.key_ptr.*, k)) ok = true;
+        }
+        if (!ok) {
+            diag.set("{s}", .{entry.key_ptr.*});
+            return Error.UnknownKey;
+        }
+    }
 
     var m = Machine{
         .arena = undefined,
@@ -521,6 +543,14 @@ test "numbers accept hex, decimal and size suffixes" {
     try testing.expectEqual(1 << 20, parseNumber("1M").?);
     try testing.expect(parseNumber("") == null);
     try testing.expect(parseNumber("lots") == null);
+}
+
+test "an unknown top-level key is an error, not a silent default" {
+    var diag = Diagnostic{};
+    try testing.expectError(Error.UnknownKey, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "unmaped": "fuzz" }
+    , &diag));
+    try testing.expectEqualStrings("unmaped", diag.fieldName());
 }
 
 test "errors name the field that is wrong" {

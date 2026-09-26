@@ -716,10 +716,10 @@ pub const Machine = struct {
     /// `int3` bytes would trap in a later session at addresses nothing marked.
     pub fn snapshot(self: *Machine, gpa: Allocator) !Snapshot {
         try self.liftAllBreakpoints();
-        var captured = try self.capture(gpa);
-        errdefer captured.deinit();
-        try self.insertAllBreakpoints();
-        return captured;
+        // Re-plant the breakpoints whatever happens, so a failed capture does
+        // not leave the guest's own bytes in place of the int3s.
+        defer self.insertAllBreakpoints() catch {};
+        return self.capture(gpa);
     }
 
     fn capture(self: *Machine, gpa: Allocator) !Snapshot {

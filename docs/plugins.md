@@ -160,6 +160,13 @@ Note that the name matched in step 1 is the plugin's own `name`, not its file
 name: a plugin in `libmine.so` whose `lb_plugin.name` is `"myuart"` is asked
 for as `"plugin": "myuart"`.
 
+## Whole-machine hooks
+
+Besides peripherals, a plugin may return an `lb_hooks` (in `lb_plugin.hooks`)
+with an `on_block(ctx, pc)` callback that ladybug calls on entry to every
+translated block -- for coverage, tracing or a custom analysis across the
+whole machine, independent of any one device's MMIO region.
+
 ## Built-in models (no plugin)
 
 For a register you only need to stub, the machine file can use
