@@ -13,6 +13,7 @@ const AddressSpace = space_mod.AddressSpace;
 const machine_file = @import("machine_file.zig");
 const engine_mod = @import("engine.zig");
 const plugin_mod = @import("plugin.zig");
+const native_mmio = @import("native_mmio.zig");
 const Plugin = plugin_mod.Plugin;
 const Instance = plugin_mod.Instance;
 const IrqSink = plugin_mod.IrqSink;
@@ -33,6 +34,8 @@ pub const Options = struct {
 };
 
 pub const Error = error{
+    /// A built-in MMIO model (`"plugin": "builtin"`) was misconfigured.
+    BadBuiltin,
     /// A plugin could not be loaded; see the diagnostic.
     PluginLoadFailed,
     /// A peripheral names a plugin that was not loaded and could not be found.
@@ -88,6 +91,8 @@ pub const System = struct {
     space: AddressSpace,
     plugins: std.ArrayList(Plugin) = .empty,
     peripherals: std.ArrayList(Peripheral) = .empty,
+    /// Built-in MMIO models (`"plugin": "builtin"`), owned here.
+    natives: std.ArrayList(*native_mmio.NativeMmio) = .empty,
     /// Where peripherals' interrupt lines go.
     irq: IrqSink = .{},
     clock: Clock = .{},
@@ -121,6 +126,18 @@ pub const System = struct {
 
         for (desc.peripherals) |p| {
             diag.set(p.name);
+            if (std.mem.eql(u8, p.plugin, "builtin")) {
+                const nat = native_mmio.NativeMmio.create(gpa, p.model, p.args_json) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return Error.BadBuiltin,
+                };
+                self.natives.append(gpa, nat) catch {
+                    nat.destroy();
+                    return error.OutOfMemory;
+                };
+                self.space.addMmio(p.name, p.base, p.size, nat.device()) catch |e| return mapError(e);
+                continue;
+            }
             const plug = try self.resolvePlugin(p.plugin, opts, diag);
             const model = plug.findPeripheral(p.model) orelse {
                 diag.set(p.model);
@@ -150,6 +167,8 @@ pub const System = struct {
         const gpa = self.gpa;
         for (self.peripherals.items) |p| p.instance.destroy(gpa);
         self.peripherals.deinit(gpa);
+        for (self.natives.items) |n| n.destroy();
+        self.natives.deinit(gpa);
         // After the instances: a plugin's code must outlive its objects.
         for (self.plugins.items) |*p| p.unload();
         self.plugins.deinit(gpa);
@@ -470,4 +489,28 @@ test "a timer plugin schedules, ticks, raises its IRQ, and snapshots its deadlin
     // reading COUNT clears the IRQ line.
     try testing.expectEqual(2, try sys.space.load(0x4000_0008, 4, .little));
     try testing.expect(!Seen.level);
+}
+
+test "a builtin MMIO model needs no plugin" {
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "status", "plugin": "builtin", "model": "constant",
+        \\      "base": "0x40000000", "size": "0x100", "args": { "value": "0xffffffff" } },
+        \\    { "name": "adc", "plugin": "builtin", "model": "set",
+        \\      "base": "0x40001000", "size": "0x100", "args": { "values": ["0x10", "0x20"] } },
+        \\    { "name": "scratch", "plugin": "builtin", "model": "passthrough",
+        \\      "base": "0x40002000", "size": "0x100" } ] }
+    , &mdiag);
+    defer desc.deinit();
+    var diag = Diagnostic{};
+    const sys = try System.create(testing.allocator, &desc, .{}, &diag);
+    defer sys.destroy();
+
+    try testing.expectEqual(0xffff_ffff, try sys.space.load(0x4000_0000, 4, .little));
+    try testing.expectEqual(0x10, try sys.space.load(0x4000_1000, 4, .little));
+    try testing.expectEqual(0x20, try sys.space.load(0x4000_1000, 4, .little));
+    try sys.space.store(0x4000_2004, 4, .little, 0x1234);
+    try testing.expectEqual(0x1234, try sys.space.load(0x4000_2004, 4, .little));
 }

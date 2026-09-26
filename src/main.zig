@@ -36,6 +36,7 @@ const usage =
     \\                         "semihosting": true in the machine file)
     \\      --stop-on-fault    stop at the first fault instead of delivering
     \\                         it (faults are logged to stderr either way)
+    \\      --mmio-stats       print per-register MMIO access stats at exit
     \\
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2)                  [default: armv7m]
@@ -404,6 +405,12 @@ fn cmdEmu(
     }
     if (opts.trace) s.engine.trace_out = err;
 
+    var stats: ladybug.emu.mmio_stats.MmioStats = undefined;
+    if (opts.mmio_stats) {
+        stats = ladybug.emu.mmio_stats.MmioStats.init(gpa, &s.sys.space);
+        try s.sys.space.addHook(stats.hook());
+    }
+
     const stop = s.boot() orelse s.run(opts.max_insns) catch |e| {
         out.flush() catch {};
         try err.print("ladybug: internal error while running: {t}\n", .{e});
@@ -412,6 +419,7 @@ fn cmdEmu(
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
+    if (opts.mmio_stats) try stats.report(err);
     try err.writeAll("stop: ");
     try stop.describe(err);
     try err.writeByte('\n');

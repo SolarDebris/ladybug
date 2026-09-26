@@ -204,6 +204,8 @@ pub const EmuOptions = struct {
     semihosting: bool = false,
     /// `--stop-on-fault`: stop at the first fault instead of delivering it.
     stop_on_fault: bool = false,
+    /// `--mmio-stats`: record and print per-register MMIO access statistics.
+    mmio_stats: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -239,6 +241,10 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.input = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--semihosting")) {
             opts.semihosting = true;
+        } else if (std.mem.eql(u8, a, "--stop-on-fault")) {
+            opts.stop_on_fault = true;
+        } else if (std.mem.eql(u8, a, "--mmio-stats")) {
+            opts.mmio_stats = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -878,6 +884,13 @@ test "emu parses the contract's options" {
     try testing.expect(o.trace);
     try testing.expectEqual(1000, o.max_insns.?);
     try testing.expectEqualStrings("fw.elf", o.image);
+
+    // The fault and diagnostic flags.
+    const o2 = try parseEmu(&.{ "--machine", "m", "--stop-on-fault", "--mmio-stats", "--semihosting", "fw" }, &diag);
+    try testing.expect(o2.stop_on_fault and o2.mmio_stats and o2.semihosting);
+    // --max-insns 0 means no limit.
+    const o3 = try parseEmu(&.{ "--machine", "m", "--max-insns", "0", "fw" }, &diag);
+    try testing.expect(o3.max_insns == null);
 
     try testing.expectError(ParseError.MissingMachine, parseEmu(&.{"fw.elf"}, &diag));
     try testing.expectError(ParseError.MissingImage, parseEmu(&.{ "--machine", "m.json" }, &diag));
