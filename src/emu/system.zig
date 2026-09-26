@@ -267,14 +267,14 @@ pub const System = struct {
 
     /// The engine's timer source for this system.
     pub fn timerSource(self: *System) engine_mod.TimerSource {
-        return .{ .ctx = self, .service = timerService, .wakeSoonest = timerWake };
+        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext };
     }
 
     fn timerService(ctx: *anyopaque, now: u64) void {
         serviceTimers(@ptrCast(@alignCast(ctx)), now);
     }
-    fn timerWake(ctx: *anyopaque) bool {
-        return wakeSoonestTimer(@ptrCast(@alignCast(ctx)));
+    fn timerNext(ctx: *anyopaque) ?u64 {
+        return nextDeadline(@ptrCast(@alignCast(ctx)));
     }
 
     /// Plugins' block hooks, for the engine to call.

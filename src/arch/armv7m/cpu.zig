@@ -437,22 +437,33 @@ pub const Cpu = struct {
         if (self.takeException()) |s| return s;
 
         if (self.sleeping != .awake) {
-            // WFI wakes on anything pending and enabled, even if PRIMASK
-            // keeps it from being taken.
+            // Can anything wake this sleep -- a pending interrupt that can
+            // preempt the current priority, or a future SysTick that can?
+            // A pending-but-unpreemptable interrupt (a lower-priority IRQ
+            // while in a fault handler) does not count, so a HardFault that
+            // spins with SysTick pending is caught rather than looping to the
+            // budget.
+            const s = &self.state;
+            const woken_by_pending = if (self.nvic.bestPending()) |n|
+                self.nvic.group(self.nvic.priority(n)) < self.nvic.executionPriority(s.primask, s.faultmask, s.basepri)
+            else
+                false;
+            const systick_wakes = self.nvic.systick.ticksUntilInterrupt() != null and
+                self.nvic.canPreempt(nvic_mod.SYSTICK, s.primask, s.faultmask, s.basepri);
+
+            if (!woken_by_pending and !systick_wakes) {
+                // Nothing will wake it. A handler spinning like this is a
+                // stuck fault; thread mode is an idle halt (or wfi).
+                if (self.state.ipsr != 0) return .{ .fault_loop = self.sleep_pc };
+                return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
+            }
             if (!self.nvic.anyPending()) {
-                // Nothing now; if SysTick will interrupt, skip straight to
-                // it rather than stopping. Time is instructions here, so
-                // sleeping costs none of them.
-                const ticks = self.nvic.systick.ticksUntilInterrupt() orelse {
-                    // A tight loop in a handler with nothing left to preempt
-                    // it is a stuck fault handler -- the "spinning in
-                    // HardFault" a fuzzer most wants to catch. Report it as a
-                    // fault, not a clean halt.
-                    if (self.state.ipsr != 0) return .{ .fault_loop = self.sleep_pc };
-                    return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
-                };
-                if (self.nvic.systick.advance(ticks)) self.nvic.pend(nvic_mod.SYSTICK);
-                if (self.takeException()) |s| return s;
+                // Skip straight to the SysTick that will wake us; sleeping
+                // costs no instructions.
+                if (self.nvic.systick.ticksUntilInterrupt()) |ticks| {
+                    if (self.nvic.systick.advance(ticks)) self.nvic.pend(nvic_mod.SYSTICK);
+                }
+                if (self.takeException()) |s2| return s2;
             }
             self.sleeping = .awake;
         }

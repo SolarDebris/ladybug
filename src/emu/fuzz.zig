@@ -119,6 +119,7 @@ const Snapshot = struct {
     /// from the same point; otherwise every input would see time advanced by
     /// all the inputs before it, and the run would not be reproducible.
     retired: u64,
+    sleep_offset: u64,
 
     fn deinit(self: *Snapshot) void {
         self.mem.deinit();
@@ -240,6 +241,7 @@ pub const Fuzzer = struct {
             .devices = try self.sys.saveDevices(self.gpa),
             .core = self.cpu.saveCore(),
             .retired = self.engine.retired(),
+            .sleep_offset = self.engine.sleep_offset,
         };
         errdefer snap.deinit();
         self.snapshot = snap;
@@ -263,6 +265,8 @@ pub const Fuzzer = struct {
         // start each input from the same instant -- the property a
         // reproducible fuzzer needs.
         self.engine.env.retired = snap.retired;
+        self.engine.sleep_offset = snap.sleep_offset;
+        self.engine.clock = snap.retired + snap.sleep_offset;
         self.sys.space.input.reset(input);
         if (self.sys.space.code_written) self.engine.flush();
 
@@ -361,7 +365,7 @@ const Harness = struct {
         self.engine = Engine.init(testing.allocator, self.cpu, &self.sys.space);
         self.engine.on_block = .{ .ctx = self.sys, .func = onBlockTest };
         self.engine.timer = self.sys.timerSource();
-        self.sys.setClock(&self.engine.env.retired);
+        self.sys.setClock(&self.engine.clock);
         return self;
     }
 

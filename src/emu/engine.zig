@@ -147,7 +147,8 @@ pub const BlockHook = struct {
 pub const TimerSource = struct {
     ctx: *anyopaque,
     service: *const fn (ctx: *anyopaque, now: u64) void,
-    wakeSoonest: *const fn (ctx: *anyopaque) bool,
+    /// The soonest pending plugin deadline (absolute clock), or null.
+    nextDeadline: *const fn (ctx: *anyopaque) ?u64,
 };
 
 pub fn Engine(comptime Arch: type) type {
@@ -175,6 +176,12 @@ pub fn Engine(comptime Arch: type) type {
         trace_out: ?*std.Io.Writer = null,
         /// Plugin timers, if any.
         timer: ?TimerSource = null,
+        /// The machine's virtual clock: instructions retired plus time spent
+        /// asleep. What plugins read through `icount`, and it only moves
+        /// forward -- so a timer that fires during WFI reschedules from the
+        /// right instant. `sleep_offset` is the accumulated sleep.
+        clock: u64 = 0,
+        sleep_offset: u64 = 0,
         /// When set, `run` stops with `.requested` at the next block that
         /// starts here, before running it. How a fuzzer reaches a snapshot
         /// point; block-granular, so it must be a block start (an address the
@@ -282,12 +289,18 @@ pub fn Engine(comptime Arch: type) type {
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
-                if (self.timer) |t| t.service(t.ctx, self.env.retired);
-                if (self.arch.beforeBlock(self.space, self.env.retired)) |stop| {
-                    // The CPU wants to sleep. A pending plugin timer can wake
-                    // it: tick the soonest and re-evaluate.
+                self.clock = self.env.retired + self.sleep_offset;
+                if (self.timer) |t| t.service(t.ctx, self.clock);
+                if (self.arch.beforeBlock(self.space, self.clock)) |stop| {
+                    // The CPU wants to sleep. If a plugin timer is pending,
+                    // jump the clock to it, tick it, and re-evaluate -- so a
+                    // sleeping CPU still wakes on a plugin interrupt and the
+                    // plugin sees the clock at its deadline.
                     if ((stop == .wfi or stop == .halt) and idle_wakes < (1 << 20)) {
-                        if (self.timer) |t| if (t.wakeSoonest(t.ctx)) {
+                        if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {
+                            if (d > self.clock) self.sleep_offset += d - self.clock;
+                            self.clock = self.env.retired + self.sleep_offset;
+                            t.service(t.ctx, self.clock);
                             idle_wakes += 1;
                             continue;
                         };
