@@ -93,6 +93,9 @@ pub const Options = struct {
     boot_max_insns: u64 = 50_000_000,
     /// Coverage map size, a power of two. AFL's default is 1 << 16.
     map_size: usize = coverage_mod.DEFAULT_MAP_SIZE,
+    /// Use this coverage map instead of allocating one -- AFL's shared
+    /// memory. Its length must be a power of two; `map_size` is ignored.
+    external_map: ?[]u8 = null,
 };
 
 pub const Error = error{
@@ -101,6 +104,9 @@ pub const Error = error{
     BootFailed,
     /// `prime` was not called, or it failed.
     NotPrimed,
+    /// A plugin refused to restore its state between inputs. A fuzzer cannot
+    /// go on: the machine is no longer the one that was snapshotted.
+    DeviceRestoreFailed,
 } || Engine.RunError || Allocator.Error;
 
 /// One captured machine state: memory, devices and the CPU core.
@@ -108,6 +114,11 @@ const Snapshot = struct {
     mem: space_mod.Snapshot,
     devices: system_mod.DeviceState,
     core: Cpu.Core,
+    /// The engine's retired-instruction count at the snapshot. Restored so
+    /// the machine's clock -- SysTick, plugin icount -- starts each input
+    /// from the same point; otherwise every input would see time advanced by
+    /// all the inputs before it, and the run would not be reproducible.
+    retired: u64,
 
     fn deinit(self: *Snapshot) void {
         self.mem.deinit();
@@ -145,6 +156,8 @@ pub const Fuzzer = struct {
     /// This input's edges; wired into the engine.
     cov: Coverage,
     map: []u8,
+    /// Whether `map` is ours to free.
+    owns_map: bool,
     /// Buckets ever hit, AFL-style, for counting new coverage. One byte per
     /// bucket: a bit per count-class.
     virgin: []u8,
@@ -152,15 +165,27 @@ pub const Fuzzer = struct {
     snapshot: ?Snapshot = null,
     stats: Stats = .{},
 
-    pub fn init(gpa: Allocator, sys: *System, cpu: *Cpu, engine: *Engine, opts: Options) Allocator.Error!Fuzzer {
-        const size = std.math.ceilPowerOfTwo(usize, @max(opts.map_size, 2)) catch opts.map_size;
-        const map = try gpa.alloc(u8, size);
-        errdefer gpa.free(map);
+    /// Heap-allocated and never moved: the engine holds a pointer to
+    /// `self.cov`, so the fuzzer's address has to stay put.
+    pub fn create(gpa: Allocator, sys: *System, cpu: *Cpu, engine: *Engine, opts: Options) Allocator.Error!*Fuzzer {
+        var map: []u8 = undefined;
+        var owns = false;
+        if (opts.external_map) |ext| {
+            std.debug.assert(std.math.isPowerOfTwo(ext.len));
+            map = ext;
+        } else {
+            const size = std.math.ceilPowerOfTwo(usize, @max(opts.map_size, 2)) catch opts.map_size;
+            map = try gpa.alloc(u8, size);
+            owns = true;
+        }
+        errdefer if (owns) gpa.free(map);
         @memset(map, 0);
-        const virgin = try gpa.alloc(u8, size);
+        const virgin = try gpa.alloc(u8, map.len);
         errdefer gpa.free(virgin);
         @memset(virgin, 0);
-        return .{
+
+        const self = try gpa.create(Fuzzer);
+        self.* = .{
             .gpa = gpa,
             .sys = sys,
             .cpu = cpu,
@@ -168,15 +193,17 @@ pub const Fuzzer = struct {
             .opts = opts,
             .cov = Coverage.init(map),
             .map = map,
+            .owns_map = owns,
             .virgin = virgin,
         };
+        return self;
     }
 
-    pub fn deinit(self: *Fuzzer) void {
+    pub fn destroy(self: *Fuzzer) void {
         if (self.snapshot) |*s| s.deinit();
-        self.gpa.free(self.map);
+        if (self.owns_map) self.gpa.free(self.map);
         self.gpa.free(self.virgin);
-        self.* = undefined;
+        self.gpa.destroy(self);
     }
 
     /// The shared coverage map, for AFL. Its bytes are this exec's edge hit
@@ -212,6 +239,7 @@ pub const Fuzzer = struct {
             .mem = try self.sys.space.snapshot(self.gpa),
             .devices = try self.sys.saveDevices(self.gpa),
             .core = self.cpu.saveCore(),
+            .retired = self.engine.retired(),
         };
         errdefer snap.deinit();
         self.snapshot = snap;
@@ -229,8 +257,12 @@ pub const Fuzzer = struct {
         const snap = &(self.snapshot orelse return Error.NotPrimed);
 
         const pages = self.sys.space.restore(&snap.mem) catch return Error.NotPrimed;
-        self.sys.restoreDevices(&snap.devices) catch {};
+        self.sys.restoreDevices(&snap.devices) catch return Error.DeviceRestoreFailed;
         self.cpu.restoreCore(snap.core);
+        // Put the clock back to the snapshot, so SysTick and plugin icount
+        // start each input from the same instant -- the property a
+        // reproducible fuzzer needs.
+        self.engine.env.retired = snap.retired;
         self.sys.space.input.reset(input);
         if (self.sys.space.code_written) self.engine.flush();
 
@@ -366,8 +398,8 @@ test "the fuzzer finds a byte-triggered crash and restores cheaply" {
     const h = try Harness.init(&code);
     defer h.deinit();
 
-    var fz = try Fuzzer.init(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
-    defer fz.deinit();
+    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    defer fz.destroy();
     try fz.prime();
 
     // Every byte but 'A' spins (halt); 'A' hits the undefined instruction.
@@ -414,8 +446,8 @@ test "an input that writes memory restores only the pages it touched" {
     _ = &code;
     const h = try Harness.init(&code);
     defer h.deinit();
-    var fz = try Fuzzer.init(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
-    defer fz.deinit();
+    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    defer fz.destroy();
     try fz.prime();
 
     const a = try fz.exec("Z");
@@ -449,8 +481,8 @@ test "starting at a pc snapshots there, so earlier code runs once" {
     c[2] = 0x0009; // reset = 0x08 | thumb
     const h = try Harness.init(&c);
     defer h.deinit();
-    var fz = try Fuzzer.init(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000, .start = .{ .pc = 0x0c } });
-    defer fz.deinit();
+    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000, .start = .{ .pc = 0x0c } });
+    defer fz.destroy();
     try fz.prime();
     // r4 was set before the snapshot point and is part of it.
     try testing.expectEqual(7, h.cpu.state.r[4]);
@@ -463,4 +495,28 @@ test "count classes bucket the way AFL's do" {
     try testing.expectEqual(1, classBit(1));
     try testing.expectEqual(1 << 3, classBit(5));
     try testing.expectEqual(1 << 7, classBit(200));
+}
+
+test "the same input runs identically every time" {
+    var code = crash_on_A;
+    code[2] = 0x0009;
+    const h = try Harness.init(&code);
+    defer h.deinit();
+    var fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    defer fz.destroy();
+    try fz.prime();
+
+    const first = try fz.exec("B");
+    var map0: [1 << 16]u8 = undefined;
+    @memcpy(map0[0..fz.map.len], fz.map);
+    const regs0 = h.cpu.state.r;
+
+    for (0..5) |_| {
+        const r = try fz.exec("B");
+        try testing.expectEqual(first.retired, r.retired);
+        try testing.expectEqualSlices(u8, map0[0..fz.map.len], fz.map);
+        try testing.expectEqual(regs0, h.cpu.state.r);
+        // No new coverage: the run is byte-for-byte the earlier one.
+        try testing.expectEqual(0, r.new_edges);
+    }
 }

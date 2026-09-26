@@ -11,6 +11,7 @@ const HwBreakpoint = arch.HwBreakpoint;
 pub const Command = enum {
     run,
     emu,
+    fuzz,
     info,
     disas,
     snapshot,
@@ -21,6 +22,7 @@ pub const Command = enum {
         const table = .{
             .{ "run", Command.run },
             .{ "emu", Command.emu },
+            .{ "fuzz", Command.fuzz },
             .{ "info", Command.info },
             .{ "disas", Command.disas },
             .{ "disassemble", Command.disas },
@@ -80,6 +82,12 @@ pub const ParseError = error{
     TooManyPlugins,
     /// `disas --arch` names an architecture ladybug cannot decode.
     UnknownArch,
+    /// A `--start` that is not entry, pc=ADDR or mmio=NAME.
+    BadStart,
+    /// `fuzz` needs either --afl or --corpus/--out.
+    NoFuzzMode,
+    /// --corpus without --out, or the other way round.
+    IncompleteFuzzDirs,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -238,6 +246,103 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
     diag.* = .{};
     if (opts.machine.len == 0) return ParseError.MissingMachine;
     if (!have_image) return ParseError.MissingImage;
+    return opts;
+}
+
+pub const StartSpec = union(enum) {
+    entry,
+    pc: u64,
+    /// Region name, borrowed from argv.
+    mmio: []const u8,
+};
+
+pub const FuzzOptions = struct {
+    image: []const u8 = "",
+    machine: []const u8 = "",
+    /// AFL forkserver mode: coverage through __AFL_SHM_ID, testcase from the
+    /// file argument each round.
+    afl: bool = false,
+    /// Standalone mode: mutate `corpus`, write finds to `out`.
+    corpus: []const u8 = "",
+    out: []const u8 = "",
+    /// AFL mode: the testcase file AFL rewrites each round (the `@@`
+    /// argument). Empty in standalone mode.
+    testcase: []const u8 = "",
+    /// Standalone: stop after this many executions. Zero means run until
+    /// interrupted.
+    iters: u64 = 0,
+    /// Where to snapshot before fuzzing.
+    start: StartSpec = .entry,
+    max_insns: u64 = 1_000_000,
+    map_size: usize = 1 << 16,
+    semihosting: bool = false,
+    plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
+    plugin_len: usize = 0,
+
+    pub fn plugins(self: *const FuzzOptions) []const []const u8 {
+        return self.plugin_buf[0..self.plugin_len];
+    }
+};
+
+fn parseStart(v: []const u8) ParseError!StartSpec {
+    if (std.mem.eql(u8, v, "entry")) return .entry;
+    if (std.mem.startsWith(u8, v, "pc=")) return .{ .pc = try parseAddr(v[3..]) };
+    if (std.mem.startsWith(u8, v, "mmio=")) return .{ .mmio = v[5..] };
+    return ParseError.BadStart;
+}
+
+/// Parse the arguments after `fuzz`:
+///   --machine M [--plugin P]... (--afl | --corpus DIR --out DIR)
+///   [--start entry|pc=ADDR|mmio=NAME] [--max-insns N] [--iters N]
+///   [--map-size N] [--semihosting] FIRMWARE
+pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOptions {
+    var opts = FuzzOptions{};
+    var have_image = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        diag.* = .{ .arg = a };
+        if (std.mem.eql(u8, a, "--machine") or std.mem.eql(u8, a, "-M")) {
+            opts.machine = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--plugin")) {
+            const p = try next(args, &i, diag);
+            if (opts.plugin_len == MAX_PLUGINS) return ParseError.TooManyPlugins;
+            opts.plugin_buf[opts.plugin_len] = p;
+            opts.plugin_len += 1;
+        } else if (std.mem.eql(u8, a, "--afl")) {
+            opts.afl = true;
+        } else if (std.mem.eql(u8, a, "--corpus")) {
+            opts.corpus = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--out")) {
+            opts.out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--start")) {
+            opts.start = try parseStart(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--max-insns")) {
+            opts.max_insns = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--iters")) {
+            opts.iters = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--map-size")) {
+            opts.map_size = try parseSize(usize, try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--semihosting")) {
+            opts.semihosting = true;
+        } else if (a.len > 1 and a[0] == '-') {
+            return ParseError.UnknownOption;
+        } else {
+            // First positional is the firmware; a second (AFL's `@@`) is the
+            // testcase file.
+            if (!have_image) {
+                opts.image = a;
+                have_image = true;
+            } else if (opts.testcase.len == 0) {
+                opts.testcase = a;
+            } else return ParseError.TooManyImages;
+        }
+    }
+    diag.* = .{};
+    if (opts.machine.len == 0) return ParseError.MissingMachine;
+    if (!have_image) return ParseError.MissingImage;
+    if (!opts.afl and opts.corpus.len == 0 and opts.out.len == 0) return ParseError.NoFuzzMode;
+    if (!opts.afl and (opts.corpus.len == 0 or opts.out.len == 0)) return ParseError.IncompleteFuzzDirs;
     return opts;
 }
 
@@ -489,6 +594,9 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.MissingMachine => "emu needs --machine FILE",
         ParseError.TooManyPlugins => "too many --plugin options",
         ParseError.UnknownArch => "unknown architecture (armv7m)",
+        ParseError.BadStart => "expected --start entry, pc=ADDR or mmio=NAME",
+        ParseError.NoFuzzMode => "fuzz needs --afl or --corpus DIR --out DIR",
+        ParseError.IncompleteFuzzDirs => "standalone fuzzing needs both --corpus and --out",
     };
 }
 
@@ -779,4 +887,20 @@ test "disas parses an architecture and a base" {
     try testing.expectEqual(0x8000, o.base);
     try testing.expectEqualStrings("fw.bin", o.image);
     try testing.expectError(ParseError.UnknownArch, parseDisas(&.{ "--arch", "sparc", "x" }, &diag));
+}
+
+test "fuzz parses its modes and start points" {
+    var diag = Diagnostic{};
+    const a = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "pc=0x1234", "fw.elf" }, &diag);
+    try testing.expectEqualStrings("in", a.corpus);
+    try testing.expectEqual(0x1234, a.start.pc);
+    try testing.expect(!a.afl);
+
+    const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
+    try testing.expect(b.afl);
+    try testing.expectEqualStrings("uart0", b.start.mmio);
+
+    try testing.expectError(ParseError.NoFuzzMode, parseFuzz(&.{ "--machine", "m", "fw" }, &diag));
+    try testing.expectError(ParseError.IncompleteFuzzDirs, parseFuzz(&.{ "--machine", "m", "--corpus", "in", "fw" }, &diag));
+    try testing.expectError(ParseError.BadStart, parseFuzz(&.{ "--machine", "m", "--afl", "--start", "huh", "fw" }, &diag));
 }

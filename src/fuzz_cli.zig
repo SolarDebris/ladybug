@@ -1,0 +1,337 @@
+//! `ladybug fuzz`: the two ways to drive the fuzz loop from the command line.
+//!
+//!   --afl                   speak the AFL++ forkserver protocol, so
+//!                           `afl-fuzz` drives ladybug with its own scheduling,
+//!                           mutation and crash triage. Coverage is shared
+//!                           through `__AFL_SHM_ID`; each testcase is the file
+//!                           argument (`@@`), which AFL rewrites every round.
+//!   --corpus DIR --out DIR  a standalone loop: mutate the corpus in memory,
+//!                           save inputs that reach new code, and save crashes.
+//!                           Works with no AFL installed.
+//!
+//! Both share the snapshot fuzzer in `emu/fuzz.zig`: boot once, snapshot at
+//! the start point, then restore-and-run per input.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const ladybug = @import("ladybug");
+const cli = ladybug.cli;
+const session_mod = ladybug.session;
+const fuzz = ladybug.emu.fuzz;
+
+// The libc bits the forkserver needs. libc is already linked for dlopen.
+const linux = std.os.linux;
+
+const c = struct {
+    extern "c" fn fork() c_int;
+    extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+    extern "c" fn shmat(shmid: c_int, shmaddr: ?*const anyopaque, shmflg: c_int) ?*anyopaque;
+    extern "c" fn raise(sig: c_int) c_int;
+    extern "c" fn _exit(code: c_int) noreturn;
+    extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
+};
+
+/// Monotonic nanoseconds, for the exec-rate report.
+fn monoNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(linux.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// A best-effort write to a raw fd (the forkserver pipes). Returns false on
+/// error, which the caller treats as AFL going away.
+fn rawWrite(fd: i32, bytes: []const u8) bool {
+    return linux.write(fd, bytes.ptr, bytes.len) == bytes.len;
+}
+
+fn rawRead(fd: i32, bytes: []u8) usize {
+    return linux.read(fd, bytes.ptr, bytes.len);
+}
+
+const SIGABRT = 6;
+
+fn startSpec(s: cli.StartSpec) fuzz.StartPoint {
+    return switch (s) {
+        .entry => .entry,
+        .pc => |p| .{ .pc = p },
+        .mmio => |name| .{ .mmio_read = name },
+    };
+}
+
+/// Build the session and prime the fuzzer at the start point. On failure the
+/// message is already printed; returns null.
+fn primed(
+    gpa: Allocator,
+    io: Io,
+    opts: cli.FuzzOptions,
+    err: *Io.Writer,
+    session_out: **session_mod.Session,
+    external_map: ?[]u8,
+) !?*fuzz.Fuzzer {
+    var sdiag = session_mod.Diagnostic{};
+    const s = session_mod.Session.create(gpa, io, .{
+        .machine_path = opts.machine,
+        .image_path = opts.image,
+        .plugins = opts.plugins(),
+        // The guest's console output is noise during fuzzing; drop it.
+        .console = null,
+        .log_out = null,
+        .semihosting = if (opts.semihosting) true else null,
+    }, &sdiag) catch |e| switch (e) {
+        error.SetupFailed => {
+            try err.print("ladybug: {s}\n", .{sdiag.message()});
+            return null;
+        },
+        else => return e,
+    };
+    session_out.* = s;
+
+    const fz = try s.fuzzer(.{
+        .start = startSpec(opts.start),
+        .max_insns = opts.max_insns,
+        .map_size = opts.map_size,
+        .external_map = external_map,
+    });
+    errdefer fz.destroy();
+    fz.prime() catch |e| {
+        try err.print("ladybug: could not reach the fuzzing start point: {t}\n", .{e});
+        fz.destroy();
+        s.destroy();
+        return null;
+    };
+    return fz;
+}
+
+pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    var diag = cli.Diagnostic{};
+    const opts = cli.parseFuzz(args, &diag) catch |e| {
+        try err.print("ladybug: {s}", .{cli.explain(e)});
+        if (diag.arg.len > 0) try err.print(": '{s}'", .{diag.arg});
+        try err.writeByte('\n');
+        return 2;
+    };
+    if (opts.afl) return runAfl(gpa, io, opts, err);
+    return runStandalone(gpa, io, opts, out, err);
+}
+
+// -- standalone --------------------------------------------------------------
+
+const MAX_INPUT = 1 << 16;
+
+fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer, err: *Io.Writer) !u8 {
+    var session: *session_mod.Session = undefined;
+    const fz = (try primed(gpa, io, opts, err, &session, null)) orelse return 3;
+    defer fz.destroy();
+    defer session.destroy();
+
+    const cwd = Io.Dir.cwd();
+    cwd.createDirPath(io, opts.out) catch {};
+    var queue_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const queue_path = std.fmt.bufPrint(&queue_dir_buf, "{s}/queue", .{opts.out}) catch return 3;
+    cwd.createDirPath(io, queue_path) catch {};
+    var crash_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const crash_path = std.fmt.bufPrint(&crash_dir_buf, "{s}/crashes", .{opts.out}) catch return 3;
+    cwd.createDirPath(io, crash_path) catch {};
+
+    // The queue: seed inputs, plus every input that found new coverage.
+    var queue: std.ArrayList([]u8) = .empty;
+    defer {
+        for (queue.items) |q| gpa.free(q);
+        queue.deinit(gpa);
+    }
+    try loadCorpus(gpa, io, opts.corpus, &queue);
+    if (queue.items.len == 0) {
+        // Without a seed, start from a single zero byte.
+        try queue.append(gpa, try gpa.dupe(u8, &.{0}));
+    }
+    try err.print("ladybug fuzz: {d} seed input(s), start {s}\n", .{ queue.items.len, @tagName(opts.start) });
+
+    var prng = std.Random.DefaultPrng.init(0xfaceb00c);
+    const rand = prng.random();
+    var buf: [MAX_INPUT]u8 = undefined;
+
+    var saved: u64 = 0;
+    var crashes: u64 = 0;
+    const start_ns = monoNs();
+    const limit = opts.iters;
+
+    var i: u64 = 0;
+    while (limit == 0 or i < limit) : (i += 1) {
+        const seed = queue.items[rand.intRangeLessThan(usize, 0, queue.items.len)];
+        const input = mutate(rand, seed, &buf);
+        const r = try fz.exec(input);
+
+        // Save a crash or a queue input only when it reached new code, so
+        // the output dirs hold distinct paths rather than thousands of
+        // near-identical mutations.
+        if (r.new_edges > 0) {
+            if (r.outcome == .crash) {
+                crashes += 1;
+                try writeCase(io, crash_path, crashes, input, err);
+            } else {
+                saved += 1;
+                try queue.append(gpa, try gpa.dupe(u8, input));
+                try writeCase(io, queue_path, saved, input, err);
+            }
+        }
+        if (i != 0 and i % 2000 == 0) try report(err, i, fz, monoNs() - start_ns);
+    }
+    try report(err, i, fz, monoNs() - start_ns);
+    try out.print(
+        "done: {d} execs, {d} edges, {d} queue finds, {d} crashes\n",
+        .{ fz.stats.execs, fz.stats.edges, saved, crashes },
+    );
+    return if (crashes > 0) 1 else 0;
+}
+
+fn report(err: *Io.Writer, execs: u64, fz: *fuzz.Fuzzer, ns: u64) !void {
+    const secs = @as(f64, @floatFromInt(ns)) / 1e9;
+    const rate = if (secs > 0) @as(f64, @floatFromInt(execs)) / secs else 0;
+    try err.print(
+        "  {d} execs, {d:.0}/s, {d} edges, {d} crashes, {d} hangs\n",
+        .{ execs, rate, fz.stats.edges, fz.stats.crashes, fz.stats.hangs },
+    );
+    err.flush() catch {};
+}
+
+fn loadCorpus(gpa: Allocator, io: Io, path: []const u8, queue: *std.ArrayList([]u8)) !void {
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const data = dir.readFileAlloc(io, entry.name, gpa, .limited(MAX_INPUT)) catch continue;
+        try queue.append(gpa, data);
+    }
+}
+
+fn writeCase(io: Io, dir: []const u8, n: u64, input: []const u8, err: *Io.Writer) !void {
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{s}/id-{d:0>6}", .{ dir, n }) catch return;
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = input }) catch |e| {
+        try err.print("  could not write {s}: {t}\n", .{ name, e });
+    };
+}
+
+/// A small havoc mutator: a handful of random edits per input. Not AFL's, but
+/// enough for a standalone run and for the tests; real campaigns use `--afl`.
+fn mutate(rand: std.Random, seed: []const u8, buf: []u8) []u8 {
+    const n = @min(seed.len, buf.len);
+    @memcpy(buf[0..n], seed[0..n]);
+    var len = n;
+    if (len == 0) {
+        buf[0] = rand.int(u8);
+        len = 1;
+    }
+    const rounds = rand.intRangeAtMost(u8, 1, 6);
+    for (0..rounds) |_| {
+        switch (rand.intRangeLessThan(u8, 0, 6)) {
+            0 => buf[rand.intRangeLessThan(usize, 0, len)] ^= @as(u8, 1) << rand.int(u3),
+            1 => buf[rand.intRangeLessThan(usize, 0, len)] = rand.int(u8),
+            2 => buf[rand.intRangeLessThan(usize, 0, len)] +%= 1,
+            3 => buf[rand.intRangeLessThan(usize, 0, len)] -%= 1,
+            4 => buf[rand.intRangeLessThan(usize, 0, len)] = rand.intRangeLessThan(u8, 0, 2) * 0xff,
+            5 => if (len < buf.len) {
+                buf[len] = rand.int(u8);
+                len += 1;
+            },
+            else => unreachable,
+        }
+    }
+    return buf[0..len];
+}
+
+// -- AFL forkserver ----------------------------------------------------------
+
+const FORKSRV_FD = 198;
+const AFL_MAP_SIZE = 1 << 16;
+
+fn envInt(name: [*:0]const u8) ?c_int {
+    const v = c.getenv(name) orelse return null;
+    return std.fmt.parseInt(c_int, std.mem.span(v), 10) catch null;
+}
+
+/// The classic AFL++ forkserver. The parent primes once; each round it forks,
+/// the child runs one input and either exits cleanly or raises a signal so
+/// AFL records a crash. The snapshot lives in the parent, so every child
+/// starts from it through copy-on-write.
+fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
+    if (opts.testcase.len == 0) {
+        try err.writeAll("ladybug: --afl needs the testcase file argument (use @@)\n");
+        return 3;
+    }
+
+    // Coverage goes in AFL's shared memory when run under afl-fuzz. Run by
+    // hand (no __AFL_SHM_ID), a local map is used and the one testcase is
+    // executed and reported -- handy for checking a harness before launching
+    // afl-fuzz.
+    var map: ?[]u8 = null;
+    if (envInt("__AFL_SHM_ID")) |shm_id| {
+        const shm = c.shmat(shm_id, null, 0) orelse {
+            try err.writeAll("ladybug: could not attach the AFL coverage shared memory\n");
+            return 3;
+        };
+        map = @as([*]u8, @ptrCast(shm))[0..AFL_MAP_SIZE];
+    }
+
+    var session: *session_mod.Session = undefined;
+    const fz = (try primed(gpa, io, opts, err, &session, map)) orelse return 3;
+    defer fz.destroy();
+    defer session.destroy();
+
+    if (map == null) return runAflOnce(io, opts, fz, err);
+
+    const ctl_in: i32 = FORKSRV_FD;
+    const ctl_out: i32 = FORKSRV_FD + 1;
+
+    // The forkserver handshake. If AFL is not actually listening the write
+    // fails; nothing to do but exit.
+    var word: [4]u8 = .{ 0, 0, 0, 0 };
+    if (!rawWrite(ctl_out, &word)) return 0;
+
+    var input_buf: [MAX_INPUT]u8 = undefined;
+    while (true) {
+        var go: [4]u8 = undefined;
+        if (rawRead(ctl_in, &go) < 4) break;
+
+        const input = readCase(io, opts.testcase, &input_buf);
+        const pid = c.fork();
+        if (pid < 0) return 3;
+        if (pid == 0) {
+            // Child: one execution, then a status AFL understands.
+            const r = fz.exec(input) catch c._exit(0);
+            if (r.outcome == .crash) {
+                _ = c.raise(SIGABRT);
+                c._exit(1);
+            }
+            c._exit(0);
+        }
+        // Parent: hand AFL the child pid, wait, hand back the status.
+        std.mem.writeInt(u32, &word, @intCast(pid), .little);
+        if (!rawWrite(ctl_out, &word)) break;
+        var status: c_int = 0;
+        _ = c.waitpid(pid, &status, 0);
+        std.mem.writeInt(u32, &word, @bitCast(status), .little);
+        if (!rawWrite(ctl_out, &word)) break;
+    }
+    return 0;
+}
+
+/// Not under afl-fuzz: run the one testcase file and print the outcome. Lets
+/// a user sanity-check `ladybug fuzz --afl ... input` by hand.
+fn runAflOnce(io: Io, opts: cli.FuzzOptions, fz: *fuzz.Fuzzer, err: *Io.Writer) !u8 {
+    var input_buf: [MAX_INPUT]u8 = undefined;
+    const input = readCase(io, opts.testcase, &input_buf);
+    const r = try fz.exec(input);
+    try err.print("outcome: {s} (", .{@tagName(r.outcome)});
+    try r.stop.describe(err);
+    try err.print("), {d} insns, {d} new edges\n", .{ r.retired, r.new_edges });
+    return if (r.outcome == .crash) 1 else 0;
+}
+
+fn readCase(io: Io, path: []const u8, buf: []u8) []u8 {
+    const n = Io.Dir.cwd().readFile(io, path, buf) catch return buf[0..0];
+    return n;
+}

@@ -18,6 +18,7 @@ const usage =
     \\commands:
     \\  run <image>     boot an x86 image under KVM and run it
     \\  emu <firmware>  emulate firmware on a machine described in JSON
+    \\  fuzz <firmware> fuzz firmware (standalone, or an AFL++ forkserver)
     \\  info            report what this host's KVM supports
     \\  disas <file>    disassemble a file without running it
     \\  snapshot <file> describe a snapshot                     (not yet built)
@@ -156,6 +157,7 @@ fn dispatch(
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
         .emu => cmdEmu(gpa, io, rest, out, err),
+        .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
     };
 }
 
