@@ -5,10 +5,20 @@ history at `2bfc2ef` if you want to compare an approach. This is the plan for
 rebuilding it in Zig, what lands in what order, and what each stage has to
 prove before the next one starts.
 
-The target is unchanged: **a KVM-backed hypervisor for reverse engineering** —
-drop a blob of x86 code in memory, run it on the real CPU, and watch everything
-it does. Quick to set up, like `qemu`, but built to observe rather than to boot
-an OS.
+**The target, as of the M6 re-plan: an emulator for reverse engineering
+embedded-device firmware, meant to replace QEMU for that job.** Three things
+define it:
+
+1. **Many architectures.** Embedded firmware is ARM (Cortex-M first), MIPS and
+   RISC-V -- none of which KVM can run on an x86 host.
+2. **Its own TCG-like IR**, designed from the start for fuzzing and data
+   injection rather than for speed.
+3. **Machines described at runtime.** A machine and its peripherals come from
+   a JSON file and plugins loaded with `dlopen`, instead of being compiled into
+   the binary the way QEMU requires.
+
+So the **IR interpreter becomes the primary execution engine**. KVM stays as
+the fast path for x86 guests, which is what M1-M4 built and what still works.
 
 ---
 
@@ -42,7 +52,8 @@ lets you stop it where you want, rewinds it, and now has an IR to lift it into.
 KVM host after M5; that run found two genuine failures, both now fixed (see §7
 and the lessons in §5).
 
-Nothing is lifted into the IR yet; that is M7, and it needs the decoder.
+Nothing is lifted into the IR yet. The next stages (M6 onward, §4) turn it into
+an interpreter-driven emulator for embedded firmware.
 
 ## 2. Why Zig, concretely
 
@@ -84,8 +95,13 @@ What it costs, stated plainly:
 
 These hold for every stage.
 
-1. **No libc in the shipped binary.** Syscalls go through `std.os.linux` /
-   `std.posix`. libc is linked only by the ABI verification test.
+1. **libc is linked for `dlopen`, and for nothing else.** Peripheral plugins
+   are shared objects loaded at runtime, and loading one needs the system
+   dynamic linker, which means libc. That is the only libc facility ladybug
+   uses: syscalls still go through `std.os.linux` / `std.posix`, and nothing
+   in the core may reach for a libc function because it happens to be linked.
+   (Until M6 this rule read "no libc in the shipped binary"; plugins are the
+   one thing worth that trade.)
 2. **Nothing hand-encoded that the compiler can derive.** Sizes, offsets and
    ioctl numbers come from the types.
 3. **Explicit allocators.** Every function that allocates takes an
@@ -225,58 +241,156 @@ read ladybug's:
 - Guest memory access is a distinct op from CPU-state access, so that every
   guest load and store is a single place to hook.
 
+### The re-plan after M5
+
+M1-M5 built an x86 hypervisor and the start of an IR. From M6 on, the goal is
+embedded firmware, and the milestones below replace the old M6-M9 (interpreter,
+x86 frontend, optimisation, "past parity"). The x86 frontend and the optimiser
+are not dropped; they move to the end, behind the work embedded targets need.
+
+The decisions this rests on:
+
+- **Engine: an IR interpreter, TCI-style.** A translation-block cache keyed by
+  `(pc, mode bits)` -- for Cortex-M the mode bits are the Thumb bit and the IT
+  state, for MIPS the ISA mode. No host JIT: the value is in instrumentation,
+  and a code generator is a project of its own.
+- **Frontends are directories, not changes to the core.** Each architecture
+  lives in `src/arch/<name>/` and provides a decoder, a lifter to the IR, its
+  CPU-state layout exposed as IR globals, and its exception model. The engine
+  talks to it through one `Frontend` interface; adding MIPS must not touch
+  `src/emu/`.
+- **Address space: regions, with one hook point.** A non-KVM physical address
+  space of RAM, ROM/flash, MMIO (dispatched to peripherals) and aliases. Every
+  guest load, store and fetch goes through a single function, which is where
+  tracing, fuzzing and data injection attach.
+- **Plugins: shared objects with a versioned C ABI.** `include/ladybug_plugin.h`
+  is the contract. A plugin registers peripherals (MMIO read/write, reset) and
+  may raise or lower IRQs through a host-provided API, and optionally register
+  hooks. Loaded with `dlopen`, which is why ground rule 1 changed.
+- **Machine description: JSON.** Arch and CPU, memory regions, peripherals
+  (plugin, base, size, arguments passed through to the plugin), vector table,
+  and an `unmapped` policy: `log` (read zero, log it), `fault`, or `fuzz`.
+- **Fuzzing from day one.** An AFL-style edge coverage bitmap in the engine,
+  an input stream that can satisfy MMIO reads (Fuzzware/P2IM style), and cheap
+  snapshot/restore of the emulated machine.
+- **Snapshots: dirty-page tracking, not copy-on-write.** Every guest store
+  already passes through the address space's one hook point, so marking a page
+  dirty there costs a bit-set. Restore copies back only the dirty pages from a
+  saved image. Copy-on-write would need `mmap` tricks or a page-table layer for
+  the same result, and would make a store's cost depend on whether it was the
+  first to that page. Dirty tracking keeps every store the same price and makes
+  restore proportional to what the input touched -- which, for a fuzzer running
+  one short input after another, is almost nothing.
+
 ### M6 — The IR interpreter
 
-Execute the IR directly, TCI-style. No host JIT: the reverse-engineering value
-is in instrumentation, not in speed, and a code generator is a project of its
-own that would not make ladybug better at its job.
+Execute the IR directly, against the new address space.
+
+- `src/ir/interp.zig` runs one block: temps in a flat array, globals read and
+  written through the CPU state, guest memory through the address space.
+- Hook points: block entry (for coverage and tracing) and every guest access.
+- An edge-coverage bitmap, AFL-style: `bitmap[(prev >> 1) ^ cur]++`.
+- IR additions embedded guests need, each with validator and printer support:
+  byte-swapped guest access for big-endian targets, and a helper-call op that
+  passes operands, for semantics too awkward to lift (exception entry, MSR,
+  CPS).
 
 **Acceptance**
 
 - A hand-built block computing arithmetic leaves the right values in its
   globals.
 - Branches, labels and conditional moves do what the IR says.
-- Guest loads and stores go through `GuestMemory` and respect its bounds.
+- Guest loads and stores go through the address space and respect its bounds;
+  an access nothing maps comes back as a typed stop, not a crash.
+- Two blocks run in sequence mark the edge between them in the bitmap.
 
-### M7 — The x86 frontend
+### M7 — Address space, machine files and plugins
 
-Decode x86 and lift it to the IR. The decoder settles the question §6 used to
-ask: a native Zig decoder for the dependency-free default, with capstone
-linkable behind `-Dcapstone` for full fidelity on awkward binaries, and the
-native decoder differentially tested against capstone in the test suite the way
-`abi_verify.zig` is tested against `linux/kvm.h`.
-
-This is also what finally fills in `ladybug disas`, and lets a trace line show
-one instruction rather than the bytes at RIP.
-
-**Acceptance**
-
-- The three `examples/` guests lift to IR that reads correctly.
-- The native decoder agrees with capstone on instruction length and mnemonic
-  across a corpus, or says it cannot decode rather than guessing.
-- Interpreting the lifted IR of a small guest gives the same registers as
-  running it under KVM.
-
-### M8 — IR optimisation
-
-Constant folding, dead code elimination and liveness, as TCG does. Worth having
-less for speed than because a folded, pruned block is dramatically easier to
-read when you are trying to understand what code does.
+- `src/emu/space.zig`: regions (RAM, ROM, MMIO, alias), the single access hook,
+  dirty-page tracking, snapshot and restore.
+- `src/emu/machine_file.zig`: the JSON machine description.
+- `include/ladybug_plugin.h` and `src/emu/plugin.zig`: the C ABI and its
+  loader, with an ABI-version check.
+- `plugins/uart.c`: an example peripheral, built by `zig build`, that prints
+  the bytes written to its TX register.
+- `machines/cortex-m-generic.json` and `machines/lm3s6965evb.json`, the second
+  laid out like the board QEMU models, so a run can be compared with
+  `qemu-system-arm`.
 
 **Acceptance**
 
-- Folding turns a chain of constant arithmetic into one `movi`.
-- Dead code elimination removes temps nothing reads, and never removes a store
-  or a guest access.
-- An optimised block computes what the unoptimised one computed, checked by
-  running both under the interpreter.
+- A write to the UART's MMIO range, made through the address space, reaches
+  the plugin and comes out on stdout.
+- A plugin built against a different ABI version is refused with a message
+  naming both versions.
+- An unmapped read obeys the machine's policy: zero and a log line, a fault,
+  or the next bytes of the fuzz input.
+- Restoring a snapshot puts back exactly the pages written since it was taken.
 
-### M9 — Past parity
+### M8 — The Cortex-M frontend
 
-Multiple vCPUs; a usable interrupt path on the in-kernel irqchip; ELF symbols
-in traces; a gdb remote stub so IDA/Ghidra/Binary Ninja can drive the guest;
-scripting. Plus what the IR unlocks that KVM alone cannot: taint tracking,
-coverage for a fuzzer, and block-level rewriting.
+`src/arch/armv7m/`: a Thumb/Thumb-2 decoder and lifter covering what compiled C
+firmware uses -- data processing with flags, loads and stores in every
+addressing mode, LDM/STM/PUSH/POP, branches including IT blocks, CBZ/CBNZ,
+TBB/TBH, BL/BLX/BX, the multiply and divide family, extends and bitfields,
+CLZ/REV, MRS/MSR/CPSID/CPSIE, SVC, WFI/WFE, BKPT. Exception entry and return
+(stacking, EXC_RETURN), and a minimal NVIC and SysTick -- core, not plugins.
+
+**Acceptance**
+
+- Every instruction class has lifter unit tests, with expectations checked
+  against `unicorn` where the answer is not obvious by hand.
+- An exception taken and returned from leaves every register where it was.
+
+### M9 — `ladybug emu`, end to end
+
+```
+ladybug emu --machine <machine.json> [--plugin <file.so>]... [--trace] [--max-insns N] <firmware.elf|.bin>
+```
+
+ELF segments at their physical addresses, or a flat image at the machine's
+flash base. Cortex-M boot takes SP from the vector table's first word and PC
+from its second. `--trace` writes one line per retired instruction to stderr:
+
+```
+pc=XXXXXXXX r0=XXXXXXXX ... r12=XXXXXXXX sp=XXXXXXXX lr=XXXXXXXX xpsr=XXXXXXXX
+```
+
+with the registers as they are *after* the instruction at `pc` retires. A run
+ends with one `stop: <reason>` line on stderr. Also `ladybug disas --arch
+armv7m`.
+
+**Acceptance**
+
+- `examples/cortex-m/hello`, built with clang and ld.lld, prints `hello`
+  through the UART plugin.
+- The trace of a small firmware matches `qemu-system-arm` on the same machine,
+  instruction for instruction.
+
+### M10 — Fuzzing
+
+An AFL++ forkserver-compatible harness over what M6-M7 built: coverage bitmap,
+MMIO input stream, and dirty-page snapshot restore between inputs.
+
+**Acceptance**
+
+- A firmware with a planted bug that needs a specific MMIO value is found from
+  an empty seed.
+- Restore between inputs costs time proportional to the pages the input
+  dirtied, not the size of RAM.
+
+### M11 — More architectures
+
+ARM A32, then MIPS32 (big- and little-endian), then RISC-V32. Each is a new
+directory under `src/arch/`. If one needs a change to the engine, that is a
+design bug in the frontend interface and gets fixed there first.
+
+### M12 — x86 frontend and IR optimisation
+
+The old M7 and M8: an x86 decoder and lifter, differentially tested against
+capstone, so that a KVM snapshot can be handed to the interpreter; and constant
+folding, dead code elimination and liveness, which matter less for speed than
+for making a dump readable.
 
 ---
 
@@ -378,7 +492,8 @@ against capstone, the same pattern `abi_verify.zig` uses against the kernel
 headers. Vendoring capstone as a Zig package was the original preference and is
 not viable here: the egress policy blocks the tarball.
 
-**How far the IR goes.** The interpreter is the only backend planned. A host
+**How far the IR goes.** The interpreter is the only backend planned, and since
+the M6 re-plan it is the primary engine rather than a study tool. A host
 code generator would make ladybug faster at emulation and no better at
 reverse engineering, and it is a large, ongoing commitment. Revisit only if
 emulation speed becomes the thing standing in the way.
@@ -393,7 +508,7 @@ earlier. If your local Zig is older, that needs settling, since it changes
 essentially every file. The toolchain is installable with `pip install ziglang`
 if that is easier than a system package.
 
-**Multi-vCPU threading model.** Not needed before M9, but it shapes whether
+**Multi-vCPU threading model.** Not needed yet, but it shapes whether
 device state goes behind a mutex now or later. Current assumption: single vCPU,
 single thread, no locking.
 

@@ -55,10 +55,15 @@ $L0:
 ```
 
 The IR core is built: the instruction set, temporaries and translation blocks,
-and the dump above. The interpreter is M6, and lifting x86 into it is M7 —
-until then nothing produces IR except by hand. A snapshot is the intended
-handover point between the two halves: run under KVM to reach the interesting
-state, then lift and interpret from there.
+and the dump above. Nothing produces IR except by hand yet.
+
+**Where it is going**: ladybug is becoming an emulator for reverse engineering
+embedded-device firmware -- ARM Cortex-M first, then ARM A32, MIPS and RISC-V,
+none of which KVM can run on an x86 host. The IR interpreter becomes the main
+engine, machines are described in JSON, and peripherals are C-ABI plugins
+loaded at runtime, with coverage, MMIO input injection and cheap snapshots built
+in for fuzzing. KVM stays as the fast path for x86 guests. See §4 of
+[`PLAN.md`](PLAN.md) for the milestones.
 
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
