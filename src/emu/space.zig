@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 
 const interp = @import("../ir/interp.zig");
 const MemOp = @import("../ir/op.zig").MemOp;
+const mmio_model = @import("mmio_model.zig");
 
 /// Pages for dirty tracking and code invalidation. 4 KiB matches the host and
 /// is fine-grained enough that a fuzz input dirties a handful, not thousands.
@@ -195,6 +196,10 @@ pub const AddressSpace = struct {
     /// fed by `--console-in`. Running out of it is not the end of the run
     /// (unlike the fuzz `input`), so an interactive firmware just waits.
     console_in: InputStream = .{},
+    /// Per-site MMIO models for the `fuzz` policy. When set, an unmapped read
+    /// draws through the model for its `(pc, addr)` rather than a raw
+    /// full-width chunk of the input.
+    models: ?*mmio_model.Registry = null,
     hooks: std.ArrayList(Hook) = .empty,
     /// Where `log` policy lines go. Null drops them; the counters still count.
     log_out: ?*std.Io.Writer = null,
@@ -349,7 +354,7 @@ pub const AddressSpace = struct {
             }
         }
 
-        const result = override orelse try self.accessRaw(kind, addr, size, info.endian, value);
+        const result = override orelse try self.accessRaw(kind, addr, size, info.endian, value, info.pc);
 
         if (self.hooks.items.len != 0) {
             a.phase = .after;
@@ -359,8 +364,8 @@ pub const AddressSpace = struct {
         return result;
     }
 
-    fn accessRaw(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, endian: Endian, value: u64) AccessError!u64 {
-        const found = self.resolve(addr) orelse return self.unmapped(kind, addr, size);
+    fn accessRaw(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, endian: Endian, value: u64, pc: u64) AccessError!u64 {
+        const found = self.resolve(addr) orelse return self.unmapped(kind, addr, size, pc, value);
         const r = found[0];
         const a = found[1];
         const off = a - r.base;
@@ -372,10 +377,10 @@ pub const AddressSpace = struct {
             const bit_word = off / 4;
             const byte_addr = target_base + bit_word / 8;
             const bit: u3 = @intCast(bit_word % 8);
-            var byte = try self.accessRaw(.read, byte_addr, 1, .little, 0);
+            var byte = try self.accessRaw(.read, byte_addr, 1, .little, 0, 0);
             if (kind == .write) {
                 if (value & 1 != 0) byte |= (@as(u64, 1) << bit) else byte &= ~(@as(u64, 1) << bit);
-                _ = try self.accessRaw(.write, byte_addr, 1, .little, byte);
+                _ = try self.accessRaw(.write, byte_addr, 1, .little, byte, 0);
                 return value;
             }
             return (byte >> bit) & 1;
@@ -403,7 +408,7 @@ pub const AddressSpace = struct {
         }
     }
 
-    fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8) AccessError!u64 {
+    fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, pc: u64, value: u64) AccessError!u64 {
         if (kind == .write) self.stats.unmapped_writes += 1 else self.stats.unmapped_reads += 1;
         // Fetching from nowhere is never survivable: there is no instruction to
         // run, and inventing one would send the guest somewhere meaningless.
@@ -417,6 +422,18 @@ pub const AddressSpace = struct {
                 return 0;
             },
             .fuzz => {
+                if (self.models) |m| {
+                    // Per-site model: the value depends on where the code read
+                    // it, and consumption is the model's width, not the access
+                    // width -- so a mutation stays local to one register.
+                    if (kind == .write) {
+                        m.write(pc, addr, value);
+                        return 0;
+                    }
+                    const v = m.read(pc, addr, size, &self.input);
+                    if (m.exhausted) self.input.exhausted = true;
+                    return v;
+                }
                 if (kind == .write) return 0;
                 self.stats.fuzz_bytes += size;
                 return self.input.take(size);

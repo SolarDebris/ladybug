@@ -33,6 +33,7 @@ const usage =
     \\      --max-insns N      stop after N instructions
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input)
+    \\      --mmio-models FILE per-site MMIO models (Fuzzware-style)
     \\      --semihosting      treat BKPT 0xAB as semihosting (or set
     \\                         "semihosting": true in the machine file)
     \\      --stop-on-fault    stop at the first fault instead of delivering
@@ -390,6 +391,7 @@ fn cmdEmu(
         .stop_on_fault = opts.stop_on_fault,
         .fault_log = err,
         .vector_table = opts.vector_table,
+        .mmio_models = opts.mmio_models,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});
@@ -429,6 +431,7 @@ fn cmdEmu(
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
+    s.saveModels(io) catch {};
     if (opts.mmio_stats) try stats.report(err);
     try err.writeAll("stop: ");
     try stop.describe(err);

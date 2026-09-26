@@ -38,6 +38,9 @@ pub const Options = struct {
     fault_log: ?*Io.Writer = null,
     /// Override the machine file's vector table base.
     vector_table: ?u64 = null,
+    /// Per-site MMIO model file (`--mmio-models`). Loaded if it exists;
+    /// discovered sites are appended on `saveModels`.
+    mmio_models: []const u8 = "",
 };
 
 /// Why setup failed, as one line for the user.
@@ -72,6 +75,8 @@ pub const Session = struct {
     cpu: *armv7m.Cpu,
     engine: Engine,
     image: loader.Image,
+    models: ?emu.mmio_model.Registry = null,
+    models_path: []const u8 = "",
     injector: ?emu.inject.Injector = null,
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
@@ -178,6 +183,18 @@ pub const Session = struct {
             };
         }
 
+        // MMIO models for the fuzz policy.
+        self.models = null;
+        self.models_path = opts.mmio_models;
+        if (opts.mmio_models.len > 0) {
+            self.models = emu.mmio_model.Registry.init(gpa);
+            self.models.?.loadFile(io, opts.mmio_models) catch |e| {
+                diag.set("cannot read MMIO model file '{s}': {t}", .{ opts.mmio_models, e });
+                return Error.SetupFailed;
+            };
+            self.sys.space.models = &self.models.?;
+        }
+
         self.engine = Engine.init(gpa, self.cpu, &self.sys.space);
         self.engine.timer = self.sys.timerSource();
         self.sys.setClock(&self.engine.clock);
@@ -195,8 +212,17 @@ pub const Session = struct {
         return self;
     }
 
+    /// Write discovered/edited models back to the model file, so new sites
+    /// persist across runs like Fuzzware's config.yml.
+    pub fn saveModels(self: *Session, io: Io) !void {
+        if (self.models) |*m| {
+            if (self.models_path.len > 0) try m.saveFile(io, self.models_path);
+        }
+    }
+
     pub fn destroy(self: *Session) void {
         const gpa = self.gpa;
+        if (self.models) |*m| m.deinit();
         self.engine.deinit();
         self.image.deinit();
         self.cpu.destroy(gpa);

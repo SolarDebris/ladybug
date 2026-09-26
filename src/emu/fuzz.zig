@@ -120,10 +120,14 @@ const Snapshot = struct {
     /// all the inputs before it, and the run would not be reproducible.
     retired: u64,
     sleep_offset: u64,
+    /// The passthrough `last_write` of each MMIO model site, so a restore is
+    /// deterministic. Empty when there is no model registry.
+    models: []u64,
 
-    fn deinit(self: *Snapshot) void {
+    fn deinit(self: *Snapshot, gpa: Allocator) void {
         self.mem.deinit();
         self.devices.deinit();
+        gpa.free(self.models);
     }
 };
 
@@ -201,7 +205,7 @@ pub const Fuzzer = struct {
     }
 
     pub fn destroy(self: *Fuzzer) void {
-        if (self.snapshot) |*s| s.deinit();
+        if (self.snapshot) |*s| s.deinit(self.gpa);
         if (self.owns_map) self.gpa.free(self.map);
         self.gpa.free(self.virgin);
         self.gpa.destroy(self);
@@ -242,8 +246,9 @@ pub const Fuzzer = struct {
             .core = self.cpu.saveCore(),
             .retired = self.engine.retired(),
             .sleep_offset = self.engine.sleep_offset,
+            .models = if (self.sys.space.models) |m| try m.saveState(self.gpa) else &.{},
         };
-        errdefer snap.deinit();
+        errdefer snap.deinit(self.gpa);
         self.snapshot = snap;
     }
 
@@ -267,6 +272,7 @@ pub const Fuzzer = struct {
         self.engine.env.retired = snap.retired;
         self.engine.sleep_offset = snap.sleep_offset;
         self.engine.clock = snap.retired + snap.sleep_offset;
+        if (self.sys.space.models) |m| m.restoreState(snap.models);
         self.sys.space.input.reset(input);
         if (self.sys.space.code_written) self.engine.flush();
 

@@ -15,6 +15,7 @@ pub const system = @import("emu/system.zig");
 pub const inject = @import("emu/inject.zig");
 pub const mmio_stats = @import("emu/mmio_stats.zig");
 pub const native_mmio = @import("emu/native_mmio.zig");
+pub const mmio_model = @import("emu/mmio_model.zig");
 pub const fuzz = @import("emu/fuzz.zig");
 
 pub const AddressSpace = space.AddressSpace;
@@ -33,4 +34,5 @@ test {
     _ = inject;
     _ = mmio_stats;
     _ = native_mmio;
+    _ = mmio_model;
 }

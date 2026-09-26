@@ -80,6 +80,7 @@ fn primed(
         .console = null,
         .log_out = null,
         .semihosting = if (opts.semihosting) true else null,
+        .mmio_models = opts.mmio_models,
         // A fuzzer wants the first fault reported as a crash, not run
         // through a fault handler.
         .stop_on_fault = true,
@@ -183,6 +184,8 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         if (i != 0 and i % 2000 == 0) try report(err, i, fz, monoNs() - start_ns);
     }
     try report(err, i, fz, monoNs() - start_ns);
+    // Persist any MMIO models discovered during the run.
+    session.saveModels(io) catch |e| try err.print("  could not write MMIO models: {t}\n", .{e});
     try out.print(
         "done: {d} execs, {d} edges, {d} queue finds, {d} crashes\n",
         .{ fz.stats.execs, fz.stats.edges, saved, crashes },

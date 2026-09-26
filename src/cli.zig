@@ -210,6 +210,8 @@ pub const EmuOptions = struct {
     vector_table: ?u64 = null,
     /// `--console-in FILE`: UART receive data, separate from the fuzz input.
     console_in: []const u8 = "",
+    /// `--mmio-models FILE`: per-site MMIO model file.
+    mmio_models: []const u8 = "",
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -253,6 +255,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.vector_table = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--console-in")) {
             opts.console_in = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-models")) {
+            opts.mmio_models = try next(args, &i, diag);
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -294,6 +298,8 @@ pub const FuzzOptions = struct {
     max_insns: u64 = 1_000_000,
     map_size: usize = 1 << 16,
     semihosting: bool = false,
+    /// `--mmio-models FILE`: per-site MMIO model file (loaded and appended).
+    mmio_models: []const u8 = "",
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -343,6 +349,8 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.map_size = try parseSize(usize, try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--semihosting")) {
             opts.semihosting = true;
+        } else if (std.mem.eql(u8, a, "--mmio-models")) {
+            opts.mmio_models = try next(args, &i, diag);
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
