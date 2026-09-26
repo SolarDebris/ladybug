@@ -813,3 +813,24 @@ test "an unaligned LDM is a UsageFault, not a bus fault" {
     try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x180, .imm = 0x66 } }, stop);
     try testing.expect(s.cpu.nvic.cfsr & Fault.UNALIGNED != 0);
 }
+
+test "restoreCore re-syncs cached CCR.UNALIGN_TRP" {
+    const nop = [_]u16{ 0xbf00, 0xe7fe };
+    const s = try Sys.initWithSvc(&nop, &.{0x4770});
+    defer s.deinit();
+
+    // A snapshot taken with UNALIGN_TRP set. Drive it through the SCS so the
+    // cache is in sync, as a running guest would.
+    s.cpu.scsWriteForTest(0xd14, s.cpu.nvic.ccr | (1 << 3));
+    try testing.expect(s.cpu.trapUnalignedPtr().*);
+    const core = s.cpu.saveCore();
+
+    // Another fuzz input clears it, leaving the cache tracking the clear.
+    s.cpu.scsWriteForTest(0xd14, s.cpu.nvic.ccr & ~@as(u32, 1 << 3));
+    try testing.expect(!s.cpu.trapUnalignedPtr().*);
+
+    // Restoring the snapshot must bring the cached flag back, not leave it
+    // stale -- otherwise the restored run diverges from a fresh one.
+    s.cpu.restoreCore(core);
+    try testing.expect(s.cpu.trapUnalignedPtr().*);
+}

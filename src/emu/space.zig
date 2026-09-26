@@ -372,18 +372,22 @@ pub const AddressSpace = struct {
         if (size > r.size - off) return AccessError.Straddle;
 
         if (r.kind == .bitband) {
-            // Each aliased word is one bit: word index -> (byte, bit).
+            // Each aliased word selects one bit of the target. The
+            // read-modify-write touches the target at the *access* size,
+            // aligned down -- as the hardware (and QEMU) do -- so a word
+            // access to a peripheral register keeps its other bits.
             const target_base = r.kind.bitband;
             const bit_word = off / 4;
-            const byte_addr = target_base + bit_word / 8;
-            const bit: u3 = @intCast(bit_word % 8);
-            var byte = try self.accessRaw(.read, byte_addr, 1, .little, 0, 0);
+            const target = target_base + bit_word / 8;
+            const aligned = target & ~@as(u64, size - 1);
+            const bit: u6 = @intCast((target - aligned) * 8 + bit_word % 8);
+            var word = try self.accessRaw(.read, aligned, size, endian, 0, 0);
             if (kind == .write) {
-                if (value & 1 != 0) byte |= (@as(u64, 1) << bit) else byte &= ~(@as(u64, 1) << bit);
-                _ = try self.accessRaw(.write, byte_addr, 1, .little, byte, 0);
+                if (value & 1 != 0) word |= (@as(u64, 1) << bit) else word &= ~(@as(u64, 1) << bit);
+                _ = try self.accessRaw(.write, aligned, size, endian, word, 0);
                 return value;
             }
-            return (byte >> bit) & 1;
+            return (word >> bit) & 1;
         }
 
         switch (r.kind) {
@@ -901,21 +905,22 @@ test "a region larger than the cap is refused, not allocated" {
     try testing.expectError(AddressSpace.MapError.RegionTooLarge, s.addRam("huge", 0, (1 << 30) + 1));
 }
 
-test "a bit-band alias reads and sets individual bits" {
+test "a bit-band alias sets a bit without disturbing the others" {
     var s = AddressSpace.init(testing.allocator);
     defer s.deinit();
     try s.addRam("sram", 0x2000_0000, 0x1000);
     try s.addBitband("sram-bb", 0x2200_0000, 0x2000000, 0x2000_0000);
 
-    // Bit 3 of byte 0x20000000 via the alias at 0x22000000 + 3*4.
-    try testing.expectEqual(0, try s.load(0x2200_0000 + 3 * 4, 4, .little));
-    try s.store(0x2200_0000 + 3 * 4, 4, .little, 1); // set bit 3
-    try testing.expectEqual(0x08, try s.load(0x2000_0000, 1, .little));
-    try testing.expectEqual(1, try s.load(0x2200_0000 + 3 * 4, 4, .little));
-    try s.store(0x2200_0000 + 3 * 4, 4, .little, 0); // clear it
-    try testing.expectEqual(0x00, try s.load(0x2000_0000, 1, .little));
+    // Seed a word with other bits set, then set bit 0 via its alias word.
+    try s.store(0x2000_0000, 4, .little, 0x0300);
+    try testing.expectEqual(0, try s.load(0x2200_0000 + 0 * 4, 4, .little));
+    try s.store(0x2200_0000 + 0 * 4, 4, .little, 1); // set bit 0
+    // The RMW is at the word access size, so 0x300 is preserved -> 0x301.
+    try testing.expectEqual(0x0301, try s.load(0x2000_0000, 4, .little));
+    try testing.expectEqual(1, try s.load(0x2200_0000 + 0 * 4, 4, .little));
 
-    // A bit of the second byte.
-    try s.store(0x2200_0000 + (8 + 1) * 4, 4, .little, 1); // byte 1, bit 1
-    try testing.expectEqual(0x02, try s.load(0x2000_0001, 1, .little));
+    // A high bit of the same word: alias word 9 -> bit 9.
+    try testing.expectEqual(1, try s.load(0x2200_0000 + 9 * 4, 4, .little)); // 0x300 has bit 9
+    try s.store(0x2200_0000 + 9 * 4, 4, .little, 0); // clear bit 9
+    try testing.expectEqual(0x0101, try s.load(0x2000_0000, 4, .little));
 }

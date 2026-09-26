@@ -235,6 +235,9 @@ pub const Cpu = struct {
         self.last_retired = core.last_retired;
         self.excl_valid = core.excl_valid;
         self.excl_addr = core.excl_addr;
+        // The NVIC was just replaced wholesale, so any state cached out of it
+        // must be re-derived, or a restored run diverges from a fresh one.
+        self.syncUnalign();
     }
 
     /// Power-on reset: SP and PC from the vector table, as the hardware does.
@@ -304,6 +307,12 @@ pub const Cpu = struct {
 
     fn syncUnalign(self: *Cpu) void {
         self.unalign_trap = self.nvic.ccr & (1 << 3) != 0;
+    }
+
+    /// Test-only: drive a 4-byte SCS write through the same path a guest
+    /// store takes, so cached state (UNALIGN_TRP) stays in sync.
+    pub fn scsWriteForTest(self: *Cpu, offset: u64, value: u32) void {
+        scsWrite(self, offset, 4, value);
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u32, max_insns: u32, b: *ir.Block) TranslateError!void {
