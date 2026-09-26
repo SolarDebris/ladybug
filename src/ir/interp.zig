@@ -92,6 +92,11 @@ pub const Env = struct {
     /// Guest instructions retired so far, across every block run with this
     /// environment.
     retired: u64 = 0,
+    /// A single access marked `unaligned_traps` faults on misalignment while
+    /// the pointed-at flag is set (ARM CCR.UNALIGN_TRP). A live pointer, not
+    /// a copy, so a store to CCR takes effect on the next access in the same
+    /// block. Null reads as false.
+    trap_unaligned: ?*const bool = null,
 };
 
 /// Where in the guest a stop happened: the `insn_start` of the instruction
@@ -182,7 +187,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const size = inst.mem.size.bytes();
                 const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
                 const raw = access: {
-                    if (inst.mem.align_required and addr % size != 0) break :access MemError.Unaligned;
+                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                     break :access env.memory.load(env.memory.ctx, addr, info);
                 } catch |e| return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
                 const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
@@ -194,7 +199,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const size = inst.mem.size.bytes();
                 const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
                 (access: {
-                    if (inst.mem.align_required and addr % size != 0) break :access MemError.Unaligned;
+                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                     break :access env.memory.store(env.memory.ctx, addr, info, v);
                 }) catch |e| return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
             },
@@ -388,6 +393,13 @@ fn signExtendBits(v: u64, len: u8) u64 {
 
 fn signExtendBytes(v: u64, size: u8) u64 {
     return signExtendBits(v, size * 8);
+}
+
+/// Does this access violate an alignment rule that applies right now?
+fn misaligned(mem: op.MemOp, env: *const Env, addr: u64, size: u8) bool {
+    if (addr % size == 0) return false;
+    const trap = if (env.trap_unaligned) |p| p.* else false;
+    return mem.align_required or (mem.unaligned_traps and trap);
 }
 
 // -- operands ----------------------------------------------------------------

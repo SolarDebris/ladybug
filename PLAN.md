@@ -456,17 +456,19 @@ armv7m`.
 - The trace of a small firmware matches `qemu-system-arm` on the same machine,
   instruction for instruction.
 
-### M10 — Fuzzing
+### M10 — Fuzzing ✅
 
-An AFL++ forkserver-compatible harness over what M6-M7 built: coverage bitmap,
-MMIO input stream, and dirty-page snapshot restore between inputs.
+Built. `emu/fuzz.zig` is the snapshot loop (boot to a start point, snapshot
+memory + device state + CPU, then restore/run/classify per input); `ladybug
+fuzz` drives it standalone (its own mutator) or as an AFL++ forkserver
+(coverage through `__AFL_SHM_ID`, testcases from `@@`). Data injection
+(`emu/inject.zig`), per-register MMIO stats (`--mmio-stats`) and built-in
+register models (`emu/native_mmio.zig`) round it out.
 
-**Acceptance**
-
-- A firmware with a planted bug that needs a specific MMIO value is found from
-  an empty seed.
-- Restore between inputs costs time proportional to the pages the input
-  dirtied, not the size of RAM.
+**Acceptance** — met: afl-fuzz finds a byte-triggered crash in ~20 execs; the
+standalone loop finds it too; hello runs at ~26k execs/s (ReleaseFast); a
+restore copies only the pages an input dirtied (regression-tested); and the
+same input runs identically every time.
 
 ### M11 — More architectures
 

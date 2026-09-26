@@ -769,3 +769,47 @@ test "the exclusive monitor: STREX succeeds after LDREX, fails after CLREX" {
     // The successful STREX stored r3 (5); the failed one did not overwrite.
     try testing.expectEqual(5, try s.space.load(0x2000_0000, 4, .little));
 }
+
+test "DIV_0_TRP delivers a UsageFault on divide by zero" {
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[12] = 0x0181; // UsageFault vector
+    // reset: r0=100, r1=0, udiv r2,r0,r1 -> div by zero
+    image[0x80] = 0x2064; // movs r0, #100
+    image[0x81] = 0x2100; // movs r1, #0
+    image[0x82] = 0xfbb0; // udiv r2, r0, r1
+    image[0x83] = 0xf2f1;
+    image[0x84] = 0xbe00; // bkpt (reached only if no trap)
+    image[0xc0] = 0xbe77; // UsageFault handler
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    s.cpu.nvic.shcsr |= 1 << 18; // USGFAULTENA
+    s.cpu.nvic.ccr |= 1 << 4; // DIV_0_TRP
+    const stop = try s.engine.run(1000);
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x180, .imm = 0x77 } }, stop);
+    try testing.expect(s.cpu.nvic.cfsr & Fault.DIVBYZERO != 0);
+}
+
+test "an unaligned LDM is a UsageFault, not a bus fault" {
+    var image: [0x200]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[12] = 0x0181; // UsageFault vector
+    // r0 = 0x20000002 (misaligned); ldm r0, {r1, r2}
+    image[0x80] = 0xf04f; // mov.w r0, #0x20000002 -- build via movw/movt
+    image[0x81] = 0x0000; // (placeholder; set r0 directly below)
+    image[0xc0] = 0xbe66; // UsageFault handler
+    const s = try DeliverSys.init(&image);
+    defer s.deinit();
+    s.cpu.nvic.shcsr |= 1 << 18;
+    // Put a real LDM at 0x100 and a misaligned base in r0.
+    // ldm r0, {r1, r2} = 0xc806
+    try s.space.writeBytes(0x100, &.{ 0x06, 0xc8, 0x00, 0xbe });
+    s.cpu.state.r[0] = 0x2000_0002;
+    const stop = try s.engine.run(1000);
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x180, .imm = 0x66 } }, stop);
+    try testing.expect(s.cpu.nvic.cfsr & Fault.UNALIGNED != 0);
+}

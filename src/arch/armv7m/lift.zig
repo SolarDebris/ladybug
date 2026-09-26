@@ -71,10 +71,10 @@ pub fn advanceIt(it: u8) u8 {
 }
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
-pub fn translate(space: *AddressSpace, start: u32, it0: u8, max_insns: u32, b: *Block) TranslateError!void {
+pub fn translate(space: *AddressSpace, start: u32, mode: u16, max_insns: u32, b: *Block) TranslateError!void {
     const g = try globals(b);
     var pc = start;
-    var it = it0;
+    var it: u8 = @truncate(mode & 0xff);
     var n: u32 = 0;
 
     while (n < max_insns) {
@@ -534,8 +534,18 @@ const L = struct {
                 return self.writeReg(i.rd, res);
             },
             .udiv, .sdiv => {
-                // Division by zero gives zero: CCR.DIV_0_TRP is not modelled.
-                return self.writeReg(i.rd, try self.bin(if (i.op == .udiv) .divu else .divs, rn, rm));
+                // Division by zero gives zero, unless CCR.DIV_0_TRP is set, in
+                // which case it is a UsageFault. Check the divisor first.
+                const nonzero = try self.b.newLabel();
+                try self.b.brcond(.i32, .ne, rm, try self.c(0), nonzero);
+                try self.call(.div0, null, &.{try self.c(self.pc)}, .{});
+                try self.b.mov(.i32, self.g.r[i.rd], try self.c(0));
+                const done = try self.b.newLabel();
+                try self.b.br(done);
+                try self.b.setLabel(nonzero);
+                try self.b.mov(.i32, self.g.r[i.rd], try self.bin(if (i.op == .udiv) .divu else .divs, rn, rm));
+                try self.b.setLabel(done);
+                return .next;
             },
             .umull, .smull, .umlal, .smlal => {
                 const lo = try self.tmp();
@@ -658,7 +668,11 @@ const L = struct {
         const i = self.i;
         const a = try self.address();
         const v = try self.tmp();
-        try self.b.guestLoad(.i32, v, a.addr, memop(i.mem.size, i.mem.signed));
+        var mo = memop(i.mem.size, i.mem.signed);
+        // A single word/halfword access faults on misalignment only if
+        // CCR.UNALIGN_TRP is set, checked at run time.
+        mo.unaligned_traps = i.mem.size != 1;
+        try self.b.guestLoad(.i32, v, a.addr, mo);
         // The access is done; now commit.
         if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
         if (i.ra == 15) return self.bxTo(v);
@@ -669,7 +683,9 @@ const L = struct {
         const i = self.i;
         const a = try self.address();
         const v = try self.reg(i.ra);
-        try self.b.guestStore(.i32, a.addr, v, memop(i.mem.size, false));
+        var mo = memop(i.mem.size, false);
+        mo.unaligned_traps = i.mem.size != 1;
+        try self.b.guestStore(.i32, a.addr, v, mo);
         if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
         return .next;
     }
@@ -711,14 +727,14 @@ const L = struct {
         if (i.op == .ldrd) {
             const v1 = try self.tmp();
             const v2 = try self.tmp();
-            try self.b.guestLoad(.i32, v1, a.addr, .{ .size = .l });
-            try self.b.guestLoad(.i32, v2, a2, .{ .size = .l });
+            try self.b.guestLoad(.i32, v1, a.addr, .{ .size = .l, .align_required = true });
+            try self.b.guestLoad(.i32, v2, a2, .{ .size = .l, .align_required = true });
             if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
             _ = try self.writeReg(i.ra, v1);
             return self.writeReg(i.rm, v2);
         }
-        try self.b.guestStore(.i32, a.addr, try self.reg(i.ra), .{ .size = .l });
-        try self.b.guestStore(.i32, a2, try self.reg(i.rm), .{ .size = .l });
+        try self.b.guestStore(.i32, a.addr, try self.reg(i.ra), .{ .size = .l, .align_required = true });
+        try self.b.guestStore(.i32, a2, try self.reg(i.rm), .{ .size = .l, .align_required = true });
         if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
         return .next;
     }
@@ -738,7 +754,7 @@ const L = struct {
             if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
             const addr = if (k == 0) start else try self.bin(.add, start, try self.c(k * 4));
             vals[r] = try self.tmp();
-            try self.b.guestLoad(.i32, vals[r], addr, .{ .size = .l });
+            try self.b.guestLoad(.i32, vals[r], addr, .{ .size = .l, .align_required = true });
             k += 1;
         }
         if (wback) {
@@ -764,7 +780,7 @@ const L = struct {
         for (0..16) |r| {
             if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
             const addr = if (k == 0) start else try self.bin(.add, start, try self.c(k * 4));
-            try self.b.guestStore(.i32, addr, try self.reg(@intCast(r)), .{ .size = .l });
+            try self.b.guestStore(.i32, addr, try self.reg(@intCast(r)), .{ .size = .l, .align_required = true });
             k += 1;
         }
         if (wback) {

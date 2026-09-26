@@ -131,9 +131,13 @@ pub const MemOp = struct {
     /// logical value. Ignored by `ld`/`st`, which address ladybug's own state.
     endian: std.builtin.Endian = .little,
     /// The access must be naturally aligned, or it faults. For LDREX on ARM,
-    /// every access on a Cortex-M0, and MIPS's address-error exceptions.
-    /// Ignored by `ld`/`st`.
+    /// LDRD/LDM, and MIPS's address-error exceptions. Ignored by `ld`/`st`.
     align_required: bool = false,
+    /// The access faults on misalignment only when the environment's
+    /// `trap_unaligned` is set (ARM's CCR.UNALIGN_TRP, a runtime bit). Lets a
+    /// single load's alignment depend on state that can change in the same
+    /// block. Ignored by `ld`/`st`.
+    unaligned_traps: bool = false,
 
     pub const Size = enum(u8) {
         b = 1,

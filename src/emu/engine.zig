@@ -16,7 +16,9 @@
 //!     fn takeStop(self: *Arch) ?Stop          why a helper stopped the guest
 //!     fn redirected(self: *Arch) bool         did the last helper deliver an
 //!                                             exception (change PC itself)?
-//!     fn onMemFault(self, kind, addr, pc) ?Stop   deliver or stop on a
+//!     fn trapUnalignedPtr(self: *Arch) *const bool   a live flag: do single
+//!                                             unaligned accesses fault now?
+//!     fn onMemFault(self, kind, addr, pc, err) ?Stop   deliver or stop on a
 //!                                             load/store fault
 //!     fn onFetchFault(self, pc) ?Stop         deliver or stop on a fetch fault
 //!     fn beforeBlock(self: *Arch, space: *AddressSpace, retired: u64) ?Stop
@@ -248,12 +250,22 @@ pub fn Engine(comptime Arch: type) type {
             self.arch.writeTrace(w, pc) catch {};
         }
 
+        /// A synchronous exception was just taken for the instruction at `pc`.
+        /// The instruction counts as retired, and gets one trace line with the
+        /// post-entry state -- pc at the faulting instruction, registers,
+        /// sp, lr and xpsr as they are now, matching QEMU's -d cpu.
+        fn retireFault(self: *Self, pc: u64) void {
+            self.env.retired += 1;
+            if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+        }
+
         pub const RunError = interp.Error || TranslateError || Allocator.Error;
 
         /// Run until something stops the guest. `max_insns` bounds the total
         /// retired across this call; null means no bound.
         pub fn run(self: *Self, max_insns: ?u64) RunError!Stop {
             self.env.helpers = self.arch.helpers();
+            self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             self.env.budget = max_insns;
             self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.trace_out) |w| w.flush() catch {};
@@ -292,7 +304,8 @@ pub fn Engine(comptime Arch: type) type {
                     switch (e) {
                         error.FetchFault => {
                             if (self.arch.onFetchFault(pc)) |s| return s;
-                            continue; // delivered as an exception
+                            self.retireFault(pc); // delivered as an exception
+                            continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },
                         else => return e,
@@ -316,8 +329,12 @@ pub fn Engine(comptime Arch: type) type {
                     .helper_stop => |at| {
                         // A helper that redirected control -- delivered an
                         // exception, set PC to a handler -- leaves PC alone
-                        // and the block just ends here.
-                        if (self.arch.redirected()) continue;
+                        // and the block just ends here, but the faulting
+                        // instruction still gets its trace line.
+                        if (self.arch.redirected()) {
+                            self.retireFault(at.pc);
+                            continue;
+                        }
                         const why = self.arch.takeStop();
                         self.arch.restoreState(at.pc, at.extra);
                         return why orelse .{ .undefined_instruction = .{ .pc = at.pc, .insn = 0 } };
@@ -328,8 +345,10 @@ pub fn Engine(comptime Arch: type) type {
                         // architecture deliver the fault as an exception or
                         // stop the run.
                         self.arch.restoreState(f.at.pc, f.at.extra);
-                        if (self.arch.onMemFault(f.kind, f.addr, f.at.pc)) |s| return s;
-                        // delivered; carry on into the handler
+                        if (self.arch.onMemFault(f.kind, f.addr, f.at.pc, f.err)) |s| return s;
+                        // delivered; the faulting instruction gets its line,
+                        // then carry on into the handler
+                        self.retireFault(f.at.pc);
                     },
                 }
             }
@@ -385,9 +404,14 @@ const Toy = struct {
         _ = self;
         return false;
     }
-    pub fn onMemFault(self: *Toy, kind: AccessKind, addr: u64, at: u64) ?Stop {
+    var toy_no_trap = false;
+    pub fn trapUnalignedPtr(self: *Toy) *const bool {
         _ = self;
-        return .{ .mem_fault = .{ .pc = at, .addr = addr, .kind = kind, .err = error.Unmapped } };
+        return &toy_no_trap;
+    }
+    pub fn onMemFault(self: *Toy, kind: AccessKind, addr: u64, at: u64, err: AccessError) ?Stop {
+        _ = self;
+        return .{ .mem_fault = .{ .pc = at, .addr = addr, .kind = kind, .err = err } };
     }
     pub fn onFetchFault(self: *Toy, at: u64) ?Stop {
         _ = self;

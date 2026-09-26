@@ -82,6 +82,8 @@ pub const HelperId = enum(u32) {
     excl_check,
     /// (): CLREX clears the monitor.
     clrex,
+    /// (pc): a divide by zero; UsageFault if CCR.DIV_0_TRP, else nothing.
+    div0,
 };
 
 pub const Config = struct {
@@ -161,6 +163,8 @@ pub const Cpu = struct {
     /// CLREX, and taking or returning from any exception, clear it.
     excl_valid: bool = false,
     excl_addr: u32 = 0,
+    /// Cached CCR.UNALIGN_TRP, kept in sync by `syncUnalign`.
+    unalign_trap: bool = false,
     /// Retired-instruction count at the last `beforeBlock`, to time SysTick.
     last_retired: u64 = 0,
 
@@ -239,6 +243,7 @@ pub const Cpu = struct {
         self.sleeping = .awake;
         self.last_retired = 0;
         self.excl_valid = false;
+        self.syncUnalign();
 
         const vt = self.cfg.vector_table;
         const sp = self.read32(vt) orelse return .{ .lockup = vt };
@@ -286,14 +291,25 @@ pub const Cpu = struct {
         return self.state.itstate;
     }
 
+    /// A live flag for `CCR.UNALIGN_TRP`, kept in sync on every CCR write, so
+    /// the interpreter sees a change on the very next access in the same
+    /// block.
+    pub fn trapUnalignedPtr(self: *Cpu) *const bool {
+        return &self.unalign_trap;
+    }
+
+    fn syncUnalign(self: *Cpu) void {
+        self.unalign_trap = self.nvic.ccr & (1 << 3) != 0;
+    }
+
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u32, max_insns: u32, b: *ir.Block) TranslateError!void {
         _ = self;
         return lift.translate(space, @truncate(at), @truncate(m), max_insns, b);
     }
 
     const helper_table = [_]interp.Helper{
-        hBxWritePc, hUndefined, hSvc,   hWfi, hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
-        hExclSet,   hExclCheck, hClrex,
+        hBxWritePc, hUndefined, hSvc,   hWfi,  hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
+        hExclSet,   hExclCheck, hClrex, hDiv0,
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -368,8 +384,18 @@ pub const Cpu = struct {
 
     /// A load or store fault, from the engine. The CPU is already at the
     /// faulting instruction.
-    pub fn onMemFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64) ?Stop {
+    pub fn onMemFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64, err: interp.MemError) ?Stop {
         _ = kind; // a fetch is handled by onFetchFault
+        // An alignment fault is a UsageFault; a bus error (nothing there, or a
+        // write to ROM) is a BusFault.
+        if (err == error.Unaligned) {
+            return self.deliverFault(.{
+                .exception = nvic_mod.USAGEFAULT,
+                .cfsr = Fault.UNALIGNED,
+                .pc = @truncate(at),
+                .name = "usagefault (unaligned access)",
+            });
+        }
         return self.deliverFault(.{
             .exception = nvic_mod.BUSFAULT,
             .cfsr = Fault.PRECISERR,
@@ -802,6 +828,22 @@ pub const Cpu = struct {
         return 0;
     }
 
+    fn hDiv0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        // CCR.DIV_0_TRP is bit 4.
+        if (self.nvic.ccr & (1 << 4) == 0) return 0;
+        const fpc: u32 = @truncate(args[0]);
+        self.state.r[15] = fpc;
+        if (self.deliverFault(.{
+            .exception = nvic_mod.USAGEFAULT,
+            .cfsr = Fault.DIVBYZERO,
+            .pc = fpc,
+            .name = "usagefault (divide by zero)",
+        })) |s| return self.stopWith(s);
+        self.redirect = true;
+        return interp.HelperError.Stop;
+    }
+
     // -- semihosting -------------------------------------------------------
 
     /// ARM semihosting through BKPT 0xAB: r0 is the operation, r1 its
@@ -863,6 +905,7 @@ pub const Cpu = struct {
 
     fn scsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
+        defer self.syncUnalign();
         switch (self.nvic.write(@truncate(offset), size, @truncate(value))) {
             .none => {},
             .reset_request => self.deferred_stop = .{ .reset_request = self.state.r[15] },
