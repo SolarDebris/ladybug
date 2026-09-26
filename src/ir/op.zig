@@ -120,11 +120,16 @@ pub fn signExtend(value: u64, ty: Type) i64 {
     };
 }
 
-/// The size and signedness of a memory access.
+/// The size, signedness and byte order of a memory access.
 pub const MemOp = struct {
     size: Size = .q,
     /// Sign-extend on load. Ignored by stores.
     signed: bool = false,
+    /// Byte order of a guest access. Part of the op rather than the address
+    /// space because it is a property of the instruction: a big-endian MIPS
+    /// lifter sets it on every access, and an MMIO device still sees the
+    /// logical value. Ignored by `ld`/`st`, which address ladybug's own state.
+    endian: std.builtin.Endian = .little,
 
     pub const Size = enum(u8) {
         b = 1,
@@ -253,6 +258,11 @@ pub const Opcode = enum {
     bswap32,
     bswap64,
 
+    // -- bit counting -------------------------------------------------------
+    /// Count leading zeros within the type's width. A zero input gives the
+    /// width, which is what ARM's CLZ and MIPS's CLZ both want.
+    clz,
+
     // -- conditions ---------------------------------------------------------
     /// `dst = (a cond b) ? 1 : 0`
     setcond,
@@ -268,6 +278,12 @@ pub const Opcode = enum {
     brcond,
     /// Leave the block, handing `imm` back to whoever ran it.
     exit_tb,
+    /// Marks the start of the guest instruction at address `imm`. Emits
+    /// nothing, but it is how the interpreter knows where one guest
+    /// instruction ends and the next begins: per-instruction tracing, an
+    /// exact instruction budget, and the address a fault is reported at all
+    /// come from here. TCG has the same op for the same reasons.
+    insn_start,
 
     // -- CPU state ----------------------------------------------------------
     /// Load from the guest CPU state at byte offset `imm`. This is ladybug's
@@ -287,8 +303,11 @@ pub const Opcode = enum {
     guest_st,
 
     // -- escape hatch -------------------------------------------------------
-    /// Call a native helper, identified by `imm`. For anything too gnarly to
-    /// lift -- CPUID, far calls, the x87 stack.
+    /// Call a native helper, identified by `imm`, with up to four operands
+    /// and an optional result. For anything too gnarly to lift -- exception
+    /// entry, MSR to a special register, CPUID, the x87 stack. A helper may
+    /// also stop the guest, which is how SVC or an undefined instruction ends
+    /// a block from inside it.
     call,
 
     /// The base mnemonic, without the type suffix the printer adds.
@@ -308,7 +327,7 @@ pub const Opcode = enum {
     /// value are printed bare, as TCG prints them.
     pub fn isTyped(self: Opcode) bool {
         return switch (self) {
-            .set_label, .br, .exit_tb, .call => false,
+            .set_label, .br, .exit_tb, .insn_start, .call => false,
             else => true,
         };
     }
@@ -326,6 +345,9 @@ pub const Shape = struct {
     mem: bool = false,
     field: bool = false,
     imm: bool = false,
+    /// `dst` may or may not be set, and `args` holds anywhere from zero to
+    /// `args` operands, packed. Only `call` is shaped like this.
+    variadic: bool = false,
 };
 
 pub fn shapeOf(op: Opcode) Shape {
@@ -342,6 +364,7 @@ pub fn shapeOf(op: Opcode) Shape {
 
         .ext8s, .ext8u, .ext16s, .ext16u, .ext32s, .ext32u => .{ .dst = true, .args = 1 },
         .bswap16, .bswap32, .bswap64 => .{ .dst = true, .args = 1 },
+        .clz => .{ .dst = true, .args = 1 },
 
         .setcond => .{ .dst = true, .args = 2, .cond = true },
         .movcond => .{ .dst = true, .args = 4, .cond = true },
@@ -349,6 +372,7 @@ pub fn shapeOf(op: Opcode) Shape {
         .set_label, .br => .{ .label = true },
         .brcond => .{ .args = 2, .cond = true, .label = true },
         .exit_tb => .{ .imm = true },
+        .insn_start => .{ .imm = true },
 
         .ld => .{ .dst = true, .mem = true, .imm = true },
         .st => .{ .args = 1, .mem = true, .imm = true },
@@ -356,7 +380,7 @@ pub fn shapeOf(op: Opcode) Shape {
         .guest_ld => .{ .dst = true, .args = 1, .mem = true },
         .guest_st => .{ .args = 2, .mem = true },
 
-        .call => .{ .imm = true },
+        .call => .{ .dst = true, .args = MAX_ARGS, .imm = true, .variadic = true },
     };
 }
 
@@ -404,8 +428,21 @@ pub const Inst = struct {
     pub fn validate(self: Inst) ValidationError!void {
         const shape = shapeOf(self.op);
 
-        if (shape.dst != !self.dst.isNone()) return ValidationError.BadDestination;
         if (shape.label != !self.label.isNone()) return ValidationError.BadLabel;
+
+        if (shape.variadic) {
+            // Any number up to the limit, but still packed: a hole means a
+            // builder filled in the wrong slot.
+            var seen_none = false;
+            for (self.args) |a| {
+                if (a.isNone()) {
+                    seen_none = true;
+                } else if (seen_none) return ValidationError.BadArgCount;
+            }
+            return;
+        }
+
+        if (shape.dst != !self.dst.isNone()) return ValidationError.BadDestination;
 
         // Operands must be packed into the low slots, so a hole means a
         // builder filled in the wrong one.
@@ -427,7 +464,7 @@ pub const Inst = struct {
     /// code elimination, which must never drop a store or a guest access.
     pub fn hasSideEffects(self: Inst) bool {
         return switch (self.op) {
-            .st, .guest_st, .guest_ld, .call, .br, .brcond, .exit_tb, .set_label => true,
+            .st, .guest_st, .guest_ld, .call, .br, .brcond, .exit_tb, .set_label, .insn_start => true,
             else => false,
         };
     }
@@ -601,4 +638,34 @@ test "terminators and side effects are classified" {
     // ...but pure arithmetic is fair game.
     try testing.expect(!(Inst{ .op = .add }).hasSideEffects());
     try testing.expect(!(Inst{ .op = .extract }).hasSideEffects());
+}
+
+test "call takes any packed operand count, with or without a result" {
+    try (Inst{ .op = .call, .imm = 1 }).validate();
+    try (Inst{
+        .op = .call,
+        .dst = TempRef.from(0),
+        .args = .{ TempRef.from(1), TempRef.from(2), .none, .none },
+        .imm = 1,
+    }).validate();
+    try testing.expectError(ValidationError.BadArgCount, (Inst{
+        .op = .call,
+        .args = .{ .none, TempRef.from(2), .none, .none },
+        .imm = 1,
+    }).validate());
+}
+
+test "insn_start carries only an address and is never dead code" {
+    const i = Inst{ .op = .insn_start, .imm = 0x800 };
+    try i.validate();
+    try testing.expect(i.hasSideEffects());
+    try testing.expect(!i.isTerminator());
+    try testing.expectError(ValidationError.BadDestination, (Inst{
+        .op = .insn_start,
+        .dst = TempRef.from(0),
+    }).validate());
+}
+
+test "clz is a unary op" {
+    try (Inst{ .op = .clz, .ty = .i32, .dst = TempRef.from(0), .args = .{ TempRef.from(1), .none, .none, .none } }).validate();
 }

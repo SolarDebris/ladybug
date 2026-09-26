@@ -1,0 +1,582 @@
+//! The emulated physical address space: what a guest load, store or fetch
+//! reaches when there is no KVM underneath.
+//!
+//! A flat list of regions -- RAM, ROM, MMIO and aliases -- and one function,
+//! `access`, that every guest access goes through. That single choke point is
+//! the design: tracing, fuzzing and data injection all attach there, and
+//! nothing that touches guest memory can go around it.
+//!
+//! Endianness is a property of the *access*, not of the space. Memory is bytes;
+//! a big-endian MIPS load and a little-endian Cortex-M load of the same four
+//! bytes produce different values, and an MMIO device sees the logical value
+//! either way rather than a byte-swapped one.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Pages for dirty tracking and code invalidation. 4 KiB matches the host and
+/// is fine-grained enough that a fuzz input dirties a handful, not thousands.
+pub const PAGE_SHIFT: u6 = 12;
+pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
+
+pub const Endian = std.builtin.Endian;
+
+pub const AccessKind = enum {
+    fetch,
+    read,
+    write,
+
+    pub fn name(self: AccessKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const AccessError = error{
+    /// Nothing is mapped here and the policy is `fault`.
+    Unmapped,
+    /// A write to ROM.
+    ReadOnly,
+    /// The policy is `fuzz` and the input stream ran dry. Not a guest bug:
+    /// the fuzzer's input simply ended, which is how a fuzz run finishes.
+    InputExhausted,
+    /// An access that straddles two regions. Real buses do not do this, and
+    /// guessing which region should win would hide a lifter bug.
+    Straddle,
+};
+
+/// What happens when the guest touches an address nothing claims.
+pub const UnmappedPolicy = enum {
+    /// Reads return zero, writes are dropped, and each is logged. The default,
+    /// because firmware pokes at peripherals nobody modelled and usually
+    /// survives a zero.
+    log,
+    /// Stop the guest.
+    fault,
+    /// Reads are satisfied from the fuzz input stream, writes are dropped.
+    /// This is the Fuzzware/P2IM approach: the peripherals are whatever the
+    /// input says they are.
+    fuzz,
+
+    pub fn parse(s: []const u8) ?UnmappedPolicy {
+        return std.meta.stringToEnum(UnmappedPolicy, s);
+    }
+};
+
+/// A peripheral, as the address space sees it. Offsets are relative to the
+/// region base; the value is the logical value in the access's endianness.
+pub const Device = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, offset: u64, size: u8) u64,
+    write: *const fn (ctx: *anyopaque, offset: u64, size: u8, value: u64) void,
+};
+
+/// Bytes the fuzzer controls. MMIO reads under the `fuzz` policy take their
+/// values from here, a few bytes at a time, in order.
+pub const InputStream = struct {
+    data: []const u8 = &.{},
+    pos: usize = 0,
+
+    /// The next `size` bytes as a little-endian value.
+    pub fn take(self: *InputStream, size: u8) AccessError!u64 {
+        if (self.pos + size > self.data.len) return AccessError.InputExhausted;
+        var v: u64 = 0;
+        for (0..size) |i| v |= @as(u64, self.data[self.pos + i]) << @intCast(i * 8);
+        self.pos += size;
+        return v;
+    }
+
+    pub fn reset(self: *InputStream, data: []const u8) void {
+        self.* = .{ .data = data };
+    }
+};
+
+pub const Region = struct {
+    name: []const u8,
+    base: u64,
+    size: u64,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        /// Owned bytes, writable.
+        ram: []u8,
+        /// Owned bytes; guest writes fail with `ReadOnly`. Loading an image
+        /// into it goes through `writeBytes`, which is not a guest access.
+        rom: []u8,
+        mmio: Device,
+        /// Another view of `target`: accesses are redirected there. How the
+        /// Cortex-M boot alias of flash at 0x0 is expressed.
+        alias: u64,
+    };
+
+    pub fn end(self: Region) u64 {
+        return self.base + self.size;
+    }
+
+    pub fn contains(self: Region, addr: u64) bool {
+        return addr >= self.base and addr - self.base < self.size;
+    }
+
+    fn bytes(self: Region) ?[]u8 {
+        return switch (self.kind) {
+            .ram, .rom => |b| b,
+            else => null,
+        };
+    }
+};
+
+/// One guest access, as a hook sees it.
+pub const Access = struct {
+    kind: AccessKind,
+    addr: u64,
+    size: u8,
+    /// The value written, or the value read (after any override).
+    value: u64,
+};
+
+/// Called for every guest access. For a read the hook runs *before* the
+/// value is produced and may return a replacement, which is how data
+/// injection works: the guest reads what the hook says. The return value is
+/// ignored for writes and fetches.
+pub const Hook = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, access: Access) ?u64,
+};
+
+pub const Stats = struct {
+    unmapped_reads: u64 = 0,
+    unmapped_writes: u64 = 0,
+    fuzz_bytes: u64 = 0,
+};
+
+pub const AddressSpace = struct {
+    gpa: Allocator,
+    regions: std.ArrayList(Region) = .empty,
+    policy: UnmappedPolicy = .log,
+    input: InputStream = .{},
+    hooks: std.ArrayList(Hook) = .empty,
+    /// Where `log` policy lines go. Null drops them; the counters still count.
+    log_out: ?*std.Io.Writer = null,
+    stats: Stats = .{},
+    /// Set when a store lands on a page that holds translated code. The engine
+    /// polls and clears it, and throws its block cache away when it is set.
+    code_written: bool = false,
+    /// Per-RAM-page bits, indexed as `pageKey`: pages written since the last
+    /// `clearDirty`, and pages some translated block was read from.
+    dirty: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    code_pages: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Index of the region the last access hit. Firmware is overwhelmingly
+    /// sequential within one region, so this is right most of the time.
+    last: usize = 0,
+
+    pub fn init(gpa: Allocator) AddressSpace {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *AddressSpace) void {
+        for (self.regions.items) |r| {
+            if (r.bytes()) |b| self.gpa.free(b);
+        }
+        self.regions.deinit(self.gpa);
+        self.hooks.deinit(self.gpa);
+        self.dirty.deinit(self.gpa);
+        self.code_pages.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    pub const MapError = error{
+        /// The new region overlaps one already mapped.
+        Overlap,
+        /// Zero size, or a range that wraps the address space.
+        BadRange,
+    } || Allocator.Error;
+
+    fn checkRange(self: *AddressSpace, base: u64, size: u64) MapError!void {
+        if (size == 0 or base +% size < base) return MapError.BadRange;
+        for (self.regions.items) |r| {
+            if (base < r.end() and r.base < base + size) return MapError.Overlap;
+        }
+    }
+
+    /// Map zero-filled RAM.
+    pub fn addRam(self: *AddressSpace, name: []const u8, base: u64, size: u64) MapError!void {
+        try self.checkRange(base, size);
+        const b = try self.gpa.alloc(u8, @intCast(size));
+        errdefer self.gpa.free(b);
+        @memset(b, 0);
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .ram = b } });
+    }
+
+    /// Map ROM, erased to 0xff as flash is.
+    pub fn addRom(self: *AddressSpace, name: []const u8, base: u64, size: u64) MapError!void {
+        try self.checkRange(base, size);
+        const b = try self.gpa.alloc(u8, @intCast(size));
+        errdefer self.gpa.free(b);
+        @memset(b, 0xff);
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .rom = b } });
+    }
+
+    pub fn addMmio(self: *AddressSpace, name: []const u8, base: u64, size: u64, dev: Device) MapError!void {
+        try self.checkRange(base, size);
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .mmio = dev } });
+    }
+
+    pub fn addAlias(self: *AddressSpace, name: []const u8, base: u64, size: u64, target: u64) MapError!void {
+        try self.checkRange(base, size);
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .alias = target } });
+    }
+
+    pub fn addHook(self: *AddressSpace, hook: Hook) Allocator.Error!void {
+        try self.hooks.append(self.gpa, hook);
+    }
+
+    /// The region containing `addr`, with aliases followed. Returns the
+    /// region and the address translated into it.
+    pub fn resolve(self: *AddressSpace, addr: u64) ?struct { *Region, u64 } {
+        var a = addr;
+        // An alias of an alias is legal but a cycle is not; bound the chase.
+        for (0..4) |_| {
+            const r = self.find(a) orelse return null;
+            switch (r.kind) {
+                .alias => |target| a = target + (a - r.base),
+                else => return .{ r, a },
+            }
+        }
+        return null;
+    }
+
+    fn find(self: *AddressSpace, addr: u64) ?*Region {
+        const items = self.regions.items;
+        if (self.last < items.len and items[self.last].contains(addr)) return &items[self.last];
+        for (items, 0..) |*r, i| {
+            if (r.contains(addr)) {
+                self.last = i;
+                return r;
+            }
+        }
+        return null;
+    }
+
+    /// The one entry point for guest accesses. `load`, `store` and `fetch`
+    /// are thin wrappers.
+    pub fn access(
+        self: *AddressSpace,
+        kind: AccessKind,
+        addr: u64,
+        size: u8,
+        endian: Endian,
+        value: u64,
+    ) AccessError!u64 {
+        var override: ?u64 = null;
+        for (self.hooks.items) |h| {
+            if (h.func(h.ctx, .{ .kind = kind, .addr = addr, .size = size, .value = value })) |v| {
+                if (kind == .read) override = v;
+            }
+        }
+        if (override) |v| return v & sizeMask(size);
+
+        const found = self.resolve(addr) orelse return self.unmapped(kind, addr, size);
+        const r = found[0];
+        const a = found[1];
+        const off = a - r.base;
+        if (off + size > r.size) return AccessError.Straddle;
+
+        switch (r.kind) {
+            .ram, .rom => |b| {
+                const bytes = b[@intCast(off)..][0..size];
+                if (kind == .write) {
+                    if (r.kind == .rom) return AccessError.ReadOnly;
+                    writeValue(bytes, value, endian);
+                    self.noteWrite(a, size);
+                    return value;
+                }
+                return readValue(bytes, endian);
+            },
+            .mmio => |dev| {
+                if (kind == .write) {
+                    dev.write(dev.ctx, off, size, value & sizeMask(size));
+                    return value;
+                }
+                return dev.read(dev.ctx, off, size) & sizeMask(size);
+            },
+            .alias => unreachable,
+        }
+    }
+
+    fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8) AccessError!u64 {
+        if (kind == .write) self.stats.unmapped_writes += 1 else self.stats.unmapped_reads += 1;
+        // Fetching from nowhere is never survivable: there is no instruction to
+        // run, and inventing one would send the guest somewhere meaningless.
+        if (kind == .fetch) return AccessError.Unmapped;
+        switch (self.policy) {
+            .fault => return AccessError.Unmapped,
+            .log => {
+                if (self.log_out) |w| {
+                    w.print("unmapped {s} {d} bytes at 0x{x:0>8}\n", .{ kind.name(), size, addr }) catch {};
+                }
+                return 0;
+            },
+            .fuzz => {
+                if (kind == .write) return 0;
+                self.stats.fuzz_bytes += size;
+                return self.input.take(size);
+            },
+        }
+    }
+
+    pub fn load(self: *AddressSpace, addr: u64, size: u8, endian: Endian) AccessError!u64 {
+        return self.access(.read, addr, size, endian, 0);
+    }
+
+    pub fn store(self: *AddressSpace, addr: u64, size: u8, endian: Endian, value: u64) AccessError!void {
+        _ = try self.access(.write, addr, size, endian, value);
+    }
+
+    /// An instruction fetch. Separate from `load` so a hook can tell code from
+    /// data, and so the page is remembered as holding code.
+    pub fn fetch(self: *AddressSpace, addr: u64, size: u8, endian: Endian) AccessError!u64 {
+        const v = try self.access(.fetch, addr, size, endian, 0);
+        if (self.resolve(addr)) |found| {
+            if (found[0].kind == .ram) {
+                self.code_pages.put(self.gpa, pageKey(found[1]), {}) catch {};
+            }
+        }
+        return v;
+    }
+
+    fn noteWrite(self: *AddressSpace, addr: u64, size: u8) void {
+        var page = pageKey(addr);
+        const last = pageKey(addr + size - 1);
+        while (page <= last) : (page += 1) {
+            // Allocation failure here only costs a slower restore later (the
+            // page is then copied back unconditionally by `restoreAll`), so it
+            // is not worth failing a guest store over.
+            self.dirty.put(self.gpa, page, {}) catch {};
+            if (self.code_pages.count() != 0 and self.code_pages.contains(page)) self.code_written = true;
+        }
+    }
+
+    /// Forget which pages held code. The engine calls this when it flushes its
+    /// block cache, since every page will be re-registered as it retranslates.
+    pub fn clearCodePages(self: *AddressSpace) void {
+        self.code_pages.clearRetainingCapacity();
+        self.code_written = false;
+    }
+
+    // -- host-side access -------------------------------------------------------
+
+    pub const HostError = error{ Unmapped, Straddle };
+
+    /// Write bytes without it being a guest access: no hooks, ROM is
+    /// writable, MMIO is not. What a loader uses to put an image in flash.
+    pub fn writeBytes(self: *AddressSpace, addr: u64, data: []const u8) HostError!void {
+        const dst = try self.hostSlice(addr, data.len);
+        @memcpy(dst, data);
+        self.noteWrite(addr, 1);
+        if (data.len > 1) self.noteWrite(addr + data.len - 1, 1);
+    }
+
+    pub fn readBytes(self: *AddressSpace, addr: u64, buf: []u8) HostError!void {
+        @memcpy(buf, try self.hostSlice(addr, buf.len));
+    }
+
+    /// Borrow backing bytes for `[addr, addr+len)`, following aliases.
+    pub fn hostSlice(self: *AddressSpace, addr: u64, len: usize) HostError![]u8 {
+        const found = self.resolve(addr) orelse return HostError.Unmapped;
+        const b = found[0].bytes() orelse return HostError.Unmapped;
+        const off = found[1] - found[0].base;
+        if (off + len > b.len) return HostError.Straddle;
+        return b[@intCast(off)..][0..len];
+    }
+
+    pub fn regionNamed(self: *AddressSpace, name: []const u8) ?*Region {
+        for (self.regions.items) |*r| {
+            if (std.mem.eql(u8, r.name, name)) return r;
+        }
+        return null;
+    }
+};
+
+pub fn pageKey(addr: u64) u64 {
+    return addr >> PAGE_SHIFT;
+}
+
+pub fn sizeMask(size: u8) u64 {
+    return if (size >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(size * 8)) - 1;
+}
+
+fn readValue(bytes: []const u8, endian: Endian) u64 {
+    var v: u64 = 0;
+    for (0..bytes.len) |i| {
+        const b: u64 = bytes[if (endian == .little) i else bytes.len - 1 - i];
+        v |= b << @intCast(i * 8);
+    }
+    return v;
+}
+
+fn writeValue(bytes: []u8, value: u64, endian: Endian) void {
+    for (0..bytes.len) |i| {
+        const b: u8 = @truncate(value >> @intCast(i * 8));
+        bytes[if (endian == .little) i else bytes.len - 1 - i] = b;
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "ram round-trips in either endianness" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x1000);
+
+    try s.store(0x2000_0000, 4, .little, 0x1122_3344);
+    try testing.expectEqual(0x1122_3344, try s.load(0x2000_0000, 4, .little));
+    // The same bytes, read big-endian, are the other way round.
+    try testing.expectEqual(0x4433_2211, try s.load(0x2000_0000, 4, .big));
+    try testing.expectEqual(0x44, try s.load(0x2000_0000, 1, .little));
+    try testing.expectEqual(0x3344, try s.load(0x2000_0000, 2, .little));
+}
+
+test "rom rejects guest writes but takes an image" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRom("flash", 0, 0x1000);
+
+    // Erased flash reads as ones.
+    try testing.expectEqual(0xffff_ffff, try s.load(0, 4, .little));
+    try testing.expectError(AccessError.ReadOnly, s.store(0, 4, .little, 0));
+    try s.writeBytes(0, &.{ 0x78, 0x56, 0x34, 0x12 });
+    try testing.expectEqual(0x1234_5678, try s.load(0, 4, .little));
+}
+
+test "an alias reads through to its target" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRom("flash", 0x0800_0000, 0x1000);
+    try s.addAlias("boot", 0, 0x1000, 0x0800_0000);
+    try s.writeBytes(0x0800_0010, &.{0xab});
+    try testing.expectEqual(0xab, try s.load(0x10, 1, .little));
+    // And so does the host-side view.
+    var b: [1]u8 = undefined;
+    try s.readBytes(0x10, &b);
+    try testing.expectEqual(0xab, b[0]);
+}
+
+test "overlapping regions are refused" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("a", 0x1000, 0x1000);
+    try testing.expectError(AddressSpace.MapError.Overlap, s.addRam("b", 0x1800, 0x1000));
+    try testing.expectError(AddressSpace.MapError.BadRange, s.addRam("c", 0x9000, 0));
+    try s.addRam("d", 0x2000, 0x1000);
+}
+
+test "an access across a region edge is an error, not a guess" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("a", 0x1000, 0x1000);
+    try testing.expectError(AccessError.Straddle, s.load(0x1ffe, 4, .little));
+}
+
+const TestDevice = struct {
+    last_write: u64 = 0,
+    last_offset: u64 = 0,
+    fn read(ctx: *anyopaque, offset: u64, size: u8) u64 {
+        _ = ctx;
+        _ = size;
+        return 0xa000 + offset;
+    }
+    fn write(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
+        _ = size;
+        const self: *TestDevice = @ptrCast(@alignCast(ctx));
+        self.last_write = value;
+        self.last_offset = offset;
+    }
+    fn device(self: *TestDevice) Device {
+        return .{ .ctx = self, .read = read, .write = write };
+    }
+};
+
+test "mmio dispatches with region-relative offsets and logical values" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    var dev = TestDevice{};
+    try s.addMmio("uart", 0x4000_c000, 0x1000, dev.device());
+
+    try testing.expectEqual(0xa004, try s.load(0x4000_c004, 4, .little));
+    // A big-endian store hands the device the value, not swapped bytes.
+    try s.store(0x4000_c008, 4, .big, 0x41);
+    try testing.expectEqual(0x41, dev.last_write);
+    try testing.expectEqual(8, dev.last_offset);
+}
+
+test "unmapped accesses follow the policy" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+
+    // log: zero, counted.
+    try testing.expectEqual(0, try s.load(0x5000_0000, 4, .little));
+    try s.store(0x5000_0000, 4, .little, 1);
+    try testing.expectEqual(1, s.stats.unmapped_reads);
+    try testing.expectEqual(1, s.stats.unmapped_writes);
+
+    s.policy = .fault;
+    try testing.expectError(AccessError.Unmapped, s.load(0x5000_0000, 4, .little));
+
+    // fuzz: reads come from the input, in order, until it runs out.
+    s.policy = .fuzz;
+    s.input.reset(&.{ 0x01, 0x02, 0x03 });
+    try testing.expectEqual(0x0201, try s.load(0x5000_0000, 2, .little));
+    try testing.expectEqual(0x03, try s.load(0x5000_0000, 1, .little));
+    try testing.expectError(AccessError.InputExhausted, s.load(0x5000_0000, 1, .little));
+
+    // Whatever the policy, fetching from nowhere is fatal.
+    s.policy = .log;
+    try testing.expectError(AccessError.Unmapped, s.fetch(0x5000_0000, 2, .little));
+}
+
+test "a hook sees every access and can inject a read value" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x1000);
+
+    const Counter = struct {
+        var seen: u32 = 0;
+        fn hook(ctx: ?*anyopaque, a: Access) ?u64 {
+            _ = ctx;
+            seen += 1;
+            if (a.kind == .read and a.addr == 0x2000_0010) return 0xdead_beef;
+            return null;
+        }
+    };
+    Counter.seen = 0;
+    try s.addHook(.{ .func = Counter.hook });
+
+    try s.store(0x2000_0010, 4, .little, 7);
+    try testing.expectEqual(0xdead_beef, try s.load(0x2000_0010, 4, .little));
+    // The store really landed; only the hooked address reads differently.
+    var raw: [4]u8 = undefined;
+    try s.readBytes(0x2000_0010, &raw);
+    try testing.expectEqual(7, std.mem.readInt(u32, &raw, .little));
+    try testing.expectEqual(0, try s.load(0x2000_0014, 4, .little));
+    try testing.expectEqual(3, Counter.seen);
+}
+
+test "writes mark pages dirty, and a write to code is noticed" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x4000);
+
+    try s.store(0x2000_1ffe, 4, .little, 0);
+    // A store straddling a page boundary dirties both pages.
+    try testing.expect(s.dirty.contains(pageKey(0x2000_1000)));
+    try testing.expect(s.dirty.contains(pageKey(0x2000_2000)));
+    try testing.expect(!s.dirty.contains(pageKey(0x2000_0000)));
+
+    _ = try s.fetch(0x2000_3000, 2, .little);
+    try testing.expect(!s.code_written);
+    try s.store(0x2000_3004, 4, .little, 0);
+    try testing.expect(s.code_written);
+    s.clearCodePages();
+    try testing.expect(!s.code_written);
+}

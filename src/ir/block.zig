@@ -283,6 +283,19 @@ pub const Block = struct {
         try self.emit(.{ .op = .call, .imm = helper });
     }
 
+    /// `dst = helper(args...)`, or just `helper(args...)` with no result.
+    pub fn callHelper(self: *Block, helper: u64, dst: ?TempRef, args: []const TempRef) !void {
+        var inst = Inst{ .op = .call, .imm = helper, .dst = dst orelse .none };
+        if (args.len > op.MAX_ARGS) return op.ValidationError.BadArgCount;
+        for (args, 0..) |a, i| inst.args[i] = a;
+        try self.emit(inst);
+    }
+
+    /// Mark the start of the guest instruction at `pc`.
+    pub fn insnStart(self: *Block, pc: u64) !void {
+        try self.emit(.{ .op = .insn_start, .imm = pc });
+    }
+
     // -- checking -----------------------------------------------------------
 
     /// Where a label resolves to, or null if it was never placed.

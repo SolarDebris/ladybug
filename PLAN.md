@@ -44,6 +44,10 @@ lets you stop it where you want, rewinds it, and now has an IR to lift it into.
 | `ir/op.zig` | the IR instruction set and its validator |
 | `ir/block.zig` | temporaries, labels, translation blocks, the builder |
 | `ir/print.zig` | TCG-shaped textual dumps |
+| `ir/interp.zig` | the IR interpreter |
+| `emu/space.zig` | the emulated address space: RAM, ROM, MMIO, aliases, one hook |
+| `emu/coverage.zig` | AFL-style edge coverage |
+| `emu/engine.zig` | block cache, run loop, the frontend interface |
 | `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
 | `examples/` | three freestanding guests |
 
@@ -282,9 +286,14 @@ The decisions this rests on:
   restore proportional to what the input touched -- which, for a fuzzer running
   one short input after another, is almost nothing.
 
-### M6 — The IR interpreter
+### M6 — The IR interpreter ✅
 
-Execute the IR directly, against the new address space.
+Execute the IR directly, against the new address space. Built: `ir/interp.zig`,
+`emu/space.zig` (the region list and its access hook -- M7 adds snapshots and
+the machine file on top), `emu/coverage.zig`, and `emu/engine.zig`, whose
+frontend interface is proven by a toy architecture in its tests. The IR gained
+`insn_start` (instruction boundaries, for exact budgets, traces and fault
+addresses), `clz`, per-access endianness, and `call` with operands and a result.
 
 - `src/ir/interp.zig` runs one block: temps in a flat array, globals read and
   written through the CPU state, guest memory through the address space.

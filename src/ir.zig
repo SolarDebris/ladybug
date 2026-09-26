@@ -15,6 +15,7 @@
 
 pub const op = @import("ir/op.zig");
 pub const print = @import("ir/print.zig");
+pub const interp = @import("ir/interp.zig");
 
 const block_mod = @import("ir/block.zig");
 
@@ -23,6 +24,7 @@ pub const Block = block_mod.Block;
 pub const Temp = block_mod.Temp;
 pub const TempKind = block_mod.TempKind;
 pub const Label = block_mod.Label;
+pub const BlockError = block_mod.Error;
 
 pub const Opcode = op.Opcode;
 pub const Inst = op.Inst;
@@ -40,4 +42,5 @@ test {
     _ = op;
     _ = block_mod;
     _ = print;
+    _ = interp;
 }

@@ -1,0 +1,448 @@
+//! The execution engine: find or translate a block, run it, repeat.
+//!
+//! Generic over the architecture, and that is the whole of the frontend
+//! interface. An architecture is a type in `src/arch/<name>/` that provides:
+//!
+//!     fn stateBytes(self: *Arch) []u8        the CPU state IR globals address
+//!     fn pc(self: *Arch) u64
+//!     fn setPc(self: *Arch, pc: u64) void
+//!     fn mode(self: *Arch) u32               anything that changes decoding
+//!     fn translate(self: *Arch, space: *AddressSpace, pc: u64, mode: u32,
+//!                  max_insns: u32, out: *ir.Block) TranslateError!void
+//!     fn helpers(self: *Arch) []const interp.Helper
+//!     fn takeStop(self: *Arch) ?Stop          why a helper stopped the guest
+//!     fn beforeBlock(self: *Arch, space: *AddressSpace) ?Stop
+//!                                             interrupts, timers, sleep
+//!     fn writeTrace(self: *Arch, w: *Io.Writer, pc: u64) !void
+//!
+//! Adding an architecture means writing that type. If one ever needs a change
+//! here, the interface is wrong and gets fixed for everyone.
+//!
+//! Blocks are cached by `(pc, mode)`. A store to a page some block was
+//! translated from throws the whole cache away: coarse, but firmware that
+//! copies code to RAM does it once at boot, and a finer scheme is not worth
+//! its bugs until something needs it.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../ir.zig");
+const interp = ir.interp;
+const space_mod = @import("space.zig");
+const AddressSpace = space_mod.AddressSpace;
+const AccessKind = space_mod.AccessKind;
+const AccessError = space_mod.AccessError;
+const Coverage = @import("coverage.zig").Coverage;
+
+/// Why the guest stopped. Shared by every architecture, so a harness can
+/// branch on it without knowing which one it is running.
+pub const Stop = union(enum) {
+    /// The instruction budget ran out.
+    max_insns,
+    /// Execution reached an address with nothing to fetch.
+    unmapped_fetch: u64,
+    /// A load or store failed (under the `fault` policy, or a write to ROM).
+    mem_fault: struct { pc: u64, addr: u64, kind: AccessKind, err: AccessError },
+    /// An encoding the decoder does not know, or the architecture defines as
+    /// undefined.
+    undefined_instruction: struct { pc: u64, insn: u32 },
+    /// Waiting for an interrupt that nothing can deliver.
+    wfi: u64,
+    /// The guest asked to stop: a semihosting exit, or a branch to itself
+    /// with no interrupt that could ever leave it.
+    halt: u64,
+    /// A breakpoint instruction.
+    bkpt: struct { pc: u64, imm: u32 },
+    /// The CPU cannot continue: a fault while handling a fault.
+    lockup: u64,
+    /// The fuzz input ran out. The normal end of a fuzz run.
+    input_exhausted,
+
+    /// Did the guest stop in a way that points at a bug, in it or in
+    /// ladybug, rather than finishing or being stopped on purpose?
+    pub fn isFault(self: Stop) bool {
+        return switch (self) {
+            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup => true,
+            .max_insns, .wfi, .halt, .bkpt, .input_exhausted => false,
+        };
+    }
+
+    /// The one-line `stop:` summary, without the prefix or a newline.
+    pub fn describe(self: Stop, w: *std.Io.Writer) !void {
+        switch (self) {
+            .max_insns => try w.writeAll("max-insns"),
+            .unmapped_fetch => |a| try w.print("unmapped-fetch 0x{x:0>8}", .{a}),
+            .mem_fault => |f| try w.print("mem-fault {s} 0x{x:0>8} ({s}) at pc=0x{x:0>8}", .{
+                f.kind.name(), f.addr, faultName(f.err), f.pc,
+            }),
+            .undefined_instruction => |u| try w.print("undefined-instruction 0x{x:0>8} at pc=0x{x:0>8}", .{ u.insn, u.pc }),
+            .wfi => |pc| try w.print("wfi at pc=0x{x:0>8}", .{pc}),
+            .halt => |pc| try w.print("halt at pc=0x{x:0>8}", .{pc}),
+            .bkpt => |b| try w.print("bkpt 0x{x:0>2} at pc=0x{x:0>8}", .{ b.imm, b.pc }),
+            .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
+            .input_exhausted => try w.writeAll("input-exhausted"),
+        }
+    }
+};
+
+fn faultName(e: AccessError) []const u8 {
+    return switch (e) {
+        error.Unmapped => "unmapped",
+        error.ReadOnly => "read-only",
+        error.InputExhausted => "input-exhausted",
+        error.Straddle => "straddles regions",
+    };
+}
+
+pub const TranslateError = error{
+    /// The very first instruction of the block could not be fetched.
+    /// Anything later just ends the block early.
+    FetchFault,
+} || ir.BlockError;
+
+pub const BlockHook = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, pc: u64) void,
+};
+
+pub fn Engine(comptime Arch: type) type {
+    return struct {
+        const Self = @This();
+
+        const Key = struct { pc: u64, mode: u32 };
+
+        gpa: Allocator,
+        arch: *Arch,
+        space: *AddressSpace,
+        cache: std.AutoHashMapUnmanaged(Key, *ir.Block) = .empty,
+        scratch: std.ArrayList(u64) = .empty,
+        env: interp.Env,
+
+        /// Edge coverage, if a fuzzer wants it.
+        coverage: ?*Coverage = null,
+        /// Called on entry to every block, before it runs.
+        on_block: ?BlockHook = null,
+        /// One line per retired instruction, in the architecture's format.
+        trace_out: ?*std.Io.Writer = null,
+        /// The longest block the frontend is asked for.
+        max_block_insns: u32 = 64,
+
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0 } = .{},
+
+        pub fn init(gpa: Allocator, arch: *Arch, space: *AddressSpace) Self {
+            return .{
+                .gpa = gpa,
+                .arch = arch,
+                .space = space,
+                .env = .{ .state = arch.stateBytes(), .space = space, .helper_ctx = arch },
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.flush();
+            self.cache.deinit(self.gpa);
+            self.scratch.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        /// Forget every translated block.
+        pub fn flush(self: *Self) void {
+            var it = self.cache.valueIterator();
+            while (it.next()) |b| {
+                b.*.deinit();
+                self.gpa.destroy(b.*);
+            }
+            self.cache.clearRetainingCapacity();
+            self.space.clearCodePages();
+            self.stats.flushes += 1;
+        }
+
+        /// Instructions retired since the engine was created.
+        pub fn retired(self: Self) u64 {
+            return self.env.retired;
+        }
+
+        fn lookup(self: *Self, pc: u64, mode: u32) (TranslateError || Allocator.Error)!*ir.Block {
+            const key = Key{ .pc = pc, .mode = mode };
+            if (self.cache.get(key)) |b| return b;
+
+            const b = try self.gpa.create(ir.Block);
+            errdefer self.gpa.destroy(b);
+            b.* = ir.Block.init(self.gpa);
+            errdefer b.deinit();
+            b.pc = pc;
+            try self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
+            if (std.debug.runtime_safety) b.verify() catch unreachable;
+            try self.cache.put(self.gpa, key, b);
+            if (b.temps.items.len > self.scratch.items.len) {
+                try self.scratch.resize(self.gpa, b.temps.items.len);
+            }
+            self.stats.translations += 1;
+            return b;
+        }
+
+        fn onRetire(ctx: ?*anyopaque, pc: u64) void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            const w = self.trace_out orelse return;
+            self.arch.writeTrace(w, pc) catch {};
+        }
+
+        pub const RunError = interp.Error || TranslateError || Allocator.Error;
+
+        /// Run until something stops the guest. `max_insns` bounds the total
+        /// retired across this call; null means no bound.
+        pub fn run(self: *Self, max_insns: ?u64) RunError!Stop {
+            self.env.helpers = self.arch.helpers();
+            self.env.budget = max_insns;
+            self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
+            defer if (self.trace_out) |w| w.flush() catch {};
+
+            while (true) {
+                if (self.arch.beforeBlock(self.space)) |stop| return stop;
+                if (self.env.budget) |left| if (left == 0) return .max_insns;
+
+                if (self.space.code_written) self.flush();
+
+                const pc = self.arch.pc();
+                const block = self.lookup(pc, self.arch.mode()) catch |e| switch (e) {
+                    error.FetchFault => return .{ .unmapped_fetch = pc },
+                    else => |other| return other,
+                };
+
+                if (self.coverage) |c| c.visit(pc);
+                if (self.on_block) |h| h.func(h.ctx, pc);
+                self.stats.blocks_run += 1;
+
+                switch (try interp.run(block, &self.env, self.scratch.items)) {
+                    .exit_tb => {},
+                    .budget => |at| {
+                        self.arch.setPc(at);
+                        return .max_insns;
+                    },
+                    .helper_stop => |at| {
+                        return self.arch.takeStop() orelse .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+                    },
+                    .mem_fault => |f| {
+                        self.arch.setPc(f.pc);
+                        if (f.err == error.InputExhausted) return .input_exhausted;
+                        return .{ .mem_fault = .{ .pc = f.pc, .addr = f.addr, .kind = f.kind, .err = f.err } };
+                    },
+                }
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// A toy architecture, to prove the interface without a real decoder.
+//
+// 16-bit little-endian instructions, high byte opcode, low byte operand:
+//   01 nn   r0 += nn
+//   02 nn   jump to nn*2 (ends the block)
+//   03 nn   stop (helper)
+//   04 nn   store r0 to [0x100 + nn]
+
+const testing = std.testing;
+
+const Toy = struct {
+    state: extern struct { r0: u32 = 0, pc: u32 = 0 } = .{},
+    stopped_at: ?u64 = null,
+
+    pub fn stateBytes(self: *Toy) []u8 {
+        return std.mem.asBytes(&self.state);
+    }
+    pub fn pc(self: *Toy) u64 {
+        return self.state.pc;
+    }
+    pub fn setPc(self: *Toy, v: u64) void {
+        self.state.pc = @intCast(v);
+    }
+    pub fn mode(self: *Toy) u32 {
+        _ = self;
+        return 0;
+    }
+    fn stopHelper(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self: *Toy = @ptrCast(@alignCast(ctx.?));
+        self.stopped_at = args[0];
+        return interp.HelperError.Stop;
+    }
+    const helper_table = [_]interp.Helper{stopHelper};
+    pub fn helpers(self: *Toy) []const interp.Helper {
+        _ = self;
+        return &helper_table;
+    }
+    pub fn takeStop(self: *Toy) ?Stop {
+        const at = self.stopped_at orelse return null;
+        self.stopped_at = null;
+        return .{ .halt = at };
+    }
+    pub fn beforeBlock(self: *Toy, space: *AddressSpace) ?Stop {
+        _ = self;
+        _ = space;
+        return null;
+    }
+    pub fn writeTrace(self: *Toy, w: *std.Io.Writer, at: u64) !void {
+        try w.print("pc={x} r0={x}\n", .{ at, self.state.r0 });
+    }
+    pub fn translate(self: *Toy, space: *AddressSpace, start: u64, m: u32, max: u32, b: *ir.Block) TranslateError!void {
+        _ = self;
+        _ = m;
+        const r0 = try b.addGlobal("r0", .i32, 0);
+        const pcg = try b.addGlobal("pc", .i32, 4);
+        var at = start;
+        var n: u32 = 0;
+        while (n < max) : (n += 1) {
+            const word = space.fetch(at, 2, .little) catch {
+                if (n == 0) return TranslateError.FetchFault;
+                break;
+            };
+            const opc: u8 = @truncate(word >> 8);
+            const arg: u8 = @truncate(word);
+            try b.insnStart(at);
+            at += 2;
+            switch (opc) {
+                1 => try b.binop(.add, .i32, r0, r0, try b.constant(.i32, arg)),
+                2 => {
+                    try b.movi(.i32, pcg, @as(u64, arg) * 2);
+                    try b.exitTb(0);
+                    b.pc_end = at;
+                    return;
+                },
+                3 => try b.callHelper(0, null, &.{try b.constant(.i32, at - 2)}),
+                4 => try b.guestStore(.i32, try b.constant(.i32, 0x100 + @as(u64, arg)), r0, .{ .size = .l }),
+                else => try b.callHelper(0, null, &.{try b.constant(.i32, at - 2)}),
+            }
+        }
+        try b.movi(.i32, pcg, at);
+        try b.exitTb(0);
+        b.pc_end = at;
+    }
+};
+
+fn toyProgram(s: *AddressSpace, code: []const u16) !void {
+    for (code, 0..) |w, i| {
+        const bytes = [2]u8{ @truncate(w), @truncate(w >> 8) };
+        try s.writeBytes(i * 2, &bytes);
+    }
+}
+
+test "the engine runs blocks until a helper stops it" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // r0 += 3 ; r0 += 4 ; store r0 -> [0x100] ; stop
+    try toyProgram(&s, &.{ 0x0103, 0x0104, 0x0400, 0x0300 });
+
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    try testing.expectEqual(Stop{ .halt = 6 }, try e.run(null));
+    try testing.expectEqual(7, toy.state.r0);
+    try testing.expectEqual(7, try s.load(0x100, 4, .little));
+    try testing.expectEqual(3, e.retired());
+}
+
+test "blocks are cached, and a loop is translated once" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // loop: r0 += 1 ; jump loop
+    try toyProgram(&s, &.{ 0x0101, 0x0200 });
+
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    try testing.expectEqual(Stop.max_insns, try e.run(101));
+    // 101 instructions: 50 whole iterations and one more increment.
+    try testing.expectEqual(51, toy.state.r0);
+    try testing.expectEqual(2, toy.state.pc);
+    try testing.expectEqual(1, e.stats.translations);
+}
+
+test "coverage and the block hook see every block entry" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // 0: jump 4 (addr 8) ; ... 8: r0 += 1 ; jump 0
+    try toyProgram(&s, &.{ 0x0204, 0x0000, 0x0000, 0x0000, 0x0101, 0x0200 });
+
+    var map: [1 << 10]u8 = @splat(0);
+    var cov = Coverage.init(&map);
+    const Count = struct {
+        var n: u32 = 0;
+        fn hook(ctx: ?*anyopaque, at: u64) void {
+            _ = ctx;
+            _ = at;
+            n += 1;
+        }
+    };
+    Count.n = 0;
+
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.coverage = &cov;
+    e.on_block = .{ .func = Count.hook };
+    _ = try e.run(9);
+    try testing.expectEqual(3, cov.edgesHit()); // start->0, 0->8, 8->0
+    try testing.expect(Count.n >= 5);
+}
+
+test "running off the end of memory is an unmapped fetch" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x4);
+    try toyProgram(&s, &.{ 0x0101, 0x0101 });
+
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    try testing.expectEqual(Stop{ .unmapped_fetch = 4 }, try e.run(null));
+    try testing.expectEqual(2, toy.state.r0);
+}
+
+test "a store over translated code flushes the cache" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    try toyProgram(&s, &.{ 0x0101, 0x0200 });
+
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    _ = try e.run(4);
+    try testing.expectEqual(2, toy.state.r0);
+
+    // Patch the loop to add 5 instead of 1, as a guest writing its own code
+    // would, then keep going.
+    try s.store(0, 2, .little, 0x0105);
+    toy.state.pc = 0;
+    _ = try e.run(2);
+    try testing.expectEqual(7, toy.state.r0);
+    try testing.expectEqual(2, e.stats.translations);
+}
+
+test "the trace hook writes one line per retired instruction" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    try toyProgram(&s, &.{ 0x0101, 0x0102, 0x0300 });
+
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.trace_out = &w;
+    _ = try e.run(null);
+    try testing.expectEqualStrings("pc=0 r0=1\npc=2 r0=3\n", w.buffered());
+}
+
+test "stop reasons describe themselves in the CLI's format" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try (Stop{ .undefined_instruction = .{ .pc = 0x100, .insn = 0xde00 } }).describe(&w);
+    try testing.expectEqualStrings("undefined-instruction 0x0000de00 at pc=0x00000100", w.buffered());
+    try testing.expect((Stop{ .unmapped_fetch = 0 }).isFault());
+    try testing.expect(!(Stop{ .wfi = 0 }).isFault());
+}

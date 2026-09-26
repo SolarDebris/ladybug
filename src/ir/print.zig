@@ -38,13 +38,20 @@ pub fn writeTemp(w: *std.Io.Writer, b: Block, ref: TempRef) !void {
 /// short.
 fn writeMemMnemonic(w: *std.Io.Writer, base: []const u8, mem: MemOp, is_load: bool) !void {
     try w.writeAll(base);
-    if (mem.size == .q) return;
-    const bits: u16 = @as(u16, mem.size.bytes()) * 8;
-    if (is_load) {
-        try w.print("{d}{c}", .{ bits, @as(u8, if (mem.signed) 's' else 'u') });
-    } else {
-        try w.print("{d}", .{bits});
+    if (mem.size != .q) {
+        const bits: u16 = @as(u16, mem.size.bytes()) * 8;
+        if (is_load) {
+            try w.print("{d}{c}", .{ bits, @as(u8, if (mem.signed) 's' else 'u') });
+        } else {
+            try w.print("{d}", .{bits});
+        }
     }
+}
+
+/// A big-endian guest access says so; little-endian is the unmarked default,
+/// since every target ladybug started with is little-endian.
+fn writeEndian(w: *std.Io.Writer, mem: MemOp) !void {
+    if (mem.endian == .big) try w.writeAll("_be");
 }
 
 /// One instruction, without a trailing newline.
@@ -55,8 +62,14 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
     switch (inst.op) {
         .ld => try writeMemMnemonic(w, "ld", inst.mem, true),
         .st => try writeMemMnemonic(w, "st", inst.mem, false),
-        .guest_ld => try writeMemMnemonic(w, "guest_ld", inst.mem, true),
-        .guest_st => try writeMemMnemonic(w, "guest_st", inst.mem, false),
+        .guest_ld => {
+            try writeMemMnemonic(w, "guest_ld", inst.mem, true);
+            try writeEndian(w, inst.mem);
+        },
+        .guest_st => {
+            try writeMemMnemonic(w, "guest_st", inst.mem, false);
+            try writeEndian(w, inst.mem);
+        },
         else => try w.writeAll(inst.op.name()),
     }
     if (inst.op.isTyped()) try w.writeAll(inst.ty.suffix());
@@ -70,12 +83,13 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
     }.write;
     var first = true;
 
-    if (shape.dst) {
+    if (shape.dst and !(shape.variadic and inst.dst.isNone())) {
         try sep(w, &first);
         try writeTemp(w, b, inst.dst);
         wrote_operand = true;
     }
-    for (inst.args[0..shape.args]) |a| {
+    const nargs = if (shape.variadic) inst.argCount() else shape.args;
+    for (inst.args[0..nargs]) |a| {
         try sep(w, &first);
         try writeTemp(w, b, a);
         wrote_operand = true;
@@ -341,4 +355,38 @@ test "labels sit flush left so blocks stand out" {
         \\ exit_tb $0x0
         \\
     , text);
+}
+
+test "a big-endian guest access is marked" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i32);
+    const addr = try b.newTemp(.i32);
+    var buf: [128]u8 = undefined;
+
+    try b.guestLoad(.i32, t0, addr, .{ .size = .l, .endian = .big });
+    try testing.expectEqualStrings("guest_ld32u_be_i32 t0,t1", try instText(&buf, b, b.insts.items[0]));
+    try b.guestStore(.i32, addr, t0, .{ .size = .w, .endian = .big });
+    try testing.expectEqualStrings("guest_st16_be_i32 t1,t0", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "a helper call prints the operands it has" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const t0 = try b.newTemp(.i32);
+    const t1 = try b.newTemp(.i32);
+    var buf: [128]u8 = undefined;
+
+    try b.callHelper(5, t0, &.{t1});
+    try testing.expectEqualStrings("call t0,t1,$0x5", try instText(&buf, b, b.insts.items[0]));
+    try b.callHelper(6, null, &.{ t0, t1 });
+    try testing.expectEqualStrings("call t0,t1,$0x6", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "insn_start prints the guest address" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    var buf: [64]u8 = undefined;
+    try b.insnStart(0x800_0100);
+    try testing.expectEqualStrings("insn_start $0x8000100", try instText(&buf, b, b.insts.items[0]));
 }
