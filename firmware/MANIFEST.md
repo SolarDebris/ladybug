@@ -1,0 +1,316 @@
+# Firmware corpus
+
+Real firmware for testing ladybug's emulator, plus provenance and the facts
+the test harness relies on. Nothing in `images/` is committed; recreate it:
+
+```
+firmware/fetch.sh            # Cortex-M corpus (git clone pinned by commit, downloads pinned by SHA-256)
+firmware/fetch.sh --linux    # + MIPS32 / ARM A32 Linux images for later rounds
+firmware/fetch.sh --verify   # re-check what is on disk
+```
+
+`corpus.json` is the machine-readable list the harness
+(`tests/firmware/run.py --suite corpus`) consumes. The per-image facts below
+were **measured, not guessed**: `tools/collect_facts.py` reads the ELF
+(`readelf`/pyelftools), the vector table, and runs each image under the Unicorn
+oracle with every peripheral reading as zero, writing `facts.json`. Raw
+`.hex`/`.bin` releases are wrapped in ELF by `tools/mkelf.py` so every tool
+loads them at the right addresses.
+
+## Summary
+
+| Image | Vendor / SoC | Core | Source | Licence | Behaviour oracle | Harness result (ladybug @ 15ad5f5, 200k insns) |
+|---|---|---|---|---|---|---|
+| micropython-microbit | Nordic nRF51822 | ARMv6-M (M0) | MicroPython for micro:bit v1.1.1 release | MIT | QEMU `microbit` UART banner; Unicorn trace | pass |
+| espruino-stm32vldiscovery | ST STM32F100RB | ARMv7-M (M3) | Espruino 2v25 release | MPL-2.0 | QEMU `stm32vldiscovery` UART banner; Unicorn trace | systick-unverified @ insn 38390 |
+| espruino-stm32f4discovery | ST STM32F407VG | ARMv7E-M (M4F) | Espruino 2v25 release | MPL-2.0 | Unicorn trace | pass |
+| espruino-microbit2 | Nordic nRF52833 | ARMv7E-M (M4F) | Espruino 2v25 release | MPL-2.0 (+ Nordic MBR/SoftDevice) | Unicorn trace | pass |
+| p2im-cnc | ST STM32F429ZI | ARMv7E-M | P2IM real firmware (GRBL) via Fuzzware | see below | Unicorn trace | exception-unverified @ 22103 (SysTick) |
+| p2im-console | NXP MK64FN1M0 | ARMv7E-M | P2IM (RIOT shell) via Fuzzware | see below | Unicorn trace | pass |
+| p2im-drone | ST STM32F103 | ARMv7-M | P2IM via Fuzzware | see below | Unicorn trace | exception-unverified @ 79902 (SysTick) |
+| p2im-heat-press | Atmel ATSAM3X8E | ARMv7-M | P2IM (Arduino) via Fuzzware | see below | Unicorn trace | pass |
+| p2im-plc | ST STM32F429ZI | ARMv7E-M | P2IM via Fuzzware | see below | Unicorn trace | exception-unverified (SysTick) |
+| p2im-soldering-iron | ST STM32F103 | ARMv7-M | P2IM (TS100, FreeRTOS) via Fuzzware | see below | Unicorn trace | pass |
+| uemu-6lowpan-rx | Atmel ATSAMR21G18A | ARMv6-M (M0+) | uEmu / HALucinator via Fuzzware | see below | Unicorn trace | pass |
+| uemu-rf-door-lock | Maxim MAX32600 | ARMv7-M | uEmu (Pretender, Mbed) via Fuzzware | see below | Unicorn trace | pass |
+| uemu-utasker-modbus | ST STM32F429ZI | ARMv7E-M | uEmu (uTasker) via Fuzzware | see below | Unicorn trace | pass |
+| contiki-cc2538-hello | TI CC2538 | ARMv7-M | Contiki-NG CVE-2020-12140 build via Fuzzware | BSD-3-Clause | Unicorn trace | pass |
+| zephyr-l475-cve-2020-10065 | ST STM32L475VG | ARMv7E-M | Zephyr 2.2 CVE build via Fuzzware | Apache-2.0 | Unicorn trace | pass |
+| mbed-lpc1768 | NXP LPC1768 | ARMv7-M | Mbed OS basic_exercises via Fuzzware | Apache-2.0 | Unicorn trace | pass |
+| mbed-efm32gg | Silicon Labs EFM32GG990 | ARMv7-M | Mbed OS basic_exercises via Fuzzware | Apache-2.0 | Unicorn trace | pass |
+| riot-f103-usart | ST STM32F103 | ARMv7-M | P2IM unit test (RIOT) via Fuzzware | LGPL-2.1 | Unicorn trace | pass |
+| riot-k64f-usart | NXP MK64FN1M0 | ARMv7E-M | P2IM unit test (RIOT) via Fuzzware | LGPL-2.1 | Unicorn trace | pass |
+| riot-sam3x-usart | Atmel ATSAM3X8E | ARMv7-M | P2IM unit test (RIOT) via Fuzzware | LGPL-2.1 | Unicorn trace | pass |
+
+"pass" for a corpus image means ladybug's instruction trace matches the
+Unicorn oracle line for line for the first 200 000 instructions with every
+peripheral reading as zero (ladybug's `"unmapped": "log"` policy). It is a
+CPU-correctness check, not a claim that the firmware "works": with RAZ
+peripherals almost every image ends up polling a clock-ready bit (see
+"Expected with RAZ peripherals" per image). `*-unverified` means the traces
+agreed up to a point the Unicorn oracle cannot model (exception entry, a live
+SysTick counter); nothing after it is checked.
+
+Also fetched but not in `corpus.json`: `espruino-microbit1.elf` (nRF51822),
+`espruino-original-1r3.elf` (STM32F103RCT6, the original Espruino board), and
+the whole Fuzzware set under `images/fuzzware/` (P2IM unit tests for
+F103/K64F/SAM3X in Arduino, RIOT and NuttX flavours — 47 ELFs — plus the other
+Zephyr/Contiki-NG CVE builds), each with a `config.yml` memory map, ready to
+add to `corpus.json`.
+
+## Provenance and licences
+
+| Source | Where | Pin | Licence |
+|---|---|---|---|
+| Fuzzware experiments (Scharnowski et al., USENIX Security '22) | https://github.com/fuzzware-fuzzer/fuzzware-experiments | commit `1b03b728ea660b777571bf2a6c1ecfa9072f0bf5` | Repository Apache-2.0. The binaries are research artefacts redistributed for rehosting research; each keeps its upstream licence: P2IM real firmware (RiS3-Lab/p2im-real_firmware — collected from public projects, e.g. GRBL GPL-3.0, TS100 GPL-3.0, Arduino core LGPL-2.1; the P2IM repo defers to the original repos), uEmu/HALucinator samples (Atmel ASF, Mbed OS Apache-2.0, uTasker, LiteOS BSD-3), Contiki-NG BSD-3-Clause, Zephyr Apache-2.0, RIOT LGPL-2.1, NuttX Apache-2.0, Mbed OS Apache-2.0 |
+| MicroPython for BBC micro:bit v1.1.1 | https://github.com/bbcmicrobit/micropython/releases/download/v1.1.1/micropython-microbit-v1.1.1.hex | sha256 `d3686e669677d456ece9d206a44b8acbe73ddf73e1a3211ff89b93972b953152` | MIT |
+| Espruino 2v25 release bundle | https://www.espruino.com/files/espruino_2v25.zip | sha256 `feb3b145cd03f2d2f56cdf74c3e235c0591e4a04ec1edcdf8de98005e4c423e1` | MPL-2.0; bundled third-party libraries listed in `images/dl/licences.txt`; nRF5x hex files also contain Nordic's MBR/SoftDevice (Nordic 5-clause licence, binary redistribution permitted) |
+| OpenWrt 23.05.5 (Linux, later rounds) | https://downloads.openwrt.org/releases/23.05.5/targets/ | sha256 per file below (matches upstream `sha256sums`) | GPL-2.0 (kernel) + package licences |
+
+## Per-image facts (Cortex-M)
+
+Measured by `tools/collect_facts.py` (1 000 000 instructions under Unicorn,
+peripherals read-as-zero). "Spins at" is the hottest PC over the last 10 % of
+the run — where the firmware waits for hardware that never answers.
+
+### `micropython-microbit`
+
+- **SoC / board**: Nordic nRF51822 — BBC micro:bit v1; core armv6m (ELF attrs: - / -); e_flags 0x5000200
+- **File**: `firmware/images/cortex-m/micropython-microbit.elf` (ELF, 231268 bytes, sha256 `ab3cc8032b8d6673…`, 0 function symbols)
+- **Load segments**: 0x0+0x386d4, 0x100010c0+0x1c
+- **Reset**: vector table at 0x0 → SP 0x20004000, PC 0x18c91
+- **Memory map (board `microbit`)**: flash 0x0+0x40000, ficr_uicr 0x10000000+0x2000, sram 0x20000000+0x4000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40000100 40000500 f0000f00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00019acc (stripped, no symbols)
+- **Expected with real peripherals** (QEMU `-M microbit`), UART:
+
+  ```
+  MicroPython v1.9.2-34-gd64154c73 on 2017-09-01; micro:bit v1.1.1 with nRF51822
+  Type "help()" for more information.
+  >>>
+  ```
+
+### `espruino-stm32vldiscovery`
+
+- **SoC / board**: ST STM32F100RB — STM32VLDISCOVERY; core armv7m (ELF attrs: - / -); e_flags 0x5000200
+- **File**: `firmware/images/cortex-m/espruino-stm32vldiscovery.elf` (ELF, 123484 bytes, sha256 `ece081f4cb75abff…`, 0 function symbols)
+- **Load segments**: 0x8000000+0x1e208
+- **Reset**: vector table at 0x8000000 → SP 0x20002000, PC 0xc49
+- **Memory map (board `stm32vldiscovery`)**: flash 0x8000000+0x20000, flash_alias 0x0+0x20000, sram 0x20000000+0x2000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40010000 40010800 40010c00 40011000 40011400 40013800 40021000 e000e000
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x0000ae4c (stripped, no symbols)
+- **Expected with real peripherals** (QEMU `-M stm32vldiscovery`), UART:
+
+  ```
+  ____                 _ 
+  |  __|___ ___ ___ _ _|_|___ ___ 
+  |  __|_ -| . |  _| | | |   | . |
+  |____|___|  _|_| |___|_|_|_|___|
+           |_| espruino.com
+   2v25 (c) 2024 G.Williams
+  
+  Espruino is Open Source. Our work is supported
+  only by sales of official boards and donations:
+  http://espruino.com/Donate
+  
+  >
+  ```
+
+### `espruino-stm32f4discovery`
+
+- **SoC / board**: ST STM32F407VG — STM32F4DISCOVERY; core armv7em (ELF attrs: - / -); e_flags 0x5000200
+- **File**: `firmware/images/cortex-m/espruino-stm32f4discovery.elf` (ELF, 446712 bytes, sha256 `405af1f02188702c…`, 0 function symbols)
+- **Load segments**: 0x8000000+0x6d0a4
+- **Reset**: vector table at 0x8000000 → SP 0x20020000, PC 0xc01
+- **Memory map (board `stm32f4`)**: flash 0x8000000+0x100000, flash_alias 0x0+0x100000, ccm 0x10000000+0x10000, sram 0x20000000+0x30000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40002800 40004400 40012000 40012300 40020000 40020400 40020800 40020c00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00059aa4 (stripped, no symbols)
+
+### `espruino-microbit2`
+
+- **SoC / board**: Nordic nRF52833 — BBC micro:bit v2; core armv7em (ELF attrs: - / -); e_flags 0x5000200
+- **File**: `firmware/images/cortex-m/espruino-microbit2.elf` (ELF, 426516 bytes, sha256 `c06a4bbedec027fb…`, 0 function symbols)
+- **Load segments**: 0x0+0x964, 0x1000+0x1dbf0, 0x1f000+0x49c2c
+- **Reset**: vector table at 0x0 → SP 0x20000400, PC 0x8e5
+- **Memory map (board `nrf52`)**: flash 0x0+0x80000, ficr_uicr 0x10000000+0x2000, sram 0x20000000+0x20000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: none
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x000008ec (stripped, no symbols)
+
+### `p2im-cnc`
+
+- **SoC / board**: ST STM32F429ZI — NUCLEO-F429ZI (GRBL); core armv7em (ELF attrs: 7E-M / v7E-M); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/CNC/CNC.elf` (ELF, 293656 bytes, sha256 `c9515b77382dd196…`, 433 function symbols, main 0x80074ec)
+- **Load segments**: 0x8000000+0xc0a8, 0x800c0a8+0x44c, 0x2000044c+0x10d4
+- **Reset**: vector table at 0x8000000 → SP 0x2001ffff, PC 0x8009261 (`Reset_Handler+0x0`)
+- **Memory map (board `CNC/config.yml`)**: ram 0x20000000+0x40000, text 0x8000000+0xd000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40007000 40023800 40023c00 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x08005d52 (`HAL_RCC_OscConfig+0xb2`)
+
+### `p2im-console`
+
+- **SoC / board**: NXP MK64FN1M0 — FRDM-K64F; core armv7em (ELF attrs: Cortex-M4 / v7E-M); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/Console/Console.elf` (ELF, 1149976 bytes, sha256 `037fff45795956aa…`, 398 function symbols, main 0x2388)
+- **Load segments**: 0x0+0x400, 0x400+0x10, 0x410+0x714c, 0x755c+0xd30, 0x1fff0000+0x200
+- **Reset**: vector table at 0x0 → SP 0x1fff0200, PC 0x99d (`reset_handler_default+0x0`)
+- **Memory map (board `Console/config.yml`)**: ram 0x1fff0000+0x10000, text 0x0+0x8000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40048000 40049000 40064000 4007e000 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00001c3a (`kinetis_mcg_set_safe_mode+0x96`)
+
+### `p2im-drone`
+
+- **SoC / board**: ST STM32F103 — STM32F103 (quadcopter); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/Drone/Drone.elf` (ELF, 432868 bytes, sha256 `23e6e73575d9492b…`, 285 function symbols, main 0x8004192)
+- **Load segments**: 0x8000000+0x7428, 0x8007428+0x169c, 0x8007650+0x600
+- **Reset**: vector table at 0x8000000 → SP 0x20005000, PC 0x8004f45 (`Reset_Handler+0x0`)
+- **Memory map (board `Drone/config.yml`)**: flash 0x0+0x1000, ram 0x20000000+0x100000, text 0x8000000+0xd000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40021000 40022000 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x08001f8a (`HAL_RCC_OscConfig+0x432`)
+
+### `p2im-heat-press`
+
+- **SoC / board**: Atmel ATSAM3X8E — Arduino Due; core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000002
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/Heat_Press/Heat_Press.elf` (ELF, 261365 bytes, sha256 `73f667524ed0ff8f…`, 246 function symbols, main 0x816cc)
+- **Load segments**: 0x80000+0x58a4, 0x858a4+0x11c4
+- **Reset**: vector table at 0x80000 → SP 0x20088000, PC 0x80f35 (`Reset_Handler+0x0`)
+- **Memory map (board `Heat_Press/config.yml`)**: ram 0x20070000+0x40000, text 0x80000+0x7000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 400e0600
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00080ece (`SystemInit+0x22`)
+
+### `p2im-plc`
+
+- **SoC / board**: ST STM32F429ZI — NUCLEO-F429ZI (Modbus PLC); core armv7em (ELF attrs: 7E-M / v7E-M); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/PLC/PLC.elf` (ELF, 779696 bytes, sha256 `2054ad421c70814d…`, 361 function symbols, main 0x8004634)
+- **Load segments**: 0x8000000+0x6010, 0x8006010+0x104, 0x20000104+0x2974
+- **Reset**: vector table at 0x8000000 → SP 0x20030000, PC 0x8000d19 (`Reset_Handler+0x0`)
+- **Memory map (board `PLC/config.yml`)**: zero 0x0+0x1000, ram 0x20000000+0x40000, text 0x8000000+0x7000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40007000 40023800 40023c00 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x08002060 (`HAL_RCC_OscConfig+0x68`)
+
+### `p2im-soldering-iron`
+
+- **SoC / board**: ST STM32F103 — TS100 soldering iron (FreeRTOS); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/Soldering_Iron/Soldering_Iron.elf` (ELF, 500996 bytes, sha256 `44a6f0e31a6187a6…`, 407 function symbols, main 0x8003140)
+- **Load segments**: 0x8000000+0x100b4, 0x80100b4+0x6f4, 0x80107a8+0x2e54, 0x80107a8+0x604
+- **Reset**: vector table at 0x8000000 → SP 0x20005000, PC 0x8000269 (`Reset_Handler+0x0`)
+- **Memory map (board `Soldering_Iron/config.yml`)**: zero 0x0+0x1000, ram 0x20000000+0x40000, text 0x8000000+0x11000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40010000 40012c00 40021000 40022000 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x08008e68 (`HAL_RCC_OscConfig+0x224`)
+
+### `uemu-6lowpan-rx`
+
+- **SoC / board**: Atmel ATSAMR21G18A — SAM R21 Xplained Pro; core armv6m (ELF attrs: 6S-M / v6S-M); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/uEmu/6LoWPAN_Receiver/HAL.atmel_6lowpan_udp_rx.elf` (ELF, 2328704 bytes, sha256 `1dcbb90d74baf0a5…`, 547 function symbols, main 0xd51c)
+- **Load segments**: 0x0+0x11200, 0x11200+0x5190
+- **Reset**: vector table at 0x0 → SP 0x20005190, PC 0x283d (`Reset_Handler+0x0`)
+- **Memory map (board `6LoWPAN_Receiver/config.yml`)**: mmio_MAC 0x805000+0xa000, ram 0x20000000+0x40000, text 0x0+0x12000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40000800 40000c00 41004000 41004800 41005000
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00001f14 (`system_clock_init+0x64`)
+
+### `uemu-rf-door-lock`
+
+- **SoC / board**: Maxim MAX32600 — MAX32600MBED (Mbed OS); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/uEmu/RF_Door_Lock/Pretender.max32_rf_door_lock.elf` (ELF, 410864 bytes, sha256 `3f11439e1c7982b2…`, 423 function symbols, main 0x45c)
+- **Load segments**: 0x0+0x9154, 0x9154+0xaa8, 0x9e00+0x30c
+- **Reset**: vector table at 0x0 → SP 0x20008000, PC 0x1175 (`Reset_Handler+0x0`)
+- **Memory map (board `RF_Door_Lock/config.yml`)**: ram 0x20000000+0x10000, text 0x0+0x9000, rodata 0x9000+0x2000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40052000 40053000 40080100 40090500 400e0000
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x0000121a (`ICC_Enable+0x22`)
+
+### `uemu-utasker-modbus`
+
+- **SoC / board**: ST STM32F429ZI — NUCLEO-F429ZI (uTasker); core armv7em (ELF attrs: - / v7E-M); e_flags 0x5000000
+- **File**: `firmware/images/fuzzware/02-comparison-with-state-of-the-art/uEmu/utasker_MODBUS/uEmu.uTasker_MODBUS.elf` (ELF, 491292 bytes, sha256 `1c42831f637ee474…`, 267 function symbols, main 0x800c088)
+- **Load segments**: 0x800c080+0x8, 0x800c088+0x9fc1
+- **Reset**: vector table at 0x800c080 → SP 0x2002fffc, PC 0x8015ecd (`__iar_program_start+0x0`)
+- **Memory map (board `utasker_MODBUS/config.yml`)**: zero 0x0+0x1000, ram 0x20000000+0x30000, flash 0x8000000+0xc000, text 0x800c080+0xb000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40023800
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x0800c0cc (`main+0x44`)
+
+### `contiki-cc2538-hello`
+
+- **SoC / board**: TI CC2538 — CC2538DK (Contiki-NG); core armv7m (ELF attrs: Cortex-M3 / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/03-fuzzing-new-targets/contiki-ng/prebuilt_samples/CVE-2020-12140/hello-world.elf` (ELF, 547448 bytes, sha256 `d03e5a344e16d677…`, 461 function symbols, main 0x203844)
+- **Load segments**: 0x200000+0xbd62, 0x20bd64+0x34e, 0x20c0b4+0x8, 0x27ffd4+0x2c, 0x20000000+0x3588
+- **Reset**: vector table at 0x202000 → SP 0x20003588, PC 0x20228d (`reset_handler+0x0`)
+- **Memory map (board `CVE-2020-12140/config.yml`)**: ram 0x20000000+0x100000, text 0x202000+0x8e000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 400d2000 400dc400
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x002029c2 (`sys_ctrl_init+0x56`)
+
+### `zephyr-l475-cve-2020-10065`
+
+- **SoC / board**: ST STM32L475VG — disco_l475_iot1 (Zephyr 2.2); core armv7em (ELF attrs: Cortex-M4 / v7E-M); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/03-fuzzing-new-targets/zephyr-os/prebuilt_samples/CVE-2020-10065/zephyr-CVE-2020-10065.elf` (ELF, 1256292 bytes, sha256 `b530fa58f07598fc…`, 598 function symbols, main 0x80004a4)
+- **Load segments**: 0x8000000+0xc82c, 0x800c830+0x710, 0x20000000+0x2e84
+- **Reset**: vector table at 0x8000000 → SP 0x20001b18, PC 0x8001cd9 (`z_arm_reset+0x0`)
+- **Memory map (board `CVE-2020-10065/config.yml`)**: ram 0x20000000+0x100000, text 0x8000000+0x1cf40; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40007000 40021000 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x08001024 (`config_enable_default_clocks+0x24`)
+
+### `mbed-lpc1768`
+
+- **SoC / board**: NXP LPC1768 — mbed LPC1768 (Mbed OS); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/01-access-modeling-for-fuzzing/pw-discovery/LPC1768/basic_exercises.elf` (ELF, 111528 bytes, sha256 `4850c766b2b118cd…`, 297 function symbols, main 0x13ac)
+- **Load segments**: 0x0+0x7d58, 0x7d58+0xd18
+- **Reset**: vector table at 0x0 → SP 0x10007fe0, PC 0x11cd (`Reset_Handler+0x0`)
+- **Memory map (board `LPC1768/config.yml`)**: ram 0x20000000+0x100000, sram 0x10000000+0x8000, text 0x0+0x800000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 400fc000 400fc100
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00001266 (`SystemInit+0x56`)
+
+### `mbed-efm32gg`
+
+- **SoC / board**: Silicon Labs EFM32GG990 — EFM32GG-STK3700 (Mbed OS); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/01-access-modeling-for-fuzzing/pw-discovery/EFM32GG_STK3700/basic_exercises.elf` (ELF, 151156 bytes, sha256 `053b7b67043021b3…`, 352 function symbols, main 0x20a0)
+- **Load segments**: 0x0+0x8a34, 0x8a34+0xbac, 0x95e0+0x0, 0x20000bac+0x628c
+- **Reset**: vector table at 0x0 → SP 0x20020000, PC 0x1e05 (`Reset_Handler+0x0`)
+- **Memory map (board `EFM32GG_STK3700/config.yml`)**: ram 0x20000000+0x100000, mmio_information 0xfe00000+0x9000, text 0x0+0x800000; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 400c8000 43900500 e000ed00 e00fff00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00000848 (`CMU_OscillatorEnable+0x24`)
+
+### `riot-f103-usart`
+
+- **SoC / board**: ST STM32F103 — P2IM unit test (RIOT); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/01-access-modeling-for-fuzzing/p2im-unittests/F103/F103-RIOT-USART/F103-RIOT-USART.elf` (ELF, 736600 bytes, sha256 `593ed14effbe81d1…`, 168 function symbols, main 0x8000d48)
+- **Load segments**: 0x8000000+0x219c, 0x800219c+0x8e0, 0x20000000+0x200
+- **Reset**: vector table at 0x8000000 → SP 0x20000200, PC 0x800041d (`reset_handler_default+0x0`)
+- **Memory map (board `F103-RIOT-USART/config.yml`)**: ram 0x20000000+0x100000, text 0x8000000+0x12228; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40021000 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x08000bdc (`stmclk_enable_hsi+0xc`)
+
+### `riot-k64f-usart`
+
+- **SoC / board**: NXP MK64FN1M0 — P2IM unit test (RIOT); core armv7em (ELF attrs: Cortex-M4 / v7E-M); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/01-access-modeling-for-fuzzing/p2im-unittests/K64F/K64F-RIOT-USART/K64F-RIOT-USART.elf` (ELF, 1068544 bytes, sha256 `ad1ee16ec8a81230…`, 251 function symbols, main 0x1150)
+- **Load segments**: 0x0+0x400, 0x400+0x10, 0x410+0x2244, 0x2654+0x8c4, 0x1fff0000+0x200
+- **Reset**: vector table at 0x0 → SP 0x1fff0200, PC 0x741 (`reset_handler_default+0x0`)
+- **Memory map (board `K64F-RIOT-USART/config.yml`)**: .stack 0x1fff0000+0xac4, ram 0x20000000+0x100000, text 0x0+0x126dc; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 40048000 40049000 40064000 4007e000 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x00000fba (`kinetis_mcg_init+0x62`)
+
+### `riot-sam3x-usart`
+
+- **SoC / board**: Atmel ATSAM3X8E — P2IM unit test (RIOT); core armv7m (ELF attrs: 7-M / v7); e_flags 0x5000200
+- **File**: `firmware/images/fuzzware/01-access-modeling-for-fuzzing/p2im-unittests/SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.elf` (ELF, 898324 bytes, sha256 `9a3e99bcac98fd90…`, 148 function symbols, main 0x80b80)
+- **Load segments**: 0x80000+0x1fd4, 0x81fd4+0x8d8, 0x20070000+0x200
+- **Reset**: vector table at 0x80000 → SP 0x20070200, PC 0x80425 (`reset_handler_default+0x0`)
+- **Memory map (board `SAM3-RIOT-USART/config.yml`)**: ram 0x20000000+0x100000, text 0x80000+0x1205c; peripherals 0x40000000+0x20000000 and SCS 0xe0000000 read-as-zero
+- **Peripheral pages read (first 1M insns, RAZ)**: 400e0600 400e1a00 e000ed00
+- **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x000808a8 (`cpu_init+0x28`)
+
+
+## Later rounds: MIPS32 and ARM A32 (catalogue only)
+
+Fetched with `fetch.sh --linux` into `images/linux/`. Not in `corpus.json`
+(no frontend yet). Facts from `readelf`/`binwalk` and a QEMU boot on this
+machine:
+
+| Image | Arch | Format | Facts | Expected behaviour (QEMU) |
+|---|---|---|---|---|
+| `openwrt-23.05.5-malta-be-vmlinux-initramfs.elf` (sha256 `02743beed2db90750fcc85fd11d5a9b5d8602c948176bcef37a272c364db8c15`) | MIPS32r2, big-endian, o32 | ELF32, one LOAD at 0x80100000 (filesz 0x17a7b90, memsz 0x17ef99c), entry 0x80861b68 | Linux 5.15.167 + initramfs; board MIPS Malta (CoreLV) | `qemu-system-mips -M malta -m 256 -kernel <elf> -serial stdio`: prints `Linux version 5.15.167 (builder@buildhost) (mips-openwrt-linux-musl-gcc (OpenWrt GCC 12.3.0 r24106-10cc5fcd00) ...` and reaches `br-lan: port 1(eth0) entered forwarding state` ~30 s in |
+| `openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin` (sha256 `64b3bfc0224aadf3fe442732423ac46655a997eedd0ca4a5a8f4e744588b0cd2`) | ARMv7-A (A32/T32), little-endian | zImage (magic 0x016f2818 at 0x24, size 0x566200), XZ payload at 0xDA86 | Linux 5.15.167 generic armv7 (EFI stub) + initramfs | `qemu-system-arm -M virt -m 256 -kernel <bin> -serial stdio`: `Linux version 5.15.167 ... (arm-openwrt-linux-muslgnueabi-gcc ...)`, `CPU: ARMv7 Processor [414fc0f0]`, reaches `br-lan: port 1(eth0) entered forwarding state` |
+| `openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin` (sha256 `4e22524a1a59090d8f316ad48b13a61ab46f748d9b6215ec0926f9747369fcd5`) | MIPS 74Kc (QCA9558 SoC), big-endian | TP-Link v1 firmware header (0x200 bytes, "OpenWrt r24106-10cc5fcd00"), LZMA kernel at 0x200 (2 338 109 bytes, 7 837 801 unpacked), SquashFS 4.0 xz at 0x23AF40 | real router image: a rehosting target, no QEMU board | none (needs a QCA9558 machine file) |
+
+## Ground-truth test firmware
+
+Built from source in `tests/firmware/` (no third-party code); see
+`tests/firmware/src/common.h` for the output contract and
+`tests/firmware/expected/<board>/` for the UART text QEMU produces.

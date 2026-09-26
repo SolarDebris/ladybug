@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Reproducibly download the firmware corpus into firmware/images/.
+#
+#   firmware/fetch.sh            Cortex-M corpus (default)
+#   firmware/fetch.sh --linux    also the MIPS32 / ARM A32 Linux images
+#   firmware/fetch.sh --verify   only re-check hashes of what is present
+#
+# Everything lands in firmware/images/, which is git-ignored: these are
+# third-party binaries, see MANIFEST.md for provenance and licences. Every
+# download is pinned by SHA-256 and every clone by commit, so a changed
+# upstream fails loudly instead of silently changing the corpus.
+#
+# Needs: git, curl, sha256sum, python3 (for tools/mkelf.py).
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+IMG="$HERE/images"
+DL="$IMG/dl"
+SRC="$IMG/_src"
+CM="$IMG/cortex-m"
+LX="$IMG/linux"
+mkdir -p "$DL" "$SRC" "$CM"
+
+WANT_LINUX=0
+VERIFY_ONLY=0
+for a in "$@"; do
+    case "$a" in
+        --linux) WANT_LINUX=1 ;;
+        --verify) VERIFY_ONLY=1 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        *) echo "unknown option $a" >&2; exit 2 ;;
+    esac
+done
+
+say() { printf '==> %s\n' "$*"; }
+
+# fetch URL SHA256 DEST
+fetch() {
+    local url="$1" sum="$2" dest="$3"
+    if [[ -f "$dest" ]] && echo "$sum  $dest" | sha256sum -c --status; then
+        return 0
+    fi
+    [[ $VERIFY_ONLY == 1 ]] && { echo "MISSING/BAD: $dest" >&2; return 1; }
+    say "download $(basename "$dest")"
+    curl -fL --retry 3 -o "$dest.part" "$url"
+    if ! echo "$sum  $dest.part" | sha256sum -c --status; then
+        echo "SHA-256 mismatch for $url" >&2
+        sha256sum "$dest.part" >&2
+        rm -f "$dest.part"
+        return 1
+    fi
+    mv "$dest.part" "$dest"
+}
+
+# clone URL COMMIT DIR  -- shallow fetch of exactly one commit
+clone() {
+    local url="$1" commit="$2" dir="$3"
+    if [[ -d "$dir/.git" ]] && [[ "$(git -C "$dir" rev-parse HEAD)" == "$commit" ]]; then
+        return 0
+    fi
+    [[ $VERIFY_ONLY == 1 ]] && { echo "MISSING/BAD: $dir" >&2; return 1; }
+    say "clone $(basename "$dir") @ ${commit:0:12}"
+    rm -rf "$dir"
+    git init -q "$dir"
+    git -C "$dir" remote add origin "$url"
+    git -C "$dir" fetch -q --depth 1 origin "$commit"
+    git -C "$dir" checkout -q FETCH_HEAD
+}
+
+mkelf() { python3 "$HERE/tools/mkelf.py" "$@" >/dev/null; }
+
+# ---------------------------------------------------------------- Cortex-M
+
+# Fuzzware evaluation set (Apache-2.0 repo; contains the P2IM and uEmu
+# real-world firmware, P2IM unit tests, Zephyr/Contiki-NG CVE reproducers and
+# Mbed OS targets, each with a config.yml memory map).
+FW_COMMIT=1b03b728ea660b777571bf2a6c1ecfa9072f0bf5
+clone https://github.com/fuzzware-fuzzer/fuzzware-experiments "$FW_COMMIT" "$SRC/fuzzware-experiments"
+
+# BBC micro:bit MicroPython v1.1.1 (MIT). nRF51822, Cortex-M0.
+fetch https://github.com/bbcmicrobit/micropython/releases/download/v1.1.1/micropython-microbit-v1.1.1.hex \
+      d3686e669677d456ece9d206a44b8acbe73ddf73e1a3211ff89b93972b953152 \
+      "$DL/micropython-microbit-v1.1.1.hex"
+
+# Espruino 2v25 release bundle (MPL-2.0; bundled libs in licences.txt).
+fetch https://www.espruino.com/files/espruino_2v25.zip \
+      feb3b145cd03f2d2f56cdf74c3e235c0591e4a04ec1edcdf8de98005e4c423e1 \
+      "$DL/espruino_2v25.zip"
+
+if [[ $VERIFY_ONLY == 0 ]]; then
+    say "unpack and normalise to ELF in images/cortex-m/"
+    (cd "$DL" && unzip -o -q espruino_2v25.zip \
+        espruino_2v25_stm32vldiscovery.bin espruino_2v25_stm32f4discovery.bin \
+        espruino_2v25_espruino_1r3.bin espruino_2v25_microbit1.hex \
+        espruino_2v25_microbit2.hex licences.txt readme.txt)
+    mkelf "$DL/micropython-microbit-v1.1.1.hex" "$CM/micropython-microbit.elf"
+    mkelf "$DL/espruino_2v25_microbit1.hex" "$CM/espruino-microbit1.elf"
+    mkelf "$DL/espruino_2v25_microbit2.hex" "$CM/espruino-microbit2.elf"
+    mkelf --base 0x08000000 "$DL/espruino_2v25_stm32vldiscovery.bin" "$CM/espruino-stm32vldiscovery.elf"
+    mkelf --base 0x08000000 "$DL/espruino_2v25_stm32f4discovery.bin" "$CM/espruino-stm32f4discovery.elf"
+    mkelf --base 0x08000000 "$DL/espruino_2v25_espruino_1r3.bin" "$CM/espruino-original-1r3.elf"
+    # Stable names for the research images the corpus uses.
+    FW="$SRC/fuzzware-experiments"
+    ln -sfn "$FW" "$IMG/fuzzware"
+fi
+
+# ------------------------------------------------------------------- Linux
+
+if [[ $WANT_LINUX == 1 ]]; then
+    mkdir -p "$LX"
+    OW=https://downloads.openwrt.org/releases/23.05.5/targets
+    fetch "$OW/malta/be/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf" \
+          02743beed2db90750fcc85fd11d5a9b5d8602c948176bcef37a272c364db8c15 \
+          "$LX/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"
+    fetch "$OW/armsr/armv7/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin" \
+          64b3bfc0224aadf3fe442732423ac46655a997eedd0ca4a5a8f4e744588b0cd2 \
+          "$LX/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin"
+    fetch "$OW/ath79/generic/openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin" \
+          4e22524a1a59090d8f316ad48b13a61ab46f748d9b6215ec0926f9747369fcd5 \
+          "$LX/openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin"
+fi
+
+say "done: $(find "$IMG" -maxdepth 2 -type f \( -name '*.elf' -o -name '*.bin' -o -name '*.hex' \) | wc -l) image files under $IMG"

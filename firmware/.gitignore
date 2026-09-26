@@ -1,0 +1,9 @@
+# Third-party and downloaded binaries are never committed; firmware/fetch.sh
+# recreates them, pinned by hash. See MANIFEST.md for provenance.
+images/
+*.elf
+*.bin
+*.hex
+*.zip
+*.part
+__pycache__/

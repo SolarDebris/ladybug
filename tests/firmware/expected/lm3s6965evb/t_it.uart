@@ -1,0 +1,20 @@
+it: eq e8b8e8b8
+it: ne 55505550
+it: cs 95489548
+it: cc 28a028a0
+it: mi a52bf07e
+it: pl 18c34d96
+it: vs a8a8a8a8
+it: vc 15401540
+it: hi 95579557
+it: ls 28bf28bf
+it: ge 24cc7199
+it: lt 9924cc71
+it: gt 5b506d66
+it: le e6b8d08e
+it: itete ff237ca0
+it: flagset f1eef060
+it: branch fcf735c1
+it: mem 0a099b67
+it: cbz 56b5ad6a
+DONE 313784fa
