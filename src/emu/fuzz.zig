@@ -169,6 +169,10 @@ pub const Fuzzer = struct {
 
     snapshot: ?Snapshot = null,
     stats: Stats = .{},
+    /// Skip folding this exec's map into the cumulative virgin map. AFL does
+    /// its own novelty classification, so under the forkserver we save the
+    /// per-exec scan over the whole map.
+    skip_fold: bool = false,
 
     /// Heap-allocated and never moved: the engine holds a pointer to
     /// `self.cov`, so the fuzzer's address has to stay put.
@@ -281,7 +285,7 @@ pub const Fuzzer = struct {
         const stop = try self.engine.run(self.opts.max_insns);
         const retired = self.engine.retired() - before;
 
-        const new_edges = self.foldCoverage();
+        const new_edges = if (self.skip_fold) 0 else self.foldCoverage();
         const outcome = Outcome.of(stop);
         self.stats.execs += 1;
         switch (outcome) {

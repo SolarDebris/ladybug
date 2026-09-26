@@ -253,7 +253,17 @@ fn mutate(rand: std.Random, seed: []const u8, buf: []u8) []u8 {
 // -- AFL forkserver ----------------------------------------------------------
 
 const FORKSRV_FD = 198;
-const AFL_MAP_SIZE = 1 << 16;
+/// ladybug's coverage granularity. AFL's map may be far larger (8 MiB in
+/// recent afl-fuzz); we use only this much of it and tell AFL to match, so a
+/// per-exec memset/scan of megabytes does not dominate the run.
+const LB_MAP_SIZE = 1 << 16;
+
+// AFL++ forkserver option bits (config.h).
+const FS_OPT_ENABLED = 0x80000001;
+const FS_OPT_MAPSIZE = 0x40000000;
+fn fsOptSetMapsize(x: usize) u32 {
+    return @intCast((x - 1) << 1);
+}
 
 fn envInt(name: [*:0]const u8) ?c_int {
     const v = c.getenv(name) orelse return null;
@@ -274,13 +284,14 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
     // hand (no __AFL_SHM_ID), a local map is used and the one testcase is
     // executed and reported -- handy for checking a harness before launching
     // afl-fuzz.
-    // AFL tells the map size through AFL_MAP_SIZE; default to its historical
-    // 64 KiB. Round down to a power of two so coverage indexing never writes
-    // past the shared memory.
-    var map_size: usize = AFL_MAP_SIZE;
+    // ladybug uses its own map size, never larger than the shared memory AFL
+    // allocated (AFL_MAP_SIZE), so it neither writes past the buffer nor
+    // scans megabytes of it per exec.
+    var shm_size: usize = LB_MAP_SIZE;
     if (envInt("AFL_MAP_SIZE")) |n| {
-        if (n > 0) map_size = std.math.floorPowerOfTwo(usize, @intCast(n));
+        if (n > 0) shm_size = @intCast(n);
     }
+    const map_size = @min(LB_MAP_SIZE, shm_size);
     var map: ?[]u8 = null;
     if (envInt("__AFL_SHM_ID")) |shm_id| {
         const shm = c.shmat(shm_id, null, 0) orelse {
@@ -294,15 +305,23 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
     const fz = (try primed(gpa, io, opts, err, &session, map)) orelse return 3;
     defer fz.destroy();
     defer session.destroy();
+    // AFL does its own coverage novelty classification, so skip ladybug's.
+    fz.skip_fold = true;
 
     if (map == null) return runAflOnce(io, opts, fz, err);
 
     const ctl_in: i32 = FORKSRV_FD;
     const ctl_out: i32 = FORKSRV_FD + 1;
 
-    // The forkserver handshake. If AFL is not actually listening the write
-    // fails; nothing to do but exit.
-    var word: [4]u8 = .{ 0, 0, 0, 0 };
+    // The forkserver handshake, announcing our real map size so AFL shrinks
+    // its own view to match. If AFL is not listening the write fails.
+    // Announce our map size (FS_OPT_MAPSIZE). AFL reads this hello, adopts the
+    // size, and goes straight to the run loop -- it sends no reply for a
+    // map-size-only announcement, so do not read one (that would consume the
+    // first "go" word and desync the forkserver).
+    var word: [4]u8 = undefined;
+    const hello: u32 = FS_OPT_ENABLED | FS_OPT_MAPSIZE | fsOptSetMapsize(map_size);
+    std.mem.writeInt(u32, &word, hello, .little);
     if (!rawWrite(ctl_out, &word)) return 0;
 
     var input_buf: [MAX_INPUT]u8 = undefined;
