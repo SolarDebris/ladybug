@@ -1,0 +1,16 @@
+{
+  "name": "cortex-m-generic",
+  "description": "A generic Cortex-M3/M4 target: 1 MiB of flash at 0, 256 KiB of SRAM at 0x20000000, and one PL011 UART at the same address as the LM3S6965's UART0. A starting point to copy for a real board.",
+  "arch": "armv7m",
+  "cpu": "cortex-m3",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "1M" },
+    { "name": "sram",  "kind": "ram", "base": "0x20000000", "size": "256K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    { "name": "uart0", "plugin": "uart", "model": "pl011", "base": "0x4000c000", "size": "0x1000", "irq": 5 }
+  ],
+  "unmapped": "log"
+}

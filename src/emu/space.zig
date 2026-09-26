@@ -164,6 +164,10 @@ pub const AddressSpace = struct {
     /// `clearDirty`, and pages some translated block was read from.
     dirty: std.AutoHashMapUnmanaged(u64, void) = .empty,
     code_pages: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Set if a page could not be recorded as dirty (the set failed to
+    /// grow). The next restore then copies everything back, so running out
+    /// of memory costs speed, never correctness.
+    dirty_overflow: bool = false,
     /// Index of the region the last access hit. Firmware is overwhelmingly
     /// sequential within one region, so this is right most of the time.
     last: usize = 0,
@@ -347,10 +351,11 @@ pub const AddressSpace = struct {
         var page = pageKey(addr);
         const last = pageKey(addr + size - 1);
         while (page <= last) : (page += 1) {
-            // Allocation failure here only costs a slower restore later (the
-            // page is then copied back unconditionally by `restoreAll`), so it
-            // is not worth failing a guest store over.
-            self.dirty.put(self.gpa, page, {}) catch {};
+            // Allocation failure here only costs a slower restore later (see
+            // `dirty_overflow`), so it is not worth failing a guest store over.
+            self.dirty.put(self.gpa, page, {}) catch {
+                self.dirty_overflow = true;
+            };
             if (self.code_pages.count() != 0 and self.code_pages.contains(page)) self.code_written = true;
         }
     }
@@ -388,11 +393,91 @@ pub const AddressSpace = struct {
         return b[@intCast(off)..][0..len];
     }
 
+    // -- snapshots ---------------------------------------------------------------
+
+    /// Capture every RAM and ROM byte, and start tracking writes from here.
+    ///
+    /// The capture is a full copy, paid once. What makes restore cheap is the
+    /// dirty set: only pages written since the capture are copied back, so a
+    /// fuzz input that touches a stack and a few globals restores in a few
+    /// page copies whatever the size of RAM. See PLAN.md for why this rather
+    /// than copy-on-write.
+    pub fn snapshot(self: *AddressSpace, gpa: Allocator) Allocator.Error!Snapshot {
+        var images = try gpa.alloc([]u8, self.regions.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (images[0..filled]) |img| gpa.free(img);
+            gpa.free(images);
+        }
+        for (self.regions.items, 0..) |r, i| {
+            images[i] = try gpa.dupe(u8, r.bytes() orelse &.{});
+            filled = i + 1;
+        }
+        self.dirty.clearRetainingCapacity();
+        self.dirty_overflow = false;
+        return .{ .gpa = gpa, .images = images, .region_count = self.regions.items.len };
+    }
+
+    pub const RestoreError = error{
+        /// The snapshot was taken of a space with a different region list.
+        LayoutChanged,
+    };
+
+    /// Put back every page written since `snap` was taken (or since the last
+    /// restore), and clear the dirty set. Returns how many pages were copied.
+    pub fn restore(self: *AddressSpace, snap: *const Snapshot) RestoreError!usize {
+        if (snap.region_count != self.regions.items.len) return RestoreError.LayoutChanged;
+        var copied: usize = 0;
+        if (self.dirty_overflow) {
+            for (self.regions.items, 0..) |r, i| {
+                if (r.bytes()) |b| @memcpy(b, snap.images[i]);
+            }
+            copied = std.math.maxInt(usize);
+        } else {
+            var it = self.dirty.keyIterator();
+            while (it.next()) |page| {
+                const lo = page.* << PAGE_SHIFT;
+                const hi = lo + PAGE_SIZE;
+                for (self.regions.items, 0..) |r, i| {
+                    const b = r.bytes() orelse continue;
+                    const start = @max(lo, r.base);
+                    const stop = @min(hi, r.end());
+                    if (start >= stop) continue;
+                    const off: usize = @intCast(start - r.base);
+                    const len: usize = @intCast(stop - start);
+                    @memcpy(b[off..][0..len], snap.images[i][off..][0..len]);
+                }
+                copied += 1;
+            }
+        }
+        self.dirty.clearRetainingCapacity();
+        self.dirty_overflow = false;
+        // Restored bytes may be code the cache translated from different
+        // bytes. Cheap to be safe: the engine retranslates what it needs.
+        if (copied != 0) self.code_written = true;
+        return copied;
+    }
+
     pub fn regionNamed(self: *AddressSpace, name: []const u8) ?*Region {
         for (self.regions.items) |*r| {
             if (std.mem.eql(u8, r.name, name)) return r;
         }
         return null;
+    }
+};
+
+/// Every RAM and ROM byte at one moment. Restore it with
+/// `AddressSpace.restore`, into the same space it was taken from.
+pub const Snapshot = struct {
+    gpa: Allocator,
+    /// One per region, in region order; empty for MMIO and aliases.
+    images: [][]u8,
+    region_count: usize,
+
+    pub fn deinit(self: *Snapshot) void {
+        for (self.images) |img| self.gpa.free(img);
+        self.gpa.free(self.images);
+        self.* = undefined;
     }
 };
 
@@ -579,4 +664,39 @@ test "writes mark pages dirty, and a write to code is noticed" {
     try testing.expect(s.code_written);
     s.clearCodePages();
     try testing.expect(!s.code_written);
+}
+
+test "restore puts back exactly the pages written since the snapshot" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x10000);
+    try s.store(0x2000_0000, 4, .little, 0x1111);
+
+    var snap = try s.snapshot(testing.allocator);
+    defer snap.deinit();
+
+    try s.store(0x2000_0000, 4, .little, 0x2222);
+    try s.store(0x2000_8004, 4, .little, 0x3333);
+    try testing.expectEqual(2, try s.restore(&snap));
+    try testing.expectEqual(0x1111, try s.load(0x2000_0000, 4, .little));
+    try testing.expectEqual(0, try s.load(0x2000_8004, 4, .little));
+
+    // Nothing written since, so nothing to copy -- the property a fuzzer's
+    // restore loop depends on.
+    try testing.expectEqual(0, try s.restore(&snap));
+
+    // And it can be restored again and again.
+    try s.store(0x2000_0000, 4, .little, 0x4444);
+    try testing.expectEqual(1, try s.restore(&snap));
+    try testing.expectEqual(0x1111, try s.load(0x2000_0000, 4, .little));
+}
+
+test "a snapshot refuses a space whose layout changed" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("a", 0, 0x1000);
+    var snap = try s.snapshot(testing.allocator);
+    defer snap.deinit();
+    try s.addRam("b", 0x1000, 0x1000);
+    try testing.expectError(AddressSpace.RestoreError.LayoutChanged, s.restore(&snap));
 }

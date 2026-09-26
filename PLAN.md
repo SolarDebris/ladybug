@@ -48,6 +48,12 @@ lets you stop it where you want, rewinds it, and now has an IR to lift it into.
 | `emu/space.zig` | the emulated address space: RAM, ROM, MMIO, aliases, one hook |
 | `emu/coverage.zig` | AFL-style edge coverage |
 | `emu/engine.zig` | block cache, run loop, the frontend interface |
+| `emu/plugin.zig` | the plugin C ABI mirror and its `dlopen` loader |
+| `emu/machine_file.zig` | JSON machine descriptions |
+| `emu/system.zig` | address space + plugins + peripherals from a machine file |
+| `include/ladybug_plugin.h` | the plugin ABI, version 1 |
+| `plugins/uart.c` | example PL011 UART plugin |
+| `machines/` | `cortex-m-generic.json`, `lm3s6965evb.json` |
 | `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
 | `examples/` | three freestanding guests |
 
@@ -313,7 +319,12 @@ addresses), `clz`, per-access endianness, and `call` with operands and a result.
   an access nothing maps comes back as a typed stop, not a crash.
 - Two blocks run in sequence mark the edge between them in the bitmap.
 
-### M7 — Address space, machine files and plugins
+### M7 — Address space, machine files and plugins ✅
+
+Built. Every acceptance criterion below has a test that loads the real,
+`zig build`-compiled plugin. Plugins cannot yet save and restore their own
+state across a snapshot; `struct_size` leaves room to add that without an ABI
+break.
 
 - `src/emu/space.zig`: regions (RAM, ROM, MMIO, alias), the single access hook,
   dirty-page tracking, snapshot and restore.
@@ -487,6 +498,12 @@ documentation, and they should not have to be rediscovered.
   just before entry, makes that harmless. And a restore that lands on a
   breakpoint address has to step over it on continue, as gdb does, or the guest
   can never get past it.
+- **Linking libc changes what `std.posix.errno` means.** With libc linked it
+  reads libc's `errno` global when the return value is -1; without, it
+  decodes a raw syscall return. `linux.ioctl` is a raw syscall and never sets
+  the global, so the moment libc arrived (for `dlopen`), every failed KVM ioctl
+  started coming back as success -- -ENOTTY read as a huge positive count. Use
+  `linux.errno` on anything that came from `std.os.linux`.
 - **Print IR constants with an `0x` prefix.** A bare `$20` reads as twenty. It
   cost nothing to fix and would have cost an hour to diagnose.
 

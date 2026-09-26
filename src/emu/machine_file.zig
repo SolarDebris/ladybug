@@ -1,0 +1,407 @@
+//! Machine descriptions: a JSON file saying what a board is.
+//!
+//! QEMU compiles every machine into the binary; adding a board means a patch
+//! and a rebuild. Here a machine is data -- memory map, peripherals, and the
+//! plugins that implement them -- so describing a new board is writing a
+//! file. An example:
+//!
+//!     {
+//!       "name": "lm3s6965evb",
+//!       "arch": "armv7m",
+//!       "cpu": "cortex-m3",
+//!       "memory": [
+//!         { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "0x40000" },
+//!         { "name": "sram",  "kind": "ram", "base": "0x20000000", "size": "0x10000" }
+//!       ],
+//!       "flash": "flash",
+//!       "vector_table": "0x00000000",
+//!       "peripherals": [
+//!         { "name": "uart0", "plugin": "uart", "model": "pl011",
+//!           "base": "0x4000c000", "size": "0x1000", "irq": 5, "args": {} }
+//!       ],
+//!       "unmapped": "log"
+//!     }
+//!
+//! Addresses and sizes may be JSON numbers or strings (`"0x4000c000"`,
+//! `"64K"`), since nobody reads a memory map in decimal.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const UnmappedPolicy = @import("space.zig").UnmappedPolicy;
+
+pub const MemKind = enum { ram, rom, alias };
+
+pub const MemRegion = struct {
+    name: []const u8,
+    kind: MemKind,
+    base: u64,
+    size: u64,
+    /// Aliases only: the address the alias views.
+    target: u64 = 0,
+};
+
+pub const Peripheral = struct {
+    name: []const u8,
+    /// A plugin name (matched against loaded plugins and searched for), or a
+    /// path to a shared object, relative to the machine file.
+    plugin: []const u8,
+    /// Which of the plugin's peripheral models to instantiate.
+    model: []const u8,
+    base: u64,
+    size: u64,
+    irq: ?u32 = null,
+    /// The "args" object, serialised back to JSON for the plugin.
+    args_json: [:0]const u8,
+};
+
+pub const Machine = struct {
+    arena: std.heap.ArenaAllocator,
+    name: []const u8,
+    arch: []const u8,
+    cpu: []const u8,
+    memory: []MemRegion,
+    /// The region a flat `.bin` is loaded into. Null means the first ROM.
+    flash: ?[]const u8,
+    vector_table: u64,
+    peripherals: []Peripheral,
+    unmapped: UnmappedPolicy,
+
+    pub fn deinit(self: *Machine) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Where a flat image goes: the named flash region, or the first ROM.
+    pub fn flashRegion(self: Machine) ?MemRegion {
+        for (self.memory) |r| {
+            if (self.flash) |name| {
+                if (std.mem.eql(u8, r.name, name)) return r;
+            } else if (r.kind == .rom) return r;
+        }
+        return null;
+    }
+};
+
+pub const Error = error{
+    /// Not JSON at all.
+    SyntaxError,
+    /// A required field is absent.
+    MissingField,
+    /// A field is there but the wrong type or an unparseable value.
+    BadValue,
+    /// "flash" names a region the file does not have.
+    UnknownRegion,
+} || Allocator.Error;
+
+/// Where a parse failed, for the message the user sees.
+pub const Diagnostic = struct {
+    /// Which field, e.g. `peripherals[1].base`.
+    field: [96]u8 = undefined,
+    field_len: usize = 0,
+
+    pub fn fieldName(self: *const Diagnostic) []const u8 {
+        return self.field[0..self.field_len];
+    }
+
+    fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.field, fmt, args) catch self.field[0..];
+        self.field_len = s.len;
+    }
+};
+
+pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            diag.set("(document)", .{});
+            return Error.SyntaxError;
+        },
+    };
+    const obj = asObject(root) orelse {
+        diag.set("(document)", .{});
+        return Error.BadValue;
+    };
+
+    var m = Machine{
+        .arena = undefined,
+        .name = try optString(obj, "name", diag) orelse "unnamed",
+        .arch = try reqString(obj, "arch", diag),
+        .cpu = try optString(obj, "cpu", diag) orelse "",
+        .memory = &.{},
+        .flash = try optString(obj, "flash", diag),
+        .vector_table = try optNumber(obj, "vector_table", diag) orelse 0,
+        .peripherals = &.{},
+        .unmapped = .log,
+    };
+
+    if (try optString(obj, "unmapped", diag)) |p| {
+        m.unmapped = UnmappedPolicy.parse(p) orelse {
+            diag.set("unmapped", .{});
+            return Error.BadValue;
+        };
+    }
+
+    const mem = try reqArray(obj, "memory", diag);
+    const regions = try a.alloc(MemRegion, mem.len);
+    for (mem, 0..) |item, i| {
+        const r = asObject(item) orelse {
+            diag.set("memory[{d}]", .{i});
+            return Error.BadValue;
+        };
+        const kind_s = try reqStringAt(r, "kind", "memory", i, diag);
+        regions[i] = .{
+            .name = try reqStringAt(r, "name", "memory", i, diag),
+            .kind = std.meta.stringToEnum(MemKind, kind_s) orelse {
+                diag.set("memory[{d}].kind", .{i});
+                return Error.BadValue;
+            },
+            .base = try reqNumberAt(r, "base", "memory", i, diag),
+            .size = try reqNumberAt(r, "size", "memory", i, diag),
+        };
+        if (regions[i].kind == .alias) regions[i].target = try reqNumberAt(r, "target", "memory", i, diag);
+    }
+    m.memory = regions;
+
+    if (m.flash) |name| {
+        var found = false;
+        for (regions) |r| found = found or std.mem.eql(u8, r.name, name);
+        if (!found) {
+            diag.set("flash", .{});
+            return Error.UnknownRegion;
+        }
+    }
+
+    const periphs: []const std.json.Value = if (obj.get("peripherals")) |v| switch (v) {
+        .array => |arr| arr.items,
+        else => {
+            diag.set("peripherals", .{});
+            return Error.BadValue;
+        },
+    } else &.{};
+    const out = try a.alloc(Peripheral, periphs.len);
+    for (periphs, 0..) |item, i| {
+        const p = asObject(item) orelse {
+            diag.set("peripherals[{d}]", .{i});
+            return Error.BadValue;
+        };
+        const args_json: [:0]const u8 = if (p.get("args")) |args| blk: {
+            const s = std.json.Stringify.valueAlloc(a, args, .{}) catch return error.OutOfMemory;
+            break :blk try a.dupeZ(u8, s);
+        } else "{}";
+        const irq: ?u32 = if (p.get("irq")) |v| std.math.cast(u32, try number(v) orelse {
+            diag.set("peripherals[{d}].irq", .{i});
+            return Error.BadValue;
+        }) orelse {
+            diag.set("peripherals[{d}].irq", .{i});
+            return Error.BadValue;
+        } else null;
+        out[i] = .{
+            .name = try reqStringAt(p, "name", "peripherals", i, diag),
+            .plugin = try reqStringAt(p, "plugin", "peripherals", i, diag),
+            .model = try reqStringAt(p, "model", "peripherals", i, diag),
+            .base = try reqNumberAt(p, "base", "peripherals", i, diag),
+            .size = try reqNumberAt(p, "size", "peripherals", i, diag),
+            .irq = irq,
+            .args_json = args_json,
+        };
+    }
+    m.peripherals = out;
+
+    m.arena = arena;
+    return m;
+}
+
+fn asObject(v: std.json.Value) ?std.json.ObjectMap {
+    return switch (v) {
+        .object => |o| o,
+        else => null,
+    };
+}
+
+/// A number from a JSON integer or a string: decimal, `0x` hex, or with a
+/// `K`/`M`/`G` suffix. Null if it is neither.
+fn number(v: std.json.Value) Error!?u64 {
+    return switch (v) {
+        .integer => |n| std.math.cast(u64, n),
+        .string => |s| parseNumber(s),
+        else => null,
+    };
+}
+
+pub fn parseNumber(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    const mult: u64 = switch (s[s.len - 1]) {
+        'k', 'K' => 1 << 10,
+        'm', 'M' => 1 << 20,
+        'g', 'G' => 1 << 30,
+        else => 1,
+    };
+    const digits = if (mult == 1) s else s[0 .. s.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 0) catch return null;
+    return std.math.mul(u64, n, mult) catch null;
+}
+
+fn reqString(obj: std.json.ObjectMap, key: []const u8, diag: *Diagnostic) Error![]const u8 {
+    return try optString(obj, key, diag) orelse {
+        diag.set("{s}", .{key});
+        return Error.MissingField;
+    };
+}
+
+fn optString(obj: std.json.ObjectMap, key: []const u8, diag: *Diagnostic) Error!?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .string => |s| s,
+        else => {
+            diag.set("{s}", .{key});
+            return Error.BadValue;
+        },
+    };
+}
+
+fn optNumber(obj: std.json.ObjectMap, key: []const u8, diag: *Diagnostic) Error!?u64 {
+    const v = obj.get(key) orelse return null;
+    return try number(v) orelse {
+        diag.set("{s}", .{key});
+        return Error.BadValue;
+    };
+}
+
+fn reqArray(obj: std.json.ObjectMap, key: []const u8, diag: *Diagnostic) Error![]const std.json.Value {
+    const v = obj.get(key) orelse {
+        diag.set("{s}", .{key});
+        return Error.MissingField;
+    };
+    return switch (v) {
+        .array => |arr| arr.items,
+        else => {
+            diag.set("{s}", .{key});
+            return Error.BadValue;
+        },
+    };
+}
+
+fn reqStringAt(obj: std.json.ObjectMap, key: []const u8, list: []const u8, i: usize, diag: *Diagnostic) Error![]const u8 {
+    const v = obj.get(key) orelse {
+        diag.set("{s}[{d}].{s}", .{ list, i, key });
+        return Error.MissingField;
+    };
+    return switch (v) {
+        .string => |s| s,
+        else => {
+            diag.set("{s}[{d}].{s}", .{ list, i, key });
+            return Error.BadValue;
+        },
+    };
+}
+
+fn reqNumberAt(obj: std.json.ObjectMap, key: []const u8, list: []const u8, i: usize, diag: *Diagnostic) Error!u64 {
+    const v = obj.get(key) orelse {
+        diag.set("{s}[{d}].{s}", .{ list, i, key });
+        return Error.MissingField;
+    };
+    return try number(v) orelse {
+        diag.set("{s}[{d}].{s}", .{ list, i, key });
+        return Error.BadValue;
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const example =
+    \\{
+    \\  "name": "test-board",
+    \\  "arch": "armv7m",
+    \\  "cpu": "cortex-m3",
+    \\  "memory": [
+    \\    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "256K" },
+    \\    { "name": "sram", "kind": "ram", "base": 536870912, "size": "0x10000" },
+    \\    { "name": "boot", "kind": "alias", "base": "0x10000000", "size": "0x1000", "target": "0x0" }
+    \\  ],
+    \\  "flash": "flash",
+    \\  "peripherals": [
+    \\    { "name": "uart0", "plugin": "uart", "model": "pl011",
+    \\      "base": "0x4000c000", "size": "0x1000", "irq": 5, "args": { "rx": "fuzz" } }
+    \\  ],
+    \\  "unmapped": "fuzz"
+    \\}
+;
+
+test "a machine file parses into regions and peripherals" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator, example, &diag);
+    defer m.deinit();
+
+    try testing.expectEqualStrings("test-board", m.name);
+    try testing.expectEqualStrings("armv7m", m.arch);
+    try testing.expectEqual(3, m.memory.len);
+    try testing.expectEqual(256 << 10, m.memory[0].size);
+    try testing.expectEqual(0x2000_0000, m.memory[1].base);
+    try testing.expectEqual(MemKind.alias, m.memory[2].kind);
+    try testing.expectEqual(UnmappedPolicy.fuzz, m.unmapped);
+
+    const p = m.peripherals[0];
+    try testing.expectEqualStrings("pl011", p.model);
+    try testing.expectEqual(0x4000_c000, p.base);
+    try testing.expectEqual(5, p.irq.?);
+    try testing.expectEqualStrings("{\"rx\":\"fuzz\"}", p.args_json);
+
+    try testing.expectEqualStrings("flash", m.flashRegion().?.name);
+}
+
+test "numbers accept hex, decimal and size suffixes" {
+    try testing.expectEqual(0x4000_c000, parseNumber("0x4000c000").?);
+    try testing.expectEqual(64, parseNumber("64").?);
+    try testing.expectEqual(64 << 10, parseNumber("64K").?);
+    try testing.expectEqual(1 << 20, parseNumber("1M").?);
+    try testing.expect(parseNumber("") == null);
+    try testing.expect(parseNumber("lots") == null);
+}
+
+test "errors name the field that is wrong" {
+    var diag = Diagnostic{};
+    try testing.expectError(Error.MissingField, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [ { "name": "flash", "kind": "rom", "base": 0 } ] }
+    , &diag));
+    try testing.expectEqualStrings("memory[0].size", diag.fieldName());
+
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "unmapped": "explode" }
+    , &diag));
+    try testing.expectEqualStrings("unmapped", diag.fieldName());
+
+    try testing.expectError(Error.UnknownRegion, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "flash": "nope" }
+    , &diag));
+
+    try testing.expectError(Error.SyntaxError, parse(testing.allocator, "{ not json", &diag));
+}
+
+test "every shipped machine file parses and has a flash region" {
+    // Read at run time: `machines/` is outside the module, so it cannot be
+    // embedded. `zig build test` runs from the build root.
+    for ([_][]const u8{ "machines/cortex-m-generic.json", "machines/lm3s6965evb.json" }) |path| {
+        const text = std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 20)) catch |e| {
+            std.debug.print("\n    SKIPPED: cannot read {s} ({t}); not run from the build root?\n", .{ path, e });
+            return error.SkipZigTest;
+        };
+        defer testing.allocator.free(text);
+
+        var diag = Diagnostic{};
+        var m = parse(testing.allocator, text, &diag) catch |e| {
+            std.debug.print("\n{s}: {t} at {s}\n", .{ path, e, diag.fieldName() });
+            return e;
+        };
+        defer m.deinit();
+        try testing.expectEqualStrings("armv7m", m.arch);
+        try testing.expect(m.flashRegion() != null);
+        try testing.expect(m.peripherals.len > 0);
+    }
+}

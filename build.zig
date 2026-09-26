@@ -4,10 +4,25 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Peripheral plugins: shared objects built from C against the public
+    // header, installed to zig-out/lib.
+    const uart_plugin = addPlugin(b, "lb_uart", "plugins/uart.c", target, optimize);
+    b.installArtifact(uart_plugin);
+    // Never installed: exists so a test can prove the loader refuses it.
+    const bad_abi_plugin = addPlugin(b, "lb_bad_abi", "tests/plugins/bad_abi.c", target, optimize);
+
+    const build_options = b.addOptions();
+    build_options.addOptionPath("uart_plugin", uart_plugin.getEmittedBin());
+    build_options.addOptionPath("bad_abi_plugin", bad_abi_plugin.getEmittedBin());
+
+    // libc is linked for dlopen, and for nothing else -- see PLAN.md, ground
+    // rule 1. Everything else still goes through std.os.linux.
     const mod = b.addModule("ladybug", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .link_libc = true,
     });
+    mod.addOptions("build_options", build_options);
 
     const exe = b.addExecutable(.{
         .name = "ladybug",
@@ -15,6 +30,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{.{ .name = "ladybug", .module = mod }},
         }),
     });
@@ -46,6 +62,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(guest_tests).step);
 
+    // Cross-check the hand-written plugin ABI against the public header. Unlike
+    // the KVM check this needs nothing from the system, so it always runs.
+    const plugin_verify_mod = b.createModule(.{
+        .root_source_file = b.path("src/emu/plugin_abi_verify.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    plugin_verify_mod.addIncludePath(b.path("include"));
+    plugin_verify_mod.addOptions("build_options", build_options);
+    const plugin_verify = b.addTest(.{ .root_module = plugin_verify_mod });
+    test_step.dependOn(&b.addRunArtifact(plugin_verify).step);
+
     // Cross-check the hand-written KVM ABI against the kernel's own headers.
     //
     // This needs libc and linux/kvm.h, which a machine that only consumes
@@ -73,4 +102,23 @@ pub fn build(b: *std.Build) void {
 fn kernelHeadersPresent(b: *std.Build) bool {
     std.Io.Dir.accessAbsolute(b.graph.io, "/usr/include/linux/kvm.h", .{}) catch return false;
     return true;
+}
+
+/// A peripheral plugin: one C file, built as a shared object against
+/// include/ladybug_plugin.h.
+fn addPlugin(
+    b: *std.Build,
+    name: []const u8,
+    source: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const m = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    m.addCSourceFile(.{ .file = b.path(source), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    m.addIncludePath(b.path("include"));
+    return b.addLibrary(.{ .name = name, .linkage = .dynamic, .root_module = m });
 }

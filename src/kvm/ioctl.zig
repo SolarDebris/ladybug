@@ -34,7 +34,11 @@ pub const Error = error{
 /// `ioctl(fd, request, arg)`, returning the kernel's non-negative result.
 pub fn call(fd: posix.fd_t, request: u32, arg: usize) Error!usize {
     const rc = linux.ioctl(fd, request, arg);
-    return switch (posix.errno(rc)) {
+    // `linux.errno`, not `posix.errno`: this is a raw syscall return, with
+    // the error encoded in the value. Once libc is linked (for plugins),
+    // `posix.errno` instead reads libc's `errno` global on a -1 -- which a raw
+    // syscall never sets -- and a failed ioctl comes back as success.
+    return switch (linux.errno(rc)) {
         .SUCCESS => rc,
         .PERM, .ACCES => Error.PermissionDenied,
         .INVAL => Error.InvalidArgument,
