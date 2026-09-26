@@ -297,10 +297,35 @@ the run — where the firmware waits for hardware that never answers.
 - **Expected with RAZ peripherals** (Unicorn, 1M insns): max-insns; spins at 0x000808a8 (`cpu_init+0x28`)
 
 
+## Round 2: running the corpus on plugin machines
+
+`tests/firmware/machines/*.json` describe real boards with peripherals from
+`tests/firmware/plugins/` (CMSDK UART, STM32 USART/RCC/register-file, nRF
+CLOCK/UART(E)/TIMER/RTC/RNG/TWI/NVMC), loaded by path at run time. Results
+with ladybug @ 290b0e0 (`ladybug emu --machine tests/firmware/machines/<m>.json <image>`):
+
+| Image | Machine | How far it gets | Checked against |
+|---|---|---|---|
+| micropython-microbit | nrf51-microbit | banner + `>>> ` prompt, then WFI; **byte-identical to QEMU** | QEMU `-M microbit` (`expected/micropython-microbit.qemu.uart`) |
+| micropython-microbit | nrf51-microbit-rx + `--input` | REPL runs typed Python: `print(6*7)` -> `42`, a `for` loop prints 3 lines | by inspection |
+| espruino-stm32vldiscovery | stm32vldiscovery | full Espruino banner + `>` prompt; **byte-identical to QEMU** | QEMU `-M stm32vldiscovery` (`expected/espruino-stm32vldiscovery.qemu.uart`) |
+| riot-f103-usart | stm32f103 | `main(): This is RIOT! ...`, `Hello World!`, board/MCU lines, then halts | reviewed golden (`expected/riot-f103-usart.golden.uart`) |
+| zephyr-l475-cve-2020-10065 | stm32l475 | `*** Booting Zephyr OS build zephyr-v2.2.0-2230-ge1dddf7befa7 ***` on UART4, then runs | reviewed golden |
+| espruino-microbit1 | nrf51-microbit | erases a flash page and requests a reset (SYSRESETREQ) after 102 instructions; ladybug stops there | QEMU prints nothing either |
+| espruino-microbit2 | nrf52833-microbit2 | past UICR/clock setup, runs 50M instructions, no UART output | no QEMU board |
+| espruino-stm32f4discovery / espruino-original-1r3 | stm32f4 / stm32f103 | run, no output: console is USB CDC (0x50000000 / 0x40005c00) | QEMU netduinoplus2 prints nothing either |
+| p2im-drone / soldering-iron / cnc / plc | stm32f103 / stm32f4 | no output; HAL enables the PLL through the **bit-band alias** (writes to 0x4242xxxx / 0x4247xxxx), which ladybug does not implement, so PLLRDY never sets | -- |
+| uemu-utasker-modbus | stm32f4 | vector table is at 0x0800c080 (behind a bootloader); needs its own machine file | -- |
+
+The `+plugins` entries in `corpus.json` compare UART output for the first four.
+
 ## Later rounds: MIPS32 and ARM A32 (catalogue only)
 
 Fetched with `fetch.sh --linux` into `images/linux/`. Not in `corpus.json`
-(no frontend yet). Facts from `readelf`/`binwalk` and a QEMU boot on this
+(no frontend yet). MIPS acceptance material is in `tests/firmware/mips/`
+(ground-truth programs, expected UART) and `tests/firmware/oracle_mips.py`
+(QEMU Malta trace oracle and instruction census); the census of the Malta
+kernel's first 5M instructions is `tests/firmware/mips/census-malta-be-5M.txt`. Facts from `readelf`/`binwalk` and a QEMU boot on this
 machine:
 
 | Image | Arch | Format | Facts | Expected behaviour (QEMU) |

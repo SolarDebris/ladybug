@@ -16,6 +16,9 @@ void uart_init(void) {
 #if defined(BOARD_MPS2_AN385)
     UART_BAUDDIV = 16;
     UART_CTRL = 1; /* TX enable */
+#elif defined(BOARD_STM32_USART)
+    UART_BRR = 0x45;                          /* any divisor */
+    UART_CR1 = (1u << 13) | (1u << 3) | (1u << 2); /* UE | TE | RE */
 #else
     UART_CR = 0x301; /* UARTEN | TXE | RXE */
 #endif

@@ -60,7 +60,8 @@ BOARDS = {
         [Region("ssram1", 0x00000000, 0x00400000),
          Region("ssram23", 0x20000000, 0x00800000)] + _PERIPH,
         vtor=0x0, uart=Uart("cmsdk", 0x40004000),
-        qemu_machine="mps2-an385", ladybug_machine="mps2-an385"),
+        qemu_machine="mps2-an385",
+        ladybug_machine="tests/firmware/machines/mps2-an385.json"),
     # TI Stellaris LM3S6965 evaluation board.
     "lm3s6965evb": Board(
         "lm3s6965evb", "cortex-m3",
@@ -84,7 +85,18 @@ BOARDS = {
          Region("flash_alias", 0x00000000, 0x00020000, "alias", target="flash"),
          Region("sram", 0x20000000, 0x00002000)] + _PERIPH,
         vtor=0x08000000, uart=Uart("stm32", 0x40013800),
-        qemu_machine="stm32vldiscovery", ladybug_machine=None),
+        qemu_machine="stm32vldiscovery",
+        ladybug_machine="tests/firmware/machines/stm32vldiscovery.json"),
+    # Netduino Plus 2 (STM32F405RG, Cortex-M4F). QEMU models it.
+    "netduinoplus2": Board(
+        "netduinoplus2", "cortex-m4",
+        [Region("flash", 0x08000000, 0x00100000),
+         Region("flash_alias", 0x00000000, 0x00100000, "alias", target="flash"),
+         Region("ccm", 0x10000000, 0x00010000),
+         Region("sram", 0x20000000, 0x00020000)] + _PERIPH,
+        vtor=0x08000000, uart=Uart("stm32", 0x40011000),
+        qemu_machine="netduinoplus2",
+        ladybug_machine="tests/firmware/machines/stm32f4.json"),
     # STM32F4xx (F405/F407/F429): 1 MiB flash, 128 KiB SRAM, 64 KiB CCM.
     "stm32f4": Board(
         "stm32f4", "cortex-m4",

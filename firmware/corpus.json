@@ -280,6 +280,50 @@
    "oracle": "unicorn",
    "max_insns": 200000,
    "notes": ""
+  },
+  {
+   "name": "micropython-microbit+plugins",
+   "image": "images/cortex-m/micropython-microbit.elf",
+   "board": "microbit",
+   "arch": "armv6m",
+   "machine": "tests/firmware/machines/nrf51-microbit.json",
+   "compare": "uart",
+   "max_insns": 60000000,
+   "expect_uart": "expected/micropython-microbit.qemu.uart",
+   "note": "UART vs QEMU microbit"
+  },
+  {
+   "name": "espruino-stm32vldiscovery+plugins",
+   "image": "images/cortex-m/espruino-stm32vldiscovery.elf",
+   "board": "stm32vldiscovery",
+   "arch": "armv7m",
+   "machine": "tests/firmware/machines/stm32vldiscovery.json",
+   "compare": "uart",
+   "max_insns": 20000000,
+   "expect_uart": "expected/espruino-stm32vldiscovery.qemu.uart",
+   "note": "UART vs QEMU stm32vldiscovery"
+  },
+  {
+   "name": "riot-f103-usart+plugins",
+   "image": "images/fuzzware/01-access-modeling-for-fuzzing/p2im-unittests/F103/F103-RIOT-USART/F103-RIOT-USART.elf",
+   "board": "stm32f103",
+   "arch": "armv7m",
+   "machine": "tests/firmware/machines/stm32f103.json",
+   "compare": "uart",
+   "max_insns": 30000000,
+   "expect_uart": "expected/riot-f103-usart.golden.uart",
+   "note": "UART vs reviewed golden (no QEMU board)"
+  },
+  {
+   "name": "zephyr-l475+plugins",
+   "image": "images/fuzzware/03-fuzzing-new-targets/zephyr-os/prebuilt_samples/CVE-2020-10065/zephyr-CVE-2020-10065.elf",
+   "board": "stm32l475",
+   "arch": "armv7em",
+   "machine": "tests/firmware/machines/stm32l475.json",
+   "compare": "uart",
+   "max_insns": 30000000,
+   "expect_uart": "expected/zephyr-l475.golden.uart",
+   "note": "UART vs reviewed golden (no QEMU board)"
   }
  ]
 }

@@ -59,11 +59,13 @@ LADYBUG = os.environ.get("LADYBUG", os.path.join(ROOT, "zig-out", "bin", "ladybu
 MACHINES = os.path.join(ROOT, "machines")
 CACHE = os.path.join(HERE, ".cache")
 # Our tests are built for each of these boards (tests/firmware/build/<board>/).
-TEST_BOARDS = ["lm3s6965evb", "mps2-an385"]
+TEST_BOARDS = ["lm3s6965evb", "mps2-an385", "stm32vldiscovery", "netduinoplus2"]
 # Tests whose instruction trace cannot be compared: SysTick fires on QEMU's
 # virtual clock, not after a fixed instruction count, so the interleaving of
 # handler and thread code is emulator-specific. Their UART output is exact.
-UART_ONLY = {"t_except"}
+UART_ONLY = set()
+# Traced up to the first asynchronous exception, then UART only.
+TRACE_SYNC = {"t_except"}
 TRACE_RE = re.compile(
     r"^pc=([0-9a-f]{8})((?: (?:r\d+|sp|lr|xpsr)=[0-9a-f]{8})+)\s*$")
 FIELD_RE = re.compile(r"(\w+)=([0-9a-f]{8})")
@@ -103,8 +105,10 @@ def discover(args) -> list[Case]:
                     f"{n}@{board}", os.path.join(d, f), board,
                     machine_path(b.ladybug_machine), args.max_insns or 2_000_000, "tests",
                     expect_uart=os.path.join(HERE, "expected", board, n + ".uart"),
-                    compare="uart" if n in UART_ONLY else "trace",
-                    notes="uart-only: exception timing" if n in UART_ONLY else ""))
+                    compare=("uart" if n in UART_ONLY else
+                             "trace-sync" if n in TRACE_SYNC else "trace"),
+                    notes=("uart-only: exception timing" if n in UART_ONLY else
+                           "trace to first IRQ" if n in TRACE_SYNC else "")))
     if args.suite in ("all", "corpus"):
         cj = os.path.join(ROOT, "firmware", "corpus.json")
         if os.path.exists(cj):
@@ -127,7 +131,8 @@ def discover(args) -> list[Case]:
                     args.max_insns or e.get("max_insns", 200_000), "corpus", cpu=cpu,
                     expect_uart=(os.path.join(ROOT, "firmware", e["expect_uart"])
                                  if e.get("expect_uart") else None),
-                    oracle=e.get("oracle"), notes=f'{e.get("vendor", "")} {e.get("soc", "")}'.strip()))
+                    oracle=e.get("oracle"), compare=e.get("compare", "trace"),
+                    notes=e.get("note") or f'{e.get("vendor", "")} {e.get("soc", "")}'.strip()))
     if args.names:
         cases = [c for c in cases if any(n in c.name for n in args.names)]
     return cases
@@ -217,8 +222,9 @@ def ladybug_has_emu() -> tuple[bool, str]:
 
 def run_ladybug(case: Case, workdir: str, timeout: float):
     trace = os.path.join(workdir, "ladybug.trace")
-    cmd = [LADYBUG, "emu", "--machine", case.machine, "--trace",
-           "--max-insns", str(case.max_insns), case.image]
+    cmd = [LADYBUG, "emu", "--machine", case.machine] + \
+        (["--trace"] if case.compare != "uart" else []) + \
+        ["--max-insns", str(case.max_insns), case.image]
     t0 = time.time()
     with open(trace, "w") as ferr:
         try:
@@ -455,7 +461,7 @@ def classify(case, lb, orc_res, verbose):
             return "unsupported-insn", detail, stop
         if stop.startswith("unmapped"):
             return "unmapped-access", detail, stop
-        exp = open(case.expect_uart, encoding="latin-1").read() if case.expect_uart and \
+        exp = open(case.expect_uart, encoding="latin-1", newline="").read() if case.expect_uart and \
             os.path.exists(case.expect_uart) else (orc_res or {}).get("uart", "")
         if lb["uart"] != exp:
             return "uart-mismatch", detail + uart_diff(exp, lb["uart"]), stop
@@ -473,9 +479,27 @@ def classify(case, lb, orc_res, verbose):
     orc = orc_insn if pc_mode == "insn" else to_next_mode(orc_insn)
 
     read = load_image_bytes(case.image, board_aliases(case.board))
+    cut_note = None
+    if case.compare == "trace-sync":
+        # Compare every instruction up to the first *asynchronous* exception
+        # (PendSV, SysTick or an external IRQ) in the QEMU trace. Synchronous
+        # ones (SVC, faults) are deterministic and are checked; interrupt
+        # timing depends on each emulator's clock, and when a pended PendSV
+        # is taken is implementation-defined (QEMU: right after the store to
+        # ICSR; ladybug: at the end of the block).
+        k = next((j for j, l in enumerate(orc)
+                  if (int(fields(l)["xpsr"], 16) & 0x1FF) >= 14 and
+                  (j == 0 or (int(fields(orc[j - 1])["xpsr"], 16) & 0x1FF) !=
+                   (int(fields(l)["xpsr"], 16) & 0x1FF))), None)
+        if k is not None:
+            cut_note = (f"compared up to instruction #{k} (QEMU takes exception "
+                        f"{int(fields(orc[k])['xpsr'], 16) & 0x1FF} there)")
+            orc, orc_insn, lb_lines = orc[:k], orc_insn[:k], lb_lines[:k]
     i = first_divergence(lb_lines, orc)
     ends_ok = False
-    if i is not None and i >= min(len(lb_lines), len(orc)):
+    if cut_note and i is not None and i >= len(orc):
+        ends_ok = True
+    elif i is not None and i >= min(len(lb_lines), len(orc)):
         # one side is a prefix of the other. Acceptable when both stopped at
         # the same place for the same reason, give or take the final WFI line.
         short = abs(len(lb_lines) - len(orc))
@@ -488,9 +512,11 @@ def classify(case, lb, orc_res, verbose):
     if i is None or ends_ok:
         detail.append(f"{len(lb_lines)} instructions agree (pc-mode {pc_mode}); "
                       f"ladybug stop: {stop}; oracle stop: {orc_res['stop']}")
+        if cut_note:
+            detail.append(cut_note + "; UART compared in full")
         if case.expect_uart:
             if os.path.exists(case.expect_uart):
-                exp = open(case.expect_uart, encoding="latin-1").read()
+                exp = open(case.expect_uart, encoding="latin-1", newline="").read()
                 if lb["uart"] != exp:
                     return "uart-mismatch", detail + uart_diff(exp, lb["uart"]), stop
             else:
@@ -588,7 +614,7 @@ def main(argv=None):
             results.append((c, "no-machine", [f"needs {c.machine or '(no machine named)'}"], None))
             continue
         kind = pick_oracle(c, a.oracle)
-        orc = run_oracle(c, kind, wd) if c.compare == "trace" else None
+        orc = run_oracle(c, kind, wd) if c.compare != "uart" else None
         lb = run_ladybug(c, wd, a.timeout)
         verdict, detail, stop = classify(c, lb, orc, a.verbose)
         detail.insert(0, "repro: " + " ".join(lb["cmd"]) + f"   [oracle: {kind}]")

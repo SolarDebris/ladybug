@@ -12,6 +12,10 @@
  *   BOARD_MPS2_AN385:   CMSDK APB UART0 at 0x40004000
  *                       (DATA +0, STATE +4, CTRL +8, BAUDDIV +0x10)
  *   BOARD_LM3S6965EVB:  PL011 UART0 at 0x4000c000 (DR +0, FR +0x18, CR +0x30)
+ *   BOARD_STM32_USART:  STM32 USART1 (SR +0, DR +4, BRR +8, CR1 +0xc), with
+ *                       code linked at 0x08000000 (stm32vldiscovery,
+ *                       netduinoplus2); the RAM layout is the same but
+ *                       stm32vldiscovery has only 8K of it.
  *
  * Output contract, identical for every test so the harness never needs
  * per-test knowledge:
@@ -51,8 +55,17 @@ typedef long long s64;
 #define UART_FR       REG32(UART0_BASE + 0x18)
 #define UART_CR       REG32(UART0_BASE + 0x30)
 #define UART_TX_FULL() (UART_FR & (1u << 5))
+#elif defined(BOARD_STM32_USART)
+/* STM32 F1/F2/F4 USART ("v1" layout); STM32_USART_BASE from the Makefile:
+ * USART1 is 0x40013800 on F1, 0x40011000 on F4. */
+#define UART0_BASE    STM32_USART_BASE
+#define UART_SR       REG32(UART0_BASE + 0x00)
+#define UART_DATA     REG32(UART0_BASE + 0x04)
+#define UART_BRR      REG32(UART0_BASE + 0x08)
+#define UART_CR1      REG32(UART0_BASE + 0x0c)
+#define UART_TX_FULL() (!(UART_SR & (1u << 7)))
 #else
-#error "define BOARD_MPS2_AN385 or BOARD_LM3S6965EVB"
+#error "define BOARD_MPS2_AN385, BOARD_LM3S6965EVB or BOARD_STM32_USART"
 #endif
 
 /* SCS */

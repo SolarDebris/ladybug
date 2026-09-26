@@ -1,8 +1,9 @@
-/* MPS2-AN385 layout: code at 0, RAM at 0x20000000. */
+/* Code at FLASH_BASE (0 for MPS2/LM3S, 0x08000000 for STM32), RAM at
+ * 0x20000000 of RAM_SIZE bytes. Both are set with --defsym by the Makefile. */
 MEMORY
 {
-    FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 256K
-    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 64K
+    FLASH (rx)  : ORIGIN = FLASH_BASE, LENGTH = 256K
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = RAM_SIZE
 }
 
 ENTRY(Reset_Handler)

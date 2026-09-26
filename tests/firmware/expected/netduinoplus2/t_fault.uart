@@ -1,0 +1,8 @@
+fault: svc_msp 96fff9a8
+fault: svc_psp 4909a330
+fault: udf ff800006
+fault: div0 df90004b
+fault: unaligned ef900065
+fault: hardfault ffc00003
+fault: count 00000004
+DONE 35e81687
