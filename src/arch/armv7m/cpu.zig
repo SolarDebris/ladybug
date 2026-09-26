@@ -530,13 +530,12 @@ pub const Cpu = struct {
     }
 
     /// Return from the current exception through `exc_return`.
+    /// Return from the current exception. `exc_return` is already validated by
+    /// the caller.
     fn exceptionReturn(self: *Cpu, exc_return: u32, at: u32) ?Stop {
         const s = &self.state;
         const n = s.ipsr;
         const kind = exc_return & 0xf;
-        if (exc_return | 0xf != 0xffff_ffff or (kind != 0x1 and kind != 0x9 and kind != 0xd)) {
-            return .{ .invalid_state = .{ .pc = at, .target = exc_return } };
-        }
         self.nvic.active.unset(n);
         self.excl_valid = false; // returning from an exception clears it
         // A level-sensitive line still asserted pends again.
@@ -589,6 +588,22 @@ pub const Cpu = struct {
         const target: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
         if (self.state.ipsr != 0 and target >> 28 == 0xf) {
+            const kind = target & 0xf;
+            // A malformed EXC_RETURN is a UsageFault (INVPC), not a silent
+            // stop: the low nibble must be 0x1, 0x9 or 0xd and the top bits
+            // all ones.
+            if (target | 0xf != 0xffff_ffff or (kind != 0x1 and kind != 0x9 and kind != 0xd)) {
+                self.state.r[15] = at;
+                if (self.deliverFault(.{
+                    .exception = nvic_mod.USAGEFAULT,
+                    .cfsr = Fault.INVPC,
+                    .pc = at,
+                    .addr = target,
+                    .name = "usagefault (invalid EXC_RETURN)",
+                })) |s| return self.stopWith(s);
+                self.redirect = true;
+                return interp.HelperError.Stop;
+            }
             if (self.exceptionReturn(target, at)) |s| return self.stopWith(s);
             return 0;
         }
