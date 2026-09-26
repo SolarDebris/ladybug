@@ -122,6 +122,13 @@ pub const System = struct {
             mapped catch |e| return mapError(e);
         }
 
+        // The Cortex-M bit-band windows, mapped over any target region they
+        // alias. Skipped if the machine already put something there.
+        if (desc.bitband and std.mem.eql(u8, desc.arch, "armv7m")) {
+            self.space.addBitband("sram-bitband", 0x2200_0000, 0x0200_0000, 0x2000_0000) catch {};
+            self.space.addBitband("periph-bitband", 0x4200_0000, 0x0200_0000, 0x4000_0000) catch {};
+        }
+
         for (opts.plugin_paths) |p| _ = try self.loadPlugin(p, diag);
 
         for (desc.peripherals) |p| {

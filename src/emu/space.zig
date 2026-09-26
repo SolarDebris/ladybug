@@ -123,6 +123,11 @@ pub const Region = struct {
         /// Another view of `target`: accesses are redirected there. How the
         /// Cortex-M boot alias of flash at 0x0 is expressed.
         alias: u64,
+        /// A Cortex-M bit-band alias: each word in this region is one bit of
+        /// a byte in the region at `target`. Accesses are turned into a
+        /// bit read or a read-modify-write of the target byte, through the
+        /// normal path, so they reach RAM and peripherals alike.
+        bitband: u64,
     };
 
     pub fn end(self: Region) u64 {
@@ -274,6 +279,13 @@ pub const AddressSpace = struct {
         try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .alias = target } });
     }
 
+    /// A bit-band alias: `size` bytes at `base` (32 MiB for the 1 MiB
+    /// standard windows) map bit-by-bit onto the byte region at `target`.
+    pub fn addBitband(self: *AddressSpace, name: []const u8, base: u64, size: u64, target: u64) MapError!void {
+        try self.checkRange(base, size);
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .bitband = target } });
+    }
+
     pub fn addHook(self: *AddressSpace, hook: Hook) Allocator.Error!void {
         try self.hooks.append(self.gpa, hook);
     }
@@ -350,6 +362,21 @@ pub const AddressSpace = struct {
         const off = a - r.base;
         if (size > r.size - off) return AccessError.Straddle;
 
+        if (r.kind == .bitband) {
+            // Each aliased word is one bit: word index -> (byte, bit).
+            const target_base = r.kind.bitband;
+            const bit_word = off / 4;
+            const byte_addr = target_base + bit_word / 8;
+            const bit: u3 = @intCast(bit_word % 8);
+            var byte = try self.accessRaw(.read, byte_addr, 1, .little, 0);
+            if (kind == .write) {
+                if (value & 1 != 0) byte |= (@as(u64, 1) << bit) else byte &= ~(@as(u64, 1) << bit);
+                _ = try self.accessRaw(.write, byte_addr, 1, .little, byte);
+                return value;
+            }
+            return (byte >> bit) & 1;
+        }
+
         switch (r.kind) {
             .ram, .rom => |b| {
                 const bytes = b[@intCast(off)..][0..size];
@@ -368,7 +395,7 @@ pub const AddressSpace = struct {
                 }
                 return dev.read(dev.ctx, off, size) & sizeMask(size);
             },
-            .alias => unreachable,
+            .alias, .bitband => unreachable,
         }
     }
 
@@ -851,4 +878,23 @@ test "a region larger than the cap is refused, not allocated" {
     var s = AddressSpace.init(testing.allocator);
     defer s.deinit();
     try testing.expectError(AddressSpace.MapError.RegionTooLarge, s.addRam("huge", 0, (1 << 30) + 1));
+}
+
+test "a bit-band alias reads and sets individual bits" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x1000);
+    try s.addBitband("sram-bb", 0x2200_0000, 0x2000000, 0x2000_0000);
+
+    // Bit 3 of byte 0x20000000 via the alias at 0x22000000 + 3*4.
+    try testing.expectEqual(0, try s.load(0x2200_0000 + 3 * 4, 4, .little));
+    try s.store(0x2200_0000 + 3 * 4, 4, .little, 1); // set bit 3
+    try testing.expectEqual(0x08, try s.load(0x2000_0000, 1, .little));
+    try testing.expectEqual(1, try s.load(0x2200_0000 + 3 * 4, 4, .little));
+    try s.store(0x2200_0000 + 3 * 4, 4, .little, 0); // clear it
+    try testing.expectEqual(0x00, try s.load(0x2000_0000, 1, .little));
+
+    // A bit of the second byte.
+    try s.store(0x2200_0000 + (8 + 1) * 4, 4, .little, 1); // byte 1, bit 1
+    try testing.expectEqual(0x02, try s.load(0x2000_0001, 1, .little));
 }

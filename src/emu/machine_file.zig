@@ -78,6 +78,9 @@ pub const Machine = struct {
     /// Treat the architecture's semihosting trap as a host call. Off unless
     /// the file says so.
     semihosting: bool = false,
+    /// Map the Cortex-M bit-band alias windows (SRAM and peripheral). On by
+    /// default for ARMv7-M; set `"bitband": false` for an M0/M0+ target.
+    bitband: bool = true,
 
     pub fn deinit(self: *Machine) void {
         self.arena.deinit();
@@ -170,6 +173,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         .bool => |b| b,
         else => {
             diag.set("semihosting", .{});
+            return Error.BadValue;
+        },
+    };
+    if (obj.get("bitband")) |v| m.bitband = switch (v) {
+        .bool => |b| b,
+        else => {
+            diag.set("bitband", .{});
             return Error.BadValue;
         },
     };
