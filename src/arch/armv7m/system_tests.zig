@@ -59,6 +59,22 @@ const Sys = struct {
         return self.engine.run(max);
     }
 
+    /// An image with a full vector table: reset code at 0x100, and an SVC
+    /// handler at 0x180. For the guest-controlled overflow regressions.
+    fn initWithSvc(reset_code: []const u16, svc_code: []const u16) !*Sys {
+        var image: [0x200]u16 = @splat(0);
+        image[0] = 0x8000; // SP low
+        image[1] = 0x2000; // SP high = 0x20008000
+        image[2] = 0x0101; // reset = 0x100 | thumb
+        image[3] = 0x0000;
+        // SVC is exception 11: vector table word 11, at halfword 22.
+        image[22] = 0x0181; // svc_handler = 0x180 | thumb
+        image[23] = 0x0000;
+        @memcpy(image[0x80..][0..reset_code.len], reset_code);
+        @memcpy(image[0xc0..][0..svc_code.len], svc_code);
+        return init(&image);
+    }
+
     fn deinit(self: *Sys) void {
         self.engine.deinit();
         self.cpu.destroy(testing.allocator);
@@ -550,4 +566,55 @@ test "without semihosting, BKPT 0xAB is an ordinary breakpoint" {
     defer s.deinit();
     s.cpu.cfg.semihosting = false;
     try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x102, .imm = 0xab } }, try s.run(1000));
+}
+
+// P0 regressions: guest-controlled arithmetic must wrap to a fault, never
+// panic ladybug. Each of these overflowed a u32 before the fix.
+
+test "an SVC with SP just above zero wraps the frame to a fault, not a panic" {
+    // reset: SP = 0x10, then svc #0. Stacking eight words from 0x10-0x20
+    // underflows to 0xfffffff0, which is unmapped -> lockup.
+    const reset = [_]u16{
+        0x2010, // movs r0, #0x10
+        0xf380, 0x8808, // msr msp, r0
+        0xdf00, // svc #0
+        0xbe00, // bkpt #0
+    };
+    const svc = [_]u16{0x4770}; // bx lr
+    const s = try Sys.initWithSvc(&reset, &svc);
+    defer s.deinit();
+    s.space.policy = .fault;
+    try testing.expect((try s.run(1000)) == .lockup);
+}
+
+test "an exception return with SP near the top wraps, not panics" {
+    // svc handler sets MSP = 0xfffffff0 then returns; unstacking reads from
+    // 0xfffffff0.. which wraps past the top of memory.
+    const reset = [_]u16{
+        0xdf00, // svc #0
+        0xbe00, // bkpt #0
+    };
+    const svc = [_]u16{
+        0xf06f, 0x000f, // mvn r0, #0xf   (0xfffffff0)
+        0xf380, 0x8808, // msr msp, r0
+        0x4770, // bx lr
+    };
+    const s = try Sys.initWithSvc(&reset, &svc);
+    defer s.deinit();
+    // The unstacked PC/xPSR are garbage; whatever the stop, it must not panic.
+    _ = try s.run(1000);
+}
+
+test "a VTOR near the top wraps the vector fetch, not panics" {
+    // VTOR = 0xffffff80, then pend and enable IRQ0 (exception 16): the vector
+    // is fetched from 0xffffff80 + 16*4 = 0xffffffc0, and higher exceptions
+    // wrap past the top of the address space.
+    const nop = [_]u16{ 0xbf00, 0xe7fe }; // nop ; b .
+    const s = try Sys.initWithSvc(&nop, &.{0x4770});
+    defer s.deinit();
+    s.cpu.nvic.vtor = 0xffff_ff80;
+    s.cpu.nvic.enabled.set(16);
+    s.cpu.nvic.pending.set(16);
+    // beforeBlock takes the exception; the vector fetch wraps to unmapped.
+    _ = try s.run(1000);
 }

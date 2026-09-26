@@ -49,6 +49,10 @@ pub const Stop = union(enum) {
     /// An encoding the decoder does not know, or the architecture defines as
     /// undefined.
     undefined_instruction: struct { pc: u64, insn: u32 },
+    /// The lifter produced IR that does not verify. A ladybug bug, or hostile
+    /// code that hit an untested corner; either way, stop with the pc rather
+    /// than panic or run unchecked IR.
+    lifter_error: u64,
     /// Waiting for an interrupt that nothing can deliver.
     wfi: u64,
     /// The guest asked to stop: a semihosting exit, or a branch to itself
@@ -74,7 +78,7 @@ pub const Stop = union(enum) {
     /// ladybug, rather than finishing or being stopped on purpose?
     pub fn isFault(self: Stop) bool {
         return switch (self) {
-            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state => true,
+            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .lifter_error => true,
             .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested => false,
         };
     }
@@ -94,6 +98,7 @@ pub const Stop = union(enum) {
             .invalid_state => |v| try w.print("invalid-state branch to 0x{x:0>8} at pc=0x{x:0>8}", .{ v.target, v.pc }),
             .reset_request => |pc| try w.print("reset-request at pc=0x{x:0>8}", .{pc}),
             .requested => |pc| try w.print("requested at pc=0x{x:0>8}", .{pc}),
+            .lifter_error => |pc| try w.print("lifter-error at pc=0x{x:0>8}", .{pc}),
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
             .input_exhausted => try w.writeAll("input-exhausted"),
         }
@@ -114,6 +119,8 @@ pub const TranslateError = error{
     /// The very first instruction of the block could not be fetched.
     /// Anything later just ends the block early.
     FetchFault,
+    /// The lifter produced a block that does not verify.
+    LifterError,
 } || ir.BlockError;
 
 pub const BlockHook = struct {
@@ -202,7 +209,9 @@ pub fn Engine(comptime Arch: type) type {
             errdefer b.deinit();
             b.pc = pc;
             try self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
-            if (std.debug.runtime_safety) b.verify() catch unreachable;
+            // Always verify a freshly translated block: a lifter bug or a
+            // hostile encoding must be a stop, not a panic or unchecked IR.
+            b.verify() catch return error.LifterError;
             try self.cache.put(self.gpa, key, b);
             if (b.temps.items.len > self.scratch.items.len) {
                 try self.scratch.resize(self.gpa, b.temps.items.len);
@@ -243,6 +252,7 @@ pub fn Engine(comptime Arch: type) type {
                 }
                 const block = self.lookup(pc, self.arch.mode()) catch |e| switch (e) {
                     error.FetchFault => return .{ .unmapped_fetch = pc },
+                    error.LifterError => return .{ .lifter_error = pc },
                     else => |other| return other,
                 };
 

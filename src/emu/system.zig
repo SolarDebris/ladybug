@@ -260,7 +260,7 @@ pub const DeviceState = struct {
 
 fn mapError(e: AddressSpace.MapError) Error {
     return switch (e) {
-        error.Overlap, error.BadRange => Error.BadMemoryMap,
+        error.Overlap, error.BadRange, error.RegionTooLarge => Error.BadMemoryMap,
         error.OutOfMemory => error.OutOfMemory,
     };
 }

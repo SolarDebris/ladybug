@@ -159,16 +159,12 @@ pub const Session = struct {
                 diag.set("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ opts.image_path, seg.addr, seg.data.len, e });
                 return Error.SetupFailed;
             };
-            if (seg.zero_len > 0) {
-                const n = std.math.cast(usize, seg.zero_len) orelse return error.OutOfMemory;
-                const zeros = try gpa.alloc(u8, n);
-                defer gpa.free(zeros);
-                @memset(zeros, 0);
-                self.sys.space.writeBytes(seg.addr + seg.data.len, zeros) catch |e| {
-                    diag.set("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ opts.image_path, seg.addr + seg.data.len, e });
-                    return Error.SetupFailed;
-                };
-            }
+            // .bss: zeroed in place, never a buffer the size of the segment
+            // (a hostile memsz of 0xdfffffff must not allocate 3.5 GiB).
+            self.sys.space.zeroBytes(seg.addr +% seg.data.len, seg.zero_len) catch |e| {
+                diag.set("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ opts.image_path, seg.addr +% seg.data.len, e });
+                return Error.SetupFailed;
+            };
         }
 
         self.engine = Engine.init(gpa, self.cpu, &self.sys.space);

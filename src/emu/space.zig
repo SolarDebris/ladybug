@@ -24,6 +24,11 @@ pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 
 pub const Endian = std.builtin.Endian;
 
+/// The largest RAM or ROM region ladybug will back with host memory. A
+/// machine file describing a 3 GiB region is almost always a typo or a
+/// hostile input; a real one this large should say so by raising it.
+pub const MAX_REGION_BYTES: u64 = 1 << 30;
+
 /// Shared with the interpreter, which is where they are defined so the IR
 /// does not depend on this module.
 pub const AccessKind = interp.AccessKind;
@@ -199,6 +204,8 @@ pub const AddressSpace = struct {
         Overlap,
         /// Zero size, or a range that wraps the address space.
         BadRange,
+        /// A backed region larger than `MAX_REGION_BYTES`.
+        RegionTooLarge,
     } || Allocator.Error;
 
     fn checkRange(self: *AddressSpace, base: u64, size: u64) MapError!void {
@@ -211,6 +218,7 @@ pub const AddressSpace = struct {
 
     fn addBacked(self: *AddressSpace, name: []const u8, base: u64, size: u64, fill: u8, rom: bool) MapError!void {
         try self.checkRange(base, size);
+        if (size > MAX_REGION_BYTES) return MapError.RegionTooLarge;
         const len = std.math.cast(usize, size) orelse return MapError.BadRange;
         const b = try self.gpa.alloc(u8, len);
         errdefer self.gpa.free(b);
@@ -454,6 +462,18 @@ pub const AddressSpace = struct {
 
     pub fn readBytes(self: *AddressSpace, addr: u64, buf: []u8) HostError!void {
         @memcpy(buf, try self.hostSlice(addr, buf.len));
+    }
+
+    /// Zero `[addr, addr+len)` in backing memory, without allocating a buffer
+    /// the size of the range. What a loader uses for `.bss`: a bad segment is
+    /// rejected by the bounds check before a single byte is touched.
+    pub fn zeroBytes(self: *AddressSpace, addr: u64, len: u64) HostError!void {
+        if (len == 0) return;
+        const n = std.math.cast(usize, len) orelse return HostError.Straddle;
+        const found = self.resolve(addr) orelse return HostError.Unmapped;
+        const dst = try self.hostSlice(addr, n);
+        @memset(dst, 0);
+        self.noteWrite(found[0], found[1], n);
     }
 
     /// Borrow backing bytes for `[addr, addr+len)`, following aliases.
@@ -812,4 +832,10 @@ test "a snapshot refuses a space whose layout changed" {
     defer snap.deinit();
     try s.addRam("b", 0x1000, 0x1000);
     try testing.expectError(AddressSpace.RestoreError.LayoutChanged, s.restore(&snap));
+}
+
+test "a region larger than the cap is refused, not allocated" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(AddressSpace.MapError.RegionTooLarge, s.addRam("huge", 0, (1 << 30) + 1));
 }
