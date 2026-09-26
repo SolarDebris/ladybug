@@ -207,7 +207,19 @@ pub const System = struct {
             done = i + 1;
             deadlines[i] = p.instance.deadline;
         }
-        return .{ .gpa = gpa, .blobs = blobs, .deadlines = deadlines };
+        // Built-in MMIO models carry state too (a `set` cursor, passthrough
+        // bytes), so include them or a fuzzer's restore is nondeterministic.
+        const nat = try gpa.alloc([]u8, self.natives.items.len);
+        var ndone: usize = 0;
+        errdefer {
+            for (nat[0..ndone]) |b| gpa.free(b);
+            gpa.free(nat);
+        }
+        for (self.natives.items, 0..) |m, i| {
+            nat[i] = try m.save(gpa);
+            ndone = i + 1;
+        }
+        return .{ .gpa = gpa, .blobs = blobs, .deadlines = deadlines, .natives = nat };
     }
 
     pub fn restoreDevices(self: *System, state: *const DeviceState) Instance.RestoreError!void {
@@ -215,6 +227,7 @@ pub const System = struct {
             try p.instance.restore(b);
             p.instance.deadline = d;
         }
+        for (self.natives.items, state.natives) |m, b| m.restore(b);
     }
 
     /// Tick every peripheral whose timer deadline has arrived (<= now). Called
@@ -326,11 +339,14 @@ pub const DeviceState = struct {
     gpa: Allocator,
     blobs: []?[]u8,
     deadlines: []?u64,
+    natives: [][]u8,
 
     pub fn deinit(self: *DeviceState) void {
         for (self.blobs) |b| if (b) |x| self.gpa.free(x);
         self.gpa.free(self.blobs);
         self.gpa.free(self.deadlines);
+        for (self.natives) |b| self.gpa.free(b);
+        self.gpa.free(self.natives);
         self.* = undefined;
     }
 };

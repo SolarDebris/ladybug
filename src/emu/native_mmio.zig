@@ -30,7 +30,9 @@ pub const NativeMmio = struct {
     mode: union(enum) {
         constant: u64,
         set: struct { values: []u64, next: usize = 0 },
-        passthrough: std.AutoHashMapUnmanaged(u64, u64),
+        /// Byte-granular, so a word write then a byte read of a sub-address
+        /// reads what was written.
+        passthrough: std.AutoHashMapUnmanaged(u64, u8),
     },
 
     pub fn create(gpa: Allocator, model: []const u8, args_json: []const u8) Error!*NativeMmio {
@@ -81,7 +83,6 @@ pub const NativeMmio = struct {
     }
 
     fn read(ctx: *anyopaque, offset: u64, size: u8) u64 {
-        _ = size;
         const self: *NativeMmio = @ptrCast(@alignCast(ctx));
         switch (self.mode) {
             .constant => |v| return v,
@@ -90,16 +91,65 @@ pub const NativeMmio = struct {
                 s.next = (s.next + 1) % s.values.len;
                 return v;
             },
-            .passthrough => |*m| return m.get(offset) orelse 0,
+            .passthrough => |*m| {
+                var v: u64 = 0;
+                for (0..size) |i| {
+                    const b: u64 = m.get(offset + i) orelse 0;
+                    v |= b << @intCast(i * 8);
+                }
+                return v;
+            },
         }
     }
 
     fn write(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
-        _ = size;
         const self: *NativeMmio = @ptrCast(@alignCast(ctx));
         switch (self.mode) {
-            .passthrough => |*m| m.put(self.gpa, offset, value) catch {},
+            .passthrough => |*m| {
+                for (0..size) |i| {
+                    m.put(self.gpa, offset + i, @truncate(value >> @intCast(i * 8))) catch {};
+                }
+            },
             else => {}, // constant and set ignore writes
+        }
+    }
+
+    /// The mutable state, for a snapshot. Caller owns the bytes.
+    pub fn save(self: *NativeMmio, gpa: Allocator) Allocator.Error![]u8 {
+        switch (self.mode) {
+            .constant => return gpa.alloc(u8, 0),
+            .set => |s| {
+                const buf = try gpa.alloc(u8, 8);
+                std.mem.writeInt(u64, buf[0..8], s.next, .little);
+                return buf;
+            },
+            .passthrough => |*m| {
+                const buf = try gpa.alloc(u8, m.count() * 9);
+                var i: usize = 0;
+                var it = m.iterator();
+                while (it.next()) |kv| : (i += 9) {
+                    std.mem.writeInt(u64, buf[i..][0..8], kv.key_ptr.*, .little);
+                    buf[i + 8] = kv.value_ptr.*;
+                }
+                return buf;
+            },
+        }
+    }
+
+    pub fn restore(self: *NativeMmio, bytes: []const u8) void {
+        switch (self.mode) {
+            .constant => {},
+            .set => |*s| if (bytes.len >= 8) {
+                s.next = std.mem.readInt(u64, bytes[0..8], .little) % s.values.len;
+            },
+            .passthrough => |*m| {
+                m.clearRetainingCapacity();
+                var i: usize = 0;
+                while (i + 9 <= bytes.len) : (i += 9) {
+                    const off = std.mem.readInt(u64, bytes[i..][0..8], .little);
+                    m.put(self.gpa, off, bytes[i + 8]) catch {};
+                }
+            },
         }
     }
 };
@@ -143,4 +193,31 @@ test "constant, set and passthrough models behave" {
 
     try testing.expectError(Error.UnknownModel, NativeMmio.create(testing.allocator, "bogus", "{}"));
     try testing.expectError(Error.BadArgs, NativeMmio.create(testing.allocator, "constant", "{}"));
+}
+
+test "native model state round-trips through save/restore" {
+    // A `set` cursor and passthrough bytes must survive a snapshot, or a
+    // fuzzer's restore is nondeterministic.
+    var s = try NativeMmio.create(testing.allocator, "set",
+        \\{"values": ["1", "2", "3"]}
+    );
+    defer s.destroy();
+    const sd = s.device();
+    _ = sd.read(sd.ctx, 0, 4); // cursor now at 1
+    const blob = try s.save(testing.allocator);
+    defer testing.allocator.free(blob);
+    _ = sd.read(sd.ctx, 0, 4); // advance to 2
+    s.restore(blob);
+    try testing.expectEqual(2, sd.read(sd.ctx, 0, 4)); // back where saved
+
+    var p = try NativeMmio.create(testing.allocator, "passthrough", "{}");
+    defer p.destroy();
+    const pd = p.device();
+    pd.write(pd.ctx, 0, 4, 0x11223344);
+    try testing.expectEqual(0x33, pd.read(pd.ctx, 1, 1)); // byte-granular (LE)
+    const pblob = try p.save(testing.allocator);
+    defer testing.allocator.free(pblob);
+    pd.write(pd.ctx, 0, 4, 0);
+    p.restore(pblob);
+    try testing.expectEqual(0x11223344, pd.read(pd.ctx, 0, 4));
 }
