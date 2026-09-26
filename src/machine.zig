@@ -414,8 +414,11 @@ pub const Machine = struct {
             .protected => &.{.{ l.gdt_addr, 32 }},
             .long => &.{ .{ l.gdt_addr, 32 }, .{ l.page_table_base, l.pageTableBytes() } },
         };
+        // Saturating: an image segment near the top of the address space
+        // must not panic here -- the loader rejects it with a proper error
+        // straight after.
         for (ranges) |r| {
-            if (addr < r[0] + r[1] and r[0] < addr + len) return true;
+            if (addr < r[0] +| r[1] and r[0] < addr +| len) return true;
         }
         return false;
     }

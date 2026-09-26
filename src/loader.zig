@@ -28,6 +28,10 @@ pub const Error = error{
     WrongMachine,
     /// A segment claims more bytes in the file than it has in memory.
     InconsistentSegment,
+    /// A segment whose address plus size runs off the top of the address
+    /// space (or, for ELF32, past 4 GiB). Hostile or corrupt; refused here
+    /// so nothing downstream has to do overflow-checked arithmetic on it.
+    SegmentOutOfRange,
     /// Nothing to load.
     NoLoadableSegments,
 };
@@ -57,8 +61,10 @@ pub const Segment = struct {
     writable: bool = true,
     executable: bool = true,
 
+    /// One past the last byte. `parseElfFor` guarantees this does not
+    /// overflow; a hand-built segment that would saturates instead.
     pub fn end(self: Segment) u64 {
-        return self.addr + self.data.len + self.zero_len;
+        return self.addr +| self.data.len +| self.zero_len;
     }
 
     /// `rwx` shorthand, written into `buf`.
@@ -90,8 +96,9 @@ pub const Image = struct {
     /// Copy every segment into guest RAM, zeroing any `.bss` tail.
     pub fn loadInto(self: Image, mem: *const GuestMemory) !void {
         for (self.segments) |seg| {
-            const span = seg.data.len + seg.zero_len;
-            if (!mem.isBacked(seg.addr, @intCast(span))) return Error.DoesNotFit;
+            const span = std.math.add(u64, seg.data.len, seg.zero_len) catch return Error.DoesNotFit;
+            const len = std.math.cast(usize, span) orelse return Error.DoesNotFit;
+            if (!mem.isBacked(seg.addr, len)) return Error.DoesNotFit;
             try mem.write(seg.addr, seg.data);
             if (seg.zero_len > 0) {
                 try mem.zero(seg.addr + seg.data.len, @intCast(seg.zero_len));
@@ -250,6 +257,8 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
 
         if (p_type != elf.PT_LOAD or p_memsz == 0) continue;
         if (p_filesz > p_memsz) return Error.InconsistentSegment;
+        const seg_end = std.math.add(u64, p_paddr, p_memsz) catch return Error.SegmentOutOfRange;
+        if (!is64 and seg_end > (1 << 32)) return Error.SegmentOutOfRange;
 
         const filesz: usize = std.math.cast(usize, p_filesz) orelse return Error.TruncatedElf;
         const end = std.math.add(usize, p_offset, filesz) catch return Error.TruncatedElf;
@@ -519,4 +528,11 @@ test "a flat image that happens to start with ELF-ish bytes is still detected" {
     try testing.expect(looksLikeElf("\x7fELF and more"));
     try testing.expect(!looksLikeElf("\x7fEL"));
     try testing.expect(!looksLikeElf(&.{ 0x90, 0xf4 }));
+}
+
+test "a segment that runs off the top of the address space is refused" {
+    // One PT_LOAD at paddr 0xfffffffffffff000 with memsz 0x2000.
+    const bytes = try buildElf64(testing.allocator, 0, 0xffff_ffff_ffff_f000, &.{}, 0x2000);
+    defer testing.allocator.free(bytes);
+    try testing.expectError(Error.SegmentOutOfRange, parseElf(testing.allocator, bytes));
 }

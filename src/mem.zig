@@ -111,7 +111,7 @@ pub const GuestMemory = struct {
     pub fn slice(self: *const GuestMemory, addr: u64, len: usize) Error![]u8 {
         const r = self.regionFor(addr) orelse return Error.Unmapped;
         const off: usize = @intCast(addr - r.guest_phys_addr);
-        if (off + len > r.host.len) return Error.OutOfBounds;
+        if (len > r.host.len - off) return Error.OutOfBounds;
         return r.host[off .. off + len];
     }
 
@@ -123,8 +123,9 @@ pub const GuestMemory = struct {
         @memcpy(try self.slice(addr, data.len), data);
     }
 
-    /// Read a little-endian integer. The guest is x86, so endianness is not a
-    /// parameter worth having.
+    /// Read a little-endian integer. This memory backs only KVM's x86 guests;
+    /// the emulator's address space (`emu/space.zig`) is the one that takes a
+    /// byte order.
     pub fn readInt(self: *const GuestMemory, comptime T: type, addr: u64) Error!T {
         const n = @divExact(@typeInfo(T).int.bits, 8);
         const bytes = try self.slice(addr, n);
@@ -247,4 +248,10 @@ test "each region gets its own KVM slot number" {
     try testing.expectEqual(0, m.regions[0].slot);
     try testing.expectEqual(1, m.regions[1].slot);
     try testing.expect(m.regions[0].hostAddr() != 0);
+}
+
+test "a huge length is out of bounds, not an overflow" {
+    var m = try GuestMemory.init(testing.allocator, 1 << 20);
+    defer m.deinit();
+    try testing.expectError(Error.OutOfBounds, m.slice(0x1000, std.math.maxInt(usize)));
 }
