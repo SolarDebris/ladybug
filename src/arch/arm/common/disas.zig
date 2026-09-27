@@ -25,6 +25,7 @@ pub fn regName(r: u4) []const u8 {
 pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
     const base: []const u8 = switch (i.op) {
         .@"and" => "and",
+        .dsp => i.dsp.name(),
         else => @tagName(i.op),
     };
     const s = if (i.s and switch (i.op) {
@@ -98,6 +99,30 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
 
     const target = pc +% 4 +% i.imm;
     switch (i.op) {
+        .dsp => {
+            const rd = reg_names[i.rd];
+            const rn = reg_names[i.rn];
+            const rm = reg_names[i.rm];
+            switch (i.dsp.form()) {
+                .rrr => try w.print(" {s}, {s}, {s}", .{ rd, rn, rm }),
+                .q => try w.print(" {s}, {s}, {s}", .{ rd, rm, rn }),
+                .acc => try w.print(" {s}, {s}, {s}, {s}", .{ rd, rn, rm, reg_names[i.ra] }),
+                .long => try w.print(" {s}, {s}, {s}, {s}", .{ rd, reg_names[i.ra], rn, rm }),
+                .pkh => {
+                    try w.print(" {s}, {s}, {s}", .{ rd, rn, rm });
+                    if (i.dsp == .pkhtb) try w.print(", asr #{d}", .{i.imm}) else if (i.imm != 0) try w.print(", lsl #{d}", .{i.imm});
+                },
+                .ext => {
+                    try w.print(" {s}, {s}", .{ rd, rm });
+                    if (i.imm != 0) try w.print(", ror #{d}", .{i.imm});
+                },
+                .ext_add => {
+                    try w.print(" {s}, {s}, {s}", .{ rd, rn, rm });
+                    if (i.imm != 0) try w.print(", ror #{d}", .{i.imm});
+                },
+                .sat16 => try w.print(" {s}, #{d}, {s}", .{ rd, i.imm, rn }),
+            }
+        },
         .@"and", .eor, .orr, .orn, .bic, .add, .adc, .sub, .sbc, .rsb => {
             try w.print(" {s}, {s}, ", .{ reg_names[i.rd], reg_names[i.rn] });
             try writeOp2(w, i.op2);

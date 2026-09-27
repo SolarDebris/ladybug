@@ -13,6 +13,7 @@
 //! section A5 for the encoding tables.
 
 const std = @import("std");
+pub const DspOp = @import("dsp.zig").DspOp;
 
 pub const Cond = enum(u4) {
     eq = 0,
@@ -196,6 +197,8 @@ pub const Op = enum {
     msr,
     cpsie,
     cpsid,
+    /// A DSP-extension instruction (ARMv7E-M); which one is `Insn.dsp`.
+    dsp,
     /// Nothing ARMv7-M defines, or something ladybug does not implement.
     undefined,
 };
@@ -229,6 +232,10 @@ pub const Insn = struct {
     /// Register list for ldm/stm/push/pop.
     list: u16 = 0,
     wback: bool = false,
+    /// For `op == .dsp`: which DSP instruction. Operands per `DspOp.form`:
+    /// rd, rn, rm; `ra` the accumulator (or RdHi, with `rd` RdLo, for the
+    /// long forms); `imm` the PKH shift, extend rotation or SSAT16 width.
+    dsp: DspOp = .sel,
 
     pub fn offset(self: Insn) i32 {
         return @bitCast(self.imm);
@@ -306,8 +313,10 @@ pub const Profile = enum {
     /// ARMv6-M (Cortex-M0/M0+/M1): the 16-bit Thumb subset plus BL, MRS,
     /// MSR, DMB, DSB and ISB. No IT, CBZ/CBNZ, divide or other Thumb-2.
     v6m,
-    /// ARMv7-M (Cortex-M3/M4/M7): full Thumb-2.
+    /// ARMv7-M (Cortex-M3): full Thumb-2, without the DSP extension.
     v7m,
+    /// ARMv7E-M (Cortex-M4/M7): ARMv7-M plus the DSP extension.
+    v7em,
 };
 
 /// Decode for `profile`: an encoding the profile does not have decodes as
@@ -316,7 +325,17 @@ pub const Profile = enum {
 pub fn decodeFor(profile: Profile, hw1: u16, hw2: u16, in_it: bool) Insn {
     const i = decode(hw1, hw2, in_it);
     if (profile == .v6m and !v6mHas(i)) return undef(i.raw, i.len);
+    if (profile == .v7m and isDsp(i)) return undef(i.raw, i.len);
     return i;
+}
+
+/// The DSP extension: ARMv7E-M only. That includes the extend-and-add forms
+/// (SXTAB, SXTAH, UXTAB, UXTAH), which DDI 0403 lists as ARMv7E-M.
+fn isDsp(i: Insn) bool {
+    return switch (i.op) {
+        .dsp, .sxtab, .sxtah, .uxtab, .uxtah => true,
+        else => false,
+    };
 }
 
 /// Is a (v7-M-decoded) instruction also an ARMv6-M instruction? DDI 0419,
@@ -851,6 +870,17 @@ fn dpShiftedReg(hw1: u32, hw2: u32, raw: u32) Insn {
     const imm5: u5 = @intCast((bits(hw2, 14, 12) << 2) | bits(hw2, 7, 6));
     const t: u2 = @intCast(bits(hw2, 5, 4));
     const shift = decodeImmShift(t, imm5);
+    if (bits(hw1, 8, 5) == 0b0110) {
+        // PKHBT/PKHTB: S must be 0, and the shift is LSL or ASR by tb.
+        if (bit(hw1, 4) != 0 or bit(hw2, 4) != 0) return undef(raw, 4);
+        i.op = .dsp;
+        i.dsp = if (bit(hw2, 5) == 1) .pkhtb else .pkhbt;
+        i.rn = reg(hw1, 0);
+        i.rd = reg(hw2, 8);
+        i.rm = reg(hw2, 0);
+        i.imm = shift.n;
+        return i;
+    }
     if (!dpCommon(&i, bits(hw1, 8, 5), bit(hw1, 4) == 1, reg(hw1, 0), reg(hw2, 8))) return undef(raw, 4);
     i.op2 = .{ .reg = .{ .rm = reg(hw2, 0), .shift = shift } };
     // MOV with a shift prints as the shift.
@@ -927,7 +957,14 @@ fn dpPlainImm(hw1: u32, hw2: u32, raw: u32) Insn {
             i.op = if (bit(hw1, 7) == 0) .ssat else .usat;
             const sh: u2 = @intCast(bits(hw1, 5, 5) << 1);
             const imm5: u5 = @intCast(lsb);
-            if (sh == 2 and imm5 == 0) return undef(raw, 4); // SSAT16/USAT16
+            if (sh == 2 and imm5 == 0) {
+                // SSAT16/USAT16: bits 5:4 of hw2 are zero.
+                if (bits(hw2, 5, 4) != 0) return undef(raw, 4);
+                i.op = .dsp;
+                i.dsp = if (bit(hw1, 7) == 0) .ssat16 else .usat16;
+                i.imm = if (i.dsp == .ssat16) bits(hw2, 3, 0) + 1 else bits(hw2, 3, 0);
+                return i;
+            }
             i.op2 = .{ .reg = .{ .rm = rn, .shift = decodeImmShift(sh, imm5) } };
             i.imm2 = if (i.op == .ssat) low5 + 1 else low5;
         },
@@ -1110,15 +1147,51 @@ fn dpRegister(hw1: u32, hw2: u32, raw: u32) Insn {
         i.op = switch (op1) {
             0b0000 => if (add) .sxtah else .sxth,
             0b0001 => if (add) .uxtah else .uxth,
+            0b0010, 0b0011 => blk: {
+                i.dsp = if (op1 == 0b0010) (if (add) .sxtab16 else .sxtb16) else (if (add) .uxtab16 else .uxtb16);
+                break :blk .dsp;
+            },
             0b0100 => if (add) .sxtab else .sxtb,
             0b0101 => if (add) .uxtab else .uxtb,
             else => return undef(raw, 4),
         };
         return i;
     }
+    if (op1 >= 0b1000 and bit(op2, 3) == 0) {
+        // SIMD add/subtract. op2 bit 2 is U; bits 1:0 plain/saturating/halving.
+        const shape: u8 = switch (bits(hw1, 6, 4)) {
+            0b001 => 0, // add16
+            0b010 => 1, // asx
+            0b110 => 2, // sax
+            0b101 => 3, // sub16
+            0b000 => 4, // add8
+            0b100 => 5, // sub8
+            else => return undef(raw, 4),
+        };
+        const k = bits(op2, 1, 0);
+        if (k == 3) return undef(raw, 4);
+        const kind: u8 = @intCast(k + 3 * bits(op2, 2, 2));
+        i.op = .dsp;
+        i.dsp = @enumFromInt(kind * 6 + shape);
+        return i;
+    }
     if (bits(op1, 3, 2) == 0b10 and bits(op2, 3, 2) == 0b10) {
         // Miscellaneous: Rn and Rm name the same register.
         i.op = switch (op1 & 3) {
+            0b00 => blk: {
+                i.dsp = switch (op2 & 3) {
+                    0 => .qadd,
+                    1 => .qdadd,
+                    2 => .qsub,
+                    else => .qdsub,
+                };
+                break :blk .dsp;
+            },
+            0b10 => blk: {
+                if (op2 & 3 != 0) return undef(raw, 4);
+                i.dsp = .sel;
+                break :blk .dsp;
+            },
             0b01 => switch (op2 & 3) {
                 0 => .rev,
                 1 => .rev16,
@@ -1135,11 +1208,29 @@ fn dpRegister(hw1: u32, hw2: u32, raw: u32) Insn {
 
 fn multiply(hw1: u32, hw2: u32, raw: u32) Insn {
     var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
-    if (bits(hw1, 6, 4) != 0) return undef(raw, 4);
     i.rn = reg(hw1, 0);
     i.ra = reg(hw2, 12);
     i.rd = reg(hw2, 8);
     i.rm = reg(hw2, 0);
+    if (bits(hw1, 6, 4) != 0) {
+        // The DSP multiplies. Bits 7:6 of hw2 are zero throughout.
+        if (bits(hw2, 7, 6) != 0) return undef(raw, 4);
+        const nm = bits(hw2, 5, 4);
+        const x = bit(hw2, 4) == 1;
+        const acc = i.ra != PC;
+        const sub_ok = bit(hw2, 5) == 0;
+        i.op = .dsp;
+        i.dsp = switch (bits(hw1, 6, 4)) {
+            0b001 => @enumFromInt(@intFromEnum(if (acc) DspOp.smlabb else DspOp.smulbb) + ((nm & 2) | (nm & 1))),
+            0b010 => if (!sub_ok) return undef(raw, 4) else if (acc) (if (x) .smladx else .smlad) else (if (x) .smuadx else .smuad),
+            0b011 => if (!sub_ok) return undef(raw, 4) else if (acc) (if (x) .smlawt else .smlawb) else (if (x) .smulwt else .smulwb),
+            0b100 => if (!sub_ok) return undef(raw, 4) else if (acc) (if (x) .smlsdx else .smlsd) else (if (x) .smusdx else .smusd),
+            0b101 => if (!sub_ok) return undef(raw, 4) else if (acc) (if (x) .smmlar else .smmla) else (if (x) .smmulr else .smmul),
+            0b110 => if (!sub_ok or !acc) return undef(raw, 4) else if (x) .smmlsr else .smmls,
+            else => if (nm != 0) return undef(raw, 4) else if (acc) .usada8 else .usad8,
+        };
+        return i;
+    }
     i.op = switch (bits(hw2, 5, 4)) {
         0 => if (i.ra == PC) .mul else .mla,
         1 => .mls,
@@ -1161,8 +1252,21 @@ fn longMultiply(hw1: u32, hw2: u32, raw: u32) Insn {
         0b001 => if (op2 == 0b1111) .sdiv else return undef(raw, 4),
         0b010 => if (op2 == 0) .umull else return undef(raw, 4),
         0b011 => if (op2 == 0b1111) .udiv else return undef(raw, 4),
-        0b100 => if (op2 == 0) .smlal else return undef(raw, 4),
-        0b110 => if (op2 == 0) .umlal else return undef(raw, 4),
+        0b100 => if (op2 == 0) .smlal else if (op2 >> 2 == 0b10) blk: {
+            i.dsp = @enumFromInt(@intFromEnum(DspOp.smlalbb) + (op2 & 3));
+            break :blk .dsp;
+        } else if (op2 >> 1 == 0b110) blk: {
+            i.dsp = if (op2 & 1 == 1) .smlaldx else .smlald;
+            break :blk .dsp;
+        } else return undef(raw, 4),
+        0b101 => if (op2 >> 1 == 0b110) blk: {
+            i.dsp = if (op2 & 1 == 1) .smlsldx else .smlsld;
+            break :blk .dsp;
+        } else return undef(raw, 4),
+        0b110 => if (op2 == 0) .umlal else if (op2 == 0b0110) blk: {
+            i.dsp = .umaal;
+            break :blk .dsp;
+        } else return undef(raw, 4),
         else => return undef(raw, 4),
     };
     if (i.op == .sdiv or i.op == .udiv) i.rd = reg(hw2, 8);

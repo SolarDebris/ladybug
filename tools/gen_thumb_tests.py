@@ -356,7 +356,8 @@ const M = struct {
         try self.space.writeBytes(0, &vt);
         try self.space.writeBytes(CODE_BASE, std.mem.sliceAsBytes(code));
 
-        self.cpu = try Cpu.create(testing.allocator, &self.space, .{});
+        // A Cortex-M4 (ARMv7E-M), so the DSP extension (SXTAB...) decodes.
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .model = @import("cpu.zig").Model.named("cortex-m4").? });
         errdefer self.cpu.destroy(testing.allocator);
         if (self.cpu.reset() != null) return error.ResetFailed;
 

@@ -19,6 +19,7 @@ const nvic_mod = @import("nvic.zig");
 const Nvic = nvic_mod.Nvic;
 const lift = @import("../common/lift.zig");
 const decode = @import("../common/decode.zig");
+const dsp = @import("../common/dsp.zig");
 
 /// The architectural state the IR sees. Each field is a 32-bit IR global at
 /// its offset. The flags are one field each holding 0 or 1, rather than
@@ -45,6 +46,9 @@ pub const State = extern struct {
     control: u32 = 0,
     /// Whichever of MSP and PSP is not in r13 right now.
     other_sp: u32 = 0,
+    /// APSR.GE[3:0], set by the DSP SIMD add/subtract and read by SEL
+    /// (ARMv7E-M; always zero on cores without the DSP extension).
+    ge: u32 = 0,
 };
 
 /// The helpers the shared T32 lifter calls, implemented by this core.
@@ -97,8 +101,8 @@ pub const Model = struct {
         if (eql(cpu_name, "cortex-m0+") or eql(cpu_name, "cortex-m0plus"))
             return .{ .profile = .v6m, .cpuid = 0x410c_c601, .vtor = true };
         if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false, .npriv = false };
-        if (eql(cpu_name, "cortex-m4")) return .{ .cpuid = 0x410f_c241 };
-        if (eql(cpu_name, "cortex-m7")) return .{ .cpuid = 0x411f_c272 };
+        if (eql(cpu_name, "cortex-m4")) return .{ .profile = .v7em, .cpuid = 0x410f_c241 };
+        if (eql(cpu_name, "cortex-m7")) return .{ .profile = .v7em, .cpuid = 0x411f_c272 };
         return null;
     }
 
@@ -376,7 +380,7 @@ pub const Cpu = struct {
 
     const helper_table = [_]interp.Helper{
         hBxWritePc, hUndefined, hSvc,   hWfi,  hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
-        hExclSet,   hExclCheck, hClrex, hDiv0,
+        hExclSet,   hExclCheck, hClrex, hDiv0, hDsp,
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -630,7 +634,7 @@ pub const Cpu = struct {
 
     fn apsr(self: *Cpu) u32 {
         const s = self.state;
-        return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27);
+        return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27) | ((s.ge & 0xf) << 16);
     }
 
     /// The full xPSR: flags, IT/ICI bits, the T bit (always set -- ARMv7-M
@@ -647,6 +651,7 @@ pub const Cpu = struct {
         s.cf = (v >> 29) & 1;
         s.vf = (v >> 28) & 1;
         s.qf = (v >> 27) & 1;
+        if (self.cfg.model.profile == .v7em) s.ge = (v >> 16) & 0xf;
         s.itstate = ((v >> 25) & 3) | (((v >> 10) & 0x3f) << 2);
         s.ipsr = v & 0x1ff;
     }
@@ -933,12 +938,16 @@ pub const Cpu = struct {
             else => {},
         };
         switch (args[0]) {
-            0...3 => if (mask & 2 != 0) {
-                s.nf = (v >> 31) & 1;
-                s.zf = (v >> 30) & 1;
-                s.cf = (v >> 29) & 1;
-                s.vf = (v >> 28) & 1;
-                s.qf = (v >> 27) & 1;
+            0...3 => {
+                if (mask & 2 != 0) {
+                    s.nf = (v >> 31) & 1;
+                    s.zf = (v >> 30) & 1;
+                    s.cf = (v >> 29) & 1;
+                    s.vf = (v >> 28) & 1;
+                    s.qf = (v >> 27) & 1;
+                }
+                // APSR_g: only with the DSP extension.
+                if (mask & 1 != 0 and self.cfg.model.profile == .v7em) s.ge = (v >> 16) & 0xf;
             },
             8 => self.setMsp(v & ~@as(u32, 3)),
             9 => self.setPsp(v & ~@as(u32, 3)),
@@ -1038,6 +1047,12 @@ pub const Cpu = struct {
         })) |s| return self.stopWith(s);
         self.redirect = true;
         return interp.HelperError.Stop;
+    }
+
+    fn hDsp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const op: dsp.DspOp = @enumFromInt(@as(u8, @truncate(args[0])));
+        return dsp.compute(op, @truncate(args[1]), @truncate(args[2]), args[3], .{ .ge = &self.state.ge, .q = &self.state.qf });
     }
 
     // -- semihosting -------------------------------------------------------

@@ -48,8 +48,10 @@ const usage =
     \\      --vector-table ADDR  override the machine file's vector table
     \\
     \\disas options:
-    \\      --arch ARCH        armv7m (Thumb-2) or armv6m (Cortex-M0 Thumb subset;
-    \\                         what v6-M lacks shows as undefined)  [default: armv7m]
+    \\      --arch ARCH        armv7m (Thumb-2, Cortex-M3), armv7em (plus DSP,
+    \\                         Cortex-M4/M7) or armv6m (Cortex-M0 Thumb subset);
+    \\                         what the profile lacks shows as undefined
+    \\                         [default: armv7m]
     \\      --base ADDR        address of a flat file's first byte
     \\
     \\run options:
@@ -374,6 +376,7 @@ fn cmdDisas(
         if (image.format != .flat and !seg.executable) continue;
         const profile: arm_m.decode.Profile = switch (opts.arch) {
             .armv7m => .v7m,
+            .armv7em => .v7em,
             .armv6m => .v6m,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));

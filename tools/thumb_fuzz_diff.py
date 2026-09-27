@@ -33,6 +33,17 @@ mul muls mla mls umull smull umlal smlal udiv sdiv
 clz rbit rev rev16 revsh sxtb sxth uxtb uxth sxtab sxtah uxtab uxtah
 bfi bfc ubfx sbfx ssat usat movw movt addw subw nop
 """.split())
+# The DSP extension (ARMv7E-M), for --profile v7em.
+DSP = set("""
+sadd16 sasx ssax ssub16 sadd8 ssub8 qadd16 qasx qsax qsub16 qadd8 qsub8
+shadd16 shasx shsax shsub16 shadd8 shsub8 uadd16 uasx usax usub16 uadd8 usub8
+uqadd16 uqasx uqsax uqsub16 uqadd8 uqsub8 uhadd16 uhasx uhsax uhsub16 uhadd8 uhsub8
+sel qadd qsub qdadd qdsub usad8 usada8 smulbb smulbt smultb smultt smlabb smlabt
+smlatb smlatt smulwb smulwt smlawb smlawt smuad smuadx smusd smusdx smlad smladx
+smlsd smlsdx smmul smmulr smmla smmlar smmls smmlsr smlalbb smlalbt smlaltb
+smlaltt smlald smlaldx smlsld smlsldx umaal pkhbt pkhtb sxtb16 sxtab16 uxtb16
+uxtab16 ssat16 usat16
+""".split())
 
 md = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
 
@@ -47,6 +58,8 @@ def make_uc():
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     if PROFILE == "v6m":
         uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M0)
+    elif PROFILE == "v7em":
+        uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M4)
     return uc
 
 
@@ -71,9 +84,24 @@ def unicorn_accepts(b):
         return False
 
 
+# First halfwords of the DSP encodings, to aim --profile v7em at them.
+DSP_HW1 = ([range(0xfa80, 0xfb00), range(0xfa20, 0xfa40), range(0xfb10, 0xfb80),
+            range(0xfbc0, 0xfbf0), range(0xeac0, 0xead0), range(0xf320, 0xf330),
+            range(0xf3a0, 0xf3b0)])
+
+
 def random_insn(rng):
     """One allowed instruction's bytes, found by rejection sampling."""
     while True:
+        if PROFILE == "v7em" and rng.random() < 0.6:
+            h1 = rng.choice(rng.choice(DSP_HW1))
+            b = struct.pack("<HH", h1, rng.randrange(0x10000))
+            ins = list(md.disasm(b, 0, count=1))
+            if not ins or ins[0].size != 4 or ins[0].mnemonic.split(".")[0] not in DSP:
+                continue
+            if re.search(r"\b(sp|pc|r13|r15)\b", ins[0].op_str) or not unicorn_accepts(b):
+                continue
+            return b, f"{ins[0].mnemonic} {ins[0].op_str}"
         if PROFILE == "v6m" or rng.random() < 0.5:
             hw = rng.randrange(0x10000)
             if (hw >> 11) >= 0b11101:
@@ -88,7 +116,7 @@ def random_insn(rng):
             continue
         m = ins[0].mnemonic.split(".")[0]
         # Strip a condition suffix capstone adds inside an IT block.
-        if m not in ALLOWED:
+        if m not in ALLOWED and not (PROFILE == "v7em" and m in DSP):
             continue
         if re.search(r"\b(sp|pc|r13|r15)\b", ins[0].op_str):
             continue
@@ -213,7 +241,7 @@ def main():
     ap.add_argument("--programs", type=int, default=200)
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--profile", choices=["v7m", "v6m"], default="v7m")
+    ap.add_argument("--profile", choices=["v7m", "v6m", "v7em"], default="v7m")
     a = ap.parse_args()
     global PROFILE, STACK
     PROFILE = a.profile
@@ -221,6 +249,8 @@ def main():
         STACK = 0x20004000
         if a.machine == "machines/cortex-m-generic.json":
             a.machine = "machines/microbit.json"
+    if PROFILE == "v7em" and a.machine == "machines/cortex-m-generic.json":
+        a.machine = "machines/cortex-m4-generic.json"
     rng = random.Random(a.seed)
 
     failures = 0

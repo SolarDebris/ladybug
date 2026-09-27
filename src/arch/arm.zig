@@ -14,6 +14,7 @@ pub const common = struct {
     pub const decode = @import("arm/common/decode.zig");
     pub const disas = @import("arm/common/disas.zig");
     pub const lift = @import("arm/common/lift.zig");
+    pub const dsp = @import("arm/common/dsp.zig");
 };
 
 pub const m = @import("arm/m.zig");
@@ -22,5 +23,6 @@ test {
     _ = common.decode;
     _ = common.disas;
     _ = common.lift;
+    _ = common.dsp;
     _ = m;
 }

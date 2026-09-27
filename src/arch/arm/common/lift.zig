@@ -96,6 +96,11 @@ pub const HelperId = enum(u32) {
     clrex,
     /// (pc): a divide by zero; UsageFault if CCR.DIV_0_TRP, else nothing.
     div0,
+    /// (op, rn, rm, c) -> result: a DSP-extension instruction; see
+    /// `dsp.compute` (which the profile calls with its GE and Q flags). `c`
+    /// is Ra, the shift/rotation/width, or RdHi:RdLo as one 64-bit value, and
+    /// a long form's result is the new RdHi:RdLo.
+    dsp,
 };
 
 const G = struct {
@@ -357,6 +362,43 @@ const L = struct {
         try self.b.mov(.i32, self.g.r[r], v);
     }
 
+    fn dspInsn(self: *L) !Flow {
+        const i = self.i;
+        const op = try self.c(@intFromEnum(i.dsp));
+        const form = i.dsp.form();
+        const rn = if (form == .ext) try self.c(0) else try self.reg(i.rn);
+        const rm = if (form == .sat16) try self.c(0) else try self.reg(i.rm);
+        switch (form) {
+            .long => {
+                // RdHi:RdLo in, RdHi:RdLo out, through one 64-bit value.
+                const lo = try self.tmp64();
+                const hi = try self.tmp64();
+                try self.b.unop(.extu_i32_i64, .i64, lo, try self.reg(i.rd));
+                try self.b.unop(.extu_i32_i64, .i64, hi, try self.reg(i.ra));
+                const acc = try self.bin64(.bit_or, lo, try self.bin64(.shl, hi, try self.b.constant(.i64, 32)));
+                const r = try self.tmp64();
+                try self.b.callHelper(@intFromEnum(HelperId.dsp), .i64, r, &.{ op, rn, rm, acc }, .{});
+                const rlo = try self.tmp();
+                const rhi = try self.tmp();
+                try self.b.unop(.extrl_i64_i32, .i32, rlo, r);
+                try self.b.unop(.extrh_i64_i32, .i32, rhi, r);
+                // RdLo is `rd`, RdHi is `ra`.
+                _ = try self.writeReg(i.rd, rlo);
+                return self.writeReg(i.ra, rhi);
+            },
+            else => {
+                const c_arg = switch (form) {
+                    .acc => try self.reg(i.ra),
+                    .pkh, .ext, .ext_add, .sat16 => try self.c(i.imm),
+                    else => try self.c(0),
+                };
+                const r = try self.tmp();
+                try self.call(.dsp, r, &.{ op, rn, rm, c_arg }, .{});
+                return self.writeReg(i.rd, r);
+            },
+        }
+    }
+
     fn undefined_(self: *L) !Flow {
         try self.call(.undefined_insn, null, &.{ try self.c(self.pc), try self.c(self.i.raw) }, .{});
         return self.exitTo(self.next);
@@ -550,6 +592,7 @@ const L = struct {
                 try self.call(.cps, null, &.{ try self.c(i.imm), try self.c(@intFromBool(i.op == .cpsid)) }, .{});
                 break :blk .end;
             },
+            .dsp => self.dspInsn(),
             .udf, .undefined => self.undefined_(),
         };
     }
