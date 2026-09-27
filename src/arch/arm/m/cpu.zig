@@ -792,6 +792,14 @@ pub const Cpu = struct {
             .stack_limit = hStackLimit,
             .sec_fetch = hSecFetch,
             .vlsm = hVlsm,
+            // A-profile helpers: A32 is never lifted for an M core.
+            .exc_return = hNotM,
+            .user_get = hNotM,
+            .user_set = hNotM,
+            .cp_read = hNotM,
+            .cp_write = hNotM,
+            .psr_read = hNotM,
+            .psr_write = hNotM,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
@@ -2148,6 +2156,12 @@ pub const Cpu = struct {
         }
         s.control &= ~CONTROL_FPCA;
         return 0;
+    }
+
+    fn hNotM(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
     }
 
     /// Deliver a fault from inside a helper and end the block (or stop).

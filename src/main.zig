@@ -445,7 +445,7 @@ fn cmdEmu(
         };
         s.sys.space.console_in.reset(data);
     }
-    if (opts.trace) s.engine.trace_out = err;
+    if (opts.trace) s.setTrace(err);
 
     // Boot, reach the start point if any (without the input), then feed it.
     if (s.boot()) |stop| {
@@ -496,15 +496,15 @@ fn cmdEmu(
     var tracker: ladybug.ir.taint.Tracker = undefined;
     if (opts.triage) {
         shadow = ladybug.emu.triage.Shadow.init(gpa, &s.sys.space);
-        state_taint = try gpa.alloc(bool, s.cpu.stateBytes().len);
+        state_taint = try gpa.alloc(bool, s.stateBytes().len);
         @memset(state_taint, false);
         temp_taint = try gpa.alloc(bool, 1 << 14); // ample for any real block
         @memset(temp_taint, false);
         tracker = ladybug.ir.taint.Tracker.init(state_taint, temp_taint, shadow.memShadow());
-        s.engine.env.taint = &tracker;
+        s.setTaint(&tracker);
     }
     defer if (opts.triage) {
-        s.engine.env.taint = null;
+        s.setTaint(null);
         shadow.deinit();
         gpa.free(state_taint);
         gpa.free(temp_taint);

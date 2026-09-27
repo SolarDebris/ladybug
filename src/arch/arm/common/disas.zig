@@ -99,6 +99,12 @@ fn writeMem(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.print(", {s}", .{reg_names[r.rm]});
             if (r.lsl != 0) try w.print(", lsl #{d}", .{r.lsl});
         },
+        .reg_shift => |r| {
+            try w.writeAll(if (m.index) ", " else "], ");
+            try w.print("{s}{s}", .{ if (r.sub) "-" else "", reg_names[r.rm] });
+            try writeShift(w, r.shift);
+            if (!m.index) return;
+        },
     }
     try w.writeByte(']');
     if (m.wback) try w.writeByte('!');
@@ -142,7 +148,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
                 .sat16 => try w.print(" {s}, #{d}, {s}", .{ rd, i.imm, rn }),
             }
         },
-        .@"and", .eor, .orr, .orn, .bic, .add, .adc, .sub, .sbc, .rsb => {
+        .@"and", .eor, .orr, .orn, .bic, .add, .adc, .sub, .sbc, .rsb, .rsc => {
             try w.print(" {s}, {s}, ", .{ reg_names[i.rd], reg_names[i.rn] });
             try writeOp2(w, i.op2);
         },
@@ -195,10 +201,19 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.print(" {s}, {s}, ", .{ reg_names[i.rd], reg_names[i.ra] });
             try writeMem(w, i, pc);
         },
-        .ldm, .ldmdb, .stm, .stmdb => {
+        .ldm, .ldmdb, .stm, .stmdb, .ldmib, .ldmda, .stmib, .stmda => {
             try w.print(" {s}{s}, ", .{ reg_names[i.rn], if (i.wback) "!" else "" });
             try writeList(w, i.list);
+            if (i.s) try w.writeByte('^');
         },
+        .swp, .swpb => try w.print(" {s}, {s}, [{s}]", .{ reg_names[i.ra], reg_names[i.rm], reg_names[i.mem.rn] }),
+        .mrc, .mcr => try w.print(" p{d}, {d}, {s}, c{d}, c{d}, {d}", .{ (i.imm >> 16) & 0xf, (i.imm >> 12) & 7, reg_names[i.ra], (i.imm >> 8) & 0xf, (i.imm >> 4) & 0xf, i.imm & 7 }),
+        .mrs_psr => try w.print(" {s}, {s}", .{ reg_names[i.rd], if (i.imm2 == 1) "spsr" else "cpsr" }),
+        .msr_psr => {
+            try w.print(" {s}_{s}{s}{s}{s}, ", .{ if (i.imm2 == 1) "spsr" else "cpsr", if (i.imm & 8 != 0) "f" else "", if (i.imm & 4 != 0) "s" else "", if (i.imm & 2 != 0) "x" else "", if (i.imm & 1 != 0) "c" else "" });
+            try writeOp2(w, i.op2);
+        },
+        .blx_i => try w.print(" 0x{x}", .{target}),
         .push, .pop => {
             try w.writeByte(' ');
             try writeList(w, i.list);

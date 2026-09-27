@@ -1,0 +1,16 @@
+//! The ARM A profile: ARMv4T/ARMv5TE (ARM7TDMI, ARM926EJ-S) now, ARMv7-A as
+//! it lands. A32 and Thumb go through the shared decoders and lifter
+//! (`../common`); this is the register banks, CPSR/SPSR, the exception
+//! model, CP15 and the core interrupt controller.
+
+pub const cpu = @import("a/cpu.zig");
+pub const vic = @import("a/vic.zig");
+
+pub const Cpu = cpu.Cpu;
+pub const State = cpu.State;
+
+test {
+    _ = cpu;
+    _ = vic;
+    _ = @import("a/tests.zig");
+}

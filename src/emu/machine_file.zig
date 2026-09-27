@@ -116,6 +116,16 @@ pub const Machine = struct {
     idau: Idau = .none,
     idau_nsc: u2 = 0,
     vector_table_ns: u64 = 0,
+    /// A profile: the interrupt controller in the core (`{ "kind": "pl190",
+    /// "base": ... }`), the boot convention ("bare" or "linux"), and
+    /// whether the vectors start high (SCTLR.V at reset).
+    interrupt_controller: ?InterruptController = null,
+    boot: Boot = .bare,
+    high_vectors: bool = false,
+
+    pub const InterruptController = struct { kind: IcKind, base: u64 };
+    pub const IcKind = enum { pl190 };
+    pub const Boot = enum { bare, linux };
 
     pub const Idau = enum { none, armsse };
 
@@ -169,6 +179,31 @@ pub const Machine = struct {
                 .v8m_base => "cortex-m23",
                 .v8m_main => "cortex-m33",
                 .v81m_main => "cortex-m55",
+            };
+        }
+    };
+
+    /// The A-profile architecture `"arch"` names, or null.
+    pub fn aArch(self: *const Machine) ?AArch {
+        const table = [_]struct { []const u8, AArch }{
+            .{ "armv4t", .v4t },
+            .{ "armv5te", .v5te },
+            .{ "armv7a", .v7a },
+        };
+        for (table) |e| if (std.mem.eql(u8, self.arch, e[0])) return e[1];
+        return null;
+    }
+
+    pub const AArch = enum {
+        v4t,
+        v5te,
+        v7a,
+
+        pub fn defaultCpu(self: AArch) []const u8 {
+            return switch (self) {
+                .v4t => "arm7tdmi",
+                .v5te => "arm926",
+                .v7a => "cortex-a15",
             };
         }
     };
@@ -277,10 +312,11 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     // Reject an unknown top-level key rather than ignoring it: a typo like
     // "unmaped" would otherwise silently leave the default in place.
     const known = [_][]const u8{
-        "name",        "description",  "arch",        "cpu",            "memory",
-        "flash",       "vector_table", "peripherals", "injections",     "unmapped",
-        "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits", "interrupts",
-        "systick",     "fpu",          "idau",        "idau_nsc",       "vector_table_ns",
+        "name",                 "description",  "arch",         "cpu",            "memory",
+        "flash",                "vector_table", "peripherals",  "injections",     "unmapped",
+        "semihosting",          "bitband",      "nvic_irqs",    "nvic_prio_bits", "interrupts",
+        "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
+        "interrupt_controller", "boot",         "high_vectors",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -350,6 +386,37 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         return Error.BadValue;
     };
     m.vector_table_ns = try optNumber(obj, "vector_table_ns", diag) orelse 0;
+    if (obj.get("interrupt_controller")) |v| {
+        const o = switch (v) {
+            .object => |o| o,
+            else => {
+                diag.set("interrupt_controller", .{});
+                return Error.BadValue;
+            },
+        };
+        const kind = try reqString(o, "kind", diag);
+        m.interrupt_controller = .{
+            .kind = std.meta.stringToEnum(Machine.IcKind, kind) orelse {
+                diag.set("interrupt_controller.kind", .{});
+                return Error.BadValue;
+            },
+            .base = try optNumber(o, "base", diag) orelse {
+                diag.set("interrupt_controller.base", .{});
+                return Error.BadValue;
+            },
+        };
+    }
+    if (try optString(obj, "boot", diag)) |v| m.boot = std.meta.stringToEnum(Machine.Boot, v) orelse {
+        diag.set("boot", .{});
+        return Error.BadValue;
+    };
+    if (obj.get("high_vectors")) |v| m.high_vectors = switch (v) {
+        .bool => |b| b,
+        else => {
+            diag.set("high_vectors", .{});
+            return Error.BadValue;
+        },
+    };
 
     if (try optString(obj, "unmapped", diag)) |p| {
         m.unmapped = UnmappedPolicy.parse(p) orelse {

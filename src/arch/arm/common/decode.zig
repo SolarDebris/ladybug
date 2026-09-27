@@ -74,6 +74,9 @@ pub const Mem = struct {
     offset: union(enum) {
         imm: i32,
         reg: struct { rm: u4, lsl: u2 = 0 },
+        /// A32: a register, shifted by any immediate shift, added or (sub)
+        /// subtracted.
+        reg_shift: struct { rm: u4, shift: Shift = .{}, sub: bool = false },
     } = .{ .imm = 0 },
     /// P: apply the offset before the access. False is post-indexed.
     index: bool = true,
@@ -240,6 +243,27 @@ pub const Op = enum {
     vfp,
     vldst,
     vxfer,
+    // -- A32 (the A profile's ARM state) ------------------------------------
+    /// Reverse subtract with carry.
+    rsc,
+    /// LDM/STM increment-before and decrement-after (A32 only).
+    ldmib,
+    ldmda,
+    stmib,
+    stmda,
+    /// SWP/SWPB Rt, Rt2, [Rn]: `ra` Rt (loaded), `rm` Rt2 (stored).
+    swp,
+    swpb,
+    /// MRC/MCR: `ra` Rt; `imm` the coprocessor operand, packed
+    /// coproc << 16 | opc1 << 12 | CRn << 8 | CRm << 4 | opc2.
+    mrc,
+    mcr,
+    /// MRS Rd, CPSR/SPSR (`imm2` 1 for SPSR) and MSR CPSR/SPSR_<fields>,
+    /// op2 (`imm` the field mask, bit 0 c, 1 x, 2 s, 3 f).
+    mrs_psr,
+    msr_psr,
+    /// BLX <label>: a call that switches between ARM and Thumb state.
+    blx_i,
     /// Nothing ARMv7-M defines, or something ladybug does not implement.
     undefined,
 };
@@ -378,6 +402,10 @@ pub const Profile = enum {
     /// low-overhead loops (WLS/DLS/LE), branch future (NOPs here), CSEL and
     /// friends, CLRM and VSCCLRM.
     v81m_main,
+    /// Thumb on the A profile: ARMv4T and ARMv5TE (16-bit Thumb, with BL
+    /// and, from v5, BLX as the only 32-bit instructions).
+    a_v4t,
+    a_v5te,
 
     /// ARMv8-M, any variant.
     pub fn isV8m(self: Profile) bool {
@@ -409,10 +437,12 @@ pub fn decodeFor(profile: Profile, hw1: u16, hw2: u16, in_it: bool) Insn {
 pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_it: bool) Insn {
     const i = decode(hw1, hw2, in_it);
     switch (profile) {
+        .a_v4t, .a_v5te => return if (thumb1Has(profile, i)) i else undef(i.raw, i.len),
         .v6m => if (!v6mHas(i)) return undef(i.raw, i.len),
         .v8m_base => if (!v8mBaseHas(i)) return undef(i.raw, i.len),
         else => {},
     }
+    if (i.op == .blx_i) return undef(i.raw, i.len); // no A32 on the M profile
     if (!profile.hasDsp() and isDsp(i)) return undef(i.raw, i.len);
     if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
     if (profile != .v81m_main and isV81mOnly(i)) return undef(i.raw, i.len);
@@ -489,6 +519,20 @@ fn v6mHas(i: Insn) bool {
         .cbz, .cbnz, .it => false,
         // CPS decodes as on v7-M; the F bit (FAULTMASK does not exist) is
         // ignored when it runs, as on QEMU's Cortex-M0.
+        else => true,
+    };
+}
+
+/// Thumb as ARMv4T and ARMv5TE have it: the ARMv6-M 16-bit set without
+/// the ARMv6 additions (CPS, REV*, the extends), BL, and from v5 BLX (both
+/// forms) and BKPT.
+fn thumb1Has(profile: Profile, i: Insn) bool {
+    const v5 = profile == .a_v5te;
+    if (i.len == 4) return i.op == .bl or (v5 and i.op == .blx_i);
+    return switch (i.op) {
+        .cbz, .cbnz, .it, .cpsie, .cpsid, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .udf => false,
+        .blx, .bkpt => v5,
+        .bxns, .blxns => false,
         else => true,
     };
 }
@@ -1314,8 +1358,17 @@ fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
             i.imm = sext(imm, 25);
         },
         else => {
-            // BLX (immediate) does not exist on M-profile; the space holds
-            // ARMv8.1-M's loop and branch-future instructions.
+            // BLX (immediate), to A32: A profile only (bit 0 is H, zero).
+            if (bit(hw2, 0) == 0 and bit(hw2, 14) == 1) {
+                const bit_i1 = ~(j1 ^ s) & 1;
+                const bit_i2 = ~(j2 ^ s) & 1;
+                const imm = (s << 24) | (bit_i1 << 23) | (bit_i2 << 22) | (bits(hw1, 9, 0) << 12) | (bits(hw2, 10, 0) << 1);
+                i.op = .blx_i;
+                i.imm = sext(imm, 25);
+                return i;
+            }
+            // The M profile's space holds ARMv8.1-M's loop and branch-future
+            // instructions instead.
             if (bit(hw2, 0) != 1 or bits(hw2, 14, 13) == 0b01) return i;
             const boff = bits(hw1, 10, 7);
             const lob_imm = ((bits(hw2, 10, 1) << 1) | bits(hw2, 11, 11)) << 1;
@@ -1359,6 +1412,7 @@ fn anySysm(sysm: u32) bool {
 pub fn validSysm(profile: Profile, sysm: u32) bool {
     if (!anySysm(sysm)) return false;
     return switch (profile) {
+        .a_v4t, .a_v5te => false,
         .v6m, .v7m, .v7em => sysm < 10 or (sysm >= 16 and sysm <= 20),
         .v8m_main, .v81m_main => true,
         .v8m_base => switch (sysm) {

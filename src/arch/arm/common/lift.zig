@@ -32,6 +32,7 @@ const AddressSpace = emu.space.AddressSpace;
 const TranslateError = emu.engine.TranslateError;
 
 const decode = @import("decode.zig");
+const decode_a32 = @import("decode_a32.zig");
 const Insn = decode.Insn;
 const Cond = decode.Cond;
 const Shift = decode.Shift;
@@ -58,6 +59,9 @@ pub const Layout = struct {
     /// words at fp + 8n (low first).
     fp: ?u32 = null,
     fpscr: ?u32 = null,
+    /// The M profile's SP[1:0] are RES0: every write to r13 clears them.
+    /// The A profile keeps what is written.
+    sp_align: bool = true,
     /// ARMv8-M: the stack limit that applies right now (MSPLIM or PSPLIM of
     /// the current Security state, for whichever stack r13 is). Lifted code
     /// checks every limit-checked SP write against it and calls
@@ -92,7 +96,14 @@ pub const Target = struct {
     fpu: ?decode.vfp.Features = null,
     /// The Security Extension, or null for none.
     security: ?Security = null,
+    /// The A profile: the ARM instruction set version. Null for the M
+    /// profile. The block key's MODE_THUMB bit says which instruction set
+    /// a block is in.
+    a_arch: ?decode_a32.Arch = null,
 };
+
+/// A profile: set in the block key when the core is in Thumb state.
+pub const MODE_THUMB: u64 = 1 << 10;
 
 /// Set in the block key's mode word when the core is in Non-secure state.
 pub const MODE_NS: u64 = 1 << 9;
@@ -175,6 +186,23 @@ pub const HelperId = enum(u32) {
     sec_fetch,
     /// (rn, load, pc): VLSTM (load 0) / VLLDM (load 1).
     vlsm,
+    // -- the A profile --------------------------------------------------------
+    /// (target, pc): CPSR = SPSR, then branch to `target` in the restored
+    /// instruction set -- an S-flagged data-processing write to PC, or an
+    /// LDM with PC and ^.
+    exc_return,
+    /// (r) -> value: user-mode r8-r14, for STM ^.
+    user_get,
+    /// (r, value): user-mode r8-r14, for LDM ^ without PC.
+    user_set,
+    /// (encoding, pc) -> value: MRC (the packed operand of `Insn.imm`).
+    cp_read,
+    /// (encoding, value, pc): MCR.
+    cp_write,
+    /// (spsr) -> value: MRS of CPSR (with the flags from the state) or SPSR.
+    psr_read,
+    /// (spsr, mask, value, pc): MSR.
+    psr_write,
 };
 
 const G = struct {
@@ -214,6 +242,7 @@ pub fn advanceIt(it: u8) u8 {
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
 pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
+    if (target.a_arch) |arch| if (mode & MODE_THUMB == 0) return translateA32(space, target, arch, start, max_insns, b);
     const profile = target.profile;
     const fp_ready = mode & MODE_FP_READY != 0;
     const ns = target.security != null and mode & MODE_NS != 0;
@@ -265,7 +294,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
+        var l = L{ .a_arch = target.a_arch, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -311,6 +340,71 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
     b.pc_end = pc;
 }
 
+/// Lift a block of A32 instructions. Each instruction's condition skips its
+/// body with a forward branch (there is no IT state; the extra word is 0).
+fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, start: u32, max_insns: u32, b: *Block) TranslateError!void {
+    const g = try globals(b, target.layout);
+    var pc = start;
+    var n: u32 = 0;
+    while (n < max_insns) {
+        const raw = space.fetch(pc, 4, .little) catch {
+            if (n == 0) return TranslateError.FetchFault;
+            break;
+        };
+        var insn = decode_a32.decodeA32(arch, @truncate(raw));
+        const next = pc +% 4;
+        try b.insnStart(pc, 0);
+        n += 1;
+        const cond = insn.cond;
+        insn.cond = .al;
+        var l = L{
+            .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } },
+            .b = b,
+            .g = &g,
+            .pc = pc,
+            .next = next,
+            .i = insn,
+            .in_it = false,
+            .layout = &target.layout,
+            .fp_ready = false,
+            .arm = true,
+            .a_arch = arch,
+        };
+        var skip: ?LabelRef = null;
+        if (cond != .al and insn.op != .undefined) {
+            skip = try b.newLabel();
+            const t = try l.condTemp(cond);
+            try b.brcond(.i32, .eq, t, try l.c(0), skip.?);
+        }
+        const flow = try l.liftOne();
+        if (skip) |lbl| {
+            try b.setLabel(lbl);
+            if (flow != .next) {
+                try b.movi(.i32, g.r[15], next);
+                try b.exitTb(0);
+                b.pc_end = next;
+                return;
+            }
+        } else switch (flow) {
+            .next => {},
+            .jumped => {
+                b.pc_end = next;
+                return;
+            },
+            .end => {
+                try b.movi(.i32, g.r[15], next);
+                try b.exitTb(0);
+                b.pc_end = next;
+                return;
+            },
+        }
+        pc = next;
+    }
+    try b.movi(.i32, g.r[15], pc);
+    try b.exitTb(0);
+    b.pc_end = pc;
+}
+
 /// A block that is only the Security Extension's fetch fault at `pc`.
 fn secFetchBlock(b: *Block, layout: Layout, pc: u32, it: u8) TranslateError!void {
     _ = layout;
@@ -350,10 +444,32 @@ const L = struct {
     sec_ext: bool = false,
     ns: bool = false,
     sg_gate: bool = false,
+    /// The A profile: the ARM version, and whether this instruction is A32
+    /// (PC reads 8 ahead, and no Thumb bit in link values).
+    a_arch: ?decode_a32.Arch = null,
+    arm: bool = false,
+
+    /// What PC reads as: the instruction's address plus 8 (A32) or 4.
+    fn pcRead(self: *L) u32 {
+        return self.pc +% (if (self.arm) @as(u32, 8) else 4);
+    }
+
+    /// The link value for a call: the next instruction, with the Thumb bit
+    /// in Thumb state.
+    fn link(self: *L) u32 {
+        return if (self.arm) self.next else self.next | 1;
+    }
+
+    /// Does a load to PC interwork (LoadWritePC)? From ARMv5T on, and
+    /// always on the M profile.
+    fn loadInterworks(self: *L) bool {
+        const a = self.a_arch orelse return true;
+        return a != .v4t;
+    }
 
     /// Read a register. PC reads as the instruction's address plus 4.
     fn reg(self: *L, r: u4) !TempRef {
-        if (r == 15) return self.c(self.pc +% 4);
+        if (r == 15) return self.c(self.pcRead());
         return self.g.r[r];
     }
 
@@ -369,7 +485,8 @@ const L = struct {
 
     /// BranchWritePC: a computed branch that does not interwork.
     fn branchTo(self: *L, v: TempRef) !Flow {
-        const aligned = try self.bin(.bit_and, v, try self.c(0xffff_fffe));
+        // ARM state: bits 1:0 clear; Thumb: bit 0.
+        const aligned = try self.bin(.bit_and, v, try self.c(if (self.arm) 0xffff_fffc else 0xffff_fffe));
         try self.setReg(15, aligned);
         try self.b.exitTb(0);
         return .jumped;
@@ -383,9 +500,26 @@ const L = struct {
     }
 
     fn writeReg(self: *L, r: u4, v: TempRef) !Flow {
-        if (r == 15) return self.branchTo(v);
+        if (r == 15) {
+            // ARMv7 A32 data processing interworks (ALUWritePC).
+            if (self.arm and self.a_arch == .v7a) return self.bxTo(v);
+            return self.branchTo(v);
+        }
         try self.setReg(r, v);
         return .next;
+    }
+
+    /// A value loaded into PC: LoadWritePC.
+    fn loadPc(self: *L, v: TempRef) !Flow {
+        if (self.loadInterworks()) return self.bxTo(v);
+        return self.branchTo(v);
+    }
+
+    /// An S-flagged write to PC in A32: the exception return.
+    fn excReturn(self: *L, v: TempRef) !Flow {
+        try self.call(.exc_return, null, &.{ v, try self.c(self.pc) }, .{});
+        try self.b.exitTb(0);
+        return .jumped;
     }
 
     /// The one place a register global is written (other than PC's branch
@@ -396,7 +530,7 @@ const L = struct {
     /// not word-aligned (P2IM CNC's 0x2001ffff) takes an unaligned fault on
     /// its first PUSH.
     fn setReg(self: *L, r: u4, v: TempRef) !void {
-        if (r == 13) {
+        if (r == 13 and self.layout.sp_align) {
             const aligned = try self.bin(.bit_and, v, try self.c(~@as(u32, 3)));
             return self.b.mov(.i32, self.g.r[13], aligned);
         }
@@ -668,7 +802,7 @@ const L = struct {
         const i = self.i;
         return switch (i.op) {
             .@"and", .eor, .orr, .orn, .bic, .mov, .mvn, .lsl, .lsr, .asr, .ror, .rrx, .tst, .teq => self.logical(),
-            .add, .adc, .sub, .sbc, .rsb, .cmp, .cmn => self.arith(),
+            .add, .adc, .sub, .sbc, .rsb, .rsc, .cmp, .cmn => self.arith(),
             .mul, .mla, .mls, .umull, .smull, .umlal, .smlal, .udiv, .sdiv => self.multiply(),
             .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
             .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
@@ -746,7 +880,49 @@ const L = struct {
             .ldrd, .strd => self.dual(),
             .ldm, .ldmdb, .pop => self.loadMultiple(),
             .stm, .stmdb, .push => self.storeMultiple(),
-            .b, .bl, .bx, .blx, .cbz, .cbnz, .tbb, .tbh => self.branch(),
+            .b, .bl, .bx, .blx, .blx_i, .cbz, .cbnz, .tbb, .tbh => self.branch(),
+            .ldmib, .ldmda => self.loadMultiple(),
+            .stmib, .stmda => self.storeMultiple(),
+            .swp, .swpb => blk: {
+                // The load, then the store, of the same address.
+                const addr = try self.local();
+                try self.b.mov(.i32, addr, try self.reg(i.mem.rn));
+                const mo = memop(i.mem.size, false);
+                const old = try self.tmp();
+                try self.b.guestLoad(.i32, old, addr, mo);
+                const keep = try self.local();
+                try self.b.mov(.i32, keep, old);
+                try self.b.guestStore(.i32, addr, try self.reg(i.rm), mo);
+                break :blk self.writeReg(i.ra, keep);
+            },
+            .mrc => blk: {
+                const v = try self.tmp();
+                try self.call(.cp_read, v, &.{ try self.c(i.imm), try self.c(self.pc) }, .{});
+                if (i.ra != 15) break :blk self.writeReg(i.ra, v);
+                // MRC to APSR_nzcv: the top four bits become the flags.
+                const g = self.g;
+                const one = try self.c(1);
+                try self.b.binop(.bit_and, .i32, g.nf, try self.bin(.shr, v, try self.c(31)), one);
+                try self.b.binop(.bit_and, .i32, g.zf, try self.bin(.shr, v, try self.c(30)), one);
+                try self.b.binop(.bit_and, .i32, g.cf, try self.bin(.shr, v, try self.c(29)), one);
+                try self.b.binop(.bit_and, .i32, g.vf, try self.bin(.shr, v, try self.c(28)), one);
+                break :blk .next;
+            },
+            .mcr => blk: {
+                // May change the vectors, the MMU or the caches: end the block.
+                try self.call(.cp_write, null, &.{ try self.c(i.imm), try self.reg(i.ra), try self.c(self.pc) }, .{});
+                break :blk .end;
+            },
+            .mrs_psr => blk: {
+                const v = try self.tmp();
+                try self.call(.psr_read, v, &.{try self.c(i.imm2)}, .{ .writes_globals = false });
+                break :blk self.writeReg(i.rd, v);
+            },
+            .msr_psr => blk: {
+                const o = try self.operand2(false);
+                try self.call(.psr_write, null, &.{ try self.c(i.imm2), try self.c(i.imm), o.v, try self.c(self.pc) }, .{});
+                break :blk .end;
+            },
             .clrex => blk: {
                 try self.call(.clrex, null, &.{}, .{});
                 break :blk .next;
@@ -801,13 +977,19 @@ const L = struct {
             const o0 = try self.operand2(false);
             _ = try self.spLimit(try self.logicalResult(o0.v));
         }
+        const compare = i.op == .tst or i.op == .teq;
+        if (self.arm and i.s and i.rd == 15 and !compare) {
+            // MOVS pc, lr and friends: CPSR = SPSR, no flags from the ALU.
+            const o0 = try self.operand2(false);
+            return self.excReturn(try self.logicalResult(o0.v));
+        }
         const o = try self.operand2(i.s);
         const res = try self.logicalResult(o.v);
         if (i.s) {
             try self.setNZ(res);
             if (o.c) |cy| try self.b.mov(.i32, self.g.cf, cy);
         }
-        if (i.op == .tst or i.op == .teq) return .next;
+        if (compare) return .next;
         return self.writeReg(i.rd, res);
     }
 
@@ -832,6 +1014,11 @@ const L = struct {
             const o0 = try self.operand2(false);
             _ = try self.spLimit(try self.arithResult(try self.reg(i.rn), o0.v, false));
         }
+        if (self.arm and i.s and i.rd == 15 and i.op != .cmp and i.op != .cmn) {
+            // SUBS pc, lr, #4 and friends: CPSR = SPSR, no flags.
+            const o0 = try self.operand2(false);
+            return self.excReturn(try self.arithResult(try self.reg(i.rn), o0.v, false));
+        }
         const o = try self.operand2(false);
         const rn = try self.reg(i.rn);
         // CMP and CMN always set flags; their 32-bit encodings are the
@@ -851,6 +1038,7 @@ const L = struct {
             .sub, .cmp => try self.addc(rn, try self.un(.bit_not, v), try self.c(1), s),
             .sbc => try self.addc(rn, try self.un(.bit_not, v), self.g.cf, s),
             .rsb => try self.addc(try self.un(.bit_not, rn), v, try self.c(1), s),
+            .rsc => try self.addc(try self.un(.bit_not, rn), v, self.g.cf, s),
             else => unreachable,
         };
     }
@@ -896,6 +1084,11 @@ const L = struct {
                     rlo = try self.tmp();
                     rhi = try self.tmp();
                     try self.b.op2(.add2, .i32, rlo, rhi, &.{ lo, hi, try self.reg(i.rd), try self.reg(i.ra) });
+                }
+                // A32 with S: N from bit 63, Z from all 64 bits.
+                if (i.s) {
+                    try self.b.binop(.shr, .i32, self.g.nf, rhi, try self.c(31));
+                    try self.b.setcond(.i32, .eq, self.g.zf, try self.bin(.bit_or, rlo, rhi), try self.c(0));
                 }
                 // RdLo is `rd`, RdHi is `ra`.
                 _ = try self.writeReg(i.rd, rlo);
@@ -979,7 +1172,7 @@ const L = struct {
     fn address(self: *L) !Addr {
         const m = self.i.mem;
         if (m.literal) {
-            const base = (self.pc +% 4) & ~@as(u32, 3);
+            const base = self.pcRead() & ~@as(u32, 3);
             const off: u32 = @bitCast(m.offset.imm);
             return .{ .addr = try self.c(base +% off), .wb = null };
         }
@@ -987,6 +1180,10 @@ const L = struct {
         const offaddr = switch (m.offset) {
             .imm => |off| if (off == 0) base else try self.bin(.add, base, try self.c(@bitCast(off))),
             .reg => |r| try self.bin(.add, base, if (r.lsl == 0) try self.reg(r.rm) else try self.bin(.shl, try self.reg(r.rm), try self.c(r.lsl))),
+            .reg_shift => |r| blk: {
+                const off = (try self.shiftImm(try self.reg(r.rm), r.shift, false)).v;
+                break :blk try self.bin(if (r.sub) .sub else .add, base, off);
+            },
         };
         return .{ .addr = if (m.index) offaddr else base, .wb = if (m.wback) offaddr else null };
     }
@@ -1009,7 +1206,7 @@ const L = struct {
         if (!self.checksSp(m.rn, m.wback)) return;
         const off: i32 = switch (m.offset) {
             .imm => |o| o,
-            .reg => 0,
+            .reg, .reg_shift => 0,
         };
         const lowest = if (off < 0) try self.bin(.add, self.g.r[13], try self.c(@bitCast(off))) else self.g.r[13];
         _ = try self.spLimit(lowest);
@@ -1028,7 +1225,7 @@ const L = struct {
         try self.b.guestLoad(.i32, v, a.addr, mo);
         // The access is done; now commit.
         if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
-        if (i.ra == 15) return self.bxTo(v);
+        if (i.ra == 15) return self.loadPc(v);
         return self.writeReg(i.ra, v);
     }
 
@@ -1156,11 +1353,29 @@ const L = struct {
         return .next;
     }
 
+    /// The lowest address an LDM/STM touches, and the written-back base.
+    fn blockAddrs(self: *L, base: TempRef, count: u32) !struct { start: TempRef, wb: TempRef } {
+        const n4 = try self.c(count * 4);
+        return switch (self.i.op) {
+            .ldm, .stm, .pop => .{ .start = base, .wb = try self.bin(.add, base, n4) },
+            .ldmib, .stmib => .{ .start = try self.bin(.add, base, try self.c(4)), .wb = try self.bin(.add, base, n4) },
+            .ldmda, .stmda => blk: {
+                const wb = try self.bin(.sub, base, n4);
+                break :blk .{ .start = try self.bin(.add, wb, try self.c(4)), .wb = wb };
+            },
+            else => blk: { // ldmdb, stmdb, push
+                const wb = try self.bin(.sub, base, n4);
+                break :blk .{ .start = wb, .wb = wb };
+            },
+        };
+    }
+
     fn loadMultiple(self: *L) !Flow {
         const i = self.i;
         const rn: u4 = if (i.op == .pop) 13 else i.rn;
         const wback = i.op == .pop or i.wback;
         const count: u32 = @popCount(i.list);
+        if (self.arm) return self.loadMultipleA32(rn, wback, count);
         if (self.checksSp(rn, wback)) {
             // The lowest address the access touches (QEMU checks the same).
             _ = try self.spLimit(if (i.op == .ldmdb) try self.bin(.sub, self.g.r[13], try self.c(count * 4)) else self.g.r[13]);
@@ -1190,11 +1405,61 @@ const L = struct {
         return .next;
     }
 
+    /// A32 LDM, every addressing mode, with ^: the user bank (no PC), or
+    /// the exception return (PC in the list).
+    fn loadMultipleA32(self: *L, rn: u4, wback: bool, count: u32) !Flow {
+        const i = self.i;
+        const base = try self.reg(rn);
+        const ad = try self.blockAddrs(base, count);
+        var vals: [16]TempRef = undefined;
+        var k: u32 = 0;
+        for (0..16) |r| {
+            if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+            const addr = if (k == 0) ad.start else try self.bin(.add, ad.start, try self.c(k * 4));
+            vals[r] = try self.tmp();
+            try self.b.guestLoad(.i32, vals[r], addr, .{ .size = .l, .align_required = true });
+            k += 1;
+        }
+        const user = i.s and i.list & 0x8000 == 0;
+        // The loaded base wins over the written-back one.
+        if (wback and i.list & (@as(u16, 1) << rn) == 0) try self.setReg(rn, ad.wb);
+        for (0..15) |r| {
+            if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+            if (user and r >= 8) {
+                try self.call(.user_set, null, &.{ try self.c(@intCast(r)), vals[r] }, .{});
+            } else try self.setReg(@intCast(r), vals[r]);
+        }
+        if (i.list & 0x8000 != 0) {
+            if (i.s) return self.excReturn(vals[15]);
+            return self.loadPc(vals[15]);
+        }
+        return .next;
+    }
+
     fn storeMultiple(self: *L) !Flow {
         const i = self.i;
         const rn: u4 = if (i.op == .push) 13 else i.rn;
         const wback = i.op == .push or i.wback;
         const count: u32 = @popCount(i.list);
+        if (self.arm) {
+            // A32 STM, every addressing mode; ^ stores the user bank.
+            const base = try self.reg(rn);
+            const ad = try self.blockAddrs(base, count);
+            var k: u32 = 0;
+            for (0..16) |r| {
+                if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+                const addr = if (k == 0) ad.start else try self.bin(.add, ad.start, try self.c(k * 4));
+                const v = if (i.s and r >= 8 and r <= 14) blk: {
+                    const t = try self.tmp();
+                    try self.call(.user_get, t, &.{try self.c(@intCast(r))}, .{ .writes_globals = false });
+                    break :blk t;
+                } else try self.reg(@intCast(r));
+                try self.b.guestStore(.i32, addr, v, .{ .size = .l, .align_required = true });
+                k += 1;
+            }
+            if (wback) try self.setReg(rn, ad.wb);
+            return .next;
+        }
         if (self.checksSp(rn, wback)) {
             _ = try self.spLimit(if (i.op == .stm) self.g.r[13] else try self.bin(.sub, self.g.r[13], try self.c(count * 4)));
         }
@@ -1229,7 +1494,7 @@ const L = struct {
 
     fn branch(self: *L) !Flow {
         const i = self.i;
-        const target = self.pc +% 4 +% i.imm;
+        const target = self.pcRead() +% i.imm;
         switch (i.op) {
             .b => {
                 if (i.cond != .al) return self.condBranch(try self.condTemp(i.cond), target);
@@ -1242,15 +1507,22 @@ const L = struct {
                 return self.exitTo(target);
             },
             .bl => {
-                try self.b.movi(.i32, self.g.r[14], self.next | 1);
+                try self.b.movi(.i32, self.g.r[14], self.link());
                 return self.exitTo(target);
+            },
+            .blx_i => {
+                // To the other instruction set: from A32 the target is
+                // Thumb; from Thumb it is word-aligned A32.
+                try self.b.movi(.i32, self.g.r[14], self.link());
+                const dest = if (self.arm) target | 1 else (self.pcRead() & ~@as(u32, 3)) +% i.imm;
+                return self.bxTo(try self.c(dest));
             },
             .bx => return self.bxTo(try self.reg(i.rm)),
             .blx => {
                 // Read the target before LR changes: `blx lr` is legal.
                 const dest = try self.tmp();
                 try self.b.mov(.i32, dest, try self.reg(i.rm));
-                try self.b.movi(.i32, self.g.r[14], self.next | 1);
+                try self.b.movi(.i32, self.g.r[14], self.link());
                 return self.bxTo(dest);
             },
             .cbz, .cbnz => {

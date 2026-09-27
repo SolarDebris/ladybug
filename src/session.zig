@@ -13,9 +13,18 @@ const Io = std.Io;
 
 const emu = @import("emu.zig");
 const arm_m = @import("arch/arm.zig").m;
+const arm_a = @import("arch/arm.zig").a;
 const loader = @import("loader.zig");
 
 pub const Engine = emu.engine.Engine(arm_m.Cpu);
+pub const AEngine = emu.engine.Engine(arm_a.Cpu);
+pub const RunError = Engine.RunError;
+
+/// The CPU and engine, per architecture family.
+pub const Core = union(enum) {
+    m: struct { cpu: *arm_m.Cpu, engine: Engine },
+    a: struct { cpu: *arm_a.Cpu, engine: AEngine },
+};
 pub const Stop = emu.engine.Stop;
 
 pub const Options = struct {
@@ -76,8 +85,7 @@ pub const Session = struct {
     text: []u8,
     desc: emu.machine_file.Machine,
     sys: *emu.system.System,
-    cpu: *arm_m.Cpu,
-    engine: Engine,
+    core: Core,
     image: loader.Image,
     models: ?emu.mmio_model.Registry = null,
     models_path: []const u8 = "",
@@ -98,8 +106,7 @@ pub const Session = struct {
             .text = &.{},
             .desc = undefined,
             .sys = undefined,
-            .cpu = undefined,
-            .engine = undefined,
+            .core = undefined,
             .image = undefined,
         };
         errdefer for (self.owned_dirs) |d| gpa.free(d);
@@ -119,8 +126,8 @@ pub const Session = struct {
         };
         errdefer self.desc.deinit();
 
-        if (!self.desc.isMProfile()) {
-            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base, armv8m.main and armv8.1m.main are)", .{ opts.machine_path, self.desc.arch });
+        if (!self.desc.isMProfile() and self.desc.aArch() == null) {
+            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base, armv8m.main, armv8.1m.main, armv4t, armv5te are)", .{ opts.machine_path, self.desc.arch });
             return Error.SetupFailed;
         }
         const flash = self.desc.flashRegion() orelse {
@@ -175,6 +182,10 @@ pub const Session = struct {
         };
         errdefer self.sys.destroy();
 
+        if (self.desc.aArch()) |aarch| {
+            try self.createA(gpa, io, opts, aarch, flash.base, diag);
+            return self;
+        }
         // No "cpu": the arch's representative core ("armv6m" is a Cortex-M0,
         // "armv8m.main" a Cortex-M33).
         const march = self.desc.mArch().?;
@@ -209,7 +220,7 @@ pub const Session = struct {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
             return Error.SetupFailed;
         }
-        self.cpu = arm_m.Cpu.create(gpa, &self.sys.space, .{
+        const mcpu = arm_m.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .systick = self.desc.systick,
             .vector_table = @truncate(opts.vector_table orelse self.desc.vector_table),
@@ -235,10 +246,18 @@ pub const Session = struct {
             diag.set("cannot map the Cortex-M system control space: {t}", .{e});
             return Error.SetupFailed;
         };
-        errdefer self.cpu.destroy(gpa);
-        self.sys.setIrqSink(self.cpu.irqSink());
+        errdefer mcpu.destroy(gpa);
+        self.sys.setIrqSink(mcpu.irqSink());
+        self.core = .{ .m = .{ .cpu = mcpu, .engine = undefined } };
+        try self.loadImage(gpa, io, opts, flash.base, diag);
+        errdefer self.image.deinit();
+        try self.finish(gpa, io, opts, diag);
+        return self;
+    }
 
-        self.image = loader.loadFileFor(gpa, io, opts.image_path, flash.base, .arm) catch |e| {
+    /// Load the firmware image into the machine's memory.
+    fn loadImage(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
+        self.image = loader.loadFileFor(gpa, io, opts.image_path, flash_base, .arm) catch |e| {
             diag.set("cannot load '{s}': {t}", .{ opts.image_path, e });
             return Error.SetupFailed;
         };
@@ -255,6 +274,47 @@ pub const Session = struct {
                 return Error.SetupFailed;
             };
         }
+    }
+
+    /// The A-profile CPU (ARMv4T/v5TE): its model, the core interrupt
+    /// controller, the image, the engine.
+    fn createA(self: *Session, gpa: Allocator, io: Io, opts: Options, aarch: emu.machine_file.Machine.AArch, flash_base: u64, diag: *Diagnostic) Error!void {
+        const cpu_name = if (self.desc.cpu.len == 0) aarch.defaultCpu() else self.desc.cpu;
+        const model = arm_a.cpu.Model.named(cpu_name) orelse {
+            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, arm_a.cpu.Model.known });
+            return Error.SetupFailed;
+        };
+        const want: @TypeOf(model.arch) = switch (aarch) {
+            .v4t => .v4t,
+            .v5te => .v5te,
+            .v7a => .v7a,
+        };
+        if (model.arch != want) {
+            diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
+            return Error.SetupFailed;
+        }
+        const acpu = arm_a.Cpu.create(gpa, &self.sys.space, .{
+            .model = model,
+            .high_vectors = self.desc.high_vectors,
+            .vic_base = if (self.desc.interrupt_controller) |ic| @truncate(ic.base) else null,
+            .fault_log = opts.fault_log,
+            .stop_on_fault = opts.stop_on_fault,
+            .console = opts.console,
+        }) catch |e| {
+            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
+            return Error.SetupFailed;
+        };
+        errdefer acpu.destroy(gpa);
+        self.sys.setIrqSink(acpu.irqSink());
+        self.core = .{ .a = .{ .cpu = acpu, .engine = undefined } };
+        try self.loadImage(gpa, io, opts, flash_base, diag);
+        errdefer self.image.deinit();
+        try self.finish(gpa, io, opts, diag);
+    }
+
+    /// Everything after the CPU and the image: MMIO models, the engine and
+    /// its hooks, injections.
+    fn finish(self: *Session, gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!void {
 
         // MMIO models for the fuzz policy. A registry is created when either a
         // model file is given (to load) or an output file is given (to
@@ -272,23 +332,78 @@ pub const Session = struct {
             self.sys.space.models = &self.models.?;
         }
 
-        self.engine = Engine.init(gpa, self.cpu, &self.sys.space);
-        self.engine.timer = self.sys.timerSource();
-        self.engine.health = self.sys.health();
-        self.sys.setClock(&self.engine.clock);
-
-        self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
-        if (!opts.stop_on_reset) self.engine.on_reset = .{ .ctx = self, .func = onReset };
-        if (self.desc.injections.len > 0) {
-            self.injector = .{
-                .injections = self.desc.injections,
-                .space = &self.sys.space,
-                .input = &self.sys.space.input,
-                .regs = self.cpu.regSink(),
-            };
-            self.engine.on_pc = .{ .ctx = self, .func = onPcInject };
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine = @TypeOf(c.engine).init(gpa, c.cpu, &self.sys.space);
+                c.engine.timer = self.sys.timerSource();
+                c.engine.health = self.sys.health();
+                self.sys.setClock(&c.engine.clock);
+                c.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+                if (!opts.stop_on_reset) c.engine.on_reset = .{ .ctx = self, .func = onReset };
+                if (self.desc.injections.len > 0) {
+                    self.injector = .{
+                        .injections = self.desc.injections,
+                        .space = &self.sys.space,
+                        .input = &self.sys.space.input,
+                        .regs = c.cpu.regSink(),
+                    };
+                    c.engine.on_pc = .{ .ctx = self, .func = onPcInject };
+                }
+            },
         }
-        return self;
+    }
+
+    /// Trace every retired instruction to `w` (null: off).
+    pub fn setTrace(self: *Session, w: ?*Io.Writer) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.trace_out = w,
+        }
+    }
+
+    /// Attach a taint tracker to the interpreter (null: detach).
+    pub fn setTaint(self: *Session, t: ?*@import("ir.zig").taint.Tracker) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.env.taint = t,
+        }
+    }
+
+    /// Instructions retired so far.
+    pub fn retired(self: *Session) u64 {
+        return switch (self.core) {
+            inline else => |*c| c.engine.retired(),
+        };
+    }
+
+    /// The M-profile CPU, for callers that know the machine is one.
+    pub fn mCpu(self: *Session) ?*arm_m.Cpu {
+        return switch (self.core) {
+            .m => |c| c.cpu,
+            else => null,
+        };
+    }
+
+    /// The A-profile CPU, likewise.
+    pub fn aCpu(self: *Session) ?*arm_a.Cpu {
+        return switch (self.core) {
+            .a => |c| c.cpu,
+            else => null,
+        };
+    }
+
+    /// The CPU state the IR works on.
+    pub fn stateBytes(self: *Session) []u8 {
+        return switch (self.core) {
+            inline else => |c| c.cpu.stateBytes(),
+        };
+    }
+
+    /// Reset the core: the M profile through its vector table, the A
+    /// profile at the image's entry point (a bare-metal boot).
+    fn resetCpu(self: *Session) ?Stop {
+        return switch (self.core) {
+            .m => |c| c.cpu.reset(),
+            .a => |c| c.cpu.resetAt(@truncate(self.image.entry)),
+        };
     }
 
     /// Write discovered/edited models back to the model file, so new sites
@@ -302,9 +417,13 @@ pub const Session = struct {
     pub fn destroy(self: *Session) void {
         const gpa = self.gpa;
         if (self.models) |*m| m.deinit();
-        self.engine.deinit();
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.deinit();
+                c.cpu.destroy(gpa);
+            },
+        }
         self.image.deinit();
-        self.cpu.destroy(gpa);
         self.sys.destroy();
         self.desc.deinit();
         gpa.free(self.text);
@@ -316,7 +435,7 @@ pub const Session = struct {
     /// not even start (a bad vector table).
     pub fn boot(self: *Session) ?Stop {
         self.sys.reset(.cold); // power-on reset of every peripheral
-        return self.cpu.reset();
+        return self.resetCpu();
     }
 
     /// The largest number of guest-requested warm resets before ladybug
@@ -333,7 +452,7 @@ pub const Session = struct {
         if (self.resets > RESET_BUDGET) return .{ .reset_loop = @truncate(pc) };
         // A warm reset: plugins keep their non-volatile state (flash, UICR).
         self.sys.reset(.warm);
-        if (self.cpu.reset()) |s| return s;
+        if (self.resetCpu()) |s| return s;
         return null;
     }
 
@@ -348,7 +467,9 @@ pub const Session = struct {
     }
 
     pub fn run(self: *Session, max_insns: ?u64) Engine.RunError!Stop {
-        return self.engine.run(max_insns);
+        return switch (self.core) {
+            inline else => |*c| c.engine.run(max_insns),
+        };
     }
 
     pub const StartError = error{StartUnreached} || Engine.RunError;
@@ -359,26 +480,39 @@ pub const Session = struct {
     /// `pc` stops at a block boundary; `region` at the first read of a named
     /// region.
     pub fn reachStart(self: *Session, pc: ?u64, region: ?[]const u8, max_insns: u64) StartError!void {
-        if (pc) |target| {
-            self.engine.stop_at = target;
-            defer self.engine.stop_at = null;
-            if (try self.engine.run(max_insns) != .requested) return error.StartUnreached;
-        } else if (region) |name| {
-            const r = self.sys.space.regionNamed(name) orelse return error.StartUnreached;
-            var trig = RegionTrigger{ .lo = r.base, .hi = r.end(), .engine = &self.engine };
-            try self.sys.space.addHook(.{ .ctx = &trig, .func = RegionTrigger.hook });
-            defer _ = self.sys.space.hooks.pop();
-            if (try self.engine.run(max_insns) != .requested) return error.StartUnreached;
+        switch (self.core) {
+            inline else => |*c| {
+                if (pc) |target| {
+                    c.engine.stop_at = target;
+                    defer c.engine.stop_at = null;
+                    if (try c.engine.run(max_insns) != .requested) return error.StartUnreached;
+                } else if (region) |name| {
+                    const r = self.sys.space.regionNamed(name) orelse return error.StartUnreached;
+                    const E = @TypeOf(c.engine);
+                    var trig = RegionTrigger{ .lo = r.base, .hi = r.end(), .ctx = &c.engine, .stop = struct {
+                        fn f(ctx: *anyopaque) void {
+                            const e: *E = @ptrCast(@alignCast(ctx));
+                            e.requestStop();
+                        }
+                    }.f };
+                    try self.sys.space.addHook(.{ .ctx = &trig, .func = RegionTrigger.hook });
+                    defer _ = self.sys.space.hooks.pop();
+                    if (try c.engine.run(max_insns) != .requested) return error.StartUnreached;
+                }
+            },
         }
     }
 
     /// A fuzzer over this session's machine. It boots and snapshots on
     /// `prime`; the session must not be run separately while it is in use.
-    pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) Allocator.Error!*emu.fuzz.Fuzzer {
+    pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) (Allocator.Error || error{UnsupportedArch})!*emu.fuzz.Fuzzer {
         var o = opts;
         // The boot-loop budget is per input, not per campaign.
         if (o.reset_counter == null) o.reset_counter = &self.resets;
-        return emu.fuzz.Fuzzer.create(self.gpa, self.sys, self.cpu, &self.engine, o);
+        return switch (self.core) {
+            .m => |*c| emu.fuzz.Fuzzer.create(self.gpa, self.sys, c.cpu, &c.engine, o),
+            .a => error.UnsupportedArch, // the fuzzer drives M-profile cores only, so far
+        };
     }
 
     fn onBlock(ctx: ?*anyopaque, pc: u64) void {
@@ -391,7 +525,8 @@ pub const Session = struct {
     const RegionTrigger = struct {
         lo: u64,
         hi: u64,
-        engine: *Engine,
+        ctx: *anyopaque,
+        stop: *const fn (ctx: *anyopaque) void,
         armed: bool = true,
         fn hook(ctx: ?*anyopaque, access: emu.space.Access) ?u64 {
             const self: *RegionTrigger = @ptrCast(@alignCast(ctx.?));
@@ -399,7 +534,7 @@ pub const Session = struct {
                 access.addr >= self.lo and access.addr < self.hi)
             {
                 self.armed = false;
-                self.engine.requestStop();
+                self.stop(self.ctx);
             }
             return null;
         }

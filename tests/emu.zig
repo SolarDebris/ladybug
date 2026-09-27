@@ -38,7 +38,7 @@ fn runFirmware(machine: []const u8, firmware: []const u8, out: *std.Io.Writer, m
     defer s.destroy();
     if (s.boot()) |stop| return .{ .stop = stop, .retired = 0 };
     const stop = try s.run(max);
-    return .{ .stop = stop, .retired = s.engine.retired() };
+    return .{ .stop = stop, .retired = s.retired() };
 }
 
 test "a broken setup is one error with a message, not a guest stop" {
@@ -103,12 +103,12 @@ test "ARMv6-M: a Cortex-M0 takes every fault as HardFault and reports itself as 
     try testing.expect(s.boot() == null);
     const stop = try s.run(500);
     try testing.expect(stop == .wfi);
-    const r = s.cpu.state.r;
+    const r = s.mCpu().?.state.r;
     try testing.expectEqual(3, r[7]); // three HardFaults
     try testing.expectEqual(3, r[0]);
     try testing.expectEqual(0x410c_c200, r[5]); // CPUID: Cortex-M0 r0p0
     try testing.expectEqual(0x208, r[6]); // CCR: STKALIGN | UNALIGN_TRP, read-only
-    try testing.expectEqual(0, s.cpu.state.ipsr); // back in thread mode
+    try testing.expectEqual(0, s.mCpu().?.state.ipsr); // back in thread mode
 }
 
 test "a Lua plugin error stops the run with plugin-error and the message" {
