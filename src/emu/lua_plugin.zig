@@ -2141,3 +2141,20 @@ test "args: machine-file number strings arrive as integers, other strings as str
     try testing.expectEqual(3, try ts.load(0x4000_000c));
     try testing.expectEqual(5, try ts.load(0x4000_0010)); // object keys stay strings
 }
+
+test "Lua: static and shadowed registers are answered by the host, and snapshotted" {
+    const ts = try TestSys.init(regs_machine, &.{testdev()});
+    defer ts.deinit();
+    try testing.expectEqual(0x1234, try ts.load(0x4000_0080));
+    try ts.store(0x4000_0084, 7);
+    try testing.expectEqual(7, try ts.load(0x4000_0088));
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    try ts.store(0x4000_0084, 9);
+    try testing.expectEqual(9, try ts.load(0x4000_0088));
+    try ts.sys.restoreDevices(&snap);
+    try testing.expectEqual(7, try ts.load(0x4000_0088));
+    // Removing the shadow hands the register back to read().
+    try ts.store(0x4000_0084, 0);
+    try testing.expectEqual(0, try ts.load(0x4000_0088));
+}

@@ -2,6 +2,7 @@
 local helper = require("helper")
 
 local regs = {}
+regs.static = { [0x80] = 0x1234 }
 
 function regs.create(dev, args)
   return {
@@ -36,6 +37,7 @@ function regs.write(self, dev, off, size, value)
   if off == 0x64 then dev:schedule(3, dev:icount() + value) return end
   if off == 0x68 then self.cycle = self; self.nested.back = self.nested return end
   if off == 0x6c then dev:schedule(7, dev:icount() + value) return end
+  if off == 0x84 then dev:shadow(0x88, value ~= 0 and value or nil) return end
   self.words[off] = value
 end
 
