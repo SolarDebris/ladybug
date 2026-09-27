@@ -13,7 +13,7 @@ import tracecheck
 ap = argparse.ArgumentParser()
 ap.add_argument("ladybug")
 ap.add_argument("--only")
-ap.add_argument("--flags", default="", help="extra options for the optimised run")
+ap.add_argument("--flags", default="--opt-after 1", help="options for the optimised run (default: optimise every block at once)")
 args = ap.parse_args()
 lb = os.path.abspath(args.ladybug)
 only = args.only

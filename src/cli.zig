@@ -237,6 +237,8 @@ pub const EmuOptions = struct {
     /// `--no-compact`: run optimised blocks in the interpreter, not the
     /// compact form.
     no_compact: bool = false,
+    /// `--opt-after N`: optimise a block on its Nth run (1-255; default 8).
+    opt_after: ?u8 = null,
     /// `--opt-promote`: the optimiser keeps every global in a local between
     /// stop points (off by default: slower in this interpreter).
     opt_promote: bool = false,
@@ -313,6 +315,10 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_chain = true;
         } else if (std.mem.eql(u8, a, "--no-compact")) {
             opts.no_compact = true;
+        } else if (std.mem.eql(u8, a, "--opt-after")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n < 1 or n > 255) return ParseError.BadNumber;
+            opts.opt_after = @intCast(n);
         } else if (std.mem.eql(u8, a, "--opt-promote")) {
             opts.opt_promote = true;
         } else if (std.mem.eql(u8, a, "--state-hash")) {

@@ -240,9 +240,9 @@ pub fn Engine(comptime Arch: type) type {
             fast: ?ir.fast.Code = null,
             /// Guest instructions in it (its `insn_start`s).
             insns: u64 = 0,
-            /// Times it has run, up to `hot`: a block is optimised when it
-            /// turns out to run more than once, so straight-line start-up
-            /// code does not pay for it.
+            /// Times it has run, up to `hot`: a block is optimised (and
+            /// compiled to the compact form) once it has run `hot` times,
+            /// so code that runs a few times does not pay for it.
             runs: u8 = 0,
             key: Key = .{ .pc = 0, .mode = 0 },
             /// Chaining: the block each direct exit (`goto_tb n`) last led
@@ -257,8 +257,12 @@ pub fn Engine(comptime Arch: type) type {
         /// direct-mapped by PC, checked by key, cleared on a flush.
         const jump_cache_size = 1024;
 
-        /// Runs of a block before it is optimised.
-        const hot = 2;
+        /// Runs of a block before it is optimised (`hot`). Measured
+        /// (M12.IR C5): 2, 8 and 32 are within noise on the long workloads;
+        /// 8 is best or close on the short ones (t_vfp, CNC to its prompt,
+        /// t_alu). 1 optimises every block before its first run, which is
+        /// what a test of the optimised path wants.
+        pub const default_hot = 8;
 
         gpa: Allocator,
         arch: *Arch,
@@ -275,6 +279,7 @@ pub fn Engine(comptime Arch: type) type {
         optimize: bool = true,
         /// Run optimised blocks in the compact form (`ir.fast`).
         compact: bool = true,
+        hot: u8 = default_hot,
         /// What the optimiser does (`ir.opt.Options`).
         opt_options: ir.opt.Options = .{},
         /// `-d op` / `-d op_opt`: print each block as lifted and as
@@ -601,9 +606,9 @@ pub fn Engine(comptime Arch: type) type {
                 // budget that ends inside the block need every boundary.
                 const exact = self.env.taint != null or self.env.on_retire != null or
                     (if (self.env.budget) |left| left < tb.insns else false);
-                if (tb.runs < hot) {
+                if (tb.runs < self.hot) {
                     tb.runs += 1;
-                    if (tb.runs == hot and self.optimize) try self.optimizeTb(tb);
+                    if (tb.runs == self.hot and self.optimize) try self.optimizeTb(tb);
                 }
                 const use_opt = tb.opt != null and !exact;
                 const block = if (use_opt) &tb.opt.? else &tb.raw;
