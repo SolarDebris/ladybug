@@ -36,11 +36,15 @@ For each peripheral a machine file asks for, ladybug calls, in order:
    from the machine file, serialised (or `"{}"`). Return `NULL` to refuse.
 2. `reset(dev)` — at power-on and warm reset. May be `NULL`.
 3. `read` / `write` — every guest access to the device's region, at an
-   offset relative to the region base.
+   offset relative to the region base. From ABI 4, `read2` / `write2` are
+   used instead when present, and can signal a bus error (below).
 4. `save` / `restore` — snapshot and restore the device's state (for
    fuzzing). May be `NULL`.
-5. `tick(dev, now)` — a scheduled timer callback (below). May be `NULL`.
-6. `destroy(dev)` — free the instance.
+5. `tick(dev, now)` / `tick_keyed(dev, key, now)` — scheduled timer
+   callbacks (below). May be `NULL`.
+6. `rom_write(dev, addr, size, value)` — a guest store to a ROM region this
+   device controls as a flash controller (ABI 4, below). May be `NULL`.
+7. `destroy(dev)` — free the instance.
 
 All callbacks run on ladybug's thread, one at a time. No locking is needed
 unless your plugin starts threads of its own.
@@ -58,10 +62,27 @@ ladybug passes the guest's access through **unmerged and unaligned**:
 - An unaligned word read at offset 0x31 arrives as `read(dev, 0x31, 4)`.
 - `STRD`/`STM` are split into separate word accesses.
 
-If your model wants clean, register-width, aligned accesses, set the
-peripheral's machine-file option `"access": "aligned"` (planned) or handle the
-split yourself. Most register models only need to switch on `offset` and treat
-sub-word accesses as touching the containing register.
+If your model wants clean, register-width accesses, set
+`flags = LB_PERIPH_ALIGNED32` in its `lb_peripheral` (ABI 4). ladybug then
+delivers **only naturally aligned 4-byte accesses**:
+
+- A narrower or unaligned read reads the containing word(s) and extracts the
+  bytes the guest asked for.
+- A narrower or straddling write becomes a **read-modify-write** of each
+  containing word: the plugin sees a read, then a whole-word write.
+
+So a model that only decodes whole registers is correct with no merge code.
+Do not set it for a device whose reads have side effects that a guest byte
+write must not trigger (a FIFO data register), since the RMW reads first.
+
+### Bus errors (ABI 4)
+
+`read2(dev, offset, size, &out)` and `write2(dev, offset, size, value)` return
+0 on success or nonzero for a bus error -- a reserved register, an access
+width the device does not support. The guest sees a precise BusFault
+(`CFSR.PRECISERR`, `BFAR` = the address), exactly as for an unmapped address.
+When present they replace `read`/`write`; keep providing `read`/`write` too so
+the plugin still works on an ABI 3 host.
 
 ## Host services (`lb_host_api`)
 
@@ -78,13 +99,27 @@ Passed to `create`, valid until `destroy` returns. Every call takes `host`
 | `mem_read` / `mem_write` | Read or write guest RAM/ROM directly (DMA). Returns nonzero if the range is not memory. |
 | `icount(host)` | The machine's virtual clock (instructions retired plus sleep). A timer computes elapsed time from differences in this. |
 | `schedule(host, deadline)` | Ask to be `tick`ed when the clock reaches `deadline`. See timers. |
+| `schedule_keyed(host, key, deadline)` | ABI 4. One of up to `LB_MAX_TIMER_KEYS` independent deadlines, delivered to `tick_keyed`. |
+| `mem_fill(host, addr, value, len)` | ABI 4. Fill guest RAM/ROM with one byte (a flash erase). |
+| `dev_base`, `dev_size`, `instance_name` | ABI 4 data fields: where this instance is mapped and its machine-file name (for log lines). |
+| `arg_u64(host, key, dflt)` | ABI 4. A number from the machine-file `"args"` (JSON integer, or a string like `"0x40"`, `"64K"`; booleans read 1/0), or `dflt`. |
+| `arg_str(host, key, buf, cap)` | ABI 4. Copy a string arg (NUL-terminated, truncated); returns its full length, or -1 if absent. |
+| `arg_map(host, key, fn, ctx)` | ABI 4. For an object arg `{ "0x04": "0x34000", ... }` call `fn(ctx, key, value)` per entry; for an array, `fn(ctx, index, value)`. Returns the count, 0 if absent, -1 if malformed. |
 
-Guard any field added in a later ABI (`schedule`, `console_read`) with
-`host->struct_size` before calling it, so your plugin also runs on an older
-host:
+The `arg_*` helpers work during `create` and afterwards (ladybug keeps its own
+parsed copy until `destroy`), so a C plugin needs no JSON parser.
+`plugins/uart.c` is the reference: it reads `"rx"` with `arg_str` and logs
+its own name and base address.
+
+Guard any field added in a later ABI (`schedule`, `console_read`, everything
+from ABI 4) with `host->struct_size` before calling it, so your plugin also
+runs on an older host:
 
 ```c
-if (host->struct_size >= offsetof(lb_host_api, schedule) + sizeof(void *))
+#define HOST_HAS(h, field) \
+    ((h)->struct_size >= offsetof(lb_host_api, field) + sizeof((h)->field))
+
+if (HOST_HAS(host, schedule))
     host->schedule(host->host, host->icount(host->host) + period);
 ```
 
@@ -123,8 +158,16 @@ static void tick(void *dev, uint64_t now) {
 
 ladybug jumps the clock forward to the soonest pending deadline when the CPU
 sleeps, so a firmware that `WFI`s waiting for a timer still makes progress.
-There is one pending deadline per device; the pending deadline is part of the
-device snapshot.
+`schedule` holds one pending deadline per device (a new call replaces it).
+
+A device with several channels (an RTC's compare registers, a TIMER's
+CC[n]) uses **keyed timers** instead (ABI 4): `schedule_keyed(host, key,
+deadline)` keeps one deadline per `key` (0 to `LB_MAX_TIMER_KEYS - 1`, i.e.
+16 channels), independent of each other and of `schedule`, and each fires
+through `tick_keyed(dev, key, now)`. Deadline 0 cancels that key. There is no
+need to recompute the minimum over channels yourself.
+
+All pending deadlines, plain and keyed, are part of the device snapshot.
 
 ## Snapshots and reset
 
@@ -138,13 +181,41 @@ after `memcpy`ing your state).
 `reset` returns the device to power-on state. (A warm/cold distinction is
 planned.)
 
+## Flash controllers (ABI 4)
+
+ROM is read-only to the guest: a store is a BusFault. To model flash
+programming (nRF NVMC, STM32 FLASH_CR), name the controller peripheral in the
+ROM region's `"writes"`:
+
+```json
+"memory": [ { "name": "flash", "kind": "rom", "base": 0, "size": "256K", "writes": "nvmc" },
+            { "name": "uicr",  "kind": "rom", "base": "0x10001000", "size": "0x1000", "writes": "nvmc" } ],
+"peripherals": [ { "name": "nvmc", "plugin": "nrf", "model": "nvmc", "base": "0x4001e000", "size": "0x1000" } ]
+```
+
+Every guest store to those regions then calls the controller's
+`rom_write(dev, addr, size, value)` with the absolute address. The store
+changes nothing by itself: the model decides (is write enable set?) and
+programs flash with `mem_write`, erases a page with `mem_fill(addr, 0xff,
+len)`, and returns 0 -- or nonzero for a bus error. Because UICR can be a ROM
+region, an ELF segment for it loads normally. Regions also take a `"fill"`
+byte (RAM defaults to 0x00, ROM to 0xff, erased flash).
+
 ## Versioning and resolution
 
 `abi_version` is a single number that only grows by appending struct fields.
 The host accepts any plugin from `LB_PLUGIN_ABI_MIN_COMPAT` up to
 `LB_PLUGIN_ABI_VERSION`, reading only the plugin's `struct_size` bytes, so a
-plugin built against an older header still loads. Always set `struct_size =
-sizeof(...)` on the structs you return.
+plugin built against an older header still loads and behaves identically
+(the test suite loads frozen ABI 2 and ABI 3 plugins to prove it). Always set
+`struct_size = sizeof(...)` on the structs you return.
+
+| ABI | Added |
+|---|---|
+| 1 | the core: `create`/`destroy`/`reset`/`read`/`write`; host `irq_set`, `console_write`, `log`, `fuzz_input`, `mem_read`/`mem_write`, `icount` |
+| 2 | `save`/`restore` |
+| 3 | `tick`, host `schedule`, `console_read` |
+| 4 | `read2`/`write2` (bus errors), `tick_keyed` + host `schedule_keyed`, `rom_write` + host `mem_fill` (flash controllers), `flags` (`LB_PERIPH_ALIGNED32`), host `dev_base`/`dev_size`/`instance_name` and `arg_u64`/`arg_str`/`arg_map` |
 
 A machine file's `"plugin"` field is resolved in this order:
 
@@ -171,5 +242,5 @@ whole machine, independent of any one device's MMIO region.
 
 For a register you only need to stub, the machine file can use
 `"plugin": "builtin"` with a model instead of a plugin — see
-[`docs/machine-file.md`](machine-file.md): `constant`, `set` and
-`passthrough`.
+[`docs/machine-file.md`](machine-file.md): `constant`, `set`,
+`passthrough` and `regfile` (per-register reset values and read-only words).

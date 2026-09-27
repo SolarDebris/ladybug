@@ -151,14 +151,17 @@ pub const Session = struct {
         }, &sdiag) catch |e| {
             const subject = sdiag.subjectText();
             switch (e) {
-                error.PluginLoadFailed => if (sdiag.plugin.plugin_abi != 0 and sdiag.plugin.plugin_abi != emu.plugin.ABI_VERSION) {
-                    diag.set("plugin {s}: built for plugin ABI {d}, ladybug speaks {d}", .{ subject, sdiag.plugin.plugin_abi, emu.plugin.ABI_VERSION });
+                error.PluginLoadFailed => if (sdiag.plugin.plugin_abi != 0 and
+                    (sdiag.plugin.plugin_abi < emu.plugin.ABI_MIN_COMPAT or sdiag.plugin.plugin_abi > emu.plugin.ABI_VERSION))
+                {
+                    diag.set("plugin {s}: built for plugin ABI {d}, ladybug accepts {d} to {d}", .{ subject, sdiag.plugin.plugin_abi, emu.plugin.ABI_MIN_COMPAT, emu.plugin.ABI_VERSION });
                 } else {
                     diag.set("plugin {s}: {s}", .{ subject, sdiag.plugin.text() });
                 },
                 error.PluginNotFound => diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so in {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, lib_dir }),
                 error.ModelNotFound => diag.set("no peripheral model {s}", .{subject}),
                 error.BadBuiltin => diag.set("built-in model '{s}' is misconfigured", .{subject}),
+                error.FlashControllerNotFound => diag.set("a rom region's \"writes\" names '{s}', which is not a plugin peripheral with a rom_write callback", .{subject}),
                 else => diag.set("{t} ({s})", .{ e, subject }),
             }
             return Error.SetupFailed;

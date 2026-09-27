@@ -36,6 +36,9 @@ pub const MemError = error{
     Straddle,
     /// A misaligned access that the op requires to be aligned.
     Unaligned,
+    /// A device refused the access (a reserved register, a store to flash
+    /// the controller does not accept): a bus error.
+    BusError,
 };
 
 pub const AccessKind = enum {

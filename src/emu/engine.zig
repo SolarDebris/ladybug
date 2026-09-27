@@ -134,6 +134,7 @@ fn faultName(e: AccessError) []const u8 {
         error.InputExhausted => "input-exhausted",
         error.Straddle => "straddles regions",
         error.Unaligned => "unaligned",
+        error.BusError => "bus error",
     };
 }
 

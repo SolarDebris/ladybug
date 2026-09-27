@@ -59,6 +59,19 @@ pub const Device = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque, offset: u64, size: u8) u64,
     write: *const fn (ctx: *anyopaque, offset: u64, size: u8, value: u64) void,
+    /// Error-returning variants. When set, the address space uses these
+    /// instead, so a device can signal a bus error (`AccessError.BusError`).
+    read_checked: ?*const fn (ctx: *anyopaque, offset: u64, size: u8) AccessError!u64 = null,
+    write_checked: ?*const fn (ctx: *anyopaque, offset: u64, size: u8, value: u64) AccessError!void = null,
+};
+
+/// Where guest stores to a ROM region go when a flash controller claims them
+/// (the machine file's `"writes"`). `addr` is the absolute guest address. The
+/// store changes nothing by itself; the controller programs flash through
+/// host-side writes, or returns an error for a bus fault.
+pub const RomWriter = struct {
+    ctx: *anyopaque,
+    write: *const fn (ctx: *anyopaque, addr: u64, size: u8, value: u64) AccessError!void,
 };
 
 /// Bytes the fuzzer controls. MMIO reads under the `fuzz` policy take their
@@ -113,6 +126,8 @@ pub const Region = struct {
     /// really is a bit-set.
     dirty: std.DynamicBitSetUnmanaged = .{},
     code: std.DynamicBitSetUnmanaged = .{},
+    /// ROM only: the flash controller guest stores are routed to, if any.
+    rom_writer: ?RomWriter = null,
 
     pub const Kind = union(enum) {
         /// Owned bytes, writable.
@@ -275,6 +290,22 @@ pub const AddressSpace = struct {
         return self.addBacked(name, base, size, 0xff, true);
     }
 
+    /// Map RAM or ROM filled with `fill` (the machine file's `"fill"`).
+    pub fn addMemory(self: *AddressSpace, name: []const u8, base: u64, size: u64, fill: u8, rom: bool) MapError!void {
+        return self.addBacked(name, base, size, fill, rom);
+    }
+
+    /// Route guest stores to the ROM region called `name` to `writer`.
+    pub fn setRomWriter(self: *AddressSpace, name: []const u8, writer: RomWriter) error{NoSuchRom}!void {
+        for (self.regions.items) |*r| {
+            if (r.kind == .rom and std.mem.eql(u8, r.name, name)) {
+                r.rom_writer = writer;
+                return;
+            }
+        }
+        return error.NoSuchRom;
+    }
+
     pub fn addMmio(self: *AddressSpace, name: []const u8, base: u64, size: u64, dev: Device) MapError!void {
         try self.checkRange(base, size);
         try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .mmio = dev } });
@@ -394,7 +425,11 @@ pub const AddressSpace = struct {
             .ram, .rom => |b| {
                 const bytes = b[@intCast(off)..][0..size];
                 if (kind == .write) {
-                    if (r.kind == .rom) return AccessError.ReadOnly;
+                    if (r.kind == .rom) {
+                        const w = r.rom_writer orelse return AccessError.ReadOnly;
+                        try w.write(w.ctx, a, size, value & sizeMask(size));
+                        return value;
+                    }
                     writeValue(bytes, value, endian);
                     self.noteWrite(r, a, size);
                     return value;
@@ -403,9 +438,12 @@ pub const AddressSpace = struct {
             },
             .mmio => |dev| {
                 if (kind == .write) {
-                    dev.write(dev.ctx, off, size, value & sizeMask(size));
+                    if (dev.write_checked) |f| {
+                        try f(dev.ctx, off, size, value & sizeMask(size));
+                    } else dev.write(dev.ctx, off, size, value & sizeMask(size));
                     return value;
                 }
+                if (dev.read_checked) |f| return (try f(dev.ctx, off, size)) & sizeMask(size);
                 return dev.read(dev.ctx, off, size) & sizeMask(size);
             },
             .alias, .bitband => unreachable,
@@ -531,11 +569,16 @@ pub const AddressSpace = struct {
     /// the size of the range. What a loader uses for `.bss`: a bad segment is
     /// rejected by the bounds check before a single byte is touched.
     pub fn zeroBytes(self: *AddressSpace, addr: u64, len: u64) HostError!void {
+        return self.fillBytes(addr, 0, len);
+    }
+
+    /// Set `[addr, addr+len)` to `value` in backing memory (a flash erase).
+    pub fn fillBytes(self: *AddressSpace, addr: u64, value: u8, len: u64) HostError!void {
         if (len == 0) return;
         const n = std.math.cast(usize, len) orelse return HostError.Straddle;
         const found = self.resolve(addr) orelse return HostError.Unmapped;
         const dst = try self.hostSlice(addr, n);
-        @memset(dst, 0);
+        @memset(dst, value);
         self.noteWrite(found[0], found[1], n);
     }
 

@@ -40,6 +40,12 @@ Each entry in `memory`:
 - `kind` is `ram` (zeroed, writable), `rom` (erased to 0xff, guest writes
   fault), or `alias` (another view of the region at `target`).
 - `base`, `size` and (for an alias) `target` are addresses.
+- `fill` (ram/rom, optional): the byte the region starts filled with. Default
+  0x00 for RAM, 0xff for ROM.
+- `writes` (rom only, optional): the name of a plugin peripheral acting as the
+  flash controller. Guest stores to the region are then passed to its
+  `rom_write` callback instead of faulting -- see
+  [plugins.md, Flash controllers](plugins.md#flash-controllers-abi-4).
 
 A flat `.bin` loads at the `flash` region's base; an ELF loads each segment at
 its physical address, which must land in a mapped region.

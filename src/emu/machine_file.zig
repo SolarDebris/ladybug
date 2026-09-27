@@ -48,6 +48,12 @@ pub const MemRegion = struct {
     size: u64,
     /// Aliases only: the address the alias views.
     target: u64 = 0,
+    /// RAM/ROM: the byte the region starts filled with (`"fill"`). Default
+    /// 0x00 for RAM, 0xff (erased flash) for ROM.
+    fill: ?u8 = null,
+    /// ROM only: the peripheral (by name) guest stores are routed to -- a
+    /// flash controller (`"writes"`). Without it, ROM stores are bus faults.
+    writes: ?[]const u8 = null,
 };
 
 pub const Peripheral = struct {
@@ -242,6 +248,20 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .size = try reqNumberAt(r, "size", "memory", i, diag),
         };
         if (regions[i].kind == .alias) regions[i].target = try reqNumberAt(r, "target", "memory", i, diag);
+        if (try optNumber(r, "fill", diag)) |f| {
+            if (f > 0xff or regions[i].kind == .alias) {
+                diag.set("memory[{d}].fill", .{i});
+                return Error.BadValue;
+            }
+            regions[i].fill = @intCast(f);
+        }
+        if (try optString(r, "writes", diag)) |w| {
+            if (regions[i].kind != .rom) {
+                diag.set("memory[{d}].writes (only a rom region has a flash controller)", .{i});
+                return Error.BadValue;
+            }
+            regions[i].writes = w;
+        }
     }
     m.memory = regions;
 

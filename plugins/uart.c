@@ -8,7 +8,14 @@
  * the fuzz input stream is the other end of the wire.
  *
  * Machine file args (all optional):
- *   { "rx": "none" | "fuzz" }
+ *   { "rx": "none" | "fuzz" | "console", "verbose": true }
+ *
+ * This is also the reference for the ABI 4 create-time services: on a host
+ * that has them it reads its args through `arg_str`/`arg_u64` (no JSON parsing
+ * in the plugin) and learns its own base address, size and instance name
+ * (used in the `verbose` log line). On an older host it falls back to a
+ * substring match on args_json. The `struct_size` guard is how any plugin
+ * uses a field added after the ABI it must still run on.
  *
  * Interrupt line 0 is the PL011's combined interrupt: raised while any
  * enabled (IMSC) raw interrupt (RIS) is pending. Transmit is instant, so the
@@ -17,6 +24,7 @@
  *
  * Built by `zig build` into zig-out/lib/liblb_uart.so.
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,8 +72,14 @@ typedef struct uart {
     const lb_host_api *host;
     int rx_fuzz;
     int rx_console;
+    uint64_t base;      /* where the machine file mapped us (ABI 4), for logs */
+    char name[32];      /* our machine-file instance name (ABI 4) */
     uart_regs r;
 } uart;
+
+/* Does the host provide the ABI 4 create-time services? */
+#define HOST_HAS(h, field) \
+    ((h)->struct_size >= offsetof(lb_host_api, field) + sizeof((h)->field))
 
 static void update_irq(uart *u) {
     u->host->irq_set(u->host->host, 0, (u->r.ris & u->r.imsc) != 0);
@@ -91,8 +105,24 @@ static void *uart_create(const lb_host_api *host, const char *args_json) {
     uart *u = calloc(1, sizeof *u);
     if (!u) return NULL;
     u->host = host;
-    u->rx_fuzz = has_value(args_json, "rx", "fuzz");
-    u->rx_console = has_value(args_json, "rx", "console");
+    if (HOST_HAS(host, arg_str)) {
+        /* ABI 4: the host has parsed the args already. */
+        char rx[16] = "none";
+        host->arg_str(host->host, "rx", rx, sizeof rx);
+        u->rx_fuzz = strcmp(rx, "fuzz") == 0;
+        u->rx_console = strcmp(rx, "console") == 0;
+        u->base = host->dev_base;
+        snprintf(u->name, sizeof u->name, "%s", host->instance_name);
+        if (host->arg_u64(host->host, "verbose", 0)) {
+            char line[96];
+            snprintf(line, sizeof line, "pl011 '%s' at 0x%08llx, %llu bytes, rx=%s", u->name,
+                     (unsigned long long)host->dev_base, (unsigned long long)host->dev_size, rx);
+            host->log(host->host, line);
+        }
+    } else {
+        u->rx_fuzz = has_value(args_json, "rx", "fuzz");
+        u->rx_console = has_value(args_json, "rx", "console");
+    }
     uart_reset(u);
     return u;
 }

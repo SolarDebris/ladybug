@@ -28,7 +28,8 @@
  *     points to (names, the peripherals array, hooks), must stay valid until
  *     the plugin is unloaded; a static const struct is the usual answer.
  *   - `args_json` is valid only for the duration of `create`. Copy what you
- *     need.
+ *     need -- or, from ABI 4, read args at any time through the host's
+ *     `arg_*` helpers, which keep their own parsed copy until `destroy`.
  *   - The `lb_host_api` passed to `create` is valid until `destroy` returns.
  *
  * Values cross the ABI as the logical value of the access: a 4-byte read of a
@@ -48,7 +49,7 @@ extern "C" {
  * structs below, so a host accepts any plugin from LB_PLUGIN_ABI_MIN_COMPAT up
  * to its own version: it reads only the plugin's struct_size bytes and treats
  * later fields as absent. A future incompatible change bumps both. */
-#define LB_PLUGIN_ABI_VERSION 3u
+#define LB_PLUGIN_ABI_VERSION 4u
 #define LB_PLUGIN_ABI_MIN_COMPAT 1u
 
 /* Mark the init function visible even under -fvisibility=hidden, which
@@ -113,7 +114,51 @@ typedef struct lb_host_api {
      * fuzz_input, does not end the run. For a UART whose rx is "console".
      * Added in ABI 3; guard with struct_size before calling. */
     int (*console_read)(void *host, uint8_t *out);
+
+    /* ---- Added in ABI 4; guard with struct_size before use. ---- */
+
+    /* Where this instance is mapped, and its machine-file name (for log
+     * lines). `instance_name` is valid until `destroy`. */
+    uint64_t dev_base;
+    uint64_t dev_size;
+    const char *instance_name;
+
+    /* Machine-file "args", pre-parsed. Numbers may be JSON integers or
+     * strings such as "0x40", "64K", "1M"; booleans read as 1/0.
+     *
+     * arg_u64: the value of `key`, or `dflt` if absent or not a number.
+     * arg_str: copy the string value of `key` into buf (NUL-terminated,
+     *   truncated to cap-1) and return its full length, or -1 if absent or
+     *   not a string. cap may be 0 to ask the length.
+     * arg_map: for an object value { "k": v, ... } call fn(ctx, k, v) for
+     *   each entry whose key and value are numbers; for an array value call
+     *   fn(ctx, index, v) per numeric element. Returns the number of calls,
+     *   0 if the key is absent, -1 if present but malformed. */
+    uint64_t (*arg_u64)(void *host, const char *key, uint64_t dflt);
+    int64_t (*arg_str)(void *host, const char *key, char *buf, size_t cap);
+    int (*arg_map)(void *host, const char *key,
+                   void (*fn)(void *ctx, uint64_t key, uint64_t value), void *ctx);
+
+    /* Keyed timers: like `schedule`, but a device may keep up to
+     * LB_MAX_TIMER_KEYS independent deadlines, one per `key` (a channel
+     * number). Each fires through the peripheral's `tick_keyed(dev, key,
+     * now)`. Pass deadline 0 to cancel one key. Independent of `schedule`. */
+    void (*schedule_keyed)(void *host, uint32_t key, uint64_t deadline);
+
+    /* Fill guest RAM/ROM with one byte value (a flash page erase to 0xff).
+     * No hooks fire. Returns 0, or nonzero if any byte is not memory. */
+    int (*mem_fill)(void *host, uint64_t addr, uint8_t value, size_t len);
 } lb_host_api;
+
+#define LB_MAX_TIMER_KEYS 16u
+
+/* lb_peripheral.flags */
+/* Deliver only naturally aligned 4-byte accesses to read/write: the host
+ * splits and merges everything else. A narrower or straddling write becomes a
+ * read-modify-write of the containing word(s), so a model that only decodes
+ * whole registers is correct without any merge code. Do not use for a device
+ * with read side effects that sub-word writes must not trigger. */
+#define LB_PERIPH_ALIGNED32 (1u << 0)
 
 /* One peripheral model. A plugin may provide several. */
 typedef struct lb_peripheral {
@@ -148,6 +193,30 @@ typedef struct lb_peripheral {
      * that triggered it, which is at or past the requested deadline. May be
      * NULL for a device with no timers. */
     void (*tick)(void *dev, uint64_t now);
+
+    /* ---- Added in ABI 4. Absent (or NULL) means the ABI 3 behaviour. ---- */
+
+    /* Error-returning accesses. When set they are used instead of read/write:
+     * return 0 on success, nonzero to signal a bus error (a reserved or
+     * unimplemented register), which the guest sees as a precise bus fault.
+     * read/write must still be provided for older hosts. */
+    int (*read2)(void *dev, uint64_t offset, uint32_t size, uint64_t *out);
+    int (*write2)(void *dev, uint64_t offset, uint32_t size, uint64_t value);
+
+    /* The keyed-timer callback (see host `schedule_keyed`). */
+    void (*tick_keyed)(void *dev, uint32_t key, uint64_t now);
+
+    /* A guest store to a ROM region whose machine-file entry names this
+     * device in "writes" -- how a flash controller (nRF NVMC, STM32 FLASH)
+     * models programming. `addr` is the absolute guest address. The store
+     * does nothing by itself: the model decides (is programming enabled?)
+     * and changes flash with host `mem_write` / `mem_fill`. Return 0 to
+     * accept, nonzero for a bus error. NULL: stores are bus errors, as for
+     * any ROM. */
+    int (*rom_write)(void *dev, uint64_t addr, uint32_t size, uint64_t value);
+
+    /* LB_PERIPH_* bits. */
+    uint32_t flags;
 } lb_peripheral;
 
 /* Optional instrumentation a plugin may attach to the whole machine. */

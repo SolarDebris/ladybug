@@ -44,6 +44,9 @@ pub const Error = error{
     ModelNotFound,
     /// A region or peripheral overlaps another, or has a bad range.
     BadMemoryMap,
+    /// A ROM region's "writes" names no plugin peripheral, or one without a
+    /// `rom_write` callback.
+    FlashControllerNotFound,
 } || Instance.CreateError || Allocator.Error;
 
 pub const Diagnostic = struct {
@@ -123,8 +126,8 @@ pub const System = struct {
         for (desc.memory) |r| {
             diag.set(r.name);
             const mapped = switch (r.kind) {
-                .ram => self.space.addRam(r.name, r.base, r.size),
-                .rom => self.space.addRom(r.name, r.base, r.size),
+                .ram => self.space.addMemory(r.name, r.base, r.size, r.fill orelse 0x00, false),
+                .rom => self.space.addMemory(r.name, r.base, r.size, r.fill orelse 0xff, true),
                 .alias => self.space.addAlias(r.name, r.base, r.size, r.target),
             };
             mapped catch |e| return mapError(e);
@@ -175,11 +178,25 @@ pub const System = struct {
                 .space = &self.space,
                 .clock = &self.clock.src,
                 .instance_name = p.name,
+                .base = p.base,
+                .size = p.size,
             }, p.args_json);
             errdefer inst.destroy(gpa);
             diag.set(p.name);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
             self.peripherals.appendAssumeCapacity(.{ .name = p.name, .base = p.base, .instance = inst });
+        }
+
+        // Flash controllers: route guest stores to each ROM region that names
+        // one in "writes" to that peripheral's `rom_write`.
+        for (desc.memory) |r| {
+            const ctl = r.writes orelse continue;
+            diag.set(ctl);
+            const inst = for (self.peripherals.items) |p| {
+                if (std.mem.eql(u8, p.name, ctl)) break p.instance;
+            } else return Error.FlashControllerNotFound;
+            const writer = inst.romWriter() orelse return Error.FlashControllerNotFound;
+            self.space.setRomWriter(r.name, writer) catch return Error.BadMemoryMap;
         }
         diag.subject_len = 0;
         return self;
@@ -265,12 +282,12 @@ pub const System = struct {
             for (blobs[0..done]) |b| if (b) |x| gpa.free(x);
             gpa.free(blobs);
         }
-        const deadlines = try gpa.alloc(?u64, n);
+        const deadlines = try gpa.alloc(plugin_mod.Timers, n);
         errdefer gpa.free(deadlines);
         for (self.peripherals.items, 0..) |p, i| {
             blobs[i] = try p.instance.save(gpa);
             done = i + 1;
-            deadlines[i] = p.instance.deadline;
+            deadlines[i] = p.instance.timers;
         }
         // Built-in MMIO models carry state too (a `set` cursor, passthrough
         // bytes), so include them or a fuzzer's restore is nondeterministic.
@@ -291,7 +308,7 @@ pub const System = struct {
     pub fn restoreDevices(self: *System, state: *const DeviceState) Instance.RestoreError!void {
         for (self.peripherals.items, state.blobs, state.deadlines) |p, b, d| {
             try p.instance.restore(b);
-            p.instance.deadline = d;
+            p.instance.timers = d;
         }
         for (self.natives.items, state.natives) |m, b| m.restore(b);
         self.irq_high.clearRetainingCapacity();
@@ -301,18 +318,14 @@ pub const System = struct {
     /// Tick every peripheral whose timer deadline has arrived (<= now). Called
     /// by the engine before each block.
     pub fn serviceTimers(self: *System, now: u64) void {
-        for (self.peripherals.items) |p| {
-            if (p.instance.deadline) |d| {
-                if (d <= now) p.instance.tick(now);
-            }
-        }
+        for (self.peripherals.items) |p| p.instance.service(now);
     }
 
     /// The soonest pending timer deadline across all peripherals, or null.
     pub fn nextDeadline(self: *System) ?u64 {
         var soonest: ?u64 = null;
         for (self.peripherals.items) |p| {
-            if (p.instance.deadline) |d| {
+            if (p.instance.nextDeadline()) |d| {
                 if (soonest == null or d < soonest.?) soonest = d;
             }
         }
@@ -324,12 +337,16 @@ pub const System = struct {
     /// true if anything was ticked.
     pub fn wakeSoonestTimer(self: *System) bool {
         var soonest: ?*Instance = null;
+        var when: u64 = 0;
         for (self.peripherals.items) |p| {
-            const d = p.instance.deadline orelse continue;
-            if (soonest == null or d < soonest.?.deadline.?) soonest = p.instance;
+            const d = p.instance.nextDeadline() orelse continue;
+            if (soonest == null or d < when) {
+                soonest = p.instance;
+                when = d;
+            }
         }
         const inst = soonest orelse return false;
-        inst.tick(inst.deadline.?);
+        inst.service(when);
         return true;
     }
 
@@ -392,7 +409,8 @@ pub const System = struct {
                     if (std.mem.eql(u8, p.name(), ref)) return p.*;
                 } else |e| switch (e) {
                     error.PluginLoadFailed => if (diag.plugin.plugin_abi != 0 and
-                        diag.plugin.plugin_abi != plugin_mod.ABI_VERSION) return e,
+                        (diag.plugin.plugin_abi < plugin_mod.ABI_MIN_COMPAT or
+                            diag.plugin.plugin_abi > plugin_mod.ABI_VERSION)) return e,
                     else => return e,
                 }
             }
@@ -406,7 +424,7 @@ pub const System = struct {
 pub const DeviceState = struct {
     gpa: Allocator,
     blobs: []?[]u8,
-    deadlines: []?u64,
+    deadlines: []plugin_mod.Timers,
     natives: [][]u8,
     irq_high: []IrqHigh,
 
@@ -563,7 +581,7 @@ test "a timer plugin schedules, ticks, raises its IRQ, and snapshots its deadlin
     // The deadline is part of the snapshot.
     var saved = try sys.saveDevices(testing.allocator);
     defer saved.deinit();
-    sys.peripherals.items[0].instance.deadline = null;
+    sys.peripherals.items[0].instance.timers = .{};
     try sys.restoreDevices(&saved);
     try testing.expectEqual(200, sys.nextDeadline().?);
 
@@ -642,4 +660,54 @@ test "two sources on one IRQ are wired-OR" {
     System.wiredOr(sys, b, 5, false);
     try testing.expect(!Down.level);
     try testing.expectEqual(2, Down.edges);
+}
+
+test "a flash controller programs and erases ROM through rom_write and mem_fill" {
+    const path: []const u8 = build_options.abi4_plugin;
+    if (path.len == 0) return error.SkipZigTest;
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m",
+        \\  "memory": [ { "name": "flash", "kind": "rom", "base": 0, "size": "8K", "writes": "nvmc" },
+        \\              { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K", "fill": "0xa5" } ],
+        \\  "peripherals": [ { "name": "nvmc", "plugin": "abi4", "model": "flashctl", "base": "0x4001e000", "size": "0x100" } ] }
+    , &mdiag);
+    defer desc.deinit();
+    var diag = Diagnostic{};
+    const sys = try System.create(testing.allocator, &desc, .{ .plugin_paths = &.{path} }, &diag);
+    defer sys.destroy();
+
+    // "fill": RAM starts at the requested byte; ROM defaults to erased 0xff.
+    try testing.expectEqual(0xa5a5a5a5, try sys.space.load(0x2000_0000, 4, .little));
+    try testing.expectEqual(0xffffffff, try sys.space.load(0x400, 4, .little));
+    // Write-disabled: a store to flash is a bus error, and changes nothing.
+    try testing.expectError(error.BusError, sys.space.store(0x400, 4, .little, 0x12345678));
+    try testing.expectEqual(0xffffffff, try sys.space.load(0x400, 4, .little));
+    // Write-enabled: the controller programs it (NOR: 1 -> 0 only).
+    try sys.space.store(0x4001_e000, 4, .little, 1);
+    try sys.space.store(0x400, 4, .little, 0x12345678);
+    try testing.expectEqual(0x12345678, try sys.space.load(0x400, 4, .little));
+    try sys.space.store(0x400, 4, .little, 0xffff0000);
+    try testing.expectEqual(0x12340000, try sys.space.load(0x400, 4, .little));
+    // Erase the page through the controller.
+    try sys.space.store(0x4001_e000, 4, .little, 2);
+    try sys.space.store(0x4001_e004, 4, .little, 0x410);
+    try testing.expectEqual(0xffffffff, try sys.space.load(0x400, 4, .little));
+}
+
+test "a rom region naming a missing flash controller is refused" {
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [ { "name": "flash", "kind": "rom", "base": 0, "size": "4K", "writes": "nope" } ] }
+    , &mdiag);
+    defer desc.deinit();
+    var diag = Diagnostic{};
+    try testing.expectError(Error.FlashControllerNotFound, System.create(testing.allocator, &desc, .{}, &diag));
+    // "writes" on RAM, and a fill over 0xff, are schema errors.
+    try testing.expectError(machine_file.Error.BadValue, machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [ { "name": "r", "kind": "ram", "base": 0, "size": "4K", "writes": "x" } ] }
+    , &mdiag));
+    try testing.expectError(machine_file.Error.BadValue, machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [ { "name": "r", "kind": "ram", "base": 0, "size": "4K", "fill": 256 } ] }
+    , &mdiag));
 }
