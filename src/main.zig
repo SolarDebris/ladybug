@@ -28,7 +28,8 @@ const usage =
     \\
     \\emu options:
     \\  -M, --machine FILE     the machine description (required)
-    \\      --plugin FILE      load a peripheral plugin; may be repeated
+    \\      --plugin FILE      load a peripheral plugin (.lua script or .so);
+    \\                         may be repeated
     \\  -t, --trace            one line per instruction, on stderr
     \\      --max-insns N      stop after N instructions
     \\      --input FILE       bytes for the fuzz input stream
@@ -89,7 +90,8 @@ const usage =
     \\A flat image is loaded at 0x7c00 in real mode, 1 MiB otherwise; an ELF
     \\image goes to the physical addresses in its program headers.
     \\
-    \\emu exit status: 0 clean stop, 1 guest fault, 2 usage, 3 setup error.
+    \\emu exit status: 0 clean stop, 1 guest fault, 2 usage, 3 setup error
+    \\(or a peripheral script error: stop: plugin-error).
     \\
     \\The guest's own output goes to stdout, everything else to stderr, so
     \\`ladybug run ... > guest.log` keeps them apart.

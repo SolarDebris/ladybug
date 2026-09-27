@@ -127,7 +127,8 @@ const fuzz_usage =
     \\
     \\options:
     \\  -M, --machine FILE     the machine description (required)
-    \\      --plugin FILE      load a peripheral plugin; may be repeated
+    \\      --plugin FILE      load a peripheral plugin (.lua script or .so);
+    \\                         may be repeated
     \\      --start SPEC        snapshot at entry|pc=ADDR|mmio=NAME [default: entry]
     \\      --max-insns N       instructions per input before a hang [default: 1000000]
     \\      --iters N          standalone: stop after N execs (0 = forever)

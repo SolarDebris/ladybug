@@ -1,18 +1,288 @@
 # Writing a ladybug peripheral plugin
 
-A plugin is a shared object (`.so`) that models one or more peripherals.
-ladybug loads it at run time with `dlopen`, so you can model a device without
-recompiling ladybug — the thing QEMU cannot do. The contract is the C header
-[`include/ladybug_plugin.h`](../include/ladybug_plugin.h); this document
-explains how to use it.
+A plugin models one or more peripherals that a machine file maps into the
+address space. ladybug loads plugins at run time, so you can model a device
+without recompiling ladybug -- the thing QEMU cannot do.
 
-A worked example is [`plugins/uart.c`](../plugins/uart.c) (a PL011 UART) and
-[`plugins/timer.c`](../plugins/timer.c) (a periodic timer). Build them, and
-your own, with `zig build` (Zig compiles C), or with any C compiler:
+There are two kinds, with the same behaviour as far as the machine is
+concerned:
+
+- **Lua scripts** (`uart.lua`): the default, and what this document covers
+  first. No compiler, no build, no ABI to get wrong; ladybug has Lua 5.4
+  built in (`deps/lua`, statically linked).
+- **Native plugins** (`liblb_uart.so`), C against
+  [`include/ladybug_plugin.h`](../include/ladybug_plugin.h): for a model that
+  must be fast or wraps existing C code. See [Native plugins](#native-plugins-c-abi).
+
+Both go through the same host layer (`src/emu/device.zig`): interrupt wiring,
+timers, reset kinds, aligned delivery, bus errors, flash-controller routing
+and snapshots behave identically whichever you write.
+
+## A complete example
+
+[`plugins/uart.lua`](../plugins/uart.lua) is a PL011 UART; the core of it:
+
+```lua
+-- uart.lua
+local DR, FR, IMSC, RIS, ICR = 0x000, 0x018, 0x038, 0x03c, 0x044
+local INT_TX = 1 << 5
+
+local pl011 = {}
+
+-- Make an instance. `args` is the machine file's "args" as a Lua table.
+-- The table returned is this instance's `self`: all of its state.
+function pl011.create(dev, args)
+  return { imsc = 0, ris = INT_TX, rx = args.rx or "none" }
+end
+
+function pl011.read(self, dev, offset, size)
+  if offset == FR then return 0x90 end          -- TX empty, RX empty
+  if offset == DR and self.rx == "console" then
+    return dev:console_read() or 0
+  end
+  if offset == RIS then return self.ris end
+  return 0
+end
+
+function pl011.write(self, dev, offset, size, value)
+  if offset == DR then
+    dev:console_write(string.char(value & 0xff))
+  elseif offset == IMSC then
+    self.imsc = value & 0x7ff
+    dev:irq(0, (self.ris & self.imsc) ~= 0)
+  end
+end
+
+function pl011.reset(self, dev, kind)     -- kind: "cold" or "warm"
+  self.imsc, self.ris = 0, INT_TX
+end
+
+return { name = "uart", models = { pl011 = pl011 } }
+```
+
+and the machine file that uses it:
+
+```json
+"peripherals": [
+  { "name": "uart0", "plugin": "uart.lua", "model": "pl011",
+    "base": "0x4000c000", "size": "0x1000", "irq": 5,
+    "args": { "rx": "console" } }
+]
+```
+
+[`plugins/timer.lua`](../plugins/timer.lua) is a periodic timer using
+`dev:schedule` and `tick`.
+
+## Finding the script
+
+`"plugin"` in a machine file is resolved in this order:
+
+1. A plugin already loaded (by `--plugin`, or by an earlier peripheral) whose
+   returned `name` -- or, for a script, whose file name -- matches.
+2. A name ending in `.lua`: that path relative to the machine file, then the
+   same name in each plugin search directory (next to the ladybug binary:
+   `zig-out/lib`, where `zig build` installs `uart.lua` and `timer.lua`;
+   then the binary's directory; then the machine file's).
+3. A path (contains `/` or ends in `.so`): a native plugin.
+4. A bare name: `liblb_<name>.so` and `lib<name>.so` (native), then
+   `<name>.lua`, in the search directories.
+
+`ladybug emu --plugin path/to/model.lua` loads a script up front, like a
+native `--plugin`.
+
+## The script
+
+A script runs once, when it is loaded, and returns its plugin table:
+
+```lua
+return { name = "uart", models = { pl011 = pl011, ... } }
+```
+
+`name` is how machine files and `--plugin` refer to it; `models` maps each
+model name (the machine file's `"model"`) to a table of functions. Each
+instance of a model is a table, `self`, that `create` returns.
+
+| Function | When | Returns |
+|---|---|---|
+| `create(dev, args)` | once per instance, at setup | the new `self` table (required to be a table). Optional: without it `self` starts as `{}`. |
+| `read(self, dev, offset, size)` | every guest read of the region | the value (an integer; `nil` reads as 0). **Required.** |
+| `write(self, dev, offset, size, value)` | every guest write | nothing. **Required.** |
+| `reset(self, dev, kind)` | power-on (`"cold"`) and a guest system reset, SYSRESETREQ (`"warm"`) | nothing. Optional: without it, `create` runs again and its result replaces `self`. |
+| `tick(self, dev, key, now)` | a timer scheduled with `dev:schedule(key, ...)` fell due; `now` is the clock | nothing |
+| `rom_write(self, dev, addr, size, value)` | a guest store to a ROM region this device controls (flash controller, below) | nothing |
+| `save(self)` / `restore(self, str)` | snapshots, only if `self` holds something that cannot be copied (below) | a string / nothing |
+
+Model fields: `aligned32 = true` asks for aligned delivery (below).
+
+`offset` is relative to the region base; `size` is 1, 2, 4 or 8 bytes; values
+are the logical value of the access, whatever the guest's byte order. Lua 5.4
+integers are 64-bit and its bitwise operators (`& | ~ << >>`, and `~` as
+unary not) are all a register model needs. Mask what you store:
+`value & 0xffffffff` for a 32-bit register.
+
+### `dev`: the host
+
+`dev` is the same object in every call for an instance.
+
+| | |
+|---|---|
+| `dev.base`, `dev.size`, `dev.name` | where the instance is mapped, and its machine-file name |
+| `dev:irq(line, level)` | drive one of the device's interrupt lines. `line` is the device's own numbering (0, 1, ...); the machine file maps it (`"irq": 5`, `"irqs": [5, 6]`). `level` is `true`/`false` (or a number, nonzero = high). Level-sensitive: keep it high while the condition holds. Two devices on one machine interrupt are wired-OR. |
+| `dev:console_write(str)` | guest output for a human: ladybug's stdout |
+| `dev:console_read()` | one byte of console input (`--console-in`), or `nil` when there is none -- which does not end the run |
+| `dev:log(str)` | a diagnostic line on stderr, prefixed with the instance name |
+| `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
+| `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
+| `dev:cancel(key)` | drop a pending deadline |
+| `dev:mem_read(addr, len)` | DMA: `len` bytes of guest RAM/ROM as a string, or `nil` if the range is not memory. `string.unpack` decodes it. |
+| `dev:mem_write(addr, str)` | DMA write (RAM and ROM); `true` on success |
+| `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value (a flash erase); `true` on success |
+| `dev:fuzz_input(n)` | the next `n` (1-8) bytes of the fuzz input as a little-endian integer, or `nil` once it is exhausted -- which ends the run |
+
+## Timers
+
+```lua
+function tmr.write(self, dev, offset, size, value)
+  if offset == CTRL and value & 1 == 1 then
+    dev:schedule(0, dev:icount() + self.period)
+  end
+end
+
+function tmr.tick(self, dev, key, now)
+  dev:irq(0, true)
+  dev:schedule(0, now + self.period)   -- re-arm
+end
+```
+
+Up to 16 independent channels (keys 0-15) per instance: an RTC's compare
+registers or a TIMER's CC[n] each get a key, with no need to track the
+minimum yourself. Pending deadlines are part of the snapshot.
+
+## Bus errors, aligned delivery, flash controllers
+
+- **Bus errors.** `error("bus")` from `read`, `write` or `rom_write` is a
+  bus error: the guest takes a precise BusFault (CFSR.PRECISERR, BFAR = the
+  address), exactly as for an unmapped address. Use it for reserved
+  registers. Any *other* error is a script bug (below).
+- **Aligned delivery.** With `aligned32 = true` in the model table, `read` and
+  `write` only ever see naturally aligned 4-byte accesses: a narrower or
+  unaligned read reads the containing word(s) and picks out the bytes; a
+  narrower or straddling write becomes a read-modify-write of each containing
+  word. Do not use it where a read has side effects a byte write must not
+  trigger (a FIFO data register).
+- **Flash controllers.** Name the controller in a ROM region's `"writes"`:
+  ```json
+  "memory": [ { "name": "flash", "kind": "rom", "base": 0, "size": "256K", "writes": "nvmc" } ],
+  "peripherals": [ { "name": "nvmc", "plugin": "nrf.lua", "model": "nvmc", "base": "0x4001e000", "size": "0x1000" } ]
+  ```
+  Every guest store to the region calls `rom_write(self, dev, addr, size,
+  value)` (absolute address). The store changes nothing by itself: program
+  flash with `dev:mem_write`, erase with `dev:mem_fill(addr, 0xff, len)`, or
+  `error("bus")` if writing is not enabled. Regions also take a `"fill"`
+  byte (RAM defaults to 0x00, ROM to 0xff).
+
+## Snapshots
+
+ladybug snapshots a machine to fuzz it (restore before every input) and must
+put every device back *exactly*. For a script this is automatic: the host
+deep-copies each instance's `self` -- integers, floats, strings, booleans and
+nested tables, including tables shared between two places and cycles -- and
+restores it in place (the `self` table keeps its identity; everything under it
+is rebuilt). Integers stay integers and floats floats. The per-instance
+`math.random` state and the pending timers are saved too. Restoring the same
+snapshot always gives the same state: run input X, then Y, then X again, and X
+behaves the same both times.
+
+Keep only those types in `self`. A function, a coroutine, userdata or a table
+with a metatable in `self` cannot be copied: saving then fails with an error
+naming the field (`cannot snapshot self.callbacks[2]: a function ...`). Such a
+model provides `save(self)` returning a string and `restore(self, str)`, which
+then replace the automatic copy. State outside `self` (a local or global in
+the script) is *not* snapshotted -- keep per-instance state in `self`.
+
+## The sandbox
+
+One Lua state per script file; every instance of every model in it is a table
+inside that state. Globals are shared between the instances of one script
+(and not between scripts); per-instance state belongs in `self`.
+
+Available: the base library (without `load`, `dofile`, `loadfile`; and
+`collectgarbage` only as `collectgarbage("count")`), `string`, `table`,
+`math`, `utf8`, and `require`. Not available: `io`, `os`, `debug`, `package`,
+`coroutine`, or loading precompiled bytecode. `require("name")` loads
+`name.lua` from the script's own directory (a plain name: letters, digits,
+underscore), once, and caches it. `print` writes to stderr, prefixed with the
+instance (or script) name.
+
+Determinism, which fuzzing and replay depend on:
+
+- `math.random` / `math.randomseed` are a per-instance generator, seeded from
+  the instance name and saved with the snapshot. Code at load time uses a
+  per-script generator.
+- The string-hash seed is fixed, so `pairs` over string and number keys visits
+  them in the same order on every run. (Tables and other objects used as keys
+  hash by address; avoid depending on their `pairs` order.)
+- There is no clock, file or OS access to leak nondeterminism in.
+
+A callback that runs away -- an infinite loop -- is stopped after about 20
+million Lua VM instructions and reported as a script error.
+
+## Errors
+
+- **Load or create errors** (a syntax error, an error while the script runs,
+  a missing `name`/`models`, a model without `read`/`write`, `create` raising
+  or not returning a table) are setup errors: `ladybug` prints the message and
+  exits with status 3, like a missing file.
+- **An error in a callback** stops the run:
+
+  ```
+  [bad_uart.lua] bad_uart.lua:6: DR write rejected
+  stack traceback:
+  	[C]: in function 'error'
+  	bad_uart.lua:6: in function <bad_uart.lua:5>
+  stop: plugin-error baduart: pl011.write: bad_uart.lua:6: DR write rejected
+  ```
+
+  The traceback goes to stderr; the exit status is 3 (ladybug's side failed,
+  not the guest). `ladybug fuzz` stops the campaign the same way instead of
+  recording a false crash. So does a `read` returning something that is not an
+  integer.
+- `error("bus")` is not an error: it is a bus error for the guest (above).
+
+## Performance
+
+A Lua register access costs about 115 ns more than a native one (measured:
+a tight `ldr` loop on the PL011 flag register, ReleaseFast, 2 million reads:
+native 11 ns per access over a RAM load, Lua 125 ns). End to end, the
+tester's Cortex-M test programs on the LM3S6965 machine (UART-polling
+firmware) take 6.7% longer with `uart.lua` than with `liblb_uart.so`, and
+print identical output. The host caches each model's functions in the
+registry, so an access is a registry lookup, a `pcall` and the function's own
+work. A device polled millions of times a second is where a native plugin
+pays off.
+
+## Built-in models (no plugin)
+
+For a register you only need to stub, the machine file can use
+`"plugin": "builtin"` with a model instead of a plugin — see
+[`docs/machine-file.md`](machine-file.md): `constant`, `set`,
+`passthrough` and `regfile` (per-register reset values and read-only words).
+
+# Native plugins (C ABI)
+
+A native plugin is a shared object (`.so`) built against the C header
+[`include/ladybug_plugin.h`](../include/ladybug_plugin.h), loaded with
+`dlopen`. The examples are [`plugins/uart.c`](../plugins/uart.c) and
+[`plugins/timer.c`](../plugins/timer.c) -- the same models as the Lua ones --
+built by `zig build` (Zig compiles C) into `zig-out/lib/liblb_*.so`, or with
+any C compiler:
 
 ```
 cc -shared -fPIC -I include -o liblb_myuart.so myuart.c
 ```
+
+A machine file names a native plugin like a script (`"plugin": "uart"` finds
+`liblb_uart.so`; see [Finding the script](#finding-the-script)).
 
 ## The one entry point
 
@@ -244,10 +514,3 @@ Besides peripherals, a plugin may return an `lb_hooks` (in `lb_plugin.hooks`)
 with an `on_block(ctx, pc)` callback that ladybug calls on entry to every
 translated block -- for coverage, tracing or a custom analysis across the
 whole machine, independent of any one device's MMIO region.
-
-## Built-in models (no plugin)
-
-For a register you only need to stub, the machine file can use
-`"plugin": "builtin"` with a model instead of a plugin — see
-[`docs/machine-file.md`](machine-file.md): `constant`, `set`,
-`passthrough` and `regfile` (per-register reset values and read-only words).

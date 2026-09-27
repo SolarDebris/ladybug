@@ -70,8 +70,8 @@ and the dump above. Nothing produces IR except by hand yet.
 **Where it is going**: ladybug is becoming an emulator for reverse engineering
 embedded-device firmware -- ARM Cortex-M first, then ARM A32, MIPS and RISC-V,
 none of which KVM can run on an x86 host. The IR interpreter becomes the main
-engine, machines are described in JSON, and peripherals are C-ABI plugins
-loaded at runtime, with coverage, MMIO input injection and cheap snapshots built
+engine, machines are described in JSON, and peripherals are plugins -- Lua
+scripts or C-ABI shared objects -- loaded at runtime, with coverage, MMIO input injection and cheap snapshots built
 in for fuzzing. KVM stays as the fast path for x86 guests. See §4 of
 [`PLAN.md`](PLAN.md) for the milestones.
 
@@ -101,7 +101,7 @@ stop: halt at pc=0x00000140
 ```
 
 ```
-ladybug emu --machine M.json [--plugin P.so]... [--trace] [--max-insns N] [--input FILE] FIRMWARE
+ladybug emu --machine M.json [--plugin P.lua|P.so]... [--trace] [--max-insns N] [--input FILE] FIRMWARE
 ```
 
 - An ELF loads at its physical addresses; a flat `.bin` at the machine's
@@ -115,13 +115,14 @@ ladybug emu --machine M.json [--plugin P.so]... [--trace] [--max-insns N] [--inp
   to wake it), `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
   `mem-fault`, `invalid-state`, `lockup`, `fault-loop` (a fault handler
   spinning with nothing to preempt it), `reset-loop` (the guest reset itself
-  too many times), `input-exhausted`, and `lifter-error`. The faults among
+  too many times), `input-exhausted`, `lifter-error`, and `plugin-error` (a
+  peripheral script raised an error; its traceback is on stderr). The faults among
   these count as a crash (exit 1). A SYSRESETREQ warm-resets the machine by
   default (RAM kept); `--stop-on-reset` stops instead (`reset-request`).
 - Exit status: **0** a clean stop, **1** a guest fault (what a fuzzer counts
   as a crash), **2** bad usage, **3** ladybug could not set up or run the
   machine -- a bad machine file, a plugin that will not load, firmware that
-  does not fit. A harness never mistakes a broken setup for a crashing input.
+  does not fit, a peripheral script that fails. A harness never mistakes a broken setup for a crashing input.
 - Semihosting (`BKPT 0xAB`) is off unless the machine file says
   `"semihosting": true` or you pass `--semihosting`, as in QEMU: production
   firmware can contain that encoding for its own reasons.
@@ -134,14 +135,18 @@ vector table, the NVIC's shape, peripherals, and what an unmapped access does
 so the two can be compared -- `tools/qemu_trace_diff.py` does that, instruction
 by instruction, and the example firmware matches it exactly.
 
-**Peripherals are plugins**: shared objects speaking the C ABI in
-`include/ladybug_plugin.h`, loaded with `dlopen` (see
+**Peripherals are plugins**, usually Lua scripts: a model is a table of
+`create`/`read`/`write`/`reset`/`tick` functions, with the instance's state
+in a `self` table that ladybug snapshots on its own (see
 [`docs/plugins.md`](docs/plugins.md) and
-[`docs/machine-file.md`](docs/machine-file.md)). A plugin registers MMIO
-read/write callbacks and can raise interrupts, print to the console, and pull
-bytes from the fuzz input. `plugins/uart.c` is a PL011 in 150 lines; `zig
-build` compiles it to `zig-out/lib/liblb_uart.so`, where `ladybug emu` finds
-it by name.
+[`docs/machine-file.md`](docs/machine-file.md)). A plugin can raise
+interrupts, print to the console, schedule timers, do DMA, act as a flash
+controller and pull bytes from the fuzz input. `plugins/uart.lua` is a PL011
+in about 100 lines; `"plugin": "uart.lua"` in a machine file finds it where
+`zig build` installs it (`zig-out/lib`). Lua 5.4 is built in -- no system
+Lua needed -- and scripts run sandboxed and deterministically. For speed or
+existing C code, a plugin can instead be a shared object speaking the C ABI
+in `include/ladybug_plugin.h` (`plugins/uart.c` is the same UART natively).
 
 `ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2;
 `--arch armv6m` shows what a Cortex-M0 would decode (the rest as undefined).
@@ -365,14 +370,18 @@ in `PLAN.md` are written against.
 
 ```
 build.zig                build, test and run steps
-include/ladybug_plugin.h the peripheral plugin C ABI
-plugins/uart.c           example PL011 UART plugin
+include/ladybug_plugin.h the native (C ABI) plugin header
+plugins/uart.lua         example PL011 UART plugin (Lua); uart.c natively
+plugins/timer.lua        example timer plugin (Lua); timer.c natively
+deps/lua/                Lua 5.4.9, vendored (MIT)
 machines/                JSON machine descriptions
 src/emu.zig              the emulator
 src/emu/space.zig        address space: RAM, ROM, MMIO, aliases, one hook
 src/emu/engine.zig       block cache, run loop, the frontend interface
 src/emu/coverage.zig     AFL-style edge coverage
-src/emu/plugin.zig       plugin loader
+src/emu/device.zig       a peripheral instance: timers, IRQs, snapshots, ...
+src/emu/lua_plugin.zig   Lua plugins: the script API and sandbox
+src/emu/plugin.zig       native plugins: the C ABI loader
 src/emu/machine_file.zig machine descriptions
 src/emu/system.zig       a machine file, assembled
 src/arch/arm/common/     ARM T32: decode, disas, lift (shared by the profiles)

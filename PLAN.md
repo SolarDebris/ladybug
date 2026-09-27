@@ -516,7 +516,57 @@ Finish the M-profile foundation before widening to other ARM profiles.
   a flash-controller model and a host region-fill helper; #16 a `regfile`
   built-in (done); #9 aligned-access delivery to peripherals; #14 keyed timers
   (more than one deadline per device). Each is append-only to the C ABI (a
-  version bump, older plugins still load).
+  version bump, older plugins still load). **Done** (ABI 4, and ABI 5 for
+  cold/warm `reset2`).
+
+### M11b — Peripheral plugins in Lua
+
+**Done.** A peripheral model can be a Lua script as well as a C-ABI shared
+object, and Lua is now the default way to write one (`plugins/uart.lua`,
+`plugins/timer.lua`; the C versions stay as ABI tests and native examples).
+
+*Why.* The C ABI is the right boundary for speed and for wrapping existing
+code, but most peripheral models a reverse engineer writes are a page of
+register logic written once for one board. For those a compiler, a build, a
+struct-size guard and hand-written snapshot code are all friction, and a
+crash in a C plugin takes the emulator down with it. A small embedded
+language removes all of that, and Lua 5.4 is the obvious one: tiny (it is
+vendored whole in `deps/lua`, ~1 MB of C, statically linked), 64-bit integers
+and native bitwise operators for register work, a well-understood sandbox,
+and a C API built for exactly this.
+
+*Design.*
+
+- One internal interface. `device.Instance` owns everything that must behave
+  identically for any implementation -- host services (IRQ lines through the
+  wired-OR, console, DMA, clock, fuzz input), plain and keyed timers with WFI
+  skip-ahead and snapshotting, cold/warm reset, aligned-only delivery, bus
+  errors, flash-controller routing, save/restore. A `device.Backend` is a
+  small vtable (read, write, reset, tick, rom_write, save, restore) with two
+  implementations: `plugin.NativeBackend` (the C ABI) and `lua_plugin.LuaDev`.
+  None of that logic exists twice.
+- One `lua_State` per script file; each instance is a table (`self`) in it,
+  and the host holds registry references to it and to the model's functions,
+  looked up once (so an access is a registry fetch and a `pcall`, not a
+  global lookup).
+- Snapshots are automatic: `self` is deep-copied -- numbers (integer vs float
+  kept), strings, booleans, nested tables with sharing and cycles -- and
+  restored in place. Anything else in `self` makes saving fail with the field
+  named, unless the model supplies `save`/`restore`. `math.random` is per
+  instance and in the snapshot.
+- Sandbox and determinism: base (no `load`/`dofile`/`loadfile`, and only
+  `collectgarbage("count")`), string, table, math, utf8, and a `require` for
+  sibling files; no io, os, debug, package; text chunks only. Lua is built
+  with a fixed string-hash seed (`luai_makeseed`), so `pairs` order over
+  string/number keys is stable across runs. A count hook stops a runaway
+  callback.
+- Errors: a load/create error is a setup error (exit 3); an error in a
+  callback stops the run as `plugin-error <plugin>: <message>` with a
+  traceback on stderr (exit 3); `error("bus")` is a guest bus error instead.
+
+*Cost* (ReleaseFast): about 115 ns more per MMIO access than a native plugin
+(125 vs 11 ns over a RAM load, a tight polling loop); on the tester's
+LM3S6965 test programs, 6.7% end to end, with identical output.
 
 ### M12 — ARM roadmap (all ARM before MIPS)
 
