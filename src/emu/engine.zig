@@ -254,6 +254,8 @@ pub fn Engine(comptime Arch: type) type {
         /// Optimise blocks (`ir.opt`). The optimised form runs whenever
         /// nothing needs every instruction boundary exact.
         optimize: bool = true,
+        /// What the optimiser does (`ir.opt.Options`).
+        opt_options: ir.opt.Options = .{},
         /// `-d op` / `-d op_opt`: print each block as lifted and as
         /// optimised when it is translated.
         dump_out: ?*std.Io.Writer = null,
@@ -377,7 +379,7 @@ pub fn Engine(comptime Arch: type) type {
 
         /// Optimise `tb` (see `Tb.runs`).
         fn optimizeTb(self: *Self, tb: *Tb) Allocator.Error!void {
-            var o = try ir.opt.optimize(self.gpa, &tb.raw);
+            var o = try ir.opt.optimizeWith(self.gpa, &tb.raw, self.opt_options);
             // The optimiser's output is checked like the lifter's; a
             // failure is its bug (fatal in a safe build), and the raw block
             // keeps running.

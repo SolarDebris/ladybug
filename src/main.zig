@@ -34,6 +34,7 @@ const usage =
     \\      --max-insns N      stop after N instructions
     \\  -d op,op_opt           print each block's IR as lifted / as optimised
     \\      --no-opt           run the lifted IR as is (no optimiser)
+    \\      --opt-promote      optimiser: keep globals in locals between stop points
     \\      --state-hash       at the stop, print a hash of the CPU state and the count retired
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input)
@@ -449,7 +450,7 @@ fn cmdEmu(
         s.sys.space.console_in.reset(data);
     }
     if (opts.trace) s.setTrace(err);
-    s.setOpt(!opts.no_opt, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
+    s.setOpt(!opts.no_opt, opts.opt_promote, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
 
     // Boot, reach the start point if any (without the input), then feed it.
     if (s.boot()) |stop| {

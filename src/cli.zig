@@ -232,6 +232,9 @@ pub const EmuOptions = struct {
     dump_op_opt: bool = false,
     /// `--no-opt`: run the lifted IR without the optimiser.
     no_opt: bool = false,
+    /// `--opt-promote`: the optimiser keeps every global in a local between
+    /// stop points (off by default: slower in this interpreter).
+    opt_promote: bool = false,
     /// `--state-hash`: at the stop, print a hash of the whole CPU state and
     /// the instructions retired (to compare two runs that should agree).
     state_hash: bool = false,
@@ -301,6 +304,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             }
         } else if (std.mem.eql(u8, a, "--no-opt")) {
             opts.no_opt = true;
+        } else if (std.mem.eql(u8, a, "--opt-promote")) {
+            opts.opt_promote = true;
         } else if (std.mem.eql(u8, a, "--state-hash")) {
             opts.state_hash = true;
         } else if (a.len > 1 and a[0] == '-') {

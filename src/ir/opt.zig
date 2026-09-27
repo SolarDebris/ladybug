@@ -31,12 +31,34 @@ const Bits = std.DynamicBitSetUnmanaged;
 
 /// An optimised copy of `src`, a verified block. The caller verifies it.
 pub fn optimize(gpa: Allocator, src: *const Block) Allocator.Error!Block {
+    return optimizeWith(gpa, src, .{});
+}
+
+pub const Options = struct {
+    /// Keep globals in locals between the points where the guest can stop
+    /// (`promote`). Off: in this interpreter a global operand costs about
+    /// what a local does, so the loads and store-backs it adds cost more
+    /// than they save (measured, M12.IR C2: loop 2.98 s -> 3.10 s with
+    /// read-only globals only, 3.24 s with all; MicroPython 6.0 -> 6.3 /
+    /// 6.8 s). A code generator, or a form whose operands are not direct
+    /// pointers into the CPU state, would want it on.
+    promote: bool = false,
+    /// Every scalar global, not only the ones it pays for (see `promote`).
+    promote_all: bool = false,
+};
+
+pub fn optimizeWith(gpa: Allocator, src: *const Block, opts: Options) Allocator.Error!Block {
     var b = try src.clone(gpa);
     errdefer b.deinit();
     b.verified = false;
     try forward(gpa, &b);
     try deadCode(gpa, &b);
     try coalesce(gpa, &b);
+    if (opts.promote) {
+        try promote(gpa, &b, opts.promote_all);
+        try deadCode(gpa, &b);
+        try coalesce(gpa, &b);
+    }
     mergeBoundaries(&b);
     relabel(&b);
     return b;
@@ -378,6 +400,142 @@ fn coalesce(gpa: Allocator, b: *Block) Allocator.Error!void {
     b.insts.shrinkRetainingCapacity(w);
 }
 
+// -- globals in locals ----------------------------------------------------------
+
+/// Stop points, as `deadCode` finds them: `insn_start`s after an
+/// instruction with a guest access or helper call.
+fn stopBoundaries(gpa: Allocator, insts: []const Inst) Allocator.Error![]bool {
+    const stop_at = try gpa.alloc(bool, insts.len);
+    var touched = false;
+    for (insts, 0..) |inst, i| {
+        stop_at[i] = false;
+        if (inst.op == .insn_start) {
+            stop_at[i] = touched;
+            touched = false;
+        } else if (isStop(inst.op)) touched = true;
+    }
+    return stop_at;
+}
+
+/// Keep each scalar global the block uses in a local: loaded at the
+/// start, stored back where the guest can stop (before a guest access or
+/// helper call, before the boundary after one, before an exit) if it was
+/// written since the last such point, and reloaded after a helper call
+/// (which may change any global) or a state store over it. A state load
+/// over a global first stores it. The interpreter reads a local from its
+/// scratch; a global, from the CPU state.
+fn promote(gpa: Allocator, b: *Block, opts_all: bool) Allocator.Error!void {
+    const nt = b.temps.items.len;
+    // Global temp index -> its local, or none.
+    const local = try gpa.alloc(TempRef, nt);
+    defer gpa.free(local);
+    @memset(local, .none);
+    var list: std.ArrayList(TempRef) = .empty;
+    defer list.deinit(gpa);
+    // Only where it pays in this interpreter, whose global operand costs
+    // little more than a local: a global read more than once and never
+    // written in the block (no store back), so the local saves state loads
+    // and adds only the one at the start (and after a helper).
+    const reads = try gpa.alloc(u32, nt);
+    defer gpa.free(reads);
+    @memset(reads, 0);
+    const written = try gpa.alloc(bool, nt);
+    defer gpa.free(written);
+    @memset(written, false);
+    for (b.insts.items) |inst| {
+        for (inst.args[0..argCount(&inst)]) |a| if (a.index() < nt) {
+            reads[a.index()] += 1;
+        };
+        for (defs(&inst)) |d| if (!d.isNone() and d.index() < nt) {
+            written[d.index()] = true;
+        };
+        if (inst.op == .st) for (b.temps.items, 0..) |t, k| {
+            if (t.kind == .global and !t.pad and overlaps(b, TempRef.from(k), inst.imm, inst.mem.size.bytes())) written[k] = true;
+        };
+    }
+    for (b.temps.items[0..nt], 0..) |t, k| {
+        if (t.kind != .global or t.pad or t.ty == .v128) continue;
+        if (opts_all or (reads[k] >= 2 and !written[k])) {
+            local[k] = try b.newLocal(t.ty);
+            try list.append(gpa, TempRef.from(k));
+        }
+    }
+    if (list.items.len == 0) return;
+
+    const stop_at = try stopBoundaries(gpa, b.insts.items);
+    defer gpa.free(stop_at);
+    var dirty = try Bits.initEmpty(gpa, nt);
+    defer dirty.deinit(gpa);
+    const at_label = try gpa.alloc(Bits, b.labels.items.len);
+    defer {
+        for (at_label) |*x| x.deinit(gpa);
+        gpa.free(at_label);
+    }
+    for (at_label) |*x| x.* = try Bits.initEmpty(gpa, nt);
+
+    var out: std.ArrayList(Inst) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, b.insts.items.len + 2 * list.items.len);
+
+    const Emit = struct {
+        fn load(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, g: TempRef, l: TempRef) !void {
+            const t = bb.temps.items[g.index()];
+            try o.append(a, .{ .op = .ld, .ty = t.ty, .dst = l, .imm = t.offset, .mem = .{ .size = if (t.ty == .i32) .l else .q } });
+        }
+        fn store(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, g: TempRef, l: TempRef) !void {
+            const t = bb.temps.items[g.index()];
+            try o.append(a, .{ .op = .st, .ty = t.ty, .args = .{ l, .none, .none, .none }, .imm = t.offset, .mem = .{ .size = if (t.ty == .i32) .l else .q } });
+        }
+        fn flush(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, lst: []const TempRef, loc: []const TempRef, d: *Bits) !void {
+            for (lst) |g| if (d.isSet(g.index())) try store(o, a, bb, g, loc[g.index()]);
+            d.unsetAll();
+        }
+    };
+
+    for (list.items) |g| try Emit.load(&out, gpa, b, g, local[g.index()]);
+
+    for (b.insts.items, 0..) |orig, i| {
+        var inst = orig;
+        const sync = isStop(inst.op) or (inst.op == .insn_start and stop_at[i]) or switch (inst.op) {
+            .exit_tb, .goto_tb, .lookup_and_goto_ptr => true,
+            else => false,
+        };
+        if (sync) try Emit.flush(&out, gpa, b, list.items, local, &dirty);
+        if (inst.op == .set_label) dirty.setUnion(at_label[inst.label.index()]);
+        if (inst.op == .ld) {
+            for (list.items) |g| if (dirty.isSet(g.index()) and overlaps(b, g, inst.imm, inst.mem.size.bytes())) {
+                try Emit.store(&out, gpa, b, g, local[g.index()]);
+                dirty.unset(g.index());
+            };
+        }
+        var wrote: [2]TempRef = .{ .none, .none };
+        for (defs(&inst), 0..) |d, k| {
+            if (!d.isNone() and d.index() < nt and !local[d.index()].isNone()) wrote[k] = d;
+        }
+        if (!inst.dst.isNone() and inst.dst.index() < nt and !local[inst.dst.index()].isNone()) inst.dst = local[inst.dst.index()];
+        if (!inst.dst2.isNone() and inst.dst2.index() < nt and !local[inst.dst2.index()].isNone()) inst.dst2 = local[inst.dst2.index()];
+        for (inst.args[0..argCount(&inst)]) |*a| {
+            if (a.index() < nt and !local[a.index()].isNone()) a.* = local[a.index()];
+        }
+        try out.append(gpa, inst);
+        for (wrote) |g| if (!g.isNone()) dirty.set(g.index());
+        switch (inst.op) {
+            .br, .brcond => at_label[inst.label.index()].setUnion(dirty),
+            // A helper may have changed any global.
+            .call => for (list.items) |g| {
+                if (g != wrote[0] and g != wrote[1]) try Emit.load(&out, gpa, b, g, local[g.index()]);
+            },
+            .st => for (list.items) |g| if (overlaps(b, g, inst.imm, inst.mem.size.bytes())) {
+                try Emit.load(&out, gpa, b, g, local[g.index()]);
+                dirty.unset(g.index());
+            },
+            else => {},
+        }
+    }
+    b.insts.deinit(gpa);
+    b.insts = out;
+}
+
 // -- instruction boundaries ---------------------------------------------------
 
 /// Drop the `insn_start` of an instruction the guest cannot stop in or
@@ -474,7 +632,7 @@ test "folding, copies and dead flags: same exits, fewer ops" {
     try b.exitTb(0);
     try b.verify();
 
-    var o = try optimize(testing.allocator, &b);
+    var o = try optimizeWith(testing.allocator, &b, .{ .promote = false });
     defer o.deinit();
     try o.verify();
     try testing.expect(o.insts.items.len < b.insts.items.len);
@@ -507,7 +665,7 @@ test "globals are exact before a guest access and after the instruction that mad
     try b.movi(.i32, nf, 4);
     try b.exitTb(0);
     try b.verify();
-    var o = try optimize(testing.allocator, &b);
+    var o = try optimizeWith(testing.allocator, &b, .{ .promote = false });
     defer o.deinit();
     try o.verify();
     var seen = [_]bool{false} ** 5;
@@ -536,4 +694,63 @@ test "a never-taken branch goes, an always-taken one becomes br" {
     var s: [4]u8 = @splat(0);
     _ = try run(&o, &s);
     try testing.expectEqual(5, s[0]);
+}
+
+test "promoted globals: stored before a stop and an exit, reloaded after a helper" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r0 = try b.addGlobal("r0", .i32, 0);
+    const r1 = try b.addGlobal("r1", .i32, 4);
+    try b.insnStart(0x100, 0);
+    try b.binop(.add, .i32, r0, r0, try b.constant(.i32, 1));
+    try b.binop(.add, .i32, r0, r0, try b.constant(.i32, 1)); // r0 += 2, one store
+    try b.callHelper(0, .i32, null, &.{}, .{}); // reads and writes globals
+    try b.insnStart(0x104, 0);
+    try b.binop(.add, .i32, r1, r0, try b.constant(.i32, 10));
+    try b.exitTb(0);
+    try b.verify();
+    var o = try optimizeWith(testing.allocator, &b, .{ .promote = true, .promote_all = true });
+    defer o.deinit();
+    try o.verify();
+    // Before the call: r0 stored. After it: r0 reloaded (the helper may
+    // have changed it). Before the exit: r1 stored.
+    var saw_store_r0_before_call = false;
+    var saw_reload_after_call = false;
+    var saw_store_r1 = false;
+    var after_call = false;
+    for (o.insts.items) |inst| {
+        if (inst.op == .st and inst.imm == 0 and !after_call) saw_store_r0_before_call = true;
+        if (inst.op == .call) after_call = true;
+        if (inst.op == .ld and inst.imm == 0 and after_call) saw_reload_after_call = true;
+        if (inst.op == .st and inst.imm == 4) saw_store_r1 = true;
+        // No op names a global any more.
+        for (inst.args[0..argCount(&inst)]) |a| try testing.expect(o.temps.items[a.index()].kind != .global);
+    }
+    try testing.expect(saw_store_r0_before_call and saw_reload_after_call and saw_store_r1);
+
+    // And it computes the same: the helper adds 100 to r0.
+    const H = struct {
+        var st: *[8]u8 = undefined;
+        fn h(_: ?*anyopaque, _: []const u64) interp.HelperError!u64 {
+            const v = std.mem.readInt(u32, st[0..4], .little);
+            std.mem.writeInt(u32, st[0..4], v + 100, .little);
+            return 0;
+        }
+    };
+    for ([_]*const Block{ &b, &o }) |blk| {
+        var state: [8]u8 = @splat(0);
+        H.st = &state;
+        var dummy: u8 = 0;
+        const Mem = struct {
+            fn load(_: *anyopaque, _: u64, _: interp.AccessInfo) interp.MemError!u64 {
+                return 0;
+            }
+            fn store(_: *anyopaque, _: u64, _: interp.AccessInfo, _: u64) interp.MemError!void {}
+        };
+        var env = interp.Env{ .state = &state, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store }, .helpers = &.{H.h} };
+        var scratch: [64]u64 = undefined;
+        _ = try interp.run(blk, &env, &scratch);
+        try testing.expectEqual(102, std.mem.readInt(u32, state[0..4], .little));
+        try testing.expectEqual(112, std.mem.readInt(u32, state[4..8], .little));
+    }
 }

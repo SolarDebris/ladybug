@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""tools/optcheck.py LADYBUG [--only S]: the optimised path against the lifted IR.
+"""tools/optcheck.py LADYBUG [--only S] [--flags "--opt-promote"]: the
+optimised path against the lifted IR.
 
 For every tracecheck run, without tracing, at the run's own budget and at
 three more that end mid-block, compare console, stop line and the
 --state-hash line between the default run and --no-opt.
 """
-import os, subprocess, sys, concurrent.futures as cf
+import argparse, os, shlex, subprocess, sys, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "firmware"))
 import tracecheck
 
-lb = os.path.abspath(sys.argv[1])
-only = sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == "--only" else None
+ap = argparse.ArgumentParser()
+ap.add_argument("ladybug")
+ap.add_argument("--only")
+ap.add_argument("--flags", default="", help="extra options for the optimised run")
+args = ap.parse_args()
+lb = os.path.abspath(args.ladybug)
+only = args.only
+flags = shlex.split(args.flags)
 
 def go(w, budget, extra):
     cmd = [lb, "emu", "--machine", w["machine"], "--state-hash"] + w.get("extra", []) + extra
@@ -26,7 +33,7 @@ def check(w):
     base = w["max_insns"] or 200000
     budgets += [base // 3 + 1, base // 7 + 5, 12345]
     for bud in budgets:
-        a = go(w, bud, [])
+        a = go(w, bud, flags)
         b = go(w, bud, ["--no-opt"])
         if a != b:
             res.append(f"{w['name']} budget={bud}: DIFFERS\n  opt:   {a[1].decode(errors='replace')[-300:]}\n  noopt: {b[1].decode(errors='replace')[-300:]}")
