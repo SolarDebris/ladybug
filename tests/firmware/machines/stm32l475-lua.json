@@ -1,0 +1,161 @@
+{
+  "name": "stm32l475-lua",
+  "description": "STM32L475VG (B-L475E-IOT01A 'disco_l475_iot1'): 1M flash aliased at 0, 96K SRAM1 + 32K SRAM2 at 0x10000000. RCC (L4 layout) ready-on-enable; USART1 (v2 register layout) prints to stdout.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x08000000",
+      "size": "1M"
+    },
+    {
+      "name": "flash_alias",
+      "kind": "alias",
+      "base": "0x00000000",
+      "size": "1M",
+      "target": "0x08000000"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "96K"
+    },
+    {
+      "name": "sram2",
+      "kind": "ram",
+      "base": "0x10000000",
+      "size": "32K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    {
+      "name": "rcc",
+      "plugin": "../plugins/stm32.lua",
+      "model": "rcc",
+      "base": "0x40021000",
+      "size": "0x400",
+      "args": {
+        "family": "l4"
+      }
+    },
+    {
+      "name": "flash_if",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x40022000",
+      "size": "0x400"
+    },
+    {
+      "name": "pwr",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x40007000",
+      "size": "0x400"
+    },
+    {
+      "name": "usart1",
+      "plugin": "../plugins/stm32.lua",
+      "model": "usart",
+      "base": "0x40013800",
+      "size": "0x400",
+      "irq": 37,
+      "args": {
+        "layout": "v2"
+      }
+    },
+    {
+      "name": "usart2",
+      "plugin": "../plugins/stm32.lua",
+      "model": "usart",
+      "base": "0x40004400",
+      "size": "0x400",
+      "irq": 38,
+      "args": {
+        "layout": "v2"
+      }
+    },
+    {
+      "name": "usart3",
+      "plugin": "../plugins/stm32.lua",
+      "model": "usart",
+      "base": "0x40004800",
+      "size": "0x400",
+      "irq": 39,
+      "args": {
+        "layout": "v2"
+      }
+    },
+    {
+      "name": "gpioa",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x48000000",
+      "size": "0x400"
+    },
+    {
+      "name": "gpiob",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x48000400",
+      "size": "0x400"
+    },
+    {
+      "name": "gpioc",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x48000800",
+      "size": "0x400"
+    },
+    {
+      "name": "gpiod",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x48000c00",
+      "size": "0x400"
+    },
+    {
+      "name": "gpioe",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x48001000",
+      "size": "0x400"
+    },
+    {
+      "name": "gpioh",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x48001400",
+      "size": "0x400"
+    },
+    {
+      "name": "uart4",
+      "plugin": "../plugins/stm32.lua",
+      "model": "usart",
+      "base": "0x40004c00",
+      "size": "0x400",
+      "irq": 52,
+      "args": {
+        "layout": "v2"
+      }
+    },
+    {
+      "name": "uart5",
+      "plugin": "../plugins/stm32.lua",
+      "model": "usart",
+      "base": "0x40005000",
+      "size": "0x400",
+      "irq": 53,
+      "args": {
+        "layout": "v2"
+      }
+    }
+  ],
+  "nvic_irqs": 82,
+  "nvic_prio_bits": 4,
+  "unmapped": "log"
+}

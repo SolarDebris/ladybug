@@ -13,5 +13,7 @@ void finish(void) { puts_("DONE "); puthex(g_sum); putc_('\n'); for (;;) __asm__
 void *memcpy(void *d, const void *s, unsigned long n){u8*a=d;const u8*b=s;while(n--)*a++=*b++;return d;}
 void *memset(void *d,int c,unsigned long n){u8*a=d;while(n--)*a++=(u8)c;return d;}
 
+void __attribute__((weak)) el1_sync(u64 *frame, u64 esr, u64 far) { (void)frame; (void)esr; (void)far; }
+
 /* Weak default so tests that don't handle SVC still link the vector table. */
-void __attribute__((weak)) svc_c(u64 *frame, u64 esr) { (void)frame; (void)esr; }
+

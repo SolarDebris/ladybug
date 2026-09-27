@@ -37,9 +37,9 @@ _vectors:
     b undef_h
     b svc_v
     b .          @ pabt
-    b .          @ dabt
+    b dabt_v     @ dabt
     b .
-    b .          @ irq
+    b irq_v      @ irq
     b .          @ fiq
 undef_h: b undef_h
 svc_v:
@@ -49,4 +49,23 @@ svc_v:
     ldr r1, =svc_imm
     str r0, [r1]
     ldmfd sp!, {r0-r3, r12, pc}^
+    .ltorg
+
+dabt_v:
+    sub lr, lr, #8            @ lr was faulting_pc + 8
+    stmfd sp!, {r0-r3, r12, lr}
+    mrc p15, 0, r0, c6, c0, 0 @ DFAR
+    mrc p15, 0, r1, c5, c0, 0 @ DFSR
+    add r2, sp, #20           @ &saved pc (r0-r3,r12,lr = 6 words; lr at +20)
+    bl dabt_c                 @ dabt_c(far, fsr, &pc): *pc += 4
+    ldmfd sp!, {r0-r3, r12, lr}
+    movs pc, lr               @ return to faulting_pc + 4
+    .ltorg
+
+irq_v:
+    sub lr, lr, #4            @ IRQ return address is +4
+    stmfd sp!, {r0-r3, r12, lr}
+    bl irq_c
+    ldmfd sp!, {r0-r3, r12, lr}
+    movs pc, lr
     .ltorg

@@ -14,6 +14,7 @@ typedef unsigned long long u64;
 #ifndef UART_BASE
 #define UART_BASE 0x101f1000u   /* versatilepb PL011 */
 #endif
+#define REG32(a) (*(volatile u32 *)(a))
 #define UART_DR (*(volatile u32 *)(UART_BASE + 0x00))
 #define UART_FR (*(volatile u32 *)(UART_BASE + 0x18))
 void putc_(char c);

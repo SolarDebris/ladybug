@@ -108,7 +108,7 @@ def run_qemu(machine, image, timeout, done_regex, trace, workdir):
     return uart, log, reason
 
 
-def unicorn_trace(image, uart_base, max_insns, trace_path):
+def unicorn_trace(image, uart_base, max_insns, trace_path, boot="bare", machine_id=0, dtb=0):
     from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE,
                          UC_HOOK_MEM_UNMAPPED, UC_PROT_ALL)
     from unicorn import arm_const as A
@@ -130,6 +130,10 @@ def unicorn_trace(image, uart_base, max_insns, trace_path):
     for s in elf.iter_segments():
         if s["p_type"] == "PT_LOAD" and s["p_filesz"]:
             uc.mem_write(s["p_paddr"], s.data())
+    if boot == "linux":
+        # QEMU direct-kernel A32 boot convention: r0=0, r1=machine id, r2=DTB.
+        uc.reg_write(A.UC_ARM_REG_R1, machine_id)
+        uc.reg_write(A.UC_ARM_REG_R2, dtb)
     regs = [getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)] + \
         [A.UC_ARM_REG_SP, A.UC_ARM_REG_LR, A.UC_ARM_REG_CPSR]
     out = open(trace_path, "w") if trace_path else None
@@ -157,6 +161,11 @@ def main(argv=None):
     ap.add_argument("--machine", default="versatilepb")
     ap.add_argument("--uart", type=lambda x: int(x, 0))
     ap.add_argument("--oracle", choices=["qemu", "unicorn"], default="qemu")
+    ap.add_argument("--boot", choices=["bare", "linux"], default="bare",
+                    help="bare: all registers zero at entry; linux: QEMU direct-kernel "
+                         "convention (A32 r0=0, r1=machine id, r2=DTB)")
+    ap.add_argument("--machine-id", type=lambda x: int(x, 0), default=0)
+    ap.add_argument("--dtb", type=lambda x: int(x, 0), default=0)
     ap.add_argument("--trace-file")
     ap.add_argument("--timeout", type=float, default=20.0)
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{8}$|^UNHANDLED")
@@ -166,7 +175,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     uart = a.uart if a.uart is not None else BOARD_UART.get(a.machine, 0x101F1000)
     if a.oracle == "unicorn":
-        unicorn_trace(a.image, uart, a.max_insns, a.trace_file)
+        unicorn_trace(a.image, uart, a.max_insns, a.trace_file, a.boot, a.machine_id, a.dtb)
         return 0
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-a32-")
     os.makedirs(wd, exist_ok=True)

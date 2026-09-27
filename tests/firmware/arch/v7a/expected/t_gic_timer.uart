@@ -1,0 +1,4 @@
+gic: cntfrq 03b9aca0
+gic: timer_irqs 00000001
+gic: iar_intid 0000001e
+DONE 81c12153

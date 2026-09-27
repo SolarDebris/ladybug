@@ -15,8 +15,9 @@ int main(void) {
     report("exc","svc_imm",svc_imm);
     return 0;
 }
-/* svc_c is called from the vector below. */
-void svc_c(u64 *frame, u64 esr) {
-    svc_imm = esr & 0xffff;
-    frame[0] = frame[0] + (esr & 0xffff);  /* x0 += imm */
+/* el1_sync is called from the vector table (frame, ESR, FAR). */
+void el1_sync(u64 *frame, u64 esr, u64 far) {
+    (void)far;
+    svc_imm = esr & 0xffff;          /* SVC immediate (EC=0x15) */
+    frame[0] = frame[0] + (esr & 0xffff);  /* x0 += imm; ELR unchanged -> returns after SVC */
 }

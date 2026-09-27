@@ -17,3 +17,9 @@ void report(const char *n, const char *l, u32 v) {
 void finish(void) { puts_("DONE "); puthex(g_sum); putc_('\n'); for (;;) __asm__ volatile("nop"); }
 void *memcpy(void *d, const void *s, unsigned n) { u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
 void *memset(void *d, int c, unsigned n) { u8 *a = d; while (n--) *a++ = (u8)c; return d; }
+
+/* Weak data-abort C hook so tests without their own handler still link. */
+void __attribute__((weak)) dabt_c(u32 far, u32 fsr, u32 *pc) { (void)far; (void)fsr; *pc += 4; }
+
+/* Weak IRQ hook so tests without their own handler still link. */
+void __attribute__((weak)) irq_c(void) { }
