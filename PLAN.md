@@ -811,6 +811,32 @@ op (v128 too), and thumb_fuzz_diff clean on every profile:
   changes; (4) a compact pre-decoded execution form if dispatch still
   dominates.
 
+  *Status: done.* Measured with tests/firmware/bench.py (ReleaseFast,
+  median of 5), MIPS against fcee298:
+
+  | workload | fcee298 | after C | |
+  |---|---|---|---|
+  | loop | 14.6 | 72.5 | 4.97x |
+  | t_alu | 10.7 | 25.3 | 2.36x |
+  | t_vfp | 3.6 | 4.2 | 1.18x (start-up bound: 10k insns) |
+  | upy-c | 9.1 | 25.2 | 2.78x |
+  | upy-lua | 6.3 | 11.5 | 1.82x |
+  | cnc | 6.0 | 8.2 | 1.37x |
+  | cnc-long | 11.1 | 37.4 | 3.37x |
+  | a32-alu | 6.8 | 32.4 | 4.75x |
+
+  In order: C0 interpreter hot-path fixes (no scratch zeroing for a
+  verified block, shape table, direct state reads); C1 the optimiser and
+  `-d op,op_opt`; C1b merged instruction boundaries, hot-block
+  optimisation, cheaper carries; C2 globals in locals, measured slower in
+  this interpreter and left off (`--opt-promote`); C3 chaining; C4 the
+  compact form, where operands are direct pointers, so a global costs
+  what a local does (which is why C2 is not needed); C5 start-up (lazily
+  filled flash) and translation (verify, constant interning) costs. The
+  device timer scan and the proofreader's round 11 fixes went in
+  between. Timings on this machine move 10-15% with where the binary's
+  pages land; compare copies side by side.
+
 ### M13 — MIPS and RISC-V
 
 MIPS32 (big- and little-endian), then RISC-V32. Only after every ARM profile

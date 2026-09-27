@@ -204,6 +204,33 @@ instructions so CPU-state writes are committed only after their faulting
 accesses, preserving precise architectural state as far as the guest
 instruction's own semantics allow.
 
+### Optimised and compact forms
+
+The engine keeps each block as lifted and, once it has run a few times
+(`--opt-after`, default 8), as optimised by `src/ir/opt.zig`: constant
+folding and identities, copy propagation, constant branches, dead code and
+dead global writes, a single-use temp's copy folded into its op, and
+dropped instruction boundaries. The optimised block keeps the CPU state
+exact only where the guest can stop: before a guest access or helper call,
+at the boundary after an instruction that made one (where a device's
+interrupt is taken), and at exits. An `insn_start` the optimiser keeps
+counts the boundaries it dropped before it in `field.len`, so the retired
+count is exact wherever it is seen. The engine runs the lifted block
+whenever every boundary must be exact: tracing, taint, or an instruction
+budget that ends inside the block.
+
+The optimised block runs in the compact form (`src/ir/fast.zig`): an
+array of records naming a handler and its operands as direct pointers
+(into a per-block frame for temps and constants, into the CPU state for
+globals), threaded by tail calls. Ops without a handler of their own run
+the interpreter's `exec` on the same frame.
+
+`ladybug emu -d op,op_opt` prints each block as lifted and as optimised;
+`--no-opt`, `--no-chain`, `--no-compact` and `--opt-promote` switch the
+parts off (or, for promotion, on) for comparison, and `--state-hash`
+prints a hash of the CPU state and the retired count at the stop, which
+`tools/optcheck.py` compares across them.
+
 ## Effects and optimization rules
 
 Pure integer operations depend only on their operands and write only their
@@ -253,5 +280,7 @@ The implementation lives in [`src/ir`](../src/ir):
 - [`print.zig`](../src/ir/print.zig) formats readable IR dumps.
 - [`taint.zig`](../src/ir/taint.zig) tracks data flow through supported ops.
 - [`vec.zig`](../src/ir/vec.zig) defines the vector operations' semantics.
+- [`opt.zig`](../src/ir/opt.zig) is the block optimiser.
+- [`fast.zig`](../src/ir/fast.zig) is the compact execution form.
 - [`softfloat.zig`](../src/ir/softfloat.zig) is the floating-point
   arithmetic the FP operations run on.
