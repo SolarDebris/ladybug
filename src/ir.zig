@@ -19,6 +19,7 @@ pub const interp = @import("ir/interp.zig");
 pub const taint = @import("ir/taint.zig");
 pub const vec = @import("ir/vec.zig");
 pub const opt = @import("ir/opt.zig");
+pub const fast = @import("ir/fast.zig");
 
 const block_mod = @import("ir/block.zig");
 
@@ -48,6 +49,7 @@ test {
     _ = print;
     _ = vec;
     _ = opt;
+    _ = fast;
     _ = interp;
     _ = taint;
 }

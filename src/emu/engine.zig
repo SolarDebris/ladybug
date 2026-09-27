@@ -236,6 +236,8 @@ pub fn Engine(comptime Arch: type) type {
             raw: ir.Block,
             /// Optimised (`ir.opt`), verified; null with the optimiser off.
             opt: ?ir.Block = null,
+            /// `opt` in the compact execution form (`ir.fast`).
+            fast: ?ir.fast.Code = null,
             /// Guest instructions in it (its `insn_start`s).
             insns: u64 = 0,
             /// Times it has run, up to `hot`: a block is optimised when it
@@ -271,6 +273,8 @@ pub fn Engine(comptime Arch: type) type {
         /// Optimise blocks (`ir.opt`). The optimised form runs whenever
         /// nothing needs every instruction boundary exact.
         optimize: bool = true,
+        /// Run optimised blocks in the compact form (`ir.fast`).
+        compact: bool = true,
         /// What the optimiser does (`ir.opt.Options`).
         opt_options: ir.opt.Options = .{},
         /// `-d op` / `-d op_opt`: print each block as lifted and as
@@ -349,6 +353,7 @@ pub fn Engine(comptime Arch: type) type {
             while (it.next()) |tb| {
                 tb.*.raw.deinit();
                 if (tb.*.opt) |*o| o.deinit();
+                if (tb.*.fast) |*f| f.deinit(self.gpa);
                 self.gpa.destroy(tb.*);
             }
             self.cache.clearRetainingCapacity();
@@ -439,6 +444,7 @@ pub fn Engine(comptime Arch: type) type {
                 ir.writeBlock(w, o) catch {};
             };
             tb.opt = o;
+            if (self.compact) tb.fast = try ir.fast.compile(self.gpa, &tb.opt.?, self.env.state);
         }
 
         fn onRetire(ctx: ?*anyopaque, pc: u64) void {
@@ -599,8 +605,13 @@ pub fn Engine(comptime Arch: type) type {
                     tb.runs += 1;
                     if (tb.runs == hot and self.optimize) try self.optimizeTb(tb);
                 }
-                const block = if (tb.opt != null and !exact) &tb.opt.? else &tb.raw;
-                switch (try interp.run(block, &self.env, self.scratch.items)) {
+                const use_opt = tb.opt != null and !exact;
+                const block = if (use_opt) &tb.opt.? else &tb.raw;
+                const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
+                    try ir.fast.run(&tb.fast.?, block, &self.env)
+                else
+                    try interp.run(block, &self.env, self.scratch.items);
+                switch (result) {
                     .exit_tb => {},
                     .goto_tb => |n| self.last_exit = .{ .direct = .{ .tb = tb, .slot = @intCast(n & 1) } },
                     .lookup_and_goto_ptr => self.last_exit = .computed,

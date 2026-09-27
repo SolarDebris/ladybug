@@ -235,146 +235,95 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 return .lookup_and_goto_ptr;
             },
 
-            .ld => {
-                if (inst.mem.size == .o) {
-                    const lo = try loadState(env, inst.imm, .{ .size = .q });
-                    const hi = try loadState(env, inst.imm + 8, .{ .size = .q });
-                    try setV(block, env, scratch, inst.dst, (@as(u128, hi) << 64) | lo);
-                } else {
-                    const v = try loadState(env, inst.imm, inst.mem);
-                    try set(block, env, scratch, inst.dst, v, inst.ty);
-                }
-                if (env.taint) |tk| tk.stateLoad(block, inst, inst.imm, inst.mem.size.bytes());
-            },
-            .st => {
-                if (inst.mem.size == .o) {
-                    const v = try getV(block, env, scratch, inst.args[0]);
-                    try storeState(env, inst.imm, .{ .size = .q }, @truncate(v));
-                    try storeState(env, inst.imm + 8, .{ .size = .q }, @truncate(v >> 64));
-                } else {
-                    const v = try get(block, env, scratch, inst.args[0]);
-                    try storeState(env, inst.imm, inst.mem, v);
-                }
-                if (env.taint) |tk| tk.stateStore(block, inst, inst.imm, inst.mem.size.bytes());
-            },
+            else => if (try exec(block, env, scratch, inst, cur)) |x| return x,
+        }
+    }
+    // `Block.verify` guarantees a terminator, so falling off the end means an
+    // unverified block. Treat it as an exit rather than inventing an error:
+    // the effects so far are real.
+    if (in_insn) retire(env, cur.pc);
+    return .{ .exit_tb = 0 };
+}
 
-            .guest_ld => if (inst.mem.size == .o) {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                var at = addr;
-                const v = guestLoad128(env, inst.mem, &at, cur.pc) catch |e| {
-                    if (env.taint) |tk| tk.recordFault(block, inst, false);
-                    return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .read, .err = e } };
-                };
-                try setV(block, env, scratch, inst.dst, v);
-                if (env.taint) |tk| tk.guestLoad(block, inst, addr, 16);
+/// One instruction that is not control flow or an instruction boundary:
+/// its effects, or the exit it stops the block with (a fault, a helper
+/// stop). `cur` is the instruction it belongs to. The interpreter's loop
+/// and the compact form's fallback (`fast.zig`) both run this.
+pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst, cur: Loc) Error!?Exit {
+    switch (inst.op) {
+        .ld => {
+            if (inst.mem.size == .o) {
+                const lo = try loadState(env, inst.imm, .{ .size = .q });
+                const hi = try loadState(env, inst.imm + 8, .{ .size = .q });
+                try setV(block, env, scratch, inst.dst, (@as(u128, hi) << 64) | lo);
             } else {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                const size = inst.mem.size.bytes();
-                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
-                const raw = access: {
-                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
-                    break :access env.memory.load(env.memory.ctx, addr, info);
-                } catch |e| {
-                    if (env.taint) |tk| tk.recordFault(block, inst, false);
-                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
-                };
-                const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
+                const v = try loadState(env, inst.imm, inst.mem);
                 try set(block, env, scratch, inst.dst, v, inst.ty);
-                if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
-            },
-            .guest_ld_excl => {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                const size = inst.mem.size.bytes();
-                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
-                const raw = access: {
-                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
-                    break :access env.memory.load(env.memory.ctx, addr, info);
-                } catch |e| {
-                    if (env.taint) |tk| tk.recordFault(block, inst, false);
-                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
-                };
-                if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr };
-                const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
-                try set(block, env, scratch, inst.dst, v, inst.ty);
-                if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
-            },
-            .guest_st_cond => {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                const v = try get(block, env, scratch, inst.args[1]);
-                const size = inst.mem.size.bytes();
-                const ok = if (env.monitor) |mon| blk: {
-                    const hit = mon.valid and mon.addr == addr;
-                    mon.clear();
-                    break :blk hit;
-                } else false;
-                if (ok) {
-                    const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
-                    (access: {
-                        if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
-                        break :access env.memory.store(env.memory.ctx, addr, info, v);
-                    }) catch |e| {
-                        if (env.taint) |tk| tk.recordFault(block, inst, true);
-                        return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
-                    };
-                    if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
-                }
-                try set(block, env, scratch, inst.dst, @intFromBool(ok), inst.ty);
-                if (env.taint) |tk| tk.writeRef(block, inst.dst, false);
-            },
-            .excl_clear => if (env.monitor) |mon| mon.clear(),
-            .mb => {},
-            .cmpxchg => {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                const expected = (try get(block, env, scratch, inst.args[1])) & inst.ty.mask();
-                const new = try get(block, env, scratch, inst.args[2]);
-                const size = inst.mem.size.bytes();
-                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
-                const old = (access: {
-                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
-                    break :access env.memory.load(env.memory.ctx, addr, info);
-                }) catch |e| {
-                    if (env.taint) |tk| tk.recordFault(block, inst, false);
-                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
-                };
-                if (old == expected & sizeMaskBytes(size)) {
-                    env.memory.store(env.memory.ctx, addr, info, new) catch |e| {
-                        if (env.taint) |tk| tk.recordFault(block, inst, true);
-                        return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
-                    };
-                }
-                try set(block, env, scratch, inst.dst, old, inst.ty);
-                // The old value (and its taint) first, then the new value's
-                // taint over the memory it replaced.
-                if (env.taint) |tk| {
-                    tk.guestLoad(block, inst, addr, size);
-                    if (old == expected & sizeMaskBytes(size)) tk.storeValue(block, inst.args[2], addr, size);
-                }
-                if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
-            },
-            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => if (inst.ty == .v128) {
-                try fpLanes(block, env, scratch, inst);
+            }
+            if (env.taint) |tk| tk.stateLoad(block, inst, inst.imm, inst.mem.size.bytes());
+        },
+        .st => {
+            if (inst.mem.size == .o) {
+                const v = try getV(block, env, scratch, inst.args[0]);
+                try storeState(env, inst.imm, .{ .size = .q }, @truncate(v));
+                try storeState(env, inst.imm + 8, .{ .size = .q }, @truncate(v >> 64));
             } else {
-                const n = op.shapeTable[@intFromEnum(inst.op)].args;
-                var v: [op.MAX_ARGS]u64 = undefined;
-                for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
-                const r = fpCompute(inst, v[0 .. n - 1], @truncate(v[n - 1]));
-                try set(block, env, scratch, inst.dst, r.value, inst.ty);
-                try set(block, env, scratch, inst.dst2, r.flags, .i32);
-                if (env.taint) |tk| tk.compute(block, inst);
-            },
-            .guest_st => if (inst.mem.size == .o) {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                const v = try getV(block, env, scratch, inst.args[1]);
-                var at = addr;
-                guestStore128(env, inst.mem, &at, cur.pc, v) catch |e| {
-                    if (env.taint) |tk| tk.recordFault(block, inst, true);
-                    return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .write, .err = e } };
-                };
-                if (env.taint) |tk| tk.guestStore(block, inst, addr, 16);
-            } else {
-                const addr = try get(block, env, scratch, inst.args[0]);
-                const v = try get(block, env, scratch, inst.args[1]);
-                const size = inst.mem.size.bytes();
+                const v = try get(block, env, scratch, inst.args[0]);
+                try storeState(env, inst.imm, inst.mem, v);
+            }
+            if (env.taint) |tk| tk.stateStore(block, inst, inst.imm, inst.mem.size.bytes());
+        },
+
+        .guest_ld => if (inst.mem.size == .o) {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            var at = addr;
+            const v = guestLoad128(env, inst.mem, &at, cur.pc) catch |e| {
+                if (env.taint) |tk| tk.recordFault(block, inst, false);
+                return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .read, .err = e } };
+            };
+            try setV(block, env, scratch, inst.dst, v);
+            if (env.taint) |tk| tk.guestLoad(block, inst, addr, 16);
+        } else {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            const size = inst.mem.size.bytes();
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            const raw = access: {
+                if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                break :access env.memory.load(env.memory.ctx, addr, info);
+            } catch |e| {
+                if (env.taint) |tk| tk.recordFault(block, inst, false);
+                return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+            };
+            const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
+            try set(block, env, scratch, inst.dst, v, inst.ty);
+            if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+        },
+        .guest_ld_excl => {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            const size = inst.mem.size.bytes();
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            const raw = access: {
+                if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                break :access env.memory.load(env.memory.ctx, addr, info);
+            } catch |e| {
+                if (env.taint) |tk| tk.recordFault(block, inst, false);
+                return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+            };
+            if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr };
+            const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
+            try set(block, env, scratch, inst.dst, v, inst.ty);
+            if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+        },
+        .guest_st_cond => {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            const v = try get(block, env, scratch, inst.args[1]);
+            const size = inst.mem.size.bytes();
+            const ok = if (env.monitor) |mon| blk: {
+                const hit = mon.valid and mon.addr == addr;
+                mon.clear();
+                break :blk hit;
+            } else false;
+            if (ok) {
                 const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
                 (access: {
                     if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
@@ -384,59 +333,122 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                     return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
                 };
                 if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
-            },
+            }
+            try set(block, env, scratch, inst.dst, @intFromBool(ok), inst.ty);
+            if (env.taint) |tk| tk.writeRef(block, inst.dst, false);
+        },
+        .excl_clear => if (env.monitor) |mon| mon.clear(),
+        .mb => {},
+        .cmpxchg => {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            const expected = (try get(block, env, scratch, inst.args[1])) & inst.ty.mask();
+            const new = try get(block, env, scratch, inst.args[2]);
+            const size = inst.mem.size.bytes();
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            const old = (access: {
+                if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                break :access env.memory.load(env.memory.ctx, addr, info);
+            }) catch |e| {
+                if (env.taint) |tk| tk.recordFault(block, inst, false);
+                return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+            };
+            if (old == expected & sizeMaskBytes(size)) {
+                env.memory.store(env.memory.ctx, addr, info, new) catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, true);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                };
+            }
+            try set(block, env, scratch, inst.dst, old, inst.ty);
+            // The old value (and its taint) first, then the new value's
+            // taint over the memory it replaced.
+            if (env.taint) |tk| {
+                tk.guestLoad(block, inst, addr, size);
+                if (old == expected & sizeMaskBytes(size)) tk.storeValue(block, inst.args[2], addr, size);
+            }
+            if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+        },
+        .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => if (inst.ty == .v128) {
+            try fpLanes(block, env, scratch, inst);
+        } else {
+            const n = op.shapeTable[@intFromEnum(inst.op)].args;
+            var v: [op.MAX_ARGS]u64 = undefined;
+            for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
+            const r = fpCompute(inst, v[0 .. n - 1], @truncate(v[n - 1]));
+            try set(block, env, scratch, inst.dst, r.value, inst.ty);
+            try set(block, env, scratch, inst.dst2, r.flags, .i32);
+            if (env.taint) |tk| tk.compute(block, inst);
+        },
+        .guest_st => if (inst.mem.size == .o) {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            const v = try getV(block, env, scratch, inst.args[1]);
+            var at = addr;
+            guestStore128(env, inst.mem, &at, cur.pc, v) catch |e| {
+                if (env.taint) |tk| tk.recordFault(block, inst, true);
+                return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .write, .err = e } };
+            };
+            if (env.taint) |tk| tk.guestStore(block, inst, addr, 16);
+        } else {
+            const addr = try get(block, env, scratch, inst.args[0]);
+            const v = try get(block, env, scratch, inst.args[1]);
+            const size = inst.mem.size.bytes();
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            (access: {
+                if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                break :access env.memory.store(env.memory.ctx, addr, info, v);
+            }) catch |e| {
+                if (env.taint) |tk| tk.recordFault(block, inst, true);
+                return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+            };
+            if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
+        },
 
-            .call => {
-                if (inst.imm >= env.helpers.len) return Error.NoSuchHelper;
-                var vals: [op.MAX_ARGS]u64 = undefined;
-                const n = inst.argCount();
-                for (inst.args[0..n], 0..) |a, i| vals[i] = try get(block, env, scratch, a);
-                const r = env.helpers[@intCast(inst.imm)](env.helper_ctx, vals[0..n]) catch
-                    return .{ .helper_stop = cur };
-                if (!inst.dst.isNone()) try set(block, env, scratch, inst.dst, r, inst.ty);
-                if (env.taint) |tk| tk.compute(block, inst);
-            },
+        .call => {
+            if (inst.imm >= env.helpers.len) return Error.NoSuchHelper;
+            var vals: [op.MAX_ARGS]u64 = undefined;
+            const n = inst.argCount();
+            for (inst.args[0..n], 0..) |a, i| vals[i] = try get(block, env, scratch, a);
+            const r = env.helpers[@intCast(inst.imm)](env.helper_ctx, vals[0..n]) catch
+                return .{ .helper_stop = cur };
+            if (!inst.dst.isNone()) try set(block, env, scratch, inst.dst, r, inst.ty);
+            if (env.taint) |tk| tk.compute(block, inst);
+        },
 
-            .fcmp_vec => try fpLanes(block, env, scratch, inst),
-            // The scalar-operand vector ops read their scalar as the low
-            // bits; everything else is v128 in and out.
-            .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
-                const n = op.shapeTable[@intFromEnum(inst.op)].args;
-                var v: [3]u128 = .{ 0, 0, 0 };
-                for (0..n) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
-                const r = vec.compute(inst.op, inst.vece, inst.imm, inst.cond, v[0], v[1], v[2]);
-                if (inst.ty == .v128) {
-                    try setV(block, env, scratch, inst.dst, r.value);
-                } else {
-                    try set(block, env, scratch, inst.dst, @truncate(r.value), inst.ty);
-                }
-                if (!inst.dst2.isNone()) try set(block, env, scratch, inst.dst2, r.sat, .i32);
-                if (env.taint) |tk| tk.compute(block, inst);
-            },
-
-            .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => {
-                const r = try compute2(block, env, scratch, inst);
-                try set(block, env, scratch, inst.dst, r[0], inst.ty);
-                try set(block, env, scratch, inst.dst2, r[1], inst.ty);
-                if (env.taint) |tk| tk.compute(block, inst);
-            },
-
-            else => if (inst.ty == .v128) {
-                // `mov` is the one generic op a v128 takes.
-                try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
-                if (env.taint) |tk| tk.compute(block, inst);
+        .fcmp_vec => try fpLanes(block, env, scratch, inst),
+        // The scalar-operand vector ops read their scalar as the low
+        // bits; everything else is v128 in and out.
+        .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
+            const n = op.shapeTable[@intFromEnum(inst.op)].args;
+            var v: [3]u128 = .{ 0, 0, 0 };
+            for (0..n) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
+            const r = vec.compute(inst.op, inst.vece, inst.imm, inst.cond, v[0], v[1], v[2]);
+            if (inst.ty == .v128) {
+                try setV(block, env, scratch, inst.dst, r.value);
             } else {
-                const v = try compute(block, env, scratch, inst);
-                try set(block, env, scratch, inst.dst, v, inst.ty);
-                if (env.taint) |tk| tk.compute(block, inst);
-            },
-        }
+                try set(block, env, scratch, inst.dst, @truncate(r.value), inst.ty);
+            }
+            if (!inst.dst2.isNone()) try set(block, env, scratch, inst.dst2, r.sat, .i32);
+            if (env.taint) |tk| tk.compute(block, inst);
+        },
+
+        .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => {
+            const r = try compute2(block, env, scratch, inst);
+            try set(block, env, scratch, inst.dst, r[0], inst.ty);
+            try set(block, env, scratch, inst.dst2, r[1], inst.ty);
+            if (env.taint) |tk| tk.compute(block, inst);
+        },
+
+        else => if (inst.ty == .v128) {
+            // `mov` is the one generic op a v128 takes.
+            try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
+            if (env.taint) |tk| tk.compute(block, inst);
+        } else {
+            const v = try compute(block, env, scratch, inst);
+            try set(block, env, scratch, inst.dst, v, inst.ty);
+            if (env.taint) |tk| tk.compute(block, inst);
+        },
+        .insn_start, .set_label, .br, .brcond, .exit_tb, .goto_tb, .lookup_and_goto_ptr => unreachable,
     }
-    // `Block.verify` guarantees a terminator, so falling off the end means an
-    // unverified block. Treat it as an exit rather than inventing an error:
-    // the effects so far are real.
-    if (in_insn) retire(env, cur.pc);
-    return .{ .exit_tb = 0 };
+    return null;
 }
 
 /// The double-width ops: `.{ low, high }`.
@@ -492,7 +504,7 @@ fn compute2(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) E
     return .{ @as(u64, @truncate(wide)) & m, @as(u64, @truncate(wide >> bits)) & m };
 }
 
-fn retire(env: *Env, pc: u64) void {
+pub fn retire(env: *Env, pc: u64) void {
     env.retired += 1;
     if (env.on_retire) |h| h.func(h.ctx, pc);
 }
@@ -771,7 +783,8 @@ fn get(block: *const Block, env: *Env, scratch: []u64, ref: TempRef) Error!u64 {
     return switch (t.kind) {
         .constant => t.value,
         .global => try loadState(env, t.offset, .{ .size = if (t.ty == .i32) .l else .q }),
-        .local, .temp => scratch[ref.index()],
+        // Masked: the compact form (`fast.zig`) writes an i32 as 4 bytes.
+        .local, .temp => scratch[ref.index()] & t.ty.mask(),
     };
 }
 

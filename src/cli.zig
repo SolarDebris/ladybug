@@ -234,6 +234,9 @@ pub const EmuOptions = struct {
     no_opt: bool = false,
     /// `--no-chain`: look every block up in the cache (no chaining).
     no_chain: bool = false,
+    /// `--no-compact`: run optimised blocks in the interpreter, not the
+    /// compact form.
+    no_compact: bool = false,
     /// `--opt-promote`: the optimiser keeps every global in a local between
     /// stop points (off by default: slower in this interpreter).
     opt_promote: bool = false,
@@ -308,6 +311,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_opt = true;
         } else if (std.mem.eql(u8, a, "--no-chain")) {
             opts.no_chain = true;
+        } else if (std.mem.eql(u8, a, "--no-compact")) {
+            opts.no_compact = true;
         } else if (std.mem.eql(u8, a, "--opt-promote")) {
             opts.opt_promote = true;
         } else if (std.mem.eql(u8, a, "--state-hash")) {

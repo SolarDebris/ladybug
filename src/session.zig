@@ -361,11 +361,12 @@ pub const Session = struct {
     }
 
     /// The block optimiser on or off, and the IR dumps (`-d op,op_opt`).
-    pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
+    pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, compact: bool, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
         switch (self.core) {
             inline else => |*c| {
                 c.engine.optimize = on;
                 c.engine.chain = chain;
+                c.engine.compact = compact;
                 c.engine.opt_options = .{ .promote = promote, .promote_all = promote };
                 c.engine.dump_out = dump;
                 c.engine.dump = .{ .op = op, .op_opt = op_opt };
