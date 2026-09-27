@@ -103,6 +103,10 @@ pub const Block = struct {
     pc: u64 = 0,
     /// One past the last guest byte it covers.
     pc_end: u64 = 0,
+    /// `verify` passed, and nothing was emitted since. The interpreter
+    /// skips zeroing the scratch of a verified block: every read of a
+    /// temp is known to follow a write.
+    verified: bool = false,
 
     pub fn init(gpa: Allocator) Block {
         return .{ .gpa = gpa };
@@ -268,6 +272,7 @@ pub const Block = struct {
     /// Append an instruction, checking it against its opcode's shape and the
     /// types of its operands first.
     pub fn emit(self: *Block, inst: Inst) Error!void {
+        self.verified = false;
         try inst.validate();
         try self.checkOperands(inst);
         if (!inst.label.isNone() and inst.label.index() >= self.labels.items.len) return Error.TempOutOfRange;
@@ -437,7 +442,12 @@ pub const Block = struct {
     ///
     /// A lifter bug usually shows up here rather than as a wrong answer, which
     /// is the point of having it.
-    pub fn verify(self: Block) VerifyError!void {
+    pub fn verify(self: *Block) VerifyError!void {
+        try self.check();
+        self.verified = true;
+    }
+
+    fn check(self: *const Block) VerifyError!void {
         const insts = self.insts.items;
         if (insts.len == 0) return VerifyError.EmptyBlock;
 

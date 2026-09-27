@@ -722,6 +722,14 @@ pub fn shapeOf(op: Opcode) Shape {
     };
 }
 
+/// `shapeOf` for every opcode, indexed by its tag: a load instead of a
+/// switch on the interpreter's hot path.
+pub const shapeTable: [@typeInfo(Opcode).@"enum".fields.len]Shape = blk: {
+    var t: [@typeInfo(Opcode).@"enum".fields.len]Shape = undefined;
+    for (@typeInfo(Opcode).@"enum".fields) |f| t[f.value] = shapeOf(@enumFromInt(f.value));
+    break :blk t;
+};
+
 /// The maximum number of source operands any opcode reads (`movcond`).
 pub const MAX_ARGS: usize = 4;
 

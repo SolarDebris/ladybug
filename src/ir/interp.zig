@@ -184,8 +184,8 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // `verify` guarantees every temp is written before it is read, but an
     // unverified block could still read one. Zeroing makes that read the
     // same every time instead of whatever the previous block left, which a
-    // fuzzer comparing runs depends on.
-    @memset(scratch[0..temps.len], 0);
+    // fuzzer comparing runs depends on. A verified block needs none of it.
+    if (!block.verified) @memset(scratch[0..temps.len], 0);
     if (env.taint) |tk| tk.resetTemps(temps.len);
 
     var cur: Loc = .{ .pc = block.pc };
@@ -349,7 +349,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => if (inst.ty == .v128) {
                 try fpLanes(block, env, scratch, inst);
             } else {
-                const n = op.shapeOf(inst.op).args;
+                const n = op.shapeTable[@intFromEnum(inst.op)].args;
                 var v: [op.MAX_ARGS]u64 = undefined;
                 for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
                 const r = fpCompute(inst, v[0 .. n - 1], @truncate(v[n - 1]));
@@ -395,7 +395,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             // The scalar-operand vector ops read their scalar as the low
             // bits; everything else is v128 in and out.
             .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
-                const n = op.shapeOf(inst.op).args;
+                const n = op.shapeTable[@intFromEnum(inst.op)].args;
                 var v: [3]u128 = .{ 0, 0, 0 };
                 for (0..n) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
                 const r = vec.compute(inst.op, inst.vece, inst.imm, inst.cond, v[0], v[1], v[2]);
@@ -439,7 +439,7 @@ fn compute2(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) E
     const m = ty.mask();
     const bits: u7 = @intCast(ty.bits());
     var v: [op.MAX_ARGS]u64 = undefined;
-    const n = op.shapeOf(inst.op).args;
+    const n = op.shapeTable[@intFromEnum(inst.op)].args;
     for (0..n) |i| v[i] = (try get(block, env, scratch, inst.args[i])) & m;
 
     switch (inst.op) {
@@ -500,7 +500,7 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
     const ty = inst.ty;
     const m = ty.mask();
     const bits: u7 = @intCast(ty.bits());
-    const shape = op.shapeOf(inst.op);
+    const shape = op.shapeTable[@intFromEnum(inst.op)];
 
     var a: u64 = 0;
     var b: u64 = 0;
@@ -808,7 +808,7 @@ fn guestStore128(env: *Env, mem: op.MemOp, addr: u64, pc: u64, v: u128) MemError
 /// An FP op at type v128: the scalar op on each lane of `fp.fmt`'s width,
 /// the flags ORed; or `fcmp_vec`, a mask per lane.
 fn fpLanes(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error!void {
-    const n = op.shapeOf(inst.op).args;
+    const n = op.shapeTable[@intFromEnum(inst.op)].args;
     var v: [3]u128 = undefined;
     for (0..n - 1) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
     const ctl: u32 = @truncate(try get(block, env, scratch, inst.args[n - 1]));
@@ -855,22 +855,31 @@ fn set(block: *const Block, env: *Env, scratch: []u64, ref: TempRef, value: u64,
     }
 }
 
+/// The CPU state is little-endian, whatever the host.
 fn loadState(env: *Env, offset: u64, mem: op.MemOp) Error!u64 {
     const n = mem.size.bytes();
-    const end = std.math.add(u64, offset, n) catch return Error.StateOutOfRange;
-    if (end > env.state.len) return Error.StateOutOfRange;
-    const bytes = env.state[@intCast(offset)..][0..n];
-    var v: u64 = 0;
-    for (bytes, 0..) |byte, i| v |= @as(u64, byte) << @intCast(i * 8);
+    if (offset > env.state.len or env.state.len - offset < n) return Error.StateOutOfRange;
+    const p = env.state[@intCast(offset)..];
+    const v: u64 = switch (mem.size) {
+        .b => p[0],
+        .w => std.mem.readInt(u16, p[0..2], .little),
+        .l => std.mem.readInt(u32, p[0..4], .little),
+        // A 128-bit access is two of these (see `getV`).
+        .q, .o => std.mem.readInt(u64, p[0..8], .little),
+    };
     return if (mem.signed) signExtendBytes(v, n) else v;
 }
 
 fn storeState(env: *Env, offset: u64, mem: op.MemOp, value: u64) Error!void {
     const n = mem.size.bytes();
-    const end = std.math.add(u64, offset, n) catch return Error.StateOutOfRange;
-    if (end > env.state.len) return Error.StateOutOfRange;
-    const bytes = env.state[@intCast(offset)..][0..n];
-    for (bytes, 0..) |*byte, i| byte.* = @truncate(value >> @intCast(i * 8));
+    if (offset > env.state.len or env.state.len - offset < n) return Error.StateOutOfRange;
+    const p = env.state[@intCast(offset)..];
+    switch (mem.size) {
+        .b => p[0] = @truncate(value),
+        .w => std.mem.writeInt(u16, p[0..2], @truncate(value), .little),
+        .l => std.mem.writeInt(u32, p[0..4], @truncate(value), .little),
+        .q, .o => std.mem.writeInt(u64, p[0..8], value, .little),
+    }
 }
 
 // ---------------------------------------------------------------------------
