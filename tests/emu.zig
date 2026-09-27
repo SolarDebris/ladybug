@@ -67,3 +67,22 @@ test "the flat image runs the same on the generic machine" {
     try testing.expectEqualStrings("hello\n", out.buffered());
     try testing.expect(r.stop == .halt);
 }
+
+test "a session's optional state is zero-initialised (no garbage resets/injector)" {
+    // Regression: Session.create left fields uninitialised, so `resets` was
+    // garbage and the first SYSRESETREQ looked like a boot loop.
+    std.Io.Dir.cwd().access(testing.io, build_options.hello_elf, .{}) catch return error.SkipZigTest;
+    var diag = ladybug.session.Diagnostic{};
+    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = "machines/cortex-m-generic.json",
+        .image_path = build_options.hello_elf,
+        .plugins = &.{build_options.uart_plugin},
+    }, &diag) catch |e| {
+        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expectEqual(0, s.resets);
+    try testing.expect(s.injector == null);
+    try testing.expect(s.models == null);
+}

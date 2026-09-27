@@ -88,8 +88,18 @@ pub const Session = struct {
     pub fn create(gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!*Session {
         const self = try gpa.create(Session);
         errdefer gpa.destroy(self);
-        self.gpa = gpa;
-        self.owned_dirs = .{ &.{}, &.{} };
+        // Initialise every field with a default up front: `gpa.create` returns
+        // uninitialised memory, so a field left unset (models/injector/resets
+        // when the machine has none) would otherwise be garbage.
+        self.* = .{
+            .gpa = gpa,
+            .text = &.{},
+            .desc = undefined,
+            .sys = undefined,
+            .cpu = undefined,
+            .engine = undefined,
+            .image = undefined,
+        };
         errdefer for (self.owned_dirs) |d| gpa.free(d);
 
         self.text = Io.Dir.cwd().readFileAlloc(io, opts.machine_path, gpa, .limited(1 << 20)) catch |e| {
