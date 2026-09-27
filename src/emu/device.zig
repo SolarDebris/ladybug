@@ -95,6 +95,16 @@ pub const Host = struct {
 pub const Timers = struct {
     plain: ?u64 = null,
     keyed: [MAX_TIMER_KEYS]?u64 = @splat(null),
+    /// `soonest()`, kept up to date by `set`, so the engine's check before
+    /// every block is one compare per device.
+    due: u64 = std.math.maxInt(u64),
+
+    /// Set the plain timer (key null) or keyed timer `key` to `deadline`
+    /// (null: cancel).
+    pub fn set(self: *Timers, key: ?usize, deadline: ?u64) void {
+        if (key) |k| self.keyed[k] = deadline else self.plain = deadline;
+        self.due = self.soonest() orelse std.math.maxInt(u64);
+    }
 
     /// The soonest pending deadline, or null.
     pub fn soonest(self: *const Timers) ?u64 {
@@ -196,23 +206,24 @@ pub const Instance = struct {
     /// Deliver every timer due at `now`, clearing each before its callback so
     /// the model can schedule the next one from inside it.
     pub fn service(self: *Instance, now: u64) void {
+        if (now < self.timers.due) return;
         if (self.timers.plain) |d| {
             if (d <= now) {
-                self.timers.plain = null;
+                self.timers.set(null, null);
                 self.backend.vtable.tick(self.backend.ctx, null, now);
             }
         }
         for (0..MAX_TIMER_KEYS) |k| {
             const d = self.timers.keyed[k] orelse continue;
             if (d > now) continue;
-            self.timers.keyed[k] = null;
+            self.timers.set(k, null);
             self.backend.vtable.tick(self.backend.ctx, @intCast(k), now);
         }
     }
 
     /// Schedule the plain timer (0 cancels).
     pub fn schedule(self: *Instance, deadline: u64) void {
-        self.timers.plain = if (deadline == 0) null else deadline;
+        self.timers.set(null, if (deadline == 0) null else deadline);
     }
 
     /// Schedule keyed timer `key` (0 cancels). An out-of-range key is logged
@@ -222,7 +233,7 @@ pub const Instance = struct {
             self.log("schedule: timer key {d} out of range (0 to {d})", .{ key, MAX_TIMER_KEYS - 1 });
             return;
         }
-        self.timers.keyed[@intCast(key)] = if (deadline == 0) null else deadline;
+        self.timers.set(@intCast(key), if (deadline == 0) null else deadline);
     }
 
     // -- snapshots ------------------------------------------------------------
