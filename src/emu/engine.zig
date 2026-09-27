@@ -371,18 +371,18 @@ pub fn Engine(comptime Arch: type) type {
         /// The instruction counts as retired, and gets one trace line with the
         /// post-entry state -- pc at the faulting instruction, registers,
         /// sp, lr and xpsr as they are now, matching QEMU's -d cpu.
-        /// Describe a failed access for the architecture. The PA is looked up
-        /// again (only on this slow path): a fetch that failed because the
-        /// MMU refused it is a translation fault, whatever the lifter saw.
+        /// Describe a failed access for the architecture, from the failing
+        /// access's own translation (recorded by the address space): a
+        /// fetch the MMU refused is a translation fault, whatever the lifter
+        /// saw, and an LDRT's fault keeps its unprivileged translation.
         fn fault(self: *Self, kind: AccessKind, va: u64, pc: u64, err: AccessError) MemFault {
-            const pa = self.space.translate(kind, va, false) catch |e| return .{
-                .kind = kind,
-                .va = va,
-                .pa = null,
-                .pc = pc,
-                .err = e,
+            if (self.space.last_fault) |f| if (f.kind == kind and f.va == va and (kind == .fetch or f.err == err)) {
+                self.space.last_fault = null;
+                return .{ .kind = kind, .va = va, .pa = f.pa, .pc = pc, .err = f.err };
             };
-            return .{ .kind = kind, .va = va, .pa = pa, .pc = pc, .err = err };
+            // No record (a fault raised outside the access path): the VA
+            // is all there is.
+            return .{ .kind = kind, .va = va, .pa = if (self.space.mmu == null) va else null, .pc = pc, .err = err };
         }
 
         fn retireFault(self: *Self, pc: u64) void {

@@ -84,6 +84,9 @@ pub const Mmu = struct {
     translate: *const fn (ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64,
 };
 
+/// A failed guest access (`AddressSpace.last_fault`).
+pub const FailedAccess = struct { kind: AccessKind, va: u64, pa: ?u64, err: AccessError };
+
 /// Where guest stores to a ROM region go when a flash controller claims them
 /// (the machine file's `"writes"`). `addr` is the absolute guest address. The
 /// store changes nothing by itself; the controller programs flash through
@@ -233,6 +236,12 @@ pub const AddressSpace = struct {
     /// Address translation; null (identity) unless the architecture has an
     /// MMU. See `Mmu`.
     mmu: ?Mmu = null,
+    /// The most recent guest access that failed: its VA, the PA it
+    /// translated to (null when translation itself refused it), and the
+    /// error. Recorded on the failing path only, so the engine can describe
+    /// a fault from the access's own translation -- with its own privilege
+    /// (LDRT) -- instead of translating again.
+    last_fault: ?FailedAccess = null,
     /// Per-site MMIO models for the `fuzz` policy. When set, an unmapped read
     /// draws through the model for its `(pc, addr)` rather than a raw
     /// full-width chunk of the input.
@@ -408,8 +417,14 @@ pub const AddressSpace = struct {
         }
 
         const result = override orelse blk: {
-            const pa = try self.translate(kind, addr, info.unpriv);
-            break :blk try self.accessRaw(kind, pa, size, info.endian, value, info.pc);
+            const pa = self.translate(kind, addr, info.unpriv) catch |e| {
+                self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
+                return e;
+            };
+            break :blk self.accessRaw(kind, pa, size, info.endian, value, info.pc) catch |e| {
+                self.last_fault = .{ .kind = kind, .va = addr, .pa = pa, .err = e };
+                return e;
+            };
         };
 
         if (self.hooks.items.len != 0) {
@@ -1001,3 +1016,29 @@ test "a bit-band alias sets a bit without disturbing the others" {
     try s.store(0x2200_0000 + 9 * 4, 4, .little, 0); // clear bit 9
     try testing.expectEqual(0x0101, try s.load(0x2000_0000, 4, .little));
 }
+
+test "a failed access records its own translation (an unprivileged refusal stays one)" {
+    var sp = AddressSpace.init(std.testing.allocator);
+    defer sp.deinit();
+    sp.policy = .fault;
+    try sp.addRam("ram", 0x1000, 0x1000);
+    // An MMU that maps VA 0x8000 to 0x1000, but only for privileged code.
+    const M = struct {
+        fn tr(ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64 {
+            _ = ctx;
+            _ = kind;
+            if (unpriv) return AccessError.Translation;
+            return va - 0x7000;
+        }
+    };
+    var dummy: u8 = 0;
+    sp.mmu = .{ .ctx = &dummy, .translate = M.tr };
+    try std.testing.expectError(AccessError.Translation, sp.access(.read, 0x8000, 4, 0, .{ .unpriv = true }));
+    const f = sp.last_fault.?;
+    try std.testing.expectEqual(@as(?u64, null), f.pa);
+    try std.testing.expectEqual(AccessError.Translation, f.err);
+    // A bus error after a good translation keeps the PA.
+    try std.testing.expectError(AccessError.Unmapped, sp.access(.read, 0x9800, 4, 0, .{}));
+    try std.testing.expectEqual(@as(?u64, 0x2800), sp.last_fault.?.pa);
+}
+
