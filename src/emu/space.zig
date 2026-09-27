@@ -417,6 +417,10 @@ pub const AddressSpace = struct {
         }
 
         const result = override orelse blk: {
+            // Through an MMU, an access that crosses a page is two accesses:
+            // each part translated on its own (both before either is done).
+            if (self.mmu != null and size > 1 and (addr & (PAGE - 1)) + size > PAGE)
+                break :blk try self.splitAccess(kind, addr, size, value, info.endian, info.pc, info.unpriv);
             const pa = self.translate(kind, addr, info.unpriv) catch |e| {
                 self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
                 return e;
@@ -433,6 +437,34 @@ pub const AddressSpace = struct {
             for (self.hooks.items) |h| _ = h.func(h.ctx, a);
         }
         return result;
+    }
+
+    /// The smallest translation granule: an access through the MMU is split
+    /// where it crosses a multiple of this.
+    pub const PAGE: u64 = 0x1000;
+
+    /// A page-crossing access through the MMU: both parts are translated
+    /// first, then the bytes go to each part's physical address, in order.
+    fn splitAccess(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, value: u64, endian: Endian, pc: u64, unpriv: bool) AccessError!u64 {
+        const first: u64 = PAGE - (addr & (PAGE - 1));
+        var pas: [2]u64 = undefined;
+        for (&pas, [_]u64{ addr, addr +% first }) |*pa, va| {
+            pa.* = self.translate(kind, va, unpriv) catch |e| {
+                self.last_fault = .{ .kind = kind, .va = va, .pa = null, .err = e };
+                return e;
+            };
+        }
+        var bytes: [8]u8 = undefined;
+        if (kind == .write) writeValue(bytes[0..size], value, endian);
+        for (0..size) |i| {
+            const pa = if (i < first) pas[0] + i else pas[1] + (i - first);
+            const b = self.accessRaw(kind, pa, 1, endian, bytes[i], pc) catch |e| {
+                self.last_fault = .{ .kind = kind, .va = addr +% i, .pa = pa, .err = e };
+                return e;
+            };
+            if (kind != .write) bytes[i] = @truncate(b);
+        }
+        return if (kind == .write) value else readValue(bytes[0..size], endian);
     }
 
     fn accessRaw(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, endian: Endian, value: u64, pc: u64) AccessError!u64 {
@@ -1042,3 +1074,35 @@ test "a failed access records its own translation (an unprivileged refusal stays
     try std.testing.expectEqual(@as(?u64, 0x2800), sp.last_fault.?.pa);
 }
 
+test "through an MMU, a page-crossing access is split and each half translated" {
+    var sp = AddressSpace.init(std.testing.allocator);
+    defer sp.deinit();
+    sp.policy = .fault;
+    try sp.addRam("ram", 0x10000, 0x4000);
+    // VA page 0x1000 -> PA 0x12000, VA page 0x2000 -> PA 0x10000: the two
+    // halves land far apart.
+    const M = struct {
+        fn tr(ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64 {
+            _ = ctx;
+            _ = kind;
+            _ = unpriv;
+            return switch (va & ~@as(u64, 0xfff)) {
+                0x1000 => 0x12000 + (va & 0xfff),
+                0x2000 => 0x10000 + (va & 0xfff),
+                else => AccessError.Translation,
+            };
+        }
+    };
+    var dummy: u8 = 0;
+    sp.mmu = .{ .ctx = &dummy, .translate = M.tr };
+    try sp.store(0x1ffe, 4, .little, 0xddccbbaa);
+    sp.mmu = null;
+    try std.testing.expectEqual(0xbbaa, try sp.load(0x12ffe, 2, .little));
+    try std.testing.expectEqual(0xddcc, try sp.load(0x10000, 2, .little));
+    sp.mmu = .{ .ctx = &dummy, .translate = M.tr };
+    try std.testing.expectEqual(0xddccbbaa, try sp.load(0x1ffe, 4, .little));
+    try std.testing.expectEqual(0xaabbccdd, try sp.load(0x1ffe, 4, .big));
+    // The second page untranslatable: nothing is written, the fault names it.
+    try std.testing.expectError(AccessError.Translation, sp.store(0x2ffe, 4, .little, 0));
+    try std.testing.expectEqual(@as(u64, 0x3000), sp.last_fault.?.va);
+}
