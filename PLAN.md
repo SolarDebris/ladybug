@@ -470,6 +470,40 @@ standalone loop finds it too; hello runs at ~26k execs/s (ReleaseFast); a
 restore copies only the pages an input dirtied (regression-tested); and the
 same input runs identically every time.
 
+### M10f — Fuzzware-grade MMIO modelling
+
+Firmware polls a peripheral register at one place and does one thing with the
+value — tests a status bit, compares a command byte, reads back what it wrote.
+Feeding a fresh fuzz word to every such read spends almost all of the input on
+bits the firmware ignores. Ladybug models each access site `(pc, addr)` and
+draws only what the firmware uses (`emu/mmio_model.zig`): `constant`,
+`passthrough`, `set`, `bitextract` (a contiguous bit run), `masked` (arbitrary,
+possibly scattered bits, scattered on read like x86 PDEP), or full-width
+`fuzz`. Models live in a JSON file (`--mmio-models` in, `--mmio-models-out`
+out) that a user can read and edit. Also here: a periodic interrupt trigger
+(`interrupts` in the machine file) to keep interrupt-driven firmware moving,
+and `emu --input` replay parity so a fuzz crash reproduces under the emulator.
+
+**IR-based inference (iv).** Where Fuzzware uses angr and symbolic execution to
+learn a site's model, ladybug reads it off the lifted IR
+(`emu/mmio_infer.zig`): it taints the loaded value forward *within one
+translation block* and, when the evidence is unambiguous, records a model —
+value stored straight back → `passthrough`; a masked value feeding a branch →
+`bitextract`/`masked` of that mask; equality compares against constants →
+`set`. On a real Zephyr/P2IM boot (PLC) this infers a model for every read site
+it discovers (bitextract for RCC ready-flag polls, passthrough for config
+read-back) with no hand-written config.
+
+*Sound vs. heuristic.* The analysis is deliberately conservative and one-sided:
+it returns null (keep full-width fuzzing) unless the pattern is unambiguous, so
+a wrong guess degrades only to *more* fuzzing, never to a narrower model that
+would reject a value the firmware accepts. It is nonetheless a heuristic, not a
+proof: it sees only within one block, so a value whose use crosses a block
+boundary is simply not modelled (it stays `fuzz`), and it does not track the
+value through memory or across calls. This is the right trade for a fuzzer —
+precision when it is certain, full coverage when it is not — but it is not a
+substitute for symbolic execution when a site's semantics span blocks.
+
 ### M11 — More architectures
 
 ARM A32, then MIPS32 (big- and little-endian), then RISC-V32. Each is a new
