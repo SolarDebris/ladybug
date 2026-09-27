@@ -207,8 +207,10 @@ fn dataOrMisc(arch: Arch, x: u32, imm: bool) Insn {
         // PC in a register-shifted register form is UNPREDICTABLE.
         if (i.rd == PC or i.rn == PC or reg(x, 0) == PC or reg(x, 8) == PC) return undef(x);
     }
-    // MOV and MVN ignore Rn; the compares write no Rd.
-    if (i.op == .mov or i.op == .mvn) i.rn = 0;
+    // MOV and MVN take no Rn, the compares no Rd: those fields must be
+    // zero (QEMU, like the architecture's SBZ, decodes nothing else).
+    if ((i.op == .mov or i.op == .mvn) and i.rn != 0) return undef(x);
+    if ((i.op == .tst or i.op == .teq or i.op == .cmp or i.op == .cmn) and i.rd != 0) return undef(x);
     if (i.op == .mov) {
         // A shifted MOV is the shift, as T32 names it.
         switch (i.op2) {
@@ -241,7 +243,10 @@ fn multiply(x: u32) Insn {
     i.rn = reg(x, 0); // Rm (A32 names): multiplicand
     i.rm = reg(x, 8); // Rs
     switch (bits(x, 23, 21)) {
-        0b000 => i.op = .mul,
+        0b000 => {
+            i.op = .mul;
+            if (i.ra != 0) return undef(x); // SBZ
+        },
         0b001 => i.op = .mla,
         0b011 => {
             // MLS (ARMv6T2), no S.
@@ -267,7 +272,8 @@ fn longMultiply(x: u32) Insn {
         0b10 => .smull,
         else => .smlal,
     };
-    if (i.rd == PC or i.ra == PC or i.rn == PC or i.rm == PC or i.rd == i.ra) return undef(x);
+    // RdLo == RdHi is UNPREDICTABLE; QEMU runs it (RdHi written last), and so do we.
+    if (i.rd == PC or i.ra == PC or i.rn == PC or i.rm == PC) return undef(x);
     return i;
 }
 
