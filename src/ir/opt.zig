@@ -51,6 +51,8 @@ pub fn optimizeWith(gpa: Allocator, src: *const Block, opts: Options) Allocator.
     var b = try src.clone(gpa);
     errdefer b.deinit();
     b.verified = false;
+    // The passes rewrite instructions in place: verify checks them all.
+    b.emitted = 0;
     try forward(gpa, &b);
     try deadCode(gpa, &b);
     try coalesce(gpa, &b);
@@ -100,6 +102,14 @@ fn defs(inst: *const Inst) [2]TempRef {
 /// constant, a global, or another temp or local).
 const Known = struct {
     repl: []TempRef,
+    /// Temps that are (or were) some entry's value: `kill` scans `repl`
+    /// only for these. Bits are set, never cleared, so it over-approximates.
+    is_value: *Bits,
+
+    fn set(self: Known, key: TempRef, value: TempRef) void {
+        self.repl[key.index()] = value;
+        if (value.index() < self.is_value.bit_length) self.is_value.set(value.index());
+    }
 
     fn get(self: Known, ref: TempRef) TempRef {
         if (ref.isNone() or ref.index() >= self.repl.len) return ref;
@@ -111,6 +121,7 @@ const Known = struct {
     fn kill(self: Known, d: TempRef) void {
         if (d.isNone()) return;
         if (d.index() < self.repl.len) self.repl[d.index()] = .none;
+        if (d.index() >= self.is_value.bit_length or !self.is_value.isSet(d.index())) return;
         for (self.repl) |*r| {
             if (r.* == d) r.* = .none;
         }
@@ -125,7 +136,9 @@ const Known = struct {
 };
 
 fn forward(gpa: Allocator, b: *Block) Allocator.Error!void {
-    const known = Known{ .repl = try gpa.alloc(TempRef, b.temps.items.len) };
+    var is_value = try Bits.initEmpty(gpa, b.temps.items.len);
+    defer is_value.deinit(gpa);
+    const known = Known{ .repl = try gpa.alloc(TempRef, b.temps.items.len), .is_value = &is_value };
     defer gpa.free(known.repl);
     @memset(known.repl, .none);
 
@@ -172,7 +185,7 @@ fn forward(gpa: Allocator, b: *Block) Allocator.Error!void {
         if (inst.op == .mov and inst.ty != .v128 and inst.dst != inst.args[0] and
             (isKind(b, inst.dst, .temp) or isKind(b, inst.dst, .local)) and inst.dst.index() < known.repl.len)
         {
-            known.repl[inst.dst.index()] = inst.args[0];
+            known.set(inst.dst, inst.args[0]);
         }
         try out.append(gpa, inst);
     }

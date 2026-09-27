@@ -107,6 +107,17 @@ pub const Block = struct {
     /// skips zeroing the scratch of a verified block: every read of a
     /// temp is known to follow a write.
     verified: bool = false,
+    /// How many leading instructions went through `emit`, which checked
+    /// each against its shape and the temp table: `verify` need not check
+    /// those again.
+    emitted: usize = 0,
+    /// Constant interning: an open-addressed table of temp index + 1 (0
+    /// empty), so `constant` does not scan the temp table. When it fills,
+    /// `constant` falls back to the scan.
+    const_table: [const_slots]u32 = @splat(0),
+    const_count: u32 = 0,
+
+    const const_slots = 256;
 
     pub fn init(gpa: Allocator) Block {
         return .{ .gpa = gpa };
@@ -129,6 +140,7 @@ pub const Block = struct {
         out.pc = self.pc;
         out.pc_end = self.pc_end;
         out.verified = self.verified;
+        out.emitted = self.emitted;
         return out;
     }
 
@@ -173,8 +185,23 @@ pub const Block = struct {
     pub fn constant(self: *Block, ty: Type, value: u64) !TempRef {
         if (ty == .v128) return self.constantV128(value);
         const truncated = value & ty.mask();
+        if (self.const_count < const_slots / 2) {
+            const key = truncated ^ (@as(u64, @intFromEnum(ty)) << 63);
+            var h: usize = @intCast((key *% 0x9e37_79b9_7f4a_7c15) >> 56);
+            while (true) : (h = (h + 1) % const_slots) {
+                const e = self.const_table[h];
+                if (e == 0) {
+                    const ref = try self.push(.{ .kind = .constant, .ty = ty, .value = truncated });
+                    self.const_table[h] = @intCast(ref.index() + 1);
+                    self.const_count += 1;
+                    return ref;
+                }
+                const t = self.temps.items[e - 1];
+                if (t.ty == ty and t.value == truncated) return TempRef.from(e - 1);
+            }
+        }
         for (self.temps.items, 0..) |t, i| {
-            if (t.kind == .constant and t.ty == ty and t.value == truncated) {
+            if (t.kind == .constant and t.ty == ty and t.value == truncated and !t.pad) {
                 return TempRef.from(i);
             }
         }
@@ -289,7 +316,9 @@ pub const Block = struct {
         try inst.validate();
         try self.checkOperands(inst);
         if (!inst.label.isNone() and inst.label.index() >= self.labels.items.len) return Error.TempOutOfRange;
+        const prefix = self.emitted == self.insts.items.len;
         try self.insts.append(self.gpa, inst);
+        if (prefix) self.emitted += 1;
     }
 
     pub fn unop(self: *Block, o: op.Opcode, ty: Type, dst: TempRef, a: TempRef) !void {
@@ -464,13 +493,15 @@ pub const Block = struct {
         const insts = self.insts.items;
         if (insts.len == 0) return VerifyError.EmptyBlock;
 
-        for (insts) |inst| {
-            try inst.validate();
-            self.checkOperands(inst) catch |e| return switch (e) {
-                error.TempOutOfRange => VerifyError.TempOutOfRange,
-                error.ConstantIsReadOnly => VerifyError.ConstantIsReadOnly,
-                error.TypeMismatch => VerifyError.TypeMismatch,
-            };
+        for (insts, 0..) |inst, i| {
+            if (i >= self.emitted) {
+                try inst.validate();
+                self.checkOperands(inst) catch |e| return switch (e) {
+                    error.TempOutOfRange => VerifyError.TempOutOfRange,
+                    error.ConstantIsReadOnly => VerifyError.ConstantIsReadOnly,
+                    error.TypeMismatch => VerifyError.TypeMismatch,
+                };
+            }
             if (!inst.label.isNone() and self.labelTarget(inst.label) == null) {
                 return VerifyError.LabelNeverPlaced;
             }
@@ -531,11 +562,14 @@ pub const Block = struct {
             }
         }
         if (self.labels.items.len > max_labels) return VerifyError.TooManyTemps;
-        var guess: [max_labels]LocalMask = @splat(std.math.maxInt(LocalMask));
+        var guess_buf: [max_labels]LocalMask = undefined;
+        const guess = guess_buf[0..self.labels.items.len];
+        @memset(guess, std.math.maxInt(LocalMask));
         var passes: u32 = 0;
         while (true) : (passes += 1) {
             if (passes == 32) return VerifyError.TooManyTemps;
-            const final = try self.lifetimePass(gens, lbit, &guess);
+            // Nothing to guess without locals or labels: one pass.
+            const final = try self.lifetimePass(gens, lbit, guess, nlocals);
             if (final) return;
         }
     }
@@ -546,19 +580,26 @@ pub const Block = struct {
     /// One pass of `checkLifetimes` over the block with `guess` as the
     /// locals defined at each label. Returns true when the guesses held (the
     /// errors it found are real), after narrowing any that did not.
-    fn lifetimePass(self: Block, gens: []u32, lbit: []const u8, guess: *[max_labels]LocalMask) VerifyError!bool {
+    fn lifetimePass(self: Block, gens: []u32, lbit: []const u8, guess: []LocalMask, nlocals: usize) VerifyError!bool {
         @memset(gens, std.math.maxInt(u32));
         const all: LocalMask = std.math.maxInt(LocalMask);
-        var at_label: [max_labels]LocalMask = @splat(all);
-        var fall: [max_labels]LocalMask = @splat(all);
-        var entry: [max_labels]LocalMask = @splat(all);
+        const nl = if (nlocals == 0) 0 else self.labels.items.len;
+        var at_buf: [max_labels]LocalMask = undefined;
+        var fall_buf: [max_labels]LocalMask = undefined;
+        var entry_buf: [max_labels]LocalMask = undefined;
+        const at_label = at_buf[0..nl];
+        const fall = fall_buf[0..nl];
+        const entry = entry_buf[0..nl];
+        @memset(at_label, all);
+        @memset(fall, all);
+        @memset(entry, all);
         var defined: LocalMask = 0;
         var reachable = true;
         var err: ?VerifyError = null;
 
         var bb: u32 = 0;
         for (self.insts.items) |inst| {
-            if (inst.op == .set_label) {
+            if (inst.op == .set_label and nl != 0) {
                 const l = inst.label.index();
                 fall[l] = if (reachable) defined else all;
                 // Branches from before this point are in `at_label`; the
@@ -587,7 +628,7 @@ pub const Block = struct {
             }
             switch (inst.op) {
                 .br, .brcond => {
-                    at_label[inst.label.index()] &= defined;
+                    if (nl != 0) at_label[inst.label.index()] &= defined;
                     if (inst.op == .br) reachable = false;
                 },
                 .exit_tb, .goto_tb, .lookup_and_goto_ptr => reachable = false,
@@ -600,7 +641,7 @@ pub const Block = struct {
         }
         // Every branch has now been seen: did each label's guess hold?
         var held = true;
-        for (self.labels.items, 0..) |_, l| {
+        for (0..nl) |l| {
             const truth = fall[l] & at_label[l];
             if (entry[l] & ~truth != 0) {
                 guess[l] = truth;

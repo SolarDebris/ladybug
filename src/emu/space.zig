@@ -12,6 +12,7 @@
 //! either way rather than a byte-swapped one.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 const interp = @import("../ir/interp.zig");
@@ -150,6 +151,36 @@ pub const Region = struct {
     code: std.DynamicBitSetUnmanaged = .{},
     /// ROM only: the flash controller guest stores are routed to, if any.
     rom_writer: ?RomWriter = null,
+    /// RAM and ROM: the bytes are an anonymous mapping (`mapBacking`), not
+    /// the allocator's.
+    mapped: bool = false,
+    /// A mapped region with a nonzero fill (erased flash) is filled a page
+    /// at a time, when something first touches the page: `filled` has a
+    /// bit per page done. Null: filled already (or zero, which a fresh
+    /// mapping is).
+    lazy_fill: ?u8 = null,
+    filled: std.DynamicBitSetUnmanaged = .{},
+
+    /// Make `[off, off+len)` (region-relative) hold its fill if nothing has
+    /// yet. Every path to the bytes goes through here first: guest
+    /// accesses, host slices, snapshots.
+    pub inline fn materialize(self: *Region, off: u64, len: u64) void {
+        const f = self.lazy_fill orelse return;
+        self.fillPages(f, off, len);
+    }
+
+    fn fillPages(self: *Region, f: u8, off: u64, len: u64) void {
+        if (len == 0) return;
+        const b = self.bytes().?;
+        var p: usize = @intCast(off >> PAGE_SHIFT);
+        const last: usize = @intCast((off + len - 1) >> PAGE_SHIFT);
+        while (p <= last) : (p += 1) {
+            if (self.filled.isSet(p)) continue;
+            const lo = p << PAGE_SHIFT;
+            @memset(b[lo..@min(lo + PAGE_SIZE, b.len)], f);
+            self.filled.set(p);
+        }
+    }
 
     pub const Kind = union(enum) {
         /// Owned bytes, writable.
@@ -263,9 +294,12 @@ pub const AddressSpace = struct {
 
     pub fn deinit(self: *AddressSpace) void {
         for (self.regions.items) |*r| {
-            if (r.bytes()) |b| self.gpa.free(b);
+            if (r.bytes()) |b| {
+                if (r.mapped) std.posix.munmap(@alignCast(b)) else self.gpa.free(b);
+            }
             r.dirty.deinit(self.gpa);
             r.code.deinit(self.gpa);
+            r.filled.deinit(self.gpa);
         }
         self.regions.deinit(self.gpa);
         self.hooks.deinit(self.gpa);
@@ -293,14 +327,21 @@ pub const AddressSpace = struct {
         try self.checkRange(base, size);
         if (size > MAX_REGION_BYTES) return MapError.RegionTooLarge;
         const len = std.math.cast(usize, size) orelse return MapError.BadRange;
-        const b = try self.gpa.alloc(u8, len);
-        errdefer self.gpa.free(b);
-        @memset(b, fill);
+        const mapped_b = mapBacking(len);
+        const b = mapped_b orelse try self.gpa.alloc(u8, len);
+        errdefer if (mapped_b) |m| std.posix.munmap(@alignCast(m)) else self.gpa.free(b);
+        // A fresh mapping is already zero, and its pages cost nothing until
+        // touched; a nonzero fill (erased flash) is written a page at a time
+        // as pages are first used (`Region.materialize`).
+        if (mapped_b == null) @memset(b, fill);
         const pages: usize = @intCast((size + PAGE_SIZE - 1) >> PAGE_SHIFT);
         var dirty = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, pages);
         errdefer dirty.deinit(self.gpa);
         var code = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, pages);
         errdefer code.deinit(self.gpa);
+        const lazy = mapped_b != null and fill != 0;
+        var filled = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, if (lazy) pages else 0);
+        errdefer filled.deinit(self.gpa);
         try self.regions.append(self.gpa, .{
             .name = name,
             .base = base,
@@ -308,7 +349,33 @@ pub const AddressSpace = struct {
             .kind = if (rom) .{ .rom = b } else .{ .ram = b },
             .dirty = dirty,
             .code = code,
+            .mapped = mapped_b != null,
+            .lazy_fill = if (lazy) fill else null,
+            .filled = filled,
         });
+    }
+
+    /// A large region's backing straight from the kernel: zeroed pages
+    /// faulted in only when used (most of a 192K SRAM, say, never is), and
+    /// for a region of 2 MiB or more, huge pages where the kernel offers
+    /// them, so filling 2 MiB of erased flash is one fault, not 512. Null:
+    /// use the allocator (small regions, other hosts, a failed mapping).
+    fn mapBacking(len: usize) ?[]u8 {
+        if (builtin.os.tag != .linux or len < 64 << 10) return null;
+        const huge = 2 << 20;
+        if (len < huge) {
+            return std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch null;
+        }
+        // Huge pages need a 2 MiB-aligned range: map a little more, trim.
+        const m = std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return null;
+        const start = std.mem.alignForward(usize, @intFromPtr(m.ptr), huge);
+        const head = start - @intFromPtr(m.ptr);
+        if (head > 0) std.posix.munmap(@alignCast(m[0..head]));
+        const tail_at = head + std.mem.alignForward(usize, len, std.heap.page_size_min);
+        if (tail_at < m.len) std.posix.munmap(@alignCast(m[tail_at..]));
+        const body: []align(std.heap.page_size_min) u8 = @alignCast(m[head..][0..len]);
+        std.posix.madvise(body.ptr, body.len, std.os.linux.MADV.HUGEPAGE) catch {};
+        return body;
     }
 
     /// Map zero-filled RAM.
@@ -498,6 +565,7 @@ pub const AddressSpace = struct {
 
         switch (r.kind) {
             .ram, .rom => |b| {
+                r.materialize(off, size);
                 const bytes = b[@intCast(off)..][0..size];
                 if (kind == .write) {
                     if (r.kind == .rom) {
@@ -674,6 +742,7 @@ pub const AddressSpace = struct {
         const b = found[0].bytes() orelse return HostError.Unmapped;
         const off = found[1] - found[0].base;
         if (len > b.len - off) return HostError.Straddle;
+        found[0].materialize(off, len);
         return b[@intCast(off)..][0..len];
     }
 
@@ -693,7 +762,8 @@ pub const AddressSpace = struct {
             for (images[0..filled]) |img| gpa.free(img);
             gpa.free(images);
         }
-        for (self.regions.items, 0..) |r, i| {
+        for (self.regions.items, 0..) |*r, i| {
+            if (r.bytes()) |b| r.materialize(0, b.len);
             images[i] = try gpa.dupe(u8, r.bytes() orelse &.{});
             filled = i + 1;
         }
@@ -835,6 +905,35 @@ test "64- and 128-bit guest accesses through the interpreter, in either byte ord
     try d.exitTb(0);
     const ex = try interp.run(&d, &env, &scratch);
     try testing.expectEqual(0x2000_1000, ex.mem_fault.addr);
+}
+
+test "a large region's fill appears page by page, on every path" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    // 4 MiB of erased flash: mapped, filled only where touched.
+    try s.addMemory("flash", 0x0800_0000, 4 << 20, 0xff, true);
+    try s.addRam("sram", 0x2000_0000, 1 << 20);
+    const r = &s.regions.items[0];
+    try testing.expect(r.mapped and r.lazy_fill != null);
+    try testing.expectEqual(0, r.filled.count());
+    // A guest read sees the fill.
+    try testing.expectEqual(0xffff_ffff, try s.load(0x0810_0000, 4, .little));
+    try testing.expectEqual(1, r.filled.count());
+    // An image write fills the rest of its page first.
+    try s.writeBytes(0x0800_0002, &.{ 1, 2 });
+    try testing.expectEqual(0x0201_ffff, try s.load(0x0800_0000, 4, .little));
+    try testing.expectEqual(0xffff_ffff, try s.load(0x0800_0ffc, 4, .little));
+    // A host read of untouched pages, across a page boundary.
+    var buf: [8]u8 = undefined;
+    try s.readBytes(0x0830_0ffc, &buf);
+    try testing.expectEqualSlices(u8, &(.{0xff} ** 8), &buf);
+    // Zero-filled RAM needs nothing.
+    try testing.expectEqual(0, try s.load(0x2008_0000, 4, .little));
+    // A snapshot has every byte, fill included.
+    var snap = try s.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(0xff, snap.images[0][3 << 20]);
+    try testing.expectEqual(r.filled.bit_length, r.filled.count());
 }
 
 test "rom rejects guest writes but takes an image" {
