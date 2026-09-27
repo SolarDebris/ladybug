@@ -256,9 +256,10 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
 
             .guest_ld => if (inst.mem.size == .o) {
                 const addr = try get(block, env, scratch, inst.args[0]);
-                const v = guestLoad128(env, inst.mem, addr, cur.pc) catch |e| {
+                var at = addr;
+                const v = guestLoad128(env, inst.mem, &at, cur.pc) catch |e| {
                     if (env.taint) |tk| tk.recordFault(block, inst, false);
-                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+                    return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .read, .err = e } };
                 };
                 try setV(block, env, scratch, inst.dst, v);
                 if (env.taint) |tk| tk.guestLoad(block, inst, addr, 16);
@@ -360,9 +361,10 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .guest_st => if (inst.mem.size == .o) {
                 const addr = try get(block, env, scratch, inst.args[0]);
                 const v = try getV(block, env, scratch, inst.args[1]);
-                guestStore128(env, inst.mem, addr, cur.pc, v) catch |e| {
+                var at = addr;
+                guestStore128(env, inst.mem, &at, cur.pc, v) catch |e| {
                     if (env.taint) |tk| tk.recordFault(block, inst, true);
-                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                    return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .write, .err = e } };
                 };
                 if (env.taint) |tk| tk.guestStore(block, inst, addr, 16);
             } else {
@@ -797,27 +799,37 @@ fn setV(block: *const Block, env: *Env, scratch: []u64, ref: TempRef, value: u12
     }
 }
 
-/// A 128-bit guest load: two 64-bit halves in address order.
-fn guestLoad128(env: *Env, mem: op.MemOp, addr: u64, pc: u64) MemError!u128 {
-    if (misaligned(mem, env, addr, 16)) return MemError.Unaligned;
+/// A 128-bit guest load: two 64-bit accesses in address order, which is
+/// what memory hooks see (a taint tracker records the 16 bytes as one).
+/// On a fault, `addr` is left at the half that faulted: the second half's
+/// is `addr + 8`, which an AArch64 FAR must report.
+fn guestLoad128(env: *Env, mem: op.MemOp, addr: *u64, pc: u64) MemError!u128 {
+    if (misaligned(mem, env, addr.*, 16)) return MemError.Unaligned;
     var half = mem;
     half.size = .q;
     const info = AccessInfo{ .pc = pc, .mem = half };
-    const first = try env.memory.load(env.memory.ctx, addr, info);
-    const second = try env.memory.load(env.memory.ctx, addr +% 8, info);
+    const first = try env.memory.load(env.memory.ctx, addr.*, info);
+    addr.* +%= 8;
+    const second = try env.memory.load(env.memory.ctx, addr.*, info);
+    addr.* -%= 8;
     return if (mem.endian == .big) (@as(u128, first) << 64) | second else (@as(u128, second) << 64) | first;
 }
 
-fn guestStore128(env: *Env, mem: op.MemOp, addr: u64, pc: u64, v: u128) MemError!void {
-    if (misaligned(mem, env, addr, 16)) return MemError.Unaligned;
+/// A 128-bit guest store, as `guestLoad128`. A fault on the second half
+/// leaves the first half written: the pair is not single-copy atomic, and
+/// the architectures allow that of a 128-bit store that faults part way.
+fn guestStore128(env: *Env, mem: op.MemOp, addr: *u64, pc: u64, v: u128) MemError!void {
+    if (misaligned(mem, env, addr.*, 16)) return MemError.Unaligned;
     var half = mem;
     half.size = .q;
     const info = AccessInfo{ .pc = pc, .mem = half };
     const lo: u64 = @truncate(v);
     const hi: u64 = @truncate(v >> 64);
     const big = mem.endian == .big;
-    try env.memory.store(env.memory.ctx, addr, info, if (big) hi else lo);
-    try env.memory.store(env.memory.ctx, addr +% 8, info, if (big) lo else hi);
+    try env.memory.store(env.memory.ctx, addr.*, info, if (big) hi else lo);
+    addr.* +%= 8;
+    try env.memory.store(env.memory.ctx, addr.*, info, if (big) lo else hi);
+    addr.* -%= 8;
 }
 
 /// An FP op at type v128: the scalar op on each lane of `fp.fmt`'s width,

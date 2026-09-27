@@ -104,6 +104,11 @@ IR's; they run on `softfloat.zig`, so results are identical on every host.
 At type `v128` the same operations work lane-wise on lanes of the format's
 width (a lane-wise `fcvt` keeps the lane size), their flags ORed together.
 
+A vector shift by immediate takes a count below the lane width: an
+architecture's shift right by the whole width (USHR, SSHR `#esize`) is
+lowered by the lifter to a zero (logical) or to `sari_vec` by `esize - 1`
+(arithmetic), which is the same result.
+
 The vector set is what NEON, AdvSIMD and MVE share (`src/ir/vec.zig` holds
 its semantics). What stays a helper, working on register numbers rather than
 `v128` values: the cryptographic extensions, polynomial multiplies,
@@ -123,7 +128,10 @@ format.
 memory. Their `MemOp` attribute carries:
 
 - access size (8, 16, 32, 64, or 128 bits; 128 only for a `v128` value,
-  made as two 64-bit accesses in address order, each single-copy atomic);
+  made as two 64-bit accesses in address order, each single-copy atomic:
+  memory hooks see the two, a taint tracker the 16 bytes; a fault reports
+  the half that faulted, and a store whose second half faults leaves the
+  first written);
 - whether a load sign-extends;
 - guest byte order;
 - whether natural alignment is required or conditionally traps; and

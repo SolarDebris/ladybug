@@ -826,6 +826,15 @@ test "64- and 128-bit guest accesses through the interpreter, in either byte ord
     try c.guestLoad(.v128, w, try c.constant(.i32, 0x2000_0008), .{ .size = .o, .align_required = true });
     try c.exitTb(0);
     try testing.expect((try interp.run(&c, &env, &scratch)) == .mem_fault);
+    // A 128-bit load whose second half is unmapped reports that half.
+    s.policy = .fault;
+    var d = Block.init(testing.allocator);
+    defer d.deinit();
+    const w2 = try d.newTemp(.v128);
+    try d.guestLoad(.v128, w2, try d.constant(.i32, 0x2000_0ff8), .{ .size = .o });
+    try d.exitTb(0);
+    const ex = try interp.run(&d, &env, &scratch);
+    try testing.expectEqual(0x2000_1000, ex.mem_fault.addr);
 }
 
 test "rom rejects guest writes but takes an image" {

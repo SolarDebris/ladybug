@@ -503,34 +503,113 @@ pub const Block = struct {
     fn checkLifetimes(self: Block) VerifyError!void {
         const n = self.temps.items.len;
         // Generation per temp: the basic-block number it was last written in,
-        // or maxInt for never. Locals only need "ever written".
+        // or maxInt for never.
         // A fixed buffer keeps `verify` allocation-free. A lifted block of 64
-        // instructions uses well under this; a larger one goes unchecked
-        // here rather than failing.
+        // instructions uses well under this; a larger one is refused rather
+        // than waved through.
         var gen_buf: [4096]u32 = undefined;
         if (n > gen_buf.len) return VerifyError.TooManyTemps;
         const gens = gen_buf[0..n];
         @memset(gens, std.math.maxInt(u32));
 
+        // Locals: written on every path to each read, a forward must-be-
+        // defined dataflow (the interpreter does not zero a verified
+        // block's scratch, so a read on a path that skipped the write would
+        // see the previous block's value). Bit `lbit[t]` per local; at a
+        // label, the intersection over the fall-through and every branch
+        // to it. A label a backward branch reaches starts from an optimistic
+        // guess, narrowed pass by pass until it holds.
+        var lbit_buf: [4096]u8 = undefined;
+        const lbit = lbit_buf[0..n];
+        var nlocals: usize = 0;
+        for (self.temps.items, 0..) |t, i| {
+            lbit[i] = 0xff;
+            if (t.kind == .local and !t.pad) {
+                if (nlocals == @bitSizeOf(LocalMask)) return VerifyError.TooManyTemps;
+                lbit[i] = @intCast(nlocals);
+                nlocals += 1;
+            }
+        }
+        if (self.labels.items.len > max_labels) return VerifyError.TooManyTemps;
+        var guess: [max_labels]LocalMask = @splat(std.math.maxInt(LocalMask));
+        var passes: u32 = 0;
+        while (true) : (passes += 1) {
+            if (passes == 32) return VerifyError.TooManyTemps;
+            const final = try self.lifetimePass(gens, lbit, &guess);
+            if (final) return;
+        }
+    }
+
+    const LocalMask = u128;
+    const max_labels = 256;
+
+    /// One pass of `checkLifetimes` over the block with `guess` as the
+    /// locals defined at each label. Returns true when the guesses held (the
+    /// errors it found are real), after narrowing any that did not.
+    fn lifetimePass(self: Block, gens: []u32, lbit: []const u8, guess: *[max_labels]LocalMask) VerifyError!bool {
+        @memset(gens, std.math.maxInt(u32));
+        const all: LocalMask = std.math.maxInt(LocalMask);
+        var at_label: [max_labels]LocalMask = @splat(all);
+        var fall: [max_labels]LocalMask = @splat(all);
+        var entry: [max_labels]LocalMask = @splat(all);
+        var defined: LocalMask = 0;
+        var reachable = true;
+        var err: ?VerifyError = null;
+
         var bb: u32 = 0;
         for (self.insts.items) |inst| {
+            if (inst.op == .set_label) {
+                const l = inst.label.index();
+                fall[l] = if (reachable) defined else all;
+                // Branches from before this point are in `at_label`; the
+                // guess stands in for those from after it.
+                entry[l] = fall[l] & at_label[l] & guess[l];
+                defined = entry[l];
+                reachable = true;
+            }
             for (inst.args) |a| {
                 if (a.isNone()) continue;
                 const t = self.temps.items[a.index()];
                 switch (t.kind) {
                     .global, .constant => {},
-                    .local => if (gens[a.index()] == std.math.maxInt(u32)) return VerifyError.UseBeforeDef,
-                    .temp => if (gens[a.index()] != bb) return VerifyError.UseBeforeDef,
+                    .local => if (defined & (@as(LocalMask, 1) << @intCast(lbit[a.index()])) == 0) {
+                        err = err orelse VerifyError.UseBeforeDef;
+                    },
+                    .temp => if (gens[a.index()] != bb) {
+                        err = err orelse VerifyError.UseBeforeDef;
+                    },
                 }
             }
             for ([_]TempRef{ inst.dst, inst.dst2 }) |d| {
-                if (!d.isNone()) gens[d.index()] = bb;
+                if (d.isNone()) continue;
+                gens[d.index()] = bb;
+                if (lbit[d.index()] != 0xff) defined |= @as(LocalMask, 1) << @intCast(lbit[d.index()]);
+            }
+            switch (inst.op) {
+                .br, .brcond => {
+                    at_label[inst.label.index()] &= defined;
+                    if (inst.op == .br) reachable = false;
+                },
+                .exit_tb, .goto_tb, .lookup_and_goto_ptr => reachable = false,
+                else => {},
             }
             switch (inst.op) {
                 .set_label, .br, .brcond => bb += 1,
                 else => {},
             }
         }
+        // Every branch has now been seen: did each label's guess hold?
+        var held = true;
+        for (self.labels.items, 0..) |_, l| {
+            const truth = fall[l] & at_label[l];
+            if (entry[l] & ~truth != 0) {
+                guess[l] = truth;
+                held = false;
+            }
+        }
+        if (!held) return false;
+        if (err) |e| return e;
+        return true;
     }
 };
 
@@ -788,4 +867,36 @@ test "an out-of-range destination is refused at emit, not a panic" {
     try testing.expectError(Error.TempOutOfRange, b.emit(.{ .op = .movi, .ty = .i64, .dst = TempRef.from(5) }));
     try testing.expectError(Error.TempOutOfRange, b.setLabel(LabelRef.from(3)));
     try testing.expect(b.labelTarget(LabelRef.from(3)) == null);
+}
+
+test "a local written only on a path a branch skips is a use before def" {
+    // The proofreader's c0t: `brcond -> skip; movi loc, 5; skip: mov r0,
+    // loc` read stale scratch once verified blocks stopped being zeroed.
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r0 = try b.addGlobal("r0", .i32, 0);
+    const loc = try b.newLocal(.i32);
+    const skip = try b.newLabel();
+    try b.insnStart(0x100, 0);
+    try b.brcond(.i32, .eq, r0, try b.constant(.i32, 0), skip);
+    try b.movi(.i32, loc, 5);
+    try b.setLabel(skip);
+    try b.mov(.i32, r0, loc);
+    try b.exitTb(0);
+    try testing.expectError(VerifyError.UseBeforeDef, b.verify());
+
+    // Written on both paths, it verifies.
+    var c = Block.init(testing.allocator);
+    defer c.deinit();
+    const c0 = try c.addGlobal("r0", .i32, 0);
+    const cl = try c.newLocal(.i32);
+    const cs = try c.newLabel();
+    try c.insnStart(0x100, 0);
+    try c.movi(.i32, cl, 1);
+    try c.brcond(.i32, .eq, c0, try c.constant(.i32, 0), cs);
+    try c.movi(.i32, cl, 5);
+    try c.setLabel(cs);
+    try c.mov(.i32, c0, cl);
+    try c.exitTb(0);
+    try c.verify();
 }
