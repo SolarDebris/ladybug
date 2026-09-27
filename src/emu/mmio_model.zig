@@ -81,6 +81,11 @@ pub const Registry = struct {
     default_width: u8 = 4,
     /// Set when a read consumes from an exhausted input.
     exhausted: bool = false,
+    /// Infer a model for a newly seen site from the lifted IR (M10f iv). When
+    /// on, a new site is queued in `pending` for the engine to analyse.
+    infer: bool = true,
+    /// Sites seen this run with no model yet, awaiting IR inference.
+    pending: std.ArrayList(Key) = .empty,
 
     pub fn init(gpa: Allocator) Registry {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -88,7 +93,22 @@ pub const Registry = struct {
 
     pub fn deinit(self: *Registry) void {
         self.sites.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
         self.arena.deinit();
+    }
+
+    /// Whether a site already has a user- or inference-set model (not the
+    /// default fuzz assigned on first sight).
+    pub fn isModelled(self: *Registry, key: Key) bool {
+        return self.sites.contains(key);
+    }
+
+    /// Set the model for a site the engine inferred, and copy a `set` model's
+    /// values into the registry's arena.
+    pub fn setInferred(self: *Registry, key: Key, model: Model) Allocator.Error!void {
+        var m = model;
+        if (m == .set) m = .{ .set = try self.arena.allocator().dupe(u64, model.set) };
+        try self.put(key, m);
     }
 
     pub fn put(self: *Registry, key: Key, model: Model) Allocator.Error!void {
@@ -104,10 +124,14 @@ pub const Registry = struct {
     /// `input` according to the site's model. A site not yet modelled gets a
     /// full-width fuzz model recorded for it.
     pub fn read(self: *Registry, pc: u64, addr: u64, size: u8, input: *InputStream) u64 {
-        const gop = self.sites.getOrPut(self.gpa, .{ .pc = pc, .addr = addr }) catch {
+        const key = Key{ .pc = pc, .addr = addr };
+        const gop = self.sites.getOrPut(self.gpa, key) catch {
             return self.fuzzBytes(size, input);
         };
-        if (!gop.found_existing) gop.value_ptr.* = .{ .model = .{ .fuzz = .{ .width = size } } };
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{ .model = .{ .fuzz = .{ .width = size } } };
+            if (self.infer) self.pending.append(self.gpa, key) catch {};
+        }
         const site = gop.value_ptr;
         site.reads += 1;
 

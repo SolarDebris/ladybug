@@ -48,6 +48,7 @@ const AddressSpace = space_mod.AddressSpace;
 const AccessKind = space_mod.AccessKind;
 const AccessError = space_mod.AccessError;
 const Coverage = @import("coverage.zig").Coverage;
+const mmio_infer = @import("mmio_infer.zig");
 
 /// Why the guest stopped. Shared by every architecture, so a harness can
 /// branch on it without knowing which one it is running.
@@ -400,7 +401,48 @@ pub fn Engine(comptime Arch: type) type {
                         self.retireFault(f.at.pc);
                     },
                 }
+
+                // Infer models for any MMIO read sites this block discovered,
+                // from the block's own IR.
+                if (self.space.models) |m| {
+                    if (m.pending.items.len != 0) inferPending(block, m);
+                }
             }
+        }
+        /// Analyse the block that just ran for each newly discovered MMIO read
+        /// site and record an inferred model, so later reads at that site fuzz
+        /// only what the firmware uses.
+        fn inferPending(block: *const ir.Block, m: *@import("mmio_model.zig").Registry) void {
+            var i: usize = 0;
+            while (i < m.pending.items.len) {
+                const key = m.pending.items[i];
+                if (key.pc >= block.pc and key.pc < block.pc_end) {
+                    _ = m.pending.swapRemove(i);
+                    if (findLoad(block, key.pc, key.addr)) |idx| {
+                        var out: [8]u64 = undefined;
+                        if (mmio_infer.inferSet(block, idx, &out)) |set| {
+                            m.setInferred(key, .{ .set = set }) catch {};
+                        } else if (mmio_infer.infer(block, idx)) |model| {
+                            m.setInferred(key, model) catch {};
+                        }
+                    }
+                } else i += 1;
+            }
+        }
+
+        /// The index of the `guest_ld` at guest address `pc` in `block`, i.e.
+        /// after `insn_start pc`, or null.
+        fn findLoad(block: *const ir.Block, pc: u64, addr: u64) ?usize {
+            _ = addr;
+            var at_insn = false;
+            for (block.insts.items, 0..) |inst, i| {
+                switch (inst.op) {
+                    .insn_start => at_insn = (inst.imm == pc),
+                    .guest_ld => if (at_insn) return i,
+                    else => {},
+                }
+            }
+            return null;
         }
     };
 }
