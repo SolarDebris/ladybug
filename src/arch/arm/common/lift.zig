@@ -301,7 +301,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
                 // Either path ends the block: the body jumped, or must end
                 // it anyway; the skipped path goes on to the next insn.
                 try b.movi(.i32, g.r[15], next);
-                try b.exitTb(0);
+                try gotoTb(b);
                 b.pc_end = next;
                 return;
             }
@@ -323,7 +323,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         it = it_next;
     }
     try b.movi(.i32, g.r[15], pc);
-    try b.exitTb(0);
+    try gotoTb(b);
     b.pc_end = pc;
 }
 
@@ -368,7 +368,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             try b.setLabel(lbl);
             if (flow != .next) {
                 try b.movi(.i32, g.r[15], next);
-                try b.exitTb(0);
+                try gotoTb(b);
                 b.pc_end = next;
                 return;
             }
@@ -388,8 +388,20 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
         pc = next;
     }
     try b.movi(.i32, g.r[15], pc);
-    try b.exitTb(0);
+    try gotoTb(b);
     b.pc_end = pc;
+}
+
+/// A direct exit: PC already holds a constant. The first two in a block
+/// are its linkable exits 0 and 1 (`goto_tb`); any further one leaves
+/// through `lookup_and_goto_ptr`, which finds the same block by PC.
+fn gotoTb(b: *Block) !void {
+    var n: u64 = 0;
+    for (b.insts.items) |inst| {
+        if (inst.op == .goto_tb) n += 1;
+    }
+    if (n < 2) return b.emit(.{ .op = .goto_tb, .imm = n });
+    try b.emit(.{ .op = .lookup_and_goto_ptr });
 }
 
 /// A block that is only the Security Extension's fetch fault at `pc`.
@@ -464,9 +476,10 @@ const L = struct {
         try self.b.callHelper(@intFromEnum(id), .i32, dst, args, flags);
     }
 
+    /// Leave the block for the fixed address `target`: a direct exit.
     fn exitTo(self: *L, target: u32) !Flow {
         try self.b.movi(.i32, self.g.r[15], target);
-        try self.b.exitTb(0);
+        try gotoTb(self.b);
         return .jumped;
     }
 
@@ -475,7 +488,7 @@ const L = struct {
         // ARM state: bits 1:0 clear; Thumb: bit 0.
         const aligned = try self.bin(.bit_and, v, try self.c(if (self.arm) 0xffff_fffc else 0xffff_fffe));
         try self.setReg(15, aligned);
-        try self.b.exitTb(0);
+        try self.b.emit(.{ .op = .lookup_and_goto_ptr });
         return .jumped;
     }
 
@@ -1461,7 +1474,7 @@ const L = struct {
         const taken = try self.b.newLabel();
         try self.b.brcond(.i32, .ne, flag, try self.c(0), taken);
         try self.b.movi(.i32, self.g.r[15], self.next);
-        try self.b.exitTb(0);
+        try gotoTb(self.b);
         try self.b.setLabel(taken);
         return self.exitTo(target);
     }
@@ -1511,7 +1524,7 @@ const L = struct {
                 try self.b.guestLoad(.i32, v, addr, .{ .size = if (i.op == .tbb) .b else .w });
                 const dest = try self.bin(.add, try self.c(self.pc +% 4), try self.bin(.shl, v, try self.c(1)));
                 try self.setReg(15, dest);
-                try self.b.exitTb(0);
+                try self.b.emit(.{ .op = .lookup_and_goto_ptr });
                 return .jumped;
             },
             else => unreachable,

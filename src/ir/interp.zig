@@ -17,6 +17,7 @@ const op = @import("op.zig");
 const block_mod = @import("block.zig");
 const taint_mod = @import("taint.zig");
 const sf = @import("softfloat.zig");
+const vec = @import("vec.zig");
 
 const Block = block_mod.Block;
 const Inst = op.Inst;
@@ -146,6 +147,11 @@ pub const Loc = struct {
 pub const Exit = union(enum) {
     /// The block ended normally through `exit_tb`, with its immediate.
     exit_tb: u64,
+    /// The block left through direct exit `n` (`goto_tb n`); PC holds that
+    /// exit's fixed target.
+    goto_tb: u64,
+    /// The block left through a computed branch (`lookup_and_goto_ptr`).
+    lookup_and_goto_ptr,
     /// A helper stopped the guest during this instruction.
     helper_stop: Loc,
     /// `exit_request` was set: the block ended before this instruction,
@@ -216,19 +222,47 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (in_insn) retire(env, cur.pc);
                 return .{ .exit_tb = inst.imm };
             },
+            .goto_tb => {
+                if (in_insn) retire(env, cur.pc);
+                return .{ .goto_tb = inst.imm };
+            },
+            .lookup_and_goto_ptr => {
+                if (in_insn) retire(env, cur.pc);
+                return .lookup_and_goto_ptr;
+            },
 
             .ld => {
-                const v = try loadState(env, inst.imm, inst.mem);
-                try set(block, env, scratch, inst.dst, v, inst.ty);
+                if (inst.mem.size == .o) {
+                    const lo = try loadState(env, inst.imm, .{ .size = .q });
+                    const hi = try loadState(env, inst.imm + 8, .{ .size = .q });
+                    try setV(block, env, scratch, inst.dst, (@as(u128, hi) << 64) | lo);
+                } else {
+                    const v = try loadState(env, inst.imm, inst.mem);
+                    try set(block, env, scratch, inst.dst, v, inst.ty);
+                }
                 if (env.taint) |tk| tk.stateLoad(block, inst, inst.imm, inst.mem.size.bytes());
             },
             .st => {
-                const v = try get(block, env, scratch, inst.args[0]);
-                try storeState(env, inst.imm, inst.mem, v);
+                if (inst.mem.size == .o) {
+                    const v = try getV(block, env, scratch, inst.args[0]);
+                    try storeState(env, inst.imm, .{ .size = .q }, @truncate(v));
+                    try storeState(env, inst.imm + 8, .{ .size = .q }, @truncate(v >> 64));
+                } else {
+                    const v = try get(block, env, scratch, inst.args[0]);
+                    try storeState(env, inst.imm, inst.mem, v);
+                }
                 if (env.taint) |tk| tk.stateStore(block, inst, inst.imm, inst.mem.size.bytes());
             },
 
-            .guest_ld => {
+            .guest_ld => if (inst.mem.size == .o) {
+                const addr = try get(block, env, scratch, inst.args[0]);
+                const v = guestLoad128(env, inst.mem, addr, cur.pc) catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, false);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+                };
+                try setV(block, env, scratch, inst.dst, v);
+                if (env.taint) |tk| tk.guestLoad(block, inst, addr, 16);
+            } else {
                 const addr = try get(block, env, scratch, inst.args[0]);
                 const size = inst.mem.size.bytes();
                 const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
@@ -312,7 +346,9 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 }
                 if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
             },
-            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => {
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => if (inst.ty == .v128) {
+                try fpLanes(block, env, scratch, inst);
+            } else {
                 const n = op.shapeOf(inst.op).args;
                 var v: [op.MAX_ARGS]u64 = undefined;
                 for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
@@ -321,7 +357,15 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 try set(block, env, scratch, inst.dst2, r.flags, .i32);
                 if (env.taint) |tk| tk.compute(block, inst);
             },
-            .guest_st => {
+            .guest_st => if (inst.mem.size == .o) {
+                const addr = try get(block, env, scratch, inst.args[0]);
+                const v = try getV(block, env, scratch, inst.args[1]);
+                guestStore128(env, inst.mem, addr, cur.pc, v) catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, true);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                };
+                if (env.taint) |tk| tk.guestStore(block, inst, addr, 16);
+            } else {
                 const addr = try get(block, env, scratch, inst.args[0]);
                 const v = try get(block, env, scratch, inst.args[1]);
                 const size = inst.mem.size.bytes();
@@ -347,6 +391,23 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (env.taint) |tk| tk.compute(block, inst);
             },
 
+            .fcmp_vec => try fpLanes(block, env, scratch, inst),
+            // The scalar-operand vector ops read their scalar as the low
+            // bits; everything else is v128 in and out.
+            .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
+                const n = op.shapeOf(inst.op).args;
+                var v: [3]u128 = .{ 0, 0, 0 };
+                for (0..n) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
+                const r = vec.compute(inst.op, inst.vece, inst.imm, inst.cond, v[0], v[1], v[2]);
+                if (inst.ty == .v128) {
+                    try setV(block, env, scratch, inst.dst, r.value);
+                } else {
+                    try set(block, env, scratch, inst.dst, @truncate(r.value), inst.ty);
+                }
+                if (!inst.dst2.isNone()) try set(block, env, scratch, inst.dst2, r.sat, .i32);
+                if (env.taint) |tk| tk.compute(block, inst);
+            },
+
             .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => {
                 const r = try compute2(block, env, scratch, inst);
                 try set(block, env, scratch, inst.dst, r[0], inst.ty);
@@ -354,7 +415,11 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (env.taint) |tk| tk.compute(block, inst);
             },
 
-            else => {
+            else => if (inst.ty == .v128) {
+                // `mov` is the one generic op a v128 takes.
+                try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
+                if (env.taint) |tk| tk.compute(block, inst);
+            } else {
                 const v = try compute(block, env, scratch, inst);
                 try set(block, env, scratch, inst.dst, v, inst.ty);
                 if (env.taint) |tk| tk.compute(block, inst);
@@ -531,6 +596,8 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
         .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => unreachable,
         .guest_ld_excl, .guest_st_cond, .excl_clear, .cmpxchg, .mb => unreachable,
         .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => unreachable,
+        .goto_tb, .lookup_and_goto_ptr, .fcmp_vec => unreachable,
+        .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => unreachable,
     };
 }
 
@@ -687,6 +754,97 @@ fn get(block: *const Block, env: *Env, scratch: []u64, ref: TempRef) Error!u64 {
     };
 }
 
+/// A v128 operand (or a scalar one, zero-extended).
+fn getV(block: *const Block, env: *Env, scratch: []u64, ref: TempRef) Error!u128 {
+    const t = &block.temps.items[ref.index()];
+    if (t.ty != .v128) return try get(block, env, scratch, ref);
+    return switch (t.kind) {
+        .constant => (@as(u128, block.temps.items[ref.index() + 1].value) << 64) | t.value,
+        .global => (@as(u128, try loadState(env, t.offset + 8, .{ .size = .q })) << 64) | try loadState(env, t.offset, .{ .size = .q }),
+        .local, .temp => (@as(u128, scratch[ref.index() + 1]) << 64) | scratch[ref.index()],
+    };
+}
+
+fn setV(block: *const Block, env: *Env, scratch: []u64, ref: TempRef, value: u128) Error!void {
+    const t = &block.temps.items[ref.index()];
+    const lo: u64 = @truncate(value);
+    const hi: u64 = @truncate(value >> 64);
+    switch (t.kind) {
+        .constant => unreachable,
+        .global => {
+            try storeState(env, t.offset, .{ .size = .q }, lo);
+            try storeState(env, t.offset + 8, .{ .size = .q }, hi);
+        },
+        .local, .temp => {
+            scratch[ref.index()] = lo;
+            scratch[ref.index() + 1] = hi;
+        },
+    }
+}
+
+/// A 128-bit guest load: two 64-bit halves in address order.
+fn guestLoad128(env: *Env, mem: op.MemOp, addr: u64, pc: u64) MemError!u128 {
+    if (misaligned(mem, env, addr, 16)) return MemError.Unaligned;
+    var half = mem;
+    half.size = .q;
+    const info = AccessInfo{ .pc = pc, .mem = half };
+    const first = try env.memory.load(env.memory.ctx, addr, info);
+    const second = try env.memory.load(env.memory.ctx, addr +% 8, info);
+    return if (mem.endian == .big) (@as(u128, first) << 64) | second else (@as(u128, second) << 64) | first;
+}
+
+fn guestStore128(env: *Env, mem: op.MemOp, addr: u64, pc: u64, v: u128) MemError!void {
+    if (misaligned(mem, env, addr, 16)) return MemError.Unaligned;
+    var half = mem;
+    half.size = .q;
+    const info = AccessInfo{ .pc = pc, .mem = half };
+    const lo: u64 = @truncate(v);
+    const hi: u64 = @truncate(v >> 64);
+    const big = mem.endian == .big;
+    try env.memory.store(env.memory.ctx, addr, info, if (big) hi else lo);
+    try env.memory.store(env.memory.ctx, addr +% 8, info, if (big) lo else hi);
+}
+
+/// An FP op at type v128: the scalar op on each lane of `fp.fmt`'s width,
+/// the flags ORed; or `fcmp_vec`, a mask per lane.
+fn fpLanes(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error!void {
+    const n = op.shapeOf(inst.op).args;
+    var v: [3]u128 = undefined;
+    for (0..n - 1) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
+    const ctl: u32 = @truncate(try get(block, env, scratch, inst.args[n - 1]));
+    const bits = op.fpBits(inst.fp.fmt);
+    var scalar = inst.*;
+    scalar.op = if (inst.op == .fcmp_vec) .fcmp else inst.op;
+    var r: u128 = 0;
+    var flags: u64 = 0;
+    for (0..128 / @as(usize, bits)) |l| {
+        var lanes: [3]u64 = undefined;
+        for (0..n - 1) |i| lanes[i] = vec.lane(v[i], bits, l);
+        const res = fpCompute(&scalar, lanes[0 .. n - 1], ctl);
+        flags |= res.flags;
+        const out: u64 = if (inst.op == .fcmp_vec) (if (fcmpHolds(inst.cond, res.value)) std.math.maxInt(u64) else 0) else res.value;
+        r = vec.setLane(r, bits, l, out);
+    }
+    try setV(block, env, scratch, inst.dst, r);
+    try set(block, env, scratch, inst.dst2, flags, .i32);
+    if (env.taint) |tk| tk.compute(block, inst);
+}
+
+/// Does an FP compare's NZCV (equal 0110, less 1000, greater 0010,
+/// unordered 0011) satisfy `c`? Unordered satisfies only `ne`.
+fn fcmpHolds(c: op.Cond, nzcv: u64) bool {
+    return switch (c) {
+        .eq => nzcv == 0b0110,
+        .ne => nzcv != 0b0110,
+        .lt => nzcv == 0b1000,
+        .le => nzcv == 0b1000 or nzcv == 0b0110,
+        .gt => nzcv == 0b0010,
+        .ge => nzcv == 0b0010 or nzcv == 0b0110,
+        .always => true,
+        else => false,
+    };
+}
+
 fn set(block: *const Block, env: *Env, scratch: []u64, ref: TempRef, value: u64, ty: Type) Error!void {
     const t = &block.temps.items[ref.index()];
     const v = value & ty.mask();
@@ -726,6 +884,7 @@ const TestState = extern struct {
     r2: u32 = 0,
     r3: u32 = 0,
     wide: u64 = 0,
+    q: [2]u64 = .{ 0, 0 },
 };
 
 /// 4 KiB of little-endian memory at 0x1000; anything else is unmapped.
@@ -1251,6 +1410,115 @@ test "taint flows through the saturating, FP, bit and atomic ops" {
         try testing.expect(tk.stateRange(off, 4));
     }
     try testing.expect(sh.rec[0] and sh.rec[3]);
+}
+
+test "v128: globals, constants, 128-bit state and guest access, lane ops" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    const q = try b.addGlobal("q0", .v128, @offsetOf(TestState, "q"));
+    const wide = try b.addGlobal("wide", .i64, @offsetOf(TestState, "wide"));
+    // q0 = 1..16 (bytes), via a constant.
+    const k = try b.constantV128(0x100f0e0d0c0b0a09_0807060504030201);
+    try b.mov(.v128, q, k);
+    // Store it to guest memory at 0x1100 and load it back through a temp.
+    const addr = try b.constant(.i32, 0x1100);
+    try b.guestStore(.v128, addr, q, .{ .size = .o });
+    const t = try b.newTemp(.v128);
+    try b.guestLoad(.v128, t, addr, .{ .size = .o });
+    // Add 1 to every 32-bit lane, then take lane 3 and the high i64 half.
+    const ones = try b.newTemp(.v128);
+    try b.emit(.{ .op = .dup_vec, .ty = .v128, .dst = ones, .args = .{ try b.constant(.i32, 1), .none, .none, .none }, .vece = .e32 });
+    const sum = try b.newTemp(.v128);
+    try b.emit(.{ .op = .add_vec, .ty = .v128, .dst = sum, .args = .{ t, ones, .none, .none }, .vece = .e32 });
+    try b.emit(.{ .op = .extract_vec, .ty = .i32, .dst = r[0], .args = .{ sum, .none, .none, .none }, .imm = 3, .vece = .e32 });
+    try b.emit(.{ .op = .extract_vec, .ty = .i64, .dst = wide, .args = .{ sum, .none, .none, .none }, .imm = 1, .vece = .e64 });
+    // Lane-wise FP: [1.0, 2.0, 3.0, 4.0] + itself, and a compare mask.
+    const fv = try b.constantV128(0x40800000_40400000_40000000_3f800000);
+    const fs = try b.newTemp(.v128);
+    const fl = try b.newTemp(.i32);
+    const ctl = try b.constant(.i32, 0);
+    try b.emit(.{ .op = .fadd, .ty = .v128, .dst = fs, .dst2 = fl, .args = .{ fv, fv, ctl, .none }, .fp = .{ .fmt = .f32 } });
+    try b.emit(.{ .op = .extract_vec, .ty = .i32, .dst = r[1], .args = .{ fs, .none, .none, .none }, .imm = 2, .vece = .e32 });
+    const mask = try b.newTemp(.v128);
+    const fl2 = try b.newTemp(.i32);
+    try b.emit(.{ .op = .fcmp_vec, .ty = .v128, .dst = mask, .dst2 = fl2, .args = .{ fs, fv, ctl, .none }, .fp = .{ .fmt = .f32 }, .cond = .gt });
+    try b.emit(.{ .op = .extract_vec, .ty = .i32, .dst = r[2], .args = .{ mask, .none, .none, .none }, .imm = 0, .vece = .e32 });
+    // 128-bit state store of the sum over q0.
+    try b.storeState(.v128, sum, @offsetOf(TestState, "q"), .{ .size = .o });
+    try b.emit(.{ .op = .goto_tb, .imm = 1 });
+    try b.verify();
+
+    var e = f.env();
+    const exit = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(Exit{ .goto_tb = 1 }, exit);
+    try testing.expectEqual(0x100f0e0e, f.state.r0);
+    try testing.expectEqual(0x100f0e0e_0c0b0a0a, f.state.wide);
+    try testing.expectEqual(0x40c00000, f.state.r1); // 3.0 + 3.0
+    try testing.expectEqual(0xffff_ffff, f.state.r2); // 2.0 > 1.0
+    try testing.expectEqual(0x08070606_04030202, f.state.q[0]);
+    try testing.expectEqual(0x01, f.mem.bytes[0x100]);
+    try testing.expectEqual(0x10, f.mem.bytes[0x10f]);
+}
+
+test "v128 taint follows lanes through vector and FP ops" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const q = try b.addGlobal("q0", .v128, @offsetOf(TestState, "q"));
+    const r = try globals(&b);
+    const t = try b.newTemp(.v128);
+    try b.guestLoad(.v128, t, try b.constant(.i32, 0x1000), .{ .size = .o });
+    const u = try b.newTemp(.v128);
+    try b.emit(.{ .op = .zip1_vec, .ty = .v128, .dst = u, .args = .{ t, try b.constantV128(0), .none, .none }, .vece = .e16 });
+    const fl = try b.newTemp(.i32);
+    try b.emit(.{ .op = .fmul, .ty = .v128, .dst = q, .dst2 = fl, .args = .{ u, u, try b.constant(.i32, 0), .none }, .fp = .{ .fmt = .f32 } });
+    try b.emit(.{ .op = .extract_vec, .ty = .i32, .dst = r[0], .args = .{ q, .none, .none, .none }, .imm = 1, .vece = .e32 });
+    try b.emit(.{ .op = .lookup_and_goto_ptr });
+    try b.verify();
+
+    const Shadow = struct {
+        fn rt(ctx: *anyopaque, addr: u64, n: u8) bool {
+            _ = ctx;
+            _ = n;
+            return addr == 0x1000;
+        }
+        fn wt(ctx: *anyopaque, addr: u64, n: u8, tainted: bool) void {
+            _ = ctx;
+            _ = addr;
+            _ = n;
+            _ = tainted;
+        }
+    };
+    var dummy: u8 = 0;
+    var state = [_]bool{false} ** @sizeOf(TestState);
+    var tt = [_]bool{false} ** 64;
+    var tk = taint_mod.Tracker.init(&state, &tt, .{ .ctx = &dummy, .readTaint = Shadow.rt, .writeTaint = Shadow.wt });
+    var e = f.env();
+    e.taint = &tk;
+    try testing.expectEqual(Exit.lookup_and_goto_ptr, try run(&b, &e, &f.scratch));
+    try testing.expect(tk.stateRange(@offsetOf(TestState, "q"), 16));
+    try testing.expect(tk.stateRange(@offsetOf(TestState, "r0"), 4));
+}
+
+test "v128 values are checked: types, lanes, and the pad slot" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const v = try b.newTemp(.v128);
+    const s = try b.newTemp(.i32);
+    // The pad slot after a v128 temp is not an operand.
+    try testing.expectEqual(v.index() + 2, s.index());
+    try testing.expectError(error.TempOutOfRange, b.mov(.i32, s, TempRef.from(v.index() + 1)));
+    // A lane index past the vector.
+    try testing.expectError(error.BadType, b.emit(.{ .op = .extract_vec, .ty = .i32, .dst = s, .args = .{ v, .none, .none, .none }, .imm = 4, .vece = .e32 }));
+    // A scalar where a vector goes.
+    try testing.expectError(error.TypeMismatch, b.emit(.{ .op = .add_vec, .ty = .v128, .dst = v, .args = .{ s, v, .none, .none }, .vece = .e8 }));
+    // Scalar ops do not take v128, and v128 memory needs the 128-bit size.
+    try testing.expectError(error.BadType, b.binop(.add, .v128, v, v, v));
+    try testing.expectError(error.BadMemOp, b.guestLoad(.v128, v, s, .{ .size = .q }));
 }
 
 test "a CPU-state offset that would overflow is an error, not a panic" {

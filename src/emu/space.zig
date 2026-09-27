@@ -792,6 +792,42 @@ test "ram round-trips in either endianness" {
     try testing.expectEqual(0x3344, try s.load(0x2000_0000, 2, .little));
 }
 
+test "64- and 128-bit guest accesses through the interpreter, in either byte order" {
+    const Block = @import("../ir/block.zig").Block;
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x1000);
+    var state: [48]u8 = @splat(0);
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const q = try b.addGlobal("q", .v128, 0);
+    const x = try b.addGlobal("x", .i64, 16);
+    const y = try b.addGlobal("y", .i64, 24);
+    const z = try b.addGlobal("z", .v128, 32);
+    const at = try b.constant(.i32, 0x2000_0010);
+    try b.mov(.v128, q, try b.constantV128(0x0f0e0d0c0b0a0908_0706050403020100));
+    try b.guestStore(.v128, at, q, .{ .size = .o });
+    try b.guestLoad(.i64, x, at, .{ .size = .q });
+    try b.guestLoad(.i64, y, try b.constant(.i32, 0x2000_0018), .{ .size = .q, .endian = .big });
+    try b.guestLoad(.v128, z, at, .{ .size = .o, .endian = .big });
+    try b.exitTb(0);
+    try b.verify();
+    var scratch: [16]u64 = undefined;
+    var env = interp.Env{ .state = &state, .memory = s.memory() };
+    _ = try interp.run(&b, &env, &scratch);
+    try testing.expectEqual(0x0706050403020100, std.mem.readInt(u64, state[16..24], .little));
+    try testing.expectEqual(0x08090a0b0c0d0e0f, std.mem.readInt(u64, state[24..32], .little));
+    // Big-endian 128 bits: byte 0 is the most significant.
+    try testing.expectEqual(0x0001020304050607_08090a0b0c0d0e0f, std.mem.readInt(u128, state[32..48], .little));
+    // A 128-bit access that needs alignment faults when it is not aligned.
+    var c = Block.init(testing.allocator);
+    defer c.deinit();
+    const w = try c.newTemp(.v128);
+    try c.guestLoad(.v128, w, try c.constant(.i32, 0x2000_0008), .{ .size = .o, .align_required = true });
+    try c.exitTb(0);
+    try testing.expect((try interp.run(&c, &env, &scratch)) == .mem_fault);
+}
+
 test "rom rejects guest writes but takes an image" {
     var s = AddressSpace.init(testing.allocator);
     defer s.deinit();

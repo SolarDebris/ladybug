@@ -17,6 +17,7 @@ pub const op = @import("ir/op.zig");
 pub const print = @import("ir/print.zig");
 pub const interp = @import("ir/interp.zig");
 pub const taint = @import("ir/taint.zig");
+pub const vec = @import("ir/vec.zig");
 
 const block_mod = @import("ir/block.zig");
 
@@ -33,6 +34,7 @@ pub const Type = op.Type;
 pub const Cond = op.Cond;
 pub const MemOp = op.MemOp;
 pub const Field = op.Field;
+pub const Vece = op.Vece;
 pub const TempRef = op.TempRef;
 pub const LabelRef = op.LabelRef;
 
@@ -43,6 +45,7 @@ test {
     _ = op;
     _ = block_mod;
     _ = print;
+    _ = vec;
     _ = interp;
     _ = taint;
 }

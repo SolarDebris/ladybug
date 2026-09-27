@@ -492,7 +492,7 @@ pub fn Engine(comptime Arch: type) type {
                 // `insn_start` state -- so a run resumed from here, or a
                 // snapshot taken here, restarts it correctly.
                 switch (try interp.run(block, &self.env, self.scratch.items)) {
-                    .exit_tb => {},
+                    .exit_tb, .goto_tb, .lookup_and_goto_ptr => {},
                     // An interrupt became pending mid-block: stop before the
                     // next instruction, so it is taken there (as QEMU does).
                     .interrupted => |at| self.arch.restoreState(at.pc, at.extra),

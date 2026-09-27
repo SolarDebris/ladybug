@@ -31,9 +31,13 @@ can be expressed without losing observable semantics.
 
 ## Values and storage
 
-The implemented scalar types are `i32` and `i64`. Values are held in unsigned
-host storage, with operations interpreting the low 32 or 64 bits according to
-the IR type. Signedness belongs to an operation, such as signed comparison,
+The implemented types are the scalars `i32` and `i64` and the vector `v128`.
+Scalar values are held in unsigned host storage, with operations interpreting
+the low 32 or 64 bits according to the IR type. A `v128` temporary occupies
+two consecutive temporary slots (its second, the pad, is never an operand)
+and holds 128 bits, viewed as lanes of 8, 16, 32 or 64 bits by the vector
+operation that reads it (the `vece` attribute); lanes are numbered from the
+least significant. Signedness belongs to an operation, such as signed comparison,
 signed division, or sign extension; it is not a separate integer type. Narrow
 guest values are represented in a wider temporary and manipulated with
 extension, extraction, and deposit operations.
@@ -74,18 +78,39 @@ opcode and validation list.
 | Shifts and rotates | `shl`, `shr`, `sar`, `rotl`, `rotr` |
 | Bitfields and width conversion | `deposit`, `extract`, `sextract`, `extu_i32_i64`, `ext_i32_i64`, `extrl_i64_i32`, `extrh_i64_i32`, `ext8s/u`, `ext16s/u`, `ext32s/u` |
 | Double-width arithmetic | `add2`, `sub2`, `mulu2`, `muls2` |
-| Other integer operations | `bswap16/32/64`, `clz`, `ctz`, `ctpop` |
+| Other integer operations | `bswap16/32/64`, `rbit`, `clz`, `ctz`, `ctpop` |
+| Saturation | `addsat_s/u`, `subsat_s/u`, `sat_s/u` (to `imm` bits); each yields the saturated flag in `dst2` |
+| Floating point | `fadd`, `fsub`, `fmul`, `fdiv`, `fmin`, `fmax`, `fminnm`, `fmaxnm`, `fsqrt`, `fmuladd`, `fcmp`, `frint`, `fcvt` |
+| Vectors | `mov_vec`, `dup_vec`, `extract_vec`, `insert_vec`, `cat_vec`, `and/or/xor/andc/orc/not_vec`, `bitsel_vec`, `add/sub/mul/neg/abs_vec`, `ssadd/usadd/sssub/ussub_vec`, `smin/umin/smax/umax_vec`, `shli/shri/sari_vec`, `sshl/ushl_vec`, `cmp_vec`, `fcmp_vec`, `cnt_vec`, `clz_vec`, `zip1/zip2/uzp1/uzp2/trn1/trn2_vec`, `ext_vec`, `tbl_vec`, `rev_vec`, `widenu/widens_vec`, `narrow_vec`, `qnarrows/qnarrowu/qnarrowsu_vec` |
 | Conditions | `setcond`, `movcond` |
-| Control flow | `set_label`, `br`, `brcond`, `exit_tb` |
+| Control flow | `set_label`, `br`, `brcond`, `exit_tb`, `goto_tb`, `lookup_and_goto_ptr` |
 | Instruction identity | `insn_start` |
 | CPU state | `ld`, `st` |
-| Guest address space | `guest_ld`, `guest_st` |
+| Guest address space | `guest_ld`, `guest_st`, `guest_ld_excl`, `guest_st_cond`, `excl_clear`, `cmpxchg`, `mb` |
 | Exceptional escape hatch | `call` |
 
 Arithmetic edge cases are defined, never undefined behaviour: division by
 zero gives 0 and a remainder by zero gives the dividend; a signed division by
 -1 negates (so INT_MIN / -1 is INT_MIN, the dividend) and its remainder is 0;
 shift counts are taken modulo the operand width, and rotates likewise.
+
+Floating-point operands are bit patterns in integer temporaries (f16 and
+f32 in an `i32`, f64 in an `i64`), with the format in the `fp` attribute.
+The last operand is the FP control word in FPSCR's layout (rounding mode,
+flush-to-zero, default NaN, alternative half precision) and `dst2` receives
+the exception flags raised, in FPSCR's cumulative-bit layout, for the
+frontend to accumulate. ARM's NaN, flush-to-zero and rounding rules are the
+IR's; they run on `softfloat.zig`, so results are identical on every host.
+At type `v128` the same operations work lane-wise on lanes of the format's
+width (a lane-wise `fcvt` keeps the lane size), their flags ORed together.
+
+The vector set is what NEON, AdvSIMD and MVE share (`src/ir/vec.zig` holds
+its semantics). What stays a helper, working on register numbers rather than
+`v128` values: the cryptographic extensions, polynomial multiplies,
+reciprocal and square-root estimates, and FP conversions that change the
+element size, which a lifter builds from `extract_vec`, scalar `fcvt` and
+`insert_vec`. A multi-register table lookup is a chain of `tbl_vec`, each
+falling back to the previous result.
 
 The printer uses TCG-like names and type suffixes, for example
 `add_i32 t0,t1,t2` or `guest_ld32u_be_i32 t0,t1`. This textual form is for
@@ -97,7 +122,8 @@ format.
 `guest_ld` and `guest_st` are the only ordinary IR operations that access guest
 memory. Their `MemOp` attribute carries:
 
-- access size (8, 16, 32, or 64 bits);
+- access size (8, 16, 32, 64, or 128 bits; 128 only for a `v128` value,
+  made as two 64-bit accesses in address order, each single-copy atomic);
 - whether a load sign-extends;
 - guest byte order;
 - whether natural alignment is required or conditionally traps; and
@@ -109,6 +135,13 @@ keeps the IR independent of a board's device map: a peripheral sees the same
 explicit guest access regardless of which architecture produced it. Device
 accesses must retain their ordering and observable effects.
 
+The exclusive pair implements a local monitor owned by the environment:
+`guest_ld_excl` loads and tags the address, `guest_st_cond` stores and
+yields 1 only if the tag is still the same address, and either way clears
+it; `excl_clear` clears it, and the architecture clears it on its own events
+(exception entry and return). `cmpxchg` is a single atomic compare and swap,
+and `mb` a barrier an optimiser must not move guest accesses across.
+
 `ld` and `st` access Ladybug's CPU-state storage, not guest memory, and do not
 go through the guest address-space hooks.
 
@@ -119,10 +152,17 @@ comparisons. `setcond` produces a typed zero or one; `movcond` selects one of
 two values; `brcond` branches to a label when the comparison is true.
 `set_label` marks a position in the block and `br` jumps to it. `exit_tb`
 ends execution of the block and returns its immediate to the caller.
+`goto_tb n` ends it through direct exit `n` (0 or 1): the frontend has
+already written a constant next PC, so the engine may link that exit to the
+block there without a lookup. `lookup_and_goto_ptr` ends it after a computed
+branch: the engine may find the next block by the PC in the state without
+going round its dispatch loop. Both are hints about the next block only;
+the engine still observes interrupts, budgets and sleep between blocks.
 
 A block can contain multiple internal control-flow paths. It is not necessarily
 a straight-line sequence. The verifier requires every branched-to label to be
-placed, the last instruction to be `br` or `exit_tb` (a trailing `brcond` is
+placed, the last instruction to be `br`, `exit_tb`, `goto_tb` or
+`lookup_and_goto_ptr` (a trailing `brcond` is
 rejected: its not-taken path would run off the end), and that a forward
 branch does not skip an `insn_start` marker.
 
@@ -139,7 +179,8 @@ block before the next instruction, and an optional taint tracker. Block
 dispatch and translation caching belong to the execution engine.
 
 A run of a block ends in one of these exits: `exit_tb` (the block finished,
-with its immediate), `helper_stop` (a helper stopped the guest during an
+with its immediate), `goto_tb` (through that direct exit),
+`lookup_and_goto_ptr`, `helper_stop` (a helper stopped the guest during an
 instruction), `mem_fault` (a guest access failed: address, kind, error),
 `budget` (the instruction budget ran out before an instruction), or
 `interrupted` (`exit_request` was set; the next instruction has not
@@ -181,10 +222,9 @@ and portable across execution backends.
 ## Growth points
 
 Keep the core small while adding explicit operations only when they express
-semantics shared across targets or needed to preserve behavior. Candidate gaps
-to evaluate as architecture frontends are added include atomic read/modify/
-write operations, memory fences, and a distinct address-space/access-class
-attribute if ordinary `guest_ld`/`guest_st` cannot adequately distinguish
+semantics shared across targets or needed to preserve behavior. A candidate
+gap to evaluate as architecture frontends are added is a distinct
+address-space/access-class attribute if ordinary `guest_ld`/`guest_st` cannot adequately distinguish
 memory from port I/O. Define their ordering, faults, and observation semantics
 before adding them. Do not encode these effects as opaque helper calls.
 
@@ -204,3 +244,6 @@ The implementation lives in [`src/ir`](../src/ir):
 - [`interp.zig`](../src/ir/interp.zig) executes blocks and reports exits.
 - [`print.zig`](../src/ir/print.zig) formats readable IR dumps.
 - [`taint.zig`](../src/ir/taint.zig) tracks data flow through supported ops.
+- [`vec.zig`](../src/ir/vec.zig) defines the vector operations' semantics.
+- [`softfloat.zig`](../src/ir/softfloat.zig) is the floating-point
+  arithmetic the FP operations run on.

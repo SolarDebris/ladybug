@@ -40,8 +40,12 @@ pub const Temp = struct {
     offset: u32 = 0,
     /// Globals: the name to print, which is what makes a dump readable.
     name: []const u8 = "",
-    /// Constants: the value.
+    /// Constants: the value (a v128 constant's low half; its pad holds the
+    /// high half).
     value: u64 = 0,
+    /// The second scratch slot of the v128 temp just before it: never an
+    /// operand itself.
+    pad: bool = false,
 
     pub fn isConst(self: Temp) bool {
         return self.kind == .constant;
@@ -127,6 +131,21 @@ pub const Block = struct {
         return self.push(.{ .kind = .temp, .ty = ty });
     }
 
+    /// Intern a v128 constant.
+    pub fn constantV128(self: *Block, value: u128) !TempRef {
+        const lo: u64 = @truncate(value);
+        const hi: u64 = @truncate(value >> 64);
+        const items = self.temps.items;
+        for (items, 0..) |t, i| {
+            if (t.kind == .constant and t.ty == .v128 and !t.pad and t.value == lo and items[i + 1].value == hi) {
+                return TempRef.from(i);
+            }
+        }
+        const ref = try self.push(.{ .kind = .constant, .ty = .v128, .value = lo });
+        self.temps.items[ref.index() + 1].value = hi;
+        return ref;
+    }
+
     /// A temporary that survives across branches within the block.
     pub fn newLocal(self: *Block, ty: Type) !TempRef {
         return self.push(.{ .kind = .local, .ty = ty });
@@ -135,6 +154,7 @@ pub const Block = struct {
     /// Intern a constant. The same value and type always yields the same
     /// temporary, which keeps dumps tidy and makes folding easier to spot.
     pub fn constant(self: *Block, ty: Type, value: u64) !TempRef {
+        if (ty == .v128) return self.constantV128(value);
         const truncated = value & ty.mask();
         for (self.temps.items, 0..) |t, i| {
             if (t.kind == .constant and t.ty == ty and t.value == truncated) {
@@ -144,9 +164,19 @@ pub const Block = struct {
         return self.push(.{ .kind = .constant, .ty = ty, .value = truncated });
     }
 
+    /// Append a temp; a v128 one takes a second slot, its pad, straight
+    /// after it, so scratch slot n + 1 holds its high half.
     fn push(self: *Block, t: Temp) !TempRef {
-        try self.temps.append(self.gpa, t);
-        return TempRef.from(self.temps.items.len - 1);
+        try self.temps.ensureUnusedCapacity(self.gpa, 2);
+        self.temps.appendAssumeCapacity(t);
+        const ref = TempRef.from(self.temps.items.len - 1);
+        if (t.ty == .v128) {
+            var p = t;
+            p.pad = true;
+            p.value = 0;
+            self.temps.appendAssumeCapacity(p);
+        }
+        return ref;
     }
 
     pub fn temp(self: Block, ref: TempRef) Temp {
@@ -154,7 +184,7 @@ pub const Block = struct {
     }
 
     fn inRange(self: *const Block, ref: TempRef) bool {
-        return ref.isNone() or ref.index() < self.temps.items.len;
+        return ref.isNone() or (ref.index() < self.temps.items.len and !self.temps.items[ref.index()].pad);
     }
 
     /// Check an instruction's operands against the temp table: in range,
@@ -173,7 +203,7 @@ pub const Block = struct {
             }
         };
         switch (inst.op) {
-            .set_label, .br, .exit_tb, .insn_start => {},
+            .set_label, .br, .exit_tb, .goto_tb, .lookup_and_goto_ptr, .insn_start => {},
             .extu_i32_i64, .ext_i32_i64 => {
                 if (!T.is(self, inst.dst, .i64) or !T.is(self, inst.args[0], .i32)) return error.TypeMismatch;
             },
@@ -189,13 +219,23 @@ pub const Block = struct {
             .guest_ld_excl => if (!T.is(self, inst.dst, ty)) return error.TypeMismatch,
             .guest_st_cond => if (!T.is(self, inst.dst, ty) or !T.is(self, inst.args[1], ty)) return error.TypeMismatch,
             .cmpxchg => if (!T.is(self, inst.dst, ty) or !T.is(self, inst.args[1], ty) or !T.is(self, inst.args[2], ty)) return error.TypeMismatch,
-            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => {
-                // Value operands in the source format's type, the control
-                // word and the flags i32; the result as the op's type.
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd, .fcmp_vec => {
+                // Value operands in the source format's type (v128 for the
+                // lane-wise forms), the control word and the flags i32; the
+                // result as the op's type.
                 const n = op.shapeOf(inst.op).args;
-                const vt = inst.fp.fmt.ty();
+                const vt: Type = if (ty == .v128) .v128 else inst.fp.fmt.ty();
                 for (inst.args[0 .. n - 1]) |a| if (!T.is(self, a, vt)) return error.TypeMismatch;
                 if (!T.is(self, inst.args[n - 1], .i32) or !T.is(self, inst.dst2, .i32) or !T.is(self, inst.dst, ty)) return error.TypeMismatch;
+            },
+            // A scalar in, a vector out.
+            .dup_vec => if (!T.is(self, inst.dst, .v128) or T.is(self, inst.args[0], .v128)) return error.TypeMismatch,
+            .extract_vec => if (!T.is(self, inst.dst, ty) or !T.is(self, inst.args[0], .v128)) return error.TypeMismatch,
+            .insert_vec => if (!T.is(self, inst.dst, .v128) or !T.is(self, inst.args[0], .v128) or T.is(self, inst.args[1], .v128)) return error.TypeMismatch,
+            .cat_vec => if (!T.is(self, inst.dst, .v128) or !T.is(self, inst.args[0], .i64) or !T.is(self, inst.args[1], .i64)) return error.TypeMismatch,
+            .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
+                if (!T.is(self, inst.dst, .v128) or !T.is(self, inst.dst2, .i32)) return error.TypeMismatch;
+                for (inst.args) |a| if (!T.is(self, a, .v128)) return error.TypeMismatch;
             },
             else => {
                 if (!T.is(self, inst.dst, ty) or !T.is(self, inst.dst2, ty)) return error.TypeMismatch;
@@ -414,7 +454,7 @@ pub const Block = struct {
         }
 
         switch (insts[insts.len - 1].op) {
-            .br, .exit_tb => {},
+            .br, .exit_tb, .goto_tb, .lookup_and_goto_ptr => {},
             else => return VerifyError.MissingTerminator,
         }
 

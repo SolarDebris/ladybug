@@ -17,11 +17,17 @@ const std = @import("std");
 pub const Type = enum {
     i32,
     i64,
+    /// A 128-bit vector: NEON's Q registers, AdvSIMD's V registers, MVE's
+    /// Q registers. Only the `_vec` ops, `mov`, the FP ops (lane-wise), and
+    /// 128-bit `ld`/`st`/`guest_ld`/`guest_st` take it. A v128 temp owns two
+    /// scratch slots (see `Block.newTemp`): low 64 bits, then high.
+    v128,
 
     pub fn bits(self: Type) u8 {
         return switch (self) {
             .i32 => 32,
             .i64 => 64,
+            .v128 => 128,
         };
     }
 
@@ -29,14 +35,16 @@ pub const Type = enum {
         return switch (self) {
             .i32 => "_i32",
             .i64 => "_i64",
+            .v128 => "_v128",
         };
     }
 
     /// Mask of the bits this type actually holds, for truncating a `u64`.
+    /// A v128 is never carried in one `u64`; its halves are full width.
     pub fn mask(self: Type) u64 {
         return switch (self) {
             .i32 => 0xffff_ffff,
-            .i64 => std.math.maxInt(u64),
+            .i64, .v128 => std.math.maxInt(u64),
         };
     }
 };
@@ -115,7 +123,7 @@ pub const Cond = enum {
 /// Reinterpret the low `ty.bits()` bits of `value` as signed.
 pub fn signExtend(value: u64, ty: Type) i64 {
     return switch (ty) {
-        .i64 => @bitCast(value),
+        .i64, .v128 => @bitCast(value),
         .i32 => @as(i32, @bitCast(@as(u32, @truncate(value)))),
     };
 }
@@ -147,6 +155,11 @@ pub const MemOp = struct {
         w = 2,
         l = 4,
         q = 8,
+        /// 128 bits: a v128 load or store (AArch64 LDR Q, NEON VLD1 of a Q
+        /// register). Guest accesses of this size are made as two 64-bit
+        /// halves in address order, low first; each half is single-copy
+        /// atomic, the pair is not (as the architectures allow).
+        o = 16,
 
         pub fn bytes(self: Size) u8 {
             return @intFromEnum(self);
@@ -160,6 +173,7 @@ pub const MemOp = struct {
             .w => if (self.signed) "sw" else "uw",
             .l => if (self.signed) "sl" else "ul",
             .q => "q",
+            .o => "o",
         };
     }
 };
@@ -218,6 +232,22 @@ pub const FpAttr = struct {
     exact: bool = false,
     /// `fcmp`: signal invalid on a quiet NaN too (VCMPE, FCMPE).
     signal: bool = false,
+};
+
+/// A vector op's element size (TCG's `vece`): 8 << vece bits.
+pub const Vece = enum(u2) {
+    e8,
+    e16,
+    e32,
+    e64,
+
+    pub fn bits(self: Vece) u8 {
+        return @as(u8, 8) << @intFromEnum(self);
+    }
+
+    pub fn lanes(self: Vece) u8 {
+        return @as(u8, 16) >> @intFromEnum(self);
+    }
 };
 
 /// A memory barrier's kind (`mb`).
@@ -418,6 +448,15 @@ pub const Opcode = enum {
     brcond,
     /// Leave the block, handing `imm` back to whoever ran it.
     exit_tb,
+    /// Leave the block through its direct exit number `imm` (0 or 1). The
+    /// lifter has already written the next guest PC, a constant for this
+    /// exit, so the engine may link the exit straight to the block that
+    /// starts there (TCG's `goto_tb` + `exit_tb(tb | n)`).
+    goto_tb,
+    /// Leave the block for whatever PC the lifter wrote (a computed branch):
+    /// the engine may look the next block up and run it without going back
+    /// round its dispatch loop (TCG's `lookup_and_goto_ptr`).
+    lookup_and_goto_ptr,
     /// Marks the start of the guest instruction at address `imm`. Emits
     /// nothing, but it is how the interpreter knows where one guest
     /// instruction ends and the next begins: per-instruction tracing, an
@@ -457,6 +496,102 @@ pub const Opcode = enum {
     /// across it.
     mb,
 
+    // -- vectors --------------------------------------------------------------
+    // v128 operands and result unless noted. `vece` is the element size;
+    // lanes are numbered from the least significant. The set is what NEON,
+    // AdvSIMD and MVE have in common, so all three lift onto it. What stays
+    // a helper (on register numbers, not v128 values): the crypto
+    // extensions, polynomial multiplies, reciprocal and square-root
+    // estimates, and FP conversions that change the element size (FCVTL,
+    // FCVTN), which the lifter builds from `extract_vec`/`insert_vec` and
+    // scalar `fcvt` instead. The FP ops themselves (`fadd` .. `fcvt`) run
+    // lane-wise at type v128, the lane size being `fp.fmt`'s, their flags
+    // ORed across lanes.
+    /// `dst = a`.
+    mov_vec,
+    /// Every lane = the low `vece` bits of the scalar `a` (i32 or i64).
+    dup_vec,
+    /// `dst` (i32 or i64) = lane `imm` of `a`, zero-extended.
+    extract_vec,
+    /// `dst = a` with lane `imm` replaced by the low bits of scalar `b`.
+    insert_vec,
+    /// `dst = b:a`, from two i64 halves (`a` low).
+    cat_vec,
+    and_vec,
+    or_vec,
+    xor_vec,
+    andc_vec,
+    orc_vec,
+    not_vec,
+    /// `dst = (b & a) | (c & ~a)`: bitwise select by the mask `a`.
+    bitsel_vec,
+    add_vec,
+    sub_vec,
+    /// Lane-wise product, truncated to the lane.
+    mul_vec,
+    neg_vec,
+    /// Absolute value (the most negative value stays itself).
+    abs_vec,
+    /// Saturating lane arithmetic; `dst2` (i32) = 1 if any lane saturated.
+    ssadd_vec,
+    usadd_vec,
+    sssub_vec,
+    ussub_vec,
+    smin_vec,
+    umin_vec,
+    smax_vec,
+    umax_vec,
+    /// Shift every lane by the immediate `imm` (0..lane bits - 1).
+    shli_vec,
+    shri_vec,
+    sari_vec,
+    /// Shift each lane of `a` by the signed low byte of the same lane of
+    /// `b`: left if positive, right if negative (arithmetic for `sshl`,
+    /// logical for `ushl`); a count of the lane width or more gives 0 (or
+    /// the sign, shifting `sshl` right). ARM's register-controlled VSHL,
+    /// SSHL/USHL.
+    sshl_vec,
+    ushl_vec,
+    /// Each lane = all ones if `a cond b` lane-wise, else 0.
+    cmp_vec,
+    /// Each lane = all ones if `a cond b` as floats of format `fp.fmt`
+    /// (eq, ge, gt; an unordered compare is false), else 0; `dst2` the
+    /// flags, and the last operand the control word, as the FP ops.
+    fcmp_vec,
+    /// Per-lane population count and count of leading zeros.
+    cnt_vec,
+    clz_vec,
+    /// AArch64 ZIP1/ZIP2, UZP1/UZP2, TRN1/TRN2 on `a` and `b` (NEON's
+    /// two-register VZIP/VUZP/VTRN are a pair of these).
+    zip1_vec,
+    zip2_vec,
+    uzp1_vec,
+    uzp2_vec,
+    trn1_vec,
+    trn2_vec,
+    /// `dst` = bytes `imm` .. `imm` + 15 of `b:a` (EXT, VEXT).
+    ext_vec,
+    /// Byte table lookup: byte i = `a[b[i]]` if `b[i]` < 16, else `c[i]`
+    /// (TBL/VTBL with a fallback: TBX, or zero, or the previous table
+    /// register's result, which is how a multi-register table is built).
+    tbl_vec,
+    /// Reverse the `vece` elements within each `8 << imm`-bit container
+    /// (REV16/REV32/REV64, VREV).
+    rev_vec,
+    /// Lanes of twice `vece`, from the low (`imm` 0) or high (1) half of
+    /// `a`, zero- or sign-extended.
+    widenu_vec,
+    widens_vec,
+    /// Each lane (`vece`, 16..64 bits) truncated to half: the low 64 bits
+    /// of `dst`, the high 64 zero.
+    narrow_vec,
+    /// As `narrow_vec`, saturating: signed to signed, unsigned to unsigned,
+    /// signed to unsigned (VQMOVN, VQMOVUN); `dst2` = 1 if any lane
+    /// saturated.
+    qnarrows_vec,
+    qnarrowu_vec,
+    qnarrowsu_vec,
+
     // -- escape hatch -------------------------------------------------------
     /// Call a native helper, identified by `imm`, with up to four operands
     /// and an optional result. For anything too gnarly to lift -- exception
@@ -482,13 +617,22 @@ pub const Opcode = enum {
     /// value are printed bare, as TCG prints them.
     pub fn isTyped(self: Opcode) bool {
         return switch (self) {
-            .set_label, .br, .exit_tb, .insn_start, .call, .excl_clear, .mb => false,
+            .set_label, .br, .exit_tb, .goto_tb, .lookup_and_goto_ptr, .insn_start, .call, .excl_clear, .mb => false,
             // The widths are part of the name.
             .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => false,
             else => true,
         };
     }
 };
+
+/// The width of an FP kind's values, in bits.
+pub fn fpBits(k: FpKind) u8 {
+    return switch (k) {
+        .f16, .s16, .u16 => 16,
+        .f32, .s32, .u32 => 32,
+        .f64, .s64, .u64 => 64,
+    };
+}
 
 /// What operands an opcode uses. The validator turns this into a check, so a
 /// builder mistake is caught where it is made rather than in the interpreter.
@@ -511,6 +655,8 @@ pub const Shape = struct {
     extra: bool = false,
     /// A floating-point op: carries `fp`, and its operand types follow it.
     fp: bool = false,
+    /// A vector op: carries `vece`.
+    vec: bool = false,
 };
 
 pub fn shapeOf(op: Opcode) Shape {
@@ -542,7 +688,8 @@ pub fn shapeOf(op: Opcode) Shape {
 
         .set_label, .br => .{ .label = true },
         .brcond => .{ .args = 2, .cond = true, .label = true },
-        .exit_tb => .{ .imm = true },
+        .exit_tb, .goto_tb => .{ .imm = true },
+        .lookup_and_goto_ptr => .{},
         .insn_start => .{ .imm = true, .extra = true },
 
         .ld => .{ .dst = true, .mem = true, .imm = true },
@@ -554,6 +701,22 @@ pub fn shapeOf(op: Opcode) Shape {
         .cmpxchg => .{ .dst = true, .args = 3, .mem = true },
         .excl_clear => .{},
         .mb => .{ .imm = true },
+
+        .mov_vec, .not_vec, .neg_vec, .abs_vec, .cnt_vec, .clz_vec, .narrow_vec => .{ .dst = true, .args = 1, .vec = true },
+        .dup_vec => .{ .dst = true, .args = 1, .vec = true },
+        .extract_vec => .{ .dst = true, .args = 1, .imm = true, .vec = true },
+        .insert_vec => .{ .dst = true, .args = 2, .imm = true, .vec = true },
+        .cat_vec => .{ .dst = true, .args = 2, .vec = true },
+        .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec => .{ .dst = true, .args = 2, .vec = true },
+        .add_vec, .sub_vec, .mul_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec => .{ .dst = true, .args = 2, .vec = true },
+        .sshl_vec, .ushl_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec => .{ .dst = true, .args = 2, .vec = true },
+        .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec => .{ .dst = true, .dst2 = true, .args = 2, .vec = true },
+        .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => .{ .dst = true, .dst2 = true, .args = 1, .vec = true },
+        .bitsel_vec, .tbl_vec => .{ .dst = true, .args = 3, .vec = true },
+        .shli_vec, .shri_vec, .sari_vec, .rev_vec, .widenu_vec, .widens_vec => .{ .dst = true, .args = 1, .imm = true, .vec = true },
+        .ext_vec => .{ .dst = true, .args = 2, .imm = true, .vec = true },
+        .cmp_vec => .{ .dst = true, .args = 2, .cond = true, .vec = true },
+        .fcmp_vec => .{ .dst = true, .dst2 = true, .args = 3, .cond = true, .fp = true, .vec = true },
 
         .call => .{ .dst = true, .args = MAX_ARGS, .imm = true, .variadic = true },
     };
@@ -620,6 +783,8 @@ pub const Inst = struct {
     flags: CallFlags = .{},
     /// The floating-point ops only.
     fp: FpAttr = .{},
+    /// The vector ops only: the element size.
+    vece: Vece = .e8,
 
     /// How many source operands are actually set.
     pub fn argCount(self: Inst) usize {
@@ -661,9 +826,44 @@ pub const Inst = struct {
             .ld, .st, .guest_ld, .guest_st, .guest_ld_excl, .guest_st_cond, .cmpxchg => if (self.mem.size.bytes() * 8 > self.ty.bits()) return ValidationError.BadMemOp,
             .sat_s => if (self.imm < 1 or self.imm > self.ty.bits()) return ValidationError.BadField,
             .sat_u => if (self.imm >= self.ty.bits()) return ValidationError.BadField,
-            .fcvt => if (self.fp.to.ty() != self.ty or (!self.fp.fmt.isFloat() and !self.fp.to.isFloat())) return ValidationError.BadType,
-            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fsqrt, .fmuladd, .frint => if (!self.fp.fmt.isFloat() or self.fp.fmt.ty() != self.ty) return ValidationError.BadType,
+            .fcvt => if ((self.ty != .v128 and self.fp.to.ty() != self.ty) or (!self.fp.fmt.isFloat() and !self.fp.to.isFloat())) return ValidationError.BadType,
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fsqrt, .fmuladd, .frint => if (!self.fp.fmt.isFloat() or (self.ty != .v128 and self.fp.fmt.ty() != self.ty)) return ValidationError.BadType,
             .fcmp => if (!self.fp.fmt.isFloat() or self.ty != .i32) return ValidationError.BadType,
+            .fcmp_vec => {
+                if (!self.fp.fmt.isFloat() or self.ty != .v128) return ValidationError.BadType;
+                switch (self.cond) {
+                    .eq, .ne, .lt, .le, .gt, .ge => {},
+                    else => return ValidationError.BadType,
+                }
+            },
+            else => {},
+        }
+        if (self.ty == .v128) switch (self.op) {
+            .mov, .ld, .st, .guest_ld, .guest_st => {},
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fsqrt, .fmuladd, .frint => {},
+            // Lane-wise conversions keep the lane size.
+            .fcvt => if (fpBits(self.fp.fmt) != fpBits(self.fp.to)) return ValidationError.BadType,
+            else => if (!shape.vec) return ValidationError.BadType,
+        };
+        if (shape.vec) {
+            // The scalar-result and scalar-operand vector ops say which
+            // width they move; the rest are v128 throughout.
+            switch (self.op) {
+                .extract_vec => {
+                    if (self.ty == .v128 or self.imm >= self.vece.lanes()) return ValidationError.BadType;
+                    if (self.vece.bits() > self.ty.bits()) return ValidationError.BadType;
+                },
+                .insert_vec => if (self.ty != .v128 or self.imm >= self.vece.lanes()) return ValidationError.BadType,
+                .shli_vec, .shri_vec, .sari_vec => if (self.ty != .v128 or self.imm >= self.vece.bits()) return ValidationError.BadField,
+                .rev_vec => if (self.ty != .v128 or self.imm > 3 or self.imm <= @intFromEnum(self.vece)) return ValidationError.BadField,
+                .widenu_vec, .widens_vec => if (self.ty != .v128 or self.imm > 1 or self.vece == .e64) return ValidationError.BadField,
+                .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => if (self.ty != .v128 or self.vece == .e8) return ValidationError.BadType,
+                .ext_vec => if (self.ty != .v128 or self.imm > 15) return ValidationError.BadField,
+                else => if (self.ty != .v128) return ValidationError.BadType,
+            }
+        }
+        switch (self.op) {
+            .ld, .st, .guest_ld, .guest_st => if ((self.mem.size == .o) != (self.ty == .v128)) return ValidationError.BadMemOp,
             else => {},
         }
 
@@ -678,7 +878,7 @@ pub const Inst = struct {
     /// Does this instruction end a basic block?
     pub fn isTerminator(self: Inst) bool {
         return switch (self.op) {
-            .br, .brcond, .exit_tb => true,
+            .br, .brcond, .exit_tb, .goto_tb, .lookup_and_goto_ptr => true,
             else => false,
         };
     }
@@ -691,7 +891,7 @@ pub const Inst = struct {
     /// dead-code pass must treat every global destination as live.
     pub fn hasSideEffects(self: Inst) bool {
         return switch (self.op) {
-            .st, .guest_st, .guest_ld, .br, .brcond, .exit_tb, .set_label, .insn_start => true,
+            .st, .guest_st, .guest_ld, .br, .brcond, .exit_tb, .goto_tb, .lookup_and_goto_ptr, .set_label, .insn_start => true,
             .guest_ld_excl, .guest_st_cond, .excl_clear, .cmpxchg, .mb => true,
             .call => !self.flags.pure,
             else => false,

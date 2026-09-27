@@ -786,6 +786,19 @@ op (v128 too), and thumb_fuzz_diff clean on every profile:
   NEON, AdvSIMD and MVE lift onto it (rare operations may stay helpers;
   the line is documented); 64- and 128-bit guest loads and stores; v128 to
   and from i64 halves; `goto_tb` and `lookup_and_goto_ptr` for chaining.
+  *Status: done.* `v128` temps take two scratch slots (the second a pad
+  that is never an operand), so the interpreter's `u64` scratch and every
+  scalar path are untouched. 48 `_vec` ops with a `vece` element size
+  (semantics in `src/ir/vec.zig`, shared with any future folder), the FP
+  ops lane-wise at v128 plus `fcmp_vec` masks, 128-bit `ld`/`st` and
+  `guest_ld`/`guest_st` (two 64-bit halves in address order, either byte
+  order), and `cat_vec`/`extract_vec` for i64 halves. Helpers stay for
+  crypto, polynomial multiply, the estimates and size-changing FP
+  conversions (docs/ir.md). The ARM lifter now ends a block with
+  `goto_tb 0/1` where the next PC is a constant and `lookup_and_goto_ptr`
+  after a computed branch (BX and exception-return paths, which go
+  through a helper, keep `exit_tb`); the engine treats all three alike
+  until C3.
 - **C. Speed**, measured after each step on the spin loop, the tester's
   t_alu (lm3s6965evb) and MicroPython on the nRF (Lua and C machines):
   (1) a block optimiser -- constant folding, copy propagation, dead code

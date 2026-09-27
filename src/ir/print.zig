@@ -26,7 +26,10 @@ pub fn writeTemp(w: *std.Io.Writer, b: Block, ref: TempRef) !void {
     const t = b.temp(ref);
     switch (t.kind) {
         .global => try w.writeAll(t.name),
-        .constant => try w.print("$0x{x}", .{t.value}),
+        .constant => if (t.ty == .v128)
+            try w.print("$0x{x}", .{(@as(u128, b.temps.items[ref.index() + 1].value) << 64) | t.value})
+        else
+            try w.print("$0x{x}", .{t.value}),
         .local => try w.print("loc{d}", .{ref.index()}),
         .temp => try w.print("t{d}", .{ref.index()}),
     }
@@ -148,6 +151,7 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
         try sep(w, &first);
         try w.print("$L{d}", .{inst.label.index()});
     }
+    if (shape.vec) try w.print(" {t}", .{inst.vece});
     if (shape.fp) {
         // `fadd_i32 t0,t1,t2,t3,ctl` then the format, e.g. `f32`, or
         // `f64>s32 rz frac=8` for a conversion.
@@ -444,4 +448,16 @@ test "double-width and conversion ops print TCG's way" {
     try testing.expectEqualStrings("mulu2_i32 t0,t1,t0,t1", try instText(&buf, b, b.insts.items[0]));
     try b.unop(.extu_i32_i64, .i64, w, lo);
     try testing.expectEqualStrings("extu_i32_i64 t2,t0", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "vector ops print their element size, v128 constants in full" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const v = try b.newTemp(.v128);
+    const k = try b.constantV128(0x1_0000_0000_0000_0002);
+    var buf: [96]u8 = undefined;
+    try b.emit(.{ .op = .add_vec, .ty = .v128, .dst = v, .args = .{ v, k, .none, .none }, .vece = .e32 });
+    try testing.expectEqualStrings("add_vec_v128 t0,t0,$0x10000000000000002 e32", try instText(&buf, b, b.insts.items[0]));
+    try b.emit(.{ .op = .goto_tb, .imm = 1 });
+    try testing.expectEqualStrings("goto_tb $0x1", try instText(&buf, b, b.insts.items[1]));
 }
