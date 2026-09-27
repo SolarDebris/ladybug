@@ -165,7 +165,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:mem_read(addr, len)` | DMA: `len` (up to 1 MiB) bytes of guest RAM/ROM as a byte string, or `nil` if any of the range is not memory. `string.unpack("<I4", s)` decodes it. |
 | `dev:mem_write(addr, bytes)` | DMA write of a **byte string** (build one with `string.pack` or `string.char`; a number is an error, not converted) to RAM or ROM; returns `true`, or `false` if the range is not memory |
 | `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value 0-255 (a flash erase); `true`, or `false` if the range is not memory |
-| `dev:shadow(offset, value)` | have the host answer guest reads of `offset` with `value` itself, without calling `read`, until you change it (`dev:shadow(offset, nil)` removes it). For registers with no read side effects that are polled hot; see [Performance](#performance). Shadows are part of the snapshot. |
+| `dev:shadow(offset, value)` | have the host answer guest reads of `offset` with `value` itself, without calling `read`, until you change it (`dev:shadow(offset, nil)` removes it). For registers with no read side effects that are polled hot; see [Performance](#performance) and [Fast-path rules](#fast-path-rules): shadows are snapshotted, and survive reset. |
 | `dev:shadowed(offset)` | the value the host currently answers for a shadowed (or static) register, or nil -- how the model sees what a write shadow or a capture put there. |
 | `dev:write_shadow(offset, op, target)` | have the host apply guest writes to the word at `offset` to the shadowed register `target` (default: the same word) itself, without calling `write`: `op` `"store"` (the default; a narrow write merges its bytes), `"set"` (OR the bits in), `"clear"` or `"w1c"` (clear them). `dev:write_shadow(offset, nil)` removes it. |
 | `dev:counter(k, spec)` | define host counter `k` (0-3): `spec` is `{ running =, base =, period =, mask =, value = }`; while running its value is `((icount - base) // period) & mask`, stopped it is `value`. Update it wherever the hardware's counter starts, stops, clears or changes rate; nil removes it. |
@@ -361,6 +361,50 @@ instructions, ReleaseFast): the tester's nRF models run in 19.3 s against
 register file (400k writes) on these fast paths, 16.0 s with identical
 output. What remains is TIMER0's compare and event handling, whose Lua
 runs on every access.
+
+### Fast-path rules
+
+The shadows, write shadows, counters, counter reads and captures are host
+tables beside the model, and follow these rules:
+
+- **Reset.** None of them is cleared by a reset. A model with a `reset`
+  function must set again (or remove) every one whose value the reset
+  changes: shadow the reset values, redefine or remove the counters. A
+  model with no `reset` function has `create` run again for a fresh `self`
+  on every reset, with the tables left as they were; `create` then has to
+  do the same, which it does if it is where the shadows are first set.
+- **Snapshots.** All of them are part of the device's snapshot: shadows
+  (including values a capture or a write shadow put there), write shadows,
+  counters with their running state, counter reads and captures. A restore
+  replaces them exactly.
+- **Narrow reads.** A byte or halfword read that falls inside a shadowed or
+  counter-read word is answered from that word, shifted to the bytes it
+  covers, without calling `read`. A shadow at the exact offset of the read
+  answers it whatever the size; the address space keeps only the bytes the
+  access asked for.
+- **Table size.** Each table holds at most one entry per word of the
+  device's window (at least 64), plus the model's `static` entries; the
+  call that would add one past that raises a Lua error, "too many
+  fast-path registers for this device". Replacing an existing entry never
+  counts against it.
+- **`dev:write_shadow`.** The offset and the target must be word-aligned.
+  Defining one creates the target's shadow at 0 if it has none. A narrow
+  write is merged by byte lanes for every op: `store` replaces the bytes it
+  writes; `set`, `clear` and `w1c` apply only the bits within the written
+  bytes. The result is kept to 32 bits.
+- **`dev:counter`.** `base` is a machine-clock value (`dev:icount()` units:
+  instructions retired plus time skipped while asleep), so a counter
+  started now has `base = dev:icount()`; `period` is clock ticks per count.
+  A stopped counter reads `value & mask`. Before a clock reaches `base` a
+  running counter reads 0. An undefined (or removed) counter reads 0, from
+  `dev:counter_value` and from any register or capture that uses it.
+- **`dev:capture`.** Only a write to exactly the task offset triggers it
+  (a narrow write there counts, with bit 0 of the value written); any
+  write to that offset, triggering or not, is consumed without calling
+  `write`, and takes precedence over a write shadow of the same word. The
+  first trigger creates the `cc` shadow if there was none; until then a
+  read of `cc` still goes to `read`. A capture of an undefined counter
+  stores 0.
 
 Only shadow a register whose read has no side effect (not a FIFO data
 register, not a read-to-clear status). `plugins/uart.lua` shadows its flag,
