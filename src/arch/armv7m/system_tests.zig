@@ -31,6 +31,10 @@ const Sys = struct {
     console: std.Io.Writer,
 
     fn init(code: []const u16) !*Sys {
+        return initCfg(code, .{ .semihosting = true, .stop_on_fault = true });
+    }
+
+    fn initCfg(code: []const u16, cfg: cpu_mod.Config) !*Sys {
         const self = try testing.allocator.create(Sys);
         errdefer testing.allocator.destroy(self);
         self.console = std.Io.Writer.fixed(&self.console_buf);
@@ -39,7 +43,9 @@ const Sys = struct {
         try self.space.addRom("flash", 0, 0x10000);
         try self.space.addRam("sram", 0x2000_0000, 0x10000);
         try self.space.writeBytes(0, std.mem.sliceAsBytes(code));
-        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .console = &self.console, .semihosting = true, .stop_on_fault = true });
+        var c = cfg;
+        c.console = &self.console;
+        self.cpu = try Cpu.create(testing.allocator, &self.space, c);
         errdefer self.cpu.destroy(testing.allocator);
         if (self.cpu.reset() != null) return error.ResetFailed;
         self.engine = Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
@@ -915,4 +921,119 @@ test "a write to SP forces word alignment (SP[1:0] are RES0)" {
     try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x10c, .imm = 0 } }, try s.run(1000));
     // SP is word-aligned: 0x20002000 after the mov, minus 4 after the push.
     try testing.expectEqual(@as(u32, 0x20001ffc), s.cpu.state.r[13]);
+}
+
+// -- ARMv6-M ------------------------------------------------------------------
+
+/// A Cortex-M0 with `code` at 0x100 and a HardFault handler at 0x180 that is
+/// just `bkpt #0x11`, delivering faults (not stopping on them).
+fn initM0(code: []const u16) !*Sys {
+    var image: [0x100]u16 = @splat(0);
+    image[0] = 0x8000; // SP = 0x20008000
+    image[1] = 0x2000;
+    image[2] = 0x0101; // reset = 0x100 | thumb
+    image[6] = 0x0181; // HardFault = 0x180 | thumb
+    @memcpy(image[0x80..][0..code.len], code);
+    image[0xc0] = 0xbe11; // 0x180: bkpt #0x11
+    return Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0"), .num_irq = 32, .prio_bits = 2 });
+}
+
+fn expectHardFault(s: *Sys) !void {
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x180, .imm = 0x11 } }, try s.run(100));
+    try testing.expectEqual(3, s.cpu.state.ipsr);
+    // ARMv6-M has no fault status registers to record anything in.
+    try testing.expectEqual(0, s.cpu.nvic.cfsr);
+    try testing.expectEqual(0, s.cpu.nvic.hfsr);
+}
+
+test "ARMv6-M: a v7-M-only 16-bit instruction (CBZ, IT) is a HardFault" {
+    // cbz r0, .+4 -- valid on v7-M, UNDEFINED on v6-M.
+    var a = try initM0(&.{0xb100});
+    defer a.deinit();
+    try expectHardFault(a);
+    // The stacked return address is the undefined instruction itself.
+    try testing.expectEqual(0x100, try a.space.load(a.cpu.state.r[13] + 24, 4, .little));
+
+    // it eq
+    var b = try initM0(&.{0xbf08});
+    defer b.deinit();
+    try expectHardFault(b);
+}
+
+test "ARMv6-M: a v7-M-only 32-bit instruction is a HardFault; BL and MRS are not" {
+    // sdiv r0, r0, r1
+    var a = try initM0(&.{ 0xfb90, 0xf0f1 });
+    defer a.deinit();
+    try expectHardFault(a);
+    // mrs r3, primask ; bkpt #0
+    var b = try initM0(&.{ 0xf3ef, 0x8310, 0xbe00 });
+    defer b.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x104, .imm = 0 } }, try b.run(100));
+}
+
+test "ARMv6-M: every unaligned access faults, even with CCR untouched" {
+    // movs r0,#1 ; lsls r0,#29 ; adds r0,#1 ; ldrh r1,[r0]
+    var a = try initM0(&.{ 0x2001, 0x0740, 0x3001, 0x8801 });
+    defer a.deinit();
+    try expectHardFault(a);
+    try testing.expectEqual(0x106, try a.space.load(a.cpu.state.r[13] + 24, 4, .little));
+}
+
+test "ARMv6-M: BASEPRI and FAULTMASK do not exist (RAZ/WI)" {
+    // movs r0,#0x40 ; msr basepri,r0 ; mrs r1,basepri ; msr faultmask,r0 ;
+    // mrs r2,faultmask ; bkpt #0
+    var a = try initM0(&.{ 0x2040, 0xf380, 0x8811, 0xf3ef, 0x8111, 0xf380, 0x8813, 0xf3ef, 0x8213, 0xbe00 });
+    defer a.deinit();
+    a.cpu.state.r[1] = 0xdead;
+    a.cpu.state.r[2] = 0xdead;
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x112, .imm = 0 } }, try a.run(100));
+    try testing.expectEqual(0, a.cpu.state.r[1]);
+    try testing.expectEqual(0, a.cpu.state.r[2]);
+    try testing.expectEqual(0, a.cpu.state.basepri);
+    try testing.expectEqual(0, a.cpu.state.faultmask);
+}
+
+test "ARMv6-M: the smaller SCB -- no fault registers, fixed CCR, no VTOR on an M0, 32 IRQs" {
+    var a = try initM0(&.{0xbe00});
+    defer a.deinit();
+    const scs: u64 = 0xe000_e000;
+    // SHCSR, CFSR, SHPR1: RAZ/WI.
+    for ([_]u64{ 0xd24, 0xd28, 0xd18 }) |off| {
+        try a.space.store(scs + off, 4, .little, 0xffff_ffff);
+        try testing.expectEqual(0, try a.space.load(scs + off, 4, .little));
+    }
+    // CCR is read-only: STKALIGN and UNALIGN_TRP.
+    try a.space.store(scs + 0xd14, 4, .little, 0);
+    try testing.expectEqual(0x208, try a.space.load(scs + 0xd14, 4, .little));
+    // A Cortex-M0 has no VTOR.
+    try a.space.store(scs + 0xd08, 4, .little, 0x1000);
+    try testing.expectEqual(0, try a.space.load(scs + 0xd08, 4, .little));
+    // CPUID is the M0's.
+    try testing.expectEqual(0x410c_c200, try a.space.load(scs + 0xd00, 4, .little));
+    // Only IRQs 0-31 exist, with 2 priority bits.
+    try a.space.store(scs + 0x100, 4, .little, 0xffff_ffff);
+    try a.space.store(scs + 0x104, 4, .little, 0xffff_ffff);
+    try testing.expectEqual(0xffff_ffff, try a.space.load(scs + 0x100, 4, .little));
+    try testing.expectEqual(0, try a.space.load(scs + 0x104, 4, .little));
+    try a.space.store(scs + 0x400, 4, .little, 0xffff_ffff);
+    try testing.expectEqual(0xc0c0_c0c0, try a.space.load(scs + 0x400, 4, .little));
+    // SHPR2/3: only SVCall, PendSV and SysTick have priorities.
+    try a.space.store(scs + 0xd1c, 4, .little, 0xffff_ffff);
+    try testing.expectEqual(0xc000_0000, try a.space.load(scs + 0xd1c, 4, .little));
+    try a.space.store(scs + 0xd20, 4, .little, 0xffff_ffff);
+    try testing.expectEqual(0xc0c0_0000, try a.space.load(scs + 0xd20, 4, .little));
+}
+
+test "ARMv6-M: an optional SysTick that is absent reads as zero" {
+    var image: [0x100]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    image[0x80] = 0xbe00;
+    var a = try Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0"), .systick = false });
+    defer a.deinit();
+    try a.space.store(0xe000_e014, 4, .little, 1000); // RVR
+    try a.space.store(0xe000_e010, 4, .little, 3); // CSR: enable + tickint
+    try testing.expectEqual(0, try a.space.load(0xe000_e014, 4, .little));
+    try testing.expectEqual(0, try a.space.load(0xe000_e010, 4, .little));
 }

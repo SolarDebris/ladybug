@@ -32,6 +32,8 @@ pub fn build(b: *std.Build) void {
     const hello_bin = hello_elf.addObjCopy(.{ .format = .bin });
     build_options.addOptionPath("hello_elf", hello_elf.getEmittedBin());
     build_options.addOptionPath("hello_bin", hello_bin.getOutput());
+    const v6m_elf = buildCortexM0Test(b);
+    build_options.addOptionPath("v6m_test_elf", v6m_elf.getEmittedBin());
     // One module for everything that imports it: two modules over the same
     // generated file is a compile error.
     const build_options_mod = build_options.createModule();
@@ -156,6 +158,31 @@ fn addPlugin(
     m.addCSourceFile(.{ .file = b.path(source), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     m.addIncludePath(b.path("include"));
     return b.addLibrary(.{ .name = name, .linkage = .dynamic, .root_module = m });
+}
+
+/// Build examples/cortex-m0/v6m_test.S for a Cortex-M0 (ARMv6-M), with
+/// Zig's bundled clang: the ARMv6-M behaviour test also compared against QEMU
+/// -M microbit.
+fn buildCortexM0Test(b: *std.Build) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .thumb,
+        .os_tag = .freestanding,
+        .abi = .eabi,
+        .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m0 },
+    });
+    const m = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = false,
+        .single_threaded = true,
+        .sanitize_c = .off,
+        .stack_check = false,
+    });
+    m.addCSourceFile(.{ .file = b.path("examples/cortex-m0/v6m_test.S"), .flags = &.{} });
+    const exe = b.addExecutable(.{ .name = "v6m_test", .root_module = m });
+    exe.setLinkerScript(b.path("examples/cortex-m0/link.ld"));
+    exe.entry = .{ .symbol_name = "reset" };
+    return exe;
 }
 
 /// Build examples/cortex-m/hello.c as a Cortex-M ELF, using Zig's bundled

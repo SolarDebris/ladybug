@@ -41,6 +41,9 @@ pub const Interrupts = struct {
     irqs: []const u32 = &.{},
 };
 
+/// The ARMv6-M cores, by machine-file `"cpu"` name.
+pub const v6m_cpus = [_][]const u8{ "cortex-m0", "cortex-m0+", "cortex-m0plus", "cortex-m1" };
+
 pub const MemRegion = struct {
     name: []const u8,
     kind: MemKind,
@@ -92,9 +95,11 @@ pub const Machine = struct {
     /// Treat the architecture's semihosting trap as a host call. Off unless
     /// the file says so.
     semihosting: bool = false,
-    /// Map the Cortex-M bit-band alias windows (SRAM and peripheral). On by
-    /// default for ARMv7-M; set `"bitband": false` for an M0/M0+ target.
-    bitband: bool = true,
+    /// Map the Cortex-M bit-band alias windows (SRAM and peripheral). Null
+    /// means the core's default: on for ARMv7-M, off for ARMv6-M.
+    bitband: ?bool = null,
+    /// SysTick implemented (optional on ARMv6-M). Default true.
+    systick: bool = true,
     /// A periodic interrupt trigger, or null.
     interrupts: ?Interrupts = null,
 
@@ -104,6 +109,21 @@ pub const Machine = struct {
     }
 
     /// Where a flat image goes: the named flash region, or the first ROM.
+    /// Is this an ARMv6-M (Cortex-M0/M0+/M1) machine? `"arch": "armv6m"`, or
+    /// an M-profile machine whose `"cpu"` is one of those cores.
+    pub fn isV6m(self: *const Machine) bool {
+        if (std.mem.eql(u8, self.arch, "armv6m")) return true;
+        for (v6m_cpus) |c| {
+            if (std.ascii.eqlIgnoreCase(self.cpu, c)) return true;
+        }
+        return false;
+    }
+
+    /// Is the architecture an M-profile ARM ladybug runs?
+    pub fn isMProfile(self: *const Machine) bool {
+        return std.mem.eql(u8, self.arch, "armv7m") or std.mem.eql(u8, self.arch, "armv6m");
+    }
+
     pub fn flashRegion(self: Machine) ?MemRegion {
         for (self.memory) |r| {
             if (self.flash) |name| {
@@ -170,6 +190,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "name",        "description",  "arch",        "cpu",            "memory",
         "flash",       "vector_table", "peripherals", "injections",     "unmapped",
         "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits", "interrupts",
+        "systick",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -218,6 +239,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         .bool => |b| b,
         else => {
             diag.set("bitband", .{});
+            return Error.BadValue;
+        },
+    };
+    if (obj.get("systick")) |v| m.systick = switch (v) {
+        .bool => |b| b,
+        else => {
+            diag.set("systick", .{});
             return Error.BadValue;
         },
     };

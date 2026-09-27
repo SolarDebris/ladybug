@@ -48,7 +48,8 @@ const usage =
     \\      --vector-table ADDR  override the machine file's vector table
     \\
     \\disas options:
-    \\      --arch ARCH        armv7m (Thumb-2)                  [default: armv7m]
+    \\      --arch ARCH        armv7m (Thumb-2) or armv6m (Cortex-M0 Thumb subset;
+    \\                         what v6-M lacks shows as undefined)  [default: armv7m]
     \\      --base ADDR        address of a flat file's first byte
     \\
     \\run options:
@@ -371,7 +372,11 @@ fn cmdDisas(
     for (image.segments) |seg| {
         // An ELF's data segments are not code; a flat file is all code.
         if (image.format != .flat and !seg.executable) continue;
-        try armv7m.disas.listing(out, seg.data, @truncate(seg.addr));
+        const profile: armv7m.decode.Profile = switch (opts.arch) {
+            .armv7m => .v7m,
+            .armv6m => .v6m,
+        };
+        try armv7m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }
     return 0;
 }

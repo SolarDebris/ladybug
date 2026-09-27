@@ -192,6 +192,12 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
 /// halfwords as objdump shows them, and the instruction. A trailing odd byte
 /// or a 32-bit instruction cut off by the end is shown as data.
 pub fn listing(w: *std.Io.Writer, bytes: []const u8, base: u32) !void {
+    return listingFor(w, .v7m, bytes, base);
+}
+
+/// `listing` for a given M profile: on ARMv6-M, an encoding it lacks shows as
+/// `undefined`, exactly as the CPU would treat it.
+pub fn listingFor(w: *std.Io.Writer, profile: decode.Profile, bytes: []const u8, base: u32) !void {
     var off: usize = 0;
     while (off + 2 <= bytes.len) {
         const pc = base +% @as(u32, @intCast(off));
@@ -203,11 +209,11 @@ pub fn listing(w: *std.Io.Writer, bytes: []const u8, base: u32) !void {
             }
             const hw2 = std.mem.readInt(u16, bytes[off + 2 ..][0..2], .little);
             try w.print("{x:0>8}:  {x:0>4} {x:0>4}  ", .{ pc, hw1, hw2 });
-            try format(w, decode.decode(hw1, hw2, false), pc);
+            try format(w, decode.decodeFor(profile, hw1, hw2, false), pc);
             off += 4;
         } else {
             try w.print("{x:0>8}:  {x:0>4}       ", .{ pc, hw1 });
-            try format(w, decode.decode(hw1, 0, false), pc);
+            try format(w, decode.decodeFor(profile, hw1, 0, false), pc);
             off += 2;
         }
         try w.writeByte('\n');

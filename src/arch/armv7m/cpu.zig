@@ -18,6 +18,7 @@ const TranslateError = emu.engine.TranslateError;
 const nvic_mod = @import("nvic.zig");
 const Nvic = nvic_mod.Nvic;
 const lift = @import("lift.zig");
+const decode = @import("decode.zig");
 
 /// The architectural state the IR sees. Each field is a 32-bit IR global at
 /// its offset. The flags are one field each holding 0 or 1, rather than
@@ -99,7 +100,37 @@ pub const IrqTrigger = struct {
     irqs: []const u32 = &.{},
 };
 
+/// What differs between the M-profile cores ladybug models.
+pub const Model = struct {
+    /// The architecture the decoder accepts and the exception model follows.
+    profile: decode.Profile = .v7m,
+    /// CPUID, as QEMU reports it for that `-cpu`.
+    cpuid: u32 = 0x410f_c231,
+    /// Whether SCB.VTOR is implemented (optional on ARMv6-M: Cortex-M0 has
+    /// none, most M0+ parts do).
+    vtor: bool = true,
+
+    /// The model for a machine file's `"cpu"` string. Unknown names get the
+    /// Cortex-M3, the long-standing default.
+    pub fn named(cpu_name: []const u8) Model {
+        const eql = std.ascii.eqlIgnoreCase;
+        // Keep in step with emu.machine_file.v6m_cpus.
+        if (eql(cpu_name, "cortex-m0")) return .{ .profile = .v6m, .cpuid = 0x410c_c200, .vtor = false };
+        if (eql(cpu_name, "cortex-m0+") or eql(cpu_name, "cortex-m0plus"))
+            return .{ .profile = .v6m, .cpuid = 0x410c_c601, .vtor = true };
+        if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false };
+        if (eql(cpu_name, "cortex-m4")) return .{ .cpuid = 0x410f_c241 };
+        if (eql(cpu_name, "cortex-m7")) return .{ .cpuid = 0x411f_c272 };
+        return .{};
+    }
+};
+
 pub const Config = struct {
+    /// The core: profile, CPUID, optional features.
+    model: Model = .{},
+    /// Whether SysTick is implemented (optional on ARMv6-M; the nRF51 has
+    /// none). Unimplemented, its registers read as zero.
+    systick: bool = true,
     /// Where the vector table is at reset (VTOR).
     vector_table: u32 = 0,
     /// External interrupts the NVIC implements.
@@ -199,7 +230,15 @@ pub const Cpu = struct {
         const self = try gpa.create(Cpu);
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
-        self.nvic.num_irq = @min(cfg.num_irq, nvic_mod.NUM_EXCEPTIONS - nvic_mod.IRQ0);
+        const is_v6m = cfg.model.profile == .v6m;
+        // ARMv6-M: at most 32 external interrupts.
+        const max_irq: u32 = if (is_v6m) 32 else nvic_mod.NUM_EXCEPTIONS - nvic_mod.IRQ0;
+        self.nvic.num_irq = @min(cfg.num_irq, max_irq);
+        self.nvic.cpuid = cfg.model.cpuid;
+        self.nvic.v6m = is_v6m;
+        self.nvic.has_vtor = cfg.model.vtor;
+        self.nvic.has_systick = cfg.systick;
+        if (is_v6m) self.nvic.ccr = nvic_mod.V6M_CCR;
         const bits: u4 = @min(@max(cfg.prio_bits, 1), 8);
         self.nvic.prio_mask = @truncate(@as(u16, 0xff) << @intCast(8 - bits));
         try space.addMmio("scs", nvic_mod.SCS_BASE, nvic_mod.SCS_SIZE, .{ .ctx = self, .read = scsRead, .write = scsWrite });
@@ -336,7 +375,12 @@ pub const Cpu = struct {
     }
 
     fn syncUnalign(self: *Cpu) void {
-        self.unalign_trap = self.nvic.ccr & (1 << 3) != 0;
+        // ARMv6-M has no unaligned support at all: UNALIGN_TRP is RAO.
+        self.unalign_trap = self.v6m() or self.nvic.ccr & (1 << 3) != 0;
+    }
+
+    fn v6m(self: *const Cpu) bool {
+        return self.cfg.model.profile == .v6m;
     }
 
     /// Test-only: drive a 4-byte SCS write through the same path a guest
@@ -346,8 +390,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u32, max_insns: u32, b: *ir.Block) TranslateError!void {
-        _ = self;
-        return lift.translate(space, @truncate(at), @truncate(m), max_insns, b);
+        return lift.translate(space, self.cfg.model.profile, @truncate(at), @truncate(m), max_insns, b);
     }
 
     const helper_table = [_]interp.Helper{
@@ -372,6 +415,7 @@ pub const Cpu = struct {
     /// The faulting instruction's address must already be in `r[15]`, so the
     /// stacked return address is right and a handler that returns re-runs it.
     pub fn deliverFault(self: *Cpu, f: Fault) ?Stop {
+        if (self.v6m()) return self.deliverFaultV6m(f);
         self.nvic.cfsr |= f.cfsr;
         if (f.addr) |a| {
             if (f.exception == nvic_mod.MEMMANAGE) {
@@ -407,6 +451,19 @@ pub const Cpu = struct {
         return null; // delivered
     }
 
+    /// ARMv6-M has no configurable faults and no fault status registers:
+    /// every fault is a HardFault, and one HardFault cannot take locks up.
+    fn deliverFaultV6m(self: *Cpu, f: Fault) ?Stop {
+        self.logFault(f);
+        if (self.cfg.stop_on_fault) return faultStop(f);
+        const st = &self.state;
+        if (!self.nvic.canPreempt(nvic_mod.HARDFAULT, st.primask, st.faultmask, st.basepri)) {
+            return .{ .lockup = f.pc };
+        }
+        if (self.exceptionEntry(nvic_mod.HARDFAULT)) |s| return s;
+        return null;
+    }
+
     fn faultStop(f: Fault) Stop {
         return switch (f.cfsr) {
             Fault.UNDEFINSTR => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
@@ -417,7 +474,11 @@ pub const Cpu = struct {
 
     fn logFault(self: *Cpu, f: Fault) void {
         const w = self.cfg.fault_log orelse return;
-        w.print("fault: {s} at pc=0x{x:0>8}", .{ f.name, f.pc }) catch {};
+        if (self.v6m()) {
+            // Same cause, but ARMv6-M takes every fault as a HardFault.
+            const cause = if (std.mem.indexOfScalar(u8, f.name, ' ')) |sp| f.name[sp..] else "";
+            w.print("fault: hardfault{s} at pc=0x{x:0>8}", .{ cause, f.pc }) catch {};
+        } else w.print("fault: {s} at pc=0x{x:0>8}", .{ f.name, f.pc }) catch {};
         if (f.addr) |a| w.print(" addr=0x{x:0>8}", .{a}) catch {};
         w.writeByte('\n') catch {};
         w.flush() catch {};
@@ -844,6 +905,13 @@ pub const Cpu = struct {
     fn hMrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const s = &self.state;
+        // ARMv6-M has no BASEPRI, FAULTMASK or Q flag: RAZ, as QEMU does.
+        if (self.v6m()) switch (args[0]) {
+            17, 18, 19 => return 0,
+            0...3 => return (self.apsr() & 0xf000_0000) | (if (args[0] & 1 != 0) s.ipsr & 0x3f else 0),
+            5, 7 => return s.ipsr & 0x3f,
+            else => {},
+        };
         return switch (args[0]) {
             0, 2 => self.apsr(),
             1, 3 => self.apsr() | (s.ipsr & 0x1ff),
@@ -864,6 +932,18 @@ pub const Cpu = struct {
         const s = &self.state;
         const mask: u32 = @truncate(args[1]);
         const v: u32 = @truncate(args[2]);
+        if (self.v6m()) switch (args[0]) {
+            17, 18, 19 => return 0, // WI: not implemented on ARMv6-M
+            0...3 => {
+                // APSR is NZCV only (no Q) and MSR has no mask field.
+                s.nf = (v >> 31) & 1;
+                s.zf = (v >> 30) & 1;
+                s.cf = (v >> 29) & 1;
+                s.vf = (v >> 28) & 1;
+                return 0;
+            },
+            else => {},
+        };
         switch (args[0]) {
             0...3 => if (mask & 2 != 0) {
                 s.nf = (v >> 31) & 1;
@@ -903,7 +983,7 @@ pub const Cpu = struct {
         const bits = args[0];
         const on: u32 = @intFromBool(args[1] != 0);
         if (bits & 2 != 0) self.state.primask = on;
-        if (bits & 1 != 0) self.state.faultmask = on;
+        if (bits & 1 != 0 and !self.v6m()) self.state.faultmask = on;
         return 0;
     }
 

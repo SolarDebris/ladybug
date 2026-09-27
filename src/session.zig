@@ -119,8 +119,8 @@ pub const Session = struct {
         };
         errdefer self.desc.deinit();
 
-        if (!std.mem.eql(u8, self.desc.arch, "armv7m")) {
-            diag.set("{s}: architecture '{s}' is not supported yet (armv7m is)", .{ opts.machine_path, self.desc.arch });
+        if (!self.desc.isMProfile()) {
+            diag.set("{s}: architecture '{s}' is not supported yet (armv7m and armv6m are)", .{ opts.machine_path, self.desc.arch });
             return Error.SetupFailed;
         }
         const flash = self.desc.flashRegion() orelse {
@@ -168,10 +168,21 @@ pub const Session = struct {
         };
         errdefer self.sys.destroy();
 
+        // "arch": "armv6m" with no "cpu" means a Cortex-M0.
+        const cpu_name = if (self.desc.cpu.len == 0 and self.desc.isV6m()) "cortex-m0" else self.desc.cpu;
+        const model = armv7m.cpu.Model.named(cpu_name);
+        const is_v6m = model.profile == .v6m;
+        if (self.desc.isV6m() != is_v6m) {
+            diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, self.desc.cpu, self.desc.arch });
+            return Error.SetupFailed;
+        }
         self.cpu = armv7m.Cpu.create(gpa, &self.sys.space, .{
+            .model = model,
+            .systick = self.desc.systick,
             .vector_table = @truncate(opts.vector_table orelse self.desc.vector_table),
-            .num_irq = self.desc.nvic_irqs orelse 64,
-            .prio_bits = @intCast(self.desc.nvic_prio_bits orelse 8),
+            // ARMv6-M cores implement 32 IRQs and 2 priority bits.
+            .num_irq = self.desc.nvic_irqs orelse if (is_v6m) 32 else 64,
+            .prio_bits = @intCast(self.desc.nvic_prio_bits orelse if (is_v6m) @as(u32, 2) else 8),
             .console = opts.console,
             .semihosting = opts.semihosting orelse self.desc.semihosting,
             .stop_on_fault = opts.stop_on_fault,

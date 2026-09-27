@@ -71,7 +71,7 @@ pub fn advanceIt(it: u8) u8 {
 }
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
-pub fn translate(space: *AddressSpace, start: u32, mode: u16, max_insns: u32, b: *Block) TranslateError!void {
+pub fn translate(space: *AddressSpace, profile: decode.Profile, start: u32, mode: u16, max_insns: u32, b: *Block) TranslateError!void {
     const g = try globals(b);
     var pc = start;
     var it: u8 = @truncate(mode & 0xff);
@@ -92,7 +92,7 @@ pub fn translate(space: *AddressSpace, start: u32, mode: u16, max_insns: u32, b:
             len = 4;
         }
         const in_it = it & 0xf != 0;
-        const insn = decode.decode(hw1, hw2, in_it);
+        const insn = decode.decodeFor(profile, hw1, hw2, in_it);
         const next = pc +% len;
         const it_next: u8 = if (insn.op == .it and !in_it) @truncate((insn.imm << 4) | insn.imm2) else advanceIt(it);
 

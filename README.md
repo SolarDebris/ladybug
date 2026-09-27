@@ -88,7 +88,8 @@ zig build test --summary all          # look for "skip" in the output
 
 ## The emulator: embedded firmware
 
-For firmware KVM cannot run -- ARM Cortex-M today, MIPS and RISC-V next --
+For firmware KVM cannot run -- ARM Cortex-M today (ARMv7-M: M3/M4/M7, and
+ARMv6-M: M0/M0+/M1), the other ARM profiles next, then MIPS and RISC-V --
 ladybug lifts each block to its IR and interprets it, against a machine you
 describe in JSON with peripherals loaded from plugins at run time:
 
@@ -142,7 +143,8 @@ bytes from the fuzz input. `plugins/uart.c` is a PL011 in 150 lines; `zig
 build` compiles it to `zig-out/lib/liblb_uart.so`, where `ladybug emu` finds
 it by name.
 
-`ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2.
+`ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2;
+`--arch armv6m` shows what a Cortex-M0 would decode (the rest as undefined).
 
 ## Fuzzing firmware
 

@@ -530,6 +530,18 @@ generalises per architecture and is documented as it does.
    unaligned access faults. SysTick/NVIC differ: no BASEPRI/FAULTMASK, 2-bit
    priorities, 32 IRQs, VTOR optional. Machine files for nRF51 (micro:bit v1 is
    an M0 -- fix its file to `cpu: cortex-m0`) and an M0 board (QEMU `microbit`).
+   **Done.** `decode.decodeFor(.v6m, ...)` gates the shared decoder; the CPU
+   model (`cpu.Model.named`) carries profile, CPUID and VTOR presence; faults
+   all deliver as HardFault with no fault status registers; unaligned
+   accesses always trap; the SCB shrinks; `"systick": false` for the nRF51.
+   `machines/microbit.json`. Verified: `examples/cortex-m0/v6m_test.S`
+   matches QEMU `-M microbit` instruction for instruction (including three
+   HardFault entries and returns); `tools/thumb_v6m_decode_diff.py` agrees
+   with LLVM's thumbv6m decoder on all 59,392 16-bit and 37,424 sampled
+   32-bit encodings except documented UNPREDICTABLE choices;
+   `tools/thumb_fuzz_diff.py --profile v6m` shows no difference from
+   unicorn's Cortex-M0 over 6,000 random instructions. QEMU's Cortex-M0
+   executes CBZ/IT instead of faulting; ladybug follows the architecture.
 2. **v7E-M completion.** DSP extension, then the FPv4-SP/FPv5 VFP. Design the
    VFP decoder, lifter and softfloat so the A-profile VFP/NEON work reuses them
    (a shared `src/arch/arm/common` or similar).

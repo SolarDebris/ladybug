@@ -402,7 +402,7 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
     return opts;
 }
 
-pub const DisasArch = enum { armv7m };
+pub const DisasArch = enum { armv7m, armv6m };
 
 pub const DisasOptions = struct {
     image: []const u8 = "",
@@ -410,7 +410,7 @@ pub const DisasOptions = struct {
     base: u64 = 0,
 };
 
-/// Parse the arguments after `disas`: `--arch armv7m [--base ADDR] FILE`.
+/// Parse the arguments after `disas`: `--arch armv7m|armv6m [--base ADDR] FILE`.
 pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasOptions {
     var opts = DisasOptions{};
     var have_image = false;
@@ -423,6 +423,8 @@ pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasO
             // Accept the names people actually type for Cortex-M code.
             if (std.mem.eql(u8, v, "armv7m") or std.mem.eql(u8, v, "thumb") or std.mem.eql(u8, v, "cortex-m")) {
                 opts.arch = .armv7m;
+            } else if (std.mem.eql(u8, v, "armv6m") or std.mem.eql(u8, v, "cortex-m0")) {
+                opts.arch = .armv6m;
             } else return ParseError.UnknownArch;
         } else if (std.mem.eql(u8, a, "--base")) {
             opts.base = try parseAddr(try next(args, &i, diag));

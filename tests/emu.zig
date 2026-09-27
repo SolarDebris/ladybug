@@ -86,3 +86,27 @@ test "a session's optional state is zero-initialised (no garbage resets/injector
     try testing.expect(s.injector == null);
     try testing.expect(s.models == null);
 }
+
+test "ARMv6-M: a Cortex-M0 takes every fault as HardFault and reports itself as an M0" {
+    // examples/cortex-m0/v6m_test.S, the program also diffed against QEMU
+    // -M microbit (identical traces). Three faults -- unaligned LDR, SDIV
+    // (v7-M only), UDF -- each land in HardFault, which counts them in r7.
+    var diag = ladybug.session.Diagnostic{};
+    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = "machines/microbit.json",
+        .image_path = build_options.v6m_test_elf,
+    }, &diag) catch |e| {
+        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expect(s.boot() == null);
+    const stop = try s.run(500);
+    try testing.expect(stop == .wfi);
+    const r = s.cpu.state.r;
+    try testing.expectEqual(3, r[7]); // three HardFaults
+    try testing.expectEqual(3, r[0]);
+    try testing.expectEqual(0x410c_c200, r[5]); // CPUID: Cortex-M0 r0p0
+    try testing.expectEqual(0x208, r[6]); // CCR: STKALIGN | UNALIGN_TRP, read-only
+    try testing.expectEqual(0, s.cpu.state.ipsr); // back in thread mode
+}

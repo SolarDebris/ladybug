@@ -11,7 +11,10 @@ instruction.
 The instructions come from random encodings filtered through capstone, so
 this covers encodings nobody thought to write a test for.
 
-Usage: tools/thumb_fuzz_diff.py [--programs N] [--length L] [--seed S]
+With `--profile v6m` the programs are ARMv6-M only (16-bit Thumb, no IT),
+run on machines/microbit.json (Cortex-M0) against unicorn's Cortex-M0.
+
+Usage: tools/thumb_fuzz_diff.py [--programs N] [--length L] [--seed S] [--profile v6m]
 Exit status is nonzero on any difference; the first few are printed with the
 instruction that caused them.
 """
@@ -21,6 +24,7 @@ from unicorn import Uc, UcError, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS
 import unicorn.arm_const as AC
 
 CODE = 0x40
+STACK = 0x20008000
 ALLOWED = set("""
 and ands eor eors orr orrs orn orns bic bics mov movs mvn mvns
 add adds adc adcs sub subs sbc sbcs rsb rsbs cmp cmn tst teq neg negs
@@ -35,11 +39,27 @@ md = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
 # One unicorn kept around to ask whether it accepts an encoding. capstone is
 # lenient about UNPREDICTABLE encodings (should-be-zero bits set) that unicorn
 # refuses, and with no reference there is nothing to compare against.
-_probe = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
-_probe.mem_map(0, 0x1000)
+PROFILE = "v7m"
+_probe = None
+
+
+def make_uc():
+    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    if PROFILE == "v6m":
+        uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M0)
+    return uc
+
+
+def probe():
+    global _probe
+    if _probe is None:
+        _probe = make_uc()
+        _probe.mem_map(0, 0x1000)
+    return _probe
 
 
 def unicorn_accepts(b):
+    _probe = probe()
     _probe.mem_write(0x100, b + b"\x00\xbe")
     # unicorn caches translations and does not notice mem_write: without
     # this it would judge the previous candidate, not this one.
@@ -54,7 +74,7 @@ def unicorn_accepts(b):
 def random_insn(rng):
     """One allowed instruction's bytes, found by rejection sampling."""
     while True:
-        if rng.random() < 0.5:
+        if PROFILE == "v6m" or rng.random() < 0.5:
             hw = rng.randrange(0x10000)
             if (hw >> 11) >= 0b11101:
                 continue
@@ -94,7 +114,7 @@ def build(rng, length):
     body, notes = b"", []
     i = 0
     while i < length:
-        if rng.random() < 0.1 and length - i > 1:
+        if PROFILE == "v7m" and rng.random() < 0.1 and length - i > 1:
             itb, n = random_it(rng)
             body += itb
             notes.append("it")
@@ -133,6 +153,30 @@ def assemble_prelude(regs, flags):
     return out
 
 
+def assemble_prelude_v6m(regs, flags, pool_at, code_at):
+    """ARMv6-M has no MOVW/MOVT: load each value from a literal pool at
+    `pool_at` (word-aligned, within LDR's reach). Returns (code, pool)."""
+    code, pool = b"", []
+
+    def ldr(rt, value):
+        nonlocal code
+        pc = code_at + len(code)
+        addr = pool_at + 4 * len(pool)
+        pool.append(value)
+        off = addr - ((pc + 4) & ~3)
+        assert 0 <= off < 1024 and off % 4 == 0
+        code += struct.pack("<H", 0x4800 | (rt << 8) | (off >> 2))
+
+    ldr(0, flags)
+    code += struct.pack("<HH", 0xf380, 0x8800)  # msr apsr, r0
+    for r in range(8, 13):
+        ldr(0, regs[r])
+        code += struct.pack("<H", 0x4600 | ((r & 8) << 4) | ((r & 7)))  # mov rN, r0
+    for r in range(8):
+        ldr(r, regs[r])
+    return code, b"".join(struct.pack("<I", v) for v in pool)
+
+
 def run_unicorn(image, start, stop_at):
     """Step unicorn from `start` to `stop_at`, returning (pc_after, state)
     after each step.
@@ -140,11 +184,11 @@ def run_unicorn(image, start, stop_at):
     unicorn's single step runs an IT instruction together with the one after
     it, so its steps do not line up one-to-one with instructions; states are
     matched to ladybug's by the address execution reached, not by count."""
-    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    uc = make_uc()
     uc.mem_map(0, 0x10000)
     uc.mem_map(0x20000000, 0x10000)
     uc.mem_write(0, image)
-    uc.reg_write(AC.UC_ARM_REG_SP, 0x20008000)
+    uc.reg_write(AC.UC_ARM_REG_SP, STACK)
     uc.reg_write(AC.UC_ARM_REG_LR, 0xffffffff)
     uc.reg_write(AC.UC_ARM_REG_XPSR, 0x41000000)
     pc = start
@@ -169,7 +213,14 @@ def main():
     ap.add_argument("--programs", type=int, default=200)
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--profile", choices=["v7m", "v6m"], default="v7m")
     a = ap.parse_args()
+    global PROFILE, STACK
+    PROFILE = a.profile
+    if PROFILE == "v6m":
+        STACK = 0x20004000
+        if a.machine == "machines/cortex-m-generic.json":
+            a.machine = "machines/microbit.json"
     rng = random.Random(a.seed)
 
     failures = 0
@@ -179,12 +230,22 @@ def main():
         path = os.path.join(d, "fw.bin")
         for prog in range(a.programs):
             regs, flags, body, notes = build(rng, a.length)
-            prelude = assemble_prelude(regs, flags)
-            code = prelude + body + struct.pack("<H", 0xbe00)
-            image = struct.pack("<II", 0x20008000, CODE | 1) + b"\0" * (CODE - 8) + code
+            if PROFILE == "v6m":
+                plen = 2 + 4 + 5 * 4 + 8 * 2
+                total = plen + len(body) + 2
+                pool_at = (CODE + total + 3) & ~3
+                prelude, pool = assemble_prelude_v6m(regs, flags, pool_at, CODE)
+                assert len(prelude) == plen
+                code = prelude + body + struct.pack("<H", 0xbe00)
+                code += b"\0" * (pool_at - CODE - len(code)) + pool
+                bkpt_at = CODE + total - 2
+            else:
+                prelude = assemble_prelude(regs, flags)
+                code = prelude + body + struct.pack("<H", 0xbe00)
+                bkpt_at = CODE + len(code) - 2
+            image = struct.pack("<II", STACK, CODE | 1) + b"\0" * (CODE - 8) + code
             open(path, "wb").write(image)
             body_start = CODE + len(prelude)
-            bkpt_at = CODE + len(code) - 2
             lb = subprocess.run([a.ladybug, "emu", "--machine", a.machine, "--trace", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]

@@ -301,6 +301,41 @@ pub fn decode(hw1: u16, hw2: u16, in_it: bool) Insn {
     return decode16(hw1, in_it);
 }
 
+/// Which M-profile architecture the decoder accepts.
+pub const Profile = enum {
+    /// ARMv6-M (Cortex-M0/M0+/M1): the 16-bit Thumb subset plus BL, MRS,
+    /// MSR, DMB, DSB and ISB. No IT, CBZ/CBNZ, divide or other Thumb-2.
+    v6m,
+    /// ARMv7-M (Cortex-M3/M4/M7): full Thumb-2.
+    v7m,
+};
+
+/// Decode for `profile`: an encoding the profile does not have decodes as
+/// `undefined`, which the CPU turns into the profile's fault (UsageFault
+/// UNDEFINSTR on v7-M, HardFault on v6-M).
+pub fn decodeFor(profile: Profile, hw1: u16, hw2: u16, in_it: bool) Insn {
+    const i = decode(hw1, hw2, in_it);
+    if (profile == .v6m and !v6mHas(i)) return undef(i.raw, i.len);
+    return i;
+}
+
+/// Is a (v7-M-decoded) instruction also an ARMv6-M instruction? DDI 0419,
+/// A5.2 and A5.3: the 16-bit table is v7-M's minus CBZ/CBNZ and IT, and CPS
+/// only affects PRIMASK; the only 32-bit instructions are BL, MSR, MRS and
+/// the barriers (and the permanently-undefined UDF.W).
+fn v6mHas(i: Insn) bool {
+    if (i.len == 4) return switch (i.op) {
+        .bl, .mrs, .msr, .dmb, .dsb, .isb, .udf => true,
+        else => false,
+    };
+    return switch (i.op) {
+        .cbz, .cbnz, .it => false,
+        // CPS decodes as on v7-M; the F bit (FAULTMASK does not exist) is
+        // ignored when it runs, as on QEMU's Cortex-M0.
+        else => true,
+    };
+}
+
 fn undef(raw: u32, len: u8) Insn {
     return .{ .op = .undefined, .len = len, .raw = raw };
 }
@@ -1386,4 +1421,27 @@ test "system instructions" {
     try testing.expectEqual(Op.dsb, d32(0xf3bf, 0x8f4f).op);
     // udf.w -> f7f0 a000
     try testing.expectEqual(Op.udf, d32(0xf7f0, 0xa000).op);
+}
+
+test "ARMv6-M decoding keeps the v6-M set and turns the rest undefined" {
+    const v6 = Profile.v6m;
+    // 16-bit Thumb that v6-M has.
+    try std.testing.expectEqual(Op.add, decodeFor(v6, 0x1842, 0, false).op); // adds r2, r0, r1
+    try std.testing.expectEqual(Op.push, decodeFor(v6, 0xb510, 0, false).op);
+    try std.testing.expectEqual(Op.wfi, decodeFor(v6, 0xbf30, 0, false).op);
+    try std.testing.expectEqual(Op.cpsid, decodeFor(v6, 0xb672, 0, false).op); // cpsid i
+    // 16-bit Thumb-2 additions it does not.
+    try std.testing.expectEqual(Op.undefined, decodeFor(v6, 0xb100, 0, false).op); // cbz
+    try std.testing.expectEqual(Op.undefined, decodeFor(v6, 0xbf08, 0, false).op); // it eq
+    // The only 32-bit instructions: BL, MRS, MSR, barriers.
+    try std.testing.expectEqual(Op.bl, decodeFor(v6, 0xf000, 0xf880, false).op);
+    try std.testing.expectEqual(Op.mrs, decodeFor(v6, 0xf3ef, 0x8010, false).op);
+    try std.testing.expectEqual(Op.msr, decodeFor(v6, 0xf380, 0x8810, false).op);
+    try std.testing.expectEqual(Op.dsb, decodeFor(v6, 0xf3bf, 0x8f4f, false).op);
+    try std.testing.expectEqual(Op.undefined, decodeFor(v6, 0xfb90, 0xf0f1, false).op); // sdiv
+    try std.testing.expectEqual(Op.undefined, decodeFor(v6, 0xf000, 0xb800, false).op); // b.w
+    try std.testing.expectEqual(Op.undefined, decodeFor(v6, 0xf851, 0x0b04, false).op); // ldr.w post
+    // And the same encodings stay valid on v7-M.
+    try std.testing.expectEqual(Op.cbz, decodeFor(.v7m, 0xb100, 0, false).op);
+    try std.testing.expectEqual(Op.sdiv, decodeFor(.v7m, 0xfb90, 0xf0f1, false).op);
 }

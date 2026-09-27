@@ -13,8 +13,8 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | Field | Meaning |
 |---|---|
 | `name` | A label for the board. Optional. |
-| `arch` | The architecture. `"armv7m"` today. Required. |
-| `cpu` | The CPU model, e.g. `"cortex-m3"`. Informational. |
+| `arch` | The architecture: `"armv7m"` or `"armv6m"`. Required. |
+| `cpu` | The core (below). Selects the profile, CPUID and optional features. |
 | `memory` | The memory regions (below). Required. |
 | `flash` | Which region a flat `.bin` image loads into. Defaults to the first `rom`. |
 | `vector_table` | The Cortex-M vector table base (VTOR at reset). Default 0. Override with `--vector-table`. |
@@ -23,9 +23,31 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `interrupts` | A periodic interrupt trigger (below). Optional. |
 | `unmapped` | What an access to unmapped space does: `"log"` (read 0, log it — the default), `"fault"`, or `"fuzz"` (reads come from the fuzz input). |
 | `semihosting` | `true` to treat `BKPT 0xAB` as ARM semihosting. Default false. Also `--semihosting`. |
-| `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M; set false for M0-class. |
-| `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64. |
-| `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8. |
+| `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M, false for ARMv6-M. |
+| `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64 (ARMv7-M), 32 (ARMv6-M, also the maximum there). |
+| `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8 (ARMv7-M), 2 (ARMv6-M). |
+| `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
+
+## CPU models
+
+| `cpu` | Profile | CPUID | Notes |
+|---|---|---|---|
+| `cortex-m0` | ARMv6-M | 0x410CC200 | no VTOR |
+| `cortex-m0+` (`cortex-m0plus`) | ARMv6-M | 0x410CC601 | VTOR |
+| `cortex-m1` | ARMv6-M | 0x411CC210 | no VTOR |
+| `cortex-m3` (default) | ARMv7-M | 0x410FC231 | |
+| `cortex-m4` | ARMv7-M | 0x410FC241 | DSP/FPU not yet |
+| `cortex-m7` | ARMv7-M | 0x411FC272 | DSP/FPU not yet |
+
+`"arch": "armv6m"` with no `cpu` means a Cortex-M0; an `armv6m` machine with a
+v7-M `cpu` (or the reverse) is refused. On ARMv6-M ladybug decodes only the
+v6-M instruction set -- the 16-bit Thumb subset plus BL, MRS, MSR, DMB, DSB
+and ISB -- so a Thumb-2 instruction (CBZ, IT, SDIV, any other 32-bit form)
+is UNDEFINED; every fault is a HardFault (there is no UsageFault, BusFault or
+MemManage); every unaligned halfword or word access faults; BASEPRI and
+FAULTMASK read as zero and ignore writes; and the SCB has no SHCSR, CFSR,
+HFSR, MMFAR, BFAR, STIR or PRIGROUP, with a read-only CCR (STKALIGN and
+UNALIGN_TRP set). `machines/microbit.json` is an nRF51822 (micro:bit v1).
 
 ## Memory regions
 

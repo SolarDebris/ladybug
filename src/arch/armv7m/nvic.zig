@@ -29,6 +29,9 @@ pub const IRQ0 = 16;
 pub const SCS_BASE: u32 = 0xe000_e000;
 pub const SCS_SIZE: u32 = 0x1000;
 
+/// ARMv6-M's CCR is read-only: STKALIGN and UNALIGN_TRP read as one.
+pub const V6M_CCR: u32 = (1 << 9) | (1 << 3);
+
 /// Priority above every configurable one: what execution runs at with no
 /// exception active and nothing masked.
 pub const THREAD_PRIORITY: i16 = 256;
@@ -118,13 +121,29 @@ pub const Nvic = struct {
     bfar: u32 = 0,
     /// Cortex-M3 r2p1, as QEMU reports it for `-cpu cortex-m3`.
     cpuid: u32 = 0x410f_c231,
+    /// ARMv6-M's smaller System Control Block: no configurable faults or
+    /// fault status registers, no PRIGROUP, no STIR, a read-only CCR.
+    v6m: bool = false,
+    /// SCB.VTOR is implemented (optional on ARMv6-M).
+    has_vtor: bool = true,
+    /// SysTick is implemented (optional on ARMv6-M).
+    has_systick: bool = true,
 
     systick: SysTick = .{},
 
     /// Back to power-on, keeping the configuration (IRQ count, priority
     /// bits) and the vector table base the machine was built with.
     pub fn reset(self: *Nvic, vtor: u32) void {
-        self.* = .{ .num_irq = self.num_irq, .prio_mask = self.prio_mask, .vtor = vtor, .cpuid = self.cpuid };
+        self.* = .{
+            .num_irq = self.num_irq,
+            .prio_mask = self.prio_mask,
+            .vtor = vtor,
+            .cpuid = self.cpuid,
+            .v6m = self.v6m,
+            .has_vtor = self.has_vtor,
+            .has_systick = self.has_systick,
+            .ccr = if (self.v6m) V6M_CCR else 1 << 9,
+        };
     }
 
     fn valid(self: Nvic, n: u32) bool {
@@ -278,11 +297,18 @@ pub const Nvic = struct {
         }
     }
 
+    /// Does exception `n` have a configurable priority register? On ARMv6-M
+    /// only SVCall, PendSV, SysTick and the IRQs do.
+    fn hasPriority(self: Nvic, n: u32) bool {
+        if (!self.v6m or n >= IRQ0) return true;
+        return n == SVCALL or n == PENDSV or n == SYSTICK;
+    }
+
     fn prioBytes(self: Nvic, first: u32) u32 {
         var v: u32 = 0;
         for (0..4) |i| {
             const n = first + @as(u32, @intCast(i));
-            const p: u32 = if (self.valid(n)) self.prio[n] & self.prio_mask else 0;
+            const p: u32 = if (self.valid(n) and self.hasPriority(n)) self.prio[n] & self.prio_mask else 0;
             v |= p << @intCast(i * 8);
         }
         return v;
@@ -292,11 +318,32 @@ pub const Nvic = struct {
         for (0..4) |i| {
             if ((mask >> @intCast(i * 8)) & 0xff == 0) continue;
             const n = first + @as(u32, @intCast(i));
-            if (self.valid(n)) self.prio[n] = @as(u8, @truncate(value >> @intCast(i * 8))) & self.prio_mask;
+            if (self.valid(n) and self.hasPriority(n)) self.prio[n] = @as(u8, @truncate(value >> @intCast(i * 8))) & self.prio_mask;
         }
     }
 
+    /// Registers ARMv6-M (or this core's options) does not implement: they
+    /// read as zero and ignore writes.
+    fn absent(self: Nvic, off: u32) bool {
+        if (!self.has_systick and off >= 0x010 and off <= 0x01c) return true;
+        if (!self.has_vtor and off == 0xd08) return true;
+        if (!self.v6m) return false;
+        return switch (off) {
+            0x004, // ICTR
+            0xd18, // SHPR1: no configurable faults
+            0xd24, // SHCSR
+            0xd28,
+            0xd2c,
+            0xd34,
+            0xd38, // CFSR, HFSR, MMFAR, BFAR
+            0xf00, // STIR
+            => true,
+            else => false,
+        };
+    }
+
     fn readWord(self: *Nvic, off: u32, ipsr: u32) u32 {
+        if (self.absent(off)) return 0;
         return switch (off) {
             0x004 => (self.num_irq + 31) / 32 - 1,
             0x010 => blk: {
@@ -316,7 +363,7 @@ pub const Nvic = struct {
             0xd00 => self.cpuid,
             0xd04 => blk: {
                 var v: u32 = ipsr & 0x1ff;
-                if (self.activeCount() <= 1) v |= 1 << 11; // RETTOBASE
+                if (!self.v6m and self.activeCount() <= 1) v |= 1 << 11; // RETTOBASE
                 if (self.bestPending()) |n| v |= (n & 0x1ff) << 12;
                 var it = self.pending.iterator(.{});
                 while (it.next()) |n| if (n >= IRQ0) {
@@ -329,7 +376,7 @@ pub const Nvic = struct {
                 break :blk v;
             },
             0xd08 => self.vtor,
-            0xd0c => 0xfa05_0000 | (@as(u32, self.prigroup) << 8),
+            0xd0c => 0xfa05_0000 | (if (self.v6m) 0 else @as(u32, self.prigroup) << 8),
             0xd10 => self.scr,
             0xd14 => self.ccr,
             0xd18, 0xd1c, 0xd20 => self.prioBytes(4 + (off - 0xd18)),
@@ -344,6 +391,7 @@ pub const Nvic = struct {
 
     fn writeWord(self: *Nvic, off: u32, value: u32, mask: u32) Effect {
         const v = value & mask;
+        if (self.absent(off)) return .none;
         switch (off) {
             0x010 => self.systick.csr = (self.systick.csr & ~mask) | (v & 0x7),
             0x014 => self.systick.rvr = ((self.systick.rvr & ~mask) | v) & 0x00ff_ffff,
@@ -373,12 +421,14 @@ pub const Nvic = struct {
             0xd0c => {
                 // Ignored without the key in the top half.
                 if (mask == 0xffff_ffff and v >> 16 == 0x05fa) {
-                    self.prigroup = @truncate(v >> 8);
+                    if (!self.v6m) self.prigroup = @truncate(v >> 8);
                     if (v & (1 << 2) != 0) return .reset_request;
                 }
             },
             0xd10 => self.scr = (self.scr & ~mask) | (v & 0x16),
-            0xd14 => self.ccr = (self.ccr & ~mask) | (v & 0x31b),
+            0xd14 => if (!self.v6m) {
+                self.ccr = (self.ccr & ~mask) | (v & 0x31b);
+            },
             0xd18, 0xd1c, 0xd20 => self.setPrioBytes(4 + (off - 0xd18), value, mask),
             0xd24 => self.shcsr = (self.shcsr & ~mask) | v,
             // The fault status registers are write-one-to-clear.
