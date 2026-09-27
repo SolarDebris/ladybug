@@ -504,13 +504,66 @@ value through memory or across calls. This is the right trade for a fuzzer —
 precision when it is certain, full coverage when it is not — but it is not a
 substitute for symbolic execution when a site's semantics span blocks.
 
-### M11 — More architectures
+### M11 — Cortex-M breadth and plugin ABI
 
-ARM A32, then MIPS32 (big- and little-endian), then RISC-V32. Each is a new
-directory under `src/arch/`. If one needs a change to the engine, that is a
-design bug in the frontend interface and gets fixed there first.
+Finish the M-profile foundation before widening to other ARM profiles.
 
-### M12 — x86 frontend and IR optimisation
+- **Reset/boot correctness.** SP[1:0] are RES0: every write to r13 word-aligns
+  it (done -- P2IM CNC's unaligned `_estack` literal no longer locks up).
+- **Plugin ABI friction.** #8 `create` gets base/size/instance name plus host
+  arg-parsing helpers; #10 a peripheral read/write can signal a bus error; #11
+  a flash-controller model and a host region-fill helper; #16 a `regfile`
+  built-in (done); #9 aligned-access delivery to peripherals; #14 keyed timers
+  (more than one deadline per device). Each is append-only to the C ABI (a
+  version bump, older plugins still load).
+
+### M12 — ARM roadmap (all ARM before MIPS)
+
+Each numbered item is committed per step and reported before the next. New
+decoders are differentially fuzzed against unicorn (ARM and ARM64), as Thumb
+was, and stay panic-free on guest-controlled input. The trace format
+generalises per architecture and is documented as it does.
+
+1. **ARMv6-M** (Cortex-M0/M0+/M1). Gate the v7-M decoder by CPU: v6-M is the
+   16-bit Thumb subset plus BL/MRS/MSR/DMB/DSB/ISB, no IT/CBZ/divide/etc., and
+   those UNDEF escalate straight to HardFault (v6-M has no UsageFault). Every
+   unaligned access faults. SysTick/NVIC differ: no BASEPRI/FAULTMASK, 2-bit
+   priorities, 32 IRQs, VTOR optional. Machine files for nRF51 (micro:bit v1 is
+   an M0 -- fix its file to `cpu: cortex-m0`) and an M0 board (QEMU `microbit`).
+2. **v7E-M completion.** DSP extension, then the FPv4-SP/FPv5 VFP. Design the
+   VFP decoder, lifter and softfloat so the A-profile VFP/NEON work reuses them
+   (a shared `src/arch/arm/common` or similar).
+3. **ARMv8-M** baseline (M23) and mainline (M33/M55 minus MVE). New encodings
+   (MOVW/MOVT/CBZ/SDIV on baseline, LDA/STL acquire-release, TT), MSPLIM/PSPLIM
+   stack limits, and the Security Extension (TrustZone-M): secure/non-secure
+   banking, SAU/IDAU, SG/BXNS/BLXNS, secure exception stacking. Oracles: QEMU
+   `mps2-an505`/`an521`, `mps3-an547` for M55.
+4. **A-profile 32-bit.** A32 + T32 on one shared decoder, reusing the M-profile
+   T32 where encodings match.
+   - (a) ARMv4T/v5TE (ARM7TDMI, ARM926EJ-S): banked modes
+     (usr/fiq/irq/svc/abt/und/sys), CPSR/SPSR, exception vectors at
+     0/0xffff0000, and each version's ARM/Thumb interworking rules. Oracle:
+     QEMU `versatilepb`.
+   - (b) ARMv7-A: CP15 system registers, short-descriptor (and LPAE) MMU with a
+     TLB, caches as no-ops, domains, ASIDs; GICv2 and the generic timer as core
+     devices (like the NVIC, not plugins); VFPv3/NEON (reusing item 2); Security
+     Extensions/TrustZone as a stretch; big-endian (BE8) data. Acceptance: boot
+     the OpenWrt armsr ARMv7 zImage and vexpress-a9/virt Linux to a shell vs
+     QEMU. This needs an MMU-aware fetch/load path -- key the TB cache on
+     physical and virtual addresses correctly, designed once so AArch64 reuses
+     it.
+5. **AArch64** (ARMv8-A). A64 decoder and lifter (the IR is already 64-bit),
+   EL0-EL3 with PSTATE/SPSR/ELR, VMSAv8-64 translation (4K/16K/64K granules),
+   GICv3, generic timer, PSCI via HVC/SMC, AdvSIMD/FP. Acceptance: boot an
+   AArch64 Linux on `virt` to a shell vs QEMU.
+
+### M13 — MIPS and RISC-V
+
+MIPS32 (big- and little-endian), then RISC-V32. Only after every ARM profile
+above. Each is a new directory under `src/arch/`; an engine change needed by one
+is a frontend-interface design bug, fixed there first.
+
+### M14 — x86 frontend and IR optimisation
 
 The old M7 and M8: an x86 decoder and lifter, differentially tested against
 capstone, so that a KVM snapshot can be handed to the interpreter; and constant
