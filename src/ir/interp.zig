@@ -43,6 +43,9 @@ pub const MemError = error{
     /// architectural detail (FSR/ESR, FAR) is left with the MMU for the
     /// architecture's fault handler; see `space.Mmu`.
     Translation,
+    /// A peripheral script failed during the access; the run stops with the
+    /// error recorded by the device layer (`device.Failure`).
+    PluginError,
 };
 
 pub const AccessKind = enum {

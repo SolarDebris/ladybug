@@ -80,6 +80,12 @@ pub const MemFault = struct {
     err: AccessError,
 };
 
+/// Something outside the CPU that can stop a run: a peripheral script error.
+pub const Health = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) ?[]const u8,
+};
+
 pub const Stop = union(enum) {
     /// The instruction budget ran out.
     max_insns,
@@ -120,13 +126,17 @@ pub const Stop = union(enum) {
     input_exhausted,
     /// The guest reset itself too many times: a boot loop.
     reset_loop: u64,
+    /// A peripheral script raised an error: `<plugin>: <message>`. Not the
+    /// guest's doing; the CLI treats it as a setup error (exit 3). The text
+    /// lives in the system that reported it.
+    plugin_error: []const u8,
 
     /// Did the guest stop in a way that points at a bug, in it or in
     /// ladybug, rather than finishing or being stopped on purpose?
     pub fn isFault(self: Stop) bool {
         return switch (self) {
             .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .lifter_error => true,
-            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested, .reset_loop => false,
+            .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested, .reset_loop, .plugin_error => false,
             .fault_loop => true,
         };
     }
@@ -151,6 +161,7 @@ pub const Stop = union(enum) {
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
             .input_exhausted => try w.writeAll("input-exhausted"),
             .reset_loop => |pc| try w.print("reset-loop at pc=0x{x:0>8}", .{pc}),
+            .plugin_error => |m| try w.print("plugin-error {s}", .{m}),
         }
     }
 };
@@ -164,6 +175,7 @@ fn faultName(e: AccessError) []const u8 {
         error.Unaligned => "unaligned",
         error.BusError => "bus error",
         error.Translation => "translation fault",
+        error.PluginError => "plugin error",
     };
 }
 
@@ -225,6 +237,9 @@ pub fn Engine(comptime Arch: type) type {
         trace_out: ?*std.Io.Writer = null,
         /// Plugin timers, if any.
         timer: ?TimerSource = null,
+        /// Polled every block: a peripheral script error that must stop the
+        /// run (its message), or null.
+        health: ?Health = null,
         /// The machine's virtual clock: instructions retired plus time spent
         /// asleep. What plugins read through `icount`, and it only moves
         /// forward -- so a timer that fires during WFI reschedules from the
@@ -357,6 +372,7 @@ pub fn Engine(comptime Arch: type) type {
                 // deadlines -- is measured against it.
                 self.clock = self.env.retired + self.sleep_offset;
                 if (self.timer) |t| t.service(t.ctx, self.clock);
+                if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
                 if (self.arch.beforeBlock(self.space, self.clock)) |stop| {
                     if (stop == .reset_request) {
                         if (self.on_reset) |h| {
@@ -441,6 +457,11 @@ pub fn Engine(comptime Arch: type) type {
                     },
                     .mem_fault => |f| {
                         if (f.err == error.InputExhausted) return .input_exhausted;
+                        if (f.err == error.PluginError) {
+                            self.arch.restoreState(f.at.pc, f.at.extra);
+                            if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
+                            return .{ .plugin_error = "a peripheral script failed" };
+                        }
                         // Put the CPU at the faulting instruction, then let the
                         // architecture deliver the fault as an exception or
                         // stop the run.

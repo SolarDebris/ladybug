@@ -446,7 +446,7 @@ fn cmdEmu(
         try err.writeAll("stop: ");
         try stop.describe(err);
         try err.writeByte('\n');
-        return if (stop.isFault()) EXIT_GUEST_FAULT else 0;
+        return exitFor(stop);
     }
     if (opts.start) |st| {
         s.reachStart(switch (st) {
@@ -505,6 +505,13 @@ fn cmdEmu(
     try stop.describe(err);
     try err.writeByte('\n');
     if (opts.triage and stop.isFault()) try printTriage(err, &tracker, stop);
+    return exitFor(stop);
+}
+
+/// A `ladybug emu` stop as an exit status: a guest fault is 1, a peripheral
+/// script error is ladybug's setup failing (3), anything else 0.
+fn exitFor(stop: ladybug.session.Stop) u8 {
+    if (stop == .plugin_error) return EXIT_SETUP;
     return if (stop.isFault()) EXIT_GUEST_FAULT else 0;
 }
 

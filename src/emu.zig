@@ -10,6 +10,8 @@ pub const space = @import("emu/space.zig");
 pub const coverage = @import("emu/coverage.zig");
 pub const engine = @import("emu/engine.zig");
 pub const plugin = @import("emu/plugin.zig");
+pub const device = @import("emu/device.zig");
+pub const lua_plugin = @import("emu/lua_plugin.zig");
 pub const machine_file = @import("emu/machine_file.zig");
 pub const system = @import("emu/system.zig");
 pub const inject = @import("emu/inject.zig");
@@ -30,6 +32,8 @@ test {
     _ = coverage;
     _ = engine;
     _ = plugin;
+    _ = device;
+    _ = lua_plugin;
     _ = machine_file;
     _ = system;
     _ = fuzz;

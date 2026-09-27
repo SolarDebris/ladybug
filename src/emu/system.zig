@@ -14,9 +14,12 @@ const machine_file = @import("machine_file.zig");
 const engine_mod = @import("engine.zig");
 const plugin_mod = @import("plugin.zig");
 const native_mmio = @import("native_mmio.zig");
+const lua_plugin = @import("lua_plugin.zig");
+const Script = lua_plugin.Script;
 const Plugin = plugin_mod.Plugin;
-const Instance = plugin_mod.Instance;
-const IrqSink = plugin_mod.IrqSink;
+const device = @import("device.zig");
+const Instance = device.Instance;
+const IrqSink = device.IrqSink;
 
 pub const Options = struct {
     /// Plugins to load before looking at the machine file, in addition to
@@ -31,6 +34,8 @@ pub const Options = struct {
     console: ?*std.Io.Writer = null,
     /// Diagnostics: plugin log lines, unmapped-access lines.
     log_out: ?*std.Io.Writer = null,
+    /// For reading Lua plugin scripts. Without it only native plugins load.
+    io: ?std.Io = null,
 };
 
 pub const Error = error{
@@ -55,6 +60,8 @@ pub const Diagnostic = struct {
     subject: [256]u8 = undefined,
     subject_len: usize = 0,
     plugin: plugin_mod.Diagnostic = .{},
+    /// A Lua plugin's load or create error.
+    lua: lua_plugin.Diagnostic = .{},
 
     pub fn subjectText(self: *const Diagnostic) []const u8 {
         return self.subject[0..self.subject_len];
@@ -95,6 +102,8 @@ pub const System = struct {
     gpa: Allocator,
     space: AddressSpace,
     plugins: std.ArrayList(Plugin) = .empty,
+    /// Lua plugin scripts, one lua_State each.
+    scripts: std.ArrayList(*Script) = .empty,
     peripherals: std.ArrayList(Peripheral) = .empty,
     /// Built-in MMIO models (`"plugin": "builtin"`), owned here.
     natives: std.ArrayList(*native_mmio.NativeMmio) = .empty,
@@ -106,6 +115,8 @@ pub const System = struct {
     /// (source, irq) pairs currently driven high, for the wired-OR.
     irq_high: std.ArrayList(IrqHigh) = .empty,
     clock: Clock = .{},
+    /// The first script error in any peripheral: it stops the run.
+    failure: device.Failure = .{},
     /// Owned copies of plugin paths, since `Plugin.path` borrows.
     paths: std.ArrayList([:0]u8) = .empty,
 
@@ -140,7 +151,11 @@ pub const System = struct {
             self.space.addBitband("periph-bitband", 0x4200_0000, 0x0200_0000, 0x4000_0000) catch {};
         }
 
-        for (opts.plugin_paths) |p| _ = try self.loadPlugin(p, diag);
+        for (opts.plugin_paths) |p| {
+            if (std.mem.endsWith(u8, p, ".lua")) {
+                _ = try self.loadScript(p, opts, diag);
+            } else _ = try self.loadPlugin(p, diag);
+        }
 
         for (desc.peripherals) |p| {
             diag.set(p.name);
@@ -156,19 +171,7 @@ pub const System = struct {
                 self.space.addMmio(p.name, p.base, p.size, nat.device()) catch |e| return mapError(e);
                 continue;
             }
-            const plug = try self.resolvePlugin(p.plugin, opts, diag);
-            const model = plug.findPeripheral(p.model) orelse {
-                var w = std.Io.Writer.fixed(&diag.subject);
-                w.print("'{s}' in plugin '{s}' (has:", .{ p.model, plug.name() }) catch {};
-                for (0..plug.peripheralCount()) |k| {
-                    w.print(" {s}", .{std.mem.span(plug.peripheral(k).name.?)}) catch {};
-                }
-                w.writeByte(')') catch {};
-                diag.subject_len = w.buffered().len;
-                return Error.ModelNotFound;
-            };
-            try self.peripherals.ensureUnusedCapacity(gpa, 1);
-            const inst = try Instance.create(gpa, model, .{
+            const host = device.Host{
                 .console = opts.console,
                 .log_out = opts.log_out,
                 .irq = &self.irq,
@@ -180,7 +183,36 @@ pub const System = struct {
                 .instance_name = p.name,
                 .base = p.base,
                 .size = p.size,
-            }, p.args_json);
+                .failure = &self.failure,
+            };
+            try self.peripherals.ensureUnusedCapacity(gpa, 1);
+            const inst = switch (try self.resolve(p.plugin, opts, diag)) {
+                .script => |sc| blk: {
+                    if (!sc.hasModel(p.model)) {
+                        var w = std.Io.Writer.fixed(&diag.subject);
+                        w.print("'{s}' in plugin '{s}' (has:", .{ p.model, sc.name }) catch {};
+                        sc.modelNames(&w);
+                        w.writeByte(')') catch {};
+                        diag.subject_len = w.buffered().len;
+                        return Error.ModelNotFound;
+                    }
+                    diag.set(p.name);
+                    break :blk try sc.createInstance(gpa, p.model, host, p.args_json, &diag.lua);
+                },
+                .native => |plug| blk: {
+                    const model = plug.findPeripheral(p.model) orelse {
+                        var w = std.Io.Writer.fixed(&diag.subject);
+                        w.print("'{s}' in plugin '{s}' (has:", .{ p.model, plug.name() }) catch {};
+                        for (0..plug.peripheralCount()) |k| {
+                            w.print(" {s}", .{std.mem.span(plug.peripheral(k).name.?)}) catch {};
+                        }
+                        w.writeByte(')') catch {};
+                        diag.subject_len = w.buffered().len;
+                        return Error.ModelNotFound;
+                    };
+                    break :blk try plugin_mod.createInstance(gpa, model, host, p.args_json);
+                },
+            };
             errdefer inst.destroy(gpa);
             diag.set(p.name);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
@@ -208,6 +240,8 @@ pub const System = struct {
         self.peripherals.deinit(gpa);
         for (self.natives.items) |n| n.destroy();
         self.natives.deinit(gpa);
+        for (self.scripts.items) |sc| sc.destroy();
+        self.scripts.deinit(gpa);
         self.irq_high.deinit(gpa);
         // After the instances: a plugin's code must outlive its objects.
         for (self.plugins.items) |*p| p.unload();
@@ -267,14 +301,14 @@ pub const System = struct {
     }
 
     /// Put every peripheral back in its power-on state.
-    pub fn reset(self: *System, kind: plugin_mod.ResetKind) void {
+    pub fn reset(self: *System, kind: device.ResetKind) void {
         for (self.peripherals.items) |p| p.instance.reset(kind);
     }
 
     /// Every peripheral's state, for a snapshot: one entry per peripheral,
     /// null where the plugin cannot save (it is reset on restore instead).
     /// Each peripheral's pending timer deadline is captured too.
-    pub fn saveDevices(self: *System, gpa: Allocator) Allocator.Error!DeviceState {
+    pub fn saveDevices(self: *System, gpa: Allocator) device.SaveError!DeviceState {
         const n = self.peripherals.items.len;
         const blobs = try gpa.alloc(?[]u8, n);
         var done: usize = 0;
@@ -282,7 +316,7 @@ pub const System = struct {
             for (blobs[0..done]) |b| if (b) |x| gpa.free(x);
             gpa.free(blobs);
         }
-        const deadlines = try gpa.alloc(plugin_mod.Timers, n);
+        const deadlines = try gpa.alloc(device.Timers, n);
         errdefer gpa.free(deadlines);
         for (self.peripherals.items, 0..) |p, i| {
             blobs[i] = try p.instance.save(gpa);
@@ -305,7 +339,7 @@ pub const System = struct {
         return .{ .gpa = gpa, .blobs = blobs, .deadlines = deadlines, .natives = nat, .irq_high = irqs };
     }
 
-    pub fn restoreDevices(self: *System, state: *const DeviceState) Instance.RestoreError!void {
+    pub fn restoreDevices(self: *System, state: *const DeviceState) device.RestoreError!void {
         for (self.peripherals.items, state.blobs, state.deadlines) |p, b, d| {
             try p.instance.restore(b);
             p.instance.timers = d;
@@ -350,6 +384,17 @@ pub const System = struct {
         return true;
     }
 
+    /// The engine's health check for this system: a script error stops the
+    /// run.
+    pub fn health(self: *System) engine_mod.Health {
+        return .{ .ctx = self, .func = healthCheck };
+    }
+
+    fn healthCheck(ctx: *anyopaque) ?[]const u8 {
+        const self: *System = @ptrCast(@alignCast(ctx));
+        return self.failure.message();
+    }
+
     /// The engine's timer source for this system.
     pub fn timerSource(self: *System) engine_mod.TimerSource {
         return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext };
@@ -384,7 +429,59 @@ pub const System = struct {
         return &self.plugins.items[self.plugins.items.len - 1];
     }
 
-    /// A plugin by name among those loaded, else by path, else by searching.
+    fn loadScript(self: *System, path: []const u8, opts: Options, diag: *Diagnostic) Error!*Script {
+        diag.set(path);
+        const io = opts.io orelse {
+            diag.lua.set("Lua plugins need file access (no io given)", .{});
+            return Error.PluginLoadFailed;
+        };
+        try self.scripts.ensureUnusedCapacity(self.gpa, 1);
+        const sc = Script.load(self.gpa, io, path, opts.log_out, &diag.lua) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return Error.PluginNotFound,
+            error.ScriptFailed => return Error.PluginLoadFailed,
+        };
+        self.scripts.appendAssumeCapacity(sc);
+        return sc;
+    }
+
+    const Provider = union(enum) { native: Plugin, script: *Script };
+
+    /// A plugin by name among those loaded, else by path, else by searching:
+    /// a native shared object or a Lua script.
+    fn resolve(self: *System, ref: []const u8, opts: Options, diag: *Diagnostic) Error!Provider {
+        for (self.scripts.items) |sc| {
+            if (std.mem.eql(u8, sc.name, ref) or std.mem.eql(u8, std.fs.path.basename(sc.path), ref)) return .{ .script = sc };
+        }
+        if (std.mem.endsWith(u8, ref, ".lua")) {
+            // Relative to the machine file, then in each search directory.
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const first = if (std.fs.path.isAbsolute(ref)) ref else std.fmt.bufPrint(&buf, "{s}/{s}", .{ opts.machine_dir, ref }) catch return Error.PluginNotFound;
+            if (self.loadScript(first, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
+            if (!std.fs.path.isAbsolute(ref)) for (opts.search_dirs) |dir| {
+                const cand = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, ref }) catch continue;
+                if (self.loadScript(cand, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
+            };
+            diag.set(ref);
+            return Error.PluginNotFound;
+        }
+        if (self.resolvePlugin(ref, opts, diag)) |p| return .{ .native = p } else |e| {
+            if (e != Error.PluginNotFound) return e;
+        }
+        // A bare name: `<name>.lua` in the search directories.
+        if (std.mem.indexOfScalar(u8, ref, '/') == null) {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            for (opts.search_dirs) |dir| {
+                const cand = std.fmt.bufPrint(&buf, "{s}/{s}.lua", .{ dir, ref }) catch continue;
+                if (self.loadScript(cand, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
+            }
+        }
+        diag.set(ref);
+        return Error.PluginNotFound;
+    }
+
+    /// A native plugin by name among those loaded, else by path, else by
+    /// searching.
     fn resolvePlugin(self: *System, ref: []const u8, opts: Options, diag: *Diagnostic) Error!Plugin {
         for (self.plugins.items) |p| {
             if (std.mem.eql(u8, p.name(), ref)) return p;
@@ -424,7 +521,7 @@ pub const System = struct {
 pub const DeviceState = struct {
     gpa: Allocator,
     blobs: []?[]u8,
-    deadlines: []plugin_mod.Timers,
+    deadlines: []device.Timers,
     natives: [][]u8,
     irq_high: []IrqHigh,
 

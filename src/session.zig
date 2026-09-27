@@ -148,6 +148,7 @@ pub const Session = struct {
             .machine_dir = machine_dir,
             .console = opts.console,
             .log_out = opts.log_out,
+            .io = io,
         }, &sdiag) catch |e| {
             const subject = sdiag.subjectText();
             switch (e) {
@@ -155,10 +156,16 @@ pub const Session = struct {
                     (sdiag.plugin.plugin_abi < emu.plugin.ABI_MIN_COMPAT or sdiag.plugin.plugin_abi > emu.plugin.ABI_VERSION))
                 {
                     diag.set("plugin {s}: built for plugin ABI {d}, ladybug accepts {d} to {d}", .{ subject, sdiag.plugin.plugin_abi, emu.plugin.ABI_MIN_COMPAT, emu.plugin.ABI_VERSION });
+                } else if (sdiag.lua.len != 0) {
+                    diag.set("plugin {s}: {s}", .{ subject, sdiag.lua.text() });
                 } else {
                     diag.set("plugin {s}: {s}", .{ subject, sdiag.plugin.text() });
                 },
-                error.PluginNotFound => diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so in {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, lib_dir }),
+                error.CreateRefused => if (sdiag.lua.len != 0)
+                    diag.set("peripheral {s}: {s}", .{ subject, sdiag.lua.text() })
+                else
+                    diag.set("peripheral {s}: the plugin's create refused it", .{subject}),
+                error.PluginNotFound => diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so or {s}.lua in {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, subject, lib_dir }),
                 error.ModelNotFound => diag.set("no peripheral model {s}", .{subject}),
                 error.BadBuiltin => diag.set("built-in model '{s}' is misconfigured", .{subject}),
                 error.FlashControllerNotFound => diag.set("a rom region's \"writes\" names '{s}', which is not a plugin peripheral with a rom_write callback", .{subject}),
@@ -238,6 +245,7 @@ pub const Session = struct {
 
         self.engine = Engine.init(gpa, self.cpu, &self.sys.space);
         self.engine.timer = self.sys.timerSource();
+        self.engine.health = self.sys.health();
         self.sys.setClock(&self.engine.clock);
 
         self.engine.on_block = .{ .ctx = self.sys, .func = onBlock };

@@ -23,6 +23,9 @@ pub fn build(b: *std.Build) void {
     build_options.addOptionPath("v2_plugin", v2_plugin.getEmittedBin());
     build_options.addOptionPath("v3_plugin", v3_plugin.getEmittedBin());
     build_options.addOptionPath("abi4_plugin", abi4_plugin.getEmittedBin());
+    build_options.addOptionPath("lua_uart", b.path("plugins/uart.lua"));
+    build_options.addOptionPath("lua_timer", b.path("plugins/timer.lua"));
+    build_options.addOptionPath("lua_testdir", b.path("tests/plugins/lua"));
 
     // The example Cortex-M firmware, built here with Zig's own clang so
     // `zig build test` needs no external toolchain and never skips the
@@ -46,6 +49,17 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.addImport("build_options", build_options_mod);
+    // Lua, vendored (deps/lua, see deps/lua/VERSION), for peripheral plugins
+    // written as scripts. Static, so the binary needs no system Lua.
+    const lua = addLua(b, target);
+    mod.linkLibrary(lua);
+    mod.addIncludePath(b.path("deps/lua/src"));
+
+    // The Lua example plugins, installed next to the native ones so a machine
+    // file's "plugin": "uart.lua" finds them in the search directories.
+    for ([_][]const u8{ "uart.lua", "timer.lua" }) |f| {
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path(b.fmt("plugins/{s}", .{f})), .lib, f).step);
+    }
 
     const exe = b.addExecutable(.{
         .name = "ladybug",
@@ -139,6 +153,26 @@ pub fn build(b: *std.Build) void {
 fn kernelHeadersPresent(b: *std.Build) bool {
     std.Io.Dir.accessAbsolute(b.graph.io, "/usr/include/linux/kvm.h", .{}) catch return false;
     return true;
+}
+
+/// Lua 5.4 as a static library. Always optimised: it is the plugin
+/// interpreter, not code under test, and a Debug build of it would make every
+/// scripted MMIO access several times slower.
+fn addLua(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const m = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    const sources = [_][]const u8{
+        "lapi.c",    "lcode.c",   "lctype.c",   "ldebug.c",   "ldo.c",      "ldump.c",
+        "lfunc.c",   "lgc.c",     "llex.c",     "lmem.c",     "lobject.c",  "lopcodes.c",
+        "lparser.c", "lstate.c",  "lstring.c",  "ltable.c",   "ltm.c",      "lundump.c",
+        "lvm.c",     "lzio.c",    "lauxlib.c",  "lbaselib.c", "lcorolib.c", "lmathlib.c",
+        "lstrlib.c", "ltablib.c", "lutf8lib.c",
+    };
+    m.addCSourceFiles(.{ .root = b.path("deps/lua/src"), .files = &sources, .flags = &.{ "-std=gnu99", "-DLUA_USE_POSIX", "-Dluai_makeseed(L)=0" } });
+    return b.addLibrary(.{ .name = "lua", .linkage = .static, .root_module = m });
 }
 
 /// A peripheral plugin: one C file, built as a shared object against

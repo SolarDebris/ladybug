@@ -10,7 +10,7 @@
   "flash": "flash",
   "vector_table": "0x00000000",
   "peripherals": [
-    { "name": "uart0", "plugin": "uart", "model": "pl011", "base": "0x4000c000", "size": "0x1000", "irq": 5 }
+    { "name": "uart0", "plugin": "uart.lua", "model": "pl011", "base": "0x4000c000", "size": "0x1000", "irq": 5 }
   ],
   "nvic_irqs": 64,
   "nvic_prio_bits": 8,

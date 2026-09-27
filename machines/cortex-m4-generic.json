@@ -22,7 +22,7 @@
   "peripherals": [
     {
       "name": "uart0",
-      "plugin": "uart",
+      "plugin": "uart.lua",
       "model": "pl011",
       "base": "0x4000c000",
       "size": "0x1000",

@@ -105,7 +105,9 @@ fn primed(
     });
     errdefer fz.destroy();
     fz.prime() catch |e| {
-        try err.print("ladybug: could not reach the fuzzing start point: {t}\n", .{e});
+        if (s.sys.failure.message()) |m| {
+            try err.print("ladybug: stop: plugin-error {s}\n", .{m});
+        } else try err.print("ladybug: could not reach the fuzzing start point: {t}\n", .{e});
         fz.destroy();
         s.destroy();
         return null;
@@ -208,7 +210,7 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     while (limit == 0 or i < limit) : (i += 1) {
         const seed = queue.items[rand.intRangeLessThan(usize, 0, queue.items.len)];
         const input = mutate(rand, seed, &buf);
-        const r = try fz.exec(input);
+        const r = fz.exec(input) catch |e| return execFailed(err, fz, e);
 
         // Save a crash or a queue input only when it reached new code, so
         // the output dirs hold distinct paths rather than thousands of
@@ -406,12 +408,21 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
     return 0;
 }
 
+/// An input could not be run: a peripheral script failed (a script bug,
+/// not a finding) or the machine could not be restored. Exit 3.
+fn execFailed(err: *Io.Writer, fz: *fuzz.Fuzzer, e: anyerror) !u8 {
+    if (fz.sys.failure.message()) |m| {
+        try err.print("stop: plugin-error {s}\n", .{m});
+    } else try err.print("ladybug: fuzz exec error: {t}\n", .{e});
+    return 3;
+}
+
 /// Not under afl-fuzz: run the one testcase file and print the outcome. Lets
 /// a user sanity-check `ladybug fuzz --afl ... input` by hand.
 fn runAflOnce(io: Io, opts: cli.FuzzOptions, fz: *fuzz.Fuzzer, err: *Io.Writer) !u8 {
     var input_buf: [MAX_INPUT]u8 = undefined;
     const input = readCase(io, opts.testcase, &input_buf);
-    const r = try fz.exec(input);
+    const r = fz.exec(input) catch |e| return execFailed(err, fz, e);
     try err.print("outcome: {s} (", .{@tagName(r.outcome)});
     try r.stop.describe(err);
     try err.print("), {d} insns, {d} new edges\n", .{ r.retired, r.new_edges });

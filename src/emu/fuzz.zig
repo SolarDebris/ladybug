@@ -110,6 +110,12 @@ pub const Error = error{
     /// A plugin refused to restore its state between inputs. A fuzzer cannot
     /// go on: the machine is no longer the one that was snapshotted.
     DeviceRestoreFailed,
+    /// A peripheral's state cannot be snapshotted (a script keeps a function
+    /// in `self` with no save/restore); the system's failure says which.
+    Unsavable,
+    /// A peripheral script raised an error; the system's failure says what.
+    /// A script bug, not a finding: the campaign stops.
+    PluginError,
 } || Engine.RunError || Allocator.Error;
 
 /// One captured machine state: memory, devices and the CPU core.
@@ -287,6 +293,7 @@ pub const Fuzzer = struct {
         self.cov.reset();
         const before = self.engine.retired();
         const stop = try self.engine.run(self.opts.max_insns);
+        if (stop == .plugin_error) return Error.PluginError;
         const retired = self.engine.retired() - before;
 
         const new_edges = if (self.skip_fold) 0 else self.foldCoverage();

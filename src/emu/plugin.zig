@@ -16,6 +16,7 @@ const Device = space_mod.Device;
 const InputStream = space_mod.InputStream;
 const AddressSpace = space_mod.AddressSpace;
 const AccessError = space_mod.AccessError;
+const device = @import("device.zig");
 
 pub const ABI_VERSION: u32 = 5;
 /// The oldest plugin ABI this host still accepts. Every version from here to
@@ -26,7 +27,7 @@ pub const ABI_VERSION: u32 = 5;
 pub const ABI_MIN_COMPAT: u32 = 1;
 pub const INIT_SYMBOL = "ladybug_plugin_init";
 /// How many independent keyed timers (`schedule_keyed`) one device may hold.
-pub const MAX_TIMER_KEYS = 16;
+pub const MAX_TIMER_KEYS = device.MAX_TIMER_KEYS;
 /// `Peripheral.flags`: deliver only aligned 4-byte accesses.
 pub const PERIPH_ALIGNED32: u32 = 1 << 0;
 
@@ -222,72 +223,33 @@ pub const Plugin = struct {
     }
 };
 
-/// Where a peripheral's interrupt lines go. Set by whoever owns the
-/// interrupt controller -- for Cortex-M, the NVIC.
-pub const IrqSink = struct {
-    ctx: ?*anyopaque = null,
-    /// `source` identifies the driving device, so several devices sharing one
-    /// machine interrupt are wired-OR rather than overwriting each other.
-    func: ?*const fn (ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void = null,
-};
+pub const IrqSink = device.IrqSink;
+pub const Host = device.Host;
+pub const Timers = device.Timers;
+pub const ResetKind = device.ResetKind;
+pub const Instance = device.Instance;
 
-/// What the host side of one device instance can reach.
-pub const Host = struct {
-    console: ?*std.Io.Writer = null,
-    log_out: ?*std.Io.Writer = null,
-    irq: *IrqSink,
-    input: *InputStream,
-    /// Machine interrupt numbers for the device's lines 0, 1, ... Borrowed;
-    /// must outlive the instance.
-    irq_lines: []const u32 = &.{},
-    /// Guest memory, for DMA. Null refuses every DMA request.
-    space: ?*AddressSpace = null,
-    /// Indirection to the machine's clock source (the engine's retired
-    /// counter), which is wired up after instances are created -- so a
-    /// pointer to the source pointer, read at call time. Null reads as 0.
-    clock: ?*const ?*const u64 = null,
-    /// Console receive stream (`--console-in`), for a UART whose rx is
-    /// "console". Non-terminating: EOF is "no data", not the end of the run.
-    console_in: ?*InputStream = null,
-    /// For log lines, so a user can tell two UARTs apart.
-    instance_name: []const u8 = "",
-    /// Where the instance is mapped, handed to the plugin (ABI 4).
-    base: u64 = 0,
-    size: u64 = 0,
-};
-
-/// `lb_peripheral.reset2`'s kind.
-pub const ResetKind = enum(u32) { cold = 0, warm = 1 };
-
-/// A device's pending timer deadlines: the single `schedule` one and the
-/// keyed ones. Part of the device's saved state, so a fuzzer's restore keeps
-/// pending timers.
-pub const Timers = struct {
-    plain: ?u64 = null,
-    keyed: [MAX_TIMER_KEYS]?u64 = @splat(null),
-
-    /// The soonest pending deadline, or null.
-    pub fn soonest(self: *const Timers) ?u64 {
-        var best = self.plain;
-        for (self.keyed) |k| {
-            const d = k orelse continue;
-            if (best == null or d < best.?) best = d;
-        }
-        return best;
-    }
-};
-
-/// One live peripheral: the plugin's object plus the host API it was given.
-///
-/// Heap-allocated by `create` and never moved, because the plugin keeps the
-/// `HostApi` pointer for as long as the device lives.
-pub const Instance = struct {
+/// Make an instance of a native (C ABI) peripheral model.
+pub fn createInstance(
     gpa: Allocator,
+    periph: *const Peripheral,
+    host: Host,
+    args_json: [:0]const u8,
+) Instance.CreateError!*Instance {
+    return Instance.create(gpa, host, NativeInit{ .periph = periph, .args_json = args_json }, NativeBackend.init);
+}
+
+const NativeInit = struct { periph: *const Peripheral, args_json: [:0]const u8 };
+
+/// The native backend: the plugin's object, the `HostApi` it was given, and
+/// the parsed args behind the `arg_*` helpers. Heap-allocated and never
+/// moved, because the plugin keeps the `HostApi` pointer for as long as the
+/// device lives.
+pub const NativeBackend = struct {
+    inst: *Instance,
     periph: *const Peripheral,
     dev: ?*anyopaque,
     api: HostApi,
-    host: Host,
-    timers: Timers = .{},
     /// The instance name, NUL-terminated for the C side.
     name_z: [:0]u8,
     /// The machine-file args, parsed once for the `arg_*` helpers. Null when
@@ -295,26 +257,32 @@ pub const Instance = struct {
     args_arena: std.heap.ArenaAllocator,
     args: ?std.json.ObjectMap = null,
 
-    pub const CreateError = error{
-        /// The plugin's `create` returned NULL.
-        CreateRefused,
-    } || Allocator.Error;
+    const vtable = device.Backend.VTable{
+        .read = read,
+        .write = write,
+        .reset = reset,
+        .tick = tick,
+        .rom_write = romWrite,
+        .save = save,
+        .restore = restore,
+        .destroy = destroy,
+    };
+    const vtable_no_rom = blk: {
+        var v = vtable;
+        v.rom_write = null;
+        break :blk v;
+    };
 
-    pub fn create(
-        gpa: Allocator,
-        periph: *const Peripheral,
-        host: Host,
-        args_json: [:0]const u8,
-    ) CreateError!*Instance {
-        const self = try gpa.create(Instance);
+    fn init(c: NativeInit, inst: *Instance) Instance.CreateError!device.Backend {
+        const gpa = inst.gpa;
+        const self = try gpa.create(NativeBackend);
         errdefer gpa.destroy(self);
-        const name_z = try gpa.dupeZ(u8, host.instance_name);
+        const name_z = try gpa.dupeZ(u8, inst.host.instance_name);
         errdefer gpa.free(name_z);
         self.* = .{
-            .gpa = gpa,
-            .periph = periph,
+            .inst = inst,
+            .periph = c.periph,
             .dev = null,
-            .host = host,
             .name_z = name_z,
             .args_arena = std.heap.ArenaAllocator.init(gpa),
             .api = .{
@@ -330,8 +298,8 @@ pub const Instance = struct {
                 .icount = icount,
                 .schedule = schedule,
                 .console_read = consoleRead,
-                .dev_base = host.base,
-                .dev_size = host.size,
+                .dev_base = inst.host.base,
+                .dev_size = inst.host.size,
                 .instance_name = name_z.ptr,
                 .arg_u64 = argU64,
                 .arg_str = argStr,
@@ -342,74 +310,84 @@ pub const Instance = struct {
         };
         errdefer self.args_arena.deinit();
         self.api.host = self;
-        const root = std.json.parseFromSliceLeaky(std.json.Value, self.args_arena.allocator(), args_json, .{}) catch null;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, self.args_arena.allocator(), c.args_json, .{}) catch null;
         if (root) |r| switch (r) {
             .object => |o| self.args = o,
             else => {},
         };
-        self.dev = periph.create.?(&self.api, args_json.ptr) orelse return CreateError.CreateRefused;
-        return self;
+        self.dev = c.periph.create.?(&self.api, c.args_json.ptr) orelse return Instance.CreateError.CreateRefused;
+        const has_rom = c.periph.has("rom_write") and c.periph.rom_write != null;
+        const flags = if (c.periph.has("flags") and c.periph.flags & PERIPH_ALIGNED32 != 0) device.ALIGNED32 else 0;
+        return .{ .ctx = self, .vtable = if (has_rom) &vtable else &vtable_no_rom, .flags = flags };
     }
 
-    pub fn destroy(self: *Instance, gpa: Allocator) void {
+    /// The native backend of an instance made by `createInstance`.
+    pub fn of(inst: *Instance) *NativeBackend {
+        return @ptrCast(@alignCast(inst.backend.ctx));
+    }
+
+    fn from(ctx: *anyopaque) *NativeBackend {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn destroy(ctx: *anyopaque) void {
+        const self = from(ctx);
+        const gpa = self.inst.gpa;
         if (self.periph.destroy) |d| d(self.dev);
         self.args_arena.deinit();
         gpa.free(self.name_z);
         gpa.destroy(self);
     }
 
-    /// A power-on reset, or a warm one (SYSRESETREQ) that keeps the device's
-    /// non-volatile state. Plugins without `reset2` get plain `reset` for
-    /// both, as before ABI 5.
-    pub fn reset(self: *Instance, kind: ResetKind) void {
-        self.timers = .{};
+    fn reset(ctx: *anyopaque, kind: ResetKind) void {
+        const self = from(ctx);
         if (self.periph.has("reset2")) {
             if (self.periph.reset2) |r| return r(self.dev, @intFromEnum(kind));
         }
         if (self.periph.reset) |r| r(self.dev);
     }
 
-    fn flags(self: *const Instance) u32 {
-        return if (self.periph.has("flags")) self.periph.flags else 0;
-    }
-
-    // -- timers ---------------------------------------------------------------
-
-    /// The soonest pending deadline across this device's timers.
-    pub fn nextDeadline(self: *const Instance) ?u64 {
-        return self.timers.soonest();
-    }
-
-    /// Deliver every timer due at `now`, clearing each before its callback so
-    /// the plugin can schedule the next one from inside it.
-    pub fn service(self: *Instance, now: u64) void {
-        if (self.timers.plain) |d| {
-            if (d <= now) self.tick(now);
-        }
-        for (0..MAX_TIMER_KEYS) |k| {
-            const d = self.timers.keyed[k] orelse continue;
-            if (d > now) continue;
-            self.timers.keyed[k] = null;
+    fn tick(ctx: *anyopaque, key: ?u32, now: u64) void {
+        const self = from(ctx);
+        if (key) |k| {
             if (self.periph.has("tick_keyed")) {
-                if (self.periph.tick_keyed) |f| f(self.dev, @intCast(k), now);
+                if (self.periph.tick_keyed) |f| f(self.dev, k, now);
             }
-        }
-    }
-
-    /// Deliver the plain scheduled callback, clearing the pending deadline
-    /// first so the plugin can set a new one from inside `tick`.
-    pub fn tick(self: *Instance, now: u64) void {
-        self.timers.plain = null;
-        if (self.periph.has("tick")) {
+        } else if (self.periph.has("tick")) {
             if (self.periph.tick) |f| f(self.dev, now);
         }
     }
 
-    // -- snapshots ------------------------------------------------------------
+    fn read(ctx: *anyopaque, offset: u64, size: u8) AccessError!u64 {
+        const self = from(ctx);
+        if (self.periph.has("read2")) {
+            if (self.periph.read2) |f| {
+                var v: u64 = 0;
+                if (f(self.dev, offset, size, &v) != 0) return error.BusError;
+                return v;
+            }
+        }
+        return self.periph.read.?(self.dev, offset, size);
+    }
 
-    /// The device's state, for a snapshot. Null if the plugin cannot save
-    /// it, in which case restoring means resetting. Caller owns the bytes.
-    pub fn save(self: *Instance, gpa: Allocator) Allocator.Error!?[]u8 {
+    fn write(ctx: *anyopaque, offset: u64, size: u8, value: u64) AccessError!void {
+        const self = from(ctx);
+        if (self.periph.has("write2")) {
+            if (self.periph.write2) |f| {
+                if (f(self.dev, offset, size, value) != 0) return error.BusError;
+                return;
+            }
+        }
+        self.periph.write.?(self.dev, offset, size, value);
+    }
+
+    fn romWrite(ctx: *anyopaque, addr: u64, size: u8, value: u64) AccessError!void {
+        const self = from(ctx);
+        if (self.periph.rom_write.?(self.dev, addr, size, value) != 0) return error.BusError;
+    }
+
+    fn save(ctx: *anyopaque, gpa: Allocator) device.SaveError!?[]u8 {
+        const self = from(ctx);
         if (!self.periph.has("save")) return null;
         const f = self.periph.save orelse return null;
         const need = f(self.dev, null, 0);
@@ -421,186 +399,51 @@ pub const Instance = struct {
         return buf[0..@min(got, buf.len)];
     }
 
-    pub const RestoreError = error{
-        /// The plugin did not recognise its own saved state.
-        RestoreRefused,
-    };
-
-    /// Put a saved state back; null (nothing saved) means reset.
-    pub fn restore(self: *Instance, blob: ?[]const u8) RestoreError!void {
-        const b = blob orelse return self.reset(.cold);
-        const f = (if (self.periph.has("restore")) self.periph.restore else null) orelse return self.reset(.cold);
-        if (f(self.dev, b.ptr, b.len) != 0) return RestoreError.RestoreRefused;
+    fn restore(ctx: *anyopaque, blob: []const u8) device.RestoreError!void {
+        const self = from(ctx);
+        const f = (if (self.periph.has("restore")) self.periph.restore else null) orelse return self.inst.reset(.cold);
+        if (f(self.dev, blob.ptr, blob.len) != 0) return device.RestoreError.RestoreRefused;
     }
 
-    // -- accesses -------------------------------------------------------------
+    // -- the C host API ---------------------------------------------------------
 
-    /// The address space's view of this device.
-    pub fn device(self: *Instance) Device {
-        return .{
-            .ctx = self,
-            .read = devRead,
-            .write = devWrite,
-            .read_checked = devReadChecked,
-            .write_checked = devWriteChecked,
-        };
+    fn host(h: ?*anyopaque) *NativeBackend {
+        return @ptrCast(@alignCast(h.?));
     }
 
-    /// Where guest stores to a ROM region go when this device is its flash
-    /// controller. Null if the plugin has no `rom_write`.
-    pub fn romWriter(self: *Instance) ?space_mod.RomWriter {
-        if (!self.periph.has("rom_write") or self.periph.rom_write == null) return null;
-        return .{ .ctx = self, .write = romWrite };
+    fn irqSet(h: ?*anyopaque, line: u32, level: c_int) callconv(.c) void {
+        host(h).inst.irq(line, level != 0);
     }
 
-    fn romWrite(ctx: *anyopaque, addr: u64, size: u8, value: u64) AccessError!void {
-        const self: *Instance = @ptrCast(@alignCast(ctx));
-        if (self.periph.rom_write.?(self.dev, addr, size, value) != 0) return error.BusError;
-    }
-
-    /// One raw access to the plugin, through read2/write2 when it has them.
-    fn rawRead(self: *Instance, offset: u64, size: u8) AccessError!u64 {
-        if (self.periph.has("read2")) {
-            if (self.periph.read2) |f| {
-                var v: u64 = 0;
-                if (f(self.dev, offset, size, &v) != 0) return error.BusError;
-                return v;
-            }
-        }
-        return self.periph.read.?(self.dev, offset, size);
-    }
-
-    fn rawWrite(self: *Instance, offset: u64, size: u8, value: u64) AccessError!void {
-        if (self.periph.has("write2")) {
-            if (self.periph.write2) |f| {
-                if (f(self.dev, offset, size, value) != 0) return error.BusError;
-                return;
-            }
-        }
-        self.periph.write.?(self.dev, offset, size, value);
-    }
-
-    fn devReadChecked(ctx: *anyopaque, offset: u64, size: u8) AccessError!u64 {
-        const self: *Instance = @ptrCast(@alignCast(ctx));
-        if (self.flags() & PERIPH_ALIGNED32 == 0) return self.rawRead(offset, size);
-        // Aligned delivery: read the word(s) covering the access and pick out
-        // its bytes, little-endian (values cross the ABI as logical values).
-        var v: u64 = 0;
-        var i: u8 = 0;
-        while (i < size) {
-            const at = offset + i;
-            const word_off = at & ~@as(u64, 3);
-            const word = try self.rawRead(word_off, 4);
-            const first: u8 = @intCast(at - word_off);
-            const n: u8 = @min(4 - first, size - i);
-            const bits: u6 = @intCast(first * 8);
-            const mask: u64 = (@as(u64, 1) << @intCast(n * 8)) - 1;
-            v |= ((word >> bits) & mask) << @intCast(i * 8);
-            i += n;
-        }
-        return v;
-    }
-
-    fn devWriteChecked(ctx: *anyopaque, offset: u64, size: u8, value: u64) AccessError!void {
-        const self: *Instance = @ptrCast(@alignCast(ctx));
-        if (self.flags() & PERIPH_ALIGNED32 == 0) return self.rawWrite(offset, size, value);
-        var i: u8 = 0;
-        while (i < size) {
-            const at = offset + i;
-            const word_off = at & ~@as(u64, 3);
-            const first: u8 = @intCast(at - word_off);
-            const n: u8 = @min(4 - first, size - i);
-            const part = (value >> @intCast(i * 8)) & ((@as(u64, 1) << @intCast(n * 8)) - 1);
-            if (n == 4) {
-                try self.rawWrite(word_off, 4, part);
-            } else {
-                // A partial word: read-modify-write the containing register.
-                const bits: u6 = @intCast(first * 8);
-                const mask: u64 = ((@as(u64, 1) << @intCast(n * 8)) - 1) << bits;
-                const old = try self.rawRead(word_off, 4);
-                try self.rawWrite(word_off, 4, ((old & ~mask) | (part << bits)) & 0xffff_ffff);
-            }
-            i += n;
-        }
-    }
-
-    // The unchecked view, for callers that cannot take an error: a bus error
-    // reads as zero and drops the write.
-    fn devRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
-        return devReadChecked(ctx, offset, size) catch 0;
-    }
-
-    fn devWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
-        devWriteChecked(ctx, offset, size, value) catch {};
-    }
-
-    fn from(host: ?*anyopaque) *Instance {
-        return @ptrCast(@alignCast(host.?));
-    }
-
-    // -- host services ----------------------------------------------------------
-
-    fn irqSet(host: ?*anyopaque, line: u32, level: c_int) callconv(.c) void {
-        const self = from(host);
-        // The device's line numbering, mapped to the machine's through the
-        // machine file. An unmapped line is not wired to anything.
-        if (line >= self.host.irq_lines.len) return;
-        const sink = self.host.irq;
-        // The device instance is the source token; each line is a distinct
-        // source so a device driving two lines to one IRQ is handled too.
-        const source = @intFromPtr(self) ^ (@as(usize, line) << 48);
-        if (sink.func) |f| f(sink.ctx, source, self.host.irq_lines[line], level != 0);
-    }
-
-    fn memRead(host: ?*anyopaque, addr: u64, buf: ?*anyopaque, len: usize) callconv(.c) c_int {
-        const self = from(host);
-        const space = self.host.space orelse return 1;
+    fn memRead(h: ?*anyopaque, addr: u64, buf: ?*anyopaque, len: usize) callconv(.c) c_int {
         if (len == 0) return 0;
         const dst: [*]u8 = @ptrCast(buf orelse return 1);
-        space.readBytes(addr, dst[0..len]) catch return 1;
-        return 0;
+        return if (host(h).inst.memRead(addr, dst[0..len])) 0 else 1;
     }
 
-    fn memWrite(host: ?*anyopaque, addr: u64, buf: ?*const anyopaque, len: usize) callconv(.c) c_int {
-        const self = from(host);
-        const space = self.host.space orelse return 1;
+    fn memWrite(h: ?*anyopaque, addr: u64, buf: ?*const anyopaque, len: usize) callconv(.c) c_int {
         if (len == 0) return 0;
         const src: [*]const u8 = @ptrCast(buf orelse return 1);
-        space.writeBytes(addr, src[0..len]) catch return 1;
-        return 0;
+        return if (host(h).inst.memWrite(addr, src[0..len])) 0 else 1;
     }
 
-    fn memFill(host: ?*anyopaque, addr: u64, value: u8, len: usize) callconv(.c) c_int {
-        const self = from(host);
-        const space = self.host.space orelse return 1;
-        space.fillBytes(addr, value, len) catch return 1;
-        return 0;
+    fn memFill(h: ?*anyopaque, addr: u64, value: u8, len: usize) callconv(.c) c_int {
+        return if (host(h).inst.memFill(addr, value, len)) 0 else 1;
     }
 
-    fn icount(host: ?*anyopaque) callconv(.c) u64 {
-        const self = from(host);
-        const pp = self.host.clock orelse return 0;
-        const p = pp.* orelse return 0;
-        return p.*;
+    fn icount(h: ?*anyopaque) callconv(.c) u64 {
+        return host(h).inst.icount();
     }
 
-    fn schedule(host: ?*anyopaque, deadline: u64) callconv(.c) void {
-        const self = from(host);
-        self.timers.plain = if (deadline == 0) null else deadline;
+    fn schedule(h: ?*anyopaque, deadline: u64) callconv(.c) void {
+        host(h).inst.schedule(deadline);
     }
 
-    fn scheduleKeyed(host: ?*anyopaque, key: u32, deadline: u64) callconv(.c) void {
-        const self = from(host);
-        if (key >= MAX_TIMER_KEYS) {
-            if (self.host.log_out) |w| {
-                w.print("[{s}] schedule_keyed: key {d} out of range (max {d})\n", .{ self.host.instance_name, key, MAX_TIMER_KEYS - 1 }) catch {};
-            }
-            return;
-        }
-        self.timers.keyed[key] = if (deadline == 0) null else deadline;
+    fn scheduleKeyed(h: ?*anyopaque, key: u32, deadline: u64) callconv(.c) void {
+        host(h).inst.scheduleKeyed(key, deadline);
     }
 
-    fn argValue(self: *Instance, key: [*:0]const u8) ?std.json.Value {
+    fn argValue(self: *NativeBackend, key: [*:0]const u8) ?std.json.Value {
         const o = self.args orelse return null;
         return o.get(std.mem.span(key));
     }
@@ -614,13 +457,13 @@ pub const Instance = struct {
         };
     }
 
-    fn argU64(host: ?*anyopaque, key: [*:0]const u8, dflt: u64) callconv(.c) u64 {
-        const v = from(host).argValue(key) orelse return dflt;
+    fn argU64(h: ?*anyopaque, key: [*:0]const u8, dflt: u64) callconv(.c) u64 {
+        const v = host(h).argValue(key) orelse return dflt;
         return jsonU64(v) orelse dflt;
     }
 
-    fn argStr(host: ?*anyopaque, key: [*:0]const u8, buf: ?[*]u8, cap: usize) callconv(.c) i64 {
-        const v = from(host).argValue(key) orelse return -1;
+    fn argStr(h: ?*anyopaque, key: [*:0]const u8, buf: ?[*]u8, cap: usize) callconv(.c) i64 {
+        const v = host(h).argValue(key) orelse return -1;
         const str = switch (v) {
             .string => |x| x,
             else => return -1,
@@ -635,8 +478,8 @@ pub const Instance = struct {
         return @intCast(str.len);
     }
 
-    fn argMap(host: ?*anyopaque, key: [*:0]const u8, f: ?ArgMapFn, ctx: ?*anyopaque) callconv(.c) c_int {
-        const v = from(host).argValue(key) orelse return 0;
+    fn argMap(h: ?*anyopaque, key: [*:0]const u8, f: ?ArgMapFn, ctx: ?*anyopaque) callconv(.c) c_int {
+        const v = host(h).argValue(key) orelse return 0;
         const func = f orelse return -1;
         var n: c_int = 0;
         switch (v) {
@@ -659,33 +502,21 @@ pub const Instance = struct {
         return n;
     }
 
-    fn consoleRead(host: ?*anyopaque, out: *u8) callconv(.c) c_int {
-        const self = from(host);
-        const stream = self.host.console_in orelse return 1;
-        out.* = stream.nextByteSoft() orelse return 1;
+    fn consoleRead(h: ?*anyopaque, out: *u8) callconv(.c) c_int {
+        out.* = host(h).inst.consoleRead() orelse return 1;
         return 0;
     }
 
-    fn consoleWrite(host: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
-        const self = from(host);
-        const w = self.host.console orelse return;
-        w.writeAll(data[0..len]) catch {};
-        // Guest output is the thing a user is watching for; do not let it sit
-        // in a buffer behind a long-running guest.
-        w.flush() catch {};
+    fn consoleWrite(h: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
+        host(h).inst.consoleWrite(data[0..len]);
     }
 
-    fn logLine(host: ?*anyopaque, message: [*:0]const u8) callconv(.c) void {
-        const self = from(host);
-        const w = self.host.log_out orelse return;
-        w.print("[{s}] {s}\n", .{ self.host.instance_name, std.mem.span(message) }) catch {};
-        w.flush() catch {};
+    fn logLine(h: ?*anyopaque, message: [*:0]const u8) callconv(.c) void {
+        host(h).inst.log("{s}", .{std.mem.span(message)});
     }
 
-    fn fuzzInput(host: ?*anyopaque, size: u32, out: *u64) callconv(.c) c_int {
-        const self = from(host);
-        if (size == 0 or size > 8) return 1;
-        out.* = self.host.input.take(@intCast(size)) catch return 1;
+    fn fuzzInput(h: ?*anyopaque, size: u32, out: *u64) callconv(.c) c_int {
+        out.* = host(h).inst.fuzzInput(size) orelse return 1;
         return 0;
     }
 };
@@ -745,7 +576,7 @@ test "a UART write reaches the plugin and comes out on the console" {
     var out = std.Io.Writer.fixed(&out_buf);
     var sink = IrqSink{};
     var input = InputStream{};
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{
+    const inst = try createInstance(testing.allocator, p.findPeripheral("pl011").?, .{
         .console = &out,
         .irq = &sink,
         .input = &input,
@@ -771,7 +602,7 @@ test "a UART told to receive from the fuzzer reads the input stream" {
     var sink = IrqSink{};
     var input = InputStream{};
     input.reset("AB");
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{
+    const inst = try createInstance(testing.allocator, p.findPeripheral("pl011").?, .{
         .irq = &sink,
         .input = &input,
     }, "{\"rx\": \"fuzz\"}");
@@ -791,7 +622,7 @@ test "a UART told to receive from the console reads --console-in" {
     var input = InputStream{};
     var console = InputStream{};
     console.reset("Hi");
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{
+    const inst = try createInstance(testing.allocator, p.findPeripheral("pl011").?, .{
         .irq = &sink,
         .input = &input,
         .console_in = &console,
@@ -825,7 +656,7 @@ test "a UART's state survives a save and restore" {
     defer p.unload();
     var sink = IrqSink{};
     var input = InputStream{};
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{ .irq = &sink, .input = &input }, "{}");
+    const inst = try createInstance(testing.allocator, p.findPeripheral("pl011").?, .{ .irq = &sink, .input = &input }, "{}");
     defer inst.destroy(testing.allocator);
     const dev = inst.device();
 
@@ -835,7 +666,7 @@ test "a UART's state survives a save and restore" {
     dev.write(dev.ctx, 0x24, 4, 0x9999);
     try inst.restore(saved);
     try testing.expectEqual(0x1234, dev.read(dev.ctx, 0x24, 4));
-    try testing.expectError(Instance.RestoreError.RestoreRefused, inst.restore("junk"));
+    try testing.expectError(device.RestoreError.RestoreRefused, inst.restore("junk"));
 }
 
 test "a device's interrupt lines are mapped to the machine's" {
@@ -854,18 +685,18 @@ test "a device's interrupt lines are mapped to the machine's" {
     };
     var sink = IrqSink{ .func = Seen.f };
     var input = InputStream{};
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{
+    const inst = try createInstance(testing.allocator, p.findPeripheral("pl011").?, .{
         .irq = &sink,
         .input = &input,
         .irq_lines = &.{33},
     }, "{}");
     defer inst.destroy(testing.allocator);
     // Line 0 is IRQ 33; line 1 is not wired and goes nowhere.
-    inst.api.irq_set(inst.api.host, 0, 1);
+    NativeBackend.of(inst).api.irq_set(NativeBackend.of(inst).api.host, 0, 1);
     try testing.expectEqual(33, Seen.irq);
     try testing.expect(Seen.level);
     Seen.irq = 0;
-    inst.api.irq_set(inst.api.host, 1, 1);
+    NativeBackend.of(inst).api.irq_set(NativeBackend.of(inst).api.host, 1, 1);
     try testing.expectEqual(0, Seen.irq);
 }
 
@@ -890,7 +721,7 @@ test "a v2 plugin behaves identically through the ABI 4 device path" {
     defer p.unload();
     var sink = IrqSink{};
     var input = InputStream{};
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("old").?, .{ .irq = &sink, .input = &input }, "{}");
+    const inst = try createInstance(testing.allocator, p.findPeripheral("old").?, .{ .irq = &sink, .input = &input }, "{}");
     defer inst.destroy(testing.allocator);
     var s = space_mod.AddressSpace.init(testing.allocator);
     defer s.deinit();
@@ -917,7 +748,7 @@ test "a v3 plugin loads on an ABI 4 host and its schedule/tick still work" {
     var input = InputStream{};
     var now: u64 = 10;
     const src: ?*const u64 = &now;
-    const inst = try Instance.create(testing.allocator, per, .{ .irq = &sink, .input = &input, .clock = &src }, "{}");
+    const inst = try createInstance(testing.allocator, per, .{ .irq = &sink, .input = &input, .clock = &src }, "{}");
     defer inst.destroy(testing.allocator);
     const dev = inst.device();
     dev.write(dev.ctx, 0, 4, 0xabcd);
@@ -942,7 +773,7 @@ test "ABI 4: base/size/name, arg helpers, aligned delivery, bus errors and keyed
     var input = InputStream{};
     var now: u64 = 0;
     const src: ?*const u64 = &now;
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("regs").?, .{
+    const inst = try createInstance(testing.allocator, p.findPeripheral("regs").?, .{
         .irq = &sink,
         .input = &input,
         .clock = &src,
@@ -963,7 +794,7 @@ test "ABI 4: base/size/name, arg helpers, aligned delivery, bus errors and keyed
     try testing.expectEqual(0x10, try s.load(0x4000_0028, 4, .little));
     try testing.expectEqual(4, try s.load(0x4000_002c, 4, .little)); // strlen("fast")
     try testing.expectEqual(7, try s.load(0x4000_0008, 4, .little));
-    try testing.expectEqualStrings("r0", std.mem.span(inst.api.instance_name));
+    try testing.expectEqualStrings("r0", std.mem.span(NativeBackend.of(inst).api.instance_name));
 
     // Aligned delivery: the plugin only ever sees aligned words (it returns a
     // bus error otherwise), yet byte/halfword/straddling guest accesses work.
@@ -994,10 +825,10 @@ test "ABI 4: base/size/name, arg helpers, aligned delivery, bus errors and keyed
     try testing.expectEqual(10, inst.nextDeadline().?);
     saved = .{};
     // An out-of-range key is ignored, not a crash.
-    inst.api.schedule_keyed(inst.api.host, MAX_TIMER_KEYS, 5);
+    NativeBackend.of(inst).api.schedule_keyed(NativeBackend.of(inst).api.host, MAX_TIMER_KEYS, 5);
     // Absent args read as absent.
-    try testing.expectEqual(42, inst.api.arg_u64(inst.api.host, "nonesuch", 42));
-    try testing.expectEqual(-1, inst.api.arg_str(inst.api.host, "nonesuch", null, 0));
+    try testing.expectEqual(42, NativeBackend.of(inst).api.arg_u64(NativeBackend.of(inst).api.host, "nonesuch", 42));
+    try testing.expectEqual(-1, NativeBackend.of(inst).api.arg_str(NativeBackend.of(inst).api.host, "nonesuch", null, 0));
 }
 
 test "ABI 5: reset2 separates a warm reset (non-volatile state kept) from a cold one" {
@@ -1008,7 +839,7 @@ test "ABI 5: reset2 separates a warm reset (non-volatile state kept) from a cold
     defer p.unload();
     var sink = IrqSink{};
     var input = InputStream{};
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("regs").?, .{ .irq = &sink, .input = &input }, "{}");
+    const inst = try createInstance(testing.allocator, p.findPeripheral("regs").?, .{ .irq = &sink, .input = &input }, "{}");
     defer inst.destroy(testing.allocator);
     const dev = inst.device();
     dev.write(dev.ctx, 0x0, 4, 0x11);
@@ -1027,7 +858,7 @@ test "a plugin without reset2 gets plain reset for both kinds" {
     defer p.unload();
     var sink = IrqSink{};
     var input = InputStream{};
-    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{ .irq = &sink, .input = &input }, "{}");
+    const inst = try createInstance(testing.allocator, p.findPeripheral("pl011").?, .{ .irq = &sink, .input = &input }, "{}");
     defer inst.destroy(testing.allocator);
     const dev = inst.device();
     dev.write(dev.ctx, 0x24, 4, 0x1234); // IBRD

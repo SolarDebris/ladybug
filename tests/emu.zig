@@ -24,7 +24,7 @@ fn runFirmware(machine: []const u8, firmware: []const u8, out: *std.Io.Writer, m
         std.debug.print("\n    SKIPPED: {s} not built (make -C examples/cortex-m). This test proves nothing here.\n", .{firmware});
         return error.SkipZigTest;
     };
-    const plugin_path: []const u8 = build_options.uart_plugin;
+    const plugin_path: []const u8 = build_options.lua_uart;
     var diag = ladybug.session.Diagnostic{};
     const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
         .machine_path = machine,
@@ -76,7 +76,7 @@ test "a session's optional state is zero-initialised (no garbage resets/injector
     const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
         .machine_path = "machines/cortex-m-generic.json",
         .image_path = build_options.hello_elf,
-        .plugins = &.{build_options.uart_plugin},
+        .plugins = &.{build_options.lua_uart},
     }, &diag) catch |e| {
         std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
         return e;
@@ -109,4 +109,25 @@ test "ARMv6-M: a Cortex-M0 takes every fault as HardFault and reports itself as 
     try testing.expectEqual(0x410c_c200, r[5]); // CPUID: Cortex-M0 r0p0
     try testing.expectEqual(0x208, r[6]); // CCR: STKALIGN | UNALIGN_TRP, read-only
     try testing.expectEqual(0, s.cpu.state.ipsr); // back in thread mode
+}
+
+test "a Lua plugin error stops the run with plugin-error and the message" {
+    var diag = ladybug.session.Diagnostic{};
+    var log_buf: [4096]u8 = undefined;
+    var log = std.Io.Writer.fixed(&log_buf);
+    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = build_options.lua_testdir ++ "/baduart-machine.json",
+        .image_path = build_options.hello_elf,
+        .log_out = &log,
+    }, &diag) catch |e| {
+        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expect(s.boot() == null);
+    const stop = try s.run(100_000);
+    try testing.expect(stop == .plugin_error);
+    try testing.expect(std.mem.indexOf(u8, stop.plugin_error, "baduart: pl011.write:") != null);
+    try testing.expect(std.mem.indexOf(u8, stop.plugin_error, "DR write rejected") != null);
+    try testing.expect(std.mem.indexOf(u8, log.buffered(), "stack traceback") != null);
 }
