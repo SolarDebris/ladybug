@@ -58,6 +58,30 @@ pub const Layout = struct {
     /// words at fp + 8n (low first).
     fp: ?u32 = null,
     fpscr: ?u32 = null,
+    /// ARMv8-M: the stack limit that applies right now (MSPLIM or PSPLIM of
+    /// the current Security state, for whichever stack r13 is). Lifted code
+    /// checks every limit-checked SP write against it and calls
+    /// `stack_limit` below it. Null: no stack limits.
+    splim: ?u32 = null,
+};
+
+/// The ARMv8-M Security Extension, as the lifter sees it: where an
+/// instruction fetch may happen. The block key's `MODE_NS` bit is the
+/// current Security state.
+pub const Security = struct {
+    ctx: *anyopaque,
+    /// The security attribution of the instruction at `addr`.
+    attr: *const fn (ctx: *anyopaque, addr: u32) Attr,
+
+    pub const Attr = enum {
+        secure,
+        /// Secure and Non-secure callable: a Non-secure caller may enter
+        /// only at an SG.
+        nsc,
+        non_secure,
+        /// Exempt from attribution (the system space): runs in either state.
+        exempt,
+    };
 };
 
 /// What `translate` needs from the profile.
@@ -66,7 +90,12 @@ pub const Target = struct {
     layout: Layout,
     /// The floating-point unit, or null for none.
     fpu: ?decode.vfp.Features = null,
+    /// The Security Extension, or null for none.
+    security: ?Security = null,
 };
+
+/// Set in the block key's mode word when the core is in Non-secure state.
+pub const MODE_NS: u64 = 1 << 9;
 
 /// Bits of the block key's mode word the lifter reads. Bits 7:0 are
 /// ITSTATE.
@@ -129,6 +158,21 @@ pub const HelperId = enum(u32) {
     vmrs,
     /// (reg, value): VMSR.
     vmsr,
+    /// (addr, op) -> response: TT, TTT, TTA, TTAT (`op` bit 0 T, bit 1 A).
+    tt,
+    /// (pc): SG entered from Non-secure state at a Non-secure-callable
+    /// address: the switch to Secure state. The lifter has pointed PC at
+    /// the next instruction.
+    sg,
+    /// (target, pc): BXNS.
+    bxns,
+    /// (target, pc, next): BLXNS.
+    blxns,
+    /// (pc): an SP write below the stack limit (ARMv8-M STKOF).
+    stack_limit,
+    /// (pc): an instruction fetch the current Security state may not make
+    /// (Non-secure code in Secure memory, or the reverse).
+    sec_fetch,
 };
 
 const G = struct {
@@ -170,12 +214,32 @@ pub fn advanceIt(it: u8) u8 {
 pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     const profile = target.profile;
     const fp_ready = mode & MODE_FP_READY != 0;
+    const ns = target.security != null and mode & MODE_NS != 0;
     const g = try globals(b, target.layout);
     var pc = start;
     var it: u8 = @truncate(mode & 0xff);
     var n: u32 = 0;
 
     while (n < max_insns) {
+        // The Security Extension: code runs only from memory of its own
+        // Security state. A block stops before an address that changes the
+        // attribution; one that starts at one is the fault, except that
+        // Non-secure code may enter Non-secure-callable memory at an SG.
+        var sg_gate = false;
+        if (target.security) |sec| {
+            const a = sec.attr(sec.ctx, pc);
+            const ok = switch (a) {
+                .exempt => true,
+                .non_secure => ns,
+                .secure, .nsc => !ns,
+            };
+            if (!ok) {
+                if (n > 0) break;
+                if (ns and a == .nsc) {
+                    sg_gate = true;
+                } else return secFetchBlock(b, target.layout, pc, @truncate(mode & 0xff));
+            }
+        }
         const hw1 = fetch16(space, pc) orelse {
             if (n == 0) return TranslateError.FetchFault;
             break;
@@ -191,6 +255,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         }
         const in_it = it & 0xf != 0;
         const insn = decode.decodeWith(profile, target.fpu, hw1, hw2, in_it);
+        if (sg_gate and insn.op != .sg) return secFetchBlock(b, target.layout, pc, @truncate(mode & 0xff));
         const next = pc +% len;
         const it_next: u8 = if (insn.op == .it and !in_it) @truncate((insn.imm << 4) | insn.imm2) else advanceIt(it);
 
@@ -198,7 +263,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready };
+        var l = L{ .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -244,6 +309,15 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
     b.pc_end = pc;
 }
 
+/// A block that is only the Security Extension's fetch fault at `pc`.
+fn secFetchBlock(b: *Block, layout: Layout, pc: u32, it: u8) TranslateError!void {
+    _ = layout;
+    try b.insnStart(pc, it);
+    try b.callHelper(@intFromEnum(HelperId.sec_fetch), .i32, null, &.{try b.constant(.i32, pc)}, .{});
+    try b.exitTb(0);
+    b.pc_end = pc +% 2;
+}
+
 const Flow = enum {
     /// Carry on with the next instruction in the block.
     next,
@@ -265,6 +339,11 @@ const L = struct {
     in_it: bool,
     layout: *const Layout,
     fp_ready: bool,
+    /// The Security Extension is implemented; the core is in Non-secure
+    /// state; and this instruction is at a Non-secure-callable entry.
+    sec_ext: bool = false,
+    ns: bool = false,
+    sg_gate: bool = false,
 
     fn c(self: *L, v: u32) !TempRef {
         return self.b.constant(.i32, v);
@@ -393,6 +472,28 @@ const L = struct {
         try self.b.mov(.i32, self.g.r[r], v);
     }
 
+    /// ARMv8-M stack limit check: `v` is about to become SP (or is the lowest
+    /// address a stack access with SP writeback touches). Below the current
+    /// limit, `stack_limit` takes the fault and nothing of the instruction
+    /// happens. Returns `v` as a local, since the check branches.
+    fn spLimit(self: *L, v: TempRef) !TempRef {
+        const off = self.layout.splim orelse return v;
+        const keep = try self.local();
+        try self.b.mov(.i32, keep, v);
+        const lim = try self.tmp();
+        try self.b.loadState(.i32, lim, off, .{ .size = .l });
+        const ok = try self.b.newLabel();
+        try self.b.brcond(.i32, .geu, keep, lim, ok);
+        try self.call(.stack_limit, null, &.{try self.c(self.pc)}, .{});
+        try self.b.setLabel(ok);
+        return keep;
+    }
+
+    /// Does SP writeback on this instruction need a limit check?
+    fn checksSp(self: *L, rn: u4, wback: bool) bool {
+        return self.layout.splim != null and rn == 13 and wback;
+    }
+
     // -- floating point ------------------------------------------------------
 
     /// Before any FP instruction, unless the block was translated FP-ready.
@@ -417,6 +518,9 @@ const L = struct {
         const per: u32 = if (l.dp) 2 else 1;
         const first_word: u32 = @as(u32, l.first) * per;
         const words: u32 = @as(u32, l.count) * per;
+        if (!l.single and self.checksSp(l.rn, l.wback)) {
+            _ = try self.spLimit(if (l.increment) self.g.r[13] else try self.bin(.sub, self.g.r[13], try self.c(4 * words)));
+        }
         // PC as a base (VLDR literal) is Align(PC, 4).
         const base = if (l.rn == 15) try self.c((self.pc +% 4) & ~@as(u32, 3)) else try self.reg(l.rn);
         const start = if (l.single)
@@ -682,9 +786,19 @@ const L = struct {
             .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
             .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
             .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh => self.load(),
-            .ldrex, .ldrexb, .ldrexh => self.loadExclusive(),
+            .ldrex, .ldrexb, .ldrexh, .ldaex, .ldaexb, .ldaexh => self.loadExclusive(),
             .str, .strb, .strh => self.store(),
-            .strex, .strexb, .strexh => self.storeExclusive(),
+            .strex, .strexb, .strexh, .stlex, .stlexb, .stlexh => self.storeExclusive(),
+            .lda, .ldab, .ldah, .stl, .stlb, .stlh => self.acquireRelease(),
+            .tt => self.testTarget(),
+            .sg => blk: {
+                // Only an SG entered from Non-secure state at a Non-secure-
+                // callable address does anything; anywhere else it is a NOP.
+                if (!self.sg_gate) break :blk .next;
+                try self.call(.sg, null, &.{try self.c(self.pc)}, .{});
+                break :blk .end;
+            },
+            .bxns, .blxns => self.branchNs(),
             .ldrd, .strd => self.dual(),
             .ldm, .ldmdb, .pop => self.loadMultiple(),
             .stm, .stmdb, .push => self.storeMultiple(),
@@ -738,17 +852,13 @@ const L = struct {
 
     fn logical(self: *L) !Flow {
         const i = self.i;
+        if (i.rd == 13 and self.layout.splim != null and i.op != .tst and i.op != .teq) {
+            // Check the new SP before anything (flags included) changes.
+            const o0 = try self.operand2(false);
+            _ = try self.spLimit(try self.logicalResult(o0.v));
+        }
         const o = try self.operand2(i.s);
-        const res: TempRef = switch (i.op) {
-            .mov, .lsl, .lsr, .asr, .ror, .rrx => o.v,
-            .mvn => try self.un(.bit_not, o.v),
-            .@"and", .tst => try self.bin(.bit_and, try self.reg(i.rn), o.v),
-            .eor, .teq => try self.bin(.bit_xor, try self.reg(i.rn), o.v),
-            .orr => try self.bin(.bit_or, try self.reg(i.rn), o.v),
-            .orn => try self.bin(.bit_orc, try self.reg(i.rn), o.v),
-            .bic => try self.bin(.bit_andc, try self.reg(i.rn), o.v),
-            else => unreachable,
-        };
+        const res = try self.logicalResult(o.v);
         if (i.s) {
             try self.setNZ(res);
             if (o.c) |cy| try self.b.mov(.i32, self.g.cf, cy);
@@ -757,8 +867,27 @@ const L = struct {
         return self.writeReg(i.rd, res);
     }
 
+    fn logicalResult(self: *L, v: TempRef) !TempRef {
+        const i = self.i;
+        return switch (i.op) {
+            .mov, .lsl, .lsr, .asr, .ror, .rrx => v,
+            .mvn => try self.un(.bit_not, v),
+            .@"and", .tst => try self.bin(.bit_and, try self.reg(i.rn), v),
+            .eor, .teq => try self.bin(.bit_xor, try self.reg(i.rn), v),
+            .orr => try self.bin(.bit_or, try self.reg(i.rn), v),
+            .orn => try self.bin(.bit_orc, try self.reg(i.rn), v),
+            .bic => try self.bin(.bit_andc, try self.reg(i.rn), v),
+            else => unreachable,
+        };
+    }
+
     fn arith(self: *L) !Flow {
         const i = self.i;
+        if (i.rd == 13 and self.layout.splim != null and i.op != .cmp and i.op != .cmn) {
+            // Check the new SP before anything (flags included) changes.
+            const o0 = try self.operand2(false);
+            _ = try self.spLimit(try self.arithResult(try self.reg(i.rn), o0.v, false));
+        }
         const o = try self.operand2(false);
         const rn = try self.reg(i.rn);
         // CMP and CMN always set flags; their 32-bit encodings are the
@@ -766,16 +895,20 @@ const L = struct {
         // the rest, Rd == PC with S is UNPREDICTABLE and treated as a branch
         // that leaves the flags alone.
         const s = i.s and (i.rd != 15 or i.op == .cmp or i.op == .cmn);
-        const res = switch (i.op) {
-            .add, .cmn => try self.addc(rn, o.v, try self.c(0), s),
-            .adc => try self.addc(rn, o.v, self.g.cf, s),
-            .sub, .cmp => try self.addc(rn, try self.un(.bit_not, o.v), try self.c(1), s),
-            .sbc => try self.addc(rn, try self.un(.bit_not, o.v), self.g.cf, s),
-            .rsb => try self.addc(try self.un(.bit_not, rn), o.v, try self.c(1), s),
-            else => unreachable,
-        };
+        const res = try self.arithResult(rn, o.v, s);
         if (i.op == .cmp or i.op == .cmn) return .next;
         return self.writeReg(i.rd, res);
+    }
+
+    fn arithResult(self: *L, rn: TempRef, v: TempRef, s: bool) !TempRef {
+        return switch (self.i.op) {
+            .add, .cmn => try self.addc(rn, v, try self.c(0), s),
+            .adc => try self.addc(rn, v, self.g.cf, s),
+            .sub, .cmp => try self.addc(rn, try self.un(.bit_not, v), try self.c(1), s),
+            .sbc => try self.addc(rn, try self.un(.bit_not, v), self.g.cf, s),
+            .rsb => try self.addc(try self.un(.bit_not, rn), v, try self.c(1), s),
+            else => unreachable,
+        };
     }
 
     fn multiply(self: *L) !Flow {
@@ -925,8 +1058,22 @@ const L = struct {
         };
     }
 
+    /// The limit check for a single load/store with SP writeback: the lower
+    /// of the old and the new SP (QEMU checks the same).
+    fn singleSpCheck(self: *L) !void {
+        const m = self.i.mem;
+        if (!self.checksSp(m.rn, m.wback)) return;
+        const off: i32 = switch (m.offset) {
+            .imm => |o| o,
+            .reg => 0,
+        };
+        const lowest = if (off < 0) try self.bin(.add, self.g.r[13], try self.c(@bitCast(off))) else self.g.r[13];
+        _ = try self.spLimit(lowest);
+    }
+
     fn load(self: *L) !Flow {
         const i = self.i;
+        try self.singleSpCheck();
         const a = try self.address();
         const v = try self.tmp();
         var mo = memop(i.mem.size, i.mem.signed);
@@ -943,6 +1090,7 @@ const L = struct {
 
     fn store(self: *L) !Flow {
         const i = self.i;
+        try self.singleSpCheck();
         const a = try self.address();
         const v = try self.reg(i.ra);
         var mo = memop(i.mem.size, false);
@@ -956,7 +1104,7 @@ const L = struct {
     /// LDREX{,B,H}: an aligned load that arms the local exclusive monitor.
     fn loadExclusive(self: *L) !Flow {
         const i = self.i;
-        const addr = try self.reg(i.mem.rn);
+        const addr = (try self.address()).addr;
         const v = try self.tmp();
         var mo = memop(i.mem.size, false);
         mo.align_required = i.mem.size != 1;
@@ -969,7 +1117,8 @@ const L = struct {
     /// set Rd to 0 on success or 1 on failure.
     fn storeExclusive(self: *L) !Flow {
         const i = self.i;
-        const addr = try self.reg(i.mem.rn);
+        const addr = try self.local();
+        try self.b.mov(.i32, addr, (try self.address()).addr);
         const status = try self.local();
         try self.call(.excl_check, status, &.{ addr, try self.c(i.mem.size) }, .{});
         const skip = try self.b.newLabel();
@@ -983,8 +1132,53 @@ const L = struct {
         return self.writeReg(i.rd, try self.bin(.bit_xor, status, try self.c(1)));
     }
 
+    /// LDA/STL{B,H}: an ordinary access that must be aligned. (ladybug
+    /// runs one core in order, so acquire/release adds nothing more.)
+    fn acquireRelease(self: *L) !Flow {
+        const i = self.i;
+        const addr = try self.reg(i.mem.rn);
+        var mo = memop(i.mem.size, false);
+        mo.align_required = i.mem.size != 1;
+        switch (i.op) {
+            .lda, .ldab, .ldah => {
+                const v = try self.tmp();
+                try self.b.guestLoad(.i32, v, addr, mo);
+                return self.writeReg(i.ra, v);
+            },
+            else => {
+                try self.b.guestStore(.i32, addr, try self.reg(i.ra), mo);
+                return .next;
+            },
+        }
+    }
+
+    /// TT, TTT, TTA, TTAT. The A forms exist only in Secure state.
+    fn testTarget(self: *L) !Flow {
+        const i = self.i;
+        if (i.imm & 2 != 0 and (!self.sec_ext or self.ns)) return self.undefined_();
+        const v = try self.tmp();
+        try self.call(.tt, v, &.{ try self.reg(i.rn), try self.c(i.imm) }, .{ .writes_globals = false });
+        return self.writeReg(i.rd, v);
+    }
+
+    /// BXNS / BLXNS: Secure state only.
+    fn branchNs(self: *L) !Flow {
+        const i = self.i;
+        if (!self.sec_ext or self.ns) return self.undefined_();
+        const dest = try self.tmp();
+        try self.b.mov(.i32, dest, try self.reg(i.rm));
+        if (i.op == .bxns) {
+            try self.call(.bxns, null, &.{ dest, try self.c(self.pc) }, .{});
+        } else {
+            try self.call(.blxns, null, &.{ dest, try self.c(self.pc), try self.c(self.next) }, .{});
+        }
+        try self.b.exitTb(0);
+        return .jumped;
+    }
+
     fn dual(self: *L) !Flow {
         const i = self.i;
+        try self.singleSpCheck();
         const a = try self.address();
         const a2 = try self.bin(.add, a.addr, try self.c(4));
         if (i.op == .ldrd) {
@@ -1007,6 +1201,10 @@ const L = struct {
         const rn: u4 = if (i.op == .pop) 13 else i.rn;
         const wback = i.op == .pop or i.wback;
         const count: u32 = @popCount(i.list);
+        if (self.checksSp(rn, wback)) {
+            // The lowest address the access touches (QEMU checks the same).
+            _ = try self.spLimit(if (i.op == .ldmdb) try self.bin(.sub, self.g.r[13], try self.c(count * 4)) else self.g.r[13]);
+        }
         const base = try self.reg(rn);
         const start = if (i.op == .ldmdb) try self.bin(.sub, base, try self.c(count * 4)) else base;
 
@@ -1037,6 +1235,9 @@ const L = struct {
         const rn: u4 = if (i.op == .push) 13 else i.rn;
         const wback = i.op == .push or i.wback;
         const count: u32 = @popCount(i.list);
+        if (self.checksSp(rn, wback)) {
+            _ = try self.spLimit(if (i.op == .stm) self.g.r[13] else try self.bin(.sub, self.g.r[13], try self.c(count * 4)));
+        }
         const base = try self.reg(rn);
         const start = if (i.op == .stm) base else try self.bin(.sub, base, try self.c(count * 4));
         var k: u32 = 0;

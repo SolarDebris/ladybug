@@ -514,8 +514,9 @@ pub const Cpu = struct {
     }
 
     const helper_table = [_]interp.Helper{
-        hBxWritePc, hUndefined, hSvc,   hWfi,  hIdle, hBkpt,    hMrs, hMsr,  hCps,  hRbit, hSsat, hUsat,
-        hExclSet,   hExclCheck, hClrex, hDiv0, hDsp,  hFpCheck, hVfp, hVmrs, hVmsr,
+        hBxWritePc, hUndefined,  hSvc,      hWfi,  hIdle, hBkpt,    hMrs, hMsr,  hCps,  hRbit, hSsat, hUsat,
+        hExclSet,   hExclCheck,  hClrex,    hDiv0, hDsp,  hFpCheck, hVfp, hVmrs, hVmsr, hTt,   hSg,   hBxns,
+        hBlxns,     hStackLimit, hSecFetch,
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -1254,6 +1255,44 @@ pub const Cpu = struct {
         const op = std.enums.fromInt(dsp.DspOp, args[0]) orelse
             return self.stopWith(.{ .lifter_error = self.state.r[15] });
         return dsp.compute(op, @truncate(args[1]), @truncate(args[2]), args[3], .{ .ge = &self.state.ge, .q = &self.state.qf });
+    }
+
+    // -- ARMv8-M ---------------------------------------------------------------
+
+    fn hTt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
+    }
+
+    fn hSg(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
+    }
+
+    fn hBxns(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
+    }
+
+    fn hBlxns(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
+    }
+
+    fn hStackLimit(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
+    }
+
+    fn hSecFetch(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
     }
 
     // -- semihosting -------------------------------------------------------

@@ -164,6 +164,19 @@ pub const Op = enum {
     strex,
     strexb,
     strexh,
+    /// ARMv8-M load-acquire / store-release (plain and exclusive).
+    lda,
+    ldab,
+    ldah,
+    stl,
+    stlb,
+    stlh,
+    ldaex,
+    ldaexb,
+    ldaexh,
+    stlex,
+    stlexb,
+    stlexh,
     clrex,
     ldm,
     ldmdb,
@@ -198,6 +211,12 @@ pub const Op = enum {
     msr,
     cpsie,
     cpsid,
+    /// ARMv8-M Security Extension: Test Target (`imm` bit 0 T, bit 1 A:
+    /// TT, TTT, TTA, TTAT), Secure Gateway, and the non-secure branches.
+    tt,
+    sg,
+    bxns,
+    blxns,
     /// A DSP-extension instruction (ARMv7E-M); which one is `Insn.dsp`.
     dsp,
     /// Floating point (VFP): data processing (`Insn.fp.dp`), load/store
@@ -332,6 +351,29 @@ pub const Profile = enum {
     v7m,
     /// ARMv7E-M (Cortex-M4/M7): ARMv7-M plus the DSP extension.
     v7em,
+    /// ARMv8-M Baseline (Cortex-M23): ARMv6-M plus CBZ/CBNZ, MOVW/MOVT,
+    /// SDIV/UDIV, B.W, the exclusives, load-acquire/store-release, and the
+    /// Security Extension's TT, SG, BXNS and BLXNS. Still no IT.
+    v8m_base,
+    /// ARMv8-M Mainline (Cortex-M33/M35P), with the DSP extension as QEMU's
+    /// Cortex-M33 has it: ARMv7E-M plus the v8-M additions.
+    v8m_main,
+
+    /// ARMv8-M, either variant.
+    pub fn isV8m(self: Profile) bool {
+        return self == .v8m_base or self == .v8m_main;
+    }
+
+    /// The DSP extension.
+    pub fn hasDsp(self: Profile) bool {
+        return self == .v7em or self == .v8m_main;
+    }
+
+    /// Thumb-2 as ARMv7-M has it (IT, the 32-bit data-processing forms):
+    /// the Main Extension, as ARMv8-M calls it.
+    pub fn hasMain(self: Profile) bool {
+        return self == .v7m or self == .v7em or self == .v8m_main;
+    }
 };
 
 /// Decode for `profile`: an encoding the profile does not have decodes as
@@ -346,8 +388,16 @@ pub fn decodeFor(profile: Profile, hw1: u16, hw2: u16, in_it: bool) Insn {
 /// when the FPU exists but is disabled).
 pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_it: bool) Insn {
     const i = decode(hw1, hw2, in_it);
-    if (profile == .v6m and !v6mHas(i)) return undef(i.raw, i.len);
-    if (profile == .v7m and isDsp(i)) return undef(i.raw, i.len);
+    switch (profile) {
+        .v6m => if (!v6mHas(i)) return undef(i.raw, i.len),
+        .v8m_base => if (!v8mBaseHas(i)) return undef(i.raw, i.len),
+        else => {},
+    }
+    if (!profile.hasDsp() and isDsp(i)) return undef(i.raw, i.len);
+    if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
+    if (i.op == .mrs or i.op == .msr) {
+        if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
+    }
     if (i.op == .vfp or i.op == .vldst or i.op == .vxfer) {
         const f = fpu orelse return undef(i.raw, i.len);
         return coprocessor(hw1, hw2, i.raw, f);
@@ -418,6 +468,31 @@ fn v6mHas(i: Insn) bool {
         .cbz, .cbnz, .it => false,
         // CPS decodes as on v7-M; the F bit (FAULTMASK does not exist) is
         // ignored when it runs, as on QEMU's Cortex-M0.
+        else => true,
+    };
+}
+
+/// The ARMv8-M additions, on any v8-M profile.
+fn isV8mOnly(i: Insn) bool {
+    return switch (i.op) {
+        .lda, .ldab, .ldah, .stl, .stlb, .stlh, .ldaex, .ldaexb, .ldaexh, .stlex, .stlexb, .stlexh, .tt, .sg, .bxns, .blxns => true,
+        else => false,
+    };
+}
+
+/// Is a (fully decoded) instruction in ARMv8-M Baseline? DDI 0553, C1: the
+/// ARMv6-M set plus CBZ/CBNZ, and among the 32-bit encodings BL, B (T4, not
+/// the conditional T3), MOVW, MOVT, SDIV, UDIV, the barriers, MRS/MSR, UDF,
+/// the word/byte/halfword exclusives and the v8-M additions.
+fn v8mBaseHas(i: Insn) bool {
+    if (i.len == 4) return switch (i.op) {
+        .bl, .mrs, .msr, .dmb, .dsb, .isb, .udf, .movw, .movt, .sdiv, .udiv, .clrex => true,
+        .ldrex, .ldrexb, .ldrexh, .strex, .strexb, .strexh => true,
+        .b => i.cond == .al,
+        else => isV8mOnly(i),
+    };
+    return switch (i.op) {
+        .it => false,
         else => true,
     };
 }
@@ -587,9 +662,15 @@ fn decode16(hw: u16, in_it: bool) Insn {
                     i.op2 = .{ .reg = .{ .rm = rm } };
                 },
                 else => {
-                    // Bits 2:0 should be zero. Bit 2 set is ARMv8-M's BXNS;
-                    // bits 1:0 are ignored, as capstone and the hardware do.
-                    if (bit(x, 2) != 0) return undef(x, 2);
+                    // Bits 2:0 should be zero; bits 1:0 are ignored, as
+                    // capstone and the hardware do. Bit 2 set is ARMv8-M's
+                    // BXNS/BLXNS, whose bits 1:0 must be zero.
+                    if (bit(x, 2) != 0) {
+                        if (bits(x, 1, 0) != 0) return undef(x, 2);
+                        i.op = if (bit(x, 7) == 1) .blxns else .bxns;
+                        i.rm = rm;
+                        return i;
+                    }
                     i.op = if (bit(x, 7) == 1) .blx else .bx;
                     i.rm = rm;
                 },
@@ -850,6 +931,11 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
     const load = bit(hw1, 4) == 1;
     const rn = reg(hw1, 0);
 
+    // SG sits in the (UNPREDICTABLE) LDRD-literal-with-writeback space.
+    if (raw == 0xe97f_e97f) {
+        i.op = .sg;
+        return i;
+    }
     if (p or w) {
         const imm: i32 = @intCast(bits(hw2, 7, 0) << 2);
         i.op = if (load) .ldrd else .strd;
@@ -869,6 +955,16 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
         0b00 => {
             // LDREX / STREX, word, imm8*4. SP or PC as a transfer or status
             // register is UNPREDICTABLE (and is ARMv8-M's TT when it is PC).
+            if (!load and reg(hw2, 12) == PC and bits(hw2, 5, 0) == 0) {
+                // TT{A}{T} Rd, Rn: bit 7 A (alternate domain), bit 6 T
+                // (unprivileged).
+                i.op = .tt;
+                i.rn = rn;
+                i.rd = reg(hw2, 8);
+                i.imm = bits(hw2, 7, 6);
+                if (i.rd >= SP or rn == PC) return undef(raw, 4);
+                return i;
+            }
             i.op = if (load) .ldrex else .strex;
             i.ra = reg(hw2, 12);
             i.rd = reg(hw2, 8);
@@ -893,6 +989,14 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         i.ra = reg(hw2, 12);
                         i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
                     },
+                    0b1000, 0b1001, 0b1010, 0b1100, 0b1101, 0b1110 => {
+                        // LDA{B,H}, LDAEX{B,H}: Rt 1111 1 ex sz 1111.
+                        if (bits(hw2, 11, 8) != 0xf or bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
+                        const ops = [_]Op{ .ldab, .ldah, .lda, .undefined, .ldaexb, .ldaexh, .ldaex };
+                        i.op = ops[op3 - 0b1000];
+                        i.ra = reg(hw2, 12);
+                        i.mem = .{ .rn = rn, .size = acqRelSize(op3) };
+                    },
                     else => return undef(raw, 4),
                 }
             } else {
@@ -903,6 +1007,23 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         i.rd = reg(hw2, 0);
                         i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
                     },
+                    0b1000, 0b1001, 0b1010 => {
+                        // STL{B,H}: Rt 1111 10 sz 1111.
+                        if (bits(hw2, 11, 8) != 0xf or bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
+                        const ops = [_]Op{ .stlb, .stlh, .stl };
+                        i.op = ops[op3 - 0b1000];
+                        i.ra = reg(hw2, 12);
+                        i.mem = .{ .rn = rn, .size = acqRelSize(op3) };
+                    },
+                    0b1100, 0b1101, 0b1110 => {
+                        // STLEX{B,H} Rd, Rt, [Rn]: Rt 1111 11 sz Rd.
+                        if (bits(hw2, 11, 8) != 0xf) return undef(raw, 4);
+                        const ops = [_]Op{ .stlexb, .stlexh, .stlex };
+                        i.op = ops[op3 - 0b1100];
+                        i.ra = reg(hw2, 12);
+                        i.rd = reg(hw2, 0);
+                        i.mem = .{ .rn = rn, .size = acqRelSize(op3) };
+                    },
                     else => return undef(raw, 4),
                 }
             }
@@ -910,6 +1031,15 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
         else => return undef(raw, 4),
     }
     return i;
+}
+
+/// The access size of a load-acquire / store-release: op3 bits 1:0.
+fn acqRelSize(op3: u32) u8 {
+    return switch (op3 & 3) {
+        0 => 1,
+        1 => 2,
+        else => 4,
+    };
 }
 
 /// The data-processing opcode shared by the shifted-register and
@@ -1071,7 +1201,7 @@ fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
                 0b0111000, 0b0111001 => {
                     // MSR: 1111 0011 100 0 Rn | 10 0 0 mask 0 0 SYSm.
                     if (bit(hw1, 4) != 0 or bits(hw2, 9, 8) != 0 or bit(hw2, 13) != 0) return undef(raw, 4);
-                    if (!validSysm(bits(hw2, 7, 0))) return undef(raw, 4);
+                    if (!anySysm(bits(hw2, 7, 0))) return undef(raw, 4);
                     i.op = .msr;
                     i.rn = reg(hw1, 0);
                     i.imm = bits(hw2, 7, 0);
@@ -1097,7 +1227,7 @@ fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
                 0b0111110, 0b0111111 => {
                     // MRS: 1111 0011 1110 1111 | 10 0 0 Rd SYSm.
                     if (hw1 & 0x1f != 0xf or bit(hw2, 13) != 0) return undef(raw, 4);
-                    if (!validSysm(bits(hw2, 7, 0))) return undef(raw, 4);
+                    if (!anySysm(bits(hw2, 7, 0))) return undef(raw, 4);
                     i.op = .mrs;
                     i.rd = reg(hw2, 8);
                     i.imm = bits(hw2, 7, 0);
@@ -1117,12 +1247,28 @@ fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
     return i;
 }
 
-/// The special registers MRS and MSR can name on ARMv7-M. Anything else is
-/// UNPREDICTABLE, and treated as undefined rather than guessed at.
-fn validSysm(sysm: u32) bool {
+/// The special registers MRS and MSR can name. Anything else is
+/// UNPREDICTABLE, and treated as undefined rather than guessed at. The plain
+/// decoder (no profile) accepts every one some profile has.
+fn anySysm(sysm: u32) bool {
     return switch (sysm) {
-        0...3, 5...7, 8, 9, 16...20 => true,
+        0...3, 5...11, 16...20, 0x88...0x8b, 0x90, 0x91, 0x93, 0x94, 0x98 => true,
         else => false,
+    };
+}
+
+/// ...and on `profile`: ARMv8-M adds MSPLIM/PSPLIM (10, 11) and, with the
+/// Security Extension, the non-secure aliases (0x88 on); Baseline has no
+/// BASEPRI or FAULTMASK.
+pub fn validSysm(profile: Profile, sysm: u32) bool {
+    if (!anySysm(sysm)) return false;
+    return switch (profile) {
+        .v6m, .v7m, .v7em => sysm < 10 or (sysm >= 16 and sysm <= 20),
+        .v8m_main => true,
+        .v8m_base => switch (sysm) {
+            17, 18, 19, 0x91, 0x93 => false,
+            else => true,
+        },
     };
 }
 
@@ -1618,4 +1764,77 @@ test "ARMv6-M decoding keeps the v6-M set and turns the rest undefined" {
     // And the same encodings stay valid on v7-M.
     try std.testing.expectEqual(Op.cbz, decodeFor(.v7m, 0xb100, 0, false).op);
     try std.testing.expectEqual(Op.sdiv, decodeFor(.v7m, 0xfb90, 0xf0f1, false).op);
+}
+
+test "ARMv8-M additions decode, and only on v8-M" {
+    const m = Profile.v8m_main;
+    // Load-acquire / store-release, plain and exclusive (llvm-mc encodings).
+    try testing.expectEqual(Op.lda, decodeFor(m, 0xe8d1, 0x0faf, false).op);
+    try testing.expectEqual(Op.ldab, decodeFor(m, 0xe8d3, 0x2f8f, false).op);
+    try testing.expectEqual(Op.stlh, decodeFor(m, 0xe8c5, 0x4f9f, false).op);
+    var i = decodeFor(m, 0xe8c1, 0x0fe6, false); // stlex r6, r0, [r1]
+    try testing.expectEqual(Op.stlex, i.op);
+    try testing.expectEqual(6, i.rd);
+    try testing.expectEqual(0, i.ra);
+    try testing.expectEqual(4, i.mem.size);
+    try testing.expectEqual(Op.ldaexh, decodeFor(m, 0xe8d5, 0x4fdf, false).op);
+    // TT, TTT, TTA, TTAT: imm is A:T.
+    i = decodeFor(m, 0xe847, 0xf6c0, false); // ttat r6, r7
+    try testing.expectEqual(Op.tt, i.op);
+    try testing.expectEqual(6, i.rd);
+    try testing.expectEqual(7, i.rn);
+    try testing.expectEqual(3, i.imm);
+    try testing.expectEqual(1, decodeFor(m, 0xe843, 0xf240, false).imm); // ttt
+    // SG, BXNS, BLXNS.
+    try testing.expectEqual(Op.sg, decodeFor(m, 0xe97f, 0xe97f, false).op);
+    i = decodeFor(m, 0x4774, 0, false);
+    try testing.expectEqual(Op.bxns, i.op);
+    try testing.expectEqual(LR, i.rm);
+    try testing.expectEqual(Op.blxns, decodeFor(m, 0x479c, 0, false).op);
+    try testing.expectEqual(Op.undefined, decodeFor(m, 0x4775, 0, false).op); // bits 1:0 set
+    // MSPLIM and the _NS aliases.
+    try testing.expectEqual(Op.mrs, decodeFor(m, 0xf3ef, 0x800a, false).op);
+    try testing.expectEqual(Op.msr, decodeFor(m, 0xf384, 0x888b, false).op);
+    try testing.expectEqual(Op.mrs, decodeFor(m, 0xf3ef, 0x8098, false).op);
+    // None of it exists before v8-M.
+    for ([_]Profile{ .v6m, .v7m, .v7em }) |p| {
+        try testing.expectEqual(Op.undefined, decodeFor(p, 0xe8d1, 0x0faf, false).op);
+        try testing.expectEqual(Op.undefined, decodeFor(p, 0xe847, 0xf6c0, false).op);
+        try testing.expectEqual(Op.undefined, decodeFor(p, 0xe97f, 0xe97f, false).op);
+        try testing.expectEqual(Op.undefined, decodeFor(p, 0x4774, 0, false).op);
+        try testing.expectEqual(Op.undefined, decodeFor(p, 0xf3ef, 0x800a, false).op);
+    }
+    // The plain LDREX keeps its offset.
+    i = decodeFor(m, 0xe851, 0x0f02, false); // ldrex r0, [r1, #8]
+    try testing.expectEqual(Op.ldrex, i.op);
+    try testing.expectEqual(8, i.mem.offset.imm);
+}
+
+test "ARMv8-M Baseline is v6-M plus a short list" {
+    const b = Profile.v8m_base;
+    // The additions.
+    try testing.expectEqual(Op.cbz, decodeFor(b, 0xb100, 0, false).op);
+    try testing.expectEqual(Op.movw, decodeFor(b, 0xf241, 0x2134, false).op);
+    try testing.expectEqual(Op.movt, decodeFor(b, 0xf2c4, 0x0100, false).op);
+    try testing.expectEqual(Op.sdiv, decodeFor(b, 0xfb90, 0xf0f1, false).op);
+    try testing.expectEqual(Op.udiv, decodeFor(b, 0xfbb1, 0xf0f2, false).op);
+    try testing.expectEqual(Op.b, decodeFor(b, 0xf000, 0xb800, false).op); // b.w
+    try testing.expectEqual(Op.ldrex, decodeFor(b, 0xe851, 0x0f02, false).op);
+    try testing.expectEqual(Op.strexb, decodeFor(b, 0xe8c1, 0x0f42, false).op);
+    try testing.expectEqual(Op.lda, decodeFor(b, 0xe8d1, 0x0faf, false).op);
+    try testing.expectEqual(Op.tt, decodeFor(b, 0xe841, 0xf000, false).op);
+    try testing.expectEqual(Op.sg, decodeFor(b, 0xe97f, 0xe97f, false).op);
+    try testing.expectEqual(Op.bxns, decodeFor(b, 0x4774, 0, false).op);
+    try testing.expectEqual(Op.mrs, decodeFor(b, 0xf3ef, 0x800a, false).op); // msplim
+    // Still not Thumb-2: no IT, no conditional B.W, no wide data processing,
+    // no BASEPRI/FAULTMASK.
+    try testing.expectEqual(Op.undefined, decodeFor(b, 0xbf08, 0, false).op);
+    try testing.expectEqual(Op.undefined, decodeFor(b, 0xf000, 0x8100, false).op); // beq.w
+    try testing.expectEqual(Op.undefined, decodeFor(b, 0xeb01, 0x0082, false).op);
+    try testing.expectEqual(Op.undefined, decodeFor(b, 0xf851, 0x0b04, false).op); // ldr.w post
+    try testing.expectEqual(Op.undefined, decodeFor(b, 0xf380, 0x8811, false).op); // msr basepri
+    try testing.expectEqual(Op.undefined, decodeFor(b, 0xfb01, 0x3002, false).op); // mla
+    // Mainline keeps DSP (as QEMU's Cortex-M33 has it).
+    try testing.expectEqual(Op.dsp, decodeFor(.v8m_main, 0xfa91, 0xf002, false).op); // sadd16
+    try testing.expectEqual(Op.undefined, decodeFor(.v8m_base, 0xfa91, 0xf002, false).op);
 }

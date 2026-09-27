@@ -27,6 +27,12 @@ pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
     const base: []const u8 = switch (i.op) {
         .@"and" => "and",
         .dsp => i.dsp.name(),
+        .tt => switch (i.imm & 3) {
+            0 => "tt",
+            1 => "ttt",
+            2 => "tta",
+            else => "ttat",
+        },
         else => @tagName(i.op),
     };
     const s = if (i.s and switch (i.op) {
@@ -170,7 +176,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         },
         .movw, .movt => try w.print(" {s}, #0x{x}", .{ reg_names[i.rd], i.imm }),
         .adr => try w.print(" {s}, 0x{x}", .{ reg_names[i.rd], ((pc +% 4) & ~@as(u32, 3)) +% i.imm }),
-        .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh, .str, .strb, .strh, .ldrex, .ldrexb, .ldrexh, .pld => {
+        .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh, .str, .strb, .strh, .ldrex, .ldrexb, .ldrexh, .pld, .lda, .ldab, .ldah, .stl, .stlb, .stlh, .ldaex, .ldaexb, .ldaexh => {
             if (i.op != .pld) try w.print(" {s},", .{reg_names[i.ra]});
             try w.writeByte(' ');
             try writeMem(w, i, pc);
@@ -179,7 +185,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.print(" {s}, {s}, ", .{ reg_names[i.ra], reg_names[i.rm] });
             try writeMem(w, i, pc);
         },
-        .strex, .strexb, .strexh => {
+        .strex, .strexb, .strexh, .stlex, .stlexb, .stlexh => {
             try w.print(" {s}, {s}, ", .{ reg_names[i.rd], reg_names[i.ra] });
             try writeMem(w, i, pc);
         },
@@ -193,7 +199,8 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         },
         .b, .bl => try w.print(" 0x{x}", .{target}),
         .cbz, .cbnz => try w.print(" {s}, 0x{x}", .{ reg_names[i.rn], target }),
-        .bx, .blx => try w.print(" {s}", .{reg_names[i.rm]}),
+        .bx, .blx, .bxns, .blxns => try w.print(" {s}", .{reg_names[i.rm]}),
+        .tt => try w.print(" {s}, {s}", .{ reg_names[i.rd], reg_names[i.rn] }),
         .tbb => try w.print(" [{s}, {s}]", .{ reg_names[i.rn], reg_names[i.rm] }),
         .tbh => try w.print(" [{s}, {s}, lsl #1]", .{ reg_names[i.rn], reg_names[i.rm] }),
         .it => {
@@ -215,7 +222,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .msr => try w.print(" {s}, {s}", .{ sysmName(i.imm), reg_names[i.rn] }),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),
         .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
-        .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex => {},
+        .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex, .sg => {},
         .undefined => try w.print(" 0x{x}", .{i.raw}),
         .vfp, .vldst, .vxfer => unreachable, // formatted above
     }
@@ -282,6 +289,17 @@ pub fn sysmName(sysm: u32) []const u8 {
         7 => "iepsr",
         8 => "msp",
         9 => "psp",
+        10 => "msplim",
+        11 => "psplim",
+        0x88 => "msp_ns",
+        0x89 => "psp_ns",
+        0x8a => "msplim_ns",
+        0x8b => "psplim_ns",
+        0x90 => "primask_ns",
+        0x91 => "basepri_ns",
+        0x93 => "faultmask_ns",
+        0x94 => "control_ns",
+        0x98 => "sp_ns",
         16 => "primask",
         17 => "basepri",
         18 => "basepri_max",

@@ -1151,3 +1151,25 @@ test "FP: an active FP context gets an extended frame, saved lazily and restored
     try testing.expectEqual(frame + 0x20, s.cpu.nvic.fpcar);
     try testing.expectEqual(@as(u32, 0), s.cpu.nvic.fpccr & 1); // LSPACT cleared
 }
+
+test "LDREX and STREX use their immediate offset" {
+    // Regression: the exclusives used to access [Rn] and drop the #imm.
+    //   ldr r1, =0x20000100 ; movs r0, #0x55 ; str r0, [r1, #8]
+    //   ldrex r2, [r1, #8] ; movs r3, #0x77 ; strex r4, r3, [r1, #8]
+    //   ldr r5, [r1, #8] ; ldr r6, [r1] ; bkpt #0
+    const code = [_]u16{
+        0x4905, 0x2055, 0x6088,
+        0xe851, 0x2f02, 0x2377,
+        0xe841, 0x3402, 0x688d,
+        0x680e, 0xbe00, 0x0000,
+        0x0100, 0x2000,
+    };
+    const s = try Sys.initAt100(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x114, .imm = 0 } }, try s.run(1000));
+    const r = s.cpu.state.r;
+    try testing.expectEqual(0x55, r[2]); // loaded from +8
+    try testing.expectEqual(0, r[4]); // the store succeeded
+    try testing.expectEqual(0x77, r[5]); // ...at +8
+    try testing.expectEqual(0, r[6]); // and [r1] itself is untouched
+}
