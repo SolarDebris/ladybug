@@ -209,12 +209,19 @@ def gen_machine(name, board, cpu, image=None):
     return path
 
 
+LUA = False   # --lua: use the -lua.json twin of a machine file where one exists
+
+
 def machine_path(name):
     if not name:
         return None
     if name.endswith(".json"):
-        return os.path.join(ROOT, name) if not os.path.isabs(name) else name
-    return os.path.join(MACHINES, name + ".json")
+        p = os.path.join(ROOT, name) if not os.path.isabs(name) else name
+    else:
+        p = os.path.join(MACHINES, name + ".json")
+    if LUA and not p.endswith("-lua.json") and os.path.exists(p[:-5] + "-lua.json"):
+        p = p[:-5] + "-lua.json"
+    return p
 
 
 # ------------------------------------------------------------------ ladybug
@@ -596,9 +603,12 @@ def main(argv=None):
     ap.add_argument("--no-build", action="store_true", help="do not run `zig build` first")
     ap.add_argument("--ladybug", help="ladybug binary (default zig-out/bin/ladybug, or $LADYBUG)")
     ap.add_argument("--machines-dir", help="where machine JSON files live (default machines/)")
+    ap.add_argument("--lua", action="store_true",
+                    help="run each machine's Lua-plugin twin (<name>-lua.json) where one exists")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
-    global LADYBUG, MACHINES
+    global LADYBUG, MACHINES, LUA
+    LUA = a.lua
     if a.ladybug:
         LADYBUG = os.path.abspath(a.ladybug)
         a.no_build = True

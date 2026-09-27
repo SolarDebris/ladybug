@@ -202,17 +202,36 @@ local function task(self, dev, off)
   end
 end
 
+local function timer_sync(self, dev)
+  dev:counter(0, { running = self.running, base = self.base_ic,
+                   period = self.ipt << (R(self,0x510)&0xf), mask = timer_mask(self), value = self.last })
+end
+local function timer_pull_cc(self, dev)
+  for i = 0, 3 do
+    local v = dev:shadowed(0x540 + 4*i)
+    if v then self.regs[(0x540 + 4*i) // 4] = v end
+  end
+end
+
 local common = {}
 function common.reset(self, dev, kind)
   for i = 0, NREGS - 1 do self.regs[i] = 0 end
   self.running=false; self.last=0; self.prev=0; self.rx_started=false
   if self.kind == "uart" then setR(self,0x524,0x04000000) end
+  -- The host keeps shadows across a reset: zero the shadowed EVENTS/CC too,
+  -- or timer_pull_cc would read the old CC values back.
+  if SHADOW[self.kind] then
+    for i = 0, 3 do setR(self, 0x140 + 4*i, 0, dev); setR(self, 0x540 + 4*i, 0, dev) end
+  end
+  if self.kind == "timer" then timer_sync(self, dev) end
 end
 function common.read(self, dev, offset, size)
   local w = offset & ~3
   if w >= NREGS*4 then return 0 end
   if self.kind == "rtc" then rtc_update(self,dev) end
-  if self.kind == "timer" then timer_update(self,dev) end
+  -- timer_update can clear or stop the timer (COMPARE shortcuts): resync
+  -- the host counter the capture tasks read.
+  if self.kind == "timer" then timer_pull_cc(self, dev); timer_update(self,dev); timer_sync(self, dev) end
   if self.kind == "uart" then uart_rx_refill(self,dev) end
   if self.kind == "rng" and w == 0x100 and self.running then fire(self, 0x100, dev) end
   local v = R(self, w)
@@ -239,6 +258,7 @@ end
 function common.write(self, dev, offset, size, value)
   local w = offset & ~3
   if w >= NREGS*4 then return end
+  if self.kind == "timer" then timer_pull_cc(self, dev) end
   local old = R(self, w)
   local v = value & 0xffffffff
   if size < 4 then local sh=(offset&3)*8; local mask=((size==1)and 0xff or 0xffff)<<sh; v=(old&~mask)|((value<<sh)&mask) end
@@ -260,9 +280,10 @@ function common.write(self, dev, offset, size, value)
   if self.kind == "rtc" or self.kind == "timer" or (self.kind == "uart" and self.rx == "fuzz") then
     reschedule(self, dev)
   end
+  if self.kind == "timer" then timer_sync(self, dev) end
 end
 function common.tick(self, dev, key, now)
-  if self.kind == "timer" then timer_update(self, dev)
+  if self.kind == "timer" then timer_pull_cc(self, dev); timer_update(self, dev); timer_sync(self, dev)
   elseif self.kind == "rtc" then rtc_update(self, dev)
   elseif self.kind == "uart" then uart_rx_refill(self, dev) end
   irq(self, dev); reschedule(self, dev)
@@ -279,7 +300,14 @@ function common.rom_write(self, dev, addr, size, value)
 end
 
 local function model(kind)
-  local t = { create = function(dev, args) return newdev(kind, args) end }
+  local t = { create = function(dev, args)
+    local self = newdev(kind, args)
+    if kind == "timer" then
+      for i = 0, 3 do dev:capture(0x040 + 4*i, 0x540 + 4*i, 0) end
+      timer_sync(self, dev)
+    end
+    return self
+  end }
   for k, v in pairs(common) do t[k] = v end
   return t
 end

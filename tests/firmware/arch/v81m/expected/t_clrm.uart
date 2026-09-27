@@ -1,0 +1,22 @@
+clrm: all 00003fff
+clrm: apsr 00000000
+clrm: regs 00000000
+clrm: low 0000000f
+clrm: apsr f80f0000
+clrm: regs babababa
+clrm: mixed 00000aaa
+clrm: apsr 00000000
+clrm: regs 88888888
+clrm: apsr_only 00000000
+clrm: apsr 00000000
+clrm: regs 43434343
+clrm: r12_lr 00003000
+clrm: apsr f80f0000
+clrm: regs bdbdbdbd
+clrm: one 00000100
+clrm: apsr f80f0000
+clrm: regs 4f4f4f4f
+vscclrm: all 00000000
+vscclrm: s1_s4 8cf80044
+vscclrm: d15 c3bc40ca
+DONE 54e96baf

@@ -1,0 +1,33 @@
+{
+  "name": "mps3-an547",
+  "description": "ARM MPS3 with the AN547 FPGA image: a Cortex-M55 (ARMv8.1-M Mainline with the Security Extension, DSP and FPv5-D16; ladybug does not implement MVE) in the SSE-300 subsystem. The memory map of qemu-system-arm -M mps3-an547, in its Secure view, each with its Non-secure alias 0x10000000 below: ITCM (512 KiB, where the image and the vector table go) at 0x10000000 (NS 0); SRAM (2 MiB) at 0x11000000; DTCM (512 KiB) at 0x30000000; ISRAM (4 MiB) at 0x31000000; QSPI (8 MiB) at 0x38000000; the first 64 MiB of each DDR half at 0x70000000 (NS 0x60000000). As in QEMU the core boots Secure through VTOR 0 (the ITCM's Non-secure alias). The IDAU is the SSE's bit-28 rule; the security controller's NSCCFG is not modelled (idau_nsc 3). UART0 is a CMSDK APB UART at 0x49303000 (Secure alias 0x59303000), polled (its interrupts are not wired); the MPCs, PPCs, timers and the rest read as zero and are logged.",
+  "arch": "armv8.1m.main",
+  "cpu": "cortex-m55",
+  "memory": [
+    { "name": "itcm", "kind": "ram", "base": "0x10000000", "size": "512K" },
+    { "name": "itcm_ns", "kind": "alias", "base": "0x00000000", "size": "512K", "target": "0x10000000" },
+    { "name": "sram", "kind": "ram", "base": "0x11000000", "size": "2M" },
+    { "name": "sram_ns", "kind": "alias", "base": "0x01000000", "size": "2M", "target": "0x11000000" },
+    { "name": "dtcm", "kind": "ram", "base": "0x30000000", "size": "512K" },
+    { "name": "dtcm_ns", "kind": "alias", "base": "0x20000000", "size": "512K", "target": "0x30000000" },
+    { "name": "isram", "kind": "ram", "base": "0x31000000", "size": "4M" },
+    { "name": "isram_ns", "kind": "alias", "base": "0x21000000", "size": "4M", "target": "0x31000000" },
+    { "name": "qspi", "kind": "ram", "base": "0x38000000", "size": "8M" },
+    { "name": "qspi_ns", "kind": "alias", "base": "0x28000000", "size": "8M", "target": "0x38000000" },
+    { "name": "ddr", "kind": "ram", "base": "0x70000000", "size": "64M" },
+    { "name": "ddr_ns", "kind": "alias", "base": "0x60000000", "size": "64M", "target": "0x70000000" },
+    { "name": "uart0_s", "kind": "alias", "base": "0x59303000", "size": "0x1000", "target": "0x49303000" }
+  ],
+  "flash": "itcm",
+  "vector_table": "0x00000000",
+  "vector_table_ns": "0x00000000",
+  "idau": "armsse",
+  "idau_nsc": 3,
+  "peripherals": [
+    { "name": "uart0", "plugin": "../plugins/cmsdk_uart.lua", "model": "cmsdk-uart",
+      "base": "0x49303000", "size": "0x1000" }
+  ],
+  "nvic_irqs": 128,
+  "nvic_prio_bits": 8,
+  "unmapped": "log"
+}

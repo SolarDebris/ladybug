@@ -25,12 +25,23 @@ local function rf_new(args)
   for k, v in pairs(args.init or {}) do self.init[math.tointeger(k) or tonumber(k)] = math.tointeger(v) or tonumber(v) end
   return self
 end
+local numkey
+local function rf_plain(self, w)
+  return not (numkey(self.set, w) or numkey(self.clear, w) or numkey(self.w1c, w))
+end
 function regfile.create(dev, args) local s = rf_new(args); regfile.reset(s, dev); return s end
 function regfile.reset(self, dev, kind)
   self.regs = {}
   for off = 0, self.size - 4, 4 do self.regs[off] = self.init[off] or self.fill end
+  -- The write fast path: rule-free words are plain storage on the host.
+  self.fast = #self.mirror == 0 and #self.mirror_field == 0
+  if self.fast then
+    for off = 0, self.size - 4, 4 do
+      if rf_plain(self, off) then dev:shadow(off, self.regs[off]); dev:write_shadow(off) end
+    end
+  end
 end
-local function numkey(t, w)
+numkey = function(t, w)
   -- machine-file JSON keys arrive as strings ("0x04"); accept both
   return t[w] or t[string.format("0x%x", w)] or t[tostring(w)]
 end
@@ -45,6 +56,10 @@ end
 function regfile.read(self, dev, offset, size)
   local w = offset & ~3
   if w + 4 > self.size then return 0 end
+  -- A fast-path word lives on the host: the host answers reads of the word
+  -- offset itself, but a narrow read at +1..+3 still lands here.
+  local fv = self.fast and dev:shadowed(w)
+  if fv then return extract(fv, offset, size) end
   return extract(rf_value(self, w), offset, size)
 end
 function regfile.write(self, dev, offset, size, value)

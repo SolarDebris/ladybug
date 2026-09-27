@@ -30,18 +30,23 @@ ARCHES = {
         dir="v6m", make=["make", "-s"],
         board="microbit", qemu="qemu-system-arm", cpu="cortex-m0",
         elfs="build/*.elf",
-        trace="pc r0-r12 sp lr xpsr  (same as v7-M; xpsr with no IT bits)"),
+        trace="pc r0-r12 sp lr xpsr  (same as v7-M; xpsr with no IT bits)",
+        oracle="oracle_qemu.py", omachine="microbit", unicorn=False,
+        lmachine="../machines/nrf51-microbit.json"),
     "dspvfp": dict(
         dir="dspvfp", make=["make", "-s"],
         board="netduinoplus2", qemu="qemu-system-arm", cpu="cortex-m4",
         elfs="build/*.elf",
-        trace="pc r0-r12 sp lr xpsr  (+ s0-s31/fpscr once VFP lands)"),
+        trace="pc r0-r12 sp lr xpsr s0-s31 fpscr",
+        oracle="oracle_qemu.py", omachine="netduinoplus2", unicorn=False, oflags=["--fpu"],
+        lmachine="../machines/stm32f4-fpu.json"),
     "a32": dict(
         dir="a32", make=["make", "-s", "ARCH=v5te"],
         board="versatilepb", qemu="qemu-system-arm", cpu="arm926",
         elfs="build/v5te/*.elf",
         trace="pc r0-r12 sp lr cpsr  (pc=r15, sp=r13, lr=r14; cpsr full)",
-        oracle="oracle_a32.py", omachine="versatilepb"),
+        oracle="oracle_a32.py", omachine="versatilepb",
+        lmachine="../../../machines/versatilepb.json"),
     "v7a": dict(
         dir="v7a", make=["make", "-s"],
         board="virt", qemu="qemu-system-arm", cpu="cortex-a15",
@@ -72,6 +77,14 @@ ARCHES = {
         trace="pc r0-r12 sp lr xpsr  (M23 build; QEMU runs it on the M33)",
         oracle="oracle_qemu.py", omachine="mps2-an505", unicorn=False,
         lmachine="../machines/mps2-an519.json"),
+    # ARMv8.1-M (Cortex-M55): low-overhead loops, CSEL family, CLRM/VSCCLRM.
+    "v81m": dict(
+        dir="v81m", make=["make", "-s"],
+        board="mps3-an547", qemu="qemu-system-arm", cpu="cortex-m55", mem="2G",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (as v7-M; secure state only)",
+        oracle="oracle_qemu.py", omachine="mps3-an547", unicorn=False,
+        lmachine="../machines/mps3-an547.json"),
 }
 
 
@@ -116,6 +129,7 @@ def oracle_trace(a, elf, kind, max_insns, out):
         cmd += ["--oracle", "unicorn"]
     if a["oracle"] == "oracle_qemu.py":
         cmd += ["--timeout", "120"]
+    cmd += a.get("oflags", [])
     if a.get("omachine"):
         cmd += ["--machine", a["omachine"]]
     subprocess.run(cmd + [elf], capture_output=True, timeout=900)
