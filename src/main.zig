@@ -43,6 +43,8 @@ const usage =
     \\      --stop-on-fault    stop at the first fault instead of delivering
     \\                         it (faults are logged to stderr either way)
     \\      --mmio-stats       print per-register MMIO access stats at exit
+    \\      --triage           on a crash, taint-track and report whether the
+    \\                         input steered the faulting address or PC
     \\      --vector-table ADDR  override the machine file's vector table
     \\
     \\disas options:
@@ -458,6 +460,29 @@ fn cmdEmu(
         try s.sys.space.addHook(stats.hook());
     }
 
+    // Crash triage: attach a taint tracker so the fault, if any, can be traced
+    // back to the input. Off the hot path -- only this opt-in replay pays for
+    // it. The shadow arrays live until after the run below.
+    var shadow: ladybug.emu.triage.Shadow = undefined;
+    var state_taint: []bool = &.{};
+    var temp_taint: []bool = &.{};
+    var tracker: ladybug.ir.taint.Tracker = undefined;
+    if (opts.triage) {
+        shadow = ladybug.emu.triage.Shadow.init(gpa, &s.sys.space);
+        state_taint = try gpa.alloc(bool, s.cpu.stateBytes().len);
+        @memset(state_taint, false);
+        temp_taint = try gpa.alloc(bool, 1 << 14); // ample for any real block
+        @memset(temp_taint, false);
+        tracker = ladybug.ir.taint.Tracker.init(state_taint, temp_taint, shadow.memShadow());
+        s.engine.env.taint = &tracker;
+    }
+    defer if (opts.triage) {
+        s.engine.env.taint = null;
+        shadow.deinit();
+        gpa.free(state_taint);
+        gpa.free(temp_taint);
+    };
+
     const stop = s.run(opts.max_insns) catch |e| {
         out.flush() catch {};
         try err.print("ladybug: internal error while running: {t}\n", .{e});
@@ -471,7 +496,58 @@ fn cmdEmu(
     try err.writeAll("stop: ");
     try stop.describe(err);
     try err.writeByte('\n');
+    if (opts.triage and stop.isFault()) try printTriage(err, &tracker, stop);
     return if (stop.isFault()) EXIT_GUEST_FAULT else 0;
+}
+
+/// Report what taint tracking learned about a crash: whether the input steered
+/// the faulting address, the value written, or the program counter.
+/// ARMv7-M state: r[0..16] at the top of the struct, so PC (r15) is at offset
+/// 60 and the stacked link register (r14) at 56.
+fn printTriage(err: *Io.Writer, tracker: *ladybug.ir.taint.Tracker, stop: ladybug.session.Stop) !void {
+    const PC_OFF: u64 = 15 * 4;
+    const pc_tainted = tracker.stateRange(PC_OFF, 4);
+    try err.writeAll("triage: ");
+    switch (stop) {
+        .mem_fault => |f| {
+            if (tracker.fault) |ft| {
+                if (ft.addr_tainted) {
+                    try err.print("the {s} address is input-derived -- the input steered a{s} to 0x{x:0>8}.\n", .{
+                        f.kind.name(),
+                        if (f.kind == .write) " write (an arbitrary-write primitive)" else " read (a wild pointer)",
+                        f.addr,
+                    });
+                } else if (ft.val_tainted) {
+                    try err.writeAll("the stored value is input-derived, but the faulting address is not.\n");
+                } else {
+                    try err.writeAll("the fault does not appear input-derived (neither address nor value is tainted).\n");
+                }
+                return;
+            }
+            // No load/store in a block faulted: the fault is an instruction
+            // fetch (the frontend delivers a corrupted-PC fetch as a bus fault
+            // on the fetch address). The signal is whether PC is input-derived.
+            if (pc_tainted) {
+                try err.writeAll("the program counter is input-derived -- a corrupted branch/return target (control-flow hijack).\n");
+            } else {
+                try err.writeAll("the faulting fetch does not appear input-derived.\n");
+            }
+        },
+        .unmapped_fetch => {
+            if (pc_tainted) {
+                try err.writeAll("the program counter is input-derived -- a corrupted branch/return target (control-flow hijack).\n");
+            } else {
+                try err.writeAll("the corrupted fetch does not appear input-derived.\n");
+            }
+        },
+        else => {
+            if (pc_tainted) {
+                try err.writeAll("the program counter is input-derived.\n");
+            } else {
+                try err.writeAll("no input-derived value reached the fault.\n");
+            }
+        },
+    }
 }
 
 fn cmdSnapshot(

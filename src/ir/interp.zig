@@ -15,6 +15,7 @@ const std = @import("std");
 
 const op = @import("op.zig");
 const block_mod = @import("block.zig");
+const taint_mod = @import("taint.zig");
 
 const Block = block_mod.Block;
 const Inst = op.Inst;
@@ -97,6 +98,10 @@ pub const Env = struct {
     /// a copy, so a store to CCR takes effect on the next access in the same
     /// block. Null reads as false.
     trap_unaligned: ?*const bool = null,
+    /// Optional taint tracker for crash triage. Null on the fuzzing hot path
+    /// (zero cost); attached only for an instrumented triage replay. When set,
+    /// `run` propagates taint alongside every value.
+    taint: ?*taint_mod.Tracker = null,
 };
 
 /// Where in the guest a stop happened: the `insn_start` of the instruction
@@ -141,6 +146,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // same every time instead of whatever the previous block left, which a
     // fuzzer comparing runs depends on.
     @memset(scratch[0..temps.len], 0);
+    if (env.taint) |tk| tk.resetTemps(temps.len);
 
     var cur: Loc = .{ .pc = block.pc };
     // Whether an instruction has started and not yet been reported retired.
@@ -176,10 +182,12 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .ld => {
                 const v = try loadState(env, inst.imm, inst.mem);
                 try set(block, env, scratch, inst.dst, v, inst.ty);
+                if (env.taint) |tk| tk.stateLoad(block, inst, inst.imm, inst.mem.size.bytes());
             },
             .st => {
                 const v = try get(block, env, scratch, inst.args[0]);
                 try storeState(env, inst.imm, inst.mem, v);
+                if (env.taint) |tk| tk.stateStore(block, inst, inst.imm, inst.mem.size.bytes());
             },
 
             .guest_ld => {
@@ -189,9 +197,13 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const raw = access: {
                     if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                     break :access env.memory.load(env.memory.ctx, addr, info);
-                } catch |e| return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+                } catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, false);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+                };
                 const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
                 try set(block, env, scratch, inst.dst, v, inst.ty);
+                if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
             },
             .guest_st => {
                 const addr = try get(block, env, scratch, inst.args[0]);
@@ -201,7 +213,11 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 (access: {
                     if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                     break :access env.memory.store(env.memory.ctx, addr, info, v);
-                }) catch |e| return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                }) catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, true);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                };
+                if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
             },
 
             .call => {
@@ -212,17 +228,20 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const r = env.helpers[@intCast(inst.imm)](env.helper_ctx, vals[0..n]) catch
                     return .{ .helper_stop = cur };
                 if (!inst.dst.isNone()) try set(block, env, scratch, inst.dst, r, inst.ty);
+                if (env.taint) |tk| tk.compute(block, inst);
             },
 
             .add2, .sub2, .mulu2, .muls2 => {
                 const r = try compute2(block, env, scratch, inst);
                 try set(block, env, scratch, inst.dst, r[0], inst.ty);
                 try set(block, env, scratch, inst.dst2, r[1], inst.ty);
+                if (env.taint) |tk| tk.compute(block, inst);
             },
 
             else => {
                 const v = try compute(block, env, scratch, inst);
                 try set(block, env, scratch, inst.dst, v, inst.ty);
+                if (env.taint) |tk| tk.compute(block, inst);
             },
         }
     }
@@ -879,6 +898,54 @@ test "an access that must be aligned faults when it is not" {
     var e = f.env();
     const exit = try run(&b, &e, &f.scratch);
     try testing.expectEqual(MemError.Unaligned, exit.mem_fault.err);
+}
+
+test "taint flows through run: a fuzz-sourced value reaches a register and a fault records it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+
+    // r0 = load(0x1010) [taint source], r1 = r0 | 0, then load through r0 which
+    // is unmapped -> a fault whose address is the tainted r0.
+    try b.insnStart(0x10, 0);
+    try b.guestLoad(.i32, r[0], try b.constant(.i32, 0x1010), .{ .size = .l });
+    try b.insnStart(0x12, 0);
+    try b.binop(.bit_or, .i32, r[1], r[0], try b.constant(.i32, 0));
+    try b.insnStart(0x14, 0);
+    try b.guestLoad(.i32, r[2], r[0], .{ .size = .l }); // r0 holds mem bytes, unmapped -> fault
+    try b.exitTb(0);
+
+    // Taint shadow: [0x1000,0x1100) is a fuzz source; nothing else.
+    const Shadow = struct {
+        fn rt(ctx: *anyopaque, addr: u64, n: u8) bool {
+            _ = ctx;
+            _ = n;
+            return addr >= 0x1000 and addr < 0x1100;
+        }
+        fn wt(ctx: *anyopaque, addr: u64, n: u8, t: bool) void {
+            _ = ctx;
+            _ = addr;
+            _ = n;
+            _ = t;
+        }
+    };
+    var dummy: u8 = 0;
+    var state = [_]bool{false} ** @sizeOf(TestState);
+    var tt = [_]bool{false} ** 64;
+    var tk = taint_mod.Tracker.init(&state, &tt, .{ .ctx = &dummy, .readTaint = Shadow.rt, .writeTaint = Shadow.wt });
+
+    var e = f.env();
+    e.taint = &tk;
+    const exit = try run(&b, &e, &f.scratch);
+    // r0 loaded from the source is tainted, and so is r1 derived from it.
+    try testing.expect(tk.stateRange(@offsetOf(TestState, "r0"), 4));
+    try testing.expect(tk.stateRange(@offsetOf(TestState, "r1"), 4));
+    // The load through r0 faulted (r0 = mem bytes 0, unmapped), and triage
+    // knows the faulting address was input-derived.
+    try testing.expect(exit == .mem_fault);
+    try testing.expect(tk.fault.?.addr_tainted);
 }
 
 test "a CPU-state offset that would overflow is an error, not a panic" {

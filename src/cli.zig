@@ -216,6 +216,9 @@ pub const EmuOptions = struct {
     mmio_models_out: []const u8 = "",
     /// `--deliver-faults`: deliver faults as exceptions even when replaying.
     deliver_faults: bool = false,
+    /// `--triage`: on a crash, run with taint tracking and report whether the
+    /// input steered the fault (a wild pointer or a corrupted PC).
+    triage: bool = false,
     /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
     stop_on_reset: bool = false,
     /// `--start`: reach this point (without consuming --input) before running
@@ -270,6 +273,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.mmio_models_out = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--deliver-faults")) {
             opts.deliver_faults = true;
+        } else if (std.mem.eql(u8, a, "--triage")) {
+            opts.triage = true;
         } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
             opts.stop_on_reset = true;
         } else if (std.mem.eql(u8, a, "--start")) {

@@ -17,6 +17,7 @@ pub const mmio_stats = @import("emu/mmio_stats.zig");
 pub const native_mmio = @import("emu/native_mmio.zig");
 pub const mmio_model = @import("emu/mmio_model.zig");
 pub const mmio_infer = @import("emu/mmio_infer.zig");
+pub const triage = @import("emu/triage.zig");
 pub const fuzz = @import("emu/fuzz.zig");
 
 pub const AddressSpace = space.AddressSpace;
@@ -37,4 +38,5 @@ test {
     _ = native_mmio;
     _ = mmio_model;
     _ = mmio_infer;
+    _ = triage;
 }

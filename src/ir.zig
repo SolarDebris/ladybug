@@ -16,6 +16,7 @@
 pub const op = @import("ir/op.zig");
 pub const print = @import("ir/print.zig");
 pub const interp = @import("ir/interp.zig");
+pub const taint = @import("ir/taint.zig");
 
 const block_mod = @import("ir/block.zig");
 
@@ -43,4 +44,5 @@ test {
     _ = block_mod;
     _ = print;
     _ = interp;
+    _ = taint;
 }
