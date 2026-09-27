@@ -148,12 +148,17 @@ const stall = struct {
     /// The `seq` the watchdog tripped at; the handler acts only if it is
     /// still current (the callback it meant has not ended since).
     var trip_seq: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
-    /// Per process: a fork (the AFL fork server) has no watchdog thread.
+    /// Started in this process. A forked child (the AFL fork server's
+    /// executions) has no watchdog thread and does not start one: its
+    /// parent's timeout ends a stuck execution, and a thread per exec would
+    /// cost more than the executions themselves.
     var started: bool = false;
-    var atfork_done: bool = false;
+    var forked_child: bool = false;
 
     fn enter(L: *State) ?*State {
-        if (!started) start();
+        if (!started and !forked_child) start();
+        // The thread running this call is the one to interrupt.
+        target = std.c.pthread_self();
         const prev = running.load(.monotonic);
         running.store(L, .release);
         limit_ns.store(scriptOf(L).limits.time_ns, .release);
@@ -170,23 +175,19 @@ const stall = struct {
 
     fn start() void {
         started = true;
-        target = std.c.pthread_self();
         var act = std.posix.Sigaction{
             .handler = .{ .handler = onSignal },
             .mask = std.posix.sigemptyset(),
             .flags = std.posix.SA.RESTART,
         };
         std.posix.sigaction(SIGNAL, &act, null);
-        if (!atfork_done) {
-            atfork_done = true;
-            _ = std.c.pthread_atfork(null, null, forked);
-        }
+        _ = std.c.pthread_atfork(null, null, forked);
         const t = std.Thread.spawn(.{}, watch, .{}) catch return;
         t.detach();
     }
 
     fn forked() callconv(.c) void {
-        started = false;
+        forked_child = true;
     }
 
     fn watch() void {

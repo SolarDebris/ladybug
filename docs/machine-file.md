@@ -13,7 +13,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | Field | Meaning |
 |---|---|
 | `name` | A label for the board. Optional. |
-| `arch` | The architecture: `"armv7m"` or `"armv6m"`. Required. |
+| `arch` | The architecture: `"armv6m"`, `"armv7m"` (also the ARMv7E-M cores), `"armv8m.base"`, `"armv8m.main"` or `"armv8.1m.main"`. Required. |
 | `cpu` | The core (below). Selects the profile, CPUID and optional features. |
 | `memory` | The memory regions (below). Required. |
 | `flash` | Which region a flat `.bin` image loads into. Defaults to the first `rom`. |
@@ -23,11 +23,14 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `interrupts` | A periodic interrupt trigger (below). Optional. |
 | `unmapped` | What an access to unmapped space does: `"log"` (read 0, log it — the default), `"fault"`, or `"fuzz"` (reads come from the fuzz input). |
 | `semihosting` | `true` to treat `BKPT 0xAB` as ARM semihosting. Default false. Also `--semihosting`. |
-| `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M, false for ARMv6-M. |
+| `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M, false for ARMv6-M and ARMv8-M (which have none). |
 | `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64 (ARMv7-M), 32 (ARMv6-M, also the maximum there). |
 | `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8 (ARMv7-M), 2 (ARMv6-M). |
 | `fpu` | The FPU, overriding the core's: `"none"`, `"fpv4-sp"` (Cortex-M4's default), `"fpv5-sp"`, `"fpv5-dp"` (Cortex-M7's default). Naming one also adds `s0..s31 fpscr` to `--trace` lines. |
 | `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
+| `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
+| `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |
+| `idau_nsc` | With `"armsse"`: the security controller's NSCCFG, 0-3 (bit 0 lets the Secure code region 0x1xxxxxxx be Non-secure callable, bit 1 the Secure RAM region 0x3xxxxxxx). Fixed for the run: ladybug does not model the NSCCFG register itself. |
 
 ## CPU models
 
@@ -39,6 +42,21 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `cortex-m3` (default) | ARMv7-M | 0x410FC231 | |
 | `cortex-m4` | ARMv7E-M (DSP) | 0x410FC241 | FPv4-SP |
 | `cortex-m7` | ARMv7E-M (DSP) | 0x411FC272 | FPv5-D16 (double precision) |
+| `cortex-m23` | ARMv8-M Baseline | 0x411CD200 | Security Extension; no FPU |
+| `cortex-m33` | ARMv8-M Mainline (DSP) | 0x410FD213 | Security Extension, FPv5-SP |
+| `cortex-m55` | ARMv8.1-M Mainline (DSP) | 0x410FD221 | Security Extension, FPv5-D16; no MVE |
+
+ARMv8-M cores (`machines/mps2-an505.json`, `mps2-an519.json`,
+`mps3-an547.json`, `cortex-m33-generic.json`) boot in Secure state and model
+the Security Extension: the SAU and the `idau`, the banked registers and
+the Non-secure alias of the SCS at 0xe002e000, SG/BXNS/BLXNS and
+FNC_RETURN, secure exception stacking, SecureFault, TT, and MSPLIM/PSPLIM
+stack limits (a STKOF UsageFault; a HardFault on Baseline). Not modelled:
+an MPU (TT reports no MPU region), FPCCR.TS/CLRONRET/CLRONRETS (the Secure
+FP context is not cleared on entry to Non-secure code), MVE, the v8.1-M
+FPCXT system registers and half-precision arithmetic, and the SSE security
+controller and MPC/PPC gating of Non-secure accesses (the MPC registers are
+modelled by `plugins/tz_mpc.lua` so firmware that programs them runs).
 
 `"arch": "armv6m"` with no `cpu` means a Cortex-M0; an `armv6m` machine with a
 v7-M `cpu` (or the reverse) is refused. On ARMv6-M ladybug decodes only the
@@ -49,6 +67,9 @@ MemManage); every unaligned halfword or word access faults; BASEPRI and
 FAULTMASK read as zero and ignore writes; and the SCB has no SHCSR, CFSR,
 HFSR, MMFAR, BFAR, STIR or PRIGROUP, with a read-only CCR (STKALIGN and
 UNALIGN_TRP set). `machines/microbit.json` is an nRF51822 (micro:bit v1).
+ARMv8-M Baseline (Cortex-M23) is the same small system, plus CBZ/CBNZ,
+MOVW/MOVT, SDIV/UDIV, B.W, the exclusives, load-acquire/store-release and
+the Security Extension's instructions.
 
 ## Memory regions
 

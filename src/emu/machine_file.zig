@@ -148,6 +148,7 @@ pub const Machine = struct {
             .{ "armv7m", .v7m },
             .{ "armv8m.base", .v8m_base },
             .{ "armv8m.main", .v8m_main },
+            .{ "armv8.1m.main", .v81m_main },
         };
         for (table) |e| if (std.mem.eql(u8, self.arch, e[0])) return e[1];
         return null;
@@ -158,6 +159,7 @@ pub const Machine = struct {
         v7m,
         v8m_base,
         v8m_main,
+        v81m_main,
 
         /// The core a machine file with this arch and no `"cpu"` gets.
         pub fn defaultCpu(self: MArch) []const u8 {
@@ -166,6 +168,7 @@ pub const Machine = struct {
                 .v7m => "cortex-m3",
                 .v8m_base => "cortex-m23",
                 .v8m_main => "cortex-m33",
+                .v81m_main => "cortex-m55",
             };
         }
     };

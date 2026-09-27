@@ -173,6 +173,8 @@ pub const HelperId = enum(u32) {
     /// (pc): an instruction fetch the current Security state may not make
     /// (Non-secure code in Secure memory, or the reverse).
     sec_fetch,
+    /// (rn, load, pc): VLSTM (load 0) / VLLDM (load 1).
+    vlsm,
 };
 
 const G = struct {
@@ -799,6 +801,63 @@ const L = struct {
                 break :blk .end;
             },
             .bxns, .blxns => self.branchNs(),
+            .csel => self.condSelect(),
+            .dls => self.writeReg(14, try self.reg(i.rn)),
+            .wls => blk: {
+                // Rn == 0 skips the loop; otherwise LR = Rn and fall in.
+                const skip = try self.b.newLabel();
+                try self.b.brcond(.i32, .eq, try self.reg(i.rn), try self.c(0), skip);
+                try self.setReg(14, try self.reg(i.rn));
+                try self.b.movi(.i32, self.g.r[15], self.next);
+                try self.b.exitTb(0);
+                try self.b.setLabel(skip);
+                break :blk self.exitTo(self.pc +% 4 +% i.imm);
+            },
+            .le => blk: {
+                // LE: while LR > 1, decrement it and branch back (QEMU's
+                // choice of never caching the loop). LE without LR (the
+                // loop-forever form) always branches.
+                const target = self.pc +% 4 -% i.imm;
+                if (i.imm2 == 1) break :blk self.exitTo(target);
+                const done = try self.b.newLabel();
+                try self.b.brcond(.i32, .leu, self.g.r[14], try self.c(1), done);
+                try self.setReg(14, try self.bin(.sub, self.g.r[14], try self.c(1)));
+                try self.b.movi(.i32, self.g.r[15], target);
+                try self.b.exitTb(0);
+                try self.b.setLabel(done);
+                break :blk self.exitTo(self.next);
+            },
+            .bf => .next,
+            .clrm => blk: {
+                if (!self.sec_ext) break :blk self.undefined_();
+                const zero = try self.c(0);
+                for (0..15) |r| {
+                    if (i.list & (@as(u16, 1) << @intCast(r)) != 0) try self.setReg(@intCast(r), zero);
+                }
+                if (i.list & 0x8000 != 0) {
+                    // APSR: NZCVQ and GE.
+                    for ([_]TempRef{ self.g.nf, self.g.zf, self.g.cf, self.g.vf }) |f| try self.b.mov(.i32, f, zero);
+                    if (self.layout.qf) |o| try self.b.storeState(.i32, zero, o, .{ .size = .l });
+                    if (self.layout.ge) |o| try self.b.storeState(.i32, zero, o, .{ .size = .l });
+                }
+                break :blk .next;
+            },
+            .vscclrm => blk: {
+                if (!self.sec_ext or self.ns or self.layout.fp == null) break :blk self.undefined_();
+                try self.fpCheck();
+                const zero = try self.c(0);
+                var k: u32 = 0;
+                while (k < i.imm2) : (k += 1) {
+                    if (i.imm + k < 32) try self.b.storeState(.i32, zero, self.fpWord(i.imm + k), .{ .size = .l });
+                }
+                break :blk .next;
+            },
+            .vlstm, .vlldm => blk: {
+                // Secure state only; it changes FPCA, so the block ends.
+                if (!self.sec_ext or self.ns) break :blk self.undefined_();
+                try self.call(.vlsm, null, &.{ try self.reg(i.rn), try self.c(@intFromBool(i.op == .vlldm)), try self.c(self.pc) }, .{});
+                break :blk .end;
+            },
             .ldrd, .strd => self.dual(),
             .ldm, .ldmdb, .pop => self.loadMultiple(),
             .stm, .stmdb, .push => self.storeMultiple(),
@@ -1159,6 +1218,22 @@ const L = struct {
         const v = try self.tmp();
         try self.call(.tt, v, &.{ try self.reg(i.rn), try self.c(i.imm) }, .{ .writes_globals = false });
         return self.writeReg(i.rd, v);
+    }
+
+    /// CSEL, CSINC, CSINV, CSNEG: Rd = cond ? Rn : op(Rm); a register
+    /// field of 15 reads as zero.
+    fn condSelect(self: *L) !Flow {
+        const i = self.i;
+        const rn = if (i.rn == 15) try self.c(0) else try self.reg(i.rn);
+        const rm0 = if (i.rm == 15) try self.c(0) else try self.reg(i.rm);
+        const rm = switch (i.imm & 3) {
+            0 => rm0,
+            1 => try self.bin(.add, rm0, try self.c(1)),
+            2 => try self.un(.bit_not, rm0),
+            else => try self.bin(.sub, try self.c(0), rm0),
+        };
+        const cond = try self.condTemp(@enumFromInt(i.imm2));
+        return self.writeReg(i.rd, try self.movcondT(.ne, cond, try self.c(0), rn, rm));
     }
 
     /// BXNS / BLXNS: Secure state only.

@@ -51,9 +51,9 @@ const usage =
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2, Cortex-M3), armv7em (plus DSP,
     \\                         Cortex-M4/M7), armv6m (Cortex-M0 Thumb subset),
-    \\                         armv8m.base (Cortex-M23) or armv8m.main
-    \\                         (Cortex-M33); what the profile lacks shows as
-    \\                         undefined
+    \\                         armv8m.base (Cortex-M23), armv8m.main
+    \\                         (Cortex-M33) or armv8.1m.main (Cortex-M55, no
+    \\                         MVE); what the profile lacks shows as undefined
     \\                         [default: armv7m]
     \\      --base ADDR        address of a flat file's first byte
     \\
@@ -384,6 +384,7 @@ fn cmdDisas(
             .armv6m => .v6m,
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
+            .armv81m_main => .v81m_main,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }

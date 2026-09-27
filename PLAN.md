@@ -674,6 +674,40 @@ generalises per architecture and is documented as it does.
    stack limits, and the Security Extension (TrustZone-M): secure/non-secure
    banking, SAU/IDAU, SG/BXNS/BLXNS, secure exception stacking. Oracles: QEMU
    `mps2-an505`/`an521`, `mps3-an547` for M55.
+   **Done.** Profiles `v8m_base`, `v8m_main`, `v81m_main` gate the shared
+   decoder; cores cortex-m23/m33/m55 (the M55 without MVE), all with the
+   Security Extension. The CPU keeps the running Security state's banked
+   registers in `State` and swaps the other bank on a switch; the NVIC has
+   both banks of the SCB, a SysTick per state, Non-secure instances of the
+   banked exceptions (ids from `NS_BASE`), ITNS, AIRCR.BFHFNMINS/PRIS, the
+   SAU and SFSR/SFAR, and the SCS's Non-secure alias. Data accesses from
+   Non-secure state go through an Mmu hook (SAU+IDAU: AUVIOL); fetches are
+   checked by the lifter per instruction (INVEP/INVTRAN, the SG gate), with
+   the block cache flushed when the SAU changes. Exception entry and return
+   follow QEMU's v7m_push_stack/exception_taken/exception_exit (r4-r11
+   under the integrity signature for a Non-secure handler, cleared
+   registers, ES/S/DCRS checks, derived SecureFault/BusFault for stacking
+   faults), without tail-chaining. MSPLIM/PSPLIM: lifted SP writes compare
+   against `State.splim`. v8.1-M: CSEL family, WLS/DLS/LE, BF (a NOP),
+   CLRM, VSCCLRM, VLSTM/VLLDM. Also: a device that makes an interrupt
+   pending mid-block ends the block at the next instruction (the IR's
+   `exit_request`), and the trace line of an instruction an interrupt
+   follows shows the post-entry state, both as QEMU does.
+   Verified: the tester's v8m suite (M33 on mps2-an505, M23 on the AN519
+   map) matches QEMU in UART and trace; `examples/cortex-m33/tz.c` (BLXNS,
+   an SG veneer, a Non-secure SVC, FNC_RETURN, a Non-secure IRQ over
+   Secure code, AUVIOL) matches QEMU's trace up to QEMU's AUVIOL, which
+   leaves SFARVALID/SFAR clear where the architecture sets them;
+   `examples/cortex-m55/v81m.c` (clang -O2 LOB and CSEL code) is identical
+   to QEMU mps3-an547 over its whole trace; thumb_fuzz_diff --profile v8m
+   (14,000 instructions vs unicorn's Cortex-M33) and the Baseline decode
+   diff vs LLVM show no unexpected difference.
+   *Not modelled:* an MPU (TT reports none), FPCCR.TS/CLRONRET/CLRONRETS
+   (the Secure FP context is not cleared entering Non-secure code), MVE and
+   v8.1-M's FPCXT registers and FP16 arithmetic, the SSE security
+   controller (NSCCFG is the machine file's `idau_nsc`) and MPC/PPC gating;
+   a malformed EXC_RETURN faults on a new frame from the handler rather
+   than tail-chaining on the existing one.
 4. **A-profile 32-bit.** A32 + T32 on one shared decoder, reusing the M-profile
    T32 where encodings match.
    - (a) ARMv4T/v5TE (ARM7TDMI, ARM926EJ-S): banked modes

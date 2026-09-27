@@ -27,6 +27,12 @@ pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
     const base: []const u8 = switch (i.op) {
         .@"and" => "and",
         .dsp => i.dsp.name(),
+        .csel => switch (i.imm & 3) {
+            0 => "csel",
+            1 => "csinc",
+            2 => "csinv",
+            else => "csneg",
+        },
         .tt => switch (i.imm & 3) {
             0 => "tt",
             1 => "ttt",
@@ -201,6 +207,28 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .cbz, .cbnz => try w.print(" {s}, 0x{x}", .{ reg_names[i.rn], target }),
         .bx, .blx, .bxns, .blxns => try w.print(" {s}", .{reg_names[i.rm]}),
         .tt => try w.print(" {s}, {s}", .{ reg_names[i.rd], reg_names[i.rn] }),
+        .vlstm, .vlldm => try w.print(" {s}", .{reg_names[i.rn]}),
+        .csel => {
+            const zr = [2][]const u8{ reg_names[i.rn], reg_names[i.rm] };
+            try w.print(" {s}, {s}, {s}, {s}", .{ reg_names[i.rd], if (i.rn == 15) "zr" else zr[0], if (i.rm == 15) "zr" else zr[1], @tagName(@as(decode.Cond, @enumFromInt(i.imm2))) });
+        },
+        .dls => try w.print(" lr, {s}", .{reg_names[i.rn]}),
+        .wls => try w.print(" lr, {s}, 0x{x}", .{ reg_names[i.rn], pc +% 4 +% i.imm }),
+        .le => if (i.imm2 == 1) try w.print(" 0x{x}", .{pc +% 4 -% i.imm}) else try w.print(" lr, 0x{x}", .{pc +% 4 -% i.imm}),
+        .bf => {},
+        .clrm => {
+            try w.writeByte(' ');
+            try w.writeByte('{');
+            var first = true;
+            for (0..16) |r| {
+                if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
+                if (!first) try w.writeAll(", ");
+                first = false;
+                try w.writeAll(if (r == 15) "apsr" else reg_names[r]);
+            }
+            try w.writeByte('}');
+        },
+        .vscclrm => try w.print(" {{s{d}-s{d}, vpr}}", .{ i.imm, i.imm + i.imm2 - 1 }),
         .tbb => try w.print(" [{s}, {s}]", .{ reg_names[i.rn], reg_names[i.rm] }),
         .tbh => try w.print(" [{s}, {s}, lsl #1]", .{ reg_names[i.rn], reg_names[i.rm] }),
         .it => {
@@ -239,9 +267,14 @@ pub fn listing(w: *std.Io.Writer, bytes: []const u8, base: u32) !void {
 /// `undefined`, exactly as the CPU would treat it.
 pub fn listingFor(w: *std.Io.Writer, profile: decode.Profile, bytes: []const u8, base: u32) !void {
     var off: usize = 0;
+    // ITSTATE, followed through the listing so instructions in an IT block
+    // print with their condition (`addeq`, `bxne`) as objdump does.
+    var it: u8 = 0;
     while (off + 2 <= bytes.len) {
         const pc = base +% @as(u32, @intCast(off));
         const hw1 = std.mem.readInt(u16, bytes[off..][0..2], .little);
+        const in_it = it & 0xf != 0;
+        var insn: decode.Insn = undefined;
         if (decode.is32(hw1)) {
             if (off + 4 > bytes.len) {
                 try w.print("{x:0>8}:  {x:0>4}       .short 0x{x:0>4}\n", .{ pc, hw1, hw1 });
@@ -249,18 +282,28 @@ pub fn listingFor(w: *std.Io.Writer, profile: decode.Profile, bytes: []const u8,
             }
             const hw2 = std.mem.readInt(u16, bytes[off + 2 ..][0..2], .little);
             try w.print("{x:0>8}:  {x:0>4} {x:0>4}  ", .{ pc, hw1, hw2 });
-            try format(w, decode.decodeFor(profile, hw1, hw2, false), pc);
+            insn = decode.decodeFor(profile, hw1, hw2, in_it);
             off += 4;
         } else {
             try w.print("{x:0>8}:  {x:0>4}       ", .{ pc, hw1 });
-            try format(w, decode.decodeFor(profile, hw1, 0, false), pc);
+            insn = decode.decodeFor(profile, hw1, 0, in_it);
             off += 2;
         }
+        var shown = insn;
+        if (in_it and insn.cond == .al) shown.cond = @enumFromInt(it >> 4);
+        try format(w, shown, pc);
+        it = if (insn.op == .it and !in_it) @truncate((insn.imm << 4) | insn.imm2) else advanceIt(it);
         try w.writeByte('\n');
     }
     if (off < bytes.len and bytes.len - off == 1) {
         try w.print("{x:0>8}:  {x:0>2}         .byte 0x{x:0>2}\n", .{ base +% @as(u32, @intCast(off)), bytes[off], bytes[off] });
     }
+}
+
+/// ITSTATE after one instruction (as the lifter's `advanceIt`).
+fn advanceIt(it: u8) u8 {
+    if (it & 0x7 == 0) return 0;
+    return (it & 0xe0) | ((it << 1) & 0x1f);
 }
 
 /// The memory-barrier option field, as the assembler spells it.
@@ -338,6 +381,19 @@ test "instructions format in unified syntax" {
     try testing.expectEqualStrings("ittt ne", try text(&buf, 0xbf1e, 0, 0));
     try testing.expectEqualStrings("dmb ish", try text(&buf, 0xf3bf, 0x8f5b, 0));
     try testing.expectEqualStrings("dmb sy", try text(&buf, 0xf3bf, 0x8f5f, 0));
+}
+
+test "a listing shows the IT condition on the instructions it covers" {
+    // ite eq ; addeq r0, #1 ; bxne lr ; nop
+    const code = [_]u8{ 0x0c, 0xbf, 0x01, 0x30, 0x70, 0x47, 0x00, 0xbf };
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try listingFor(&w, .v7m, &code, 0);
+    const out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "adds") == null); // no S inside IT
+    try testing.expect(std.mem.indexOf(u8, out, "addeq r0, r0, #0x1") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "bxne lr") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "nop\n") != null);
 }
 
 // -- floating point ---------------------------------------------------------------

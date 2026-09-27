@@ -57,7 +57,7 @@ pub const Outcome = enum {
 
     pub fn of(stop: Stop) Outcome {
         return switch (stop) {
-            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state => .crash,
+            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .security_fault => .crash,
             .max_insns => .hang,
             else => .ok,
         };

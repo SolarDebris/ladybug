@@ -139,6 +139,8 @@ pub const Model = struct {
         // ARMv8-M, with the Security Extension as QEMU's MPS2/MPS3 boards
         // configure them. (QEMU has no Cortex-M23; its CPUID is Arm's r1p0.)
         if (eql(cpu_name, "cortex-m23")) return .{ .profile = .v8m_base, .cpuid = 0x411c_d200, .security = true };
+        // ARMv8.1-M without MVE: the scalar core of QEMU's mps3-an547.
+        if (eql(cpu_name, "cortex-m55")) return .{ .profile = .v81m_main, .cpuid = 0x410f_d221, .fpu = fpv5_dp, .security = true, .mvfr = .{ 0x1011_0221, 0x1210_0211, 0x0000_0040 } };
         if (eql(cpu_name, "cortex-m33")) return .{ .profile = .v8m_main, .cpuid = 0x410f_d213, .fpu = fpv5_sp, .security = true, .mvfr = .{ 0x1011_0021, 0x1100_0011, 0x0000_0040 } };
         return null;
     }
@@ -159,7 +161,7 @@ pub const Model = struct {
     }
 
     /// The names `named` accepts, for an error message.
-    pub const known = "cortex-m0, cortex-m0+, cortex-m1, cortex-m3, cortex-m4, cortex-m7, cortex-m23, cortex-m33";
+    pub const known = "cortex-m0, cortex-m0+, cortex-m1, cortex-m3, cortex-m4, cortex-m7, cortex-m23, cortex-m33, cortex-m55";
 };
 
 pub const Config = struct {
@@ -290,6 +292,17 @@ pub const Cpu = struct {
     /// The SAU changed: every translated block's attribution checks are
     /// stale. Polled by the engine (`takeTbFlush`).
     tb_flush: bool = false,
+    /// The core's own accesses on behalf of Secure state made while
+    /// Non-secure (a function return popping the Secure stack, lazy
+    /// preservation of a Secure FP context): exempt from the SAU check.
+    as_secure: bool = false,
+    /// The exception a fault during ARMv8-M stacking derived, if any.
+    derived: ?u32 = null,
+    /// Set when an interrupt may have become takeable mid-block (an SCS
+    /// write, an IRQ line going high): the interpreter ends the block
+    /// before the next instruction so it is taken there, where QEMU takes
+    /// it.
+    exit_request: bool = false,
 
     /// The banked registers of the Security state not running now. The
     /// running state's are in `State` (r13/other_sp, CONTROL's nPRIV and
@@ -405,6 +418,7 @@ pub const Cpu = struct {
         self.trigger_next = core.trigger_next;
         self.trigger_cursor = core.trigger_cursor;
         self.v8 = core.v8;
+        self.exit_request = false;
         // The NVIC was just replaced wholesale, so any state cached out of it
         // must be re-derived, or a restored run diverges from a fresh one.
         self.syncUnalign();
@@ -421,6 +435,7 @@ pub const Cpu = struct {
         self.nvic.vtor_ns = self.cfg.vector_table_ns & 0xffff_ff80;
         self.v8 = .{};
         self.tb_flush = self.nvic.security;
+        self.exit_request = false;
         self.stop = null;
         self.deferred_stop = null;
         self.sleeping = .awake;
@@ -570,7 +585,7 @@ pub const Cpu = struct {
     /// The stack limits exist in this Security state? Baseline has only the
     /// Secure pair.
     fn hasLimits(self: *const Cpu, secure: bool) bool {
-        return self.isV8() and (secure or self.cfg.model.profile == .v8m_main);
+        return self.isV8() and (secure or self.cfg.model.profile != .v8m_base);
     }
 
     /// The security attribution of an instruction fetch, for the lifter.
@@ -588,7 +603,7 @@ pub const Cpu = struct {
     fn secTranslate(ctx: *anyopaque, va: u64, kind: interp.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         _ = unpriv;
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        if (self.isSecure() or kind == .fetch) return va;
+        if (self.isSecure() or self.as_secure or kind == .fetch) return va;
         const a = self.nvic.attribution(@truncate(va), self.cfg.idau, false, false);
         if (a.ns) return va;
         return error.Translation;
@@ -626,14 +641,21 @@ pub const Cpu = struct {
     }
 
     /// PreserveFPState: the lazily reserved S0-S15 and FPSCR go to FPCAR.
-    fn preserveFp(self: *Cpu) bool {
+    /// PreserveFPState: the lazily reserved S0-S15 and FPSCR go to FPCAR.
+    /// Null when done, else the error of the store that failed and its
+    /// address.
+    fn preserveFp(self: *Cpu) ?struct { err: emu.space.AccessError, addr: u32 } {
         const base = self.nvic.fpcar;
-        for (0..16) |i| {
-            if (!self.write32(base +% @as(u32, @intCast(i)) * 4, self.state.s[i])) return false;
+        // A Secure context goes to Secure memory, whatever state runs now.
+        self.as_secure = self.nvic.fpccr & (1 << 2) != 0;
+        defer self.as_secure = false;
+        for (0..17) |i| {
+            const a = base +% (if (i == 16) @as(u32, 0x40) else @as(u32, @intCast(i)) * 4);
+            const v = if (i == 16) self.state.fpscr else self.state.s[i];
+            self.space.store(a, 4, .little, v) catch |e| return .{ .err = e, .addr = a };
         }
-        if (!self.write32(base +% 0x40, self.state.fpscr)) return false;
         self.nvic.fpccr &= ~nvic_mod.FPCCR_LSPACT;
-        return true;
+        return null;
     }
 
     fn hFpCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -651,15 +673,24 @@ pub const Cpu = struct {
             return interp.HelperError.Stop;
         }
         if (self.nvic.fpccr & nvic_mod.FPCCR_LSPACT != 0) {
-            if (!self.preserveFp()) {
+            if (self.preserveFp()) |failed| {
                 self.state.r[15] = fpc;
                 self.nvic.fpccr &= ~nvic_mod.FPCCR_LSPACT;
-                if (self.deliverFault(.{
+                // Into memory of the wrong Security state: a SecureFault
+                // (SFSR.LSPERR); otherwise a BusFault.
+                const f: Fault = if (failed.err == error.Translation) .{
+                    .exception = nvic_mod.SECUREFAULT,
+                    .sfsr = 1 << 5,
+                    .addr = failed.addr,
+                    .pc = fpc,
+                    .name = "securefault (lazy FP state preservation)",
+                } else .{
                     .exception = nvic_mod.BUSFAULT,
                     .cfsr = Fault.LSPERR,
                     .pc = fpc,
                     .name = "busfault (lazy FP state preservation)",
-                })) |st| return self.stopWith(st);
+                };
+                if (self.deliverFault(f)) |st| return self.stopWith(st);
                 self.redirect = true;
                 return interp.HelperError.Stop;
             }
@@ -702,6 +733,10 @@ pub const Cpu = struct {
         return &self.unalign_trap;
     }
 
+    pub fn exitRequestPtr(self: *Cpu) *bool {
+        return &self.exit_request;
+    }
+
     fn syncUnalign(self: *Cpu) void {
         // Without the Main Extension there is no unaligned support at all:
         // UNALIGN_TRP is RAO. The CCR is banked by Security state.
@@ -726,10 +761,42 @@ pub const Cpu = struct {
         return lift.translate(space, .{ .profile = self.cfg.model.profile, .layout = l, .fpu = self.cfg.model.fpu, .security = sec }, @truncate(at), m, max_insns, b);
     }
 
-    const helper_table = [_]interp.Helper{
-        hBxWritePc, hUndefined,  hSvc,      hWfi,  hIdle, hBkpt,    hMrs, hMsr,  hCps,  hRbit, hSsat, hUsat,
-        hExclSet,   hExclCheck,  hClrex,    hDiv0, hDsp,  hFpCheck, hVfp, hVmrs, hVmsr, hTt,   hSg,   hBxns,
-        hBlxns,     hStackLimit, hSecFetch,
+    /// The lifter's helpers, by `HelperId`: every id must have one.
+    const helper_table = blk: {
+        const impl = .{
+            .bx_write_pc = hBxWritePc,
+            .undefined_insn = hUndefined,
+            .svc = hSvc,
+            .wfi = hWfi,
+            .idle = hIdle,
+            .bkpt = hBkpt,
+            .mrs = hMrs,
+            .msr = hMsr,
+            .cps = hCps,
+            .rbit = hRbit,
+            .ssat = hSsat,
+            .usat = hUsat,
+            .excl_set = hExclSet,
+            .excl_check = hExclCheck,
+            .clrex = hClrex,
+            .div0 = hDiv0,
+            .dsp = hDsp,
+            .fp_check = hFpCheck,
+            .vfp = hVfp,
+            .vmrs = hVmrs,
+            .vmsr = hVmsr,
+            .tt = hTt,
+            .sg = hSg,
+            .bxns = hBxns,
+            .blxns = hBlxns,
+            .stack_limit = hStackLimit,
+            .sec_fetch = hSecFetch,
+            .vlsm = hVlsm,
+        };
+        const ids = std.enums.values(HelperId);
+        var t: [ids.len]interp.Helper = undefined;
+        for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
+        break :blk t;
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -805,8 +872,7 @@ pub const Cpu = struct {
     }
 
     fn faultStop(f: Fault) Stop {
-        if (f.exception == nvic_mod.SECUREFAULT and f.sfsr & (Fault.INVEP | Fault.INVTRAN) != 0)
-            return .{ .invalid_state = .{ .pc = f.pc, .target = f.pc } };
+        if (f.exception == nvic_mod.SECUREFAULT) return .{ .security_fault = .{ .pc = f.pc, .sfsr = f.sfsr, .addr = if (f.addr) |a| a else null } };
         return switch (f.cfsr) {
             Fault.UNDEFINSTR, Fault.NOCP => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
             Fault.INVSTATE, Fault.INVPC => .{ .invalid_state = .{ .pc = f.pc, .target = f.addr orelse 0 } },
@@ -1154,12 +1220,11 @@ pub const Cpu = struct {
     /// an integrity signature, and the registers are cleared; the handler
     /// runs in the exception's Security state. `id` is the NVIC's id (a
     /// Non-secure banked exception is `NS_BASE + n`).
-    fn exceptionEntryV8(self: *Cpu, id: u32) ?Stop {
+    fn exceptionEntryV8(self: *Cpu, id0: u32) ?Stop {
         const s = &self.state;
-        const n = nvic_mod.excNumber(id);
         const security = self.nvic.security;
-        const target_s = self.nvic.targetsSecure(id);
         const was_secure = security and self.isSecure();
+        self.derived = null;
         const was_thread = s.ipsr == 0;
         const ret = s.r[15];
 
@@ -1186,7 +1251,7 @@ pub const Cpu = struct {
         } else {
             const words = [8]u32{ s.r[0], s.r[1], s.r[2], s.r[3], s.r[12], s.r[14], ret, psr };
             for (words, 0..) |w, i| {
-                if (!self.write32(frame +% @as(u32, @intCast(i)) *% 4, w)) return self.stackingLockup(ret);
+                self.stackWrite(frame +% @as(u32, @intCast(i)) *% 4, w);
             }
             if (fp_frame) {
                 if (self.nvic.fpccr & nvic_mod.FPCCR_LSPEN != 0) {
@@ -1200,15 +1265,28 @@ pub const Cpu = struct {
                     self.nvic.fpccr = cc;
                 } else {
                     for (0..16) |i| {
-                        if (!self.write32(frame +% 0x20 +% @as(u32, @intCast(i)) * 4, s.s[i])) return self.stackingLockup(ret);
+                        self.stackWrite(frame +% 0x20 +% @as(u32, @intCast(i)) * 4, s.s[i]);
                     }
-                    if (!self.write32(frame +% 0x60, s.fpscr)) return self.stackingLockup(ret);
+                    self.stackWrite(frame +% 0x60, s.fpscr);
                 }
             }
             s.r[13] = frame;
         }
 
         // -- ExceptionTaken --
+        // A fault while stacking is a derived exception: taken instead of
+        // this one if it is more urgent (this one stays pending), else
+        // after it.
+        var id = id0;
+        if (self.derived) |d| {
+            if (self.nvic.groupOfId(d) < self.nvic.groupOfId(id0)) {
+                if (!self.nvic.pending.isSet(id0)) self.nvic.pend(id0);
+                self.nvic.pending.unset(d);
+                id = d;
+            }
+        }
+        const n = nvic_mod.excNumber(id);
+        const target_s = self.nvic.targetsSecure(id);
         if (was_secure and !target_s) {
             // Secure registers into a Non-secure handler: r4-r11 go on the
             // Secure stack too, under the integrity signature.
@@ -1218,10 +1296,8 @@ pub const Cpu = struct {
                 s.r[13] = s.splim;
             } else {
                 const sig: u32 = if (fp_frame) 0xfefa_125a else 0xfefa_125b;
-                if (!self.write32(f2, sig)) return self.stackingLockup(ret);
-                for (4..12) |r| {
-                    if (!self.write32(f2 +% 8 +% @as(u32, @intCast(r - 4)) * 4, s.r[r])) return self.stackingLockup(ret);
-                }
+                self.stackWrite(f2, sig);
+                for (4..12) |r| self.stackWrite(f2 +% 8 +% @as(u32, @intCast(r - 4)) * 4, s.r[r]);
                 s.r[13] = f2;
             }
         }
@@ -1229,8 +1305,9 @@ pub const Cpu = struct {
         // SPSEL: the exception's own Security state's CONTROL.SPSEL.
         const target_control = if (!security or target_s == self.isSecure()) s.control else self.v8.other.control;
         if (target_control & 2 != 0) lr |= 0x04;
-        if (security and !target_s) {
-            // Nothing of the Secure state leaks into a Non-secure handler.
+        // Nothing of the Secure state leaks into a Non-secure handler (and
+        // ARMv8.1-M clears the caller-saved registers on every entry).
+        if (security and (!target_s or self.cfg.model.profile == .v81m_main)) {
             for ([_]usize{ 0, 1, 2, 3, 12 }) |r| s.r[r] = 0;
             if (was_secure) {
                 for (4..12) |r| s.r[r] = 0;
@@ -1244,7 +1321,11 @@ pub const Cpu = struct {
         }
 
         const vtor = if (target_s) self.nvic.vtor else self.nvic.vtor_ns;
-        const vector = self.read32(vtor +% n *% 4) orelse {
+        // The vector is fetched as the exception's Security state.
+        self.as_secure = target_s;
+        const vector_or_null = self.read32(vtor +% n *% 4);
+        self.as_secure = false;
+        const vector = vector_or_null orelse {
             self.nvic.hfsr |= 1 << 1; // VECTTBL
             return .{ .lockup = ret };
         };
@@ -1269,6 +1350,32 @@ pub const Cpu = struct {
         }
         s.r[15] = vector & ~@as(u32, 1);
         return null;
+    }
+
+    /// One word of an ARMv8-M exception frame. The first failure records its
+    /// cause and pends the derived exception (QEMU's v7m_stack_write): a
+    /// Non-secure frame into Secure memory is a SecureFault (AUVIOL, with
+    /// SFAR), anything else a BusFault (STKERR); a disabled fault escalates
+    /// to HardFault. Later words of the frame are not written.
+    fn stackWrite(self: *Cpu, addr: u32, value: u32) void {
+        if (self.derived != null) return;
+        self.space.store(addr, 4, .little, value) catch |e| {
+            var d: u32 = undefined;
+            if (e == error.Translation) {
+                self.nvic.sfsr |= Fault.AUVIOL | Fault.SFARVALID;
+                self.nvic.sfar = addr;
+                d = nvic_mod.SECUREFAULT;
+            } else {
+                self.nvic.cfsr |= Fault.STKERR;
+                d = nvic_mod.BUSFAULT;
+            }
+            if (!self.nvic.faultEnabled(d)) {
+                self.nvic.hfsr |= 1 << 30; // FORCED
+                d = nvic_mod.HARDFAULT;
+            }
+            self.nvic.pend(d);
+            self.derived = d;
+        };
     }
 
     /// A fault while stacking is a derived BusFault (STKERR); with no room
@@ -1560,6 +1667,8 @@ pub const Cpu = struct {
         const frame = if (secure_now)
             (if (want_psp) self.psp() else self.msp())
         else if (want_psp) self.v8.other.psp else self.v8.other.msp;
+        self.as_secure = true;
+        defer self.as_secure = false;
         const new_pc = self.read32(frame) orelse return self.faultAt(at, .{ .exception = nvic_mod.BUSFAULT, .cfsr = Fault.PRECISERR, .pc = at, .addr = frame, .name = "busfault (function return frame)" });
         const new_psr = self.read32(frame +% 4) orelse return self.faultAt(at, .{ .exception = nvic_mod.BUSFAULT, .cfsr = Fault.PRECISERR, .pc = at, .addr = frame +% 4, .name = "busfault (function return frame)" });
         const exc = new_psr & 0x1ff;
@@ -1988,6 +2097,63 @@ pub const Cpu = struct {
         return interp.HelperError.Stop;
     }
 
+    /// VLSTM / VLLDM (QEMU's v7m_vlstm/v7m_vlldm): Secure code saving the FP
+    /// registers (lazily, with FPCCR.LSPEN) before calling Non-secure code,
+    /// and restoring them after. Nothing to do unless the Secure state has
+    /// FP context (CONTROL.SFPA).
+    fn hVlsm(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const s = &self.state;
+        const fptr: u32 = @truncate(args[0]);
+        const load = args[1] != 0;
+        const at: u32 = @truncate(args[2]);
+        if (!self.nvic.has_fpu or s.control & CONTROL_SFPA == 0) return 0;
+        if (!self.fpEnabled()) return self.helperFault(at, .{ .exception = nvic_mod.USAGEFAULT, .cfsr = Fault.NOCP, .pc = at, .name = "usagefault (no coprocessor: VLSTM/VLLDM)" });
+        const lspact = self.nvic.fpccr & nvic_mod.FPCCR_LSPACT != 0;
+        if (load) {
+            if (lspact) {
+                // Never saved: the registers still hold the Secure state.
+                self.nvic.fpccr &= ~nvic_mod.FPCCR_LSPACT;
+            } else {
+                if (fptr & 7 != 0) return self.helperFault(at, .{ .exception = nvic_mod.USAGEFAULT, .cfsr = Fault.UNALIGNED, .pc = at, .name = "usagefault (VLLDM: unaligned frame)" });
+                var w: [17]u32 = undefined;
+                for (&w, 0..) |*v, i| {
+                    const a = fptr +% (if (i == 16) @as(u32, 0x40) else @as(u32, @intCast(i)) * 4);
+                    v.* = self.read32(a) orelse return self.helperFault(at, .{ .exception = nvic_mod.BUSFAULT, .cfsr = Fault.PRECISERR, .pc = at, .addr = a, .name = "busfault (VLLDM)" });
+                }
+                @memcpy(s.s[0..16], w[0..16]);
+                s.fpscr = w[16];
+            }
+            s.control |= CONTROL_FPCA;
+            return 0;
+        }
+        if (lspact) return self.helperFault(at, .{ .exception = nvic_mod.SECUREFAULT, .sfsr = 1 << 7, .pc = at, .name = "securefault (VLSTM with lazy state already active)" });
+        if (fptr & 7 != 0) return self.helperFault(at, .{ .exception = nvic_mod.USAGEFAULT, .cfsr = Fault.UNALIGNED, .pc = at, .name = "usagefault (VLSTM: unaligned frame)" });
+        if (self.nvic.fpccr & nvic_mod.FPCCR_LSPEN == 0) {
+            for (0..17) |i| {
+                const a = fptr +% (if (i == 16) @as(u32, 0x40) else @as(u32, @intCast(i)) * 4);
+                const v = if (i == 16) s.fpscr else s.s[i];
+                if (!self.write32(a, v)) return self.helperFault(at, .{ .exception = nvic_mod.BUSFAULT, .cfsr = Fault.PRECISERR, .pc = at, .addr = a, .name = "busfault (VLSTM)" });
+            }
+        } else {
+            // Lazy: reserve the space; the first FP instruction saves it.
+            self.nvic.fpcar = fptr & ~@as(u32, 7);
+            var cc = self.nvic.fpccr & ~@as(u32, 0x17b);
+            cc |= nvic_mod.FPCCR_LSPACT | (1 << 2) | (1 << 4); // S, HFRDY
+            if (!self.privileged()) cc |= 1 << 1;
+            if (s.ipsr == 0) cc |= 1 << 3;
+            self.nvic.fpccr = cc;
+        }
+        s.control &= ~CONTROL_FPCA;
+        return 0;
+    }
+
+    /// Deliver a fault from inside a helper and end the block (or stop).
+    fn helperFault(self: *Cpu, at: u32, f: Fault) interp.HelperError!u64 {
+        if (self.faultAt(at, f)) |st| return self.stopWith(st);
+        return interp.HelperError.Stop;
+    }
+
     // -- semihosting -------------------------------------------------------
 
     /// ARM semihosting through BKPT 0xAB: r0 is the operation, r1 its
@@ -2054,6 +2220,7 @@ pub const Cpu = struct {
 
     fn scsWriteView(self: *Cpu, offset: u64, size: u8, value: u64, secure: bool) void {
         defer self.syncUnalign();
+        self.exit_request = true;
         switch (self.nvic.writeView(@truncate(offset), size, @truncate(value), secure)) {
             .none => {},
             .reset_request => self.deferred_stop = .{ .reset_request = self.state.r[15] },
@@ -2095,5 +2262,6 @@ pub const Cpu = struct {
         _ = source;
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         self.nvic.setLine(irq, level);
+        if (level) self.exit_request = true;
     }
 };

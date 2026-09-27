@@ -108,6 +108,11 @@ pub const Env = struct {
     /// a copy, so a store to CCR takes effect on the next access in the same
     /// block. Null reads as false.
     trap_unaligned: ?*const bool = null,
+    /// Set (by a device, mid-block) when something the architecture must
+    /// look at between instructions happened -- an interrupt became pending
+    /// -- so the block ends before its next instruction (`interrupted`).
+    /// Cleared when acted on. Null: never.
+    exit_request: ?*bool = null,
     /// Optional taint tracker for crash triage. Null on the fuzzing hot path
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.
@@ -127,6 +132,9 @@ pub const Exit = union(enum) {
     exit_tb: u64,
     /// A helper stopped the guest during this instruction.
     helper_stop: Loc,
+    /// `exit_request` was set: the block ended before this instruction,
+    /// which has not started.
+    interrupted: Loc,
     /// A guest access failed during this instruction.
     mem_fault: struct { at: Loc, addr: u64, kind: AccessKind, err: MemError },
     /// The budget ran out; this instruction is the first *not* run.
@@ -171,6 +179,10 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .insn_start => {
                 if (in_insn) retire(env, cur.pc);
                 cur = .{ .pc = inst.imm, .extra = inst.extra };
+                if (env.exit_request) |f| if (f.*) {
+                    f.* = false;
+                    if (in_insn) return .{ .interrupted = cur };
+                };
                 if (env.budget) |*left| {
                     if (left.* == 0) return .{ .budget = cur };
                     left.* -= 1;

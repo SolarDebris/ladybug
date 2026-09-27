@@ -217,6 +217,22 @@ pub const Op = enum {
     sg,
     bxns,
     blxns,
+    /// VLSTM/VLLDM Rn: Secure code saving (and restoring) the FP state
+    /// around a call into Non-secure code.
+    vlstm,
+    vlldm,
+    /// ARMv8.1-M: CSEL/CSINC/CSINV/CSNEG (`imm` the op, `imm2` the
+    /// condition; rn/rm of 15 read as zero), the low-overhead loops (`imm`
+    /// the branch offset; for LE `imm2` 1 is the loop-forever form without
+    /// LR), branch future (a hint), CLRM (`list`, bit 15 the APSR) and
+    /// VSCCLRM (`rd` the first S register, `imm` how many).
+    csel,
+    wls,
+    dls,
+    le,
+    bf,
+    clrm,
+    vscclrm,
     /// A DSP-extension instruction (ARMv7E-M); which one is `Insn.dsp`.
     dsp,
     /// Floating point (VFP): data processing (`Insn.fp.dp`), load/store
@@ -358,21 +374,25 @@ pub const Profile = enum {
     /// ARMv8-M Mainline (Cortex-M33/M35P), with the DSP extension as QEMU's
     /// Cortex-M33 has it: ARMv7E-M plus the v8-M additions.
     v8m_main,
+    /// ARMv8.1-M Mainline (Cortex-M55) without MVE: v8-M Mainline plus the
+    /// low-overhead loops (WLS/DLS/LE), branch future (NOPs here), CSEL and
+    /// friends, CLRM and VSCCLRM.
+    v81m_main,
 
-    /// ARMv8-M, either variant.
+    /// ARMv8-M, any variant.
     pub fn isV8m(self: Profile) bool {
-        return self == .v8m_base or self == .v8m_main;
+        return self == .v8m_base or self == .v8m_main or self == .v81m_main;
     }
 
     /// The DSP extension.
     pub fn hasDsp(self: Profile) bool {
-        return self == .v7em or self == .v8m_main;
+        return self == .v7em or self == .v8m_main or self == .v81m_main;
     }
 
     /// Thumb-2 as ARMv7-M has it (IT, the 32-bit data-processing forms):
     /// the Main Extension, as ARMv8-M calls it.
     pub fn hasMain(self: Profile) bool {
-        return self == .v7m or self == .v7em or self == .v8m_main;
+        return self == .v7m or self == .v7em or self == .v8m_main or self == .v81m_main;
     }
 };
 
@@ -395,6 +415,7 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     }
     if (!profile.hasDsp() and isDsp(i)) return undef(i.raw, i.len);
     if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
+    if (profile != .v81m_main and isV81mOnly(i)) return undef(i.raw, i.len);
     if (i.op == .mrs or i.op == .msr) {
         if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
     }
@@ -475,7 +496,15 @@ fn v6mHas(i: Insn) bool {
 /// The ARMv8-M additions, on any v8-M profile.
 fn isV8mOnly(i: Insn) bool {
     return switch (i.op) {
-        .lda, .ldab, .ldah, .stl, .stlb, .stlh, .ldaex, .ldaexb, .ldaexh, .stlex, .stlexb, .stlexh, .tt, .sg, .bxns, .blxns => true,
+        .lda, .ldab, .ldah, .stl, .stlb, .stlh, .ldaex, .ldaexb, .ldaexh, .stlex, .stlexb, .stlexh, .tt, .sg, .bxns, .blxns, .vlstm, .vlldm => true,
+        else => isV81mOnly(i),
+    };
+}
+
+/// The ARMv8.1-M additions.
+fn isV81mOnly(i: Insn) bool {
+    return switch (i.op) {
+        .csel, .wls, .dls, .le, .bf, .clrm, .vscclrm => true,
         else => false,
     };
 }
@@ -867,6 +896,21 @@ fn decode32(h1: u16, h2: u16) Insn {
     const op1 = bits(hw1, 12, 11);
     const op2 = bits(hw1, 10, 4);
 
+    // VLSTM/VLLDM (ARMv8-M): in the coprocessor space, but not FP data.
+    if (hw1 & 0xffe0 == 0xec20 and hw2 == 0x0a00) {
+        return .{ .op = if (bit(hw1, 4) == 1) .vlldm else .vlstm, .len = 4, .raw = raw, .rn = reg(hw1, 0) };
+    }
+    // VSCCLRM (ARMv8.1-M): 1110 1100 1D01 1111 | Vd 101 sz imm8.
+    if (hw1 & 0xffbf == 0xec9f and hw2 & 0x0e00 == 0x0a00) {
+        const dp = bit(hw2, 8) == 1;
+        const d: u32 = bits(hw2, 15, 12);
+        const dbit: u32 = bit(hw1, 6);
+        const imm8 = bits(hw2, 7, 0);
+        const first = if (dp) (dbit << 4 | d) * 2 else d << 1 | dbit;
+        const count = if (dp) imm8 & ~@as(u32, 1) else imm8;
+        if (count == 0 or first + count > 64 or (dp and imm8 & 1 != 0)) return undef(raw, 4);
+        return .{ .op = .vscclrm, .len = 4, .raw = raw, .rd = 0, .imm = first, .imm2 = count };
+    }
     // The coprocessor space (111x 11xx): the FPU's coprocessors 10/11.
     if (hw1 & 0xec00 == 0xec00) return coprocessor(hw1, hw2, raw, all_fp);
 
@@ -897,6 +941,13 @@ fn decode32(h1: u16, h2: u16) Insn {
 
 fn ldmStm(hw1: u32, hw2: u32, raw: u32) Insn {
     var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    // CLRM (ARMv8.1-M) is LDMIA with Rn = PC, no writeback.
+    if (hw1 == 0xe89f) {
+        if (hw2 & (1 << 13) != 0 or hw2 == 0) return undef(raw, 4);
+        i.op = .clrm;
+        i.list = @intCast(hw2);
+        return i;
+    }
     const opc = bits(hw1, 8, 7);
     const load = bit(hw1, 4) == 1;
     const w = bit(hw1, 5) == 1;
@@ -1072,6 +1123,21 @@ fn dpCommon(i: *Insn, opc: u32, s: bool, rn: u4, rd: u4) bool {
 
 fn dpShiftedReg(hw1: u32, hw2: u32, raw: u32) Insn {
     var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    if (bit(hw2, 15) == 1) {
+        // Bit 15 is zero in every data-processing form; set, it is
+        // ARMv8.1-M's CSEL family: 1110 1010 0101 Rn | 10 op Rd cond Rm.
+        if (hw1 & 0xfff0 != 0xea50 or bit(hw2, 14) != 0) return undef(raw, 4);
+        i.op = .csel;
+        i.rn = reg(hw1, 0);
+        i.rd = reg(hw2, 8);
+        i.rm = reg(hw2, 0);
+        i.imm = bits(hw2, 13, 12);
+        i.imm2 = bits(hw2, 7, 4);
+        // SP anywhere, PC as Rd, and the AL/NV conditions are UNPREDICTABLE
+        // (Rm == SP is MVE's shift space).
+        if (i.rd == SP or i.rd == PC or i.rn == SP or i.rm == SP or i.imm2 >= 14) return undef(raw, 4);
+        return i;
+    }
     const imm5: u5 = @intCast((bits(hw2, 14, 12) << 2) | bits(hw2, 7, 6));
     const t: u2 = @intCast(bits(hw2, 5, 4));
     const shift = decodeImmShift(t, imm5);
@@ -1247,7 +1313,32 @@ fn branchMisc(hw1: u32, hw2: u32, raw: u32) Insn {
             i.op = if (bit(hw2, 14) == 1) .bl else .b;
             i.imm = sext(imm, 25);
         },
-        else => {}, // BLX (immediate) does not exist on M-profile.
+        else => {
+            // BLX (immediate) does not exist on M-profile; the space holds
+            // ARMv8.1-M's loop and branch-future instructions.
+            if (bit(hw2, 0) != 1 or bits(hw2, 14, 13) == 0b01) return i;
+            const boff = bits(hw1, 10, 7);
+            const lob_imm = ((bits(hw2, 10, 1) << 1) | bits(hw2, 11, 11)) << 1;
+            if (boff != 0) {
+                // BF, BFX, BFL, BFLX, BFCSEL: hints; execution may ignore
+                // them (the branch still happens where it is written).
+                i.op = .bf;
+                return i;
+            }
+            if (bits(hw1, 6, 4) == 0b100 and hw2 == 0xe001) {
+                i.op = .dls;
+                i.rn = reg(hw1, 0);
+            } else if (bits(hw1, 6, 4) == 0b100 and hw2 & 0xf001 == 0xc001) {
+                i.op = .wls;
+                i.rn = reg(hw1, 0);
+                i.imm = lob_imm;
+            } else if (hw1 & 0xffdf == 0xf00f and hw2 & 0xf001 == 0xc001) {
+                i.op = .le;
+                i.imm = lob_imm;
+                i.imm2 = bit(hw1, 5);
+            } else return i;
+            if ((i.op == .dls or i.op == .wls) and (i.rn == SP or i.rn == PC)) return undef(raw, 4);
+        },
     }
     return i;
 }
@@ -1269,7 +1360,7 @@ pub fn validSysm(profile: Profile, sysm: u32) bool {
     if (!anySysm(sysm)) return false;
     return switch (profile) {
         .v6m, .v7m, .v7em => sysm < 10 or (sysm >= 16 and sysm <= 20),
-        .v8m_main => true,
+        .v8m_main, .v81m_main => true,
         .v8m_base => switch (sysm) {
             17, 18, 19, 0x91, 0x93 => false,
             else => true,

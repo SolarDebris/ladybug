@@ -289,8 +289,9 @@ pub const Nvic = struct {
             .has_systick = self.has_systick,
             .has_fpu = self.has_fpu,
             .mvfr = self.mvfr,
-            .ccr = if (self.v6m) V6M_CCR else 1 << 9,
-            .ccr_ns = if (self.v6m) V6M_CCR else 1 << 9,
+            // ARMv8-M: STKALIGN and NONBASETHRDENA are RES1.
+            .ccr = if (self.v6m) V6M_CCR | @intFromBool(self.v8m) else if (self.v8m) (1 << 9) | 1 else 1 << 9,
+            .ccr_ns = if (self.v6m) V6M_CCR | @intFromBool(self.v8m) else if (self.v8m) (1 << 9) | 1 else 1 << 9,
         };
     }
 
@@ -368,6 +369,10 @@ pub const Nvic = struct {
         const sub_bits: u4 = @as(u4, pg) + 1;
         const mask: i16 = ~((@as(i16, 1) << sub_bits) - 1);
         return p & mask;
+    }
+
+    pub fn groupOfId(self: Nvic, id: u32) i16 {
+        return self.groupOf(id);
     }
 
     fn groupOf(self: Nvic, id: u32) i16 {
@@ -780,8 +785,8 @@ pub const Nvic = struct {
             0xd14 => if (!self.v6m) {
                 const ccr = if (ns) &self.ccr_ns else &self.ccr;
                 ccr.* = (ccr.* & ~mask) | (v & 0x31b);
-                // ARMv8-M: STKALIGN is RES1.
-                if (self.v8m) ccr.* |= 1 << 9;
+                // ARMv8-M: STKALIGN and NONBASETHRDENA are RES1.
+                if (self.v8m) ccr.* |= (1 << 9) | 1;
             },
             0xd18, 0xd1c, 0xd20 => self.setPrioBytes(4 + (off - 0xd18), value, mask, secure),
             0xd24 => if (ns) {

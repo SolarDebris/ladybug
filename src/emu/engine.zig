@@ -36,6 +36,10 @@
 //!     fn takeTbFlush(self: *Arch) bool       drop every translated block
 //!                                             (TLB maintenance, TTBR/SCTLR
 //!                                             writes); polled per block
+//!     fn exitRequestPtr(self: *Arch) *bool   a flag a device sets mid-block
+//!                                             (an interrupt became pending)
+//!                                             to end the block before the
+//!                                             next instruction
 //!
 //! An architecture with an MMU also installs a `space.Mmu` and folds its
 //! translation regime, ASID and anything else that changes what a VA means
@@ -110,6 +114,9 @@ pub const Stop = union(enum) {
     /// A branch to an address the CPU cannot execute from: on ARMv7-M, an
     /// interworking branch to an even address, which would leave Thumb state.
     invalid_state: struct { pc: u64, target: u64 },
+    /// An ARMv8-M SecureFault: a Security-state rule broken (`sfsr` has the
+    /// SFSR cause bits; `addr` is SFAR when the fault has an address).
+    security_fault: struct { pc: u64, sfsr: u32, addr: ?u64 = null },
     /// The guest asked the system to reset (AIRCR.SYSRESETREQ). Reported
     /// rather than performed, so a run ends where the firmware thinks it has.
     reset_request: u64,
@@ -135,7 +142,7 @@ pub const Stop = union(enum) {
     /// ladybug, rather than finishing or being stopped on purpose?
     pub fn isFault(self: Stop) bool {
         return switch (self) {
-            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .lifter_error => true,
+            .unmapped_fetch, .mem_fault, .undefined_instruction, .lockup, .invalid_state, .lifter_error, .security_fault => true,
             .max_insns, .wfi, .halt, .bkpt, .input_exhausted, .reset_request, .requested, .reset_loop, .plugin_error => false,
             .fault_loop => true,
         };
@@ -159,6 +166,13 @@ pub const Stop = union(enum) {
             .lifter_error => |pc| try w.print("lifter-error at pc=0x{x:0>8}", .{pc}),
             .fault_loop => |pc| try w.print("fault-loop at pc=0x{x:0>8}", .{pc}),
             .lockup => |pc| try w.print("lockup at pc=0x{x:0>8}", .{pc}),
+            .security_fault => |f| {
+                try w.writeAll("securefault");
+                const names = [_][]const u8{ "invep", "invis", "inver", "auviol", "invtran", "lsperr", "sfarvalid", "lserr" };
+                for (names, 0..) |n, i| if (i != 6 and f.sfsr & (@as(u32, 1) << @intCast(i)) != 0) try w.print(" {s}", .{n});
+                if (f.addr) |a| try w.print(" addr=0x{x:0>8}", .{a});
+                try w.print(" at pc=0x{x:0>8}", .{f.pc});
+            },
             .input_exhausted => try w.writeAll("input-exhausted"),
             .reset_loop => |pc| try w.print("reset-loop at pc=0x{x:0>8}", .{pc}),
             .plugin_error => |m| try w.print("plugin-error {s}", .{m}),
@@ -235,6 +249,14 @@ pub fn Engine(comptime Arch: type) type {
         on_reset: ?ResetHook = null,
         /// One line per retired instruction, in the architecture's format.
         trace_out: ?*std.Io.Writer = null,
+        /// The last retired instruction's trace line, held back until the
+        /// next instruction starts: if an asynchronous exception is taken in
+        /// between, the line is redone with the state after its entry --
+        /// the convention of QEMU's `-d cpu` (and of synchronous faults
+        /// here), so a trace diffs cleanly across an interrupt.
+        trace_held: ?u64 = null,
+        trace_buf: [2048]u8 = undefined,
+        trace_len: usize = 0,
         /// Plugin timers, if any.
         timer: ?TimerSource = null,
         /// Polled every block: a peripheral script error that must stop the
@@ -321,8 +343,28 @@ pub fn Engine(comptime Arch: type) type {
 
         fn onRetire(ctx: ?*anyopaque, pc: u64) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
-            const w = self.trace_out orelse return;
-            self.arch.writeTrace(w, pc) catch {};
+            self.traceRelease();
+            self.traceHold(pc);
+        }
+
+        /// Render the line for `pc` from the current state, held back.
+        fn traceHold(self: *Self, pc: u64) void {
+            var fw = std.Io.Writer.fixed(&self.trace_buf);
+            if (self.arch.writeTrace(&fw, pc)) {
+                self.trace_len = fw.buffered().len;
+                self.trace_held = pc;
+            } else |_| {
+                // Longer than the buffer: write it now, unheld.
+                if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+                self.trace_held = null;
+            }
+        }
+
+        /// Write the held line out.
+        fn traceRelease(self: *Self) void {
+            if (self.trace_held == null) return;
+            self.trace_held = null;
+            if (self.trace_out) |w| w.writeAll(self.trace_buf[0..self.trace_len]) catch {};
         }
 
         /// A synchronous exception was just taken for the instruction at `pc`.
@@ -345,6 +387,7 @@ pub fn Engine(comptime Arch: type) type {
 
         fn retireFault(self: *Self, pc: u64) void {
             self.env.retired += 1;
+            self.traceRelease();
             if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
         }
 
@@ -355,9 +398,13 @@ pub fn Engine(comptime Arch: type) type {
         pub fn run(self: *Self, max_insns: ?u64) RunError!Stop {
             self.env.helpers = self.arch.helpers();
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
+            if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
             self.env.budget = max_insns;
             self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
-            defer if (self.trace_out) |w| w.flush() catch {};
+            defer if (self.trace_out) |w| {
+                self.traceRelease();
+                w.flush() catch {};
+            };
 
             // Bound on how many times a sleeping CPU may be woken and go back to
             // sleep without running a block, so a misbehaving timer cannot
@@ -373,7 +420,12 @@ pub fn Engine(comptime Arch: type) type {
                 self.clock = self.env.retired + self.sleep_offset;
                 if (self.timer) |t| t.service(t.ctx, self.clock);
                 if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
-                if (self.arch.beforeBlock(self.space, self.clock)) |stop| {
+                const pc_before = self.arch.pc();
+                const before = self.arch.beforeBlock(self.space, self.clock);
+                // An exception taken between instructions belongs, in the
+                // trace, to the line of the instruction before it.
+                if (self.trace_held) |held| if (self.arch.pc() != pc_before) self.traceHold(held);
+                if (before) |stop| {
                     if (stop == .reset_request) {
                         if (self.on_reset) |h| {
                             if (h.func(h.ctx, stop.reset_request)) |s| return s;
@@ -438,6 +490,9 @@ pub fn Engine(comptime Arch: type) type {
                 // snapshot taken here, restarts it correctly.
                 switch (try interp.run(block, &self.env, self.scratch.items)) {
                     .exit_tb => {},
+                    // An interrupt became pending mid-block: stop before the
+                    // next instruction, so it is taken there (as QEMU does).
+                    .interrupted => |at| self.arch.restoreState(at.pc, at.extra),
                     .budget => |at| {
                         self.arch.restoreState(at.pc, at.extra);
                         return .max_insns;

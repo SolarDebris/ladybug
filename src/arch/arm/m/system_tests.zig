@@ -1175,3 +1175,117 @@ test "LDREX and STREX use their immediate offset" {
     try testing.expectEqual(0x77, r[5]); // ...at +8
     try testing.expectEqual(0, r[6]); // and [r1] itself is untouched
 }
+
+// -- TrustZone-M -----------------------------------------------------------------
+
+/// A Cortex-M33 with 64 KiB of flash at 0 and 64 KiB of SRAM at 0x20000000,
+/// no IDAU: the SAU alone decides. `image` is one of testdata/tz*.bin.
+fn initM33(image: []const u8) !*Sys {
+    var code: [0x1200 / 2]u16 = @splat(0);
+    @memcpy(std.mem.sliceAsBytes(&code)[0..image.len], image);
+    return Sys.initCfg(&code, .{ .model = cpu_mod.Model.named("cortex-m33").?, .semihosting = false });
+}
+
+test "TrustZone-M: BLXNS, an SG veneer, BXNS, a Non-secure SVC and FNC_RETURN" {
+    // testdata/tz.S: Secure boot programs the SAU (NS code at 0x1000, NS
+    // data at 0x20008000, an NSC veneer at 0x800), sets VTOR_NS and
+    // MSP_NS, then BLXNS into ns_main, which calls the veneer (SG; the
+    // Secure function adds 0x100 and returns with BXNS LR), takes an SVC
+    // from its own vector table (+0x20), and pops FNC_RETURN into PC.
+    const s = try initM33(@embedFile("testdata/tz.bin"));
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x166, .imm = 1 } }, try s.run(10_000));
+    const st = s.cpu.state;
+    try testing.expectEqual(1, st.secure); // back in Secure state
+    try testing.expectEqual(0x121, st.r[5]); // 1 + 0x100 + 0x20
+    try testing.expectEqual(0x4444_4444, st.r[4]); // kept across both calls
+    try testing.expectEqual(0x2000_4000, st.r[13]); // MSP_S balanced (FNC_RETURN popped its 8 bytes)
+    try testing.expectEqual(0x2001_0000, s.cpu.v8.other.msp); // MSP_NS balanced too
+    try testing.expectEqual(0, st.ipsr);
+}
+
+test "TrustZone-M: a Non-secure load from Secure memory is a SecureFault (AUVIOL)" {
+    const s = try initM33(@embedFile("testdata/tz_poke.bin"));
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x170, .imm = 2 } }, try s.run(10_000));
+    const st = s.cpu.state;
+    try testing.expectEqual(Fault.AUVIOL | Fault.SFARVALID, st.r[1]); // SFSR
+    try testing.expectEqual(0x2000_0100, st.r[2]); // SFAR
+    try testing.expectEqual(1, st.secure); // SecureFault runs Secure
+    try testing.expectEqual(7, st.ipsr);
+    // Taken from Non-secure state into a Secure handler: EXC_RETURN has
+    // S=0, DCRS=1, ES=1 (thread mode, MSP, no FP frame).
+    try testing.expectEqual(0xffff_ffb9, st.r[14]);
+}
+
+test "TrustZone-M: Secure code branching into Non-secure memory is INVTRAN" {
+    // mov r0, #0x1101 ; bx r0 -- a plain BX to Non-secure code from Secure.
+    var image: [0x1200]u8 = @splat(0);
+    const src = @embedFile("testdata/tz.bin");
+    @memcpy(image[0..src.len], src);
+    // Patch the first instructions after the SAU setup's DSB/ISB (the
+    // `ldr r4` at the reset path) with: movw r0, #0x1101 ; bx r0.
+    const at = std.mem.indexOf(u8, &image, &.{ 0xbf, 0xf3, 0x6f, 0x8f }).? + 4; // isb
+    @memcpy(image[at..][0..6], &[_]u8{ 0x41, 0xf2, 0x01, 0x10, 0x00, 0x47 });
+    const s = try initM33(image[0..src.len]);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x170, .imm = 2 } }, try s.run(10_000));
+    try testing.expectEqual(Fault.INVTRAN, s.cpu.state.r[1]);
+}
+
+test "TrustZone-M: the Non-secure SCS alias and the banked registers" {
+    const s = try initM33(@embedFile("testdata/tz.bin"));
+    defer s.deinit();
+    _ = try s.run(10_000);
+    const c = s.cpu;
+    // VTOR_NS was written through 0xe002ed08; the Secure VTOR is untouched.
+    try testing.expectEqual(0x1000, c.nvic.vtor_ns);
+    try testing.expectEqual(0, c.nvic.vtor);
+    // A Secure read of the alias sees the Non-secure bank.
+    try testing.expectEqual(0x1000, try s.space.load(0xe002_ed08, 4, .little));
+    try testing.expectEqual(0, try s.space.load(0xe000_ed08, 4, .little));
+    // The SAU is Secure-only: its registers read as zero through the alias.
+    try testing.expectEqual(1, try s.space.load(0xe000_edd0, 4, .little));
+    try testing.expectEqual(0, try s.space.load(0xe002_edd0, 4, .little));
+}
+
+test "ARMv8-M stack limits: PUSH below MSPLIM faults with STKOF before storing" {
+    // ldr r0, =0x20007ff8 ; msr msplim, r0 ; push {r4-r7} ; bkpt #0
+    // (SP 0x20008000 - 16 is below the limit.)
+    const code = [_]u16{ 0x4802, 0xf380, 0x880a, 0xb4f0, 0xbe00, 0x0000, 0x7ff8, 0x2000 };
+    var image: [0x1200 / 2]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    @memcpy(image[0x80..][0..code.len], &code);
+    const s = try Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m33").?, .stop_on_fault = true });
+    defer s.deinit();
+    const stop = try s.run(100);
+    try testing.expectEqual(0x106, stop.mem_fault.pc); // stopped at the PUSH (stop_on_fault)
+    try testing.expectEqual(0x2000_8000, s.cpu.state.r[13]); // SP unchanged
+    try testing.expect(s.cpu.nvic.cfsr & Fault.STKOF != 0);
+    try testing.expectEqual(0, try s.space.load(0x2000_7ff0, 4, .little)); // nothing stored
+}
+
+test "TrustZone-M: a Non-secure frame stacked into Secure memory derives a SecureFault" {
+    // After tz.bin's round trip the SAU is set up and SecureFault enabled.
+    // Put the core in Non-secure thread mode with MSP_NS pointing into
+    // Secure SRAM, and take a Non-secure SVC: stacking fails (AUVIOL) and
+    // the more urgent SecureFault is taken instead, the SVC left pending.
+    const s = try initM33(@embedFile("testdata/tz.bin"));
+    defer s.deinit();
+    _ = try s.run(10_000);
+    const c = s.cpu;
+    const secure_msp = c.state.r[13];
+    c.state.secure = 0;
+    c.v8.other = .{ .msp = secure_msp };
+    c.state.r[13] = 0x2000_0100; // "MSP_NS", in Secure memory
+    c.state.r[15] = 0x1110;
+    c.nvic.prio_ns[11] = 0x80; // NS SVCall less urgent than SecureFault
+    const svc_ns = @import("nvic.zig").NS_BASE + 11;
+    try testing.expect(c.exceptionEntry(svc_ns) == null);
+    try testing.expectEqual(Fault.AUVIOL | Fault.SFARVALID, c.nvic.sfsr & (Fault.AUVIOL | Fault.SFARVALID));
+    try testing.expectEqual(7, c.state.ipsr);
+    try testing.expectEqual(1, c.state.secure);
+    try testing.expect(c.nvic.pending.isSet(svc_ns));
+}

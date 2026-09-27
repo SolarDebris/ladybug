@@ -120,7 +120,7 @@ pub const Session = struct {
         errdefer self.desc.deinit();
 
         if (!self.desc.isMProfile()) {
-            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base and armv8m.main are)", .{ opts.machine_path, self.desc.arch });
+            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base, armv8m.main and armv8.1m.main are)", .{ opts.machine_path, self.desc.arch });
             return Error.SetupFailed;
         }
         const flash = self.desc.flashRegion() orelse {
@@ -203,6 +203,7 @@ pub const Session = struct {
             .v7m => model.profile == .v7m or model.profile == .v7em or is_v6m,
             .v8m_base => model.profile == .v8m_base,
             .v8m_main => model.profile == .v8m_main,
+            .v81m_main => model.profile == .v81m_main,
         };
         if (self.desc.isV6m() != is_v6m or !arch_ok) {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
