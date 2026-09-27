@@ -166,6 +166,12 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:mem_write(addr, bytes)` | DMA write of a **byte string** (build one with `string.pack` or `string.char`; a number is an error, not converted) to RAM or ROM; returns `true`, or `false` if the range is not memory |
 | `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value 0-255 (a flash erase); `true`, or `false` if the range is not memory |
 | `dev:shadow(offset, value)` | have the host answer guest reads of `offset` with `value` itself, without calling `read`, until you change it (`dev:shadow(offset, nil)` removes it). For registers with no read side effects that are polled hot; see [Performance](#performance). Shadows are part of the snapshot. |
+| `dev:shadowed(offset)` | the value the host currently answers for a shadowed (or static) register, or nil -- how the model sees what a write shadow or a capture put there. |
+| `dev:write_shadow(offset, op, target)` | have the host apply guest writes to the word at `offset` to the shadowed register `target` (default: the same word) itself, without calling `write`: `op` `"store"` (the default; a narrow write merges its bytes), `"set"` (OR the bits in), `"clear"` or `"w1c"` (clear them). `dev:write_shadow(offset, nil)` removes it. |
+| `dev:counter(k, spec)` | define host counter `k` (0-3): `spec` is `{ running =, base =, period =, mask =, value = }`; while running its value is `((icount - base) // period) & mask`, stopped it is `value`. Update it wherever the hardware's counter starts, stops, clears or changes rate; nil removes it. |
+| `dev:counter_value(k)` | host counter `k` now. |
+| `dev:counter_read(offset, k)` | have the host answer reads of `offset` with counter `k` (nil for `k` removes it). |
+| `dev:capture(task, cc, k)` | a guest write to `task` with bit 0 set copies counter `k` into the shadowed register `cc`, on the host; no write to `task` calls `write`. For a capture task with no other effect (no interrupt, no reschedule). |
 | `dev:fuzz_input(n)` | the next `n` (1-8) bytes of the fuzz input as a little-endian integer, or `nil` once it is exhausted -- which ends the run |
 
 ## Timers
@@ -336,6 +342,25 @@ For those, answer hot registers without entering Lua:
   so: set it in `create` and again wherever the model changes the value
   (a write, a tick, a reset). A shadowed read costs about the same as a
   native one.
+
+Writes have the same kind of fast path, for registers whose writes change
+only the register itself:
+
+- `dev:write_shadow(offset, "store"|"set"|"clear"|"w1c", target)`: a plain
+  register, or a SET/CLR register pair acting on a shadowed target (the nRF
+  GPIO OUTSET/OUTCLR, a register file);
+- `dev:counter` plus `dev:counter_read` / `dev:capture`: a timer whose count
+  is a function of the machine clock, read directly or through a capture
+  task (the nRF TIMER's TASKS_CAPTURE[n] -> CC[n]). The model keeps the
+  counter's description current and reads captured values back with
+  `dev:shadowed`.
+
+Measured on MicroPython for the micro:bit (nrf51-microbit-lua.json, 100M
+instructions, ReleaseFast): the tester's nRF models run in 19.3 s against
+11.4 s for the C plugins; with the TIMER captures (557k writes) and the GPIO
+register file (400k writes) on these fast paths, 16.0 s with identical
+output. What remains is TIMER0's compare and event handling, whose Lua
+runs on every access.
 
 Only shadow a register whose read has no side effect (not a FIFO data
 register, not a read-to-clear status). `plugins/uart.lua` shadows its flag,

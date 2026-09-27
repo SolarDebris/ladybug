@@ -29,6 +29,7 @@ function regs.read(self, dev, off, size)
   if off == 0x74 then return dev.size end
   if off == 0x78 then return #dev.name end
   if off == 0x7c then return self.n + #self.list end
+  if off == 0x9c then return (dev:shadowed(0x98) or 0xdead) + dev:counter_value(0) * 0x10000 end
   return self.words[off] or 0
 end
 
@@ -38,6 +39,18 @@ function regs.write(self, dev, off, size, value)
   if off == 0x68 then self.cycle = self; self.nested.back = self.nested return end
   if off == 0x6c then dev:schedule(7, dev:icount() + value) return end
   if off == 0x84 then dev:shadow(0x88, value ~= 0 and value or nil) return end
+  if off == 0x8c then
+    -- The write fast path: a counter at 0x90 (icount / 2, 8 bits), a
+    -- capture task at 0x94 into 0x98, and bit set/clear/store writes.
+    dev:counter(0, { running = true, base = 0, period = 2, mask = 0xff })
+    dev:counter_read(0x90, 0)
+    dev:capture(0x94, 0x98, 0)
+    dev:shadow(0xa4, 0xf0)
+    dev:write_shadow(0xa0, "set", 0xa4)
+    dev:write_shadow(0xa8, "clear", 0xa4)
+    dev:write_shadow(0xac)
+    return
+  end
   self.words[off] = value
 end
 

@@ -963,6 +963,47 @@ pub const LuaDev = struct {
     /// `static` table, plus `dev:shadow(offset, value)` entries. Offset ->
     /// value. Part of the snapshot.
     fast: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Host-evaluated counters (`dev:counter`), the registers whose reads
+    /// return one (`dev:counter_read`), and the task registers whose writes
+    /// capture one into a shadowed register (`dev:capture`) -- the write
+    /// fast path: a timer's capture task and its count need no Lua call.
+    /// Part of the snapshot.
+    counters: [MAX_COUNTERS]Counter = @splat(.{}),
+    live: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+    captures: std.AutoHashMapUnmanaged(u64, Capture) = .empty,
+    /// Writes the host applies to a shadowed register itself
+    /// (`dev:write_shadow`): a plain store, or set/clear/write-one-to-clear
+    /// bits of a target register. Part of the snapshot.
+    wshadow: std.AutoHashMapUnmanaged(u64, WriteShadow) = .empty,
+
+    pub const WriteShadow = extern struct {
+        target: u64,
+        op: Op,
+
+        pub const Op = enum(u8) { store, set, clear, w1c };
+    };
+
+    pub const MAX_COUNTERS = 4;
+
+    /// A free-running count of machine clock ticks: while running,
+    /// ((icount - base) / period) & mask; stopped, `value`.
+    pub const Counter = extern struct {
+        active: u8 = 0,
+        running: u8 = 0,
+        base: i64 = 0,
+        period: u64 = 1,
+        mask: u64 = 0xffff_ffff,
+        value: u64 = 0,
+
+        fn at(self: Counter, now: u64) u64 {
+            if (self.running == 0) return self.value & self.mask;
+            const el: i64 = @as(i64, @bitCast(now)) -% self.base;
+            if (el < 0) return 0;
+            return (@as(u64, @intCast(el)) / self.period) & self.mask;
+        }
+    };
+
+    pub const Capture = extern struct { cc: u64, counter: u8 };
 
     const Init = struct {
         script: *Script,
@@ -1207,6 +1248,7 @@ pub const LuaDev = struct {
         const self = from(ctx);
         // A static or shadowed register: answered here, no Lua call.
         if (self.fast.count() != 0) if (self.fast.get(offset)) |v| return v;
+        if (self.live.count() != 0) if (self.live.get(offset)) |k| return self.counters[k].at(self.inst.icount());
         const L = self.script.L;
         _ = self.begin(.read);
         c.lua_pushinteger(L, @bitCast(offset));
@@ -1226,6 +1268,28 @@ pub const LuaDev = struct {
 
     fn write(ctx: *anyopaque, offset: u64, size: u8, value: u64) AccessError!void {
         const self = from(ctx);
+        // A capture task: triggered (bit 0 set), the counter's value goes to
+        // the shadowed capture register; either way no Lua call.
+        if (self.captures.count() != 0) if (self.captures.get(offset)) |cap| {
+            if (value & 1 != 0) {
+                const v = self.counters[cap.counter].at(self.inst.icount());
+                self.fast.put(self.inst.gpa, cap.cc, v) catch {};
+            }
+            return;
+        };
+        if (self.wshadow.count() != 0) if (self.wshadow.get(offset & ~@as(u64, 3))) |ws| {
+            const shift: u6 = @intCast((offset & 3) * 8);
+            const lanes: u64 = if (size >= 4) 0xffff_ffff else ((@as(u64, 1) << @intCast(size * 8)) - 1) << shift;
+            const v = (value << shift) & lanes;
+            const old = self.fast.get(ws.target) orelse 0;
+            const new = switch (ws.op) {
+                .store => (old & ~lanes) | v,
+                .set => old | v,
+                .clear, .w1c => old & ~v,
+            };
+            self.fast.put(self.inst.gpa, ws.target, new & 0xffff_ffff) catch {};
+            return;
+        };
         const L = self.script.L;
         _ = self.begin(.write);
         c.lua_pushinteger(L, @bitCast(offset));
@@ -1285,6 +1349,9 @@ pub const LuaDev = struct {
             if (r != c.LUA_NOREF) c.luaL_unref(L, REGISTRY, r);
         }
         self.fast.deinit(self.inst.gpa);
+        self.live.deinit(self.inst.gpa);
+        self.captures.deinit(self.inst.gpa);
+        self.wshadow.deinit(self.inst.gpa);
         self.inst.gpa.free(self.model);
         self.inst.gpa.destroy(self);
     }
@@ -1305,6 +1372,28 @@ pub const LuaDev = struct {
         while (fit.next()) |kv| {
             try appendInt(&out, gpa, u64, kv.key_ptr.*);
             try appendInt(&out, gpa, u64, kv.value_ptr.*);
+        }
+        // The write fast path: counters, counter-read registers, captures.
+        try out.appendSlice(gpa, std.mem.asBytes(&self.counters));
+        try appendInt(&out, gpa, u32, self.live.count());
+        var lit = self.live.iterator();
+        while (lit.next()) |kv| {
+            try appendInt(&out, gpa, u64, kv.key_ptr.*);
+            try out.append(gpa, kv.value_ptr.*);
+        }
+        try appendInt(&out, gpa, u32, self.captures.count());
+        var cit = self.captures.iterator();
+        while (cit.next()) |kv| {
+            try appendInt(&out, gpa, u64, kv.key_ptr.*);
+            try appendInt(&out, gpa, u64, kv.value_ptr.cc);
+            try out.append(gpa, kv.value_ptr.counter);
+        }
+        try appendInt(&out, gpa, u32, self.wshadow.count());
+        var wit = self.wshadow.iterator();
+        while (wit.next()) |kv| {
+            try appendInt(&out, gpa, u64, kv.key_ptr.*);
+            try appendInt(&out, gpa, u64, kv.value_ptr.target);
+            try out.append(gpa, @intFromEnum(kv.value_ptr.op));
         }
         if (self.beginSelf(.save)) {
             // save(self) -> string.
@@ -1356,13 +1445,53 @@ pub const LuaDev = struct {
         if (blob.len < 37) return device.RestoreError.RestoreRefused;
         for (&self.rng.s, 0..) |*w, i| w.* = std.mem.readInt(u64, blob[i * 8 ..][0..8], .little);
         const nfast = std.mem.readInt(u32, blob[32..36], .little);
-        const fast_end = 36 + @as(usize, nfast) * 16;
-        if (blob.len < fast_end + 1) return device.RestoreError.RestoreRefused;
+        var pos = 36 + @as(usize, nfast) * 16;
+        if (blob.len < pos) return device.RestoreError.RestoreRefused;
         self.fast.clearRetainingCapacity();
         for (0..nfast) |k| {
             const at = 36 + k * 16;
             self.fast.put(self.inst.gpa, std.mem.readInt(u64, blob[at..][0..8], .little), std.mem.readInt(u64, blob[at + 8 ..][0..8], .little)) catch return device.RestoreError.RestoreRefused;
         }
+        const cbytes = @sizeOf(@TypeOf(self.counters));
+        if (blob.len < pos + cbytes + 4) return device.RestoreError.RestoreRefused;
+        @memcpy(std.mem.asBytes(&self.counters), blob[pos..][0..cbytes]);
+        for (&self.counters) |*ct| {
+            if (ct.period == 0) ct.period = 1;
+        }
+        pos += cbytes;
+        const nlive = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        pos += 4;
+        self.live.clearRetainingCapacity();
+        for (0..nlive) |_| {
+            if (blob.len < pos + 9) return device.RestoreError.RestoreRefused;
+            const k = blob[pos + 8];
+            if (k >= MAX_COUNTERS) return device.RestoreError.RestoreRefused;
+            self.live.put(self.inst.gpa, std.mem.readInt(u64, blob[pos..][0..8], .little), k) catch return device.RestoreError.RestoreRefused;
+            pos += 9;
+        }
+        if (blob.len < pos + 4) return device.RestoreError.RestoreRefused;
+        const ncap = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        pos += 4;
+        self.captures.clearRetainingCapacity();
+        for (0..ncap) |_| {
+            if (blob.len < pos + 17) return device.RestoreError.RestoreRefused;
+            const k = blob[pos + 16];
+            if (k >= MAX_COUNTERS) return device.RestoreError.RestoreRefused;
+            self.captures.put(self.inst.gpa, std.mem.readInt(u64, blob[pos..][0..8], .little), .{ .cc = std.mem.readInt(u64, blob[pos + 8 ..][0..8], .little), .counter = k }) catch return device.RestoreError.RestoreRefused;
+            pos += 17;
+        }
+        if (blob.len < pos + 4) return device.RestoreError.RestoreRefused;
+        const nws = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        pos += 4;
+        self.wshadow.clearRetainingCapacity();
+        for (0..nws) |_| {
+            if (blob.len < pos + 17) return device.RestoreError.RestoreRefused;
+            const op = std.enums.fromInt(WriteShadow.Op, blob[pos + 16]) orelse return device.RestoreError.RestoreRefused;
+            self.wshadow.put(self.inst.gpa, std.mem.readInt(u64, blob[pos..][0..8], .little), .{ .target = std.mem.readInt(u64, blob[pos + 8 ..][0..8], .little), .op = op }) catch return device.RestoreError.RestoreRefused;
+            pos += 17;
+        }
+        const fast_end = pos;
+        if (blob.len < fast_end + 1) return device.RestoreError.RestoreRefused;
         const body = blob[fast_end + 1 ..];
         switch (blob[fast_end]) {
             'S' => {
@@ -1607,6 +1736,12 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "mem_fill", devMemFill },
     .{ "fuzz_input", devFuzzInput },
     .{ "shadow", devShadow },
+    .{ "shadowed", devShadowed },
+    .{ "counter", devCounter },
+    .{ "counter_value", devCounterValue },
+    .{ "counter_read", devCounterRead },
+    .{ "capture", devCapture },
+    .{ "write_shadow", devWriteShadow },
 };
 
 /// The metatable every `dev` shares: `__index` answers base/size/name and the
@@ -1761,6 +1896,129 @@ fn devShadow(L0: ?*State) callconv(.c) c_int {
     }
     const v: u64 = @bitCast(c.luaL_checkinteger(L, 3));
     d.fast.put(d.inst.gpa, off, v) catch return c.luaL_error(L, "out of memory");
+    return 0;
+}
+
+/// dev:shadowed(offset): the value the host answers for a shadowed (or
+/// static) register -- a capture writes one without calling Lua -- or nil.
+fn devShadowed(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const off: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    if (d.fast.get(off)) |v| c.lua_pushinteger(L, @bitCast(v)) else c.lua_pushnil(L);
+    return 1;
+}
+
+fn counterIndex(L: *State, arg: c_int) usize {
+    const k = c.luaL_checkinteger(L, arg);
+    if (k < 0 or k >= LuaDev.MAX_COUNTERS) _ = c.luaL_argerror(L, arg, "a counter number, 0 to 3");
+    return @intCast(k);
+}
+
+fn optField(L: *State, name: [*:0]const u8, default: i64) i64 {
+    _ = c.lua_getfield(L, 3, name);
+    defer pop(L, 1);
+    if (c.lua_type(L, -1) <= 0) return default;
+    var isnum: c_int = 0;
+    const v = c.lua_tointegerx(L, -1, &isnum);
+    if (isnum == 0) _ = c.luaL_error(L, "counter field '%s' must be an integer", name);
+    return v;
+}
+
+/// dev:counter(k, { running = bool, base = icount, period = ticks,
+/// mask = m, value = v }): define (or, with nil, remove) host counter k,
+/// 0-3. While running it is ((icount - base) // period) & mask; stopped,
+/// `value`. The model updates it whenever the hardware's counter starts,
+/// stops, clears or changes rate.
+fn devCounter(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const k = counterIndex(L, 2);
+    if (c.lua_type(L, 3) <= 0) {
+        d.counters[k] = .{};
+        return 0;
+    }
+    c.luaL_checktype(L, 3, c.LUA_TTABLE);
+    const period = optField(L, "period", 1);
+    if (period < 1) return c.luaL_error(L, "counter period must be at least 1");
+    _ = c.lua_getfield(L, 3, "running");
+    const running = c.lua_toboolean(L, -1) != 0;
+    pop(L, 1);
+    d.counters[k] = .{
+        .active = 1,
+        .running = @intFromBool(running),
+        .base = optField(L, "base", 0),
+        .period = @intCast(period),
+        .mask = @bitCast(optField(L, "mask", 0xffff_ffff)),
+        .value = @bitCast(optField(L, "value", 0)),
+    };
+    return 0;
+}
+
+/// dev:counter_value(k): host counter k now.
+fn devCounterValue(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const k = counterIndex(L, 2);
+    c.lua_pushinteger(L, @bitCast(d.counters[k].at(d.inst.icount())));
+    return 1;
+}
+
+/// dev:counter_read(offset, k): reads of `offset` return host counter k,
+/// without calling `read`; nil for k removes it.
+fn devCounterRead(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const off: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    if (c.lua_type(L, 3) <= 0) {
+        _ = d.live.remove(off);
+        return 0;
+    }
+    const k = counterIndex(L, 3);
+    d.live.put(d.inst.gpa, off, @intCast(k)) catch return c.luaL_error(L, "out of memory");
+    return 0;
+}
+
+/// dev:capture(task_offset, cc_offset, k): a guest write to `task_offset`
+/// with bit 0 set copies host counter k into the shadowed register
+/// `cc_offset` (read it back with dev:shadowed); no write to `task_offset`
+/// calls Lua. For a capture task with no other effect -- no interrupt, no
+/// reschedule. nil for cc_offset removes it.
+fn devCapture(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const off: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    if (c.lua_type(L, 3) <= 0) {
+        _ = d.captures.remove(off);
+        return 0;
+    }
+    const cc: u64 = @bitCast(c.luaL_checkinteger(L, 3));
+    const k = counterIndex(L, 4);
+    d.captures.put(d.inst.gpa, off, .{ .cc = cc, .counter = @intCast(k) }) catch return c.luaL_error(L, "out of memory");
+    return 0;
+}
+
+/// dev:write_shadow(offset, op, target): guest writes to the word at
+/// `offset` update the shadowed register `target` (default: the same word)
+/// on the host, without calling `write`: op "store" (the default; a narrow
+/// write merges its bytes), "set" (OR in the bits), "clear" (clear them),
+/// "w1c" (write one to clear). Read the result with dev:shadowed. For
+/// registers whose writes have no other effect. nil for op removes it.
+fn devWriteShadow(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const off: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    if (off & 3 != 0) return c.luaL_argerror(L, 2, "a word-aligned offset");
+    if (c.lua_type(L, 3) == c.LUA_TNIL) {
+        _ = d.wshadow.remove(off);
+        return 0;
+    }
+    const opname = if (c.lua_type(L, 3) <= 0) "store" else std.mem.span(c.luaL_checklstring(L, 3, null));
+    const op = std.meta.stringToEnum(LuaDev.WriteShadow.Op, opname) orelse return c.luaL_argerror(L, 3, "\"store\", \"set\", \"clear\" or \"w1c\"");
+    const target: u64 = if (c.lua_type(L, 4) <= 0) off else @bitCast(c.luaL_checkinteger(L, 4));
+    if (target & 3 != 0) return c.luaL_argerror(L, 4, "a word-aligned offset");
+    d.wshadow.put(d.inst.gpa, off, .{ .target = target, .op = op }) catch return c.luaL_error(L, "out of memory");
+    if (!d.fast.contains(target)) d.fast.put(d.inst.gpa, target, 0) catch return c.luaL_error(L, "out of memory");
     return 0;
 }
 
@@ -2277,6 +2535,39 @@ test "args: machine-file number strings arrive as integers, other strings as str
     try testing.expectEqual(3, try ts.load(0x4000_0008));
     try testing.expectEqual(3, try ts.load(0x4000_000c));
     try testing.expectEqual(5, try ts.load(0x4000_0010)); // object keys stay strings
+}
+
+test "Lua: host counters, capture tasks and write shadows need no Lua call" {
+    const ts = try TestSys.init(regs_machine, &.{testdev()});
+    defer ts.deinit();
+    try ts.store(0x4000_008c, 1);
+    ts.clock = 100;
+    try testing.expectEqual(50, try ts.load(0x4000_0090)); // icount / 2
+    try ts.store(0x4000_0094, 0); // bit 0 clear: no capture
+    try testing.expectEqual(0xdead + 50 * 0x10000, try ts.load(0x4000_009c));
+    try ts.store(0x4000_0094, 1); // capture
+    ts.clock = 600;
+    try testing.expectEqual(50, try ts.load(0x4000_0098)); // the value at the capture
+    try testing.expectEqual(44, try ts.load(0x4000_0090)); // 300 & 0xff
+    // Lua sees the capture through dev:shadowed, the counter through
+    // dev:counter_value.
+    try testing.expectEqual(50 + 44 * 0x10000, try ts.load(0x4000_009c));
+    // Set, clear and store, on the host.
+    try ts.store(0x4000_00a0, 0x0f);
+    try testing.expectEqual(0xff, try ts.load(0x4000_00a4));
+    try ts.store(0x4000_00a8, 0x3c);
+    try testing.expectEqual(0xc3, try ts.load(0x4000_00a4));
+    try ts.sys.space.store(0x4000_00ad, 1, .little, 0x5a); // a byte lane merges
+    try testing.expectEqual(0x5a00, try ts.load(0x4000_00ac));
+    // All of it snapshots and restores.
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    try ts.store(0x4000_00a0, 0x100);
+    try ts.store(0x4000_0094, 1);
+    try ts.sys.restoreDevices(&snap);
+    try testing.expectEqual(0xc3, try ts.load(0x4000_00a4));
+    try testing.expectEqual(50, try ts.load(0x4000_0098));
+    try testing.expectEqual(44, try ts.load(0x4000_0090));
 }
 
 test "Lua: static and shadowed registers are answered by the host, and snapshotted" {
