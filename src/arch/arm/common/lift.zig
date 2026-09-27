@@ -265,7 +265,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
+        var l = L{ .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -330,9 +330,13 @@ const Flow = enum {
     end,
 };
 
-const Operand = struct { v: TempRef, c: ?TempRef = null };
+const emit = @import("emit.zig");
+const Emit = emit.Emit;
+const Operand = emit.Operand;
 
 const L = struct {
+    /// The emitters shared with the A32 lifter, over this block and flags.
+    e: Emit,
     b: *Block,
     g: *const G,
     pc: u32,
@@ -347,85 +351,10 @@ const L = struct {
     ns: bool = false,
     sg_gate: bool = false,
 
-    fn c(self: *L, v: u32) !TempRef {
-        return self.b.constant(.i32, v);
-    }
-
-    fn c64(self: *L, v: u64) !TempRef {
-        return self.b.constant(.i64, v);
-    }
-
-    fn tmp(self: *L) !TempRef {
-        return self.b.newTemp(.i32);
-    }
-
-    /// A temporary that survives a branch or label within the instruction.
-    fn local(self: *L) !TempRef {
-        return self.b.newLocal(.i32);
-    }
-
-    fn tmp64(self: *L) !TempRef {
-        return self.b.newTemp(.i64);
-    }
-
     /// Read a register. PC reads as the instruction's address plus 4.
     fn reg(self: *L, r: u4) !TempRef {
         if (r == 15) return self.c(self.pc +% 4);
         return self.g.r[r];
-    }
-
-    fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.binop(o, .i32, d, a, x);
-        return d;
-    }
-
-    fn un(self: *L, o: Opcode, a: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.unop(o, .i32, d, a);
-        return d;
-    }
-
-    fn bin64(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
-        const d = try self.tmp64();
-        try self.b.binop(o, .i64, d, a, x);
-        return d;
-    }
-
-    fn widen(self: *L, a: TempRef, signed: bool) !TempRef {
-        const d = try self.tmp64();
-        try self.b.unop(if (signed) .ext_i32_i64 else .extu_i32_i64, .i64, d, a);
-        return d;
-    }
-
-    fn low(self: *L, a: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.unop(.extrl_i64_i32, .i32, d, a);
-        return d;
-    }
-
-    fn high(self: *L, a: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.unop(.extrh_i64_i32, .i32, d, a);
-        return d;
-    }
-
-    fn bit(self: *L, a: TempRef, pos: u8) !TempRef {
-        const d = try self.tmp();
-        try self.b.extract(.i32, d, a, pos, 1, false);
-        return d;
-    }
-
-    fn setcondT(self: *L, cond: ir.Cond, a: TempRef, x: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.setcond(.i32, cond, d, a, x);
-        return d;
-    }
-
-    fn movcondT(self: *L, cond: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.movcond(.i32, cond, d, a, x, yes, no);
-        return d;
     }
 
     fn call(self: *L, id: HelperId, dst: ?TempRef, args: []const TempRef, flags: ir.op.CallFlags) !void {
@@ -646,126 +575,82 @@ const L = struct {
         return self.exitTo(self.next);
     }
 
-    // -- conditions and flags ----------------------------------------------
+    // -- the shared emitters (emit.zig) ---------------------------------
 
-    /// 1 if `cond` holds on the current flags, else 0.
+    fn c(self: *L, v: u32) !TempRef {
+        return self.e.c(v);
+    }
+
+    fn c64(self: *L, v: u64) !TempRef {
+        return self.e.c64(v);
+    }
+
+    fn tmp(self: *L) !TempRef {
+        return self.e.tmp();
+    }
+
+    fn local(self: *L) !TempRef {
+        return self.e.local();
+    }
+
+    fn tmp64(self: *L) !TempRef {
+        return self.e.tmp64();
+    }
+
+    fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+        return self.e.bin(o, a, x);
+    }
+
+    fn un(self: *L, o: Opcode, a: TempRef) !TempRef {
+        return self.e.un(o, a);
+    }
+
+    fn bin64(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+        return self.e.bin64(o, a, x);
+    }
+
+    fn widen(self: *L, a: TempRef, signed: bool) !TempRef {
+        return self.e.widen(a, signed);
+    }
+
+    fn low(self: *L, a: TempRef) !TempRef {
+        return self.e.low(a);
+    }
+
+    fn high(self: *L, a: TempRef) !TempRef {
+        return self.e.high(a);
+    }
+
+    fn bit(self: *L, a: TempRef, pos: u8) !TempRef {
+        return self.e.bit(a, pos);
+    }
+
+    fn setcondT(self: *L, cond: ir.Cond, a: TempRef, x: TempRef) !TempRef {
+        return self.e.setcondT(cond, a, x);
+    }
+
+    fn movcondT(self: *L, cond: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
+        return self.e.movcondT(cond, a, x, yes, no);
+    }
+
     fn condTemp(self: *L, cond: Cond) !TempRef {
-        const g = self.g;
-        const one = try self.c(1);
-        return switch (cond) {
-            .eq => g.zf,
-            .ne => self.bin(.bit_xor, g.zf, one),
-            .cs => g.cf,
-            .cc => self.bin(.bit_xor, g.cf, one),
-            .mi => g.nf,
-            .pl => self.bin(.bit_xor, g.nf, one),
-            .vs => g.vf,
-            .vc => self.bin(.bit_xor, g.vf, one),
-            .hi => self.bin(.bit_andc, g.cf, g.zf),
-            .ls => self.bin(.bit_xor, try self.bin(.bit_andc, g.cf, g.zf), one),
-            .ge => self.setcondT(.eq, g.nf, g.vf),
-            .lt => self.setcondT(.ne, g.nf, g.vf),
-            .gt => self.bin(.bit_andc, try self.setcondT(.eq, g.nf, g.vf), g.zf),
-            .le => self.bin(.bit_xor, try self.bin(.bit_andc, try self.setcondT(.eq, g.nf, g.vf), g.zf), one),
-            .al, .nv => one,
-        };
+        return self.e.condTemp(cond);
     }
 
     fn setNZ(self: *L, res: TempRef) !void {
-        try self.b.binop(.shr, .i32, self.g.nf, res, try self.c(31));
-        try self.b.setcond(.i32, .eq, self.g.zf, res, try self.c(0));
+        return self.e.setNZ(res);
     }
 
-    /// AddWithCarry(a, x, cin), setting NZCV if `s`.
     fn addc(self: *L, a: TempRef, x: TempRef, cin: TempRef, s: bool) !TempRef {
-        if (!s) {
-            const sum = try self.bin(.add, a, x);
-            return self.bin(.add, sum, cin);
-        }
-        const wide = try self.bin64(.add, try self.bin64(.add, try self.widen(a, false), try self.widen(x, false)), try self.widen(cin, false));
-        const res = try self.low(wide);
-        const carry = try self.high(wide);
-        const ov = try self.bin(.shr, try self.bin(.bit_and, try self.bin(.bit_xor, a, res), try self.bin(.bit_xor, x, res)), try self.c(31));
-        // All inputs are consumed; now commit the flags.
-        try self.b.mov(.i32, self.g.cf, carry);
-        try self.b.mov(.i32, self.g.vf, ov);
-        try self.setNZ(res);
-        return res;
+        return self.e.addc(a, x, cin, s);
     }
-
-    // -- the shifter -------------------------------------------------------
 
     fn shiftImm(self: *L, rm: TempRef, sh: Shift, want_carry: bool) !Operand {
-        const n = sh.n;
-        switch (sh.t) {
-            .lsl => {
-                if (n == 0) return .{ .v = rm };
-                return .{ .v = try self.bin(.shl, rm, try self.c(n)), .c = if (want_carry) try self.bit(rm, @intCast(32 - @as(u16, n))) else null };
-            },
-            .lsr => {
-                if (n == 32) return .{ .v = try self.c(0), .c = if (want_carry) try self.bit(rm, 31) else null };
-                return .{ .v = try self.bin(.shr, rm, try self.c(n)), .c = if (want_carry) try self.bit(rm, @intCast(n - 1)) else null };
-            },
-            .asr => {
-                if (n == 32) return .{ .v = try self.bin(.sar, rm, try self.c(31)), .c = if (want_carry) try self.bit(rm, 31) else null };
-                return .{ .v = try self.bin(.sar, rm, try self.c(n)), .c = if (want_carry) try self.bit(rm, @intCast(n - 1)) else null };
-            },
-            .ror => {
-                const v = try self.bin(.rotr, rm, try self.c(n));
-                return .{ .v = v, .c = if (want_carry) try self.bit(v, 31) else null };
-            },
-            .rrx => {
-                const shifted = try self.bin(.shr, rm, try self.c(1));
-                const v = try self.tmp();
-                try self.b.deposit(.i32, v, shifted, self.g.cf, 31, 1);
-                return .{ .v = v, .c = if (want_carry) try self.bit(rm, 0) else null };
-            },
-        }
+        return self.e.shiftImm(rm, sh, want_carry);
     }
 
-    /// A shift by the bottom byte of a register: counts of 32 and more are
-    /// meaningful here (unlike the IR's shifts, which wrap), so work in 64
-    /// bits with the count clamped.
     fn shiftReg(self: *L, rm: TempRef, rs: TempRef, st: ShiftType, want_carry: bool) !Operand {
-        const amt = try self.bin(.bit_and, rs, try self.c(0xff));
-        const zero = try self.c(0);
-        var v: TempRef = undefined;
-        var cy: ?TempRef = null;
-        switch (st) {
-            .lsl, .lsr => {
-                const capped = try self.movcondT(.gtu, amt, try self.c(33), try self.c(33), amt);
-                const cap64 = try self.widen(capped, false);
-                const r64 = try self.widen(rm, false);
-                if (st == .lsl) {
-                    const s = try self.bin64(.shl, r64, cap64);
-                    v = try self.low(s);
-                    if (want_carry) cy = try self.bin(.bit_and, try self.high(s), try self.c(1));
-                } else {
-                    v = try self.low(try self.bin64(.shr, r64, cap64));
-                    if (want_carry) {
-                        const s = try self.bin64(.shr, try self.bin64(.shl, r64, try self.c64(1)), cap64);
-                        cy = try self.bin(.bit_and, try self.low(s), try self.c(1));
-                    }
-                }
-            },
-            .asr => {
-                const capped = try self.movcondT(.gtu, amt, try self.c(32), try self.c(32), amt);
-                const cap64 = try self.widen(capped, false);
-                const s64 = try self.widen(rm, true);
-                v = try self.low(try self.bin64(.sar, s64, cap64));
-                if (want_carry) {
-                    const s = try self.bin64(.sar, try self.bin64(.shl, s64, try self.c64(1)), cap64);
-                    cy = try self.bin(.bit_and, try self.low(s), try self.c(1));
-                }
-            },
-            .ror, .rrx => {
-                v = try self.bin(.rotr, rm, try self.bin(.bit_and, amt, try self.c(31)));
-                if (want_carry) cy = try self.bit(v, 31);
-            },
-        }
-        // A shift by zero leaves the carry alone.
-        if (cy) |x| cy = try self.movcondT(.eq, amt, zero, self.g.cf, x);
-        return .{ .v = v, .c = cy };
+        return self.e.shiftReg(rm, rs, st, want_carry);
     }
 
     fn operand2(self: *L, want_carry: bool) !Operand {
