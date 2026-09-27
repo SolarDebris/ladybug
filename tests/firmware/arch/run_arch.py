@@ -54,6 +54,24 @@ ARCHES = {
         elfs="build/*.elf",
         trace="pc x0-x30 sp nzcv el daif spsel (%016x)",
         oracle="oracle_a64.py", omachine=None),
+    # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
+    # -cpu cortex-m23), so the M23 build's goldens and traces come from the
+    # M33; the tests use only baseline instructions, so the traces must agree.
+    # Unicorn has no v8-M, so --trace is QEMU vs ladybug only (unicorn=False).
+    "v8m": dict(
+        dir="v8m", make=["make", "-s"],
+        board="mps2-an505", qemu="qemu-system-arm", cpu="cortex-m33", mem="16",
+        elfs="build/m33/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (as v7-M; secure state only)",
+        oracle="oracle_qemu.py", omachine="mps2-an505", unicorn=False,
+        lmachine="../machines/mps2-an505.json"),
+    "v8m23": dict(
+        dir="v8m", make=["make", "-s", "CPU=m23"],
+        board="mps2-an505", qemu="qemu-system-arm", cpu="cortex-m33", mem="16",
+        elfs="build/m23/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (M23 build; QEMU runs it on the M33)",
+        oracle="oracle_qemu.py", omachine="mps2-an505", unicorn=False,
+        lmachine="../machines/mps2-an519.json"),
 }
 
 
@@ -96,6 +114,8 @@ def oracle_trace(a, elf, kind, max_insns, out):
            "--max-insns", str(max_insns)]
     if kind == "unicorn":
         cmd += ["--oracle", "unicorn"]
+    if a["oracle"] == "oracle_qemu.py":
+        cmd += ["--timeout", "120"]
     if a.get("omachine"):
         cmd += ["--machine", a["omachine"]]
     subprocess.run(cmd + [elf], capture_output=True, timeout=900)
@@ -157,15 +177,16 @@ def main(argv=None):
             if args.trace and a.get("oracle"):
                 with tempfile.TemporaryDirectory() as d:
                     ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
-                    if args.ladybug and args.machine:
-                        other, who = ladybug_trace(args.ladybug, args.machine, elf, len(ref),
+                    lm = args.machine or (a.get("lmachine") and os.path.join(HERE, a["lmachine"]))
+                    if args.ladybug and lm:
+                        other, who = ladybug_trace(args.ladybug, lm, elf, len(ref),
                                                    os.path.join(d, "l")), "ladybug"
-                    elif t in UNICORN_UNSUPPORTED:
+                    elif t in UNICORN_UNSUPPORTED or a.get("unicorn") is False:
                         other, who = None, "unicorn"
                     else:
                         other, who = oracle_trace(a, elf, "unicorn", len(ref), os.path.join(d, "u")), "unicorn"
                     if other is None:
-                        tnote = f"  trace: {who} n/a (exceptions)"
+                        tnote = f"  trace: {who} n/a"
                     else:
                         n = min(len(ref), len(other))
                         fd = first_diff(ref[:n], other[:n])

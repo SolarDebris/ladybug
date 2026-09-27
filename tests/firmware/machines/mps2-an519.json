@@ -1,0 +1,17 @@
+{
+  "name": "mps2-an519",
+  "description": "ARM MPS2 + AN519 (Cortex-M23, ARMv8-M baseline with the Security Extension), laid out as the AN505 layout (the local QEMU has no mps2-an519; m23 goldens come from an505/an521): secure code SRAM alias at 0x10000000, secure data SRAM alias at 0x38000000, secure CMSDK UART0 at 0x50200000. For tests/firmware/arch/v8m (M12.3); IDAU is the SSE bit-28 rule as on the real board; the SAU is core, not a plugin.",
+  "arch": "armv8m.base",
+  "cpu": "cortex-m23",
+  "memory": [
+    { "name": "code", "kind": "rom", "base": "0x10000000", "size": "0x80000" },
+    { "name": "sram", "kind": "ram", "base": "0x38000000", "size": "0x40000" }
+  ],
+  "flash": "code",
+  "idau": "armsse",
+  "vector_table": "0x10000000",
+  "peripherals": [
+    { "name": "uart0", "plugin": "../plugins/cmsdk_uart.lua", "model": "cmsdk-uart", "base": "0x50200000", "size": "0x1000" }
+  ],
+  "unmapped": "log"
+}
