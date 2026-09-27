@@ -1,4 +1,6 @@
 # LADYBUG
+## Documentation
+- [IR Specification](/docs/ir.md)
 
 A hypervisor for reverse engineering and security research, in Zig. Point it at
 a blob of x86 code and watch what it does: trace every instruction, break on
