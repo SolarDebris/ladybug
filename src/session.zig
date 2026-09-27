@@ -38,9 +38,11 @@ pub const Options = struct {
     fault_log: ?*Io.Writer = null,
     /// Override the machine file's vector table base.
     vector_table: ?u64 = null,
-    /// Per-site MMIO model file (`--mmio-models`). Loaded if it exists;
-    /// discovered sites are appended on `saveModels`.
+    /// Per-site MMIO model file (`--mmio-models`), loaded if it exists.
     mmio_models: []const u8 = "",
+    /// Where `saveModels` writes discovered/inferred sites. Empty = don't
+    /// write (a replay must not edit the input model file).
+    mmio_models_out: []const u8 = "",
     /// Stop at a SYSRESETREQ instead of performing a warm reset.
     stop_on_reset: bool = false,
 };
@@ -201,15 +203,19 @@ pub const Session = struct {
             };
         }
 
-        // MMIO models for the fuzz policy.
+        // MMIO models for the fuzz policy. A registry is created when either a
+        // model file is given (to load) or an output file is given (to
+        // discover into).
         self.models = null;
-        self.models_path = opts.mmio_models;
-        if (opts.mmio_models.len > 0) {
+        self.models_path = opts.mmio_models_out;
+        if (opts.mmio_models.len > 0 or opts.mmio_models_out.len > 0) {
             self.models = emu.mmio_model.Registry.init(gpa);
-            self.models.?.loadFile(io, opts.mmio_models) catch |e| {
-                diag.set("cannot read MMIO model file '{s}': {t}", .{ opts.mmio_models, e });
-                return Error.SetupFailed;
-            };
+            if (opts.mmio_models.len > 0) {
+                self.models.?.loadFile(io, opts.mmio_models) catch |e| {
+                    diag.set("cannot read MMIO model file '{s}': {t}", .{ opts.mmio_models, e });
+                    return Error.SetupFailed;
+                };
+            }
             self.sys.space.models = &self.models.?;
         }
 

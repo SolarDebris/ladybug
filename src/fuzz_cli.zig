@@ -81,9 +81,13 @@ fn primed(
         .log_out = null,
         .semihosting = if (opts.semihosting) true else null,
         .mmio_models = opts.mmio_models,
-        // A fuzzer wants the first fault reported as a crash, not run
-        // through a fault handler.
-        .stop_on_fault = true,
+        // Discoveries go to the out file if given, else back into the input
+        // model file (the standard fuzzing discovery flow).
+        .mmio_models_out = if (opts.mmio_models_out.len > 0) opts.mmio_models_out else opts.mmio_models,
+        // A fuzzer wants the first fault reported as a crash, not run through
+        // a fault handler -- unless --deliver-faults asks otherwise (firmware
+        // whose fault handlers are part of normal flow).
+        .stop_on_fault = !opts.deliver_faults,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});

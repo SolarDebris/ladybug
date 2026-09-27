@@ -72,6 +72,8 @@ pub const Peripheral = struct {
 /// The machine's clock, as plugins see it through `icount`. Points at the
 /// engine's retired-instruction count once there is an engine; reads 0
 /// before.
+pub const IrqHigh = struct { source: usize, irq: u32 };
+
 pub const Clock = struct {
     src: ?*const u64 = null,
     zero: u64 = 0,
@@ -99,7 +101,7 @@ pub const System = struct {
     /// The interrupt controller the wired-OR forwards to (the NVIC).
     downstream: IrqSink = .{},
     /// (source, irq) pairs currently driven high, for the wired-OR.
-    irq_high: std.ArrayList(struct { source: usize, irq: u32 }) = .empty,
+    irq_high: std.ArrayList(IrqHigh) = .empty,
     clock: Clock = .{},
     /// Owned copies of plugin paths, since `Plugin.path` borrows.
     paths: std.ArrayList([:0]u8) = .empty,
@@ -282,7 +284,8 @@ pub const System = struct {
             nat[i] = try m.save(gpa);
             ndone = i + 1;
         }
-        return .{ .gpa = gpa, .blobs = blobs, .deadlines = deadlines, .natives = nat };
+        const irqs = try gpa.dupe(IrqHigh, self.irq_high.items);
+        return .{ .gpa = gpa, .blobs = blobs, .deadlines = deadlines, .natives = nat, .irq_high = irqs };
     }
 
     pub fn restoreDevices(self: *System, state: *const DeviceState) Instance.RestoreError!void {
@@ -291,6 +294,8 @@ pub const System = struct {
             p.instance.deadline = d;
         }
         for (self.natives.items, state.natives) |m, b| m.restore(b);
+        self.irq_high.clearRetainingCapacity();
+        self.irq_high.appendSlice(self.gpa, state.irq_high) catch {};
     }
 
     /// Tick every peripheral whose timer deadline has arrived (<= now). Called
@@ -403,6 +408,7 @@ pub const DeviceState = struct {
     blobs: []?[]u8,
     deadlines: []?u64,
     natives: [][]u8,
+    irq_high: []IrqHigh,
 
     pub fn deinit(self: *DeviceState) void {
         for (self.blobs) |b| if (b) |x| self.gpa.free(x);
@@ -410,6 +416,7 @@ pub const DeviceState = struct {
         self.gpa.free(self.deadlines);
         for (self.natives) |b| self.gpa.free(b);
         self.gpa.free(self.natives);
+        self.gpa.free(self.irq_high);
         self.* = undefined;
     }
 };

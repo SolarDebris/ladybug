@@ -381,10 +381,10 @@ pub const AddressSpace = struct {
             const target = target_base + bit_word / 8;
             const aligned = target & ~@as(u64, size - 1);
             const bit: u6 = @intCast((target - aligned) * 8 + bit_word % 8);
-            var word = try self.accessRaw(.read, aligned, size, endian, 0, 0);
+            var word = try self.accessRaw(.read, aligned, size, endian, 0, pc);
             if (kind == .write) {
                 if (value & 1 != 0) word |= (@as(u64, 1) << bit) else word &= ~(@as(u64, 1) << bit);
-                _ = try self.accessRaw(.write, aligned, size, endian, word, 0);
+                _ = try self.accessRaw(.write, aligned, size, endian, word, pc);
                 return value;
             }
             return (word >> bit) & 1;

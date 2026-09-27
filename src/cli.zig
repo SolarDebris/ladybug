@@ -210,8 +210,12 @@ pub const EmuOptions = struct {
     vector_table: ?u64 = null,
     /// `--console-in FILE`: UART receive data, separate from the fuzz input.
     console_in: []const u8 = "",
-    /// `--mmio-models FILE`: per-site MMIO model file.
+    /// `--mmio-models FILE`: per-site MMIO model file (read-only input).
     mmio_models: []const u8 = "",
+    /// `--mmio-models-out FILE`: where discovered/inferred sites are written.
+    mmio_models_out: []const u8 = "",
+    /// `--deliver-faults`: deliver faults as exceptions even when replaying.
+    deliver_faults: bool = false,
     /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
     stop_on_reset: bool = false,
     /// `--start`: reach this point (without consuming --input) before running
@@ -262,6 +266,10 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.console_in = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--mmio-models")) {
             opts.mmio_models = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-models-out")) {
+            opts.mmio_models_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--deliver-faults")) {
+            opts.deliver_faults = true;
         } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
             opts.stop_on_reset = true;
         } else if (std.mem.eql(u8, a, "--start")) {
@@ -309,6 +317,10 @@ pub const FuzzOptions = struct {
     semihosting: bool = false,
     /// `--mmio-models FILE`: per-site MMIO model file (loaded and appended).
     mmio_models: []const u8 = "",
+    /// `--mmio-models-out FILE`: separate file for discoveries (else in-place).
+    mmio_models_out: []const u8 = "",
+    /// `--deliver-faults`: deliver faults as exceptions instead of stopping.
+    deliver_faults: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -360,6 +372,10 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.semihosting = true;
         } else if (std.mem.eql(u8, a, "--mmio-models")) {
             opts.mmio_models = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-models-out")) {
+            opts.mmio_models_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--deliver-faults")) {
+            opts.deliver_faults = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {

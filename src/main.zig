@@ -33,7 +33,9 @@ const usage =
     \\      --max-insns N      stop after N instructions
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input)
-    \\      --mmio-models FILE per-site MMIO models (Fuzzware-style)
+    \\      --mmio-models FILE per-site MMIO models (read-only input)
+    \\      --mmio-models-out F  write discovered/inferred models here
+    \\      --deliver-faults   deliver faults even when replaying an input
     \\      --stop-on-reset    stop at SYSRESETREQ instead of warm-resetting
     \\      --start SPEC       reach entry|pc=ADDR|mmio=NAME before --input
     \\      --semihosting      treat BKPT 0xAB as semihosting (or set
@@ -390,10 +392,15 @@ fn cmdEmu(
         .console = out,
         .log_out = err,
         .semihosting = if (opts.semihosting) true else null,
-        .stop_on_fault = opts.stop_on_fault,
+        // Replaying a fuzz finding (an input or a start point) stops at the
+        // first fault, as the fuzzer did, so a crash reproduces exactly --
+        // unless --deliver-faults asks for the hardware behaviour.
+        .stop_on_fault = opts.stop_on_fault or
+            (!opts.deliver_faults and (opts.input.len > 0 or opts.start != null)),
         .fault_log = err,
         .vector_table = opts.vector_table,
         .mmio_models = opts.mmio_models,
+        .mmio_models_out = opts.mmio_models_out,
         .stop_on_reset = opts.stop_on_reset,
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
