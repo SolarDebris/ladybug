@@ -1,4 +1,9 @@
-//! Lifting Thumb-2 to the IR.
+//! Lifting T32 (Thumb and Thumb-2) to the IR, shared by the ARM profiles.
+//!
+//! Profile-neutral: the CPU state layout comes in as a `Layout` (the offsets
+//! of r0-r15 and the flags in the profile's state struct) and everything
+//! system-level goes through a `HelperId` call the profile implements. The
+//! decoder is gated by the profile (`decode.Profile`).
 //!
 //! One translation block is a run of instructions from `start` until a
 //! branch, a write to PC, an instruction that must end the block (MSR, CPS,
@@ -17,12 +22,12 @@
 //!   never crosses an `insn_start`.
 
 const std = @import("std");
-const ir = @import("../../ir.zig");
+const ir = @import("../../../ir.zig");
 const Block = ir.Block;
 const TempRef = ir.TempRef;
 const LabelRef = ir.LabelRef;
 const Opcode = ir.Opcode;
-const emu = @import("../../emu.zig");
+const emu = @import("../../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const TranslateError = emu.engine.TranslateError;
 
@@ -31,9 +36,67 @@ const Insn = decode.Insn;
 const Cond = decode.Cond;
 const Shift = decode.Shift;
 const ShiftType = decode.ShiftType;
-const cpu = @import("cpu.zig");
-const State = cpu.State;
-const HelperId = cpu.HelperId;
+
+/// Where the lifter finds the architectural registers in the profile's CPU
+/// state: byte offsets of 32-bit fields. r0-r15 are consecutive and fixed --
+/// an A-profile core swaps banked registers in and out on a mode change, as
+/// QEMU does, so lifted code never indexes by mode.
+pub const Layout = struct {
+    r: u32,
+    nf: u32,
+    zf: u32,
+    cf: u32,
+    vf: u32,
+    itstate: u32,
+};
+
+/// What `translate` needs from the profile.
+pub const Target = struct {
+    profile: decode.Profile,
+    layout: Layout,
+};
+
+/// The helpers lifted T32 code calls, by index. Every ARM profile's CPU
+/// supplies a table in this order; what each does (an SVC, an MSR, an
+/// exception return) is that profile's business, which is what keeps this
+/// lifter profile-neutral.
+pub const HelperId = enum(u32) {
+    /// (target, pc): an interworking branch -- BX, BLX, POP/LDR into PC. Takes
+    /// the exception-return path for EXC_RETURN values in handler mode.
+    bx_write_pc,
+    /// (pc, encoding): stop on an instruction ladybug cannot run.
+    undefined_insn,
+    /// (pc): SVC. The lifter has already pointed PC at the next instruction.
+    svc,
+    /// (pc): WFI. Likewise.
+    wfi,
+    /// (pc): a branch to itself -- the idle loop at the end of so much
+    /// firmware. Treated as a WFI that halts if nothing can ever interrupt.
+    idle,
+    /// (pc, imm): BKPT, and semihosting through BKPT 0xAB.
+    bkpt,
+    /// (sysm) -> value: MRS.
+    mrs,
+    /// (sysm, mask, value): MSR.
+    msr,
+    /// (bits, disable): CPSIE/CPSID.
+    cps,
+    /// (x) -> reversed bits.
+    rbit,
+    /// (value, bits) -> saturated, signed; sets Q.
+    ssat,
+    /// (value, bits) -> saturated, unsigned; sets Q.
+    usat,
+    /// (addr, size): arm the local exclusive monitor for a LDREX.
+    excl_set,
+    /// (addr, size) -> 1 if a STREX to this address is allowed, else 0;
+    /// clears the monitor either way.
+    excl_check,
+    /// (): CLREX clears the monitor.
+    clrex,
+    /// (pc): a divide by zero; UsageFault if CCR.DIV_0_TRP, else nothing.
+    div0,
+};
 
 const G = struct {
     r: [16]TempRef,
@@ -46,16 +109,16 @@ const G = struct {
 
 const reg_names = [16][]const u8{ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc" };
 
-fn globals(b: *Block) !G {
+fn globals(b: *Block, l: Layout) !G {
     var g: G = undefined;
     for (0..16) |i| {
-        g.r[i] = try b.addGlobal(reg_names[i], .i32, @offsetOf(State, "r") + @as(u32, @intCast(i)) * 4);
+        g.r[i] = try b.addGlobal(reg_names[i], .i32, l.r + @as(u32, @intCast(i)) * 4);
     }
-    g.nf = try b.addGlobal("NF", .i32, @offsetOf(State, "nf"));
-    g.zf = try b.addGlobal("ZF", .i32, @offsetOf(State, "zf"));
-    g.cf = try b.addGlobal("CF", .i32, @offsetOf(State, "cf"));
-    g.vf = try b.addGlobal("VF", .i32, @offsetOf(State, "vf"));
-    g.itstate = try b.addGlobal("itstate", .i32, @offsetOf(State, "itstate"));
+    g.nf = try b.addGlobal("NF", .i32, l.nf);
+    g.zf = try b.addGlobal("ZF", .i32, l.zf);
+    g.cf = try b.addGlobal("CF", .i32, l.cf);
+    g.vf = try b.addGlobal("VF", .i32, l.vf);
+    g.itstate = try b.addGlobal("itstate", .i32, l.itstate);
     return g;
 }
 
@@ -71,8 +134,9 @@ pub fn advanceIt(it: u8) u8 {
 }
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
-pub fn translate(space: *AddressSpace, profile: decode.Profile, start: u32, mode: u16, max_insns: u32, b: *Block) TranslateError!void {
-    const g = try globals(b);
+pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u16, max_insns: u32, b: *Block) TranslateError!void {
+    const profile = target.profile;
+    const g = try globals(b, target.layout);
     var pc = start;
     var it: u8 = @truncate(mode & 0xff);
     var n: u32 = 0;
@@ -687,6 +751,7 @@ const L = struct {
         // A single word/halfword access faults on misalignment only if
         // CCR.UNALIGN_TRP is set, checked at run time.
         mo.unaligned_traps = i.mem.size != 1;
+        mo.unpriv = i.mem.unpriv;
         try self.b.guestLoad(.i32, v, a.addr, mo);
         // The access is done; now commit.
         if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
@@ -700,6 +765,7 @@ const L = struct {
         const v = try self.reg(i.ra);
         var mo = memop(i.mem.size, false);
         mo.unaligned_traps = i.mem.size != 1;
+        mo.unpriv = i.mem.unpriv;
         try self.b.guestStore(.i32, a.addr, v, mo);
         if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
         return .next;

@@ -17,8 +17,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const armv7m = @import("../arch/armv7m.zig");
-const Cpu = armv7m.Cpu;
+const arm_m = @import("../arch/arm.zig").m;
+const Cpu = arm_m.Cpu;
 const engine_mod = @import("engine.zig");
 const Engine = engine_mod.Engine(Cpu);
 const Stop = engine_mod.Stop;

@@ -12,7 +12,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-const emu = @import("../../emu.zig");
+const emu = @import("../../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const Engine = emu.engine.Engine;
 const Stop = emu.engine.Stop;

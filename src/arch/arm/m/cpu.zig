@@ -8,17 +8,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const ir = @import("../../ir.zig");
+const ir = @import("../../../ir.zig");
 const interp = ir.interp;
-const emu = @import("../../emu.zig");
+const emu = @import("../../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const nvic_mod = @import("nvic.zig");
 const Nvic = nvic_mod.Nvic;
-const lift = @import("lift.zig");
-const decode = @import("decode.zig");
+const lift = @import("../common/lift.zig");
+const decode = @import("../common/decode.zig");
 
 /// The architectural state the IR sees. Each field is a 32-bit IR global at
 /// its offset. The flags are one field each holding 0 or 1, rather than
@@ -47,44 +47,17 @@ pub const State = extern struct {
     other_sp: u32 = 0,
 };
 
-/// Helpers, in the order of `helper_table`. The lifter emits `call` with
-/// these indices.
-pub const HelperId = enum(u32) {
-    /// (target, pc): an interworking branch -- BX, BLX, POP/LDR into PC. Takes
-    /// the exception-return path for EXC_RETURN values in handler mode.
-    bx_write_pc,
-    /// (pc, encoding): stop on an instruction ladybug cannot run.
-    undefined_insn,
-    /// (pc): SVC. The lifter has already pointed PC at the next instruction.
-    svc,
-    /// (pc): WFI. Likewise.
-    wfi,
-    /// (pc): a branch to itself -- the idle loop at the end of so much
-    /// firmware. Treated as a WFI that halts if nothing can ever interrupt.
-    idle,
-    /// (pc, imm): BKPT, and semihosting through BKPT 0xAB.
-    bkpt,
-    /// (sysm) -> value: MRS.
-    mrs,
-    /// (sysm, mask, value): MSR.
-    msr,
-    /// (bits, disable): CPSIE/CPSID.
-    cps,
-    /// (x) -> reversed bits.
-    rbit,
-    /// (value, bits) -> saturated, signed; sets Q.
-    ssat,
-    /// (value, bits) -> saturated, unsigned; sets Q.
-    usat,
-    /// (addr, size): arm the local exclusive monitor for a LDREX.
-    excl_set,
-    /// (addr, size) -> 1 if a STREX to this address is allowed, else 0;
-    /// clears the monitor either way.
-    excl_check,
-    /// (): CLREX clears the monitor.
-    clrex,
-    /// (pc): a divide by zero; UsageFault if CCR.DIV_0_TRP, else nothing.
-    div0,
+/// The helpers the shared T32 lifter calls, implemented by this core.
+pub const HelperId = lift.HelperId;
+
+/// Where the shared lifter finds the registers in `State`.
+const layout = lift.Layout{
+    .r = @offsetOf(State, "r"),
+    .nf = @offsetOf(State, "nf"),
+    .zf = @offsetOf(State, "zf"),
+    .cf = @offsetOf(State, "cf"),
+    .vf = @offsetOf(State, "vf"),
+    .itstate = @offsetOf(State, "itstate"),
 };
 
 /// A periodic interrupt trigger: fires an IRQ every `every` instructions, to
@@ -398,7 +371,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u32, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, self.cfg.model.profile, @truncate(at), @truncate(m), max_insns, b);
+        return lift.translate(space, .{ .profile = self.cfg.model.profile, .layout = layout }, @truncate(at), @truncate(m), max_insns, b);
     }
 
     const helper_table = [_]interp.Helper{
@@ -494,7 +467,14 @@ pub const Cpu = struct {
 
     /// A load or store fault, from the engine. The CPU is already at the
     /// faulting instruction.
-    pub fn onMemFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64, err: interp.MemError) ?Stop {
+    /// A fetch, load or store fault from the engine. The CPU is already at
+    /// the faulting instruction (for a fetch, at the unfetchable address).
+    pub fn onMemFault(self: *Cpu, f: emu.engine.MemFault) ?Stop {
+        if (f.kind == .fetch) return self.onFetchFault(f.pc);
+        return self.onDataFault(f.kind, f.va, f.pc, f.err);
+    }
+
+    fn onDataFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64, err: interp.MemError) ?Stop {
         // An alignment fault is a UsageFault; a bus error (nothing there, or a
         // write to ROM) is a BusFault.
         if (err == error.Unaligned) {
@@ -520,7 +500,7 @@ pub const Cpu = struct {
 
     /// A fetch from an address with nothing mapped: a prefetch BusFault. The
     /// CPU is at that address.
-    pub fn onFetchFault(self: *Cpu, at: u64) ?Stop {
+    fn onFetchFault(self: *Cpu, at: u64) ?Stop {
         self.state.r[15] = @truncate(at);
         return self.deliverFault(.{
             .exception = nvic_mod.BUSFAULT,

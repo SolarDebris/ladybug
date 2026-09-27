@@ -12,10 +12,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const emu = @import("emu.zig");
-const armv7m = @import("arch/armv7m.zig");
+const arm_m = @import("arch/arm.zig").m;
 const loader = @import("loader.zig");
 
-pub const Engine = emu.engine.Engine(armv7m.Cpu);
+pub const Engine = emu.engine.Engine(arm_m.Cpu);
 pub const Stop = emu.engine.Stop;
 
 pub const Options = struct {
@@ -76,7 +76,7 @@ pub const Session = struct {
     text: []u8,
     desc: emu.machine_file.Machine,
     sys: *emu.system.System,
-    cpu: *armv7m.Cpu,
+    cpu: *arm_m.Cpu,
     engine: Engine,
     image: loader.Image,
     models: ?emu.mmio_model.Registry = null,
@@ -170,8 +170,8 @@ pub const Session = struct {
 
         // "arch": "armv6m" with no "cpu" means a Cortex-M0.
         const cpu_name = if (self.desc.cpu.len == 0 and self.desc.isV6m()) "cortex-m0" else self.desc.cpu;
-        const model = armv7m.cpu.Model.named(cpu_name) orelse {
-            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, self.desc.cpu, armv7m.cpu.Model.known });
+        const model = arm_m.cpu.Model.named(cpu_name) orelse {
+            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, self.desc.cpu, arm_m.cpu.Model.known });
             return Error.SetupFailed;
         };
         const is_v6m = model.profile == .v6m;
@@ -179,7 +179,7 @@ pub const Session = struct {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, self.desc.cpu, self.desc.arch });
             return Error.SetupFailed;
         }
-        self.cpu = armv7m.Cpu.create(gpa, &self.sys.space, .{
+        self.cpu = arm_m.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .systick = self.desc.systick,
             .vector_table = @truncate(opts.vector_table orelse self.desc.vector_table),

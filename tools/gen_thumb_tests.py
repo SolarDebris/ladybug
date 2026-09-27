@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/arch/armv7m/tests.zig: Thumb-2 lifter tests whose expected
+"""Generate src/arch/arm/m/tests.zig: Thumb-2 lifter tests whose expected
 values come from unicorn.
 
 Each snippet below is assembled with clang for thumbv7em, run on unicorn's
@@ -15,7 +15,7 @@ from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS
 import unicorn.arm_const as AC
 
 BASE = 0x100
-OUT = "src/arch/armv7m/tests.zig"
+OUT = "src/arch/arm/m/tests.zig"
 
 SNIPPETS = [
     ("arithmetic sets NZCV", [], """

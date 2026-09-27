@@ -39,6 +39,10 @@ pub const MemError = error{
     /// A device refused the access (a reserved register, a store to flash
     /// the controller does not accept): a bus error.
     BusError,
+    /// The MMU refused the translation (no mapping, a permission fault). The
+    /// architectural detail (FSR/ESR, FAR) is left with the MMU for the
+    /// architecture's fault handler; see `space.Mmu`.
+    Translation,
 };
 
 pub const AccessKind = enum {

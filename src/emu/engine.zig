@@ -18,9 +18,10 @@
 //!                                             exception (change PC itself)?
 //!     fn trapUnalignedPtr(self: *Arch) *const bool   a live flag: do single
 //!                                             unaligned accesses fault now?
-//!     fn onMemFault(self, kind, addr, pc, err) ?Stop   deliver or stop on a
-//!                                             load/store fault
-//!     fn onFetchFault(self, pc) ?Stop         deliver or stop on a fetch fault
+//!     fn onMemFault(self, f: MemFault) ?Stop  deliver or stop on a fetch,
+//!                                             load or store fault: the raw
+//!                                             error, kind, VA and PA; each
+//!                                             arch maps it to its exception
 //!     fn beforeBlock(self: *Arch, space: *AddressSpace, now: u64) ?Stop
 //!                                             advance timers, take a pending
 //!                                             exception; returns a hard stop
@@ -30,6 +31,16 @@
 //!     fn sleepStop(self: *Arch) Stop          the stop when nothing can wake
 //!     fn writeTrace(self: *Arch, w: *Io.Writer, pc: u64) !void
 //!
+//! Optional:
+//!
+//!     fn takeTbFlush(self: *Arch) bool       drop every translated block
+//!                                             (TLB maintenance, TTBR/SCTLR
+//!                                             writes); polled per block
+//!
+//! An architecture with an MMU also installs a `space.Mmu` and folds its
+//! translation regime, ASID and anything else that changes what a VA means
+//! (A-profile CPSR.E, which makes a block's endianness) into `mode()`, so the
+//! `(pc, mode)` cache key stays correct.
 //! Adding an architecture means writing that type. If one ever needs a change
 //! here, the interface is wrong and gets fixed for everyone.
 //!
@@ -52,6 +63,23 @@ const mmio_infer = @import("mmio_infer.zig");
 
 /// Why the guest stopped. Shared by every architecture, so a harness can
 /// branch on it without knowing which one it is running.
+/// A guest access that failed, as the engine hands it to the architecture:
+/// arch-neutral, so the M profile maps it to a BusFault/UsageFault and an
+/// A-profile core to a Data or Prefetch Abort with its own FSR/ESR.
+pub const MemFault = struct {
+    /// `fetch` for an instruction fetch (a Prefetch Abort on A-profile).
+    kind: AccessKind,
+    /// The address the instruction used (or the pc, for a fetch).
+    va: u64,
+    /// The physical address, when translation succeeded and the fault came
+    /// after it (a bus error); null for a translation fault. Equal to `va`
+    /// without an MMU.
+    pa: ?u64,
+    /// The faulting instruction.
+    pc: u64,
+    err: AccessError,
+};
+
 pub const Stop = union(enum) {
     /// The instruction budget ran out.
     max_insns,
@@ -135,6 +163,7 @@ fn faultName(e: AccessError) []const u8 {
         error.Straddle => "straddles regions",
         error.Unaligned => "unaligned",
         error.BusError => "bus error",
+        error.Translation => "translation fault",
     };
 }
 
@@ -285,6 +314,20 @@ pub fn Engine(comptime Arch: type) type {
         /// The instruction counts as retired, and gets one trace line with the
         /// post-entry state -- pc at the faulting instruction, registers,
         /// sp, lr and xpsr as they are now, matching QEMU's -d cpu.
+        /// Describe a failed access for the architecture. The PA is looked up
+        /// again (only on this slow path): a fetch that failed because the
+        /// MMU refused it is a translation fault, whatever the lifter saw.
+        fn fault(self: *Self, kind: AccessKind, va: u64, pc: u64, err: AccessError) MemFault {
+            const pa = self.space.translate(kind, va, false) catch |e| return .{
+                .kind = kind,
+                .va = va,
+                .pa = null,
+                .pc = pc,
+                .err = e,
+            };
+            return .{ .kind = kind, .va = va, .pa = pa, .pc = pc, .err = err };
+        }
+
         fn retireFault(self: *Self, pc: u64) void {
             self.env.retired += 1;
             if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
@@ -351,10 +394,16 @@ pub fn Engine(comptime Arch: type) type {
                     self.stop_requested = false;
                     return .{ .requested = pc };
                 }
+                // An architecture with an MMU asks for the block cache to go
+                // after TLB maintenance or a translation-register write
+                // (optional: M-profile cores have no such hook).
+                if (comptime @hasDecl(Arch, "takeTbFlush")) {
+                    if (self.arch.takeTbFlush()) self.flush();
+                }
                 const block = self.lookup(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
-                            if (self.arch.onFetchFault(pc)) |s| return s;
+                            if (self.arch.onMemFault(self.fault(.fetch, pc, pc, error.Unmapped))) |s| return s;
                             self.retireFault(pc); // delivered as an exception
                             continue;
                         },
@@ -396,7 +445,7 @@ pub fn Engine(comptime Arch: type) type {
                         // architecture deliver the fault as an exception or
                         // stop the run.
                         self.arch.restoreState(f.at.pc, f.at.extra);
-                        if (self.arch.onMemFault(f.kind, f.addr, f.at.pc, f.err)) |s| return s;
+                        if (self.arch.onMemFault(self.fault(f.kind, f.addr, f.at.pc, f.err))) |s| return s;
                         // delivered; the faulting instruction gets its line,
                         // then carry on into the handler
                         self.retireFault(f.at.pc);
@@ -501,13 +550,10 @@ const Toy = struct {
         _ = self;
         return &toy_no_trap;
     }
-    pub fn onMemFault(self: *Toy, kind: AccessKind, addr: u64, at: u64, err: AccessError) ?Stop {
+    pub fn onMemFault(self: *Toy, f: MemFault) ?Stop {
         _ = self;
-        return .{ .mem_fault = .{ .pc = at, .addr = addr, .kind = kind, .err = err } };
-    }
-    pub fn onFetchFault(self: *Toy, at: u64) ?Stop {
-        _ = self;
-        return .{ .unmapped_fetch = at };
+        if (f.kind == .fetch) return .{ .unmapped_fetch = f.pc };
+        return .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
     }
     pub fn beforeBlock(self: *Toy, space: *AddressSpace, now: u64) ?Stop {
         _ = self;

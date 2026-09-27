@@ -10,7 +10,9 @@ pub const kvm = @import("kvm.zig");
 
 pub const mem = @import("mem.zig");
 pub const arch = @import("arch/x86_64.zig");
-pub const armv7m = @import("arch/armv7m.zig");
+pub const arm = @import("arch/arm.zig");
+/// The M-profile ARM frontend (Cortex-M0 to M7).
+pub const arm_m = arm.m;
 pub const loader = @import("loader.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
@@ -33,7 +35,7 @@ test {
     _ = kvm;
     _ = mem;
     _ = arch;
-    _ = armv7m;
+    _ = arm;
     _ = loader;
     _ = devices;
     _ = machine;

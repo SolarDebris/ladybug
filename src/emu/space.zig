@@ -65,6 +65,25 @@ pub const Device = struct {
     write_checked: ?*const fn (ctx: *anyopaque, offset: u64, size: u8, value: u64) AccessError!void = null,
 };
 
+/// Address translation, for an architecture with an MMU (ARMv7-A, AArch64,
+/// MIPS). The address space asks it to turn every guest virtual address into
+/// a physical one before resolving regions, so devices, RAM and the
+/// code-page tracking all see physical addresses while hooks see the address
+/// the instruction issued. The MMU belongs to the architecture (it reads the
+/// translation registers, keeps the TLB, and records the architectural fault
+/// detail -- FSR/FAR, ESR/FAR -- for its own fault handler); a refusal comes
+/// back as `AccessError.Translation`. Null for M-profile cores: identity.
+///
+/// Privilege is the MMU's to know from its CPU's current mode; `unpriv`
+/// marks an access that must be checked as unprivileged regardless (LDRT).
+/// The engine keys translated blocks by (pc, arch mode), so an architecture
+/// with an MMU folds the translation regime and ASID into its mode word and
+/// asks for a cache flush on TLB maintenance or a TTBR/SCTLR write.
+pub const Mmu = struct {
+    ctx: *anyopaque,
+    translate: *const fn (ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64,
+};
+
 /// Where guest stores to a ROM region go when a flash controller claims them
 /// (the machine file's `"writes"`). `addr` is the absolute guest address. The
 /// store changes nothing by itself; the controller programs flash through
@@ -211,6 +230,9 @@ pub const AddressSpace = struct {
     /// fed by `--console-in`. Running out of it is not the end of the run
     /// (unlike the fuzz `input`), so an interactive firmware just waits.
     console_in: InputStream = .{},
+    /// Address translation; null (identity) unless the architecture has an
+    /// MMU. See `Mmu`.
+    mmu: ?Mmu = null,
     /// Per-site MMIO models for the `fuzz` policy. When set, an unmapped read
     /// draws through the model for its `(pc, addr)` rather than a raw
     /// full-width chunk of the input.
@@ -366,7 +388,7 @@ pub const AddressSpace = struct {
         addr: u64,
         size: u8,
         value: u64,
-        info: struct { endian: Endian = .little, pc: u64 = 0, signed: bool = false },
+        info: struct { endian: Endian = .little, pc: u64 = 0, signed: bool = false, unpriv: bool = false },
     ) AccessError!u64 {
         var a = Access{
             .kind = kind,
@@ -385,7 +407,10 @@ pub const AddressSpace = struct {
             }
         }
 
-        const result = override orelse try self.accessRaw(kind, addr, size, info.endian, value, info.pc);
+        const result = override orelse blk: {
+            const pa = try self.translate(kind, addr, info.unpriv);
+            break :blk try self.accessRaw(kind, pa, size, info.endian, value, info.pc);
+        };
 
         if (self.hooks.items.len != 0) {
             a.phase = .after;
@@ -494,7 +519,10 @@ pub const AddressSpace = struct {
     /// code.
     pub fn fetch(self: *AddressSpace, addr: u64, size: u8, endian: Endian) AccessError!u64 {
         const v = try self.access(.fetch, addr, size, 0, .{ .endian = endian, .pc = addr });
-        if (self.resolve(addr)) |found| {
+        // Code pages are tracked physically, so a write through any alias or
+        // mapping of the page is noticed.
+        const pa = try self.translate(.fetch, addr, false);
+        if (self.resolve(pa)) |found| {
             const r = found[0];
             if (r.kind == .ram or r.kind == .rom) {
                 const last = @min(found[1] + size - 1, r.end() - 1);
@@ -503,6 +531,12 @@ pub const AddressSpace = struct {
             }
         }
         return v;
+    }
+
+    /// The physical address for `va`: through the MMU if there is one.
+    pub fn translate(self: *AddressSpace, kind: AccessKind, va: u64, unpriv: bool) AccessError!u64 {
+        const m = self.mmu orelse return va;
+        return m.translate(m.ctx, va, kind, unpriv);
     }
 
     /// The interpreter's view of this space.
@@ -516,6 +550,7 @@ pub const AddressSpace = struct {
             .endian = info.mem.endian,
             .pc = info.pc,
             .signed = info.mem.signed,
+            .unpriv = info.mem.unpriv,
         });
     }
 
@@ -524,6 +559,7 @@ pub const AddressSpace = struct {
         _ = try self.access(.write, addr, info.mem.size.bytes(), value, .{
             .endian = info.mem.endian,
             .pc = info.pc,
+            .unpriv = info.mem.unpriv,
         });
     }
 

@@ -375,7 +375,8 @@ src/emu/coverage.zig     AFL-style edge coverage
 src/emu/plugin.zig       plugin loader
 src/emu/machine_file.zig machine descriptions
 src/emu/system.zig       a machine file, assembled
-src/arch/armv7m/         Cortex-M: decode, disas, lift, cpu, nvic
+src/arch/arm/common/     ARM T32: decode, disas, lift (shared by the profiles)
+src/arch/arm/m/          Cortex-M: cpu, nvic (M-profile system model)
 src/ir/interp.zig        the IR interpreter
 tools/                   decoder/lifter differential tests, QEMU trace diff
 tests/emu.zig            the emulator end to end

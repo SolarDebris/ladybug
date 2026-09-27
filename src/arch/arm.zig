@@ -1,0 +1,26 @@
+//! ARM: what the profiles share, and each profile's system model.
+//!
+//!   common/  the T32 decoder, disassembler and lifter (M and A profiles
+//!            share the encodings; they differ in the system instructions,
+//!            which go through profile helpers), and -- as it lands -- the
+//!            VFP/NEON decoder and softfloat.
+//!   m/       the M profile (ARMv6-M, ARMv7-M, ARMv7E-M): register state,
+//!            NVIC/SysTick/SCB, the M exception model.
+//!
+//! The A profile (A32/T32 with banked modes, CP15, MMU, GIC) is to live
+//! beside `m/`, reusing `common/`. See PLAN.md, M12.
+
+pub const common = struct {
+    pub const decode = @import("arm/common/decode.zig");
+    pub const disas = @import("arm/common/disas.zig");
+    pub const lift = @import("arm/common/lift.zig");
+};
+
+pub const m = @import("arm/m.zig");
+
+test {
+    _ = common.decode;
+    _ = common.disas;
+    _ = common.lift;
+    _ = m;
+}

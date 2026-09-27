@@ -138,6 +138,9 @@ pub const MemOp = struct {
     /// single load's alignment depend on state that can change in the same
     /// block. Ignored by `ld`/`st`.
     unaligned_traps: bool = false,
+    /// An unprivileged access (ARM LDRT/STRT): checked by an MMU as if from
+    /// user mode whatever the current mode. Ignored without an MMU.
+    unpriv: bool = false,
 
     pub const Size = enum(u8) {
         b = 1,

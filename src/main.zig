@@ -368,15 +368,15 @@ fn cmdDisas(
     };
     defer image.deinit();
 
-    const armv7m = ladybug.armv7m;
+    const arm_m = ladybug.arm_m;
     for (image.segments) |seg| {
         // An ELF's data segments are not code; a flat file is all code.
         if (image.format != .flat and !seg.executable) continue;
-        const profile: armv7m.decode.Profile = switch (opts.arch) {
+        const profile: arm_m.decode.Profile = switch (opts.arch) {
             .armv7m => .v7m,
             .armv6m => .v6m,
         };
-        try armv7m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
+        try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }
     return 0;
 }

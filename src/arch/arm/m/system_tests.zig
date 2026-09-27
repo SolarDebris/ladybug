@@ -13,7 +13,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-const emu = @import("../../emu.zig");
+const emu = @import("../../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const Engine = emu.engine.Engine;
 const Stop = emu.engine.Stop;
@@ -862,7 +862,7 @@ test "SYSRESETREQ warm-resets, keeping RAM, until a boot loop is detected" {
     // Load at 0 with the vector table; reset vector already 0x09.
     var image: [0x40]u16 = @splat(0);
     @memcpy(image[0..code.len], &code);
-    const engine_mod = @import("../../emu.zig").engine;
+    const engine_mod = @import("../../../emu.zig").engine;
 
     var space = AddressSpace.init(testing.allocator);
     defer space.deinit();
