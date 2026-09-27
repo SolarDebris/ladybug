@@ -44,12 +44,17 @@ STATE_RE = re.compile(
     r"XPSR=(\w+)")
 
 NAMES = [f"r{i}" for i in range(13)] + ["sp", "lr", "xpsr"]
+FP_NAMES = [f"s{i}" for i in range(32)] + ["fpscr"]
 
 
 STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
 
 
-def parse_states(log_text: str):
+SREG_RE = re.compile(r"s(\d\d)=([0-9a-f]{8})")
+FPSCR_RE = re.compile(r"FPSCR: ([0-9a-f]{8})")
+
+
+def parse_states(log_text: str, fpu: bool = False):
     """Return [(pc, [r0..r12, sp, lr, xpsr])] for instructions that ran.
 
     QEMU logs a TB's CPU state on entry, but may then refuse to run it
@@ -65,7 +70,14 @@ def parse_states(log_text: str):
                 states.pop()
             continue
         v = [int(x, 16) for x in m.groups()]
-        states.append((v[15], v[:15] + [v[16]]))
+        vals = v[:15] + [v[16]]
+        if fpu:
+            # the FP dump follows the core registers, up to the next "Trace"
+            tail = log_text[m.end():log_text.find("Trace", m.end())]
+            sr = {int(a): int(b, 16) for a, b in SREG_RE.findall(tail)}
+            fs = FPSCR_RE.search(tail)
+            vals = vals + [sr.get(i, 0) for i in range(32)] + [int(fs.group(1), 16) if fs else 0]
+        states.append((v[15], vals))
     return states
 
 
@@ -90,21 +102,23 @@ def states_to_trace(states, pc_mode: str, max_insns: int, image: str | None = No
         if prev is not None:
             ppc = prev[0]
             line_pc = ppc if pc_mode == "insn" else pc
+            names = NAMES + (FP_NAMES if len(vals) > len(NAMES) else [])
             out.append("pc=%08x " % line_pc + " ".join(
-                "%s=%08x" % (n, x) for n, x in zip(NAMES, vals)))
+                "%s=%08x" % (n, x) for n, x in zip(names, vals)))
             if len(out) >= max_insns:
                 break
         prev = (pc, vals)
     # QEMU logs nothing after a WFI that sleeps forever; WFI retires without
     # changing any register, so emit its line from the state before it.
     if prev is not None and image and len(out) < max_insns and is_wfi(image, prev[0]):
+        names = NAMES + (FP_NAMES if len(prev[1]) > len(NAMES) else [])
         out.append("pc=%08x " % (prev[0] if pc_mode == "insn" else prev[0] + 2) + " ".join(
-            "%s=%08x" % (n, x) for n, x in zip(NAMES, prev[1])))
+            "%s=%08x" % (n, x) for n, x in zip(names, prev[1])))
     return out
 
 
 def run(machine: str, image: str, *, timeout: float, done_regex: str,
-        trace: bool, workdir: str, cpu: str | None = None):
+        trace: bool, workdir: str, cpu: str | None = None, fpu: bool = False):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     for p in (serial, log):
@@ -115,7 +129,8 @@ def run(machine: str, image: str, *, timeout: float, done_regex: str,
     if cpu:
         cmd += ["-cpu", cpu]
     if trace:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", "cpu,exec,nochain,int", "-D", log]
+        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d",
+                "cpu,exec,nochain,int" + (",fpu" if fpu else ""), "-D", log]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     done = re.compile(done_regex, re.M) if done_regex else None
     t0 = time.time()
@@ -151,6 +166,9 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=20.0)
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{8}$|^FAULT ")
     ap.add_argument("--trace-file")
+    ap.add_argument("--fpu", action="store_true",
+                    help="append s0..s31 fpscr to each line (QEMU -d fpu), matching "
+                         "ladybug's trace for a machine with \"fpu\" set")
     ap.add_argument("--pc-mode", choices=["insn", "next"], default="insn")
     ap.add_argument("--max-insns", type=int, default=50_000_000)
     ap.add_argument("--workdir")
@@ -160,12 +178,12 @@ def main(argv=None):
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-qemu-")
     os.makedirs(wd, exist_ok=True)
     uart, log, reason = run(a.machine, a.image, timeout=a.timeout, done_regex=a.done_regex,
-                            trace=bool(a.trace_file), workdir=wd, cpu=a.cpu)
+                            trace=bool(a.trace_file), workdir=wd, cpu=a.cpu, fpu=a.fpu)
     sys.stdout.write(uart)
     sys.stdout.flush()
     if log:
         with open(log, errors="replace") as f:
-            lines = states_to_trace(parse_states(f.read()), a.pc_mode, a.max_insns, a.image)
+            lines = states_to_trace(parse_states(f.read(), a.fpu), a.pc_mode, a.max_insns, a.image)
         with open(a.trace_file, "w") as f:
             f.write("\n".join(lines) + ("\n" if lines else ""))
         print(f"oracle: {len(lines)} instructions traced", file=sys.stderr)
