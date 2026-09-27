@@ -63,7 +63,6 @@ pub const Model = union(enum) {
 /// passthrough model.
 const Site = struct {
     model: Model,
-    last_write: u64 = 0,
     /// How many reads and writes hit this site; for the model file and stats.
     reads: u64 = 0,
     writes: u64 = 0,
@@ -79,8 +78,10 @@ pub const Registry = struct {
     /// The model for a site not in the map: full-width fuzz of the access.
     /// New sites are recorded so they can be written to the model file.
     default_width: u8 = 4,
-    /// Set when a read consumes from an exhausted input.
-    exhausted: bool = false,
+    /// The last value written to each MMIO address, backing the passthrough
+    /// model. Keyed by address, not by site, so a write at one pc and a read
+    /// at another agree -- Fuzzware semantics. Part of the fuzz snapshot.
+    last_write: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// Infer a model for a newly seen site from the lifted IR (M10f iv). When
     /// on, a new site is queued in `pending` for the engine to analyse.
     infer: bool = true,
@@ -94,6 +95,7 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         self.sites.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        self.last_write.deinit(self.gpa);
         self.arena.deinit();
     }
 
@@ -137,7 +139,7 @@ pub const Registry = struct {
 
         return switch (site.model) {
             .constant => |v| v,
-            .passthrough => site.last_write,
+            .passthrough => self.last_write.get(addr) orelse 0,
             .set => |values| blk: {
                 if (values.len == 0) break :blk 0;
                 const idx = self.fuzzBytes(1, input);
@@ -154,17 +156,18 @@ pub const Registry = struct {
 
     /// Record a write, for the passthrough model.
     pub fn write(self: *Registry, pc: u64, addr: u64, value: u64) void {
+        // Record the value per address for passthrough reads, and count the
+        // write against a site so the model file shows write activity.
+        self.last_write.put(self.gpa, addr, value) catch {};
         const gop = self.sites.getOrPut(self.gpa, .{ .pc = pc, .addr = addr }) catch return;
         if (!gop.found_existing) gop.value_ptr.* = .{ .model = .passthrough };
-        gop.value_ptr.last_write = value;
         gop.value_ptr.writes += 1;
     }
 
     fn fuzzBytes(self: *Registry, n: u8, input: *InputStream) u64 {
-        return input.take(n) catch {
-            self.exhausted = true;
-            return 0;
-        };
+        _ = self;
+        // input.take latches input.exhausted itself; the engine polls that.
+        return input.take(n) catch 0;
     }
 
     pub fn siteCount(self: *const Registry) usize {
@@ -176,15 +179,24 @@ pub const Registry = struct {
     // be restored between fuzz inputs. Sites discovered after the snapshot
     // keep their default (0), which is what a fresh run would see.
 
+    /// The passthrough last-write map, as address/value pairs, for the fuzz
+    /// snapshot.
     pub fn saveState(self: *Registry, gpa: Allocator) Allocator.Error![]u64 {
-        const out = try gpa.alloc(u64, self.sites.count());
-        for (self.sites.values(), 0..) |site, i| out[i] = site.last_write;
+        const out = try gpa.alloc(u64, self.last_write.count() * 2);
+        var it = self.last_write.iterator();
+        var i: usize = 0;
+        while (it.next()) |kv| : (i += 2) {
+            out[i] = kv.key_ptr.*;
+            out[i + 1] = kv.value_ptr.*;
+        }
         return out;
     }
 
     pub fn restoreState(self: *Registry, state: []const u64) void {
-        for (self.sites.values(), 0..) |*site, i| {
-            site.last_write = if (i < state.len) state[i] else 0;
+        self.last_write.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i + 1 < state.len) : (i += 2) {
+            self.last_write.put(self.gpa, state[i], state[i + 1]) catch {};
         }
     }
 
@@ -241,11 +253,14 @@ pub const Registry = struct {
             for (arr, 0..) |v, i| vals[i] = jsonNum(v) orelse 0;
             return .{ .set = vals };
         } else if (std.mem.eql(u8, kind, "bitextract")) {
-            const bits: u8 = @intCast(jsonNum(s.get("bits")) orelse 1);
-            const shift: u6 = @intCast(jsonNum(s.get("shift")) orelse 0);
-            return .{ .bitextract = .{ .bits = bits, .shift = shift } };
+            const bits = jsonNum(s.get("bits")) orelse 1;
+            const shift = jsonNum(s.get("shift")) orelse 0;
+            if (bits == 0 or bits > 64 or shift >= 64 or shift + bits > 64) return error.BadModelFile;
+            return .{ .bitextract = .{ .bits = @intCast(bits), .shift = @intCast(shift) } };
         } else if (std.mem.eql(u8, kind, "fuzz")) {
-            return .{ .fuzz = .{ .width = @intCast(jsonNum(s.get("width")) orelse 4) } };
+            const width = jsonNum(s.get("width")) orelse 4;
+            if (width == 0 or width > 8) return error.BadModelFile;
+            return .{ .fuzz = .{ .width = @intCast(width) } };
         }
         return error.BadModelFile;
     }
@@ -329,7 +344,8 @@ test "passthrough returns the last write to that site" {
     defer r.deinit();
     var input = InputStream{};
     try r.put(.{ .pc = 0x200, .addr = 0x5000 }, .passthrough);
-    r.write(0x200, 0x5000, 0xcafe);
+    // Written at one pc, read at another: passthrough keys on the address.
+    r.write(0x201, 0x5000, 0xcafe);
     try testing.expectEqual(0xcafe, r.read(0x200, 0x5000, 4, &input));
     try testing.expectEqual(0, input.remaining()); // consumed nothing
 }
@@ -393,4 +409,22 @@ test "passthrough state saves and restores for fuzz determinism" {
     try testing.expectEqual(0x99, r.read(0x200, 0x5000, 4, &input));
     r.restoreState(state);
     try testing.expectEqual(0x11, r.read(0x200, 0x5000, 4, &input)); // back to snapshot
+}
+
+test "a hostile model file is rejected, not a panic" {
+    var r = Registry.init(testing.allocator);
+    defer r.deinit();
+    try testing.expectError(error.BadModelFile, r.loadJson(
+        \\{ "sites": [ { "pc": "0x100", "addr": "0x4000", "model": "bitextract", "bits": 300 } ] }
+    ));
+    var r2 = Registry.init(testing.allocator);
+    defer r2.deinit();
+    try testing.expectError(error.BadModelFile, r2.loadJson(
+        \\{ "sites": [ { "pc": "0x100", "addr": "0x4000", "model": "fuzz", "width": 16 } ] }
+    ));
+    var r3 = Registry.init(testing.allocator);
+    defer r3.deinit();
+    try testing.expectError(error.BadModelFile, r3.loadJson(
+        \\{ "sites": [ { "pc": "0x1", "addr": "0x4000", "model": "bitextract", "bits": 4, "shift": 70 } ] }
+    ));
 }

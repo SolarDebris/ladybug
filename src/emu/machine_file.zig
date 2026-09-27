@@ -354,6 +354,10 @@ fn parseInterrupts(a: Allocator, v: std.json.Value, diag: *Diagnostic) Error!Int
         diag.set("interrupts.every", .{});
         return Error.BadValue;
     };
+    if (it.every == 0) {
+        diag.set("interrupts.every", .{});
+        return Error.BadValue;
+    }
     if (o.get("irqs")) |iv| {
         const list = switch (iv) {
             .array => |arr| arr.items,
@@ -368,6 +372,12 @@ fn parseInterrupts(a: Allocator, v: std.json.Value, diag: *Diagnostic) Error!Int
                 diag.set("interrupts.irqs[{d}]", .{i});
                 return Error.BadValue;
             };
+            // Bound the IRQ so 16 + irq cannot overflow; the CPU rejects one
+            // above its implemented count at run time.
+            if (irq >= 480) {
+                diag.set("interrupts.irqs[{d}]", .{i});
+                return Error.BadValue;
+            }
             out[i] = 16 + @as(u32, @intCast(irq));
         }
         it.irqs = out;
@@ -698,4 +708,14 @@ test "an interrupts block parses into a trigger" {
     try testing.expect(it.round_robin);
     try testing.expectEqual(500, it.every);
     try testing.expectEqualSlices(u32, &.{ 16, 21 }, it.irqs);
+}
+
+test "a bad interrupts config is rejected, not a panic" {
+    var diag = Diagnostic{};
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "interrupts": { "every": 0 } }
+    , &diag));
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "interrupts": { "irqs": [4294967295] } }
+    , &diag));
 }

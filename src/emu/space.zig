@@ -434,9 +434,7 @@ pub const AddressSpace = struct {
                         m.write(pc, addr, value);
                         return 0;
                     }
-                    const v = m.read(pc, addr, size, &self.input);
-                    if (m.exhausted) self.input.exhausted = true;
-                    return v;
+                    return m.read(pc, addr, size, &self.input);
                 }
                 if (kind == .write) return 0;
                 self.stats.fuzz_bytes += size;

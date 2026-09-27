@@ -520,6 +520,7 @@ pub const Cpu = struct {
                 break :blk pool[byte % pool.len];
             },
         };
+        // pend() ignores an exception beyond the implemented count.
         self.nvic.pend(pick);
     }
 
@@ -544,6 +545,14 @@ pub const Cpu = struct {
             wake = if (wake) |w| @min(w, d) else d;
         }
         return wake;
+    }
+
+    /// After a warm reset (mid-run), re-anchor the SysTick delta base and the
+    /// trigger's next firing to the current clock, since `reset` zeroed them
+    /// but the engine's clock keeps running.
+    pub fn resyncClock(self: *Cpu, now: u64) void {
+        self.last_retired = now;
+        if (self.trigger) |t| self.trigger_next = now + t.every;
     }
 
     /// The stop to report when a sleeping core has nothing that can wake it:
