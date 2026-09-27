@@ -252,6 +252,8 @@ pub const Script = struct {
     /// Why the running callback was stopped, once it has been: sticky until
     /// control returns to ladybug.
     tripped: ?enum { instructions, time } = null,
+    /// The hook is registered at its normal rate (not the post-trip 1).
+    hook_normal: bool = false,
 
     /// Load and run `path`, which must return the plugin table.
     pub fn load(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, limits: Limits, diag: *Diagnostic) LoadError!*Script {
@@ -335,11 +337,18 @@ pub const Script = struct {
     }
 
     /// Reset the per-callback budget: instructions, time, and the trip.
+    /// Cheap on purpose -- it runs on every MMIO access: the wall-clock
+    /// deadline is only started by the first hook run (a callback that ends
+    /// within 10k instructions never reads the clock), and the hook is only
+    /// re-registered after a trip left it firing every instruction.
     fn armBudget(self: *Script) void {
         self.ticks = self.limits.ticks;
-        self.deadline = nowNs() +| self.limits.time_ns;
-        self.tripped = null;
-        c.lua_sethook(self.L, budgetHook, c.LUA_MASKCOUNT, HOOK_EVERY);
+        self.deadline = 0;
+        if (self.tripped != null or !self.hook_normal) {
+            self.tripped = null;
+            c.lua_sethook(self.L, budgetHook, c.LUA_MASKCOUNT, HOOK_EVERY);
+            self.hook_normal = true;
+        }
     }
 
     /// The text of an error at `idx`, with a tripped budget explained.
@@ -575,13 +584,16 @@ fn budgetHook(L0: ?*State, ar: ?*c.lua_Debug) callconv(.c) void {
     const s = scriptOf(L);
     if (s.tripped == null) {
         s.ticks -= 1;
+        const now = nowNs();
+        if (s.deadline == 0) s.deadline = now +| s.limits.time_ns;
         if (s.ticks <= 0) {
             s.tripped = .instructions;
-        } else if (nowNs() > s.deadline) s.tripped = .time;
+        } else if (now > s.deadline) s.tripped = .time;
     }
     if (s.tripped != null) {
         // Sticky: every instruction from here raises again, so neither a
         // pcall nor an error handler can keep the script running.
+        s.hook_normal = false;
         c.lua_sethook(L, budgetHook, c.LUA_MASKCOUNT, 1);
         _ = raiseSentinel(L);
     }
@@ -830,6 +842,10 @@ pub const LuaDev = struct {
     fns: [std.meta.fields(Fn).len]c_int,
     aligned: bool = false,
     rng: Rng,
+    /// Registers the host answers without entering Lua: the model's
+    /// `static` table, plus `dev:shadow(offset, value)` entries. Offset ->
+    /// value. Part of the snapshot.
+    fast: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     const Init = struct {
         script: *Script,
@@ -912,6 +928,22 @@ pub const LuaDev = struct {
             _ = c.lua_pushstring(L, "aligned32");
             _ = c.lua_rawget(L, -2);
             self.aligned = c.lua_toboolean(L, -1) != 0;
+            pop(L, 1);
+            // `static = { [offset] = value, ... }`: constant registers.
+            _ = c.lua_pushstring(L, "static");
+            if (c.lua_rawget(L, -2) == c.LUA_TTABLE) {
+                c.lua_pushnil(L);
+                while (c.lua_next(L, -2) != 0) {
+                    if (c.lua_isinteger(L, -2) == 0 or c.lua_isinteger(L, -1) == 0) {
+                        x.bad = "static must map integer offsets to integer values";
+                        return 0;
+                    }
+                    const off: u64 = @bitCast(c.lua_tointegerx(L, -2, null));
+                    const v: u64 = @bitCast(c.lua_tointegerx(L, -1, null));
+                    self.fast.put(self.inst.gpa, off, v) catch return c.luaL_error(L, "out of memory");
+                    pop(L, 1);
+                }
+            }
             pop(L, 1);
             self.model_ref = c.luaL_ref(L, REGISTRY);
 
@@ -1056,6 +1088,8 @@ pub const LuaDev = struct {
 
     fn read(ctx: *anyopaque, offset: u64, size: u8) AccessError!u64 {
         const self = from(ctx);
+        // A static or shadowed register: answered here, no Lua call.
+        if (self.fast.count() != 0) if (self.fast.get(offset)) |v| return v;
         const L = self.script.L;
         _ = self.begin(.read);
         c.lua_pushinteger(L, @bitCast(offset));
@@ -1133,6 +1167,7 @@ pub const LuaDev = struct {
         for ([_]c_int{ self.model_ref, self.self_ref, self.dev_ref, self.args_ref } ++ self.fns) |r| {
             if (r != c.LUA_NOREF) c.luaL_unref(L, REGISTRY, r);
         }
+        self.fast.deinit(self.inst.gpa);
         self.inst.gpa.free(self.model);
         self.inst.gpa.destroy(self);
     }
@@ -1147,6 +1182,13 @@ pub const LuaDev = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         for (self.rng.s) |w| try appendInt(&out, gpa, u64, w);
+        // The fast-path registers (shadows change as the model runs).
+        try appendInt(&out, gpa, u32, self.fast.count());
+        var fit = self.fast.iterator();
+        while (fit.next()) |kv| {
+            try appendInt(&out, gpa, u64, kv.key_ptr.*);
+            try appendInt(&out, gpa, u64, kv.value_ptr.*);
+        }
         if (self.beginSelf(.save)) {
             // save(self) -> string.
             if (!self.protectedCall(1, 1, "save", null)) return error.Unsavable;
@@ -1194,10 +1236,18 @@ pub const LuaDev = struct {
     fn restore(ctx: *anyopaque, blob: []const u8) device.RestoreError!void {
         const self = from(ctx);
         const L = self.script.L;
-        if (blob.len < 33) return device.RestoreError.RestoreRefused;
+        if (blob.len < 37) return device.RestoreError.RestoreRefused;
         for (&self.rng.s, 0..) |*w, i| w.* = std.mem.readInt(u64, blob[i * 8 ..][0..8], .little);
-        const body = blob[33..];
-        switch (blob[32]) {
+        const nfast = std.mem.readInt(u32, blob[32..36], .little);
+        const fast_end = 36 + @as(usize, nfast) * 16;
+        if (blob.len < fast_end + 1) return device.RestoreError.RestoreRefused;
+        self.fast.clearRetainingCapacity();
+        for (0..nfast) |k| {
+            const at = 36 + k * 16;
+            self.fast.put(self.inst.gpa, std.mem.readInt(u64, blob[at..][0..8], .little), std.mem.readInt(u64, blob[at + 8 ..][0..8], .little)) catch return device.RestoreError.RestoreRefused;
+        }
+        const body = blob[fast_end + 1 ..];
+        switch (blob[fast_end]) {
             'S' => {
                 if (!self.beginSelf(.restore)) return device.RestoreError.RestoreRefused;
                 // restore(self, string).
@@ -1439,6 +1489,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "mem_write", devMemWrite },
     .{ "mem_fill", devMemFill },
     .{ "fuzz_input", devFuzzInput },
+    .{ "shadow", devShadow },
 };
 
 /// The metatable every `dev` shares: `__index` answers base/size/name and the
@@ -1579,6 +1630,21 @@ fn devMemFill(L0: ?*State) callconv(.c) c_int {
     if (v < 0 or v > 0xff) return c.luaL_argerror(L, 3, "a byte value, 0 to 255");
     c.lua_pushboolean(L, @intFromBool(d.inst.memFill(addr, @intCast(v), @intCast(len))));
     return 1;
+}
+
+/// dev:shadow(offset, value): the host answers reads of `offset` with
+/// `value`, without calling `read`, until changed; nil removes it.
+fn devShadow(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const off: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    if (c.lua_type(L, 3) <= 0) {
+        _ = d.fast.remove(off);
+        return 0;
+    }
+    const v: u64 = @bitCast(c.luaL_checkinteger(L, 3));
+    d.fast.put(d.inst.gpa, off, v) catch return c.luaL_error(L, "out of memory");
+    return 0;
 }
 
 fn devFuzzInput(L0: ?*State) callconv(.c) c_int {

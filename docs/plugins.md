@@ -138,7 +138,9 @@ instance of a model is a table, `self`, that `create` returns.
 | `rom_write(self, dev, addr, size, value)` | a guest store to a ROM region this device controls (flash controller, below) | nothing |
 | `save(self)` / `restore(self, str)` | snapshots, only if `self` holds something that cannot be copied (below) | a string / nothing |
 
-Model fields: `aligned32 = true` asks for aligned delivery (below).
+Model fields: `aligned32 = true` asks for aligned delivery (below);
+`static = { [offset] = value, ... }` declares constant registers the host
+answers without calling `read` (ID registers, fixed status bits).
 
 `offset` is relative to the region base; `size` is 1, 2, 4 or 8 bytes; values
 are the logical value of the access, whatever the guest's byte order. Lua 5.4
@@ -163,6 +165,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:mem_read(addr, len)` | DMA: `len` (up to 1 MiB) bytes of guest RAM/ROM as a byte string, or `nil` if any of the range is not memory. `string.unpack("<I4", s)` decodes it. |
 | `dev:mem_write(addr, bytes)` | DMA write of a **byte string** (build one with `string.pack` or `string.char`; a number is an error, not converted) to RAM or ROM; returns `true`, or `false` if the range is not memory |
 | `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value 0-255 (a flash erase); `true`, or `false` if the range is not memory |
+| `dev:shadow(offset, value)` | have the host answer guest reads of `offset` with `value` itself, without calling `read`, until you change it (`dev:shadow(offset, nil)` removes it). For registers with no read side effects that are polled hot; see [Performance](#performance). Shadows are part of the snapshot. |
 | `dev:fuzz_input(n)` | the next `n` (1-8) bytes of the fuzz input as a little-endian integer, or `nil` once it is exhausted -- which ends the run |
 
 ## Timers
@@ -319,15 +322,28 @@ order -- is the one the fuzz run had.
 
 ## Performance
 
-A Lua register access costs about 115 ns more than a native one (measured:
-a tight `ldr` loop on the PL011 flag register, ReleaseFast, 2 million reads:
-native 11 ns per access over a RAM load, Lua 125 ns). End to end, the
-tester's Cortex-M test programs on the LM3S6965 machine (UART-polling
-firmware) take 6.7% longer with `uart.lua` than with `liblb_uart.so`, and
-print identical output. The host caches each model's functions in the
-registry, so an access is a registry lookup, a `pcall` and the function's own
-work. A device polled millions of times a second is where a native plugin
-pays off.
+Entering Lua costs about 55 ns per access (a `pcall` of a cached function
+reference, the `self`/`dev` pushes and the budget bookkeeping), plus whatever
+the function does; a PL011-style `read` with a chain of `if`s is about 120 ns
+in all, against about 7 ns for a native plugin. Most firmware is not bound by
+that, but a firmware that polls a status register millions of times is.
+
+For those, answer hot registers without entering Lua:
+
+- `static = { [0x18] = 0x90 }` in the model table, for a register that never
+  changes;
+- `dev:shadow(offset, value)`, for one that changes only when the model says
+  so: set it in `create` and again wherever the model changes the value
+  (a write, a tick, a reset). A shadowed read costs about the same as a
+  native one.
+
+Only shadow a register whose read has no side effect (not a FIFO data
+register, not a read-to-clear status). `plugins/uart.lua` shadows its flag,
+control and interrupt registers. Measured (ReleaseFast, 2 million polls of
+the PL011 flag register): native 6 ns per access, Lua with the shadow 11 ns,
+Lua without 120 ns; the tester's LM3S6965 test programs run within 7% of
+the native plugin end to end (Lua state setup included), with identical
+output.
 
 ## Built-in models (no plugin)
 
