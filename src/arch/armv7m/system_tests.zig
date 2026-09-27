@@ -891,3 +891,28 @@ test "SYSRESETREQ warm-resets, keeping RAM, until a boot loop is detected" {
     try testing.expectEqual(2, Reset.count);
     try testing.expectEqual(3, try space.load(0x2000_0000, 4, .little));
 }
+
+test "a write to SP forces word alignment (SP[1:0] are RES0)" {
+    // Regression: P2IM CNC's reset handler does `ldr sp, =0x2001ffff`, an
+    // unaligned _estack literal. On real ARMv7-M the low two bits of SP are
+    // RES0, so SP becomes 0x2001fffc and the first PUSH is aligned. Without the
+    // mask SP stayed 0x...ff, the PUSH took an unaligned UsageFault, and the
+    // handler's own PUSH faulted again -> lockup.
+    //   movw r0, #0x2003
+    //   movt r0, #0x2000   ; r0 = 0x20002003 (unaligned)
+    //   mov  sp, r0        ; SP must become 0x20002000
+    //   push {r0}          ; aligned now -> no fault
+    //   bkpt #0
+    var s = try Sys.initAt100(&.{
+        0xf242, 0x0003, // movw r0, #0x2003
+        0xf2c2, 0x0000, // movt r0, #0x2000
+        0x4685, // mov sp, r0
+        0xb401, // push {r0}
+        0xbe00, // bkpt #0
+    });
+    defer s.deinit();
+    // Reaching the bkpt (not a fault/lockup) proves the PUSH was aligned.
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x10c, .imm = 0 } }, try s.run(1000));
+    // SP is word-aligned: 0x20002000 after the mov, minus 4 after the push.
+    try testing.expectEqual(@as(u32, 0x20001ffc), s.cpu.state.r[13]);
+}

@@ -274,6 +274,16 @@ const L = struct {
 
     fn writeReg(self: *L, r: u4, v: TempRef) !Flow {
         if (r == 15) return self.branchTo(v);
+        if (r == 13) {
+            // SP[1:0] are RES0 in ARMv7-M: any write to r13 forces the low two
+            // bits to zero, so `ldr sp, =addr` or `mov sp, rN` word-aligns SP.
+            // Without this a firmware whose _estack literal is not word-aligned
+            // (e.g. P2IM CNC's 0x2001ffff) leaves SP misaligned and the first
+            // PUSH takes an unaligned UsageFault, then locks up.
+            const aligned = try self.bin(.bit_and, v, try self.c(~@as(u32, 3)));
+            try self.b.mov(.i32, self.g.r[13], aligned);
+            return .next;
+        }
         try self.b.mov(.i32, self.g.r[r], v);
         return .next;
     }
