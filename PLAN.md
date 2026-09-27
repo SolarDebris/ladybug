@@ -651,6 +651,14 @@ generalises per architecture and is documented as it does.
    the lazy-stacking and double-precision examples trace identically to
    QEMU (netduinoplus2, mps2-an500); 300k random operand pairs match the
    host FPU bit for bit in round-to-nearest.
+   *Known limit:* the FP-ready bit of the block key is sampled when a block
+   is translated, so a CPACR or FPCCR store reaches FP instructions only
+   after the next block boundary. The architecture requires an ISB after
+   such a write (ladybug's ISB ends the block), as it does after modifying
+   code. *Later, once there is an MPU or a debug monitor:* lazy-stacking
+   entry should set FPCCR.MMRDY/BFRDY/MONRDY, and a fault during lazy
+   preservation should be MLSPERR (MemManage) or LSPERR (BusFault), escalated
+   per the architecture, instead of always BusFault LSPERR.
 
    *Before M12.4 (A32)*, from the proofreader's architecture review:
    - Move the lifter's `addc`, shifter, `condTemp` and `setNZ` out of the

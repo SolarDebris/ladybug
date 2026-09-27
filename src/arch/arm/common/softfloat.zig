@@ -537,11 +537,15 @@ fn minMaxNum(comptime F: type, a0: F.Bits, b0: F.Bits, want_max: bool, m: Mode) 
 /// ARM does; `m.ahp` selects the alternative half format.
 pub fn convert(comptime To: type, comptime From: type, x0: From.Bits, m0: Mode) Result(To.Bits) {
     var fl: u32 = 0;
-    var m = m0;
     const half_in = From == F16;
     const half_out = To == F16;
-    if (half_in or half_out) m.fz = false;
-    const x = flushIn(From, x0, m, &fl);
+    // FPConvert unpacks and rounds with FZ16 forced off: FZ still flushes a
+    // single or double input (and output), never a half-precision one.
+    var m_in = m0;
+    if (half_in) m_in.fz = false;
+    var m = m0;
+    if (half_out) m.fz = false;
+    const x = flushIn(From, x0, m_in, &fl);
     const sign = From.neg(x);
 
     if (half_out and m.ahp) return .{ .value = toAhp(From, x, m, &fl), .flags = fl };
@@ -871,6 +875,14 @@ test "half precision and round-to-integral" {
     try testing.expectEqual(f32b(65504.0), convert(F32, F16, 0x7bff, m).value);
     try testing.expectEqual(f32b(0x1p-24), convert(F32, F16, 0x0001, m).value); // denormal, FZ ignored
     try testing.expectEqual(f32b(0x1p-24), convert(F32, F16, 0x0001, .{ .fz = true }).value);
+    // ...but FZ still flushes a single or double input on the way to half
+    // (IDC, not an underflow). Regression: it used to be ignored.
+    const flushed = convert(F16, F32, 0x0000_0001, .{ .fz = true });
+    try testing.expectEqual(@as(u16, 0), flushed.value);
+    try testing.expectEqual(IDC, flushed.flags);
+    const flushed_neg = convert(F16, F64, 0x8000_0000_0000_0001, .{ .fz = true });
+    try testing.expectEqual(@as(u16, 0x8000), flushed_neg.value);
+    try testing.expectEqual(IDC, flushed_neg.flags);
     // AHP: exponent 31 is a number.
     try testing.expectEqual(f32b(131008.0), convert(F32, F16, 0x7fff, .{ .ahp = true }).value);
     try testing.expectEqual(f32b(3.0), roundInt(F32, f32b(2.5), .nearest, true, false, m).value);

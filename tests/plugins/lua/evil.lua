@@ -40,6 +40,25 @@ local attacks = {
   end,
   -- deep nesting in self (snapshotting must refuse, not overflow)
   [0x2c] = function(dev, self) local t = {} for i = 1, 1000 do t = { t } end; self.deep = t; return 1 end,
+  -- a position capture as a back-reference: must fail cheaply, not
+  -- reach Lua's matcher as an unchecked pattern
+  [0x30] = function() return (string.find(string.rep("a", 40), "()" .. string.rep("a*", 25) .. "%1b")) or 7 end,
+  -- a plain find whose subject x needle is too big
+  [0x34] = function()
+    local subj = string.rep("a", (16 << 20) - 1)
+    return string.find(subj, string.rep("a", 4095) .. "b", 1, true) and 1 or 0
+  end,
+  -- plain finds just under the cap, in a loop too short for the count
+  -- hook: only the stall watchdog ends it
+  [0x38] = function()
+    local subj = string.rep("a", (16 << 20) - 1)
+    local needle = string.rep("a", 15) .. "b"
+    local n = 0
+    for i = 1, 200 do if string.find(subj, needle, 1, true) then n = n + 1 end end
+    return n
+  end,
+  -- a malformed pattern gets Lua's error text
+  [0x3c] = function() return string.find("x", "(x)%2") end,
 }
 
 function m.read(self, dev, off, size)

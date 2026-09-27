@@ -83,6 +83,8 @@ const MAX_SUBJECT = 16 << 20;
 const MAX_PATTERN = 4096;
 /// Matcher steps one pattern operation may take.
 const PATTERN_BUDGET = 20_000_000;
+/// Subject length times needle length a plain `string.find` may take on.
+const MAX_PLAIN_FIND_WORK = 1 << 28;
 /// Deepest nesting a snapshot of `self` may have.
 const MAX_SAVE_DEPTH = 200;
 
@@ -116,8 +118,107 @@ fn pop(L: *State, n: c_int) void {
 }
 
 fn pcall(L: *State, nargs: c_int, nres: c_int, msgh: c_int) c_int {
+    const prev = stall.enter(L);
+    defer stall.leave(prev);
     return c.lua_pcallk(L, nargs, nres, msgh, 0, null);
 }
+
+/// The backstop for time spent inside one C function, where the count hook
+/// never runs: `string.find` on big strings, `table.concat`, a sort's C
+/// comparisons. A watchdog thread notices a callback that has made no
+/// progress past its time limit and signals the emulation thread, whose
+/// handler trips the budget and sets the hook to fire on the very next VM
+/// instruction (`lua_sethook` is async-signal-safe) -- so the callback ends
+/// as soon as control is back in Lua. Each call costs two atomic updates;
+/// the thread wakes every 50 ms and signals only on a trip.
+const stall = struct {
+    const PERIOD_NS = 50 * std.time.ns_per_ms;
+    const SIGNAL = std.posix.SIG.URG; // ignored by default: a late one is harmless
+
+    /// Protected calls in progress, and a counter every entry and exit
+    /// bumps: a watchdog that sees `depth > 0` and the same `seq` for the
+    /// whole time limit has found a stall.
+    var depth: std.atomic.Value(u32) = .init(0);
+    var seq: std.atomic.Value(u64) = .init(0);
+    /// The innermost running call's Lua thread, its script's time limit,
+    /// and the emulation thread.
+    var running: std.atomic.Value(?*State) = .init(null);
+    var limit_ns: std.atomic.Value(u64) = .init(0);
+    var target: std.c.pthread_t = undefined;
+    /// The `seq` the watchdog tripped at; the handler acts only if it is
+    /// still current (the callback it meant has not ended since).
+    var trip_seq: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+    /// Per process: a fork (the AFL fork server) has no watchdog thread.
+    var started: bool = false;
+    var atfork_done: bool = false;
+
+    fn enter(L: *State) ?*State {
+        if (!started) start();
+        const prev = running.load(.monotonic);
+        running.store(L, .release);
+        limit_ns.store(scriptOf(L).limits.time_ns, .release);
+        _ = depth.fetchAdd(1, .release);
+        _ = seq.fetchAdd(1, .release);
+        return prev;
+    }
+
+    fn leave(prev: ?*State) void {
+        _ = seq.fetchAdd(1, .release);
+        _ = depth.fetchSub(1, .release);
+        running.store(prev, .release);
+    }
+
+    fn start() void {
+        started = true;
+        target = std.c.pthread_self();
+        var act = std.posix.Sigaction{
+            .handler = .{ .handler = onSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESTART,
+        };
+        std.posix.sigaction(SIGNAL, &act, null);
+        if (!atfork_done) {
+            atfork_done = true;
+            _ = std.c.pthread_atfork(null, null, forked);
+        }
+        const t = std.Thread.spawn(.{}, watch, .{}) catch return;
+        t.detach();
+    }
+
+    fn forked() callconv(.c) void {
+        started = false;
+    }
+
+    fn watch() void {
+        var last: u64 = 0;
+        var still: u64 = 0;
+        while (true) {
+            const ts = std.os.linux.timespec{ .sec = 0, .nsec = PERIOD_NS };
+            _ = std.os.linux.nanosleep(&ts, null);
+            const now = seq.load(.acquire);
+            if (depth.load(.acquire) == 0 or now != last) {
+                last = now;
+                still = 0;
+                continue;
+            }
+            still += PERIOD_NS;
+            if (still < limit_ns.load(.acquire)) continue;
+            trip_seq.store(now, .release);
+            _ = std.c.pthread_kill(target, SIGNAL);
+            still = 0;
+        }
+    }
+
+    fn onSignal(sig: std.posix.SIG) callconv(.c) void {
+        _ = sig;
+        if (seq.load(.acquire) != trip_seq.load(.acquire)) return;
+        const L = running.load(.acquire) orelse return;
+        const s = scriptOf(L);
+        s.tripped = .time;
+        s.hook_normal = false;
+        c.lua_sethook(L, budgetHook, c.LUA_MASKCOUNT, 1);
+    }
+};
 
 fn toSlice(L: *State, idx: c_int) ?[]const u8 {
     if (c.lua_type(L, idx) != c.LUA_TSTRING) return null;
@@ -774,7 +875,14 @@ fn guardPattern(L: *State, op: lua_pattern.Op, init_arg: c_int, plain_arg: c_int
     const pp = c.luaL_checklstring(L, 2, &pl);
     if (sl > MAX_SUBJECT) _ = c.luaL_error(L, "string too long for pattern matching in a plugin (limit %d bytes)", @as(c_int, MAX_SUBJECT));
     if (pl > MAX_PATTERN) _ = c.luaL_error(L, "pattern too long (limit %d bytes)", @as(c_int, MAX_PATTERN));
-    if (plain_arg != 0 and c.lua_toboolean(L, plain_arg) != 0) return; // a plain find
+    if (plain_arg != 0 and c.lua_toboolean(L, plain_arg) != 0) {
+        // A plain find is lmemfind: memchr and memcmp, O(subject x needle)
+        // in the worst case, all in one C call no hook can interrupt. Cap
+        // the product (a quarter of a second or so at worst).
+        if (@as(u64, sl) * pl > MAX_PLAIN_FIND_WORK)
+            _ = c.luaL_error(L, "plain find too expensive in a plugin (subject length x needle length over %d)", @as(c_int, MAX_PLAIN_FIND_WORK));
+        return;
+    }
     // The 1-based init, as lstrlib reads it.
     var init: usize = 0;
     if (init_arg != 0) {
@@ -785,8 +893,16 @@ fn guardPattern(L: *State, op: lua_pattern.Op, init_arg: c_int, plain_arg: c_int
         init = @intCast(pos - 1);
     }
     const max_subs: u64 = if (op == .gsub and c.lua_type(L, 4) == c.LUA_TNUMBER) @intCast(@max(0, c.lua_tointegerx(L, 4, null))) else std.math.maxInt(u64);
-    switch (lua_pattern.check(op, sp[0..sl], pp[0..pl], init, max_subs, PATTERN_BUDGET)) {
-        .ok, .malformed => {}, // a malformed pattern gets Lua's own error
+    var why: lua_pattern.Why = .{};
+    switch (lua_pattern.checkWhy(op, sp[0..sl], pp[0..pl], init, max_subs, PATTERN_BUDGET, &why)) {
+        .ok => {},
+        // Lua's own error, raised here: the real matcher never runs a pattern
+        // the check could not finish.
+        .malformed => {
+            var buf: [80]u8 = undefined;
+            const z = std.fmt.bufPrintZ(&buf, "{s}", .{why.text()}) catch "malformed pattern";
+            _ = c.luaL_error(L, "%s", z.ptr);
+        },
         .too_costly => _ = c.luaL_error(L, "pattern too expensive to match (it would backtrack for too long)"),
     }
 }
@@ -2066,11 +2182,31 @@ test "containment: pcall cannot swallow the budget" {
     try expectContained(0x00, "budget");
 }
 
+/// `tight`, with time enough for the pattern check itself (slow in Debug
+/// builds) and room for 16 MiB strings.
+const roomy = Limits{ .ticks = 100, .time_ns = 5 * std.time.ns_per_s, .memory = 64 << 20 };
+
 test "containment: catastrophic pattern backtracking is refused, ordinary patterns work" {
-    try expectContained(0x04, "pattern too expensive");
+    try expectContainedWith(0x04, "pattern too expensive", roomy);
     const ts = try TestSys.initWith(evil_machine, &.{evil()}, tight);
     defer ts.deinit();
     try testing.expectEqual(1, try ts.load(0x4000_0028));
+}
+
+test "containment: a position-capture back-reference is bounded, a malformed pattern is Lua's error" {
+    // Regression: `()` then `%1` came back malformed from the checker and
+    // went to Lua's matcher unchecked (it hung for minutes).
+    try expectContainedWith(0x30, "pattern too expensive", roomy);
+    try expectContained(0x3c, "invalid capture index %2");
+}
+
+test "containment: plain finds are capped, and the stall watchdog ends C-side hotspots" {
+    try expectContainedWith(0x34, "plain find too expensive", roomy);
+    // 200 finds of about 0.1 s each, in a loop the count hook never sees
+    // run to its end: only the watchdog can stop it, at the time limit.
+    const t0 = nowNs();
+    try expectContainedWith(0x38, "time limit", .{ .ticks = 100, .time_ns = 500 * std.time.ns_per_ms, .memory = 64 << 20 });
+    try testing.expect(nowNs() - t0 < 10 * std.time.ns_per_s);
 }
 
 test "containment: a huge string.rep is refused" {

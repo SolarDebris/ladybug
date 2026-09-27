@@ -11,8 +11,9 @@
 //! run -- and it then does exactly the same work, so it is bounded too.
 //!
 //! This is a check, not a matcher: it never produces captures for the
-//! script. A malformed pattern just reports `.malformed`, and the real
-//! function then raises Lua's own error message.
+//! script. A malformed pattern reports `.malformed` with Lua's own error
+//! text (`Why`), which the sandbox raises itself -- the real matcher never
+//! sees a pattern the check could not finish.
 
 const std = @import("std");
 
@@ -25,10 +26,26 @@ const CAP_POSITION: isize = -2;
 
 const Stop = error{ Costly, Malformed };
 
+/// Why a pattern is malformed: lstrlib's error text, word for word.
+pub const Why = struct {
+    buf: [64]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(self: *const Why) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn set(self: *Why, comptime fmt: []const u8, args: anytype) void {
+        const out: []const u8 = std.fmt.bufPrint(&self.buf, fmt, args) catch "";
+        self.len = out.len;
+    }
+};
+
 const State = struct {
     src: []const u8,
     pat: []const u8,
     steps: u64,
+    why: Why = .{},
     depth: u32 = MAXCCALLS,
     level: u32 = 0,
     cap_init: [MAXCAPTURES]usize = undefined,
@@ -47,6 +64,11 @@ const State = struct {
         return if (i < self.src.len) self.src[i] else 0;
     }
 
+    fn malformed(self: *State, comptime fmt: []const u8, args: anytype) Stop {
+        self.why.set(fmt, args);
+        return error.Malformed;
+    }
+
     fn reprep(self: *State) void {
         self.depth = MAXCCALLS;
         self.level = 0;
@@ -58,13 +80,13 @@ const State = struct {
         i += 1;
         switch (c) {
             '%' => {
-                if (i >= self.pat.len) return error.Malformed;
+                if (i >= self.pat.len) return self.malformed("malformed pattern (ends with '%')", .{});
                 return i + 1;
             },
             '[' => {
                 if (self.p(i) == '^') i += 1;
                 while (true) {
-                    if (i >= self.pat.len) return error.Malformed;
+                    if (i >= self.pat.len) return self.malformed("malformed pattern (missing ']')", .{});
                     const ch = self.pat[i];
                     i += 1;
                     if (ch == '%' and i < self.pat.len) i += 1;
@@ -108,7 +130,7 @@ const State = struct {
     }
 
     fn match(self: *State, si0: usize, pi0: usize) Stop!?usize {
-        if (self.depth == 0) return error.Malformed; // "pattern too complex"
+        if (self.depth == 0) return self.malformed("pattern too complex", .{});
         self.depth -= 1;
         defer self.depth += 1;
         var si: ?usize = si0;
@@ -135,7 +157,7 @@ const State = struct {
                     },
                     'f' => {
                         pi += 2;
-                        if (self.p(pi) != '[') return error.Malformed;
+                        if (self.p(pi) != '[') return self.malformed("missing '[' after '%f' in pattern", .{});
                         const ep = try self.classEnd(pi);
                         const prev: u8 = if (cur == 0) 0 else self.src[cur - 1];
                         if (!self.matchBracketClass(prev, pi, ep - 1) and self.matchBracketClass(self.s(cur), pi, ep - 1)) {
@@ -202,7 +224,7 @@ const State = struct {
     }
 
     fn matchBalance(self: *State, si0: usize, pi: usize) Stop!?usize {
-        if (pi + 1 >= self.pat.len) return error.Malformed;
+        if (pi + 1 >= self.pat.len) return self.malformed("malformed pattern (missing arguments to '%b')", .{});
         if (si0 >= self.src.len or self.src[si0] != self.pat[pi]) return null;
         const b = self.pat[pi];
         const e = self.pat[pi + 1];
@@ -219,7 +241,7 @@ const State = struct {
     }
 
     fn startCapture(self: *State, si: usize, pi: usize, what: isize) Stop!?usize {
-        if (self.level >= MAXCAPTURES) return error.Malformed;
+        if (self.level >= MAXCAPTURES) return self.malformed("too many captures", .{});
         self.cap_init[self.level] = si;
         self.cap_len[self.level] = what;
         self.level += 1;
@@ -233,7 +255,7 @@ const State = struct {
         while (l >= 0) : (l -= 1) {
             if (self.cap_len[@intCast(l)] == CAP_UNFINISHED) break;
         }
-        if (l < 0) return error.Malformed;
+        if (l < 0) return self.malformed("invalid pattern capture", .{});
         const li: usize = @intCast(l);
         self.cap_len[li] = @intCast(si - self.cap_init[li]);
         const r = try self.match(si, pi);
@@ -241,12 +263,16 @@ const State = struct {
         return r;
     }
 
+    /// lstrlib's match_capture. A position capture's length is CAP_POSITION,
+    /// which as a size_t is huge: the comparison fails and the match
+    /// backtracks, like any other mismatch.
     fn matchCapture(self: *State, si: usize, digit: u8) Stop!?usize {
         const l = @as(isize, digit) - '1';
-        if (l < 0 or l >= self.level or self.cap_len[@intCast(l)] == CAP_UNFINISHED) return error.Malformed;
+        if (l < 0 or l >= self.level or self.cap_len[@intCast(l)] == CAP_UNFINISHED)
+            return self.malformed("invalid capture index %{d}", .{l + 1});
         const li: usize = @intCast(l);
         const len = self.cap_len[li];
-        if (len < 0) return error.Malformed; // a position capture
+        if (len < 0) return null; // a position capture: never matches
         const n: usize = @intCast(len);
         if (self.src.len - si >= n and std.mem.eql(u8, self.src[self.cap_init[li]..][0..n], self.src[si..][0..n])) return si + n;
         return null;
@@ -276,13 +302,22 @@ pub const Op = enum { find, gmatch, gsub };
 /// Would the whole operation stay within `budget` matcher steps? `init` is
 /// the 0-based start offset; `max_subs` bounds gsub's replacements.
 pub fn check(op: Op, src: []const u8, pat0: []const u8, init: usize, max_subs: u64, budget: u64) Verdict {
+    var why: Why = .{};
+    return checkWhy(op, src, pat0, init, max_subs, budget, &why);
+}
+
+/// `check`, with the error text of a malformed pattern in `why`.
+pub fn checkWhy(op: Op, src: []const u8, pat0: []const u8, init: usize, max_subs: u64, budget: u64, why: *Why) Verdict {
     var pat = pat0;
     const anchor = pat.len > 0 and pat[0] == '^' and op != .gmatch;
     if (anchor) pat = pat[1..];
     var st = State{ .src = src, .pat = pat, .steps = budget };
     run(&st, op, init, anchor, max_subs) catch |e| return switch (e) {
         error.Costly => .too_costly,
-        error.Malformed => .malformed,
+        error.Malformed => blk: {
+            why.* = st.why;
+            break :blk .malformed;
+        },
     };
     return .ok;
 }
@@ -345,4 +380,32 @@ test "catastrophic backtracking is caught, ordinary patterns pass" {
     try std.testing.expectEqual(Verdict.ok, check(.find, "(nested (parens))", "%b()", 0, 0, 1000));
     try std.testing.expectEqual(Verdict.malformed, check(.find, "x", "[a", 0, 0, 1000));
     try std.testing.expectEqual(Verdict.malformed, check(.find, "x", "%", 0, 0, 1000));
+}
+
+test "a position capture used as a back-reference fails to match, as in lstrlib" {
+    // Regression: this used to come back `.malformed`, which let the pattern
+    // through to Lua's real matcher unbounded.
+    const a40 = "a" ** 40;
+    const evil = "()" ++ "a*" ** 25 ++ "%1b";
+    try std.testing.expectEqual(Verdict.too_costly, check(.find, a40, evil, 0, 0, 10_000_000));
+    // Cheap uses still work: `()%1` just never matches.
+    try std.testing.expectEqual(Verdict.ok, check(.find, "abc", "()%1", 0, 0, 1000));
+}
+
+test "malformed patterns carry lstrlib's error text" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "[a", "malformed pattern (missing ']')" },
+        .{ "%", "malformed pattern (ends with '%')" },
+        .{ "%fx", "missing '[' after '%f' in pattern" },
+        .{ "%b", "malformed pattern (missing arguments to '%b')" },
+        .{ "x)", "invalid pattern capture" },
+        .{ "(x)%2", "invalid capture index %2" },
+        .{ "%0", "invalid capture index %0" },
+        .{ "(" ** 33, "too many captures" },
+    };
+    for (cases) |cs| {
+        var why: Why = .{};
+        try std.testing.expectEqual(Verdict.malformed, checkWhy(.find, "x", cs[0], 0, 0, 100000, &why));
+        try std.testing.expectEqualStrings(cs[1], why.text());
+    }
 }
