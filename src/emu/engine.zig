@@ -238,7 +238,14 @@ pub fn Engine(comptime Arch: type) type {
             opt: ?ir.Block = null,
             /// Guest instructions in it (its `insn_start`s).
             insns: u64 = 0,
+            /// Times it has run, up to `hot`: a block is optimised when it
+            /// turns out to run more than once, so straight-line start-up
+            /// code does not pay for it.
+            runs: u8 = 0,
         };
+
+        /// Runs of a block before it is optimised.
+        const hot = 2;
 
         gpa: Allocator,
         arch: *Arch,
@@ -362,27 +369,29 @@ pub fn Engine(comptime Arch: type) type {
             if (self.dump.op) if (self.dump_out) |w| {
                 ir.writeBlock(w, b.*) catch {};
             };
-            if (self.optimize) {
-                tb.opt = try ir.opt.optimize(self.gpa, b);
-                // The optimiser's output is checked like the lifter's; a
-                // failure is its bug (fatal in a safe build), and the raw
-                // block runs instead.
-                tb.opt.?.verify() catch {
-                    if (std.debug.runtime_safety) @panic("ir.opt produced a block that does not verify");
-                    tb.opt.?.deinit();
-                    tb.opt = null;
-                };
-                if (tb.opt) |o| {
-                    if (self.dump.op_opt) if (self.dump_out) |w| {
-                        ir.writeBlock(w, o) catch {};
-                    };
-                }
-            }
             try self.cache.put(self.gpa, key, tb);
-            const need = @max(b.temps.items.len, if (tb.opt) |o| o.temps.items.len else 0);
-            if (need > self.scratch.items.len) try self.scratch.resize(self.gpa, need);
+            if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
             self.stats.translations += 1;
             return tb;
+        }
+
+        /// Optimise `tb` (see `Tb.runs`).
+        fn optimizeTb(self: *Self, tb: *Tb) Allocator.Error!void {
+            var o = try ir.opt.optimize(self.gpa, &tb.raw);
+            // The optimiser's output is checked like the lifter's; a
+            // failure is its bug (fatal in a safe build), and the raw block
+            // keeps running.
+            o.verify() catch {
+                if (std.debug.runtime_safety) @panic("ir.opt produced a block that does not verify");
+                o.deinit();
+                return;
+            };
+            errdefer o.deinit();
+            if (o.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, o.temps.items.len);
+            if (self.dump.op_opt) if (self.dump_out) |w| {
+                ir.writeBlock(w, o) catch {};
+            };
+            tb.opt = o;
         }
 
         fn onRetire(ctx: ?*anyopaque, pc: u64) void {
@@ -539,6 +548,10 @@ pub fn Engine(comptime Arch: type) type {
                 // budget that ends inside the block need every boundary.
                 const exact = self.env.taint != null or self.env.on_retire != null or
                     (if (self.env.budget) |left| left < tb.insns else false);
+                if (tb.runs < hot) {
+                    tb.runs += 1;
+                    if (tb.runs == hot and self.optimize) try self.optimizeTb(tb);
+                }
                 const block = if (tb.opt != null and !exact) &tb.opt.? else &tb.raw;
                 switch (try interp.run(block, &self.env, self.scratch.items)) {
                     .exit_tb, .goto_tb, .lookup_and_goto_ptr => {},

@@ -200,6 +200,10 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
         switch (inst.op) {
             .insn_start => {
                 if (in_insn) retire(env, cur.pc);
+                // Instructions merged into this boundary by the optimiser
+                // (`field.len`) retired silently before it.
+                const merged = inst.field.len;
+                env.retired += merged;
                 cur = .{ .pc = inst.imm, .extra = inst.extra };
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;
@@ -207,7 +211,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 };
                 if (env.budget) |*left| {
                     if (left.* == 0) return .{ .budget = cur };
-                    left.* -= 1;
+                    left.* -|= 1 + @as(u64, merged);
                 }
                 in_insn = true;
             },

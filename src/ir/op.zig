@@ -782,6 +782,9 @@ pub const Inst = struct {
     /// the CPU-state offset for `ld`/`st`, the return value for `exit_tb`, the
     /// helper index for `call`, the guest address for `insn_start`.
     imm: u64 = 0,
+    /// `insn_start` also uses `field.len`: how many instructions before it
+    /// retired without an `insn_start` of their own (the optimiser drops
+    /// the boundaries the guest cannot stop at). 0 as lifted.
     /// `insn_start` only: architecture state that is fixed for the
     /// instruction and needed to restart it -- ARM's IT-block state, a MIPS
     /// delay-slot flag. Handed back with every mid-block stop so the

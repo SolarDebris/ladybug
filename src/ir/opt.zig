@@ -37,6 +37,7 @@ pub fn optimize(gpa: Allocator, src: *const Block) Allocator.Error!Block {
     try forward(gpa, &b);
     try deadCode(gpa, &b);
     try coalesce(gpa, &b);
+    mergeBoundaries(&b);
     relabel(&b);
     return b;
 }
@@ -373,6 +374,56 @@ fn coalesce(gpa: Allocator, b: *Block) Allocator.Error!void {
         }
         insts[w] = inst;
         w += 1;
+    }
+    b.insts.shrinkRetainingCapacity(w);
+}
+
+// -- instruction boundaries ---------------------------------------------------
+
+/// Drop the `insn_start` of an instruction the guest cannot stop in or
+/// before: one with no guest access, helper call, branch, label or exit in
+/// it, that does not follow one with an access or a call, and is not the
+/// block's first. The next kept `insn_start` counts it in `field.len` (so
+/// the retired count is exact wherever it is observed). Every instruction
+/// with an exit keeps its own, so none is left uncounted at the end.
+fn mergeBoundaries(b: *Block) void {
+    const insts = b.insts.items;
+    var w: usize = 0;
+    var pending: u8 = 0;
+    var first = true;
+    var prev_stops = false;
+    var i: usize = 0;
+    while (i < insts.len) : (i += 1) {
+        const inst = insts[i];
+        if (inst.op != .insn_start) {
+            insts[w] = inst;
+            w += 1;
+            continue;
+        }
+        // This instruction's body: up to the next insn_start.
+        var j = i + 1;
+        var quiet = true;
+        var stops = false;
+        while (j < insts.len and insts[j].op != .insn_start) : (j += 1) {
+            const o = insts[j].op;
+            if (isStop(o)) stops = true;
+            switch (o) {
+                .set_label, .br, .brcond, .exit_tb, .goto_tb, .lookup_and_goto_ptr => quiet = false,
+                else => {},
+            }
+        }
+        if (stops) quiet = false;
+        if (!first and !prev_stops and quiet and pending < std.math.maxInt(u8)) {
+            pending += 1;
+        } else {
+            var keep = inst;
+            keep.field.len = pending;
+            pending = 0;
+            insts[w] = keep;
+            w += 1;
+        }
+        first = false;
+        prev_stops = stops;
     }
     b.insts.shrinkRetainingCapacity(w);
 }

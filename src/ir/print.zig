@@ -138,6 +138,7 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
         try w.print("$0x{x}", .{inst.imm});
     }
     if (shape.extra) try w.print(",$0x{x}", .{inst.extra});
+    if (inst.op == .insn_start and inst.field.len != 0) try w.print(" +{d}", .{inst.field.len});
 
     if (shape.field) {
         try sep(w, &first);

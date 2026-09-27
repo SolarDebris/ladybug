@@ -133,11 +133,35 @@ pub const Emit = struct {
             const sum = try self.bin(.add, a, x);
             return self.bin(.add, sum, cin);
         }
-        const wide = try self.bin64(.add, try self.bin64(.add, try self.widen(a, false), try self.widen(x, false)), try self.widen(cin, false));
-        const res = try self.low(wide);
-        const carry = try self.high(wide);
+        // A constant carry-in (ADD, CMN; the SUB/CMP forms go through
+        // `subc`) needs no 64-bit sum: the carry out is an unsigned compare.
+        const kc = self.b.temps.items[cin.index()];
+        var res: TempRef = undefined;
+        var carry: TempRef = undefined;
+        if (kc.kind == .constant) {
+            const sum = try self.bin(.add, a, x);
+            res = if (kc.value & 1 == 0) sum else try self.bin(.add, sum, try self.c(1));
+            carry = try self.setcondT(if (kc.value & 1 == 0) .ltu else .leu, res, a);
+        } else {
+            const wide = try self.bin64(.add, try self.bin64(.add, try self.widen(a, false), try self.widen(x, false)), try self.widen(cin, false));
+            res = try self.low(wide);
+            carry = try self.high(wide);
+        }
         const ov = try self.bin(.shr, try self.bin(.bit_and, try self.bin(.bit_xor, a, res), try self.bin(.bit_xor, x, res)), try self.c(31));
         // All inputs are consumed; now commit the flags.
+        try self.b.mov(.i32, self.f.cf, carry);
+        try self.b.mov(.i32, self.f.vf, ov);
+        try self.setNZ(res);
+        return res;
+    }
+
+    /// `a - x` as AddWithCarry(a, NOT x, 1) computes it (SUB, CMP, RSB),
+    /// setting NZCV if `s`: C is "no borrow", a >= x unsigned.
+    pub fn subc(self: *Emit, a: TempRef, x: TempRef, s: bool) !TempRef {
+        const res = try self.bin(.sub, a, x);
+        if (!s) return res;
+        const carry = try self.setcondT(.geu, a, x);
+        const ov = try self.bin(.shr, try self.bin(.bit_and, try self.bin(.bit_xor, a, x), try self.bin(.bit_xor, a, res)), try self.c(31));
         try self.b.mov(.i32, self.f.cf, carry);
         try self.b.mov(.i32, self.f.vf, ov);
         try self.setNZ(res);

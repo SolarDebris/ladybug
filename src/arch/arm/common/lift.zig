@@ -1032,9 +1032,9 @@ const L = struct {
         return switch (self.i.op) {
             .add, .cmn => try self.addc(rn, v, try self.c(0), s),
             .adc => try self.addc(rn, v, self.g.cf, s),
-            .sub, .cmp => try self.addc(rn, try self.un(.bit_not, v), try self.c(1), s),
+            .sub, .cmp => try self.e.subc(rn, v, s),
             .sbc => try self.addc(rn, try self.un(.bit_not, v), self.g.cf, s),
-            .rsb => try self.addc(try self.un(.bit_not, rn), v, try self.c(1), s),
+            .rsb => try self.e.subc(v, rn, s),
             .rsc => try self.addc(try self.un(.bit_not, rn), v, self.g.cf, s),
             else => unreachable,
         };
