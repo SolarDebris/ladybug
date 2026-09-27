@@ -33,6 +33,8 @@ const TranslateError = emu.engine.TranslateError;
 
 const decode = @import("decode.zig");
 const decode_a32 = @import("decode_a32.zig");
+const dsp_lift = @import("dsp_lift.zig");
+const vfp_lift = @import("vfp_lift.zig");
 const Insn = decode.Insn;
 const Cond = decode.Cond;
 const Shift = decode.Shift;
@@ -139,32 +141,12 @@ pub const HelperId = enum(u32) {
     msr,
     /// (bits, disable): CPSIE/CPSID.
     cps,
-    /// (x) -> reversed bits.
-    rbit,
-    /// (value, bits) -> saturated, signed; sets Q.
-    ssat,
-    /// (value, bits) -> saturated, unsigned; sets Q.
-    usat,
-    /// (addr, size): arm the local exclusive monitor for a LDREX.
-    excl_set,
-    /// (addr, size) -> 1 if a STREX to this address is allowed, else 0;
-    /// clears the monitor either way.
-    excl_check,
-    /// (): CLREX clears the monitor.
-    clrex,
     /// (pc): a divide by zero; UsageFault if CCR.DIV_0_TRP, else nothing.
     div0,
-    /// (op, rn, rm, c) -> result: a DSP-extension instruction; see
-    /// `dsp.compute` (which the profile calls with its GE and Q flags). `c`
-    /// is Ra, the shift/rotation/width, or RdHi:RdLo as one 64-bit value, and
-    /// a long form's result is the new RdHi:RdLo.
-    dsp,
     /// (pc): before a floating-point instruction when the block was not
     /// translated FP-ready: the enable check (a NOCP fault), lazy state
     /// preservation, and the FP context becoming active.
     fp_check,
-    /// (encoding): a VFP data-processing instruction, on the FP registers.
-    vfp,
     /// (reg) -> value: VMRS.
     vmrs,
     /// (reg, value): VMSR.
@@ -212,6 +194,9 @@ const G = struct {
     cf: TempRef,
     vf: TempRef,
     itstate: TempRef,
+    /// Q and GE[3:0], where the profile has them.
+    qf: TempRef = .none,
+    ge: TempRef = .none,
 };
 
 const reg_names = [16][]const u8{ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc" };
@@ -226,6 +211,8 @@ fn globals(b: *Block, l: Layout) !G {
     g.cf = try b.addGlobal("CF", .i32, l.cf);
     g.vf = try b.addGlobal("VF", .i32, l.vf);
     g.itstate = try b.addGlobal("itstate", .i32, l.itstate);
+    g.qf = if (l.qf) |o| try b.addGlobal("Q", .i32, o) else .none;
+    g.ge = if (l.ge) |o| try b.addGlobal("GE", .i32, o) else .none;
     return g;
 }
 
@@ -573,7 +560,9 @@ const L = struct {
 
     fn fpDataProcessing(self: *L) !Flow {
         try self.fpCheck();
-        try self.call(.vfp, null, &.{try self.c(self.i.raw)}, .{});
+        const fp = self.layout.fp orelse return self.undefined_();
+        const fpscr = self.layout.fpscr orelse return self.undefined_();
+        try vfp_lift.lower(&self.e, self.i.fp.dp, .{ .fp = fp, .fpscr = fpscr });
         return .next;
     }
 
@@ -667,12 +656,13 @@ const L = struct {
         return .next;
     }
 
+    /// A DSP instruction, lowered to ordinary ops (`dsp_lift.zig`).
     fn dspInsn(self: *L) !Flow {
         const i = self.i;
-        const op = try self.c(@intFromEnum(i.dsp));
         const form = i.dsp.form();
         const rn = if (form == .ext) try self.c(0) else try self.reg(i.rn);
         const rm = if (form == .sat16) try self.c(0) else try self.reg(i.rm);
+        const f = dsp_lift.Flags{ .ge = self.g.ge, .q = self.g.qf };
         switch (form) {
             .long => {
                 // RdHi:RdLo in, RdHi:RdLo out, through one 64-bit value.
@@ -681,8 +671,7 @@ const L = struct {
                 try self.b.unop(.extu_i32_i64, .i64, lo, try self.reg(i.rd));
                 try self.b.unop(.extu_i32_i64, .i64, hi, try self.reg(i.ra));
                 const acc = try self.bin64(.bit_or, lo, try self.bin64(.shl, hi, try self.b.constant(.i64, 32)));
-                const r = try self.tmp64();
-                try self.b.callHelper(@intFromEnum(HelperId.dsp), .i64, r, &.{ op, rn, rm, acc }, .{});
+                const r = try dsp_lift.lower(&self.e, i.dsp, rn, rm, acc, 0, f);
                 const rlo = try self.tmp();
                 const rhi = try self.tmp();
                 try self.b.unop(.extrl_i64_i32, .i32, rlo, r);
@@ -692,13 +681,8 @@ const L = struct {
                 return self.writeReg(i.ra, rhi);
             },
             else => {
-                const c_arg = switch (form) {
-                    .acc => try self.reg(i.ra),
-                    .pkh, .ext, .ext_add, .sat16 => try self.c(i.imm),
-                    else => try self.c(0),
-                };
-                const r = try self.tmp();
-                try self.call(.dsp, r, &.{ op, rn, rm, c_arg }, .{});
+                const c_arg = if (form == .acc) try self.reg(i.ra) else try self.c(0);
+                const r = try dsp_lift.lower(&self.e, i.dsp, rn, rm, c_arg, i.imm, f);
                 return self.writeReg(i.rd, r);
             },
         }
@@ -924,7 +908,7 @@ const L = struct {
                 break :blk .end;
             },
             .clrex => blk: {
-                try self.call(.clrex, null, &.{}, .{});
+                try self.b.emit(.{ .op = .excl_clear });
                 break :blk .next;
             },
             .it, .nop, .yield, .sev, .wfe, .pld, .dmb, .dsb => .next,
@@ -1103,11 +1087,7 @@ const L = struct {
         const rm = try self.reg(i.rm);
         const res: TempRef = switch (i.op) {
             .clz => try self.un(.clz, rm),
-            .rbit => blk: {
-                const d = try self.tmp();
-                try self.call(.rbit, d, &.{rm}, .{ .pure = true, .reads_globals = false, .writes_globals = false });
-                break :blk d;
-            },
+            .rbit => try self.un(.rbit, rm),
             .rev => try self.un(.bswap32, rm),
             .rev16 => try self.bin(
                 .bit_or,
@@ -1151,7 +1131,9 @@ const L = struct {
             .ssat, .usat => {
                 const o = try self.operand2(false);
                 const d = try self.tmp();
-                try self.call(if (i.op == .ssat) .ssat else .usat, d, &.{ o.v, try self.c(i.imm2) }, .{ .reads_globals = false });
+                const flag = try self.tmp();
+                try self.b.emit(.{ .op = if (i.op == .ssat) .sat_s else .sat_u, .ty = .i32, .dst = d, .dst2 = flag, .args = .{ o.v, .none, .none, .none }, .imm = i.imm2 });
+                try self.b.binop(.bit_or, .i32, self.g.qf, self.g.qf, flag);
                 return self.writeReg(i.rd, d);
             },
             .movw => return self.writeReg(i.rd, try self.c(i.imm)),
@@ -1249,8 +1231,7 @@ const L = struct {
         const v = try self.tmp();
         var mo = memop(i.mem.size, false);
         mo.align_required = i.mem.size != 1;
-        try self.b.guestLoad(.i32, v, addr, mo);
-        try self.call(.excl_set, null, &.{ addr, try self.c(i.mem.size) }, .{});
+        try self.b.emit(.{ .op = .guest_ld_excl, .ty = .i32, .dst = v, .args = .{ addr, .none, .none, .none }, .mem = mo });
         return self.writeReg(i.ra, v);
     }
 
@@ -1258,19 +1239,12 @@ const L = struct {
     /// set Rd to 0 on success or 1 on failure.
     fn storeExclusive(self: *L) !Flow {
         const i = self.i;
-        const addr = try self.local();
-        try self.b.mov(.i32, addr, (try self.address()).addr);
-        const status = try self.local();
-        try self.call(.excl_check, status, &.{ addr, try self.c(i.mem.size) }, .{});
-        const skip = try self.b.newLabel();
-        // status 0 means the reservation was lost: skip the store.
-        try self.b.brcond(.i32, .eq, status, try self.c(0), skip);
+        const addr = (try self.address()).addr;
         var mo = memop(i.mem.size, false);
         mo.align_required = i.mem.size != 1;
-        try self.b.guestStore(.i32, addr, try self.reg(i.ra), mo);
-        try self.b.setLabel(skip);
-        // Rd = 1 - status: 0 on success, 1 on failure.
-        return self.writeReg(i.rd, try self.bin(.bit_xor, status, try self.c(1)));
+        const ok = try self.tmp();
+        try self.b.emit(.{ .op = .guest_st_cond, .ty = .i32, .dst = ok, .args = .{ addr, try self.reg(i.ra), .none, .none }, .mem = mo });
+        return self.writeReg(i.rd, try self.bin(.bit_xor, ok, try self.c(1)));
     }
 
     /// LDA/STL{B,H}: an ordinary access that must be aligned. (ladybug

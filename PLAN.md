@@ -770,6 +770,15 @@ op (v128 too), and thumb_fuzz_diff clean on every profile:
   vfp and exclusive-monitor helpers; helpers remain only for system-level
   work (exception entry and return, MRS/MSR, CPS, CP15, SG/BXNS, TT, WFI,
   SVC, BKPT).
+  *Status: done.* A1 added the ops; A2 moved the lifter onto them:
+  `dsp_lift.zig` lowers every DSP instruction to ordinary ops plus
+  `addsat_*`/`sat_*` (GE and Q are globals), `vfp_lift.zig` every VFP
+  data-processing instruction to the FP ops with FPSCR as the control word
+  and the flags ORed back, and the exclusives are `guest_ld_excl`/
+  `guest_st_cond`/`excl_clear` on an `interp.Monitor` the CPU owns. The
+  rbit, ssat, usat, dsp, vfp, excl_set, excl_check and clrex helpers are
+  gone. `dsp.compute` and `vfp.exec` stay as the reference semantics the
+  lowerings were checked against.
 - **B. What the A profile and AArch64 need.** A `v128` type with a small
   lane-op set (8/16/32/64-bit elements: add, sub, mul, logic, shifts,
   compare to mask, dup, lane extract/insert, zip/unzip/permute, widen and

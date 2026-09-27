@@ -304,6 +304,12 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                     };
                 }
                 try set(block, env, scratch, inst.dst, old, inst.ty);
+                // The old value (and its taint) first, then the new value's
+                // taint over the memory it replaced.
+                if (env.taint) |tk| {
+                    tk.guestLoad(block, inst, addr, size);
+                    if (old == expected & sizeMaskBytes(size)) tk.storeValue(block, inst.args[2], addr, size);
+                }
                 if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
             },
             .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => {
@@ -1195,6 +1201,56 @@ test "taint flows through run: a fuzz-sourced value reaches a register and a fau
     // knows the faulting address was input-derived.
     try testing.expect(exit == .mem_fault);
     try testing.expect(tk.fault.?.addr_tainted);
+}
+
+test "taint flows through the saturating, FP, bit and atomic ops" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    // Shadow: [0x1000,0x1010) is a fuzz source; [0x1800,0x1810) records.
+    const Shadow = struct {
+        rec: [16]bool = @splat(false),
+        fn rt(ctx: *anyopaque, addr: u64, n: u8) bool {
+            _ = n;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (addr >= 0x1800 and addr < 0x1810) return self.rec[@intCast(addr - 0x1800)];
+            return addr >= 0x1000 and addr < 0x1010;
+        }
+        fn wt(ctx: *anyopaque, addr: u64, n: u8, t: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..n) |k| {
+                const a = addr + k;
+                if (a >= 0x1800 and a < 0x1810) self.rec[@intCast(a - 0x1800)] = t;
+            }
+        }
+    };
+    var sh = Shadow{};
+    const x = try b.newTemp(.i32);
+    try b.guestLoad(.i32, x, try b.constant(.i32, 0x1000), .{ .size = .l });
+    const ctl = try b.constant(.i32, 0);
+    // FP: the value and the flags both carry the operand's taint.
+    try b.emit(.{ .op = .fadd, .ty = .i32, .dst = r[0], .dst2 = r[1], .args = .{ x, try b.constant(.i32, 0x3f80_0000), ctl, .none }, .fp = .{ .fmt = .f32 } });
+    // Saturation: the value and the saturated flag.
+    try b.op2(.addsat_s, .i32, r[2], r[3], &.{ x, try b.constant(.i32, 1) });
+    const rb = try b.newTemp(.i32);
+    try b.unop(.rbit, .i32, rb, x);
+    // cmpxchg against 0 (memory at 0x1800 is 0): stores rb, its taint goes along.
+    const old = try b.newTemp(.i32);
+    try b.emit(.{ .op = .cmpxchg, .ty = .i32, .dst = old, .args = .{ try b.constant(.i32, 0x1800), try b.constant(.i32, 0), rb, .none }, .mem = .{ .size = .l } });
+    try b.exitTb(0);
+
+    var state = [_]bool{false} ** @sizeOf(TestState);
+    var tt = [_]bool{false} ** 64;
+    var tk = taint_mod.Tracker.init(&state, &tt, .{ .ctx = &sh, .readTaint = Shadow.rt, .writeTaint = Shadow.wt });
+    var e = f.env();
+    e.taint = &tk;
+    _ = try run(&b, &e, &f.scratch);
+    for ([_]u64{ @offsetOf(TestState, "r0"), @offsetOf(TestState, "r1"), @offsetOf(TestState, "r2"), @offsetOf(TestState, "r3") }) |off| {
+        try testing.expect(tk.stateRange(off, 4));
+    }
+    try testing.expect(sh.rec[0] and sh.rec[3]);
 }
 
 test "a CPU-state offset that would overflow is an error, not a panic" {

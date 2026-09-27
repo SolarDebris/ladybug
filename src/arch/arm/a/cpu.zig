@@ -134,8 +134,9 @@ pub const Cpu = struct {
     redirect: bool = false,
     sleeping: enum { awake, wfi, idle } = .awake,
     sleep_pc: u32 = 0,
-    excl_valid: bool = false,
-    excl_addr: u32 = 0,
+    /// The local exclusive monitor (LDREX/STREX), which the interpreter's
+    /// exclusive ops use; taking or returning from an exception clears it.
+    monitor: interp.Monitor = .{},
     /// SCTLR.A, as a live flag for the interpreter.
     unalign_trap: bool = false,
     exit_request: bool = false,
@@ -172,7 +173,7 @@ pub const Cpu = struct {
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
         self.stop = null;
         self.sleeping = .awake;
-        self.excl_valid = false;
+        self.monitor.clear();
         self.exit_request = false;
         self.last_retired = 0;
         self.state.ctl = MODE_SVC | CTL_A | CTL_I | CTL_F;
@@ -220,6 +221,10 @@ pub const Cpu = struct {
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
         return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch }, @truncate(at), m, max_insns, b);
+    }
+
+    pub fn monitorPtr(self: *Cpu) *interp.Monitor {
+        return &self.monitor;
     }
 
     pub fn trapUnalignedPtr(self: *Cpu) *const bool {
@@ -349,7 +354,7 @@ pub const Cpu = struct {
         if (e == .fiq or e == .reset) s.ctl |= CTL_F;
         if (self.cfg.model.arch == .v7a and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
         s.itstate = 0;
-        self.excl_valid = false;
+        self.monitor.clear();
         const base: u32 = if (self.sctlr & (1 << 13) != 0) 0xffff_0000 else 0;
         s.r[15] = base + @as(u32, @intFromEnum(e)) * 4;
         self.sleeping = .awake;
@@ -511,63 +516,10 @@ pub const Cpu = struct {
         return self.stopWith(.{ .bkpt = .{ .pc = args[0], .imm = @truncate(args[1]) } });
     }
 
-    fn hRbit(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = ctx;
-        return @bitReverse(@as(u32, @truncate(args[0])));
-    }
-
-    fn hSsat(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const v: i64 = @as(i32, @bitCast(@as(u32, @truncate(args[0]))));
-        const n: u6 = @intCast(args[1]);
-        const hi: i64 = (@as(i64, 1) << (n - 1)) - 1;
-        const lo: i64 = -(@as(i64, 1) << (n - 1));
-        const r = std.math.clamp(v, lo, hi);
-        if (r != v) self.state.qf = 1;
-        return @as(u32, @bitCast(@as(i32, @intCast(r))));
-    }
-
-    fn hUsat(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const v: i64 = @as(i32, @bitCast(@as(u32, @truncate(args[0]))));
-        const n: u6 = @intCast(args[1]);
-        const hi: i64 = (@as(i64, 1) << n) - 1;
-        const r = std.math.clamp(v, 0, hi);
-        if (r != v) self.state.qf = 1;
-        return @as(u32, @intCast(r));
-    }
-
-    fn hExclSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        self.excl_valid = true;
-        self.excl_addr = @truncate(args[0]);
-        return 0;
-    }
-
-    fn hExclCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const ok = self.excl_valid and self.excl_addr == @as(u32, @truncate(args[0]));
-        self.excl_valid = false;
-        return @intFromBool(ok);
-    }
-
-    fn hClrex(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
-        from(ctx).excl_valid = false;
-        return 0;
-    }
-
     fn hDiv0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         _ = ctx;
         _ = args;
         return 0; // the A profile's divide by zero gives zero
-    }
-
-    fn hDsp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const op = std.enums.fromInt(dsp.DspOp, args[0]) orelse
-            return self.stopWith(.{ .lifter_error = self.state.r[15] });
-        return dsp.compute(op, @truncate(args[1]), @truncate(args[2]), args[3], .{ .ge = &self.state.ge, .q = &self.state.qf });
     }
 
     fn hUserGet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -690,16 +642,8 @@ pub const Cpu = struct {
             .mrs = hNotA,
             .msr = hNotA,
             .cps = hNotA,
-            .rbit = hRbit,
-            .ssat = hSsat,
-            .usat = hUsat,
-            .excl_set = hExclSet,
-            .excl_check = hExclCheck,
-            .clrex = hClrex,
             .div0 = hDiv0,
-            .dsp = hDsp,
             .fp_check = hNotA,
-            .vfp = hNotA,
             .vmrs = hNotA,
             .vmsr = hNotA,
             .tt = hNotA,

@@ -274,8 +274,9 @@ pub const Cpu = struct {
     /// The local exclusive monitor: the address a LDREX tagged, and whether
     /// it is still armed. A STREX succeeds only against a matching tag;
     /// CLREX, and taking or returning from any exception, clear it.
-    excl_valid: bool = false,
-    excl_addr: u32 = 0,
+    /// The local exclusive monitor (LDREX/STREX), which the interpreter's
+    /// exclusive ops use; taking or returning from an exception clears it.
+    monitor: interp.Monitor = .{},
     /// Cached CCR.UNALIGN_TRP, kept in sync by `syncUnalign`.
     unalign_trap: bool = false,
     /// The periodic interrupt trigger, if the machine has one.
@@ -374,8 +375,7 @@ pub const Cpu = struct {
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u32,
         last_retired: u64,
-        excl_valid: bool,
-        excl_addr: u32,
+        monitor: interp.Monitor,
         trigger_next: u64,
         trigger_cursor: u32,
         v8: V8,
@@ -390,8 +390,7 @@ pub const Cpu = struct {
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
             .last_retired = self.last_retired,
-            .excl_valid = self.excl_valid,
-            .excl_addr = self.excl_addr,
+            .monitor = self.monitor,
             .trigger_next = self.trigger_next,
             .trigger_cursor = self.trigger_cursor,
             .v8 = self.v8,
@@ -413,8 +412,7 @@ pub const Cpu = struct {
         self.sleeping = core.sleeping;
         self.sleep_pc = core.sleep_pc;
         self.last_retired = core.last_retired;
-        self.excl_valid = core.excl_valid;
-        self.excl_addr = core.excl_addr;
+        self.monitor = core.monitor;
         self.trigger_next = core.trigger_next;
         self.trigger_cursor = core.trigger_cursor;
         self.v8 = core.v8;
@@ -440,7 +438,7 @@ pub const Cpu = struct {
         self.deferred_stop = null;
         self.sleeping = .awake;
         self.last_retired = 0;
-        self.excl_valid = false;
+        self.monitor.clear();
         self.syncUnalign();
         self.trigger_cursor = 0;
         self.trigger_next = if (self.trigger) |t| t.every else 0;
@@ -703,18 +701,6 @@ pub const Cpu = struct {
         return 0;
     }
 
-    fn hVfp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const raw: u32 = @truncate(args[0]);
-        const f = self.cfg.model.fpu orelse return self.stopWith(.{ .lifter_error = self.state.r[15] });
-        const insn = vfp.decodeDataProcessing(raw >> 16, raw & 0xffff, f) orelse
-            return self.stopWith(.{ .lifter_error = self.state.r[15] });
-        const st = &self.state;
-        const nzcv: u4 = @intCast((st.nf << 3) | (st.zf << 2) | (st.cf << 1) | st.vf);
-        vfp.exec(insn, .{ .w = &st.s }, &st.fpscr, nzcv);
-        return 0;
-    }
-
     fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         return if (args[0] == 1) self.state.fpscr else 0;
@@ -729,6 +715,10 @@ pub const Cpu = struct {
     /// A live flag for `CCR.UNALIGN_TRP`, kept in sync on every CCR write, so
     /// the interpreter sees a change on the very next access in the same
     /// block.
+    pub fn monitorPtr(self: *Cpu) *interp.Monitor {
+        return &self.monitor;
+    }
+
     pub fn trapUnalignedPtr(self: *Cpu) *const bool {
         return &self.unalign_trap;
     }
@@ -773,16 +763,8 @@ pub const Cpu = struct {
             .mrs = hMrs,
             .msr = hMsr,
             .cps = hCps,
-            .rbit = hRbit,
-            .ssat = hSsat,
-            .usat = hUsat,
-            .excl_set = hExclSet,
-            .excl_check = hExclCheck,
-            .clrex = hClrex,
             .div0 = hDiv0,
-            .dsp = hDsp,
             .fp_check = hFpCheck,
-            .vfp = hVfp,
             .vmrs = hVmrs,
             .vmsr = hVmsr,
             .tt = hTt,
@@ -1201,7 +1183,7 @@ pub const Cpu = struct {
         s.control &= ~@as(u32, 2);
         s.ipsr = n;
         s.itstate = 0;
-        self.excl_valid = false; // taking an exception clears the monitor
+        self.monitor.clear(); // taking an exception clears the monitor
         self.nvic.active.set(n);
         self.nvic.pending.unset(n);
 
@@ -1350,7 +1332,7 @@ pub const Cpu = struct {
         s.ipsr = n;
         self.setMspPsp(main, process);
         s.itstate = 0;
-        self.excl_valid = false;
+        self.monitor.clear();
         s.r[14] = lr;
         self.syncSplim();
         if (vector & 1 == 0) {
@@ -1443,7 +1425,7 @@ pub const Cpu = struct {
             if (exc_secure == self.isSecure()) s.faultmask = 0 else self.v8.other.faultmask = 0;
         }
         self.nvic.active.unset(id);
-        self.excl_valid = false;
+        self.monitor.clear();
         if (n >= nvic_mod.IRQ0 and self.nvic.level.isSet(n)) self.nvic.pending.set(n);
         // CONTROL.SPSEL of the exception's state comes from EXC_RETURN (in
         // handler mode, so no stack moves yet).
@@ -1530,7 +1512,7 @@ pub const Cpu = struct {
         const n = s.ipsr;
         const kind = exc_return & 0xf;
         self.nvic.active.unset(n);
-        self.excl_valid = false; // returning from an exception clears it
+        self.monitor.clear(); // returning from an exception clears it
         // A level-sensitive line still asserted pends again.
         if (n >= nvic_mod.IRQ0 and self.nvic.level.isSet(n)) self.nvic.pending.set(n);
 
@@ -1916,55 +1898,6 @@ pub const Cpu = struct {
         return 0;
     }
 
-    fn hRbit(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = ctx;
-        return @bitReverse(@as(u32, @truncate(args[0])));
-    }
-
-    fn hSsat(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const v: i64 = @as(i32, @bitCast(@as(u32, @truncate(args[0]))));
-        const n: u6 = @intCast(args[1]);
-        const hi: i64 = (@as(i64, 1) << (n - 1)) - 1;
-        const lo: i64 = -(@as(i64, 1) << (n - 1));
-        const r = std.math.clamp(v, lo, hi);
-        if (r != v) self.state.qf = 1;
-        return @as(u32, @bitCast(@as(i32, @intCast(r))));
-    }
-
-    fn hUsat(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const v: i64 = @as(i32, @bitCast(@as(u32, @truncate(args[0]))));
-        const n: u6 = @intCast(args[1]);
-        const hi: i64 = (@as(i64, 1) << n) - 1;
-        const r = std.math.clamp(v, 0, hi);
-        if (r != v) self.state.qf = 1;
-        return @as(u32, @intCast(r));
-    }
-
-    fn hExclSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        self.excl_valid = true;
-        self.excl_addr = @truncate(args[0]);
-        return 0;
-    }
-
-    fn hExclCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        const addr: u32 = @truncate(args[0]);
-        // A STREX passes only against a live tag for the same address, and
-        // clears the monitor whether it passes or not.
-        const ok = self.excl_valid and self.excl_addr == addr;
-        self.excl_valid = false;
-        return @intFromBool(ok);
-    }
-
-    fn hClrex(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
-        from(ctx).excl_valid = false;
-        return 0;
-    }
-
     fn hDiv0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         // CCR.DIV_0_TRP is bit 4.
@@ -1979,15 +1912,6 @@ pub const Cpu = struct {
         })) |s| return self.stopWith(s);
         self.redirect = true;
         return interp.HelperError.Stop;
-    }
-
-    fn hDsp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        const self = from(ctx);
-        // The lifter only emits valid ops, but a bad constant must be a stop,
-        // never undefined behaviour.
-        const op = std.enums.fromInt(dsp.DspOp, args[0]) orelse
-            return self.stopWith(.{ .lifter_error = self.state.r[15] });
-        return dsp.compute(op, @truncate(args[1]), @truncate(args[2]), args[3], .{ .ge = &self.state.ge, .q = &self.state.qf });
     }
 
     // -- ARMv8-M ---------------------------------------------------------------

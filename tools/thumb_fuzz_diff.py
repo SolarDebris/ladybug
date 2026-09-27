@@ -32,7 +32,7 @@ and ands eor eors orr orrs orn orns bic bics mov movs mvn mvns
 add adds adc adcs sub subs sbc sbcs rsb rsbs cmp cmn tst teq neg negs
 lsl lsls lsr lsrs asr asrs ror rors rrx rrxs
 mul muls mla mls umull smull umlal smlal udiv sdiv
-clz rbit rev rev16 revsh sxtb sxth uxtb uxth sxtab sxtah uxtab uxtah
+clz rbit rev rev16 revsh sxtb sxth uxtb uxth
 bfi bfc ubfx sbfx ssat usat movw movt addw subw nop
 """.split())
 # The DSP extension (ARMv7E-M), for --profile v7em.
@@ -45,6 +45,7 @@ smlatb smlatt smulwb smulwt smlawb smlawt smuad smuadx smusd smusdx smlad smladx
 smlsd smlsdx smmul smmulr smmla smmlar smmls smmlsr smlalbb smlalbt smlaltb
 smlaltt smlald smlaldx smlsld smlsldx umaal pkhbt pkhtb sxtb16 sxtab16 uxtb16
 uxtab16 ssat16 usat16
+sxtab sxtah uxtab uxtah
 """.split())
 
 md = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
@@ -92,6 +93,9 @@ def unicorn_accepts(b):
 FP = set("""
 vadd vsub vmul vnmul vdiv vmla vmls vnmla vnmls vfma vfms vfnma vfnms
 vabs vneg vsqrt vcmp vcmpe vcvt vcvtr vcvtb vcvtt vmov vmrs vmsr
+""".split())
+# FPv5 only (--fp-dp): UNDEFINED on FPv4-SP, which unicorn's M4 runs anyway.
+FP5 = set("""
 vsel vmaxnm vminnm vrinta vrintn vrintp vrintm vrintr vrintz vrintx
 vcvta vcvtn vcvtp vcvtm vseleq vselvs vselge vselgt
 """.split())
@@ -112,7 +116,7 @@ def random_insn(rng):
             h2 = (rng.randrange(0x10000) & ~0x0f00) | (0x0b00 if FP_DP and rng.random() < 0.5 else 0x0a00)
             b = struct.pack("<HH", h1, h2)
             ins = list(md.disasm(b, 0, count=1))
-            if not ins or ins[0].size != 4 or ins[0].mnemonic.split(".")[0] not in FP:
+            if not ins or ins[0].size != 4 or ins[0].mnemonic.split(".")[0] not in (FP | FP5 if FP_DP else FP):
                 continue
             if re.search(r"\b(sp|pc|r13|r15|apsr_nzcv)\b", ins[0].op_str) or not unicorn_accepts(b):
                 continue

@@ -143,6 +143,11 @@ pub const Tracker = struct {
         self.mem.writeTaint(self.mem.ctx, addr, n, self.readRef(block, inst.args[1]));
     }
 
+    /// A store of `value` that is not a `guest_st` (`cmpxchg`'s new value).
+    pub fn storeValue(self: *Tracker, block: *const Block, value: TempRef, addr: u64, n: u8) void {
+        self.mem.writeTaint(self.mem.ctx, addr, n, self.readRef(block, value));
+    }
+
     /// A CPU-state load (`ld`): the destination takes the state shadow's taint.
     pub fn stateLoad(self: *Tracker, block: *const Block, inst: *const Inst, offset: u64, n: u8) void {
         self.writeRef(block, inst.dst, self.stateRange(offset, n));

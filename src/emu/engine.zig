@@ -36,6 +36,8 @@
 //!     fn takeTbFlush(self: *Arch) bool       drop every translated block
 //!                                             (TLB maintenance, TTBR/SCTLR
 //!                                             writes); polled per block
+//!     fn monitorPtr(self: *Arch) *interp.Monitor  the exclusive monitor the
+//!                                             IR's exclusive ops use
 //!     fn exitRequestPtr(self: *Arch) *bool   a flag a device sets mid-block
 //!                                             (an interrupt became pending)
 //!                                             to end the block before the
@@ -399,6 +401,7 @@ pub fn Engine(comptime Arch: type) type {
             self.env.helpers = self.arch.helpers();
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
+            if (comptime @hasDecl(Arch, "monitorPtr")) self.env.monitor = self.arch.monitorPtr();
             self.env.budget = max_insns;
             self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.trace_out) |w| {
