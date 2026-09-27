@@ -24,6 +24,9 @@ pub const Features = struct {
     double: bool = false,
     /// The FPv5 / ARMv8 additions: VSEL, VMAXNM/VMINNM, VRINT*, VCVTA/N/P/M.
     v8: bool = false,
+    /// 32 double registers (A-profile VFPv3-D32); otherwise D0-D15, and an
+    /// encoding naming D16-D31 is UNDEFINED.
+    d32: bool = false,
 };
 
 pub const Op = enum {
@@ -125,6 +128,34 @@ pub fn expandImm(imm8: u32, dp: bool) u64 {
 /// `1111 1110` space). Null: not a VFP data-processing instruction, or not
 /// one this implementation has -- the caller makes that UNDEFINED.
 pub fn decodeDataProcessing(hw1: u32, hw2: u32, f: Features) ?Insn {
+    const i = decodeDpRaw(hw1, hw2, f) orelse return null;
+    if (!f.d32 and !regsFit(i)) return null;
+    return i;
+}
+
+/// Do the double registers the instruction uses exist on a D16 FPU?
+fn regsFit(i: Insn) bool {
+    const three = switch (i.op) {
+        .vmla, .vmls, .vnmla, .vnmls, .vmul, .vnmul, .vadd, .vsub, .vdiv, .vfma, .vfms, .vfnma, .vfnms, .vmaxnm, .vminnm, .vsel => true,
+        else => false,
+    };
+    // Which operands are double registers (conversions mix sizes).
+    const d_is_d = i.dp and switch (i.op) {
+        .vcvt_to_int, .vcvt_to_f16 => false,
+        .vcvt_ds => false, // double source -> single destination
+        else => true,
+    } or (!i.dp and i.op == .vcvt_ds);
+    const m_is_d = i.dp and switch (i.op) {
+        .vcvt_from_int, .vcvt_from_f16, .vmov_imm, .vcmp_zero, .vcmpe_zero => false,
+        else => true,
+    };
+    if (d_is_d and i.d >= 16) return false;
+    if (m_is_d and i.m >= 16) return false;
+    if (three and i.dp and i.n >= 16) return false;
+    return true;
+}
+
+fn decodeDpRaw(hw1: u32, hw2: u32, f: Features) ?Insn {
     if (bits(hw2, 11, 9) != 0b101 or bit(hw2, 4) != 0) return null;
     const dp = bit(hw2, 8) == 1;
     if (dp and !f.double) return null;
@@ -327,8 +358,11 @@ pub fn exec(i: Insn, r: Regs, fpscr: *u32, nzcv: u4) void {
     fpscr.* |= flags;
 }
 
+/// A register operand; one past the file (an operand field the op does not
+/// use) reads as zero.
 fn get(comptime F: type, r: Regs, n: u8) F.Bits {
-    return if (F == F64) r.d(n) else r.s(n);
+    if (F == F64) return if (2 * @as(usize, n) + 1 < r.w.len) r.d(n) else 0;
+    return if (n < r.w.len) r.s(n) else 0;
 }
 fn put(comptime F: type, r: Regs, n: u8, v: F.Bits) void {
     if (F == F64) r.setD(n, v) else r.setS(n, v);
@@ -488,8 +522,9 @@ pub const LoadStore = struct {
 /// Null if not one (or UNDEFINED).
 pub fn decodeLoadStore(hw1: u32, hw2: u32, f: Features) ?LoadStore {
     if (bits(hw2, 11, 9) != 0b101) return null;
+    // D registers load and store even on a single-precision FPU (they are
+    // pairs of S registers): `vpush {d8}` is how the EABI saves s16/s17.
     const dp = bit(hw2, 8) == 1;
-    if (dp and !f.double) return null;
     const P = bit(hw1, 8);
     const U = bit(hw1, 7);
     const D = bit(hw1, 6);
@@ -502,11 +537,12 @@ pub fn decodeLoadStore(hw1: u32, hw2: u32, f: Features) ?LoadStore {
     if (P == 1 and W == 0) {
         // VLDR/VSTR.
         const off: i32 = @intCast(imm8 << 2);
+        if (dp and !f.d32 and first >= 16) return null;
         return .{ .load = L, .dp = dp, .first = first, .count = 1, .rn = rn, .offset = if (U == 1) off else -off, .single = true };
     }
     if (P == U) return null; // P=U=0 is the 64-bit transfer space; P=U=1 W=1 undefined
     const count: u32 = if (dp) imm8 / 2 else imm8;
-    const limit: u32 = if (dp) 16 else 32;
+    const limit: u32 = if (dp) (if (f.d32) 32 else 16) else 32;
     if (count == 0 or first + count > limit) return null;
     if (dp and imm8 & 1 == 1) return null; // FLDMX/FSTMX: not in M-profile
     return .{
@@ -554,7 +590,7 @@ pub fn decodeTransfer(hw1: u32, hw2: u32, f: Features) ?Transfer {
     if (bit(hw1, 6) != 0 or bits(hw2, 6, 5) != 0 or bits(hw2, 3, 0) != 0) return null;
     if (!L and bit(hw1, 7) != 0) return null;
     const d = dreg(bits(hw1, 3, 0), bit(hw2, 7));
-    if (!f.double and d >= 16) return null;
+    if (!f.d32 and d >= 16) return null;
     return .{ .core_scalar = .{ .to_core = L, .d = d, .index = @intCast(bit(hw1, 5)), .rt = rt } };
 }
 
@@ -563,7 +599,7 @@ pub fn decodeTransfer64(hw1: u32, hw2: u32, f: Features) ?Transfer {
     if (bits(hw1, 8, 5) != 0b0010) return null;
     if (bits(hw2, 11, 9) != 0b101 or bits(hw2, 7, 6) != 0 or bit(hw2, 4) != 1) return null;
     const dp = bit(hw2, 8) == 1;
-    if (dp and !f.double and bit(hw2, 5) == 1) return null;
+    if (dp and !f.d32 and bit(hw2, 5) == 1) return null;
     const m = if (dp) dreg(bits(hw2, 3, 0), bit(hw2, 5)) else sreg(bits(hw2, 3, 0), bit(hw2, 5));
     if (!dp and m == 31) return null;
     return .{ .core_pair = .{ .to_core = bit(hw1, 4) == 1, .dp = dp, .m = m, .rt = @intCast(bits(hw2, 15, 12)), .rt2 = @intCast(bits(hw1, 3, 0)) } };
@@ -606,4 +642,14 @@ test "VFPExpandImm" {
     try testing.expectEqual(0xbf00_0000, expandImm(0xe0, false)); // -0.5
     try testing.expectEqual(0xbfe0_0000, expandImm(0xfc, false)); // -1.75
     try testing.expectEqual(0x3ff0_0000_0000_0000, expandImm(0x70, true));
+}
+
+test "D-register loads and stores exist on a single-precision FPU" {
+    // vpush {d8} = ed2d 8b02; vldr d1, [r0] = ed90 1b00
+    const sp = Features{};
+    const push = decodeLoadStore(0xed2d, 0x8b02, sp).?;
+    try testing.expect(push.dp and !push.load and push.first == 8 and push.count == 1 and push.wback and !push.increment);
+    try testing.expect(decodeLoadStore(0xed90, 0x1b00, sp).?.dp);
+    // D16 does not exist on a D16 FPU.
+    try testing.expect(decodeLoadStore(0xedd0, 0x0b00, sp) == null); // vldr d16, [r0]
 }

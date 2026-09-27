@@ -59,7 +59,7 @@ def make_uc():
     if PROFILE == "v6m":
         uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M0)
     elif PROFILE == "v7em":
-        uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M4)
+        uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M7 if FP_DP else AC.UC_CPU_ARM_CORTEX_M4)
     return uc
 
 
@@ -88,8 +88,11 @@ def unicorn_accepts(b):
 FP = set("""
 vadd vsub vmul vnmul vdiv vmla vmls vnmla vnmls vfma vfms vfnma vfnms
 vabs vneg vsqrt vcmp vcmpe vcvt vcvtr vcvtb vcvtt vmov vmrs vmsr
+vsel vmaxnm vminnm vrinta vrintn vrintp vrintm vrintr vrintz vrintx
+vcvta vcvtn vcvtp vcvtm vseleq vselvs vselge vselgt
 """.split())
 FP_MODE = False
+FP_DP = False
 
 # First halfwords of the DSP encodings, to aim --profile v7em at them.
 DSP_HW1 = ([range(0xfa80, 0xfb00), range(0xfa20, 0xfa40), range(0xfb10, 0xfb80),
@@ -101,8 +104,8 @@ def random_insn(rng):
     """One allowed instruction's bytes, found by rejection sampling."""
     while True:
         if FP_MODE and rng.random() < 0.7:
-            h1 = rng.randrange(0xee00, 0xef00)
-            h2 = (rng.randrange(0x10000) & ~0x0f00) | 0x0a00
+            h1 = rng.randrange(0xfe00, 0xff00) if FP_DP and rng.random() < 0.2 else rng.randrange(0xee00, 0xef00)
+            h2 = (rng.randrange(0x10000) & ~0x0f00) | (0x0b00 if FP_DP and rng.random() < 0.5 else 0x0a00)
             b = struct.pack("<HH", h1, h2)
             ins = list(md.disasm(b, 0, count=1))
             if not ins or ins[0].size != 4 or ins[0].mnemonic.split(".")[0] not in FP:
@@ -298,9 +301,11 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--profile", choices=["v7m", "v6m", "v7em"], default="v7m")
     ap.add_argument("--fp", action="store_true", help="single-precision VFP too (implies --profile v7em)")
+    ap.add_argument("--fp-dp", action="store_true", help="FPv5-D16 (double precision, VRINT/VSEL...) against unicorn's Cortex-M7")
     a = ap.parse_args()
-    global PROFILE, STACK, FP_MODE
-    FP_MODE = a.fp
+    global PROFILE, STACK, FP_MODE, FP_DP
+    FP_DP = a.fp_dp
+    FP_MODE = a.fp or a.fp_dp
     if a.fp:
         a.profile = "v7em"
     PROFILE = a.profile
@@ -313,7 +318,9 @@ def main():
     if FP_MODE:
         import json
         m = json.load(open(a.machine))
-        m["fpu"] = "fpv4-sp"  # also puts s0..s31 and fpscr in the trace
+        m["fpu"] = "fpv5-dp" if FP_DP else "fpv4-sp"  # also puts s0..s31 and fpscr in the trace
+        if FP_DP:
+            m["cpu"] = "cortex-m7"
         fd, tmpm = tempfile.mkstemp(suffix=".json", dir=os.path.dirname(os.path.abspath(a.machine)))
         with os.fdopen(fd, "w") as f:
             json.dump(m, f)
