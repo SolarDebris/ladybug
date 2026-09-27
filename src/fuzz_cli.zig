@@ -130,10 +130,15 @@ const fuzz_usage =
     \\      --max-insns N       instructions per input before a hang [default: 1000000]
     \\      --iters N          standalone: stop after N execs (0 = forever)
     \\      --map-size N        coverage map size (power of two) [default: 64K]
-    \\      --mmio-models FILE per-site MMIO models, loaded and appended
+    \\      --mmio-models FILE per-site MMIO models, loaded (read-only input)
+    \\      --mmio-models-out F  write discovered/inferred models here
+    \\                         [default: back into --mmio-models]
+    \\      --deliver-faults   run fault handlers instead of stopping (for
+    \\                         firmware whose handlers are part of normal flow)
     \\      --semihosting      treat BKPT 0xAB as semihosting
     \\
-    \\An input is a crash (a guest fault), a hang (over --max-insns), or ok.
+    \\A fault is a crash: fuzzing stops at the first one (use --deliver-faults
+    \\to run handlers). An input is a crash, a hang (over --max-insns), or ok.
     \\`--start` must name a point the boot deterministically reaches; the input
     \\is fed only from there, so `ladybug emu --input CRASH` replays a find.
     \\Under AFL, set afl-fuzz -t above a normal run but under a runaway one.

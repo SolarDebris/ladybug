@@ -183,6 +183,21 @@ done: 50000 execs, 63 edges, 3 queue finds, 1 crashes
 
 New-coverage inputs land in `findings/queue/`, crashes in `findings/crashes/`.
 
+**A fault is a crash, and fuzzing stops at the first one** it hits on an input
+(a mem fault, an escalated hard fault, a fault loop): the run classifies that
+input as a crash rather than continuing into the fault handler. For firmware
+whose fault handlers are part of normal flow, `--deliver-faults` runs them
+instead, so only a lockup or hang ends the run. Replay a saved crash with
+`ladybug emu --input CRASH` (add `--deliver-faults` to match a campaign that
+used it); the emulator stops in fault-delivery mode so the crash reproduces at
+the faulting instruction.
+
+**Per-site MMIO models** (`--mmio-models FILE`) make each `(pc, addr)` access
+site draw only the bits the firmware uses; ladybug infers a model for each new
+site from the lifted IR. The file passed to `--mmio-models` is read-only input;
+discovered and inferred models are written to `--mmio-models-out` (which
+defaults back to the same file). See [docs/machine-file.md](docs/machine-file.md).
+
 **Under AFL++**, for real campaigns -- ladybug is the forkserver, AFL does the
 scheduling, mutation and triage, with coverage shared through its own memory:
 
