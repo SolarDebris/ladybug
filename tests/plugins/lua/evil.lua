@@ -57,6 +57,8 @@ local attacks = {
     for i = 1, 200 do if string.find(subj, needle, 1, true) then n = n + 1 end end
     return n
   end,
+  -- fast-path tables are host memory: capped per device
+  [0x40] = function(dev) for i = 0, 1000000 do dev:shadow(i * 4, i) end return 1 end,
   -- a malformed pattern gets Lua's error text
   [0x3c] = function() return string.find("x", "(x)%2") end,
 }

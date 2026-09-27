@@ -963,6 +963,8 @@ pub const LuaDev = struct {
     /// `static` table, plus `dev:shadow(offset, value)` entries. Offset ->
     /// value. Part of the snapshot.
     fast: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Entries the model's `static` table put in `fast`.
+    static_count: usize = 0,
     /// Host-evaluated counters (`dev:counter`), the registers whose reads
     /// return one (`dev:counter_read`), and the task registers whose writes
     /// capture one into a shadowed register (`dev:capture`) -- the write
@@ -984,6 +986,14 @@ pub const LuaDev = struct {
     };
 
     pub const MAX_COUNTERS = 4;
+
+    /// The fast-path tables live in host memory, outside the Lua memory
+    /// cap: each holds at most one entry per word of the device's window
+    /// (and the static table's). Raises a Lua error past that.
+    fn checkRoom(self: *LuaDev, L: *State, count: usize) void {
+        const cap = @max(self.inst.host.size / 4, 64) + self.static_count;
+        if (count >= cap) _ = c.luaL_error(L, "too many fast-path registers for this device (at most one per word of its %d-byte window)", @as(c_int, @intCast(@min(self.inst.host.size, std.math.maxInt(c_int)))));
+    }
 
     /// A free-running count of machine clock ticks: while running,
     /// ((icount - base) / period) & mask; stopped, `value`.
@@ -1101,6 +1111,7 @@ pub const LuaDev = struct {
                     self.fast.put(self.inst.gpa, off, v) catch return c.luaL_error(L, "out of memory");
                     pop(L, 1);
                 }
+                self.static_count = self.fast.count();
             }
             pop(L, 1);
             self.model_ref = c.luaL_ref(L, REGISTRY);
@@ -1247,8 +1258,17 @@ pub const LuaDev = struct {
     fn read(ctx: *anyopaque, offset: u64, size: u8) AccessError!u64 {
         const self = from(ctx);
         // A static or shadowed register: answered here, no Lua call.
-        if (self.fast.count() != 0) if (self.fast.get(offset)) |v| return v;
-        if (self.live.count() != 0) if (self.live.get(offset)) |k| return self.counters[k].at(self.inst.icount());
+        if (self.fast.count() != 0 or self.live.count() != 0) {
+            // The register itself, or the word a narrow read falls in.
+            if (self.fast.get(offset)) |v| return v;
+            const word = offset & ~@as(u64, 3);
+            const w: ?u64 = if (self.fast.get(word)) |v| v else if (self.live.get(word)) |k| self.counters[k].at(self.inst.icount()) else null;
+            if (w) |v| {
+                const shift: u6 = @intCast((offset & 3) * 8);
+                const mask: u64 = if (size >= 4) 0xffff_ffff else (@as(u64, 1) << @intCast(size * 8)) - 1;
+                return (v >> shift) & mask;
+            }
+        }
         const L = self.script.L;
         _ = self.begin(.read);
         c.lua_pushinteger(L, @bitCast(offset));
@@ -1895,6 +1915,7 @@ fn devShadow(L0: ?*State) callconv(.c) c_int {
         return 0;
     }
     const v: u64 = @bitCast(c.luaL_checkinteger(L, 3));
+    if (!d.fast.contains(off)) d.checkRoom(L, d.fast.count());
     d.fast.put(d.inst.gpa, off, v) catch return c.luaL_error(L, "out of memory");
     return 0;
 }
@@ -1975,6 +1996,7 @@ fn devCounterRead(L0: ?*State) callconv(.c) c_int {
         return 0;
     }
     const k = counterIndex(L, 3);
+    if (!d.live.contains(off)) d.checkRoom(L, d.live.count());
     d.live.put(d.inst.gpa, off, @intCast(k)) catch return c.luaL_error(L, "out of memory");
     return 0;
 }
@@ -1994,6 +2016,7 @@ fn devCapture(L0: ?*State) callconv(.c) c_int {
     }
     const cc: u64 = @bitCast(c.luaL_checkinteger(L, 3));
     const k = counterIndex(L, 4);
+    if (!d.captures.contains(off)) d.checkRoom(L, d.captures.count());
     d.captures.put(d.inst.gpa, off, .{ .cc = cc, .counter = @intCast(k) }) catch return c.luaL_error(L, "out of memory");
     return 0;
 }
@@ -2017,6 +2040,8 @@ fn devWriteShadow(L0: ?*State) callconv(.c) c_int {
     const op = std.meta.stringToEnum(LuaDev.WriteShadow.Op, opname) orelse return c.luaL_argerror(L, 3, "\"store\", \"set\", \"clear\" or \"w1c\"");
     const target: u64 = if (c.lua_type(L, 4) <= 0) off else @bitCast(c.luaL_checkinteger(L, 4));
     if (target & 3 != 0) return c.luaL_argerror(L, 4, "a word-aligned offset");
+    if (!d.wshadow.contains(off)) d.checkRoom(L, d.wshadow.count());
+    if (!d.fast.contains(target)) d.checkRoom(L, d.fast.count());
     d.wshadow.put(d.inst.gpa, off, .{ .target = target, .op = op }) catch return c.luaL_error(L, "out of memory");
     if (!d.fast.contains(target)) d.fast.put(d.inst.gpa, target, 0) catch return c.luaL_error(L, "out of memory");
     return 0;
@@ -2468,6 +2493,10 @@ test "containment: plain finds are capped, and the stall watchdog ends C-side ho
     try testing.expect(nowNs() - t0 < 10 * std.time.ns_per_s);
 }
 
+test "containment: fast-path tables are capped per device" {
+    try expectContained(0x40, "too many fast-path registers");
+}
+
 test "containment: a huge string.rep is refused" {
     try expectContained(0x08, "string.rep");
 }
@@ -2559,6 +2588,9 @@ test "Lua: host counters, capture tasks and write shadows need no Lua call" {
     try testing.expectEqual(0xc3, try ts.load(0x4000_00a4));
     try ts.sys.space.store(0x4000_00ad, 1, .little, 0x5a); // a byte lane merges
     try testing.expectEqual(0x5a00, try ts.load(0x4000_00ac));
+    // A narrow read of a shadowed word is answered from the shadow.
+    try testing.expectEqual(0x33, try ts.sys.space.load(0x4000_00b2, 1, .little));
+    try testing.expectEqual(0x4433, try ts.sys.space.load(0x4000_00b2, 2, .little));
     // All of it snapshots and restores.
     var snap = try ts.sys.saveDevices(testing.allocator);
     defer snap.deinit();

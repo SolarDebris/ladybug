@@ -18,6 +18,13 @@ Rules common to every architecture:
   line shows the state after exception entry, as QEMU's log does. A fault
   redirects without the faulting instruction retiring, so it has no line of
   its own; the handler's first instruction is next.
+- When an **asynchronous exception** (an interrupt) is taken between two
+  instructions, the line of the instruction before it shows the state after
+  exception entry (the handler's registers, stacked frame and exception
+  number), as QEMU's `-d cpu` log does. An interrupt made pending in the
+  middle of a block -- by a store to the interrupt controller, or a
+  peripheral raising its line -- is taken before the next instruction, so
+  the same rule applies there.
 
 ## M profile (ARMv6-M, ARMv7-M, ARMv7E-M)
 

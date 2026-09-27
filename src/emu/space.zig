@@ -445,6 +445,9 @@ pub const AddressSpace = struct {
 
     /// A page-crossing access through the MMU: both parts are translated
     /// first, then the bytes go to each part's physical address, in order.
+    /// A device a page-crossing access reaches sees it as single bytes. (On
+    /// the M profile the Security Extension's check is an Mmu too, so an
+    /// unaligned MMIO access across 4 KiB on a TrustZone core is split.)
     fn splitAccess(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, value: u64, endian: Endian, pc: u64, unpriv: bool) AccessError!u64 {
         const first: u64 = PAGE - (addr & (PAGE - 1));
         var pas: [2]u64 = undefined;

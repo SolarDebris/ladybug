@@ -49,6 +49,7 @@ function regs.write(self, dev, off, size, value)
     dev:write_shadow(0xa0, "set", 0xa4)
     dev:write_shadow(0xa8, "clear", 0xa4)
     dev:write_shadow(0xac)
+    dev:shadow(0xb0, 0x44332211)
     return
   end
   self.words[off] = value

@@ -1289,3 +1289,28 @@ test "TrustZone-M: a Non-secure frame stacked into Secure memory derives a Secur
     try testing.expectEqual(1, c.state.secure);
     try testing.expect(c.nvic.pending.isSet(svc_ns));
 }
+
+test "ARMv8.1-M: a Secure-to-Secure interrupt keeps r4-r11" {
+    // Regression: every v8.1-M exception entry zeroed r4-r11, which are
+    // only stacked (and so only cleared) for a Secure-to-Non-secure entry.
+    // SysTick every 38 cycles over a countdown loop, r4/r5/r11 set before.
+    const code = [_]u16{
+        0x8000, 0x2000, 0x0041, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0067, 0x0000,
+        0x2444, 0x2555, 0xf04f, 0x0bbb, 0x2700, 0x4b08, 0x2125, 0x6059,
+        0x2100, 0x6099, 0x2107, 0x6019, 0xf240, 0x00c8, 0x3801, 0xd1fd,
+        0x2100, 0x6019, 0xbe00, 0x3701, 0x4770, 0x0000, 0xe010, 0xe000,
+    };
+    for ([_][]const u8{ "cortex-m55", "cortex-m33" }) |name| {
+        const s = try Sys.initCfg(&code, .{ .model = cpu_mod.Model.named(name).? });
+        defer s.deinit();
+        try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x64, .imm = 0 } }, try s.run(10_000));
+        const r = s.cpu.state.r;
+        try testing.expect(r[7] > 5); // SysTick fired several times
+        try testing.expectEqual(0x44, r[4]);
+        try testing.expectEqual(0x55, r[5]);
+        try testing.expectEqual(0xbb, r[11]);
+    }
+}

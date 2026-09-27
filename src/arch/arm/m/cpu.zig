@@ -1309,7 +1309,9 @@ pub const Cpu = struct {
         // ARMv8.1-M clears the caller-saved registers on every entry).
         if (security and (!target_s or self.cfg.model.profile == .v81m_main)) {
             for ([_]usize{ 0, 1, 2, 3, 12 }) |r| s.r[r] = 0;
-            if (was_secure) {
+            // r4-r11 only when they were stacked under the integrity
+            // signature: Secure background, Non-secure handler.
+            if (was_secure and !target_s) {
                 for (4..12) |r| s.r[r] = 0;
             }
             s.nf = 0;
