@@ -17,3 +17,5 @@ void __attribute__((weak)) el1_sync(u64 *frame, u64 esr, u64 far) { (void)frame;
 
 /* Weak default so tests that don't handle SVC still link the vector table. */
 
+
+void __attribute__((weak)) el1_irq(void) { }

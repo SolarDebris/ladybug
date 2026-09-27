@@ -1,0 +1,5 @@
+lpae: mmu_on 00000001
+lpae: rw 0000abcd
+lpae: ro_dfsr 0000120e
+lpae: ro_dfar 41000000
+DONE c062927c

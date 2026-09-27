@@ -51,28 +51,43 @@ def fmt(pc, xs, sp, pstate, el, spsel):
             " sp=%016x nzcv=%x el=%x daif=%x spsel=%x" % (sp, nzcv, el, daif, spsel))
 
 
-def parse_states(text):
-    # split the log into per-instruction CPU dumps (each starts after a "Trace"
-    # or contains a full X00..X30 set).
+STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
+
+
+def parse_states(text, limit=None):
+    """Per-instruction CPU dumps, in order. QEMU logs a TB's state on entry but
+    may then not run it ("Stopped execution of TB chain before ..."); such an
+    entry is dropped, exactly as the A32 and M-profile oracles do."""
+    starts = []
+    for m in re.finditer(r" PC=[0-9a-f]{16}", text):
+        starts.append(m.start())
+        if limit is not None and len(starts) > limit + 64:
+            text = text[:m.start()]          # enough states; drop the rest
+            starts.pop()
+            break
+    events = [(pos, "s") for pos in starts]
+    events += [(m.start(), "x", int(m.group(1), 16)) for m in STOPPED_RE.finditer(text)]
+    events.sort(key=lambda e: e[0])
+    bounds = starts + [len(text)]
     out = []
-    # Each dump begins with " PC=<pc> X00=..."; split on PC= occurrences.
-    for block in re.split(r"(?= PC=[0-9a-f]{16})", text):
+    for ev in events:
+        if ev[1] == "x":
+            if out and out[-1][0] == ev[2]:
+                out.pop()
+            continue
+        i = starts.index(ev[0])
+        block = text[bounds[i]:bounds[i + 1]]
         pc = PC_RE.search(block)
-        if not pc:
-            continue
         xs = {int(a): int(b, 16) for a, b in XRE.findall(block)}
-        if len(xs) < 31:
-            continue
         sp = SP_RE.search(block)
         ps = PSTATE_RE.search(block)
         el = EL_RE.search(block)
-        if not (sp and ps):
+        if not (pc and sp and ps) or len(xs) < 31:
             continue
-        pstate = int(ps.group(1), 16)
-        eln = int(el.group(1)) if el else 1
-        spsel = 1 if (el and el.group(2) == "h") else 0
-        out.append((int(pc.group(1), 16), [xs.get(i, 0) for i in range(31)],
-                    int(sp.group(1), 16), pstate, eln, spsel))
+        out.append((int(pc.group(1), 16), [xs.get(k, 0) for k in range(31)],
+                    int(sp.group(1), 16), int(ps.group(1), 16),
+                    int(el.group(1)) if el else 1,
+                    1 if (el and el.group(2) == "h") else 0))
     return out
 
 
@@ -120,27 +135,36 @@ def unicorn_trace(image, uart_base, max_insns, trace_path, boot, dtb):
             if s["p_type"] == "PT_LOAD" and s["p_filesz"]]
     lo = min(a for a, _ in segs) & ~0xFFFFF
     uc.mem_map(lo, 0x400000, UC_PROT_ALL)
-    uc.mmio_map(uart_base & ~0xFFF, 0x1000, lambda uc, o, s, d: 0, None,
+    # PL011 model: FR (0x18) reads TXFE|RXFE (0x90) as QEMU's does; the rest 0.
+    uc.mmio_map(uart_base & ~0xFFF, 0x1000,
+                lambda uc, o, s, d: 0x90 if o == (uart_base & 0xFFF) + 0x18 else 0, None,
                 lambda uc, o, s, v, d: sys.stdout.write(chr(v & 0xFF))
                 if o == (uart_base & 0xFFF) else None, None)
     for a, d in segs:
         uc.mem_write(a, d)
-    uc.reg_write(A.UC_ARM64_REG_SP, lo + 0x3F0000)
+    # bare boot: every register zero (the image sets its own SP), matching
+    # QEMU's direct ELF entry; Unicorn's reset PSTATE is already EL1h with
+    # DAIF masked (0x3c5), the same as QEMU's.
     if boot == "linux":
         uc.reg_write(A.UC_ARM64_REG_X0, dtb)
     xregs = [getattr(A, f"UC_ARM64_REG_X{i}") for i in range(31)]
     out = open(trace_path, "w") if trace_path else None
     n = [0]
 
+    prev = [None]
+
     def hook(uc, addr, size, _):
-        if out:
-            xs = [uc.reg_read(r) for r in xregs]
-            sp = uc.reg_read(A.UC_ARM64_REG_SP)
-            nzcv = uc.reg_read(A.UC_ARM64_REG_NZCV)
-            out.write(fmt(addr, xs, sp, nzcv, 1, 1) + "\n")
-        n[0] += 1
-        if n[0] >= max_insns:
-            uc.emu_stop()
+        if prev[0] is not None:
+            if out:
+                xs = [uc.reg_read(r) for r in xregs]
+                sp = uc.reg_read(A.UC_ARM64_REG_SP)
+                ps = uc.reg_read(A.UC_ARM64_REG_PSTATE)
+                out.write(fmt(prev[0], xs, sp, ps, (ps >> 2) & 3, ps & 1) + "\n")
+            n[0] += 1
+            if n[0] >= max_insns:
+                uc.emu_stop()
+                return
+        prev[0] = addr
     uc.hook_add(UC_HOOK_CODE, hook)
     try:
         uc.emu_start(elf["e_entry"], 0xFFFFFFFFFFFF, count=max_insns)
@@ -172,7 +196,11 @@ def main(argv=None):
     text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart)
     sys.stdout.write(text)
     if a.trace_file:
-        st = parse_states(open(log, errors="replace").read())
+        # read at most ~ (max_insns+64) states' worth of log: a WFI loop under
+        # one-insn-per-tb logging can make the log arbitrarily large
+        with open(log, errors="replace") as f:
+            txt = f.read(min(os.path.getsize(log), (a.max_insns + 64) * 1600))
+        st = parse_states(txt, a.max_insns)
         lines = []
         for i in range(len(st) - 1):
             pc = st[i][0]

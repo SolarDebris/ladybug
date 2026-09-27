@@ -108,23 +108,36 @@ def run_qemu(machine, image, timeout, done_regex, trace, workdir):
     return uart, log, reason
 
 
-def unicorn_trace(image, uart_base, max_insns, trace_path, boot="bare", machine_id=0, dtb=0):
+def unicorn_trace(image, uart_base, max_insns, trace_path, boot="bare", machine_id=0, dtb=0, machine="versatilepb"):
     from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE,
                          UC_HOOK_MEM_UNMAPPED, UC_PROT_ALL)
     from unicorn import arm_const as A
     from elftools.elf.elffile import ELFFile
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    # CPU model per board: an ARMv5TE image on versatilepb, ARMv7-A elsewhere
+    # (VBAR, CP15 c12 etc. are v7-A only).
+    model = {"versatilepb": "UC_CPU_ARM_926", "versatileab": "UC_CPU_ARM_926",
+             "vexpress-a9": "UC_CPU_ARM_CORTEX_A9", "realview-pbx-a9": "UC_CPU_ARM_CORTEX_A9"}.get(
+        machine, "UC_CPU_ARM_CORTEX_A15")
     try:
-        uc.ctl_set_cpu_model(A.UC_CPU_ARM_926)
+        uc.ctl_set_cpu_model(getattr(A, model))
     except Exception:
         pass
     elf = ELFFile(open(image, "rb"))
     lo = min(s["p_paddr"] for s in elf.iter_segments() if s["p_type"] == "PT_LOAD" and s["p_filesz"])
     hi = max(s["p_paddr"] + s["p_memsz"] for s in elf.iter_segments()
              if s["p_type"] == "PT_LOAD" and s["p_memsz"])
-    uc.mem_map(0, (hi + 0xFFFFF) & ~0xFFFFF | 0x100000, UC_PROT_ALL)
+    # Map a 16 MiB window from the image's 1 MiB-aligned base (covers the
+    # image, .bss and the stacks the linker places after it), plus the low
+    # 1 MiB when the image sits low (versatilepb copies its vectors to 0).
+    base = lo & ~0xFFFFF
+    uc.mem_map(base, 0x1000000, UC_PROT_ALL)
+    if base != 0 and lo < 0x1000000:
+        uc.mem_map(0, base, UC_PROT_ALL)
+    elif base >= 0x1000000:
+        pass
     uc.mmio_map(uart_base & ~0xFFF, 0x1000,
-                lambda uc, o, s, d: (0 if (uart_base & 0xFFF) + 0x18 != o else 0),
+                lambda uc, o, s, d: (0x90 if o == (uart_base & 0xFFF) + 0x18 else 0),
                 None, lambda uc, o, s, v, d: sys.stdout.write(chr(v & 0xFF))
                 if o == (uart_base & 0xFFF) else None, None)
     for s in elf.iter_segments():
@@ -139,13 +152,21 @@ def unicorn_trace(image, uart_base, max_insns, trace_path, boot="bare", machine_
     out = open(trace_path, "w") if trace_path else None
     n = [0]
 
+    prev = [None]
+
     def hook(uc, addr, size, _):
-        if out:
-            vals = [uc.reg_read(r) & 0xFFFFFFFF for r in regs]
-            out.write(fmt(addr, vals) + "\n")
-        n[0] += 1
-        if n[0] >= max_insns:
-            uc.emu_stop()
+        # Unicorn's code hook runs *before* the instruction at addr, so the
+        # registers here are the state after the previous one retired: emit
+        # the previous instruction's line (the pinned after-retire format).
+        if prev[0] is not None:
+            if out:
+                vals = [uc.reg_read(r) & 0xFFFFFFFF for r in regs]
+                out.write(fmt(prev[0], vals) + "\n")
+            n[0] += 1
+            if n[0] >= max_insns:
+                uc.emu_stop()
+                return
+        prev[0] = addr
     uc.hook_add(UC_HOOK_CODE, hook)
     try:
         uc.emu_start(elf["e_entry"], 0xFFFFFFFF, count=max_insns)
@@ -175,7 +196,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     uart = a.uart if a.uart is not None else BOARD_UART.get(a.machine, 0x101F1000)
     if a.oracle == "unicorn":
-        unicorn_trace(a.image, uart, a.max_insns, a.trace_file, a.boot, a.machine_id, a.dtb)
+        unicorn_trace(a.image, uart, a.max_insns, a.trace_file, a.boot, a.machine_id, a.dtb, a.machine)
         return 0
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-a32-")
     os.makedirs(wd, exist_ok=True)

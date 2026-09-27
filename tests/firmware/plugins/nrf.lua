@@ -21,7 +21,14 @@ local function newdev(kind, args)
   return self
 end
 local function R(self, off) return self.regs[off // 4] or 0 end
-local function setR(self, off, v) self.regs[off // 4] = v & 0xffffffff end
+local SHADOW = { timer = true }        -- models whose EVENTS/CC are shadowed
+local function shadowed(self, off)
+  return SHADOW[self.kind] and ((off >= 0x140 and off < 0x150) or (off >= 0x540 and off < 0x550))
+end
+local function setR(self, off, v, dev)
+  self.regs[off // 4] = v & 0xffffffff
+  if dev and shadowed(self, off) then dev:shadow(off, v & 0xffffffff) end
+end
 
 local function irq(self, dev)
   local pend = false
@@ -30,8 +37,8 @@ local function irq(self, dev)
   end
   dev:irq(0, pend)
 end
-local function fire(self, ev)
-  setR(self, ev, 1)
+local function fire(self, ev, dev)
+  setR(self, ev, 1, dev)
   -- TWI SHORTS BB_STOP (bit 1): a byte-boundary event also stops the bus.
   if self.kind == "twi" and (R(self, 0x200) & 2) ~= 0 and (ev == 0x108 or ev == 0x11c) then
     setR(self, 0x104, 1)
@@ -90,12 +97,12 @@ local function rtc_update(self, dev)
   local now = rtc_counter(self, dev); local last = self.last
   if now == last then return end
   local evten = R(self,0x340) | self.inten
-  if (evten & 1) ~= 0 then fire(self, 0x100) end
-  if now < last and (evten & 2) ~= 0 then fire(self, 0x104) end
+  if (evten & 1) ~= 0 then fire(self, 0x100, dev) end
+  if now < last and (evten & 2) ~= 0 then fire(self, 0x104, dev) end
   for i = 0, 3 do
     local cc = R(self,0x540+4*i) & 0xffffff
     local crossed = (last < now) and (cc > last and cc <= now) or (last >= now and (cc > last or cc <= now))
-    if crossed and (evten >> (16+i) & 1) ~= 0 then fire(self, 0x140+4*i) end
+    if crossed and (evten >> (16+i) & 1) ~= 0 then fire(self, 0x140+4*i, dev) end
   end
   self.last = now; setR(self, 0x504, now)
   irq(self, dev)
@@ -124,7 +131,7 @@ local function timer_update(self, dev)
     local t = base + cc
     while t <= ticks do
       if t > prev then
-        fire(self, 0x140+4*i)
+        fire(self, 0x140+4*i, dev)
         local sh = R(self, 0x200)
         if (sh >> i & 1) ~= 0 then timer_restart_at(self, dev, 0); ticks = 0
         elseif (sh >> (8+i) & 1) ~= 0 then self.last = cc; self.running = false end
@@ -152,29 +159,29 @@ end
 local function task(self, dev, off)
   local k = self.kind
   if k == "clock" then
-    if off == 0x000 then fire(self,0x100); setR(self,0x408,1); setR(self,0x40c,0x10001) end
+    if off == 0x000 then fire(self, 0x100, dev); setR(self,0x408,1); setR(self,0x40c,0x10001) end
     if off == 0x004 then setR(self,0x408,0); setR(self,0x40c,0) end
-    if off == 0x008 then fire(self,0x104); setR(self,0x414,1); setR(self,0x418,0x10000|(R(self,0x518)&3)) end
+    if off == 0x008 then fire(self, 0x104, dev); setR(self,0x414,1); setR(self,0x418,0x10000|(R(self,0x518)&3)) end
     if off == 0x00c then setR(self,0x414,0); setR(self,0x418,0) end
-    if off == 0x010 then fire(self,0x10c) end
-    if off == 0x014 then fire(self,0x110) end
+    if off == 0x010 then fire(self, 0x10c, dev) end
+    if off == 0x014 then fire(self, 0x110, dev) end
   elseif k == "uart" then
     if R(self,0x500) == 8 and off == 0x008 then       -- UARTE STARTTX (EasyDMA)
       local ptr, cnt = R(self,0x544), R(self,0x548) & 0xffff
-      fire(self, 0x150)
+      fire(self, 0x150, dev)
       local done = 0
       while done < cnt do
         local chunk = math.min(cnt - done, 256)
         local s = dev:mem_read(ptr + done, chunk)
-        if not s then fire(self, 0x124); break end
+        if not s then fire(self, 0x124, dev); break end
         dev:console_write(s); done = done + chunk
       end
-      setR(self, 0x54c, done); fire(self, 0x120)
+      setR(self, 0x54c, done); fire(self, 0x120, dev)
     elseif off == 0x000 then self.rx_started = true; self.rx_taken = true; self.rx_next = clk(dev) + self.rx_gap
-    elseif off == 0x004 then self.rx_started = false; fire(self, 0x144)
-    elseif off == 0x00c then fire(self, 0x158) end
+    elseif off == 0x004 then self.rx_started = false; fire(self, 0x144, dev)
+    elseif off == 0x00c then fire(self, 0x158, dev) end
   elseif k == "rng" then
-    if off == 0x000 then self.running = true; fire(self, 0x100) end
+    if off == 0x000 then self.running = true; fire(self, 0x100, dev) end
     if off == 0x004 then self.running = false end
   elseif k == "rtc" then
     if off == 0x000 and not self.running then
@@ -186,12 +193,12 @@ local function task(self, dev, off)
     if off == 0x000 and not self.running then timer_restart_at(self,dev,self.last); self.running=true; self.prev=(clk(dev)-self.base_ic)//(self.ipt<<(R(self,0x510)&0xf))
     elseif off == 0x004 or off == 0x010 then self.last=timer_counter(self,dev); self.running=false
     elseif off == 0x00c then if self.running then timer_restart_at(self,dev,0); self.prev=0 else self.last=0 end
-    elseif off >= 0x040 and off < 0x050 then setR(self, 0x540+(off-0x040), timer_counter(self,dev)) end
+    elseif off >= 0x040 and off < 0x050 then setR(self, 0x540+(off-0x040), timer_counter(self,dev), dev) end
   elseif k == "twi" then
-    if off == 0x000 then fire(self,0x108) end
-    if off == 0x014 then fire(self,0x104) end
+    if off == 0x000 then fire(self, 0x108, dev) end
+    if off == 0x014 then fire(self, 0x104, dev) end
   elseif k == "instant" then
-    fire(self, 0x100 + off)
+    fire(self, 0x100 + off, dev)
   end
 end
 
@@ -207,14 +214,14 @@ function common.read(self, dev, offset, size)
   if self.kind == "rtc" then rtc_update(self,dev) end
   if self.kind == "timer" then timer_update(self,dev) end
   if self.kind == "uart" then uart_rx_refill(self,dev) end
-  if self.kind == "rng" and w == 0x100 and self.running then fire(self,0x100) end
+  if self.kind == "rng" and w == 0x100 and self.running then fire(self, 0x100, dev) end
   local v = R(self, w)
   if w == 0x304 or w == 0x308 then v = self.inten end
   if self.kind == "rng" and w == 0x508 then
     self.rng = self.rng ~ (self.rng << 13) & 0xffffffff
     self.rng = self.rng ~ (self.rng >> 17)
     self.rng = self.rng ~ (self.rng << 5) & 0xffffffff
-    v = self.rng & 0xff; fire(self, 0x100)
+    v = self.rng & 0xff; fire(self, 0x100, dev)
   end
   if self.kind == "rtc" and w == 0x504 then v = rtc_counter(self, dev) end
   if self.kind == "timer" and w == 0x504 then v = timer_counter(self, dev) end
@@ -223,7 +230,7 @@ function common.read(self, dev, offset, size)
     local addr, reg = R(self, 0x588) & 0x7f, R(self, 0x51c) & 0xff
     v = 0
     for _, e in ipairs(self.twi_tab) do if e[1] == addr and e[2] == reg then v = e[3] end end
-    setR(self, 0x51c, reg + 1); fire(self, 0x108)
+    setR(self, 0x51c, reg + 1); fire(self, 0x108, dev)
   end
   if self.kind == "nvmc" and w == 0x400 then v = 1 end
   if size < 4 then v = (v >> ((offset&3)*8)) & ((1 << (size*8)) - 1) end
@@ -239,11 +246,11 @@ function common.write(self, dev, offset, size, value)
   elseif w == 0x304 then self.inten = self.inten | v
   elseif w == 0x308 then self.inten = self.inten & ~v
   else
-    setR(self, w, v)
+    setR(self, w, v, dev)
     if self.kind == "uart" and w == 0x51c and R(self,0x500) ~= 0 and R(self,0x500) ~= 8 then
-      dev:console_write(string.char(v & 0xff)); fire(self, 0x11c)
+      dev:console_write(string.char(v & 0xff)); fire(self, 0x11c, dev)
     end
-    if self.kind == "twi" and w == 0x51c then fire(self, 0x11c) end   -- TXDSENT
+    if self.kind == "twi" and w == 0x51c then fire(self, 0x11c, dev) end   -- TXDSENT
     if self.kind == "nvmc" and (w == 0x508 or w == 0x514) then dev:mem_fill(v & ~(self.page_size-1), 0xff, self.page_size) end
     if self.kind == "nvmc" and w == 0x50c and (v & 1) ~= 0 then dev:mem_fill(0, 0xff, self.flash_size) end
   end

@@ -3,7 +3,7 @@
 CC := clang
 CFLAGS := --target=aarch64-none-elf -mcpu=cortex-a53 -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -mgeneral-regs-only -Wall -Wextra -Wno-unused-parameter
-TESTS := t_hello t_alu t_ldst t_exc t_sys
+TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build

@@ -1,0 +1,7 @@
+asid: asid1 11111111
+asid: asid2 22222222
+asid: asid1_again 11111111
+asid: after_tlbiasid 22222222
+hivec: svc_imm 00000077
+hivec: hits 00000001
+DONE cfaaeb9e

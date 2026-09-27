@@ -40,24 +40,27 @@ ARCHES = {
         dir="a32", make=["make", "-s", "ARCH=v5te"],
         board="versatilepb", qemu="qemu-system-arm", cpu="arm926",
         elfs="build/v5te/*.elf",
-        trace="pc r0-r12 sp lr cpsr  (pc=r15, sp=r13, lr=r14; cpsr full)"),
+        trace="pc r0-r12 sp lr cpsr  (pc=r15, sp=r13, lr=r14; cpsr full)",
+        oracle="oracle_a32.py", omachine="versatilepb"),
     "v7a": dict(
         dir="v7a", make=["make", "-s"],
         board="virt", qemu="qemu-system-arm", cpu="cortex-a15",
         elfs="build/*.elf",
-        trace="pc r0-r12 sp lr cpsr  (as A32; add MMU/CP15 state later)"),
+        trace="pc r0-r12 sp lr cpsr  (as A32; --trace-sys adds SCTLR/TTBR/DACR)",
+        oracle="oracle_a32.py", omachine="virt"),
     "a64": dict(
         dir="a64", make=["make", "-s"],
-        board="virt", qemu="qemu-system-aarch64", cpu="cortex-a53",
+        board="virt,gic-version=3", qemu="qemu-system-aarch64", cpu="cortex-a53",
         elfs="build/*.elf",
-        trace="pc x0-x30 sp nzcv  (pstate EL/DAIF alongside nzcv)"),
+        trace="pc x0-x30 sp nzcv el daif spsel (%016x)",
+        oracle="oracle_a64.py", omachine=None),
 }
 
 
 def run_qemu(a, elf, timeout=25):
     with tempfile.TemporaryDirectory() as d:
         ser = os.path.join(d, "s")
-        cmd = [a["qemu"], "-M", a["board"], "-cpu", a["cpu"], "-m", "128",
+        cmd = [a["qemu"], "-M", a["board"], "-cpu", a["cpu"], "-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}",
                "-kernel", elf]
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -80,10 +83,51 @@ def run_qemu(a, elf, timeout=25):
         return open(ser, "rb").read().decode("latin-1") if os.path.exists(ser) else ""
 
 
+# Tests Unicorn cannot trace to the end: it has no A-profile exception entry
+# (SVC/abort/IRQ vectors) and no GIC/MMU-fault model. For these the trace is
+# diffed QEMU vs ladybug only; Unicorn is used where it can run to completion.
+UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
+                       "t_exc", "t_sys", "t_gicv3"}
+FIRMWARE = os.path.dirname(HERE)
+
+
+def oracle_trace(a, elf, kind, max_insns, out):
+    cmd = [sys.executable, os.path.join(FIRMWARE, a["oracle"]), "--trace-file", out,
+           "--max-insns", str(max_insns)]
+    if kind == "unicorn":
+        cmd += ["--oracle", "unicorn"]
+    if a.get("omachine"):
+        cmd += ["--machine", a["omachine"]]
+    subprocess.run(cmd + [elf], capture_output=True, timeout=900)
+    return open(out).read().splitlines() if os.path.exists(out) else []
+
+
+def ladybug_trace(ladybug, machine, elf, max_insns, out):
+    with open(out, "w") as f:
+        subprocess.run([ladybug, "emu", "--machine", machine, "--trace", "--max-insns",
+                        str(max_insns), elf], stdout=subprocess.DEVNULL, stderr=f, timeout=900)
+    return [l for l in open(out).read().splitlines() if l.startswith("pc=")]
+
+
+def first_diff(ref, got):
+    import re
+    for i, (x, y) in enumerate(zip(ref, got)):
+        if x != y:
+            A = dict(re.findall(r"(\w+)=([0-9a-f]+)", x))
+            B = dict(re.findall(r"(\w+)=([0-9a-f]+)", y))
+            return i + 1, A.get("pc"), {k: (A[k], B.get(k)) for k in A if A[k] != B.get(k)}
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--arch", default="all", choices=list(ARCHES) + ["all"])
     ap.add_argument("--ladybug")
+    ap.add_argument("--trace", action="store_true",
+                    help="also diff per-instruction traces (A32/v7-A/A64): QEMU vs ladybug "
+                         "when --ladybug is given, else QEMU vs Unicorn as a self-check")
+    ap.add_argument("--machine", help="ladybug machine file for --trace with --ladybug")
+    ap.add_argument("--max-insns", type=int, default=300000)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     names = list(ARCHES) if args.arch == "all" else [args.arch]
@@ -109,7 +153,28 @@ def main(argv=None):
                 ok = "DONE " in got
             total_pass += ok
             last = (got.strip().splitlines() or ["(no output)"])[-1]
-            print(f"   {t:<16} {'ok' if ok else 'FAIL'}   {last}")
+            tnote = ""
+            if args.trace and a.get("oracle"):
+                with tempfile.TemporaryDirectory() as d:
+                    ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
+                    if args.ladybug and args.machine:
+                        other, who = ladybug_trace(args.ladybug, args.machine, elf, len(ref),
+                                                   os.path.join(d, "l")), "ladybug"
+                    elif t in UNICORN_UNSUPPORTED:
+                        other, who = None, "unicorn"
+                    else:
+                        other, who = oracle_trace(a, elf, "unicorn", len(ref), os.path.join(d, "u")), "unicorn"
+                    if other is None:
+                        tnote = f"  trace: {who} n/a (exceptions)"
+                    else:
+                        n = min(len(ref), len(other))
+                        fd = first_diff(ref[:n], other[:n])
+                        tnote = (f"  trace: {n} insns == {who}" if fd is None and n > 0
+                                 else f"  trace: DIFF vs {who} at #{fd[0]} pc={fd[1]} {fd[2]}" if fd
+                                 else f"  trace: {who} produced nothing")
+                        if fd is not None or n == 0:
+                            ok = False
+            print(f"   {t:<16} {'ok' if ok else 'FAIL'}   {last}{tnote}")
             if not ok and args.verbose:
                 print("     got:", repr(got[-160:]))
     print(f"\n{total_pass}/{total} arch tests match expected UART on QEMU")
