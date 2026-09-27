@@ -26,6 +26,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M, false for ARMv6-M. |
 | `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64 (ARMv7-M), 32 (ARMv6-M, also the maximum there). |
 | `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8 (ARMv7-M), 2 (ARMv6-M). |
+| `fpu` | The FPU, overriding the core's: `"none"`, `"fpv4-sp"` (Cortex-M4's default), `"fpv5-sp"`, `"fpv5-dp"` (Cortex-M7's default). Naming one also adds `s0..s31 fpscr` to `--trace` lines. |
 | `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
 
 ## CPU models
@@ -36,8 +37,8 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `cortex-m0+` (`cortex-m0plus`) | ARMv6-M | 0x410CC601 | VTOR |
 | `cortex-m1` | ARMv6-M | 0x411CC210 | no VTOR |
 | `cortex-m3` (default) | ARMv7-M | 0x410FC231 | |
-| `cortex-m4` | ARMv7-M | 0x410FC241 | DSP/FPU not yet |
-| `cortex-m7` | ARMv7-M | 0x411FC272 | DSP/FPU not yet |
+| `cortex-m4` | ARMv7E-M (DSP) | 0x410FC241 | FPv4-SP |
+| `cortex-m7` | ARMv7E-M (DSP) | 0x411FC272 | FPv5-D16 (double precision) |
 
 `"arch": "armv6m"` with no `cpu` means a Cortex-M0; an `armv6m` machine with a
 v7-M `cpu` (or the reverse) is refused. On ARMv6-M ladybug decodes only the

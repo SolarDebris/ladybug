@@ -450,6 +450,13 @@ line of its own.
 A run ends with one `stop: <reason>` line on stderr. Also `ladybug disas --arch
 armv7m`.
 
+(Since M12 the format is pinned per architecture in
+[`docs/trace-format.md`](docs/trace-format.md): the M profile's line gains
+`s0..s31 fpscr` when the machine file names an FPU; A32 is `pc r0-r12 sp lr
+cpsr` with an optional `--trace-sys` for the MMU registers; A64 is `pc x0-x30
+sp nzcv el daif spsel` in `%016x`; the A-profile boot state is the machine
+file's `"boot": "bare" | "linux"`.)
+
 **Acceptance**
 
 - `examples/cortex-m/hello`, built with clang and ld.lld, prints `hello`
@@ -632,6 +639,28 @@ generalises per architecture and is documented as it does.
 2. **v7E-M completion.** DSP extension, then the FPv4-SP/FPv5 VFP. Design the
    VFP decoder, lifter and softfloat so the A-profile VFP/NEON work reuses them
    (a shared `src/arch/arm/common` or similar).
+   **Done.** `common/dsp.zig` (the DSP arithmetic), `common/softfloat.zig`
+   (binary16/32/64 with ARM's rounding, flags, FZ, DN and NaN rules, written
+   from the pseudocode, pure functions) and `common/vfp.zig` (VFP decoding
+   and execution over a word register file, D16 or D32) are shared. The M
+   profile adds S0-S31/FPSCR, CPACR (NOCP), FPCCR/FPCAR/FPDSCR/MVFR, CONTROL.
+   FPCA and lazy stacking of the extended frame. Verified: the tester's
+   t_dsp and t_vfp are identical to QEMU netduinoplus2; thumb_fuzz_diff
+   against unicorn Cortex-M4 (DSP: 8000 instructions; FP: 6000, operands
+   and FPSCR modes random) and Cortex-M7 (FPv5: 4600) with no difference;
+   the lazy-stacking and double-precision examples trace identically to
+   QEMU (netduinoplus2, mps2-an500); 300k random operand pairs match the
+   host FPU bit for bit in round-to-nearest.
+
+   *Before M12.4 (A32)*, from the proofreader's architecture review:
+   - Move the lifter's `addc`, shifter, `condTemp` and `setNZ` out of the
+     private `L` struct into a shared helpers module the A32 lifter uses.
+   - `engine.fault()` re-translates the faulting VA with `unpriv = false`,
+     so an LDRT/STRT permission fault would be misreported as a bus error,
+     and it walks the tables twice: carry the failing access's own
+     translation result or error instead.
+   - An access that crosses a page boundary is translated once: split it at
+     the boundary and translate each part.
 3. **ARMv8-M** baseline (M23) and mainline (M33/M55 minus MVE). New encodings
    (MOVW/MOVT/CBZ/SDIV on baseline, LDA/STL acquire-release, TT), MSPLIM/PSPLIM
    stack limits, and the Security Extension (TrustZone-M): secure/non-secure

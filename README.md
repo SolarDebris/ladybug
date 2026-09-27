@@ -88,8 +88,9 @@ zig build test --summary all          # look for "skip" in the output
 
 ## The emulator: embedded firmware
 
-For firmware KVM cannot run -- ARM Cortex-M today (ARMv7-M: M3/M4/M7, and
-ARMv6-M: M0/M0+/M1), the other ARM profiles next, then MIPS and RISC-V --
+For firmware KVM cannot run -- ARM Cortex-M today (ARMv6-M: M0/M0+/M1;
+ARMv7-M: M3; ARMv7E-M with the DSP extension and FPv4-SP/FPv5 floating
+point: M4/M7), the other ARM profiles next, then MIPS and RISC-V --
 ladybug lifts each block to its IR and interprets it, against a machine you
 describe in JSON with peripherals loaded from plugins at run time:
 
@@ -149,7 +150,9 @@ existing C code, a plugin can instead be a shared object speaking the C ABI
 in `include/ladybug_plugin.h` (`plugins/uart.c` is the same UART natively).
 
 `ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2;
-`--arch armv6m` shows what a Cortex-M0 would decode (the rest as undefined).
+`--arch armv7em` adds the DSP and FP instructions, `--arch armv6m` shows what
+a Cortex-M0 would decode (the rest as undefined). The `--trace` line format
+for every architecture is in [`docs/trace-format.md`](docs/trace-format.md).
 
 ## Fuzzing firmware
 
