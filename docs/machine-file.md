@@ -71,10 +71,20 @@ so a register you only need to stub needs no plugin:
 - `set` — reads cycle through `args.values` (round-robin); writes ignored.
 - `passthrough` — reads return what was written (byte-granular); like RAM but
   as MMIO, so `--mmio-stats` and access hooks see it.
+- `regfile` — passthrough seeded with reset register values and optional
+  read-only registers. `args.reset` maps a word register's offset to its reset
+  value (`{ "0x0": "0x400" }`); `args.readonly` lists offsets whose writes are
+  dropped (`["0x0"]`). Firmware that polls a status/ID word before writing it
+  reads the right default, and writes to a read-only word are ignored -- what a
+  real peripheral does, without a plugin.
 
 ```json
 { "name": "status", "plugin": "builtin", "model": "constant",
   "base": "0x40000000", "size": "0x100", "args": { "value": "0xffffffff" } }
+
+{ "name": "rcc", "plugin": "builtin", "model": "regfile",
+  "base": "0x40021000", "size": "0x400",
+  "args": { "reset": { "0x0": "0x83", "0x4": "0x0f" }, "readonly": ["0x0"] } }
 ```
 
 ## Fuzzing the unmapped space

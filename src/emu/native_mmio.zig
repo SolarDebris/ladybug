@@ -8,9 +8,15 @@
 //!   "model": "constant", "args": { "value": "0xffff" }   every read = value
 //!   "model": "set",      "args": { "values": ["0","1"] }  reads cycle the set
 //!   "model": "passthrough"                                reads what was written
+//!   "model": "regfile",  "args": { "reset": { "0x0": "0x400" },
+//!                                  "readonly": ["0x0"] }  a register bank
 //!
 //! Passthrough behaves like RAM but as MMIO, so `--mmio-stats` and access
-//! hooks still see every access.
+//! hooks still see every access. A regfile is passthrough seeded with reset
+//! register values (`reset`, word registers by offset) and with some offsets
+//! made read-only (`readonly`), so firmware that polls a status register before
+//! ever writing it reads the right default, and writes to an ID/status word are
+//! ignored -- what a real peripheral does, without a plugin.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,6 +39,12 @@ pub const NativeMmio = struct {
         /// Byte-granular, so a word write then a byte read of a sub-address
         /// reads what was written.
         passthrough: std.AutoHashMapUnmanaged(u64, u8),
+        /// Passthrough seeded with reset values and with some byte offsets made
+        /// read-only (writes to them are dropped).
+        regfile: struct {
+            bytes: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+            readonly: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        },
     },
 
     pub fn create(gpa: Allocator, model: []const u8, args_json: []const u8) Error!*NativeMmio {
@@ -64,6 +76,38 @@ pub const NativeMmio = struct {
             self.mode = .{ .set = .{ .values = values } };
         } else if (std.mem.eql(u8, model, "passthrough")) {
             self.mode = .{ .passthrough = .empty };
+        } else if (std.mem.eql(u8, model, "regfile")) {
+            self.mode = .{ .regfile = .{} };
+            errdefer {
+                self.mode.regfile.bytes.deinit(gpa);
+                self.mode.regfile.readonly.deinit(gpa);
+            }
+            if (obj) |o| {
+                // "reset": { "<offset>": <word value>, ... } seeds each word
+                // register's four bytes, little-endian.
+                if (o.get("reset")) |rv| switch (rv) {
+                    .object => |ro| {
+                        var it = ro.iterator();
+                        while (it.next()) |kv| {
+                            const off = std.fmt.parseInt(u64, kv.key_ptr.*, 0) catch return Error.BadArgs;
+                            const val = numberOf(kv.value_ptr.*) orelse return Error.BadArgs;
+                            for (0..4) |i| {
+                                try self.mode.regfile.bytes.put(gpa, off + i, @truncate(val >> @intCast(i * 8)));
+                            }
+                        }
+                    },
+                    else => return Error.BadArgs,
+                };
+                // "readonly": [ "<offset>", ... ] makes each word register's
+                // four bytes reject writes.
+                if (o.get("readonly")) |rov| switch (rov) {
+                    .array => |arr| for (arr.items) |v| {
+                        const off = numberOf(v) orelse return Error.BadArgs;
+                        for (0..4) |i| try self.mode.regfile.readonly.put(gpa, off + i, {});
+                    },
+                    else => return Error.BadArgs,
+                };
+            }
         } else return Error.UnknownModel;
 
         return self;
@@ -73,6 +117,10 @@ pub const NativeMmio = struct {
         switch (self.mode) {
             .set => |s| self.gpa.free(s.values),
             .passthrough => |*m| m.deinit(self.gpa),
+            .regfile => |*r| {
+                r.bytes.deinit(self.gpa);
+                r.readonly.deinit(self.gpa);
+            },
             .constant => {},
         }
         self.gpa.destroy(self);
@@ -99,6 +147,14 @@ pub const NativeMmio = struct {
                 }
                 return v;
             },
+            .regfile => |*r| {
+                var v: u64 = 0;
+                for (0..size) |i| {
+                    const b: u64 = r.bytes.get(offset + i) orelse 0;
+                    v |= b << @intCast(i * 8);
+                }
+                return v;
+            },
         }
     }
 
@@ -108,6 +164,12 @@ pub const NativeMmio = struct {
             .passthrough => |*m| {
                 for (0..size) |i| {
                     m.put(self.gpa, offset + i, @truncate(value >> @intCast(i * 8))) catch {};
+                }
+            },
+            .regfile => |*r| {
+                for (0..size) |i| {
+                    if (r.readonly.contains(offset + i)) continue;
+                    r.bytes.put(self.gpa, offset + i, @truncate(value >> @intCast(i * 8))) catch {};
                 }
             },
             else => {}, // constant and set ignore writes
@@ -123,17 +185,20 @@ pub const NativeMmio = struct {
                 std.mem.writeInt(u64, buf[0..8], s.next, .little);
                 return buf;
             },
-            .passthrough => |*m| {
-                const buf = try gpa.alloc(u8, m.count() * 9);
-                var i: usize = 0;
-                var it = m.iterator();
-                while (it.next()) |kv| : (i += 9) {
-                    std.mem.writeInt(u64, buf[i..][0..8], kv.key_ptr.*, .little);
-                    buf[i + 8] = kv.value_ptr.*;
-                }
-                return buf;
-            },
+            .passthrough => |*m| return saveBytes(gpa, m),
+            .regfile => |*r| return saveBytes(gpa, &r.bytes),
         }
+    }
+
+    fn saveBytes(gpa: Allocator, m: *std.AutoHashMapUnmanaged(u64, u8)) Allocator.Error![]u8 {
+        const buf = try gpa.alloc(u8, m.count() * 9);
+        var i: usize = 0;
+        var it = m.iterator();
+        while (it.next()) |kv| : (i += 9) {
+            std.mem.writeInt(u64, buf[i..][0..8], kv.key_ptr.*, .little);
+            buf[i + 8] = kv.value_ptr.*;
+        }
+        return buf;
     }
 
     pub fn restore(self: *NativeMmio, bytes: []const u8) void {
@@ -142,14 +207,17 @@ pub const NativeMmio = struct {
             .set => |*s| if (bytes.len >= 8) {
                 s.next = std.mem.readInt(u64, bytes[0..8], .little) % s.values.len;
             },
-            .passthrough => |*m| {
-                m.clearRetainingCapacity();
-                var i: usize = 0;
-                while (i + 9 <= bytes.len) : (i += 9) {
-                    const off = std.mem.readInt(u64, bytes[i..][0..8], .little);
-                    m.put(self.gpa, off, bytes[i + 8]) catch {};
-                }
-            },
+            .passthrough => |*m| self.restoreBytes(m, bytes),
+            .regfile => |*r| self.restoreBytes(&r.bytes, bytes),
+        }
+    }
+
+    fn restoreBytes(self: *NativeMmio, m: *std.AutoHashMapUnmanaged(u64, u8), bytes: []const u8) void {
+        m.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i + 9 <= bytes.len) : (i += 9) {
+            const off = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            m.put(self.gpa, off, bytes[i + 8]) catch {};
         }
     }
 };
@@ -193,6 +261,39 @@ test "constant, set and passthrough models behave" {
 
     try testing.expectError(Error.UnknownModel, NativeMmio.create(testing.allocator, "bogus", "{}"));
     try testing.expectError(Error.BadArgs, NativeMmio.create(testing.allocator, "constant", "{}"));
+}
+
+test "regfile seeds reset values and honours read-only registers" {
+    var r = try NativeMmio.create(testing.allocator, "regfile",
+        \\{ "reset": { "0x0": "0x400", "0x8": "0xdeadbeef" }, "readonly": ["0x0"] }
+    );
+    defer r.destroy();
+    const d = r.device();
+    // Reset values are readable before any write.
+    try testing.expectEqual(0x400, d.read(d.ctx, 0, 4));
+    try testing.expectEqual(0xdeadbeef, d.read(d.ctx, 8, 4));
+    // An unseeded register reads zero.
+    try testing.expectEqual(0, d.read(d.ctx, 4, 4));
+    // The read-only register ignores writes; a normal one takes them.
+    d.write(d.ctx, 0, 4, 0x12345678);
+    try testing.expectEqual(0x400, d.read(d.ctx, 0, 4));
+    d.write(d.ctx, 4, 4, 0x12345678);
+    try testing.expectEqual(0x12345678, d.read(d.ctx, 4, 4));
+    // Byte-granular, like passthrough.
+    try testing.expectEqual(0x56, d.read(d.ctx, 5, 1));
+
+    // Mutable bytes round-trip through save/restore; read-only + reset are
+    // config, not saved, so they persist by construction.
+    const blob = try r.save(testing.allocator);
+    defer testing.allocator.free(blob);
+    d.write(d.ctx, 4, 4, 0);
+    r.restore(blob);
+    try testing.expectEqual(0x12345678, d.read(d.ctx, 4, 4));
+
+    // Bad args are rejected, not panics.
+    try testing.expectError(Error.BadArgs, NativeMmio.create(testing.allocator, "regfile",
+        \\{ "reset": [1, 2] }
+    ));
 }
 
 test "native model state round-trips through save/restore" {
