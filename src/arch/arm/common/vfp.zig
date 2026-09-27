@@ -13,7 +13,7 @@
 //! arithmetic, conversions and compares go through `exec`.
 
 const std = @import("std");
-const sf = @import("softfloat.zig");
+const sf = @import("../../../ir/softfloat.zig");
 const F32 = sf.F32;
 const F64 = sf.F64;
 const F16 = sf.F16;

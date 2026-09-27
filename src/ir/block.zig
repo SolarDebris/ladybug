@@ -186,6 +186,17 @@ pub const Block = struct {
             .guest_st => if (!T.is(self, inst.args[1], ty)) return error.TypeMismatch,
             // Helper arguments are the helper's business.
             .call => if (!T.is(self, inst.dst, ty)) return error.TypeMismatch,
+            .guest_ld_excl => if (!T.is(self, inst.dst, ty)) return error.TypeMismatch,
+            .guest_st_cond => if (!T.is(self, inst.dst, ty) or !T.is(self, inst.args[1], ty)) return error.TypeMismatch,
+            .cmpxchg => if (!T.is(self, inst.dst, ty) or !T.is(self, inst.args[1], ty) or !T.is(self, inst.args[2], ty)) return error.TypeMismatch,
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => {
+                // Value operands in the source format's type, the control
+                // word and the flags i32; the result as the op's type.
+                const n = op.shapeOf(inst.op).args;
+                const vt = inst.fp.fmt.ty();
+                for (inst.args[0 .. n - 1]) |a| if (!T.is(self, a, vt)) return error.TypeMismatch;
+                if (!T.is(self, inst.args[n - 1], .i32) or !T.is(self, inst.dst2, .i32) or !T.is(self, inst.dst, ty)) return error.TypeMismatch;
+            },
             else => {
                 if (!T.is(self, inst.dst, ty) or !T.is(self, inst.dst2, ty)) return error.TypeMismatch;
                 for (inst.args) |a| if (!T.is(self, a, ty)) return error.TypeMismatch;

@@ -21,7 +21,7 @@ const lift = @import("../common/lift.zig");
 const decode = @import("../common/decode.zig");
 const dsp = @import("../common/dsp.zig");
 const vfp = @import("../common/vfp.zig");
-const sf = @import("../common/softfloat.zig");
+const sf = @import("../../../ir/softfloat.zig");
 
 /// The architectural state the IR sees. Each field is a 32-bit IR global at
 /// its offset. The flags are one field each holding 0 or 1, rather than

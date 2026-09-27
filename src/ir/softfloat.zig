@@ -1,6 +1,7 @@
 //! IEEE 754 binary16/32/64 arithmetic with ARM's semantics, in software.
 //!
-//! Shared by every ARM profile's floating point: the M-profile FPv4-SP/FPv5
+//! The IR's floating-point operations run on it (ARM semantics are the
+//! IR's FP semantics); shared by every ARM profile: the M-profile FPv4-SP/FPv5
 //! VFP now, the A-profile VFP/NEON (and AArch64) later. Written from the
 //! ARM ARM pseudocode (DDI 0487, "Floating-point" shared/functions: FPRound,
 //! FPProcessNaNs(3), FPAdd, FPMul, FPMulAdd, FPDiv, FPSqrt, FPCompare,

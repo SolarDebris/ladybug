@@ -727,6 +727,68 @@ generalises per architecture and is documented as it does.
    GICv3, generic timer, PSCI via HVC/SMC, AdvSIMD/FP. Acceptance: boot an
    AArch64 Linux on `virt` to a shell vs QEMU.
 
+### M12.IR — IR 2 (between M12.4 part 2 and the rest of M12.4)
+
+The user's decision, taking priority over the rest of M12.4 (A32 parts 1
+and 2 -- ARMv4T/v5TE on versatilepb, identical to QEMU, fuzzed against
+unicorn -- are committed; v7-A resumes after this, lifting onto the new
+ops).
+
+*Why.* Three things the IR as it stands cannot carry into the A profile and
+AArch64:
+
+- **Semantics hidden in helpers.** DSP, SSAT/USAT, RBIT, every VFP
+  operation and the exclusive monitor are `call`s. Taint, MMIO model
+  inference, the printer and any optimiser see an opaque call where the
+  instruction computes something well defined; taint in particular
+  over-approximates through them. NEON and AdvSIMD would multiply this.
+- **No vector or wide values, no block linking.** NEON/AdvSIMD (and MVE)
+  need 128-bit values and lane operations; AArch64 needs 128-bit loads and
+  stores; and a Linux boot needs the engine to chain blocks instead of
+  returning to the dispatcher after every one.
+- **Speed.** 15.3 MIPS on a tight Thumb loop (ReleaseFast); booting Linux
+  needs several times that. The interpreter reloads every global byte by
+  byte from the CPU state, recomputes flags nobody reads, and dispatches
+  through the block cache between blocks.
+
+*Plan*, each step committed with byte-identical traces over the whole
+regression set (the tester's corpus and arch suites, the system tests, the
+proofreader's repros), the fuzz determinism tests, taint through every new
+op (v128 too), and thumb_fuzz_diff clean on every profile:
+
+- **A. First-class ops for the hidden semantics.** Saturating add/sub
+  (signed and unsigned) and `sat` to N bits, each with a "saturated"
+  second result the lifter ORs into Q; `rbit`; floating point over
+  bit-typed values -- fadd, fsub, fmul, fdiv, fsqrt, fma, fcmp (NZCV),
+  fcvt (f16/f32/f64, integers, fixed point), fmin/fmax/fminnm/fmaxnm,
+  frint -- each with an explicit FP-control operand (rounding mode, FZ,
+  DN, AHP, in FPSCR's bit positions) and the cumulative exception flags as
+  a second result, executed on the existing softfloat; exclusives
+  (`guest_ld_excl`, `guest_st_cond`), `cmpxchg` and `mb` (full, acquire,
+  release), with the monitor in the environment and its clearing left to
+  the architecture. The ARM lifter moves off the dsp, ssat/usat, rbit,
+  vfp and exclusive-monitor helpers; helpers remain only for system-level
+  work (exception entry and return, MRS/MSR, CPS, CP15, SG/BXNS, TT, WFI,
+  SVC, BKPT).
+- **B. What the A profile and AArch64 need.** A `v128` type with a small
+  lane-op set (8/16/32/64-bit elements: add, sub, mul, logic, shifts,
+  compare to mask, dup, lane extract/insert, zip/unzip/permute, widen and
+  narrow, saturating forms, FP lanes on the same softfloat), designed so
+  NEON, AdvSIMD and MVE lift onto it (rare operations may stay helpers;
+  the line is documented); 64- and 128-bit guest loads and stores; v128 to
+  and from i64 halves; `goto_tb` and `lookup_and_goto_ptr` for chaining.
+- **C. Speed**, measured after each step on the spin loop, the tester's
+  t_alu (lm3s6965evb) and MicroPython on the nRF (Lua and C machines):
+  (1) a block optimiser -- constant folding, copy propagation, dead code
+  and above all dead-flag elimination -- that never removes a guest access
+  or a side-effecting helper and keeps globals exact wherever a stop can
+  happen, with `ladybug emu -d op,op_opt` dumps; (2) globals cached in
+  scratch within a block, written back before exits, stop points and
+  helpers that touch them; (3) block chaining through goto_tb and
+  lookup_and_goto_ptr, invalidated on code writes, flushes and mode
+  changes; (4) a compact pre-decoded execution form if dispatch still
+  dominates.
+
 ### M13 — MIPS and RISC-V
 
 MIPS32 (big- and little-endian), then RISC-V32. Only after every ARM profile

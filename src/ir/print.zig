@@ -91,6 +91,10 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
             try writeMemMnemonic(w, "guest_st", inst.mem, false);
             try writeEndian(w, inst.mem);
         },
+        .guest_ld_excl, .guest_st_cond, .cmpxchg => {
+            try writeMemMnemonic(w, inst.op.name(), inst.mem, inst.op != .guest_st_cond);
+            try writeEndian(w, inst.mem);
+        },
         else => try w.writeAll(inst.op.name()),
     }
     if (inst.op.isTyped()) try w.writeAll(inst.ty.suffix());
@@ -143,6 +147,17 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
     if (shape.label) {
         try sep(w, &first);
         try w.print("$L{d}", .{inst.label.index()});
+    }
+    if (shape.fp) {
+        // `fadd_i32 t0,t1,t2,t3,ctl` then the format, e.g. `f32`, or
+        // `f64>s32 rz frac=8` for a conversion.
+        const a = inst.fp;
+        try w.print(" {t}", .{a.fmt});
+        if (inst.op == .fcvt) try w.print(">{t}", .{a.to});
+        if (a.round != .control) try w.print(" r{t}", .{a.round});
+        if (a.frac != 0) try w.print(" frac={d}", .{a.frac});
+        if (a.exact) try w.writeAll(" exact");
+        if (a.signal) try w.writeAll(" signal");
     }
 }
 

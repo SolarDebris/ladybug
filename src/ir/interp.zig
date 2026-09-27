@@ -16,6 +16,7 @@ const std = @import("std");
 const op = @import("op.zig");
 const block_mod = @import("block.zig");
 const taint_mod = @import("taint.zig");
+const sf = @import("softfloat.zig");
 
 const Block = block_mod.Block;
 const Inst = op.Inst;
@@ -113,10 +114,25 @@ pub const Env = struct {
     /// -- so the block ends before its next instruction (`interrupted`).
     /// Cleared when acted on. Null: never.
     exit_request: ?*bool = null,
+    /// The local exclusive monitor `guest_ld_excl`/`guest_st_cond` use. The
+    /// architecture owns it (and clears it on its own events). Null: every
+    /// conditional store fails.
+    monitor: ?*Monitor = null,
     /// Optional taint tracker for crash triage. Null on the fuzzing hot path
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.
     taint: ?*taint_mod.Tracker = null,
+};
+
+/// The local exclusive monitor: the address an exclusive load tagged, while
+/// it is armed.
+pub const Monitor = struct {
+    valid: bool = false,
+    addr: u64 = 0,
+
+    pub fn clear(self: *Monitor) void {
+        self.valid = false;
+    }
 };
 
 /// Where in the guest a stop happened: the `insn_start` of the instruction
@@ -227,6 +243,78 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 try set(block, env, scratch, inst.dst, v, inst.ty);
                 if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
             },
+            .guest_ld_excl => {
+                const addr = try get(block, env, scratch, inst.args[0]);
+                const size = inst.mem.size.bytes();
+                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+                const raw = access: {
+                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                    break :access env.memory.load(env.memory.ctx, addr, info);
+                } catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, false);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+                };
+                if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr };
+                const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
+                try set(block, env, scratch, inst.dst, v, inst.ty);
+                if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+            },
+            .guest_st_cond => {
+                const addr = try get(block, env, scratch, inst.args[0]);
+                const v = try get(block, env, scratch, inst.args[1]);
+                const size = inst.mem.size.bytes();
+                const ok = if (env.monitor) |mon| blk: {
+                    const hit = mon.valid and mon.addr == addr;
+                    mon.clear();
+                    break :blk hit;
+                } else false;
+                if (ok) {
+                    const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+                    (access: {
+                        if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                        break :access env.memory.store(env.memory.ctx, addr, info, v);
+                    }) catch |e| {
+                        if (env.taint) |tk| tk.recordFault(block, inst, true);
+                        return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                    };
+                    if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
+                }
+                try set(block, env, scratch, inst.dst, @intFromBool(ok), inst.ty);
+                if (env.taint) |tk| tk.writeRef(block, inst.dst, false);
+            },
+            .excl_clear => if (env.monitor) |mon| mon.clear(),
+            .mb => {},
+            .cmpxchg => {
+                const addr = try get(block, env, scratch, inst.args[0]);
+                const expected = (try get(block, env, scratch, inst.args[1])) & inst.ty.mask();
+                const new = try get(block, env, scratch, inst.args[2]);
+                const size = inst.mem.size.bytes();
+                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+                const old = (access: {
+                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                    break :access env.memory.load(env.memory.ctx, addr, info);
+                }) catch |e| {
+                    if (env.taint) |tk| tk.recordFault(block, inst, false);
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
+                };
+                if (old == expected & sizeMaskBytes(size)) {
+                    env.memory.store(env.memory.ctx, addr, info, new) catch |e| {
+                        if (env.taint) |tk| tk.recordFault(block, inst, true);
+                        return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                    };
+                }
+                try set(block, env, scratch, inst.dst, old, inst.ty);
+                if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+            },
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => {
+                const n = op.shapeOf(inst.op).args;
+                var v: [op.MAX_ARGS]u64 = undefined;
+                for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
+                const r = fpCompute(inst, v[0 .. n - 1], @truncate(v[n - 1]));
+                try set(block, env, scratch, inst.dst, r.value, inst.ty);
+                try set(block, env, scratch, inst.dst2, r.flags, .i32);
+                if (env.taint) |tk| tk.compute(block, inst);
+            },
             .guest_st => {
                 const addr = try get(block, env, scratch, inst.args[0]);
                 const v = try get(block, env, scratch, inst.args[1]);
@@ -253,7 +341,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (env.taint) |tk| tk.compute(block, inst);
             },
 
-            .add2, .sub2, .mulu2, .muls2 => {
+            .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => {
                 const r = try compute2(block, env, scratch, inst);
                 try set(block, env, scratch, inst.dst, r[0], inst.ty);
                 try set(block, env, scratch, inst.dst2, r[1], inst.ty);
@@ -283,6 +371,33 @@ fn compute2(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) E
     const n = op.shapeOf(inst.op).args;
     for (0..n) |i| v[i] = (try get(block, env, scratch, inst.args[i])) & m;
 
+    switch (inst.op) {
+        .addsat_s, .subsat_s => {
+            const a: i128 = op.signExtend(v[0], ty);
+            const b: i128 = op.signExtend(v[1], ty);
+            const exact = if (inst.op == .addsat_s) a + b else a - b;
+            const hi: i128 = (@as(i128, 1) << (bits - 1)) - 1;
+            const lo: i128 = -(@as(i128, 1) << (bits - 1));
+            const r = std.math.clamp(exact, lo, hi);
+            return .{ @as(u64, @truncate(@as(u128, @bitCast(r)))) & m, @intFromBool(r != exact) };
+        },
+        .addsat_u, .subsat_u => {
+            const a: i128 = v[0];
+            const b: i128 = v[1];
+            const exact = if (inst.op == .addsat_u) a + b else a - b;
+            const r = std.math.clamp(exact, 0, @as(i128, m));
+            return .{ @as(u64, @intCast(r)), @intFromBool(r != exact) };
+        },
+        .sat_s, .sat_u => {
+            const a: i128 = op.signExtend(v[0], ty);
+            const w: u7 = @intCast(inst.imm);
+            const hi: i128 = if (inst.op == .sat_s) (@as(i128, 1) << (w - 1)) - 1 else (@as(i128, 1) << w) - 1;
+            const lo: i128 = if (inst.op == .sat_s) -(@as(i128, 1) << (w - 1)) else 0;
+            const r = std.math.clamp(a, lo, hi);
+            return .{ @as(u64, @truncate(@as(u128, @bitCast(r)))) & m, @intFromBool(r != a) };
+        },
+        else => {},
+    }
     const wide: u128 = switch (inst.op) {
         .add2, .sub2 => blk: {
             const a = @as(u128, v[1]) << bits | v[0];
@@ -388,6 +503,7 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
         .bswap64 => @byteSwap(a),
 
         .clz => if (a == 0) bits else @as(u64, @clz(a)) - (64 - @as(u64, bits)),
+        .rbit => @bitReverse(a) >> @intCast(64 - @as(u7, bits)),
         .ctz => if (a == 0) bits else @ctz(a),
         .ctpop => @popCount(a),
 
@@ -406,7 +522,118 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
 
         // Handled by `run` before reaching here.
         .set_label, .br, .brcond, .exit_tb, .insn_start, .ld, .st, .guest_ld, .guest_st, .call => unreachable,
-        .add2, .sub2, .mulu2, .muls2 => unreachable,
+        .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => unreachable,
+        .guest_ld_excl, .guest_st_cond, .excl_clear, .cmpxchg, .mb => unreachable,
+        .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => unreachable,
+    };
+}
+
+fn sizeMaskBytes(size: u8) u64 {
+    return if (size >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(size * 8)) - 1;
+}
+
+const FpResult = struct { value: u64, flags: u64 };
+
+fn sfRound(r: op.FpRound, ctl: u32) sf.RMode {
+    return switch (r) {
+        .control => @enumFromInt((ctl >> 22) & 3),
+        .nearest, .away => .nearest,
+        .plus => .plus,
+        .minus => .minus,
+        .zero => .zero,
+    };
+}
+
+/// The FP ops, on the softfloat. `v` holds the value operands.
+fn fpCompute(inst: *const Inst, v: []const u64, ctl: u32) FpResult {
+    const m = sf.Mode.fromFpscr(ctl);
+    const a = inst.fp;
+    return switch (a.fmt) {
+        .f16 => fpIn(sf.F16, inst, v, m, ctl),
+        .f32 => fpIn(sf.F32, inst, v, m, ctl),
+        .f64 => fpIn(sf.F64, inst, v, m, ctl),
+        // fcvt from an integer.
+        else => fromInteger(inst, v[0], m),
+    };
+}
+
+fn fpIn(comptime F: type, inst: *const Inst, v: []const u64, m: sf.Mode, ctl: u32) FpResult {
+    const x: F.Bits = @truncate(v[0]);
+    const y: F.Bits = if (v.len > 1) @truncate(v[1]) else 0;
+    const r: sf.Result(F.Bits) = switch (inst.op) {
+        .fadd => sf.add(F, x, y, m),
+        .fsub => sf.sub(F, x, y, m),
+        .fmul => sf.mul(F, x, y, m),
+        .fdiv => sf.div(F, x, y, m),
+        .fmin => sf.min(F, x, y, m),
+        .fmax => sf.max(F, x, y, m),
+        .fminnm => sf.minNum(F, x, y, m),
+        .fmaxnm => sf.maxNum(F, x, y, m),
+        .fsqrt => sf.sqrt(F, x, m),
+        .fmuladd => sf.mulAdd(F, x, y, @truncate(v[2]), m),
+        .frint => sf.roundInt(F, x, sfRound(inst.fp.round, ctl), inst.fp.round == .away, inst.fp.exact, m),
+        .fcmp => {
+            const c = sf.compare(F, x, y, inst.fp.signal, m);
+            return .{ .value = c.value, .flags = c.flags };
+        },
+        .fcvt => return convertFrom(F, inst, x, m, ctl),
+        else => unreachable,
+    };
+    return .{ .value = r.value, .flags = r.flags };
+}
+
+fn convertFrom(comptime F: type, inst: *const Inst, x: F.Bits, m: sf.Mode, ctl: u32) FpResult {
+    const to = inst.fp.to;
+    switch (to) {
+        .f16 => {
+            const r = sf.convert(sf.F16, F, x, m);
+            return .{ .value = r.value, .flags = r.flags };
+        },
+        .f32 => {
+            const r = sf.convert(sf.F32, F, x, m);
+            return .{ .value = r.value, .flags = r.flags };
+        },
+        .f64 => {
+            const r = sf.convert(sf.F64, F, x, m);
+            return .{ .value = r.value, .flags = r.flags };
+        },
+        else => {
+            const bits: u8 = switch (to) {
+                .s16, .u16 => 16,
+                .s32, .u32 => 32,
+                else => 64,
+            };
+            const signed = to == .s16 or to == .s32 or to == .s64;
+            const r = sf.toIntRounded(F, x, bits, signed, inst.fp.frac, sfRound(inst.fp.round, ctl), inst.fp.round == .away, m);
+            // A 16-bit result is sign- or zero-extended into its i32.
+            const val = if (bits == 16 and signed) signExtendBits(r.value & 0xffff, 16) else r.value;
+            return .{ .value = val, .flags = r.flags };
+        },
+    }
+}
+
+fn fromInteger(inst: *const Inst, x: u64, m: sf.Mode) FpResult {
+    const k = inst.fp.fmt;
+    const bits: u8 = switch (k) {
+        .s16, .u16 => 16,
+        .s32, .u32 => 32,
+        else => 64,
+    };
+    const signed = k == .s16 or k == .s32 or k == .s64;
+    const src = x & sizeMaskBytes(bits / 8);
+    return switch (inst.fp.to) {
+        .f16 => blk: {
+            const r = sf.fromInt(sf.F16, src, bits, signed, inst.fp.frac, m);
+            break :blk .{ .value = r.value, .flags = r.flags };
+        },
+        .f32 => blk: {
+            const r = sf.fromInt(sf.F32, src, bits, signed, inst.fp.frac, m);
+            break :blk .{ .value = r.value, .flags = r.flags };
+        },
+        else => blk: {
+            const r = sf.fromInt(sf.F64, src, bits, signed, inst.fp.frac, m);
+            break :blk .{ .value = r.value, .flags = r.flags };
+        },
     };
 }
 
@@ -982,4 +1209,87 @@ test "a CPU-state offset that would overflow is an error, not a panic" {
     b.insts.items[0].imm = std.math.maxInt(u64) - 2;
     var e = f.env();
     try testing.expectError(Error.StateOutOfRange, run(&b, &e, &f.scratch));
+}
+
+test "saturating arithmetic gives the clamped value and the saturated flag" {
+    var f = try Fixture.init();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    const big = try b.constant(.i32, 0x7fff_fff0);
+    try b.op2(.addsat_s, .i32, r[0], r[1], &.{ big, try b.constant(.i32, 0x100) });
+    try b.emit(.{ .op = .sat_u, .ty = .i32, .dst = r[2], .dst2 = r[3], .args = .{ try b.constant(.i32, 0xffff_fff0), .none, .none, .none }, .imm = 8 });
+    try b.exitTb(0);
+    var e = f.env();
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(0x7fff_ffff, f.state.r0);
+    try testing.expectEqual(1, f.state.r1);
+    try testing.expectEqual(0, f.state.r2); // -16 clamps to 0
+    try testing.expectEqual(1, f.state.r3);
+
+    var b2 = Block.init(testing.allocator);
+    defer b2.deinit();
+    const q = try globals(&b2);
+    try b2.emit(.{ .op = .sat_s, .ty = .i32, .dst = q[0], .dst2 = q[1], .args = .{ try b2.constant(.i32, 100), .none, .none, .none }, .imm = 8 });
+    try b2.op2(.subsat_u, .i32, q[2], q[3], &.{ try b2.constant(.i32, 5), try b2.constant(.i32, 7) });
+    try b2.exitTb(0);
+    _ = try run(&b2, &e, &f.scratch);
+    try testing.expectEqual(100, f.state.r0); // in range for 8 bits signed
+    try testing.expectEqual(0, f.state.r1);
+    try testing.expectEqual(0, f.state.r2);
+    try testing.expectEqual(1, f.state.r3);
+}
+
+test "rbit reverses within the type's width" {
+    var f = try Fixture.init();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    try b.unop(.rbit, .i32, r[0], try b.constant(.i32, 1));
+    try b.exitTb(0);
+    var e = f.env();
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(0x8000_0000, f.state.r0);
+}
+
+test "FP ops run on the softfloat: result, flags, control word" {
+    var f = try Fixture.init();
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    const one = try b.constant(.i32, 0x3f80_0000); // 1.0f
+    const three = try b.constant(.i32, 0x4040_0000); // 3.0f
+    const ctl = try b.constant(.i32, 0);
+    try b.emit(.{ .op = .fdiv, .ty = .i32, .dst = r[0], .dst2 = r[1], .args = .{ one, three, ctl, .none }, .fp = .{ .fmt = .f32 } });
+    // 2.5 -> s32 toward zero = 2; with round-to-nearest (ties even) = 2.
+    try b.emit(.{ .op = .fcvt, .ty = .i32, .dst = r[2], .dst2 = r[3], .args = .{ try b.constant(.i32, 0x4020_0000), ctl, .none, .none }, .fp = .{ .fmt = .f32, .to = .s32, .round = .away } });
+    try b.exitTb(0);
+    var e = f.env();
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(0x3eaa_aaab, f.state.r0); // 1/3, rounded to nearest
+    try testing.expectEqual(1 << 4, f.state.r1); // inexact
+    try testing.expectEqual(3, f.state.r2); // 2.5 rounds away to 3
+    try testing.expectEqual(1 << 4, f.state.r3);
+}
+
+test "exclusives: a conditional store succeeds only on a live tag, and clears it" {
+    var f = try Fixture.init();
+    var mon = Monitor{};
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    const addr = try b.constant(.i32, 0x1010);
+    try b.emit(.{ .op = .guest_ld_excl, .ty = .i32, .dst = r[0], .args = .{ addr, .none, .none, .none }, .mem = .{ .size = .l } });
+    try b.emit(.{ .op = .guest_st_cond, .ty = .i32, .dst = r[1], .args = .{ addr, try b.constant(.i32, 7), .none, .none }, .mem = .{ .size = .l } });
+    try b.emit(.{ .op = .guest_st_cond, .ty = .i32, .dst = r[2], .args = .{ addr, try b.constant(.i32, 9), .none, .none }, .mem = .{ .size = .l } });
+    try b.emit(.{ .op = .cmpxchg, .ty = .i32, .dst = r[3], .args = .{ addr, try b.constant(.i32, 7), try b.constant(.i32, 11), .none }, .mem = .{ .size = .l } });
+    try b.exitTb(0);
+    var e = f.env();
+    e.monitor = &mon;
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(1, f.state.r1); // first store: tag live
+    try testing.expectEqual(0, f.state.r2); // second: the first cleared it
+    try testing.expectEqual(7, f.state.r3); // cmpxchg saw 7...
+    try testing.expectEqual(11, f.mem.readU32(0x1010)); // ...and swapped
+    try testing.expect(!mon.valid);
 }

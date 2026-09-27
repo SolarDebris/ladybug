@@ -170,6 +170,59 @@ pub const Field = struct {
     len: u8 = 0,
 };
 
+/// A floating-point value's or conversion's format, for the FP ops. The
+/// float formats are bit patterns in an integer temp: f16 and f32 in an
+/// i32, f64 in an i64; the integer ones are s/u 16, 32 (in an i32) and 64.
+pub const FpKind = enum(u4) {
+    f16,
+    f32,
+    f64,
+    s16,
+    u16,
+    s32,
+    u32,
+    s64,
+    u64,
+
+    pub fn isFloat(self: FpKind) bool {
+        return switch (self) {
+            .f16, .f32, .f64 => true,
+            else => false,
+        };
+    }
+
+    /// The temp type that holds a value of this kind.
+    pub fn ty(self: FpKind) Type {
+        return switch (self) {
+            .f64, .s64, .u64 => .i64,
+            else => .i32,
+        };
+    }
+};
+
+/// A rounding choice for `frint`/`fcvt`: the FP control word's mode, or a
+/// fixed one (`away` is to nearest, ties away from zero).
+pub const FpRound = enum(u3) { control, nearest, plus, minus, zero, away };
+
+/// The FP ops' attributes. See `Opcode.fadd` for the operand convention.
+pub const FpAttr = struct {
+    /// The operands' format (the source's, for `fcvt`).
+    fmt: FpKind = .f32,
+    /// `fcvt`: the result's format.
+    to: FpKind = .f32,
+    /// `fcvt` to or from a fixed-point integer: the fraction bits.
+    frac: u8 = 0,
+    /// `frint` and `fcvt` to an integer: the rounding to use.
+    round: FpRound = .control,
+    /// `frint`: raise inexact when the value changes.
+    exact: bool = false,
+    /// `fcmp`: signal invalid on a quiet NaN too (VCMPE, FCMPE).
+    signal: bool = false,
+};
+
+/// A memory barrier's kind (`mb`).
+pub const Barrier = enum(u2) { full, acquire, release };
+
 /// Index of a temporary within a block. `none` marks an unused operand slot.
 pub const TempRef = enum(u32) {
     none = std.math.maxInt(u32),
@@ -293,6 +346,54 @@ pub const Opcode = enum {
     bswap32,
     bswap64,
 
+    /// Reverse the bits of the value.
+    rbit,
+
+    // -- saturation ----------------------------------------------------------
+    /// `dst = sat(a + b)` in the type's signed range, `dst2` = 1 if it
+    /// saturated (else 0). QADD, SQADD.
+    addsat_s,
+    subsat_s,
+    /// Unsigned: clamped to [0, 2^width - 1]. UQADD.
+    addsat_u,
+    subsat_u,
+    /// `dst` = a (signed) saturated to `imm` bits signed (1..width: SSAT) or
+    /// unsigned (0..width-1: USAT), `dst2` = the saturated flag.
+    sat_s,
+    sat_u,
+
+    // -- floating point -----------------------------------------------------
+    // Operands are bit patterns of format `fp.fmt` (see `FpKind`); the last
+    // operand is the FP control word, in FPSCR's layout (RMode 23:22, FZ 24,
+    // DN 25, AHP 26); `dst2` receives the exception flags the operation
+    // raised, in FPSCR's cumulative-bit layout (IOC 0, DZC 1, OFC 2, UFC 3,
+    // IXC 4, IDC 7), for the lifter to OR into its status register. ARM's
+    // semantics (NaN propagation, flush-to-zero, rounding) are the IR's.
+    /// `dst = a op b`.
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fmin,
+    fmax,
+    /// IEEE minNum/maxNum: a quiet NaN loses to a number.
+    fminnm,
+    fmaxnm,
+    /// `dst = sqrt(a)`.
+    fsqrt,
+    /// `dst = a + b * c`, one rounding.
+    fmuladd,
+    /// `dst` = NZCV of comparing a with b, in bits 3:0 (ARM's encoding:
+    /// equal 0110, less 1000, greater 0010, unordered 0011).
+    fcmp,
+    /// Round to an integral value in the same format (`fp.round`,
+    /// `fp.exact`).
+    frint,
+    /// Convert `fp.fmt` to `fp.to`: between float formats, float to or from
+    /// integer, with `fp.frac` fraction bits for fixed point and `fp.round`
+    /// for float to integer.
+    fcvt,
+
     // -- bit counting -------------------------------------------------------
     /// Count leading zeros within the type's width. A zero input gives the
     /// width, which is what ARM's CLZ and MIPS's CLZ both want.
@@ -340,6 +441,21 @@ pub const Opcode = enum {
     guest_ld,
     /// `[a] = b`, a store to the guest's address space.
     guest_st,
+    /// `dst = [a]`, and the local exclusive monitor (the environment's)
+    /// now holds `a`. LDREX, LDXR.
+    guest_ld_excl,
+    /// If the monitor holds `a`: `[a] = b` and `dst = 1`; else no store and
+    /// `dst = 0`. Either way the monitor is cleared. STREX, STXR.
+    guest_st_cond,
+    /// Clear the exclusive monitor. CLREX. (An architecture also clears it
+    /// on its own events -- exception entry and return -- outside the IR.)
+    excl_clear,
+    /// `dst = [a]`; if it equals `b`, `[a] = c`. One atomic step. CAS.
+    cmpxchg,
+    /// A memory barrier of kind `imm` (`Barrier`). Orders nothing in a
+    /// one-core interpreter, but an optimiser must not move guest accesses
+    /// across it.
+    mb,
 
     // -- escape hatch -------------------------------------------------------
     /// Call a native helper, identified by `imm`, with up to four operands
@@ -366,7 +482,7 @@ pub const Opcode = enum {
     /// value are printed bare, as TCG prints them.
     pub fn isTyped(self: Opcode) bool {
         return switch (self) {
-            .set_label, .br, .exit_tb, .insn_start, .call => false,
+            .set_label, .br, .exit_tb, .insn_start, .call, .excl_clear, .mb => false,
             // The widths are part of the name.
             .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => false,
             else => true,
@@ -393,6 +509,8 @@ pub const Shape = struct {
     dst2: bool = false,
     /// Carries `extra`: `insn_start`'s per-instruction state words.
     extra: bool = false,
+    /// A floating-point op: carries `fp`, and its operand types follow it.
+    fp: bool = false,
 };
 
 pub fn shapeOf(op: Opcode) Shape {
@@ -412,7 +530,12 @@ pub fn shapeOf(op: Opcode) Shape {
         .add2, .sub2 => .{ .dst = true, .dst2 = true, .args = 4 },
         .mulu2, .muls2 => .{ .dst = true, .dst2 = true, .args = 2 },
         .bswap16, .bswap32, .bswap64 => .{ .dst = true, .args = 1 },
-        .clz, .ctz, .ctpop => .{ .dst = true, .args = 1 },
+        .clz, .ctz, .ctpop, .rbit => .{ .dst = true, .args = 1 },
+        .addsat_s, .subsat_s, .addsat_u, .subsat_u => .{ .dst = true, .dst2 = true, .args = 2 },
+        .sat_s, .sat_u => .{ .dst = true, .dst2 = true, .args = 1, .imm = true },
+        .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp => .{ .dst = true, .dst2 = true, .args = 3, .fp = true },
+        .fsqrt, .frint, .fcvt => .{ .dst = true, .dst2 = true, .args = 2, .fp = true },
+        .fmuladd => .{ .dst = true, .dst2 = true, .args = 4, .fp = true },
 
         .setcond => .{ .dst = true, .args = 2, .cond = true },
         .movcond => .{ .dst = true, .args = 4, .cond = true },
@@ -425,8 +548,12 @@ pub fn shapeOf(op: Opcode) Shape {
         .ld => .{ .dst = true, .mem = true, .imm = true },
         .st => .{ .args = 1, .mem = true, .imm = true },
 
-        .guest_ld => .{ .dst = true, .args = 1, .mem = true },
+        .guest_ld, .guest_ld_excl => .{ .dst = true, .args = 1, .mem = true },
         .guest_st => .{ .args = 2, .mem = true },
+        .guest_st_cond => .{ .dst = true, .args = 2, .mem = true },
+        .cmpxchg => .{ .dst = true, .args = 3, .mem = true },
+        .excl_clear => .{},
+        .mb => .{ .imm = true },
 
         .call => .{ .dst = true, .args = MAX_ARGS, .imm = true, .variadic = true },
     };
@@ -491,6 +618,8 @@ pub const Inst = struct {
     extra: u64 = 0,
     /// `call` only.
     flags: CallFlags = .{},
+    /// The floating-point ops only.
+    fp: FpAttr = .{},
 
     /// How many source operands are actually set.
     pub fn argCount(self: Inst) usize {
@@ -529,7 +658,12 @@ pub const Inst = struct {
         }
         switch (self.op) {
             .ext32s, .ext32u, .bswap64 => if (self.ty == .i32) return ValidationError.BadType,
-            .ld, .st, .guest_ld, .guest_st => if (self.mem.size.bytes() * 8 > self.ty.bits()) return ValidationError.BadMemOp,
+            .ld, .st, .guest_ld, .guest_st, .guest_ld_excl, .guest_st_cond, .cmpxchg => if (self.mem.size.bytes() * 8 > self.ty.bits()) return ValidationError.BadMemOp,
+            .sat_s => if (self.imm < 1 or self.imm > self.ty.bits()) return ValidationError.BadField,
+            .sat_u => if (self.imm >= self.ty.bits()) return ValidationError.BadField,
+            .fcvt => if (self.fp.to.ty() != self.ty or (!self.fp.fmt.isFloat() and !self.fp.to.isFloat())) return ValidationError.BadType,
+            .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fsqrt, .fmuladd, .frint => if (!self.fp.fmt.isFloat() or self.fp.fmt.ty() != self.ty) return ValidationError.BadType,
+            .fcmp => if (!self.fp.fmt.isFloat() or self.ty != .i32) return ValidationError.BadType,
             else => {},
         }
 
@@ -558,6 +692,7 @@ pub const Inst = struct {
     pub fn hasSideEffects(self: Inst) bool {
         return switch (self.op) {
             .st, .guest_st, .guest_ld, .br, .brcond, .exit_tb, .set_label, .insn_start => true,
+            .guest_ld_excl, .guest_st_cond, .excl_clear, .cmpxchg, .mb => true,
             .call => !self.flags.pure,
             else => false,
         };
