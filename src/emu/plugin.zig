@@ -17,7 +17,7 @@ const InputStream = space_mod.InputStream;
 const AddressSpace = space_mod.AddressSpace;
 const AccessError = space_mod.AccessError;
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 /// The oldest plugin ABI this host still accepts. Every version from here to
 /// `ABI_VERSION` only appended fields to the end of the structs, so an older
 /// plugin loads: the host reads just its `struct_size` bytes and treats the
@@ -78,6 +78,8 @@ pub const Peripheral = extern struct {
     tick_keyed: ?*const fn (dev: ?*anyopaque, key: u32, now: u64) callconv(.c) void,
     rom_write: ?*const fn (dev: ?*anyopaque, addr: u64, size: u32, value: u64) callconv(.c) c_int,
     flags: u32,
+    // ABI 5.
+    reset2: ?*const fn (dev: ?*anyopaque, kind: u32) callconv(.c) void,
 
     /// The smallest a plugin's `lb_peripheral` may be: through `write`, the
     /// last field every ABI version has. `save`/`restore`/`tick` were
@@ -254,6 +256,9 @@ pub const Host = struct {
     size: u64 = 0,
 };
 
+/// `lb_peripheral.reset2`'s kind.
+pub const ResetKind = enum(u32) { cold = 0, warm = 1 };
+
 /// A device's pending timer deadlines: the single `schedule` one and the
 /// keyed ones. Part of the device's saved state, so a fuzzer's restore keeps
 /// pending timers.
@@ -353,8 +358,14 @@ pub const Instance = struct {
         gpa.destroy(self);
     }
 
-    pub fn reset(self: *Instance) void {
+    /// A power-on reset, or a warm one (SYSRESETREQ) that keeps the device's
+    /// non-volatile state. Plugins without `reset2` get plain `reset` for
+    /// both, as before ABI 5.
+    pub fn reset(self: *Instance, kind: ResetKind) void {
         self.timers = .{};
+        if (self.periph.has("reset2")) {
+            if (self.periph.reset2) |r| return r(self.dev, @intFromEnum(kind));
+        }
         if (self.periph.reset) |r| r(self.dev);
     }
 
@@ -417,8 +428,8 @@ pub const Instance = struct {
 
     /// Put a saved state back; null (nothing saved) means reset.
     pub fn restore(self: *Instance, blob: ?[]const u8) RestoreError!void {
-        const b = blob orelse return self.reset();
-        const f = (if (self.periph.has("restore")) self.periph.restore else null) orelse return self.reset();
+        const b = blob orelse return self.reset(.cold);
+        const f = (if (self.periph.has("restore")) self.periph.restore else null) orelse return self.reset(.cold);
         if (f(self.dev, b.ptr, b.len) != 0) return RestoreError.RestoreRefused;
     }
 
@@ -987,4 +998,39 @@ test "ABI 4: base/size/name, arg helpers, aligned delivery, bus errors and keyed
     // Absent args read as absent.
     try testing.expectEqual(42, inst.api.arg_u64(inst.api.host, "nonesuch", 42));
     try testing.expectEqual(-1, inst.api.arg_str(inst.api.host, "nonesuch", null, 0));
+}
+
+test "ABI 5: reset2 separates a warm reset (non-volatile state kept) from a cold one" {
+    const path: [:0]const u8 = pathZ(build_options.abi4_plugin);
+    if (path.len == 0) return error.SkipZigTest;
+    var diag = Diagnostic{};
+    var p = try Plugin.load(path, &diag);
+    defer p.unload();
+    var sink = IrqSink{};
+    var input = InputStream{};
+    const inst = try Instance.create(testing.allocator, p.findPeripheral("regs").?, .{ .irq = &sink, .input = &input }, "{}");
+    defer inst.destroy(testing.allocator);
+    const dev = inst.device();
+    dev.write(dev.ctx, 0x0, 4, 0x11);
+    dev.write(dev.ctx, 0x4, 4, 0x22); // the "non-volatile" word
+    inst.reset(.warm);
+    try testing.expectEqual(0, dev.read(dev.ctx, 0x0, 4));
+    try testing.expectEqual(0x22, dev.read(dev.ctx, 0x4, 4));
+    inst.reset(.cold);
+    try testing.expectEqual(0, dev.read(dev.ctx, 0x4, 4));
+}
+
+test "a plugin without reset2 gets plain reset for both kinds" {
+    const path: [:0]const u8 = pathZ(build_options.uart_plugin);
+    var diag = Diagnostic{};
+    var p = try Plugin.load(path, &diag);
+    defer p.unload();
+    var sink = IrqSink{};
+    var input = InputStream{};
+    const inst = try Instance.create(testing.allocator, p.findPeripheral("pl011").?, .{ .irq = &sink, .input = &input }, "{}");
+    defer inst.destroy(testing.allocator);
+    const dev = inst.device();
+    dev.write(dev.ctx, 0x24, 4, 0x1234); // IBRD
+    inst.reset(.warm);
+    try testing.expectEqual(0, dev.read(dev.ctx, 0x24, 4));
 }

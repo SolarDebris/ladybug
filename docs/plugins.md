@@ -34,7 +34,8 @@ For each peripheral a machine file asks for, ladybug calls, in order:
 1. `create(host, args_json)` — make an instance. `host` is the services
    ladybug offers (below); `args_json` is this peripheral's `"args"` object
    from the machine file, serialised (or `"{}"`). Return `NULL` to refuse.
-2. `reset(dev)` — at power-on and warm reset. May be `NULL`.
+2. `reset(dev)` — at power-on and warm reset. May be `NULL`. From ABI 5,
+   `reset2(dev, kind)` is called instead when present (below).
 3. `read` / `write` — every guest access to the device's region, at an
    offset relative to the region base. From ABI 4, `read2` / `write2` are
    used instead when present, and can signal a bus error (below).
@@ -178,8 +179,13 @@ returning the size it needs — called with `cap == 0` to ask) and `restore`
 on restore instead. Keep your `host` pointer across a restore (copy it back
 after `memcpy`ing your state).
 
-`reset` returns the device to power-on state. (A warm/cold distinction is
-planned.)
+`reset` returns the device to power-on state, for both kinds of reset. A
+plugin that holds non-volatile state -- flash or UICR contents, retention
+registers -- provides `reset2(dev, kind)` (ABI 5) instead: `LB_RESET_COLD` at
+power-on (everything back to initial state), `LB_RESET_WARM` when the guest
+requests a system reset (SYSRESETREQ), where volatile registers reset but the
+non-volatile state survives. Restoring a snapshot for a device with no
+`save`/`restore` is a cold reset.
 
 ## Flash controllers (ABI 4)
 
@@ -216,6 +222,7 @@ plugin built against an older header still loads and behaves identically
 | 2 | `save`/`restore` |
 | 3 | `tick`, host `schedule`, `console_read` |
 | 4 | `read2`/`write2` (bus errors), `tick_keyed` + host `schedule_keyed`, `rom_write` + host `mem_fill` (flash controllers), `flags` (`LB_PERIPH_ALIGNED32`), host `dev_base`/`dev_size`/`instance_name` and `arg_u64`/`arg_str`/`arg_map` |
+| 5 | `reset2(dev, kind)`: cold vs warm reset |
 
 A machine file's `"plugin"` field is resolved in this order:
 

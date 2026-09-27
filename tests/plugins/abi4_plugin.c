@@ -1,4 +1,4 @@
-/* Exercises every ABI 4 addition, for the host's tests:
+/* Exercises every ABI 4 and 5 addition, for the host's tests:
  *
  *   "regs"     aligned-only register file (LB_PERIPH_ALIGNED32), 16 words,
  *              seeded from args "reset" via arg_map; offset 0x3c is reserved
@@ -6,6 +6,8 @@
  *              0x30 schedules key 3 N instructions ahead, 0x34 key 7; each
  *              tick_keyed adds (key+1) to word 0x38. create() records
  *              dev_base/dev_size/instance_name and the arg helpers' results.
+ *              reset2 (ABI 5): a cold reset clears every word; a warm one
+ *              keeps word 0x4, the "non-volatile" register.
  *   "flashctl" a flash controller: CONFIG at 0x0 (1 = write enable, 2 =
  *              erase enable), ERASEPAGE at 0x4 (page address, 1 KiB pages
  *              erased to 0xff via mem_fill). rom_write programs a word when
@@ -48,6 +50,12 @@ static void *regs_create(const lb_host_api *h, const char *a) {
     return r;
 }
 static void regs_destroy(void *d) { free(d); }
+static void regs_reset2(void *d, uint32_t kind) {
+    regs *r = d;
+    uint32_t keep = r->w[1];
+    memset(r->w, 0, sizeof r->w);
+    if (kind == LB_RESET_WARM) r->w[1] = keep;
+}
 
 static uint64_t regs_read(void *d, uint64_t o, uint32_t s) {
     (void)s;
@@ -132,6 +140,7 @@ static const lb_peripheral peripherals[] = {
         .write2 = regs_write2,
         .tick_keyed = regs_tick_keyed,
         .flags = LB_PERIPH_ALIGNED32,
+        .reset2 = regs_reset2,
     },
     {
         .struct_size = sizeof(lb_peripheral),

@@ -275,7 +275,7 @@ pub const Session = struct {
     /// Reset the CPU to the vector table. A non-null result means it could
     /// not even start (a bad vector table).
     pub fn boot(self: *Session) ?Stop {
-        self.sys.reset(); // power-on reset of every peripheral
+        self.sys.reset(.cold); // power-on reset of every peripheral
         return self.cpu.reset();
     }
 
@@ -291,7 +291,8 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         self.resets += 1;
         if (self.resets > RESET_BUDGET) return .{ .reset_loop = @truncate(pc) };
-        self.sys.reset();
+        // A warm reset: plugins keep their non-volatile state (flash, UICR).
+        self.sys.reset(.warm);
         if (self.cpu.reset()) |s| return s;
         return null;
     }

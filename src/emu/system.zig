@@ -267,8 +267,8 @@ pub const System = struct {
     }
 
     /// Put every peripheral back in its power-on state.
-    pub fn reset(self: *System) void {
-        for (self.peripherals.items) |p| p.instance.reset();
+    pub fn reset(self: *System, kind: plugin_mod.ResetKind) void {
+        for (self.peripherals.items) |p| p.instance.reset(kind);
     }
 
     /// Every peripheral's state, for a snapshot: one entry per peripheral,

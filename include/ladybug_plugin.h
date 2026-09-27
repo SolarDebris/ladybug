@@ -49,7 +49,7 @@ extern "C" {
  * structs below, so a host accepts any plugin from LB_PLUGIN_ABI_MIN_COMPAT up
  * to its own version: it reads only the plugin's struct_size bytes and treats
  * later fields as absent. A future incompatible change bumps both. */
-#define LB_PLUGIN_ABI_VERSION 4u
+#define LB_PLUGIN_ABI_VERSION 5u
 #define LB_PLUGIN_ABI_MIN_COMPAT 1u
 
 /* Mark the init function visible even under -fvisibility=hidden, which
@@ -217,7 +217,19 @@ typedef struct lb_peripheral {
 
     /* LB_PERIPH_* bits. */
     uint32_t flags;
+
+    /* ---- Added in ABI 5. ---- */
+
+    /* Reset with a kind: LB_RESET_COLD (power-on: everything back to its
+     * initial state) or LB_RESET_WARM (a guest-requested system reset,
+     * SYSRESETREQ: volatile state resets, but non-volatile state -- flash
+     * contents, UICR, retention registers -- survives). When set it is
+     * called instead of `reset`. */
+    void (*reset2)(void *dev, uint32_t kind);
 } lb_peripheral;
+
+#define LB_RESET_COLD 0u
+#define LB_RESET_WARM 1u
 
 /* Optional instrumentation a plugin may attach to the whole machine. */
 typedef struct lb_hooks {
