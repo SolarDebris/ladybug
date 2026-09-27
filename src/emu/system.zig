@@ -36,6 +36,9 @@ pub const Options = struct {
     log_out: ?*std.Io.Writer = null,
     /// For reading Lua plugin scripts. Without it only native plugins load.
     io: ?std.Io = null,
+    /// Per-callback and memory limits for Lua plugins. A peripheral's
+    /// `"memory_limit"` raises its script's memory limit.
+    lua_limits: lua_plugin.Limits = .{},
 };
 
 pub const Error = error{
@@ -197,6 +200,7 @@ pub const System = struct {
                         return Error.ModelNotFound;
                     }
                     diag.set(p.name);
+                    if (p.memory_limit) |lim| sc.raiseMemoryLimit(lim);
                     break :blk try sc.createInstance(gpa, p.model, host, p.args_json, &diag.lua);
                 },
                 .native => |plug| blk: {
@@ -436,7 +440,7 @@ pub const System = struct {
             return Error.PluginLoadFailed;
         };
         try self.scripts.ensureUnusedCapacity(self.gpa, 1);
-        const sc = Script.load(self.gpa, io, path, opts.log_out, &diag.lua) catch |e| switch (e) {
+        const sc = Script.load(self.gpa, io, path, opts.log_out, opts.lua_limits, &diag.lua) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed => return Error.PluginNotFound,
             error.ScriptFailed => return Error.PluginLoadFailed,

@@ -73,6 +73,9 @@ pub const Peripheral = struct {
     irqs: []const u32 = &.{},
     /// The "args" object, serialised back to JSON for the plugin.
     args_json: [:0]const u8,
+    /// Lua plugins: the most memory the script's Lua state may use
+    /// (`"memory_limit"`, e.g. "128M"). Null: the default (64 MiB).
+    memory_limit: ?u64 = null,
 };
 
 pub const Machine = struct {
@@ -167,11 +170,46 @@ pub const Diagnostic = struct {
     }
 };
 
+/// The deepest a machine file (and so a peripheral's args) may nest.
+pub const MAX_NESTING = 64;
+
+/// How deep the JSON text nests `[`/`{`, outside strings. Iterative, so it
+/// is safe on hostile input.
+fn nestingDepth(text: []const u8) usize {
+    var depth: usize = 0;
+    var deepest: usize = 0;
+    var in_str = false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (in_str) {
+            if (ch == '\\') i += 1 else if (ch == '"') in_str = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_str = true,
+            '[', '{' => {
+                depth += 1;
+                deepest = @max(deepest, depth);
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return deepest;
+}
+
 pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
 
+    // Refuse absurd nesting before anything recursive (parsing, or
+    // re-serialising a peripheral's args) sees it.
+    if (nestingDepth(text) > MAX_NESTING) {
+        diag.set("(document): JSON nested more than {d} deep", .{MAX_NESTING});
+        return Error.BadValue;
+    }
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -350,6 +388,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .size = try reqNumberAt(p, "size", "peripherals", i, diag),
             .irqs = irqs,
             .args_json = args_json,
+            .memory_limit = try optNumber(p, "memory_limit", diag),
         };
     }
     m.peripherals = out;
@@ -766,4 +805,21 @@ test "a bad interrupts config is rejected, not a panic" {
     try testing.expectError(Error.BadValue, parse(testing.allocator,
         \\{ "arch": "armv7m", "memory": [], "interrupts": { "irqs": [4294967295] } }
     , &diag));
+}
+
+test "hostile nesting is refused before it can overflow a stack" {
+    var diag = Diagnostic{};
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, "{ \"arch\": \"armv7m\", \"memory\": [], \"peripherals\": [ { \"name\": \"x\", \"plugin\": \"p\", \"model\": \"m\", \"base\": 0, \"size\": 4, \"args\": ");
+    for (0..200_000) |_| try buf.append(testing.allocator, '[');
+    for (0..200_000) |_| try buf.append(testing.allocator, ']');
+    try buf.appendSlice(testing.allocator, " } ] }");
+    try testing.expectError(Error.BadValue, parse(testing.allocator, buf.items, &diag));
+    // A string full of brackets is not nesting.
+    var ok = try parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "x", "plugin": "p", "model": "m", "base": 0, "size": 4, "args": { "s": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[" } } ] }
+    , &diag);
+    ok.deinit();
 }

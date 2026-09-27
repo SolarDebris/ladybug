@@ -131,3 +131,24 @@ test "a Lua plugin error stops the run with plugin-error and the message" {
     try testing.expect(std.mem.indexOf(u8, stop.plugin_error, "DR write rejected") != null);
     try testing.expect(std.mem.indexOf(u8, log.buffered(), "stack traceback") != null);
 }
+
+test "a replay's device round trip leaves the machine as it was" {
+    var diag = ladybug.session.Diagnostic{};
+    var buf: [64]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = "machines/lm3s6965evb.json",
+        .image_path = build_options.hello_elf,
+        .plugins = &.{build_options.lua_uart},
+        .console = &out,
+    }, &diag) catch |e| {
+        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expect(s.boot() == null);
+    try s.roundTripDevices();
+    const stop = try s.run(100_000);
+    try testing.expect(stop == .halt);
+    try testing.expectEqualStrings("hello\n", out.buffered());
+}

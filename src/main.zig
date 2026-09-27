@@ -462,6 +462,18 @@ fn cmdEmu(
             return EXIT_SETUP;
         };
     }
+    if (input.len > 0 or opts.start != null) {
+        // Replaying a fuzz input: the fuzzer restores the snapshot before
+        // every input, and a restore rebuilds Lua plugin state in its saved
+        // layout (which fixes `pairs` order). Do the same round trip here so
+        // a replay iterates exactly as the fuzz run did.
+        s.roundTripDevices() catch |e| {
+            if (s.sys.failure.message()) |m| {
+                try err.print("stop: plugin-error {s}\n", .{m});
+            } else try err.print("ladybug: could not snapshot the devices: {t}\n", .{e});
+            return EXIT_SETUP;
+        };
+    }
     if (input.len > 0) s.sys.space.input.reset(input);
 
     var stats: ladybug.emu.mmio_stats.MmioStats = undefined;

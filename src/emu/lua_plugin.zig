@@ -15,13 +15,33 @@
 //! kinds, flash-controller routing, snapshots of the timers -- is the same
 //! code the native (C ABI) plugins go through.
 //!
+//! Containment. A script must not be able to hang, crash or exhaust
+//! ladybug:
+//!
+//!   - Every callback runs under a budget of VM instructions and of wall
+//!     time, checked by a count hook. Once exceeded the budget stays
+//!     exceeded until control returns to ladybug: the hook then fires on
+//!     every instruction and raises a sentinel error that `pcall`/`xpcall`
+//!     (wrapped) re-raise, so a script cannot catch its way out.
+//!   - Work done inside one C function, where no hook runs, is bounded:
+//!     `string.rep` and the pattern subjects/patterns are size-capped, and
+//!     `find`/`match`/`gmatch`/`gsub` first cost-check the whole operation
+//!     with a step-counted port of Lua's matcher (lua_pattern.zig).
+//!   - `setmetatable` refuses `__gc` (finalizers run with hooks off),
+//!     `__close` and `__mode`; the string metatable is locked.
+//!   - Memory is counted by the allocator and capped per script (64 MiB by
+//!     default, `"memory_limit"` in the machine file).
+//!   - Every host-side sequence of Lua calls runs in a protected call, so a
+//!     memory error cannot reach Lua's panic (which would abort).
+//!   - Snapshot copying is depth-limited.
+//!
 //! Sandbox: base (minus load, dofile, loadfile, and collectgarbage beyond
 //! "count"), string, table, math, utf8, and a `require` that loads only
 //! sibling `.lua` files, as text. No io, os, debug, package or coroutine.
 //! `print` goes to ladybug's stderr. `math.random` is a per-instance
-//! generator that is part of the snapshot. A count hook aborts a callback
-//! that runs away. Lua's string-hash seed is fixed at build time, so `pairs`
-//! over string and number keys visits in the same order on every run.
+//! generator that is part of the snapshot. Lua's string-hash seed is fixed
+//! at build time, so `pairs` over string and number keys visits in the same
+//! order on every run.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,6 +50,10 @@ const device = @import("device.zig");
 const Instance = device.Instance;
 const space_mod = @import("space.zig");
 const AccessError = space_mod.AccessError;
+const lua_pattern = @import("lua_pattern.zig");
+test {
+    _ = lua_pattern;
+}
 
 pub const c = @cImport({
     @cInclude("lua.h");
@@ -42,9 +66,25 @@ const REGISTRY: c_int = -1_000_000 - 1000; // LUA_REGISTRYINDEX with LUAI_MAXSTA
 
 /// VM instructions between two runs of the budget hook.
 const HOOK_EVERY = 10_000;
-/// Hook runs one callback may use: 10k x 2000 = 20 million VM instructions.
-/// Far more than any register model needs; a loop that never ends hits it.
-const BUDGET_TICKS = 2_000;
+/// Default limits for one callback.
+pub const Limits = struct {
+    /// Hook runs: 10k instructions each, so 2000 is 20 million instructions.
+    /// Far more than any register model needs; a loop that never ends hits it.
+    ticks: i64 = 2_000,
+    /// Wall time, for work the instruction count does not see.
+    time_ns: u64 = 2 * std.time.ns_per_s,
+    /// The Lua state's memory.
+    memory: u64 = 64 << 20,
+};
+/// Largest string `string.rep` may build, and largest subject or pattern
+/// the pattern functions accept.
+const MAX_REP = 16 << 20;
+const MAX_SUBJECT = 16 << 20;
+const MAX_PATTERN = 4096;
+/// Matcher steps one pattern operation may take.
+const PATTERN_BUDGET = 20_000_000;
+/// Deepest nesting a snapshot of `self` may have.
+const MAX_SAVE_DEPTH = 200;
 
 pub const LoadError = error{
     /// The file could not be read.
@@ -80,6 +120,7 @@ fn pcall(L: *State, nargs: c_int, nres: c_int, msgh: c_int) c_int {
 }
 
 fn toSlice(L: *State, idx: c_int) ?[]const u8 {
+    if (c.lua_type(L, idx) != c.LUA_TSTRING) return null;
     var len: usize = 0;
     const p = c.lua_tolstring(L, idx, &len) orelse return null;
     return p[0..len];
@@ -101,6 +142,39 @@ fn getRef(L: *State, ref: c_int) void {
 fn scriptOf(L: ?*State) *Script {
     const extra: *?*Script = @ptrFromInt(@intFromPtr(L.?) - @sizeOf(*anyopaque));
     return extra.*.?;
+}
+
+fn nowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// The error object a tripped budget raises. Its address is its identity.
+var sentinel: u8 = 0;
+
+fn isSentinel(L: *State, idx: c_int) bool {
+    return c.lua_type(L, idx) == c.LUA_TLIGHTUSERDATA and c.lua_touserdata(L, idx) == @as(?*anyopaque, @ptrCast(&sentinel));
+}
+
+fn raiseSentinel(L: *State) c_int {
+    c.lua_pushlightuserdata(L, &sentinel);
+    return c.lua_error(L);
+}
+
+/// Run `f(ctx)` as a protected call: a Lua error (memory, most likely) comes
+/// back as false with the message in `err`, instead of reaching Lua's panic.
+fn protect(L: *State, f: c.lua_CFunction, ctx: *anyopaque, err: ?*Diagnostic) bool {
+    pushFn(L, f);
+    c.lua_pushlightuserdata(L, ctx);
+    if (pcall(L, 1, 0, 0) == c.LUA_OK) return true;
+    if (err) |d| d.set("{s}", .{toSlice(L, -1) orelse "Lua error in the host (out of memory?)"});
+    pop(L, 1);
+    return false;
+}
+
+fn ctxOf(comptime T: type, L: *State) *T {
+    return @ptrCast(@alignCast(c.lua_touserdata(L, 1).?));
 }
 
 /// xoshiro256**, the generator Lua 5.4's math.random uses -- but one per
@@ -129,6 +203,27 @@ const Rng = struct {
     }
 };
 
+/// A Lua allocator that counts and caps the state's memory. A refused
+/// allocation is a Lua memory error, raised where it happened.
+const Memory = struct {
+    used: u64 = 0,
+    limit: u64,
+
+    fn alloc(ud: ?*anyopaque, ptr: ?*anyopaque, osize: usize, nsize: usize) callconv(.c) ?*anyopaque {
+        const self: *Memory = @ptrCast(@alignCast(ud.?));
+        const old: u64 = if (ptr == null) 0 else osize;
+        if (nsize == 0) {
+            std.c.free(ptr);
+            self.used -= old;
+            return null;
+        }
+        if (nsize > old and self.used - old + nsize > self.limit) return null;
+        const p = std.c.realloc(ptr, nsize) orelse return null;
+        self.used = self.used - old + nsize;
+        return p;
+    }
+};
+
 // -- a loaded script ----------------------------------------------------------
 
 pub const Script = struct {
@@ -149,10 +244,17 @@ pub const Script = struct {
     /// A generator for code running outside any instance's callback (at
     /// load time).
     rng: Rng = Rng.seeded(0),
-    budget: i64 = BUDGET_TICKS,
+    limits: Limits,
+    mem: Memory,
+    /// The running callback's remaining hook ticks and its wall deadline.
+    ticks: i64 = 0,
+    deadline: u64 = 0,
+    /// Why the running callback was stopped, once it has been: sticky until
+    /// control returns to ladybug.
+    tripped: ?enum { instructions, time } = null,
 
     /// Load and run `path`, which must return the plugin table.
-    pub fn load(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, diag: *Diagnostic) LoadError!*Script {
+    pub fn load(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, limits: Limits, diag: *Diagnostic) LoadError!*Script {
         const src = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22)) catch |e| {
             diag.set("cannot read {s}: {t}", .{ path, e });
             return LoadError.ReadFailed;
@@ -161,27 +263,31 @@ pub const Script = struct {
 
         const self = try gpa.create(Script);
         errdefer gpa.destroy(self);
-        const L = c.luaL_newstate() orelse return error.OutOfMemory;
-        errdefer c.lua_close(L);
         self.* = .{
             .gpa = gpa,
             .io = io,
-            .L = L,
+            .L = undefined,
             .path = try gpa.dupe(u8, path),
             .dir = undefined,
             .name = &.{},
             .models_ref = c.LUA_NOREF,
             .loaded_ref = c.LUA_NOREF,
             .log_out = log_out,
+            .limits = limits,
+            .mem = .{ .limit = limits.memory },
         };
         errdefer gpa.free(self.path);
         self.dir = try gpa.dupe(u8, std.fs.path.dirname(path) orelse ".");
         errdefer gpa.free(self.dir);
+        const L = c.lua_newstate(Memory.alloc, &self.mem) orelse return error.OutOfMemory;
+        self.L = L;
+        errdefer c.lua_close(L);
         const extra: *?*Script = @ptrFromInt(@intFromPtr(L) - @sizeOf(*anyopaque));
         extra.* = self;
+        _ = c.lua_atpanic(L, panicHandler);
 
-        self.openSandbox();
-        c.lua_sethook(L, budgetHook, c.LUA_MASKCOUNT, HOOK_EVERY);
+        self.armBudget();
+        if (!protect(L, openSandbox, self, diag)) return LoadError.ScriptFailed;
 
         // Load (as text only: no precompiled bytecode) and run the chunk.
         pushFn(L, msgHandler);
@@ -192,42 +298,25 @@ pub const Script = struct {
             diag.set("{s}", .{toSlice(L, -1) orelse "does not compile"});
             return LoadError.ScriptFailed;
         }
-        self.budget = BUDGET_TICKS;
+        self.armBudget();
         if (pcall(L, 0, 1, -2) != c.LUA_OK) {
-            diag.set("{s}", .{firstLine(toSlice(L, -1) orelse "error while loading")});
-            self.logTrace(toSlice(L, -1));
+            const msg = self.errorText(-1);
+            diag.set("{s}", .{firstLine(msg)});
+            self.logTrace(msg);
             return LoadError.ScriptFailed;
         }
-        // The plugin table: { name = "...", models = { m = {...}, ... } }.
-        if (c.lua_type(L, -1) != c.LUA_TTABLE) {
-            diag.set("{s} must return a table {{ name = ..., models = {{ ... }} }}", .{base});
+        // Check the plugin table and keep its models, protected.
+        var v = Validate{ .script = self, .diag = diag };
+        self.armBudget();
+        pushFn(L, Validate.run);
+        c.lua_pushvalue(L, -2); // the plugin table
+        c.lua_pushlightuserdata(L, &v);
+        if (pcall(L, 2, 0, 0) != c.LUA_OK) {
+            diag.set("{s}", .{toSlice(L, -1) orelse "Lua error while checking the plugin table"});
             return LoadError.ScriptFailed;
         }
-        if (c.lua_getfield(L, -1, "name") != c.LUA_TSTRING) {
-            diag.set("{s}: the returned table has no string `name`", .{base});
-            return LoadError.ScriptFailed;
-        }
-        self.name = try gpa.dupe(u8, toSlice(L, -1).?);
+        if (!v.ok) return LoadError.ScriptFailed;
         errdefer gpa.free(self.name);
-        pop(L, 1);
-        if (c.lua_getfield(L, -1, "models") != c.LUA_TTABLE) {
-            diag.set("{s}: the returned table has no `models` table", .{base});
-            return LoadError.ScriptFailed;
-        }
-        // Every model is a table with at least read and write.
-        c.lua_pushnil(L);
-        while (c.lua_next(L, -2) != 0) {
-            const mname = if (c.lua_type(L, -2) == c.LUA_TSTRING) toSlice(L, -2).? else "?";
-            if (c.lua_type(L, -1) != c.LUA_TTABLE or
-                c.lua_getfield(L, -1, "read") != c.LUA_TFUNCTION or
-                c.lua_getfield(L, -2, "write") != c.LUA_TFUNCTION)
-            {
-                diag.set("{s}: model '{s}' must be a table with read and write functions", .{ base, mname });
-                return LoadError.ScriptFailed;
-            }
-            pop(L, 3);
-        }
-        self.models_ref = c.luaL_ref(L, REGISTRY);
         pop(L, 2); // plugin table, handler
         return self;
     }
@@ -240,26 +329,126 @@ pub const Script = struct {
         self.gpa.destroy(self);
     }
 
+    /// Raise the memory limit (a later peripheral asked for more).
+    pub fn raiseMemoryLimit(self: *Script, limit: u64) void {
+        self.mem.limit = @max(self.mem.limit, limit);
+    }
+
+    /// Reset the per-callback budget: instructions, time, and the trip.
+    fn armBudget(self: *Script) void {
+        self.ticks = self.limits.ticks;
+        self.deadline = nowNs() +| self.limits.time_ns;
+        self.tripped = null;
+        c.lua_sethook(self.L, budgetHook, c.LUA_MASKCOUNT, HOOK_EVERY);
+    }
+
+    /// The text of an error at `idx`, with a tripped budget explained.
+    fn errorText(self: *Script, idx: c_int) []const u8 {
+        if (self.tripped) |t| return switch (t) {
+            .instructions => "instruction budget exceeded (a runaway loop?)",
+            .time => "time limit exceeded (a runaway computation?)",
+        };
+        return toSlice(self.L, idx) orelse "(error object is not a string)";
+    }
+
+    const Validate = struct {
+        script: *Script,
+        diag: *Diagnostic,
+        ok: bool = false,
+
+        /// Called with (table, ctx).
+        fn run(L0: ?*State) callconv(.c) c_int {
+            const L = L0.?;
+            const v: *Validate = @ptrCast(@alignCast(c.lua_touserdata(L, 2).?));
+            c.lua_settop(L, 1); // the plugin table
+            return v.check(L);
+        }
+
+        fn check(v: *Validate, L: *State) c_int {
+            const s = v.script;
+            const base = std.fs.path.basename(s.path);
+            if (c.lua_type(L, 1) != c.LUA_TTABLE) {
+                v.diag.set("{s} must return a table {{ name = ..., models = {{ ... }} }}", .{base});
+                return 0;
+            }
+            _ = c.lua_pushstring(L, "name");
+            if (c.lua_rawget(L, -2) != c.LUA_TSTRING) {
+                v.diag.set("{s}: the returned table has no string `name`", .{base});
+                return 0;
+            }
+            s.name = s.gpa.dupe(u8, toSlice(L, -1).?) catch {
+                v.diag.set("out of memory", .{});
+                return 0;
+            };
+            pop(L, 1);
+            _ = c.lua_pushstring(L, "models");
+            if (c.lua_rawget(L, -2) != c.LUA_TTABLE) {
+                v.diag.set("{s}: the returned table has no `models` table", .{base});
+                return 0;
+            }
+            // Every model is a table with at least read and write.
+            c.lua_pushnil(L);
+            while (c.lua_next(L, -2) != 0) {
+                const mname = toSlice(L, -2) orelse "?";
+                var ok = c.lua_type(L, -1) == c.LUA_TTABLE;
+                if (ok) {
+                    _ = c.lua_pushstring(L, "read");
+                    ok = c.lua_rawget(L, -2) == c.LUA_TFUNCTION;
+                    pop(L, 1);
+                    _ = c.lua_pushstring(L, "write");
+                    ok = ok and c.lua_rawget(L, -2) == c.LUA_TFUNCTION;
+                    pop(L, 1);
+                }
+                if (!ok) {
+                    v.diag.set("{s}: model '{s}' must be a table with read and write functions", .{ base, mname });
+                    return 0;
+                }
+                pop(L, 1);
+            }
+            s.models_ref = c.luaL_ref(L, REGISTRY);
+            v.ok = true;
+            return 0;
+        }
+    };
+
     /// Does the script provide model `model`?
     pub fn hasModel(self: *Script, model: []const u8) bool {
-        const L = self.L;
-        getRef(L, self.models_ref);
-        _ = c.lua_pushlstring(L, model.ptr, model.len);
-        const t = c.lua_rawget(L, -2);
-        pop(L, 2);
-        return t == c.LUA_TTABLE;
+        const Ctx = struct {
+            s: *Script,
+            model: []const u8,
+            found: bool = false,
+            fn run(L0: ?*State) callconv(.c) c_int {
+                const L = L0.?;
+                const x = ctxOf(@This(), L);
+                getRef(L, x.s.models_ref);
+                _ = c.lua_pushlstring(L, x.model.ptr, x.model.len);
+                x.found = c.lua_rawget(L, -2) == c.LUA_TTABLE;
+                return 0;
+            }
+        };
+        var x = Ctx{ .s = self, .model = model };
+        return protect(self.L, Ctx.run, &x, null) and x.found;
     }
 
     /// The model names, space-separated, for an error message.
     pub fn modelNames(self: *Script, w: *std.Io.Writer) void {
-        const L = self.L;
-        getRef(L, self.models_ref);
-        c.lua_pushnil(L);
-        while (c.lua_next(L, -2) != 0) {
-            if (toSlice(L, -2)) |n| w.print(" {s}", .{n}) catch {};
-            pop(L, 1);
-        }
-        pop(L, 1);
+        const Ctx = struct {
+            s: *Script,
+            w: *std.Io.Writer,
+            fn run(L0: ?*State) callconv(.c) c_int {
+                const L = L0.?;
+                const x = ctxOf(@This(), L);
+                getRef(L, x.s.models_ref);
+                c.lua_pushnil(L);
+                while (c.lua_next(L, -2) != 0) {
+                    if (toSlice(L, -2)) |n| x.w.print(" {s}", .{n}) catch {};
+                    pop(L, 1);
+                }
+                return 0;
+            }
+        };
+        var x = Ctx{ .s = self, .w = w };
+        _ = protect(self.L, Ctx.run, &x, null);
     }
 
     /// Make an instance of `model`, with the machine file's `args_json`.
@@ -273,8 +462,10 @@ pub const Script = struct {
         w.flush() catch {};
     }
 
-    fn openSandbox(self: *Script) void {
-        const L = self.L;
+    /// The sandbox, built in a protected call.
+    fn openSandbox(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const self = ctxOf(Script, L);
         const libs = [_]struct { [*:0]const u8, c.lua_CFunction }{
             .{ "_G", c.luaopen_base },
             .{ "string", c.luaopen_string },
@@ -299,6 +490,15 @@ pub const Script = struct {
         self.loaded_ref = c.luaL_ref(L, REGISTRY);
         pushFn(L, luaRequire);
         c.lua_setglobal(L, "require");
+        // pcall/xpcall that cannot swallow a tripped budget.
+        pushFn(L, luaPcall);
+        c.lua_setglobal(L, "pcall");
+        pushFn(L, luaXpcall);
+        c.lua_setglobal(L, "xpcall");
+        // setmetatable without finalizers, to-be-closed or weak tables.
+        _ = c.lua_getglobal(L, "setmetatable");
+        c.lua_pushcclosure(L, luaSetmetatable, 1);
+        c.lua_setglobal(L, "setmetatable");
         // math.random: per instance, snapshotted.
         _ = c.lua_getglobal(L, "math");
         pushFn(L, luaRandom);
@@ -306,6 +506,28 @@ pub const Script = struct {
         pushFn(L, luaRandomseed);
         c.lua_setfield(L, -2, "randomseed");
         pop(L, 1);
+        // string: cost-checked patterns, a capped rep, a locked metatable.
+        _ = c.lua_getglobal(L, "string");
+        for ([_]struct { [*:0]const u8, c.lua_CFunction }{
+            .{ "find", strFind },
+            .{ "match", strMatch },
+            .{ "gmatch", strGmatch },
+            .{ "gsub", strGsub },
+            .{ "rep", strRep },
+        }) |w| {
+            _ = c.lua_getfield(L, -1, w[0]);
+            c.lua_pushcclosure(L, w[1], 1);
+            c.lua_setfield(L, -2, w[0]);
+        }
+        pop(L, 1);
+        _ = c.lua_pushstring(L, "");
+        if (c.lua_getmetatable(L, -1) != 0) {
+            _ = c.lua_pushstring(L, "string");
+            c.lua_setfield(L, -2, "__metatable");
+            pop(L, 1);
+        }
+        pop(L, 1);
+        return 0;
     }
 
     fn rngNow(self: *Script) *Rng {
@@ -323,120 +545,272 @@ fn isBusError(msg: []const u8) bool {
 }
 
 /// The error handler every call runs under: a bus-error request passes
-/// through untouched (marked), anything else gets a traceback.
-fn msgHandler(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const msg = toSlice(l, 1) orelse "(error object is not a string)";
+/// through untouched (marked), a tripped budget passes as the sentinel,
+/// anything else gets a traceback.
+fn msgHandler(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    if (isSentinel(L, 1)) return 1;
+    const msg = toSlice(L, 1) orelse "(error object is not a string)";
     if (isBusError(msg)) {
-        _ = c.lua_pushstring(l, "\x01bus");
+        _ = c.lua_pushstring(L, "\x01bus");
         return 1;
     }
-    c.luaL_traceback(l, l, c.lua_tolstring(l, 1, null) orelse "(error object is not a string)", 1);
+    c.luaL_traceback(L, L, c.lua_tolstring(L, 1, null) orelse "(error object is not a string)", 1);
     return 1;
 }
 
-fn budgetHook(L: ?*State, ar: ?*c.lua_Debug) callconv(.c) void {
-    _ = ar;
+/// Lua's last resort for an error outside any protected call. Every host
+/// sequence is protected, so this should be unreachable; if it is not, say
+/// which plugin before Lua aborts.
+fn panicHandler(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
     const s = scriptOf(L);
-    s.budget -= 1;
-    if (s.budget <= 0) {
-        s.budget = BUDGET_TICKS; // room to unwind
-        _ = c.luaL_error(L, "instruction budget exceeded (%d million VM instructions): a runaway loop?", @as(c_int, BUDGET_TICKS * HOOK_EVERY / 1_000_000));
+    std.debug.print("ladybug: unprotected Lua error in plugin {s}: {s}\n", .{ std.fs.path.basename(s.path), toSlice(L, -1) orelse "?" });
+    return 0;
+}
+
+fn budgetHook(L0: ?*State, ar: ?*c.lua_Debug) callconv(.c) void {
+    _ = ar;
+    const L = L0.?;
+    const s = scriptOf(L);
+    if (s.tripped == null) {
+        s.ticks -= 1;
+        if (s.ticks <= 0) {
+            s.tripped = .instructions;
+        } else if (nowNs() > s.deadline) s.tripped = .time;
+    }
+    if (s.tripped != null) {
+        // Sticky: every instruction from here raises again, so neither a
+        // pcall nor an error handler can keep the script running.
+        c.lua_sethook(L, budgetHook, c.LUA_MASKCOUNT, 1);
+        _ = raiseSentinel(L);
     }
 }
 
-fn luaPrint(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const s = scriptOf(l);
+fn luaPcall(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    c.luaL_checkany(L, 1);
+    const n = c.lua_gettop(L);
+    const st = pcall(L, n - 1, c.LUA_MULTRET, 0);
+    if (st != c.LUA_OK and (scriptOf(L).tripped != null or isSentinel(L, -1))) return raiseSentinel(L);
+    c.lua_pushboolean(L, @intFromBool(st == c.LUA_OK));
+    c.lua_rotate(L, 1, 1);
+    return c.lua_gettop(L);
+}
+
+fn luaXpcall(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const n = c.lua_gettop(L);
+    c.luaL_checktype(L, 2, c.LUA_TFUNCTION);
+    // Wrap the handler: once the budget has tripped it must not run at all
+    // (it would run with hooks off, inside the hook's error).
+    c.lua_pushvalue(L, 2);
+    c.lua_pushcclosure(L, xpcallHandler, 1);
+    c.lua_copy(L, -1, 2);
+    pop(L, 1);
+    // f, h, args... -> h, f, args...
+    c.lua_pushvalue(L, 2);
+    c.lua_rotate(L, 1, 1); // h, f, h, args...
+    c.lua_rotate(L, 3, -1); // h, f, args..., h
+    pop(L, 1); // h, f, args...
+    const st = pcall(L, n - 2, c.LUA_MULTRET, 1);
+    if (st != c.LUA_OK and (scriptOf(L).tripped != null or isSentinel(L, -1))) return raiseSentinel(L);
+    c.lua_pushboolean(L, @intFromBool(st == c.LUA_OK));
+    c.lua_copy(L, -1, 1); // the status replaces the handler
+    pop(L, 1);
+    return c.lua_gettop(L);
+}
+
+fn xpcallHandler(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    if (scriptOf(L).tripped != null or isSentinel(L, 1)) {
+        c.lua_pushlightuserdata(L, &sentinel);
+        return 1;
+    }
+    c.lua_pushvalue(L, upvalue(1));
+    c.lua_rotate(L, 1, 1);
+    c.lua_callk(L, c.lua_gettop(L) - 1, 1, 0, null);
+    return 1;
+}
+
+fn luaSetmetatable(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    if (c.lua_type(L, 2) == c.LUA_TTABLE) {
+        for ([_][*:0]const u8{ "__gc", "__close", "__mode" }) |k| {
+            _ = c.lua_pushstring(L, k);
+            const t = c.lua_rawget(L, 2);
+            pop(L, 1);
+            if (t != c.LUA_TNIL) return c.luaL_error(L, "setmetatable: %s is not available to plugins", k);
+        }
+    }
+    c.lua_pushvalue(L, upvalue(1));
+    c.lua_rotate(L, 1, 1);
+    c.lua_callk(L, c.lua_gettop(L) - 1, 1, 0, null);
+    return 1;
+}
+
+fn luaPrint(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const s = scriptOf(L);
     const w = s.log_out orelse return 0;
-    const n = c.lua_gettop(l);
+    const n = c.lua_gettop(L);
     const who = if (s.current) |d| d.inst.host.instance_name else std.fs.path.basename(s.path);
     w.print("[{s}]", .{who}) catch {};
     var i: c_int = 1;
     while (i <= n) : (i += 1) {
-        const t = c.luaL_tolstring(l, i, null);
+        const t = c.luaL_tolstring(L, i, null);
         w.print(" {s}", .{std.mem.span(t)}) catch {};
-        pop(l, 1);
+        pop(L, 1);
     }
     w.writeByte('\n') catch {};
     w.flush() catch {};
     return 0;
 }
 
-fn luaCollect(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const opt = if (c.lua_type(l, 1) == c.LUA_TSTRING) std.mem.span(c.lua_tolstring(l, 1, null).?) else "count";
-    if (!std.mem.eql(u8, opt, "count")) return c.luaL_error(l, "collectgarbage: only \"count\" is available to plugins");
-    const kb = c.lua_gc(l, c.LUA_GCCOUNT);
-    const b = c.lua_gc(l, c.LUA_GCCOUNTB);
-    c.lua_pushnumber(l, @as(f64, @floatFromInt(kb)) + @as(f64, @floatFromInt(b)) / 1024.0);
+fn luaCollect(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const opt = if (c.lua_type(L, 1) == c.LUA_TSTRING) toSlice(L, 1).? else "count";
+    if (!std.mem.eql(u8, opt, "count")) return c.luaL_error(L, "collectgarbage: only \"count\" is available to plugins");
+    const kb = c.lua_gc(L, c.LUA_GCCOUNT);
+    const b = c.lua_gc(L, c.LUA_GCCOUNTB);
+    c.lua_pushnumber(L, @as(f64, @floatFromInt(kb)) + @as(f64, @floatFromInt(b)) / 1024.0);
     return 1;
 }
 
-fn luaRequire(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const s = scriptOf(l);
+fn luaRequire(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const s = scriptOf(L);
     var nlen: usize = 0;
-    const nptr = c.luaL_checklstring(l, 1, &nlen);
+    const nptr = c.luaL_checklstring(L, 1, &nlen);
     const name = nptr[0..nlen];
     // A sibling file by plain name: no paths, no dots.
-    if (name.len == 0 or name.len > 64) return c.luaL_error(l, "require: bad module name");
+    if (name.len == 0 or name.len > 64) return c.luaL_error(L, "require: bad module name");
     for (name) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return c.luaL_error(l, "require '%s': only sibling modules by plain name ([A-Za-z0-9_]) can be loaded", nptr);
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return c.luaL_error(L, "require '%s': only sibling modules by plain name ([A-Za-z0-9_]) can be loaded", nptr);
     }
-    getRef(l, s.loaded_ref);
-    if (c.lua_getfield(l, -1, nptr) != c.LUA_TNIL) return 1;
-    pop(l, 1);
+    getRef(L, s.loaded_ref);
+    if (c.lua_getfield(L, -1, nptr) != c.LUA_TNIL) return 1;
+    pop(L, 1);
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}.lua", .{ s.dir, name }) catch return c.luaL_error(l, "require: path too long");
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}.lua", .{ s.dir, name }) catch return c.luaL_error(L, "require: path too long");
     const src = std.Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .limited(1 << 22)) catch
-        return c.luaL_error(l, "require '%s': no %s.lua beside the plugin", nptr, nptr);
+        return c.luaL_error(L, "require '%s': no %s.lua beside the plugin", nptr, nptr);
     var chunk_buf: [80]u8 = undefined;
     const chunk = std.fmt.bufPrintZ(&chunk_buf, "@{s}.lua", .{name}) catch unreachable;
-    const rc = c.luaL_loadbufferx(l, src.ptr, src.len, chunk.ptr, "t");
+    const rc = c.luaL_loadbufferx(L, src.ptr, src.len, chunk.ptr, "t");
     s.gpa.free(src);
-    if (rc != c.LUA_OK) return c.lua_error(l);
-    c.lua_callk(l, 0, 1, 0, null);
-    if (c.lua_type(l, -1) == c.LUA_TNIL) {
-        pop(l, 1);
-        c.lua_pushboolean(l, 1);
+    if (rc != c.LUA_OK) return c.lua_error(L);
+    c.lua_callk(L, 0, 1, 0, null);
+    if (c.lua_type(L, -1) == c.LUA_TNIL) {
+        pop(L, 1);
+        c.lua_pushboolean(L, 1);
     }
-    c.lua_pushvalue(l, -1);
-    c.lua_setfield(l, -3, nptr);
+    c.lua_pushvalue(L, -1);
+    c.lua_setfield(L, -3, nptr);
     return 1;
 }
 
-fn luaRandom(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const rng = scriptOf(l).rngNow();
+fn luaRandom(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const rng = scriptOf(L).rngNow();
     const v = rng.next();
-    const n = c.lua_gettop(l);
+    const n = c.lua_gettop(L);
     if (n == 0) {
         // A float in [0, 1), from the top 53 bits.
-        c.lua_pushnumber(l, @as(f64, @floatFromInt(v >> 11)) * (1.0 / 9007199254740992.0));
+        c.lua_pushnumber(L, @as(f64, @floatFromInt(v >> 11)) * (1.0 / 9007199254740992.0));
         return 1;
     }
     var lo: i64 = 1;
     var hi: i64 = undefined;
     if (n == 1) {
-        hi = c.luaL_checkinteger(l, 1);
+        hi = c.luaL_checkinteger(L, 1);
     } else {
-        lo = c.luaL_checkinteger(l, 1);
-        hi = c.luaL_checkinteger(l, 2);
+        lo = c.luaL_checkinteger(L, 1);
+        hi = c.luaL_checkinteger(L, 2);
     }
-    if (lo > hi) return c.luaL_argerror(l, n, "interval is empty");
+    if (lo > hi) return c.luaL_argerror(L, n, "interval is empty");
     const span: u64 = @bitCast(hi -% lo);
     const r = if (span == std.math.maxInt(u64)) v else v % (span + 1);
-    c.lua_pushinteger(l, lo +% @as(i64, @bitCast(r)));
+    c.lua_pushinteger(L, lo +% @as(i64, @bitCast(r)));
     return 1;
 }
 
-fn luaRandomseed(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const seed: u64 = @bitCast(c.luaL_optinteger(l, 1, 0));
-    scriptOf(l).rngNow().* = Rng.seeded(seed);
+fn luaRandomseed(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const seed: u64 = @bitCast(c.luaL_optinteger(L, 1, 0));
+    scriptOf(L).rngNow().* = Rng.seeded(seed);
     return 0;
+}
+
+// -- the string guards ----------------------------------------------------------
+
+/// Call the original string function (upvalue 1) with the same arguments.
+fn callOriginal(L: *State) c_int {
+    const n = c.lua_gettop(L);
+    c.lua_pushvalue(L, upvalue(1));
+    c.lua_rotate(L, 1, 1);
+    c.lua_callk(L, n, c.LUA_MULTRET, 0, null);
+    return c.lua_gettop(L);
+}
+
+/// Refuse a pattern operation that is too big or would backtrack too long.
+fn guardPattern(L: *State, op: lua_pattern.Op, init_arg: c_int, plain_arg: c_int) void {
+    var sl: usize = 0;
+    const sp = c.luaL_checklstring(L, 1, &sl);
+    var pl: usize = 0;
+    const pp = c.luaL_checklstring(L, 2, &pl);
+    if (sl > MAX_SUBJECT) _ = c.luaL_error(L, "string too long for pattern matching in a plugin (limit %d bytes)", @as(c_int, MAX_SUBJECT));
+    if (pl > MAX_PATTERN) _ = c.luaL_error(L, "pattern too long (limit %d bytes)", @as(c_int, MAX_PATTERN));
+    if (plain_arg != 0 and c.lua_toboolean(L, plain_arg) != 0) return; // a plain find
+    // The 1-based init, as lstrlib reads it.
+    var init: usize = 0;
+    if (init_arg != 0) {
+        const i = c.luaL_optinteger(L, init_arg, 1);
+        const len: i64 = @intCast(sl);
+        const pos: i64 = if (i > 0) i else if (i == 0) 1 else if (i < -len) 1 else len + i + 1;
+        if (pos > len + 1) return; // lstrlib returns fail without matching
+        init = @intCast(pos - 1);
+    }
+    const max_subs: u64 = if (op == .gsub and c.lua_type(L, 4) == c.LUA_TNUMBER) @intCast(@max(0, c.lua_tointegerx(L, 4, null))) else std.math.maxInt(u64);
+    switch (lua_pattern.check(op, sp[0..sl], pp[0..pl], init, max_subs, PATTERN_BUDGET)) {
+        .ok, .malformed => {}, // a malformed pattern gets Lua's own error
+        .too_costly => _ = c.luaL_error(L, "pattern too expensive to match (it would backtrack for too long)"),
+    }
+}
+
+fn strFind(L0: ?*State) callconv(.c) c_int {
+    guardPattern(L0.?, .find, 3, 4);
+    return callOriginal(L0.?);
+}
+
+fn strMatch(L0: ?*State) callconv(.c) c_int {
+    guardPattern(L0.?, .find, 3, 0);
+    return callOriginal(L0.?);
+}
+
+fn strGmatch(L0: ?*State) callconv(.c) c_int {
+    guardPattern(L0.?, .gmatch, 3, 0);
+    return callOriginal(L0.?);
+}
+
+fn strGsub(L0: ?*State) callconv(.c) c_int {
+    guardPattern(L0.?, .gsub, 0, 0);
+    return callOriginal(L0.?);
+}
+
+fn strRep(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    var l: usize = 0;
+    _ = c.luaL_checklstring(L, 1, &l);
+    const n = c.luaL_checkinteger(L, 2);
+    var sepl: usize = 0;
+    if (c.lua_type(L, 3) > 0) _ = c.luaL_checklstring(L, 3, &sepl);
+    if (n > 0) {
+        const total = std.math.mul(u64, @intCast(n), l + sepl) catch std.math.maxInt(u64);
+        if (total > MAX_REP) return c.luaL_error(L, "string.rep: result too large for a plugin (limit %d bytes)", @as(c_int, MAX_REP));
+    }
+    return callOriginal(L);
 }
 
 // -- one instance ------------------------------------------------------------
@@ -454,6 +828,7 @@ pub const LuaDev = struct {
     args_ref: c_int,
     /// The model's functions, looked up once.
     fns: [std.meta.fields(Fn).len]c_int,
+    aligned: bool = false,
     rng: Rng,
 
     const Init = struct {
@@ -481,7 +856,6 @@ pub const LuaDev = struct {
 
     fn init(in: Init, inst: *Instance) Instance.CreateError!device.Backend {
         const s = in.script;
-        const L = s.L;
         const self = try inst.gpa.create(LuaDev);
         errdefer inst.gpa.destroy(self);
         self.* = .{
@@ -497,72 +871,127 @@ pub const LuaDev = struct {
         };
         errdefer inst.gpa.free(self.model);
 
-        // The model table, and its functions.
-        getRef(L, s.models_ref);
-        _ = c.lua_pushlstring(L, in.model.ptr, in.model.len);
-        if (c.lua_rawget(L, -2) != c.LUA_TTABLE) {
-            pop(L, 2);
-            in.diag.set("no model '{s}'", .{in.model});
+        var ctx = SetupCtx{ .dev = self, .args_json = in.args_json };
+        s.armBudget();
+        if (!protect(s.L, SetupCtx.run, &ctx, in.diag)) return Instance.CreateError.CreateRefused;
+        if (ctx.bad) |msg| {
+            in.diag.set("{s}", .{msg});
             return Instance.CreateError.CreateRefused;
         }
-        var aligned = false;
-        inline for (std.meta.fields(Fn)) |f| {
-            if (c.lua_getfield(L, -1, f.name) == c.LUA_TFUNCTION) {
-                self.fns[f.value] = c.luaL_ref(L, REGISTRY);
-            } else pop(L, 1);
-        }
-        _ = c.lua_getfield(L, -1, "aligned32");
-        aligned = c.lua_toboolean(L, -1) != 0;
-        pop(L, 1);
-        self.model_ref = c.luaL_ref(L, REGISTRY);
-        pop(L, 1); // models
-
-        // The `dev` handle: a userdata pointing back here.
-        const ud: *?*LuaDev = @ptrCast(@alignCast(c.lua_newuserdatauv(L, @sizeOf(?*LuaDev), 0)));
-        ud.* = self;
-        pushDevMetatable(L);
-        _ = c.lua_setmetatable(L, -2);
-        self.dev_ref = c.luaL_ref(L, REGISTRY);
-
-        // The args, as a Lua table.
-        pushJsonArgs(L, in.args_json) catch {
-            in.diag.set("args are not valid JSON", .{});
-            return Instance.CreateError.CreateRefused;
-        };
-        self.args_ref = c.luaL_ref(L, REGISTRY);
-
         if (!self.runCreate(in.diag)) return Instance.CreateError.CreateRefused;
         return .{
             .ctx = self,
             .vtable = if (self.fns[@intFromEnum(Fn.rom_write)] != c.LUA_NOREF) &vtable else &vtable_no_rom,
-            .flags = if (aligned) device.ALIGNED32 else 0,
+            .flags = if (self.aligned) device.ALIGNED32 else 0,
         };
     }
+
+    /// The Lua side of setting up an instance, in a protected call: the
+    /// model's functions, the `dev` handle, the args table.
+    const SetupCtx = struct {
+        dev: *LuaDev,
+        args_json: []const u8,
+        bad: ?[]const u8 = null,
+
+        fn run(L0: ?*State) callconv(.c) c_int {
+            const L = L0.?;
+            const x = ctxOf(SetupCtx, L);
+            const self = x.dev;
+            getRef(L, self.script.models_ref);
+            _ = c.lua_pushlstring(L, self.model.ptr, self.model.len);
+            if (c.lua_rawget(L, -2) != c.LUA_TTABLE) {
+                x.bad = "no such model";
+                return 0;
+            }
+            inline for (std.meta.fields(Fn)) |f| {
+                _ = c.lua_pushstring(L, f.name);
+                if (c.lua_rawget(L, -2) == c.LUA_TFUNCTION) {
+                    self.fns[f.value] = c.luaL_ref(L, REGISTRY);
+                } else pop(L, 1);
+            }
+            _ = c.lua_pushstring(L, "aligned32");
+            _ = c.lua_rawget(L, -2);
+            self.aligned = c.lua_toboolean(L, -1) != 0;
+            pop(L, 1);
+            self.model_ref = c.luaL_ref(L, REGISTRY);
+
+            // The `dev` handle: a userdata pointing back here.
+            const ud: *?*LuaDev = @ptrCast(@alignCast(c.lua_newuserdatauv(L, @sizeOf(?*LuaDev), 0)));
+            ud.* = self;
+            pushDevMetatable(L);
+            _ = c.lua_setmetatable(L, -2);
+            self.dev_ref = c.luaL_ref(L, REGISTRY);
+
+            // The args, as a Lua table.
+            if (!pushJsonArgs(L, x.args_json)) {
+                x.bad = "args are not valid JSON";
+                return 0;
+            }
+            self.args_ref = c.luaL_ref(L, REGISTRY);
+            return 0;
+        }
+    };
 
     /// Call `create(dev, args)` and make its result `self`.
     fn runCreate(self: *LuaDev, diag: ?*Diagnostic) bool {
         const L = self.script.L;
         const ref = self.fns[@intFromEnum(Fn.create)];
         if (ref == c.LUA_NOREF) {
-            c.lua_createtable(L, 0, 0);
-        } else {
-            pushFn(L, msgHandler);
-            getRef(L, ref);
-            getRef(L, self.dev_ref);
-            getRef(L, self.args_ref);
-            if (!self.protectedCall(2, 1, "create", diag)) return false;
-            if (c.lua_type(L, -1) != c.LUA_TTABLE) {
-                pop(L, 2);
-                const m = "create must return a table (the instance's `self`)";
-                if (diag) |d| d.set("{s}.create: {s}", .{ self.model, m }) else self.inst.fail("{s}: {s}.create: {s}", .{ self.script.name, self.model, m });
-                return false;
-            }
-            c.lua_rotate(L, -2, 1); // result below the handler
-            pop(L, 1);
+            const Ctx = struct {
+                d: *LuaDev,
+                fn run(L1: ?*State) callconv(.c) c_int {
+                    const l = L1.?;
+                    const x = ctxOf(@This(), l);
+                    c.lua_createtable(l, 0, 0);
+                    x.d.setSelf(l);
+                    return 0;
+                }
+            };
+            var x = Ctx{ .d = self };
+            return protect(L, Ctx.run, &x, diag);
         }
+        pushFn(L, msgHandler);
+        getRef(L, ref);
+        getRef(L, self.dev_ref);
+        getRef(L, self.args_ref);
+        if (!self.protectedCall(2, 1, "create", diag)) return false;
+        if (c.lua_type(L, -1) != c.LUA_TTABLE) {
+            pop(L, 2);
+            const m = "create must return a table (the instance's `self`)";
+            if (diag) |d| d.set("{s}.create: {s}", .{ self.model, m }) else self.inst.fail("{s}: {s}.create: {s}", .{ self.script.name, self.model, m });
+            return false;
+        }
+        c.lua_rotate(L, -2, 1); // result below the handler
+        pop(L, 1);
+        // luaL_ref can fail only for memory; do it protected.
+        const Ctx = struct {
+            d: *LuaDev,
+            fn run(L1: ?*State) callconv(.c) c_int {
+                const l = L1.?;
+                const x = ctxOf(@This(), l);
+                x.d.setSelf(l); // the table, argument 2, is on top
+                return 0;
+            }
+        };
+        // Pass the table through: protect() pushes f and ctx above it; the
+        // callee sees [table, ctx] (the function slot is consumed).
+        var x = Ctx{ .d = self };
+        pushFn(L, Ctx.run);
+        c.lua_rotate(L, -2, 1); // f, table
+        c.lua_pushlightuserdata(L, &x);
+        c.lua_rotate(L, -2, 1); // f, ctx, table
+        if (pcall(L, 2, 0, 0) != c.LUA_OK) {
+            if (diag) |d| d.set("{s}", .{toSlice(L, -1) orelse "out of memory"});
+            pop(L, 1);
+            return false;
+        }
+        return true;
+    }
+
+    /// Make the value on top of the stack `self`.
+    fn setSelf(self: *LuaDev, L: *State) void {
         if (self.self_ref != c.LUA_NOREF) c.luaL_unref(L, REGISTRY, self.self_ref);
         self.self_ref = c.luaL_ref(L, REGISTRY);
-        return true;
     }
 
     /// With the handler, function and `nargs` arguments pushed, call it.
@@ -580,14 +1009,17 @@ pub const LuaDev = struct {
         const prev = s.current;
         s.current = self;
         defer s.current = prev;
-        s.budget = BUDGET_TICKS;
+        s.armBudget();
         if (pcall(L, nargs, nres, -nargs - 2) == c.LUA_OK) return true;
-        const msg = toSlice(L, -1) orelse "(error object is not a string)";
-        if (bus != null and std.mem.eql(u8, msg, "\x01bus")) {
-            bus.?.* = true;
-            pop(L, 2);
-            return false;
+        const tripped = s.tripped != null;
+        if (!tripped and bus != null) {
+            if (toSlice(L, -1)) |m| if (std.mem.eql(u8, m, "\x01bus")) {
+                bus.?.* = true;
+                pop(L, 2);
+                return false;
+            };
         }
+        const msg = s.errorText(-1);
         const line = firstLine(msg);
         if (diag) |d| {
             d.set("{s}.{s}: {s}", .{ self.model, what, line });
@@ -596,6 +1028,7 @@ pub const LuaDev = struct {
         }
         s.logTrace(msg);
         pop(L, 2);
+        s.armBudget(); // leave the hook at its normal rate
         return false;
     }
 
@@ -688,10 +1121,18 @@ pub const LuaDev = struct {
     fn destroy(ctx: *anyopaque) void {
         const self = from(ctx);
         const L = self.script.L;
+        // A `dev` the script kept (in a global, say) must not dangle.
+        if (self.dev_ref != c.LUA_NOREF) {
+            getRef(L, self.dev_ref);
+            if (c.lua_touserdata(L, -1)) |p| {
+                const ud: *?*LuaDev = @ptrCast(@alignCast(p));
+                ud.* = null;
+            }
+            pop(L, 1);
+        }
         for ([_]c_int{ self.model_ref, self.self_ref, self.dev_ref, self.args_ref } ++ self.fns) |r| {
             if (r != c.LUA_NOREF) c.luaL_unref(L, REGISTRY, r);
         }
-        // The userdata may outlive us in the Lua heap; make it inert.
         self.inst.gpa.free(self.model);
         self.inst.gpa.destroy(self);
     }
@@ -717,19 +1158,35 @@ pub const LuaDev = struct {
             try out.append(gpa, 'S');
             try out.appendSlice(gpa, str);
             pop(L, 2);
-        } else {
-            try out.append(gpa, 'T');
-            getRef(L, self.self_ref);
-            var ser = Serializer{ .L = L, .gpa = gpa, .out = &out };
-            defer ser.deinit();
-            ser.value(-1, "self") catch |e| {
-                pop(L, 1);
-                if (e == error.Unsavable) {
-                    self.inst.fail("{s}: {s}: cannot snapshot {s}: a {s} is not copyable -- store only numbers, strings, booleans and tables in self, or give the model save/restore", .{ self.script.name, self.model, ser.bad_path.items, ser.bad_type });
-                }
-                return e;
-            };
-            pop(L, 1);
+            return try out.toOwnedSlice(gpa);
+        }
+        try out.append(gpa, 'T');
+        var ser = Serializer{ .L = L, .gpa = gpa, .out = &out };
+        defer ser.deinit();
+        const Ctx = struct {
+            d: *LuaDev,
+            ser: *Serializer,
+            err: ?device.SaveError = null,
+            fn run(L1: ?*State) callconv(.c) c_int {
+                const l = L1.?;
+                const x = ctxOf(@This(), l);
+                getRef(l, x.d.self_ref);
+                x.ser.value(-1, "self", 0) catch |e| {
+                    x.err = e;
+                };
+                return 0;
+            }
+        };
+        var x = Ctx{ .d = self, .ser = &ser };
+        if (!protect(L, Ctx.run, &x, null)) {
+            self.inst.fail("{s}: {s}: out of Lua memory while saving", .{ self.script.name, self.model });
+            return error.Unsavable;
+        }
+        if (x.err) |e| {
+            if (e == error.Unsavable) {
+                self.inst.fail("{s}: {s}: cannot snapshot {s}: {s} -- store only numbers, strings, booleans and plain tables (at most {d} deep) in self, or give the model save/restore", .{ self.script.name, self.model, ser.bad_path.items, ser.bad_type, MAX_SAVE_DEPTH });
+            }
+            return e;
         }
         return try out.toOwnedSlice(gpa);
     }
@@ -749,15 +1206,24 @@ pub const LuaDev = struct {
                 pop(L, 1);
             },
             'T' => {
-                var d = Deserializer{ .L = L, .data = body };
-                // Rebuild into the existing `self` table, so its identity is
-                // kept.
-                getRef(L, self.self_ref);
-                d.intoTable(-1) catch {
-                    c.lua_settop(L, d.base_top);
-                    return device.RestoreError.RestoreRefused;
+                const Ctx = struct {
+                    d: *LuaDev,
+                    body: []const u8,
+                    ok: bool = false,
+                    fn run(L1: ?*State) callconv(.c) c_int {
+                        const l = L1.?;
+                        const x = ctxOf(@This(), l);
+                        var des = Deserializer{ .L = l, .data = x.body };
+                        // Rebuild into the existing `self` table, so its
+                        // identity is kept.
+                        getRef(l, x.d.self_ref);
+                        des.intoTable(-1) catch return 0;
+                        x.ok = true;
+                        return 0;
+                    }
                 };
-                pop(L, 1);
+                var x = Ctx{ .d = self, .body = body };
+                if (!protect(L, Ctx.run, &x, null) or !x.ok) return device.RestoreError.RestoreRefused;
             },
             else => return device.RestoreError.RestoreRefused,
         }
@@ -783,14 +1249,15 @@ const Serializer = struct {
     seen: std.AutoHashMapUnmanaged(usize, u32) = .empty,
     bad_path: std.ArrayList(u8) = .empty,
     bad_type: []const u8 = "",
-    depth: u32 = 0,
+    bad_type_buf: [64]u8 = undefined,
+    bad_type_buf_len: usize = 0,
 
     fn deinit(self: *Serializer) void {
         self.seen.deinit(self.gpa);
         self.bad_path.deinit(self.gpa);
     }
 
-    fn value(self: *Serializer, idx: c_int, path: []const u8) (device.SaveError)!void {
+    fn value(self: *Serializer, idx: c_int, path: []const u8, depth: u32) (device.SaveError)!void {
         const L = self.L;
         const i = c.lua_absindex(L, idx);
         switch (c.lua_type(L, i)) {
@@ -810,9 +1277,10 @@ const Serializer = struct {
                 try self.out.appendSlice(self.gpa, s);
             },
             c.LUA_TTABLE => {
+                if (depth >= MAX_SAVE_DEPTH) return self.refuse(path, "a table nested too deep");
                 if (c.lua_getmetatable(L, i) != 0) {
                     pop(L, 1);
-                    return self.refuse(path, "table with a metatable");
+                    return self.refuse(path, "a table with a metatable is not copyable");
                 }
                 const key = @intFromPtr(c.lua_topointer(L, i));
                 if (self.seen.get(key)) |id| {
@@ -829,20 +1297,26 @@ const Serializer = struct {
                 while (c.lua_next(L, i) != 0) {
                     var buf: [256]u8 = undefined;
                     const sub = subPath(&buf, L, path);
-                    try self.value(-2, sub);
-                    try self.value(-1, sub);
+                    try self.value(-2, sub, depth + 1);
+                    try self.value(-1, sub, depth + 1);
                     pop(L, 1);
                 }
                 try self.out.append(self.gpa, 0);
             },
-            else => |t| return self.refuse(path, std.mem.span(c.lua_typename(L, t))),
+            else => |t| {
+                var tb: [48]u8 = undefined;
+                const what = std.fmt.bufPrint(&tb, "a {s} is not copyable", .{std.mem.span(c.lua_typename(L, t))}) catch "not copyable";
+                return self.refuse(path, what);
+            },
         }
     }
 
     fn refuse(self: *Serializer, path: []const u8, what: []const u8) device.SaveError {
         self.bad_path.clearRetainingCapacity();
         self.bad_path.appendSlice(self.gpa, path) catch {};
-        self.bad_type = what;
+        self.bad_type_buf_len = @min(what.len, self.bad_type_buf.len);
+        @memcpy(self.bad_type_buf[0..self.bad_type_buf_len], what[0..self.bad_type_buf_len]);
+        self.bad_type = self.bad_type_buf[0..self.bad_type_buf_len];
         return error.Unsavable;
     }
 };
@@ -860,9 +1334,6 @@ const Deserializer = struct {
     L: *State,
     data: []const u8,
     pos: usize = 0,
-    /// The tables built so far, by id, kept on a registry table.
-    tables_ref: c_int = c.LUA_NOREF,
-    base_top: c_int = 0,
 
     const Bad = error{Bad};
 
@@ -883,7 +1354,6 @@ const Deserializer = struct {
     fn intoTable(self: *Deserializer, idx: c_int) Bad!void {
         const L = self.L;
         const t = c.lua_absindex(L, idx);
-        self.base_top = c.lua_gettop(L);
         if (try self.byte() != 'T') return error.Bad;
         if (try self.int(u32) != 0) return error.Bad;
         // Clear the old contents.
@@ -898,27 +1368,27 @@ const Deserializer = struct {
         const reg = c.lua_gettop(L);
         c.lua_pushvalue(L, t);
         c.lua_rawseti(L, reg, 0);
-        try self.fill(t, reg);
+        try self.fill(t, reg, 0);
         pop(L, 1);
         if (self.pos != self.data.len) return error.Bad;
     }
 
-    fn fill(self: *Deserializer, t: c_int, reg: c_int) Bad!void {
+    fn fill(self: *Deserializer, t: c_int, reg: c_int, depth: u32) Bad!void {
         const L = self.L;
-        if (c.lua_checkstack(L, 4) == 0) return error.Bad;
+        if (depth > MAX_SAVE_DEPTH or c.lua_checkstack(L, 4) == 0) return error.Bad;
         while (true) {
             if (self.pos < self.data.len and self.data[self.pos] == 0) {
                 self.pos += 1;
                 return;
             }
-            try self.push(reg); // key
-            try self.push(reg); // value
+            try self.push(reg, depth); // key
+            try self.push(reg, depth); // value
             if (c.lua_type(L, -2) == c.LUA_TNIL) return error.Bad;
             c.lua_rawset(L, t);
         }
     }
 
-    fn push(self: *Deserializer, reg: c_int) Bad!void {
+    fn push(self: *Deserializer, reg: c_int, depth: u32) Bad!void {
         const L = self.L;
         switch (try self.byte()) {
             0 => c.lua_pushnil(L),
@@ -937,7 +1407,7 @@ const Deserializer = struct {
                 c.lua_createtable(L, 0, 0);
                 c.lua_pushvalue(L, -1);
                 c.lua_rawseti(L, reg, id);
-                try self.fill(c.lua_gettop(L), reg);
+                try self.fill(c.lua_gettop(L), reg, depth + 1);
             },
             'R' => {
                 const id = try self.int(u32);
@@ -952,7 +1422,9 @@ const Deserializer = struct {
 
 fn devOf(L: *State) *LuaDev {
     const ud: *?*LuaDev = @ptrCast(@alignCast(c.luaL_checkudata(L, 1, "ladybug.dev")));
-    return ud.*.?;
+    if (ud.*) |d| return d;
+    _ = c.luaL_error(L, "this dev belongs to a peripheral instance that no longer exists");
+    unreachable;
 }
 
 const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
@@ -982,171 +1454,211 @@ fn pushDevMetatable(L: *State) void {
     c.lua_setfield(L, -2, "__index");
     _ = c.lua_pushstring(L, "ladybug.dev");
     c.lua_setfield(L, -2, "__name");
+    // getmetatable(dev) must not hand the script the real metatable.
+    _ = c.lua_pushstring(L, "ladybug.dev");
+    c.lua_setfield(L, -2, "__metatable");
 }
 
-fn devIndex(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const key = toSlice(l, 2) orelse "";
+fn devIndex(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const key = toSlice(L, 2) orelse "";
     const h = d.inst.host;
     if (std.mem.eql(u8, key, "base")) {
-        c.lua_pushinteger(l, @bitCast(h.base));
+        c.lua_pushinteger(L, @bitCast(h.base));
     } else if (std.mem.eql(u8, key, "size")) {
-        c.lua_pushinteger(l, @bitCast(h.size));
+        c.lua_pushinteger(L, @bitCast(h.size));
     } else if (std.mem.eql(u8, key, "name")) {
-        _ = c.lua_pushlstring(l, h.instance_name.ptr, h.instance_name.len);
+        _ = c.lua_pushlstring(L, h.instance_name.ptr, h.instance_name.len);
     } else {
-        c.lua_pushvalue(l, 2);
-        _ = c.lua_rawget(l, upvalue(1));
+        c.lua_pushvalue(L, 2);
+        _ = c.lua_rawget(L, upvalue(1));
     }
     return 1;
 }
 
-fn devIrq(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const line = c.luaL_checkinteger(l, 2);
+fn devIrq(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const line = c.luaL_checkinteger(L, 2);
     // level: true/false, or a number (nonzero is high).
-    const level = if (c.lua_type(l, 3) == c.LUA_TNUMBER) c.lua_tointegerx(l, 3, null) != 0 else c.lua_toboolean(l, 3) != 0;
-    if (line < 0) return c.luaL_argerror(l, 2, "negative line");
+    const level = if (c.lua_type(L, 3) == c.LUA_TNUMBER) c.lua_tointegerx(L, 3, null) != 0 else c.lua_toboolean(L, 3) != 0;
+    if (line < 0) return c.luaL_argerror(L, 2, "negative line");
     d.inst.irq(@intCast(line), level);
     return 0;
 }
 
-fn devConsoleWrite(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    var n: usize = 0;
-    const p = c.luaL_checklstring(l, 2, &n);
-    d.inst.consoleWrite(p[0..n]);
+/// A byte-string argument: a string, not a number that Lua would convert.
+fn checkBytes(L: *State, arg: c_int) []const u8 {
+    if (c.lua_type(L, arg) != c.LUA_TSTRING) {
+        _ = c.luaL_typeerror(L, arg, "string (bytes)");
+        unreachable;
+    }
+    return toSlice(L, arg).?;
+}
+
+fn devConsoleWrite(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    d.inst.consoleWrite(checkBytes(L, 2));
     return 0;
 }
 
-fn devConsoleRead(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    if (d.inst.consoleRead()) |b| c.lua_pushinteger(l, b) else c.lua_pushnil(l);
+fn devConsoleRead(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    if (d.inst.consoleRead()) |b| c.lua_pushinteger(L, b) else c.lua_pushnil(L);
     return 1;
 }
 
-fn devLog(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
+fn devLog(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
     var n: usize = 0;
-    const p = c.luaL_checklstring(l, 2, &n);
+    const p = c.luaL_checklstring(L, 2, &n);
     d.inst.log("{s}", .{p[0..n]});
     return 0;
 }
 
-fn devIcount(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    c.lua_pushinteger(l, @bitCast(devOf(l).inst.icount()));
+fn devIcount(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    c.lua_pushinteger(L, @bitCast(devOf(L).inst.icount()));
     return 1;
 }
 
-fn devSchedule(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const key = c.luaL_checkinteger(l, 2);
-    const deadline = c.luaL_checkinteger(l, 3);
-    if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(l, 2, "timer key must be 0 to 15");
+fn devSchedule(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const key = c.luaL_checkinteger(L, 2);
+    const deadline = c.luaL_checkinteger(L, 3);
+    if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(L, 2, "timer key must be 0 to 15");
     d.inst.scheduleKeyed(@intCast(key), @bitCast(deadline));
     return 0;
 }
 
-fn devCancel(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const key = c.luaL_checkinteger(l, 2);
-    if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(l, 2, "timer key must be 0 to 15");
+fn devCancel(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const key = c.luaL_checkinteger(L, 2);
+    if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(L, 2, "timer key must be 0 to 15");
     d.inst.scheduleKeyed(@intCast(key), 0);
     return 0;
 }
 
-fn devMemRead(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const addr: u64 = @bitCast(c.luaL_checkinteger(l, 2));
-    const len = c.luaL_checkinteger(l, 3);
-    if (len < 0 or len > 1 << 20) return c.luaL_argerror(l, 3, "length must be 0 to 1 MiB");
+fn devMemRead(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    const len = c.luaL_checkinteger(L, 3);
+    if (len < 0 or len > 1 << 20) return c.luaL_argerror(L, 3, "length must be 0 to 1 MiB");
     var b: c.luaL_Buffer = undefined;
-    const p = c.luaL_buffinitsize(l, &b, @intCast(len));
+    const p = c.luaL_buffinitsize(L, &b, @intCast(len));
     if (!d.inst.memRead(addr, p[0..@intCast(len)])) {
-        c.lua_pushnil(l);
+        c.lua_pushnil(L);
         return 1;
     }
     c.luaL_pushresultsize(&b, @intCast(len));
     return 1;
 }
 
-fn devMemWrite(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const addr: u64 = @bitCast(c.luaL_checkinteger(l, 2));
-    var n: usize = 0;
-    const p = c.luaL_checklstring(l, 3, &n);
-    c.lua_pushboolean(l, @intFromBool(d.inst.memWrite(addr, p[0..n])));
+fn devMemWrite(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    c.lua_pushboolean(L, @intFromBool(d.inst.memWrite(addr, checkBytes(L, 3))));
     return 1;
 }
 
-fn devMemFill(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const addr: u64 = @bitCast(c.luaL_checkinteger(l, 2));
-    const v = c.luaL_checkinteger(l, 3);
-    const len = c.luaL_checkinteger(l, 4);
-    if (len < 0) return c.luaL_argerror(l, 4, "negative length");
-    c.lua_pushboolean(l, @intFromBool(d.inst.memFill(addr, @truncate(@as(u64, @bitCast(v))), @intCast(len))));
+fn devMemFill(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+    const v = c.luaL_checkinteger(L, 3);
+    const len = c.luaL_checkinteger(L, 4);
+    if (len < 0) return c.luaL_argerror(L, 4, "negative length");
+    if (v < 0 or v > 0xff) return c.luaL_argerror(L, 3, "a byte value, 0 to 255");
+    c.lua_pushboolean(L, @intFromBool(d.inst.memFill(addr, @intCast(v), @intCast(len))));
     return 1;
 }
 
-fn devFuzzInput(L: ?*State) callconv(.c) c_int {
-    const l = L.?;
-    const d = devOf(l);
-    const n = c.luaL_checkinteger(l, 2);
-    if (n < 1 or n > 8) return c.luaL_argerror(l, 2, "1 to 8 bytes");
-    if (d.inst.fuzzInput(@intCast(n))) |v| c.lua_pushinteger(l, @bitCast(v)) else c.lua_pushnil(l);
+fn devFuzzInput(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const n = c.luaL_checkinteger(L, 2);
+    if (n < 1 or n > 8) return c.luaL_argerror(L, 2, "1 to 8 bytes");
+    if (d.inst.fuzzInput(@intCast(n))) |v| c.lua_pushinteger(L, @bitCast(v)) else c.lua_pushnil(L);
     return 1;
 }
 
 // -- args ---------------------------------------------------------------------
 
 /// Push the machine file's args (JSON) as a Lua table: objects and arrays
-/// become tables (arrays 1-based), numbers integers where they are whole,
-/// strings strings, true/false booleans, null nil.
-fn pushJsonArgs(L: *State, json: []const u8) !void {
+/// become tables (arrays 1-based, object keys strings), numbers integers
+/// where they are whole, true/false booleans, null nil -- and a string that
+/// is a machine-file number ("0x34000", "64K", "12") the integer it names,
+/// as numbers everywhere else in a machine file are. Any other string stays
+/// a string. False if the args are not JSON.
+fn pushJsonArgs(L: *State, json: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), if (json.len == 0) "{}" else json, .{}) catch return error.BadJson;
-    pushJson(L, v);
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), if (json.len == 0) "{}" else json, .{}) catch return false;
+    pushJson(L, v, 0);
+    return true;
 }
 
-fn pushJson(L: *State, v: std.json.Value) void {
-    _ = c.lua_checkstack(L, 3);
+fn pushJson(L: *State, v: std.json.Value, depth: u32) void {
+    if (c.lua_checkstack(L, 3) == 0 or depth > 64) {
+        c.lua_pushnil(L);
+        return;
+    }
     switch (v) {
         .null => c.lua_pushnil(L),
         .bool => |b| c.lua_pushboolean(L, @intFromBool(b)),
         .integer => |n| c.lua_pushinteger(L, n),
         .float => |f| c.lua_pushnumber(L, f),
         .number_string => |s| _ = c.lua_pushlstring(L, s.ptr, s.len),
-        .string => |s| _ = c.lua_pushlstring(L, s.ptr, s.len),
+        .string => |s| if (machineNumber(s)) |n| c.lua_pushinteger(L, @bitCast(n)) else {
+            _ = c.lua_pushlstring(L, s.ptr, s.len);
+        },
         .array => |a| {
-            c.lua_createtable(L, @intCast(a.items.len), 0);
+            c.lua_createtable(L, @intCast(@min(a.items.len, std.math.maxInt(c_int))), 0);
             for (a.items, 1..) |item, i| {
-                pushJson(L, item);
+                pushJson(L, item, depth + 1);
                 c.lua_rawseti(L, -2, @intCast(i));
             }
         },
         .object => |o| {
-            c.lua_createtable(L, 0, @intCast(o.count()));
+            c.lua_createtable(L, 0, @intCast(@min(o.count(), std.math.maxInt(c_int))));
             var it = o.iterator();
             while (it.next()) |kv| {
                 _ = c.lua_pushlstring(L, kv.key_ptr.*.ptr, kv.key_ptr.*.len);
-                pushJson(L, kv.value_ptr.*);
+                pushJson(L, kv.value_ptr.*, depth + 1);
                 c.lua_rawset(L, -3);
             }
         },
     }
+}
+
+/// A number as machine files write them: decimal, 0x hex, with an optional
+/// K/M/G suffix. Null for anything else.
+fn machineNumber(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    const mult: u64 = switch (s[s.len - 1]) {
+        'k', 'K' => 1 << 10,
+        'm', 'M' => 1 << 20,
+        'g', 'G' => 1 << 30,
+        else => 1,
+    };
+    const digits = if (mult == 1) s else s[0 .. s.len - 1];
+    if (digits.len == 0) return null;
+    // Only plain digits or 0x-hex: not "1_000", "+5", "0b1" or "0o7".
+    const hex = digits.len > 2 and digits[0] == '0' and (digits[1] == 'x' or digits[1] == 'X');
+    const body = if (hex) digits[2..] else digits;
+    for (body) |ch| {
+        if (!(if (hex) std.ascii.isHex(ch) else std.ascii.isDigit(ch))) return null;
+    }
+    const n = std.fmt.parseInt(u64, digits, 0) catch return null;
+    return std.math.mul(u64, n, mult) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,6 +1679,10 @@ const TestSys = struct {
     clock: u64 = 0,
 
     fn init(json: []const u8, plugins: []const []const u8) !*TestSys {
+        return initWith(json, plugins, .{});
+    }
+
+    fn initWith(json: []const u8, plugins: []const []const u8, limits: Limits) !*TestSys {
         const self = try testing.allocator.create(TestSys);
         errdefer testing.allocator.destroy(self);
         self.clock = 0;
@@ -1181,6 +1697,7 @@ const TestSys = struct {
             .io = testing.io,
             .log_out = &self.log,
             .console = &self.out,
+            .lua_limits = limits,
         }, &diag) catch |e| {
             std.debug.print("\nsystem setup failed: {t} {s} {s}\n", .{ e, diag.subjectText(), diag.lua.text() });
             return e;
@@ -1420,4 +1937,141 @@ test "Lua: a script that does not compile, or whose create fails, is a setup err
         .machine_dir = build_options.lua_testdir,
     }, &diag2));
     try testing.expect(std.mem.indexOf(u8, diag2.lua.text(), "no such thing: gizmo") != null);
+}
+
+// -- containment ------------------------------------------------------------------
+
+/// Fails the test run (rather than hanging CI) if a test outlives `secs`.
+const Watchdog = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    fn start(self: *Watchdog, secs: u32) !void {
+        self.thread = try std.Thread.spawn(.{}, watch, .{ self, secs });
+    }
+
+    fn watch(self: *Watchdog, secs: u32) void {
+        var left: u32 = secs * 10;
+        while (left > 0) : (left -= 1) {
+            if (self.done.load(.acquire)) return;
+            const ts = std.os.linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&ts, null);
+        }
+        std.debug.panic("a Lua containment test hung for {d} s: the watchdog failed it", .{secs});
+    }
+
+    fn stop(self: *Watchdog) void {
+        self.done.store(true, .release);
+        self.thread.join();
+    }
+};
+
+const evil_machine =
+    \\{ "arch": "armv7m", "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+    \\  "peripherals": [ { "name": "e", "plugin": "evil", "model": "evil", "base": "0x40000000", "size": "0x100" } ] }
+;
+
+fn evil() []const u8 {
+    return build_options.lua_testdir ++ "/evil.lua";
+}
+
+/// Small limits, so an attack that is contained is contained quickly.
+const tight = Limits{ .ticks = 100, .time_ns = 300 * std.time.ns_per_ms, .memory = 16 << 20 };
+
+fn expectContained(off: u64, needle: []const u8) !void {
+    return expectContainedWith(off, needle, tight);
+}
+
+fn expectContainedWith(off: u64, needle: []const u8, limits: Limits) !void {
+    var wd = Watchdog{};
+    try wd.start(30);
+    defer wd.stop();
+    const ts = try TestSys.initWith(evil_machine, &.{evil()}, limits);
+    defer ts.deinit();
+    try testing.expectError(error.PluginError, ts.load(0x4000_0000 + off));
+    const m = ts.sys.failure.message().?;
+    if (std.mem.indexOf(u8, m, needle) == null) {
+        std.debug.print("\nfailure was: {s}\n", .{m});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "containment: pcall cannot swallow the budget" {
+    try expectContained(0x00, "budget");
+}
+
+test "containment: catastrophic pattern backtracking is refused, ordinary patterns work" {
+    try expectContained(0x04, "pattern too expensive");
+    const ts = try TestSys.initWith(evil_machine, &.{evil()}, tight);
+    defer ts.deinit();
+    try testing.expectEqual(1, try ts.load(0x4000_0028));
+}
+
+test "containment: a huge string.rep is refused" {
+    try expectContained(0x08, "string.rep");
+}
+
+test "containment: finalizers and weak tables are refused" {
+    try expectContained(0x0c, "__gc is not available");
+    try expectContained(0x24, "__mode is not available");
+}
+
+test "containment: an xpcall handler that loops is stopped" {
+    try expectContainedWith(0x10, "budget", .{});
+}
+
+test "containment: memory is capped, as a clean plugin error" {
+    try expectContainedWith(0x14, "not enough memory", .{ .ticks = 100_000, .time_ns = 20 * std.time.ns_per_s, .memory = 4 << 20 });
+}
+
+test "containment: the string metatable is locked, mem_write wants bytes" {
+    const ts = try TestSys.initWith(evil_machine, &.{evil()}, tight);
+    defer ts.deinit();
+    try testing.expectEqual(1, try ts.load(0x4000_0018));
+    try testing.expectError(error.PluginError, ts.load(0x4000_0020));
+    try testing.expect(std.mem.indexOf(u8, ts.sys.failure.message().?, "string (bytes) expected") != null);
+}
+
+test "containment: self nested too deep refuses to snapshot, naming why" {
+    const ts = try TestSys.initWith(evil_machine, &.{evil()}, tight);
+    defer ts.deinit();
+    try testing.expectEqual(1, try ts.load(0x4000_002c));
+    try testing.expectError(error.Unsavable, ts.sys.saveDevices(testing.allocator));
+    try testing.expect(std.mem.indexOf(u8, ts.sys.failure.message().?, "nested too deep") != null);
+}
+
+test "containment: a dev kept past its instance raises instead of dangling" {
+    const L_json =
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "e", "plugin": "evil", "model": "evil", "base": "0x40000000", "size": "0x100", "args": { "keep_dev": true } } ] }
+    ;
+    const ts = try TestSys.initWith(L_json, &.{evil()}, tight);
+    defer ts.deinit();
+    // Destroy the instance by hand, keep the script, then make a new one
+    // that calls the stale `saved_dev`.
+    const sc = ts.sys.scripts.items[0];
+    const old = ts.sys.peripherals.items[0].instance;
+    old.destroy(testing.allocator);
+    var sink = device.IrqSink{};
+    var input = space_mod.InputStream{};
+    var diag = Diagnostic{};
+    const inst = try sc.createInstance(testing.allocator, "evil", .{ .irq = &sink, .input = &input, .failure = &ts.sys.failure, .instance_name = "e2" }, "{}", &diag);
+    ts.sys.peripherals.items[0].instance = inst; // so deinit frees it
+    const dev = inst.device();
+    try testing.expectError(error.PluginError, dev.read_checked.?(dev.ctx, 0x1c, 4));
+    try testing.expect(std.mem.indexOf(u8, ts.sys.failure.message().?, "no longer exists") != null);
+}
+
+test "args: machine-file number strings arrive as integers, other strings as strings" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "a", "plugin": "args", "model": "m", "base": "0x40000000", "size": "0x100",
+        \\    "args": { "hex": "0x34000", "size": "64K", "name": "abc", "list": [1, "2", "x"], "map": { "0x10": 5 } } } ] }
+    , &.{build_options.lua_testdir ++ "/args.lua"});
+    defer ts.deinit();
+    try testing.expectEqual(0x34000, try ts.load(0x4000_0000));
+    try testing.expectEqual(64 << 10, try ts.load(0x4000_0004));
+    try testing.expectEqual(3, try ts.load(0x4000_0008));
+    try testing.expectEqual(3, try ts.load(0x4000_000c));
+    try testing.expectEqual(5, try ts.load(0x4000_0010)); // object keys stay strings
 }

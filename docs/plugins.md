@@ -92,6 +92,32 @@ native `--plugin`.
 
 ## The script
 
+### `args`
+
+`create` gets the peripheral's machine-file `"args"` as a Lua table:
+
+- JSON objects become tables with **string keys** (`args.map["0x10"]`, not
+  `args.map[16]`); arrays become sequences, 1-based (`args.list[1]`).
+- Numbers become integers when whole, floats otherwise; `true`/`false`
+  booleans; `null` is `nil`.
+- A string that is a machine-file number -- decimal, `0x` hex, with an optional
+  `K`/`M`/`G` suffix, as addresses and sizes are written everywhere else in a
+  machine file -- arrives as that **integer**: `"size": "0x34000"` and
+  `"size": "64K"` both give a number. Any other string (`"rx": "console"`)
+  stays a string.
+
+### Where state lives
+
+**Everything that changes belongs in `self`.** `self` is what ladybug
+snapshots and restores (below) and what makes two instances of one model
+independent. Module-level variables (a `local` at the top of the script, or a
+global) and upvalues captured by your functions are *shared by every instance
+of every model in the script* and are *not snapshotted*: a fuzzer restoring a
+snapshot will not put them back. Use them only for constants and helper
+functions.
+
+### The script
+
 A script runs once, when it is loaded, and returns its plugin table:
 
 ```lua
@@ -134,9 +160,9 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
 | `dev:cancel(key)` | drop a pending deadline |
-| `dev:mem_read(addr, len)` | DMA: `len` bytes of guest RAM/ROM as a string, or `nil` if the range is not memory. `string.unpack` decodes it. |
-| `dev:mem_write(addr, str)` | DMA write (RAM and ROM); `true` on success |
-| `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value (a flash erase); `true` on success |
+| `dev:mem_read(addr, len)` | DMA: `len` (up to 1 MiB) bytes of guest RAM/ROM as a byte string, or `nil` if any of the range is not memory. `string.unpack("<I4", s)` decodes it. |
+| `dev:mem_write(addr, bytes)` | DMA write of a **byte string** (build one with `string.pack` or `string.char`; a number is an error, not converted) to RAM or ROM; returns `true`, or `false` if the range is not memory |
+| `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value 0-255 (a flash erase); `true`, or `false` if the range is not memory |
 | `dev:fuzz_input(n)` | the next `n` (1-8) bytes of the fuzz input as a little-endian integer, or `nil` once it is exhausted -- which ends the run |
 
 ## Timers
@@ -179,7 +205,24 @@ minimum yourself. Pending deadlines are part of the snapshot.
   value)` (absolute address). The store changes nothing by itself: program
   flash with `dev:mem_write`, erase with `dev:mem_fill(addr, 0xff, len)`, or
   `error("bus")` if writing is not enabled. Regions also take a `"fill"`
-  byte (RAM defaults to 0x00, ROM to 0xff).
+  byte (RAM defaults to 0x00, ROM to 0xff). A minimal NOR-flash controller:
+
+  ```lua
+  local nvmc = {}
+  function nvmc.create(dev, args) return { config = 0 } end
+  function nvmc.read(self, dev, off, size) return off == 0x504 and self.config or 0 end
+  function nvmc.write(self, dev, off, size, value)
+    if off == 0x504 then self.config = value & 3                   -- CONFIG: 1 write, 2 erase
+    elseif off == 0x508 and self.config == 2 then                  -- ERASEPAGE
+      dev:mem_fill(value & ~0x3ff, 0xff, 0x400)
+    end
+  end
+  function nvmc.rom_write(self, dev, addr, size, value)
+    if self.config ~= 1 then error("bus") end                    -- not write-enabled
+    local old = string.unpack("<I4", dev:mem_read(addr & ~3, 4))
+    dev:mem_write(addr & ~3, string.pack("<I4", old & value))    -- bits only 1 -> 0
+  end
+  ```
 
 ## Snapshots
 
@@ -224,8 +267,33 @@ Determinism, which fuzzing and replay depend on:
   hash by address; avoid depending on their `pairs` order.)
 - There is no clock, file or OS access to leak nondeterminism in.
 
-A callback that runs away -- an infinite loop -- is stopped after about 20
-million Lua VM instructions and reported as a script error.
+### Limits
+
+A plugin cannot hang, crash or exhaust ladybug; each of these ends in a
+`plugin-error` stop (or a setup error at load time) instead:
+
+- **Time.** Each callback may run about 20 million Lua VM instructions and 2
+  seconds. Past either, the callback is stopped -- and stays stopped: `pcall`
+  and `xpcall` cannot catch it, and an `xpcall` handler does not run.
+- **Memory.** Each script's Lua state may use 64 MiB. A peripheral can raise
+  its script's limit with `"memory_limit": "256M"` in its machine-file entry.
+  Running out is an ordinary Lua error ("not enough memory") in the callback
+  that asked.
+- **Work inside one C function**, where the instruction count cannot see it:
+  `string.rep` builds at most 16 MiB; `string.find`/`match`/`gmatch`/`gsub`
+  take subjects up to 16 MiB and patterns up to 4 KiB, and refuse a pattern
+  that would backtrack for too long ("pattern too expensive") -- ordinary
+  patterns are unaffected.
+- **Metatables.** `setmetatable` refuses `__gc` (finalizers run outside the
+  limits), `__close` and `__mode` (weak tables would make snapshots depend on
+  the garbage collector). The string metatable and `dev`'s metatable are
+  locked.
+- **Snapshots** refuse `self` nested more than 200 tables deep.
+
+A replay of a fuzz input (`ladybug emu --input`, `--start`) snapshots and
+restores the devices once before feeding the input, exactly as the fuzzer
+does before every input, so the replay's plugin state -- down to `pairs`
+order -- is the one the fuzz run had.
 
 ## Errors
 

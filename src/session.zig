@@ -308,6 +308,16 @@ pub const Session = struct {
         return null;
     }
 
+    /// Save every device and restore it straight away, as a fuzz snapshot
+    /// restore would: Lua plugin state is rebuilt in its saved layout, so a
+    /// replay of a fuzz input iterates tables in the same order the fuzz
+    /// run did.
+    pub fn roundTripDevices(self: *Session) !void {
+        var st = try self.sys.saveDevices(self.gpa);
+        defer st.deinit();
+        try self.sys.restoreDevices(&st);
+    }
+
     pub fn run(self: *Session, max_insns: ?u64) Engine.RunError!Stop {
         return self.engine.run(max_insns);
     }

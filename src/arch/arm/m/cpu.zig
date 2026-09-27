@@ -1051,7 +1051,10 @@ pub const Cpu = struct {
 
     fn hDsp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
-        const op: dsp.DspOp = @enumFromInt(@as(u8, @truncate(args[0])));
+        // The lifter only emits valid ops, but a bad constant must be a stop,
+        // never undefined behaviour.
+        const op = std.enums.fromInt(dsp.DspOp, args[0]) orelse
+            return self.stopWith(.{ .lifter_error = self.state.r[15] });
         return dsp.compute(op, @truncate(args[1]), @truncate(args[2]), args[3], .{ .ge = &self.state.ge, .q = &self.state.qf });
     }
 
