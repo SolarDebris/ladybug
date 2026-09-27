@@ -13,7 +13,13 @@ const std = @import("std");
 
 /// Exceptions ladybug tracks: the 16 system exceptions and up to 240 IRQs.
 pub const NUM_EXCEPTIONS = 256;
-const Set = std.StaticBitSet(NUM_EXCEPTIONS);
+/// With the Security Extension, the Non-secure instance of a banked system
+/// exception `n` (MemManage, UsageFault, SVCall, DebugMonitor, PendSV,
+/// SysTick) is tracked as `NS_BASE + n`; everything else, and the Secure
+/// instances, by exception number. The IPSR only ever shows the number.
+pub const NS_BASE = NUM_EXCEPTIONS;
+pub const NUM_IDS = NUM_EXCEPTIONS + 16;
+const Set = std.StaticBitSet(NUM_IDS);
 
 pub const RESET = 1;
 pub const NMI = 2;
@@ -21,6 +27,7 @@ pub const HARDFAULT = 3;
 pub const MEMMANAGE = 4;
 pub const BUSFAULT = 5;
 pub const USAGEFAULT = 6;
+pub const SECUREFAULT = 7;
 pub const SVCALL = 11;
 pub const PENDSV = 14;
 pub const SYSTICK = 15;
@@ -28,6 +35,87 @@ pub const IRQ0 = 16;
 
 pub const SCS_BASE: u32 = 0xe000_e000;
 pub const SCS_SIZE: u32 = 0x1000;
+
+pub const AIRCR_SYSRESETREQS: u32 = 1 << 3;
+pub const AIRCR_BFHFNMINS: u32 = 1 << 13;
+pub const AIRCR_PRIS: u32 = 1 << 14;
+
+/// Is system exception `n` banked between the Security states?
+pub fn isBanked(n: u32) bool {
+    return switch (n) {
+        MEMMANAGE, USAGEFAULT, SVCALL, 12, PENDSV, SYSTICK => true,
+        else => false,
+    };
+}
+
+/// The exception number of an NVIC id (see `NS_BASE`).
+pub fn excNumber(id: u32) u32 {
+    return if (id >= NS_BASE) id - NS_BASE else id;
+}
+
+/// PRIMASK, FAULTMASK and BASEPRI of both Security states: index 0 is
+/// Non-secure, 1 Secure (or the only bank, without the Security Extension).
+pub const Masks = struct {
+    primask: [2]u32 = .{ 0, 0 },
+    faultmask: [2]u32 = .{ 0, 0 },
+    basepri: [2]u32 = .{ 0, 0 },
+
+    pub fn single(primask: u32, faultmask: u32, basepri: u32) Masks {
+        return .{ .primask = .{ 0, primask }, .faultmask = .{ 0, faultmask }, .basepri = .{ 0, basepri } };
+    }
+};
+
+/// The Implementation Defined Attribution Unit: the SoC's fixed security map
+/// under the SAU.
+pub const Idau = union(enum) {
+    /// No IDAU: the SAU alone decides.
+    none,
+    /// Arm's SSE-200/SSE-300 subsystems (MPS2 AN505/AN521, MPS3 AN547):
+    /// address bit 28 set is Secure; `nsc` (the security controller's
+    /// NSCCFG) makes the Secure code (bit 0: 0x1xxxxxxx) or RAM (bit 1:
+    /// 0x3xxxxxxx) region Non-secure callable; the system space is exempt.
+    armsse: struct { nsc: u2 = 0 },
+
+    pub const Answer = struct { region: ?u8 = null, exempt: bool = false, ns: bool = true, nsc: bool = true };
+
+    pub fn check(self: Idau, addr: u32) Answer {
+        return switch (self) {
+            .none => .{},
+            .armsse => |c| blk: {
+                const region: u8 = @intCast(addr >> 28);
+                break :blk .{
+                    .region = region,
+                    .exempt = addr & 0xeff0_0000 == 0xe000_0000,
+                    .ns = region & 1 == 0,
+                    .nsc = (region == 1 and c.nsc & 1 != 0) or (region == 3 and c.nsc & 2 != 0),
+                };
+            },
+        };
+    }
+};
+
+/// Addresses the architecture exempts from security attribution.
+fn sauExempt(addr: u32, fetch: bool) bool {
+    return (fetch and addr >= 0xe000_0000) or
+        (addr >= 0xe000_0000 and addr <= 0xe000_2fff) or
+        (addr >= 0xe000_e000 and addr <= 0xe000_efff) or
+        (addr >= 0xe002_e000 and addr <= 0xe002_efff) or
+        (addr >= 0xe004_0000 and addr <= 0xe004_1fff) or
+        (addr >= 0xe00f_f000 and addr <= 0xe00f_ffff);
+}
+
+/// The answer of a security lookup (DDI 0553 SAttributes): Non-secure or
+/// Non-secure callable (neither means Secure), the SAU and IDAU regions
+/// for TT, and whether the address was exempt.
+pub const Attribution = struct {
+    ns: bool = false,
+    nsc: bool = false,
+    exempt: bool = false,
+    srvalid: bool = false,
+    sregion: u8 = 0,
+    irvalid: bool = false,
+    iregion: u8 = 0,
+};
 
 pub const FPCCR_RESET: u32 = 0xc000_0000;
 pub const FPCCR_ASPEN: u32 = 1 << 31;
@@ -97,7 +185,7 @@ pub const SysTick = struct {
 
 /// Something a register write asks the core to do that the NVIC cannot do
 /// itself.
-pub const Effect = enum { none, reset_request };
+pub const Effect = enum { none, reset_request, sau_changed };
 
 pub const Nvic = struct {
     /// External interrupts implemented. Reads of ICTR and the enable bits
@@ -114,6 +202,9 @@ pub const Nvic = struct {
     level: Set = .initEmpty(),
     prio: [NUM_EXCEPTIONS]u8 = @splat(0),
 
+    // The banked registers. Without the Security Extension there is one
+    // bank, these plain fields; with it they are the Secure bank and the
+    // `_ns` fields below the Non-secure one.
     vtor: u32 = 0,
     prigroup: u3 = 0,
     scr: u32 = 0,
@@ -126,9 +217,15 @@ pub const Nvic = struct {
     bfar: u32 = 0,
     /// Cortex-M3 r2p1, as QEMU reports it for `-cpu cortex-m3`.
     cpuid: u32 = 0x410f_c231,
-    /// ARMv6-M's smaller System Control Block: no configurable faults or
-    /// fault status registers, no PRIGROUP, no STIR, a read-only CCR.
+    /// No Main Extension -- ARMv6-M, or ARMv8-M Baseline: no configurable
+    /// faults or fault status registers, no PRIGROUP, no STIR, a read-only
+    /// CCR.
     v6m: bool = false,
+    /// ARMv8-M: STKALIGN is RES1, IABR and ITNS exist on Baseline too.
+    v8m: bool = false,
+    /// The Security Extension: banked registers, the SAU, ITNS, and the
+    /// Non-secure alias of the SCS.
+    security: bool = false,
     /// SCB.VTOR is implemented (optional on ARMv6-M).
     has_vtor: bool = true,
     /// SysTick is implemented (optional on ARMv6-M).
@@ -148,6 +245,34 @@ pub const Nvic = struct {
 
     systick: SysTick = .{},
 
+    // -- the Security Extension --
+    vtor_ns: u32 = 0,
+    prigroup_ns: u3 = 0,
+    scr_ns: u32 = 0,
+    ccr_ns: u32 = 1 << 9,
+    shcsr_ns: u32 = 0,
+    /// The Non-secure MMFSR and UFSR (the BFSR is shared, in `cfsr`).
+    cfsr_ns: u32 = 0,
+    mmfar_ns: u32 = 0,
+    cpacr_ns: u32 = 0,
+    /// Priorities of the Non-secure instances of the banked exceptions.
+    prio_ns: [16]u8 = @splat(0),
+    /// The Non-secure SysTick (the Cortex-M33 has one per state).
+    systick_ns: SysTick = .{},
+    /// AIRCR's Secure-only bits: SYSRESETREQS (3), BFHFNMINS (13), PRIS (14).
+    aircr_s: u32 = 0,
+    /// NSACR: Non-secure access to CP10/CP11.
+    nsacr: u32 = 0,
+    /// IRQs that target Non-secure state.
+    itns: Set = .initEmpty(),
+    sau_regions: u8 = 8,
+    sau_ctrl: u32 = 0,
+    sau_rnr: u32 = 0,
+    sau_rbar: [8]u32 = @splat(0),
+    sau_rlar: [8]u32 = @splat(0),
+    sfsr: u32 = 0,
+    sfar: u32 = 0,
+
     /// Back to power-on, keeping the configuration (IRQ count, priority
     /// bits) and the vector table base the machine was built with.
     pub fn reset(self: *Nvic, vtor: u32) void {
@@ -157,20 +282,53 @@ pub const Nvic = struct {
             .vtor = vtor,
             .cpuid = self.cpuid,
             .v6m = self.v6m,
+            .v8m = self.v8m,
+            .security = self.security,
+            .sau_regions = self.sau_regions,
             .has_vtor = self.has_vtor,
             .has_systick = self.has_systick,
             .has_fpu = self.has_fpu,
             .mvfr = self.mvfr,
             .ccr = if (self.v6m) V6M_CCR else 1 << 9,
+            .ccr_ns = if (self.v6m) V6M_CCR else 1 << 9,
         };
     }
 
-    fn valid(self: Nvic, n: u32) bool {
-        return n < IRQ0 + self.num_irq and n < NUM_EXCEPTIONS;
+    fn bfhfnmins(self: Nvic) bool {
+        return self.aircr_s & AIRCR_BFHFNMINS != 0;
     }
 
-    pub fn pend(self: *Nvic, n: u32) void {
-        if (self.valid(n)) self.pending.set(n);
+    fn pris(self: Nvic) bool {
+        return self.aircr_s & AIRCR_PRIS != 0;
+    }
+
+    /// Is `id` an exception (or a Non-secure instance of one) this NVIC has?
+    fn valid(self: Nvic, id: u32) bool {
+        if (id >= NS_BASE) return self.security and id < NUM_IDS and isBanked(id - NS_BASE);
+        return id < IRQ0 + self.num_irq and id < NUM_EXCEPTIONS;
+    }
+
+    pub fn pend(self: *Nvic, id: u32) void {
+        if (self.valid(id)) self.pending.set(id);
+    }
+
+    /// The exception `n`, banked for Security state `secure`: the id the
+    /// NVIC tracks it by.
+    pub fn idFor(self: Nvic, n: u32, secure: bool) u32 {
+        if (self.security and !secure and isBanked(n)) return NS_BASE + n;
+        return n;
+    }
+
+    /// Does exception `id` target Secure state? (Always, in effect, without
+    /// the Security Extension: there is only the one bank.)
+    pub fn targetsSecure(self: Nvic, id: u32) bool {
+        if (!self.security) return true;
+        if (id >= NS_BASE) return false;
+        if (id >= IRQ0) return !self.itns.isSet(id);
+        return switch (id) {
+            NMI, HARDFAULT, BUSFAULT => !self.bfhfnmins(),
+            else => true,
+        };
     }
 
     /// A peripheral driving IRQ line `irq`.
@@ -183,68 +341,99 @@ pub const Nvic = struct {
         } else self.level.unset(n);
     }
 
-    /// The configured or fixed priority of exception `n`.
-    pub fn priority(self: Nvic, n: u32) i16 {
-        return switch (n) {
+    /// The configured or fixed priority of exception `id`. With AIRCR.PRIS
+    /// set, a configurable priority of a Non-secure exception is squeezed
+    /// into the lower half of the range.
+    pub fn priority(self: Nvic, id: u32) i16 {
+        const raw: i16 = switch (id) {
             RESET => -3,
             NMI => -2,
-            HARDFAULT => -1,
-            else => self.prio[n] & self.prio_mask,
+            HARDFAULT => if (self.security and self.bfhfnmins()) -3 else -1,
+            else => if (id >= NS_BASE) self.prio_ns[id - NS_BASE] & self.prio_mask else self.prio[id] & self.prio_mask,
         };
+        if (raw >= 0 and self.security and self.pris() and !self.targetsSecure(id)) return (raw >> 1) | 0x80;
+        return raw;
     }
 
     /// The group priority: the part of a priority that decides preemption.
-    /// PRIGROUP says how many low bits are subpriority instead.
+    /// PRIGROUP (of the Security state the priority belongs to) says how
+    /// many low bits are subpriority instead.
     pub fn group(self: Nvic, p: i16) i16 {
+        return self.groupIn(p, true);
+    }
+
+    fn groupIn(self: Nvic, p: i16, secure: bool) i16 {
         if (p < 0) return p;
-        const sub_bits: u4 = @as(u4, self.prigroup) + 1;
+        const pg = if (secure or !self.security) self.prigroup else self.prigroup_ns;
+        const sub_bits: u4 = @as(u4, pg) + 1;
         const mask: i16 = ~((@as(i16, 1) << sub_bits) - 1);
         return p & mask;
     }
 
+    fn groupOf(self: Nvic, id: u32) i16 {
+        return self.groupIn(self.priority(id), self.targetsSecure(id));
+    }
+
     /// The priority execution is running at, from the active exceptions and
-    /// the mask registers.
-    pub fn executionPriority(self: Nvic, primask: u32, faultmask: u32, basepri: u32) i16 {
+    /// the mask registers of both Security states (DDI 0553,
+    /// ExecutionPriority).
+    pub fn executionPriorityM(self: Nvic, m: Masks) i16 {
         var p: i16 = THREAD_PRIORITY;
         var it = self.active.iterator(.{});
-        while (it.next()) |n| p = @min(p, self.group(self.priority(@intCast(n))));
-        const bp: i16 = @as(u8, @truncate(basepri)) & self.prio_mask;
-        if (bp != 0) p = @min(p, self.group(bp));
-        if (primask & 1 != 0) p = @min(p, 0);
-        if (faultmask & 1 != 0) p = @min(p, -1);
+        while (it.next()) |id| p = @min(p, self.groupOf(@intCast(id)));
+        if (self.security) {
+            const bp: i16 = @as(u8, @truncate(m.basepri[0])) & self.prio_mask;
+            if (bp != 0) p = @min(p, self.groupIn(if (self.pris()) (bp >> 1) | 0x80 else bp, false));
+        }
+        const bps: i16 = @as(u8, @truncate(m.basepri[1])) & self.prio_mask;
+        if (bps != 0) p = @min(p, self.groupIn(bps, true));
+        if (self.security and m.primask[0] & 1 != 0) p = @min(p, @as(i16, if (self.pris()) 0x80 else 0));
+        if (m.primask[1] & 1 != 0) p = @min(p, 0);
+        if (self.security and m.faultmask[0] & 1 != 0) {
+            p = @min(p, @as(i16, if (self.bfhfnmins()) -1 else if (self.pris()) 0x80 else 0));
+        }
+        if (m.faultmask[1] & 1 != 0) p = @min(p, @as(i16, if (self.security and self.bfhfnmins()) -3 else -1));
         return p;
     }
 
-    fn isEnabled(self: Nvic, n: u32) bool {
-        // System exceptions ladybug raises are always enabled; the
-        // configurable faults (4-6) are not raised at all yet.
-        return n < IRQ0 or self.enabled.isSet(n);
+    pub fn executionPriority(self: Nvic, primask: u32, faultmask: u32, basepri: u32) i16 {
+        return self.executionPriorityM(.single(primask, faultmask, basepri));
     }
 
-    /// Is the configurable fault handler for exception `n` enabled in SHCSR?
-    /// MEMFAULTENA bit 16, BUSFAULTENA bit 17, USGFAULTENA bit 18.
-    pub fn faultEnabled(self: Nvic, n: u32) bool {
-        return switch (n) {
-            MEMMANAGE => self.shcsr & (1 << 16) != 0,
+    fn isEnabled(self: Nvic, id: u32) bool {
+        // System exceptions are always enabled for pending purposes; the
+        // configurable faults are escalated when raised, not here.
+        return id < IRQ0 or id >= NS_BASE or self.enabled.isSet(id);
+    }
+
+    /// Is the configurable fault handler for exception `id` enabled in
+    /// SHCSR (of its Security state)? MEMFAULTENA 16, BUSFAULTENA 17,
+    /// USGFAULTENA 18, SECUREFAULTENA 19.
+    pub fn faultEnabled(self: Nvic, id: u32) bool {
+        const ns = id >= NS_BASE;
+        const sh = if (ns) self.shcsr_ns else self.shcsr;
+        return switch (if (ns) id - NS_BASE else id) {
+            MEMMANAGE => sh & (1 << 16) != 0,
             BUSFAULT => self.shcsr & (1 << 17) != 0,
-            USAGEFAULT => self.shcsr & (1 << 18) != 0,
+            USAGEFAULT => sh & (1 << 18) != 0,
+            SECUREFAULT => self.shcsr & (1 << 19) != 0,
             else => true,
         };
     }
 
     /// The most urgent pending, enabled exception, whatever the current
     /// priority. Ties go to the lower exception number, as the architecture
-    /// says.
+    /// says (and, for the two instances of a banked one, to Secure).
     pub fn bestPending(self: Nvic) ?u32 {
         var best: ?u32 = null;
         var best_p: i16 = std.math.maxInt(i16);
         var it = self.pending.iterator(.{});
         while (it.next()) |i| {
-            const n: u32 = @intCast(i);
-            if (!self.isEnabled(n)) continue;
-            const p = self.priority(n);
-            if (p < best_p) {
-                best = n;
+            const id: u32 = @intCast(i);
+            if (!self.isEnabled(id)) continue;
+            const p = self.priority(id);
+            if (p < best_p or (p == best_p and best != null and excNumber(id) < excNumber(best.?))) {
+                best = id;
                 best_p = p;
             }
         }
@@ -252,15 +441,23 @@ pub const Nvic = struct {
     }
 
     /// The pending exception that should be taken now, if any.
-    pub fn preempting(self: Nvic, primask: u32, faultmask: u32, basepri: u32) ?u32 {
-        const n = self.bestPending() orelse return null;
-        if (self.group(self.priority(n)) < self.executionPriority(primask, faultmask, basepri)) return n;
+    pub fn preemptingM(self: Nvic, m: Masks) ?u32 {
+        const id = self.bestPending() orelse return null;
+        if (self.groupOf(id) < self.executionPriorityM(m)) return id;
         return null;
     }
 
-    /// Would exception `n` be taken right now if it were pended?
-    pub fn canPreempt(self: Nvic, n: u32, primask: u32, faultmask: u32, basepri: u32) bool {
-        return self.group(self.priority(n)) < self.executionPriority(primask, faultmask, basepri);
+    pub fn preempting(self: Nvic, primask: u32, faultmask: u32, basepri: u32) ?u32 {
+        return self.preemptingM(.single(primask, faultmask, basepri));
+    }
+
+    /// Would exception `id` be taken right now if it were pended?
+    pub fn canPreemptM(self: Nvic, id: u32, m: Masks) bool {
+        return self.groupOf(id) < self.executionPriorityM(m);
+    }
+
+    pub fn canPreempt(self: Nvic, id: u32, primask: u32, faultmask: u32, basepri: u32) bool {
+        return self.canPreemptM(id, .single(primask, faultmask, basepri));
     }
 
     /// Is anything pending and enabled, even if masked? WFI wakes on that.
@@ -272,37 +469,108 @@ pub const Nvic = struct {
         return self.active.count();
     }
 
+    // -- the SAU --------------------------------------------------------------
+
+    /// The security attribution of `addr` (DDI 0553 SecurityCheck, as QEMU's
+    /// v8m_security_lookup does it): the SAU's answer, overridden by an
+    /// IDAU that says the address is more secure. `fetch` asks for an
+    /// instruction fetch.
+    pub fn attribution(self: Nvic, addr: u32, idau: Idau, fetch: bool, current_secure: bool) Attribution {
+        var a = Attribution{};
+        const id = idau.check(addr);
+        if (fetch and addr >> 28 == 0xf) return a; // always Secure for fetches
+        if (id.exempt or sauExempt(addr, fetch)) {
+            a.exempt = true;
+            a.ns = !current_secure;
+            return a;
+        }
+        if (id.region) |r| {
+            a.irvalid = true;
+            a.iregion = r;
+        }
+        switch (self.sau_ctrl & 3) {
+            0 => {},
+            2 => a.ns = true, // ALLNS
+            else => {
+                var r: u32 = 0;
+                while (r < self.sau_regions) : (r += 1) {
+                    const rlar = self.sau_rlar[r];
+                    if (rlar & 1 == 0) continue;
+                    const base = self.sau_rbar[r] & ~@as(u32, 0x1f);
+                    const limit = rlar | 0x1f;
+                    if (addr < base or addr > limit) continue;
+                    if (a.srvalid) {
+                        // Hits in two regions: Secure, no region number.
+                        a.ns = false;
+                        a.nsc = false;
+                        a.sregion = 0;
+                        a.srvalid = false;
+                        break;
+                    }
+                    if (rlar & 2 != 0) a.nsc = true else a.ns = true;
+                    a.srvalid = true;
+                    a.sregion = @intCast(r);
+                }
+            },
+        }
+        if (!id.ns) {
+            if (a.ns or (!id.nsc and a.nsc)) {
+                a.ns = false;
+                a.nsc = id.nsc;
+            }
+        }
+        return a;
+    }
+
     // -- the System Control Space as MMIO --------------------------------------
 
     /// A read of `size` bytes at `offset` into the SCS. `ipsr` is needed for
     /// ICSR's VECTACTIVE.
     pub fn read(self: *Nvic, offset: u32, size: u8, ipsr: u32) u32 {
+        return self.readView(offset, size, ipsr, true);
+    }
+
+    pub fn write(self: *Nvic, offset: u32, size: u8, value: u32) Effect {
+        return self.writeView(offset, size, value, true);
+    }
+
+    /// As `read`, through the view of Security state `secure`: the
+    /// Secure view of the banked registers, or the Non-secure one (a
+    /// Non-secure access, or a Secure one through the NS alias). Without
+    /// the Security Extension the view does not matter.
+    pub fn readView(self: *Nvic, offset: u32, size: u8, ipsr: u32, secure: bool) u32 {
         const shift: u5 = @intCast((offset & 3) * 8);
-        const w = self.readWord(offset & ~@as(u32, 3), ipsr);
+        const w = self.readWord(offset & ~@as(u32, 3), ipsr, secure or !self.security);
         const mask: u32 = if (size >= 4) 0xffff_ffff else (@as(u32, 1) << @intCast(size * 8)) - 1;
         return (w >> shift) & mask;
     }
 
-    pub fn write(self: *Nvic, offset: u32, size: u8, value: u32) Effect {
+    pub fn writeView(self: *Nvic, offset: u32, size: u8, value: u32, secure: bool) Effect {
         const shift: u5 = @intCast((offset & 3) * 8);
         const mask: u32 = if (size >= 4) 0xffff_ffff else ((@as(u32, 1) << @intCast(size * 8)) - 1) << shift;
-        return self.writeWord(offset & ~@as(u32, 3), value << shift, mask);
+        return self.writeWord(offset & ~@as(u32, 3), value << shift, mask, secure or !self.security);
     }
 
-    fn setWord(self: Nvic, set: Set, word: u32) u32 {
+    /// May a view see IRQ exception `n`? The Non-secure view sees only the
+    /// IRQs ITNS gives it.
+    fn irqVisible(self: Nvic, n: u32, secure: bool) bool {
+        return secure or self.itns.isSet(n);
+    }
+
+    fn setWord(self: Nvic, set: Set, word: u32, secure: bool) u32 {
         var v: u32 = 0;
         for (0..32) |b| {
             const n = IRQ0 + word * 32 + @as(u32, @intCast(b));
-            if (self.valid(n) and set.isSet(n)) v |= @as(u32, 1) << @intCast(b);
+            if (self.valid(n) and set.isSet(n) and self.irqVisible(n, secure)) v |= @as(u32, 1) << @intCast(b);
         }
         return v;
     }
 
-    fn applyBits(self: Nvic, set: *Set, word: u32, bits: u32, on: bool) void {
+    fn applyBits(self: Nvic, set: *Set, word: u32, bits: u32, on: bool, secure: bool) void {
         for (0..32) |b| {
             if (bits & (@as(u32, 1) << @intCast(b)) == 0) continue;
             const n = IRQ0 + word * 32 + @as(u32, @intCast(b));
-            if (self.valid(n)) set.setValue(n, on);
+            if (self.valid(n) and self.irqVisible(n, secure)) set.setValue(n, on);
         }
     }
 
@@ -316,41 +584,56 @@ pub const Nvic = struct {
         }
     }
 
-    /// Does exception `n` have a configurable priority register? On ARMv6-M
-    /// only SVCall, PendSV, SysTick and the IRQs do.
+    /// Does exception `n` have a configurable priority register? Without
+    /// the Main Extension only SVCall, PendSV, SysTick and the IRQs do.
     fn hasPriority(self: Nvic, n: u32) bool {
         if (!self.v6m or n >= IRQ0) return true;
         return n == SVCALL or n == PENDSV or n == SYSTICK;
     }
 
-    fn prioBytes(self: Nvic, first: u32) u32 {
+    /// Where a view's priority byte for exception `n` lives, or null for
+    /// RAZ/WI (QEMU's shpr_bank, and the ITNS rule for IRQs).
+    fn prioSlot(self: *Nvic, n: u32, secure: bool) ?*u8 {
+        if (!self.valid(n) or !self.hasPriority(n)) return null;
+        if (n >= IRQ0) return if (self.irqVisible(n, secure)) &self.prio[n] else null;
+        if (!self.security) return &self.prio[n];
+        if (isBanked(n)) return if (secure) &self.prio[n] else &self.prio_ns[n];
+        return switch (n) {
+            BUSFAULT => if (secure or self.bfhfnmins()) &self.prio[n] else null,
+            SECUREFAULT => if (secure) &self.prio[n] else null,
+            12 => &self.prio[n], // DebugMonitor: not banked
+            else => null,
+        };
+    }
+
+    fn prioBytes(self: *Nvic, first: u32, secure: bool) u32 {
         var v: u32 = 0;
         for (0..4) |i| {
             const n = first + @as(u32, @intCast(i));
-            const p: u32 = if (self.valid(n) and self.hasPriority(n)) self.prio[n] & self.prio_mask else 0;
+            const p: u32 = if (self.prioSlot(n, secure)) |slot| slot.* & self.prio_mask else 0;
             v |= p << @intCast(i * 8);
         }
         return v;
     }
 
-    fn setPrioBytes(self: *Nvic, first: u32, value: u32, mask: u32) void {
+    fn setPrioBytes(self: *Nvic, first: u32, value: u32, mask: u32, secure: bool) void {
         for (0..4) |i| {
             if ((mask >> @intCast(i * 8)) & 0xff == 0) continue;
             const n = first + @as(u32, @intCast(i));
-            if (self.valid(n) and self.hasPriority(n)) self.prio[n] = @as(u8, @truncate(value >> @intCast(i * 8))) & self.prio_mask;
+            if (self.prioSlot(n, secure)) |slot| slot.* = @as(u8, @truncate(value >> @intCast(i * 8))) & self.prio_mask;
         }
     }
 
-    /// Registers ARMv6-M (or this core's options) does not implement: they
-    /// read as zero and ignore writes.
+    /// Registers this core does not implement: they read as zero and ignore
+    /// writes.
     fn absent(self: Nvic, off: u32) bool {
         if (!self.has_systick and off >= 0x010 and off <= 0x01c) return true;
-        if (!self.has_fpu and (off == 0xd88 or (off >= 0xf34 and off <= 0xf48))) return true;
+        if (!self.has_fpu and (off == 0xd88 or off == 0xd8c or (off >= 0xf34 and off <= 0xf48))) return true;
         if (!self.has_vtor and off == 0xd08) return true;
+        if (!self.security and ((off >= 0x380 and off <= 0x3bc) or off == 0xd8c or (off >= 0xdd0 and off <= 0xde8))) return true;
         if (!self.v6m) return false;
         return switch (off) {
             0x004, // ICTR
-            0x300...0x33c, // IABR: no active-bit registers
             0xd18, // SHPR1: no configurable faults
             0xd24, // SHCSR
             0xd28,
@@ -359,116 +642,210 @@ pub const Nvic = struct {
             0xd38, // CFSR, HFSR, MMFAR, BFAR
             0xf00, // STIR
             => true,
+            // IABR: ARMv8-M Baseline has it, ARMv6-M does not.
+            0x300...0x33c => !self.v8m,
             else => false,
         };
     }
 
-    fn readWord(self: *Nvic, off: u32, ipsr: u32) u32 {
+    fn readWord(self: *Nvic, off: u32, ipsr: u32, secure: bool) u32 {
         if (self.absent(off)) return 0;
+        const ns = !secure;
         return switch (off) {
             0x004 => (self.num_irq + 31) / 32 - 1,
             0x010 => blk: {
-                const v = self.systick.csr | (@as(u32, @intFromBool(self.systick.countflag)) << 16);
-                self.systick.countflag = false; // cleared by reading
+                const st = if (ns) &self.systick_ns else &self.systick;
+                const v = st.csr | (@as(u32, @intFromBool(st.countflag)) << 16);
+                st.countflag = false; // cleared by reading
                 break :blk v;
             },
-            0x014 => self.systick.rvr,
-            0x018 => self.systick.cvr,
+            0x014 => (if (ns) &self.systick_ns else &self.systick).rvr,
+            0x018 => (if (ns) &self.systick_ns else &self.systick).cvr,
             0x01c => 0,
-            0x100...0x13c => self.setWord(self.enabled, (off - 0x100) / 4),
-            0x180...0x1bc => self.setWord(self.enabled, (off - 0x180) / 4),
-            0x200...0x23c => self.setWord(self.pending, (off - 0x200) / 4),
-            0x280...0x2bc => self.setWord(self.pending, (off - 0x280) / 4),
-            0x300...0x33c => self.setWord(self.active, (off - 0x300) / 4),
-            0x400...0x5ec => self.prioBytes(IRQ0 + (off - 0x400)),
+            0x100...0x13c => self.setWord(self.enabled, (off - 0x100) / 4, secure),
+            0x180...0x1bc => self.setWord(self.enabled, (off - 0x180) / 4, secure),
+            0x200...0x23c => self.setWord(self.pending, (off - 0x200) / 4, secure),
+            0x280...0x2bc => self.setWord(self.pending, (off - 0x280) / 4, secure),
+            0x300...0x33c => self.setWord(self.active, (off - 0x300) / 4, secure),
+            0x380...0x3bc => if (secure) self.setWord(self.itns, (off - 0x380) / 4, true) else 0,
+            0x400...0x5ec => self.prioBytes(IRQ0 + (off - 0x400), secure),
             0xd00 => self.cpuid,
             0xd04 => blk: {
                 var v: u32 = ipsr & 0x1ff;
                 if (!self.v6m and self.activeCount() <= 1) v |= 1 << 11; // RETTOBASE
-                if (self.bestPending()) |n| v |= (n & 0x1ff) << 12;
+                if (self.bestPending()) |id| v |= (excNumber(id) & 0x1ff) << 12;
                 var it = self.pending.iterator(.{});
-                while (it.next()) |n| if (n >= IRQ0) {
+                while (it.next()) |n| if (n >= IRQ0 and n < NS_BASE) {
                     v |= 1 << 22; // ISRPENDING
                     break;
                 };
-                if (self.pending.isSet(SYSTICK)) v |= 1 << 26;
-                if (self.pending.isSet(PENDSV)) v |= 1 << 28;
-                if (self.pending.isSet(NMI)) v |= 1 << 31;
+                if (self.pending.isSet(self.idFor(SYSTICK, secure))) v |= 1 << 26;
+                if (self.pending.isSet(self.idFor(PENDSV, secure))) v |= 1 << 28;
+                if ((secure or self.bfhfnmins()) and self.pending.isSet(NMI)) v |= 1 << 31;
                 break :blk v;
             },
-            0xd08 => self.vtor,
-            0xd0c => 0xfa05_0000 | (if (self.v6m) 0 else @as(u32, self.prigroup) << 8),
-            0xd10 => self.scr,
-            0xd14 => self.ccr,
-            0xd18, 0xd1c, 0xd20 => self.prioBytes(4 + (off - 0xd18)),
-            0xd24 => self.shcsr,
-            0xd28 => self.cfsr,
-            0xd88 => self.cpacr,
+            0xd08 => if (ns) self.vtor_ns else self.vtor,
+            0xd0c => blk: {
+                var v: u32 = 0xfa05_0000;
+                if (!self.v6m) v |= @as(u32, if (ns) self.prigroup_ns else self.prigroup) << 8;
+                if (self.security) v |= if (ns) self.aircr_s & AIRCR_BFHFNMINS else self.aircr_s;
+                break :blk v;
+            },
+            0xd10 => if (ns) self.scr_ns else self.scr,
+            0xd14 => if (ns) self.ccr_ns else self.ccr,
+            0xd18, 0xd1c, 0xd20 => self.prioBytes(4 + (off - 0xd18), secure),
+            0xd24 => if (ns) self.shcsr_ns | (if (self.bfhfnmins()) self.shcsr & (1 << 17) else 0) else self.shcsr,
+            0xd28 => if (ns) (self.cfsr_ns & ~@as(u32, 0xff00)) | (if (self.bfhfnmins()) self.cfsr & 0xff00 else 0) else self.cfsr,
+            0xd2c => self.hfsr,
+            0xd34 => if (ns) self.mmfar_ns else self.mmfar,
+            0xd38 => if (ns and !self.bfhfnmins()) 0 else self.bfar,
+            0xd88 => if (ns) self.cpacr_ns else self.cpacr,
+            0xd8c => if (secure) self.nsacr else 0,
+            0xdd0 => if (secure) self.sau_ctrl else 0,
+            0xdd4 => if (secure) self.sau_regions else 0,
+            0xdd8 => if (secure) self.sau_rnr else 0,
+            0xddc => if (secure and self.sau_rnr < self.sau_regions) self.sau_rbar[self.sau_rnr] else 0,
+            0xde0 => if (secure and self.sau_rnr < self.sau_regions) self.sau_rlar[self.sau_rnr] else 0,
+            0xde4 => if (secure) self.sfsr else 0,
+            0xde8 => if (secure) self.sfar else 0,
             0xf34 => self.fpccr,
             0xf38 => self.fpcar,
             0xf3c => self.fpdscr,
             0xf40 => self.mvfr[0],
             0xf44 => self.mvfr[1],
             0xf48 => self.mvfr[2],
-            0xd2c => self.hfsr,
-            0xd34 => self.mmfar,
-            0xd38 => self.bfar,
             else => 0,
         };
     }
 
-    fn writeWord(self: *Nvic, off: u32, value: u32, mask: u32) Effect {
+    fn writeWord(self: *Nvic, off: u32, value: u32, mask: u32, secure: bool) Effect {
         const v = value & mask;
         if (self.absent(off)) return .none;
+        const ns = !secure;
         switch (off) {
-            0x010 => self.systick.csr = (self.systick.csr & ~mask) | (v & 0x7),
-            0x014 => self.systick.rvr = ((self.systick.rvr & ~mask) | v) & 0x00ff_ffff,
-            0x018 => {
-                // Any write clears the counter and COUNTFLAG.
-                self.systick.cvr = 0;
-                self.systick.countflag = false;
+            0x010, 0x014, 0x018 => {
+                const st = if (ns) &self.systick_ns else &self.systick;
+                switch (off) {
+                    0x010 => st.csr = (st.csr & ~mask) | (v & 0x7),
+                    0x014 => st.rvr = ((st.rvr & ~mask) | v) & 0x00ff_ffff,
+                    else => {
+                        // Any write clears the counter and COUNTFLAG.
+                        st.cvr = 0;
+                        st.countflag = false;
+                    },
+                }
             },
-            0x100...0x13c => self.applyBits(&self.enabled, (off - 0x100) / 4, v, true),
-            0x180...0x1bc => self.applyBits(&self.enabled, (off - 0x180) / 4, v, false),
-            0x200...0x23c => self.applyBits(&self.pending, (off - 0x200) / 4, v, true),
+            0x100...0x13c => self.applyBits(&self.enabled, (off - 0x100) / 4, v, true, secure),
+            0x180...0x1bc => self.applyBits(&self.enabled, (off - 0x180) / 4, v, false, secure),
+            0x200...0x23c => self.applyBits(&self.pending, (off - 0x200) / 4, v, true, secure),
             0x280...0x2bc => {
-                self.applyBits(&self.pending, (off - 0x280) / 4, v, false);
+                self.applyBits(&self.pending, (off - 0x280) / 4, v, false, secure);
                 // A level-sensitive line still asserted stays pending: clearing
                 // it via ICPR while the source holds it high re-pends at once.
                 self.rependHeldLevels((off - 0x280) / 4, v);
             },
-            0x400...0x5ec => self.setPrioBytes(IRQ0 + (off - 0x400), value, mask),
-            0xd04 => {
-                if (v & (1 << 31) != 0) self.pend(NMI);
-                if (v & (1 << 28) != 0) self.pend(PENDSV);
-                if (v & (1 << 27) != 0) self.pending.unset(PENDSV);
-                if (v & (1 << 26) != 0) self.pend(SYSTICK);
-                if (v & (1 << 25) != 0) self.pending.unset(SYSTICK);
+            0x380...0x3bc => if (secure) {
+                const word = (off - 0x380) / 4;
+                self.applyBits(&self.itns, word, v, true, true);
+                self.applyBits(&self.itns, word, ~v & mask, false, true);
             },
-            0xd08 => self.vtor = ((self.vtor & ~mask) | v) & 0xffff_ff80,
+            0x400...0x5ec => self.setPrioBytes(IRQ0 + (off - 0x400), value, mask, secure),
+            0xd04 => {
+                if ((secure or self.bfhfnmins()) and v & (1 << 31) != 0) self.pend(NMI);
+                if (v & (1 << 28) != 0) self.pend(self.idFor(PENDSV, secure));
+                if (v & (1 << 27) != 0) self.pending.unset(self.idFor(PENDSV, secure));
+                if (v & (1 << 26) != 0) self.pend(self.idFor(SYSTICK, secure));
+                if (v & (1 << 25) != 0) self.pending.unset(self.idFor(SYSTICK, secure));
+            },
+            0xd08 => if (ns) {
+                self.vtor_ns = ((self.vtor_ns & ~mask) | v) & 0xffff_ff80;
+            } else {
+                self.vtor = ((self.vtor & ~mask) | v) & 0xffff_ff80;
+            },
             0xd0c => {
                 // Ignored without the key in the top half.
                 if (mask == 0xffff_ffff and v >> 16 == 0x05fa) {
-                    if (!self.v6m) self.prigroup = @truncate(v >> 8);
-                    if (v & (1 << 2) != 0) return .reset_request;
+                    if (!self.v6m) {
+                        if (ns) self.prigroup_ns = @truncate(v >> 8) else self.prigroup = @truncate(v >> 8);
+                    }
+                    if (self.security and secure) self.aircr_s = v & (AIRCR_SYSRESETREQS | AIRCR_BFHFNMINS | AIRCR_PRIS);
+                    if (v & (1 << 2) != 0 and (secure or self.aircr_s & AIRCR_SYSRESETREQS == 0)) return .reset_request;
                 }
             },
-            0xd10 => self.scr = (self.scr & ~mask) | (v & 0x16),
-            0xd14 => if (!self.v6m) {
-                self.ccr = (self.ccr & ~mask) | (v & 0x31b);
+            0xd10 => if (ns) {
+                self.scr_ns = (self.scr_ns & ~mask) | (v & 0x16);
+            } else {
+                self.scr = (self.scr & ~mask) | (v & 0x16);
             },
-            0xd18, 0xd1c, 0xd20 => self.setPrioBytes(4 + (off - 0xd18), value, mask),
-            0xd24 => self.shcsr = (self.shcsr & ~mask) | v,
+            0xd14 => if (!self.v6m) {
+                const ccr = if (ns) &self.ccr_ns else &self.ccr;
+                ccr.* = (ccr.* & ~mask) | (v & 0x31b);
+                // ARMv8-M: STKALIGN is RES1.
+                if (self.v8m) ccr.* |= 1 << 9;
+            },
+            0xd18, 0xd1c, 0xd20 => self.setPrioBytes(4 + (off - 0xd18), value, mask, secure),
+            0xd24 => if (ns) {
+                const bf: u32 = if (self.bfhfnmins()) 1 << 17 else 0;
+                self.shcsr_ns = (self.shcsr_ns & ~(mask & ~bf)) | (v & ~bf & ~@as(u32, 1 << 19));
+                if (bf != 0) self.shcsr = (self.shcsr & ~(mask & bf)) | (v & bf);
+            } else {
+                self.shcsr = (self.shcsr & ~mask) | v;
+            },
             // The fault status registers are write-one-to-clear.
-            0xd28 => self.cfsr &= ~v,
+            0xd28 => if (ns) {
+                self.cfsr_ns &= ~(v & ~@as(u32, 0xff00));
+                if (self.bfhfnmins()) self.cfsr &= ~(v & 0xff00);
+            } else {
+                self.cfsr &= ~v;
+            },
             0xd2c => self.hfsr &= ~v,
-            0xd34 => self.mmfar = (self.mmfar & ~mask) | v,
-            0xd88 => self.cpacr = ((self.cpacr & ~mask) | v) & 0x00f0_0000,
+            0xd34 => if (ns) {
+                self.mmfar_ns = (self.mmfar_ns & ~mask) | v;
+            } else {
+                self.mmfar = (self.mmfar & ~mask) | v;
+            },
+            0xd38 => if (secure or self.bfhfnmins()) {
+                self.bfar = (self.bfar & ~mask) | v;
+            },
+            0xd88 => if (ns) {
+                self.cpacr_ns = ((self.cpacr_ns & ~mask) | v) & 0x00f0_0000;
+            } else {
+                self.cpacr = ((self.cpacr & ~mask) | v) & 0x00f0_0000;
+            },
+            0xd8c => if (secure) {
+                self.nsacr = ((self.nsacr & ~mask) | v) & (3 << 10);
+            },
+            0xdd0 => if (secure) {
+                self.sau_ctrl = ((self.sau_ctrl & ~mask) | v) & 3;
+                return .sau_changed;
+            },
+            0xdd8 => if (secure) {
+                const r = (self.sau_rnr & ~mask) | v;
+                if (r < self.sau_regions) self.sau_rnr = r;
+            },
+            0xddc => if (secure and self.sau_rnr < self.sau_regions) {
+                const reg = &self.sau_rbar[self.sau_rnr];
+                reg.* = ((reg.* & ~mask) | v) & ~@as(u32, 0x1f);
+                return .sau_changed;
+            },
+            0xde0 => if (secure and self.sau_rnr < self.sau_regions) {
+                const reg = &self.sau_rlar[self.sau_rnr];
+                reg.* = ((reg.* & ~mask) | v) & ~@as(u32, 0x1c);
+                return .sau_changed;
+            },
+            0xde4 => if (secure) {
+                self.sfsr &= ~v;
+            },
+            0xde8 => if (secure) {
+                self.sfar = (self.sfar & ~mask) | v;
+            },
             0xf34 => self.fpccr = ((self.fpccr & ~mask) | v) & 0xc000_017b,
             0xf38 => self.fpcar = ((self.fpcar & ~mask) | v) & 0xffff_fff8,
             0xf3c => self.fpdscr = ((self.fpdscr & ~mask) | v) & 0x07c0_0000,
-            0xd38 => self.bfar = (self.bfar & ~mask) | v,
-            0xf00 => self.pend(IRQ0 + (v & 0x1ff)),
+            0xf00 => {
+                const n = IRQ0 + (v & 0x1ff);
+                if (self.irqVisible(n, secure)) self.pend(n);
+            },
             else => {},
         }
         return .none;

@@ -15,8 +15,13 @@ The known, deliberate ones are listed in KNOWN and not counted:
   * UDF.W: undefined either way (ladybug decodes it as `udf`, which faults).
   * CPS with the A or should-be-zero bit set (`cpsie a`): an A-profile form;
     ladybug keeps its v7-M choice (undefined).
+  * v8-M Baseline: BXNS/BLXNS/TT with should-be-zero bits set, and LDREX/
+    STREX with SP or PC operands (UNPREDICTABLE): undefined, as in QEMU.
 
-Usage: tools/thumb_v6m_decode_diff.py [--ladybug zig-out/bin/ladybug]
+With --profile v8m.base the same check runs against LLVM's thumbv8m.base
+(with the Security Extension), for ARMv8-M Baseline (Cortex-M23).
+
+Usage: tools/thumb_v6m_decode_diff.py [--profile v6m|v8m.base] [--ladybug zig-out/bin/ladybug]
 Needs llvm-objdump and llvm-objcopy. Exit status nonzero on an unknown
 difference.
 """
@@ -24,7 +29,12 @@ import argparse, collections, os, random, re, struct, subprocess, sys, tempfile
 
 KNOWN = {("llvm-only", "bx"), ("lb-only", "blx"), ("llvm-only", "msr"), ("llvm-only", "mrs"),
          ("lb-only", "mrs"), ("lb-only", "msr"), ("lb-only", "udf"), ("llvm-only", "cpsie"),
-         ("llvm-only", "cpsid")}
+         ("llvm-only", "cpsid"),
+         # ARMv8-M Baseline: BXNS/BLXNS and TT with their should-be-zero bits
+         # set, and the exclusives with SP/PC operands, are UNPREDICTABLE;
+         # ladybug (like QEMU) does not decode them, LLVM ignores the bits.
+         ("llvm-only", "bxns"), ("llvm-only", "blxns"), ("llvm-only", "tt"), ("llvm-only", "ttt"),
+         ("llvm-only", "tta"), ("llvm-only", "ttat"), ("llvm-only", "ldrex"), ("llvm-only", "strex")}
 
 
 def encodings():
@@ -52,15 +62,22 @@ def listing(cmd, pat):
     return out
 
 
-def compare(ladybug, blob, width, d):
+PROFILES = {
+    "v6m": ("thumbv6m-none-eabi", [], "armv6m"),
+    "v8m.base": ("thumbv8m.base-none-eabi", ["--mattr=+8msecext"], "armv8m.base"),
+}
+
+
+def compare(ladybug, blob, width, d, profile="v6m"):
+    triple, mattr, lbarch = PROFILES[profile]
     path = os.path.join(d, f"w{width}.bin")
     obj = path + ".o"
     open(path, "wb").write(b"".join(blob))
     subprocess.run(["llvm-objcopy", "-I", "binary", "-O", "elf32-littlearm",
                     "--rename-section", ".data=.text,alloc,load,code", path, obj], check=True)
     hexw = r"[0-9a-f]{4}" if width == 2 else r"[0-9a-f]{4} [0-9a-f]{4}"
-    llvm = listing(["llvm-objdump", "--triple=thumbv6m-none-eabi", "-d", obj], rf"\s+([0-9a-f]+):\s+{hexw}\s+(.*)")
-    lb = listing([ladybug, "disas", "--arch", "armv6m", path], rf"([0-9a-f]{{8}}):\s+{hexw}\s+(.*)")
+    llvm = listing(["llvm-objdump", f"--triple={triple}", *mattr, "-d", obj], rf"\s+([0-9a-f]+):\s+{hexw}\s+(.*)")
+    lb = listing([ladybug, "disas", "--arch", lbarch, path], rf"([0-9a-f]{{8}}):\s+{hexw}\s+(.*)")
     diff, ex = collections.Counter(), {}
     for off, t in lb.items():
         lo = llvm.get(off)
@@ -77,12 +94,13 @@ def compare(ladybug, blob, width, d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", default="zig-out/bin/ladybug")
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="v6m")
     a = ap.parse_args()
     hw16, hw32 = encodings()
     bad = 0
     with tempfile.TemporaryDirectory() as d:
         for width, blob in ((2, hw16), (4, hw32)):
-            n, diff, ex = compare(a.ladybug, blob, width, d)
+            n, diff, ex = compare(a.ladybug, blob, width, d, a.profile)
             print(f"{width * 8}-bit: {n} encodings compared")
             for k, v in diff.most_common():
                 known = k in KNOWN

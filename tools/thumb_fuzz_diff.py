@@ -12,9 +12,11 @@ The instructions come from random encodings filtered through capstone, so
 this covers encodings nobody thought to write a test for.
 
 With `--profile v6m` the programs are ARMv6-M only (16-bit Thumb, no IT),
-run on machines/microbit.json (Cortex-M0) against unicorn's Cortex-M0.
+run on machines/microbit.json (Cortex-M0) against unicorn's Cortex-M0. With
+`--profile v8m` they include the DSP extension and run on
+machines/cortex-m33-generic.json against unicorn's Cortex-M33.
 
-Usage: tools/thumb_fuzz_diff.py [--programs N] [--length L] [--seed S] [--profile v6m]
+Usage: tools/thumb_fuzz_diff.py [--programs N] [--length L] [--seed S] [--profile v6m|v7em|v8m]
 Exit status is nonzero on any difference; the first few are printed with the
 instruction that caused them.
 """
@@ -58,6 +60,8 @@ def make_uc():
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     if PROFILE == "v6m":
         uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M0)
+    elif PROFILE == "v8m":
+        uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M33)
     elif PROFILE == "v7em":
         uc.ctl_set_cpu_model(AC.UC_CPU_ARM_CORTEX_M7 if FP_DP else AC.UC_CPU_ARM_CORTEX_M4)
     return uc
@@ -117,7 +121,7 @@ def random_insn(rng):
             if ins[0].mnemonic.startswith("vcvt") and "#0xf" in ins[0].op_str:
                 continue
             return b, f"{ins[0].mnemonic} {ins[0].op_str}"
-        if PROFILE == "v7em" and rng.random() < 0.6:
+        if PROFILE in ("v7em", "v8m") and rng.random() < 0.6:
             h1 = rng.choice(rng.choice(DSP_HW1))
             b = struct.pack("<HH", h1, rng.randrange(0x10000))
             ins = list(md.disasm(b, 0, count=1))
@@ -140,7 +144,7 @@ def random_insn(rng):
             continue
         m = ins[0].mnemonic.split(".")[0]
         # Strip a condition suffix capstone adds inside an IT block.
-        if m not in ALLOWED and not (PROFILE == "v7em" and m in DSP):
+        if m not in ALLOWED and not (PROFILE in ("v7em", "v8m") and m in DSP):
             continue
         if re.search(r"\b(sp|pc|r13|r15)\b", ins[0].op_str):
             continue
@@ -299,7 +303,7 @@ def main():
     ap.add_argument("--programs", type=int, default=200)
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--profile", choices=["v7m", "v6m", "v7em"], default="v7m")
+    ap.add_argument("--profile", choices=["v7m", "v6m", "v7em", "v8m"], default="v7m")
     ap.add_argument("--fp", action="store_true", help="single-precision VFP too (implies --profile v7em)")
     ap.add_argument("--fp-dp", action="store_true", help="FPv5-D16 (double precision, VRINT/VSEL...) against unicorn's Cortex-M7")
     a = ap.parse_args()
@@ -315,6 +319,8 @@ def main():
             a.machine = "machines/microbit.json"
     if PROFILE == "v7em" and a.machine == "machines/cortex-m-generic.json":
         a.machine = "machines/cortex-m4-generic.json"
+    if PROFILE == "v8m" and a.machine == "machines/cortex-m-generic.json":
+        a.machine = "machines/cortex-m33-generic.json"
     if FP_MODE:
         import json
         m = json.load(open(a.machine))

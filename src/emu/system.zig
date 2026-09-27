@@ -149,7 +149,7 @@ pub const System = struct {
 
         // The Cortex-M bit-band windows, mapped over any target region they
         // alias. Skipped if the machine already put something there.
-        if (desc.isMProfile() and (desc.bitband orelse !desc.isV6m())) {
+        if (desc.isMProfile() and desc.hasBitband()) {
             self.space.addBitband("sram-bitband", 0x2200_0000, 0x0200_0000, 0x2000_0000) catch {};
             self.space.addBitband("periph-bitband", 0x4200_0000, 0x0200_0000, 0x4000_0000) catch {};
         }

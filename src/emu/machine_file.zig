@@ -109,6 +109,15 @@ pub const Machine = struct {
     fpu: ?[]const u8 = null,
     /// A periodic interrupt trigger, or null.
     interrupts: ?Interrupts = null,
+    /// ARMv8-M with the Security Extension: the SoC's IDAU (`"idau"`:
+    /// "none" or "armsse", Arm's SSE-200/SSE-300 bit-28 rule), its NSCCFG
+    /// (`"idau_nsc"`, 0-3), and the Non-secure vector table at reset
+    /// (`"vector_table_ns"`, VTOR_NS).
+    idau: Idau = .none,
+    idau_nsc: u2 = 0,
+    vector_table_ns: u64 = 0,
+
+    pub const Idau = enum { none, armsse };
 
     pub fn deinit(self: *Machine) void {
         self.arena.deinit();
@@ -128,7 +137,43 @@ pub const Machine = struct {
 
     /// Is the architecture an M-profile ARM ladybug runs?
     pub fn isMProfile(self: *const Machine) bool {
-        return std.mem.eql(u8, self.arch, "armv7m") or std.mem.eql(u8, self.arch, "armv6m");
+        return self.mArch() != null;
+    }
+
+    /// The M-profile architecture `"arch"` names ("armv7m" covers the
+    /// ARMv7E-M cores too), or null.
+    pub fn mArch(self: *const Machine) ?MArch {
+        const table = [_]struct { []const u8, MArch }{
+            .{ "armv6m", .v6m },
+            .{ "armv7m", .v7m },
+            .{ "armv8m.base", .v8m_base },
+            .{ "armv8m.main", .v8m_main },
+        };
+        for (table) |e| if (std.mem.eql(u8, self.arch, e[0])) return e[1];
+        return null;
+    }
+
+    pub const MArch = enum {
+        v6m,
+        v7m,
+        v8m_base,
+        v8m_main,
+
+        /// The core a machine file with this arch and no `"cpu"` gets.
+        pub fn defaultCpu(self: MArch) []const u8 {
+            return switch (self) {
+                .v6m => "cortex-m0",
+                .v7m => "cortex-m3",
+                .v8m_base => "cortex-m23",
+                .v8m_main => "cortex-m33",
+            };
+        }
+    };
+
+    /// Map the bit-band windows? The file's `"bitband"`, else on for
+    /// ARMv7-M only (ARMv6-M and ARMv8-M have none).
+    pub fn hasBitband(self: *const Machine) bool {
+        return self.bitband orelse (self.mArch() == .v7m and !self.isV6m());
     }
 
     pub fn flashRegion(self: Machine) ?MemRegion {
@@ -232,7 +277,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "name",        "description",  "arch",        "cpu",            "memory",
         "flash",       "vector_table", "peripherals", "injections",     "unmapped",
         "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits", "interrupts",
-        "systick",     "fpu",
+        "systick",     "fpu",          "idau",        "idau_nsc",       "vector_table_ns",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -293,6 +338,15 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         },
     };
     if (obj.get("interrupts")) |v| m.interrupts = try parseInterrupts(a, v, diag);
+    if (try optString(obj, "idau", diag)) |v| m.idau = std.meta.stringToEnum(Machine.Idau, v) orelse {
+        diag.set("idau", .{});
+        return Error.BadValue;
+    };
+    if (try optNumber(obj, "idau_nsc", diag)) |v| m.idau_nsc = std.math.cast(u2, v) orelse {
+        diag.set("idau_nsc", .{});
+        return Error.BadValue;
+    };
+    m.vector_table_ns = try optNumber(obj, "vector_table_ns", diag) orelse 0;
 
     if (try optString(obj, "unmapped", diag)) |p| {
         m.unmapped = UnmappedPolicy.parse(p) orelse {

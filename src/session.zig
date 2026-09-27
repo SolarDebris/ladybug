@@ -120,7 +120,7 @@ pub const Session = struct {
         errdefer self.desc.deinit();
 
         if (!self.desc.isMProfile()) {
-            diag.set("{s}: architecture '{s}' is not supported yet (armv7m and armv6m are)", .{ opts.machine_path, self.desc.arch });
+            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base and armv8m.main are)", .{ opts.machine_path, self.desc.arch });
             return Error.SetupFailed;
         }
         const flash = self.desc.flashRegion() orelse {
@@ -175,8 +175,10 @@ pub const Session = struct {
         };
         errdefer self.sys.destroy();
 
-        // "arch": "armv6m" with no "cpu" means a Cortex-M0.
-        const cpu_name = if (self.desc.cpu.len == 0 and self.desc.isV6m()) "cortex-m0" else self.desc.cpu;
+        // No "cpu": the arch's representative core ("armv6m" is a Cortex-M0,
+        // "armv8m.main" a Cortex-M33).
+        const march = self.desc.mArch().?;
+        const cpu_name = if (self.desc.cpu.len == 0) march.defaultCpu() else self.desc.cpu;
         var model = arm_m.cpu.Model.named(cpu_name) orelse {
             diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, self.desc.cpu, arm_m.cpu.Model.known });
             return Error.SetupFailed;
@@ -195,8 +197,15 @@ pub const Session = struct {
             trace_fp = model.fpu != null;
         }
         const is_v6m = model.profile == .v6m;
-        if (self.desc.isV6m() != is_v6m) {
-            diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, self.desc.cpu, self.desc.arch });
+        const arch_ok = switch (march) {
+            .v6m => is_v6m,
+            // "armv7m" is also where a v6-M cpu name used to go.
+            .v7m => model.profile == .v7m or model.profile == .v7em or is_v6m,
+            .v8m_base => model.profile == .v8m_base,
+            .v8m_main => model.profile == .v8m_main,
+        };
+        if (self.desc.isV6m() != is_v6m or !arch_ok) {
+            diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
             return Error.SetupFailed;
         }
         self.cpu = arm_m.Cpu.create(gpa, &self.sys.space, .{
@@ -211,6 +220,11 @@ pub const Session = struct {
             .stop_on_fault = opts.stop_on_fault,
             .fault_log = opts.fault_log,
             .trace_fp = trace_fp,
+            .idau = switch (self.desc.idau) {
+                .none => .none,
+                .armsse => .{ .armsse = .{ .nsc = self.desc.idau_nsc } },
+            },
+            .vector_table_ns = @truncate(self.desc.vector_table_ns),
             .irq_trigger = if (self.desc.interrupts) |it| .{
                 .mode = if (it.round_robin) .round_robin else .fuzzed,
                 .every = it.every,

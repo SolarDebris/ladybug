@@ -969,6 +969,9 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
             i.ra = reg(hw2, 12);
             i.rd = reg(hw2, 8);
             if (i.ra >= SP or (!load and i.rd >= SP)) return undef(raw, 4);
+            // LDREX's bits 11:8 are should-be-one; QEMU (and LLVM) decode
+            // nothing else.
+            if (load and i.rd != 0xf) return undef(raw, 4);
             i.mem = .{ .rn = rn, .offset = .{ .imm = @intCast(bits(hw2, 7, 0) << 2) } };
         },
         0b01 => {
@@ -985,6 +988,7 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         i.rm = reg(hw2, 0);
                     },
                     0b0100, 0b0101 => {
+                        if (bits(hw2, 11, 8) != 0xf or bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
                         i.op = if (op3 == 0b0100) .ldrexb else .ldrexh;
                         i.ra = reg(hw2, 12);
                         i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
@@ -1002,6 +1006,7 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
             } else {
                 switch (op3) {
                     0b0100, 0b0101 => {
+                        if (bits(hw2, 11, 8) != 0xf) return undef(raw, 4);
                         i.op = if (op3 == 0b0100) .strexb else .strexh;
                         i.ra = reg(hw2, 12);
                         i.rd = reg(hw2, 0);
@@ -1485,7 +1490,12 @@ fn longMultiply(hw1: u32, hw2: u32, raw: u32) Insn {
         } else return undef(raw, 4),
         else => return undef(raw, 4),
     };
-    if (i.op == .sdiv or i.op == .udiv) i.rd = reg(hw2, 8);
+    if (i.op == .sdiv or i.op == .udiv) {
+        // Bits 15:12 are should-be-one; SP or PC anywhere is UNPREDICTABLE.
+        i.rd = reg(hw2, 8);
+        if (bits(hw2, 15, 12) != 0xf) return undef(raw, 4);
+        for ([_]u4{ i.rd, i.rn, i.rm }) |r| if (r == SP or r == PC) return undef(raw, 4);
+    }
     return i;
 }
 

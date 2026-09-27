@@ -1074,9 +1074,11 @@ test "an injected SP is word-aligned" {
 }
 
 test "cpu names ladybug does not model are refused, not run as a Cortex-M3" {
-    try testing.expect(cpu_mod.Model.named("cortex-m33") == null);
-    try testing.expect(cpu_mod.Model.named("cortex-m23") == null);
+    try testing.expect(cpu_mod.Model.named("cortex-m85") == null);
+    try testing.expect(cpu_mod.Model.named("cortex-m35p") == null);
     try testing.expect(cpu_mod.Model.named("bogus") == null);
+    try testing.expectEqual(.v8m_main, cpu_mod.Model.named("cortex-m33").?.profile);
+    try testing.expectEqual(.v8m_base, cpu_mod.Model.named("cortex-m23").?.profile);
     try testing.expectEqual(.v7m, cpu_mod.Model.named("").?.profile);
     try testing.expectEqual(.v6m, cpu_mod.Model.named("Cortex-M0+").?.profile);
 }
