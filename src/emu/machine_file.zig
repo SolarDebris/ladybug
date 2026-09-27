@@ -103,6 +103,10 @@ pub const Machine = struct {
     bitband: ?bool = null,
     /// SysTick implemented (optional on ARMv6-M). Default true.
     systick: bool = true,
+    /// The FPU, overriding the core's default: "none", "fpv4-sp",
+    /// "fpv5-sp", "fpv5-dp". Naming one also adds the FP registers to
+    /// `--trace` lines.
+    fpu: ?[]const u8 = null,
     /// A periodic interrupt trigger, or null.
     interrupts: ?Interrupts = null,
 
@@ -228,7 +232,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "name",        "description",  "arch",        "cpu",            "memory",
         "flash",       "vector_table", "peripherals", "injections",     "unmapped",
         "semihosting", "bitband",      "nvic_irqs",   "nvic_prio_bits", "interrupts",
-        "systick",
+        "systick",     "fpu",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -280,6 +284,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             return Error.BadValue;
         },
     };
+    m.fpu = try optString(obj, "fpu", diag);
     if (obj.get("systick")) |v| m.systick = switch (v) {
         .bool => |b| b,
         else => {

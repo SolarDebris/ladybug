@@ -604,11 +604,16 @@ fn fromAhp(comptime To: type, x: u16) To.Bits {
 /// FPToFixed: `x` * 2^fbits to a `bits`-bit integer, signed or not, rounded
 /// with `rmode`. NaN gives 0; out of range saturates; both are invalid (and
 /// not inexact).
-pub fn toInt(comptime F: type, x0: F.Bits, comptime bits: u8, signed: bool, fbits: u8, rmode: RMode, m: Mode) Result(u64) {
+pub fn toInt(comptime F: type, x0: F.Bits, bits: u8, signed: bool, fbits: u8, rmode: RMode, m: Mode) Result(u64) {
+    return toIntRounded(F, x0, bits, signed, fbits, rmode, false, m);
+}
+
+/// `toInt`, with ties rounded away from zero when `ties_away` (VCVTA).
+pub fn toIntRounded(comptime F: type, x0: F.Bits, bits: u8, signed: bool, fbits: u8, rmode: RMode, ties_away: bool, m: Mode) Result(u64) {
     var fl: u32 = 0;
     const x = flushIn(F, x0, m, &fl);
-    const maxv: i128 = if (signed) (@as(i128, 1) << (bits - 1)) - 1 else (@as(i128, 1) << bits) - 1;
-    const minv: i128 = if (signed) -(@as(i128, 1) << (bits - 1)) else 0;
+    const maxv: i128 = if (signed) (@as(i128, 1) << @intCast(bits - 1)) - 1 else (@as(i128, 1) << @intCast(bits)) - 1;
+    const minv: i128 = if (signed) -(@as(i128, 1) << @intCast(bits - 1)) else 0;
     if (F.isNan(x)) return .{ .value = 0, .flags = fl | IOC };
     const sign = F.neg(x);
     if (F.isInf(x)) return .{ .value = sat(if (sign) minv else maxv, bits), .flags = fl | IOC };
@@ -629,7 +634,7 @@ pub fn toInt(comptime F: type, x0: F.Bits, comptime bits: u8, signed: bool, fbit
         const half: u128 = if (s > 128) 0 else @as(u128, 1) << @intCast(s - 1);
         inexact = rem != 0;
         if (inexact) up = switch (rmode) {
-            .nearest => s <= 128 and (rem > half or (rem == half and ip & 1 == 1)),
+            .nearest => s <= 128 and (rem > half or (rem == half and (ties_away or ip & 1 == 1))),
             .plus => !sign,
             .minus => sign,
             .zero => false,
@@ -649,7 +654,7 @@ fn sat(v: i128, bits: u8) u64 {
 }
 
 /// FixedToFP: a `bits`-bit integer (signed or not) / 2^fbits, rounded.
-pub fn fromInt(comptime F: type, x: u64, comptime bits: u8, signed: bool, fbits: u8, m: Mode) Result(F.Bits) {
+pub fn fromInt(comptime F: type, x: u64, bits: u8, signed: bool, fbits: u8, m: Mode) Result(F.Bits) {
     var fl: u32 = 0;
     const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
     const raw = x & mask;

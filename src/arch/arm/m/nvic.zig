@@ -29,6 +29,11 @@ pub const IRQ0 = 16;
 pub const SCS_BASE: u32 = 0xe000_e000;
 pub const SCS_SIZE: u32 = 0x1000;
 
+pub const FPCCR_RESET: u32 = 0xc000_0000;
+pub const FPCCR_ASPEN: u32 = 1 << 31;
+pub const FPCCR_LSPEN: u32 = 1 << 30;
+pub const FPCCR_LSPACT: u32 = 1 << 0;
+
 /// ARMv6-M's CCR is read-only: STKALIGN and UNALIGN_TRP read as one.
 pub const V6M_CCR: u32 = (1 << 9) | (1 << 3);
 
@@ -128,6 +133,18 @@ pub const Nvic = struct {
     has_vtor: bool = true,
     /// SysTick is implemented (optional on ARMv6-M).
     has_systick: bool = true,
+    /// A floating-point unit, and its identification registers.
+    has_fpu: bool = false,
+    mvfr: [3]u32 = .{ 0, 0, 0 },
+    /// CPACR: CP10/CP11 access (bits 23:20). Reset: no access.
+    cpacr: u32 = 0,
+    /// FPCCR: ASPEN (31) and LSPEN (30) reset set -- automatic and lazy FP
+    /// state preservation -- plus LSPACT (0) and the ready bits.
+    fpccr: u32 = FPCCR_RESET,
+    /// FPCAR: where lazily preserved FP state goes.
+    fpcar: u32 = 0,
+    /// FPDSCR: the default FPSCR fields for a new FP context.
+    fpdscr: u32 = 0,
 
     systick: SysTick = .{},
 
@@ -142,6 +159,8 @@ pub const Nvic = struct {
             .v6m = self.v6m,
             .has_vtor = self.has_vtor,
             .has_systick = self.has_systick,
+            .has_fpu = self.has_fpu,
+            .mvfr = self.mvfr,
             .ccr = if (self.v6m) V6M_CCR else 1 << 9,
         };
     }
@@ -326,6 +345,7 @@ pub const Nvic = struct {
     /// read as zero and ignore writes.
     fn absent(self: Nvic, off: u32) bool {
         if (!self.has_systick and off >= 0x010 and off <= 0x01c) return true;
+        if (!self.has_fpu and (off == 0xd88 or (off >= 0xf34 and off <= 0xf48))) return true;
         if (!self.has_vtor and off == 0xd08) return true;
         if (!self.v6m) return false;
         return switch (off) {
@@ -383,6 +403,13 @@ pub const Nvic = struct {
             0xd18, 0xd1c, 0xd20 => self.prioBytes(4 + (off - 0xd18)),
             0xd24 => self.shcsr,
             0xd28 => self.cfsr,
+            0xd88 => self.cpacr,
+            0xf34 => self.fpccr,
+            0xf38 => self.fpcar,
+            0xf3c => self.fpdscr,
+            0xf40 => self.mvfr[0],
+            0xf44 => self.mvfr[1],
+            0xf48 => self.mvfr[2],
             0xd2c => self.hfsr,
             0xd34 => self.mmfar,
             0xd38 => self.bfar,
@@ -436,6 +463,10 @@ pub const Nvic = struct {
             0xd28 => self.cfsr &= ~v,
             0xd2c => self.hfsr &= ~v,
             0xd34 => self.mmfar = (self.mmfar & ~mask) | v,
+            0xd88 => self.cpacr = ((self.cpacr & ~mask) | v) & 0x00f0_0000,
+            0xf34 => self.fpccr = ((self.fpccr & ~mask) | v) & 0xc000_017b,
+            0xf38 => self.fpcar = ((self.fpcar & ~mask) | v) & 0xffff_fff8,
+            0xf3c => self.fpdscr = ((self.fpdscr & ~mask) | v) & 0x07c0_0000,
             0xd38 => self.bfar = (self.bfar & ~mask) | v,
             0xf00 => self.pend(IRQ0 + (v & 0x1ff)),
             else => {},

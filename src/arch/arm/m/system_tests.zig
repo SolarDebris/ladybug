@@ -54,6 +54,15 @@ const Sys = struct {
 
     /// As `init`, for a bare program at 0x100 with just SP and PC in the
     /// vector table.
+    fn initAt100Cfg(code: []const u16, cfg: cpu_mod.Config) !*Sys {
+        var image: [0x100 / 2 + 64]u16 = @splat(0);
+        image[0] = 0x8000;
+        image[1] = 0x2000;
+        image[2] = 0x0101;
+        @memcpy(image[0x80..][0..code.len], code);
+        return initCfg(image[0 .. 0x80 + code.len], cfg);
+    }
+
     fn initAt100(code: []const u16) !*Sys {
         var image: [0x100 / 2 + 64]u16 = @splat(0);
         image[0] = 0x8000;
@@ -70,6 +79,10 @@ const Sys = struct {
     /// An image with a full vector table: reset code at 0x100, and an SVC
     /// handler at 0x180. For the guest-controlled overflow regressions.
     fn initWithSvc(reset_code: []const u16, svc_code: []const u16) !*Sys {
+        return initWithSvcCfg(reset_code, svc_code, .{ .semihosting = true, .stop_on_fault = true });
+    }
+
+    fn initWithSvcCfg(reset_code: []const u16, svc_code: []const u16, cfg: cpu_mod.Config) !*Sys {
         var image: [0x200]u16 = @splat(0);
         image[0] = 0x8000; // SP low
         image[1] = 0x2000; // SP high = 0x20008000
@@ -80,7 +93,7 @@ const Sys = struct {
         image[23] = 0x0000;
         @memcpy(image[0x80..][0..reset_code.len], reset_code);
         @memcpy(image[0xc0..][0..svc_code.len], svc_code);
-        return init(&image);
+        return initCfg(&image, cfg);
     }
 
     fn deinit(self: *Sys) void {
@@ -1087,4 +1100,54 @@ test "ARMv6-M: no IABR, and CONTROL.nPRIV only on the M0+" {
     defer plus.deinit();
     try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x10a, .imm = 0 } }, try plus.run(100));
     try testing.expectEqual(3, plus.cpu.state.r[1]);
+}
+
+// -- floating point (FPv4-SP) ---------------------------------------------------
+
+const m4f = cpu_mod.Config{ .model = cpu_mod.Model.named("cortex-m4").?, .stop_on_fault = true };
+
+test "FP: disabled by CPACR is a NOCP UsageFault; enabled, it computes" {
+    // vmov.f32 s0, #1.0 with the FPU off.
+    var off = try Sys.initAt100Cfg(&.{ 0xeeb7, 0x0a00, 0xbe00 }, m4f);
+    defer off.deinit();
+    try testing.expect((try off.run(100)) == .undefined_instruction);
+    try testing.expect(off.cpu.nvic.cfsr & Fault.NOCP != 0);
+
+    // Enable CP10/CP11, then 1.0 + 2.0 into s2; vmov r0, s2; bkpt.
+    var on = try Sys.initAt100Cfg(&.{
+        0xf64e, 0x5088, 0xf2ce, 0x0000, // r0 = CPACR
+        0xf44f, 0x0170, 0x6001, // r1 = 0xf00000 ; str
+        0xf3bf, 0x8f6f, // isb
+        0xeeb7, 0x0a00, // vmov.f32 s0, #1.0
+        0xeef0, 0x0a00, // vmov.f32 s1, #2.0
+        0xee30, 0x1a20, // vadd.f32 s2, s0, s1
+        0xee11, 0x0a10, // vmov r0, s2
+        0xbe00,
+    }, m4f);
+    defer on.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x122, .imm = 0 } }, try on.run(100));
+    try testing.expectEqual(0x4040_0000, on.cpu.state.r[0]); // 3.0
+}
+
+test "FP: an active FP context gets an extended frame, saved lazily and restored" {
+    // Thread: enable FP, s0 = 1.0, svc, r3 = s0, r4 = CONTROL, bkpt.
+    // Handler: r5 = lr, r2 = CONTROL, s0 = 2.0 (triggers the lazy save),
+    // r6 = CONTROL, bx lr.
+    var s = try Sys.initWithSvcCfg(&.{
+        0xf64e, 0x5088, 0xf2ce, 0x0000, 0xf44f, 0x0170, 0x6001, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f,
+        0xeeb7, 0x0a00, 0xdf00, 0xee10, 0x3a10, 0xf3ef, 0x8414, 0xbe00,
+    }, &.{ 0x4675, 0xf3ef, 0x8214, 0xeeb0, 0x0a00, 0xf3ef, 0x8614, 0x4770 }, m4f);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x124, .imm = 0 } }, try s.run(200));
+    const r = s.cpu.state.r;
+    try testing.expectEqual(0xffff_ffe9, r[5]); // EXC_RETURN: extended frame, thread, MSP
+    try testing.expectEqual(0, r[2]); // the handler starts with no FP context
+    try testing.expectEqual(4, r[6]); // ...until it uses FP (CONTROL.FPCA)
+    try testing.expectEqual(0x3f80_0000, r[3]); // the thread's s0 came back
+    try testing.expectEqual(4, r[4]); // and its FP context is active again
+    // The lazily preserved s0 is in the frame, 0x20 above its base.
+    const frame: u64 = 0x2000_8000 - 0x68;
+    try testing.expectEqual(0x3f80_0000, try s.space.load(frame + 0x20, 4, .little));
+    try testing.expectEqual(frame + 0x20, s.cpu.nvic.fpcar);
+    try testing.expectEqual(@as(u32, 0), s.cpu.nvic.fpccr & 1); // LSPACT cleared
 }

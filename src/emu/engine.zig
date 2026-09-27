@@ -9,8 +9,8 @@
 //!                                             put the CPU back at the start of
 //!                                             an instruction after a mid-block
 //!                                             stop, from its insn_start
-//!     fn mode(self: *Arch) u32               anything that changes decoding
-//!     fn translate(self: *Arch, space: *AddressSpace, pc: u64, mode: u32,
+//!     fn mode(self: *Arch) u64               anything that changes decoding
+//!     fn translate(self: *Arch, space: *AddressSpace, pc: u64, mode: u64,
 //!                  max_insns: u32, out: *ir.Block) TranslateError!void
 //!     fn helpers(self: *Arch) []const interp.Helper
 //!     fn takeStop(self: *Arch) ?Stop          why a helper stopped the guest
@@ -211,7 +211,7 @@ pub fn Engine(comptime Arch: type) type {
     return struct {
         const Self = @This();
 
-        const Key = struct { pc: u64, mode: u32 };
+        const Key = struct { pc: u64, mode: u64 };
 
         gpa: Allocator,
         arch: *Arch,
@@ -298,7 +298,7 @@ pub fn Engine(comptime Arch: type) type {
             return self.env.retired;
         }
 
-        fn lookup(self: *Self, pc: u64, mode: u32) (TranslateError || Allocator.Error)!*ir.Block {
+        fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*ir.Block {
             const key = Key{ .pc = pc, .mode = mode };
             if (self.cache.get(key)) |b| return b;
 
@@ -543,7 +543,7 @@ const Toy = struct {
         _ = extra;
         self.state.pc = @intCast(v);
     }
-    pub fn mode(self: *Toy) u32 {
+    pub fn mode(self: *Toy) u64 {
         _ = self;
         return 0;
     }
@@ -598,7 +598,7 @@ const Toy = struct {
     pub fn writeTrace(self: *Toy, w: *std.Io.Writer, at: u64) !void {
         try w.print("pc={x} r0={x}\n", .{ at, self.state.r0 });
     }
-    pub fn translate(self: *Toy, space: *AddressSpace, start: u64, m: u32, max: u32, b: *ir.Block) TranslateError!void {
+    pub fn translate(self: *Toy, space: *AddressSpace, start: u64, m: u64, max: u32, b: *ir.Block) TranslateError!void {
         _ = self;
         _ = m;
         const r0 = try b.addGlobal("r0", .i32, 0);

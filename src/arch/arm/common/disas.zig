@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const decode = @import("decode.zig");
+const vfp = decode.vfp;
 const Insn = decode.Insn;
 const Op = decode.Op;
 const Shift = decode.Shift;
@@ -93,6 +94,12 @@ fn writeMem(w: *std.Io.Writer, i: Insn, pc: u32) !void {
 
 /// `mnemonic operands`, for the instruction at `pc`.
 pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
+    switch (i.fp) {
+        .dp => |d| return formatFpDp(w, d),
+        .ls => |l| return formatFpLs(w, l),
+        .xfer => |x| return formatFpXfer(w, x),
+        .none => {},
+    }
     var mbuf: [16]u8 = undefined;
     const mn = mnemonic(i, &mbuf);
     try w.writeAll(mn);
@@ -210,6 +217,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
         .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex => {},
         .undefined => try w.print(" 0x{x}", .{i.raw}),
+        .vfp, .vldst, .vxfer => unreachable, // formatted above
     }
 }
 
@@ -312,4 +320,156 @@ test "instructions format in unified syntax" {
     try testing.expectEqualStrings("ittt ne", try text(&buf, 0xbf1e, 0, 0));
     try testing.expectEqualStrings("dmb ish", try text(&buf, 0xf3bf, 0x8f5b, 0));
     try testing.expectEqualStrings("dmb sy", try text(&buf, 0xf3bf, 0x8f5f, 0));
+}
+
+// -- floating point ---------------------------------------------------------------
+
+fn fpReg(w: *std.Io.Writer, dp: bool, n: u8) !void {
+    try w.print("{c}{d}", .{ @as(u8, if (dp) 'd' else 's'), n });
+}
+
+fn formatFpDp(w: *std.Io.Writer, d: vfp.Insn) !void {
+    const ty: []const u8 = if (d.dp) "f64" else "f32";
+    const itype: []const u8 = if (d.signed) "s32" else "u32";
+    switch (d.op) {
+        .vmla, .vmls, .vnmla, .vnmls, .vmul, .vnmul, .vadd, .vsub, .vdiv, .vfma, .vfms, .vfnma, .vfnms, .vmaxnm, .vminnm => {
+            try w.print("{s}.{s} ", .{ @tagName(d.op), ty });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.n);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.m);
+        },
+        .vsel => {
+            const conds = [_][]const u8{ "eq", "vs", "ge", "gt" };
+            try w.print("vsel{s}.{s} ", .{ conds[d.imm & 3], ty });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.n);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.m);
+        },
+        .vmov_imm => {
+            try w.print("vmov.{s} ", .{ty});
+            try fpReg(w, d.dp, d.d);
+            const val: f64 = if (d.dp) @bitCast(d.imm64) else @as(f32, @bitCast(@as(u32, @truncate(d.imm64))));
+            try w.print(", #{d}", .{val});
+        },
+        .vmov, .vabs, .vneg, .vsqrt, .vcmp, .vcmpe => {
+            try w.print("{s}.{s} ", .{ @tagName(d.op), ty });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.m);
+        },
+        .vcmp_zero, .vcmpe_zero => {
+            try w.print("{s}.{s} ", .{ if (d.op == .vcmp_zero) "vcmp" else "vcmpe", ty });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", #0");
+        },
+        .vrint => {
+            const suffix: []const u8 = if (d.exact) "x" else if (d.rmode) |r| (if (d.ties_away) "a" else switch (r) {
+                .nearest => "n",
+                .plus => "p",
+                .minus => "m",
+                .zero => "z",
+            }) else "r";
+            try w.print("vrint{s}.{s} ", .{ suffix, ty });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.m);
+        },
+        .vcvt_ds => {
+            try w.print("vcvt.{s}.{s} ", .{ if (d.dp) "f32" else "f64", ty });
+            try fpReg(w, !d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.m);
+        },
+        .vcvt_from_f16, .vcvt_to_f16 => {
+            const from = d.op == .vcvt_from_f16;
+            try w.print("vcvt{s}.{s}.{s} ", .{ if (d.top) "t" else "b", if (from) ty else "f16", if (from) "f16" else ty });
+            try fpReg(w, if (from) d.dp else false, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, if (from) false else d.dp, d.m);
+        },
+        .vcvt_from_int => {
+            try w.print("vcvt.{s}.{s} ", .{ ty, itype });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, false, d.m);
+        },
+        .vcvt_to_int => {
+            const pre: []const u8 = if (d.ties_away) "a" else if (d.rmode) |r| switch (r) {
+                .zero => "",
+                .nearest => "n",
+                .plus => "p",
+                .minus => "m",
+            } else "r";
+            try w.print("vcvt{s}.{s}.{s} ", .{ pre, itype, ty });
+            try fpReg(w, false, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.m);
+        },
+        .vcvt_to_fixed, .vcvt_from_fixed => {
+            const fx: []const u8 = if (d.fixed_bits == 16) (if (d.signed) "s16" else "u16") else (if (d.signed) "s32" else "u32");
+            if (d.op == .vcvt_to_fixed) try w.print("vcvt.{s}.{s} ", .{ fx, ty }) else try w.print("vcvt.{s}.{s} ", .{ ty, fx });
+            try fpReg(w, d.dp, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, d.dp, d.d);
+            try w.print(", #{d}", .{d.imm});
+        },
+    }
+}
+
+fn formatFpLs(w: *std.Io.Writer, l: vfp.LoadStore) !void {
+    if (l.single) {
+        try w.print("{s} ", .{if (l.load) "vldr" else "vstr"});
+        try fpReg(w, l.dp, l.first);
+        try w.print(", [{s}", .{reg_names[l.rn]});
+        if (l.offset != 0) try w.print(", #{d}", .{l.offset});
+        try w.writeByte(']');
+        return;
+    }
+    const stack = l.rn == 13 and l.wback and ((l.load and l.increment) or (!l.load and !l.increment));
+    if (stack) {
+        try w.print("{s} {{", .{if (l.load) "vpop" else "vpush"});
+    } else {
+        try w.print("{s}{s} {s}{s}, {{", .{ if (l.load) "vldm" else "vstm", if (l.increment) "" else "db", reg_names[l.rn], if (l.wback) "!" else "" });
+    }
+    try fpReg(w, l.dp, l.first);
+    if (l.count > 1) {
+        try w.writeAll("-");
+        try fpReg(w, l.dp, l.first + l.count - 1);
+    }
+    try w.writeByte('}');
+}
+
+fn formatFpXfer(w: *std.Io.Writer, x: vfp.Transfer) !void {
+    switch (x) {
+        .core_single => |c| {
+            try w.writeAll("vmov ");
+            if (c.to_core) {
+                try w.print("{s}, ", .{reg_names[c.rt]});
+                try fpReg(w, false, c.s);
+            } else {
+                try fpReg(w, false, c.s);
+                try w.print(", {s}", .{reg_names[c.rt]});
+            }
+        },
+        .core_pair => |c| {
+            try w.writeAll("vmov ");
+            if (c.to_core) try w.print("{s}, {s}, ", .{ reg_names[c.rt], reg_names[c.rt2] });
+            if (c.dp) try fpReg(w, true, c.m) else {
+                try fpReg(w, false, c.m);
+                try w.writeAll(", ");
+                try fpReg(w, false, c.m + 1);
+            }
+            if (!c.to_core) try w.print(", {s}, {s}", .{ reg_names[c.rt], reg_names[c.rt2] });
+        },
+        .core_scalar => |c| {
+            try w.writeAll("vmov.32 ");
+            if (c.to_core) try w.print("{s}, d{d}[{d}]", .{ reg_names[c.rt], c.d, c.index }) else try w.print("d{d}[{d}], {s}", .{ c.d, c.index, reg_names[c.rt] });
+        },
+        .vmrs => |v| try w.print("vmrs {s}, fpscr", .{if (v.rt == 15) "APSR_nzcv" else reg_names[v.rt]}),
+        .vmsr => |v| try w.print("vmsr fpscr, {s}", .{reg_names[v.rt]}),
+    }
 }

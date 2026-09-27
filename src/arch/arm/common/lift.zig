@@ -41,6 +41,9 @@ const ShiftType = decode.ShiftType;
 /// state: byte offsets of 32-bit fields. r0-r15 are consecutive and fixed --
 /// an A-profile core swaps banked registers in and out on a mode change, as
 /// QEMU does, so lifted code never indexes by mode.
+///
+/// This is the single description of the register state the T32 lifter and
+/// its helpers work on. Fields a profile does not have are null.
 pub const Layout = struct {
     r: u32,
     nf: u32,
@@ -48,14 +51,29 @@ pub const Layout = struct {
     cf: u32,
     vf: u32,
     itstate: u32,
+    /// The sticky saturation flag, and APSR.GE[3:0] (DSP).
+    qf: ?u32 = null,
+    ge: ?u32 = null,
+    /// The FP register file: 32-bit words, S<n> at fp + 4n, D<n> the two
+    /// words at fp + 8n (low first).
+    fp: ?u32 = null,
+    fpscr: ?u32 = null,
 };
 
 /// What `translate` needs from the profile.
 pub const Target = struct {
     profile: decode.Profile,
     layout: Layout,
+    /// The floating-point unit, or null for none.
+    fpu: ?decode.vfp.Features = null,
 };
 
+/// Bits of the block key's mode word the lifter reads. Bits 7:0 are
+/// ITSTATE.
+pub const MODE_FP_READY: u64 = 1 << 8;
+/// Set when an FP instruction needs no check first: the FPU is enabled for
+/// the current privilege, CONTROL.FPCA is set and no lazy state preservation
+/// is pending. Otherwise each FP instruction calls `fp_check`.
 /// The helpers lifted T32 code calls, by index. Every ARM profile's CPU
 /// supplies a table in this order; what each does (an SVC, an MSR, an
 /// exception return) is that profile's business, which is what keeps this
@@ -101,6 +119,16 @@ pub const HelperId = enum(u32) {
     /// is Ra, the shift/rotation/width, or RdHi:RdLo as one 64-bit value, and
     /// a long form's result is the new RdHi:RdLo.
     dsp,
+    /// (pc): before a floating-point instruction when the block was not
+    /// translated FP-ready: the enable check (a NOCP fault), lazy state
+    /// preservation, and the FP context becoming active.
+    fp_check,
+    /// (encoding): a VFP data-processing instruction, on the FP registers.
+    vfp,
+    /// (reg) -> value: VMRS.
+    vmrs,
+    /// (reg, value): VMSR.
+    vmsr,
 };
 
 const G = struct {
@@ -139,8 +167,9 @@ pub fn advanceIt(it: u8) u8 {
 }
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
-pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u16, max_insns: u32, b: *Block) TranslateError!void {
+pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     const profile = target.profile;
+    const fp_ready = mode & MODE_FP_READY != 0;
     const g = try globals(b, target.layout);
     var pc = start;
     var it: u8 = @truncate(mode & 0xff);
@@ -161,7 +190,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u16, ma
             len = 4;
         }
         const in_it = it & 0xf != 0;
-        const insn = decode.decodeFor(profile, hw1, hw2, in_it);
+        const insn = decode.decodeWith(profile, target.fpu, hw1, hw2, in_it);
         const next = pc +% len;
         const it_next: u8 = if (insn.op == .it and !in_it) @truncate((insn.imm << 4) | insn.imm2) else advanceIt(it);
 
@@ -169,7 +198,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u16, ma
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it };
+        var l = L{ .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -234,6 +263,8 @@ const L = struct {
     next: u32,
     i: Insn,
     in_it: bool,
+    layout: *const Layout,
+    fp_ready: bool,
 
     fn c(self: *L, v: u32) !TempRef {
         return self.b.constant(.i32, v);
@@ -360,6 +391,111 @@ const L = struct {
             return self.b.mov(.i32, self.g.r[13], aligned);
         }
         try self.b.mov(.i32, self.g.r[r], v);
+    }
+
+    // -- floating point ------------------------------------------------------
+
+    /// Before any FP instruction, unless the block was translated FP-ready.
+    fn fpCheck(self: *L) !void {
+        if (!self.fp_ready) try self.call(.fp_check, null, &.{try self.c(self.pc)}, .{});
+    }
+
+    /// The state offset of FP register word `w`.
+    fn fpWord(self: *L, w: u32) u32 {
+        return self.layout.fp.? + 4 * w;
+    }
+
+    fn fpDataProcessing(self: *L) !Flow {
+        try self.fpCheck();
+        try self.call(.vfp, null, &.{try self.c(self.i.raw)}, .{});
+        return .next;
+    }
+
+    fn fpLoadStore(self: *L) !Flow {
+        const l = self.i.fp.ls;
+        try self.fpCheck();
+        const per: u32 = if (l.dp) 2 else 1;
+        const first_word: u32 = @as(u32, l.first) * per;
+        const words: u32 = @as(u32, l.count) * per;
+        // PC as a base (VLDR literal) is Align(PC, 4).
+        const base = if (l.rn == 15) try self.c((self.pc +% 4) & ~@as(u32, 3)) else try self.reg(l.rn);
+        const start = if (l.single)
+            try self.bin(.add, base, try self.c(@bitCast(l.offset)))
+        else if (l.increment) base else try self.bin(.sub, base, try self.c(4 * words));
+        const mo = ir.MemOp{ .size = .l, .align_required = true };
+        if (l.load) {
+            // Every load first; only then the registers.
+            var vals: [64]TempRef = undefined;
+            for (0..words) |k| {
+                const addr = if (k == 0) start else try self.bin(.add, start, try self.c(@intCast(4 * k)));
+                vals[k] = try self.tmp();
+                try self.b.guestLoad(.i32, vals[k], addr, mo);
+            }
+            for (0..words) |k| try self.b.storeState(.i32, vals[k], self.fpWord(first_word + @as(u32, @intCast(k))), .{ .size = .l });
+        } else {
+            for (0..words) |k| {
+                const addr = if (k == 0) start else try self.bin(.add, start, try self.c(@intCast(4 * k)));
+                const v = try self.tmp();
+                try self.b.loadState(.i32, v, self.fpWord(first_word + @as(u32, @intCast(k))), .{ .size = .l });
+                try self.b.guestStore(.i32, addr, v, mo);
+            }
+        }
+        if (l.wback) {
+            const nb = if (l.increment) try self.bin(.add, base, try self.c(4 * words)) else start;
+            try self.setReg(l.rn, nb);
+        }
+        return .next;
+    }
+
+    fn fpTransfer(self: *L) !Flow {
+        try self.fpCheck();
+        switch (self.i.fp.xfer) {
+            .core_single => |x| return self.fpMove(x.to_core, x.rt, x.s),
+            .core_scalar => |x| return self.fpMove(x.to_core, x.rt, @as(u32, x.d) * 2 + x.index),
+            .core_pair => |x| {
+                const w0: u32 = if (x.dp) @as(u32, x.m) * 2 else x.m;
+                if (x.to_core) {
+                    const a = try self.tmp();
+                    const b2 = try self.tmp();
+                    try self.b.loadState(.i32, a, self.fpWord(w0), .{ .size = .l });
+                    try self.b.loadState(.i32, b2, self.fpWord(w0 + 1), .{ .size = .l });
+                    try self.setReg(x.rt, a);
+                    try self.setReg(x.rt2, b2);
+                } else {
+                    try self.b.storeState(.i32, try self.reg(x.rt), self.fpWord(w0), .{ .size = .l });
+                    try self.b.storeState(.i32, try self.reg(x.rt2), self.fpWord(w0 + 1), .{ .size = .l });
+                }
+                return .next;
+            },
+            .vmrs => |x| {
+                const v = try self.tmp();
+                try self.call(.vmrs, v, &.{try self.c(x.reg)}, .{});
+                if (x.rt != 15) return self.writeReg(x.rt, v);
+                // VMRS APSR_nzcv, FPSCR: the FP flags into the core's.
+                const g = self.g;
+                const one = try self.c(1);
+                try self.b.binop(.bit_and, .i32, g.nf, try self.bin(.shr, v, try self.c(31)), one);
+                try self.b.binop(.bit_and, .i32, g.zf, try self.bin(.shr, v, try self.c(30)), one);
+                try self.b.binop(.bit_and, .i32, g.cf, try self.bin(.shr, v, try self.c(29)), one);
+                try self.b.binop(.bit_and, .i32, g.vf, try self.bin(.shr, v, try self.c(28)), one);
+                return .next;
+            },
+            .vmsr => |x| {
+                try self.call(.vmsr, null, &.{ try self.c(x.reg), try self.reg(x.rt) }, .{});
+                return .next;
+            },
+        }
+    }
+
+    /// Rt <-> FP register word `w`.
+    fn fpMove(self: *L, to_core: bool, rt: u4, w: u32) !Flow {
+        if (to_core) {
+            const v = try self.tmp();
+            try self.b.loadState(.i32, v, self.fpWord(w), .{ .size = .l });
+            return self.writeReg(rt, v);
+        }
+        try self.b.storeState(.i32, try self.reg(rt), self.fpWord(w), .{ .size = .l });
+        return .next;
     }
 
     fn dspInsn(self: *L) !Flow {
@@ -593,6 +729,9 @@ const L = struct {
                 break :blk .end;
             },
             .dsp => self.dspInsn(),
+            .vfp => self.fpDataProcessing(),
+            .vldst => self.fpLoadStore(),
+            .vxfer => self.fpTransfer(),
             .udf, .undefined => self.undefined_(),
         };
     }

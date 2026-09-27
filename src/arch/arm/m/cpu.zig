@@ -20,6 +20,8 @@ const Nvic = nvic_mod.Nvic;
 const lift = @import("../common/lift.zig");
 const decode = @import("../common/decode.zig");
 const dsp = @import("../common/dsp.zig");
+const vfp = @import("../common/vfp.zig");
+const sf = @import("../common/softfloat.zig");
 
 /// The architectural state the IR sees. Each field is a 32-bit IR global at
 /// its offset. The flags are one field each holding 0 or 1, rather than
@@ -49,6 +51,9 @@ pub const State = extern struct {
     /// APSR.GE[3:0], set by the DSP SIMD add/subtract and read by SEL
     /// (ARMv7E-M; always zero on cores without the DSP extension).
     ge: u32 = 0,
+    /// The FP registers, S0-S31 (D0-D15 are pairs of these), and FPSCR.
+    s: [32]u32 = @splat(0),
+    fpscr: u32 = 0,
 };
 
 /// The helpers the shared T32 lifter calls, implemented by this core.
@@ -62,6 +67,10 @@ const layout = lift.Layout{
     .cf = @offsetOf(State, "cf"),
     .vf = @offsetOf(State, "vf"),
     .itstate = @offsetOf(State, "itstate"),
+    .qf = @offsetOf(State, "qf"),
+    .ge = @offsetOf(State, "ge"),
+    .fp = @offsetOf(State, "s"),
+    .fpscr = @offsetOf(State, "fpscr"),
 };
 
 /// A periodic interrupt trigger: fires an IRQ every `every` instructions, to
@@ -89,6 +98,10 @@ pub const Model = struct {
     /// Whether CONTROL.nPRIV (unprivileged thread mode) is implemented. Every
     /// ARMv7-M core has it; on ARMv6-M only the M0+'s unprivileged extension.
     npriv: bool = true,
+    /// The floating-point unit, or null for none: FPv4-SP on the Cortex-M4
+    /// (single precision), FPv5-D16 on the Cortex-M7 (double too, and the
+    /// VRINT/VSEL/VMAXNM/VCVTA additions).
+    fpu: ?vfp.Features = null,
 
     /// The model for a machine file's `"cpu"` string; an empty name is the
     /// Cortex-M3, the long-standing default. Null for a name ladybug does not
@@ -101,8 +114,23 @@ pub const Model = struct {
         if (eql(cpu_name, "cortex-m0+") or eql(cpu_name, "cortex-m0plus"))
             return .{ .profile = .v6m, .cpuid = 0x410c_c601, .vtor = true };
         if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false, .npriv = false };
-        if (eql(cpu_name, "cortex-m4")) return .{ .profile = .v7em, .cpuid = 0x410f_c241 };
-        if (eql(cpu_name, "cortex-m7")) return .{ .profile = .v7em, .cpuid = 0x411f_c272 };
+        if (eql(cpu_name, "cortex-m4")) return .{ .profile = .v7em, .cpuid = 0x410f_c241, .fpu = fpv4_sp };
+        if (eql(cpu_name, "cortex-m7")) return .{ .profile = .v7em, .cpuid = 0x411f_c272, .fpu = fpv5_dp };
+        return null;
+    }
+
+    pub const fpv4_sp = vfp.Features{};
+    pub const fpv5_sp = vfp.Features{ .v8 = true };
+    pub const fpv5_dp = vfp.Features{ .double = true, .v8 = true };
+
+    /// A machine file's `"fpu"`: "none", "fpv4-sp", "fpv5-sp", "fpv5-dp".
+    /// The outer null is an unknown name.
+    pub fn fpuNamed(name: []const u8) ??vfp.Features {
+        const eql = std.ascii.eqlIgnoreCase;
+        if (eql(name, "none")) return @as(?vfp.Features, null);
+        if (eql(name, "fpv4-sp")) return @as(?vfp.Features, fpv4_sp);
+        if (eql(name, "fpv5-sp")) return @as(?vfp.Features, fpv5_sp);
+        if (eql(name, "fpv5-dp")) return @as(?vfp.Features, fpv5_dp);
         return null;
     }
 
@@ -137,6 +165,10 @@ pub const Config = struct {
     stop_on_fault: bool = false,
     /// Where a one-line note about each fault goes.
     fault_log: ?*std.Io.Writer = null,
+    /// Append the FP registers (s0..s31, fpscr) to each trace line. Set when
+    /// the machine file names an FPU explicitly, so traces of machines that
+    /// do not are unchanged.
+    trace_fp: bool = false,
 };
 
 /// A synchronous fault, ready to record and deliver.
@@ -174,6 +206,7 @@ pub const Fault = struct {
     pub const INVSTATE = 1 << 17;
     pub const INVPC = 1 << 18;
     pub const NOCP = 1 << 19;
+    pub const LSPERR = 1 << 13;
     pub const UNALIGNED = 1 << 24;
     pub const DIVBYZERO = 1 << 25;
 };
@@ -223,6 +256,11 @@ pub const Cpu = struct {
         self.nvic.v6m = is_v6m;
         self.nvic.has_vtor = cfg.model.vtor;
         self.nvic.has_systick = cfg.systick;
+        if (cfg.model.fpu) |f| {
+            self.nvic.has_fpu = true;
+            // MVFR0-2 as QEMU reports them for the Cortex-M4 / M7.
+            self.nvic.mvfr = if (f.double) .{ 0x1011_0221, 0x1200_0011, 0x0000_0040 } else if (f.v8) .{ 0x1011_0021, 0x1200_0011, 0x0000_0040 } else .{ 0x1011_0021, 0x1100_0011, 0 };
+        }
         if (is_v6m) self.nvic.ccr = nvic_mod.V6M_CCR;
         const bits: u4 = @min(@max(cfg.prio_bits, 1), 8);
         self.nvic.prio_mask = @truncate(@as(u16, 0xff) << @intCast(8 - bits));
@@ -348,8 +386,105 @@ pub const Cpu = struct {
     }
 
     /// Decoding depends on the IT state, so it is part of the block cache key.
-    pub fn mode(self: *Cpu) u32 {
-        return self.state.itstate;
+    pub fn mode(self: *Cpu) u64 {
+        var m: u64 = self.state.itstate;
+        if (self.fpReady()) m |= lift.MODE_FP_READY;
+        return m;
+    }
+
+    // -- the FPU's system side (ARMv7-M B1.5.x, ExecuteFPCheck) ---------------
+
+    fn privileged(self: *Cpu) bool {
+        return self.state.ipsr != 0 or self.state.control & 1 == 0;
+    }
+
+    /// CPACR allows FP instructions at the current privilege.
+    fn fpEnabled(self: *Cpu) bool {
+        if (!self.nvic.has_fpu) return false;
+        return switch ((self.nvic.cpacr >> 20) & 3) {
+            0b11 => true,
+            0b01 => self.privileged(),
+            else => false,
+        };
+    }
+
+    /// An FP instruction would need no check: enabled, context active, no
+    /// lazy preservation pending. Part of the block key.
+    fn fpReady(self: *Cpu) bool {
+        if (!self.fpEnabled()) return false;
+        if (self.nvic.fpccr & nvic_mod.FPCCR_LSPACT != 0) return false;
+        if (self.nvic.fpccr & nvic_mod.FPCCR_ASPEN != 0 and self.state.control & 4 == 0) return false;
+        return true;
+    }
+
+    /// PreserveFPState: the lazily reserved S0-S15 and FPSCR go to FPCAR.
+    fn preserveFp(self: *Cpu) bool {
+        const base = self.nvic.fpcar;
+        for (0..16) |i| {
+            if (!self.write32(base +% @as(u32, @intCast(i)) * 4, self.state.s[i])) return false;
+        }
+        if (!self.write32(base +% 0x40, self.state.fpscr)) return false;
+        self.nvic.fpccr &= ~nvic_mod.FPCCR_LSPACT;
+        return true;
+    }
+
+    fn hFpCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const fpc: u32 = @truncate(args[0]);
+        if (!self.fpEnabled()) {
+            self.state.r[15] = fpc;
+            if (self.deliverFault(.{
+                .exception = nvic_mod.USAGEFAULT,
+                .cfsr = Fault.NOCP,
+                .pc = fpc,
+                .name = "usagefault (no coprocessor: the FPU is disabled)",
+            })) |st| return self.stopWith(st);
+            self.redirect = true;
+            return interp.HelperError.Stop;
+        }
+        if (self.nvic.fpccr & nvic_mod.FPCCR_LSPACT != 0) {
+            if (!self.preserveFp()) {
+                self.state.r[15] = fpc;
+                self.nvic.fpccr &= ~nvic_mod.FPCCR_LSPACT;
+                if (self.deliverFault(.{
+                    .exception = nvic_mod.BUSFAULT,
+                    .cfsr = Fault.LSPERR,
+                    .pc = fpc,
+                    .name = "busfault (lazy FP state preservation)",
+                })) |st| return self.stopWith(st);
+                self.redirect = true;
+                return interp.HelperError.Stop;
+            }
+        }
+        if (self.nvic.fpccr & nvic_mod.FPCCR_ASPEN != 0 and self.state.control & 4 == 0) {
+            // A new FP context: FPSCR's modes come from FPDSCR.
+            self.state.fpscr = (self.state.fpscr & ~@as(u32, 0x07c0_0000)) | (self.nvic.fpdscr & 0x07c0_0000);
+            self.state.control |= 4;
+        }
+        return 0;
+    }
+
+    fn hVfp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const raw: u32 = @truncate(args[0]);
+        const f = self.cfg.model.fpu orelse return self.stopWith(.{ .lifter_error = self.state.r[15] });
+        const insn = vfp.decodeDataProcessing(raw >> 16, raw & 0xffff, f) orelse
+            return self.stopWith(.{ .lifter_error = self.state.r[15] });
+        const st = &self.state;
+        const nzcv: u4 = @intCast((st.nf << 3) | (st.zf << 2) | (st.cf << 1) | st.vf);
+        vfp.exec(insn, .{ .w = &st.s }, &st.fpscr, nzcv);
+        return 0;
+    }
+
+    fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        return if (args[0] == 1) self.state.fpscr else 0;
+    }
+
+    fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] == 1) self.state.fpscr = @as(u32, @truncate(args[1])) & 0xf7c0_009f;
+        return 0;
     }
 
     /// A live flag for `CCR.UNALIGN_TRP`, kept in sync on every CCR write, so
@@ -374,13 +509,13 @@ pub const Cpu = struct {
         scsWrite(self, offset, 4, value);
     }
 
-    pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u32, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.cfg.model.profile, .layout = layout }, @truncate(at), @truncate(m), max_insns, b);
+    pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
+        return lift.translate(space, .{ .profile = self.cfg.model.profile, .layout = layout, .fpu = self.cfg.model.fpu }, @truncate(at), m, max_insns, b);
     }
 
     const helper_table = [_]interp.Helper{
-        hBxWritePc, hUndefined, hSvc,   hWfi,  hIdle, hBkpt, hMrs, hMsr, hCps, hRbit, hSsat, hUsat,
-        hExclSet,   hExclCheck, hClrex, hDiv0, hDsp,
+        hBxWritePc, hUndefined, hSvc,   hWfi,  hIdle, hBkpt,    hMrs, hMsr,  hCps,  hRbit, hSsat, hUsat,
+        hExclSet,   hExclCheck, hClrex, hDiv0, hDsp,  hFpCheck, hVfp, hVmrs, hVmsr,
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -451,7 +586,7 @@ pub const Cpu = struct {
 
     fn faultStop(f: Fault) Stop {
         return switch (f.cfsr) {
-            Fault.UNDEFINSTR => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
+            Fault.UNDEFINSTR, Fault.NOCP => .{ .undefined_instruction = .{ .pc = f.pc, .insn = f.insn } },
             Fault.INVSTATE, Fault.INVPC => .{ .invalid_state = .{ .pc = f.pc, .target = f.addr orelse 0 } },
             else => .{ .mem_fault = .{ .pc = f.pc, .addr = f.addr orelse 0, .kind = f.mem_kind, .err = f.mem_err } },
         };
@@ -627,7 +762,12 @@ pub const Cpu = struct {
         const r = self.state.r;
         try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
         for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });
-        try w.print(" sp={x:0>8} lr={x:0>8} xpsr={x:0>8}\n", .{ r[13], r[14], self.xpsr() });
+        try w.print(" sp={x:0>8} lr={x:0>8} xpsr={x:0>8}", .{ r[13], r[14], self.xpsr() });
+        if (self.cfg.trace_fp) {
+            for (self.state.s, 0..) |v, i| try w.print(" s{d}={x:0>8}", .{ i, v });
+            try w.print(" fpscr={x:0>8}", .{self.state.fpscr});
+        }
+        try w.writeByte('\n');
     }
 
     // -- the PSR and banked stack pointers ---------------------------------
@@ -686,7 +826,11 @@ pub const Cpu = struct {
         // With CCR.STKALIGN the frame is 8-byte aligned, and stacked xPSR bit
         // 9 records whether a word of padding was inserted.
         const realign = self.nvic.ccr & (1 << 9) != 0 and sp & 4 != 0;
-        const frame = (sp -% 0x20) & ~@as(u32, if (realign) 4 else 0);
+        // An active FP context (CONTROL.FPCA) gets the extended frame: room
+        // for S0-S15 and FPSCR after the basic eight words.
+        const fp_frame = self.nvic.has_fpu and s.control & 4 != 0;
+        const frame_size: u32 = if (fp_frame) 0x68 else 0x20;
+        const frame = (sp -% frame_size) & ~@as(u32, if (realign) 4 else 0);
         const ret = s.r[15];
         const psr = self.xpsr() | (@as(u32, @intFromBool(realign)) << 9);
         const words = [8]u32{ s.r[0], s.r[1], s.r[2], s.r[3], s.r[12], s.r[14], ret, psr };
@@ -699,8 +843,39 @@ pub const Cpu = struct {
                 return .{ .lockup = ret };
             }
         }
+        if (fp_frame) {
+            const was_thread = s.ipsr == 0;
+            if (self.nvic.fpccr & nvic_mod.FPCCR_LSPEN != 0) {
+                // Lazy: reserve the space, save only if the handler uses FP.
+                // USER (bit 1), THREAD (3) and HFRDY (4) record the context.
+                self.nvic.fpcar = frame +% 0x20;
+                var cc = self.nvic.fpccr & ~@as(u32, 0x17b);
+                cc |= nvic_mod.FPCCR_LSPACT;
+                if (!self.privileged()) cc |= 1 << 1;
+                if (was_thread) cc |= 1 << 3;
+                cc |= 1 << 4;
+                self.nvic.fpccr = cc;
+            } else {
+                for (0..16) |i| {
+                    if (!self.write32(frame +% 0x20 +% @as(u32, @intCast(i)) * 4, s.s[i])) {
+                        self.nvic.cfsr |= Fault.STKERR;
+                        self.nvic.hfsr |= 1 << 30;
+                        return .{ .lockup = ret };
+                    }
+                }
+                if (!self.write32(frame +% 0x60, s.fpscr)) {
+                    self.nvic.cfsr |= Fault.STKERR;
+                    self.nvic.hfsr |= 1 << 30;
+                    return .{ .lockup = ret };
+                }
+            }
+        }
 
-        s.r[14] = if (s.ipsr != 0) 0xffff_fff1 else if (s.control & 2 != 0) 0xffff_fffd else 0xffff_fff9;
+        // EXC_RETURN: bit 4 clear for an extended (FP) frame.
+        const ftype: u32 = if (fp_frame) 0 else 0x10;
+        s.r[14] = (if (s.ipsr != 0) @as(u32, 0xffff_ffe1) else if (s.control & 2 != 0) @as(u32, 0xffff_ffed) else @as(u32, 0xffff_ffe9)) | ftype;
+        // The handler starts with no FP context of its own.
+        if (self.nvic.has_fpu) s.control &= ~@as(u32, 4);
         // Handler mode always runs on MSP. If thread mode was on PSP, the
         // frame went onto PSP and MSP comes out of the bank.
         if (s.ipsr == 0 and s.control & 2 != 0) {
@@ -753,7 +928,27 @@ pub const Cpu = struct {
             self.nvic.hfsr |= 1 << 30; // FORCED
             return .{ .lockup = at };
         };
-        const new_sp = frame +% 0x20 +% (if (w[7] & (1 << 9) != 0) @as(u32, 4) else 0);
+        const fp_frame = self.nvic.has_fpu and exc_return & 0x10 == 0;
+        if (fp_frame) {
+            if (self.nvic.fpccr & nvic_mod.FPCCR_LSPACT != 0) {
+                // Never saved: the registers still hold the returning context.
+                self.nvic.fpccr &= ~nvic_mod.FPCCR_LSPACT;
+            } else {
+                var fw: [17]u32 = undefined;
+                for (&fw, 0..) |*v, i| v.* = self.read32(frame +% 0x20 +% @as(u32, @intCast(i)) * 4) orelse {
+                    self.nvic.cfsr |= Fault.UNSTKERR;
+                    self.nvic.hfsr |= 1 << 30;
+                    return .{ .lockup = at };
+                };
+                @memcpy(s.s[0..16], fw[0..16]);
+                s.fpscr = fw[16];
+            }
+        }
+        const frame_size: u32 = if (fp_frame) 0x68 else 0x20;
+        const new_sp = frame +% frame_size +% (if (w[7] & (1 << 9) != 0) @as(u32, 4) else 0);
+        if (self.nvic.has_fpu) {
+            if (fp_frame) s.control |= 4 else s.control &= ~@as(u32, 4);
+        }
 
         s.r[0] = w[0];
         s.r[1] = w[1];
@@ -800,7 +995,9 @@ pub const Cpu = struct {
             // A malformed EXC_RETURN is a UsageFault (INVPC), not a silent
             // stop: the low nibble must be 0x1, 0x9 or 0xd and the top bits
             // all ones.
-            if (target | 0xf != 0xffff_ffff or (kind != 0x1 and kind != 0x9 and kind != 0xd)) {
+            // Bit 4 (FType) may be clear only with an FPU.
+            const top_ok = if (self.nvic.has_fpu) target | 0x1f == 0xffff_ffff else target | 0xf == 0xffff_ffff;
+            if (!top_ok or (kind != 0x1 and kind != 0x9 and kind != 0xd)) {
                 self.state.r[15] = at;
                 if (self.deliverFault(.{
                     .exception = nvic_mod.USAGEFAULT,
@@ -915,7 +1112,7 @@ pub const Cpu = struct {
             16 => s.primask & 1,
             17, 18 => s.basepri & 0xff,
             19 => s.faultmask & 1,
-            20 => s.control & 3,
+            20 => s.control & (if (self.nvic.has_fpu) @as(u32, 7) else 3),
             else => 0,
         };
     }
@@ -969,6 +1166,7 @@ pub const Cpu = struct {
                     s.control = (s.control & ~@as(u32, 2)) | new_spsel;
                 }
                 if (self.cfg.model.npriv) s.control = (s.control & ~@as(u32, 1)) | (v & 1);
+                if (self.nvic.has_fpu) s.control = (s.control & ~@as(u32, 4)) | (v & 4);
             },
             else => {},
         }

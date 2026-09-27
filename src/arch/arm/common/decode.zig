@@ -14,6 +14,7 @@
 
 const std = @import("std");
 pub const DspOp = @import("dsp.zig").DspOp;
+pub const vfp = @import("vfp.zig");
 
 pub const Cond = enum(u4) {
     eq = 0,
@@ -199,8 +200,20 @@ pub const Op = enum {
     cpsid,
     /// A DSP-extension instruction (ARMv7E-M); which one is `Insn.dsp`.
     dsp,
+    /// Floating point (VFP): data processing (`Insn.fp.dp`), load/store
+    /// (`Insn.fp.ls`), or a core/system-register transfer (`Insn.fp.xfer`).
+    vfp,
+    vldst,
+    vxfer,
     /// Nothing ARMv7-M defines, or something ladybug does not implement.
     undefined,
+};
+
+pub const FpDetail = union(enum) {
+    none,
+    dp: vfp.Insn,
+    ls: vfp.LoadStore,
+    xfer: vfp.Transfer,
 };
 
 pub const Insn = struct {
@@ -236,6 +249,8 @@ pub const Insn = struct {
     /// rd, rn, rm; `ra` the accumulator (or RdHi, with `rd` RdLo, for the
     /// long forms); `imm` the PKH shift, extend rotation or SSAT16 width.
     dsp: DspOp = .sel,
+    /// For the floating-point ops.
+    fp: FpDetail = .{ .none = {} },
 
     pub fn offset(self: Insn) i32 {
         return @bitCast(self.imm);
@@ -321,11 +336,63 @@ pub const Profile = enum {
 
 /// Decode for `profile`: an encoding the profile does not have decodes as
 /// `undefined`, which the CPU turns into the profile's fault (UsageFault
-/// UNDEFINSTR on v7-M, HardFault on v6-M).
+/// UNDEFINSTR on v7-M, HardFault on v6-M). No floating point.
 pub fn decodeFor(profile: Profile, hw1: u16, hw2: u16, in_it: bool) Insn {
+    return decodeWith(profile, null, hw1, hw2, in_it);
+}
+
+/// `decodeFor`, with the floating-point unit the core has (null: none, so
+/// every FP encoding is UNDEFINED -- a NOCP fault is the CPU's business,
+/// when the FPU exists but is disabled).
+pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_it: bool) Insn {
     const i = decode(hw1, hw2, in_it);
     if (profile == .v6m and !v6mHas(i)) return undef(i.raw, i.len);
     if (profile == .v7m and isDsp(i)) return undef(i.raw, i.len);
+    if (i.op == .vfp or i.op == .vldst or i.op == .vxfer) {
+        const f = fpu orelse return undef(i.raw, i.len);
+        return coprocessor(hw1, hw2, i.raw, f);
+    }
+    return i;
+}
+
+/// Every feature, for plain `decode` (the disassembler's view).
+const all_fp = vfp.Features{ .double = true, .v8 = true };
+
+/// The coprocessor space: on ARMv7-M, coprocessors 10 and 11 are the FPU.
+fn coprocessor(h1: u32, h2: u32, raw: u32, f: vfp.Features) Insn {
+    const hw1 = h1;
+    const hw2 = h2;
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    if (bits(hw2, 11, 9) != 0b101) return i;
+    if (bit(hw1, 12) == 1) {
+        // 1111 11..: only FPv5's unconditional data-processing forms.
+        if (bits(hw1, 9, 8) != 0b10 or bit(hw2, 4) != 0) return i;
+        const d = vfp.decodeDataProcessing(hw1, hw2, f) orelse return i;
+        i.op = .vfp;
+        i.fp = .{ .dp = d };
+        return i;
+    }
+    const op1 = bits(hw1, 9, 4);
+    if (op1 & 0b111110 == 0b000100) {
+        const x = vfp.decodeTransfer64(hw1, hw2, f) orelse return i;
+        i.op = .vxfer;
+        i.fp = .{ .xfer = x };
+    } else if (op1 & 0b100000 == 0) {
+        if (op1 & 0b111010 == 0) return i;
+        const ls = vfp.decodeLoadStore(hw1, hw2, f) orelse return i;
+        i.op = .vldst;
+        i.fp = .{ .ls = ls };
+    } else if (op1 & 0b110000 == 0b100000) {
+        if (bit(hw2, 4) == 0) {
+            const d = vfp.decodeDataProcessing(hw1, hw2, f) orelse return i;
+            i.op = .vfp;
+            i.fp = .{ .dp = d };
+        } else {
+            const x = vfp.decodeTransfer(hw1, hw2, f) orelse return i;
+            i.op = .vxfer;
+            i.fp = .{ .xfer = x };
+        }
+    }
     return i;
 }
 
@@ -718,6 +785,9 @@ fn decode32(h1: u16, h2: u16) Insn {
     const raw = (hw1 << 16) | hw2;
     const op1 = bits(hw1, 12, 11);
     const op2 = bits(hw1, 10, 4);
+
+    // The coprocessor space (111x 11xx): the FPU's coprocessors 10/11.
+    if (hw1 & 0xec00 == 0xec00) return coprocessor(hw1, hw2, raw, all_fp);
 
     return switch (op1) {
         0b01 => if (bits(op2, 6, 5) == 0b00)

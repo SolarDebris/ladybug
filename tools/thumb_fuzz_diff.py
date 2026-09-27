@@ -84,6 +84,13 @@ def unicorn_accepts(b):
         return False
 
 
+# Single-precision VFP data processing and moves (FPv4-SP), for --fp.
+FP = set("""
+vadd vsub vmul vnmul vdiv vmla vmls vnmla vnmls vfma vfms vfnma vfnms
+vabs vneg vsqrt vcmp vcmpe vcvt vcvtr vcvtb vcvtt vmov vmrs vmsr
+""".split())
+FP_MODE = False
+
 # First halfwords of the DSP encodings, to aim --profile v7em at them.
 DSP_HW1 = ([range(0xfa80, 0xfb00), range(0xfa20, 0xfa40), range(0xfb10, 0xfb80),
             range(0xfbc0, 0xfbf0), range(0xeac0, 0xead0), range(0xf320, 0xf330),
@@ -93,6 +100,20 @@ DSP_HW1 = ([range(0xfa80, 0xfb00), range(0xfa20, 0xfa40), range(0xfb10, 0xfb80),
 def random_insn(rng):
     """One allowed instruction's bytes, found by rejection sampling."""
     while True:
+        if FP_MODE and rng.random() < 0.7:
+            h1 = rng.randrange(0xee00, 0xef00)
+            h2 = (rng.randrange(0x10000) & ~0x0f00) | 0x0a00
+            b = struct.pack("<HH", h1, h2)
+            ins = list(md.disasm(b, 0, count=1))
+            if not ins or ins[0].size != 4 or ins[0].mnemonic.split(".")[0] not in FP:
+                continue
+            if re.search(r"\b(sp|pc|r13|r15|apsr_nzcv)\b", ins[0].op_str) or not unicorn_accepts(b):
+                continue
+            # VCVT fixed-point with more fraction bits than the type has is
+            # UNPREDICTABLE: ladybug makes it UNDEFINED, unicorn runs it.
+            if ins[0].mnemonic.startswith("vcvt") and "#0xf" in ins[0].op_str:
+                continue
+            return b, f"{ins[0].mnemonic} {ins[0].op_str}"
         if PROFILE == "v7em" and rng.random() < 0.6:
             h1 = rng.choice(rng.choice(DSP_HW1))
             b = struct.pack("<HH", h1, rng.randrange(0x10000))
@@ -165,9 +186,37 @@ def build(rng, length):
     return regs, flags, body, notes
 
 
+def fp_prelude(rng):
+    """Enable the FPU (CPACR), then random S registers and FPSCR modes."""
+    out = b""
+    def mov32(rd, imm):
+        i, imm4, imm3, imm8 = (imm >> 11) & 1, (imm >> 12) & 0xf, (imm >> 8) & 7, imm & 0xff
+        lo = struct.pack("<HH", 0xf240 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
+        imm = imm >> 16
+        i, imm4, imm3, imm8 = (imm >> 11) & 1, (imm >> 12) & 0xf, (imm >> 8) & 7, imm & 0xff
+        return lo + struct.pack("<HH", 0xf2c0 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
+    out += mov32(0, 0xE000ED88) + mov32(1, 0x00F00000)
+    out += struct.pack("<H", 0x6001)                       # str r1, [r0]
+    out += struct.pack("<HH", 0xf3bf, 0x8f4f)              # dsb
+    out += struct.pack("<HH", 0xf3bf, 0x8f6f)              # isb
+    specials = [0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000,
+                0x7f800001, 0x00000001, 0x00800000, 0x7f7fffff, 0x4f000000, 0xcf000000]
+    for n in range(32):
+        v = rng.choice(specials) if rng.random() < 0.3 else rng.randrange(1 << 32)
+        out += mov32(0, v)
+        # vmov s<n>, r0: ee0n 0a10 with Vn:N
+        out += struct.pack("<HH", 0xee00 | (n >> 1), 0x0a10 | ((n & 1) << 7))
+    fpscr = rng.choice([0, 0, 1 << 22, 2 << 22, 3 << 22, 1 << 24, 1 << 25, (1 << 24) | (1 << 25)])
+    out += mov32(0, fpscr)
+    out += struct.pack("<HH", 0xeee1, 0x0a10)              # vmsr fpscr, r0
+    return out
+
+
 def assemble_prelude(regs, flags):
     # movw/movt each register, then set the flags through r0, then r0.
     out = b""
+    if FP_MODE:
+        out += fp_prelude(random.Random(regs[0] ^ flags))
     def movw(rd, imm):
         i, imm4, imm3, imm8 = (imm >> 11) & 1, (imm >> 12) & 0xf, (imm >> 8) & 7, imm & 0xff
         return struct.pack("<HH", 0xf240 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
@@ -215,6 +264,8 @@ def run_unicorn(image, start, stop_at):
     uc = make_uc()
     uc.mem_map(0, 0x10000)
     uc.mem_map(0x20000000, 0x10000)
+    if FP_MODE:
+        uc.mem_map(0xE000E000, 0x1000)  # absorbs the prelude's CPACR store
     uc.mem_write(0, image)
     uc.reg_write(AC.UC_ARM_REG_SP, STACK)
     uc.reg_write(AC.UC_ARM_REG_LR, 0xffffffff)
@@ -230,6 +281,10 @@ def run_unicorn(image, start, stop_at):
         st["sp"] = uc.reg_read(AC.UC_ARM_REG_SP)
         st["lr"] = uc.reg_read(AC.UC_ARM_REG_LR)
         st["xpsr"] = uc.reg_read(AC.UC_ARM_REG_XPSR)
+        if FP_MODE:
+            for i in range(32):
+                st[f"s{i}"] = uc.reg_read(getattr(AC, f"UC_ARM_REG_S{i}"))
+            st["fpscr"] = uc.reg_read(AC.UC_ARM_REG_FPSCR)
         states.append((pc, st))
     return states
 
@@ -242,8 +297,12 @@ def main():
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--profile", choices=["v7m", "v6m", "v7em"], default="v7m")
+    ap.add_argument("--fp", action="store_true", help="single-precision VFP too (implies --profile v7em)")
     a = ap.parse_args()
-    global PROFILE, STACK
+    global PROFILE, STACK, FP_MODE
+    FP_MODE = a.fp
+    if a.fp:
+        a.profile = "v7em"
     PROFILE = a.profile
     if PROFILE == "v6m":
         STACK = 0x20004000
@@ -251,6 +310,16 @@ def main():
             a.machine = "machines/microbit.json"
     if PROFILE == "v7em" and a.machine == "machines/cortex-m-generic.json":
         a.machine = "machines/cortex-m4-generic.json"
+    if FP_MODE:
+        import json
+        m = json.load(open(a.machine))
+        m["fpu"] = "fpv4-sp"  # also puts s0..s31 and fpscr in the trace
+        fd, tmpm = tempfile.mkstemp(suffix=".json", dir=os.path.dirname(os.path.abspath(a.machine)))
+        with os.fdopen(fd, "w") as f:
+            json.dump(m, f)
+        a.machine = tmpm
+        import atexit
+        atexit.register(os.remove, tmpm)
     rng = random.Random(a.seed)
 
     failures = 0

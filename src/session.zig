@@ -177,10 +177,23 @@ pub const Session = struct {
 
         // "arch": "armv6m" with no "cpu" means a Cortex-M0.
         const cpu_name = if (self.desc.cpu.len == 0 and self.desc.isV6m()) "cortex-m0" else self.desc.cpu;
-        const model = arm_m.cpu.Model.named(cpu_name) orelse {
+        var model = arm_m.cpu.Model.named(cpu_name) orelse {
             diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, self.desc.cpu, arm_m.cpu.Model.known });
             return Error.SetupFailed;
         };
+        // "fpu" overrides the core's FPU, and puts the FP registers in traces.
+        var trace_fp = false;
+        if (self.desc.fpu) |name| {
+            model.fpu = arm_m.cpu.Model.fpuNamed(name) orelse {
+                diag.set("{s}: unknown fpu '{s}' (none, fpv4-sp, fpv5-sp, fpv5-dp)", .{ opts.machine_path, name });
+                return Error.SetupFailed;
+            };
+            if (model.fpu != null and model.profile == .v6m) {
+                diag.set("{s}: an ARMv6-M core has no FPU", .{opts.machine_path});
+                return Error.SetupFailed;
+            }
+            trace_fp = model.fpu != null;
+        }
         const is_v6m = model.profile == .v6m;
         if (self.desc.isV6m() != is_v6m) {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, self.desc.cpu, self.desc.arch });
@@ -197,6 +210,7 @@ pub const Session = struct {
             .semihosting = opts.semihosting orelse self.desc.semihosting,
             .stop_on_fault = opts.stop_on_fault,
             .fault_log = opts.fault_log,
+            .trace_fp = trace_fp,
             .irq_trigger = if (self.desc.interrupts) |it| .{
                 .mode = if (it.round_robin) .round_robin else .fuzzed,
                 .every = it.every,
