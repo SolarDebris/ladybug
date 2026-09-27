@@ -47,7 +47,9 @@ pub const NativeMmio = struct {
         },
     },
 
-    pub fn create(gpa: Allocator, model: []const u8, args_json: []const u8) Error!*NativeMmio {
+    /// `size` is the region's size: a regfile's register offsets must lie
+    /// inside it (a hostile offset near 2^64 would otherwise overflow).
+    pub fn create(gpa: Allocator, model: []const u8, args_json: []const u8, size: u64) Error!*NativeMmio {
         const self = try gpa.create(NativeMmio);
         errdefer gpa.destroy(self);
         self.gpa = gpa;
@@ -90,6 +92,7 @@ pub const NativeMmio = struct {
                         var it = ro.iterator();
                         while (it.next()) |kv| {
                             const off = std.fmt.parseInt(u64, kv.key_ptr.*, 0) catch return Error.BadArgs;
+                            if (off >= size or size - off < 4) return Error.BadArgs;
                             const val = numberOf(kv.value_ptr.*) orelse return Error.BadArgs;
                             for (0..4) |i| {
                                 try self.mode.regfile.bytes.put(gpa, off + i, @truncate(val >> @intCast(i * 8)));
@@ -103,6 +106,7 @@ pub const NativeMmio = struct {
                 if (o.get("readonly")) |rov| switch (rov) {
                     .array => |arr| for (arr.items) |v| {
                         const off = numberOf(v) orelse return Error.BadArgs;
+                        if (off >= size or size - off < 4) return Error.BadArgs;
                         for (0..4) |i| try self.mode.regfile.readonly.put(gpa, off + i, {});
                     },
                     else => return Error.BadArgs,
@@ -235,15 +239,19 @@ fn numberOf(v: ?std.json.Value) ?u64 {
 
 const testing = std.testing;
 
+fn testCreate(model: []const u8, args_json: []const u8) Error!*NativeMmio {
+    return NativeMmio.create(testing.allocator, model, args_json, 0x100);
+}
+
 test "constant, set and passthrough models behave" {
-    var c = try NativeMmio.create(testing.allocator, "constant", "{\"value\": \"0xabcd\"}");
+    var c = try testCreate("constant", "{\"value\": \"0xabcd\"}");
     defer c.destroy();
     const cd = c.device();
     try testing.expectEqual(0xabcd, cd.read(cd.ctx, 0, 4));
     cd.write(cd.ctx, 0, 4, 1); // ignored
     try testing.expectEqual(0xabcd, cd.read(cd.ctx, 4, 4));
 
-    var s = try NativeMmio.create(testing.allocator, "set", "{\"values\": [\"0x1\", \"0x2\", \"0x3\"]}");
+    var s = try testCreate("set", "{\"values\": [\"0x1\", \"0x2\", \"0x3\"]}");
     defer s.destroy();
     const sd = s.device();
     try testing.expectEqual(1, sd.read(sd.ctx, 0, 4));
@@ -251,7 +259,7 @@ test "constant, set and passthrough models behave" {
     try testing.expectEqual(3, sd.read(sd.ctx, 0, 4));
     try testing.expectEqual(1, sd.read(sd.ctx, 0, 4)); // wraps
 
-    var p = try NativeMmio.create(testing.allocator, "passthrough", "{}");
+    var p = try testCreate("passthrough", "{}");
     defer p.destroy();
     const pd = p.device();
     try testing.expectEqual(0, pd.read(pd.ctx, 8, 4));
@@ -259,12 +267,12 @@ test "constant, set and passthrough models behave" {
     try testing.expectEqual(0x1234, pd.read(pd.ctx, 8, 4));
     try testing.expectEqual(0, pd.read(pd.ctx, 12, 4));
 
-    try testing.expectError(Error.UnknownModel, NativeMmio.create(testing.allocator, "bogus", "{}"));
-    try testing.expectError(Error.BadArgs, NativeMmio.create(testing.allocator, "constant", "{}"));
+    try testing.expectError(Error.UnknownModel, testCreate("bogus", "{}"));
+    try testing.expectError(Error.BadArgs, testCreate("constant", "{}"));
 }
 
 test "regfile seeds reset values and honours read-only registers" {
-    var r = try NativeMmio.create(testing.allocator, "regfile",
+    var r = try testCreate("regfile",
         \\{ "reset": { "0x0": "0x400", "0x8": "0xdeadbeef" }, "readonly": ["0x0"] }
     );
     defer r.destroy();
@@ -291,15 +299,23 @@ test "regfile seeds reset values and honours read-only registers" {
     try testing.expectEqual(0x12345678, d.read(d.ctx, 4, 4));
 
     // Bad args are rejected, not panics.
-    try testing.expectError(Error.BadArgs, NativeMmio.create(testing.allocator, "regfile",
+    try testing.expectError(Error.BadArgs, testCreate("regfile",
         \\{ "reset": [1, 2] }
+    ));
+    // Regression (proofreader round 6): an offset outside the region -- here
+    // one that would overflow `off + i` -- is refused, not a panic.
+    try testing.expectError(Error.BadArgs, testCreate("regfile",
+        \\{ "reset": { "0xffffffffffffffff": 1 } }
+    ));
+    try testing.expectError(Error.BadArgs, testCreate("regfile",
+        \\{ "readonly": ["0xfe"] }
     ));
 }
 
 test "native model state round-trips through save/restore" {
     // A `set` cursor and passthrough bytes must survive a snapshot, or a
     // fuzzer's restore is nondeterministic.
-    var s = try NativeMmio.create(testing.allocator, "set",
+    var s = try testCreate("set",
         \\{"values": ["1", "2", "3"]}
     );
     defer s.destroy();
@@ -311,7 +327,7 @@ test "native model state round-trips through save/restore" {
     s.restore(blob);
     try testing.expectEqual(2, sd.read(sd.ctx, 0, 4)); // back where saved
 
-    var p = try NativeMmio.create(testing.allocator, "passthrough", "{}");
+    var p = try testCreate("passthrough", "{}");
     defer p.destroy();
     const pd = p.device();
     pd.write(pd.ctx, 0, 4, 0x11223344);

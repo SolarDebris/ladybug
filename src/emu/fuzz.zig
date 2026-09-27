@@ -96,6 +96,9 @@ pub const Options = struct {
     /// Use this coverage map instead of allocating one -- AFL's shared
     /// memory. Its length must be a power of two; `map_size` is ignored.
     external_map: ?[]u8 = null,
+    /// A per-run warm-reset counter (the session's boot-loop budget) to zero
+    /// before every input, so the budget is per exec, not cumulative.
+    reset_counter: ?*u32 = null,
 };
 
 pub const Error = error{
@@ -278,6 +281,7 @@ pub const Fuzzer = struct {
         self.engine.clock = snap.retired + snap.sleep_offset;
         if (self.sys.space.models) |m| m.restoreState(snap.models);
         self.sys.space.input.reset(input);
+        if (self.opts.reset_counter) |c| c.* = 0;
         if (self.sys.space.code_written) self.engine.flush();
 
         self.cov.reset();
@@ -534,4 +538,21 @@ test "the same input runs identically every time" {
         // No new coverage: the run is byte-for-byte the earlier one.
         try testing.expectEqual(0, r.new_edges);
     }
+}
+
+test "the warm-reset budget is per input, not per campaign" {
+    // Regression (proofreader round 6): the session's reset counter was never
+    // cleared between inputs, so after 100 execs that each reset once, every
+    // input stopped as reset_loop.
+    var code = crash_on_A;
+    code[2] = 0x0009;
+    const h = try Harness.init(&code);
+    defer h.deinit();
+    var resets: u32 = 0;
+    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000, .reset_counter = &resets });
+    defer fz.destroy();
+    try fz.prime();
+    resets = 99; // as if earlier inputs had reset 99 times
+    _ = try fz.exec("B");
+    try testing.expectEqual(0, resets);
 }

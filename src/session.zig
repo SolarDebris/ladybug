@@ -170,7 +170,10 @@ pub const Session = struct {
 
         // "arch": "armv6m" with no "cpu" means a Cortex-M0.
         const cpu_name = if (self.desc.cpu.len == 0 and self.desc.isV6m()) "cortex-m0" else self.desc.cpu;
-        const model = armv7m.cpu.Model.named(cpu_name);
+        const model = armv7m.cpu.Model.named(cpu_name) orelse {
+            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, self.desc.cpu, armv7m.cpu.Model.known });
+            return Error.SetupFailed;
+        };
         const is_v6m = model.profile == .v6m;
         if (self.desc.isV6m() != is_v6m) {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, self.desc.cpu, self.desc.arch });
@@ -325,7 +328,10 @@ pub const Session = struct {
     /// A fuzzer over this session's machine. It boots and snapshots on
     /// `prime`; the session must not be run separately while it is in use.
     pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) Allocator.Error!*emu.fuzz.Fuzzer {
-        return emu.fuzz.Fuzzer.create(self.gpa, self.sys, self.cpu, &self.engine, opts);
+        var o = opts;
+        // The boot-loop budget is per input, not per campaign.
+        if (o.reset_counter == null) o.reset_counter = &self.resets;
+        return emu.fuzz.Fuzzer.create(self.gpa, self.sys, self.cpu, &self.engine, o);
     }
 
     fn onBlock(ctx: ?*anyopaque, pc: u64) void {

@@ -175,7 +175,8 @@ typedef struct lb_peripheral {
     void (*reset)(void *dev);
 
     /* An access at `offset` bytes into the device's region. `size` is 1, 2,
-     * 4 or 8. */
+     * 4 or 8. read and write are required; if read2/write2 (below) are also
+     * provided, they take precedence. */
     uint64_t (*read)(void *dev, uint64_t offset, uint32_t size);
     void (*write)(void *dev, uint64_t offset, uint32_t size, uint64_t value);
 
@@ -196,10 +197,10 @@ typedef struct lb_peripheral {
 
     /* ---- Added in ABI 4. Absent (or NULL) means the ABI 3 behaviour. ---- */
 
-    /* Error-returning accesses. When set they are used instead of read/write:
-     * return 0 on success, nonzero to signal a bus error (a reserved or
-     * unimplemented register), which the guest sees as a precise bus fault.
-     * read/write must still be provided for older hosts. */
+    /* Error-returning accesses: return 0 on success, nonzero to signal a bus
+     * error (a reserved or unimplemented register), which the guest sees as
+     * a precise bus fault. They take precedence over read/write, which stay
+     * required (see above). */
     int (*read2)(void *dev, uint64_t offset, uint32_t size, uint64_t *out);
     int (*write2)(void *dev, uint64_t offset, uint32_t size, uint64_t value);
 

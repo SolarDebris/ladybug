@@ -109,20 +109,28 @@ pub const Model = struct {
     /// Whether SCB.VTOR is implemented (optional on ARMv6-M: Cortex-M0 has
     /// none, most M0+ parts do).
     vtor: bool = true,
+    /// Whether CONTROL.nPRIV (unprivileged thread mode) is implemented. Every
+    /// ARMv7-M core has it; on ARMv6-M only the M0+'s unprivileged extension.
+    npriv: bool = true,
 
-    /// The model for a machine file's `"cpu"` string. Unknown names get the
-    /// Cortex-M3, the long-standing default.
-    pub fn named(cpu_name: []const u8) Model {
+    /// The model for a machine file's `"cpu"` string; an empty name is the
+    /// Cortex-M3, the long-standing default. Null for a name ladybug does not
+    /// model -- refused, so a v8-M core cannot quietly run as v7-M.
+    pub fn named(cpu_name: []const u8) ?Model {
         const eql = std.ascii.eqlIgnoreCase;
         // Keep in step with emu.machine_file.v6m_cpus.
-        if (eql(cpu_name, "cortex-m0")) return .{ .profile = .v6m, .cpuid = 0x410c_c200, .vtor = false };
+        if (cpu_name.len == 0 or eql(cpu_name, "cortex-m3")) return .{};
+        if (eql(cpu_name, "cortex-m0")) return .{ .profile = .v6m, .cpuid = 0x410c_c200, .vtor = false, .npriv = false };
         if (eql(cpu_name, "cortex-m0+") or eql(cpu_name, "cortex-m0plus"))
             return .{ .profile = .v6m, .cpuid = 0x410c_c601, .vtor = true };
-        if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false };
+        if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false, .npriv = false };
         if (eql(cpu_name, "cortex-m4")) return .{ .cpuid = 0x410f_c241 };
         if (eql(cpu_name, "cortex-m7")) return .{ .cpuid = 0x411f_c272 };
-        return .{};
+        return null;
     }
+
+    /// The names `named` accepts, for an error message.
+    pub const known = "cortex-m0, cortex-m0+, cortex-m1, cortex-m3, cortex-m4, cortex-m7";
 };
 
 pub const Config = struct {
@@ -971,7 +979,7 @@ pub const Cpu = struct {
                     s.other_sp = cur;
                     s.control = (s.control & ~@as(u32, 2)) | new_spsel;
                 }
-                s.control = (s.control & ~@as(u32, 1)) | (v & 1);
+                if (self.cfg.model.npriv) s.control = (s.control & ~@as(u32, 1)) | (v & 1);
             },
             else => {},
         }
@@ -1128,7 +1136,8 @@ pub const Cpu = struct {
 
     fn regSet(ctx: *anyopaque, reg: u8, value: u64) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        if (reg < 16) self.state.r[reg] = @truncate(value);
+        // SP[1:0] are RES0: an injected SP is word-aligned like any write.
+        if (reg == 13) self.state.r[13] = @as(u32, @truncate(value)) & ~@as(u32, 3) else if (reg < 16) self.state.r[reg] = @truncate(value);
     }
 
     pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {

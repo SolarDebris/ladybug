@@ -935,7 +935,7 @@ fn initM0(code: []const u16) !*Sys {
     image[6] = 0x0181; // HardFault = 0x180 | thumb
     @memcpy(image[0x80..][0..code.len], code);
     image[0xc0] = 0xbe11; // 0x180: bkpt #0x11
-    return Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0"), .num_irq = 32, .prio_bits = 2 });
+    return Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0").?, .num_irq = 32, .prio_bits = 2 });
 }
 
 fn expectHardFault(s: *Sys) !void {
@@ -1030,10 +1030,61 @@ test "ARMv6-M: an optional SysTick that is absent reads as zero" {
     image[1] = 0x2000;
     image[2] = 0x0101;
     image[0x80] = 0xbe00;
-    var a = try Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0"), .systick = false });
+    var a = try Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0").?, .systick = false });
     defer a.deinit();
     try a.space.store(0xe000_e014, 4, .little, 1000); // RVR
     try a.space.store(0xe000_e010, 4, .little, 3); // CSR: enable + tickint
     try testing.expectEqual(0, try a.space.load(0xe000_e014, 4, .little));
     try testing.expectEqual(0, try a.space.load(0xe000_e010, 4, .little));
+}
+
+test "SP stays word-aligned through base-register writeback too" {
+    // Regression (proofreader round 6): writeback bypassed the SP mask.
+    //   ldr r0, [sp], #1      ; SP 0x20008001 -> 0x20008000
+    //   str r0, [sp, #-2]!    ; SP 0x20007ffe -> 0x20007ffc
+    //   ldrb r1, [sp, #3]!    ; SP 0x20007fff -> 0x20007ffc
+    //   ldr r2, [sp], #4      ; SP 0x20008000
+    //   mov r7, sp ; bkpt #0
+    var s = try Sys.initAt100(&.{ 0xf85d, 0x0b01, 0xf84d, 0x0d02, 0xf81d, 0x1f03, 0xf85d, 0x2b04, 0x466f, 0xbe00 });
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x112, .imm = 0 } }, try s.run(100));
+    try testing.expectEqual(0x2000_8000, s.cpu.state.r[7]);
+    try testing.expectEqual(0x2000_8000, s.cpu.state.r[13]);
+}
+
+test "an injected SP is word-aligned" {
+    var s = try Sys.initAt100(&.{0xbe00});
+    defer s.deinit();
+    const sink = s.cpu.regSink();
+    sink.set(sink.ctx, 13, 0x2000_1003);
+    try testing.expectEqual(0x2000_1000, s.cpu.state.r[13]);
+}
+
+test "cpu names ladybug does not model are refused, not run as a Cortex-M3" {
+    try testing.expect(cpu_mod.Model.named("cortex-m33") == null);
+    try testing.expect(cpu_mod.Model.named("cortex-m23") == null);
+    try testing.expect(cpu_mod.Model.named("bogus") == null);
+    try testing.expectEqual(.v7m, cpu_mod.Model.named("").?.profile);
+    try testing.expectEqual(.v6m, cpu_mod.Model.named("Cortex-M0+").?.profile);
+}
+
+test "ARMv6-M: no IABR, and CONTROL.nPRIV only on the M0+" {
+    // movs r0, #3 ; msr control, r0 ; mrs r1, control ; bkpt #0
+    const prog = [_]u16{ 0x2003, 0xf380, 0x8814, 0xf3ef, 0x8114, 0xbe00 };
+    var m0 = try initM0(&prog);
+    defer m0.deinit();
+    m0.cpu.nvic.active.set(16); // IRQ0 active
+    try testing.expectEqual(0, try m0.space.load(0xe000_e300, 4, .little));
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x10a, .imm = 0 } }, try m0.run(100));
+    try testing.expectEqual(2, m0.cpu.state.r[1]); // SPSEL only: nPRIV not implemented
+
+    var image: [0x100]u16 = @splat(0);
+    image[0] = 0x8000;
+    image[1] = 0x2000;
+    image[2] = 0x0101;
+    @memcpy(image[0x80..][0..prog.len], &prog);
+    var plus = try Sys.initCfg(&image, .{ .model = cpu_mod.Model.named("cortex-m0+").? });
+    defer plus.deinit();
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x10a, .imm = 0 } }, try plus.run(100));
+    try testing.expectEqual(3, plus.cpu.state.r[1]);
 }

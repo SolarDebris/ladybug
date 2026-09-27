@@ -145,7 +145,7 @@ pub const System = struct {
         for (desc.peripherals) |p| {
             diag.set(p.name);
             if (std.mem.eql(u8, p.plugin, "builtin")) {
-                const nat = native_mmio.NativeMmio.create(gpa, p.model, p.args_json) catch |e| switch (e) {
+                const nat = native_mmio.NativeMmio.create(gpa, p.model, p.args_json, p.size) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return Error.BadBuiltin,
                 };

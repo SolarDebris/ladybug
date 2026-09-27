@@ -260,7 +260,7 @@ const L = struct {
     /// BranchWritePC: a computed branch that does not interwork.
     fn branchTo(self: *L, v: TempRef) !Flow {
         const aligned = try self.bin(.bit_and, v, try self.c(0xffff_fffe));
-        try self.b.mov(.i32, self.g.r[15], aligned);
+        try self.setReg(15, aligned);
         try self.b.exitTb(0);
         return .jumped;
     }
@@ -274,18 +274,23 @@ const L = struct {
 
     fn writeReg(self: *L, r: u4, v: TempRef) !Flow {
         if (r == 15) return self.branchTo(v);
+        try self.setReg(r, v);
+        return .next;
+    }
+
+    /// The one place a register global is written (other than PC's branch
+    /// paths). SP[1:0] are RES0 in the M profile: any write to r13 -- an
+    /// explicit `mov sp`, `ldr sp`, or a base-register writeback such as
+    /// `ldr r0, [sp], #1` -- forces the low two bits to zero, as the ARM
+    /// pseudocode's SP write does. Without it a firmware whose _estack is
+    /// not word-aligned (P2IM CNC's 0x2001ffff) takes an unaligned fault on
+    /// its first PUSH.
+    fn setReg(self: *L, r: u4, v: TempRef) !void {
         if (r == 13) {
-            // SP[1:0] are RES0 in ARMv7-M: any write to r13 forces the low two
-            // bits to zero, so `ldr sp, =addr` or `mov sp, rN` word-aligns SP.
-            // Without this a firmware whose _estack literal is not word-aligned
-            // (e.g. P2IM CNC's 0x2001ffff) leaves SP misaligned and the first
-            // PUSH takes an unaligned UsageFault, then locks up.
             const aligned = try self.bin(.bit_and, v, try self.c(~@as(u32, 3)));
-            try self.b.mov(.i32, self.g.r[13], aligned);
-            return .next;
+            return self.b.mov(.i32, self.g.r[13], aligned);
         }
         try self.b.mov(.i32, self.g.r[r], v);
-        return .next;
     }
 
     fn undefined_(self: *L) !Flow {
@@ -549,11 +554,11 @@ const L = struct {
                 const nonzero = try self.b.newLabel();
                 try self.b.brcond(.i32, .ne, rm, try self.c(0), nonzero);
                 try self.call(.div0, null, &.{try self.c(self.pc)}, .{});
-                try self.b.mov(.i32, self.g.r[i.rd], try self.c(0));
+                try self.setReg(i.rd, try self.c(0));
                 const done = try self.b.newLabel();
                 try self.b.br(done);
                 try self.b.setLabel(nonzero);
-                try self.b.mov(.i32, self.g.r[i.rd], try self.bin(if (i.op == .udiv) .divu else .divs, rn, rm));
+                try self.setReg(i.rd, try self.bin(if (i.op == .udiv) .divu else .divs, rn, rm));
                 try self.b.setLabel(done);
                 return .next;
             },
@@ -684,7 +689,7 @@ const L = struct {
         mo.unaligned_traps = i.mem.size != 1;
         try self.b.guestLoad(.i32, v, a.addr, mo);
         // The access is done; now commit.
-        if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+        if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
         if (i.ra == 15) return self.bxTo(v);
         return self.writeReg(i.ra, v);
     }
@@ -696,7 +701,7 @@ const L = struct {
         var mo = memop(i.mem.size, false);
         mo.unaligned_traps = i.mem.size != 1;
         try self.b.guestStore(.i32, a.addr, v, mo);
-        if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+        if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
         return .next;
     }
 
@@ -739,13 +744,13 @@ const L = struct {
             const v2 = try self.tmp();
             try self.b.guestLoad(.i32, v1, a.addr, .{ .size = .l, .align_required = true });
             try self.b.guestLoad(.i32, v2, a2, .{ .size = .l, .align_required = true });
-            if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+            if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
             _ = try self.writeReg(i.ra, v1);
             return self.writeReg(i.rm, v2);
         }
         try self.b.guestStore(.i32, a.addr, try self.reg(i.ra), .{ .size = .l, .align_required = true });
         try self.b.guestStore(.i32, a2, try self.reg(i.rm), .{ .size = .l, .align_required = true });
-        if (a.wb) |wb| try self.b.mov(.i32, self.g.r[i.mem.rn], wb);
+        if (a.wb) |wb| try self.setReg(i.mem.rn, wb);
         return .next;
     }
 
@@ -769,11 +774,11 @@ const L = struct {
         }
         if (wback) {
             const nb = if (i.op == .ldmdb) start else try self.bin(.add, base, try self.c(count * 4));
-            try self.b.mov(.i32, self.g.r[rn], nb);
+            try self.setReg(rn, nb);
         }
         for (0..15) |r| {
             if (i.list & (@as(u16, 1) << @intCast(r)) == 0) continue;
-            try self.b.mov(.i32, self.g.r[r], vals[r]);
+            try self.setReg(@intCast(r), vals[r]);
         }
         if (i.list & 0x8000 != 0) return self.bxTo(vals[15]);
         return .next;
@@ -795,7 +800,7 @@ const L = struct {
         }
         if (wback) {
             const nb = if (i.op == .stm) try self.bin(.add, base, try self.c(count * 4)) else start;
-            try self.b.mov(.i32, self.g.r[rn], nb);
+            try self.setReg(rn, nb);
         }
         return .next;
     }
@@ -850,7 +855,7 @@ const L = struct {
                 const v = try self.tmp();
                 try self.b.guestLoad(.i32, v, addr, .{ .size = if (i.op == .tbb) .b else .w });
                 const dest = try self.bin(.add, try self.c(self.pc +% 4), try self.bin(.shl, v, try self.c(1)));
-                try self.b.mov(.i32, self.g.r[15], dest);
+                try self.setReg(15, dest);
                 try self.b.exitTb(0);
                 return .jumped;
             },

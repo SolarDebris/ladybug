@@ -330,6 +330,7 @@ pub const Nvic = struct {
         if (!self.v6m) return false;
         return switch (off) {
             0x004, // ICTR
+            0x300...0x33c, // IABR: no active-bit registers
             0xd18, // SHPR1: no configurable faults
             0xd24, // SHCSR
             0xd28,
