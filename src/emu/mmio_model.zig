@@ -11,8 +11,11 @@
 //!                   consumes nothing.
 //!   - `set`         the firmware compares against a small set of constants;
 //!                   one input byte picks which one.
-//!   - `bitextract`  the firmware tests only a few bits; consume
+//!   - `bitextract`  the firmware tests a few contiguous bits; consume
 //!                   ceil(bits/8) input bytes and place them at those bits.
+//!   - `masked`      the firmware tests an arbitrary (possibly scattered) set
+//!                   of bits; consume ceil(popcount/8) bytes and scatter them
+//!                   onto exactly those bits (like x86 PDEP).
 //!   - `fuzz`        full-width: consume `width` input bytes (the default for
 //!                   a site with no model yet).
 //!
@@ -36,6 +39,11 @@ pub const Model = union(enum) {
     set: []const u64,
     /// `bits` low bits are fuzzed; the mask says where they land.
     bitextract: struct { bits: u8, shift: u6 = 0 },
+    /// An arbitrary set of bits is fuzzed: consume ceil(popcount/8) input
+    /// bytes and scatter them onto the mask's set positions (like x86 PDEP).
+    /// Covers non-contiguous tests such as `SR & (TXE | RXNE)`, which a plain
+    /// bitextract (a single contiguous run) cannot express but Fuzzware needs.
+    masked: u64,
     fuzz: struct { width: u8 },
 
     /// How many input bytes a query consumes.
@@ -44,6 +52,7 @@ pub const Model = union(enum) {
             .constant, .passthrough => 0,
             .set => 1,
             .bitextract => |b| (b.bits + 7) / 8,
+            .masked => |m| (@as(u8, @popCount(m)) + 7) / 8,
             .fuzz => |f| f.width,
         };
     }
@@ -54,6 +63,7 @@ pub const Model = union(enum) {
             .passthrough => "passthrough",
             .set => "set",
             .bitextract => "bitextract",
+            .masked => "masked",
             .fuzz => "fuzz",
         };
     }
@@ -149,6 +159,10 @@ pub const Registry = struct {
                 const raw = self.fuzzBytes((b.bits + 7) / 8, input);
                 const mask: u64 = if (b.bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(b.bits)) - 1;
                 break :blk (raw & mask) << b.shift;
+            },
+            .masked => |mask| blk: {
+                const raw = self.fuzzBytes((@as(u8, @popCount(mask)) + 7) / 8, input);
+                break :blk pdep(raw, mask);
             },
             .fuzz => |f| self.fuzzBytes(f.width, input),
         };
@@ -257,6 +271,10 @@ pub const Registry = struct {
             const shift = jsonNum(s.get("shift")) orelse 0;
             if (bits == 0 or bits > 64 or shift >= 64 or shift + bits > 64) return error.BadModelFile;
             return .{ .bitextract = .{ .bits = @intCast(bits), .shift = @intCast(shift) } };
+        } else if (std.mem.eql(u8, kind, "masked")) {
+            const mask = jsonNum(s.get("mask")) orelse return error.BadModelFile;
+            if (mask == 0) return error.BadModelFile;
+            return .{ .masked = mask };
         } else if (std.mem.eql(u8, kind, "fuzz")) {
             const width = jsonNum(s.get("width")) orelse 4;
             if (width == 0 or width > 8) return error.BadModelFile;
@@ -295,6 +313,7 @@ pub const Registry = struct {
                     try w.writeByte(']');
                 },
                 .bitextract => |b| try w.print(", \"bits\": {d}, \"shift\": {d}", .{ b.bits, b.shift }),
+                .masked => |mask| try w.print(", \"mask\": \"0x{x}\"", .{mask}),
                 .fuzz => |f| try w.print(", \"width\": {d}", .{f.width}),
                 .passthrough => {},
             }
@@ -303,6 +322,22 @@ pub const Registry = struct {
         try w.writeAll("\n  ]\n}\n");
     }
 };
+
+/// Deposit the low bits of `src` onto the set positions of `mask`, low to high
+/// (x86 PDEP). The fuzzed byte's bits land exactly on the register bits the
+/// firmware tests, and nowhere else.
+fn pdep(src: u64, mask: u64) u64 {
+    var result: u64 = 0;
+    var m = mask;
+    var s: u64 = src;
+    while (m != 0) {
+        const bit = m & (~m +% 1); // isolate the lowest set bit of the mask
+        if (s & 1 != 0) result |= bit;
+        s >>= 1;
+        m &= m - 1; // clear that lowest set bit
+    }
+    return result;
+}
 
 fn jsonNum(v: ?std.json.Value) ?u64 {
     const val = v orelse return null;
@@ -394,6 +429,37 @@ test "models round-trip through the JSON file" {
     const set = r2.sites.get(.{ .pc = 0x108, .addr = 0x4008 }).?;
     try testing.expectEqual(3, set.model.set.len);
     try testing.expect(r2.sites.get(.{ .pc = 0x10c, .addr = 0x400c }).?.model == .passthrough);
+}
+
+test "a masked model scatters fuzzed bits onto non-contiguous positions" {
+    var r = Registry.init(testing.allocator);
+    defer r.deinit();
+    var input = InputStream{};
+    input.reset(&.{ 0xff, 0xff });
+    // TXE (bit 7) | RXNE (bit 5): two scattered bits, one input byte.
+    try r.put(.{ .pc = 0x100, .addr = 0x4000 }, .{ .masked = 0xa0 });
+    try testing.expectEqual(0xa0, r.read(0x100, 0x4000, 4, &input));
+    try testing.expectEqual(1, input.remaining()); // ceil(2/8) == 1 byte
+
+    // Only the two low input bits map: 0b01 -> the lower set position (bit 5).
+    input.reset(&.{0x01});
+    try testing.expectEqual(0x20, r.read(0x100, 0x4000, 4, &input));
+    // 0b10 -> the higher set position (bit 7).
+    input.reset(&.{0x02});
+    try testing.expectEqual(0x80, r.read(0x100, 0x4000, 4, &input));
+}
+
+test "a masked model round-trips through the JSON file" {
+    var r = Registry.init(testing.allocator);
+    defer r.deinit();
+    try r.put(.{ .pc = 0x100, .addr = 0x4000 }, .{ .masked = 0xa0 });
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try r.writeJson(&w);
+    var r2 = Registry.init(testing.allocator);
+    defer r2.deinit();
+    try r2.loadJson(w.buffered());
+    try testing.expectEqual(0xa0, r2.sites.get(.{ .pc = 0x100, .addr = 0x4000 }).?.model.masked);
 }
 
 test "passthrough state saves and restores for fuzz determinism" {

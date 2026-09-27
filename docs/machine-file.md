@@ -85,8 +85,21 @@ consumes its access width, little-endian (a 4-byte read takes 4 bytes). With
 `--mmio-models FILE`, each access site `(pc, addr)` draws through its own
 model and consumes the *model's* width, not the access width -- so a status
 register modelled as one tested bit consumes one byte, keeping a mutation
-local to one register. Newly seen sites are appended to the file. See the
-Fuzzing section of the README.
+local to one register. Newly seen sites are appended to the file, and ladybug
+infers a model for each from the lifted IR (a masked bit-test, a value stored
+straight back, a compare against constants). The model kinds are:
+
+- `constant` — always returns `value`; consumes nothing.
+- `passthrough` — returns the last value written to that address; consumes
+  nothing.
+- `set` — one input byte picks from `values`.
+- `bitextract` — `bits` contiguous bits at `shift` are fuzzed (ceil(bits/8)
+  input bytes).
+- `masked` — the bits set in `mask` (possibly non-contiguous, e.g. `TXE|RXNE`)
+  are fuzzed; ceil(popcount/8) input bytes are scattered onto them.
+- `fuzz` — full-width: `width` input bytes.
+
+See the Fuzzing section of the README.
 
 ## Periodic interrupt trigger
 

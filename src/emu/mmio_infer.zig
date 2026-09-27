@@ -82,11 +82,19 @@ pub fn infer(block: *const ir.Block, ld_index: usize) ?Model {
 
     if (stored_back) return .passthrough;
     if (masked_control and !multi_mask) {
-        if (and_mask) |m| {
-            if (bitextractOf(m)) |bx| return bx;
-        }
+        if (and_mask) |m| return maskModel(m);
     }
     return null;
+}
+
+/// The model for fuzzing exactly the bits of `mask`: a `bitextract` when they
+/// form a single contiguous run (the common status-bit case, which reads
+/// smaller in the model file), otherwise a `masked` that scatters the fuzzed
+/// bits onto the exact positions -- so `SR & (TXE | RXNE)` is handled too.
+fn maskModel(mask: u64) ?Model {
+    if (mask == 0) return null;
+    if (bitextractOf(mask)) |bx| return bx;
+    return .{ .masked = mask };
 }
 
 /// Does the loaded value flowing through this op carry to its destination?
@@ -247,6 +255,24 @@ test "a bit test infers a bitextract of those bits" {
     try testing.expect(m == .bitextract);
     try testing.expectEqual(1, m.bitextract.bits);
     try testing.expectEqual(5, m.bitextract.shift); // bit 5 == 0x20
+}
+
+test "a test of scattered bits infers a masked model" {
+    var block = ir.Block.init(testing.allocator);
+    defer block.deinit();
+    const v = try B.read(&block);
+    const masked = try block.newTemp(.i32);
+    const zero = try block.constant(.i32, 0);
+    const l = try block.newLabel();
+    // v & 0xa0 (bits 5 and 7, non-contiguous) ; if != 0 branch
+    try block.binop(.bit_and, .i32, masked, v, try block.constant(.i32, 0xa0));
+    try block.brcond(.i32, .ne, masked, zero, l);
+    try block.setLabel(l);
+    try block.exitTb(0);
+
+    const m = infer(&block, B.ldIndex(&block)).?;
+    try testing.expect(m == .masked);
+    try testing.expectEqual(0xa0, m.masked);
 }
 
 test "storing the value back infers passthrough" {
