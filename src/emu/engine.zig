@@ -242,7 +242,18 @@ pub fn Engine(comptime Arch: type) type {
             /// turns out to run more than once, so straight-line start-up
             /// code does not pay for it.
             runs: u8 = 0,
+            key: Key = .{ .pc = 0, .mode = 0 },
+            /// Chaining: the block each direct exit (`goto_tb n`) last led
+            /// to. Used only if its key matches the PC and mode at the next
+            /// block, so a changed mode (Thumb/ARM, IT, Security state, an
+            /// exception) simply misses. Never outlives a flush: every Tb
+            /// goes at once.
+            next: [2]?*Tb = .{ null, null },
         };
+
+        /// The jump cache for computed branches (`lookup_and_goto_ptr`):
+        /// direct-mapped by PC, checked by key, cleared on a flush.
+        const jump_cache_size = 1024;
 
         /// Runs of a block before it is optimised.
         const hot = 2;
@@ -251,6 +262,12 @@ pub fn Engine(comptime Arch: type) type {
         arch: *Arch,
         space: *AddressSpace,
         cache: std.AutoHashMapUnmanaged(Key, *Tb) = .empty,
+        jump_cache: [jump_cache_size]?*Tb = @splat(null),
+        /// How the last block ended, for the next lookup: its direct exit
+        /// (to fill or follow `Tb.next`), or a computed branch.
+        last_exit: union(enum) { none, direct: struct { tb: *Tb, slot: u1 }, computed } = .none,
+        /// Chaining on (off: every block through the hash table).
+        chain: bool = true,
         /// Optimise blocks (`ir.opt`). The optimised form runs whenever
         /// nothing needs every instruction boundary exact.
         optimize: bool = true,
@@ -335,6 +352,8 @@ pub fn Engine(comptime Arch: type) type {
                 self.gpa.destroy(tb.*);
             }
             self.cache.clearRetainingCapacity();
+            self.jump_cache = @splat(null);
+            self.last_exit = .none;
             self.space.clearCodePages();
             self.stats.flushes += 1;
         }
@@ -356,7 +375,7 @@ pub fn Engine(comptime Arch: type) type {
 
             const tb = try self.gpa.create(Tb);
             errdefer self.gpa.destroy(tb);
-            tb.* = .{ .raw = ir.Block.init(self.gpa) };
+            tb.* = .{ .raw = ir.Block.init(self.gpa), .key = key };
             errdefer tb.raw.deinit();
             errdefer if (tb.opt) |*o| o.deinit();
             const b = &tb.raw;
@@ -375,6 +394,32 @@ pub fn Engine(comptime Arch: type) type {
             if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
             self.stats.translations += 1;
             return tb;
+        }
+
+        /// The block for `pc` in `mode`: through the last block's direct
+        /// exit or the jump cache when they hold it, else the hash table.
+        /// Only the lookup is skipped; everything the loop checks between
+        /// blocks (interrupts, budget, stop points, code writes and
+        /// flushes) is checked before this, chained or not.
+        fn find(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
+            const key = Key{ .pc = pc, .mode = mode };
+            const last = self.last_exit;
+            self.last_exit = .none;
+            if (!self.chain) return self.lookup(pc, mode);
+            const slot = &self.jump_cache[@as(usize, @truncate(pc >> 1)) % jump_cache_size];
+            switch (last) {
+                .direct => |d| {
+                    if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode) return t;
+                    const t = try self.lookup(pc, mode);
+                    d.tb.next[d.slot] = t;
+                    return t;
+                },
+                .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode) return t,
+                .none => {},
+            }
+            const t = try self.lookup(key.pc, key.mode);
+            slot.* = t;
+            return t;
         }
 
         /// Optimise `tb` (see `Tb.runs`).
@@ -524,7 +569,7 @@ pub fn Engine(comptime Arch: type) type {
                 if (comptime @hasDecl(Arch, "takeTbFlush")) {
                     if (self.arch.takeTbFlush()) self.flush();
                 }
-                const tb = self.lookup(pc, self.arch.mode()) catch |e| {
+                const tb = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
                             if (self.arch.onMemFault(self.fault(.fetch, pc, pc, error.Unmapped))) |s| return s;
@@ -556,7 +601,9 @@ pub fn Engine(comptime Arch: type) type {
                 }
                 const block = if (tb.opt != null and !exact) &tb.opt.? else &tb.raw;
                 switch (try interp.run(block, &self.env, self.scratch.items)) {
-                    .exit_tb, .goto_tb, .lookup_and_goto_ptr => {},
+                    .exit_tb => {},
+                    .goto_tb => |n| self.last_exit = .{ .direct = .{ .tb = tb, .slot = @intCast(n & 1) } },
+                    .lookup_and_goto_ptr => self.last_exit = .computed,
                     // An interrupt became pending mid-block: stop before the
                     // next instruction, so it is taken there (as QEMU does).
                     .interrupted => |at| self.arch.restoreState(at.pc, at.extra),
@@ -652,7 +699,7 @@ pub fn Engine(comptime Arch: type) type {
 const testing = std.testing;
 
 const Toy = struct {
-    state: extern struct { r0: u32 = 0, pc: u32 = 0 } = .{},
+    state: extern struct { r0: u32 = 0, pc: u32 = 0, m: u32 = 0 } = .{},
     stopped_at: ?u64 = null,
 
     pub fn stateBytes(self: *Toy) []u8 {
@@ -666,7 +713,12 @@ const Toy = struct {
         self.state.pc = @intCast(v);
     }
     pub fn mode(self: *Toy) u64 {
-        _ = self;
+        return self.state.m;
+    }
+    fn flipHelper(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self: *Toy = @ptrCast(@alignCast(ctx.?));
+        self.state.m ^= 1;
         return 0;
     }
     fn stopHelper(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -674,7 +726,7 @@ const Toy = struct {
         self.stopped_at = args[0];
         return interp.HelperError.Stop;
     }
-    const helper_table = [_]interp.Helper{stopHelper};
+    const helper_table = [_]interp.Helper{ stopHelper, flipHelper };
     pub fn helpers(self: *Toy) []const interp.Helper {
         _ = self;
         return &helper_table;
@@ -722,7 +774,6 @@ const Toy = struct {
     }
     pub fn translate(self: *Toy, space: *AddressSpace, start: u64, m: u64, max: u32, b: *ir.Block) TranslateError!void {
         _ = self;
-        _ = m;
         const r0 = try b.addGlobal("r0", .i32, 0);
         const pcg = try b.addGlobal("pc", .i32, 4);
         var at = start;
@@ -737,9 +788,19 @@ const Toy = struct {
             try b.insnStart(at, 0);
             at += 2;
             switch (opc) {
-                1 => try b.binop(.add, .i32, r0, r0, try b.constant(.i32, arg)),
+                // In mode 1 the add is doubled: a block is only valid in
+                // the mode it was translated in.
+                1 => try b.binop(.add, .i32, r0, r0, try b.constant(.i32, if (m == 1) @as(u64, arg) * 2 else arg)),
                 2 => {
                     try b.movi(.i32, pcg, @as(u64, arg) * 2);
+                    try b.emit(.{ .op = .goto_tb, .imm = 0 });
+                    b.pc_end = at;
+                    return;
+                },
+                // 05: flip the mode, and end the block.
+                5 => {
+                    try b.callHelper(1, .i32, null, &.{}, .{});
+                    try b.movi(.i32, pcg, at);
                     try b.exitTb(0);
                     b.pc_end = at;
                     return;
@@ -881,4 +942,45 @@ test "stop reasons describe themselves in the CLI's format" {
     try testing.expectEqualStrings("undefined-instruction 0x0000de00 at pc=0x00000100", w.buffered());
     try testing.expect((Stop{ .unmapped_fetch = 0 }).isFault());
     try testing.expect(!(Stop{ .wfi = 0 }).isFault());
+}
+
+test "a chained exit follows the mode: a changed mode misses the chain" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // 0: r0 += 1 ; 2: flip mode (ends the block) ; 4: jump 0
+    // The block at 0 alternates between mode 0 (+1) and mode 1 (+2); the
+    // jump at 4 chains to whichever is current.
+    try toyProgram(&s, &.{ 0x0101, 0x0500, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    _ = try e.run(3 * 10);
+    // Ten passes: five in mode 0 (+1), five in mode 1 (+2).
+    try testing.expectEqual(15, toy.state.r0);
+    // Chained or not, the same result.
+    var toy2 = Toy{};
+    var e2 = Engine(Toy).init(testing.allocator, &toy2, &s);
+    defer e2.deinit();
+    e2.chain = false;
+    _ = try e2.run(3 * 10);
+    try testing.expectEqual(toy.state.r0, toy2.state.r0);
+}
+
+test "a flush drops the chains with the blocks" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // loop: r0 += 1 ; jump loop
+    try toyProgram(&s, &.{ 0x0101, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    _ = try e.run(20);
+    try testing.expectEqual(10, toy.state.r0);
+    // Rewrite the loop to add 5, as a guest store over code would.
+    try toyProgram(&s, &.{0x0105});
+    e.flush();
+    _ = try e.run(20);
+    try testing.expectEqual(10 + 50, toy.state.r0);
 }

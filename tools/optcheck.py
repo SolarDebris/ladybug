@@ -4,7 +4,7 @@ optimised path against the lifted IR.
 
 For every tracecheck run, without tracing, at the run's own budget and at
 three more that end mid-block, compare console, stop line and the
---state-hash line between the default run and --no-opt.
+--state-hash line between the default run and --no-opt --no-chain.
 """
 import argparse, os, shlex, subprocess, sys, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "firmware"))
@@ -34,7 +34,7 @@ def check(w):
     budgets += [base // 3 + 1, base // 7 + 5, 12345]
     for bud in budgets:
         a = go(w, bud, flags)
-        b = go(w, bud, ["--no-opt"])
+        b = go(w, bud, ["--no-opt", "--no-chain"])
         if a != b:
             res.append(f"{w['name']} budget={bud}: DIFFERS\n  opt:   {a[1].decode(errors='replace')[-300:]}\n  noopt: {b[1].decode(errors='replace')[-300:]}")
     return w["name"], res

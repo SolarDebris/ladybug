@@ -232,6 +232,8 @@ pub const EmuOptions = struct {
     dump_op_opt: bool = false,
     /// `--no-opt`: run the lifted IR without the optimiser.
     no_opt: bool = false,
+    /// `--no-chain`: look every block up in the cache (no chaining).
+    no_chain: bool = false,
     /// `--opt-promote`: the optimiser keeps every global in a local between
     /// stop points (off by default: slower in this interpreter).
     opt_promote: bool = false,
@@ -304,6 +306,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             }
         } else if (std.mem.eql(u8, a, "--no-opt")) {
             opts.no_opt = true;
+        } else if (std.mem.eql(u8, a, "--no-chain")) {
+            opts.no_chain = true;
         } else if (std.mem.eql(u8, a, "--opt-promote")) {
             opts.opt_promote = true;
         } else if (std.mem.eql(u8, a, "--state-hash")) {
