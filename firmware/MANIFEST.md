@@ -371,6 +371,40 @@ machine:
 | `openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin` (sha256 `64b3bfc0224aadf3fe442732423ac46655a997eedd0ca4a5a8f4e744588b0cd2`) | ARMv7-A (A32/T32), little-endian | zImage (magic 0x016f2818 at 0x24, size 0x566200), XZ payload at 0xDA86 | Linux 5.15.167 generic armv7 (EFI stub) + initramfs | `qemu-system-arm -M virt -m 256 -kernel <bin> -serial stdio`: `Linux version 5.15.167 ... (arm-openwrt-linux-muslgnueabi-gcc ...)`, `CPU: ARMv7 Processor [414fc0f0]`, reaches `br-lan: port 1(eth0) entered forwarding state` |
 | `openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin` (sha256 `4e22524a1a59090d8f316ad48b13a61ab46f748d9b6215ec0926f9747369fcd5`) | MIPS 74Kc (QCA9558 SoC), big-endian | TP-Link v1 firmware header (0x200 bytes, "OpenWrt r24106-10cc5fcd00"), LZMA kernel at 0x200 (2 338 109 bytes, 7 837 801 unpacked), SquashFS 4.0 xz at 0x23AF40 | real router image: a rehosting target, no QEMU board | none (needs a QCA9558 machine file) |
 
+## Per-architecture acceptance material (all-ARM roadmap)
+
+Ground-truth test programs, QEMU + Unicorn oracles, and real images for each
+ARM architecture the coder is adding before MIPS. Tests live in
+`tests/firmware/arch/<arch>/`; `tests/firmware/arch/run_arch.py` builds each
+and diffs its UART against the recorded `expected/`. Proposed per-arch trace
+formats (for `ladybug emu --trace`) are in the test report; A32 = pc + r0-r12 +
+sp + lr + cpsr; A64 = pc + x0-x30 + sp + nzcv/pstate.
+
+| Arch | Tests | QEMU oracle | Unicorn | Real images |
+|---|---|---|---|---|
+| ARMv6-M (M0/M0+) | hello, alu, ldst, fault | `-M microbit` (Cortex-M0) | yes (M0) | micropython-microbit, uemu-6lowpan-rx (SAMR21 M0+) -- already in corpus |
+| v7E-M DSP+VFP | dsp, vfp | `-M netduinoplus2` (M4F) | DSP yes; VFP no | espruino-stm32f4discovery, espruino-microbit2 (M4F) |
+| ARMv8-M + TrustZone (M23/M33/M55) | (catalogued -- see below) | `-M mps2-an505/an521`, `-M mps3-an547` | partial | Zephyr/TF-M for an505/an521 (acceptance target) |
+| A32 v4T/v5TE (ARM7TDMI/ARM926) | hello, alu, ldst, modes, mul | `-M versatilepb -cpu arm926` | yes (ARM A32) | Proxmark3 (AT91SAM7, catalogued); OpenWrt ath79 MIPS is separate |
+| ARMv7-A (Cortex-A) | hello, alu, mul, modes (bare-metal on virt) | `-M virt -cpu cortex-a15`, `vexpress-a9` | yes | `openwrt-23.05.5-armsr-armv7-...-kernel.bin` (zImage, boots Linux) |
+| AArch64 ARMv8-A | hello, alu, ldst, exc (EL1 SVC via VBAR) | `-M virt -cpu cortex-a53` | yes (ARM64) | `openwrt-23.05.5-armsr-armv8-...-kernel.bin` (boots Linux 5.15 to network-ready) |
+
+Oracles: `tests/firmware/oracle_a32.py` (QEMU or Unicorn) emits the proposed
+A32/v7-A trace; the A64 trace is produced the same way (Unicorn `arm64` or the
+QEMU CPU log). `tests/firmware/oracle_qemu.py` covers M-profile.
+
+Every test's `DONE <checksum>` is recorded in each arch's `expected/`. The
+v6-M suite already runs on ladybug's new ARMv6-M frontend and matches QEMU and
+Unicorn instruction-for-instruction (see the round-6 report). ARMv8-M
+TrustZone (secure/non-secure transitions with SG/BXNS, SAU/IDAU) is the one
+family not yet built as ground-truth here; the QEMU boards (an505/an521/an547)
+and Zephyr/TF-M images are catalogued as its acceptance target.
+
+Provenance of the new Linux image: OpenWrt 23.05.5 armsr/armv8 initramfs kernel
+(GPL-2.0 kernel + package licences), sha256
+`c9c6b55839da40d83d18bd30f58a58dfdbbb1377aa3a5247b5352d35c92d9c4f`, fetched by
+`fetch.sh --linux`.
+
 ## Ground-truth test firmware
 
 Built from source in `tests/firmware/` (no third-party code); see

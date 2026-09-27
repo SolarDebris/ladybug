@@ -1,0 +1,4 @@
+modes: svc_imm 00000055
+modes: cpsr_flags 00000000
+modes: mode 00000013
+DONE 1b0ded29

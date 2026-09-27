@@ -42,7 +42,10 @@
  *            BITMODE width, raises COMPARE[n] when it reaches CC[n], and
  *            honours the COMPARE_CLEAR / COMPARE_STOP shortcuts. CAPTURE[n]
  *            copies the counter into CC[n].
- *   "nvmc"   Non-volatile memory controller: READY always 1; ERASEPAGE
+ *   "nvmc"   Non-volatile memory controller (ABI 4 flash controller): READY
+ *            always 1; CONFIG (0x504) WEN gates programming; a store to a rom
+ *            region naming this nvmc in "writes" goes to rom_write, which AND-
+ *            programs the word (flash clears bits). ERASEPAGE
  *            (0x508) / ERASEPCR1 (0x514) fill the page at the written address
  *            with 0xff by DMA, ERASEALL (0x50c) erases "flash_size" bytes
  *            from 0. Args: { "page_size": 1024, "flash_size": "256K" }. The
@@ -338,15 +341,37 @@ static void *timer_create(const lb_host_api *h, const char *a) { return mk(h, a,
 static void *nvmc_create(const lb_host_api *h, const char *a) { return mk(h, a, K_NVMC); }
 
 static void nvmc_erase(nrf *n, uint32_t addr, uint32_t len) {
+    /* ABI 4: a single mem_fill erases a page/region to 0xff (was a loop of
+     * mem_write from a local 0xff buffer before mem_fill existed). */
+    if (n->host->struct_size >= offsetof(lb_host_api, mem_fill) + sizeof(void *) &&
+        n->host->mem_fill) {
+        if (n->host->mem_fill(n->host->host, addr, 0xff, len) != 0)
+            lbt_logf(n->host, "nvmc: erase of 0x%08x+%u is not memory", addr, len);
+        return;
+    }
     static uint8_t ff[1024];
     memset(ff, 0xff, sizeof ff);
     for (uint32_t done = 0; done < len; done += sizeof ff) {
         uint32_t k = len - done < sizeof ff ? len - done : (uint32_t)sizeof ff;
-        if (n->host->mem_write(n->host->host, addr + done, ff, k) != 0) {
-            lbt_logf(n->host, "nvmc: erase of 0x%08x+%u is not memory", addr + done, k);
-            return;
-        }
+        if (n->host->mem_write(n->host->host, addr + done, ff, k) != 0) return;
     }
+}
+
+/* ABI 4 flash controller: a guest store to a rom region whose machine file
+ * names this nvmc in "writes". nRF flash programs by clearing bits (AND), and
+ * only when CONFIG.WEN selects write. Returns 0 (accept) or nonzero (bus
+ * error). */
+static int nvmc_rom_write(void *dev, uint64_t addr, uint32_t size, uint64_t value) {
+    nrf *n = dev;
+    uint32_t cfg = R(n, 0x504) & 3;            /* CONFIG: 0 ro, 1 wen, 2 een */
+    if (cfg != 1) {
+        lbt_logf(n->host, "nvmc: write to flash 0x%08x with WEN clear", (unsigned)addr);
+        return 1;                               /* programming disabled -> bus error */
+    }
+    uint64_t cur = 0;
+    if (n->host->mem_read(n->host->host, addr, &cur, size) != 0) return 1;
+    cur &= value;                               /* flash can only clear bits */
+    return n->host->mem_write(n->host->host, addr, &cur, size) != 0;
 }
 
 static void nrf_destroy(void *dev) { free(dev); }
@@ -549,7 +574,10 @@ static int nrf_restore(void *dev, const void *buf, size_t len) {
      .save = nrf_save, .restore = nrf_restore, .tick = nrf_tick}
 
 static const lb_peripheral periphs[] = {
-    P("clock", clock_create), P("uart", uart_create), P("rng", rng_create), P("rtc", rtc_create), P("instant", instant_create), P("twi", twi_create), P("timer", timer_create), P("nvmc", nvmc_create),
+    P("clock", clock_create), P("uart", uart_create), P("rng", rng_create), P("rtc", rtc_create), P("instant", instant_create), P("twi", twi_create), P("timer", timer_create),
+    {.struct_size = sizeof(lb_peripheral), .name = "nvmc", .create = nvmc_create,
+     .destroy = nrf_destroy, .reset = nrf_reset, .read = nrf_read, .write = nrf_write,
+     .save = nrf_save, .restore = nrf_restore, .tick = nrf_tick, .rom_write = nvmc_rom_write},
 };
 
 

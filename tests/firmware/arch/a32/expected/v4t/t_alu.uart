@@ -1,0 +1,25 @@
+alu: adds 70fe2605
+alu: adcs f006e6cb
+alu: subs a6f5f372
+alu: sbcs 75f72ddf
+alu: rsbs 9722ca6a
+alu: rscs 60b6b0a0
+alu: ands 789426e1
+alu: orrs 05832c14
+alu: eors 09e3dbed
+alu: bics fd261c90
+alu: movs 93d146e9
+alu: mvns 2fb912f8
+alu: lsl_r dfb70bc3
+alu: lsr_r 1b6747f7
+alu: asr_r 2103036d
+alu: ror_r 3ad612f2
+alu: add_lsl 2baae7e6
+alu: add_asr e1585744
+alu: eor_ror 4bec2bcc
+alu: rrx 9b20fc3b
+alu: cmp 3e2a8724
+alu: cmn 76e86c16
+alu: tst 6a4e2cec
+alu: teq 0c12d036
+DONE 28f834be

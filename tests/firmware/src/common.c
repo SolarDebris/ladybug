@@ -129,6 +129,10 @@ void Reset_Handler(void) {
     u32 *src = &_sidata, *dst = &_sdata;
     while (dst < &_edata) *dst++ = *src++;
     for (dst = &_sbss; dst < &_ebss; dst++) *dst = 0;
+#if defined(__ARM_FP) && (__ARM_FP != 0)
+    REG32(0xE000ED88u) |= (0xfu << 20);   /* CPACR: full access to CP10/CP11 (FPU) */
+    __asm__ volatile("dsb\n\tisb");
+#endif
     uart_init();
     main();
     finish();

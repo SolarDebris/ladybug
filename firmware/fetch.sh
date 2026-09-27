@@ -122,6 +122,10 @@ if [[ $WANT_LINUX == 1 ]]; then
     fetch "$OW/ath79/generic/openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin" \
           4e22524a1a59090d8f316ad48b13a61ab46f748d9b6215ec0926f9747369fcd5 \
           "$LX/openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin"
+    # AArch64 (ARMv8-A) kernel + initramfs: boots on qemu-system-aarch64 -M virt.
+    fetch "$OW/armsr/armv8/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin" \
+          c9c6b55839da40d83d18bd30f58a58dfdbbb1377aa3a5247b5352d35c92d9c4f \
+          "$LX/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"
 fi
 
 # ---------------------------------------------------------------- products

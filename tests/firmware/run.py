@@ -63,6 +63,11 @@ TEST_BOARDS = ["lm3s6965evb", "mps2-an385", "stm32vldiscovery", "netduinoplus2"]
 # Tests whose instruction trace cannot be compared: SysTick fires on QEMU's
 # virtual clock, not after a fixed instruction count, so the interleaving of
 # handler and thread code is emulator-specific. Their UART output is exact.
+# Targets the Unicorn oracle cannot judge: p2im-cnc's vector table has an
+# unaligned initial SP (0x2001ffff) and does `ldr sp,=0x2001ffff`; ladybug and
+# QEMU force SP[1:0]=0 (RES0), Unicorn does not, so the run diverges from the
+# first stacking. Not a ladybug bug.
+ORACLE_LIMITED = {"p2im-cnc"}
 UART_ONLY = set()
 # Traced up to the first asynchronous exception, then UART only.
 TRACE_SYNC = {"t_except"}
@@ -536,6 +541,9 @@ def classify(case, lb, orc_res, verbose):
 
     desc = describe_divergence(i, lb_lines, orc, read, pc_mode, orc_insn)
     desc.append(f"  ladybug stop: {stop}; oracle stop: {orc_res['stop']}")
+    if case.name.split("@")[0] in ORACLE_LIMITED:
+        desc.append("  known oracle limitation (unaligned SP in Unicorn); not a ladybug bug")
+        return "oracle-limited", desc, stop
     if i >= len(lb_lines):
         if stop.startswith("undefined-instruction") or stop.startswith("unsupported"):
             return "unsupported-insn", desc, stop

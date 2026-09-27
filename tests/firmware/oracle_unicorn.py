@@ -82,6 +82,9 @@ RESET_LR = 0xFFFFFFFF
 
 
 def fmt_line(pc: int, vals) -> str:
+    vals = list(vals)
+    # SP[1:0] are RES0: match hardware/QEMU/ladybug, which Unicorn does not.
+    vals[13] &= ~3
     return "pc=%08x " % pc + " ".join(
         "%s=%08x" % (n, v & 0xFFFFFFFF) for n, v in zip(TRACE_NAMES, vals))
 

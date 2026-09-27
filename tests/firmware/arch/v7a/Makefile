@@ -1,0 +1,19 @@
+# ARMv7-A bare-metal tests, QEMU virt (32-bit, PL011 @ 0x09000000).
+#   qemu-system-arm -M virt -cpu cortex-a15 -kernel build/t_hello.elf
+CC := clang
+CFLAGS := --target=armv7a-none-eabi -mcpu=cortex-a15 -marm -O1 -g -ffreestanding \
+          -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -DUART_BASE=0x09000000
+TESTS := t_hello t_alu t_mul t_modes
+all: $(TESTS:%=build/%.elf)
+build/start.o: src/start.S
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c -o $@ $<
+build/%.o: src/%.c src/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c -o $@ $<
+build/%.elf: build/%.o build/rt.o build/svc.o build/start.o src/link.ld
+	ld.lld -T src/link.ld -o $@ build/start.o $< build/rt.o build/svc.o
+clean:
+	rm -rf build
+.PHONY: all clean
+.PRECIOUS: build/%.o
