@@ -32,6 +32,9 @@ const usage =
     \\                         may be repeated
     \\  -t, --trace            one line per instruction, on stderr
     \\      --max-insns N      stop after N instructions
+    \\  -d op,op_opt           print each block's IR as lifted / as optimised
+    \\      --no-opt           run the lifted IR as is (no optimiser)
+    \\      --state-hash       at the stop, print a hash of the CPU state and the count retired
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input)
     \\      --mmio-models FILE per-site MMIO models (read-only input)
@@ -446,6 +449,7 @@ fn cmdEmu(
         s.sys.space.console_in.reset(data);
     }
     if (opts.trace) s.setTrace(err);
+    s.setOpt(!opts.no_opt, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
 
     // Boot, reach the start point if any (without the input), then feed it.
     if (s.boot()) |stop| {
@@ -524,6 +528,7 @@ fn cmdEmu(
     try stop.describe(err);
     try err.writeByte('\n');
     if (opts.triage and stop.isFault()) try printTriage(err, &tracker, stop);
+    if (opts.state_hash) try err.print("state: {x:0>16} retired={d}\n", .{ std.hash.Wyhash.hash(0, s.stateBytes()), s.retired() });
     return exitFor(stop);
 }
 

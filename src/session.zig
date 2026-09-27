@@ -360,6 +360,17 @@ pub const Session = struct {
         }
     }
 
+    /// The block optimiser on or off, and the IR dumps (`-d op,op_opt`).
+    pub fn setOpt(self: *Session, on: bool, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.optimize = on;
+                c.engine.dump_out = dump;
+                c.engine.dump = .{ .op = op, .op_opt = op_opt };
+            },
+        }
+    }
+
     /// Attach a taint tracker to the interpreter (null: detach).
     pub fn setTaint(self: *Session, t: ?*@import("ir.zig").taint.Tracker) void {
         switch (self.core) {

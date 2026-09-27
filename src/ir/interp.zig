@@ -497,15 +497,34 @@ fn target(block: *const Block, inst: *const Inst) Error!usize {
 
 /// The value-producing ops that need nothing but their operands.
 fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error!u64 {
+    const shape = op.shapeTable[@intFromEnum(inst.op)];
+    var raw: [op.MAX_ARGS]u64 = .{ 0, 0, 0, 0 };
+    for (0..shape.args) |i| raw[i] = try get(block, env, scratch, inst.args[i]);
+    return evalScalar(inst, raw);
+}
+
+/// Can `evalScalar` compute `o`? The pure single-result scalar ops.
+pub fn isFoldable(o: op.Opcode) bool {
+    return switch (o) {
+        .mov, .add, .sub, .mul, .neg, .divu, .remu, .divs, .rems => true,
+        .bit_and, .bit_or, .bit_xor, .bit_not, .bit_andc, .bit_orc => true,
+        .shl, .shr, .sar, .rotl, .rotr, .deposit, .extract, .sextract => true,
+        .ext8s, .ext8u, .ext16s, .ext16u, .ext32s, .ext32u, .bswap16, .bswap32, .bswap64 => true,
+        .clz, .rbit, .ctz, .ctpop, .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => true,
+        .setcond, .movcond => true,
+        else => false,
+    };
+}
+
+/// A pure scalar op (`isFoldable`, or `movi`) on its operand values, as
+/// read (untruncated). What the interpreter runs, and what the optimiser
+/// folds constants with.
+pub fn evalScalar(inst: *const Inst, raw: [op.MAX_ARGS]u64) u64 {
     const ty = inst.ty;
     const m = ty.mask();
     const bits: u7 = @intCast(ty.bits());
-    const shape = op.shapeTable[@intFromEnum(inst.op)];
-
-    var a: u64 = 0;
-    var b: u64 = 0;
-    if (shape.args >= 1) a = (try get(block, env, scratch, inst.args[0])) & m;
-    if (shape.args >= 2) b = (try get(block, env, scratch, inst.args[1])) & m;
+    const a = raw[0] & m;
+    const b = raw[1] & m;
 
     return switch (inst.op) {
         .mov => a,
@@ -558,8 +577,8 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
         .extract => (a >> @intCast(inst.field.pos)) & fieldMask(inst.field.len),
         .sextract => blk: {
             const f = inst.field;
-            const raw = (a >> @intCast(f.pos)) & fieldMask(f.len);
-            break :blk signExtendBits(raw, f.len);
+            const field = (a >> @intCast(f.pos)) & fieldMask(f.len);
+            break :blk signExtendBits(field, f.len);
         },
 
         .ext8s => signExtendBits(a & 0xff, 8),
@@ -578,18 +597,14 @@ fn compute(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Er
         .ctz => if (a == 0) bits else @ctz(a),
         .ctpop => @popCount(a),
 
-        // Conversions: the source is the other width, so re-read it untruncated.
-        .extu_i32_i64 => (try get(block, env, scratch, inst.args[0])) & 0xffff_ffff,
-        .ext_i32_i64 => signExtendBits((try get(block, env, scratch, inst.args[0])) & 0xffff_ffff, 32),
-        .extrl_i64_i32 => (try get(block, env, scratch, inst.args[0])) & 0xffff_ffff,
-        .extrh_i64_i32 => (try get(block, env, scratch, inst.args[0])) >> 32,
+        // Conversions: the source is the other width, so use it untruncated.
+        .extu_i32_i64 => raw[0] & 0xffff_ffff,
+        .ext_i32_i64 => signExtendBits(raw[0] & 0xffff_ffff, 32),
+        .extrl_i64_i32 => raw[0] & 0xffff_ffff,
+        .extrh_i64_i32 => raw[0] >> 32,
 
         .setcond => @intFromBool(inst.cond.eval(a, b, ty)),
-        .movcond => blk: {
-            const c = try get(block, env, scratch, inst.args[2]);
-            const d = try get(block, env, scratch, inst.args[3]);
-            break :blk if (inst.cond.eval(a, b, ty)) c else d;
-        },
+        .movcond => if (inst.cond.eval(a, b, ty)) raw[2] else raw[3],
 
         // Handled by `run` before reaching here.
         .set_label, .br, .brcond, .exit_tb, .insn_start, .ld, .st, .guest_ld, .guest_st, .call => unreachable,

@@ -119,6 +119,19 @@ pub const Block = struct {
         self.* = undefined;
     }
 
+    /// A deep copy (the `verified` mark included).
+    pub fn clone(self: *const Block, gpa: Allocator) Allocator.Error!Block {
+        var out = Block.init(gpa);
+        errdefer out.deinit();
+        try out.temps.appendSlice(gpa, self.temps.items);
+        try out.insts.appendSlice(gpa, self.insts.items);
+        try out.labels.appendSlice(gpa, self.labels.items);
+        out.pc = self.pc;
+        out.pc_end = self.pc_end;
+        out.verified = self.verified;
+        return out;
+    }
+
     // -- temporaries --------------------------------------------------------
 
     /// Declare a global: a named location in the guest CPU state.

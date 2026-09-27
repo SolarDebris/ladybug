@@ -88,6 +88,8 @@ pub const ParseError = error{
     NoFuzzMode,
     /// --corpus without --out, or the other way round.
     IncompleteFuzzDirs,
+    /// A `-d` item ladybug does not know.
+    BadDumpItem,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -224,6 +226,15 @@ pub const EmuOptions = struct {
     /// `--start`: reach this point (without consuming --input) before running
     /// with the input, to replay a fuzz finding.
     start: ?StartSpec = null,
+    /// `-d op,op_opt`: print each block's IR as lifted (`op`) and as
+    /// optimised (`op_opt`) when it is translated, on stderr.
+    dump_op: bool = false,
+    dump_op_opt: bool = false,
+    /// `--no-opt`: run the lifted IR without the optimiser.
+    no_opt: bool = false,
+    /// `--state-hash`: at the stop, print a hash of the whole CPU state and
+    /// the instructions retired (to compare two runs that should agree).
+    state_hash: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -279,6 +290,19 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.stop_on_reset = true;
         } else if (std.mem.eql(u8, a, "--start")) {
             opts.start = try parseStart(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "-d")) {
+            var it = std.mem.splitScalar(u8, try next(args, &i, diag), ',');
+            while (it.next()) |item| {
+                if (std.mem.eql(u8, item, "op")) {
+                    opts.dump_op = true;
+                } else if (std.mem.eql(u8, item, "op_opt")) {
+                    opts.dump_op_opt = true;
+                } else return ParseError.BadDumpItem;
+            }
+        } else if (std.mem.eql(u8, a, "--no-opt")) {
+            opts.no_opt = true;
+        } else if (std.mem.eql(u8, a, "--state-hash")) {
+            opts.state_hash = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -663,6 +687,7 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.BadStart => "expected --start entry, pc=ADDR or mmio=NAME",
         ParseError.NoFuzzMode => "fuzz needs --afl or --corpus DIR --out DIR",
         ParseError.IncompleteFuzzDirs => "standalone fuzzing needs both --corpus and --out",
+        ParseError.BadDumpItem => "-d takes a list of op, op_opt",
     };
 }
 

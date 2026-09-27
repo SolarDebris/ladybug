@@ -229,10 +229,28 @@ pub fn Engine(comptime Arch: type) type {
 
         const Key = struct { pc: u64, mode: u64 };
 
+        /// A translated block: the lifter's IR, and the optimiser's.
+        pub const Tb = struct {
+            /// As lifted and verified. Run when every instruction boundary
+            /// must be exact: tracing, taint, a budget that ends inside it.
+            raw: ir.Block,
+            /// Optimised (`ir.opt`), verified; null with the optimiser off.
+            opt: ?ir.Block = null,
+            /// Guest instructions in it (its `insn_start`s).
+            insns: u64 = 0,
+        };
+
         gpa: Allocator,
         arch: *Arch,
         space: *AddressSpace,
-        cache: std.AutoHashMapUnmanaged(Key, *ir.Block) = .empty,
+        cache: std.AutoHashMapUnmanaged(Key, *Tb) = .empty,
+        /// Optimise blocks (`ir.opt`). The optimised form runs whenever
+        /// nothing needs every instruction boundary exact.
+        optimize: bool = true,
+        /// `-d op` / `-d op_opt`: print each block as lifted and as
+        /// optimised when it is translated.
+        dump_out: ?*std.Io.Writer = null,
+        dump: struct { op: bool = false, op_opt: bool = false } = .{},
         scratch: std.ArrayList(u64) = .empty,
         env: interp.Env,
 
@@ -302,9 +320,10 @@ pub fn Engine(comptime Arch: type) type {
         /// Forget every translated block.
         pub fn flush(self: *Self) void {
             var it = self.cache.valueIterator();
-            while (it.next()) |b| {
-                b.*.deinit();
-                self.gpa.destroy(b.*);
+            while (it.next()) |tb| {
+                tb.*.raw.deinit();
+                if (tb.*.opt) |*o| o.deinit();
+                self.gpa.destroy(tb.*);
             }
             self.cache.clearRetainingCapacity();
             self.space.clearCodePages();
@@ -322,25 +341,48 @@ pub fn Engine(comptime Arch: type) type {
             return self.env.retired;
         }
 
-        fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*ir.Block {
+        fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
             const key = Key{ .pc = pc, .mode = mode };
-            if (self.cache.get(key)) |b| return b;
+            if (self.cache.get(key)) |tb| return tb;
 
-            const b = try self.gpa.create(ir.Block);
-            errdefer self.gpa.destroy(b);
-            b.* = ir.Block.init(self.gpa);
-            errdefer b.deinit();
+            const tb = try self.gpa.create(Tb);
+            errdefer self.gpa.destroy(tb);
+            tb.* = .{ .raw = ir.Block.init(self.gpa) };
+            errdefer tb.raw.deinit();
+            errdefer if (tb.opt) |*o| o.deinit();
+            const b = &tb.raw;
             b.pc = pc;
             try self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
             // Always verify a freshly translated block: a lifter bug or a
             // hostile encoding must be a stop, not a panic or unchecked IR.
             b.verify() catch return error.LifterError;
-            try self.cache.put(self.gpa, key, b);
-            if (b.temps.items.len > self.scratch.items.len) {
-                try self.scratch.resize(self.gpa, b.temps.items.len);
+            for (b.insts.items) |inst| {
+                if (inst.op == .insn_start) tb.insns += 1;
             }
+            if (self.dump.op) if (self.dump_out) |w| {
+                ir.writeBlock(w, b.*) catch {};
+            };
+            if (self.optimize) {
+                tb.opt = try ir.opt.optimize(self.gpa, b);
+                // The optimiser's output is checked like the lifter's; a
+                // failure is its bug (fatal in a safe build), and the raw
+                // block runs instead.
+                tb.opt.?.verify() catch {
+                    if (std.debug.runtime_safety) @panic("ir.opt produced a block that does not verify");
+                    tb.opt.?.deinit();
+                    tb.opt = null;
+                };
+                if (tb.opt) |o| {
+                    if (self.dump.op_opt) if (self.dump_out) |w| {
+                        ir.writeBlock(w, o) catch {};
+                    };
+                }
+            }
+            try self.cache.put(self.gpa, key, tb);
+            const need = @max(b.temps.items.len, if (tb.opt) |o| o.temps.items.len else 0);
+            if (need > self.scratch.items.len) try self.scratch.resize(self.gpa, need);
             self.stats.translations += 1;
-            return b;
+            return tb;
         }
 
         fn onRetire(ctx: ?*anyopaque, pc: u64) void {
@@ -471,7 +513,7 @@ pub fn Engine(comptime Arch: type) type {
                 if (comptime @hasDecl(Arch, "takeTbFlush")) {
                     if (self.arch.takeTbFlush()) self.flush();
                 }
-                const block = self.lookup(pc, self.arch.mode()) catch |e| {
+                const tb = self.lookup(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
                             if (self.arch.onMemFault(self.fault(.fetch, pc, pc, error.Unmapped))) |s| return s;
@@ -491,6 +533,13 @@ pub fn Engine(comptime Arch: type) type {
                 // instruction it stopped in, with that instruction's
                 // `insn_start` state -- so a run resumed from here, or a
                 // snapshot taken here, restarts it correctly.
+                // The optimised form keeps the CPU state exact only where
+                // the guest can stop (a guest access, a helper, the
+                // instruction after one, an exit); tracing, taint and a
+                // budget that ends inside the block need every boundary.
+                const exact = self.env.taint != null or self.env.on_retire != null or
+                    (if (self.env.budget) |left| left < tb.insns else false);
+                const block = if (tb.opt != null and !exact) &tb.opt.? else &tb.raw;
                 switch (try interp.run(block, &self.env, self.scratch.items)) {
                     .exit_tb, .goto_tb, .lookup_and_goto_ptr => {},
                     // An interrupt became pending mid-block: stop before the
