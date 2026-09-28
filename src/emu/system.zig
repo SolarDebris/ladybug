@@ -428,6 +428,16 @@ pub const System = struct {
         return nextDeadline(@ptrCast(@alignCast(ctx)));
     }
 
+    /// Does any plugin want to see block starts? (Decided once the plugins
+    /// are loaded, so the engine calls nothing per block otherwise.)
+    pub fn hasBlockHooks(self: *System) bool {
+        for (self.plugins.items) |p| {
+            const h = p.hooks() orelse continue;
+            if (h.on_block != null) return true;
+        }
+        return false;
+    }
+
     /// Plugins' block hooks, for the engine to call.
     pub fn onBlock(self: *System, pc: u64) void {
         for (self.plugins.items) |p| {

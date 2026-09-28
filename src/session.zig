@@ -338,7 +338,7 @@ pub const Session = struct {
                 c.engine.timer = self.sys.timerSource();
                 c.engine.health = self.sys.health();
                 self.sys.setClock(&c.engine.clock);
-                c.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+                if (self.sys.hasBlockHooks()) c.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
                 if (!opts.stop_on_reset) c.engine.on_reset = .{ .ctx = self, .func = onReset };
                 if (self.desc.injections.len > 0) {
                     self.injector = .{
