@@ -457,7 +457,7 @@ pub const Block = struct {
 
     /// Mark the start of the guest instruction at `pc`. `extra` is the state
     /// the architecture needs to restart it (see `Inst.extra`).
-    pub fn insnStart(self: *Block, pc: u64, extra: u64) !void {
+    pub fn insnStart(self: *Block, pc: u64, extra: u32) !void {
         try self.emit(.{ .op = .insn_start, .imm = pc, .extra = extra });
     }
 

@@ -904,7 +904,26 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   MicroPython's blocks and none of the loop, CNC, t_alu or A32 hot
   blocks; timings are within noise of 1098a2e. The machinery stays (it
   is what any deferral needs), and the next step is deferral at stop
-  points themselves (1a', below). 1c a soft-TLB (page, kind) -> host pointer for
+  points themselves. *1a' status: done* (`src/ir/defer.zig`). A global
+  write that nothing reads before it is overwritten, but that a fault at
+  a guest access in between would expose, runs in the access's epilogue
+  instead of in place: the engine runs it only when the block actually
+  stops there (a fault, a helper stop, an interrupt request at a
+  boundary), and applies the predecessor's exit epilogue masked by what
+  the block has written by then. What may be deferred: groups of
+  instructions (joined by the temps and globals they pass) that run on
+  every path to the stop, whose outputs nothing outside the group has
+  overwritten and whose temp inputs are unchanged by then; their global
+  inputs are copied into temps where the group starts. An exit leaves to
+  its epilogue exactly what the successor certainly overwrites before
+  reading (anything else would be applied at the successor's exit anyway,
+  at a cost); the engine reads pc and the mode key, so those are always
+  written. The M-profile loop block drops from 60 ops to 51. Measured
+  (min of 6, ASLR off) against 1098a2e: loop -5%, MicroPython (C) -1%,
+  CNC +1% (within noise); the machinery's own per-block cost was found
+  and removed (Loc and the compact op back to 16 and 80 bytes, exit
+  bookkeeping behind a null check). Not the gain hoped for: the remaining
+  cost per instruction is the memory path (1c), not the flags. 1c a soft-TLB (page, kind) -> host pointer for
   RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
   going to the address space; off whenever anything needs to see the
   access; dirty pages exact; invalidated on region changes, MMU

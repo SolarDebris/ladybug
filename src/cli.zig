@@ -242,12 +242,16 @@ pub const EmuOptions = struct {
     /// `--no-exit-live`: every direct exit writes every global (no
     /// optimisation against the successor's live-in set).
     no_exit_live: bool = false,
+    /// `--no-defer`: no deferred writes at stop points either.
+    no_defer: bool = false,
     /// `--opt-promote`: the optimiser keeps every global in a local between
     /// stop points (off by default: slower in this interpreter).
     opt_promote: bool = false,
     /// `--state-hash`: at the stop, print a hash of the whole CPU state and
     /// the instructions retired (to compare two runs that should agree).
     state_hash: bool = false,
+    /// `--state-dump`: at the stop, print the whole CPU state as hex.
+    state_dump: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -320,6 +324,9 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_compact = true;
         } else if (std.mem.eql(u8, a, "--no-exit-live")) {
             opts.no_exit_live = true;
+        } else if (std.mem.eql(u8, a, "--no-defer")) {
+            opts.no_defer = true;
+            opts.no_exit_live = true;
         } else if (std.mem.eql(u8, a, "--opt-after")) {
             const n = try parseAddr(try next(args, &i, diag));
             if (n < 1 or n > 255) return ParseError.BadNumber;
@@ -328,6 +335,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.opt_promote = true;
         } else if (std.mem.eql(u8, a, "--state-hash")) {
             opts.state_hash = true;
+        } else if (std.mem.eql(u8, a, "--state-dump")) {
+            opts.state_dump = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {

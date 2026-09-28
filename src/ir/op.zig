@@ -789,7 +789,7 @@ pub const Inst = struct {
     /// instruction and needed to restart it -- ARM's IT-block state, a MIPS
     /// delay-slot flag. Handed back with every mid-block stop so the
     /// architecture can put it back, as TCG's `insn_start` extra words are.
-    extra: u64 = 0,
+    extra: u32 = 0,
     /// `call` only.
     flags: CallFlags = .{},
     /// The floating-point ops only.

@@ -24,6 +24,7 @@ const Allocator = std.mem.Allocator;
 const op = @import("op.zig");
 const block_mod = @import("block.zig");
 const interp = @import("interp.zig");
+const deferred = @import("defer.zig");
 const Block = block_mod.Block;
 const Inst = op.Inst;
 const TempRef = op.TempRef;
@@ -45,109 +46,89 @@ pub const Options = struct {
     promote: bool = false,
     /// Every scalar global, not only the ones it pays for (see `promote`).
     promote_all: bool = false,
+    /// Defer global writes to the stop points' and exits' epilogues
+    /// (`ir.defer`). Off: every stop point reads everything, every exit
+    /// writes everything.
+    deferral: bool = true,
 };
 
 pub fn optimizeWith(gpa: Allocator, src: *const Block, opts: Options) Allocator.Error!Block {
-    const r = try optimizeExits(gpa, src, opts, .{ null, null });
-    std.debug.assert(r.epi[0] == null and r.epi[1] == null);
+    var r = try optimizeExits(gpa, src, opts, .{ null, null }, .{ false, false }, stateLenOf(src));
+    // Without successors, the only epilogues are stop points' own, which
+    // the interpreter's plain `run` never applies: keep everything in
+    // place for a caller that runs the block on its own.
+    if (r.epis.len != 0) {
+        r.deinit(gpa);
+        var b = try src.clone(gpa);
+        errdefer b.deinit();
+        b.verified = false;
+        b.emitted = 0;
+        try forward(gpa, &b);
+        try deadCode(gpa, &b);
+        try coalesce(gpa, &b, &.{});
+        if (opts.promote) {
+            try promote(gpa, &b, opts.promote_all);
+            try deadCode(gpa, &b);
+            try coalesce(gpa, &b, &.{});
+        }
+        mergeBoundaries(&b);
+        relabel(&b);
+        return b;
+    }
+    for (r.stops) |*st| st.must.deinit(gpa);
+    gpa.free(r.stops);
+    gpa.free(r.epis);
     return r.block;
 }
 
-/// What `optimizeExits` produces: the block, and for each direct exit
-/// optimised against a successor's live-in set, the epilogue: the
-/// instructions that compute the globals the successor does not read,
-/// which the engine runs (on the block's own temps, right after it) only
-/// when something other than that successor will see the state.
+/// One past the highest state byte the block's globals and state accesses
+/// reach: a state length for the deferral sets when the caller has none.
+fn stateLenOf(b: *const Block) usize {
+    var n: usize = 0;
+    for (b.temps.items) |t| {
+        if (t.kind == .global) n = @max(n, t.offset + t.ty.bits() / 8);
+    }
+    for (b.insts.items) |inst| {
+        if (inst.op == .ld or inst.op == .st) n = @max(n, @as(usize, @intCast(inst.imm)) + inst.mem.size.bytes());
+    }
+    return n;
+}
+
+/// What `optimizeExits` produces: the block, the epilogues of its stop
+/// points and direct exits (`ir.defer`), and the `must`-written sets the
+/// engine masks a predecessor's pending epilogue with.
 pub const Optimized = struct {
     block: Block,
-    epi: [2]?Block = .{ null, null },
+    epis: []deferred.Epilogue = &.{},
+    /// Every stop point and exit of the final block, by instruction
+    /// index, with what the block has written on every path by then.
+    stops: []deferred.Stop = &.{},
 
-    pub fn deinit(self: *Optimized) void {
+    pub fn deinit(self: *Optimized, gpa: Allocator) void {
         self.block.deinit();
-        for (&self.epi) |*e| if (e.*) |*x| x.deinit();
+        for (self.epis) |*e| e.deinit(gpa);
+        gpa.free(self.epis);
+        for (self.stops) |*st| st.must.deinit(gpa);
+        gpa.free(self.stops);
+    }
+
+    /// The epilogue for stop key `key`, if any.
+    pub fn epilogueFor(self: *const Optimized, key: deferred.Key) ?*const deferred.Epilogue {
+        for (self.epis) |*e| if (e.key.eql(key)) return e;
+        return null;
     }
 };
 
-/// A set of CPU-state bytes: what a block reads before it writes
-/// (`liveIn`), and what a direct exit therefore has to have written.
-pub const StateBits = Bits;
-
-/// The state bytes `b` reads before writing them on some path to a stop
-/// point or an exit (where everything is read). What a predecessor's exit
-/// to `b` must leave exact; the rest it may leave to its epilogue.
-pub fn liveIn(gpa: Allocator, b: *const Block, state_len: usize) Allocator.Error!StateBits {
-    const insts = b.insts.items;
-    const stop_at = try stopBoundaries(gpa, insts);
-    defer gpa.free(stop_at);
-    const label_live = try gpa.alloc(?Bits, b.labels.items.len);
-    defer {
-        for (label_live) |*l| if (l.*) |*x| x.deinit(gpa);
-        gpa.free(label_live);
-    }
-    @memset(label_live, null);
-    var live = try Bits.initEmpty(gpa, state_len);
-    errdefer live.deinit(gpa);
-    const R = struct {
-        fn range(bits: *Bits, off: u64, n: u64, on: bool) void {
-            const lo = @min(off, bits.bit_length);
-            const hi = @min(off + n, bits.bit_length);
-            if (on) bits.setRangeValue(.{ .start = lo, .end = hi }, true) else bits.setRangeValue(.{ .start = lo, .end = hi }, false);
-        }
-        fn global(bb: *const Block, bits: *Bits, ref: TempRef, on: bool) void {
-            if (ref.isNone()) return;
-            const t = bb.temps.items[ref.index()];
-            if (t.kind != .global) return;
-            range(bits, t.offset, t.ty.bits() / 8, on);
-        }
-    };
-    var i = insts.len;
-    while (i > 0) {
-        i -= 1;
-        const inst = &insts[i];
-        switch (inst.op) {
-            .exit_tb, .goto_tb, .lookup_and_goto_ptr => {
-                live.setAll();
-                continue;
-            },
-            .br => {
-                live.unsetAll();
-                if (label_live[inst.label.index()]) |l| live.setUnion(l) else live.setAll();
-                continue;
-            },
-            .brcond => {
-                if (label_live[inst.label.index()]) |l| live.setUnion(l) else live.setAll();
-                for (inst.args[0..2]) |a| R.global(b, &live, a, true);
-                continue;
-            },
-            .set_label => {
-                const l = &label_live[inst.label.index()];
-                if (l.*) |*x| x.deinit(gpa);
-                l.* = try live.clone(gpa);
-                continue;
-            },
-            .insn_start => {
-                if (stop_at[i]) live.setAll();
-                continue;
-            },
-            else => {},
-        }
-        for (defs(inst)) |d| R.global(b, &live, d, false);
-        if (inst.op == .st) R.range(&live, inst.imm, inst.mem.size.bytes(), false);
-        if (isStop(inst.op)) live.setAll();
-        if (inst.op == .ld) R.range(&live, inst.imm, inst.mem.size.bytes(), true);
-        for (inst.args[0..argCount(inst)]) |a| R.global(b, &live, a, true);
-    }
-    return live;
-}
+pub const StateBits = deferred.StateBits;
+pub const liveIn = deferred.liveIn;
 
 /// `optimizeWith`, with the live-in sets of the successors of the direct
-/// exits (`goto_tb` 0 and 1; null: unknown, everything live). The globals
-/// an exit's successor does not read are not written on the way to that
-/// exit; the instructions that would have written them go into the exit's
-/// epilogue (`Optimized.epi`), or, where they cannot be moved -- they do
-/// not run on every path to the exit, or an input of theirs is written
-/// again before it -- the exit is optimised for everything live.
-pub fn optimizeExits(gpa: Allocator, src: *const Block, opts: Options, exit_live: [2]?*const StateBits) Allocator.Error!Optimized {
+/// exits (`goto_tb` 0 and 1; null: unknown, everything live) and whether
+/// each such successor is the block itself. Globals that nothing reads
+/// before a stop point or the successor overwrites are not written in
+/// place; the instructions computing them go into the stop's or exit's
+/// epilogue (see `ir.defer`).
+pub fn optimizeExits(gpa: Allocator, src: *const Block, opts: Options, exit_live: [2]?*const StateBits, self_succ: [2]bool, state_len: usize) Allocator.Error!Optimized {
     var b = try src.clone(gpa);
     errdefer b.deinit();
     b.verified = false;
@@ -155,144 +136,52 @@ pub fn optimizeExits(gpa: Allocator, src: *const Block, opts: Options, exit_live
     b.emitted = 0;
     try forward(gpa, &b);
     var result = Optimized{ .block = undefined };
-    var epi_insts: [2]std.ArrayList(Inst) = .{ .empty, .empty };
-    defer for (&epi_insts) |*l| l.deinit(gpa);
     if (opts.promote) {
-        try deadCode(gpa, &b, .{ null, null });
+        try deadCode(gpa, &b);
         try coalesce(gpa, &b, &.{});
         try promote(gpa, &b, opts.promote_all);
-        try deadCode(gpa, &b, .{ null, null });
+        try deadCode(gpa, &b);
         try coalesce(gpa, &b, &.{});
-    } else {
-        try sinkExits(gpa, &b, exit_live, &epi_insts);
-        var extra: std.ArrayList(Inst) = .empty;
-        defer extra.deinit(gpa);
-        for (epi_insts) |l| try extra.appendSlice(gpa, l.items);
-        try coalesce(gpa, &b, extra.items);
+        mergeBoundaries(&b);
+        relabel(&b);
+        result.block = b;
+        result.stops = try deferred.stopsOf(gpa, &result.block, state_len);
+        return result;
     }
+    var pl = if (opts.deferral)
+        try deferred.plan(gpa, &b, state_len, exit_live, self_succ)
+    else
+        deferred.Plan{ .keep = try deferred.keepSet(gpa, &b, .{ null, null }, .read_everything) };
+    defer pl.deinit(gpa);
+    try applyPlan(gpa, &b, pl.keep, pl.inserts.items);
+    var extra: std.ArrayList(Inst) = .empty;
+    defer extra.deinit(gpa);
+    for (pl.epis.items) |e| try extra.appendSlice(gpa, e.insts);
+    try coalesce(gpa, &b, extra.items);
     mergeBoundaries(&b);
     relabel(&b);
-    for (&epi_insts, 0..) |*l, n| {
-        if (l.items.len == 0) continue;
-        var e = Block.init(gpa);
-        errdefer e.deinit();
-        try e.temps.appendSlice(gpa, b.temps.items);
-        try e.insts.appendSlice(gpa, l.items);
-        try e.insts.append(gpa, .{ .op = .exit_tb, .imm = 0 });
-        e.pc = b.pc;
-        e.pc_end = b.pc_end;
-        // It reads temps the block wrote: not something verify would pass,
-        // and not something it needs to (the block was verified, and these
-        // are its instructions); marked so the interpreter keeps the
-        // scratch it runs on.
-        e.verified = true;
-        result.epi[n] = e;
-    }
     result.block = b;
+    errdefer result.block.deinit();
+    result.stops = try deferred.stopsOf(gpa, &result.block, state_len);
+    errdefer {
+        for (result.stops) |*st| st.must.deinit(gpa);
+        gpa.free(result.stops);
+    }
+    // Keep only the epilogues whose stop survived the boundary merge.
+    var kept: std.ArrayList(deferred.Epilogue) = .empty;
+    errdefer kept.deinit(gpa);
+    for (pl.epis.items) |*e| {
+        var found = false;
+        for (result.stops) |st| if (st.key.eql(e.key)) {
+            found = true;
+        };
+        if (found) {
+            try kept.append(gpa, e.*);
+            e.* = .{ .key = e.key, .insts = &.{}, .writes = &.{}, .wbits = .{} };
+        }
+    }
+    result.epis = try kept.toOwnedSlice(gpa);
     return result;
-}
-
-/// The exits' epilogues: dead code elimination with the successors' live-in
-/// sets, the instructions that are dead only because of a successor
-/// going to that exit's epilogue. See `optimizeExits`.
-fn sinkExits(gpa: Allocator, b: *Block, exit_live_in: [2]?*const StateBits, epi: *[2]std.ArrayList(Inst)) Allocator.Error!void {
-    var el = exit_live_in;
-    const insts = b.insts.items;
-    var exit_at: [2]?usize = .{ null, null };
-    for (insts, 0..) |inst, i| {
-        if (inst.op == .goto_tb) exit_at[@intCast(inst.imm & 1)] = i;
-    }
-    for (&el, 0..) |*e, n| {
-        if (exit_at[n] == null) e.* = null;
-    }
-    retry: while (true) {
-        const keep = try keepSet(gpa, b, el);
-        defer gpa.free(keep);
-        for (epi) |*l| l.clearRetainingCapacity();
-        for (0..2) |n| {
-            if (el[n] == null) continue;
-            var full = el;
-            full[n] = null;
-            const keep_full = try keepSet(gpa, b, full);
-            defer gpa.free(keep_full);
-            for (insts, 0..) |*inst, i| {
-                if (!keep_full[i] or keep[i]) continue;
-                if (!try sinkable(gpa, b, i, exit_at[n].?)) {
-                    // This exit stays fully written; start over without it.
-                    el[n] = null;
-                    continue :retry;
-                }
-                try epi[n].append(gpa, inst.*);
-            }
-        }
-        applyKeep(b, keep);
-        return;
-    }
-}
-
-/// May instruction `i` run in exit `exit`'s epilogue instead of in place?
-/// It must run on every path to that exit (it dominates the exit), and
-/// what it reads and writes must not be written again after it, so its
-/// inputs at exit time are its inputs in place, and its results are not
-/// overwritten by something that ran before the epilogue.
-fn sinkable(gpa: Allocator, b: *const Block, i: usize, exit: usize) Allocator.Error!bool {
-    const insts = b.insts.items;
-    const inst = &insts[i];
-    for (insts[i + 1 ..]) |*later| {
-        for (defs(later)) |d| {
-            if (d.isNone()) continue;
-            for (defs(inst)) |x| if (x == d) return false;
-            for (inst.args[0..argCount(inst)]) |a| if (a == d) return false;
-            // A state store over a global it reads or writes.
-        }
-        if (later.op == .st) {
-            for (defs(inst) ++ inst.args) |r| {
-                if (!r.isNone() and isKind(b, r, .global) and overlaps(b, r, later.imm, later.mem.size.bytes())) return false;
-            }
-        }
-    }
-    // Dominance: no path from the start reaches the exit without passing i.
-    const seen = try gpa.alloc(bool, insts.len);
-    defer gpa.free(seen);
-    @memset(seen, false);
-    var stack: std.ArrayList(usize) = .empty;
-    defer stack.deinit(gpa);
-    try stack.append(gpa, 0);
-    while (stack.pop()) |start| {
-        var k = start;
-        while (k < insts.len) : (k += 1) {
-            if (seen[k]) break;
-            seen[k] = true;
-            if (k == i) break;
-            if (k == exit) return false;
-            const o = insts[k].op;
-            switch (o) {
-                .br => {
-                    k = b.labels.items[insts[k].label.index()].at.?;
-                    if (seen[k]) break;
-                    k -%= 1; // the loop's increment lands on the label
-                    continue;
-                },
-                .brcond => try stack.append(gpa, b.labels.items[insts[k].label.index()].at.?),
-                .exit_tb, .goto_tb, .lookup_and_goto_ptr => break,
-                else => {},
-            }
-        }
-    }
-    return true;
-}
-
-fn stopBoundaries(gpa: Allocator, insts: []const Inst) Allocator.Error![]bool {
-    const stop_at = try gpa.alloc(bool, insts.len);
-    var touched = false;
-    for (insts, 0..) |inst, i| {
-        stop_at[i] = false;
-        if (inst.op == .insn_start) {
-            stop_at[i] = touched;
-            touched = false;
-        } else if (isStop(inst.op)) touched = true;
-    }
-    return stop_at;
 }
 
 /// Can the guest stop at this op? Before it, the CPU state must be exact.
@@ -494,10 +383,24 @@ fn toMov(inst: *Inst, src: TempRef) void {
 
 // -- backward: dead code ----------------------------------------------------
 
-fn deadCode(gpa: Allocator, b: *Block, exit_live: [2]?*const StateBits) Allocator.Error!void {
-    const keep = try keepSet(gpa, b, exit_live);
+fn deadCode(gpa: Allocator, b: *Block) Allocator.Error!void {
+    const keep = try deferred.keepSet(gpa, b, .{ null, null }, .read_everything);
     defer gpa.free(keep);
     applyKeep(b, keep);
+}
+
+/// Keep the instructions `keep` says, with `inserts` (sorted by
+/// `before`, in order) placed before the instructions they name.
+fn applyPlan(gpa: Allocator, b: *Block, keep: []const bool, inserts: []const deferred.Insert) Allocator.Error!void {
+    var out: std.ArrayList(Inst) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, b.insts.items.len + inserts.len);
+    for (b.insts.items, 0..) |inst, k| {
+        for (inserts) |ins| if (ins.before == k) try out.append(gpa, ins.inst);
+        if (keep[k]) try out.append(gpa, inst);
+    }
+    b.insts.deinit(gpa);
+    b.insts = out;
 }
 
 fn applyKeep(b: *Block, keep: []const bool) void {
@@ -510,123 +413,6 @@ fn applyKeep(b: *Block, keep: []const bool) void {
         }
     }
     b.insts.shrinkRetainingCapacity(w);
-}
-
-/// Which instructions a backward liveness pass keeps: those with an effect,
-/// and those whose result some kept instruction, stop point or exit reads.
-/// At `goto_tb n` with `exit_live[n]` given, only the globals that overlap
-/// it are live; at every other exit and stop point, every global.
-fn keepSet(gpa: Allocator, b: *const Block, exit_live: [2]?*const StateBits) Allocator.Error![]bool {
-    const insts = b.insts.items;
-    const nt = b.temps.items.len;
-
-    var globals = try Bits.initEmpty(gpa, nt);
-    defer globals.deinit(gpa);
-    var all = try Bits.initFull(gpa, nt);
-    defer all.deinit(gpa);
-    for (b.temps.items, 0..) |t, i| {
-        if (t.kind == .global and !t.pad) globals.set(i);
-    }
-    // The globals live at each direct exit.
-    var at_exit: [2]Bits = undefined;
-    for (&at_exit, 0..) |*x, n| {
-        x.* = try globals.clone(gpa);
-        const el = exit_live[n] orelse continue;
-        for (b.temps.items, 0..) |t, i| {
-            if (t.kind != .global or t.pad) continue;
-            var any = false;
-            var byte: u64 = t.offset;
-            while (byte < t.offset + t.ty.bits() / 8) : (byte += 1) {
-                if (byte < el.bit_length and el.isSet(@intCast(byte))) any = true;
-            }
-            if (!any) x.unset(i);
-        }
-    }
-    defer for (&at_exit) |*x| x.deinit(gpa);
-
-    // The instruction boundaries the guest can stop at: after an
-    // instruction that made a guest access or a helper call.
-    const stop_at = try stopBoundaries(gpa, insts);
-    defer gpa.free(stop_at);
-
-    const label_live = try gpa.alloc(?Bits, b.labels.items.len);
-    defer {
-        for (label_live) |*l| if (l.*) |*x| x.deinit(gpa);
-        gpa.free(label_live);
-    }
-    @memset(label_live, null);
-    const keep = try gpa.alloc(bool, insts.len);
-    errdefer gpa.free(keep);
-    @memset(keep, true);
-
-    var live = try Bits.initEmpty(gpa, nt);
-    defer live.deinit(gpa);
-
-    var i = insts.len;
-    while (i > 0) {
-        i -= 1;
-        const inst = &insts[i];
-        switch (inst.op) {
-            .exit_tb, .lookup_and_goto_ptr => {
-                live.unsetAll();
-                live.setUnion(globals);
-                continue;
-            },
-            .goto_tb => {
-                live.unsetAll();
-                live.setUnion(at_exit[@intCast(inst.imm & 1)]);
-                continue;
-            },
-            .br => {
-                live.unsetAll();
-                live.setUnion(if (label_live[inst.label.index()]) |l| l else all);
-                continue;
-            },
-            .brcond => {
-                live.setUnion(if (label_live[inst.label.index()]) |l| l else all);
-                useArgs(b, inst, &live);
-                continue;
-            },
-            .set_label => {
-                const l = &label_live[inst.label.index()];
-                if (l.*) |*x| x.deinit(gpa);
-                l.* = try live.clone(gpa);
-                continue;
-            },
-            .insn_start => {
-                if (stop_at[i]) live.setUnion(globals);
-                continue;
-            },
-            else => {},
-        }
-        const ds = defs(inst);
-        const effect = inst.hasSideEffects() or isStop(inst.op);
-        if (!effect) {
-            var used = false;
-            for (ds) |d| {
-                if (!d.isNone() and live.isSet(d.index())) used = true;
-            }
-            if (!used) {
-                keep[i] = false;
-                continue;
-            }
-        }
-        for (ds) |d| if (!d.isNone()) live.unset(d.index());
-        if (isStop(inst.op)) live.setUnion(globals);
-        if (inst.op == .ld) {
-            for (b.temps.items, 0..) |t, k| {
-                if (t.kind == .global and !t.pad and overlaps(b, TempRef.from(k), inst.imm, inst.mem.size.bytes())) live.set(k);
-            }
-        }
-        useArgs(b, inst, &live);
-    }
-    return keep;
-}
-
-fn useArgs(b: *const Block, inst: *const Inst, live: *Bits) void {
-    for (inst.args[0..argCount(inst)]) |a| {
-        if (!a.isNone() and b.temps.items[a.index()].kind != .constant) live.set(a.index());
-    }
 }
 
 // -- coalescing ---------------------------------------------------------------
@@ -676,6 +462,21 @@ fn coalesce(gpa: Allocator, b: *Block, extra: []const Inst) Allocator.Error!void
 }
 
 // -- globals in locals ----------------------------------------------------------
+
+/// The `insn_start`s after an instruction with a guest access or helper
+/// call: where the guest can stop between instructions.
+fn stopBoundaries(gpa: Allocator, insts: []const Inst) Allocator.Error![]bool {
+    const stop_at = try gpa.alloc(bool, insts.len);
+    var touched = false;
+    for (insts, 0..) |inst, i| {
+        stop_at[i] = false;
+        if (inst.op == .insn_start) {
+            stop_at[i] = touched;
+            touched = false;
+        } else if (isStop(inst.op)) touched = true;
+    }
+    return stop_at;
+}
 
 /// Keep each scalar global the block uses in a local: loaded at the
 /// start, stored back where the guest can stop (before a guest access or
@@ -1033,6 +834,22 @@ test "promoted globals: stored before a stop and an exit, reloaded after a helpe
     }
 }
 
+/// Run epilogue `e` of `o` on `scratch` (which holds the block's temps
+/// after a run) and apply its writes to `state`, unmasked.
+fn applyEpilogue(gpa: Allocator, o: *const Optimized, e: *const deferred.Epilogue, env: *interp.Env, scratch: []u64) !void {
+    var eb = Block.init(gpa);
+    defer eb.deinit();
+    try eb.temps.appendSlice(gpa, o.block.temps.items);
+    try eb.insts.appendSlice(gpa, e.insts);
+    try eb.insts.append(gpa, .{ .op = .exit_tb, .imm = 0 });
+    eb.verified = true;
+    _ = try interp.run(&eb, env, scratch);
+    for (e.writes) |w| {
+        const v = scratch[w.temp.index()];
+        for (0..w.size) |k| env.state[w.offset + k] = @truncate(v >> @intCast(8 * k));
+    }
+}
+
 test "exit liveness: flags the successor overwrites go to the exit's epilogue" {
     var b = Block.init(testing.allocator);
     defer b.deinit();
@@ -1064,18 +881,21 @@ test "exit liveness: flags the successor overwrites go to the exit's epilogue" {
     try succ.verify();
     var li = try liveIn(testing.allocator, &succ, 16);
     defer li.deinit(testing.allocator);
+    // r0 is read, the flags are overwritten, the pc is left alone (so it
+    // is live: an exit epilogue would only be applied at the exit anyway).
     try testing.expect(li.isSet(0) and !li.isSet(4) and !li.isSet(8) and li.isSet(12));
 
-    var o = try optimizeExits(testing.allocator, &b, .{}, .{ &li, null });
-    defer o.deinit();
+    var o = try optimizeExits(testing.allocator, &b, .{}, .{ &li, null }, .{ false, false }, 16);
+    defer o.deinit(testing.allocator);
     try o.block.verify();
     // nf and zf are not written by the block itself any more...
     for (o.block.insts.items) |inst| try testing.expect(inst.dst != nf and inst.dst != zf);
-    // ...but by the epilogue.
-    const e = o.epi[0].?;
-    try testing.expectEqual(3, e.insts.items.len);
-    try testing.expect(e.insts.items[0].dst == nf and e.insts.items[1].dst == zf and e.insts.items[2].op == .exit_tb);
-    try testing.expect(o.epi[1] == null);
+    // ...but by the exit's epilogue, into temps the engine stores.
+    const e = o.epilogueFor(.{ .kind = .exit0 }).?;
+    try testing.expectEqual(2, e.insts.len);
+    try testing.expectEqual(2, e.writes.len);
+    try testing.expect(e.wbits.isSet(4) and e.wbits.isSet(8) and !e.wbits.isSet(0));
+    try testing.expect(o.epilogueFor(.{ .kind = .exit1 }) == null);
 
     // Block then epilogue, on the same scratch, equals the unoptimised block.
     var s1: [16]u8 = @splat(0);
@@ -1093,7 +913,73 @@ test "exit liveness: flags the successor overwrites go to the exit's epilogue" {
     var scratch: [64]u64 = undefined;
     try testing.expectEqual(interp.Exit{ .goto_tb = 0 }, try interp.run(&o.block, &env, &scratch));
     try testing.expect(!std.mem.eql(u8, &s1, &s2)); // the flags are still owed
-    _ = try interp.run(&e, &env, &scratch);
+    try applyEpilogue(testing.allocator, &o, e, &env, &scratch);
+    try testing.expectEqualSlices(u8, &s1, &s2);
+}
+
+test "deferral: flags overwritten before anything reads them move to the stop's epilogue" {
+    // adds (flags) ; ldr (a stop) ; subs (flags again) ; exit: the first
+    // flags are computed only if the load faults.
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r0 = try b.addGlobal("r0", .i32, 0);
+    const nf = try b.addGlobal("nf", .i32, 4);
+    const r1 = try b.addGlobal("r1", .i32, 8);
+    try b.insnStart(0x100, 0);
+    try b.binop(.add, .i32, r0, r0, try b.constant(.i32, 1));
+    const t1 = try b.newTemp(.i32);
+    try b.binop(.shr, .i32, t1, r0, try b.constant(.i32, 31));
+    try b.binop(.bit_and, .i32, nf, t1, try b.constant(.i32, 1));
+    try b.insnStart(0x102, 0);
+    try b.guestLoad(.i32, r1, try b.constant(.i32, 0x1000), .{ .size = .l });
+    try b.insnStart(0x104, 0);
+    try b.binop(.sub, .i32, r0, r0, r1);
+    try b.binop(.shr, .i32, nf, r0, try b.constant(.i32, 31));
+    try b.exitTb(0);
+    try b.verify();
+    var o = try optimizeExits(testing.allocator, &b, .{}, .{ null, null }, .{ false, false }, 12);
+    defer o.deinit(testing.allocator);
+    try o.block.verify();
+    // One nf write left in place (the last); the first (two instructions,
+    // reading r0 through a copy taken in place) is in the load's epilogue,
+    // and in the boundary's after it.
+    var n_nf: usize = 0;
+    for (o.block.insts.items) |inst| {
+        if (inst.dst == nf) n_nf += 1;
+    }
+    try testing.expectEqual(1, n_nf);
+    const at_load = o.epilogueFor(.{ .kind = .access, .pc = 0x102, .ord = 0 }).?;
+    try testing.expectEqual(2, at_load.insts.len);
+    try testing.expectEqual(1, at_load.writes.len);
+    try testing.expectEqual(4, at_load.writes[0].offset);
+    try testing.expect(o.epilogueFor(.{ .kind = .boundary, .pc = 0x104 }) != null);
+    try testing.expect(o.epilogueFor(.{ .kind = .exit_other }) == null);
+    // The must set at the load: r0 written, nf not (its write is deferred).
+    for (o.stops) |st| if (st.key.kind == .access) {
+        try testing.expect(st.must.isSet(0) and !st.must.isSet(4));
+    };
+
+    // A faulting load: the block stops at it; block + epilogue equals the
+    // unoptimised block's state at the fault.
+    const Mem = struct {
+        fn load(_: *anyopaque, _: u64, _: interp.AccessInfo) interp.MemError!u64 {
+            return interp.MemError.Unmapped;
+        }
+        fn store(_: *anyopaque, _: u64, _: interp.AccessInfo, _: u64) interp.MemError!void {}
+    };
+    var dummy: u8 = 0;
+    var s1: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, s1[0..4], 0x7fff_ffff, .little);
+    var s2 = s1;
+    var e1 = interp.Env{ .state = &s1, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store } };
+    var sc1: [64]u64 = undefined;
+    const x1 = try interp.run(&b, &e1, &sc1);
+    var e2 = interp.Env{ .state = &s2, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store } };
+    var sc2: [64]u64 = undefined;
+    const x2 = try interp.run(&o.block, &e2, &sc2);
+    try testing.expect(x1 == .mem_fault and x2 == .mem_fault);
+    try testing.expect(!std.mem.eql(u8, &s1, &s2));
+    try applyEpilogue(testing.allocator, &o, at_load, &e2, &sc2);
     try testing.expectEqualSlices(u8, &s1, &s2);
 }
 
@@ -1115,10 +1001,10 @@ test "exit liveness: a flag written only on one path to the exit stays in place"
     defer li.deinit(testing.allocator);
     li.set(0);
     li.set(12);
-    var o = try optimizeExits(testing.allocator, &b, .{}, .{ &li, null });
-    defer o.deinit();
+    var o = try optimizeExits(testing.allocator, &b, .{}, .{ &li, null }, .{ false, false }, 16);
+    defer o.deinit(testing.allocator);
     try o.block.verify();
-    try testing.expect(o.epi[0] == null);
+    try testing.expect(o.epilogueFor(.{ .kind = .exit0 }) == null);
     var found = false;
     for (o.block.insts.items) |inst| {
         if (inst.dst == nf) found = true;

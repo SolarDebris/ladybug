@@ -141,7 +141,12 @@ pub const Monitor = struct {
 pub const Loc = struct {
     pc: u64,
     /// The `insn_start`'s extra word, for the architecture to restore.
-    extra: u64 = 0,
+    extra: u32 = 0,
+    /// The index in the block of the instruction that stopped: the
+    /// `insn_start` itself for an interrupted or budget stop, the access or
+    /// call for a fault or a helper stop. What the engine keys a stop's
+    /// deferred writes by (`ir.defer`).
+    op: u32 = 0,
 };
 
 pub const Exit = union(enum) {
@@ -204,7 +209,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 // (`field.len`) retired silently before it.
                 const merged = inst.field.len;
                 env.retired += merged;
-                cur = .{ .pc = inst.imm, .extra = inst.extra };
+                cur = .{ .pc = inst.imm, .extra = inst.extra, .op = @intCast(ip - 1) };
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;
                     if (in_insn) return .{ .interrupted = cur };
@@ -235,7 +240,11 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 return .lookup_and_goto_ptr;
             },
 
-            else => if (try exec(block, env, scratch, inst, cur)) |x| return x,
+            else => {
+                var at = cur;
+                at.op = @intCast(ip - 1);
+                if (try exec(block, env, scratch, inst, at)) |x| return x;
+            },
         }
     }
     // `Block.verify` guarantees a terminator, so falling off the end means an
@@ -1189,14 +1198,15 @@ test "the budget stops exactly at an instruction boundary" {
     defer b.deinit();
     const r = try globals(&b);
     for (0..4) |i| {
-        try b.insnStart(0x200 + i * 2, i);
+        try b.insnStart(0x200 + i * 2, @intCast(i));
         try b.binop(.add, .i32, r[0], r[0], try b.constant(.i32, 1));
     }
     try b.exitTb(0);
 
     var e = f.env();
     e.budget = 3;
-    try testing.expectEqual(Exit{ .budget = .{ .pc = 0x206, .extra = 3 } }, try run(&b, &e, &f.scratch));
+    // The stop is at the fourth insn_start: instruction index 6.
+    try testing.expectEqual(Exit{ .budget = .{ .pc = 0x206, .extra = 3, .op = 6 } }, try run(&b, &e, &f.scratch));
     try testing.expectEqual(3, f.state.r0);
     try testing.expectEqual(3, e.retired);
 }
@@ -1260,7 +1270,8 @@ test "helpers get their operands, return a value, and can stop the guest" {
 
     var e = f.env();
     e.helpers = &helpers;
-    try testing.expectEqual(Exit{ .helper_stop = .{ .pc = 0x42 } }, try run(&b, &e, &f.scratch));
+    // The stopping call is instruction 3 (after insn_start, call, insn_start).
+    try testing.expectEqual(Exit{ .helper_stop = .{ .pc = 0x42, .op = 3 } }, try run(&b, &e, &f.scratch));
     try testing.expectEqual(7, f.state.r0);
 
     var bad = Block.init(testing.allocator);

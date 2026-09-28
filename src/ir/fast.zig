@@ -58,9 +58,10 @@ pub const Op = struct {
     c: P = undefined,
     e: P = undefined,
     imm: u64 = 0,
-    extra: u64 = 0,
+    extra: u32 = 0,
     /// Branch target (op index), field position, or the source
-    /// instruction's index (fallback).
+    /// instruction's index in the block (`Loc.op`: for a boundary, an
+    /// access, a fallback).
     x: u32 = 0,
     /// Field length; merged boundaries.
     y: u32 = 0,
@@ -148,7 +149,7 @@ fn hInsnStart(ip: [*]const Op, r: *Run) void {
     const env = r.env;
     if (r.in_insn) interp.retire(env, r.cur.pc);
     env.retired += o.y;
-    r.cur = .{ .pc = o.imm, .extra = o.extra };
+    r.cur = .{ .pc = o.imm, .extra = o.extra, .op = o.x };
     if (env.exit_request) |f| if (f.*) {
         f.* = false;
         if (r.in_insn) {
@@ -374,7 +375,9 @@ fn GuestLd(comptime T: type, comptime AT: type) type {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
                 break :access env.memory.load(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem });
             } catch |e| {
-                r.exit = .{ .mem_fault = .{ .at = r.cur, .addr = addr, .kind = .read, .err = e } };
+                var at = r.cur;
+                at.op = x.x;
+                r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .read, .err = e } };
                 return;
             };
             const v = if (x.mem.signed) signExtend(raw, size) else raw;
@@ -395,7 +398,9 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
                 break :access env.memory.store(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem }, rd(T, x.b));
             }) catch |e| {
-                r.exit = .{ .mem_fault = .{ .at = r.cur, .addr = addr, .kind = .write, .err = e } };
+                var at = r.cur;
+                at.op = x.x;
+                r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .write, .err = e } };
                 return;
             };
             return next(ip, r);
@@ -412,7 +417,9 @@ fn signExtend(v: u64, size: u8) u64 {
 /// Anything else: the interpreter's own code, on this frame.
 fn hFallback(ip: [*]const Op, r: *Run) void {
     const inst = &r.block.insts.items[ip[0].x];
-    const x = interp.exec(r.block, r.env, r.code.frame, inst, r.cur) catch |e| {
+    var at = r.cur;
+    at.op = ip[0].x;
+    const x = interp.exec(r.block, r.env, r.code.frame, inst, at) catch |e| {
         r.err = e;
         return;
     };
@@ -544,7 +551,7 @@ fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, stat
     for (inst.args[0..nargs], 0..) |a, i| ptrs[i].* = Ptrs.of(b, frame, state, a);
 
     switch (inst.op) {
-        .insn_start => return .{ .h = &hInsnStart, .imm = inst.imm, .extra = inst.extra, .y = inst.field.len },
+        .insn_start => return .{ .h = &hInsnStart, .imm = inst.imm, .extra = inst.extra, .y = inst.field.len, .x = index },
         .exit_tb => return .{ .h = &hExitTb, .imm = inst.imm },
         .goto_tb => return .{ .h = &hGotoTb, .imm = inst.imm },
         .lookup_and_goto_ptr => return .{ .h = &hLookup },
