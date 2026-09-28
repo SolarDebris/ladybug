@@ -315,6 +315,10 @@ pub fn Engine(comptime Arch: type) type {
             stop_epi: []?u32,
             /// Per instruction index of the block, the stop index, or none.
             stop_of: []?u32,
+            /// `stops`, `stop_of`, `stop_epi` and the exit masks are filled
+            /// in (`ensureStops`); until then the block has no epilogues of
+            /// its own, and nothing has needed its masks.
+            ready: bool = false,
             /// Exit n's epilogue index and its mask; the other exits' mask
             /// (the intersection over them).
             exit_epi: [2]?u32 = .{ null, null },
@@ -337,6 +341,7 @@ pub fn Engine(comptime Arch: type) type {
         /// t_alu). 1 optimises every block before its first run, which is
         /// what a test of the optimised path wants.
         pub const default_hot = 8;
+        pub const default_defer_after = 32;
 
         gpa: Allocator,
         arch: *Arch,
@@ -361,6 +366,11 @@ pub fn Engine(comptime Arch: type) type {
         /// Run optimised blocks in the compact form (`ir.fast`).
         compact: bool = true,
         hot: u8 = default_hot,
+        /// Runs of a block before it is optimised again with deferred
+        /// writes (`ir.defer`), whose planning costs a few times a plain
+        /// optimisation: worth it for a block that keeps running, not for
+        /// one that runs a few dozen times.
+        defer_after: u8 = default_defer_after,
         /// What the optimiser does (`ir.opt.Options`).
         opt_options: ir.opt.Options = .{},
         /// `-d op` / `-d op_opt`: print each block as lifted and as
@@ -487,9 +497,15 @@ pub fn Engine(comptime Arch: type) type {
         /// and the scratch is the size the block needed.
         fn applyEpilogue(self: *Self, tb: *Tb, e: *Epi, mask: ?*const ir.@"defer".StateBits) void {
             var temps: []const u64 = undefined;
-            if (e.fast) |*f| {
-                _ = ir.fast.run(f, &e.block, &self.env) catch unreachable;
-                temps = f.frame;
+            if (tb.fast) |*bf| {
+                // Compiled the first time it runs: most epilogues never do.
+                if (e.fast == null) e.fast = ir.fast.compileShared(self.gpa, &e.block, self.env.state, bf.frame) catch null;
+                if (e.fast) |*f| {
+                    _ = ir.fast.run(f, &e.block, &self.env) catch unreachable;
+                } else {
+                    _ = interp.run(&e.block, &self.env, bf.frame) catch unreachable;
+                }
+                temps = bf.frame;
             } else {
                 _ = interp.run(&e.block, &self.env, tb.opt.?.scratch) catch unreachable;
                 temps = tb.opt.?.scratch;
@@ -537,10 +553,13 @@ pub fn Engine(comptime Arch: type) type {
         /// wrote by then, and run `tb`'s own epilogue for that stop. The
         /// state is then exact.
         fn stopped(self: *Self, tb: *Tb, index: u32) void {
-            const d = &(tb.opt orelse {
+            if (tb.opt == null) {
                 self.settle();
                 return;
-            }).deferred;
+            }
+            // Nothing pending and no epilogues of its own: nothing to do.
+            if (self.pending == null and !tb.opt.?.deferred.ready) return;
+            const d = self.ensureStops(tb) orelse return;
             const si = d.stopAt(index) orelse {
                 self.settle();
                 return;
@@ -607,7 +626,9 @@ pub fn Engine(comptime Arch: type) type {
             const last = self.last_exit;
             self.last_exit = .none;
             if (!self.chain) return self.lookup(pc, mode);
-            const slot = &self.jump_cache[@as(usize, @truncate(pc >> 1)) % jump_cache_size];
+            // Thumb pcs are 2-aligned, A32 ones 4-aligned: fold a higher part
+            // in so both spread over the whole cache.
+            const slot = &self.jump_cache[@as(usize, @truncate((pc >> 1) ^ (pc >> 11))) % jump_cache_size];
             switch (last) {
                 .direct => |d| {
                     if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode) return t;
@@ -624,33 +645,68 @@ pub fn Engine(comptime Arch: type) type {
         }
 
         /// Optimise `tb` (see `Tb.runs`).
-        fn optimizeTb(self: *Self, tb: *Tb) Allocator.Error!void {
+        /// Would optimising `tb` again, with deferred writes, change
+        /// anything? (Its plain optimised form exists.)
+        fn worthDeferring(self: *Self, tb: *Tb) Allocator.Error!bool {
+            var el: [2]?*const ir.opt.StateBits = .{ null, null };
+            if (self.exit_live) for (0..2) |n| {
+                const s = tb.next[n] orelse continue;
+                el[n] = try self.liveInOf(s);
+            };
+            return ir.@"defer".hasCandidates(self.gpa, &tb.raw, el);
+        }
+
+        /// `tb`'s live-in set (`ir.opt.liveIn` of its lifted block, plus
+        /// what the engine reads between blocks), computed once.
+        fn liveInOf(self: *Self, tb: *Tb) Allocator.Error!*const ir.opt.StateBits {
+            if (tb.live_in == null) {
+                const li = try self.gpa.create(ir.opt.StateBits);
+                errdefer self.gpa.destroy(li);
+                li.* = try ir.opt.liveIn(self.gpa, &tb.raw, self.env.state.len);
+                // What the engine itself reads between blocks -- the pc
+                // and the mode key (`Arch.engine_state`) -- is live at
+                // every exit, whatever the successor reads.
+                for (Arch.engine_state) |r| {
+                    const lo = @min(r[0], li.bit_length);
+                    const hi = @min(r[0] + r[1], li.bit_length);
+                    li.setRangeValue(.{ .start = lo, .end = hi }, true);
+                }
+                tb.live_in = li;
+            }
+            return tb.live_in.?;
+        }
+
+        /// Drop a block's optimised form, before optimising it again.
+        fn dropOpt(self: *Self, tb: *Tb) void {
+            // Its own exit epilogue may be pending: apply it first.
+            if (self.pending) |p| if (p.tb == tb) self.settle();
+            if (self.last_exit == .direct and self.last_exit.direct.tb == tb) self.last_exit = .none;
+            if (tb.opt) |o| {
+                self.freeDeferred(&o.deferred);
+                o.block.deinit();
+                self.gpa.free(o.scratch);
+                self.gpa.destroy(o);
+                tb.opt = null;
+            }
+            if (tb.fast) |*f| f.deinit(self.gpa);
+            tb.fast = null;
+        }
+
+        fn optimizeTb(self: *Self, tb: *Tb, deferral: bool) Allocator.Error!void {
+            var opts = self.opt_options;
+            opts.deferral = deferral;
             // The successors the direct exits have led to so far (the
             // chain): optimise each exit against that block's live-in.
             var el: [2]?*const ir.opt.StateBits = .{ null, null };
             var succ: [2]?*Tb = .{ null, null };
             var self_succ: [2]bool = .{ false, false };
-            if (self.exit_live) for (0..2) |n| {
+            if (self.exit_live and deferral) for (0..2) |n| {
                 const s = tb.next[n] orelse continue;
-                if (s.live_in == null) {
-                    const li = try self.gpa.create(ir.opt.StateBits);
-                    errdefer self.gpa.destroy(li);
-                    li.* = try ir.opt.liveIn(self.gpa, &s.raw, self.env.state.len);
-                    // What the engine itself reads between blocks -- the pc
-                    // and the mode key (`Arch.engine_state`) -- is live at
-                    // every exit, whatever the successor reads.
-                    for (Arch.engine_state) |r| {
-                        const lo = @min(r[0], li.bit_length);
-                        const hi = @min(r[0] + r[1], li.bit_length);
-                        li.setRangeValue(.{ .start = lo, .end = hi }, true);
-                    }
-                    s.live_in = li;
-                }
-                el[n] = s.live_in.?;
+                el[n] = try self.liveInOf(s);
                 succ[n] = s;
                 self_succ[n] = s == tb;
             };
-            var o = try ir.opt.optimizeExits(self.gpa, &tb.raw, self.opt_options, el, self_succ, self.env.state.len);
+            var o = try ir.opt.optimizeExits(self.gpa, &tb.raw, opts, el, self_succ, self.env.state.len);
             errdefer o.deinit(self.gpa);
             // The optimiser's output is checked like the lifter's; a
             // failure is its bug (fatal in a safe build), and the raw block
@@ -700,7 +756,10 @@ pub fn Engine(comptime Arch: type) type {
             for (o.epis, 0..) |*src_e, i| {
                 var eb = ir.Block.init(self.gpa);
                 errdefer eb.deinit();
-                try eb.temps.appendSlice(self.gpa, opt_block.temps.items);
+                // The temps are the optimised block's own table, aliased (a
+                // zero-capacity list frees nothing), not copied: an
+                // epilogue reads that block's temps by index.
+                eb.temps = .{ .items = opt_block.temps.items, .capacity = 0 };
                 try eb.insts.appendSlice(self.gpa, src_e.insts);
                 try eb.insts.append(self.gpa, .{ .op = .exit_tb, .imm = 0 });
                 eb.pc = opt_block.pc;
@@ -719,17 +778,33 @@ pub fn Engine(comptime Arch: type) type {
                     if (m != 0) try ww.append(self.gpa, .{ .index = wi, .bits = m });
                 }
                 epis[i].wwords = try ww.toOwnedSlice(self.gpa);
-                if (tb.fast) |*f| epis[i].fast = try ir.fast.compileShared(self.gpa, &epis[i].block, self.env.state, f.frame);
                 built += 1;
             }
             d.epis = epis;
+            tb.opt = ob;
+            if (epis.len != 0) {
+                try self.buildStops(ob, opt_block);
+                for (0..2) |n| {
+                    if (d.exit_epi[n] != null) ob.exit_succ[n] = succ[n];
+                }
+            }
+            o.deinit(self.gpa);
+        }
+
+        /// Fill in the stop table of an optimised block: its own epilogues
+        /// need it at once; a block without any needs it only when a
+        /// predecessor's pending epilogue reaches one of its exits or stops
+        /// (`ensureStops`).
+        fn buildStops(self: *Self, ob: *Opt, opt_block: *const ir.Block) Allocator.Error!void {
+            const d = &ob.deferred;
+            if (d.stops.len == 0) d.stops = try ir.opt.stopsOf(self.gpa, opt_block, self.env.state.len);
             d.stop_of = try self.gpa.alloc(?u32, opt_block.insts.items.len);
             @memset(d.stop_of, null);
             d.stop_epi = try self.gpa.alloc(?u32, d.stops.len);
             for (d.stops, 0..) |st, si| {
                 d.stop_of[st.index] = @intCast(si);
                 d.stop_epi[si] = null;
-                for (epis, 0..) |e, ei| if (e.key.eql(st.key)) {
+                for (d.epis, 0..) |e, ei| if (e.key.eql(st.key)) {
                     d.stop_epi[si] = @intCast(ei);
                 };
                 switch (st.key.kind) {
@@ -737,7 +812,6 @@ pub fn Engine(comptime Arch: type) type {
                         const n: usize = if (st.key.kind == .exit0) 0 else 1;
                         d.exit_must[n] = &d.stops[si].must;
                         d.exit_epi[n] = d.stop_epi[si];
-                        if (d.stop_epi[si] != null) ob.exit_succ[n] = succ[n];
                     },
                     .exit_other => {
                         if (d.other_must) |*m| m.setIntersection(st.must) else d.other_must = try st.must.clone(self.gpa);
@@ -745,8 +819,19 @@ pub fn Engine(comptime Arch: type) type {
                     else => {},
                 }
             }
-            tb.opt = ob;
-            o.deinit(self.gpa);
+            d.ready = true;
+        }
+
+        /// The stop table of `tb`'s optimised block, built on demand. On an
+        /// allocation failure the pending epilogue is applied whole instead
+        /// (exact, if slower), and null is returned.
+        fn ensureStops(self: *Self, tb: *Tb) ?*const Deferred {
+            const ob = tb.opt.?;
+            if (!ob.deferred.ready) self.buildStops(ob, &ob.block) catch {
+                self.settle();
+                return null;
+            };
+            return &ob.deferred;
         }
 
         fn onRetire(ctx: ?*anyopaque, pc: u64) void {
@@ -916,9 +1001,20 @@ pub fn Engine(comptime Arch: type) type {
                 // The last exit's epilogue is owed unless this is the
                 // successor it was optimised for, run in the optimised form
                 // (which reads only what the exit wrote).
-                if (tb.runs < self.hot) {
+                // Two tiers: a plain optimisation when the block turns out
+                // to run at all often, and one with deferred writes when it
+                // keeps running.
+                if (tb.runs < self.defer_after and self.optimize) {
                     tb.runs += 1;
-                    if (tb.runs == self.hot and self.optimize) try self.optimizeTb(tb);
+                    if (tb.runs == self.defer_after) {
+                        if (self.opt_options.deferral) {
+                            // Only if there is something to defer.
+                            if (tb.opt == null or try self.worthDeferring(tb)) {
+                                if (tb.opt != null) self.dropOpt(tb);
+                                try self.optimizeTb(tb, true);
+                            }
+                        } else if (tb.opt == null) try self.optimizeTb(tb, false);
+                    } else if (tb.runs == self.hot) try self.optimizeTb(tb, false);
                 }
                 const use_opt = tb.opt != null and !exact;
                 // The last exit's epilogue is owed unless this is the
@@ -939,22 +1035,24 @@ pub fn Engine(comptime Arch: type) type {
                 // pending epilogue (masked by what this block wrote), and
                 // this block's own exit epilogue becomes pending; at a stop
                 // inside the block, both are applied there.
-                const d: ?*const Deferred = if (use_opt) &tb.opt.?.deferred else null;
                 switch (result) {
-                    .exit_tb => if (d) |dd| {
-                        if (self.pending != null) self.discharge(if (dd.other_must) |*m| m else null);
+                    .exit_tb => if (use_opt and self.pending != null) {
+                        if (self.ensureStops(tb)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
                     },
                     .goto_tb => |n| {
                         self.last_exit = .{ .direct = .{ .tb = tb, .slot = @intCast(n & 1) } };
-                        if (d) |dd| {
-                            if (self.pending != null) self.discharge(dd.exit_must[n & 1]);
+                        if (use_opt) {
+                            if (self.pending != null) {
+                                if (self.ensureStops(tb)) |dd| self.discharge(dd.exit_must[n & 1]);
+                            }
+                            const dd = &tb.opt.?.deferred;
                             if (dd.exit_epi[n & 1]) |ei| self.pending = .{ .tb = tb, .epi = ei, .n = @intCast(n & 1) };
                         }
                     },
                     .lookup_and_goto_ptr => {
                         self.last_exit = .computed;
-                        if (d) |dd| {
-                            if (self.pending != null) self.discharge(if (dd.other_must) |*m| m else null);
+                        if (use_opt and self.pending != null) {
+                            if (self.ensureStops(tb)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
                         }
                     },
                     // An interrupt became pending mid-block: stop before the
@@ -1367,6 +1465,8 @@ test "an exit optimised against its successor: the epilogue runs whenever anyone
     var e = Engine(Toy).init(testing.allocator, &toy, &s);
     defer e.deinit();
     e.hot = 2;
+    e.defer_after = 2;
+    e.opt_options.deferral = true;
     // Warm up so both blocks are optimised with each other as successor,
     // then stop at B: A's exit epilogue must have run.
     _ = try e.run(60);
@@ -1388,6 +1488,8 @@ test "an exit optimised against its successor: the epilogue runs whenever anyone
     defer e2.deinit();
     e2.exit_live = false;
     e2.hot = 2;
+    e2.defer_after = 2;
+    e2.opt_options.deferral = true;
     _ = try e2.run(60);
     e2.stop_at = 6;
     _ = try e2.run(null);
@@ -1398,6 +1500,8 @@ test "an exit optimised against its successor: the epilogue runs whenever anyone
         var ea = Engine(Toy).init(testing.allocator, &ta, &s);
         defer ea.deinit();
         ea.hot = 2;
+        ea.defer_after = 2;
+        ea.opt_options.deferral = true;
         var tb2 = Toy{};
         var eb = Engine(Toy).init(testing.allocator, &tb2, &s);
         defer eb.deinit();

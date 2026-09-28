@@ -922,8 +922,14 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   (min of 6, ASLR off) against 1098a2e: loop -5%, MicroPython (C) -1%,
   CNC +1% (within noise); the machinery's own per-block cost was found
   and removed (Loc and the compact op back to 16 and 80 bytes, exit
-  bookkeeping behind a null check). Not the gain hoped for: the remaining
-  cost per instruction is the memory path (1c), not the flags. 1c a soft-TLB (page, kind) -> host pointer for
+  bookkeeping behind a null check). Final numbers (min of 4-6, ASLR off,
+  against 1098a2e): loop -3%, MicroPython (C) +1%, CNC +2% -- within
+  noise -- and the planning (a second optimisation of every hot block,
+  about 30 us each) costs the short runs 5-14% (t_alu 0.86x). So it is
+  *off by default* (`emu --defer` turns it on; tools/optcheck.py tests it
+  on), and the machinery stays: it is what a trace's side exits need. The
+  lesson: in the compact form a flag op costs 2-3 ns; what remains is the
+  memory path (1c) and dispatch, not the flags. 1c a soft-TLB (page, kind) -> host pointer for
   RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
   going to the address space; off whenever anything needs to see the
   access; dirty pages exact; invalidated on region changes, MMU

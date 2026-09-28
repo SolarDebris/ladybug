@@ -38,8 +38,9 @@ const usage =
     \\      --no-chain         look every block up (no block chaining)
     \\      --no-compact       run optimised blocks in the IR interpreter
     \\      --opt-after N      optimise a block on its Nth run (default 8; 1: all)
-    \\      --no-exit-live     every direct exit writes every global
-    \\      --no-defer         no deferred writes at stop points either
+    \\      --defer            deferred writes at stop points and exits (ir.defer); off by default
+    \\      --defer-after N    with --defer: optimise a block again with deferred writes on its Nth run (default 32)
+    \\      --no-exit-live     with --defer: every direct exit writes every global
     \\      --state-hash       at the stop, print a hash of the CPU state and the count retired
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input)
@@ -455,7 +456,7 @@ fn cmdEmu(
         s.sys.space.console_in.reset(data);
     }
     if (opts.trace) s.setTrace(err);
-    s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_exit_live, !opts.no_defer, opts.opt_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
+    s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
 
     // Boot, reach the start point if any (without the input), then feed it.
     if (s.boot()) |stop| {

@@ -162,23 +162,43 @@ fn hasBackwardBranch(b: *const Block) bool {
 const Written = struct {
     must: []Bits,
     maybe: []Bits,
+    /// The two above are halves of `sets`; one allocation behind every
+    /// set (`bitViews`).
+    sets: []Bits,
+    words: []usize,
 
     fn deinit(self: *Written, gpa: Allocator) void {
-        for (self.must) |*x| x.deinit(gpa);
-        for (self.maybe) |*x| x.deinit(gpa);
-        gpa.free(self.must);
-        gpa.free(self.maybe);
+        gpa.free(self.sets);
+        gpa.free(self.words);
     }
 };
+
+/// `count` bit sets of `bits` bits each, over one allocation: what a pass
+/// over a block wants per instruction, without an allocation per set.
+fn bitViews(gpa: Allocator, count: usize, bits: usize, full: bool) Allocator.Error!struct { sets: []Bits, words: []usize } {
+    const per = (bits + @bitSizeOf(usize) - 1) / @bitSizeOf(usize) + 1; // + padding word
+    const words = try gpa.alloc(usize, count * per);
+    errdefer gpa.free(words);
+    @memset(words, if (full) std.math.maxInt(usize) else 0);
+    const sets = try gpa.alloc(Bits, count);
+    for (sets, 0..) |*st, i| {
+        st.* = .{ .bit_length = bits, .masks = words[i * per ..].ptr };
+        if (full and bits % @bitSizeOf(usize) != 0) {
+            // The padding bits past `bits` must be clear, as `initFull` leaves them.
+            st.setRangeValue(.{ .start = bits, .end = per * @bitSizeOf(usize) - @bitSizeOf(usize) }, false);
+        }
+    }
+    return .{ .sets = sets, .words = words };
+}
 
 /// `deferred[i]`: instruction i is not run in place (it is in an epilogue),
 /// so its writes do not count. Null: every instruction counts.
 fn written(gpa: Allocator, b: *const Block, state_len: usize, deferred: ?[]const bool) Allocator.Error!Written {
     const insts = b.insts.items;
     const n = insts.len;
-    var w = Written{ .must = try gpa.alloc(Bits, n + 1), .maybe = try gpa.alloc(Bits, n + 1) };
-    for (w.must) |*x| x.* = try Bits.initFull(gpa, state_len);
-    for (w.maybe) |*x| x.* = try Bits.initEmpty(gpa, state_len);
+    const views = try bitViews(gpa, 2 * (n + 1), state_len, false);
+    var w = Written{ .must = views.sets[0 .. n + 1], .maybe = views.sets[n + 1 ..], .sets = views.sets, .words = views.words };
+    for (w.must) |*x| x.setAll();
     errdefer w.deinit(gpa);
     // Per label: the accumulated sets over the branches to it.
     const lm = try gpa.alloc(?Bits, b.labels.items.len);
@@ -465,6 +485,18 @@ pub fn overlaps(b: *const Block, ref: TempRef, off: u64, n: u64) bool {
     return t.offset < off + n and off < t.offset + size;
 }
 
+/// Would `plan` defer anything in `b`? Two liveness passes, for the
+/// engine to decide whether optimising a hot block again is worth it.
+pub fn hasCandidates(gpa: Allocator, b: *const Block, exit_live: [2]?*const StateBits) Allocator.Error!bool {
+    if (hasBackwardBranch(b)) return false;
+    const keep_all = try keepSet(gpa, b, .{ null, null }, .read_everything);
+    defer gpa.free(keep_all);
+    const keep = try keepSet(gpa, b, exit_live, .deferrable);
+    defer gpa.free(keep);
+    for (keep_all, keep) |a, k| if (a and !k) return true;
+    return false;
+}
+
 // -- planning --------------------------------------------------------------------
 
 /// A stop point of the block, in linear order.
@@ -494,48 +526,120 @@ fn stopPoints(gpa: Allocator, b: *const Block) Allocator.Error![]StopPt {
     return list.toOwnedSlice(gpa);
 }
 
-/// Does instruction `i` run on every path from the block's start to
-/// instruction `p`? (No backward branches.)
-fn dominates(gpa: Allocator, b: *const Block, i: usize, p: usize) Allocator.Error!bool {
-    const insts = b.insts.items;
-    const seen = try gpa.alloc(bool, insts.len);
-    defer gpa.free(seen);
-    @memset(seen, false);
-    var stack: std.ArrayList(usize) = .empty;
-    defer stack.deinit(gpa);
-    try stack.append(gpa, 0);
-    while (stack.pop()) |start| {
-        var k = start;
-        while (k < insts.len) : (k += 1) {
-            if (seen[k]) break;
-            seen[k] = true;
-            if (k == i) break;
-            if (k == p) return false;
-            switch (insts[k].op) {
-                .br => {
-                    const to = b.labels.items[insts[k].label.index()].at.?;
-                    try stack.append(gpa, to);
-                    break;
+/// Dominators, for a block without backward branches: `dom[p]` has bit
+/// `i` set iff instruction `i` runs on every path from the start to `p`.
+/// One forward pass: every branch's source precedes its target.
+const Dominators = struct {
+    dom: []Bits,
+    words: []usize,
+
+    fn init(gpa: Allocator, b: *const Block) Allocator.Error!Dominators {
+        const insts = b.insts.items;
+        const n = insts.len;
+        const views = try bitViews(gpa, n, n, false);
+        const dom = views.sets;
+        for (dom) |*d| d.setAll();
+        // Per label: the intersection over the branches to it so far.
+        const lab = try gpa.alloc(?Bits, b.labels.items.len);
+        defer {
+            for (lab) |*x| if (x.*) |*y| y.deinit(gpa);
+            gpa.free(lab);
+        }
+        @memset(lab, null);
+        var cur = try Bits.initEmpty(gpa, n);
+        defer cur.deinit(gpa);
+        var reachable = true;
+        for (insts, 0..) |inst, i| {
+            if (inst.op == .set_label) {
+                const l = inst.label.index();
+                if (!reachable) cur.setAll();
+                if (lab[l]) |x| cur.setIntersection(x);
+                reachable = true;
+            }
+            cur.set(i);
+            dom[i].setIntersection(cur);
+            switch (inst.op) {
+                .br, .brcond => {
+                    const l = inst.label.index();
+                    if (lab[l]) |*x| x.setIntersection(cur) else lab[l] = try cur.clone(gpa);
+                    if (inst.op == .br) reachable = false;
                 },
-                .brcond => try stack.append(gpa, b.labels.items[insts[k].label.index()].at.?),
-                .exit_tb, .goto_tb, .lookup_and_goto_ptr => break,
+                .exit_tb, .goto_tb, .lookup_and_goto_ptr => reachable = false,
                 else => {},
             }
         }
+        return .{ .dom = dom, .words = views.words };
     }
-    return true;
-}
 
-/// Is `ref` (a temp, local or global) written by any instruction in
-/// `insts[from..to]`?
-fn writtenIn(b: *const Block, from: usize, to: usize, ref: TempRef) bool {
-    const insts = b.insts.items;
-    for (insts[from..to]) |*inst| {
-        for (defs(inst)) |d| if (d == ref) return true;
-        if (inst.op == .st and isGlobal(b, ref) and overlaps(b, ref, inst.imm, inst.mem.size.bytes())) return true;
+    fn deinit(self: *Dominators, gpa: Allocator) void {
+        gpa.free(self.dom);
+        gpa.free(self.words);
     }
-    return false;
-}
+
+    fn dominates(self: *const Dominators, i: usize, p: usize) bool {
+        return self.dom[p].isSet(i);
+    }
+};
+
+/// Where each temp, local and global is written: sorted instruction
+/// indices, for range queries. A `st` over a global counts as a write of
+/// that global.
+const Writers = struct {
+    /// Per temp index: its writers, in increasing order.
+    by: []std.ArrayList(u32),
+
+    fn init(gpa: Allocator, b: *const Block) Allocator.Error!Writers {
+        var w = Writers{ .by = try gpa.alloc(std.ArrayList(u32), b.temps.items.len) };
+        @memset(w.by, .empty);
+        errdefer w.deinit(gpa);
+        for (b.insts.items, 0..) |*inst, i| {
+            for (defs(inst)) |d| if (!d.isNone()) try w.add(gpa, d, @intCast(i));
+            if (inst.op == .st) {
+                for (b.temps.items, 0..) |t, k| {
+                    if (t.kind == .global and !t.pad and overlaps(b, TempRef.from(k), inst.imm, inst.mem.size.bytes())) try w.add(gpa, TempRef.from(k), @intCast(i));
+                }
+            }
+        }
+        return w;
+    }
+
+    fn add(self: *Writers, gpa: Allocator, ref: TempRef, i: u32) Allocator.Error!void {
+        const l = &self.by[ref.index()];
+        // Appended in increasing order; a `st` at the same index as a def
+        // of the same global cannot happen, but keep it sorted anyway.
+        if (l.items.len == 0 or l.items[l.items.len - 1] < i) try l.append(gpa, i);
+    }
+
+    fn deinit(self: *Writers, gpa: Allocator) void {
+        for (self.by) |*l| l.deinit(gpa);
+        gpa.free(self.by);
+    }
+
+    /// Any write of `ref` in [from, to)?
+    fn writtenIn(self: *const Writers, from: usize, to: usize, ref: TempRef) bool {
+        const l = &self.by[ref.index()];
+        // First index >= from.
+        var lo: usize = 0;
+        var hi: usize = l.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (l.items[mid] < from) lo = mid + 1 else hi = mid;
+        }
+        return lo < l.items.len and l.items[lo] < to;
+    }
+
+    /// The last write of `ref` before `i`, or null.
+    fn lastBefore(self: *const Writers, i: usize, ref: TempRef) ?usize {
+        const l = &self.by[ref.index()];
+        var lo: usize = 0;
+        var hi: usize = l.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (l.items[mid] < i) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else l.items[lo - 1];
+    }
+};
 
 /// Decide, for `b` (after copy propagation, before dead code elimination),
 /// what stays in place and what each stop point's epilogue computes.
@@ -557,6 +661,10 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
     errdefer gpa.free(keep);
     const stops = try stopPoints(gpa, b);
     defer gpa.free(stops);
+    var doms = try Dominators.init(gpa, b);
+    defer doms.deinit(gpa);
+    var writers = try Writers.init(gpa, b);
+    defer writers.deinit(gpa);
 
     // Candidates: kept only for stops or exits. Groups: joined by the
     // temps they pass, and by a global one member writes and another
@@ -594,26 +702,12 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
             writer[d.index()] = @intCast(i);
         };
     }
-    // The last instruction before `i` writing global `ref` (a `st` over it
-    // counts, as an instruction that is never a candidate), or null.
-    const LastWriter = struct {
-        fn of(bb: *const Block, i: usize, ref: TempRef) ?usize {
-            var k = i;
-            while (k > 0) {
-                k -= 1;
-                const inst = &bb.insts.items[k];
-                for (defs(inst)) |d| if (d == ref) return k;
-                if (inst.op == .st and overlaps(bb, ref, inst.imm, inst.mem.size.bytes())) return k;
-            }
-            return null;
-        }
-    };
     for (insts, 0..) |*inst, i| {
         if (!cand[i]) continue;
         for (inst.args[0..argCount(inst)]) |a| {
             if (a.isNone() or b.temps.items[a.index()].kind == .constant) continue;
             if (isGlobal(b, a)) {
-                const w = LastWriter.of(b, i, a) orelse continue;
+                const w = writers.lastBefore(i, a) orelse continue;
                 if (cand[w]) UF.join(group, @intCast(i), @intCast(w));
             } else {
                 const w = writer[a.index()] orelse continue;
@@ -622,26 +716,29 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
         }
     }
 
+    // The unions are final: each candidate's root, once.
+    const root_of = try gpa.alloc(u32, n);
+    defer gpa.free(root_of);
+    for (0..n) |i| root_of[i] = if (cand[i]) UF.find(group, @intCast(i)) else std.math.maxInt(u32);
     const inline_group = try gpa.alloc(bool, n);
     defer gpa.free(inline_group);
     @memset(inline_group, false);
     const Members = struct {
-        g: []const u32,
-        c: []const bool,
+        r: []const u32,
         fn is(self: @This(), i: usize, root: u32) bool {
-            return self.c[i] and UF.find(@constCast(self.g), @intCast(i)) == root;
+            return self.r[i] == root;
         }
     };
-    const mem = Members{ .g = group, .c = cand };
+    const mem = Members{ .r = root_of };
     // Is `ref` written in insts[from..to) by an instruction outside group
     // `root`?
     const WrittenOutside = struct {
-        fn in(bb: *const Block, m: Members, root: u32, from: usize, to: usize, ref: TempRef) bool {
-            for (from..to) |k| {
-                if (m.is(k, root)) continue;
-                const inst = &bb.insts.items[k];
-                for (defs(inst)) |d| if (d == ref) return true;
-                if (inst.op == .st and isGlobal(bb, ref) and overlaps(bb, ref, inst.imm, inst.mem.size.bytes())) return true;
+        fn in(ws: *const Writers, m: Members, root: u32, from: usize, to: usize, ref: TempRef) bool {
+            const l = &ws.by[ref.index()];
+            for (l.items) |k| {
+                if (k < from) continue;
+                if (k >= to) break;
+                if (!m.is(k, root)) return true;
             }
             return false;
         }
@@ -657,12 +754,12 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
     @memset(needed_at, false);
     for (0..n) |i| {
         if (!cand[i]) continue;
-        const root = UF.find(group, @intCast(i));
+        const root = root_of[i];
         for (defs(&insts[i])) |g| {
             if (!isGlobal(b, g)) continue;
             for (stops, 0..) |sp, si| {
                 if (sp.index <= i) continue;
-                if (!writtenIn(b, i + 1, sp.index, g)) needed_at[si * n + root] = true;
+                if (!writers.writtenIn(i + 1, sp.index, g)) needed_at[si * n + root] = true;
             }
         }
     }
@@ -671,7 +768,7 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
     // outputs, and nothing at all its temp inputs, by then; else the
     // group stays in place.
     for (0..n) |r| {
-        if (!cand[r] or UF.find(group, @intCast(r)) != r) continue;
+        if (!cand[r] or root_of[r] != r) continue;
         const root: u32 = @intCast(r);
         var ok = true;
         check: for (stops, 0..) |sp, si| {
@@ -683,17 +780,17 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
             for (0..sp.index) |i| {
                 if (!mem.is(i, root)) continue;
                 const inst = &insts[i];
-                if (!try dominates(gpa, b, i, sp.index)) {
+                if (!doms.dominates(i, sp.index)) {
                     ok = false;
                     break :check;
                 }
-                for (defs(inst)) |d| if (!d.isNone() and WrittenOutside.in(b, mem, root, i + 1, sp.index, d)) {
+                for (defs(inst)) |d| if (!d.isNone() and WrittenOutside.in(&writers, mem, root, i + 1, sp.index, d)) {
                     ok = false;
                     break :check;
                 };
                 for (inst.args[0..argCount(inst)]) |a| {
                     if (a.isNone() or isGlobal(b, a) or b.temps.items[a.index()].kind == .constant) continue;
-                    if (writtenIn(b, i + 1, sp.index, a)) {
+                    if (writers.writtenIn(i + 1, sp.index, a)) {
                         ok = false;
                         break :check;
                     }
@@ -754,7 +851,7 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
     var gsnap: std.AutoHashMapUnmanaged(GKey, TempRef) = .empty;
     defer gsnap.deinit(gpa);
     for (0..n) |r| {
-        if (!cand[r] or inline_group[r] or UF.find(group, @intCast(r)) != r) continue;
+        if (!cand[r] or inline_group[r] or root_of[r] != r) continue;
         const root: u32 = @intCast(r);
         var members: usize = 0;
         var first: usize = n;
@@ -771,9 +868,9 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
             for (insts[i].args[0..argCount(&insts[i])]) |a| {
                 if (!isGlobal(b, a)) continue;
                 // Written by a member: the epilogue's own renamed temp.
-                if (LastWriter.of(b, i, a)) |w| if (mem.is(w, root)) continue;
+                if (writers.lastBefore(i, a)) |w| if (mem.is(w, root)) continue;
                 if (gsnap.contains(.{ .root = root, .g = a })) continue;
-                if (writtenIn(b, first, i, a)) {
+                if (writers.writtenIn(first, i, a)) {
                     bad = true;
                     break;
                 }
@@ -799,6 +896,7 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
     for (0..n) |i| if (inline_group[i]) {
         keep[i] = true;
         cand[i] = false;
+        root_of[i] = std.math.maxInt(u32);
     };
     _ = &exit_live;
 
@@ -808,7 +906,7 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
         if (sp.hard) continue;
         var any = false;
         for (0..sp.index) |i| {
-            if (cand[i] and needed_at[si * n + UF.find(group, @intCast(i))]) any = true;
+            if (cand[i] and needed_at[si * n + root_of[i]]) any = true;
         }
         if (!any) continue;
         var e_insts: std.ArrayList(Inst) = .empty;
@@ -822,7 +920,7 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
         defer renamed.deinit(gpa);
         for (0..sp.index) |i| {
             if (!cand[i]) continue;
-            const root = UF.find(group, @intCast(i));
+            const root = root_of[i];
             if (!needed_at[si * n + root]) continue;
             var inst = insts[i];
             for (inst.args[0..argCount(&inst)]) |*a| {

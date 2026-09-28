@@ -48,8 +48,10 @@ pub const Options = struct {
     promote_all: bool = false,
     /// Defer global writes to the stop points' and exits' epilogues
     /// (`ir.defer`). Off: every stop point reads everything, every exit
-    /// writes everything.
-    deferral: bool = true,
+    /// writes everything. Off by default: measured (M12.IR2 1a') it is
+    /// within noise on the long workloads and costs the planning on the
+    /// short ones; `ladybug emu --defer` turns it on.
+    deferral: bool = false,
 };
 
 pub fn optimizeWith(gpa: Allocator, src: *const Block, opts: Options) Allocator.Error!Block {
@@ -121,6 +123,7 @@ pub const Optimized = struct {
 
 pub const StateBits = deferred.StateBits;
 pub const liveIn = deferred.liveIn;
+pub const stopsOf = deferred.stopsOf;
 
 /// `optimizeWith`, with the live-in sets of the successors of the direct
 /// exits (`goto_tb` 0 and 1; null: unknown, everything live) and whether
@@ -145,7 +148,6 @@ pub fn optimizeExits(gpa: Allocator, src: *const Block, opts: Options, exit_live
         mergeBoundaries(&b);
         relabel(&b);
         result.block = b;
-        result.stops = try deferred.stopsOf(gpa, &result.block, state_len);
         return result;
     }
     var pl = if (opts.deferral)
@@ -162,6 +164,10 @@ pub fn optimizeExits(gpa: Allocator, src: *const Block, opts: Options, exit_live
     relabel(&b);
     result.block = b;
     errdefer result.block.deinit();
+    // The stop masks are wanted only with epilogues about (this block's,
+    // or a predecessor's pending one); the engine computes them on demand
+    // otherwise (`stopsOf`).
+    if (pl.epis.items.len == 0) return result;
     result.stops = try deferred.stopsOf(gpa, &result.block, state_len);
     errdefer {
         for (result.stops) |*st| st.must.deinit(gpa);
@@ -885,7 +891,7 @@ test "exit liveness: flags the successor overwrites go to the exit's epilogue" {
     // is live: an exit epilogue would only be applied at the exit anyway).
     try testing.expect(li.isSet(0) and !li.isSet(4) and !li.isSet(8) and li.isSet(12));
 
-    var o = try optimizeExits(testing.allocator, &b, .{}, .{ &li, null }, .{ false, false }, 16);
+    var o = try optimizeExits(testing.allocator, &b, .{ .deferral = true }, .{ &li, null }, .{ false, false }, 16);
     defer o.deinit(testing.allocator);
     try o.block.verify();
     // nf and zf are not written by the block itself any more...
@@ -937,7 +943,7 @@ test "deferral: flags overwritten before anything reads them move to the stop's 
     try b.binop(.shr, .i32, nf, r0, try b.constant(.i32, 31));
     try b.exitTb(0);
     try b.verify();
-    var o = try optimizeExits(testing.allocator, &b, .{}, .{ null, null }, .{ false, false }, 12);
+    var o = try optimizeExits(testing.allocator, &b, .{ .deferral = true }, .{ null, null }, .{ false, false }, 12);
     defer o.deinit(testing.allocator);
     try o.block.verify();
     // One nf write left in place (the last); the first (two instructions,
@@ -1001,7 +1007,7 @@ test "exit liveness: a flag written only on one path to the exit stays in place"
     defer li.deinit(testing.allocator);
     li.set(0);
     li.set(12);
-    var o = try optimizeExits(testing.allocator, &b, .{}, .{ &li, null }, .{ false, false }, 16);
+    var o = try optimizeExits(testing.allocator, &b, .{ .deferral = true }, .{ &li, null }, .{ false, false }, 16);
     defer o.deinit(testing.allocator);
     try o.block.verify();
     try testing.expect(o.epilogueFor(.{ .kind = .exit0 }) == null);

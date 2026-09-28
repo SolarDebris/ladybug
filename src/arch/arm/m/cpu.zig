@@ -712,7 +712,15 @@ pub const Cpu = struct {
 
     fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
-        return if (args[0] == 1) self.state.fpscr else 0;
+        // FPSCR, and the read-only ID registers: MVFR0-2 (as the SCB's
+        // copies, 7, 6 and 5), FPSID 0.
+        return switch (args[0]) {
+            1 => self.state.fpscr,
+            7 => self.nvic.mvfr[0],
+            6 => self.nvic.mvfr[1],
+            5 => self.nvic.mvfr[2],
+            else => 0,
+        };
     }
 
     fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {

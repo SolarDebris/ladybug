@@ -13,7 +13,7 @@ import tracecheck
 ap = argparse.ArgumentParser()
 ap.add_argument("ladybug")
 ap.add_argument("--only")
-ap.add_argument("--flags", default="--opt-after 1", help="options for the optimised run (default: optimise every block at once)")
+ap.add_argument("--flags", default="--opt-after 1 --defer-after 1 --defer", help="options for the optimised run (default: optimise every block at once, with deferred writes)")
 args = ap.parse_args()
 lb = os.path.abspath(args.ladybug)
 only = args.only
@@ -34,7 +34,7 @@ def check(w):
     budgets += [base // 3 + 1, base // 7 + 5, 12345]
     for bud in budgets:
         a = go(w, bud, flags)
-        b = go(w, bud, ["--no-opt", "--no-chain", "--no-exit-live"])
+        b = go(w, bud, ["--no-opt", "--no-chain"])
         if a != b:
             res.append(f"{w['name']} budget={bud}: DIFFERS\n  opt:   {a[1].decode(errors='replace')[-300:]}\n  noopt: {b[1].decode(errors='replace')[-300:]}")
     return w["name"], res
