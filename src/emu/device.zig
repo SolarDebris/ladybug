@@ -157,10 +157,20 @@ pub const RestoreError = error{
 ///
 /// Heap-allocated and never moved: backends keep a pointer to it for the
 /// host services.
+/// How a device tells the system it set a deadline (`Instance.wake`).
+pub const Wake = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, deadline: u64) void,
+};
+
 pub const Instance = struct {
     gpa: Allocator,
     host: Host,
     timers: Timers = .{},
+    /// Told of every deadline set (`System.wake`): the system keeps the
+    /// soonest deadline over all devices, so the engine's check before
+    /// each block is one compare.
+    wake: ?Wake = null,
     backend: Backend = undefined,
 
     pub const CreateError = error{
@@ -224,6 +234,7 @@ pub const Instance = struct {
     /// Schedule the plain timer (0 cancels).
     pub fn schedule(self: *Instance, deadline: u64) void {
         self.timers.set(null, if (deadline == 0) null else deadline);
+        if (deadline != 0) if (self.wake) |w| w.func(w.ctx, deadline);
     }
 
     /// Schedule keyed timer `key` (0 cancels). An out-of-range key is logged
@@ -234,6 +245,7 @@ pub const Instance = struct {
             return;
         }
         self.timers.set(@intCast(key), if (deadline == 0) null else deadline);
+        if (deadline != 0) if (self.wake) |w| w.func(w.ctx, deadline);
     }
 
     // -- snapshots ------------------------------------------------------------

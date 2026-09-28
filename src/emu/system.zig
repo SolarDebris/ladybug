@@ -108,6 +108,11 @@ pub const System = struct {
     /// Lua plugin scripts, one lua_State each.
     scripts: std.ArrayList(*Script) = .empty,
     peripherals: std.ArrayList(Peripheral) = .empty,
+    /// A lower bound on the soonest pending device deadline: the engine's
+    /// per-block timer check is one compare against it (`serviceTimers`).
+    /// Lowered as devices schedule (`wake`), recomputed after a service,
+    /// zero (scan) after a restore.
+    next_due: u64 = 0,
     /// Built-in MMIO models (`"plugin": "builtin"`), owned here.
     natives: std.ArrayList(*native_mmio.NativeMmio) = .empty,
     /// The sink peripherals drive: wired-OR routing that combines several
@@ -220,6 +225,8 @@ pub const System = struct {
             errdefer inst.destroy(gpa);
             diag.set(p.name);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
+            inst.wake = .{ .ctx = self, .func = wake };
+            self.next_due = 0;
             self.peripherals.appendAssumeCapacity(.{ .name = p.name, .base = p.base, .instance = inst });
         }
 
@@ -348,6 +355,7 @@ pub const System = struct {
             try p.instance.restore(b);
             p.instance.timers = d;
         }
+        self.next_due = 0;
         for (self.natives.items, state.natives) |m, b| m.restore(b);
         self.irq_high.clearRetainingCapacity();
         self.irq_high.appendSlice(self.gpa, state.irq_high) catch {};
@@ -356,7 +364,16 @@ pub const System = struct {
     /// Tick every peripheral whose timer deadline has arrived (<= now). Called
     /// by the engine before each block.
     pub fn serviceTimers(self: *System, now: u64) void {
+        if (now < self.next_due) return;
         for (self.peripherals.items) |p| p.instance.service(now);
+        var soonest: u64 = std.math.maxInt(u64);
+        for (self.peripherals.items) |p| soonest = @min(soonest, p.instance.timers.due);
+        self.next_due = soonest;
+    }
+
+    fn wake(ctx: *anyopaque, deadline: u64) void {
+        const self: *System = @ptrCast(@alignCast(ctx));
+        if (deadline < self.next_due) self.next_due = deadline;
     }
 
     /// The soonest pending timer deadline across all peripherals, or null.
