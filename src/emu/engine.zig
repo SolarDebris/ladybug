@@ -22,7 +22,8 @@
 //!                                             load or store fault: the raw
 //!                                             error, kind, VA and PA; each
 //!                                             arch maps it to its exception
-//!     fn beforeBlock(self: *Arch, space: *AddressSpace, now: u64) ?Stop
+//!     fn beforeBlock(self: *Arch, space: *AddressSpace, now: u64, settle: Settle) ?Stop
+//!     const engine_state: []const [2]u32  // the (offset, length) state ranges pc() and mode() read
 //!                                             advance timers, take a pending
 //!                                             exception; returns a hard stop
 //!     fn isSleeping(self: *Arch) bool         is the core in WFI/idle?
@@ -213,6 +214,19 @@ pub const ResetHook = struct {
     func: *const fn (ctx: ?*anyopaque, pc: u64) ?Stop,
 };
 
+/// How an architecture's `beforeBlock` settles the CPU state before it
+/// delivers an exception (`Engine.settle`): an exit optimised against its
+/// successor may have left globals the successor does not read unwritten,
+/// and the exception entry reads them.
+pub const Settle = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) void,
+
+    pub fn run(self: Settle) void {
+        self.func(self.ctx);
+    }
+};
+
 /// Plugin timers. `service` ticks every peripheral whose deadline has passed
 /// `now`; `wakeSoonest` ticks the soonest pending one (used to wake a
 /// sleeping CPU) and returns whether anything was ticked.
@@ -238,6 +252,16 @@ pub fn Engine(comptime Arch: type) type {
             opt: ?ir.Block = null,
             /// `opt` in the compact execution form (`ir.fast`).
             fast: ?ir.fast.Code = null,
+            /// The state bytes the block reads before writing (`ir.opt.liveIn`
+            /// of `raw`), computed when a predecessor is optimised against
+            /// it.
+            live_in: ?ir.opt.StateBits = null,
+            /// Per direct exit optimised against a successor: that
+            /// successor, and the epilogue writing the globals it does not
+            /// read (see `settle`). Null: the exit writes everything.
+            exit_succ: [2]?*Tb = .{ null, null },
+            /// Boxed: the Tb itself is read on every block and stays small.
+            epi: [2]?*Epi = .{ null, null },
             /// Guest instructions in it (its `insn_start`s).
             insns: u64 = 0,
             /// Times it has run, up to `hot`: a block is optimised (and
@@ -252,6 +276,10 @@ pub fn Engine(comptime Arch: type) type {
             /// goes at once.
             next: [2]?*Tb = .{ null, null },
         };
+
+        /// An exit's epilogue: `ir.opt.Optimized.epi`, on the optimised
+        /// block's temps (`fast` shares its frame).
+        pub const Epi = struct { block: ir.Block, fast: ?ir.fast.Code = null };
 
         /// The jump cache for computed branches (`lookup_and_goto_ptr`):
         /// direct-mapped by PC, checked by key, cleared on a flush.
@@ -274,6 +302,13 @@ pub fn Engine(comptime Arch: type) type {
         last_exit: union(enum) { none, direct: struct { tb: *Tb, slot: u1 }, computed } = .none,
         /// Chaining on (off: every block through the hash table).
         chain: bool = true,
+        /// Optimise direct exits against their successors' live-in sets
+        /// (M12.IR2 1a). Off: every exit writes every global.
+        exit_live: bool = true,
+        /// A block just left through an exit optimised against a successor
+        /// without writing every global: the epilogue that writes the rest
+        /// runs (`settle`) unless that successor is what runs next.
+        pending: ?struct { tb: *Tb, n: u1 } = null,
         /// Optimise blocks (`ir.opt`). The optimised form runs whenever
         /// nothing needs every instruction boundary exact.
         optimize: bool = true,
@@ -354,18 +389,60 @@ pub fn Engine(comptime Arch: type) type {
 
         /// Forget every translated block.
         pub fn flush(self: *Self) void {
+            self.settle();
             var it = self.cache.valueIterator();
             while (it.next()) |tb| {
-                tb.*.raw.deinit();
-                if (tb.*.opt) |*o| o.deinit();
-                if (tb.*.fast) |*f| f.deinit(self.gpa);
-                self.gpa.destroy(tb.*);
+                self.freeTb(tb.*);
             }
             self.cache.clearRetainingCapacity();
             self.jump_cache = @splat(null);
             self.last_exit = .none;
             self.space.clearCodePages();
             self.stats.flushes += 1;
+        }
+
+        fn freeTb(self: *Self, tb: *Tb) void {
+            tb.raw.deinit();
+            if (tb.opt) |*o| o.deinit();
+            // The epilogues' code borrows the block's frame: first.
+            for (tb.epi) |e| if (e) |x| {
+                if (x.fast) |*f| f.deinit(self.gpa);
+                x.block.deinit();
+                self.gpa.destroy(x);
+            };
+            if (tb.fast) |*f| f.deinit(self.gpa);
+            if (tb.live_in) |*l| l.deinit(self.gpa);
+            self.gpa.destroy(tb);
+        }
+
+        /// Run the pending exit epilogue, if any: the CPU state is then
+        /// exact. Called wherever something other than the exit's assumed
+        /// successor is about to see the state -- an exception about to be
+        /// taken (the architecture calls it from `beforeBlock`), a hook, a
+        /// stop, a flush, a different successor, or a successor run in the
+        /// exact form.
+        pub fn settle(self: *Self) void {
+            const p = self.pending orelse return;
+            self.pending = null;
+            const e = p.tb.epi[p.n].?;
+            // Nothing in an epilogue can fail: no accesses, no calls, and
+            // the scratch is the size the block needed.
+            if (e.fast) |*f| {
+                _ = ir.fast.run(f, &e.block, &self.env) catch unreachable;
+            } else {
+                _ = interp.run(&e.block, &self.env, self.scratch.items) catch unreachable;
+            }
+        }
+
+        /// For an architecture's `beforeBlock`: how to settle before it
+        /// delivers an exception.
+        pub fn settler(self: *Self) Settle {
+            return .{ .ctx = self, .func = settleCb };
+        }
+
+        fn settleCb(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.settle();
         }
 
         /// Ask the current or next `run` to stop at the next block boundary.
@@ -434,22 +511,57 @@ pub fn Engine(comptime Arch: type) type {
 
         /// Optimise `tb` (see `Tb.runs`).
         fn optimizeTb(self: *Self, tb: *Tb) Allocator.Error!void {
-            var o = try ir.opt.optimizeWith(self.gpa, &tb.raw, self.opt_options);
+            // The successors the direct exits have led to so far (the
+            // chain): optimise each exit against that block's live-in.
+            var el: [2]?*const ir.opt.StateBits = .{ null, null };
+            var succ: [2]?*Tb = .{ null, null };
+            if (self.exit_live) for (0..2) |n| {
+                const s = tb.next[n] orelse continue;
+                if (s.live_in == null) {
+                    var li = try ir.opt.liveIn(self.gpa, &s.raw, self.env.state.len);
+                    // What the engine itself reads between blocks -- the pc
+                    // and the mode key (`Arch.engine_state`) -- is live at
+                    // every exit, whatever the successor reads.
+                    for (Arch.engine_state) |r| {
+                        const lo = @min(r[0], li.bit_length);
+                        const hi = @min(r[0] + r[1], li.bit_length);
+                        li.setRangeValue(.{ .start = lo, .end = hi }, true);
+                    }
+                    s.live_in = li;
+                }
+                el[n] = &s.live_in.?;
+                succ[n] = s;
+            };
+            var o = try ir.opt.optimizeExits(self.gpa, &tb.raw, self.opt_options, el);
+            errdefer o.deinit();
             // The optimiser's output is checked like the lifter's; a
             // failure is its bug (fatal in a safe build), and the raw block
             // keeps running.
-            o.verify() catch {
+            o.block.verify() catch {
                 if (std.debug.runtime_safety) @panic("ir.opt produced a block that does not verify");
-                o.deinit();
                 return;
             };
-            errdefer o.deinit();
-            if (o.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, o.temps.items.len);
+            if (o.block.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, o.block.temps.items.len);
             if (self.dump.op_opt) if (self.dump_out) |w| {
-                ir.writeBlock(w, o) catch {};
+                ir.writeBlock(w, o.block) catch {};
+                for (o.epi, 0..) |e, n| if (e) |eb| {
+                    w.print("---- epilogue of exit {d}\n", .{n}) catch {};
+                    for (eb.insts.items) |inst| {
+                        w.writeAll(" ") catch {};
+                        ir.writeInst(w, eb, inst) catch {};
+                        w.writeByte('\n') catch {};
+                    }
+                };
             };
-            tb.opt = o;
+            tb.opt = o.block;
             if (self.compact) tb.fast = try ir.fast.compile(self.gpa, &tb.opt.?, self.env.state);
+            for (o.epi, 0..) |e, n| if (e) |eb| {
+                const boxed = try self.gpa.create(Epi);
+                boxed.* = .{ .block = eb };
+                tb.epi[n] = boxed;
+                tb.exit_succ[n] = succ[n];
+                if (tb.fast) |*f| boxed.fast = try ir.fast.compileShared(self.gpa, &boxed.block, self.env.state, f.frame);
+            };
         }
 
         fn onRetire(ctx: ?*anyopaque, pc: u64) void {
@@ -507,6 +619,12 @@ pub fn Engine(comptime Arch: type) type {
         /// Run until something stops the guest. `max_insns` bounds the total
         /// retired across this call; null means no bound.
         pub fn run(self: *Self, max_insns: ?u64) RunError!Stop {
+            // Whatever stops the run sees exact state.
+            defer self.settle();
+            return self.runLoop(max_insns);
+        }
+
+        fn runLoop(self: *Self, max_insns: ?u64) RunError!Stop {
             self.env.helpers = self.arch.helpers();
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
@@ -533,11 +651,12 @@ pub fn Engine(comptime Arch: type) type {
                 if (self.timer) |t| t.service(t.ctx, self.clock);
                 if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
                 const pc_before = self.arch.pc();
-                const before = self.arch.beforeBlock(self.space, self.clock);
+                const before = self.arch.beforeBlock(self.space, self.clock, self.settler());
                 // An exception taken between instructions belongs, in the
                 // trace, to the line of the instruction before it.
                 if (self.trace_held) |held| if (self.arch.pc() != pc_before) self.traceHold(held);
                 if (before) |stop| {
+                    self.settle();
                     if (stop == .reset_request) {
                         if (self.on_reset) |h| {
                             if (h.func(h.ctx, stop.reset_request)) |s| return s;
@@ -568,7 +687,10 @@ pub fn Engine(comptime Arch: type) type {
 
                 if (self.space.code_written) self.flush();
 
-                if (self.on_pc) |h| h.func(h.ctx, self.arch.pc());
+                if (self.on_pc) |h| {
+                    self.settle();
+                    h.func(h.ctx, self.arch.pc());
+                }
                 const pc = self.arch.pc();
                 if (self.stop_requested or (self.stop_at != null and self.stop_at.? == pc)) {
                     self.stop_requested = false;
@@ -606,6 +728,12 @@ pub fn Engine(comptime Arch: type) type {
                 // budget that ends inside the block need every boundary.
                 const exact = self.env.taint != null or self.env.on_retire != null or
                     (if (self.env.budget) |left| left < tb.insns else false);
+                // The last exit's epilogue is owed unless this is the
+                // successor it was optimised for, run in the optimised form
+                // (which reads only what the exit wrote).
+                if (self.pending) |p| {
+                    if (exact or p.tb.exit_succ[p.n] != tb) self.settle() else self.pending = null;
+                }
                 if (tb.runs < self.hot) {
                     tb.runs += 1;
                     if (tb.runs == self.hot and self.optimize) try self.optimizeTb(tb);
@@ -618,7 +746,10 @@ pub fn Engine(comptime Arch: type) type {
                     try interp.run(block, &self.env, self.scratch.items);
                 switch (result) {
                     .exit_tb => {},
-                    .goto_tb => |n| self.last_exit = .{ .direct = .{ .tb = tb, .slot = @intCast(n & 1) } },
+                    .goto_tb => |n| {
+                        self.last_exit = .{ .direct = .{ .tb = tb, .slot = @intCast(n & 1) } };
+                        if (use_opt and tb.epi[n & 1] != null) self.pending = .{ .tb = tb, .n = @intCast(n & 1) };
+                    },
                     .lookup_and_goto_ptr => self.last_exit = .computed,
                     // An interrupt became pending mid-block: stop before the
                     // next instruction, so it is taken there (as QEMU does).
@@ -715,8 +846,9 @@ pub fn Engine(comptime Arch: type) type {
 const testing = std.testing;
 
 const Toy = struct {
-    state: extern struct { r0: u32 = 0, pc: u32 = 0, m: u32 = 0 } = .{},
+    state: extern struct { r0: u32 = 0, pc: u32 = 0, m: u32 = 0, f: u32 = 0 } = .{},
     stopped_at: ?u64 = null,
+    pub const engine_state: []const [2]u32 = &.{ .{ 4, 4 }, .{ 8, 4 } };
 
     pub fn stateBytes(self: *Toy) []u8 {
         return std.mem.asBytes(&self.state);
@@ -766,10 +898,11 @@ const Toy = struct {
         if (f.kind == .fetch) return .{ .unmapped_fetch = f.pc };
         return .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
     }
-    pub fn beforeBlock(self: *Toy, space: *AddressSpace, now: u64) ?Stop {
+    pub fn beforeBlock(self: *Toy, space: *AddressSpace, now: u64, settle: Settle) ?Stop {
         _ = self;
         _ = space;
         _ = now;
+        _ = settle;
         return null;
     }
     pub fn isSleeping(self: *Toy) bool {
@@ -792,6 +925,7 @@ const Toy = struct {
         _ = self;
         const r0 = try b.addGlobal("r0", .i32, 0);
         const pcg = try b.addGlobal("pc", .i32, 4);
+        const f = try b.addGlobal("f", .i32, 12);
         var at = start;
         var n: u32 = 0;
         while (n < max) : (n += 1) {
@@ -813,6 +947,9 @@ const Toy = struct {
                     b.pc_end = at;
                     return;
                 },
+                // 06 nn: f = r0 & nn (a "flag"); 07: r0 += f.
+                6 => try b.binop(.bit_and, .i32, f, r0, try b.constant(.i32, arg)),
+                7 => try b.binop(.add, .i32, r0, r0, f),
                 // 05: flip the mode, and end the block.
                 5 => {
                     try b.callHelper(1, .i32, null, &.{}, .{});
@@ -999,4 +1136,56 @@ test "a flush drops the chains with the blocks" {
     e.flush();
     _ = try e.run(20);
     try testing.expectEqual(10 + 50, toy.state.r0);
+}
+
+test "an exit optimised against its successor: the epilogue runs whenever anyone else looks" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // A (0): r0 += 1 ; f = r0 & 1 ; jump B
+    // B (6): f = r0 & 2 ; r0 += f ; jump A
+    // B writes f before reading it, so A's exit need not write f -- unless
+    // something other than B sees the state.
+    try toyProgram(&s, &.{ 0x0101, 0x0601, 0x0203, 0x0602, 0x0700, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    // Warm up so both blocks are optimised with each other as successor,
+    // then stop at B: A's exit epilogue must have run.
+    _ = try e.run(60);
+    var has_epi = false;
+    var it = e.cache.valueIterator();
+    while (it.next()) |tb| {
+        if (tb.*.epi[0] != null) has_epi = true;
+    }
+    try testing.expect(has_epi);
+    e.stop_at = 6;
+    _ = try e.run(null);
+    try testing.expectEqual(6, toy.state.pc);
+    try testing.expectEqual(toy.state.r0 & 1, toy.state.f);
+    // The same program without exit liveness, instruction for instruction.
+    var toy2 = Toy{};
+    var e2 = Engine(Toy).init(testing.allocator, &toy2, &s);
+    defer e2.deinit();
+    e2.exit_live = false;
+    e2.hot = 2;
+    _ = try e2.run(60);
+    e2.stop_at = 6;
+    _ = try e2.run(null);
+    try testing.expectEqual(toy2.state, toy.state);
+    // A budget ending in B (run in the exact form) sees exact state too.
+    for ([_]u64{ 1, 2, 3, 4, 5 }) |n| {
+        var ta = Toy{};
+        var ea = Engine(Toy).init(testing.allocator, &ta, &s);
+        defer ea.deinit();
+        ea.hot = 2;
+        var tb2 = Toy{};
+        var eb = Engine(Toy).init(testing.allocator, &tb2, &s);
+        defer eb.deinit();
+        eb.exit_live = false;
+        _ = try ea.run(60 + n);
+        _ = try eb.run(60 + n);
+        try testing.expectEqual(tb2.state, ta.state);
+    }
 }

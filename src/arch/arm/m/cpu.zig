@@ -479,6 +479,15 @@ pub const Cpu = struct {
         return self.state.r[15];
     }
 
+    /// The state the engine reads between blocks (`pc`, `mode`): r15,
+    /// ITSTATE, CONTROL (the FP-ready bit) and the Security state.
+    pub const engine_state: []const [2]u32 = &.{
+        .{ @offsetOf(State, "r") + 15 * 4, 4 },
+        .{ @offsetOf(State, "itstate"), 4 },
+        .{ @offsetOf(State, "control"), 4 },
+        .{ @offsetOf(State, "secure"), 4 },
+    };
+
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
         self.state.r[15] = @truncate(at);
         self.state.itstate = @truncate(extra);
@@ -942,7 +951,7 @@ pub const Cpu = struct {
 
     /// Between blocks: advance SysTick, take any exception that should
     /// preempt, and deal with a sleeping core.
-    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64) ?Stop {
+    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         if (self.deferred_stop) |s| {
             self.deferred_stop = null;
@@ -967,7 +976,7 @@ pub const Cpu = struct {
         }
 
         // Take a pending exception that can preempt; this wakes the core.
-        if (self.takeException()) |s| return s;
+        if (self.takeException(settle)) |s| return s;
         return null;
     }
 
@@ -1045,8 +1054,12 @@ pub const Cpu = struct {
         return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
     }
 
-    fn takeException(self: *Cpu) ?Stop {
+    /// The entry stacks registers and the PSR: the engine settles the
+    /// state first (`settle`), where an exit left some of it to its
+    /// epilogue.
+    fn takeException(self: *Cpu, settle: emu.engine.Settle) ?Stop {
         const n = self.nvic.preemptingM(self.masks()) orelse return null;
+        settle.run();
         self.sleeping = .awake;
         return self.exceptionEntry(n);
     }

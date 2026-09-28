@@ -34,7 +34,7 @@ def check(w):
     budgets += [base // 3 + 1, base // 7 + 5, 12345]
     for bud in budgets:
         a = go(w, bud, flags)
-        b = go(w, bud, ["--no-opt", "--no-chain"])
+        b = go(w, bud, ["--no-opt", "--no-chain", "--no-exit-live"])
         if a != b:
             res.append(f"{w['name']} budget={bud}: DIFFERS\n  opt:   {a[1].decode(errors='replace')[-300:]}\n  noopt: {b[1].decode(errors='replace')[-300:]}")
     return w["name"], res

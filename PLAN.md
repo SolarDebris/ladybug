@@ -887,7 +887,24 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   exits as side exits, optimised as one unit; side exits and stops
   restore exact state through insn_start; never used when tracing, taint
   or a breakpoint in range needs the exact form; invalidated as chains
-  are; `--no-trace-opt`. 1c a soft-TLB (page, kind) -> host pointer for
+  are; `--no-trace-opt`. *1a status: done, and it yields nothing
+  measurable.* Sound exit liveness on ARM needs (1) the pc and the mode
+  key live at every exit (the engine reads them), (2) exact state
+  wherever an exception may be taken between blocks -- the entry stacks
+  the flags -- which is every block boundary, so an exit's unwritten
+  globals live in an "epilogue" the engine runs (`Engine.settle`) before
+  anything but the assumed successor sees the state: an exception
+  delivery (the architecture's `beforeBlock` gets a `Settle` callback),
+  a hook, a stop, a flush, a different successor, or the successor in
+  the exact form; and (3) the successor's live-in must count a stop point
+  (a guest access, a helper call) as reading everything, since a fault
+  there is reported with exact state. (3) is what defeats it: nearly
+  every ARM block loads or stores before its first flag-setting
+  instruction, so its live-in is everything. Epilogues occur on 14% of
+  MicroPython's blocks and none of the loop, CNC, t_alu or A32 hot
+  blocks; timings are within noise of 1098a2e. The machinery stays (it
+  is what any deferral needs), and the next step is deferral at stop
+  points themselves (1a', below). 1c a soft-TLB (page, kind) -> host pointer for
   RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
   going to the address space; off whenever anything needs to see the
   access; dirty pages exact; invalidated on region changes, MMU

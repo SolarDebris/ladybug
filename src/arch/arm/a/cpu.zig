@@ -196,6 +196,14 @@ pub const Cpu = struct {
         return self.state.r[15];
     }
 
+    /// The state the engine reads between blocks (`pc`, `mode`): r15,
+    /// ITSTATE and the control bits (the T bit).
+    pub const engine_state: []const [2]u32 = &.{
+        .{ @offsetOf(State, "r") + 15 * 4, 4 },
+        .{ @offsetOf(State, "itstate"), 4 },
+        .{ @offsetOf(State, "ctl"), 4 },
+    };
+
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
         self.state.r[15] = @truncate(at);
         self.state.itstate = @truncate(extra);
@@ -392,15 +400,17 @@ pub const Cpu = struct {
         return null;
     }
 
-    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64) ?Stop {
+    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
         const s = &self.state;
         const irq = if (self.vic) |v| v.irqOut() else false;
         const fiq = if (self.vic) |v| v.fiqOut() else false;
         if (fiq and s.ctl & CTL_F == 0) {
+            settle.run(); // the entry reads the CPSR and banks registers
             self.takeException(.fiq, s.r[15] +% 4);
         } else if (irq and s.ctl & CTL_I == 0) {
+            settle.run();
             self.takeException(.irq, s.r[15] +% 4);
         } else if (self.sleeping != .awake and (irq or fiq)) {
             self.sleeping = .awake; // masked, but WFI still wakes

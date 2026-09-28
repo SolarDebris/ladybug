@@ -239,6 +239,9 @@ pub const EmuOptions = struct {
     no_compact: bool = false,
     /// `--opt-after N`: optimise a block on its Nth run (1-255; default 8).
     opt_after: ?u8 = null,
+    /// `--no-exit-live`: every direct exit writes every global (no
+    /// optimisation against the successor's live-in set).
+    no_exit_live: bool = false,
     /// `--opt-promote`: the optimiser keeps every global in a local between
     /// stop points (off by default: slower in this interpreter).
     opt_promote: bool = false,
@@ -315,6 +318,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_chain = true;
         } else if (std.mem.eql(u8, a, "--no-compact")) {
             opts.no_compact = true;
+        } else if (std.mem.eql(u8, a, "--no-exit-live")) {
+            opts.no_exit_live = true;
         } else if (std.mem.eql(u8, a, "--opt-after")) {
             const n = try parseAddr(try next(args, &i, diag));
             if (n < 1 or n > 255) return ParseError.BadNumber;

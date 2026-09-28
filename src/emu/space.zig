@@ -785,6 +785,8 @@ pub const AddressSpace = struct {
         }
         var copied: usize = 0;
         for (self.regions.items, 0..) |*r, i| {
+            // `filled` is left alone: `snapshot` materialised every page of
+            // the region, so every page is filled by now and stays so.
             const b = r.bytes() orelse continue;
             var it = r.dirty.iterator(.{});
             while (it.next()) |p| {

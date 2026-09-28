@@ -84,10 +84,13 @@ pub const Code = struct {
     frame: []u64,
     /// The CPU state the global pointers point into.
     state: [*]u8,
+    /// The frame is another `Code`'s (an exit epilogue runs on its block's
+    /// temps): not freed with this one.
+    shared_frame: bool = false,
 
     pub fn deinit(self: *Code, gpa: Allocator) void {
         gpa.free(self.ops);
-        gpa.free(self.frame);
+        if (!self.shared_frame) gpa.free(self.frame);
         self.* = undefined;
     }
 };
@@ -487,6 +490,17 @@ pub fn compile(gpa: Allocator, b: *const Block, state: []u8) Allocator.Error!Cod
     const frame = try gpa.alloc(u64, temps.len);
     errdefer gpa.free(frame);
     for (temps, 0..) |t, i| frame[i] = if (t.kind == .constant) t.value else 0;
+    return compileOn(gpa, b, state, frame, false);
+}
+
+/// Compile `b` to run on `frame`, another block's (the same temp table:
+/// an exit epilogue).
+pub fn compileShared(gpa: Allocator, b: *const Block, state: []u8, frame: []u64) Allocator.Error!Code {
+    std.debug.assert(frame.len == b.temps.items.len);
+    return compileOn(gpa, b, state, frame, true);
+}
+
+fn compileOn(gpa: Allocator, b: *const Block, state: []u8, frame: []u64, shared: bool) Allocator.Error!Code {
 
     // Op index of each instruction (a label: the op after it).
     const at = try gpa.alloc(u32, b.insts.items.len + 1);
@@ -506,7 +520,7 @@ pub fn compile(gpa: Allocator, b: *const Block, state: []u8) Allocator.Error!Cod
         ops[k] = compileOne(b, inst, @intCast(i), frame, state, at);
         k += 1;
     }
-    return .{ .ops = ops, .frame = frame, .state = state.ptr };
+    return .{ .ops = ops, .frame = frame, .state = state.ptr, .shared_frame = shared };
 }
 
 fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, state: []u8, at: []const u32) Op {
@@ -552,12 +566,12 @@ fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, stat
             o.y = inst.field.len;
         },
         .ld => {
-            if (inst.mem.size == .o) return fallback;
+            if (inst.mem.size == .o or inst.imm + inst.mem.size.bytes() > state.len) return fallback;
             o.a = state.ptr + inst.imm;
             o.h = pickLd(inst.ty, inst.mem);
         },
         .st => {
-            if (inst.mem.size == .o) return fallback;
+            if (inst.mem.size == .o or inst.imm + inst.mem.size.bytes() > state.len) return fallback;
             o.b = o.a;
             o.a = state.ptr + inst.imm;
             o.h = pickSt(inst.ty, inst.mem);
