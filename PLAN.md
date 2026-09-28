@@ -940,7 +940,20 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   flush, a snapshot and a restore; pages holding code are read-only.
   Measured (min of 4, ASLR off) against 1098a2e: loop 1.30 s -> 0.61 s,
   MicroPython (C) 3.98 -> 3.15 s, CNC 1.33 -> 1.03 s. `--no-fast-mem`
-  turns it off. 1c a soft-TLB (page, kind) -> host pointer for
+  turns it off. Two per-block costs the profile then showed went too:
+  the device timer check is one compare for the whole system
+  (`System.next_due`), and the plugin block-hook loop runs only when a
+  plugin has one; together CNC 1.03 -> 0.77 s, MicroPython (C) 3.15 ->
+  2.79 s. *1b (traces): not done.* After 1a' the flags were shown not to
+  be the cost; after 1c and the two fixes above, what a trace would
+  remove -- the engine loop between blocks -- is about a quarter of the
+  CNC run (short blocks) and less elsewhere. It is real, but Parts 2 and
+  5 are what users touch; traces are recorded here as the next
+  performance step, to be done on the epilogue machinery 1a' left in
+  place (side exits need exactly that). Part 1 against 1098a2e (bench.py):
+  loop 2.2x, MicroPython C 1.4x, Lua 1.1x, CNC (long) 1.7x, MMIO poll
+  1.2x, the short runs at parity; against fcee298: loop 11x, MicroPython C 3.8x,
+  CNC 5x, A32 4.5x, t_alu 2.5x. 1c a soft-TLB (page, kind) -> host pointer for
   RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
   going to the address space; off whenever anything needs to see the
   access; dirty pages exact; invalidated on region changes, MMU
