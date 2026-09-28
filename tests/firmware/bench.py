@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """ladybug performance benchmark: MIPS and wall time for a fixed set of workloads.
 
-  bench.py --commit HEAD            build that commit (ReleaseFast) and time it
-  bench.py --ladybug PATH           time an existing binary
+  bench.py --commit A B C           build those commits (ReleaseFast) and time them
+  bench.py --ladybug PATH ...       time existing binaries
   bench.py ... --runs 5 --qemu      5 runs each, plus QEMU's wall time where the
                                     workload has a QEMU board
   bench.py ... --json out.json      also write the results as JSON
   bench.py ... --compare base.json  print the ratio to an earlier --json result
+                                    (with several builds, ratios are to the first)
   bench.py ... --only loop,upy-c    a subset (names below)
+  bench.py ... --flags "--opt-after 1"   extra `emu` options for every run
+
+Timing noise: where a binary's file pages land changes its speed by 10-15%
+here, so every timed run uses a fresh copy of the binary (a new file, a new
+placement), and with several builds the runs are interleaved build by build
+(run 1 of every build, then run 2, ...) so placement and any drift average
+out across them rather than favouring one.
 
 A commit is exported with `git archive` into --cache (default
 $TMPDIR/ladybug-bench/<sha>), deps/ copied from the working tree, and built
@@ -35,6 +43,9 @@ Workloads:
   cnc-long    P2IM CNC, 50M insns (steady state after the prompt)
   a32-alu     arch/a32 t_alu (ARMv5TE), versatilepb, 250k insns (DONE by ~200k;
               the A32 runtime idles in a loop rather than stopping)
+  mmio-poll   bench/mmio_poll.c: MMIO polling (UART STATE, SysTick CVR) next to
+              RAM loads/stores, mps2-an385 with the C plugin (~ 25M insns)
+  mmio-lua    the same with the Lua CMSDK UART (mps2-an385-lua)
 """
 from __future__ import annotations
 
@@ -53,20 +64,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 IMAGES = os.path.join(REPO, "firmware", "images")
 BENCH_BUILD = os.path.join(HERE, "bench", "build")
-LOOP_ITERS = 100000   # ~ 200M instructions
+LOOP_ITERS = 100000   # ~ 97M instructions
+POLL_ITERS = 4000     # ~ 25M instructions
 
 CC = ["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft",
       "-ffreestanding", "-fno-builtin", "-nostdlib", "-O1", "-Wall", "-DBOARD_MPS2_AN385",
       "-I", os.path.join(HERE, "src")]
 
 
-def build_loop(iters: int) -> str:
+def build_loop(iters: int, prog: str = "loop") -> str:
     os.makedirs(BENCH_BUILD, exist_ok=True)
-    elf = os.path.join(BENCH_BUILD, f"loop_{iters}.elf")
+    elf = os.path.join(BENCH_BUILD, f"{prog}_{iters}.elf")
     if os.path.exists(elf):
         return elf
     objs = []
-    for src, name in ((os.path.join(HERE, "bench", "loop.c"), f"loop_{iters}.o"),
+    for src, name in ((os.path.join(HERE, "bench", prog + ".c"), f"{prog}_{iters}.o"),
                       (os.path.join(HERE, "src", "common.c"), "common.o")):
         o = os.path.join(BENCH_BUILD, name)
         subprocess.run(CC + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
@@ -97,6 +109,10 @@ def workloads():
         W("upy-lua", m("nrf51-microbit-lua.json"), upy, r">>> ", max_insns=100_000_000),
         W("cnc", m("stm32f4.json"), cnc, r"Grbl 0\.8c \['\$' for help\]", max_insns=71_000),
         W("cnc-long", m("stm32f4.json"), cnc, r"Grbl 0\.8c \['\$' for help\]", max_insns=50_000_000),
+        W("mmio-poll", m("mps2-an385.json"), ("mmio_poll", POLL_ITERS), r"DONE [0-9a-f]{8}",
+          qemu=["-M", "mps2-an385"]),
+        W("mmio-lua", m("mps2-an385-lua.json"), ("mmio_poll", POLL_ITERS), r"DONE [0-9a-f]{8}",
+          qemu=["-M", "mps2-an385"]),
         W("a32-alu", os.path.join(REPO, "machines", "versatilepb.json"),
           os.path.join(HERE, "arch/a32/build/v5te/t_alu.elf"), r"DONE [0-9a-f]{8}",
           max_insns=250_000, qemu=["-M", "versatilepb", "-cpu", "arm926"], needs="armv5te"),
@@ -133,8 +149,19 @@ def build_plugins(include_dir: str):
                         os.path.join(HERE, "plugins", f"{p}.c")], check=True)
 
 
+FLAGS: list[str] = []
+
+
+def fresh_copy(exe: str, d: str) -> str:
+    """A new file holding the binary: its pages land somewhere new."""
+    dst = os.path.join(d, f"lb-{os.getpid()}-{time.perf_counter_ns()}")
+    shutil.copyfile(exe, dst)
+    os.chmod(dst, 0o755)
+    return dst
+
+
 def run_ladybug(exe, w, image, max_insns, trace=False):
-    cmd = [exe, "emu", "--machine", w["machine"]]
+    cmd = [exe, "emu", "--machine", w["machine"]] + FLAGS
     if max_insns:
         cmd += ["--max-insns", str(max_insns)]
     if trace:
@@ -147,7 +174,7 @@ def run_ladybug(exe, w, image, max_insns, trace=False):
 
 def count_insns(exe, w, image) -> int:
     """Instructions a self-terminating workload retires (its trace length)."""
-    p = subprocess.Popen([exe, "emu", "--machine", w["machine"], "--trace", "--max-insns", "20000000", image],
+    p = subprocess.Popen([exe, "emu", "--machine", w["machine"], "--trace", "--max-insns", "20000000"] + FLAGS + [image],
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     n = sum(1 for line in p.stderr if line.startswith(b"pc="))
     p.wait()
@@ -176,87 +203,114 @@ def time_qemu(w, image, timeout=600.0) -> float | None:
 
 
 def main(argv=None) -> int:
+    global FLAGS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--commit")
-    g.add_argument("--ladybug")
+    g.add_argument("--commit", nargs="+")
+    g.add_argument("--ladybug", nargs="+")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--qemu", action="store_true")
     ap.add_argument("--only")
     ap.add_argument("--json")
     ap.add_argument("--compare")
+    ap.add_argument("--flags", default="")
     ap.add_argument("--cache", default=os.path.join(tempfile.gettempdir(), "ladybug-bench"))
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
+    FLAGS = a.flags.split()
 
+    builds = []   # (label, exe, include_dir)
     if a.commit:
-        label, root = build_commit(a.commit, a.cache)
-        exe = os.path.join(root, "zig-out", "bin", "ladybug")
-        build_plugins(os.path.join(root, "include"))
+        for c in a.commit:
+            label, root = build_commit(c, a.cache)
+            builds.append((label, os.path.join(root, "zig-out", "bin", "ladybug"), os.path.join(root, "include")))
     else:
-        exe, label = os.path.abspath(a.ladybug), os.path.abspath(a.ladybug)
-        build_plugins(os.path.join(REPO, "include"))
-    base = json.load(open(a.compare))["results"] if a.compare else {}
+        for l in a.ladybug:
+            builds.append((os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(l))))) + ":" + os.path.basename(l)
+                           if "zig-out" in l else os.path.abspath(l), os.path.abspath(l), os.path.join(REPO, "include")))
+    base = json.load(open(a.compare))["results"] if a.compare else None
     only = set(a.only.split(",")) if a.only else None
+    copies = tempfile.mkdtemp(prefix="ladybug-bench-")
 
-    results = {}
-    print(f"ladybug {label}   runs={a.runs}")
-    print(f"{'workload':<10} {'insns':>12} {'median s':>9} {'min s':>8} {'MIPS':>8} {'qemu s':>8} {'vs base':>8}  notes")
+    results = {label: {} for label, _, _ in builds}
+    print(f"builds: {' '.join(l for l, _, _ in builds)}   runs={a.runs}" + (f"   flags: {a.flags}" if a.flags else ""))
     for w in workloads():
         if only and w["name"] not in only:
             continue
         image = w["image"]
         if isinstance(image, tuple):
-            image = build_loop(image[1])
+            image = build_loop(image[1], image[0])
         if not os.path.exists(image) or not os.path.exists(w["machine"]):
-            print(f"{w['name']:<10} {'-':>12}  missing {image if not os.path.exists(image) else w['machine']}")
+            print(f"{w['name']:<10} missing {image if not os.path.exists(image) else w['machine']}")
             continue
-        # One validation run: does it work at this commit, and is the output right?
-        dt, out, err = run_ladybug(exe, w, image, w["max_insns"])
-        if not re.search(w["marker"], out):
-            why = (err.strip().splitlines() or ["no output"])[-1]
-            print(f"{w['name']:<10} {'-':>12}  not runnable here: {why[:90]}")
-            results[w["name"]] = dict(error=why)
-            continue
-        if w["max_insns"]:
-            if "stop: max-insns" not in err:
-                print(f"{w['name']:<10} stopped before max-insns: {err.strip().splitlines()[-1]}")
-            insns = w["max_insns"]
-        elif w["name"] == "loop":
-            # count(N) = a*N + b from two short builds, exact for this loop
-            c1 = count_insns(exe, w, build_loop(100))
-            c2 = count_insns(exe, w, build_loop(200))
-            insns = c1 + (c2 - c1) * (LOOP_ITERS - 100) // 100
-        else:
-            insns = count_insns(exe, w, image)
-        times, bad = [], 0
-        for _ in range(a.runs):
+        per = {}   # label -> dict(times, insns, bad)
+        for label, exe, inc in builds:
+            build_plugins(inc)
             dt, out, err = run_ladybug(exe, w, image, w["max_insns"])
-            if re.search(w["marker"], out):
-                times.append(dt)
+            if not re.search(w["marker"], out):
+                why = (err.strip().splitlines() or ["no output"])[-1]
+                results[label][w["name"]] = dict(error=why)
+                print(f"{w['name']:<10} {label}: not runnable here: {why[:90]}")
+                continue
+            if w["max_insns"]:
+                if "stop: max-insns" not in err:
+                    print(f"{w['name']:<10} {label}: stopped before max-insns: {err.strip().splitlines()[-1]}")
+                insns = w["max_insns"]
+            elif isinstance(w["image"], tuple):
+                prog, iters = w["image"]
+                c1 = count_insns(exe, w, build_loop(10, prog))
+                c2 = count_insns(exe, w, build_loop(20, prog))
+                insns = c1 + (c2 - c1) * (iters - 10) // 10
             else:
-                bad += 1
-        if not times:
-            print(f"{w['name']:<10} every run failed its output check")
-            continue
-        med = statistics.median(times)
+                insns = count_insns(exe, w, image)
+            per[label] = dict(times=[], insns=insns, bad=0)
+        # interleaved timed runs, each on a fresh copy of the binary
+        for _ in range(a.runs):
+            for label, exe, inc in builds:
+                if label not in per:
+                    continue
+                build_plugins(inc)   # each commit's ABI header
+                cp = fresh_copy(exe, copies)
+                try:
+                    dt, out, err = run_ladybug(cp, w, image, w["max_insns"])
+                finally:
+                    os.unlink(cp)
+                if re.search(w["marker"], out):
+                    per[label]["times"].append(dt)
+                else:
+                    per[label]["bad"] += 1
         q = None
         if a.qemu and w["qemu"]:
             qt = [t for t in (time_qemu(w, image) for _ in range(a.runs)) if t is not None]
             q = statistics.median(qt) if qt else None
-        r = dict(insns=insns, median_s=med, min_s=min(times), mips=insns / med / 1e6,
-                 runs=len(times), failed_runs=bad, qemu_s=q)
-        results[w["name"]] = r
-        vs = ""
-        if w["name"] in base and "mips" in base[w["name"]]:
-            vs = f"{r['mips'] / base[w['name']]['mips']:.2f}x"
-        note = f"{bad} runs failed the output check" if bad else ""
-        print(f"{w['name']:<10} {insns:>12} {med:>9.3f} {min(times):>8.3f} {r['mips']:>8.1f} "
-              f"{(f'{q:.3f}' if q else '-'):>8} {vs:>8}  {note}")
+        first = None
+        for label, exe, inc in builds:
+            if label not in per or not per[label]["times"]:
+                if label in per:
+                    print(f"{w['name']:<10} {label}: every run failed its output check")
+                continue
+            t = per[label]["times"]
+            med = statistics.median(t)
+            r = dict(insns=per[label]["insns"], median_s=med, min_s=min(t), mips=per[label]["insns"] / med / 1e6,
+                     runs=len(t), failed_runs=per[label]["bad"], qemu_s=q)
+            results[label][w["name"]] = r
+            ref = None
+            if base is not None and w["name"] in base and "mips" in base[w["name"]]:
+                ref = base[w["name"]]["mips"]
+            elif first is not None:
+                ref = first
+            if first is None:
+                first = r["mips"]
+            vs = f"{r['mips'] / ref:.2f}x" if ref else ""
+            note = f"{per[label]['bad']} runs failed the output check" if per[label]["bad"] else ""
+            print(f"{w['name']:<10} {label:<12} {r['insns']:>12} {med:>9.3f} {min(t):>8.3f} {r['mips']:>8.1f} "
+                  f"{(f'{q:.3f}' if q else '-'):>8} {vs:>8}  {note}")
+    shutil.rmtree(copies, ignore_errors=True)
     if a.json:
         with open(a.json, "w") as f:
-            json.dump(dict(ladybug=label, runs=a.runs, when=time.strftime("%Y-%m-%d %H:%M:%S"),
-                           results=results), f, indent=1)
+            json.dump(dict(builds=[l for l, _, _ in builds], runs=a.runs, flags=a.flags,
+                           when=time.strftime("%Y-%m-%d %H:%M:%S"),
+                           results=results[builds[0][0]] if len(builds) == 1 else results), f, indent=1)
     return 0
 
 

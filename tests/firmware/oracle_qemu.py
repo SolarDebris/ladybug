@@ -176,6 +176,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-qemu-")
+    if not a.workdir:   # a scratch dir of ours: the QEMU log there can be GBs, remove it on exit
+        import atexit, shutil
+        atexit.register(shutil.rmtree, wd, True)
     os.makedirs(wd, exist_ok=True)
     uart, log, reason = run(a.machine, a.image, timeout=a.timeout, done_regex=a.done_regex,
                             trace=bool(a.trace_file), workdir=wd, cpu=a.cpu, fpu=a.fpu)

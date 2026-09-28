@@ -199,6 +199,9 @@ def main(argv=None):
         unicorn_trace(a.image, uart, a.max_insns, a.trace_file, a.boot, a.machine_id, a.dtb, a.machine)
         return 0
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-a32-")
+    if not a.workdir:   # a scratch dir of ours: the QEMU log there can be GBs, remove it on exit
+        import atexit, shutil
+        atexit.register(shutil.rmtree, wd, True)
     os.makedirs(wd, exist_ok=True)
     text, log, reason = run_qemu(a.machine, a.image, a.timeout, a.done_regex,
                                  bool(a.trace_file), wd)

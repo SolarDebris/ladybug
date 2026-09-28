@@ -9,6 +9,7 @@ compares a later build against that record:
   tracecheck.py --ladybug L --record base.json     at the baseline commit
   tracecheck.py --ladybug L --compare base.json    at each later commit
   tracecheck.py --ladybug L --determinism          fuzz replays, N times each
+  tracecheck.py ... --flags "--opt-after 1"        extra `emu` options for every run
 
 On a mismatch it names the run and, when --ref-ladybug is given (the
 baseline binary), diffs the two traces and prints the first diverging
@@ -88,8 +89,11 @@ def runs():
     return r
 
 
+FLAGS: list[str] = []
+
+
 def run_one(lb, w, keep=None):
-    cmd = [lb, "emu", "--machine", w["machine"], "--trace"] + w.get("extra", [])
+    cmd = [lb, "emu", "--machine", w["machine"], "--trace"] + FLAGS + w.get("extra", [])
     if w["max_insns"]:
         cmd += ["--max-insns", str(w["max_insns"])]
     cmd.append(w["image"])
@@ -138,7 +142,10 @@ def main(argv=None) -> int:
     ap.add_argument("--ref-ladybug", help="baseline binary, to locate the first diverging instruction")
     ap.add_argument("--repeat", type=int, default=5, help="--determinism: runs per replay")
     ap.add_argument("--only", help="substring filter on run names")
+    ap.add_argument("--flags", default="", help="extra `emu` options for every run")
     a = ap.parse_args(argv)
+    global FLAGS
+    FLAGS = a.flags.split()
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
     ws = [w for w in runs() if (not a.only or a.only in w["name"]) and os.path.exists(w["image"])]
