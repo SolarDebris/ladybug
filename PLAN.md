@@ -837,6 +837,87 @@ op (v128 too), and thumb_fuzz_diff clean on every profile:
   between. Timings on this machine move 10-15% with where the binary's
   pages land; compare copies side by side.
 
+### M12.IR2 — IR 3 (before the rest of M12.4)
+
+The user's decision, after IR 2: three more things the emulator needs
+before the A profile is worth finishing, each independent of the ARM
+work and each cheaper now than after it.
+
+*Why.*
+
+- **Cross-block optimisation and a fast memory path.** IR 2 optimises
+  one block at a time. A block cannot know which flags its successor
+  reads, so every exit writes every flag it computed ("all globals live"
+  at the exit), and a loop body of three blocks recomputes what the
+  optimiser could drop if it saw the loop as one unit. And every guest
+  access still goes through the address space's region walk: on the loop
+  workload, memory is now the largest remaining cost. Exit liveness (1a)
+  is cheap and measurable on its own; traces (1b) are the general answer
+  if 1a leaves a gap; a soft-TLB (1c) makes a RAM access a pointer
+  dereference where nothing needs to watch it -- and everything that
+  needs to watch it (hooks, taint, injection, watchpoints, MMIO stats,
+  the fuzz policy, bit-band, dirty tracking for snapshots, code pages)
+  has a switch that turns it off, so the observable behaviour is the
+  same either way, which optcheck can test.
+- **A binary trace and reverse execution.** The text trace is what every
+  check in this project rests on, but it is a rendering: no tool can
+  read it back without parsing, and it does not carry memory accesses
+  or device traffic. A versioned record stream carries everything the
+  guest did; the text trace becomes one renderer over it (byte for
+  byte, so tracecheck keeps its meaning), Tenet another. With every run
+  deterministic (plugins included), reverse execution is keyframe
+  snapshots plus re-execution from the nearest one; the store log finds
+  where a watched address last changed. `-d op_opt` annotated with guest
+  pcs is what makes an optimised block readable next to its trace.
+- **A C API and Python bindings.** The library is only reachable from
+  Zig and the CLI. A stable C API over the session, driven by the state
+  schema so it is not per-architecture, and a ctypes package over it,
+  are how scripts, notebooks and other tools use the emulator -- and how
+  the tester's harness stops shelling out.
+
+*Plan*, one green commit per logical step, each gated on tracecheck
+(71 identical), optcheck, --determinism and the unicorn fuzz, with
+bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
+
+- **Part 1.** 1a exit liveness: for a `goto_tb` to a successor already
+  translated, the successor's live-in globals at the exit instead of all;
+  re-optimise or fall back to all-live when the successor changes. 1b
+  traces from hot chains, if 1a leaves a gap: the lifted IR of a loop
+  body or a straight line of direct exits, concatenated with internal
+  exits as side exits, optimised as one unit; side exits and stops
+  restore exact state through insn_start; never used when tracing, taint
+  or a breakpoint in range needs the exact form; invalidated as chains
+  are; `--no-trace-opt`. 1c a soft-TLB (page, kind) -> host pointer for
+  RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
+  going to the address space; off whenever anything needs to see the
+  access; dirty pages exact; invalidated on region changes, MMU
+  maintenance, mode and security changes, restore; `--no-fast-mem`.
+- **Part 2.** 2a `emu --trace-out FILE`: a versioned little-endian record
+  stream (retired instruction with pc and extra, register deltas, every
+  memory access with old value on stores, MMIO device accesses,
+  exception entry and return, reset, the stop); `ladybug trace render
+  FILE --format text` reproduces today's text byte for byte, `--format
+  tenet` if cheap; docs/trace-format.md. 2b the debugger's `rs`, `rc`,
+  `goto N`: keyframe dirty-page snapshots every K instructions plus
+  deterministic re-execution from the nearest, the store log for where a
+  watched address last changed; works with Lua plugins and the
+  optimised/compact paths (the last block in the exact form, as budgets
+  do). 2c a guest-pc map through the optimiser, so `-d op_opt` annotates
+  each op with its guest instruction.
+- **Part 5.** 5a include/ladybug.h, a stable versioned C API over
+  root.zig and session.zig: a machine from a file or an in-memory
+  description, image load, memory map, memory and registers by name
+  (from the Layout/state schema), run until stop / N instructions / to a
+  pc, hooks (block, instruction, memory read/write, MMIO, exception)
+  with callbacks on the calling thread and documented re-entrancy,
+  snapshot and restore, trace control, plugin loading, errors as codes
+  plus a message; libladybug.so and a static library from zig build. 5b
+  python/ladybug over it with ctypes: Machine, register attributes,
+  hooks as decorators, memory as bytes, exceptions; pytest against
+  examples/; docs/python.md.
+
+Then M12.4 resumes: the A32 part (a) report, VIC/SP804, ARMv7-A.
+
 ### M13 — MIPS and RISC-V
 
 MIPS32 (big- and little-endian), then RISC-V32. Only after every ARM profile
