@@ -929,7 +929,18 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   *off by default* (`emu --defer` turns it on; tools/optcheck.py tests it
   on), and the machinery stays: it is what a trace's side exits need. The
   lesson: in the compact form a flag op costs 2-3 ns; what remains is the
-  memory path (1c) and dispatch, not the flags. 1c a soft-TLB (page, kind) -> host pointer for
+  memory path (1c) and dispatch, not the flags. *1c status: done*
+  (`interp.Tlb`, filled by `AddressSpace.tlbFill`): a 256-entry
+  direct-mapped table of guest pages that are RAM or ROM from end to end,
+  with no memory hook and no MMU, which the compact form's loads and
+  stores read and write directly; a miss goes through the address space
+  and installs the page. A store goes the slow way the first time through
+  an entry (dirty and code tracking stay exact), then direct. Flushed on
+  a hook, a region mapped, a page that comes to hold code, a block-cache
+  flush, a snapshot and a restore; pages holding code are read-only.
+  Measured (min of 4, ASLR off) against 1098a2e: loop 1.30 s -> 0.61 s,
+  MicroPython (C) 3.98 -> 3.15 s, CNC 1.33 -> 1.03 s. `--no-fast-mem`
+  turns it off. 1c a soft-TLB (page, kind) -> host pointer for
   RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
   going to the address space; off whenever anything needs to see the
   access; dirty pages exact; invalidated on region changes, MMU

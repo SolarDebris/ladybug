@@ -237,6 +237,9 @@ pub const EmuOptions = struct {
     /// `--no-compact`: run optimised blocks in the interpreter, not the
     /// compact form.
     no_compact: bool = false,
+    /// `--no-fast-mem`: every guest access through the address space (no
+    /// direct RAM/ROM page access from the compact form).
+    no_fast_mem: bool = false,
     /// `--opt-after N`: optimise a block on its Nth run (1-255; default 8).
     opt_after: ?u8 = null,
     /// `--defer-after N`: optimise it again with deferred writes on its Nth
@@ -326,6 +329,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_chain = true;
         } else if (std.mem.eql(u8, a, "--no-compact")) {
             opts.no_compact = true;
+        } else if (std.mem.eql(u8, a, "--no-fast-mem")) {
+            opts.no_fast_mem = true;
         } else if (std.mem.eql(u8, a, "--no-exit-live")) {
             opts.no_exit_live = true;
         } else if (std.mem.eql(u8, a, "--defer")) {

@@ -364,6 +364,25 @@ inline fn misaligned(mem: op.MemOp, env: *const interp.Env, addr: u64, size: u8)
 
 /// A guest load of a scalar, little- or big-endian (the address space
 /// swaps): as `interp.exec`'s, without taint (never attached here).
+/// The fast memory path: the host bytes of `addr` for an access of `size`
+/// that stays in one page the TLB holds with the right permission, or
+/// null. `mem` decides alignment as the slow path would.
+inline fn tlbBytes(env: *interp.Env, mem: op.MemOp, addr: u64, size: u8, comptime write: bool) ?[*]u8 {
+    const t = env.tlb orelse return null;
+    if (mem.unpriv) return null;
+    const e = t.slot(addr);
+    const off = addr & (interp.Tlb.page_size - 1);
+    if (e.tag != addr >> interp.Tlb.page_shift or (if (write) !e.write else !e.read)) return null;
+    if (off + size > interp.Tlb.page_size or misaligned(mem, env, addr, size)) return null;
+    if (write and e.first_write) return null;
+    return e.host + off;
+}
+
+/// A miss on a page the TLB might hold: ask for it (cold).
+fn tlbMiss(env: *interp.Env, addr: u64) void {
+    if (env.tlb) |t| t.miss(addr);
+}
+
 fn GuestLd(comptime T: type, comptime AT: type) type {
     return struct {
         fn h(ip: [*]const Op, r: *Run) void {
@@ -371,6 +390,16 @@ fn GuestLd(comptime T: type, comptime AT: type) type {
             const env = r.env;
             const addr: u64 = rd(AT, x.a);
             const size = x.mem.size.bytes();
+            if (tlbBytes(env, x.mem, addr, size, false)) |p| {
+                const v: u64 = switch (x.mem.size) {
+                    .b => p[0],
+                    .w => std.mem.readInt(u16, p[0..2], x.mem.endian),
+                    .l => std.mem.readInt(u32, p[0..4], x.mem.endian),
+                    else => std.mem.readInt(u64, p[0..8], x.mem.endian),
+                };
+                wr(T, x.d, @truncate(if (x.mem.signed) signExtend(v, size) else v));
+                return next(ip, r);
+            }
             const raw = access: {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
                 break :access env.memory.load(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem });
@@ -382,6 +411,7 @@ fn GuestLd(comptime T: type, comptime AT: type) type {
             };
             const v = if (x.mem.signed) signExtend(raw, size) else raw;
             wr(T, x.d, @truncate(v));
+            tlbMiss(env, addr);
             return next(ip, r);
         }
     };
@@ -394,6 +424,16 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
             const env = r.env;
             const addr: u64 = rd(AT, x.a);
             const size = x.mem.size.bytes();
+            if (tlbBytes(env, x.mem, addr, size, true)) |p| {
+                const v = rd(T, x.b);
+                switch (x.mem.size) {
+                    .b => p[0] = @truncate(v),
+                    .w => std.mem.writeInt(u16, p[0..2], @truncate(v), x.mem.endian),
+                    .l => std.mem.writeInt(u32, p[0..4], @truncate(v), x.mem.endian),
+                    else => std.mem.writeInt(u64, p[0..8], v, x.mem.endian),
+                }
+                return next(ip, r);
+            }
             (access: {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
                 break :access env.memory.store(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem }, rd(T, x.b));
@@ -403,6 +443,14 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
                 r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .write, .err = e } };
                 return;
             };
+            // The slow path marked the page dirty (and noticed code): the
+            // entry -- the one there, or the one this miss installs -- takes
+            // the next stores.
+            if (env.tlb) |t| {
+                const e = t.slot(addr);
+                if (e.tag != addr >> interp.Tlb.page_shift) t.miss(addr);
+                if (e.tag == addr >> interp.Tlb.page_shift) e.first_write = false;
+            }
             return next(ip, r);
         }
     };
@@ -719,4 +767,61 @@ test "the compact form computes what the interpreter does" {
         try testing.expectEqualSlices(u8, &s1, &s2);
         try testing.expectEqual(e1.retired, e2.retired);
     }
+}
+
+test "the fast memory path: loads direct, the first store through the slow path, then direct" {
+    // A page of host memory the TLB maps; the "slow" memory counts what
+    // reaches it, as the address space's dirty and code tracking would.
+    const Mem = struct {
+        var page: [4096]u8 = @splat(0);
+        var slow_loads: usize = 0;
+        var slow_stores: usize = 0;
+        fn load(_: *anyopaque, addr: u64, info: interp.AccessInfo) interp.MemError!u64 {
+            slow_loads += 1;
+            const n = info.mem.size.bytes();
+            var v: u64 = 0;
+            for (0..n) |i| v |= @as(u64, page[@intCast((addr & 0xfff) + i)]) << @intCast(8 * i);
+            return v;
+        }
+        fn store(_: *anyopaque, addr: u64, info: interp.AccessInfo, v: u64) interp.MemError!void {
+            slow_stores += 1;
+            for (0..info.mem.size.bytes()) |i| page[@intCast((addr & 0xfff) + i)] = @truncate(v >> @intCast(8 * i));
+        }
+        fn fill(_: *anyopaque, addr: u64) ?interp.Tlb.Entry {
+            if (addr >> 12 != 0x2000_1) return null;
+            return .{ .tag = addr >> 12, .host = &page, .read = true, .write = true };
+        }
+    };
+    var dummy: u8 = 0;
+    var tlb = interp.Tlb{ .fill = Mem.fill, .ctx = &dummy };
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r0 = try b.addGlobal("r0", .i32, 0);
+    const r1 = try b.addGlobal("r1", .i32, 4);
+    const at = try b.constant(.i32, 0x2000_1010);
+    try b.insnStart(0x100, 0);
+    try b.guestStore(.i32, at, try b.constant(.i32, 0x1122_3344), .{ .size = .l }); // slow (a miss): fills the entry
+    try b.guestStore(.i32, at, try b.constant(.i32, 0x5566_7788), .{ .size = .l }); // direct
+    try b.guestLoad(.i32, r0, at, .{ .size = .l });
+    try b.guestLoad(.i32, r1, try b.constant(.i32, 0x2000_1012), .{ .size = .w, .signed = true });
+    try b.exitTb(0);
+    try b.verify();
+    var state: [8]u8 = @splat(0);
+    var env = interp.Env{ .state = &state, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store }, .tlb = &tlb };
+    var code = try compile(testing.allocator, &b, &state);
+    defer code.deinit(testing.allocator);
+    _ = try run(&code, &b, &env);
+    try testing.expectEqual(0x5566_7788, std.mem.readInt(u32, state[0..4], .little));
+    try testing.expectEqual(0x5566, std.mem.readInt(u32, state[4..8], .little));
+    // The first store went the slow way and installed the entry; the second
+    // store was direct (the slow path had marked the page); both loads were
+    // direct.
+    try testing.expectEqual(1, Mem.slow_stores);
+    try testing.expectEqual(0, Mem.slow_loads);
+    try testing.expect(!tlb.slot(0x2000_1010).first_write);
+    // A flush: the next store goes the slow way again.
+    tlb.flush();
+    _ = try run(&code, &b, &env);
+    try testing.expectEqual(2, Mem.slow_stores);
+    try testing.expectEqual(0, Mem.slow_loads);
 }

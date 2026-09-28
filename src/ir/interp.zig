@@ -119,10 +119,59 @@ pub const Env = struct {
     /// architecture owns it (and clears it on its own events). Null: every
     /// conditional store fails.
     monitor: ?*Monitor = null,
+    /// The fast memory path, if any (`Tlb`): used by the compact form only.
+    tlb: ?*Tlb = null,
     /// Optional taint tracker for crash triage. Null on the fuzzing hot path
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.
     taint: ?*taint_mod.Tracker = null,
+};
+
+/// The fast memory path (M12.IR2 1c): guest pages that are plain host
+/// memory, which the compact form's loads and stores touch directly. The
+/// address space fills it (`fill`: only a page that is RAM or ROM all the
+/// way, with no memory hook, MMU or anything else that needs to see the
+/// access) and flushes it whenever what a page is could have changed (a
+/// hook added, a region mapped, a page now holding code, a snapshot or a
+/// restore). A store through an entry goes the slow way the first time,
+/// which marks the page dirty and notices code; the entry then takes the
+/// rest, until the next flush.
+pub const Tlb = struct {
+    pub const bits = 8;
+    pub const size = 1 << bits;
+    pub const page_shift = 12;
+    pub const page_size: u64 = 1 << page_shift;
+    pub const no_tag = std.math.maxInt(u64);
+
+    pub const Entry = struct {
+        /// The page number, or `no_tag`.
+        tag: u64 = no_tag,
+        host: [*]u8 = undefined,
+        read: bool = false,
+        write: bool = false,
+        /// The next store goes the slow way (dirty and code tracking).
+        first_write: bool = true,
+    };
+
+    entries: [size]Entry = @splat(.{}),
+    /// Fills an entry for the page holding `addr`, or returns null: the
+    /// slow path only, this time and next.
+    fill: *const fn (ctx: *anyopaque, addr: u64) ?Entry,
+    ctx: *anyopaque,
+
+    pub fn flush(self: *Tlb) void {
+        self.entries = @splat(.{});
+    }
+
+    pub fn slot(self: *Tlb, addr: u64) *Entry {
+        return &self.entries[@as(usize, @truncate(addr >> page_shift)) & (size - 1)];
+    }
+
+    /// After a miss: try to install the page, so the next access hits.
+    pub fn miss(self: *Tlb, addr: u64) void {
+        const e = self.fill(self.ctx, addr) orelse return;
+        self.slot(addr).* = e;
+    }
 };
 
 /// The local exclusive monitor: the address an exclusive load tagged, while

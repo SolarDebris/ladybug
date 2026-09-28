@@ -353,6 +353,8 @@ pub fn Engine(comptime Arch: type) type {
         last_exit: union(enum) { none, direct: struct { tb: *Tb, slot: u1 }, computed } = .none,
         /// Chaining on (off: every block through the hash table).
         chain: bool = true,
+        /// The fast memory path (`interp.Tlb`) for the compact form.
+        fast_mem: bool = true,
         /// Optimise direct exits against their successors' live-in sets
         /// (M12.IR2 1a). Off: every exit writes every global.
         exit_live: bool = true,
@@ -899,6 +901,7 @@ pub fn Engine(comptime Arch: type) type {
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
             if (comptime @hasDecl(Arch, "monitorPtr")) self.env.monitor = self.arch.monitorPtr();
+            self.env.tlb = if (self.fast_mem) self.space.tlbPtr() else null;
             self.env.budget = max_insns;
             self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.trace_out) |w| {

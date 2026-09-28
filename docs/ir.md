@@ -225,9 +225,17 @@ array of records naming a handler and its operands as direct pointers
 globals), threaded by tail calls. Ops without a handler of their own run
 the interpreter's `exec` on the same frame.
 
+The compact form's loads and stores go through a small TLB (`interp.Tlb`)
+of guest pages that are plain RAM or ROM, filled and flushed by the
+address space: a page is mapped only while nothing needs to see the
+accesses to it (no memory hook, no MMU), a store goes the slow way the
+first time through an entry so the page's dirty and code bits are exact,
+and any change in what a page is -- a region mapped, a page that comes to
+hold code, a snapshot or restore -- flushes the table.
+
 `ladybug emu -d op,op_opt` prints each block as lifted and as optimised;
-`--no-opt`, `--no-chain`, `--no-compact` and `--opt-promote` switch the
-parts off (or, for promotion, on) for comparison, and `--state-hash`
+`--no-opt`, `--no-chain`, `--no-compact`, `--no-fast-mem` and
+`--opt-promote` / `--defer` switch the parts off (or on) for comparison, and `--state-hash`
 prints a hash of the CPU state and the retired count at the stop, which
 `tools/optcheck.py` compares across them.
 

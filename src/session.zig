@@ -361,9 +361,10 @@ pub const Session = struct {
     }
 
     /// The block optimiser on or off, and the IR dumps (`-d op,op_opt`).
-    pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, compact: bool, exit_live: bool, deferral: bool, after: ?u8, defer_after: ?u8, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
+    pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, compact: bool, fast_mem: bool, exit_live: bool, deferral: bool, after: ?u8, defer_after: ?u8, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
         switch (self.core) {
             inline else => |*c| {
+                c.engine.fast_mem = fast_mem;
                 if (after) |n| c.engine.hot = n;
                 if (defer_after) |n| c.engine.defer_after = n;
                 if (c.engine.defer_after < c.engine.hot) c.engine.defer_after = c.engine.hot;

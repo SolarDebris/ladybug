@@ -287,9 +287,44 @@ pub const AddressSpace = struct {
     /// Index of the region the last access hit. Firmware is overwhelmingly
     /// sequential within one region, so this is right most of the time.
     last: usize = 0,
+    /// The fast memory path (`interp.Tlb`): the compact form reads and
+    /// writes RAM and ROM pages through it directly. Filled by `tlbFill`,
+    /// flushed here wherever a page's standing can change.
+    tlb: interp.Tlb = .{ .fill = tlbFill, .ctx = undefined },
 
     pub fn init(gpa: Allocator) AddressSpace {
         return .{ .gpa = gpa };
+    }
+
+    /// The TLB, bound to this space (the space must not move afterwards).
+    pub fn tlbPtr(self: *AddressSpace) *interp.Tlb {
+        self.tlb.ctx = self;
+        return &self.tlb;
+    }
+
+    /// Fill the fast path's entry for the page holding `addr`: only a page
+    /// that is RAM or ROM from end to end (through an alias), with no memory
+    /// hook and no MMU (a hook must see every access; a translation may
+    /// change under the entry). Writable if RAM and not holding code -- a
+    /// store to code goes the slow way, which flushes the block cache.
+    fn tlbFill(ctx: *anyopaque, addr: u64) ?interp.Tlb.Entry {
+        const self: *AddressSpace = @ptrCast(@alignCast(ctx));
+        if (self.hooks.items.len != 0 or self.mmu != null) return null;
+        const page_base = addr & ~(interp.Tlb.page_size - 1);
+        const lo = self.resolve(page_base) orelse return null;
+        const hi = self.resolve(page_base + interp.Tlb.page_size - 1) orelse return null;
+        const r = lo[0];
+        if (hi[0] != r or hi[1] - lo[1] != interp.Tlb.page_size - 1) return null;
+        const b = r.bytes() orelse return null;
+        const off = lo[1] - r.base;
+        r.materialize(off, interp.Tlb.page_size);
+        const page = r.pageOf(lo[1]);
+        return .{
+            .tag = addr >> interp.Tlb.page_shift,
+            .host = b[@intCast(off)..].ptr,
+            .read = true,
+            .write = r.kind == .ram and !r.code.isSet(page),
+        };
     }
 
     pub fn deinit(self: *AddressSpace) void {
@@ -342,6 +377,7 @@ pub const AddressSpace = struct {
         const lazy = mapped_b != null and fill != 0;
         var filled = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, if (lazy) pages else 0);
         errdefer filled.deinit(self.gpa);
+        self.tlb.flush();
         try self.regions.append(self.gpa, .{
             .name = name,
             .base = base,
@@ -406,10 +442,12 @@ pub const AddressSpace = struct {
 
     pub fn addMmio(self: *AddressSpace, name: []const u8, base: u64, size: u64, dev: Device) MapError!void {
         try self.checkRange(base, size);
+        self.tlb.flush();
         try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .mmio = dev } });
     }
 
     pub fn addAlias(self: *AddressSpace, name: []const u8, base: u64, size: u64, target: u64) MapError!void {
+        self.tlb.flush();
         try self.checkRange(base, size);
         // The whole aliased range must be addressable, or resolving an
         // address near its top would overflow.
@@ -420,11 +458,13 @@ pub const AddressSpace = struct {
     /// A bit-band alias: `size` bytes at `base` (32 MiB for the 1 MiB
     /// standard windows) map bit-by-bit onto the byte region at `target`.
     pub fn addBitband(self: *AddressSpace, name: []const u8, base: u64, size: u64, target: u64) MapError!void {
+        self.tlb.flush();
         try self.checkRange(base, size);
         try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .bitband = target } });
     }
 
     pub fn addHook(self: *AddressSpace, hook: Hook) Allocator.Error!void {
+        self.tlb.flush(); // a hook must see every access from now on
         try self.hooks.append(self.gpa, hook);
     }
 
@@ -645,7 +685,12 @@ pub const AddressSpace = struct {
             if (r.kind == .ram or r.kind == .rom) {
                 const last = @min(found[1] + size - 1, r.end() - 1);
                 var p = r.pageOf(found[1]);
-                while (p <= r.pageOf(last)) : (p += 1) r.code.set(p);
+                while (p <= r.pageOf(last)) : (p += 1) {
+                    // A page that now holds code: its fast-path entry, if
+                    // any, was writable.
+                    if (!r.code.isSet(p)) self.tlb.flush();
+                    r.code.set(p);
+                }
             }
         }
         return v;
@@ -699,6 +744,7 @@ pub const AddressSpace = struct {
     pub fn clearCodePages(self: *AddressSpace) void {
         for (self.regions.items) |*r| r.code.unsetAll();
         self.code_written = false;
+        self.tlb.flush(); // entries of former code pages may be writable again
     }
 
     // -- host-side access -------------------------------------------------------
@@ -768,6 +814,7 @@ pub const AddressSpace = struct {
             filled = i + 1;
         }
         for (self.regions.items) |*r| r.dirty.unsetAll();
+        self.tlb.flush(); // the next store through an entry must mark its page dirty
         return .{ .gpa = gpa, .images = images, .region_count = self.regions.items.len };
     }
 
@@ -801,6 +848,7 @@ pub const AddressSpace = struct {
             }
             r.dirty.unsetAll();
         }
+        self.tlb.flush(); // as after `snapshot`
         return copied;
     }
 
@@ -936,6 +984,53 @@ test "a large region's fill appears page by page, on every path" {
     defer snap.deinit();
     try testing.expectEqual(0xff, snap.images[0][3 << 20]);
     try testing.expectEqual(r.filled.bit_length, r.filled.count());
+}
+
+test "the fast memory path maps whole RAM and ROM pages, and nothing that must be watched" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x4000);
+    try s.addRom("flash", 0x0800_0000, 0x4000);
+    try s.addAlias("boot", 0, 0x4000, 0x0800_0000);
+    try s.addRam("tiny", 0x3000_0000, 0x800); // smaller than a page
+    const tlb = s.tlbPtr();
+    // RAM: readable and writable, the host pointer at the page.
+    const ram = tlb.fill(tlb.ctx, 0x2000_1234).?;
+    try testing.expect(ram.read and ram.write and ram.first_write);
+    try testing.expectEqual(0x2000_1234 >> interp.Tlb.page_shift, ram.tag);
+    try s.store(0x2000_1000, 4, .little, 0x1122_3344);
+    try testing.expectEqual(0x44, ram.host[0]);
+    // ROM: read-only; through the alias, the same bytes.
+    const rom = tlb.fill(tlb.ctx, 0x0800_2000).?;
+    try testing.expect(rom.read and !rom.write);
+    const via = tlb.fill(tlb.ctx, 0x2000).?;
+    try testing.expect(via.host == rom.host and via.tag == 2);
+    // A region smaller than a page: never.
+    try testing.expect(tlb.fill(tlb.ctx, 0x3000_0100) == null);
+    // A page that holds code is not writable, and marking it flushes.
+    tlb.miss(0x2000_2000);
+    try testing.expect(tlb.slot(0x2000_2000).tag != interp.Tlb.no_tag);
+    _ = try s.fetch(0x2000_2010, 2, .little);
+    try testing.expect(tlb.slot(0x2000_2000).tag == interp.Tlb.no_tag);
+    try testing.expect(!tlb.fill(tlb.ctx, 0x2000_2000).?.write);
+    // A snapshot and a restore flush (dirty tracking starts over).
+    tlb.miss(0x2000_0000);
+    var snap = try s.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(tlb.slot(0x2000_0000).tag == interp.Tlb.no_tag);
+    tlb.miss(0x2000_0000);
+    _ = try s.restore(&snap);
+    try testing.expect(tlb.slot(0x2000_0000).tag == interp.Tlb.no_tag);
+    // A hook must see every access: nothing is mapped while one exists.
+    const H = struct {
+        fn f(_: ?*anyopaque, _: Access) ?u64 {
+            return null;
+        }
+    };
+    tlb.miss(0x2000_0000);
+    try s.addHook(.{ .func = H.f });
+    try testing.expect(tlb.slot(0x2000_0000).tag == interp.Tlb.no_tag);
+    try testing.expect(tlb.fill(tlb.ctx, 0x2000_0000) == null);
 }
 
 test "rom rejects guest writes but takes an image" {
