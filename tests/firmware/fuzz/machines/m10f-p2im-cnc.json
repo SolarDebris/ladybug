@@ -1,6 +1,6 @@
 {
   "name": "m10f-p2im-cnc",
-  "description": "M10f acceptance target p2im-cnc: memory map from 02-comparison-with-state-of-the-art/P2IM/CNC/config.yml (grown to cover the ELF), every peripheral fed from the fuzz input. No interrupt trigger and no MMIO models yet -- that is M10f.",
+  "description": "M10f acceptance target p2im-cnc: memory map from 02-comparison-with-state-of-the-art/P2IM/CNC/config.yml (grown to cover the ELF), every peripheral fed from the fuzz input. Round-robin interrupt trigger every 1000 insns (Fuzzware default); MMIO sites auto-modelled via --mmio-models.",
   "arch": "armv7m",
   "cpu": "cortex-m4",
   "memory": [
@@ -21,5 +21,9 @@
   "vector_table": "0x08000000",
   "peripherals": [],
   "nvic_irqs": 96,
-  "unmapped": "fuzz"
+  "unmapped": "fuzz",
+  "interrupts": {
+    "mode": "round-robin",
+    "every": 1000
+  }
 }

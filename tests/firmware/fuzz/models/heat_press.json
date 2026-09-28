@@ -1,0 +1,36 @@
+{
+  "sites": [
+    {
+      "pc": "0x8173c",
+      "addr": "0x400e1a54",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x80eb2",
+      "addr": "0x400e0a00",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x80eb4",
+      "addr": "0x400e0c00",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x80eba",
+      "addr": "0x400e0620",
+      "model": "constant",
+      "value": "0xffffffff"
+    },
+    {
+      "pc": "0x80ec8",
+      "addr": "0x400e0620",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x80eca",
+      "addr": "0x400e0668",
+      "model": "constant",
+      "value": "0xffffffff"
+    }
+  ]
+}

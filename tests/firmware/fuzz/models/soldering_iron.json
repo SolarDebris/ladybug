@@ -1,0 +1,64 @@
+{
+  "sites": [
+    {
+      "pc": "0x8004d24",
+      "addr": "0x40021000",
+      "model": "constant",
+      "value": "0xffffffff"
+    },
+    {
+      "pc": "0x8004d2a",
+      "addr": "0x40021000",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x8004d30",
+      "addr": "0x40021004",
+      "model": "constant",
+      "value": "0xffffffff"
+    },
+    {
+      "pc": "0x8004d36",
+      "addr": "0x40021004",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x8004d3c",
+      "addr": "0x40021000",
+      "model": "constant",
+      "value": "0xffffffff"
+    },
+    {
+      "pc": "0x8004d46",
+      "addr": "0x40021000",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x8004d4c",
+      "addr": "0x40021000",
+      "model": "constant",
+      "value": "0xffffffff"
+    },
+    {
+      "pc": "0x8004d52",
+      "addr": "0x40021000",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x8004d58",
+      "addr": "0x40021004",
+      "model": "constant",
+      "value": "0xffffffff"
+    },
+    {
+      "pc": "0x8004d5e",
+      "addr": "0x40021004",
+      "model": "passthrough"
+    },
+    {
+      "pc": "0x8004d66",
+      "addr": "0x40021008",
+      "model": "passthrough"
+    }
+  ]
+}
