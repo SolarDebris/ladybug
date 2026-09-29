@@ -445,10 +445,26 @@ fn cmdEmu(
         f.close(io);
     };
 
+    // A snapshot to continue from: read first, since it names the image.
+    var restored: ?ladybug.session.Session.Snapshot = null;
+    defer if (restored) |*r| r.deinit();
+    if (opts.restore.len > 0) {
+        const bytes = Io.Dir.cwd().readFileAlloc(io, opts.restore, gpa, .unlimited) catch |e| {
+            try err.print("ladybug: cannot read snapshot '{s}': {t}\n", .{ opts.restore, e });
+            return EXIT_SETUP;
+        };
+        defer gpa.free(bytes);
+        restored = ladybug.emu.snapfile.Snapshot.read(gpa, bytes) catch |e| {
+            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ opts.restore, e });
+            return EXIT_SETUP;
+        };
+    }
+    const image_path = if (opts.image.len > 0) opts.image else if (restored) |r| r.prov.image_path else opts.image;
+
     var sdiag = ladybug.session.Diagnostic{};
     const s = ladybug.session.Session.create(gpa, io, .{
         .machine_path = opts.machine,
-        .image_path = opts.image,
+        .image_path = image_path,
         .plugins = opts.plugins(),
         .console = out,
         .log_out = err,
@@ -493,15 +509,28 @@ fn cmdEmu(
     if (trace_file != null) try s.setTraceRecorder(&rec, err);
     s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_fast_mem, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
 
-    // Boot, reach the start point if any (without the input), then feed it.
-    if (s.boot()) |stop| {
+    if (restored) |*snap| {
+        // Build the machine as a boot does, then put the snapshot's state
+        // over it: memory, core, devices, clock and input positions.
+        _ = s.boot();
+        if (input.len > 0) s.sys.space.input.reset(input);
+        s.apply(snap, opts.force) catch |e| {
+            switch (e) {
+                error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ opts.restore, s.snap_diag.message(), if (opts.force) "" else " (--force to restore anyway)" }),
+                else => try err.print("ladybug: cannot restore '{s}': {t}\n", .{ opts.restore, e }),
+            }
+            return EXIT_SETUP;
+        };
+        if (s.trace_rec) |r| r.stateChanged(s.stateBytes());
+    } else if (s.boot()) |stop| {
+        // Boot, reach the start point if any (without the input), then feed it.
         out.flush() catch {};
         try err.writeAll("stop: ");
         try stop.describe(err);
         try err.writeByte('\n');
         return exitFor(stop);
     }
-    if (opts.start) |st| {
+    if (restored == null) if (opts.start) |st| {
         s.reachStart(switch (st) {
             .pc => |p| p,
             else => null,
@@ -512,8 +541,8 @@ fn cmdEmu(
             try err.print("ladybug: could not reach the start point: {t}\n", .{e});
             return EXIT_SETUP;
         };
-    }
-    if (input.len > 0 or opts.start != null) {
+    };
+    if (restored == null and (input.len > 0 or opts.start != null)) {
         // Replaying a fuzz input: the fuzzer restores the snapshot before
         // every input, and a restore rebuilds Lua plugin state in its saved
         // layout (which fixes `pairs` order). Do the same round trip here so
@@ -525,7 +554,7 @@ fn cmdEmu(
             return EXIT_SETUP;
         };
     }
-    if (input.len > 0) s.sys.space.input.reset(input);
+    if (restored == null and input.len > 0) s.sys.space.input.reset(input);
 
     var stats: ladybug.emu.mmio_stats.MmioStats = undefined;
     if (opts.mmio_stats) {
@@ -556,7 +585,22 @@ fn cmdEmu(
         gpa.free(temp_taint);
     };
 
-    const stop = s.run(opts.max_insns) catch |e| {
+    // The budget is a limit on the instructions retired, which a restored
+    // snapshot carries.
+    var budget: ?u64 = if (opts.max_insns) |m| m -| s.retired() else null;
+    var snap_now = false;
+    if (opts.snapshot_at) |at| switch (at) {
+        .insn => |n| {
+            const left = n -| s.retired();
+            if (budget == null or left <= budget.?) {
+                budget = left;
+                snap_now = true;
+            }
+        },
+        .pc => |pc| s.setStopAt(pc),
+        .stop => {},
+    };
+    const stop = s.run(budget) catch |e| {
         out.flush() catch {};
         try err.print("ladybug: internal error while running: {t}\n", .{e});
         return EXIT_SETUP;
@@ -564,6 +608,16 @@ fn cmdEmu(
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
+    if (opts.snapshot_at) |at| {
+        const reached = switch (at) {
+            .insn => snap_now and stop == .max_insns,
+            .pc => stop == .requested,
+            .stop => true,
+        };
+        if (reached) {
+            writeSnapshot(gpa, io, s, opts.snapshot_out, err) catch return EXIT_SETUP;
+        } else try err.print("ladybug: the snapshot point was not reached; no snapshot written\n", .{});
+    }
     s.saveModels(io) catch {};
     if (opts.mmio_stats) try stats.report(err);
     try err.writeAll("stop: ");
@@ -647,6 +701,25 @@ fn printTriage(err: *Io.Writer, tracker: *ladybug.ir.taint.Tracker, stop: ladybu
             }
         },
     }
+}
+
+fn writeSnapshot(gpa: std.mem.Allocator, io: std.Io, s: *ladybug.session.Session, path: []const u8, err: *Io.Writer) !void {
+    var snap = s.capture() catch |e| {
+        switch (e) {
+            error.Unsavable => try err.print("ladybug: cannot snapshot: {s}\n", .{s.sys.failure.message() orelse "a peripheral cannot save its state"}),
+            else => try err.print("ladybug: cannot snapshot: {t}\n", .{e}),
+        }
+        return error.SnapshotFailed;
+    };
+    defer snap.deinit();
+    var bytes: Io.Writer.Allocating = .init(gpa);
+    defer bytes.deinit();
+    try snap.write(gpa, &bytes.writer);
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes.written() }) catch |e| {
+        try err.print("ladybug: cannot write '{s}': {t}\n", .{ path, e });
+        return error.SnapshotFailed;
+    };
+    try err.print("snapshot: {s} at {d} instructions ({d} pages)\n", .{ path, s.retired(), snap.pages.len });
 }
 
 fn cmdTrace(

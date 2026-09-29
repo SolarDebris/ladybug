@@ -93,6 +93,10 @@ pub const Session = struct {
     injector: ?emu.inject.Injector = null,
     /// The binary trace, while one is being recorded (`setTraceRecorder`).
     trace_rec: ?*emu.trace.Recorder = null,
+    io: ?Io = null,
+    image_path: []const u8 = "",
+    /// Why the last `apply` refused a snapshot.
+    snap_diag: Diagnostic = .{},
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
@@ -112,6 +116,8 @@ pub const Session = struct {
             .image = undefined,
         };
         errdefer for (self.owned_dirs) |d| gpa.free(d);
+        self.io = io;
+        self.image_path = opts.image_path;
 
         self.text = Io.Dir.cwd().readFileAlloc(io, opts.machine_path, gpa, .limited(1 << 20)) catch |e| {
             diag.set("cannot read machine file '{s}': {t}", .{ opts.machine_path, e });
@@ -353,6 +359,9 @@ pub const Session = struct {
                 }
             },
         }
+        // The machine is built and the image loaded: a snapshot holds what
+        // is written from here on.
+        self.markLoaded();
     }
 
     /// Trace every retired instruction to `w` (null: off).
@@ -430,6 +439,14 @@ pub const Session = struct {
         return s;
     }
 
+    /// Stop the next run when the pc reaches `pc` at a block start (null:
+    /// never).
+    pub fn setStopAt(self: *Session, pc: ?u64) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.stop_at = pc,
+        }
+    }
+
     /// The program counter.
     pub fn programCounter(self: *Session) u64 {
         return switch (self.core) {
@@ -451,6 +468,289 @@ pub const Session = struct {
         if (std.mem.eql(u8, arch, "arm-m")) return arm_m.Cpu.formatTrace;
         if (std.mem.eql(u8, arch, "arm-a")) return arm_a.Cpu.formatTrace;
         return null;
+    }
+
+    // -- snapshots (M12.SI S1) -------------------------------------------------
+
+    pub const Snapshot = emu.snapfile.Snapshot;
+
+    pub const CaptureError = error{ Unsavable, ReadFailed } || Allocator.Error;
+
+    /// What this machine is: ladybug, the core, the hashes of the machine
+    /// file, the image and each plugin (by content, so the same files at
+    /// another path are the same machine).
+    fn provenance(self: *Session, a: Allocator) CaptureError!emu.snapfile.Provenance {
+        var p = emu.snapfile.Provenance{
+            .ladybug = @import("root.zig").version,
+            .arch = self.traceArch().arch,
+            .cpu = self.desc.cpu,
+            .machine = emu.snapfile.sha256(self.text),
+            .image = self.imageHash(),
+            .image_path = try a.dupe(u8, self.image_path),
+        };
+        var list: std.ArrayList(emu.snapfile.Plugin) = .empty;
+        for (self.pluginPaths(a) catch return error.OutOfMemory) |path| {
+            const io = self.io orelse return error.ReadFailed;
+            const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return error.ReadFailed;
+            try list.append(a, .{ .name = std.fs.path.basename(path), .hash = emu.snapfile.sha256(bytes) });
+        }
+        p.plugins = list.items;
+        return p;
+    }
+
+    /// Every plugin file loaded: native libraries, then Lua scripts.
+    fn pluginPaths(self: *Session, a: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (self.sys.paths.items) |p| try out.append(a, p);
+        for (self.sys.scripts.items) |sc| try out.append(a, sc.path);
+        return out.items;
+    }
+
+    /// The image, as loaded: its segments' addresses, bytes and .bss.
+    fn imageHash(self: *Session) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        for (self.image.segments) |seg| {
+            h.update(std.mem.asBytes(&seg.addr));
+            h.update(std.mem.asBytes(&@as(u64, seg.data.len)));
+            h.update(seg.data);
+            h.update(std.mem.asBytes(&@as(u64, seg.zero_len)));
+        }
+        h.update(std.mem.asBytes(&self.image.entry));
+        return h.finalResult();
+    }
+
+    /// Forget which pages the image load wrote: a snapshot holds the pages
+    /// written since (called once the machine is built).
+    pub fn markLoaded(self: *Session) void {
+        self.sys.space.clearTouched();
+    }
+
+    /// The machine's whole state now, as a snapshot (between runs: the
+    /// state is exact).
+    pub fn capture(self: *Session) CaptureError!Snapshot {
+        var snap = Snapshot.init(self.gpa);
+        errdefer snap.deinit();
+        const a = snap.allocator();
+        snap.prov = try self.provenance(a);
+        snap.state = try a.dupe(u8, self.stateBytes());
+        switch (self.core) {
+            .m => |c| {
+                var core = c.cpu.saveCore();
+                // A stop naming a plugin's message is not a state to carry.
+                if (core.stop) |s| if (s == .plugin_error) {
+                    core.stop = null;
+                };
+                if (core.deferred_stop) |s| if (s == .plugin_error) {
+                    core.deferred_stop = null;
+                };
+                snap.schema = comptime emu.trace.schemaOf(arm_m.cpu.State);
+                snap.core_layout = comptime emu.snapfile.layoutHash(arm_m.Cpu.Core);
+                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
+            },
+            .a => |c| {
+                const core = c.cpu.saveCore();
+                snap.schema = comptime emu.trace.schemaOf(arm_a.cpu.State);
+                snap.core_layout = comptime emu.snapfile.layoutHash(arm_a.Cpu.Core);
+                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
+            },
+        }
+        const sp = &self.sys.space;
+        var regions: std.ArrayList(emu.snapfile.Region) = .empty;
+        var pages: std.ArrayList(emu.snapfile.Page) = .empty;
+        for (sp.regions.items, 0..) |*r, i| {
+            try regions.append(a, .{ .name = r.name, .base = r.base, .size = r.size, .kind = regionKind(r) });
+            if (r.bytes() == null) continue;
+            var it = r.touched.iterator(.{});
+            while (it.next()) |p| {
+                const data = sp.pageBytes(i, p) orelse continue;
+                try pages.append(a, .{ .region = @intCast(i), .index = @intCast(p), .data = try a.dupe(u8, data) });
+            }
+        }
+        snap.regions = regions.items;
+        snap.pages = pages.items;
+
+        var devs = self.sys.saveDevices(self.gpa) catch |e| switch (e) {
+            error.Unsavable => return error.Unsavable,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer devs.deinit();
+        const out = try a.alloc(emu.snapfile.Device, devs.blobs.len);
+        for (out, self.sys.peripherals.items, devs.blobs, devs.deadlines) |*d, p, b, t| {
+            d.* = .{ .name = p.name, .blob = if (b) |x| try a.dupe(u8, x) else null, .timers = t };
+        }
+        snap.devices = out;
+        const nat = try a.alloc([]const u8, devs.natives.len);
+        for (nat, devs.natives) |*d, b| d.* = try a.dupe(u8, b);
+        snap.natives = nat;
+        snap.irq_high = try a.dupe(emu.system.IrqHigh, devs.irq_high);
+
+        switch (self.core) {
+            inline else => |*c| snap.engine = .{
+                .retired = c.engine.retired(),
+                .sleep_offset = c.engine.sleep_offset,
+                .resume_at = @intFromEnum(c.engine.resume_at),
+                .resets = self.resets,
+                .input_pos = sp.input.pos,
+                .input_exhausted = sp.input.exhausted,
+                .console_pos = sp.console_in.pos,
+            },
+        }
+        if (sp.models) |m| {
+            const st = try m.saveState(self.gpa);
+            defer self.gpa.free(st);
+            snap.models = try a.dupe(u64, st);
+        }
+        return snap;
+    }
+
+    fn regionKind(r: *const emu.space.Region) u8 {
+        return switch (r.kind) {
+            .ram => 0,
+            .rom => 1,
+            .mmio => 2,
+            .alias => 3,
+            else => 4,
+        };
+    }
+
+    pub const ApplyError = error{Refused} || Allocator.Error;
+
+    /// Is `snap` from this machine? Null if so; else why not (in
+    /// `snap_diag`). Compares the machine file, the image and the plugins
+    /// by content, and the CPU layout.
+    pub fn checkSnapshot(self: *Session, snap: *const Snapshot) Allocator.Error!?[]const u8 {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const d = &self.snap_diag;
+        if (!std.mem.eql(u8, snap.prov.arch, self.traceArch().arch)) {
+            d.set("the snapshot is of an {s} core, this machine is {s}", .{ snap.prov.arch, self.traceArch().arch });
+            return d.message();
+        }
+        if (!std.mem.eql(u8, &snap.prov.machine, &emu.snapfile.sha256(self.text))) {
+            d.set("the machine file differs from the one the snapshot was taken on", .{});
+            return d.message();
+        }
+        if (!std.mem.eql(u8, &snap.prov.image, &self.imageHash())) {
+            d.set("the image differs from the one the snapshot was taken on ({s})", .{snap.prov.image_path});
+            return d.message();
+        }
+        const mine = self.provenance(arena.allocator()) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                d.set("cannot read this machine's plugins to compare them", .{});
+                return d.message();
+            },
+        };
+        if (mine.plugins.len != snap.prov.plugins.len) {
+            d.set("the machine loads {d} plugin(s), the snapshot {d}", .{ mine.plugins.len, snap.prov.plugins.len });
+            return d.message();
+        }
+        for (mine.plugins, snap.prov.plugins) |m, s| {
+            if (!std.mem.eql(u8, &m.hash, &s.hash)) {
+                d.set("plugin {s} differs from the snapshot's {s}", .{ m.name, s.name });
+                return d.message();
+            }
+        }
+        const schema = switch (self.core) {
+            .m => comptime emu.trace.schemaOf(arm_m.cpu.State),
+            .a => comptime emu.trace.schemaOf(arm_a.cpu.State),
+        };
+        const layout = switch (self.core) {
+            .m => comptime emu.snapfile.layoutHash(arm_m.Cpu.Core),
+            .a => comptime emu.snapfile.layoutHash(arm_a.Cpu.Core),
+        };
+        var same = schema.len == snap.schema.len;
+        if (same) for (schema, snap.schema) |x, y| {
+            if (!std.mem.eql(u8, x.name, y.name) or x.offset != y.offset or x.size != y.size) same = false;
+        };
+        if (!same or layout != snap.core_layout) {
+            d.set("the CPU state layout differs (a snapshot from another ladybug build: {s})", .{snap.prov.ladybug});
+            return d.message();
+        }
+        const sp = &self.sys.space;
+        if (snap.regions.len != sp.regions.items.len) {
+            d.set("the memory map differs ({d} regions, the snapshot {d})", .{ sp.regions.items.len, snap.regions.len });
+            return d.message();
+        }
+        for (snap.regions, sp.regions.items) |x, r| {
+            if (x.base != r.base or x.size != r.size or !std.mem.eql(u8, x.name, r.name)) {
+                d.set("the memory map differs at region {s}", .{r.name});
+                return d.message();
+            }
+        }
+        if (snap.devices.len != self.sys.peripherals.items.len or snap.natives.len != self.sys.natives.items.len) {
+            d.set("the peripherals differ from the snapshot's", .{});
+            return d.message();
+        }
+        for (snap.devices, self.sys.peripherals.items) |x, p| {
+            if (!std.mem.eql(u8, x.name, p.name)) {
+                d.set("the peripherals differ: {s} where the snapshot has {s}", .{ p.name, x.name });
+                return d.message();
+            }
+        }
+        return null;
+    }
+
+    /// Put the machine in the state `snap` holds. Unless `force`, refuse a
+    /// snapshot of another machine (`checkSnapshot`). The memory map,
+    /// peripherals and CPU layout must match even when forced.
+    pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
+        if (try self.checkSnapshot(snap)) |_| {
+            const d = self.snap_diag.message();
+            const structural = std.mem.indexOf(u8, d, "layout") != null or std.mem.indexOf(u8, d, "memory map") != null or
+                std.mem.indexOf(u8, d, "peripherals") != null or std.mem.indexOf(u8, d, "core,") != null;
+            if (!force or structural) return error.Refused;
+        }
+        const sp = &self.sys.space;
+        for (snap.pages) |p| sp.putPage(p.region, p.index, p.data) catch {
+            self.snap_diag.set("page {d} of region {d} does not fit the machine", .{ p.index, p.region });
+            return error.Refused;
+        };
+        switch (self.core) {
+            .m => |c| {
+                if (snap.core.len != @sizeOf(arm_m.Cpu.Core)) return error.Refused;
+                c.cpu.restoreCore(std.mem.bytesToValue(arm_m.Cpu.Core, snap.core));
+            },
+            .a => |c| {
+                if (snap.core.len != @sizeOf(arm_a.Cpu.Core)) return error.Refused;
+                c.cpu.restoreCore(std.mem.bytesToValue(arm_a.Cpu.Core, snap.core));
+            },
+        }
+        // The devices, through the system's own restore.
+        var st = emu.system.DeviceState{
+            .gpa = self.gpa,
+            .blobs = try self.gpa.alloc(?[]u8, snap.devices.len),
+            .deadlines = try self.gpa.alloc(emu.device.Timers, snap.devices.len),
+            .natives = try self.gpa.alloc([]u8, snap.natives.len),
+            .irq_high = try self.gpa.dupe(emu.system.IrqHigh, snap.irq_high),
+        };
+        for (st.blobs) |*b| b.* = null;
+        for (st.natives) |*b| b.* = &.{};
+        defer st.deinit();
+        for (snap.devices, 0..) |d, i| {
+            st.blobs[i] = if (d.blob) |b| try self.gpa.dupe(u8, b) else null;
+            st.deadlines[i] = d.timers;
+        }
+        for (snap.natives, 0..) |b, i| st.natives[i] = try self.gpa.dupe(u8, b);
+        self.sys.restoreDevices(&st) catch {
+            self.snap_diag.set("a peripheral refused its saved state{s}{s}", .{ if (self.sys.failure.message()) |_| ": " else "", self.sys.failure.message() orelse "" });
+            return error.Refused;
+        };
+        const e = snap.engine;
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.env.retired = e.retired;
+                c.engine.sleep_offset = e.sleep_offset;
+                c.engine.clock = e.retired + e.sleep_offset;
+                c.engine.resume_at = std.enums.fromInt(@TypeOf(c.engine.resume_at), e.resume_at) orelse .fresh;
+                if (sp.code_written) c.engine.flush();
+            },
+        }
+        self.resets = e.resets;
+        sp.input.pos = @min(e.input_pos, sp.input.data.len);
+        sp.input.exhausted = e.input_exhausted;
+        sp.console_in.pos = @min(e.console_pos, sp.console_in.data.len);
+        if (sp.models) |m| m.restoreState(snap.models);
     }
 
     /// Record a binary trace into `rec` (null: stop): the machine and the
@@ -565,6 +865,9 @@ pub const Session = struct {
                     defer _ = self.sys.space.hooks.pop();
                     if (try c.engine.run(max_insns) != .requested) return error.StartUnreached;
                 }
+                // A replay continues from the start point as the fuzzer's
+                // restore does: the between-blocks work there runs again.
+                c.engine.resume_at = .fresh;
             },
         }
     }

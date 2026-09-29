@@ -201,6 +201,20 @@ pub const EmuOptions = struct {
     trace: bool = false,
     /// `--trace-out FILE`: record the binary trace (`emu.trace`) there.
     trace_out: []const u8 = "",
+    /// `--snapshot-at pc=ADDR|insn=N|stop` with `--snapshot-out FILE`:
+    /// write a snapshot there and end the run (at `stop`: when it ends).
+    snapshot_at: ?SnapshotAt = null,
+    snapshot_out: []const u8 = "",
+    /// `--restore FILE`: continue from a snapshot (the image argument is
+    /// then optional: the snapshot names it). `--force`: even on a machine
+    /// file, image or plugin that differs from the snapshot's.
+    restore: []const u8 = "",
+    force: bool = false,
+    /// `--debug` (`-i`): the debugger, before the first instruction.
+    debug: bool = false,
+    /// `--break ADDR` (repeatable): the debugger at that pc.
+    break_buf: [16]u64 = undefined,
+    break_len: usize = 0,
     /// Stop after this many instructions retire. Null is no limit.
     max_insns: ?u64 = null,
     /// A file of bytes for the fuzz input stream: what unmapped reads return
@@ -292,6 +306,21 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.trace = true;
         } else if (std.mem.eql(u8, a, "--trace-out")) {
             opts.trace_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--snapshot-at")) {
+            opts.snapshot_at = try SnapshotAt.parse(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--snapshot-out")) {
+            opts.snapshot_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--restore")) {
+            opts.restore = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--force")) {
+            opts.force = true;
+        } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-i")) {
+            opts.debug = true;
+        } else if (std.mem.eql(u8, a, "--break") or std.mem.eql(u8, a, "-b")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (opts.break_len == opts.break_buf.len) return ParseError.BadNumber;
+            opts.break_buf[opts.break_len] = n;
+            opts.break_len += 1;
         } else if (std.mem.eql(u8, a, "--max-insns")) {
             // Zero means no limit, matching --max-exits on the KVM side.
             const n = try parseAddr(try next(args, &i, diag));
@@ -367,9 +396,27 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
     }
     diag.* = .{};
     if (opts.machine.len == 0) return ParseError.MissingMachine;
-    if (!have_image) return ParseError.MissingImage;
+    if (!have_image and opts.restore.len == 0) return ParseError.MissingImage;
+    if ((opts.snapshot_at != null) != (opts.snapshot_out.len > 0)) {
+        diag.* = .{ .arg = if (opts.snapshot_at != null) "--snapshot-at" else "--snapshot-out" };
+        return ParseError.MissingValue;
+    }
     return opts;
 }
+
+/// Where `--snapshot-at` takes its snapshot.
+pub const SnapshotAt = union(enum) {
+    pc: u64,
+    insn: u64,
+    stop,
+
+    pub fn parse(s: []const u8) ParseError!SnapshotAt {
+        if (std.mem.eql(u8, s, "stop")) return .stop;
+        if (std.mem.startsWith(u8, s, "pc=")) return .{ .pc = try parseAddr(s[3..]) };
+        if (std.mem.startsWith(u8, s, "insn=")) return .{ .insn = try parseAddr(s[5..]) };
+        return ParseError.BadNumber;
+    }
+};
 
 pub const StartSpec = union(enum) {
     entry,

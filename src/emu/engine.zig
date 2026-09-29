@@ -336,6 +336,15 @@ pub fn Engine(comptime Arch: type) type {
         /// direct-mapped by PC, checked by key, cleared on a flush.
         const jump_cache_size = 1024;
 
+        pub const Resume = enum(u8) {
+            fresh,
+            /// Timers and `beforeBlock` done; the pc hooks and the stop-at
+            /// check not.
+            after_before,
+            /// All of it done: go straight to the block.
+            after_hooks,
+        };
+
         /// Runs of a block before it is optimised (`hot`). Measured
         /// (M12.IR C5): 2, 8 and 32 are within noise on the long workloads;
         /// 8 is best or close on the short ones (t_vfp, CNC to its prompt,
@@ -356,6 +365,14 @@ pub fn Engine(comptime Arch: type) type {
         chain: bool = true,
         /// The fast memory path (`interp.Tlb`) for the compact form.
         fast_mem: bool = true,
+        /// Where the next `run` picks up. A run that stopped on its budget
+        /// or at a requested pc stopped after the between-blocks work
+        /// (timers, pending exceptions, the pc hooks) for the next
+        /// instruction was done, or in the middle of a block where there
+        /// is none; the next run does not do it again, so a run in pieces
+        /// -- a snapshot and a restore, a debugger's steps -- is the run in
+        /// one. `fresh` does it all (a new start, a fuzzer's restore).
+        resume_at: Resume = .fresh,
         /// Optimise direct exits against their successors' live-in sets
         /// (M12.IR2 1a). Off: every exit writes every global.
         exit_live: bool = true,
@@ -943,55 +960,65 @@ pub fn Engine(comptime Arch: type) type {
                 // while asleep. Everything -- SysTick, plugin icount, plugin
                 // deadlines -- is measured against it.
                 self.clock = self.env.retired + self.sleep_offset;
-                if (self.timer) |t| t.service(t.ctx, self.clock);
-                if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
-                const pc_before = self.arch.pc();
-                const before = self.arch.beforeBlock(self.space, self.clock, self.settler());
-                // An exception taken between instructions belongs, in the
-                // trace, to the line of the instruction before it.
-                if (self.trace_held) |held| if (self.arch.pc() != pc_before) {
-                    if (self.trace_rec) |r| r.rehold(self.env.state);
-                    self.traceHold(held);
-                };
-                if (before) |stop| {
-                    self.settle();
-                    if (stop == .reset_request) {
-                        if (self.on_reset) |h| {
-                            if (h.func(h.ctx, stop.reset_request)) |s| return s;
-                            continue; // warm reset done; keep running
-                        }
-                    }
-                    return stop;
-                }
-
-                if (self.arch.isSleeping()) {
-                    // Skip the clock ahead to the soonest wake event -- the
-                    // core's own SysTick or a plugin deadline, whichever is
-                    // first -- then loop: the next beforeBlock ages SysTick by
-                    // the skip and services timers at the new clock. If
-                    // nothing can wake it, the run stops here.
-                    var wake: ?u64 = self.arch.wakeDeadline(self.clock);
-                    if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {
-                        wake = if (wake) |w| @min(w, d) else d;
+                const resume_at = self.resume_at;
+                self.resume_at = .fresh;
+                if (resume_at == .fresh) {
+                    if (self.timer) |t| t.service(t.ctx, self.clock);
+                    if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
+                    const pc_before = self.arch.pc();
+                    const before = self.arch.beforeBlock(self.space, self.clock, self.settler());
+                    // An exception taken between instructions belongs, in the
+                    // trace, to the line of the instruction before it.
+                    if (self.trace_held) |held| if (self.arch.pc() != pc_before) {
+                        if (self.trace_rec) |r| r.rehold(self.env.state);
+                        self.traceHold(held);
                     };
-                    const w = wake orelse return self.arch.sleepStop();
-                    if (idle_wakes >= (1 << 20)) return self.arch.sleepStop();
-                    if (w > self.clock) self.sleep_offset += w - self.clock;
-                    idle_wakes += 1;
-                    continue;
+                    if (before) |stop| {
+                        self.settle();
+                        if (stop == .reset_request) {
+                            if (self.on_reset) |h| {
+                                if (h.func(h.ctx, stop.reset_request)) |s| return s;
+                                continue; // warm reset done; keep running
+                            }
+                        }
+                        return stop;
+                    }
+
+                    if (self.arch.isSleeping()) {
+                        // Skip the clock ahead to the soonest wake event -- the
+                        // core's own SysTick or a plugin deadline, whichever is
+                        // first -- then loop: the next beforeBlock ages SysTick by
+                        // the skip and services timers at the new clock. If
+                        // nothing can wake it, the run stops here.
+                        var wake: ?u64 = self.arch.wakeDeadline(self.clock);
+                        if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {
+                            wake = if (wake) |w| @min(w, d) else d;
+                        };
+                        const w = wake orelse return self.arch.sleepStop();
+                        if (idle_wakes >= (1 << 20)) return self.arch.sleepStop();
+                        if (w > self.clock) self.sleep_offset += w - self.clock;
+                        idle_wakes += 1;
+                        continue;
+                    }
                 }
-                if (self.env.budget) |left| if (left == 0) return .max_insns;
+                if (self.env.budget) |left| if (left == 0) {
+                    self.resume_at = if (resume_at == .after_hooks) .after_hooks else .after_before;
+                    return .max_insns;
+                };
                 idle_wakes = 0; // the CPU is awake and about to run a block
 
                 if (self.space.code_written) self.flush();
 
-                if (self.on_pc) |h| {
-                    self.settle();
-                    h.func(h.ctx, self.arch.pc());
+                if (resume_at != .after_hooks) {
+                    if (self.on_pc) |h| {
+                        self.settle();
+                        h.func(h.ctx, self.arch.pc());
+                    }
                 }
                 const pc = self.arch.pc();
-                if (self.stop_requested or (self.stop_at != null and self.stop_at.? == pc)) {
+                if (self.stop_requested or (resume_at != .after_hooks and self.stop_at != null and self.stop_at.? == pc)) {
                     self.stop_requested = false;
+                    self.resume_at = .after_hooks;
                     return .{ .requested = pc };
                 }
                 // An architecture with an MMU asks for the block cache to go
@@ -1092,6 +1119,9 @@ pub fn Engine(comptime Arch: type) type {
                     .budget => |at| {
                         if (use_opt) self.stopped(tb, at.op);
                         self.arch.restoreState(at.pc, at.extra);
+                        // In the middle of a block: nothing between here
+                        // and the next instruction.
+                        self.resume_at = .after_hooks;
                         return .max_insns;
                     },
                     .helper_stop => |at| {

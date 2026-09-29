@@ -144,6 +144,62 @@ pub const Cpu = struct {
     exit_request: bool = false,
     last_retired: u64 = 0,
 
+    /// Everything that changes as the guest runs, with no pointers: what a
+    /// snapshot captures (the M profile's `Core`).
+    pub const Core = struct {
+        state: State,
+        bank: Banks,
+        sctlr: u32,
+        sleeping: @FieldType(Cpu, "sleeping"),
+        sleep_pc: u32,
+        monitor: interp.Monitor,
+        unalign_trap: bool,
+        exit_request: bool,
+        last_retired: u64,
+        /// The VIC's registers (its `notify` is the core's own).
+        vic: ?[@sizeOf(vic_mod.Vic)]u8,
+    };
+
+    pub fn saveCore(self: *const Cpu) Core {
+        var c = Core{
+            .state = self.state,
+            .bank = self.bank,
+            .sctlr = self.sctlr,
+            .sleeping = self.sleeping,
+            .sleep_pc = self.sleep_pc,
+            .monitor = self.monitor,
+            .unalign_trap = self.unalign_trap,
+            .exit_request = self.exit_request,
+            .last_retired = self.last_retired,
+            .vic = null,
+        };
+        if (self.vic) |v| {
+            var copy = v.*;
+            copy.notify = undefined;
+            c.vic = std.mem.toBytes(copy);
+        }
+        return c;
+    }
+
+    pub fn restoreCore(self: *Cpu, c: Core) void {
+        self.state = c.state;
+        self.bank = c.bank;
+        self.sctlr = c.sctlr;
+        self.sleeping = c.sleeping;
+        self.sleep_pc = c.sleep_pc;
+        self.monitor = c.monitor;
+        self.unalign_trap = c.unalign_trap;
+        self.exit_request = c.exit_request;
+        self.last_retired = c.last_retired;
+        self.stop = null;
+        self.redirect = false;
+        if (self.vic) |v| if (c.vic) |bytes| {
+            const notify = v.notify;
+            v.* = std.mem.bytesToValue(vic_mod.Vic, &bytes);
+            v.notify = notify;
+        };
+    }
+
     pub const Banks = struct {
         sp: [6]u32 = @splat(0),
         lr: [6]u32 = @splat(0),

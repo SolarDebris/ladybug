@@ -149,6 +149,10 @@ pub const Region = struct {
     /// really is a bit-set.
     dirty: std.DynamicBitSetUnmanaged = .{},
     code: std.DynamicBitSetUnmanaged = .{},
+    /// RAM and ROM: one bit per page written since `clearTouched` (the
+    /// session calls it once the image is loaded). Never cleared by a
+    /// snapshot or restore: a snapshot file holds exactly these pages.
+    touched: std.DynamicBitSetUnmanaged = .{},
     /// ROM only: the flash controller guest stores are routed to, if any.
     rom_writer: ?RomWriter = null,
     /// RAM and ROM: the bytes are an anonymous mapping (`mapBacking`), not
@@ -207,7 +211,7 @@ pub const Region = struct {
         return addr >= self.base and addr - self.base < self.size;
     }
 
-    fn bytes(self: Region) ?[]u8 {
+    pub fn bytes(self: Region) ?[]u8 {
         return switch (self.kind) {
             .ram, .rom => |b| b,
             else => null,
@@ -334,6 +338,7 @@ pub const AddressSpace = struct {
             }
             r.dirty.deinit(self.gpa);
             r.code.deinit(self.gpa);
+            r.touched.deinit(self.gpa);
             r.filled.deinit(self.gpa);
         }
         self.regions.deinit(self.gpa);
@@ -374,6 +379,8 @@ pub const AddressSpace = struct {
         errdefer dirty.deinit(self.gpa);
         var code = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, pages);
         errdefer code.deinit(self.gpa);
+        var touched = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, pages);
+        errdefer touched.deinit(self.gpa);
         const lazy = mapped_b != null and fill != 0;
         var filled = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, if (lazy) pages else 0);
         errdefer filled.deinit(self.gpa);
@@ -385,6 +392,7 @@ pub const AddressSpace = struct {
             .kind = if (rom) .{ .rom = b } else .{ .ram = b },
             .dirty = dirty,
             .code = code,
+            .touched = touched,
             .mapped = mapped_b != null,
             .lazy_fill = if (lazy) fill else null,
             .filled = filled,
@@ -735,8 +743,49 @@ pub const AddressSpace = struct {
         const end_page = r.pageOf(last);
         while (p <= end_page) : (p += 1) {
             r.dirty.set(p);
+            r.touched.set(p);
             if (r.code.isSet(p)) self.code_written = true;
         }
+    }
+
+    /// Forget which pages were written: from here on `touched` is what
+    /// differs from the memory as it is now (the loaded image).
+    pub fn clearTouched(self: *AddressSpace) void {
+        for (self.regions.items) |*r| r.touched.unsetAll();
+    }
+
+    /// Start dirty tracking afresh (a snapshot tree's node was taken or
+    /// restored): the next store through the fast path must mark its page.
+    pub fn clearDirty(self: *AddressSpace) void {
+        for (self.regions.items) |*r| r.dirty.unsetAll();
+        self.tlb.flush();
+    }
+
+    /// Overwrite one whole page of a RAM or ROM region from a snapshot:
+    /// not a guest access, but marked written (and a code page noticed) as
+    /// a host write is.
+    pub fn putPage(self: *AddressSpace, region: usize, page: usize, data: []const u8) error{BadPage}!void {
+        if (region >= self.regions.items.len) return error.BadPage;
+        const r = &self.regions.items[region];
+        const b = r.bytes() orelse return error.BadPage;
+        const off = page << PAGE_SHIFT;
+        if (off >= b.len) return error.BadPage;
+        const n = @min(PAGE_SIZE, b.len - off);
+        if (data.len != n) return error.BadPage;
+        r.materialize(off, n);
+        @memcpy(b[off..][0..n], data);
+        self.noteWrite(r, r.base + off, n);
+    }
+
+    /// The bytes of one page of a RAM or ROM region (the last may be short).
+    pub fn pageBytes(self: *AddressSpace, region: usize, page: usize) ?[]u8 {
+        const r = &self.regions.items[region];
+        const b = r.bytes() orelse return null;
+        const off = page << PAGE_SHIFT;
+        if (off >= b.len) return null;
+        const n = @min(PAGE_SIZE, b.len - off);
+        r.materialize(off, n);
+        return b[off..][0..n];
     }
 
     /// Forget which pages held code. The engine calls this when it flushes its
