@@ -22,6 +22,10 @@ const usage =
     \\  info            report what this host's KVM supports
     \\  disas <file>    disassemble a file without running it
     \\  snapshot <file> describe a snapshot                     (not yet built)
+    \\  trace render FILE [--format text|tenet]
+    \\                  render a binary trace (emu --trace-out): as the
+    \\                  text trace (emu --trace's stderr), or for Tenet
+    \\  trace info FILE  what a binary trace holds
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -31,6 +35,7 @@ const usage =
     \\      --plugin FILE      load a peripheral plugin (.lua script or .so);
     \\                         may be repeated
     \\  -t, --trace            one line per instruction, on stderr
+    \\      --trace-out FILE   record the binary trace (docs/trace-format.md)
     \\      --max-insns N      stop after N instructions
     \\  -d op,op_opt           print each block's IR as lifted / as optimised
     \\      --no-opt           run the lifted IR as is (no optimiser)
@@ -185,6 +190,7 @@ fn dispatch(
         .run => cmdRun(gpa, io, rest, out, err),
         .info => cmdInfo(gpa, out, err),
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
+        .trace => cmdTrace(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
         .emu => cmdEmu(gpa, io, rest, out, err),
         .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
@@ -407,10 +413,37 @@ fn cmdEmu(
     io: std.Io,
     args: []const []const u8,
     out: *Io.Writer,
-    err: *Io.Writer,
+    err_raw: *Io.Writer,
 ) !u8 {
     var diag = cli.Diagnostic{};
-    const opts = cli.parseEmu(args, &diag) catch |e| return usageError(err, e, diag);
+    const opts = cli.parseEmu(args, &diag) catch |e| return usageError(err_raw, e, diag);
+
+    // The binary trace: everything the run writes to stderr goes through a
+    // tee into it, so `trace render` reproduces stderr exactly.
+    var err = err_raw;
+    var trace_file: ?Io.File = null;
+    var trace_buf: [1 << 16]u8 = undefined;
+    var trace_fw: Io.File.Writer = undefined;
+    var rec: ladybug.emu.trace.Recorder = undefined;
+    var tee_buf: [1024]u8 = undefined;
+    var tee: ladybug.emu.trace.Tee = undefined;
+    if (opts.trace_out.len > 0) {
+        trace_file = Io.Dir.cwd().createFile(io, opts.trace_out, .{}) catch |e| {
+            try err_raw.print("ladybug: cannot create '{s}': {t}\n", .{ opts.trace_out, e });
+            return EXIT_SETUP;
+        };
+        trace_fw = .init(trace_file.?, io, &trace_buf);
+        rec = .init(gpa, &trace_fw.interface);
+        tee = .init(err_raw, &rec, &tee_buf);
+        rec.tee = &tee.interface;
+        err = &tee.interface;
+    }
+    defer if (trace_file) |f| {
+        rec.end();
+        err.flush() catch {};
+        rec.deinit();
+        f.close(io);
+    };
 
     var sdiag = ladybug.session.Diagnostic{};
     const s = ladybug.session.Session.create(gpa, io, .{
@@ -456,7 +489,8 @@ fn cmdEmu(
         };
         s.sys.space.console_in.reset(data);
     }
-    if (opts.trace) s.setTrace(err);
+    if (opts.trace) s.setTrace(err_raw);
+    if (trace_file != null) try s.setTraceRecorder(&rec, err);
     s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_fast_mem, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
 
     // Boot, reach the start point if any (without the input), then feed it.
@@ -535,6 +569,12 @@ fn cmdEmu(
     try err.writeAll("stop: ");
     try stop.describe(err);
     try err.writeByte('\n');
+    if (trace_file != null) {
+        var desc: Io.Writer.Allocating = .init(gpa);
+        defer desc.deinit();
+        stop.describe(&desc.writer) catch {};
+        rec.stop(s.retired(), desc.written());
+    }
     if (opts.triage and stop.isFault()) try printTriage(err, &tracker, stop);
     if (opts.state_hash) try err.print("state: {x:0>16} retired={d}\n", .{ std.hash.Wyhash.hash(0, s.stateBytes()), s.retired() });
     if (opts.state_dump) {
@@ -607,6 +647,61 @@ fn printTriage(err: *Io.Writer, tracker: *ladybug.ir.taint.Tracker, stop: ladybu
             }
         },
     }
+}
+
+fn cmdTrace(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    const use = "ladybug: usage: ladybug trace render FILE [--format text|tenet] | ladybug trace info FILE\n";
+    if (args.len < 2) {
+        try err.writeAll(use);
+        return 2;
+    }
+    const verb = args[0];
+    const path = args[1];
+    var format: enum { text, tenet } = .text;
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--format") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "text")) {
+                format = .text;
+            } else if (std.mem.eql(u8, args[i], "tenet")) {
+                format = .tenet;
+            } else {
+                try err.print("ladybug: unknown trace format '{s}' (text, tenet)\n", .{args[i]});
+                return 2;
+            }
+        } else {
+            try err.writeAll(use);
+            return 2;
+        }
+    }
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
+        try err.print("ladybug: cannot read '{s}': {t}\n", .{ path, e });
+        return 1;
+    };
+    defer gpa.free(bytes);
+    const tr = ladybug.emu.trace;
+    const result = if (std.mem.eql(u8, verb, "render")) switch (format) {
+        .text => tr.renderText(gpa, bytes, out, ladybug.session.Session.traceFormatter),
+        .tenet => tr.renderTenet(gpa, bytes, out),
+    } else if (std.mem.eql(u8, verb, "info"))
+        tr.summarize(gpa, bytes, out)
+    else {
+        try err.writeAll(use);
+        return 2;
+    };
+    result catch |e| {
+        out.flush() catch {};
+        try err.print("ladybug: '{s}': {t}\n", .{ path, e });
+        return 1;
+    };
+    return 0;
 }
 
 fn cmdSnapshot(

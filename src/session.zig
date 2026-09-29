@@ -91,6 +91,8 @@ pub const Session = struct {
     models_path: []const u8 = "",
     resets: u32 = 0,
     injector: ?emu.inject.Injector = null,
+    /// The binary trace, while one is being recorded (`setTraceRecorder`).
+    trace_rec: ?*emu.trace.Recorder = null,
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
@@ -420,10 +422,54 @@ pub const Session = struct {
     /// Reset the core: the M profile through its vector table, the A
     /// profile at the image's entry point (a bare-metal boot).
     fn resetCpu(self: *Session) ?Stop {
-        return switch (self.core) {
+        const s = switch (self.core) {
             .m => |c| c.cpu.reset(),
             .a => |c| c.cpu.resetAt(@truncate(self.image.entry)),
         };
+        if (self.trace_rec) |r| r.event(.{ .kind = .reset, .to = self.programCounter() });
+        return s;
+    }
+
+    /// The program counter.
+    pub fn programCounter(self: *Session) u64 {
+        return switch (self.core) {
+            inline else => |c| c.cpu.pc(),
+        };
+    }
+
+    /// The architecture's name in a binary trace, and its text formatter.
+    pub fn traceArch(self: *Session) emu.trace.ArchInfo {
+        const cpu_name = self.desc.cpu;
+        return switch (self.core) {
+            .m => |c| .{ .arch = "arm-m", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_m.cpu.State) },
+            .a => .{ .arch = "arm-a", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a.cpu.State) },
+        };
+    }
+
+    /// The text-trace formatter for a binary trace's architecture name.
+    pub fn traceFormatter(arch: []const u8) ?emu.trace.FormatFn {
+        if (std.mem.eql(u8, arch, "arm-m")) return arm_m.Cpu.formatTrace;
+        if (std.mem.eql(u8, arch, "arm-a")) return arm_a.Cpu.formatTrace;
+        return null;
+    }
+
+    /// Record a binary trace into `rec` (null: stop): the machine and the
+    /// state now, then every instruction, memory access, exception and
+    /// reset. `sync` is flushed before each text trace write (see
+    /// `Engine.trace_sync`).
+    pub fn setTraceRecorder(self: *Session, rec: ?*emu.trace.Recorder, sync: ?*Io.Writer) Allocator.Error!void {
+        if (rec) |r| {
+            try r.begin(self.traceArch(), self.stateBytes(), &self.sys.space);
+            try self.sys.space.addHook(r.memHook());
+        }
+        self.trace_rec = rec;
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.trace_rec = rec;
+                c.engine.trace_sync = sync;
+                c.cpu.trace_events = if (rec) |r| r.eventSink() else null;
+            },
+        }
     }
 
     /// Write discovered/edited models back to the model file, so new sites

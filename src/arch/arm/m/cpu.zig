@@ -271,6 +271,8 @@ pub const Cpu = struct {
     /// Set when a helper delivered an exception (changed PC to a handler),
     /// so the engine leaves PC alone and just ends the block.
     redirect: bool = false,
+    /// Exception entry and return, for the binary trace (`emu.trace`).
+    trace_events: ?emu.trace.EventSink = null,
     /// The local exclusive monitor: the address a LDREX tagged, and whether
     /// it is still armed. A STREX succeeds only against a matching tag;
     /// CLREX, and taking or returning from any exception, clear it.
@@ -1074,13 +1076,26 @@ pub const Cpu = struct {
 
     /// One line of `--trace`: the contract in PLAN.md, M9.
     pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        const r = self.state.r;
+        return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
+    }
+
+    /// The text trace's formatter flags (`emu.trace.FLAG_FP`).
+    pub fn traceFlags(self: *const Cpu) u32 {
+        return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
+    }
+
+    /// A text trace line from a state alone: what `writeTrace` writes, and
+    /// what `ladybug trace render` uses on a binary trace.
+    pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
+        var st: State = .{};
+        @memcpy(std.mem.asBytes(&st), bytes[0..@sizeOf(State)]);
+        const r = st.r;
         try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
         for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });
-        try w.print(" sp={x:0>8} lr={x:0>8} xpsr={x:0>8}", .{ r[13], r[14], self.xpsr() });
-        if (self.cfg.trace_fp) {
-            for (self.state.s, 0..) |v, i| try w.print(" s{d}={x:0>8}", .{ i, v });
-            try w.print(" fpscr={x:0>8}", .{self.state.fpscr});
+        try w.print(" sp={x:0>8} lr={x:0>8} xpsr={x:0>8}", .{ r[13], r[14], xpsrOf(&st) });
+        if (flags & emu.trace.FLAG_FP != 0) {
+            for (st.s, 0..) |v, i| try w.print(" s{d}={x:0>8}", .{ i, v });
+            try w.print(" fpscr={x:0>8}", .{st.fpscr});
         }
         try w.writeByte('\n');
     }
@@ -1088,15 +1103,22 @@ pub const Cpu = struct {
     // -- the PSR and banked stack pointers ---------------------------------
 
     fn apsr(self: *Cpu) u32 {
-        const s = self.state;
+        return apsrOf(&self.state);
+    }
+
+    fn apsrOf(s: *const State) u32 {
         return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27) | ((s.ge & 0xf) << 16);
     }
 
     /// The full xPSR: flags, IT/ICI bits, the T bit (always set -- ARMv7-M
     /// has no ARM state) and the exception number.
     pub fn xpsr(self: *Cpu) u32 {
-        const it = self.state.itstate & 0xff;
-        return self.apsr() | ((it & 3) << 25) | (1 << 24) | ((it >> 2) << 10) | (self.state.ipsr & 0x1ff);
+        return xpsrOf(&self.state);
+    }
+
+    fn xpsrOf(s: *const State) u32 {
+        const it = s.itstate & 0xff;
+        return apsrOf(s) | ((it & 3) << 25) | (1 << 24) | ((it >> 2) << 10) | (s.ipsr & 0x1ff);
     }
 
     fn setXpsr(self: *Cpu, v: u32) void {
@@ -1136,6 +1158,13 @@ pub const Cpu = struct {
     /// Take exception `n`: stack the frame, switch to handler mode on MSP,
     /// and jump to the vector. A fault while doing any of that is a lockup.
     pub fn exceptionEntry(self: *Cpu, n: u32) ?Stop {
+        const ret = self.state.r[15];
+        const r = self.exceptionEntryArch(n);
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = n, .from = ret, .to = self.state.r[15] });
+        return r;
+    }
+
+    fn exceptionEntryArch(self: *Cpu, n: u32) ?Stop {
         if (self.isV8()) return self.exceptionEntryV8(n);
         const s = &self.state;
         const sp = s.r[13];
@@ -1639,7 +1668,10 @@ pub const Cpu = struct {
                 self.redirect = true;
                 return interp.HelperError.Stop;
             }
-            if (self.exceptionReturn(target, at)) |s| return self.stopWith(s);
+            const number = self.state.ipsr;
+            const r = self.exceptionReturn(target, at);
+            if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = number, .from = at, .to = self.state.r[15] });
+            if (r) |s| return self.stopWith(s);
             return 0;
         }
         // Interworking to an even address would leave Thumb state, which

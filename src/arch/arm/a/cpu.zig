@@ -132,6 +132,8 @@ pub const Cpu = struct {
     vic: ?*vic_mod.Vic = null,
     stop: ?Stop = null,
     redirect: bool = false,
+    /// Exception entry and return, for the binary trace (`emu.trace`).
+    trace_events: ?emu.trace.EventSink = null,
     sleeping: enum { awake, wfi, idle } = .awake,
     sleep_pc: u32 = 0,
     /// The local exclusive monitor (LDREX/STREX), which the interpreter's
@@ -282,10 +284,7 @@ pub const Cpu = struct {
     }
 
     pub fn cpsr(self: *const Cpu) u32 {
-        const s = self.state;
-        const it = s.itstate & 0xff;
-        return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27) |
-            ((it & 3) << 25) | ((s.ge & 0xf) << 16) | ((it >> 2) << 10) | (s.ctl & 0x3ff);
+        return cpsrOf(&self.state);
     }
 
     /// Switch to `new` mode, swapping the banked registers.
@@ -366,6 +365,7 @@ pub const Cpu = struct {
         const base: u32 = if (self.sctlr & (1 << 13) != 0) 0xffff_0000 else 0;
         s.r[15] = base + @as(u32, @intFromEnum(e)) * 4;
         self.sleeping = .awake;
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = @intFromEnum(e), .from = lr, .to = s.r[15] });
     }
 
     /// An exception raised inside a helper at the instruction `at`: taken,
@@ -424,10 +424,25 @@ pub const Cpu = struct {
     }
 
     pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        const r = self.state.r;
+        return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
+    }
+
+    /// A text trace line from a state alone: what `writeTrace` writes, and
+    /// what `ladybug trace render` uses on a binary trace.
+    pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
+        _ = flags;
+        var st: State = .{};
+        @memcpy(std.mem.asBytes(&st), bytes[0..@sizeOf(State)]);
+        const r = st.r;
         try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
         for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });
-        try w.print(" sp={x:0>8} lr={x:0>8} cpsr={x:0>8}\n", .{ r[13], r[14], self.cpsr() });
+        try w.print(" sp={x:0>8} lr={x:0>8} cpsr={x:0>8}\n", .{ r[13], r[14], cpsrOf(&st) });
+    }
+
+    fn cpsrOf(s: *const State) u32 {
+        const it = s.itstate & 0xff;
+        return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27) |
+            ((it & 3) << 25) | ((s.ge & 0xf) << 16) | ((it >> 2) << 10) | (s.ctl & 0x3ff);
     }
 
     pub fn regSink(self: *Cpu) emu.inject.RegSink {
@@ -484,8 +499,10 @@ pub const Cpu = struct {
             self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
             return 0;
         }
+        const old_mode = self.curMode();
         self.writeCpsr(self.state.spsr, 0xf, true);
         self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = old_mode, .from = target, .to = self.state.r[15] });
         return 0;
     }
 

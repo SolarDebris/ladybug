@@ -62,6 +62,7 @@ const Allocator = std.mem.Allocator;
 const ir = @import("../ir.zig");
 const interp = ir.interp;
 const space_mod = @import("space.zig");
+const trace_mod = @import("trace.zig");
 const AddressSpace = space_mod.AddressSpace;
 const AccessKind = space_mod.AccessKind;
 const AccessError = space_mod.AccessError;
@@ -405,6 +406,12 @@ pub fn Engine(comptime Arch: type) type {
         trace_held: ?u64 = null,
         trace_buf: [2048]u8 = undefined,
         trace_len: usize = 0,
+        /// The binary trace (`trace.Recorder`): the same events as the text
+        /// trace, and the state they render from.
+        trace_rec: ?*trace_mod.Recorder = null,
+        /// Flushed before each text trace write, when the text trace and
+        /// the binary one's stderr capture (`trace.Tee`) share stderr.
+        trace_sync: ?*std.Io.Writer = null,
         /// Plugin timers, if any.
         timer: ?TimerSource = null,
         /// Polled every block: a peripheral script error that must stop the
@@ -836,20 +843,30 @@ pub fn Engine(comptime Arch: type) type {
             return &ob.deferred;
         }
 
-        fn onRetire(ctx: ?*anyopaque, pc: u64) void {
+        fn onRetire(ctx: ?*anyopaque, pc: u64, extra: u32) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.traceRelease();
+            if (self.trace_rec) |r| r.insn(pc, extra, self.env.state);
             self.traceHold(pc);
+        }
+
+        fn tracing(self: *const Self) bool {
+            return self.trace_out != null or self.trace_rec != null;
         }
 
         /// Render the line for `pc` from the current state, held back.
         fn traceHold(self: *Self, pc: u64) void {
+            if (self.trace_out == null) {
+                self.trace_held = pc;
+                return;
+            }
             var fw = std.Io.Writer.fixed(&self.trace_buf);
             if (self.arch.writeTrace(&fw, pc)) {
                 self.trace_len = fw.buffered().len;
                 self.trace_held = pc;
             } else |_| {
                 // Longer than the buffer: write it now, unheld.
+                if (self.trace_sync) |t| t.flush() catch {};
                 if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
                 self.trace_held = null;
             }
@@ -859,6 +876,7 @@ pub fn Engine(comptime Arch: type) type {
         fn traceRelease(self: *Self) void {
             if (self.trace_held == null) return;
             self.trace_held = null;
+            if (self.trace_sync) |t| t.flush() catch {};
             if (self.trace_out) |w| w.writeAll(self.trace_buf[0..self.trace_len]) catch {};
         }
 
@@ -883,6 +901,8 @@ pub fn Engine(comptime Arch: type) type {
         fn retireFault(self: *Self, pc: u64) void {
             self.env.retired += 1;
             self.traceRelease();
+            if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
+            if (self.trace_sync) |t| t.flush() catch {};
             if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
         }
 
@@ -903,10 +923,12 @@ pub fn Engine(comptime Arch: type) type {
             if (comptime @hasDecl(Arch, "monitorPtr")) self.env.monitor = self.arch.monitorPtr();
             self.env.tlb = if (self.fast_mem) self.space.tlbPtr() else null;
             self.env.budget = max_insns;
-            self.env.on_retire = if (self.trace_out != null) .{ .ctx = self, .func = onRetire } else null;
-            defer if (self.trace_out) |w| {
+            self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else null;
+            defer if (self.tracing()) {
+                const held = self.trace_held != null;
                 self.traceRelease();
-                w.flush() catch {};
+                if (held) if (self.trace_rec) |r| r.release();
+                if (self.trace_out) |w| w.flush() catch {};
             };
 
             // Bound on how many times a sleeping CPU may be woken and go back to
@@ -927,7 +949,10 @@ pub fn Engine(comptime Arch: type) type {
                 const before = self.arch.beforeBlock(self.space, self.clock, self.settler());
                 // An exception taken between instructions belongs, in the
                 // trace, to the line of the instruction before it.
-                if (self.trace_held) |held| if (self.arch.pc() != pc_before) self.traceHold(held);
+                if (self.trace_held) |held| if (self.arch.pc() != pc_before) {
+                    if (self.trace_rec) |r| r.rehold(self.env.state);
+                    self.traceHold(held);
+                };
                 if (before) |stop| {
                     self.settle();
                     if (stop == .reset_request) {

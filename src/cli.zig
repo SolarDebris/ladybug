@@ -15,6 +15,7 @@ pub const Command = enum {
     info,
     disas,
     snapshot,
+    trace,
     help,
     version,
 
@@ -27,6 +28,7 @@ pub const Command = enum {
             .{ "disas", Command.disas },
             .{ "disassemble", Command.disas },
             .{ "snapshot", Command.snapshot },
+            .{ "trace", Command.trace },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },
@@ -197,6 +199,8 @@ pub const EmuOptions = struct {
     image: []const u8 = "",
     machine: []const u8 = "",
     trace: bool = false,
+    /// `--trace-out FILE`: record the binary trace (`emu.trace`) there.
+    trace_out: []const u8 = "",
     /// Stop after this many instructions retire. Null is no limit.
     max_insns: ?u64 = null,
     /// A file of bytes for the fuzz input stream: what unmapped reads return
@@ -286,6 +290,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.plugin_len += 1;
         } else if (std.mem.eql(u8, a, "--trace") or std.mem.eql(u8, a, "-t")) {
             opts.trace = true;
+        } else if (std.mem.eql(u8, a, "--trace-out")) {
+            opts.trace_out = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--max-insns")) {
             // Zero means no limit, matching --max-exits on the KVM side.
             const n = try parseAddr(try next(args, &i, diag));

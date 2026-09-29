@@ -21,6 +21,7 @@ pub const mmio_model = @import("emu/mmio_model.zig");
 pub const mmio_infer = @import("emu/mmio_infer.zig");
 pub const triage = @import("emu/triage.zig");
 pub const fuzz = @import("emu/fuzz.zig");
+pub const trace = @import("emu/trace.zig");
 
 pub const AddressSpace = space.AddressSpace;
 pub const Coverage = coverage.Coverage;
@@ -37,6 +38,7 @@ test {
     _ = machine_file;
     _ = system;
     _ = fuzz;
+    _ = trace;
     _ = inject;
     _ = mmio_stats;
     _ = native_mmio;

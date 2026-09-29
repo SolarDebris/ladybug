@@ -969,7 +969,19 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   watched address last changed; works with Lua plugins and the
   optimised/compact paths (the last block in the exact form, as budgets
   do). 2c a guest-pc map through the optimiser, so `-d op_opt` annotates
-  each op with its guest instruction.
+  each op with its guest instruction. *2a status: done*
+  (`src/emu/trace.zig`, docs/trace-format.md). The recorder mirrors the
+  text trace's line discipline event for event (retire, re-render after
+  an exception between instructions, a fault's immediate line, a run's
+  end), and a tee records everything else written to stderr, so `trace
+  render` equals `emu --trace`'s stderr byte for byte on all 71
+  tracecheck runs, also with both flags at once (tools/tracefmt_check.py).
+  The state is recorded as word deltas against a schema derived from the
+  core's `State` (`trace.schemaOf`, for S1 too); memory accesses come from
+  an address-space hook (old value on stores to RAM/ROM, region index,
+  MMIO flag); the cores emit exception entry/return events, the session
+  resets. 5-20x smaller than the text, and faster to write (MicroPython
+  3M instructions: text 1.34 s, binary 0.78 s). `--format tenet` too.
 - **Part 5.** 5a include/ladybug.h, a stable versioned C API over
   root.zig and session.zig: a machine from a file or an in-memory
   description, image load, memory map, memory and registers by name

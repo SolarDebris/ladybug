@@ -88,7 +88,7 @@ pub const Helper = *const fn (ctx: ?*anyopaque, args: []const u64) HelperError!u
 /// state already holds that instruction's results.
 pub const RetireHook = struct {
     ctx: ?*anyopaque = null,
-    func: *const fn (ctx: ?*anyopaque, pc: u64) void,
+    func: *const fn (ctx: ?*anyopaque, pc: u64, extra: u32) void,
 };
 
 pub const Env = struct {
@@ -253,7 +253,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
 
         switch (inst.op) {
             .insn_start => {
-                if (in_insn) retire(env, cur.pc);
+                if (in_insn) retire(env, cur);
                 // Instructions merged into this boundary by the optimiser
                 // (`field.len`) retired silently before it.
                 const merged = inst.field.len;
@@ -277,15 +277,15 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (inst.cond.eval(a, b, inst.ty)) ip = try target(block, inst);
             },
             .exit_tb => {
-                if (in_insn) retire(env, cur.pc);
+                if (in_insn) retire(env, cur);
                 return .{ .exit_tb = inst.imm };
             },
             .goto_tb => {
-                if (in_insn) retire(env, cur.pc);
+                if (in_insn) retire(env, cur);
                 return .{ .goto_tb = inst.imm };
             },
             .lookup_and_goto_ptr => {
-                if (in_insn) retire(env, cur.pc);
+                if (in_insn) retire(env, cur);
                 return .lookup_and_goto_ptr;
             },
 
@@ -299,7 +299,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // `Block.verify` guarantees a terminator, so falling off the end means an
     // unverified block. Treat it as an exit rather than inventing an error:
     // the effects so far are real.
-    if (in_insn) retire(env, cur.pc);
+    if (in_insn) retire(env, cur);
     return .{ .exit_tb = 0 };
 }
 
@@ -562,9 +562,9 @@ fn compute2(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) E
     return .{ @as(u64, @truncate(wide)) & m, @as(u64, @truncate(wide >> bits)) & m };
 }
 
-pub fn retire(env: *Env, pc: u64) void {
+pub fn retire(env: *Env, at: Loc) void {
     env.retired += 1;
-    if (env.on_retire) |h| h.func(h.ctx, pc);
+    if (env.on_retire) |h| h.func(h.ctx, at.pc, at.extra);
 }
 
 fn target(block: *const Block, inst: *const Inst) Error!usize {
@@ -1276,7 +1276,7 @@ test "the retire hook sees each instruction after its effects land" {
         seen: [4][2]u64 = undefined,
         n: usize = 0,
         state: *TestState,
-        fn hook(ctx: ?*anyopaque, pc: u64) void {
+        fn hook(ctx: ?*anyopaque, pc: u64, _: u32) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.seen[self.n] = .{ pc, self.state.r0 };
             self.n += 1;

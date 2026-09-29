@@ -147,7 +147,7 @@ fn condHolds(comptime T: type, comptime c: Cond, a: T, b: T) bool {
 fn hInsnStart(ip: [*]const Op, r: *Run) void {
     const o = &ip[0];
     const env = r.env;
-    if (r.in_insn) interp.retire(env, r.cur.pc);
+    if (r.in_insn) interp.retire(env, r.cur);
     env.retired += o.y;
     r.cur = .{ .pc = o.imm, .extra = o.extra, .op = o.x };
     if (env.exit_request) |f| if (f.*) {
@@ -169,20 +169,20 @@ fn hInsnStart(ip: [*]const Op, r: *Run) void {
 }
 
 fn hExitTb(ip: [*]const Op, r: *Run) void {
-    if (r.in_insn) interp.retire(r.env, r.cur.pc);
+    if (r.in_insn) interp.retire(r.env, r.cur);
     r.exit = .{ .exit_tb = ip[0].imm };
     return;
 }
 
 fn hGotoTb(ip: [*]const Op, r: *Run) void {
-    if (r.in_insn) interp.retire(r.env, r.cur.pc);
+    if (r.in_insn) interp.retire(r.env, r.cur);
     r.exit = .{ .goto_tb = ip[0].imm };
     return;
 }
 
 fn hLookup(ip: [*]const Op, r: *Run) void {
     _ = ip;
-    if (r.in_insn) interp.retire(r.env, r.cur.pc);
+    if (r.in_insn) interp.retire(r.env, r.cur);
     r.exit = .lookup_and_goto_ptr;
     return;
 }
