@@ -982,7 +982,101 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   hooks as decorators, memory as bytes, exceptions; pytest against
   examples/; docs/python.md.
 
-Then M12.4 resumes: the A32 part (a) report, VIC/SP804, ARMv7-A.
+*Order, revised when M12.SI was added:* Part 2a (the binary trace), then
+M12.SI's snapshots (S1-S4), then Part 2b (reverse execution, built on
+S3's debugger and S4's snapshot tree), then M12.SI's instrumentation
+(I1-I4), then Part 5 (whose C API and Python bindings expose S and I
+rather than defining their own), then 1b (traces). Then M12.4 resumes:
+the A32 part (a) report, VIC/SP804, ARMv7-A.
+
+### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
+
+The user's request, after IR 3 part 1: snapshots and instrumentation as
+features a user drives, not machinery inside the fuzzer.
+
+*Where it stands.* The KVM machine has file snapshots and a debugger
+(M4). The emulator has every piece of snapshot machinery -- dirty-page
+address-space snapshots, the CPU `Core`, device save/restore including
+Lua `self`, the fuzz loop's boot-snapshot-restore -- but only in memory,
+used by the fuzzer and by replay: no file format, no CLI, no debugger
+for `emu`. Instrumentation is the same: the address space's access hook,
+the engine's `on_block`, the interpreter's `on_retire`, a C plugin's
+`on_block` and the taint tracker all exist, but only Zig code can use
+them.
+
+*Why now.* Reverse execution (Part 2b) is keyframe snapshots plus a
+debugger to drive it, and the C API and Python bindings (Part 5) are
+mostly snapshot and hook calls. Building both here once means those
+parts expose them instead of each growing its own.
+
+*Part S -- snapshots.*
+
+- **S1, a file format.** Versioned and made of self-describing sections:
+  a header (ladybug version, arch, cpu, hashes of the machine file, each
+  plugin and the image); the CPU core described by the state schema
+  (register names, offsets, widths), so a layout change is detected
+  rather than misread; memory as only the pages that differ from the
+  image or the region's fill, compressed; each peripheral's state by
+  instance name (a native plugin's blob, a Lua plugin's serialised
+  `self`, a built-in model's state); and the engine's state (the clock,
+  `retired` and `sleep_offset`, trigger phase, exclusive monitor, reset
+  budget, input and console stream positions, per-instance RNG). A
+  restore refuses a different machine file, plugin or image, saying
+  which, unless forced.
+- **S2, the CLI.** `emu --snapshot-at pc=ADDR|insn=N|stop --snapshot-out
+  FILE`; `emu --restore FILE` to continue from a snapshot on the same
+  machine; `ladybug snapshot info FILE`; `ladybug snapshot diff A B`
+  (registers, changed pages as hex, device-state differences) -- the RE
+  question "what did this function change?"; and `fuzz --start
+  snapshot:FILE`, so a campaign starts from a saved state.
+- **S3, a debugger for `emu`.** M4's REPL generalised over an
+  architecture-neutral interface: registers from the state schema,
+  memory, disassembly, breakpoints by pc, watchpoints through the
+  address-space hook, step, continue, and named snapshots. The KVM
+  debugger shares the REPL. Part 2b's `rs`, `rc` and `goto N` are
+  commands in it.
+- **S4, a snapshot tree in memory.** Many named snapshots, each stored as
+  dirty pages relative to its parent; restore any of them cheaply. This
+  is what reverse execution's keyframes are.
+
+*Acceptance for S.* For every tracecheck run, including Lua plugins and
+TrustZone: snapshot at instruction N, restore (in the same process and
+in a fresh one, through a file), run to the end, and the state hash and
+trace equal the uninterrupted run. A different machine file or plugin
+is refused with the reason. `snapshot diff` around a function call shows
+exactly the pages and registers it wrote.
+
+*Part I -- instrumentation.*
+
+- **I1, one instrumentation core** in the engine. Events: block
+  translated, block executed, instruction at a pc (with an address
+  filter), memory read and write (range-filtered, before and after,
+  with the value), MMIO access, exception entry and return, interrupt,
+  reset and stop. Cost: with nothing attached, zero (every current fast
+  path stays). A hook forces the exact form only where it must: a pc
+  hook only in blocks containing that pc, a memory hook bypasses the
+  fast memory path only for the pages it covers.
+- **I2, what a hook can do.** Read and write registers and memory; skip
+  an instruction or redirect the pc (function hooking -- make
+  `HAL_Delay` return at once, stub a flash driver); inject data; take
+  and restore snapshots; stop the run; log. Changes a hook makes are
+  exact: any pending epilogue is settled first.
+- **I3, Lua analysis scripts**, `emu --script FILE.lua`, on the same
+  sandboxed runtime as the peripheral plugins and deterministic like
+  them: `on_pc(0x08001234, function(cpu) ... end)`, `on_write(lo, hi,
+  fn)`, `cpu.r0`, `mem:read(addr, n)`, `snapshot()`/`restore(s)`. A
+  script error stops the run as `plugin-error`.
+- **I4, coverage and profiling on top of I1.** `--coverage FILE` exports
+  block coverage in drcov format, which Lighthouse (IDA, Binary Ninja)
+  and Ghidra's coverage plugins read; `--profile` lists hot pcs and
+  functions, with ELF symbols.
+- **I5.** Part 5's C API and Python bindings expose I1-I2 and S1-S4.
+
+*Acceptance for I.* One Lua script, on MicroPython or CNC, that counts
+calls to a function, dumps a buffer when it is written and makes a
+function return early, with the effect of each visible. With no hook
+attached, bench.py is unchanged; with hooks that only observe, the
+trace equals a run with none. A drcov file loads in Lighthouse's format.
 
 ### M13 — MIPS and RISC-V
 
