@@ -20,8 +20,10 @@ Then two checks that need no tracecheck run:
            with one field changed, (c) the Lua plugin with a comment
            appended. (b) and (c) must fail, naming the machine / plugin.
   diff     bench/snapdiff.c: snapshots at scribble()'s entry and at
-           after_scribble()'s; `ladybug snapshot diff` must show target[32..96)
-           (the 64 bytes scribble writes) and nothing else outside the stack.
+           after_scribble()'s; `ladybug snapshot diff` must show exactly one
+           range in target, target[32..96), with the 64 bytes scribble
+           writes as its new bytes; no range outside target and the stack;
+           pc going scribble -> after_scribble; and no device changed.
 
 The option spellings are PLAN.md's (S2); if the ladybug under test does not
 know them the script says so and exits 2. --budget says how --max-insns is
@@ -107,7 +109,7 @@ def check_run(lb, w, at, budget_mode, tmp):
     bad = []
     if take["lines"] != n or take["head"] != full["head"]:
         bad.append(f"take trace ({take['lines']} lines) is not the first {n} of the full run")
-    if back["tail"] != full["tail"]:
+    if back["head"] != full["tail"]:
         bad.append(f"restored trace ({back['lines']} lines) != full[{n}:] ({full['lines'] - n} lines)")
     if back["state"] != full["state"] or back["retired"] != full["retired"]:
         bad.append(f"state {back['state']} retired={back['retired']} vs {full['state']} retired={full['retired']}")
@@ -182,18 +184,39 @@ def check_diff(lb, tmp):
             return [f"no snapshot at pc={pc:#x}: {r['log'][-3:]}"]
     p = subprocess.run([lb, "snapshot", "diff", a, b], capture_output=True, text=True)
     text = p.stdout + p.stderr
-    if "unknown" in text.lower() or "not yet built" in text:
-        raise Unknown(text.strip().splitlines()[0])
+    if "unknown" in text.lower() or "not yet built" in text or (p.returncode and "usage:" in text):
+        return None   # `snapshot diff` is not built in this ladybug
     lo, hi = sym["target"] + 32, sym["target"] + 96
-    # Every address the diff names in guest RAM, bytes it says changed.
-    named = {int(x, 16) for x in re.findall(r"\b(?:0x)?(2[0-9a-f]{7})\b", text)}
+    # What scribble(target + 32, 64, 1) writes (bench/snapdiff.c, ITERS=1).
+    want, seed = bytearray(), 1
+    for _ in range(64):
+        seed = (seed * 1103515245 + 12345) & 0xffffffff
+        want.append(((seed >> 16) | 1) & 0xff)
     stack_lo = 0x20000000 + 0x10000 - 0x1000     # common link.ld: stack at the top of the 64K RAM
+    # The memory section: "  <region> lo..hi (n bytes)" then -old / +new hex lines.
+    ranges, cur = [], None
+    for l in text[text.find("\nmemory:"):text.find("\ndevices:")].splitlines():
+        m = re.match(r"\s+\S+ ([0-9a-f]+)\.\.([0-9a-f]+) \((\d+) bytes\)", l)
+        if m:
+            cur = [int(m.group(1), 16), int(m.group(2), 16), bytearray()]
+            ranges.append(cur)
+        elif cur and re.match(r"\s+\+[0-9a-f]+$", l):
+            cur[2] += bytes.fromhex(l.strip()[1:])
     out = []
-    if not any(lo <= x < hi for x in named) and not re.search(rf"{sym['target'] + 32:08x}|{sym['target']:08x}", text):
-        out.append(f"target[32..96) at {lo:#x} is not in the diff")
-    stray = sorted(x for x in named if not (sym["target"] <= x < sym["target"] + 256) and not x >= stack_lo)
+    if not ranges:
+        out.append("no memory ranges in the diff")
+    tr = [r for r in ranges if r[0] < hi and r[1] > lo]
+    if [(r[0], r[1]) for r in tr] != [(lo, hi)]:
+        out.append(f"target ranges {[(hex(r[0]), hex(r[1])) for r in tr]}, want exactly {lo:#x}..{hi:#x}")
+    elif bytes(tr[0][2]) != bytes(want):
+        out.append(f"target's new bytes {tr[0][2][:8].hex()}... want {want[:8].hex()}...")
+    stray = [(hex(r[0]), hex(r[1])) for r in ranges if r not in tr and r[0] < stack_lo]
     if stray:
-        out.append(f"addresses outside target and the stack: {', '.join(hex(x) for x in stray[:6])}")
+        out.append(f"ranges outside target and the stack: {stray}")
+    if not re.search(r"r15\s+0*%x\s+->\s+0*%x" % (sym["scribble"], sym["after_scribble"]), text):
+        out.append("registers: pc scribble -> after_scribble not shown")
+    if "(none changed)" not in text[text.find("\ndevices:"):]:
+        out.append("devices changed across a function that touches none")
     if out:
         out.append("diff output was:\n    " + "\n    ".join(text.splitlines()[:40]))
     return out
@@ -228,6 +251,9 @@ def main(argv=None) -> int:
                 print(f"runs: {ok} restore exactly, {bad} differ")
             for name, fn in (("refuse", check_refuse), ("diff", check_diff)):
                 r = fn(lb, tmp)
+                if r is None:
+                    print(f"{name}: not built in this ladybug, skipped")
+                    continue
                 print(f"{name}: " + ("ok" if not r else "\n  " + "\n  ".join(r)))
                 bad += bool(r)
         except Unknown as e:

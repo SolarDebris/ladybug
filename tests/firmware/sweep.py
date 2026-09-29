@@ -309,6 +309,9 @@ def main(argv=None):
     print(f"harvested {len(snips)} instruction forms from {len(srcs)} images", flush=True)
 
     wd = a.keep or tempfile.mkdtemp(prefix="lb-sweep-")
+    if not a.keep:   # a scratch dir of ours: remove it on exit
+        import atexit, shutil
+        atexit.register(shutil.rmtree, wd, True)
     os.makedirs(wd, exist_ok=True)
     stopped = []       # (snippet, reason) where ladybug stopped early
     oracle_skip = []   # snippets the oracle itself cannot run

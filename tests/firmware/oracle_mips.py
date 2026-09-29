@@ -198,6 +198,9 @@ def main(argv=None):
     ap.add_argument("image")
     a = ap.parse_args(argv)
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-mips-")
+    if not a.workdir:   # a scratch dir of ours: remove it on exit
+        import atexit, shutil
+        atexit.register(shutil.rmtree, wd, True)
     os.makedirs(wd, exist_ok=True)
     if a.census:
         return census(a.image, a.el, a.census, a.timeout, wd)

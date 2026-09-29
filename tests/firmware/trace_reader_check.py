@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IR 3 part 2a, as an outside user: read `emu --trace-out` files with a
+"""IR 3 part 2a, as an outside user: read `emu --trace-out` files (format v2) with a
 reader written only from docs/trace-format.md (no ladybug code), and check
 what it reads against the same run's other outputs.
 
@@ -44,6 +44,9 @@ class Reader:
         if data[:8] != b"LBTRACE\0":
             raise ValueError("bad magic")
         self.version, _ = struct.unpack_from("<HH", data, 8)
+        if self.version != 2:
+            raise ValueError(f"trace version {self.version}: this reader follows the v2 doc")
+        self.unknown_tags = {}
         self.p = 12
         self.state = None
         self.schema, self.regions = {}, []
@@ -74,19 +77,17 @@ class Reader:
     def regs(self):
         r = {n: int.from_bytes(self.state[o:o + w], "little") for n, (o, w) in self.schema.items()}
         if self.arch == "arm-m" and "nf" in r:
-            # Not in the schema; composed as the ARMv7-M ARM defines xPSR (the
-            # doc does not say how the text trace derives it).
+            # Not in the schema: composed as docs/trace-format.md states.
             it = r.get("itstate", 0)
             r["xpsr"] = ((r["nf"] != 0) << 31 | (r["zf"] != 0) << 30 | (r["cf"] != 0) << 29 |
                          (r["vf"] != 0) << 28 | (r.get("qf", 0) != 0) << 27 | (it & 3) << 25 | 1 << 24 |
-                         (r.get("ge", 0) & 0xf) << 16 | (it >> 2) << 10 | r.get("ipsr", 0) & 0x1ff)
+                         (r.get("ge", 0) & 0xf) << 16 | ((it & 0xff) >> 2) << 10 | r.get("ipsr", 0) & 0x1ff)
         if self.arch == "arm-a" and "ctl" in r:
-            # Likewise CPSR: the flags, IT and GE fields, and `ctl` for the
-            # mode, T, E, A, I and F bits (a guess the doc does not confirm).
+            # Likewise CPSR (`ctl`: mode 4:0, T 5, F 6, I 7, A 8, E 9).
             it = r.get("itstate", 0)
             r["cpsr"] = ((r["nf"] != 0) << 31 | (r["zf"] != 0) << 30 | (r["cf"] != 0) << 29 |
                          (r["vf"] != 0) << 28 | (r.get("qf", 0) != 0) << 27 | (it & 3) << 25 |
-                         (r.get("ge", 0) & 0xf) << 16 | (it >> 2) << 10 | r["ctl"])
+                         (r.get("ge", 0) & 0xf) << 16 | ((it & 0xff) >> 2) << 10 | (r["ctl"] & 0x3ff))
         return r
 
     def mem(self):
@@ -123,13 +124,19 @@ class Reader:
         """Yield (pc, regs) for each line the text trace would print."""
         held = None
         while self.p < len(self.d):
-            tag = self.u("B")
+            tag, length = self.u("B"), self.u("I")
+            end = self.p + length
+            if end > len(self.d):
+                raise ValueError(f"record {tag:#x} at {self.p - 5} runs past the end")
             if tag == 0x01:
                 self.arch, self.cpu = self.str8(), self.str8()
                 self.flags, size = self.u("I"), self.u("I")
                 for _ in range(self.u("H")):
                     n = self.str8()
                     self.schema[n] = (self.u("I"), self.u("B"))
+                    o, w = self.schema[n]
+                    if not 1 <= w <= 8 or o + w > size:
+                        raise ValueError(f"schema entry {n} at {o}/{w} outside the {size}-byte state")
                 for _ in range(self.u("H")):
                     kind, base, sz = self.u("B"), self.u("Q"), self.u("Q")
                     self.regions.append((kind, base, sz, self.str8()))
@@ -175,7 +182,10 @@ class Reader:
             elif tag == 0xff:
                 break
             else:
-                raise ValueError(f"unknown tag {tag:#x} at offset {self.p - 1}")
+                self.unknown_tags[tag] = self.unknown_tags.get(tag, 0) + 1
+            if self.p > end:
+                raise ValueError(f"record {tag:#x} read {self.p - end} bytes past its length")
+            self.p = end
         if held:
             yield held
 
