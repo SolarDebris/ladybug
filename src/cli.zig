@@ -423,6 +423,9 @@ pub const StartSpec = union(enum) {
     pc: u64,
     /// Region name, borrowed from argv.
     mmio: []const u8,
+    /// A snapshot file (`emu --snapshot-out`), borrowed from argv: start
+    /// from the state it holds.
+    snapshot: []const u8,
 };
 
 pub const FuzzOptions = struct {
@@ -463,6 +466,7 @@ fn parseStart(v: []const u8) ParseError!StartSpec {
     if (std.mem.eql(u8, v, "entry")) return .entry;
     if (std.mem.startsWith(u8, v, "pc=")) return .{ .pc = try parseAddr(v[3..]) };
     if (std.mem.startsWith(u8, v, "mmio=")) return .{ .mmio = v[5..] };
+    if (std.mem.startsWith(u8, v, "snapshot:") and v.len > 9) return .{ .snapshot = v[9..] };
     return ParseError.BadStart;
 }
 

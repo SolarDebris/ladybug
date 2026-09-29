@@ -99,6 +99,12 @@ pub const Env = struct {
     helpers: []const Helper = &.{},
     helper_ctx: ?*anyopaque = null,
     on_retire: ?RetireHook = null,
+    /// Breakpoints: a run stops (as on its budget) before an instruction at
+    /// one of these pcs -- except the first instruction of the run, so a
+    /// run resumed at a breakpoint gets past it. `break_armed` is cleared
+    /// by the engine when a run starts.
+    breaks: ?*const std.AutoHashMapUnmanaged(u64, void) = null,
+    break_armed: bool = false,
     /// Guest instructions left to start. Null means no limit. Checked at each
     /// `insn_start`, so the budget is exact even in the middle of a block.
     budget: ?u64 = null,
@@ -269,8 +275,12 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 };
                 if (env.budget) |*left| {
                     if (left.* == 0) return .{ .budget = cur };
-                    left.* -|= 1 + @as(u64, merged);
                 }
+                if (env.breaks) |b| {
+                    if (env.break_armed and b.contains(cur.pc)) return .{ .budget = cur };
+                    env.break_armed = true;
+                }
+                if (env.budget) |*left| left.* -|= 1 + @as(u64, merged);
                 in_insn = true;
             },
             .set_label => {},

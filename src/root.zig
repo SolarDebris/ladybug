@@ -21,6 +21,8 @@ pub const dump = @import("dump.zig");
 pub const ir = @import("ir.zig");
 pub const emu = @import("emu.zig");
 pub const session = @import("session.zig");
+pub const snaptree = @import("snaptree.zig");
+pub const emu_debug = @import("emu_debug.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 
@@ -44,6 +46,8 @@ test {
     _ = ir;
     _ = emu;
     _ = session;
+    _ = snaptree;
+    _ = emu_debug;
     _ = debugger;
     _ = cli;
     std.testing.refAllDecls(@This());

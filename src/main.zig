@@ -43,6 +43,8 @@ const usage =
     \\                         insn=N, pc=ADDR or stop (docs/snapshot-format.md)
     \\      --restore FILE     continue from a snapshot (the image is optional)
     \\      --force            ...even on a machine, image or plugin that differs
+    \\  -i, --debug            the debugger, before the first instruction
+    \\  -b, --break ADDR       the debugger at ADDR (repeatable)
     \\      --max-insns N      stop after N instructions
     \\  -d op,op_opt           print each block's IR as lifted / as optimised
     \\      --no-opt           run the lifted IR as is (no optimiser)
@@ -464,14 +466,20 @@ fn cmdEmu(
     // A snapshot to continue from: read first, since it names the image.
     var restored: ?ladybug.session.Session.Snapshot = null;
     defer if (restored) |*r| r.deinit();
-    if (opts.restore.len > 0) {
-        const bytes = Io.Dir.cwd().readFileAlloc(io, opts.restore, gpa, .unlimited) catch |e| {
-            try err.print("ladybug: cannot read snapshot '{s}': {t}\n", .{ opts.restore, e });
+    // `--start snapshot:FILE` (a fuzz replay) restores it too, and then
+    // continues as the fuzzer's restore does.
+    const restore_path = if (opts.restore.len > 0) opts.restore else if (opts.start) |st| switch (st) {
+        .snapshot => |p| p,
+        else => "",
+    } else "";
+    if (restore_path.len > 0) {
+        const bytes = Io.Dir.cwd().readFileAlloc(io, restore_path, gpa, .unlimited) catch |e| {
+            try err.print("ladybug: cannot read snapshot '{s}': {t}\n", .{ restore_path, e });
             return EXIT_SETUP;
         };
         defer gpa.free(bytes);
         restored = ladybug.emu.snapfile.Snapshot.read(gpa, bytes) catch |e| {
-            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ opts.restore, e });
+            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ restore_path, e });
             return EXIT_SETUP;
         };
     }
@@ -532,11 +540,17 @@ fn cmdEmu(
         if (input.len > 0) s.sys.space.input.reset(input);
         s.apply(snap, opts.force) catch |e| {
             switch (e) {
-                error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ opts.restore, s.snap_diag.message(), if (opts.force) "" else " (--force to restore anyway)" }),
-                else => try err.print("ladybug: cannot restore '{s}': {t}\n", .{ opts.restore, e }),
+                error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ restore_path, s.snap_diag.message(), if (opts.force) "" else " (--force to restore anyway)" }),
+                else => try err.print("ladybug: cannot restore '{s}': {t}\n", .{ restore_path, e }),
             }
             return EXIT_SETUP;
         };
+        if (opts.start != null) {
+            // A fuzz replay from a snapshot start: the fuzzer snapshots the
+            // devices (a round trip) and every input starts fresh.
+            s.roundTripDevices() catch {};
+            s.resumeFresh();
+        }
         if (s.trace_rec) |r| r.stateChanged(s.stateBytes());
     } else if (s.boot()) |stop| {
         // Boot, reach the start point if any (without the input), then feed it.
@@ -616,7 +630,18 @@ fn cmdEmu(
         .pc => |pc| s.setStopAt(pc),
         .stop => {},
     };
-    const stop = s.run(budget) catch |e| {
+    const debugging = opts.debug or opts.break_len > 0;
+    const stop = if (debugging) blk: {
+        const r = ladybug.emu_debug.run(gpa, io, s, opts.break_buf[0..opts.break_len], opts.debug, opts.max_insns, out, err) catch |e| {
+            out.flush() catch {};
+            try err.print("ladybug: internal error while debugging: {t}\n", .{e});
+            return EXIT_SETUP;
+        };
+        break :blk r orelse {
+            out.flush() catch {};
+            return 0; // the user quit
+        };
+    } else s.run(budget) catch |e| {
         out.flush() catch {};
         try err.print("ladybug: internal error while running: {t}\n", .{e});
         return EXIT_SETUP;

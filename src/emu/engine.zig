@@ -373,6 +373,9 @@ pub fn Engine(comptime Arch: type) type {
         /// -- a snapshot and a restore, a debugger's steps -- is the run in
         /// one. `fresh` does it all (a new start, a fuzzer's restore).
         resume_at: Resume = .fresh,
+        /// Every block in the exact form (a debugger's watchpoints stop a
+        /// run at the next instruction boundary).
+        debug_exact: bool = false,
         /// Optimise direct exits against their successors' live-in sets
         /// (M12.IR2 1a). Off: every exit writes every global.
         exit_live: bool = true,
@@ -940,6 +943,7 @@ pub fn Engine(comptime Arch: type) type {
             if (comptime @hasDecl(Arch, "monitorPtr")) self.env.monitor = self.arch.monitorPtr();
             self.env.tlb = if (self.fast_mem) self.space.tlbPtr() else null;
             self.env.budget = max_insns;
+            self.env.break_armed = false;
             self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.tracing()) {
                 const held = self.trace_held != null;
@@ -1051,7 +1055,7 @@ pub fn Engine(comptime Arch: type) type {
                 // the guest can stop (a guest access, a helper, the
                 // instruction after one, an exit); tracing, taint and a
                 // budget that ends inside the block need every boundary.
-                const exact = self.env.taint != null or self.env.on_retire != null or
+                const exact = self.env.taint != null or self.env.on_retire != null or self.env.breaks != null or self.debug_exact or
                     (if (self.env.budget) |left| left < tb.insns else false);
                 // The last exit's epilogue is owed unless this is the
                 // successor it was optimised for, run in the optimised form

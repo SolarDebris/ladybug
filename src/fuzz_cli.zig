@@ -58,6 +58,7 @@ fn startSpec(s: cli.StartSpec) fuzz.StartPoint {
         .entry => .entry,
         .pc => |p| .{ .pc = p },
         .mmio => |name| .{ .mmio_read = name },
+        .snapshot => .current,
     };
 }
 
@@ -97,6 +98,32 @@ fn primed(
     };
     session_out.* = s;
 
+    // Start from a snapshot: the machine as it holds it, before priming.
+    if (opts.start == .snapshot) {
+        const path = opts.start.snapshot;
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
+            try err.print("ladybug: cannot read snapshot '{s}': {t}\n", .{ path, e });
+            s.destroy();
+            return null;
+        };
+        defer gpa.free(bytes);
+        var snap = ladybug.emu.snapfile.Snapshot.read(gpa, bytes) catch |e| {
+            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ path, e });
+            s.destroy();
+            return null;
+        };
+        defer snap.deinit();
+        _ = s.boot();
+        s.apply(&snap, false) catch |e| {
+            switch (e) {
+                error.Refused => try err.print("ladybug: cannot start from '{s}': {s}\n", .{ path, s.snap_diag.message() }),
+                else => try err.print("ladybug: cannot start from '{s}': {t}\n", .{ path, e }),
+            }
+            s.destroy();
+            return null;
+        };
+    }
+
     const fz = try s.fuzzer(.{
         .start = startSpec(opts.start),
         .max_insns = opts.max_insns,
@@ -129,7 +156,8 @@ const fuzz_usage =
     \\  -M, --machine FILE     the machine description (required)
     \\      --plugin FILE      load a peripheral plugin (.lua script or .so);
     \\                         may be repeated
-    \\      --start SPEC        snapshot at entry|pc=ADDR|mmio=NAME [default: entry]
+    \\      --start SPEC        snapshot at entry|pc=ADDR|mmio=NAME|snapshot:FILE
+    \\                          (a file from emu --snapshot-out) [default: entry]
     \\      --max-insns N       instructions per input before a hang [default: 1000000]
     \\      --iters N          standalone: stop after N execs (0 = forever)
     \\      --map-size N        coverage map size (power of two) [default: 64K]

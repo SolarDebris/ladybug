@@ -34,6 +34,9 @@ pub const StartPoint = union(enum) {
     /// Right after reset, before any instruction. The whole firmware is
     /// fuzzed.
     entry,
+    /// Wherever the machine is now: it was put there (a restored snapshot)
+    /// before `prime`, which neither resets nor runs it.
+    current,
     /// The first time execution reaches this address. Block-granular, so it
     /// must be a block start -- a function entry or a loop head, which is the
     /// usual harness point ("fuzz from `handle_packet`").
@@ -232,11 +235,13 @@ pub const Fuzzer = struct {
 
     /// Boot to the start point and snapshot there. Call once before `exec`.
     pub fn prime(self: *Fuzzer) Error!void {
-        if (self.cpu.reset()) |_| return Error.BootFailed;
+        if (self.opts.start != .current) {
+            if (self.cpu.reset()) |_| return Error.BootFailed;
+        }
         self.engine.coverage = &self.cov;
 
         switch (self.opts.start) {
-            .entry => {},
+            .entry, .current => {},
             .pc => |target| {
                 self.engine.stop_at = target;
                 defer self.engine.stop_at = null;

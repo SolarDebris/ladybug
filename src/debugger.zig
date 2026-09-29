@@ -1,9 +1,10 @@
 //! An interactive debugger over a stopped machine.
 //!
 //! Deliberately small and gdb-flavoured: the point is to poke at a guest that
-//! has hit a breakpoint without leaving the tool. There is no `disassemble`
-//! command yet -- that arrives with the disassembler in M5, and a command that
-//! could not do what its name says would be worse than a missing one.
+//! has hit a breakpoint without leaving the tool. One REPL, over any
+//! `Target`: the KVM machine (`ladybug run`) and the emulator
+//! (`ladybug emu --debug`, src/emu_debug.zig). A command a target cannot do
+//! says so rather than pretending.
 
 const std = @import("std");
 const Io = std.Io;
@@ -30,6 +31,32 @@ pub const HELP =
     \\  q                     quit
     \\
     \\Addresses are linear; `rip` or `.` means the current instruction.
+    \\An empty line repeats the last movement command.
+    \\
+;
+
+/// The emulator's commands (src/emu_debug.zig).
+pub const EMU_HELP =
+    \\  c                     continue (to a breakpoint, a watchpoint or a stop)
+    \\  s [n]                 step one (or n) instructions
+    \\  r                     registers;  reg <name> <value>  sets one
+    \\  x [addr] [len]        hexdump memory (default: at pc, 64 bytes)
+    \\  disas [addr] [n]      disassemble (default: 8 at pc)
+    \\  b <addr> / db / bl    breakpoints
+    \\  w <addr> [len]        stop after a write to [addr, addr+len) (default 4)
+    \\  rw <addr> [len]       ... or a read;  dw <addr> deletes;  wl lists
+    \\  set <addr> <hex>      write bytes into guest memory
+    \\  t [on|off]            toggle instruction tracing (stderr)
+    \\  snap <name>           take a named snapshot, in memory
+    \\  restore <name|file>   go back to a named snapshot, or a snapshot file
+    \\  snaps                 list the named snapshots
+    \\  save <file>           write the state now to a snapshot file
+    \\  rs [n]                step back one (or n) instructions
+    \\  rc                    continue backwards to a breakpoint or watchpoint
+    \\  goto <n>              go to instruction count n (forwards or back)
+    \\  q                     quit
+    \\
+    \\Addresses are guest addresses; `pc` or `.` means the current instruction.
     \\An empty line repeats the last movement command.
     \\
 ;
@@ -91,6 +118,16 @@ pub const Command = union(enum) {
     cont,
     step: u64,
     regs,
+    set_reg: struct { name: Path, value: u64 },
+    watch: struct { addr: u64, len: u64, write: bool },
+    del_watch: u64,
+    list_watches,
+    disas: struct { addr: ?u64, n: u32 },
+    list_snaps,
+    save: Path,
+    rstep: u64,
+    rcont,
+    goto: u64,
     /// `addr` null means "wherever RIP is".
     examine: struct { addr: ?u64, len: usize },
     set_break: u64,
@@ -112,7 +149,7 @@ pub const Command = union(enum) {
     /// a nasty surprise.
     pub fn isRepeatable(self: Command) bool {
         return switch (self) {
-            .cont, .step, .regs, .examine, .list_breaks, .help => true,
+            .cont, .step, .regs, .examine, .list_breaks, .help, .rstep, .rcont, .disas, .list_watches, .list_snaps => true,
             else => false,
         };
     }
@@ -144,7 +181,32 @@ pub fn parse(line: []const u8) ParseError!Command {
         const n = if (it.next()) |w| try concreteAddr(w) else 1;
         return .{ .step = @max(n, 1) };
     }
-    if (is(verb, &.{ "r", "reg", "regs", "info" })) return .regs;
+    if (is(verb, &.{"reg"})) {
+        const name = it.next() orelse return .regs;
+        const v = try concreteAddr(it.next() orelse return ParseError.MissingArgument);
+        return .{ .set_reg = .{ .name = try Path.init(name), .value = v } };
+    }
+    if (is(verb, &.{ "r", "regs", "info" })) return .regs;
+    if (is(verb, &.{ "w", "watch", "rw", "rwatch" })) {
+        const addr = try concreteAddr(it.next() orelse return ParseError.MissingArgument);
+        const len = if (it.next()) |x| try concreteAddr(x) else 4;
+        return .{ .watch = .{ .addr = addr, .len = @max(len, 1), .write = verb[0] == 'w' } };
+    }
+    if (is(verb, &.{ "dw", "unwatch" })) return .{ .del_watch = try concreteAddr(it.next() orelse return ParseError.MissingArgument) };
+    if (is(verb, &.{ "wl", "watches" })) return .list_watches;
+    if (is(verb, &.{ "disas", "dis", "u" })) {
+        const addr = if (it.next()) |x| try parseAddr(x) else null;
+        const n = if (it.next()) |x| try concreteAddr(x) else 8;
+        return .{ .disas = .{ .addr = addr, .n = @intCast(@min(@max(n, 1), 4096)) } };
+    }
+    if (is(verb, &.{"snaps"})) return .list_snaps;
+    if (is(verb, &.{"save"})) return .{ .save = try Path.init(it.next() orelse return ParseError.MissingArgument) };
+    if (is(verb, &.{ "rs", "rstep" })) {
+        const n = if (it.next()) |w| try concreteAddr(w) else 1;
+        return .{ .rstep = @max(n, 1) };
+    }
+    if (is(verb, &.{ "rc", "rcont" })) return .rcont;
+    if (is(verb, &.{"goto"})) return .{ .goto = try concreteAddr(it.next() orelse return ParseError.MissingArgument) };
     if (is(verb, &.{ "x", "dump" })) {
         const addr = if (it.next()) |w| try parseAddr(w) else null;
         const len = if (it.next()) |w| try concreteAddr(w) else 64;
@@ -221,27 +283,43 @@ pub fn explain(err: ParseError) []const u8 {
     };
 }
 
-/// Run the REPL until the user continues to a terminal stop, or quits.
-///
-/// Returns the reason the guest finally stopped, or null if the user quit.
-pub fn repl(
-    m: *Machine,
-    gpa: Allocator,
-    io: Io,
-    initial: StopReason,
-    err: *Io.Writer,
-) !?StopReason {
-    var stdin_buf: [1024]u8 = undefined;
-    var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
-    const in = &stdin_reader.interface;
+/// What the REPL drives. Each call reports failures itself (on `w`) and
+/// returns normally; an error return is an I/O failure of the REPL.
+pub const Target = struct {
+    ctx: *anyopaque,
+    vt: *const VTable,
 
+    pub const VTable = struct {
+        help: []const u8,
+        /// Say why the guest stopped, and show the registers if it can go on.
+        report: *const fn (ctx: *anyopaque, w: *Io.Writer) anyerror!void,
+        /// Can the guest go on from here?
+        resumable: *const fn (ctx: *anyopaque) bool,
+        cont: *const fn (ctx: *anyopaque, w: *Io.Writer) anyerror!void,
+        step: *const fn (ctx: *anyopaque, n: u64, w: *Io.Writer) anyerror!void,
+        regs: *const fn (ctx: *anyopaque, w: *Io.Writer) anyerror!void,
+        /// The current instruction's address (for `x`, `disas` with none).
+        pc: *const fn (ctx: *anyopaque) anyerror!u64,
+        examine: *const fn (ctx: *anyopaque, addr: u64, len: usize, w: *Io.Writer) anyerror!void,
+        write: *const fn (ctx: *anyopaque, addr: u64, bytes: []const u8, w: *Io.Writer) anyerror!void,
+        set_break: *const fn (ctx: *anyopaque, addr: u64, w: *Io.Writer) anyerror!void,
+        del_break: *const fn (ctx: *anyopaque, addr: u64, w: *Io.Writer) anyerror!void,
+        list_breaks: *const fn (ctx: *anyopaque, w: *Io.Writer) anyerror!void,
+        trace: *const fn (ctx: *anyopaque, on: bool, w: *Io.Writer) anyerror!void,
+        snapshot: *const fn (ctx: *anyopaque, name: []const u8, w: *Io.Writer) anyerror!void,
+        restore: *const fn (ctx: *anyopaque, name: []const u8, w: *Io.Writer) anyerror!void,
+        /// Everything else (`reg`, watchpoints, `disas`, `snaps`, `save`,
+        /// reverse execution): true if handled, false if this target has
+        /// no such command.
+        other: ?*const fn (ctx: *anyopaque, cmd: *const Command, w: *Io.Writer) anyerror!bool = null,
+    };
+};
+
+/// Run the REPL until the user continues to a stop the guest cannot go on
+/// from, or quits (false). `in` is the command input.
+pub fn replOn(t: Target, in: *Io.Reader, line_limit: usize, err: *Io.Writer) !bool {
     var last: Command = .{ .step = 1 };
-    var stop = initial;
-
-    try err.writeAll("\nladybug: ");
-    try stop.describe(err);
-    try err.writeByte('\n');
-    try m.writeRegisters(err);
+    try t.vt.report(t.ctx, err);
 
     while (true) {
         try err.writeAll("(ladybug) ");
@@ -253,7 +331,7 @@ pub fn repl(
                 // the buffer. Without discarding the rest of it, the next read
                 // hits the same error and the prompt spins forever.
                 _ = in.discardDelimiterInclusive('\n') catch {};
-                try err.print("line too long (limit {d} bytes)\n", .{stdin_buf.len});
+                try err.print("line too long (limit {d} bytes)\n", .{line_limit});
                 continue;
             },
             else => return e,
@@ -261,7 +339,7 @@ pub fn repl(
             // EOF: treat as continue-to-the-end rather than a silent exit, so
             // piping a script in does not leave the guest half-run.
             try err.writeByte('\n');
-            return stop;
+            return true;
         };
 
         var cmd = parse(line) catch |e| {
@@ -273,74 +351,166 @@ pub fn repl(
 
         switch (cmd) {
             .cont => {
-                machine_mod.clearInterrupt();
-                stop = try m.resumeGuest();
-                try report(m, err, stop);
-                if (!stop.isResumable()) return stop;
+                try t.vt.cont(t.ctx, err);
+                try t.vt.report(t.ctx, err);
+                if (!t.vt.resumable(t.ctx)) return true;
             },
             .step => |n| {
-                machine_mod.clearInterrupt();
-                for (0..n) |_| {
-                    stop = try m.step();
-                    if (stop != .step) break;
-                }
-                try report(m, err, stop);
-                if (!stop.isResumable()) return stop;
+                try t.vt.step(t.ctx, n, err);
+                try t.vt.report(t.ctx, err);
+                if (!t.vt.resumable(t.ctx)) return true;
             },
-            .regs => try m.writeRegisters(err),
+            .regs => try t.vt.regs(t.ctx, err),
             .examine => |e| {
-                const at = try resolve(m, e.addr);
-                if (m.readLinear(at, e.len)) |bytes| {
-                    try hexdump(err, at, bytes);
-                } else |read_err| {
-                    try err.print("cannot read 0x{x}: {t}\n", .{ at, read_err });
-                }
+                const at = e.addr orelse try t.vt.pc(t.ctx);
+                try t.vt.examine(t.ctx, at, e.len, err);
             },
-            .set_break => |addr| {
-                if (m.addBreakpoint(addr)) {
-                    try err.print("breakpoint at 0x{x}\n", .{addr});
-                } else |e| {
-                    try err.print("cannot break at 0x{x}: {t}\n", .{ addr, e });
-                }
-            },
-            .del_break => |addr| {
-                if (try m.removeBreakpoint(addr)) {
-                    try err.print("removed breakpoint at 0x{x}\n", .{addr});
-                } else {
-                    try err.print("no breakpoint at 0x{x}\n", .{addr});
-                }
-            },
-            .list_breaks => {
-                const list = m.breakpointList();
-                if (list.len == 0) try err.writeAll("no breakpoints\n");
-                for (list) |addr| try err.print("  0x{x}\n", .{addr});
-            },
-            .write_mem => |wm| {
-                if (m.writeLinear(wm.addr, wm.bytes.slice())) {
-                    try err.print("wrote {d} byte(s) at 0x{x}\n", .{ wm.bytes.len, wm.addr });
-                } else |e| {
-                    try err.print("cannot write 0x{x}: {t}\n", .{ wm.addr, e });
-                }
-            },
-            .trace => |on| {
-                m.setTracing(on);
-                try err.print("tracing {s}\n", .{if (on) "on" else "off"});
-            },
-            .snapshot => |path| try writeSnapshot(m, gpa, io, path.slice(), err),
-            .restore => |path| try readSnapshot(m, gpa, io, path.slice(), err),
-            .quit => return null,
-            .help => try err.writeAll(HELP),
+            .set_break => |addr| try t.vt.set_break(t.ctx, addr, err),
+            .del_break => |addr| try t.vt.del_break(t.ctx, addr, err),
+            .list_breaks => try t.vt.list_breaks(t.ctx, err),
+            .write_mem => |wm| try t.vt.write(t.ctx, wm.addr, wm.bytes.slice(), err),
+            .trace => |on| try t.vt.trace(t.ctx, on, err),
+            .snapshot => |path| try t.vt.snapshot(t.ctx, path.slice(), err),
+            .restore => |path| try t.vt.restore(t.ctx, path.slice(), err),
+            .quit => return false,
+            .help => try err.writeAll(t.vt.help),
             .repeat => {},
+            else => {
+                const handled = if (t.vt.other) |f| try f(t.ctx, &cmd, err) else false;
+                if (!handled) try err.print("`{t}` is not available here\n", .{std.meta.activeTag(cmd)});
+                // A movement command may have ended the run.
+                switch (cmd) {
+                    .rstep, .rcont, .goto => if (!t.vt.resumable(t.ctx)) return true,
+                    else => {},
+                }
+            },
         }
         try err.flush();
     }
 }
 
-fn report(m: *Machine, err: *Io.Writer, stop: StopReason) !void {
-    try err.writeAll("ladybug: ");
-    try stop.describe(err);
+/// The KVM machine as a `Target`.
+const MachineTarget = struct {
+    m: *Machine,
+    gpa: Allocator,
+    io: Io,
+    stop: StopReason,
+
+    fn from(ctx: *anyopaque) *MachineTarget {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    const vt = Target.VTable{
+        .help = HELP,
+        .report = reportFn,
+        .resumable = resumableFn,
+        .cont = contFn,
+        .step = stepFn,
+        .regs = regsFn,
+        .pc = pcFn,
+        .examine = examineFn,
+        .write = writeFn,
+        .set_break = setBreakFn,
+        .del_break = delBreakFn,
+        .list_breaks = listBreaksFn,
+        .trace = traceFn,
+        .snapshot = snapFn,
+        .restore = restoreFn,
+    };
+
+    fn reportFn(ctx: *anyopaque, w: *Io.Writer) anyerror!void {
+        const self = from(ctx);
+        try w.writeAll("ladybug: ");
+        try self.stop.describe(w);
+        try w.writeByte('\n');
+        if (self.stop.isResumable()) try self.m.writeRegisters(w);
+    }
+    fn resumableFn(ctx: *anyopaque) bool {
+        return from(ctx).stop.isResumable();
+    }
+    fn contFn(ctx: *anyopaque, _: *Io.Writer) anyerror!void {
+        const self = from(ctx);
+        machine_mod.clearInterrupt();
+        self.stop = try self.m.resumeGuest();
+    }
+    fn stepFn(ctx: *anyopaque, n: u64, _: *Io.Writer) anyerror!void {
+        const self = from(ctx);
+        machine_mod.clearInterrupt();
+        for (0..n) |_| {
+            self.stop = try self.m.step();
+            if (self.stop != .step) break;
+        }
+    }
+    fn regsFn(ctx: *anyopaque, w: *Io.Writer) anyerror!void {
+        try from(ctx).m.writeRegisters(w);
+    }
+    fn pcFn(ctx: *anyopaque) anyerror!u64 {
+        return resolve(from(ctx).m, null);
+    }
+    fn examineFn(ctx: *anyopaque, at: u64, len: usize, w: *Io.Writer) anyerror!void {
+        if (from(ctx).m.readLinear(at, len)) |bytes| {
+            try hexdump(w, at, bytes);
+        } else |read_err| {
+            try w.print("cannot read 0x{x}: {t}\n", .{ at, read_err });
+        }
+    }
+    fn writeFn(ctx: *anyopaque, addr: u64, bytes: []const u8, w: *Io.Writer) anyerror!void {
+        if (from(ctx).m.writeLinear(addr, bytes)) {
+            try w.print("wrote {d} byte(s) at 0x{x}\n", .{ bytes.len, addr });
+        } else |e| {
+            try w.print("cannot write 0x{x}: {t}\n", .{ addr, e });
+        }
+    }
+    fn setBreakFn(ctx: *anyopaque, addr: u64, w: *Io.Writer) anyerror!void {
+        if (from(ctx).m.addBreakpoint(addr)) {
+            try w.print("breakpoint at 0x{x}\n", .{addr});
+        } else |e| {
+            try w.print("cannot break at 0x{x}: {t}\n", .{ addr, e });
+        }
+    }
+    fn delBreakFn(ctx: *anyopaque, addr: u64, w: *Io.Writer) anyerror!void {
+        if (try from(ctx).m.removeBreakpoint(addr)) {
+            try w.print("removed breakpoint at 0x{x}\n", .{addr});
+        } else {
+            try w.print("no breakpoint at 0x{x}\n", .{addr});
+        }
+    }
+    fn listBreaksFn(ctx: *anyopaque, w: *Io.Writer) anyerror!void {
+        const list = from(ctx).m.breakpointList();
+        if (list.len == 0) try w.writeAll("no breakpoints\n");
+        for (list) |addr| try w.print("  0x{x}\n", .{addr});
+    }
+    fn traceFn(ctx: *anyopaque, on: bool, w: *Io.Writer) anyerror!void {
+        from(ctx).m.setTracing(on);
+        try w.print("tracing {s}\n", .{if (on) "on" else "off"});
+    }
+    fn snapFn(ctx: *anyopaque, path: []const u8, w: *Io.Writer) anyerror!void {
+        const self = from(ctx);
+        try writeSnapshot(self.m, self.gpa, self.io, path, w);
+    }
+    fn restoreFn(ctx: *anyopaque, path: []const u8, w: *Io.Writer) anyerror!void {
+        const self = from(ctx);
+        try readSnapshot(self.m, self.gpa, self.io, path, w);
+    }
+};
+
+/// Run the REPL over a KVM machine until the user continues to a terminal
+/// stop, or quits.
+///
+/// Returns the reason the guest finally stopped, or null if the user quit.
+pub fn repl(
+    m: *Machine,
+    gpa: Allocator,
+    io: Io,
+    initial: StopReason,
+    err: *Io.Writer,
+) !?StopReason {
+    var stdin_buf: [1024]u8 = undefined;
+    var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    var mt = MachineTarget{ .m = m, .gpa = gpa, .io = io, .stop = initial };
     try err.writeByte('\n');
-    if (stop.isResumable()) try m.writeRegisters(err);
+    if (!try replOn(.{ .ctx = &mt, .vt = &MachineTarget.vt }, &stdin_reader.interface, stdin_buf.len, err)) return null;
+    return mt.stop;
 }
 
 fn resolve(m: *Machine, addr: ?u64) !u64 {
@@ -522,4 +692,28 @@ test "the help text mentions every command the parser accepts" {
     for ([_][]const u8{ "c", "s", "r", "x", "b", "db", "bl", "set", "t", "snap", "restore", "q" }) |name| {
         try testing.expect(std.mem.indexOf(u8, HELP, name) != null);
     }
+    for ([_][]const u8{ "c", "s", "r", "reg", "x", "disas", "b", "db", "bl", "w ", "rw", "dw", "wl", "set", "t", "snap", "restore", "snaps", "save", "rs", "rc", "goto", "q" }) |name| {
+        try testing.expect(std.mem.indexOf(u8, EMU_HELP, name) != null);
+    }
+}
+
+test "the emulator's commands parse" {
+    try testing.expectEqual(Command.regs, try parseLine("reg"));
+    const sr = try parseLine("reg r3 0x10");
+    try testing.expectEqualStrings("r3", sr.set_reg.name.slice());
+    try testing.expectEqual(0x10, sr.set_reg.value);
+    const w = try parseLine("w 0x20000000");
+    try testing.expect(w.watch.write and w.watch.len == 4);
+    const rw = try parseLine("rw 0x20000000 8");
+    try testing.expect(!rw.watch.write and rw.watch.len == 8);
+    try testing.expectEqual(Command{ .del_watch = 0x20 }, try parseLine("dw 0x20"));
+    try testing.expectEqual(Command.list_watches, try parseLine("wl"));
+    try testing.expectEqual(null, (try parseLine("disas")).disas.addr);
+    try testing.expectEqual(16, (try parseLine("disas 0x100 16")).disas.n);
+    try testing.expectEqual(Command{ .rstep = 1 }, try parseLine("rs"));
+    try testing.expectEqual(Command{ .rstep = 5 }, try parseLine("rs 5"));
+    try testing.expectEqual(Command.rcont, try parseLine("rc"));
+    try testing.expectEqual(Command{ .goto = 1000 }, try parseLine("goto 1000"));
+    try testing.expectEqual(Command.list_snaps, try parseLine("snaps"));
+    try testing.expectEqualStrings("a.snap", (try parseLine("save a.snap")).save.slice());
 }

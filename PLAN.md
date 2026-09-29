@@ -1058,6 +1058,30 @@ trace equal the uninterrupted run. A different machine file or plugin
 is refused with the reason. `snapshot diff` around a function call shows
 exactly the pages and registers it wrote.
 
+*S status: done* (1013713, a2879ad and the S3-S4 commit).
+S1 `src/emu/snapfile.zig` (HEAD, CPUS with `trace.schemaOf`'s schema,
+CORE behind a layout hash, MEM as the pages touched since the image was
+loaded, deflated, DEVS, ENGN); docs/snapshot-format.md. S2 `emu
+--snapshot-at insn=N|pc=ADDR|stop --snapshot-out F` (writes and ends
+the run), `emu --restore F [--force]` (image optional; `--max-insns`
+stays a total), `snapshot info|diff`, `fuzz --start snapshot:F` (and
+`emu --start snapshot:F` replays as the fuzzer runs). What made a run
+in pieces equal the run in one: the engine resumes a stopped run where
+it stopped (`Engine.resume_at`: the between-blocks work for the next
+instruction is not done twice). S3 `emu --debug` / `--break ADDR`: the
+M4 REPL generalised over a `debugger.Target` (the KVM machine is one),
+registers from the schema, `reg`, `disas`, breakpoints checked by the
+interpreter before each instruction, watchpoints (`w`, `rw`) through an
+address-space hook, `snap`/`restore`/`snaps`/`save`; `rs`, `rc`, `goto`
+parse and wait for 2b. S4 `src/snaptree.zig`: named nodes, each the
+pages dirty since its parent, the root a copy of all memory.
+Acceptance: tests/firmware/snapshot_check.py (the tester's) -- 71/71
+runs restore exactly in a fresh process, refusal names the machine or
+plugin, the diff around `scribble()` is exactly target[32..96) and the
+stack; tools/snaptree_check.py -- 71/71 runs, in-process restores of a
+two-node tree then re-running equal the straight run, registers and
+all of SRAM.
+
 *Part I -- instrumentation.*
 
 - **I1, one instrumentation core** in the engine. Events: block

@@ -14,6 +14,7 @@ const Io = std.Io;
 const emu = @import("emu.zig");
 const arm_m = @import("arch/arm.zig").m;
 const arm_a = @import("arch/arm.zig").a;
+const arm_common = @import("arch/arm.zig").common;
 const loader = @import("loader.zig");
 
 pub const Engine = emu.engine.Engine(arm_m.Cpu);
@@ -439,6 +440,71 @@ pub const Session = struct {
         return s;
     }
 
+    /// Disassemble `n` instructions from `addr` in the core's current
+    /// instruction set.
+    pub fn disassemble(self: *Session, addr: u64, n: u32, w: *Io.Writer) !void {
+        var buf: [4096]u8 = undefined;
+        var len: usize = @min(buf.len, @as(usize, n) * 4);
+        // As many bytes as are readable, up to what n instructions need.
+        while (len > 0) : (len -= 2) {
+            if (self.sys.space.readBytes(addr, buf[0..len])) |_| break else |_| {}
+        }
+        if (len == 0) {
+            try w.print("cannot read 0x{x:0>8}\n", .{addr});
+            return;
+        }
+        var text: Io.Writer.Allocating = .init(self.gpa);
+        defer text.deinit();
+        switch (self.core) {
+            .m => |c| try arm_common.disas.listingFor(&text.writer, c.cpu.cfg.model.profile, buf[0..len], @truncate(addr)),
+            .a => |c| if (c.cpu.state.ctl & (1 << 5) != 0) {
+                try arm_common.disas.listingFor(&text.writer, .v7em, buf[0..len], @truncate(addr));
+            } else {
+                var off: usize = 0;
+                while (off + 4 <= len) : (off += 4) {
+                    const word = std.mem.readInt(u32, buf[off..][0..4], .little);
+                    const pc: u32 = @truncate(addr + off);
+                    try text.writer.print("{x:0>8}:  {x:0>8}   ", .{ pc, word });
+                    try arm_common.disas.format(&text.writer, arm_common.decode_a32.decodeA32(c.cpu.cfg.model.arch, word), pc);
+                    try text.writer.writeByte('\n');
+                }
+            },
+        }
+        var lines = std.mem.splitScalar(u8, text.written(), '\n');
+        var k: u32 = 0;
+        while (lines.next()) |l| : (k += 1) {
+            if (k == n or l.len == 0) break;
+            try w.print("{s}\n", .{l});
+        }
+    }
+
+    /// Stop the run in progress after the instruction being executed (a
+    /// watchpoint's hook): the budget is spent.
+    pub fn stopSoon(self: *Session) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.env.budget = 0,
+        }
+    }
+
+    /// Breakpoints (null: none), and every block in the exact form while
+    /// debugging.
+    pub fn setDebug(self: *Session, breaks: ?*const std.AutoHashMapUnmanaged(u64, void), exact: bool) void {
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.env.breaks = breaks;
+                c.engine.debug_exact = exact;
+            },
+        }
+    }
+
+    /// The next run does the between-blocks work at its start again, as a
+    /// fuzzer's restore does.
+    pub fn resumeFresh(self: *Session) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.resume_at = .fresh,
+        }
+    }
+
     /// Stop the next run when the pc reaches `pc` at a block start (null:
     /// never).
     pub fn setStopAt(self: *Session, pc: ?u64) void {
@@ -528,10 +594,17 @@ pub const Session = struct {
     /// The machine's whole state now, as a snapshot (between runs: the
     /// state is exact).
     pub fn capture(self: *Session) CaptureError!Snapshot {
+        return self.captureWith(true);
+    }
+
+    /// `capture`, with or without the memory pages and the provenance (a
+    /// snapshot tree keeps memory its own way, and never leaves the
+    /// process).
+    pub fn captureWith(self: *Session, full: bool) CaptureError!Snapshot {
         var snap = Snapshot.init(self.gpa);
         errdefer snap.deinit();
         const a = snap.allocator();
-        snap.prov = try self.provenance(a);
+        if (full) snap.prov = try self.provenance(a);
         snap.state = try a.dupe(u8, self.stateBytes());
         switch (self.core) {
             .m => |c| {
@@ -559,7 +632,7 @@ pub const Session = struct {
         var pages: std.ArrayList(emu.snapfile.Page) = .empty;
         for (sp.regions.items, 0..) |*r, i| {
             try regions.append(a, .{ .name = r.name, .base = r.base, .size = r.size, .kind = regionKind(r) });
-            if (r.bytes() == null) continue;
+            if (!full or r.bytes() == null) continue;
             var it = r.touched.iterator(.{});
             while (it.next()) |p| {
                 const data = sp.pageBytes(i, p) orelse continue;
@@ -706,6 +779,14 @@ pub const Session = struct {
             self.snap_diag.set("page {d} of region {d} does not fit the machine", .{ p.index, p.region });
             return error.Refused;
         };
+        try self.applyState(snap);
+    }
+
+    /// Everything of `snap` but its memory pages, unchecked: the core, the
+    /// devices, the clock and the input positions. For a snapshot of this
+    /// very session (a snapshot tree).
+    pub fn applyState(self: *Session, snap: *const Snapshot) ApplyError!void {
+        const sp = &self.sys.space;
         switch (self.core) {
             .m => |c| {
                 if (snap.core.len != @sizeOf(arm_m.Cpu.Core)) return error.Refused;
