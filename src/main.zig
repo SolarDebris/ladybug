@@ -21,7 +21,9 @@ const usage =
     \\  fuzz <firmware> fuzz firmware (standalone, or an AFL++ forkserver)
     \\  info            report what this host's KVM supports
     \\  disas <file>    disassemble a file without running it
-    \\  snapshot <file> describe a snapshot                     (not yet built)
+    \\  snapshot <file> describe a snapshot (a KVM one, or an emu one)
+    \\  snapshot info FILE      an emu snapshot: machine, registers, memory, devices
+    \\  snapshot diff A B       what changed between two emu snapshots
     \\  trace render FILE [--format text|tenet]
     \\                  render a binary trace (emu --trace-out): as the
     \\                  text trace (emu --trace's stderr), or for Tenet
@@ -36,6 +38,11 @@ const usage =
     \\                         may be repeated
     \\  -t, --trace            one line per instruction, on stderr
     \\      --trace-out FILE   record the binary trace (docs/trace-format.md)
+    \\      --snapshot-at WHEN --snapshot-out FILE
+    \\                         write a snapshot and end the run; WHEN is
+    \\                         insn=N, pc=ADDR or stop (docs/snapshot-format.md)
+    \\      --restore FILE     continue from a snapshot (the image is optional)
+    \\      --force            ...even on a machine, image or plugin that differs
     \\      --max-insns N      stop after N instructions
     \\  -d op,op_opt           print each block's IR as lifted / as optimised
     \\      --no-opt           run the lifted IR as is (no optimiser)
@@ -284,6 +291,15 @@ fn cmdRun(
             return 1;
         };
         defer gpa.free(bytes);
+        if (std.mem.startsWith(u8, bytes, ladybug.emu.snapfile.magic)) {
+            var es = ladybug.emu.snapfile.Snapshot.read(gpa, bytes) catch |e| {
+                try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ args[0], e });
+                return 1;
+            };
+            defer es.deinit();
+            try ladybug.emu.snapdiff.info(&es, out);
+            return 0;
+        }
         var snap = ladybug.snapshot.Snapshot.fromBytes(gpa, bytes) catch |e| {
             try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ opts.restore_in, e });
             return 1;
@@ -784,8 +800,32 @@ fn cmdSnapshot(
     out: *Io.Writer,
     err: *Io.Writer,
 ) !u8 {
+    if (args.len >= 1 and (std.mem.eql(u8, args[0], "info") or std.mem.eql(u8, args[0], "diff"))) {
+        const want: usize = if (args[0][0] == 'i') 2 else 3;
+        if (args.len != want) {
+            try err.writeAll("ladybug: usage: ladybug snapshot info FILE | ladybug snapshot diff A B\n");
+            return 2;
+        }
+        var snaps: [2]ladybug.emu.snapfile.Snapshot = undefined;
+        var n: usize = 0;
+        defer for (snaps[0..n]) |*x| x.deinit();
+        for (args[1..]) |path| {
+            const b = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
+                try err.print("ladybug: cannot read '{s}': {t}\n", .{ path, e });
+                return 1;
+            };
+            defer gpa.free(b);
+            snaps[n] = ladybug.emu.snapfile.Snapshot.read(gpa, b) catch |e| {
+                try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ path, e });
+                return 1;
+            };
+            n += 1;
+        }
+        if (want == 2) try ladybug.emu.snapdiff.info(&snaps[0], out) else try ladybug.emu.snapdiff.diff(gpa, &snaps[0], &snaps[1], out);
+        return 0;
+    }
     if (args.len != 1) {
-        try err.writeAll("ladybug: usage: ladybug snapshot <file>\n");
+        try err.writeAll("ladybug: usage: ladybug snapshot <file> | snapshot info FILE | snapshot diff A B\n");
         return 2;
     }
     const bytes = Io.Dir.cwd().readFileAlloc(io, args[0], gpa, .unlimited) catch |e| {

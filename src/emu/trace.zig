@@ -24,9 +24,10 @@ const AddressSpace = space_mod.AddressSpace;
 const Access = space_mod.Access;
 
 pub const magic = "LBTRACE\x00";
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 
-/// Record tags. Every record is a tag byte and its payload.
+/// Record tags. Every record is a tag byte, a u32 payload length and the
+/// payload; a reader skips tags it does not know.
 pub const Tag = enum(u8) {
     /// Once, before any instruction: the architecture, the CPU, the state
     /// schema, the memory map and the whole initial state.
@@ -150,6 +151,10 @@ pub const Recorder = struct {
     /// The old value of the store in flight (the `before` phase saw it).
     pending_old: ?u64 = null,
     failed: bool = false,
+    /// The record being built (its tag, and its payload in `rb`): written
+    /// out, with its length, when the next one starts.
+    open_tag: ?Tag = null,
+    rb: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: Allocator, w: *Io.Writer) Recorder {
         var r = Recorder{ .gpa = gpa, .w = w };
@@ -168,6 +173,7 @@ pub const Recorder = struct {
     pub fn deinit(self: *Recorder) void {
         self.gpa.free(self.shadow);
         self.gpa.free(self.cur);
+        self.rb.deinit(self.gpa);
     }
 
     fn sync(self: *Recorder) void {
@@ -175,25 +181,43 @@ pub const Recorder = struct {
     }
 
     fn put(self: *Recorder, comptime T: type, v: T) void {
-        self.w.writeInt(T, v, .little) catch {
-            self.failed = true;
-        };
+        self.bytes(&std.mem.toBytes(std.mem.nativeToLittle(T, v)));
     }
 
     fn bytes(self: *Recorder, b: []const u8) void {
-        self.w.writeAll(b) catch {
+        self.rb.appendSlice(self.gpa, b) catch {
             self.failed = true;
         };
     }
 
+    /// Write out the record being built.
+    fn close(self: *Recorder) void {
+        const t = self.open_tag orelse return;
+        self.open_tag = null;
+        self.w.writeByte(@intFromEnum(t)) catch {
+            self.failed = true;
+        };
+        self.w.writeInt(u32, @intCast(self.rb.items.len), .little) catch {
+            self.failed = true;
+        };
+        self.w.writeAll(self.rb.items) catch {
+            self.failed = true;
+        };
+        self.rb.clearRetainingCapacity();
+    }
+
+    /// A name of at most 255 bytes (longer ones are cut there: region,
+    /// register and core names are short).
     fn str8(self: *Recorder, s: []const u8) void {
         const n: u8 = @intCast(@min(s.len, 255));
         self.put(u8, n);
         self.bytes(s[0..n]);
     }
 
+    /// Start a record (writing out the one before).
     fn tag(self: *Recorder, t: Tag) void {
-        self.put(u8, @intFromEnum(t));
+        self.close();
+        self.open_tag = t;
     }
 
     /// The machine, and the state as it is now.
@@ -335,6 +359,7 @@ pub const Recorder = struct {
     pub fn end(self: *Recorder) void {
         self.sync();
         self.tag(.end);
+        self.close();
         self.w.flush() catch {
             self.failed = true;
         };
@@ -352,7 +377,7 @@ pub const Recorder = struct {
         const sp = self.space.?;
         if (a.phase == .before) {
             self.pending_old = null;
-            if (a.kind == .write and sp.mmu == null) {
+            if (a.kind == .write and sp.identityMapped()) {
                 if (sp.resolve(a.addr)) |found| switch (found[0].kind) {
                     .ram, .rom => {
                         var buf: [8]u8 = @splat(0);
@@ -371,7 +396,7 @@ pub const Recorder = struct {
         // The device or memory at the address, as the guest named it (an
         // MMU's translation is not undone here: the region is looked up by
         // the address when there is none).
-        if (sp.mmu == null) {
+        if (sp.identityMapped()) {
             if (sp.resolve(a.addr)) |found| {
                 for (sp.regions.items, 0..) |*r, i| if (r == found[0]) {
                     region = @intCast(i);
@@ -456,6 +481,9 @@ pub const Tee = struct {
 
 pub const ReadError = error{ NotATrace, UnsupportedVersion, Truncated, BadRecord, NoArch } || Allocator.Error;
 
+/// The largest CPU state a trace may describe.
+pub const max_state = 1 << 16;
+
 pub const Region = struct { kind: u8, base: u64, size: u64, name: []const u8 };
 
 pub const Mem = struct {
@@ -494,11 +522,13 @@ pub const Reader = struct {
     state_len: usize = 0,
     schema: []Reg = &.{},
     regions: []Region = &.{},
+    /// The end of the record being read.
+    end: usize = 0,
 
     pub fn init(gpa: Allocator, b: []const u8) ReadError!Reader {
         if (b.len < 12 or !std.mem.eql(u8, b[0..8], magic)) return error.NotATrace;
         if (std.mem.readInt(u16, b[8..10], .little) != version) return error.UnsupportedVersion;
-        return .{ .gpa = gpa, .b = b, .at = 12 };
+        return .{ .gpa = gpa, .b = b, .at = 12, .end = b.len };
     }
 
     pub fn deinit(self: *Reader) void {
@@ -508,7 +538,7 @@ pub const Reader = struct {
     }
 
     fn take(self: *Reader, n: usize) ReadError![]const u8 {
-        if (self.b.len - self.at < n) return error.Truncated;
+        if (self.end - self.at < n) return error.Truncated;
         defer self.at += n;
         return self.b[self.at..][0..n];
     }
@@ -535,21 +565,43 @@ pub const Reader = struct {
 
     /// The next record, or null at the end of the stream.
     pub fn next(self: *Reader) ReadError!?Record {
-        if (self.at >= self.b.len) return null;
-        const t: Tag = @enumFromInt((try self.take(1))[0]);
+        while (true) {
+            if (self.at >= self.b.len) return null;
+            self.end = self.b.len;
+            const t: Tag = @enumFromInt((try self.take(1))[0]);
+            const len = try self.int(u32);
+            if (self.b.len - self.at < len) return error.Truncated;
+            const rec_end = self.at + len;
+            self.end = rec_end;
+            // Whatever the record says, the next one starts after it.
+            defer {
+                self.at = rec_end;
+                self.end = self.b.len;
+            }
+            if (try self.record(t)) |r| return r;
+        }
+    }
+
+    /// One record's payload; null for a tag this reader does not know.
+    fn record(self: *Reader, t: Tag) ReadError!?Record {
         switch (t) {
             .arch => {
                 const arch = try self.str8();
                 const cpu = try self.str8();
                 const flags = try self.int(u32);
                 const n = try self.int(u32);
+                if (n > max_state) return error.BadRecord;
                 const nregs = try self.int(u16);
                 self.gpa.free(self.schema);
-                self.schema = try self.gpa.alloc(Reg, nregs);
-                for (self.schema) |*r| {
+                self.schema = &.{};
+                const schema = try self.gpa.alloc(Reg, nregs);
+                self.schema = schema;
+                for (schema) |*r| {
                     r.name = try self.str8();
                     r.offset = try self.int(u32);
                     r.size = try self.int(u8);
+                    // Every register inside the state, and at most 8 bytes.
+                    if (r.size == 0 or r.size > 8 or @as(u64, r.offset) + r.size > n) return error.BadRecord;
                 }
                 const nreg = try self.int(u16);
                 self.gpa.free(self.regions);
@@ -597,6 +649,7 @@ pub const Reader = struct {
                 const value = try self.int(u64);
                 const old: ?u64 = if (flags.has_old) try self.int(u64) else null;
                 const region = try self.int(u16);
+                if (size == 0 or size > 8) return error.BadRecord;
                 return .{ .mem = .{ .flags = flags, .size = size, .pc = pc, .addr = addr, .value = value, .old = old, .region = if (region == 0xffff) null else region } };
             },
             .event => {
@@ -612,7 +665,7 @@ pub const Reader = struct {
                 return .{ .stop = .{ .retired = retired, .text = text } };
             },
             .end => return .end,
-            _ => return error.BadRecord,
+            _ => return null,
         }
     }
 
@@ -625,17 +678,20 @@ pub const Reader = struct {
 // -- rendering --------------------------------------------------------------------
 
 /// Formats one text-trace line from a state: an architecture's
-/// `formatTrace`.
-pub const FormatFn = *const fn (state: []const u8, flags: u32, w: *Io.Writer, pc: u64) Io.Writer.Error!void;
+/// `formatTrace`, and the state size it expects.
+pub const Formatter = struct {
+    func: *const fn (state: []const u8, flags: u32, w: *Io.Writer, pc: u64) Io.Writer.Error!void,
+    state_size: usize,
+};
 
-pub const RenderError = ReadError || Io.Writer.Error || error{UnknownArch};
+pub const RenderError = ReadError || Io.Writer.Error || error{ UnknownArch, StateSizeMismatch };
 
 /// The text trace, as `emu --trace` writes it to stderr. `formatter` maps
 /// an ArchInfo.arch name to its line formatter.
-pub fn renderText(gpa: Allocator, trace: []const u8, out: *Io.Writer, formatter: *const fn ([]const u8) ?FormatFn) RenderError!void {
+pub fn renderText(gpa: Allocator, trace: []const u8, out: *Io.Writer, formatter: *const fn ([]const u8) ?Formatter) RenderError!void {
     var r = try Reader.init(gpa, trace);
     defer r.deinit();
-    var fmt: ?FormatFn = null;
+    var fmt: ?Formatter = null;
     var flags: u32 = 0;
     // The held line: rendered when its instruction retired (or again after
     // an exception), written when the next one retires.
@@ -644,23 +700,27 @@ pub fn renderText(gpa: Allocator, trace: []const u8, out: *Io.Writer, formatter:
     var held_pc: ?u64 = null;
     while (try r.next()) |rec| switch (rec) {
         .arch => |a| {
-            fmt = formatter(a.info.arch) orelse return error.UnknownArch;
+            const f = formatter(a.info.arch) orelse return error.UnknownArch;
+            if (a.state.len != f.state_size) return error.StateSizeMismatch;
+            fmt = f;
             flags = a.info.flags;
         },
         .insn => |i| {
+            const f = fmt orelse return error.NoArch;
             if (held_pc != null) try out.writeAll(held.written());
             held.clearRetainingCapacity();
-            try fmt.?(r.stateBytes(), flags, &held.writer, i.pc);
+            try f.func(r.stateBytes(), flags, &held.writer, i.pc);
             held_pc = i.pc;
         },
         .rehold => if (held_pc) |pc| {
             held.clearRetainingCapacity();
-            try fmt.?(r.stateBytes(), flags, &held.writer, pc);
+            try fmt.?.func(r.stateBytes(), flags, &held.writer, pc);
         },
-        .fault_insn => |f| {
+        .fault_insn => |fi| {
+            const f = fmt orelse return error.NoArch;
             if (held_pc != null) try out.writeAll(held.written());
             held_pc = null;
-            try fmt.?(r.stateBytes(), flags, out, f.pc);
+            try f.func(r.stateBytes(), flags, out, fi.pc);
         },
         .release => if (held_pc != null) {
             try out.writeAll(held.written());
@@ -692,6 +752,7 @@ pub fn renderTenet(gpa: Allocator, trace: []const u8, out: *Io.Writer) RenderErr
         },
         .mem => |m| try mem.append(gpa, m),
         .insn, .fault_insn => {
+            if (last.len == 0) return error.NoArch;
             const pc = switch (rec) {
                 .insn => |i| i.pc,
                 .fault_insn => |f| f.pc,
@@ -855,8 +916,8 @@ test "the text renderer holds a line until the next instruction, as the engine d
         fn line(state: []const u8, _: u32, w: *Io.Writer, pc: u64) Io.Writer.Error!void {
             try w.print("{x} {d} {d}\n", .{ pc, std.mem.readInt(u32, state[0..4], .little), std.mem.readInt(u32, state[4..8], .little) });
         }
-        fn pick(_: []const u8) ?FormatFn {
-            return line;
+        fn pick(_: []const u8) ?Formatter {
+            return .{ .func = line, .state_size = 8 };
         }
     };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -900,4 +961,92 @@ test "the tee passes stderr through and records it in order with the instruction
     };
     try testing.expectEqualStrings("fault: a long note that does not fit the buffer\n", logged.items);
     try testing.expectEqualStrings("stop: x\n", (try r.next()).?.log);
+}
+
+test "hostile traces are refused, not rendered out of bounds (proofreader round 13)" {
+    const a = testing.allocator;
+    const H = struct {
+        fn rec(b: *std.ArrayList(u8), t: u8, payload: []const u8) !void {
+            try b.append(a, t);
+            try b.appendSlice(a, &std.mem.toBytes(@as(u32, @intCast(payload.len))));
+            try b.appendSlice(a, payload);
+        }
+        fn header(b: *std.ArrayList(u8)) !void {
+            try b.appendSlice(a, magic ++ "\x02\x00\x00\x00");
+        }
+        fn arch(b: *std.ArrayList(u8), name: []const u8, n: u32, off: u32, size: u8) !void {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(a);
+            try p.append(a, @intCast(name.len));
+            try p.appendSlice(a, name);
+            try p.appendSlice(a, "\x01c");
+            try p.appendSlice(a, &std.mem.toBytes(@as(u32, 0)));
+            try p.appendSlice(a, &std.mem.toBytes(n));
+            try p.appendSlice(a, &std.mem.toBytes(@as(u16, 1)));
+            try p.appendSlice(a, "\x02r0");
+            try p.appendSlice(a, &std.mem.toBytes(off));
+            try p.append(a, size);
+            try p.appendSlice(a, &std.mem.toBytes(@as(u16, 0)));
+            try p.appendNTimes(a, 0, n);
+            try rec(b, 0x01, p.items);
+        }
+        fn insn(b: *std.ArrayList(u8)) !void {
+            try rec(b, 0x02, &(std.mem.toBytes(@as(u64, 0x100)) ++ std.mem.toBytes(@as(u32, 0)) ++ std.mem.toBytes(@as(u16, 0))));
+        }
+        fn line(_: []const u8, _: u32, w: *Io.Writer, pc: u64) Io.Writer.Error!void {
+            try w.print("{x}\n", .{pc});
+        }
+        fn pick(_: []const u8) ?Formatter {
+            return .{ .func = line, .state_size = 256 };
+        }
+        fn both(b: []const u8) !void {
+            var out: std.Io.Writer.Allocating = .init(a);
+            defer out.deinit();
+            try testing.expect(std.meta.isError(renderText(a, b, &out.writer, pick)));
+            try testing.expect(std.meta.isError(renderTenet(a, b, &out.writer)));
+        }
+    };
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(a);
+    // A state smaller than the architecture's.
+    try H.header(&b);
+    try H.arch(&b, "arm-m", 4, 0, 4);
+    try H.insn(&b);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try testing.expectError(error.StateSizeMismatch, renderText(a, b.items, &out.writer, H.pick));
+    // A register past the state, a register wider than 8 bytes.
+    b.clearRetainingCapacity();
+    try H.header(&b);
+    try H.arch(&b, "x", 8, 1000, 4);
+    try H.insn(&b);
+    try H.both(b.items);
+    b.clearRetainingCapacity();
+    try H.header(&b);
+    try H.arch(&b, "x", 64, 0, 16);
+    try H.insn(&b);
+    try H.both(b.items);
+    // A memory access wider than 8 bytes.
+    b.clearRetainingCapacity();
+    try H.header(&b);
+    try H.arch(&b, "x", 256, 0, 4);
+    try H.rec(&b, 0x07, "\x01\x10" ++ [_]u8{0} ** 26);
+    try H.insn(&b);
+    try H.both(b.items);
+    // An instruction before any arch record; a record longer than the file.
+    b.clearRetainingCapacity();
+    try H.header(&b);
+    try H.insn(&b);
+    try H.both(b.items);
+    b.clearRetainingCapacity();
+    try H.header(&b);
+    try b.appendSlice(a, "\x02\xff\xff\x00\x00");
+    try H.both(b.items);
+    // An unknown record is skipped.
+    b.clearRetainingCapacity();
+    try H.header(&b);
+    try H.rec(&b, 0x7e, "future");
+    var r = try Reader.init(a, b.items);
+    defer r.deinit();
+    try testing.expect((try r.next()) == null);
 }

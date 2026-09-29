@@ -488,7 +488,9 @@ pub const Cpu = struct {
     pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
         _ = flags;
         var st: State = .{};
-        @memcpy(std.mem.asBytes(&st), bytes[0..@sizeOf(State)]);
+        // A short state (a hostile trace) renders with the rest zero.
+        const n = @min(bytes.len, @sizeOf(State));
+        @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
         const r = st.r;
         try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
         for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });

@@ -356,7 +356,7 @@ pub const Cpu = struct {
             // The Non-secure alias of the SCS, for Secure code.
             try space.addMmio("scs_ns", SCS_NS_BASE, nvic_mod.SCS_SIZE, .{ .ctx = self, .read = scsNsRead, .write = scsNsWrite });
             // Non-secure data accesses are checked against the SAU/IDAU.
-            space.mmu = .{ .ctx = self, .translate = secTranslate };
+            space.mmu = .{ .ctx = self, .translate = secTranslate, .identity = true };
         }
         self.trigger = cfg.irq_trigger;
         return self;
@@ -1088,7 +1088,9 @@ pub const Cpu = struct {
     /// what `ladybug trace render` uses on a binary trace.
     pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
         var st: State = .{};
-        @memcpy(std.mem.asBytes(&st), bytes[0..@sizeOf(State)]);
+        // A short state (a hostile trace) renders with the rest zero.
+        const n = @min(bytes.len, @sizeOf(State));
+        @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
         const r = st.r;
         try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
         for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });

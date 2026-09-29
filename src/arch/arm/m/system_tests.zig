@@ -1314,3 +1314,29 @@ test "ARMv8.1-M: a Secure-to-Secure interrupt keeps r4-r11" {
         try testing.expectEqual(0xbb, r[11]);
     }
 }
+
+test "self-modifying code in SRAM whose base is not 4 KiB aligned is noticed (proofreader round 13)" {
+    // Writes `movs r0,#1; bx lr` to 0x20001900 and calls it, then patches it
+    // to `movs r0,#2` (and 0x20001000, on the other region page of the
+    // same 4 KiB) and calls it again: the second call must return 2. With
+    // SRAM at 0x20000800, TLB page 0x20001000 is two region pages; mapping
+    // it let the patch skip the code-page check.
+    const code = [_]u16{ 0x8000, 0x2000, 0x0041, 0x0000 } ++ [_]u16{0} ** 28 ++ [_]u16{
+        0x4d0a, 0x490b, 0x6029, 0xf045, 0x0601, 0x47b0, 0x4680, 0x4c09, 0x4a09, 0xf000, 0xf807, 0x47b0,
+        0x4681, 0xf1b9, 0x0f02, 0xd000, 0xbe02, 0xbe01, 0x6022, 0x602a, 0x4770, 0x0000, 0x1900, 0x2000,
+        0x2001, 0x4770, 0x1000, 0x2000, 0x2002, 0x4770,
+    };
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRom("flash", 0, 0x10000);
+    try space.addRam("sram", 0x2000_0800, 0x8000);
+    try space.writeBytes(0, std.mem.sliceAsBytes(&code));
+    const cpu = try Cpu.create(testing.allocator, &space, .{});
+    defer cpu.destroy(testing.allocator);
+    try testing.expect(cpu.reset() == null);
+    var e = Engine(Cpu).init(testing.allocator, cpu, &space);
+    defer e.deinit();
+    e.hot = 1;
+    const stop = try e.run(10_000);
+    try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x62, .imm = 1 } }, stop);
+}

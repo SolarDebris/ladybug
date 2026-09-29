@@ -464,9 +464,9 @@ pub const Session = struct {
     }
 
     /// The text-trace formatter for a binary trace's architecture name.
-    pub fn traceFormatter(arch: []const u8) ?emu.trace.FormatFn {
-        if (std.mem.eql(u8, arch, "arm-m")) return arm_m.Cpu.formatTrace;
-        if (std.mem.eql(u8, arch, "arm-a")) return arm_a.Cpu.formatTrace;
+    pub fn traceFormatter(arch: []const u8) ?emu.trace.Formatter {
+        if (std.mem.eql(u8, arch, "arm-m")) return .{ .func = arm_m.Cpu.formatTrace, .state_size = @sizeOf(arm_m.cpu.State) };
+        if (std.mem.eql(u8, arch, "arm-a")) return .{ .func = arm_a.Cpu.formatTrace, .state_size = @sizeOf(arm_a.cpu.State) };
         return null;
     }
 

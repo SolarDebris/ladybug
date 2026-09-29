@@ -912,7 +912,7 @@ pub fn Engine(comptime Arch: type) type {
             };
             // No record (a fault raised outside the access path): the VA
             // is all there is.
-            return .{ .kind = kind, .va = va, .pa = if (self.space.mmu == null) va else null, .pc = pc, .err = err };
+            return .{ .kind = kind, .va = va, .pa = if (self.space.identityMapped()) va else null, .pc = pc, .err = err };
         }
 
         fn retireFault(self: *Self, pc: u64) void {

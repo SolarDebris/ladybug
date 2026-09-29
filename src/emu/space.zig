@@ -83,6 +83,10 @@ pub const Device = struct {
 pub const Mmu = struct {
     ctx: *anyopaque,
     translate: *const fn (ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64,
+    /// The translation never changes the address; it only checks the access
+    /// (the ARMv8-M Security Extension's attribution). What a trace or a
+    /// fault report looks up by address is then the address itself.
+    identity: bool = false,
 };
 
 /// A failed guest access (`AddressSpace.last_fault`).
@@ -300,6 +304,12 @@ pub const AddressSpace = struct {
         return .{ .gpa = gpa };
     }
 
+    /// Does an access's guest address name its physical address -- no MMU,
+    /// or one that only checks (`Mmu.identity`)?
+    pub fn identityMapped(self: *const AddressSpace) bool {
+        return if (self.mmu) |m| m.identity else true;
+    }
+
     /// The TLB, bound to this space (the space must not move afterwards).
     pub fn tlbPtr(self: *AddressSpace) *interp.Tlb {
         self.tlb.ctx = self;
@@ -319,6 +329,12 @@ pub const AddressSpace = struct {
         const hi = self.resolve(page_base + interp.Tlb.page_size - 1) orelse return null;
         const r = lo[0];
         if (hi[0] != r or hi[1] - lo[1] != interp.Tlb.page_size - 1) return null;
+        // The region's own pages (dirty, code) count from its base: only a
+        // TLB page that is exactly one of them can be mapped, or a first
+        // store would mark one region page and write two, and a code page
+        // could be mapped writable (a region, or an alias target, not
+        // 4 KiB aligned).
+        if ((lo[1] - r.base) % interp.Tlb.page_size != 0) return null;
         const b = r.bytes() orelse return null;
         const off = lo[1] - r.base;
         r.materialize(off, interp.Tlb.page_size);
@@ -1056,6 +1072,11 @@ test "the fast memory path maps whole RAM and ROM pages, and nothing that must b
     try testing.expect(via.host == rom.host and via.tag == 2);
     // A region smaller than a page: never.
     try testing.expect(tlb.fill(tlb.ctx, 0x3000_0100) == null);
+    // A region whose base is not 4 KiB aligned: its pages are not the
+    // TLB's, so none of it is mapped (proofreader round 13).
+    try s.addRam("odd", 0x4000_0800, 0x4000);
+    try testing.expect(tlb.fill(tlb.ctx, 0x4000_1000) == null);
+    try testing.expect(tlb.fill(tlb.ctx, 0x4000_2000) == null);
     // A page that holds code is not writable, and marking it flushes.
     tlb.miss(0x2000_2000);
     try testing.expect(tlb.slot(0x2000_2000).tag != interp.Tlb.no_tag);

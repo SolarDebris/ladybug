@@ -23,6 +23,7 @@ pub const triage = @import("emu/triage.zig");
 pub const fuzz = @import("emu/fuzz.zig");
 pub const trace = @import("emu/trace.zig");
 pub const snapfile = @import("emu/snapfile.zig");
+pub const snapdiff = @import("emu/snapdiff.zig");
 
 pub const AddressSpace = space.AddressSpace;
 pub const Coverage = coverage.Coverage;
@@ -41,6 +42,7 @@ test {
     _ = fuzz;
     _ = trace;
     _ = snapfile;
+    _ = snapdiff;
     _ = inject;
     _ = mmio_stats;
     _ = native_mmio;

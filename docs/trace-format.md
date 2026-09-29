@@ -23,11 +23,13 @@ All integers are little-endian. A *str8* is a u8 length and that many
 bytes (UTF-8). A trace is a 12-byte header and then records.
 
     header   "LBTRACE\0"   8 bytes
-             version       u16    currently 1
+             version       u16    currently 2
              reserved      u16    0
 
-Each record is a u8 tag and a payload. A reader that meets a tag it does
-not know must stop: payloads are not length-prefixed.
+Each record is a u8 tag, a u32 payload length and the payload. A reader
+skips a record whose tag it does not know, and ignores bytes after the
+fields it knows at the end of a record it does (a later version may
+append fields).
 
 | tag  | record      | payload |
 |------|-------------|---------|
@@ -62,7 +64,20 @@ not know must stop: payloads are not length-prefixed.
 
 The state is the architecture's `State` struct (src/arch/arm/*/cpu.zig);
 the schema describes it, so a reader can find a register by name, and a
-layout change is visible rather than misread.
+layout change is visible rather than misread. Every entry is 1 to 8 bytes
+wide and lies inside the state; a reader refuses a trace where one does
+not.
+
+The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
+1, not bits in place. The text trace composes the PSR from them:
+
+- M profile, `xpsr`: N<<31 | Z<<30 | C<<29 | V<<28 | Q<<27 |
+  (itstate & 3)<<25 | 1<<24 (T) | (ge & 0xf)<<16 | ((itstate & 0xff)>>2)<<10
+  | (ipsr & 0x1ff).
+- A profile, `cpsr`: N<<31 | Z<<30 | C<<29 | V<<28 | Q<<27 |
+  (itstate & 3)<<25 | (ge & 0xf)<<16 | ((itstate & 0xff)>>2)<<10 |
+  (ctl & 0x3ff), where `ctl` holds the mode (4:0), T (5), F (6), I (7),
+  A (8) and E (9).
 
 ### delta
 
@@ -112,7 +127,12 @@ QEMU's `-d cpu` convention. So:
 
 Every guest data access is recorded after it completes, in the order the
 guest made them -- including an exception entry's stacking and a vector
-fetch -- and before the `insn` of the instruction that made it.
+fetch -- and before the `insn` of the instruction that made it. An access
+to unmapped space that completes (the `log` and `fuzz` policies) is
+recorded with the unmapped flag; one that faults is not. The region is
+looked up by the guest address when the machine has no MMU or only one
+that checks without translating (the ARMv8-M Security Extension); behind
+a translating MMU it is 0xffff and there is no old value.
 Instruction fetches are not: they happen when a block is translated, not
 when it runs. A failed access has no record; the fault that follows does.
 
@@ -131,5 +151,7 @@ The retired-instruction count and the stop's description (as after
 
 ## Versioning
 
-The version is bumped for any change a version-1 reader would misread.
-New record tags may be added in a new version only.
+The version is bumped for any change an older reader would misread. New
+record tags, and new fields at the end of a record, are not such a change:
+readers skip what they do not know. Version 1 (135d39a) had no record
+lengths; it is not read.

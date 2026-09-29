@@ -167,10 +167,14 @@ pub const Tlb = struct {
         return &self.entries[@as(usize, @truncate(addr >> page_shift)) & (size - 1)];
     }
 
-    /// After a miss: try to install the page, so the next access hits.
+    /// After a miss: try to install the page, so the next access hits. A
+    /// page that cannot be mapped (a device, a hook watching it) is
+    /// remembered as such -- the tag with no permission -- so the next slow
+    /// access does not ask again (until a flush).
     pub fn miss(self: *Tlb, addr: u64) void {
-        const e = self.fill(self.ctx, addr) orelse return;
-        self.slot(addr).* = e;
+        const s = self.slot(addr);
+        if (s.tag == addr >> page_shift) return;
+        s.* = self.fill(self.ctx, addr) orelse .{ .tag = addr >> page_shift };
     }
 };
 

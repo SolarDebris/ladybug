@@ -276,7 +276,8 @@ pub const Snapshot = struct {
                 }
                 snap.schema = regs;
                 snap.state = try a.dupe(u8, try r.take(try r.int(u32)));
-                for (regs) |x| if (@as(usize, x.offset) + x.size > snap.state.len) return error.BadSection;
+                // Every register inside the state, and at most 8 bytes.
+                for (regs) |x| if (x.size == 0 or x.size > 8 or @as(usize, x.offset) + x.size > snap.state.len) return error.BadSection;
             } else if (std.mem.eql(u8, tag, "CORE")) {
                 seen |= 4;
                 snap.core_layout = try r.int(u64);
@@ -299,6 +300,7 @@ pub const Snapshot = struct {
                     p.region = try r.int(u32);
                     p.index = try r.int(u32);
                     const l = try r.int(u32);
+                    if (p.region >= regions.len or l > 4096) return error.BadSection;
                     p.data = @as([*]const u8, undefined)[0..l];
                     total += l;
                 }

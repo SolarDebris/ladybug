@@ -362,8 +362,6 @@ inline fn misaligned(mem: op.MemOp, env: *const interp.Env, addr: u64, size: u8)
     return mem.align_required or (mem.unaligned_traps and trap);
 }
 
-/// A guest load of a scalar, little- or big-endian (the address space
-/// swaps): as `interp.exec`'s, without taint (never attached here).
 /// The fast memory path: the host bytes of `addr` for an access of `size`
 /// that stays in one page the TLB holds with the right permission, or
 /// null. `mem` decides alignment as the slow path would.
@@ -383,6 +381,8 @@ fn tlbMiss(env: *interp.Env, addr: u64) void {
     if (env.tlb) |t| t.miss(addr);
 }
 
+/// A guest load of a scalar, little- or big-endian (the address space
+/// swaps): as `interp.exec`'s, without taint (never attached here).
 fn GuestLd(comptime T: type, comptime AT: type) type {
     return struct {
         fn h(ip: [*]const Op, r: *Run) void {
@@ -621,12 +621,12 @@ fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, stat
             o.y = inst.field.len;
         },
         .ld => {
-            if (inst.mem.size == .o or inst.imm + inst.mem.size.bytes() > state.len) return fallback;
+            if (inst.mem.size == .o or inst.imm > state.len or inst.mem.size.bytes() > state.len - inst.imm) return fallback;
             o.a = state.ptr + inst.imm;
             o.h = pickLd(inst.ty, inst.mem);
         },
         .st => {
-            if (inst.mem.size == .o or inst.imm + inst.mem.size.bytes() > state.len) return fallback;
+            if (inst.mem.size == .o or inst.imm > state.len or inst.mem.size.bytes() > state.len - inst.imm) return fallback;
             o.b = o.a;
             o.a = state.ptr + inst.imm;
             o.h = pickSt(inst.ty, inst.mem);

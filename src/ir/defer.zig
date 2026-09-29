@@ -869,11 +869,16 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
                 if (!isGlobal(b, a)) continue;
                 // Written by a member: the epilogue's own renamed temp.
                 if (writers.lastBefore(i, a)) |w| if (mem.is(w, root)) continue;
-                if (gsnap.contains(.{ .root = root, .g = a })) continue;
+                // The copy is taken where the group starts: it is what `a`
+                // held there, so it serves this read only if nothing wrote
+                // `a` in between -- checked for every read, the second
+                // included (proofreader round 13: a kept instruction
+                // between two members rewrote the global).
                 if (writers.writtenIn(first, i, a)) {
                     bad = true;
                     break;
                 }
+                if (gsnap.contains(.{ .root = root, .g = a })) continue;
                 const t = try b.newTemp(b.temps.items[a.index()].ty);
                 try gsnap.put(gpa, .{ .root = root, .g = a }, t);
                 copies += 1;
@@ -1120,4 +1125,32 @@ test "MicroPython 0x183e8: a global read by a later instruction is not deferred"
         }
         try testing.expect(has_add);
     }
+}
+
+test "a group reading a global twice, rewritten in between by a kept instruction, stays in place (proofreader round 13)" {
+    // t = r5 ^ 1 ; r5 = 7 (kept: live at the exit) ; nf = t + r5 ;
+    // ldr (a stop) ; nf = 0 ; exit. {t, nf} would be deferred to the
+    // load's epilogue with r5 copied where the group starts -- the old r5,
+    // but the second read wants the new one. The group must stay put.
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r5 = try b.addGlobal("r5", .i32, 20);
+    const nf = try b.addGlobal("nf", .i32, 64);
+    const r1 = try b.addGlobal("r1", .i32, 4);
+    try b.insnStart(0x100, 0);
+    const t = try b.newTemp(.i32);
+    try b.binop(.bit_xor, .i32, t, r5, try b.constant(.i32, 1));
+    try b.movi(.i32, r5, 7);
+    try b.binop(.add, .i32, nf, t, r5);
+    try b.insnStart(0x102, 0);
+    try b.guestLoad(.i32, r1, try b.constant(.i32, 0x1000), .{ .size = .l });
+    try b.insnStart(0x104, 0);
+    try b.movi(.i32, nf, 0);
+    try b.exitTb(0);
+    try b.verify();
+    var pl = try plan(testing.allocator, &b, 80, .{ null, null }, .{ false, false });
+    defer pl.deinit(testing.allocator);
+    // Instructions 1 (t = r5 ^ 1) and 3 (nf = t + r5) are kept.
+    try testing.expect(pl.keep[1] and pl.keep[3]);
+    for (pl.epis.items) |e| try testing.expect(e.insts.len == 0);
 }
