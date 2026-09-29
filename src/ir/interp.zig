@@ -180,7 +180,13 @@ pub const Tlb = struct {
     pub fn miss(self: *Tlb, addr: u64) void {
         const s = self.slot(addr);
         if (s.tag == addr >> page_shift) return;
-        s.* = self.fill(self.ctx, addr) orelse .{ .tag = addr >> page_shift };
+        if (self.fill(self.ctx, addr)) |e| {
+            s.* = e;
+        } else if (!s.read) {
+            // Never evict a mapped page for the memory of a miss: a device
+            // page sharing a slot with a busy RAM page would thrash it.
+            s.* = .{ .tag = addr >> page_shift };
+        }
     }
 };
 
