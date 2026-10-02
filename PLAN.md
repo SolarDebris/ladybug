@@ -969,7 +969,23 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   watched address last changed; works with Lua plugins and the
   optimised/compact paths (the last block in the exact form, as budgets
   do). 2c a guest-pc map through the optimiser, so `-d op_opt` annotates
-  each op with its guest instruction. *2a status: done*
+  each op with its guest instruction. *2b status: done.* The debugger
+  keeps a keyframe (a snapshot-tree node) every `--keyframe-every`
+  instructions (default 100000) and a log of every guest store; `goto N`
+  restores the nearest keyframe at or before N and replays to N with the
+  console muted and the trace off, `rs n` is `goto` n back, `rc` replays
+  the timeline's segments newest first for the last breakpoint or
+  watchpoint hit strictly before now, and `lw ADDR [LEN]` answers from
+  the store log (what wrote it last, and the `goto` to be just after it).
+  Changing state by hand (`reg`, `set`, `restore`) starts a new timeline
+  from there. What this needed: the engine keeps the clock a block began
+  with when a run resumes inside one (`snapfile.Engine.clock`) --
+  otherwise a device read in the rest of that block saw time the
+  uninterrupted run did not, and a replay diverged (MicroPython, after
+  about 1.5M instructions). tools/revcheck.py: for all 71 tracecheck
+  runs, every `goto`/`rs` stop has the pc and the whole register line the
+  forward trace has at that instruction count, and `lw` and `rc` agree
+  with the binary trace's stores. *2a status: done*
   (`src/emu/trace.zig`, docs/trace-format.md). The recorder mirrors the
   text trace's line discipline event for event (retire, re-render after
   an exception between instructions, a fault's immediate line, a run's

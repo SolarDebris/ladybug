@@ -963,9 +963,13 @@ pub fn Engine(comptime Arch: type) type {
                 // One machine clock: instructions retired plus time skipped
                 // while asleep. Everything -- SysTick, plugin icount, plugin
                 // deadlines -- is measured against it.
-                self.clock = self.env.retired + self.sleep_offset;
                 const resume_at = self.resume_at;
                 self.resume_at = .fresh;
+                // One machine clock per block: a run resumed in the middle
+                // of one (`after_hooks`) keeps the clock that block began
+                // with, or a device read in the rest of it would see time
+                // the uninterrupted run did not.
+                if (resume_at != .after_hooks) self.clock = self.env.retired + self.sleep_offset;
                 if (resume_at == .fresh) {
                     if (self.timer) |t| t.service(t.ctx, self.clock);
                     if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };

@@ -71,6 +71,12 @@ pub const Gate = struct {
 };
 
 pub const Keyframe = struct { retired: u64, node: usize };
+
+/// Where a guest access that a watchpoint matched happened.
+pub const Hit = struct { addr: u64, size: u8, value: u64, write: bool, pc: u64 };
+
+/// What `rc` found: an instruction count to go back to, and why.
+pub const Event = struct { at: u64, why: Why, hit: ?Hit };
 pub const Store = struct { at: u64, pc: u64, addr: u64, size: u8, value: u64 };
 
 pub const EmuDebug = struct {
@@ -81,7 +87,7 @@ pub const EmuDebug = struct {
     trace_to: *Io.Writer,
     breaks: std.AutoHashMapUnmanaged(u64, void) = .empty,
     watches: std.ArrayList(Watch) = .empty,
-    hit: ?struct { addr: u64, size: u8, value: u64, write: bool, pc: u64 } = null,
+    hit: ?Hit = null,
     hook_added: bool = false,
     tree: snaptree.Tree,
     /// The last run's stop, and why the debugger thinks it stopped.
@@ -133,6 +139,14 @@ pub const EmuDebug = struct {
         self.frontier = self.s.retired();
     }
 
+    /// A keyframe at `after` if it is a keyframe boundary on new ground
+    /// and there is none there yet.
+    fn keyframeHere(self: *EmuDebug, after: u64, boundary: u64) !void {
+        if (after != boundary or after < self.frontier) return;
+        if (self.timeline.items.len > 0 and self.timeline.items[self.timeline.items.len - 1].retired >= after) return;
+        try self.keyframe();
+    }
+
     fn keyframe(self: *EmuDebug) !void {
         var name_buf: [32]u8 = undefined;
         self.keyframes_taken += 1;
@@ -182,10 +196,12 @@ pub const EmuDebug = struct {
                 const left = l -| now;
                 budget = if (budget) |b| @min(b, left) else left;
             }
-            // Up to the next keyframe, past the frontier.
+            // Behind the frontier, up to it (that stretch has keyframes
+            // already); past it, keyframe to keyframe.
             var chunk = budget;
             const next_kf = (now / self.keyframe_every + 1) * self.keyframe_every;
-            if (now >= self.frontier) chunk = if (chunk) |c| @min(c, next_kf - now) else next_kf - now;
+            const edge = if (now < self.frontier) self.frontier else next_kf;
+            chunk = if (chunk) |c| @min(c, edge - now) else edge - now;
             self.s.setDebug(if (self.breaks.count() > 0) &self.breaks else null, true);
             self.hit = null;
             self.stop = try self.s.run(chunk);
@@ -195,16 +211,18 @@ pub const EmuDebug = struct {
                 .max_insns => blk: {
                     if (self.hit != null) break :blk .watchpoint;
                     if (until != null and after >= until.?) break :blk .step;
-                    if (self.breaks.contains(self.s.programCounter()) and !(chunk != null and after - now == chunk.?)) break :blk .breakpoint;
+                    // Arrived at a breakpoint. Not the pc the run started
+                    // from: `c` from a breakpoint must get past it.
+                    if (after != start and self.breaks.contains(self.s.programCounter())) break :blk .breakpoint;
                     if (budget != null and after - now >= budget.?) break :blk .budget;
-                    // The end of a chunk: a keyframe, and on.
-                    if (after == next_kf and after >= self.frontier) try self.keyframe();
+                    // The end of a chunk: a keyframe if this is new
+                    // ground, and on.
+                    try self.keyframeHere(after, next_kf);
                     continue;
                 },
                 else => .stop,
             };
-            // A stop exactly on a keyframe boundary still gets its keyframe.
-            if (after == next_kf and after == self.frontier and (self.timeline.items.len == 0 or self.timeline.items[self.timeline.items.len - 1].retired != after)) try self.keyframe();
+            try self.keyframeHere(after, next_kf);
             return;
         }
     }
@@ -213,7 +231,6 @@ pub const EmuDebug = struct {
     /// the last keyframe at or before it, then forward, quietly.
     pub fn seek(self: *EmuDebug, n: u64) !void {
         const now = self.s.retired();
-        if (n < now or n > self.frontier) {} // below: a keyframe; beyond: run on
         if (n < now) {
             var kf: ?Keyframe = null;
             for (self.timeline.items) |k| {
@@ -244,7 +261,7 @@ pub const EmuDebug = struct {
     /// The last breakpoint or watchpoint hit before now, if any: replay the
     /// timeline's segments, newest first, noting every hit. Returns the
     /// instruction count to go to, and the hit.
-    fn lastEvent(self: *EmuDebug) !?struct { at: u64, why: Why, hit: @FieldType(EmuDebug, "hit") } {
+    fn lastEvent(self: *EmuDebug) !?Event {
         const now = self.s.retired();
         var seg_end = now;
         var i = self.timeline.items.len;
@@ -253,7 +270,10 @@ pub const EmuDebug = struct {
             const k = self.timeline.items[i];
             if (k.retired >= seg_end) continue;
             try self.tree.restore(k.node);
-            var best: ?struct { at: u64, why: Why, hit: @FieldType(EmuDebug, "hit") } = null;
+            var best: ?Event = null;
+            // A breakpoint at the keyframe itself: a run from here steps
+            // over it, so note it before running.
+            if (k.retired < now and self.breaks.contains(self.s.programCounter())) best = .{ .at = k.retired, .why = .breakpoint, .hit = null };
             self.muteConsole(true);
             defer self.muteConsole(false);
             self.replaying = true;
@@ -309,7 +329,7 @@ pub const EmuDebug = struct {
         if (a.phase != .after or a.kind == .fetch) return null;
         // The store log: the instruction making the access retires as
         // number retired + 1.
-        if (a.kind == .write and !self.replaying and self.s.retired() + 1 > self.lastStoreAt()) {
+        if (a.kind == .write and !self.replaying and self.s.retired() + 1 > self.frontier) {
             if (self.stores.items.len < self.max_stores) {
                 self.stores.append(self.gpa, .{ .at = self.s.retired() + 1, .pc = a.pc, .addr = a.addr, .size = a.size, .value = a.value }) catch {
                     self.stores_dropped = true;
@@ -327,11 +347,6 @@ pub const EmuDebug = struct {
             }
         }
         return null;
-    }
-
-    fn lastStoreAt(self: *const EmuDebug) u64 {
-        // Stores are logged once, going forward past what is logged.
-        return if (self.stores.items.len == 0) 0 else self.stores.items[self.stores.items.len - 1].at -| 1;
     }
 
     fn removeHook(self: *EmuDebug) void {
@@ -374,6 +389,7 @@ pub const EmuDebug = struct {
             const st = self.s.stateBytes();
             for (0..r.size) |k| st[r.offset + k] = @truncate(value >> @intCast(8 * k));
             if (self.s.trace_rec) |rec| rec.stateChanged(st);
+            try self.diverged();
             try w.print("{s} = 0x{x}\n", .{ name_in, value });
             return;
         };
@@ -384,6 +400,7 @@ pub const EmuDebug = struct {
 
     const vt = debugger.Target.VTable{
         .help = debugger.EMU_HELP,
+        .stays_at_stop = true,
         .report = reportFn,
         .resumable = resumableFn,
         .cont = contFn,
@@ -439,6 +456,7 @@ pub const EmuDebug = struct {
             try w.print("cannot write 0x{x}: {t}\n", .{ addr, e });
             return;
         };
+        try self.diverged();
         try w.print("wrote {d} byte(s) at 0x{x}\n", .{ bytes.len, addr });
     }
     fn setBreakFn(ctx: *anyopaque, addr: u64, w: *Io.Writer) anyerror!void {
@@ -460,6 +478,7 @@ pub const EmuDebug = struct {
     }
     fn traceFn(ctx: *anyopaque, on: bool, w: *Io.Writer) anyerror!void {
         const self = from(ctx);
+        self.tracing = on;
         self.s.setTrace(if (on) self.trace_to else null);
         try w.print("tracing {s}\n", .{if (on) "on" else "off"});
     }
@@ -510,6 +529,7 @@ pub const EmuDebug = struct {
             self.s.sys.space.clearDirty();
         }
         self.why = .restored;
+        try self.diverged();
         try w.print("restored '{s}' ({d} instructions)\n", .{ name, self.s.retired() });
         try self.writeRegs(w);
     }
@@ -517,12 +537,68 @@ pub const EmuDebug = struct {
         const self = from(ctx);
         switch (cmd.*) {
             .set_reg => |sr| try self.setReg(sr.name.slice(), sr.value, w),
+            .rstep => |n| {
+                const now = self.s.retired();
+                if (now == 0) {
+                    try w.writeAll("already at the start of the timeline\n");
+                    return true;
+                }
+                self.seek(now -| n) catch |e| {
+                    try w.print("cannot go back {d}: {t}\n", .{ n, e });
+                    return true;
+                };
+                try reportFn(self, w);
+            },
+            .goto => |n| {
+                if (n > self.frontier) {
+                    try w.print("instruction {d} is beyond what has run ({d}); `c` or `s` to get there\n", .{ n, self.frontier });
+                    return true;
+                }
+                self.seek(n) catch |e| {
+                    try w.print("cannot go to {d}: {t}\n", .{ n, e });
+                    return true;
+                };
+                try reportFn(self, w);
+            },
+            .rcont => {
+                if (self.breaks.count() == 0 and self.watches.items.len == 0) {
+                    try w.writeAll("no breakpoints or watchpoints to go back to\n");
+                    return true;
+                }
+                const ev = self.lastEvent() catch |e| {
+                    try w.print("cannot go back: {t}\n", .{e});
+                    return true;
+                };
+                if (ev) |e| {
+                    try self.seek(e.at);
+                    self.why = e.why;
+                    self.hit = e.hit;
+                } else {
+                    const first = if (self.timeline.items.len > 0) self.timeline.items[0].retired else 0;
+                    try self.seek(first);
+                    try w.writeAll("no breakpoint or watchpoint hit before here: at the start of the timeline\n");
+                }
+                try reportFn(self, w);
+            },
+            .last_write => |lw| {
+                const now = self.s.retired();
+                var i = self.stores.items.len;
+                var found: ?Store = null;
+                while (i > 0) {
+                    i -= 1;
+                    const st = self.stores.items[i];
+                    if (st.at > now) continue;
+                    if (st.addr < lw.addr + lw.len and lw.addr < st.addr + st.size) {
+                        found = st;
+                        break;
+                    }
+                }
+                if (found) |st| {
+                    try w.print("0x{x}..0x{x}: last written by instruction {d}, pc=0x{x:0>8} ({d} byte(s) at 0x{x}, value 0x{x}); `goto {d}` to be just after it\n", .{ lw.addr, lw.addr + lw.len, st.at, st.pc, st.size, st.addr, st.value, st.at });
+                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, lw.addr + lw.len, if (self.stores_dropped) " (the store log is full, so some stores were not kept)" else "" });
+            },
             .watch => |wt| {
                 try self.watches.append(self.gpa, .{ .addr = wt.addr, .len = wt.len, .write = wt.write });
-                if (!self.hook_added) {
-                    try self.s.sys.space.addHook(.{ .ctx = self, .func = watchHook });
-                    self.hook_added = true;
-                }
                 try w.print("watching {s} of 0x{x}..0x{x}\n", .{ if (wt.write) "writes" else "reads", wt.addr, wt.addr + wt.len });
             },
             .del_watch => |addr| {
@@ -534,7 +610,6 @@ pub const EmuDebug = struct {
                         removed = true;
                     } else i += 1;
                 }
-                if (self.watches.items.len == 0 and self.hook_added) self.removeHook();
                 try w.print("{s} at 0x{x}\n", .{ if (removed) "removed the watchpoint" else "no watchpoint", addr });
             },
             .list_watches => {
@@ -575,10 +650,13 @@ pub const EmuDebug = struct {
 /// `stop_first`, the REPL comes up before the first instruction; else the
 /// guest runs until a breakpoint (or a stop). Returns the final stop, or
 /// null if the user quit.
-pub fn run(gpa: Allocator, io: Io, s: *Session, breaks: []const u64, stop_first: bool, limit: ?u64, console: ?*Io.Writer, err: *Io.Writer) !?Stop {
+pub fn run(gpa: Allocator, io: Io, s: *Session, breaks: []const u64, stop_first: bool, limit: ?u64, console: ?*Io.Writer, gate: ?*Gate, keyframe_every: ?u64, err: *Io.Writer) !?Stop {
     var d = EmuDebug.init(gpa, io, s, err, limit);
     defer d.deinit();
     d.console = console;
+    d.gate = gate;
+    if (keyframe_every) |k| d.keyframe_every = @max(k, 1);
+    try d.begin();
     for (breaks) |b| try d.breaks.put(gpa, b, {});
     if (!stop_first) {
         try d.go(null);
@@ -587,7 +665,7 @@ pub fn run(gpa: Allocator, io: Io, s: *Session, breaks: []const u64, stop_first:
     var stdin_buf: [1024]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
     if (!try debugger.replOn(d.target(), &stdin_reader.interface, stdin_buf.len, err)) return null;
-    // Input ended (or the guest can go no further): let it finish.
-    if (d.resumable()) try d.go(null);
+    // Input ended: let the guest finish.
+    while (d.resumable()) try d.go(null);
     return d.stop;
 }

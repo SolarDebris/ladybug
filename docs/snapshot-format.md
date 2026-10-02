@@ -18,7 +18,7 @@ The same files at another path are the same machine.
 Little-endian throughout. A *str16* is a u16 length and that many bytes.
 
     header   "LBSNAP\0\0"  8 bytes
-             version       u16   currently 1
+             version       u16   currently 2
              reserved      u16   0
 
 Then sections, each `tag[4] u32-length payload`, in any order. A reader
@@ -106,7 +106,13 @@ machine with the image loaded and writes these over it.
 ### ENGN -- the run
 
     retired        u64  instructions retired
-    sleep_offset   u64  clock time skipped while asleep (clock = the sum)
+    sleep_offset   u64  clock time skipped while asleep
+    clock          u64  the machine clock of the block being run: the sum
+                        of the two above, except where the run stopped
+                        inside a block (resume_at 2), which keeps the
+                        clock that block began with -- a device read in
+                        the rest of that block must see what the
+                        uninterrupted run showed it
     resume_at      u8   where a stopped run picks up: 0 fresh, 1 after
                         the timers and pending exceptions, 2 after the
                         pc hooks too (Engine.Resume)
@@ -119,5 +125,6 @@ machine with the image loaded and writes these over it.
 
 ## Versioning
 
-The version is bumped for a change a version-1 reader would misread. New
-sections are not such a change.
+The version is bumped for a change an older reader would misread. New
+sections are not such a change. Version 1 (1013713) had no `clock` in
+ENGN; it is not read.

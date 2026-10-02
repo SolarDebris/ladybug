@@ -661,6 +661,7 @@ pub const Session = struct {
             inline else => |*c| snap.engine = .{
                 .retired = c.engine.retired(),
                 .sleep_offset = c.engine.sleep_offset,
+                .clock = c.engine.clock,
                 .resume_at = @intFromEnum(c.engine.resume_at),
                 .resets = self.resets,
                 .input_pos = sp.input.pos,
@@ -822,8 +823,11 @@ pub const Session = struct {
             inline else => |*c| {
                 c.engine.env.retired = e.retired;
                 c.engine.sleep_offset = e.sleep_offset;
-                c.engine.clock = e.retired + e.sleep_offset;
                 c.engine.resume_at = std.enums.fromInt(@TypeOf(c.engine.resume_at), e.resume_at) orelse .fresh;
+                // Only a resume inside a block keeps its own clock (see
+                // `snapfile.Engine.clock`); anything else derives it, so an
+                // older snapshot without one still restores.
+                c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired + e.sleep_offset;
                 if (sp.code_written) c.engine.flush();
             },
         }

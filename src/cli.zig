@@ -215,6 +215,9 @@ pub const EmuOptions = struct {
     /// `--break ADDR` (repeatable): the debugger at that pc.
     break_buf: [16]u64 = undefined,
     break_len: usize = 0,
+    /// `--keyframe-every N`: instructions between the debugger's
+    /// reverse-execution keyframes.
+    keyframe_every: ?u64 = null,
     /// Stop after this many instructions retire. Null is no limit.
     max_insns: ?u64 = null,
     /// A file of bytes for the fuzz input stream: what unmapped reads return
@@ -316,6 +319,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.force = true;
         } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-i")) {
             opts.debug = true;
+        } else if (std.mem.eql(u8, a, "--keyframe-every")) {
+            opts.keyframe_every = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--break") or std.mem.eql(u8, a, "-b")) {
             const n = try parseAddr(try next(args, &i, diag));
             if (opts.break_len == opts.break_buf.len) return ParseError.BadNumber;

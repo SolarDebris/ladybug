@@ -33,7 +33,7 @@ const device = @import("device.zig");
 const system = @import("system.zig");
 
 pub const magic = "LBSNAP\x00\x00";
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 
 pub const Plugin = struct { name: []const u8, hash: [32]u8 };
 
@@ -55,6 +55,11 @@ pub const Device = struct { name: []const u8, blob: ?[]const u8, timers: device.
 pub const Engine = struct {
     retired: u64 = 0,
     sleep_offset: u64 = 0,
+    /// The machine clock of the block being run. Equal to `retired +
+    /// sleep_offset` except where a run stopped inside a block
+    /// (`resume_at == after_hooks`), which keeps the clock that block
+    /// began with.
+    clock: u64 = 0,
     /// The engine's `Resume`, as its integer.
     resume_at: u8 = 0,
     resets: u32 = 0,
@@ -206,6 +211,7 @@ pub const Snapshot = struct {
         const e = self.engine;
         try s.writeInt(u64, e.retired, .little);
         try s.writeInt(u64, e.sleep_offset, .little);
+        try s.writeInt(u64, e.clock, .little);
         try s.writeByte(e.resume_at);
         try s.writeInt(u32, e.resets, .little);
         try s.writeInt(u64, e.input_pos, .little);
@@ -346,6 +352,7 @@ pub const Snapshot = struct {
                 seen |= 32;
                 snap.engine.retired = try r.int(u64);
                 snap.engine.sleep_offset = try r.int(u64);
+                snap.engine.clock = try r.int(u64);
                 snap.engine.resume_at = try r.int(u8);
                 snap.engine.resets = try r.int(u32);
                 snap.engine.input_pos = try r.int(u64);
@@ -449,7 +456,7 @@ test "a snapshot survives writing and reading" {
     s.devices = &.{ .{ .name = "uart0", .blob = "self", .timers = .{ .plain = 5 } }, .{ .name = "timer", .blob = null, .timers = .{} } };
     s.natives = &.{"n"};
     s.irq_high = &.{.{ .source = 1, .irq = 16 }};
-    s.engine = .{ .retired = 1000, .sleep_offset = 3, .resume_at = 2, .resets = 1, .input_pos = 4, .console_pos = 5 };
+    s.engine = .{ .retired = 1000, .sleep_offset = 3, .clock = 1002, .resume_at = 2, .resets = 1, .input_pos = 4, .console_pos = 5 };
     s.models = &.{ 1, 2 };
 
     var out: Io.Writer.Allocating = .init(testing.allocator);
@@ -466,6 +473,7 @@ test "a snapshot survives writing and reading" {
     try testing.expect(r.devices[1].blob == null);
     try testing.expectEqual(16, r.irq_high[0].irq);
     try testing.expectEqual(1000, r.engine.retired);
+    try testing.expectEqual(1002, r.engine.clock);
     try testing.expectEqual(2, r.engine.resume_at);
     try testing.expectEqualSlices(u64, &.{ 1, 2 }, r.models);
     // Truncated or foreign bytes are refused.

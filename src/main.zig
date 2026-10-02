@@ -45,6 +45,8 @@ const usage =
     \\      --force            ...even on a machine, image or plugin that differs
     \\  -i, --debug            the debugger, before the first instruction
     \\  -b, --break ADDR       the debugger at ADDR (repeatable)
+    \\      --keyframe-every N instructions between the debugger's reverse-execution
+    \\                         keyframes (default 100000)
     \\      --max-insns N      stop after N instructions
     \\  -d op,op_opt           print each block's IR as lifted / as optimised
     \\      --no-opt           run the lifted IR as is (no optimiser)
@@ -463,6 +465,18 @@ fn cmdEmu(
         f.close(io);
     };
 
+    // Debugging: the guest console goes through a gate, so a replay (`rs`,
+    // `rc`, `goto`) can mute what the guest has already said.
+    const debugging = opts.debug or opts.break_len > 0;
+    var console = out;
+    var gate_buf: [1024]u8 = undefined;
+    var gate: ladybug.emu_debug.Gate = undefined;
+    if (debugging) {
+        gate = .init(out, &gate_buf);
+        console = &gate.interface;
+    }
+    defer if (debugging) gate.interface.flush() catch {};
+
     // A snapshot to continue from: read first, since it names the image.
     var restored: ?ladybug.session.Session.Snapshot = null;
     defer if (restored) |*r| r.deinit();
@@ -490,7 +504,7 @@ fn cmdEmu(
         .machine_path = opts.machine,
         .image_path = image_path,
         .plugins = opts.plugins(),
-        .console = out,
+        .console = console,
         .log_out = err,
         .semihosting = if (opts.semihosting) true else null,
         // Replaying a fuzz finding (an input or a start point) stops at the
@@ -630,9 +644,8 @@ fn cmdEmu(
         .pc => |pc| s.setStopAt(pc),
         .stop => {},
     };
-    const debugging = opts.debug or opts.break_len > 0;
     const stop = if (debugging) blk: {
-        const r = ladybug.emu_debug.run(gpa, io, s, opts.break_buf[0..opts.break_len], opts.debug, opts.max_insns, out, err) catch |e| {
+        const r = ladybug.emu_debug.run(gpa, io, s, opts.break_buf[0..opts.break_len], opts.debug, opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
             out.flush() catch {};
             try err.print("ladybug: internal error while debugging: {t}\n", .{e});
             return EXIT_SETUP;
