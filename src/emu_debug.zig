@@ -174,10 +174,10 @@ pub const EmuDebug = struct {
     /// work out why it stopped. Keyframes are taken on the way.
     pub fn go(self: *EmuDebug, n: ?u64) !void {
         const start = self.s.retired();
-        const target: ?u64 = if (n) |k| start + k else null;
+        const until: ?u64 = if (n) |k| start + k else null;
         while (true) {
             const now = self.s.retired();
-            var budget: ?u64 = if (target) |t| t - now else null;
+            var budget: ?u64 = if (until) |t| t - now else null;
             if (self.limit) |l| {
                 const left = l -| now;
                 budget = if (budget) |b| @min(b, left) else left;
@@ -194,7 +194,7 @@ pub const EmuDebug = struct {
             self.why = switch (self.stop) {
                 .max_insns => blk: {
                     if (self.hit != null) break :blk .watchpoint;
-                    if (target != null and after >= target.?) break :blk .step;
+                    if (until != null and after >= until.?) break :blk .step;
                     if (self.breaks.contains(self.s.programCounter()) and !(chunk != null and after - now == chunk.?)) break :blk .breakpoint;
                     if (budget != null and after - now >= budget.?) break :blk .budget;
                     // The end of a chunk: a keyframe, and on.
@@ -222,8 +222,8 @@ pub const EmuDebug = struct {
             const k = kf orelse return error.BeforeTimeline;
             try self.tree.restore(k.node);
         }
-        const from = self.s.retired();
-        if (n > from) {
+        const at = self.s.retired();
+        if (n > at) {
             self.muteConsole(true);
             defer self.muteConsole(false);
             const saved_breaks = self.breaks;
@@ -234,7 +234,7 @@ pub const EmuDebug = struct {
             const saved_watches = self.watches.items.len;
             self.watches.items.len = 0;
             defer self.watches.items.len = saved_watches;
-            try self.go(n - from);
+            try self.go(n - at);
             if (self.why == .stop) return; // the guest stopped before n
         }
         self.why = .step;
