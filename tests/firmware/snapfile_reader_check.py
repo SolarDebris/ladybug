@@ -7,7 +7,8 @@ For every tracecheck run: snapshot at instruction N (half the run, or --at)
 and record the same run's first N instructions with --trace-out. Then:
 
   - HEAD: arch and cpu equal the trace's arch record; retired == N and
-    equals ENGN's retired; the image hash, recomputed from the ELF's
+    equals ENGN's retired; ENGN's clock is sleep_offset + retired except
+    where the run stopped inside a block (resume_at 2), per the doc; the image hash, recomputed from the ELF's
     PT_LOAD segments as the doc describes, equals the stored one; the
     machine hash equals sha256 of the machine file.
   - CPUS: the schema equals the trace's; every register equals the trace
@@ -77,8 +78,8 @@ def read_snapshot(data):
     if data[:8] != b"LBSNAP\0\0":
         raise ValueError(f"magic {data[:8]!r}")
     ver, _ = struct.unpack_from("<HH", data, 8)
-    if ver != 1:
-        raise ValueError(f"version {ver}")
+    if ver != 2:
+        raise ValueError(f"version {ver}: this reader follows the v2 doc")
     p, secs = 12, {}
     while p < len(data):
         tag, n = data[p:p + 4], struct.unpack_from("<I", data, p + 4)[0]
@@ -122,6 +123,8 @@ def read_snapshot(data):
         off += ln
     b = Buf(secs[b"ENGN"])
     s["engn_retired"] = b.u("Q")
+    s["sleep_offset"], s["clock"] = b.u("Q"), b.u("Q")
+    s["resume_at"] = b.u("B")
     return s
 
 
@@ -172,6 +175,11 @@ def check(lb, w, at, tmp):
         bad.append(f"arch/cpu {s['arch']}/{s['cpu']} vs trace {t.arch}/{t.cpu}")
     if s["retired"] != n or s["engn_retired"] != n:
         bad.append(f"retired HEAD {s['retired']} ENGN {s['engn_retired']}, want {n}")
+    if s["resume_at"] != 2 and s["clock"] != s["engn_retired"] + s["sleep_offset"]:
+        bad.append(f"clock {s['clock']} != retired {s['engn_retired']} + slept {s['sleep_offset']}"
+                   f" (resume_at {s['resume_at']})")
+    elif s["resume_at"] == 2 and s["clock"] > s["engn_retired"] + s["sleep_offset"]:
+        bad.append(f"clock {s['clock']} is past retired + slept {s['engn_retired'] + s['sleep_offset']}")
     if s["machine"] != hashlib.sha256(open(w["machine"], "rb").read()).digest():
         bad.append("machine hash is not sha256 of the machine file")
     if w["image"].endswith(".elf"):

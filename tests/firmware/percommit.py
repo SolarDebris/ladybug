@@ -10,7 +10,8 @@ one line of result each.
 
 The checks, in the order they run (every one is in-tree; the reference
 binary for the trace comparison is --ref-ladybug, by default the oldest
-build in bench.py's cache that has one):
+build in bench.py's cache; its traces are recorded once, next to it, as
+tracecheck.json):
 
   trace          tracecheck.py: all 71 runs' traces against a reference
   trace-opt1     ... with --opt-after 1 (optimise every block at once)
@@ -49,11 +50,12 @@ CACHE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "ladybug-bench")
 # name -> (script, args; {lb} is the build, {ref} the reference build), summary
 # line pattern. A check not in the tree yet is skipped.
 CHECKS = [
-    ("trace", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--ref-ladybug", "{ref}"]),
-    ("trace-opt1", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--ref-ladybug", "{ref}",
-                    "--flags=--opt-after 1"]),
-    ("trace-defer", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--ref-ladybug", "{ref}",
-                     "--flags=--defer"]),
+    ("trace", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}",
+               "--ref-ladybug", "{ref}"]),
+    ("trace-opt1", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}",
+                    "--ref-ladybug", "{ref}", "--flags=--opt-after 1"]),
+    ("trace-defer", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}",
+                     "--ref-ladybug", "{ref}", "--flags=--defer"]),
     ("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"]),
     ("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"]),
     ("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"]),
@@ -66,6 +68,9 @@ CHECKS = [
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
     ("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua"]),
 ]
+# run.py's pass count at the time this gate was written: fewer means a
+# regression, more means the floor should be raised.
+RUN_PASS_FLOOR = 60
 ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32")
 
 
@@ -82,6 +87,20 @@ def build(commit) -> str:
     return lb
 
 
+def reference_record(ref) -> str | None:
+    """The reference build's traces as tracecheck.py --record writes them, kept
+    next to that build so it is recorded once per reference, not per commit."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), "tracecheck.json")
+    if os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(ref):
+        return path
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tracecheck.py"),
+                        "--ladybug", ref, "--record", path], capture_output=True, text=True)
+    if not os.path.exists(path):
+        print(f"percommit: could not record the reference traces: {(r.stdout + r.stderr)[-300:]}")
+        return None
+    return path
+
+
 def reference(exclude) -> str | None:
     cands = sorted(glob.glob(os.path.join(CACHE, "*", "zig-out", "bin", "ladybug")),
                    key=os.path.getmtime)
@@ -92,8 +111,14 @@ def summarise(name, out, rc):
     """The last line that looks like a verdict, and whether it reads as a pass."""
     lines = [l for l in out.splitlines() if l.strip()]
     if name.startswith("run-"):
+        # run.py exits 1 unless every test is a "pass", and a few are
+        # permanently "unverified" (no oracle for them); the gate's rule is
+        # that nothing regressed: no fail/mismatch/error, and the pass count
+        # is at least what it was when this gate was written.
         s = next((l for l in reversed(lines) if l.startswith("summary:")), lines[-1] if lines else "")
-        return s, rc == 0 and "fail" not in s.lower()
+        n = int((re.search(r"pass=(\d+)", s) or re.match("0", "0")).group(1) or 0)
+        ok = n >= RUN_PASS_FLOOR and not re.search(r"\b(fail|mismatch|error|differ)\w*=", s)
+        return s, ok
     if name == "determinism":
         n, bad = sum("deterministic" in l for l in lines), sum("NONDET" in l for l in lines)
         return f"{n} deterministic, {bad} not", rc == 0 and not bad
@@ -129,6 +154,7 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug) if a.ladybug else build(a.commit or "HEAD")
     ref = a.ref_ladybug or reference(lb)
+    ref_json = reference_record(ref) if ref else None
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     want = a.only.split(",") if a.only else None
@@ -141,11 +167,11 @@ def main(argv=None) -> int:
             print(f"{name:<12} skipped (no {os.path.relpath(cmd[0], REPO)})")
             skipped += 1
             continue
-        if "{ref}" in cmd and not ref:
+        if "{ref}" in cmd and not (ref and ref_json):
             print(f"{name:<12} skipped (no reference build)")
             skipped += 1
             continue
-        full = [sys.executable] + [x.format(lb=lb, ref=ref or "") for x in cmd]
+        full = [sys.executable] + [x.format(lb=lb, ref=ref or "", json=ref_json or "") for x in cmd]
         text, rc, secs = run(full, os.path.join(a.out, name + ".txt") if a.out else None)
         if rc == 2:
             print(f"{name:<12} skipped ({(text.strip().splitlines() or ['exit 2'])[-1][:90]})")
