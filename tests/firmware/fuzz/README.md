@@ -24,6 +24,16 @@ baseline_unicorn.py a plain-Unicorn snapshot-restore loop, for a speed baseline
 
 Findings ELFs and `findings/` / `out/` directories are git-ignored.
 
+## Start points
+
+`ladybug fuzz --start SPEC` chooses where the snapshot is taken: `entry`
+(the default), `pc=ADDR` or an ELF symbol name, `mmio=NAME` (the first
+read of a machine-file region), or `snapshot:FILE` -- a snapshot written
+by `ladybug emu --snapshot-at ... --snapshot-out FILE` or by the
+debugger's `save`, so a campaign can start from a state reached by hand.
+A `pc=` or `mmio=` start the boot never reaches is an error, not a silent
+start from entry.
+
 ## Targets
 
 Four documented Fuzzware/P2IM crash targets (their bugs are catalogued in

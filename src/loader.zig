@@ -94,6 +94,114 @@ pub const Image = struct {
         self.* = undefined;
     }
 
+    /// One function or object from the image's symbol table.
+    pub const Symbol = struct { name: []const u8, addr: u64, size: u64 };
+
+    /// Walk the ELF symbol table, calling `each` for every named symbol
+    /// with an address. Parsed on demand from the image bytes, which the
+    /// Image keeps: nothing is built unless something asks (a debugger
+    /// resolving a name, `--profile` naming a hot pc).
+    pub fn eachSymbol(self: Image, ctx: anytype, comptime each: fn (@TypeOf(ctx), Symbol) void) void {
+        const b = self.bytes;
+        if (self.format != .elf32 and self.format != .elf64) return;
+        if (b.len < elf.EI.NIDENT or b[elf.EI.DATA] != elf.ELFDATA2LSB) return;
+        const is64 = self.format == .elf64;
+        var shoff: usize = 0;
+        var shentsize: usize = 0;
+        var shnum: usize = 0;
+        if (is64) {
+            const eh = readStruct(elf.Elf64_Ehdr, b, 0, "") catch return;
+            shoff = @intCast(eh.e_shoff);
+            shentsize = eh.e_shentsize;
+            shnum = eh.e_shnum;
+        } else {
+            const eh = readStruct(elf.Elf32_Ehdr, b, 0, "") catch return;
+            shoff = eh.e_shoff;
+            shentsize = eh.e_shentsize;
+            shnum = eh.e_shnum;
+        }
+        if (shoff == 0 or shnum == 0) return;
+        for (0..shnum) |i| {
+            const off = shoff + i * shentsize;
+            var stype: u32 = 0;
+            var sh_off: usize = 0;
+            var sh_size: usize = 0;
+            var sh_link: usize = 0;
+            var sh_entsize: usize = 0;
+            if (is64) {
+                const sh = readStruct(elf.Elf64_Shdr, b, off, "") catch return;
+                stype = sh.sh_type;
+                sh_off = @intCast(sh.sh_offset);
+                sh_size = @intCast(sh.sh_size);
+                sh_link = sh.sh_link;
+                sh_entsize = @intCast(sh.sh_entsize);
+            } else {
+                const sh = readStruct(elf.Elf32_Shdr, b, off, "") catch return;
+                stype = sh.sh_type;
+                sh_off = sh.sh_offset;
+                sh_size = sh.sh_size;
+                sh_link = sh.sh_link;
+                sh_entsize = sh.sh_entsize;
+            }
+            // SHT_SYMTAB.
+            if (stype != 2 or sh_entsize == 0) continue;
+            // The string table this symbol table names.
+            var str: []const u8 = &.{};
+            if (sh_link < shnum) {
+                const loff = shoff + sh_link * shentsize;
+                if (is64) {
+                    if (readStruct(elf.Elf64_Shdr, b, loff, "")) |lh| {
+                        const o: usize = @intCast(lh.sh_offset);
+                        const n: usize = @intCast(lh.sh_size);
+                        if (o + n <= b.len) str = b[o..][0..n];
+                    } else |_| {}
+                } else {
+                    if (readStruct(elf.Elf32_Shdr, b, loff, "")) |lh| {
+                        if (lh.sh_offset + lh.sh_size <= b.len) str = b[lh.sh_offset..][0..lh.sh_size];
+                    } else |_| {}
+                }
+            }
+            if (str.len == 0) continue;
+            var k: usize = 0;
+            while (k + sh_entsize <= sh_size) : (k += sh_entsize) {
+                var nameoff: usize = 0;
+                var value: u64 = 0;
+                var size: u64 = 0;
+                if (is64) {
+                    const sym = readStruct(elf.Elf64_Sym, b, sh_off + k, "") catch break;
+                    nameoff = sym.st_name;
+                    value = sym.st_value;
+                    size = sym.st_size;
+                } else {
+                    const sym = readStruct(elf.Elf32_Sym, b, sh_off + k, "") catch break;
+                    nameoff = sym.st_name;
+                    value = sym.st_value;
+                    size = sym.st_size;
+                }
+                if (nameoff == 0 or nameoff >= str.len or value == 0) continue;
+                const nul = std.mem.indexOfScalarPos(u8, str, nameoff, 0) orelse continue;
+                if (nul == nameoff) continue;
+                each(ctx, .{ .name = str[nameoff..nul], .addr = value, .size = size });
+            }
+        }
+    }
+
+    /// The address of the symbol named `name`, if the image has one.
+    /// Thumb function symbols have bit 0 set in the table; it is cleared
+    /// here, so the address is where the instruction is.
+    pub fn symbolAddr(self: Image, name: []const u8) ?u64 {
+        const Find = struct {
+            want: []const u8,
+            got: ?u64 = null,
+            fn each(c: *@This(), sym: Symbol) void {
+                if (c.got == null and std.mem.eql(u8, sym.name, c.want)) c.got = sym.addr & ~@as(u64, 1);
+            }
+        };
+        var f = Find{ .want = name };
+        self.eachSymbol(&f, Find.each);
+        return f.got;
+    }
+
     /// Copy every segment into guest RAM, zeroing any `.bss` tail.
     pub fn loadInto(self: Image, mem: *const GuestMemory) !void {
         for (self.segments) |seg| {
@@ -536,4 +644,64 @@ test "a segment that runs off the top of the address space is refused" {
     const bytes = try buildElf64(testing.allocator, 0, 0xffff_ffff_ffff_f000, &.{}, 0x2000);
     defer testing.allocator.free(bytes);
     try testing.expectError(Error.SegmentOutOfRange, parseElf(testing.allocator, bytes));
+}
+
+test "symbols come out of an ELF's symbol table" {
+    // An ELF64 with a PT_LOAD, a symbol table and its strings.
+    const base = try buildElf64(testing.allocator, 0x1000, 0x1000, &.{0x90}, 1);
+    defer testing.allocator.free(base);
+    const strs = "\x00scribble\x00after_scribble\x00";
+    const nsym = 3;
+    const symoff = base.len;
+    const stroff = symoff + nsym * @sizeOf(elf.Elf64_Sym);
+    const shoff = stroff + strs.len;
+    const buf = try testing.allocator.alloc(u8, shoff + 3 * @sizeOf(elf.Elf64_Shdr));
+    defer testing.allocator.free(buf);
+    @memset(buf, 0);
+    @memcpy(buf[0..base.len], base);
+    // Symbol 0 is the reserved null entry; then two functions, the first
+    // Thumb (low bit set in the table).
+    var sym = std.mem.zeroes(elf.Elf64_Sym);
+    sym.st_name = 1; // "scribble"
+    sym.st_value = 0x1235;
+    sym.st_size = 0x20;
+    @memcpy(buf[symoff + @sizeOf(elf.Elf64_Sym) ..][0..@sizeOf(elf.Elf64_Sym)], std.mem.asBytes(&sym));
+    sym.st_name = 10; // "after_scribble"
+    sym.st_value = 0x1260;
+    sym.st_size = 4;
+    @memcpy(buf[symoff + 2 * @sizeOf(elf.Elf64_Sym) ..][0..@sizeOf(elf.Elf64_Sym)], std.mem.asBytes(&sym));
+    @memcpy(buf[stroff..][0..strs.len], strs);
+    // Section 0 null, 1 the symbol table (linking 2), 2 the strings.
+    var sh = std.mem.zeroes(elf.Elf64_Shdr);
+    sh.sh_type = 2; // SHT_SYMTAB
+    sh.sh_offset = symoff;
+    sh.sh_size = nsym * @sizeOf(elf.Elf64_Sym);
+    sh.sh_link = 2;
+    sh.sh_entsize = @sizeOf(elf.Elf64_Sym);
+    @memcpy(buf[shoff + @sizeOf(elf.Elf64_Shdr) ..][0..@sizeOf(elf.Elf64_Shdr)], std.mem.asBytes(&sh));
+    sh = std.mem.zeroes(elf.Elf64_Shdr);
+    sh.sh_type = 3; // SHT_STRTAB
+    sh.sh_offset = stroff;
+    sh.sh_size = strs.len;
+    @memcpy(buf[shoff + 2 * @sizeOf(elf.Elf64_Shdr) ..][0..@sizeOf(elf.Elf64_Shdr)], std.mem.asBytes(&sh));
+    const eh_shoff = @offsetOf(elf.Elf64_Ehdr, "e_shoff");
+    std.mem.writeInt(u64, buf[eh_shoff..][0..8], shoff, .little);
+    std.mem.writeInt(u16, buf[@offsetOf(elf.Elf64_Ehdr, "e_shentsize")..][0..2], @sizeOf(elf.Elf64_Shdr), .little);
+    std.mem.writeInt(u16, buf[@offsetOf(elf.Elf64_Ehdr, "e_shnum")..][0..2], 3, .little);
+
+    var img = try parseElf(testing.allocator, try testing.allocator.dupe(u8, buf));
+    defer img.deinit();
+    // A Thumb symbol's low bit is not part of the address.
+    try testing.expectEqual(0x1234, img.symbolAddr("scribble").?);
+    try testing.expectEqual(0x1260, img.symbolAddr("after_scribble").?);
+    try testing.expect(img.symbolAddr("no_such_symbol") == null);
+    const Count = struct {
+        n: usize = 0,
+        fn each(c: *@This(), _: Image.Symbol) void {
+            c.n += 1;
+        }
+    };
+    var c = Count{};
+    img.eachSymbol(&c, Count.each);
+    try testing.expectEqual(2, c.n);
 }

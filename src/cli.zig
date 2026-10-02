@@ -409,15 +409,30 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
     return opts;
 }
 
-/// Where `--snapshot-at` takes its snapshot.
+/// Where `--snapshot-at` takes its snapshot. A pc may be given as an ELF
+/// symbol, which only the loaded image can resolve (`Where.resolve`).
 pub const SnapshotAt = union(enum) {
-    pc: u64,
+    pc: Where,
     insn: u64,
     stop,
 
+    /// An address, or the name of one.
+    pub const Where = struct {
+        addr: ?u64 = null,
+        /// Borrowed from argv.
+        name: []const u8 = "",
+
+        pub fn parse(word: []const u8) Where {
+            return .{ .addr = parseAddr(word) catch null, .name = word };
+        }
+    };
+
     pub fn parse(s: []const u8) ParseError!SnapshotAt {
         if (std.mem.eql(u8, s, "stop")) return .stop;
-        if (std.mem.startsWith(u8, s, "pc=")) return .{ .pc = try parseAddr(s[3..]) };
+        if (std.mem.startsWith(u8, s, "pc=")) {
+            if (s.len == 3) return ParseError.BadNumber;
+            return .{ .pc = Where.parse(s[3..]) };
+        }
         if (std.mem.startsWith(u8, s, "insn=")) return .{ .insn = try parseAddr(s[5..]) };
         return ParseError.BadNumber;
     }
@@ -425,7 +440,8 @@ pub const SnapshotAt = union(enum) {
 
 pub const StartSpec = union(enum) {
     entry,
-    pc: u64,
+    /// An address, or the name of one (an ELF symbol).
+    pc: SnapshotAt.Where,
     /// Region name, borrowed from argv.
     mmio: []const u8,
     /// A snapshot file (`emu --snapshot-out`), borrowed from argv: start
@@ -469,7 +485,10 @@ pub const FuzzOptions = struct {
 
 fn parseStart(v: []const u8) ParseError!StartSpec {
     if (std.mem.eql(u8, v, "entry")) return .entry;
-    if (std.mem.startsWith(u8, v, "pc=")) return .{ .pc = try parseAddr(v[3..]) };
+    if (std.mem.startsWith(u8, v, "pc=")) {
+        if (v.len == 3) return ParseError.BadStart;
+        return .{ .pc = SnapshotAt.Where.parse(v[3..]) };
+    }
     if (std.mem.startsWith(u8, v, "mmio=")) return .{ .mmio = v[5..] };
     if (std.mem.startsWith(u8, v, "snapshot:") and v.len > 9) return .{ .snapshot = v[9..] };
     return ParseError.BadStart;
@@ -1101,8 +1120,13 @@ test "fuzz parses its modes and start points" {
     var diag = Diagnostic{};
     const a = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "pc=0x1234", "fw.elf" }, &diag);
     try testing.expectEqualStrings("in", a.corpus);
-    try testing.expectEqual(0x1234, a.start.pc);
+    try testing.expectEqual(0x1234, a.start.pc.addr.?);
     try testing.expect(!a.afl);
+
+    // A pc that is not a number is a symbol for the image to resolve.
+    const sym = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "pc=handle_packet", "fw.elf" }, &diag);
+    try testing.expect(sym.start.pc.addr == null);
+    try testing.expectEqualStrings("handle_packet", sym.start.pc.name);
 
     const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
     try testing.expect(b.afl);

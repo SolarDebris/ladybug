@@ -53,10 +53,10 @@ fn rawRead(fd: i32, bytes: []u8) usize {
 
 const SIGABRT = 6;
 
-fn startSpec(s: cli.StartSpec) fuzz.StartPoint {
+fn startSpec(s: cli.StartSpec, sess: *session_mod.Session) fuzz.StartPoint {
     return switch (s) {
         .entry => .entry,
-        .pc => |p| .{ .pc = p },
+        .pc => |p| .{ .pc = p.addr orelse sess.symbol(p.name) orelse 0 },
         .mmio => |name| .{ .mmio_read = name },
         .snapshot => .current,
     };
@@ -124,8 +124,13 @@ fn primed(
         };
     }
 
+    if (opts.start == .pc and opts.start.pc.addr == null and s.symbol(opts.start.pc.name) == null) {
+        try err.print("ladybug: --start pc={s}: not a number, and no such symbol in the image\n", .{opts.start.pc.name});
+        s.destroy();
+        return null;
+    }
     const fz = try s.fuzzer(.{
-        .start = startSpec(opts.start),
+        .start = startSpec(opts.start, s),
         .max_insns = opts.max_insns,
         .map_size = opts.map_size,
         .external_map = external_map,
@@ -157,7 +162,8 @@ const fuzz_usage =
     \\      --plugin FILE      load a peripheral plugin (.lua script or .so);
     \\                         may be repeated
     \\      --start SPEC        snapshot at entry|pc=ADDR|mmio=NAME|snapshot:FILE
-    \\                          (a file from emu --snapshot-out) [default: entry]
+    \\                          (a file from emu --snapshot-out) [default: entry];
+    \\                          pc= may name an ELF symbol
     \\      --max-insns N       instructions per input before a hang [default: 1000000]
     \\      --iters N          standalone: stop after N execs (0 = forever)
     \\      --map-size N        coverage map size (power of two) [default: 64K]
@@ -199,19 +205,24 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
 const MAX_INPUT = 1 << 16;
 
 fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer, err: *Io.Writer) !u8 {
+    // The output layout first, so it is there however the run ends --
+    // including a start point the boot never reaches.
+    const cwd = Io.Dir.cwd();
+    var queue_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const queue_path = std.fmt.bufPrint(&queue_dir_buf, "{s}/queue", .{opts.out}) catch return 3;
+    var crash_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const crash_path = std.fmt.bufPrint(&crash_dir_buf, "{s}/crashes", .{opts.out}) catch return 3;
+    for ([_][]const u8{ opts.out, queue_path, crash_path }) |d| {
+        cwd.createDirPath(io, d) catch |e| {
+            try err.print("ladybug: cannot create '{s}': {t}\n", .{ d, e });
+            return 3;
+        };
+    }
+
     var session: *session_mod.Session = undefined;
     const fz = (try primed(gpa, io, opts, err, &session, null)) orelse return 3;
     defer fz.destroy();
     defer session.destroy();
-
-    const cwd = Io.Dir.cwd();
-    cwd.createDirPath(io, opts.out) catch {};
-    var queue_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const queue_path = std.fmt.bufPrint(&queue_dir_buf, "{s}/queue", .{opts.out}) catch return 3;
-    cwd.createDirPath(io, queue_path) catch {};
-    var crash_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const crash_path = std.fmt.bufPrint(&crash_dir_buf, "{s}/crashes", .{opts.out}) catch return 3;
-    cwd.createDirPath(io, crash_path) catch {};
 
     // The queue: seed inputs, plus every input that found new coverage.
     var queue: std.ArrayList([]u8) = .empty;
@@ -260,8 +271,8 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     // Persist any MMIO models discovered during the run.
     session.saveModels(io) catch |e| try err.print("  could not write MMIO models: {t}\n", .{e});
     try out.print(
-        "done: {d} execs, {d} edges, {d} queue finds, {d} crashes\n",
-        .{ fz.stats.execs, fz.stats.edges, saved, crashes },
+        "done: {d} execs, {d} edges, {d} queue finds, {d} crash input(s) saved from {d} crashing exec(s)\n",
+        .{ fz.stats.execs, fz.stats.edges, saved, crashes, fz.stats.crashes },
     );
     return if (crashes > 0) 1 else 0;
 }
@@ -270,7 +281,7 @@ fn report(err: *Io.Writer, execs: u64, fz: *fuzz.Fuzzer, ns: u64) !void {
     const secs = @as(f64, @floatFromInt(ns)) / 1e9;
     const rate = if (secs > 0) @as(f64, @floatFromInt(execs)) / secs else 0;
     try err.print(
-        "  {d} execs, {d:.0}/s, {d} edges, {d} crashes, {d} hangs\n",
+        "  {d} execs, {d:.0}/s, {d} edges, {d} crashing, {d} hanging\n",
         .{ execs, rate, fz.stats.edges, fz.stats.crashes, fz.stats.hangs },
     );
     err.flush() catch {};

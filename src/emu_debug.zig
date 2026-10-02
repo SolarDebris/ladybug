@@ -105,7 +105,9 @@ pub const EmuDebug = struct {
     keyframe_every: u64 = 100_000,
     /// Every guest store made going forward on the current timeline.
     stores: std.ArrayList(Store) = .empty,
-    max_stores: usize = 20_000_000,
+    /// The most stores kept (40 bytes each, so about 160 MB). Past it
+    /// `lw` says it has lost some rather than growing without bound.
+    max_stores: usize = 4_000_000,
     stores_dropped: bool = false,
     /// While replaying: watchpoints still stop runs (rc collects their
     /// hits), but the store log is not written.
@@ -121,6 +123,7 @@ pub const EmuDebug = struct {
     }
 
     pub fn deinit(self: *EmuDebug) void {
+        debugger.symbols = null;
         self.s.setDebug(null, false);
         if (self.hook_added) self.removeHook();
         self.breaks.deinit(self.gpa);
@@ -132,7 +135,13 @@ pub const EmuDebug = struct {
 
     /// Start the timeline here: the first keyframe, and the hook that
     /// logs stores (and checks watchpoints).
+    /// Where the REPL resolves a name used as an address.
+    fn symbolOf(ctx: *anyopaque, name: []const u8) ?u64 {
+        return from(ctx).s.symbol(name);
+    }
+
     pub fn begin(self: *EmuDebug) !void {
+        debugger.symbols = .{ .ctx = self, .func = symbolOf };
         try self.s.sys.space.addHook(.{ .ctx = self, .func = watchHook });
         self.hook_added = true;
         try self.keyframe();
@@ -516,17 +525,18 @@ pub const EmuDebug = struct {
                 return;
             };
             defer snap.deinit();
-            // Pages the file does not have are as loaded: only a fresh
-            // machine has those, so going back to the file from here
-            // needs every page written since to be put back first.
-            if (self.tree.root == null) _ = try self.tree.take("(start)");
-            self.tree.restore(0) catch {};
             self.s.apply(&snap, false) catch |e| {
                 try w.print("cannot restore '{s}': {s}\n", .{ name, if (e == error.Refused) self.s.snap_diag.message() else @errorName(e) });
                 return;
             };
-            self.tree.base = null;
+            // The timeline and the tree describe this machine's own run,
+            // which this is no longer: start both again here.
+            self.tree.reset();
             self.s.sys.space.clearDirty();
+            self.timeline.clearRetainingCapacity();
+            self.stores.clearRetainingCapacity();
+            self.frontier = self.s.retired();
+            try self.keyframe();
         }
         self.why = .restored;
         try self.diverged();

@@ -1075,6 +1075,18 @@ parts expose them instead of each growing its own.
   dirty pages relative to its parent; restore any of them cheaply. This
   is what reverse execution's keyframes are.
 
+*Hardening (proofreader round 14).* A snapshot file is data from
+anywhere: the reader bounds every count by the section that holds it,
+every page by its region, and the schema by the state; a restore makes
+the NVIC self-consistent (`Nvic.sanitize`: the bit sets' reserved bits,
+the IRQ and SAU counts) and a device's timers legal, since the id
+lookups rely on invariants `initEmpty` gives and raw bytes do not. The
+layout hash is of the layout, not of `@typeName` (which carries a
+declaration index that moves when unrelated code does). `apply` puts
+every page written since the snapshot back to what the image left
+there, so a restore onto a machine that has run on gives the snapshot's
+state rather than a mixture -- what the debugger's `restore FILE` needs.
+
 *Acceptance for S.* For every tracecheck run, including Lua plugins and
 TrustZone: snapshot at instruction N, restore (in the same process and
 in a fresh one, through a file), run to the end, and the state hash and

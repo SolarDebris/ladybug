@@ -520,6 +520,11 @@ fn cmdEmu(
     }, &sdiag) catch |e| switch (e) {
         error.SetupFailed => {
             try err.print("ladybug: {s}\n", .{sdiag.message()});
+            // A restore takes the image path from the snapshot, which
+            // recorded it as it was typed.
+            if (restored != null and opts.image.len == 0) {
+                try err.print("ladybug: '{s}' names the image '{s}', as it was typed when the snapshot was taken; from another directory give the image as an argument: ladybug emu -M {s} --restore {s} <image>\n", .{ restore_path, image_path, opts.machine, restore_path });
+            }
             return EXIT_SETUP;
         },
         else => return e,
@@ -575,8 +580,12 @@ fn cmdEmu(
         return exitFor(stop);
     }
     if (restored == null) if (opts.start) |st| {
+        if (st == .pc and st.pc.addr == null and s.symbol(st.pc.name) == null) {
+            try err.print("ladybug: --start pc={s}: not a number, and no such symbol in the image\n", .{st.pc.name});
+            return EXIT_SETUP;
+        }
         s.reachStart(switch (st) {
-            .pc => |p| p,
+            .pc => |p| p.addr orelse s.symbol(p.name),
             else => null,
         }, switch (st) {
             .mmio => |name| name,
@@ -641,7 +650,13 @@ fn cmdEmu(
                 snap_now = true;
             }
         },
-        .pc => |pc| s.setStopAt(pc),
+        .pc => |spec| {
+            const pc = spec.addr orelse s.symbol(spec.name) orelse {
+                try err.print("ladybug: --snapshot-at pc={s}: not a number, and no such symbol in the image\n", .{spec.name});
+                return EXIT_SETUP;
+            };
+            s.setStopAt(pc);
+        },
         .stop => {},
     };
     const stop = if (debugging) blk: {
@@ -670,7 +685,16 @@ fn cmdEmu(
         };
         if (reached) {
             writeSnapshot(gpa, io, s, opts.snapshot_out, err) catch return EXIT_SETUP;
-        } else try err.print("ladybug: the snapshot point was not reached; no snapshot written\n", .{});
+        } else {
+            // A script that only checks the exit code must not take this
+            // for a snapshot.
+            try err.print("ladybug: the snapshot point was not reached ({s}); no snapshot written\n", .{switch (at) {
+                .insn => "the run ended first",
+                .pc => "that pc was never the start of a block",
+                .stop => unreachable,
+            }});
+            return EXIT_SETUP;
+        }
     }
     s.saveModels(io) catch {};
     if (opts.mmio_stats) try stats.report(err);

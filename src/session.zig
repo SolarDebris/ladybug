@@ -505,6 +505,11 @@ pub const Session = struct {
         }
     }
 
+    /// The address of an ELF symbol of the loaded image, if it has one.
+    pub fn symbol(self: *Session, name: []const u8) ?u64 {
+        return self.image.symbolAddr(name);
+    }
+
     /// Stop the next run when the pc reaches `pc` at a block start (null:
     /// never).
     pub fn setStopAt(self: *Session, pc: ?u64) void {
@@ -776,11 +781,52 @@ pub const Session = struct {
             if (!force or structural) return error.Refused;
         }
         const sp = &self.sys.space;
+        // A snapshot holds every page written since the image was loaded,
+        // as it was then. Anything written since -- this machine may have
+        // run on past the snapshot, or be another run of it -- has to go
+        // back to what the image left there, or memory would be a mixture
+        // of the two.
+        for (sp.regions.items, 0..) |*r, i| {
+            if (r.bytes() == null) continue;
+            var it = r.touched.iterator(.{});
+            while (it.next()) |page| {
+                if (snap.page(@intCast(i), @intCast(page)) != null) continue;
+                self.resetPageToImage(i, page);
+            }
+        }
         for (snap.pages) |p| sp.putPage(p.region, p.index, p.data) catch {
             self.snap_diag.set("page {d} of region {d} does not fit the machine", .{ p.index, p.region });
             return error.Refused;
         };
         try self.applyState(snap);
+    }
+
+    /// Put page `page` of region `region` back to what the freshly built
+    /// machine had: the region's fill, with the image's bytes over it.
+    /// What a restore does to a page the snapshot does not carry (one
+    /// written after it was taken).
+    fn resetPageToImage(self: *Session, region: usize, page: usize) void {
+        const sp = &self.sys.space;
+        sp.resetPage(region, page);
+        const r = &sp.regions.items[region];
+        const lo = r.base + (page << emu.space.PAGE_SHIFT);
+        const hi = lo + emu.space.PAGE_SIZE;
+        for (self.image.segments) |seg| {
+            // The bytes the loader wrote, then its .bss tail.
+            const parts = [_]struct { at: u64, len: u64, data: ?[]const u8 }{
+                .{ .at = seg.addr, .len = seg.data.len, .data = seg.data },
+                .{ .at = seg.addr +% seg.data.len, .len = seg.zero_len, .data = null },
+            };
+            for (parts) |part| {
+                if (part.len == 0) continue;
+                const from = @max(lo, part.at);
+                const to = @min(hi, part.at +% part.len);
+                if (to <= from) continue;
+                if (part.data) |d| {
+                    sp.writeBytes(from, d[@intCast(from - part.at)..@intCast(to - part.at)]) catch {};
+                } else sp.zeroBytes(from, to - from) catch {};
+            }
+        }
     }
 
     /// Everything of `snap` but its memory pages, unchecked: the core, the
@@ -827,7 +873,7 @@ pub const Session = struct {
                 // Only a resume inside a block keeps its own clock (see
                 // `snapfile.Engine.clock`); anything else derives it, so an
                 // older snapshot without one still restores.
-                c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired + e.sleep_offset;
+                c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired +| e.sleep_offset;
                 if (sp.code_written) c.engine.flush();
             },
         }

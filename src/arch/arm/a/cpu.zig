@@ -146,6 +146,11 @@ pub const Cpu = struct {
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures (the M profile's `Core`).
+    ///
+    /// `stop` and `redirect` are not in it: both are set and consumed
+    /// inside one `run` -- a helper raises them and the engine reads them
+    /// before the next block -- so a snapshot, which is taken between
+    /// blocks, never has one pending. `restoreCore` clears them.
     pub const Core = struct {
         state: State,
         bank: Banks,

@@ -162,6 +162,10 @@ pub const Region = struct {
     /// RAM and ROM: the bytes are an anonymous mapping (`mapBacking`), not
     /// the allocator's.
     mapped: bool = false,
+    /// What the region holds where nothing has been written: 0 for RAM,
+    /// the erased value for flash. What a page not in a snapshot is reset
+    /// to, under the image (`AddressSpace.resetPage`).
+    fill: u8 = 0,
     /// A mapped region with a nonzero fill (erased flash) is filled a page
     /// at a time, when something first touches the page: `filled` has a
     /// bit per page done. Null: filled already (or zero, which a fresh
@@ -409,6 +413,7 @@ pub const AddressSpace = struct {
             .dirty = dirty,
             .code = code,
             .touched = touched,
+            .fill = fill,
             .mapped = mapped_b != null,
             .lazy_fill = if (lazy) fill else null,
             .filled = filled,
@@ -791,6 +796,15 @@ pub const AddressSpace = struct {
         r.materialize(off, n);
         @memcpy(b[off..][0..n], data);
         self.noteWrite(r, r.base + off, n);
+    }
+
+    /// Put one page of a RAM or ROM region back to the region's fill, as a
+    /// freshly built machine has it. The caller overlays the image.
+    pub fn resetPage(self: *AddressSpace, region: usize, page: usize) void {
+        const data = self.pageBytes(region, page) orelse return;
+        const r = &self.regions.items[region];
+        @memset(data, r.fill);
+        self.noteWrite(r, r.base + (page << PAGE_SHIFT), data.len);
     }
 
     /// The bytes of one page of a RAM or ROM region (the last may be short).

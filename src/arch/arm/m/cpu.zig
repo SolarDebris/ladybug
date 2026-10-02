@@ -409,6 +409,9 @@ pub const Cpu = struct {
     pub fn restoreCore(self: *Cpu, core: Core) void {
         self.state = core.state;
         self.nvic = core.nvic;
+        // The bytes may come from a snapshot file: make the NVIC
+        // self-consistent before anything looks at it.
+        self.nvic.sanitize();
         self.stop = core.stop;
         self.deferred_stop = core.deferred_stop;
         self.sleeping = core.sleeping;

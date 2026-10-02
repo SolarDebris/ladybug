@@ -1340,3 +1340,31 @@ test "self-modifying code in SRAM whose base is not 4 KiB aligned is noticed (pr
     const stop = try e.run(10_000);
     try testing.expectEqual(Stop{ .bkpt = .{ .pc = 0x62, .imm = 1 } }, stop);
 }
+
+test "a restored NVIC is made self-consistent, whatever bytes it came from (proofreader round 14)" {
+    // A snapshot file is not to be trusted: `restoreCore` takes the NVIC
+    // from its bytes, and the bit sets' padding bits -- which `initEmpty`
+    // guarantees clear and the id lookups rely on -- could be set.
+    const code = [_]u16{ 0x8000, 0x2000, 0x0021, 0x0000 } ++ [_]u16{0} ** 28 ++ [_]u16{ 0xbf00, 0xe7fe };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    var core = s.cpu.saveCore();
+    // Set every bit of each set's last word, and absurd counts.
+    const Set = @TypeOf(core.nvic.pending);
+    for ([_]*Set{ &core.nvic.enabled, &core.nvic.pending, &core.nvic.active, &core.nvic.level, &core.nvic.itns }) |set| {
+        for (&set.masks) |*m| m.* = std.math.maxInt(@TypeOf(m.*));
+    }
+    core.nvic.num_irq = 0xffff_ffff;
+    core.nvic.sau_regions = 200;
+    s.cpu.restoreCore(core);
+    // Nothing outside the architecture's range survives, and asking for
+    // the next exception neither panics nor names one.
+    const n = @import("nvic.zig").NUM_IDS;
+    var it = s.cpu.nvic.pending.iterator(.{});
+    while (it.next()) |i| try testing.expect(i < n);
+    try testing.expect(s.cpu.nvic.num_irq <= 256 - 16);
+    try testing.expect(s.cpu.nvic.sau_regions <= 8);
+    _ = s.cpu.nvic.bestPending();
+    // And a run from here does not crash.
+    _ = try s.engine.run(50);
+}

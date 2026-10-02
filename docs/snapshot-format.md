@@ -13,6 +13,19 @@ a machine where any differs is refused, naming which (`--force` restores
 anyway, as long as the memory map, peripherals and CPU layout match).
 The same files at another path are the same machine.
 
+The image's *path*, on the other hand, is recorded exactly as it was
+typed, and `emu --restore FILE` without an image argument resolves it
+against the current directory. From elsewhere, give the image as the
+argument: `emu -M board.json --restore run.lbs fw.elf`.
+
+A reader must not trust a snapshot file. Every count is bounded by the
+section that holds it, every page by its region's size, and the CPU and
+core sections by the schema and layout hashes; a restore makes what it
+reads self-consistent (the NVIC's reserved bits, a device's timers)
+before anything uses it. The sections of `ladybug`'s own reader are in
+`src/emu/snapfile.zig`, and `Session.apply` is what puts a machine in
+the state one describes.
+
 ## Layout
 
 Little-endian throughout. A *str16* is a u16 length and that many bytes.
@@ -22,7 +35,9 @@ Little-endian throughout. A *str16* is a u16 length and that many bytes.
              reserved      u16   0
 
 Then sections, each `tag[4] u32-length payload`, in any order. A reader
-skips a tag it does not know; all six below are required.
+skips a tag it does not know, and ignores bytes after the fields it knows
+at the end of a section it does (a later version may append fields); all
+six below are required. The tags are four bytes, space-padded: `"MEM "`.
 
 ### HEAD -- what the snapshot was taken on
 
@@ -38,14 +53,16 @@ skips a tag it does not know; all six below are required.
     retired    u64     instructions retired (also in ENGN)
 
 The image hash covers, per loaded segment in order, its address (u64),
-length (u64), bytes and zero-fill length (u64), then the entry point.
+length (u64), bytes and zero-fill length (u64), then the entry point. The
+address is the one the segment was loaded at -- an ELF's `p_paddr`, which
+is where flash is for firmware linked to run from it.
 
 ### CPUS -- the CPU state, described
 
     nregs     u32
       name    str16  r0..r15, nf, zf, ... (arrays expanded, as in a trace)
       offset  u32
-      width   u8     1-8
+      width   u8     1 to 8, and offset + width <= size
     size      u32
     state     size bytes
 
@@ -85,8 +102,14 @@ the registers.
               stream
 
 Only pages written since the image was loaded are stored (a superset of
-those that differ from it): a restore starts from a freshly built
-machine with the image loaded and writes these over it.
+those that differ from it). A restore writes them over the machine it
+finds, and puts every *other* page that has been written back to what
+the image left there -- so restoring onto a machine that has run on past
+the snapshot gives the state the snapshot holds, not a mixture.
+
+A page index is relative to its region's base, and a reader refuses one
+outside it, or a length other than the 4096 (or short last page) the
+region implies, or more pages in total than the regions could hold.
 
 ### DEVS -- peripherals
 

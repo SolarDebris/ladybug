@@ -54,7 +54,7 @@ append fields).
     nregs    u16     the state schema:
       name   str8      r0..r15, nf, zf, ... s0..s31 (arrays are expanded)
       offset u32       byte offset in the state
-      width  u8        bytes
+      width  u8        1 to 8, and offset + width <= the state size
     nregions u16     the memory map at the start:
       kind   u8        0 RAM, 1 ROM, 2 MMIO, 3 alias, 4 other
       base   u64

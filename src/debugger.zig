@@ -160,8 +160,16 @@ pub const Command = union(enum) {
     }
 };
 
+/// How a target resolves a name where an address was expected (an ELF
+/// symbol). Null: this target has no symbols.
+pub var symbols: ?struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, name: []const u8) ?u64,
+} = null;
+
 /// Parse an address. Returns null for `rip`, `pc` or `.`, which the caller
-/// resolves against the machine.
+/// resolves against the machine. A word that is not a number is looked up
+/// as a symbol (`symbols`).
 pub fn parseAddr(word: []const u8) ParseError!?u64 {
     if (std.mem.eql(u8, word, "rip") or std.mem.eql(u8, word, "pc") or
         std.mem.eql(u8, word, "."))
@@ -169,7 +177,10 @@ pub fn parseAddr(word: []const u8) ParseError!?u64 {
         return null;
     }
     if (word.len == 0) return ParseError.BadNumber;
-    return std.fmt.parseInt(u64, word, 0) catch ParseError.BadNumber;
+    return std.fmt.parseInt(u64, word, 0) catch {
+        if (symbols) |s| if (s.func(s.ctx, word)) |a| return a;
+        return ParseError.BadNumber;
+    };
 }
 
 fn concreteAddr(word: []const u8) ParseError!u64 {
@@ -178,8 +189,15 @@ fn concreteAddr(word: []const u8) ParseError!u64 {
 
 /// Turn one line of input into a command. The result owns its arguments.
 pub fn parse(line: []const u8) ParseError!Command {
+    return parseVerb(line, null);
+}
+
+/// `parse`, reporting the word the command was spelled with (for a
+/// message about a command this target does not have).
+pub fn parseVerb(line: []const u8, verb_out: ?*[]const u8) ParseError!Command {
     var it = std.mem.tokenizeAny(u8, line, " \t\r\n");
     const verb = it.next() orelse return .repeat;
+    if (verb_out) |v| v.* = verb;
 
     if (is(verb, &.{ "c", "cont", "continue" })) return .cont;
     if (is(verb, &.{ "s", "si", "step" })) {
@@ -285,7 +303,7 @@ pub fn explain(err: ParseError) []const u8 {
     return switch (err) {
         ParseError.UnknownCommand => "unknown command; try `help`",
         ParseError.MissingArgument => "that command needs an argument",
-        ParseError.BadNumber => "not a number",
+        ParseError.BadNumber => "not a number, and not a symbol in the image",
         ParseError.NeedsConcreteAddress => "that command needs a real address, not `rip`",
         ParseError.BadHexBytes => "bytes must be an even number of hex digits",
         ParseError.TooManyBytes => "too many bytes for one command",
@@ -355,10 +373,12 @@ pub fn replOn(t: Target, in: *Io.Reader, line_limit: usize, err: *Io.Writer) !bo
             return true;
         };
 
-        var cmd = parse(line) catch |e| {
+        var typed: []const u8 = "";
+        var cmd = parseVerb(line, &typed) catch |e| {
             try err.print("{s}\n", .{explain(e)});
             continue;
         };
+        if (cmd == .repeat) typed = "";
         if (cmd == .repeat) cmd = last;
         if (cmd.isRepeatable()) last = cmd;
 
@@ -398,7 +418,11 @@ pub fn replOn(t: Target, in: *Io.Reader, line_limit: usize, err: *Io.Writer) !bo
             .repeat => {},
             else => {
                 const handled = if (t.vt.other) |f| try f(t.ctx, &cmd, err) else false;
-                if (!handled) try err.print("`{t}` is not available here\n", .{std.meta.activeTag(cmd)});
+                if (!handled) {
+                    if (typed.len > 0) {
+                        try err.print("`{s}` is not available here (`help` lists what is)\n", .{typed});
+                    } else try err.print("that command is not available here (`help` lists what is)\n", .{});
+                }
                 // A movement command may have ended the run.
                 switch (cmd) {
                     .rstep, .rcont, .goto => if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true,

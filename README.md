@@ -1,6 +1,10 @@
 # LADYBUG
 ## Documentation
-- [IR Specification](/docs/ir.md)
+- [The IR](/docs/ir.md)
+- [The debugger](/docs/debugger.md) (both halves: `emu --debug`, `run -i`)
+- [The snapshot format](/docs/snapshot-format.md)
+- [The trace format](/docs/trace-format.md)
+- [Machine files](/docs/machine-file.md) and [peripheral plugins](/docs/plugins.md)
 
 A hypervisor for reverse engineering and security research, in Zig. Point it at
 a blob of x86 code and watch what it does: trace every instruction, break on
@@ -190,10 +194,26 @@ of two ways, and ladybug feeds both from the same stream:
 ladybug fuzz --machine machines/board.json --corpus seeds/ --out findings/ firmware.elf
   2000 execs, 27310/s, 41 edges, 0 crashes, 0 hangs
   ...
-done: 50000 execs, 63 edges, 3 queue finds, 1 crashes
+done: 50000 execs, 63 edges, 3 queue finds, 1 crash input(s) saved from 7 crashing exec(s)
 ```
 
 New-coverage inputs land in `findings/queue/`, crashes in `findings/crashes/`.
+Only an input that reached new code is written, so the directories hold
+distinct paths rather than thousands of near-identical mutations: the
+progress line counts crashing *executions*, the summary counts the inputs
+kept.
+
+**Where the campaign starts** is `--start`:
+
+| | |
+|---|---|
+| `entry` | after reset, before the first instruction (the default) |
+| `pc=ADDR` | the first time execution reaches that address; `ADDR` may be an ELF symbol (`--start pc=handle_packet`) |
+| `mmio=NAME` | the first read of that machine-file region, so the driver's setup is inside the snapshot |
+| `snapshot:FILE` | a snapshot file from `emu --snapshot-out` or the debugger's `save`: fuzz on from a state you got to by hand |
+
+The boot must reach the start point the same way every time: it runs once,
+before the first input.
 
 **A fault is a crash, and fuzzing stops at the first one** it hits on an input
 (a mem fault, an escalated hard fault, a fault loop): the run classifies that

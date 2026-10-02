@@ -58,6 +58,17 @@ pub const Tree = struct {
         n.state.deinit();
     }
 
+    /// Throw every node away: the machine is no longer a run of what they
+    /// describe (a snapshot file was restored over it), so the next `take`
+    /// starts a new tree with its own copy of memory.
+    pub fn reset(self: *Tree) void {
+        for (self.nodes.items) |*n| self.freeNode(n);
+        self.nodes.clearRetainingCapacity();
+        if (self.root) |*r| r.deinit();
+        self.root = null;
+        self.base = null;
+    }
+
     pub fn find(self: *const Tree, name: []const u8) ?usize {
         for (self.nodes.items, 0..) |n, i| if (std.mem.eql(u8, n.name, name)) return i;
         return null;

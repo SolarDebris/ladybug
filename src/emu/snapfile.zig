@@ -49,6 +49,9 @@ pub const Provenance = struct {
 };
 
 pub const Region = struct { name: []const u8, base: u64, size: u64, kind: u8 };
+
+/// The page size a snapshot's memory is split into.
+pub const PAGE: u64 = 4096;
 pub const Page = struct { region: u32, index: u32, data: []const u8 };
 pub const Device = struct { name: []const u8, blob: ?[]const u8, timers: device.Timers };
 
@@ -263,7 +266,7 @@ pub const Snapshot = struct {
                 snap.prov.machine = (try r.take(32))[0..32].*;
                 snap.prov.image = (try r.take(32))[0..32].*;
                 snap.prov.image_path = try a.dupe(u8, try r.str16());
-                const n = try r.int(u32);
+                const n = try r.count(u32, 2 + 32);
                 const ps = try a.alloc(Plugin, n);
                 for (ps) |*p| {
                     p.name = try a.dupe(u8, try r.str16());
@@ -273,7 +276,7 @@ pub const Snapshot = struct {
                 snap.engine.retired = try r.int(u64);
             } else if (std.mem.eql(u8, tag, "CPUS")) {
                 seen |= 2;
-                const n = try r.int(u32);
+                const n = try r.count(u32, 2 + 4 + 1);
                 const regs = try a.alloc(trace.Reg, n);
                 for (regs) |*x| {
                     x.name = try a.dupe(u8, try r.str16());
@@ -290,7 +293,7 @@ pub const Snapshot = struct {
                 snap.core = try a.dupe(u8, try r.take(try r.int(u32)));
             } else if (std.mem.eql(u8, tag, "MEM ")) {
                 seen |= 8;
-                const nr = try r.int(u32);
+                const nr = try r.count(u32, 2 + 8 + 8 + 1);
                 const regions = try a.alloc(Region, nr);
                 for (regions) |*x| {
                     x.name = try a.dupe(u8, try r.str16());
@@ -299,16 +302,26 @@ pub const Snapshot = struct {
                     x.kind = try r.int(u8);
                 }
                 snap.regions = regions;
-                const np = try r.int(u32);
+                // Every page named must be one of a region's own, and the
+                // whole of memory is the most there can be: a file that
+                // says otherwise is refused before anything is allocated
+                // for it.
+                var mem_total: u64 = 0;
+                for (regions) |x| mem_total +|= x.size;
+                const np = try r.count(u32, 4 + 4 + 4);
                 const pages = try a.alloc(Page, np);
                 var total: u64 = 0;
                 for (pages) |*p| {
                     p.region = try r.int(u32);
                     p.index = try r.int(u32);
                     const l = try r.int(u32);
-                    if (p.region >= regions.len or l > 4096) return error.BadSection;
+                    if (p.region >= regions.len or l == 0 or l > PAGE) return error.BadSection;
+                    const off = @as(u64, p.index) * PAGE;
+                    const size = regions[p.region].size;
+                    if (off >= size or l != @min(PAGE, size - off)) return error.BadSection;
                     p.data = @as([*]const u8, undefined)[0..l];
                     total += l;
+                    if (total > mem_total) return error.BadSection;
                 }
                 const raw_len = try r.int(u64);
                 if (raw_len != total) return error.BadSection;
@@ -329,19 +342,20 @@ pub const Snapshot = struct {
             } else if (std.mem.eql(u8, tag, "DEVS")) {
                 seen |= 16;
                 if (try r.int(u64) != comptime layoutHash(device.Timers)) return error.BadSection;
-                const nd = try r.int(u32);
+                const nd = try r.count(u32, 2 + 1 + @sizeOf(device.Timers));
                 const devs = try a.alloc(Device, nd);
                 for (devs) |*d| {
                     d.name = try a.dupe(u8, try r.str16());
                     d.blob = if (try r.int(u8) != 0) try a.dupe(u8, try r.take(try r.int(u32))) else null;
                     d.timers = std.mem.bytesToValue(device.Timers, try r.take(@sizeOf(device.Timers)));
+                    sanitizeTimers(&d.timers);
                 }
                 snap.devices = devs;
-                const nn = try r.int(u32);
+                const nn = try r.count(u32, 4);
                 const nat = try a.alloc([]const u8, nn);
                 for (nat) |*b| b.* = try a.dupe(u8, try r.take(try r.int(u32)));
                 snap.natives = nat;
-                const ni = try r.int(u32);
+                const ni = try r.count(u32, 8 + 4);
                 const irqs = try a.alloc(system.IrqHigh, ni);
                 for (irqs) |*e| {
                     e.source = @intCast(try r.int(u64));
@@ -358,7 +372,7 @@ pub const Snapshot = struct {
                 snap.engine.input_pos = try r.int(u64);
                 snap.engine.input_exhausted = try r.int(u8) != 0;
                 snap.engine.console_pos = try r.int(u64);
-                const nm = try r.int(u32);
+                const nm = try r.count(u32, 8);
                 const ms = try a.alloc(u64, nm);
                 for (ms) |*m| m.* = try r.int(u64);
                 snap.models = ms;
@@ -385,8 +399,46 @@ pub const Snapshot = struct {
         fn str16(self: *Cursor) ReadError![]const u8 {
             return self.take(try self.int(u16));
         }
+
+        fn left(self: *const Cursor) usize {
+            return self.b.len - self.at;
+        }
+
+        /// A count of elements of at least `min_each` bytes: refused if the
+        /// section cannot hold that many, so a hostile count cannot make a
+        /// reader allocate gigabytes before it reads anything.
+        fn count(self: *Cursor, comptime T: type, min_each: usize) ReadError!usize {
+            const n = try self.int(T);
+            if (@as(u64, n) * min_each > self.left()) return error.BadSection;
+            return n;
+        }
     };
 };
+
+/// A `?u64` restored from file bytes can have any byte in its has-value
+/// slot, and `Timers.due` need not agree with the deadlines: make the
+/// struct what `set` would have left.
+fn sanitizeTimers(t: *device.Timers) void {
+    const fix = struct {
+        fn one(x: *?u64) void {
+            // Any nonzero tag byte means "set"; normalise it so the
+            // optional is one of its two legal values.
+            const bytes = std.mem.asBytes(x);
+            const tag = bytes[bytes.len - @sizeOf(usize) ..];
+            var any = false;
+            for (tag) |b| if (b != 0) {
+                any = true;
+            };
+            if (any) {
+                const v = x.* orelse 0;
+                x.* = v;
+            } else x.* = null;
+        }
+    };
+    fix.one(&t.plain);
+    for (&t.keyed) |*k| fix.one(k);
+    t.due = t.soonest() orelse std.math.maxInt(u64);
+}
 
 pub fn readLe(b: []const u8) u64 {
     var v: u64 = 0;
@@ -394,9 +446,15 @@ pub fn readLe(b: []const u8) u64 {
     return v;
 }
 
-/// A hash of a type's layout: field names, offsets and sizes, recursively.
-/// A snapshot stores a core as the bytes of its `Core` behind this, so a
-/// build whose `Core` differs refuses the snapshot instead of misreading it.
+/// A hash of a type's layout: its size, and its fields' names, offsets
+/// and types, recursively. A snapshot stores a core as the bytes of its
+/// `Core` behind this, so a build whose `Core` differs refuses the
+/// snapshot instead of misreading it.
+///
+/// Deliberately not `@typeName`: an anonymous type's name carries a
+/// declaration index, which moves when unrelated code in the same file
+/// changes, and a snapshot must not be invalidated by that. What is
+/// hashed is what a reader could misread.
 pub fn layoutHash(comptime T: type) u64 {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -407,7 +465,7 @@ pub fn layoutHash(comptime T: type) u64 {
 }
 
 fn feed(comptime h: *std.hash.Fnv1a_64, comptime T: type, comptime depth: u32) void {
-    h.update(@typeName(T));
+    h.update(@tagName(@typeInfo(T)));
     h.update(&std.mem.toBytes(@as(u64, @sizeOf(T))));
     if (depth > 8) return;
     switch (@typeInfo(T)) {
@@ -479,4 +537,279 @@ test "a snapshot survives writing and reading" {
     // Truncated or foreign bytes are refused.
     try testing.expectError(error.Truncated, Snapshot.read(testing.allocator, out.written()[0 .. out.written().len - 3]));
     try testing.expectError(error.NotASnapshot, Snapshot.read(testing.allocator, "hello, world"));
+}
+
+/// Hostile-file tests build sections by hand: a reader must refuse them
+/// without allocating what they claim (proofreader round 14).
+const Build = struct {
+    b: std.ArrayList(u8) = .empty,
+
+    fn put(self: *Build, comptime T: type, v: T) !void {
+        try self.b.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToLittle(T, v)));
+    }
+
+    fn str16(self: *Build, s: []const u8) !void {
+        try self.put(u16, @intCast(s.len));
+        try self.b.appendSlice(testing.allocator, s);
+    }
+
+    fn section(self: *Build, tag: *const [4]u8, body: []const u8) !void {
+        try self.b.appendSlice(testing.allocator, tag);
+        try self.put(u32, @intCast(body.len));
+        try self.b.appendSlice(testing.allocator, body);
+    }
+};
+
+/// A valid-looking file with the given section bodies; a null body means
+/// "leave it out".
+fn fileWith(parts: struct {
+    head: ?[]const u8 = null,
+    cpus: ?[]const u8 = null,
+    core: ?[]const u8 = null,
+    mem: ?[]const u8 = null,
+    devs: ?[]const u8 = null,
+    engn: ?[]const u8 = null,
+}) !std.ArrayList(u8) {
+    const a = testing.allocator;
+    var f = Build{};
+    errdefer f.b.deinit(a);
+    try f.b.appendSlice(a, magic);
+    try f.put(u16, version);
+    try f.put(u16, 0);
+
+    var d = Build{};
+    defer d.b.deinit(a);
+    // HEAD
+    if (parts.head) |x| try f.section("HEAD", x) else {
+        try d.str16("0.0.0");
+        try d.str16("arm-m");
+        try d.str16("c");
+        try d.b.appendNTimes(a, 0, 64);
+        try d.str16("fw.elf");
+        try d.put(u32, 0);
+        try d.put(u64, 0);
+        try f.section("HEAD", d.b.items);
+        d.b.clearRetainingCapacity();
+    }
+    // CPUS: one 4-byte register in an 8-byte state
+    if (parts.cpus) |x| try f.section("CPUS", x) else {
+        try d.put(u32, 1);
+        try d.str16("r0");
+        try d.put(u32, 0);
+        try d.put(u8, 4);
+        try d.put(u32, 8);
+        try d.b.appendNTimes(a, 0, 8);
+        try f.section("CPUS", d.b.items);
+        d.b.clearRetainingCapacity();
+    }
+    if (parts.core) |x| try f.section("CORE", x) else {
+        try d.put(u64, 0);
+        try d.put(u32, 1);
+        try d.put(u8, 7);
+        try f.section("CORE", d.b.items);
+        d.b.clearRetainingCapacity();
+    }
+    // MEM: one 8 KiB RAM region, no pages
+    if (parts.mem) |x| try f.section("MEM ", x) else {
+        try d.put(u32, 1);
+        try d.str16("sram");
+        try d.put(u64, 0x2000_0000);
+        try d.put(u64, 0x2000);
+        try d.put(u8, 0);
+        try d.put(u32, 0);
+        try d.put(u64, 0);
+        try d.put(u64, 0);
+        try f.section("MEM ", d.b.items);
+        d.b.clearRetainingCapacity();
+    }
+    if (parts.devs) |x| try f.section("DEVS", x) else {
+        try d.put(u64, comptime layoutHash(device.Timers));
+        try d.put(u32, 0);
+        try d.put(u32, 0);
+        try d.put(u32, 0);
+        try f.section("DEVS", d.b.items);
+        d.b.clearRetainingCapacity();
+    }
+    if (parts.engn) |x| try f.section("ENGN", x) else {
+        try d.put(u64, 0);
+        try d.put(u64, 0);
+        try d.put(u64, 0);
+        try d.put(u8, 0);
+        try d.put(u32, 0);
+        try d.put(u64, 0);
+        try d.put(u8, 0);
+        try d.put(u64, 0);
+        try d.put(u32, 0);
+        try f.section("ENGN", d.b.items);
+        d.b.clearRetainingCapacity();
+    }
+    return f.b;
+}
+
+test "a hostile snapshot is refused without allocating what it claims" {
+    const a = testing.allocator;
+    // The baseline parses.
+    {
+        var f = try fileWith(.{});
+        defer f.deinit(a);
+        var s = try Snapshot.read(a, f.items);
+        s.deinit();
+    }
+    // A count of 0xffffffff in each section: refused by the section's own
+    // length, so nothing is allocated for it. `testing.allocator` would
+    // report a leak, and a 32 GB request would fail with OutOfMemory --
+    // the point is that the error is BadSection.
+    var d = Build{};
+    defer d.b.deinit(a);
+    // HEAD with 0xffffffff plugins.
+    try d.str16("0.0.0");
+    try d.str16("arm-m");
+    try d.str16("c");
+    try d.b.appendNTimes(a, 0, 64);
+    try d.str16("fw.elf");
+    try d.put(u32, 0xffff_ffff);
+    try d.put(u64, 0);
+    {
+        var f = try fileWith(.{ .head = d.b.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    d.b.clearRetainingCapacity();
+    // CPUS with 0xffffffff registers.
+    try d.put(u32, 0xffff_ffff);
+    {
+        var f = try fileWith(.{ .cpus = d.b.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    d.b.clearRetainingCapacity();
+    // MEM with 0xffffffff regions, then 0xffffffff pages, then a page
+    // index past the end of its region, then a bomb: 20000 pages of a
+    // region that holds two.
+    try d.put(u32, 0xffff_ffff);
+    {
+        var f = try fileWith(.{ .mem = d.b.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    const Mem = struct {
+        fn one(npages: u32, pages: []const u8, raw_len: u64) !std.ArrayList(u8) {
+            var m = Build{};
+            errdefer m.b.deinit(testing.allocator);
+            try m.put(u32, 1);
+            try m.str16("sram");
+            try m.put(u64, 0x2000_0000);
+            try m.put(u64, 0x2000);
+            try m.put(u8, 0);
+            try m.put(u32, npages);
+            try m.b.appendSlice(testing.allocator, pages);
+            try m.put(u64, raw_len);
+            try m.put(u64, 0);
+            return m.b;
+        }
+    };
+    {
+        var m = try Mem.one(0xffff_ffff, &.{}, 0);
+        defer m.deinit(a);
+        var f = try fileWith(.{ .mem = m.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    {
+        // Page 0xfffffff0 of an 8 KiB region.
+        var p = Build{};
+        defer p.b.deinit(a);
+        try p.put(u32, 0);
+        try p.put(u32, 0xffff_fff0);
+        try p.put(u32, 4096);
+        var m = try Mem.one(1, p.b.items, 4096);
+        defer m.deinit(a);
+        var f = try fileWith(.{ .mem = m.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    {
+        // 20000 pages, each legal on its own, of a region with two: the
+        // total cannot exceed the memory the file describes.
+        var p = Build{};
+        defer p.b.deinit(a);
+        for (0..20_000) |i| {
+            try p.put(u32, 0);
+            try p.put(u32, @intCast(i % 2));
+            try p.put(u32, 4096);
+        }
+        var m = try Mem.one(20_000, p.b.items, 20_000 * 4096);
+        defer m.deinit(a);
+        var f = try fileWith(.{ .mem = m.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    d.b.clearRetainingCapacity();
+    // DEVS with 0xffffffff of each list.
+    for (0..3) |which| {
+        d.b.clearRetainingCapacity();
+        try d.put(u64, comptime layoutHash(device.Timers));
+        for (0..3) |k| try d.put(u32, if (k == which) 0xffff_ffff else 0);
+        var f = try fileWith(.{ .devs = d.b.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    d.b.clearRetainingCapacity();
+    // ENGN with 0xffffffff model words.
+    try d.put(u64, 0);
+    try d.put(u64, 0);
+    try d.put(u64, 0);
+    try d.put(u8, 0);
+    try d.put(u32, 0);
+    try d.put(u64, 0);
+    try d.put(u8, 0);
+    try d.put(u64, 0);
+    try d.put(u32, 0xffff_ffff);
+    {
+        var f = try fileWith(.{ .engn = d.b.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+    // A register outside the state, and one wider than 8 bytes.
+    for ([_][2]u64{ .{ 0xffff_fff0, 4 }, .{ 0, 16 } }) |bad| {
+        d.b.clearRetainingCapacity();
+        try d.put(u32, 1);
+        try d.str16("r0");
+        try d.put(u32, @intCast(bad[0]));
+        try d.put(u8, @intCast(bad[1]));
+        try d.put(u32, 8);
+        try d.b.appendNTimes(a, 0, 8);
+        var f = try fileWith(.{ .cpus = d.b.items });
+        defer f.deinit(a);
+        try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+}
+
+test "a device's timers come back as one of the two shapes an optional has" {
+    var t = std.mem.zeroes(device.Timers);
+    // A nonzero has-value byte with no value, as a corrupt file gives.
+    const bytes = std.mem.asBytes(&t);
+    bytes[bytes.len - 1] = 0x5a;
+    t.due = 7;
+    sanitizeTimers(&t);
+    // Whatever it was, `due` now agrees with the deadlines.
+    try testing.expectEqual(t.soonest() orelse std.math.maxInt(u64), t.due);
+}
+
+test "the layout hash describes the layout, not the build" {
+    // Two types with the same fields in the same places hash alike, and a
+    // changed offset, width or name does not: the hash must not move when
+    // unrelated code in the same file does (a snapshot would stop
+    // restoring for no reason), and must move when a field does.
+    const A = extern struct { x: u32 = 0, y: u64 = 0 };
+    const B = extern struct { x: u32 = 0, y: u64 = 0 };
+    const Renamed = extern struct { x: u32 = 0, z: u64 = 0 };
+    const Wider = extern struct { x: u64 = 0, y: u64 = 0 };
+    try testing.expectEqual(comptime layoutHash(A), comptime layoutHash(B));
+    try testing.expect(comptime layoutHash(A) != layoutHash(Renamed));
+    try testing.expect(comptime layoutHash(A) != layoutHash(Wider));
+    // Nested types count, and an enum's names.
+    const Outer = struct { a: A = .{}, e: enum { p, q } = .p };
+    const OuterB = struct { a: A = .{}, e: enum { p, r } = .p };
+    try testing.expect(comptime layoutHash(Outer) != layoutHash(OuterB));
 }

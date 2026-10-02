@@ -275,6 +275,23 @@ pub const Nvic = struct {
 
     /// Back to power-on, keeping the configuration (IRQ count, priority
     /// bits) and the vector table base the machine was built with.
+    /// Make a restored NVIC self-consistent, whatever bytes it came from
+    /// (a snapshot file is not to be trusted): the bit sets' padding bits
+    /// clear -- `initEmpty` guarantees that and the lookups rely on it --
+    /// and the IRQ count within the architecture's range.
+    pub fn sanitize(self: *Nvic) void {
+        for ([_]*Set{ &self.enabled, &self.pending, &self.active, &self.level, &self.itns }) |set| {
+            var i: usize = NUM_IDS;
+            while (i < @bitSizeOf(Set.MaskInt) * set.masks.len) : (i += 1) {
+                const word = i / @bitSizeOf(Set.MaskInt);
+                const bit = i % @bitSizeOf(Set.MaskInt);
+                set.masks[word] &= ~(@as(Set.MaskInt, 1) << @intCast(bit));
+            }
+        }
+        if (self.num_irq > NUM_EXCEPTIONS - IRQ0) self.num_irq = NUM_EXCEPTIONS - IRQ0;
+        if (self.sau_regions > self.sau_rbar.len) self.sau_regions = @intCast(self.sau_rbar.len);
+    }
+
     pub fn reset(self: *Nvic, vtor: u32) void {
         self.* = .{
             .num_irq = self.num_irq,
@@ -346,6 +363,9 @@ pub const Nvic = struct {
     /// set, a configurable priority of a Non-secure exception is squeezed
     /// into the lower half of the range.
     pub fn priority(self: Nvic, id: u32) i16 {
+        // An id outside the table (only reachable from a corrupt restore
+        // that `sanitize` did not catch) has the lowest priority there is.
+        if (id >= NUM_IDS) return std.math.maxInt(i16);
         const raw: i16 = switch (id) {
             RESET => -3,
             NMI => -2,
@@ -406,6 +426,7 @@ pub const Nvic = struct {
     }
 
     fn isEnabled(self: Nvic, id: u32) bool {
+        if (id >= NUM_IDS) return false;
         // System exceptions are always enabled for pending purposes; the
         // configurable faults are escalated when raised, not here.
         return id < IRQ0 or id >= NS_BASE or self.enabled.isSet(id);
@@ -434,6 +455,7 @@ pub const Nvic = struct {
         var best_p: i16 = std.math.maxInt(i16);
         var it = self.pending.iterator(.{});
         while (it.next()) |i| {
+            if (i >= NUM_IDS) break;
             const id: u32 = @intCast(i);
             if (!self.isEnabled(id)) continue;
             const p = self.priority(id);
