@@ -895,7 +895,8 @@ pub fn plan(gpa: Allocator, b: *Block, state_len: usize, exit_live_in: [2]?*cons
         while (it.next()) |kv| {
             if (kv.key_ptr.root != root) continue;
             const g = b.temps.items[kv.key_ptr.g.index()];
-            try result.inserts.append(gpa, .{ .before = first, .inst = .{ .op = .mov, .ty = g.ty, .dst = kv.value_ptr.*, .args = .{ kv.key_ptr.g, .none, .none, .none } } });
+            // The copy belongs to the instruction it is taken before.
+            try result.inserts.append(gpa, .{ .before = first, .inst = .{ .op = .mov, .ty = g.ty, .dst = kv.value_ptr.*, .src = insts[first].src, .args = .{ kv.key_ptr.g, .none, .none, .none } } });
         }
     }
     for (0..n) |i| if (inline_group[i]) {

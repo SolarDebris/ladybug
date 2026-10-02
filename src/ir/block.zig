@@ -111,6 +111,13 @@ pub const Block = struct {
     /// each against its shape and the temp table: `verify` need not check
     /// those again.
     emitted: usize = 0,
+    /// The guest instructions lifted into this block, in order: the pc of
+    /// each `insn_start`. Every instruction's `src` indexes it (IR 3 part
+    /// 2c), so the optimised form can still name the guest instruction an
+    /// op came from.
+    insn_pcs: std.ArrayList(u64) = .empty,
+    /// The `src` `emit` stamps on what it is given.
+    cur_src: u16 = op.Inst.no_src,
     /// Constant interning: an open-addressed table of temp index + 1 (0
     /// empty), so `constant` does not scan the temp table. When it fills,
     /// `constant` falls back to the scan.
@@ -127,6 +134,7 @@ pub const Block = struct {
         self.temps.deinit(self.gpa);
         self.insts.deinit(self.gpa);
         self.labels.deinit(self.gpa);
+        self.insn_pcs.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -137,6 +145,8 @@ pub const Block = struct {
         try out.temps.appendSlice(gpa, self.temps.items);
         try out.insts.appendSlice(gpa, self.insts.items);
         try out.labels.appendSlice(gpa, self.labels.items);
+        try out.insn_pcs.appendSlice(gpa, self.insn_pcs.items);
+        out.cur_src = self.cur_src;
         out.pc = self.pc;
         out.pc_end = self.pc_end;
         out.verified = self.verified;
@@ -311,8 +321,10 @@ pub const Block = struct {
 
     /// Append an instruction, checking it against its opcode's shape and the
     /// types of its operands first.
-    pub fn emit(self: *Block, inst: Inst) Error!void {
+    pub fn emit(self: *Block, inst_in: Inst) Error!void {
         self.verified = false;
+        var inst = inst_in;
+        if (inst.src == op.Inst.no_src) inst.src = self.cur_src;
         try inst.validate();
         try self.checkOperands(inst);
         if (!inst.label.isNone() and inst.label.index() >= self.labels.items.len) return Error.TempOutOfRange;
@@ -458,7 +470,22 @@ pub const Block = struct {
     /// Mark the start of the guest instruction at `pc`. `extra` is the state
     /// the architecture needs to restart it (see `Inst.extra`).
     pub fn insnStart(self: *Block, pc: u64, extra: u32) !void {
+        // The boundary belongs to the instruction it starts. One
+        // allocation per block: a lifter stops at `max_block_insns`, which
+        // no architecture sets above this.
+        const n = self.insn_pcs.items.len;
+        if (n < op.Inst.no_src) {
+            if (self.insn_pcs.capacity == 0) try self.insn_pcs.ensureTotalCapacity(self.gpa, 64);
+            try self.insn_pcs.append(self.gpa, pc);
+            self.cur_src = @intCast(n);
+        }
         try self.emit(.{ .op = .insn_start, .imm = pc, .extra = extra });
+    }
+
+    /// The guest address instruction `inst` came from, if it is known.
+    pub fn srcPc(self: *const Block, inst: Inst) ?u64 {
+        if (inst.src == op.Inst.no_src or inst.src >= self.insn_pcs.items.len) return null;
+        return self.insn_pcs.items[inst.src];
     }
 
     /// A double-width result: `hi:lo = op(args)`, for `add2`, `sub2`,

@@ -796,6 +796,15 @@ pub const Inst = struct {
     fp: FpAttr = .{},
     /// The vector ops only: the element size.
     vece: Vece = .e8,
+    /// Which guest instruction of the block this came from: an index into
+    /// `Block.insn_pcs`, stamped by `Block.emit` from the last
+    /// `insn_start` (IR 3 part 2c). `no_src` before the first one (a
+    /// block's prologue) and on anything the engine makes itself. The
+    /// optimiser carries it along, so `-d op_opt` can say which guest
+    /// instruction an op belongs to however far it has moved.
+    src: u16 = no_src,
+
+    pub const no_src: u16 = std.math.maxInt(u16);
 
     /// How many source operands are actually set.
     pub fn argCount(self: Inst) usize {
@@ -1145,4 +1154,9 @@ test "double-width ops need both destinations" {
 test "a pure call may be dropped, an impure one may not" {
     try testing.expect((Inst{ .op = .call }).hasSideEffects());
     try testing.expect(!(Inst{ .op = .call, .flags = .{ .pure = true } }).hasSideEffects());
+}
+
+test "an instruction stays small: the IR copies them about" {
+    // A size that creeps up costs every lift and every optimiser pass.
+    try std.testing.expect(@sizeOf(Inst) <= 64);
 }

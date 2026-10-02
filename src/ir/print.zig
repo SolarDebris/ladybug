@@ -168,17 +168,36 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
 
 /// A whole block: a header line naming the guest range, then the instructions.
 pub fn writeBlock(w: *std.Io.Writer, b: Block) !void {
+    return writeBlockAt(w, b, true);
+}
+
+/// `writeBlock`, optionally with each op's guest instruction in the
+/// margin (IR 3 part 2c): the pc it was lifted from, which the optimiser
+/// carries along (`Inst.src`), so an op that has moved still says where
+/// it came from. Only where it changes, so a block reads as blocks of
+/// one guest instruction each.
+pub fn writeBlockAt(w: *std.Io.Writer, b: Block, pcs: bool) !void {
     try w.print("---- block {x:0>16}..{x:0>16}  ({d} insts, {d} temps)\n", .{
         b.pc,
         b.pc_end,
         b.insts.items.len,
         b.temps.items.len,
     });
+    // Only for a lifted block: one with no guest instructions at all (a
+    // hand-written test block) reads better without an empty margin.
+    const margin = pcs and b.insn_pcs.items.len > 0;
+    var last: u16 = op.Inst.no_src;
     for (b.insts.items) |inst| {
         // Labels sit flush left so blocks stand out, as TCG prints them.
         if (inst.op == .set_label) {
             try w.print("$L{d}:\n", .{inst.label.index()});
             continue;
+        }
+        if (margin) {
+            if (inst.src != last) {
+                if (b.srcPc(inst)) |pc| try w.print("{x:0>8} ", .{pc}) else try w.writeAll("         ");
+                last = inst.src;
+            } else try w.writeAll("       . ");
         }
         try w.writeAll(" ");
         try writeInst(w, b, inst);
@@ -461,4 +480,42 @@ test "vector ops print their element size, v128 constants in full" {
     try testing.expectEqualStrings("add_vec_v128 t0,t0,$0x10000000000000002 e32", try instText(&buf, b, b.insts.items[0]));
     try b.emit(.{ .op = .goto_tb, .imm = 1 });
     try testing.expectEqualStrings("goto_tb $0x1", try instText(&buf, b, b.insts.items[1]));
+}
+
+test "the guest-pc margin names the instruction each op came from" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r0 = try b.addGlobal("r0", .i32, 0);
+    try b.insnStart(0x1000, 0);
+    try b.binop(.add, .i32, r0, r0, try b.constant(.i32, 1));
+    try b.insnStart(0x1002, 0);
+    try b.binop(.add, .i32, r0, r0, try b.constant(.i32, 2));
+    try b.exitTb(0);
+    try b.verify();
+    // Every op knows its guest instruction, and `insn_pcs` has them in order.
+    try testing.expectEqualSlices(u64, &.{ 0x1000, 0x1002 }, b.insn_pcs.items);
+    try testing.expectEqual(0x1000, b.srcPc(b.insts.items[1]).?);
+    try testing.expectEqual(0x1002, b.srcPc(b.insts.items[3]).?);
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeBlock(&w, b);
+    const text = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, text, "00001000  insn_start") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "00001002  insn_start") != null);
+    // The second op of each instruction is marked as a continuation.
+    try testing.expect(std.mem.indexOf(u8, text, "       .  add_i32") != null);
+
+    // Through the optimiser, an op keeps its guest instruction even where
+    // the boundary it followed is gone.
+    var o = try @import("opt.zig").optimizeWith(testing.allocator, &b, .{});
+    defer o.deinit();
+    var found = false;
+    for (o.insts.items) |inst| {
+        if (inst.op == .add or inst.op == .mov) {
+            if (o.srcPc(inst)) |pc| {
+                if (pc == 0x1002) found = true;
+            }
+        }
+    }
+    try testing.expect(found);
 }

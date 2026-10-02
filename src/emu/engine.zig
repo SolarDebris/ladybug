@@ -752,7 +752,7 @@ pub fn Engine(comptime Arch: type) type {
                     if (e.key.kind == .access or e.key.kind == .boundary) w.print(" {x:0>8}/{d}", .{ e.key.pc, e.key.ord }) catch {};
                     w.writeByte('\n') catch {};
                     for (e.insts) |inst| {
-                        w.writeAll(" ") catch {};
+                        if (o.block.srcPc(inst)) |pc| w.print("{x:0>8}  ", .{pc}) catch {} else w.writeAll("          ") catch {};
                         ir.writeInst(w, o.block, inst) catch {};
                         w.writeByte('\n') catch {};
                     }

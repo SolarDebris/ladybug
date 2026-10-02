@@ -969,7 +969,15 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   watched address last changed; works with Lua plugins and the
   optimised/compact paths (the last block in the exact form, as budgets
   do). 2c a guest-pc map through the optimiser, so `-d op_opt` annotates
-  each op with its guest instruction. *2b status: done.* The debugger
+  each op with its guest instruction. *2c status: done*: `Block.insn_pcs`
+  (the pcs lifted into the block, in order) and `Inst.src` (an index into
+  it, stamped by `Block.emit` from the last `insn_start`, fitted in
+  `Inst`'s padding, so it is still 64 bytes). The optimiser carries it
+  through every rewrite, and `promote` and the deferral copies inherit
+  the instruction they serve; `-d op,op_opt` prints the pc in the margin,
+  `.` where it is the same as the line before. So an op that has moved
+  past the boundary it followed -- the usual case after merging -- still
+  says which guest instruction it is for. *2b status: done.* The debugger
   keeps a keyframe (a snapshot-tree node) every `--keyframe-every`
   instructions (default 100000) and a log of every guest store; `goto N`
   restores the nearest keyframe at or before N and replays to N with the

@@ -42,6 +42,7 @@ pub const TempRef = op.TempRef;
 pub const LabelRef = op.LabelRef;
 
 pub const writeBlock = print.writeBlock;
+pub const writeBlockAt = print.writeBlockAt;
 pub const writeInst = print.writeInst;
 
 test {

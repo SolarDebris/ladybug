@@ -295,7 +295,7 @@ fn forward(gpa: Allocator, b: *Block) Allocator.Error!void {
         }
 
         if (inst.op == .movi) {
-            inst = .{ .op = .mov, .ty = inst.ty, .dst = inst.dst, .args = .{ try b.constant(inst.ty, inst.imm), .none, .none, .none } };
+            inst = .{ .op = .mov, .ty = inst.ty, .dst = inst.dst, .src = inst.src, .args = .{ try b.constant(inst.ty, inst.imm), .none, .none, .none } };
         } else if (inst.ty != .v128 and interp.isFoldable(inst.op)) {
             try fold(b, &inst);
         }
@@ -383,8 +383,8 @@ fn fold(b: *Block, inst: *Inst) Allocator.Error!void {
     }
 }
 
-fn toMov(inst: *Inst, src: TempRef) void {
-    inst.* = .{ .op = .mov, .ty = inst.ty, .dst = inst.dst, .args = .{ src, .none, .none, .none } };
+fn toMov(inst: *Inst, from: TempRef) void {
+    inst.* = .{ .op = .mov, .ty = inst.ty, .dst = inst.dst, .src = inst.src, .args = .{ from, .none, .none, .none } };
 }
 
 // -- backward: dead code ----------------------------------------------------
@@ -560,36 +560,39 @@ fn promote(gpa: Allocator, b: *Block, opts_all: bool) Allocator.Error!void {
     try out.ensureTotalCapacity(gpa, b.insts.items.len + 2 * list.items.len);
 
     const Emit = struct {
-        fn load(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, g: TempRef, l: TempRef) !void {
+        fn load(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, g: TempRef, l: TempRef, src: u16) !void {
             const t = bb.temps.items[g.index()];
-            try o.append(a, .{ .op = .ld, .ty = t.ty, .dst = l, .imm = t.offset, .mem = .{ .size = if (t.ty == .i32) .l else .q } });
+            try o.append(a, .{ .op = .ld, .ty = t.ty, .dst = l, .src = src, .imm = t.offset, .mem = .{ .size = if (t.ty == .i32) .l else .q } });
         }
-        fn store(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, g: TempRef, l: TempRef) !void {
+        fn store(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, g: TempRef, l: TempRef, src: u16) !void {
             const t = bb.temps.items[g.index()];
-            try o.append(a, .{ .op = .st, .ty = t.ty, .args = .{ l, .none, .none, .none }, .imm = t.offset, .mem = .{ .size = if (t.ty == .i32) .l else .q } });
+            try o.append(a, .{ .op = .st, .ty = t.ty, .args = .{ l, .none, .none, .none }, .src = src, .imm = t.offset, .mem = .{ .size = if (t.ty == .i32) .l else .q } });
         }
-        fn flush(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, lst: []const TempRef, loc: []const TempRef, d: *Bits) !void {
-            for (lst) |g| if (d.isSet(g.index())) try store(o, a, bb, g, loc[g.index()]);
+        fn flush(o: *std.ArrayList(Inst), a: Allocator, bb: *const Block, lst: []const TempRef, loc: []const TempRef, d: *Bits, src: u16) !void {
+            for (lst) |g| if (d.isSet(g.index())) try store(o, a, bb, g, loc[g.index()], src);
             d.unsetAll();
         }
     };
 
-    for (list.items) |g| try Emit.load(&out, gpa, b, g, local[g.index()]);
+    // The block's prologue belongs to no guest instruction.
+    for (list.items) |g| try Emit.load(&out, gpa, b, g, local[g.index()], Inst.no_src);
 
     for (b.insts.items, 0..) |orig, i| {
         var inst = orig;
+        // A load or store promotion makes for the instruction it serves.
+        const src = inst.src;
         const sync = isStop(inst.op) or (inst.op == .insn_start and stop_at[i]) or switch (inst.op) {
             .exit_tb, .goto_tb, .lookup_and_goto_ptr => true,
             else => false,
         };
-        if (sync) try Emit.flush(&out, gpa, b, list.items, local, &dirty);
+        if (sync) try Emit.flush(&out, gpa, b, list.items, local, &dirty, src);
         if (inst.op == .set_label) {
             dirty.setUnion(at_label[inst.label.index()]);
             if (back[inst.label.index()]) for (list.items) |g| dirty.set(g.index());
         }
         if (inst.op == .ld) {
             for (list.items) |g| if (dirty.isSet(g.index()) and overlaps(b, g, inst.imm, inst.mem.size.bytes())) {
-                try Emit.store(&out, gpa, b, g, local[g.index()]);
+                try Emit.store(&out, gpa, b, g, local[g.index()], src);
                 dirty.unset(g.index());
             };
         }
@@ -608,10 +611,10 @@ fn promote(gpa: Allocator, b: *Block, opts_all: bool) Allocator.Error!void {
             .br, .brcond => at_label[inst.label.index()].setUnion(dirty),
             // A helper may have changed any global.
             .call => for (list.items) |g| {
-                if (g != wrote[0] and g != wrote[1]) try Emit.load(&out, gpa, b, g, local[g.index()]);
+                if (g != wrote[0] and g != wrote[1]) try Emit.load(&out, gpa, b, g, local[g.index()], src);
             },
             .st => for (list.items) |g| if (overlaps(b, g, inst.imm, inst.mem.size.bytes())) {
-                try Emit.load(&out, gpa, b, g, local[g.index()]);
+                try Emit.load(&out, gpa, b, g, local[g.index()], src);
                 dirty.unset(g.index());
             },
             else => {},
