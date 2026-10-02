@@ -41,7 +41,11 @@ class TraceReader(trc.Reader):
 
     def mem(self):
         flags, size, addr = self.d[self.p], self.d[self.p + 1], struct.unpack_from("<Q", self.d, self.p + 10)[0]
-        if flags & 1 and not flags & 6:
+        ho = 8 if flags & 8 else 0
+        region = struct.unpack_from("<H", self.d, self.p + 26 + ho)[0]
+        # Only a write to a region the snapshot stores pages for: RAM or ROM.
+        # A bit-band alias (kind 4) is an alias of a device register, not a page.
+        if flags & 1 and not flags & 6 and region < len(self.regions) and self.regions[region][0] in (0, 1):
             self.written.update(range(addr, addr + size))
         super().mem()
 
