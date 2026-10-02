@@ -54,6 +54,10 @@ pub const EMU_HELP =
     \\  rs [n]                step back one (or n) instructions
     \\  rc                    continue backwards to a breakpoint or watchpoint
     \\  goto <n>              go to instruction count n (forwards or back)
+    \\  lw <addr> [len]       when was [addr, addr+len) last written, and by what
+    \\
+    \\After the guest stops (a fault, the end of its budget) the debugger stays:
+    \\step back from there with rs, rc or goto.
     \\  q                     quit
     \\
     \\Addresses are guest addresses; `pc` or `.` means the current instruction.
@@ -128,6 +132,7 @@ pub const Command = union(enum) {
     rstep: u64,
     rcont,
     goto: u64,
+    last_write: struct { addr: u64, len: u64 },
     /// `addr` null means "wherever RIP is".
     examine: struct { addr: ?u64, len: usize },
     set_break: u64,
@@ -206,6 +211,11 @@ pub fn parse(line: []const u8) ParseError!Command {
         return .{ .rstep = @max(n, 1) };
     }
     if (is(verb, &.{ "rc", "rcont" })) return .rcont;
+    if (is(verb, &.{"lw"})) {
+        const addr = try concreteAddr(it.next() orelse return ParseError.MissingArgument);
+        const len = if (it.next()) |x| try concreteAddr(x) else 4;
+        return .{ .last_write = .{ .addr = addr, .len = @max(len, 1) } };
+    }
     if (is(verb, &.{"goto"})) return .{ .goto = try concreteAddr(it.next() orelse return ParseError.MissingArgument) };
     if (is(verb, &.{ "x", "dump" })) {
         const addr = if (it.next()) |w| try parseAddr(w) else null;
@@ -291,6 +301,9 @@ pub const Target = struct {
 
     pub const VTable = struct {
         help: []const u8,
+        /// The REPL goes on after a stop the guest cannot continue from
+        /// (a target that can go backwards).
+        stays_at_stop: bool = false,
         /// Say why the guest stopped, and show the registers if it can go on.
         report: *const fn (ctx: *anyopaque, w: *Io.Writer) anyerror!void,
         /// Can the guest go on from here?
@@ -351,14 +364,22 @@ pub fn replOn(t: Target, in: *Io.Reader, line_limit: usize, err: *Io.Writer) !bo
 
         switch (cmd) {
             .cont => {
+                if (!t.vt.resumable(t.ctx)) {
+                    try err.writeAll("the guest cannot go on from here (step back with rs, rc or goto)\n");
+                    continue;
+                }
                 try t.vt.cont(t.ctx, err);
                 try t.vt.report(t.ctx, err);
-                if (!t.vt.resumable(t.ctx)) return true;
+                if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true;
             },
             .step => |n| {
+                if (!t.vt.resumable(t.ctx)) {
+                    try err.writeAll("the guest cannot go on from here (step back with rs, rc or goto)\n");
+                    continue;
+                }
                 try t.vt.step(t.ctx, n, err);
                 try t.vt.report(t.ctx, err);
-                if (!t.vt.resumable(t.ctx)) return true;
+                if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true;
             },
             .regs => try t.vt.regs(t.ctx, err),
             .examine => |e| {
@@ -380,7 +401,7 @@ pub fn replOn(t: Target, in: *Io.Reader, line_limit: usize, err: *Io.Writer) !bo
                 if (!handled) try err.print("`{t}` is not available here\n", .{std.meta.activeTag(cmd)});
                 // A movement command may have ended the run.
                 switch (cmd) {
-                    .rstep, .rcont, .goto => if (!t.vt.resumable(t.ctx)) return true,
+                    .rstep, .rcont, .goto => if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true,
                     else => {},
                 }
             },

@@ -5,6 +5,16 @@
 //! each boundary), watchpoints after an access to a range (an address-space
 //! hook), and snapshots are named nodes of a tree in memory
 //! (src/snaptree.zig) or files.
+//!
+//! Reverse execution (IR 3 Part 2b): going forward, the debugger keeps a
+//! keyframe -- a node of the same tree -- every `keyframe_every`
+//! instructions, and a log of every guest store. `goto N` restores the
+//! last keyframe at or before N and runs forward to N (deterministically:
+//! a run in pieces is the run in one); `rs n` is `goto` n back; `rc`
+//! replays the segments before now, newest first, for the last breakpoint
+//! or watchpoint hit; `lw` answers from the store log. While replaying,
+//! the guest's console is muted (it said all that already) and the trace
+//! is off.
 
 const std = @import("std");
 const Io = std.Io;
@@ -20,6 +30,48 @@ const hexdump = @import("dump.zig").hexdump;
 pub const Watch = struct { addr: u64, len: u64, write: bool };
 
 pub const Why = enum { start, step, breakpoint, watchpoint, budget, stop, restored };
+
+/// A writer that passes through or drops everything: the guest console,
+/// muted while the debugger replays.
+pub const Gate = struct {
+    inner: *Io.Writer,
+    muted: bool = false,
+    interface: Io.Writer,
+
+    pub fn init(inner: *Io.Writer, buffer: []u8) Gate {
+        return .{ .inner = inner, .interface = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buffer } };
+    }
+
+    fn pass(self: *Gate, b: []const u8) Io.Writer.Error!void {
+        if (!self.muted) try self.inner.writeAll(b);
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *Gate = @alignCast(@fieldParentPtr("interface", w));
+        try self.pass(w.buffer[0..w.end]);
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try self.pass(d);
+            n += d.len;
+        }
+        for (0..splat) |_| {
+            try self.pass(data[data.len - 1]);
+            n += data[data.len - 1].len;
+        }
+        return n;
+    }
+
+    fn flush(w: *Io.Writer) Io.Writer.Error!void {
+        const self: *Gate = @alignCast(@fieldParentPtr("interface", w));
+        try self.pass(w.buffer[0..w.end]);
+        w.end = 0;
+        try self.inner.flush();
+    }
+};
+
+pub const Keyframe = struct { retired: u64, node: usize };
+pub const Store = struct { at: u64, pc: u64, addr: u64, size: u8, value: u64 };
 
 pub const EmuDebug = struct {
     gpa: Allocator,
@@ -40,6 +92,23 @@ pub const EmuDebug = struct {
     limit: ?u64 = null,
     /// The guest console, flushed before the debugger speaks.
     console: ?*Io.Writer = null,
+    /// Muted while replaying (null: the console cannot be muted).
+    gate: ?*Gate = null,
+    /// Keyframes on the current timeline, oldest first.
+    timeline: std.ArrayList(Keyframe) = .empty,
+    keyframe_every: u64 = 100_000,
+    /// Every guest store made going forward on the current timeline.
+    stores: std.ArrayList(Store) = .empty,
+    max_stores: usize = 20_000_000,
+    stores_dropped: bool = false,
+    /// While replaying: watchpoints still stop runs (rc collects their
+    /// hits), but the store log is not written.
+    replaying: bool = false,
+    /// The furthest instruction count the timeline has run to.
+    frontier: u64 = 0,
+    log_hook: bool = false,
+    keyframes_taken: usize = 0,
+    tracing: bool = false,
 
     pub fn init(gpa: Allocator, io: Io, s: *Session, trace_to: *Io.Writer, limit: ?u64) EmuDebug {
         return .{ .gpa = gpa, .io = io, .s = s, .trace_to = trace_to, .tree = .init(gpa, s), .limit = limit };
@@ -50,7 +119,45 @@ pub const EmuDebug = struct {
         if (self.hook_added) self.removeHook();
         self.breaks.deinit(self.gpa);
         self.watches.deinit(self.gpa);
+        self.timeline.deinit(self.gpa);
+        self.stores.deinit(self.gpa);
         self.tree.deinit();
+    }
+
+    /// Start the timeline here: the first keyframe, and the hook that
+    /// logs stores (and checks watchpoints).
+    pub fn begin(self: *EmuDebug) !void {
+        try self.s.sys.space.addHook(.{ .ctx = self, .func = watchHook });
+        self.hook_added = true;
+        try self.keyframe();
+        self.frontier = self.s.retired();
+    }
+
+    fn keyframe(self: *EmuDebug) !void {
+        var name_buf: [32]u8 = undefined;
+        self.keyframes_taken += 1;
+        const name = std.fmt.bufPrint(&name_buf, "#{d}@{d}", .{ self.keyframes_taken, self.s.retired() }) catch unreachable;
+        const n = try self.tree.take(name);
+        try self.timeline.append(self.gpa, .{ .retired = self.s.retired(), .node = n });
+    }
+
+    /// The state was changed by hand (a register, memory, a restore): what
+    /// the timeline says lies ahead no longer does. Keep the past, and
+    /// start again from here.
+    fn diverged(self: *EmuDebug) !void {
+        const now = self.s.retired();
+        while (self.timeline.items.len > 0 and self.timeline.items[self.timeline.items.len - 1].retired >= now) _ = self.timeline.pop();
+        while (self.stores.items.len > 0 and self.stores.items[self.stores.items.len - 1].at > now) _ = self.stores.pop();
+        try self.keyframe();
+        self.frontier = now;
+    }
+
+    fn muteConsole(self: *EmuDebug, on: bool) void {
+        if (self.gate) |g| {
+            g.interface.flush() catch {};
+            g.muted = on;
+        }
+        self.s.setTrace(if (!on and self.tracing) self.trace_to else null);
     }
 
     pub fn target(self: *EmuDebug) debugger.Target {
@@ -64,27 +171,110 @@ pub const EmuDebug = struct {
     // -- running ---------------------------------------------------------------
 
     /// Run at most `n` instructions (null: until something stops it), and
-    /// work out why it stopped.
+    /// work out why it stopped. Keyframes are taken on the way.
     pub fn go(self: *EmuDebug, n: ?u64) !void {
-        var budget = n;
-        if (self.limit) |l| {
-            const left = l -| self.s.retired();
-            budget = if (budget) |b| @min(b, left) else left;
+        const start = self.s.retired();
+        const target: ?u64 = if (n) |k| start + k else null;
+        while (true) {
+            const now = self.s.retired();
+            var budget: ?u64 = if (target) |t| t - now else null;
+            if (self.limit) |l| {
+                const left = l -| now;
+                budget = if (budget) |b| @min(b, left) else left;
+            }
+            // Up to the next keyframe, past the frontier.
+            var chunk = budget;
+            const next_kf = (now / self.keyframe_every + 1) * self.keyframe_every;
+            if (now >= self.frontier) chunk = if (chunk) |c| @min(c, next_kf - now) else next_kf - now;
+            self.s.setDebug(if (self.breaks.count() > 0) &self.breaks else null, true);
+            self.hit = null;
+            self.stop = try self.s.run(chunk);
+            const after = self.s.retired();
+            if (after > self.frontier) self.frontier = after;
+            self.why = switch (self.stop) {
+                .max_insns => blk: {
+                    if (self.hit != null) break :blk .watchpoint;
+                    if (target != null and after >= target.?) break :blk .step;
+                    if (self.breaks.contains(self.s.programCounter()) and !(chunk != null and after - now == chunk.?)) break :blk .breakpoint;
+                    if (budget != null and after - now >= budget.?) break :blk .budget;
+                    // The end of a chunk: a keyframe, and on.
+                    if (after == next_kf and after >= self.frontier) try self.keyframe();
+                    continue;
+                },
+                else => .stop,
+            };
+            // A stop exactly on a keyframe boundary still gets its keyframe.
+            if (after == next_kf and after == self.frontier and (self.timeline.items.len == 0 or self.timeline.items[self.timeline.items.len - 1].retired != after)) try self.keyframe();
+            return;
         }
-        const before = self.s.retired();
-        self.s.setDebug(if (self.breaks.count() > 0) &self.breaks else null, self.watches.items.len > 0);
+    }
+
+    /// Put the machine at instruction count `n` of the current timeline:
+    /// the last keyframe at or before it, then forward, quietly.
+    pub fn seek(self: *EmuDebug, n: u64) !void {
+        const now = self.s.retired();
+        if (n < now or n > self.frontier) {} // below: a keyframe; beyond: run on
+        if (n < now) {
+            var kf: ?Keyframe = null;
+            for (self.timeline.items) |k| {
+                if (k.retired <= n) kf = k else break;
+            }
+            const k = kf orelse return error.BeforeTimeline;
+            try self.tree.restore(k.node);
+        }
+        const from = self.s.retired();
+        if (n > from) {
+            self.muteConsole(true);
+            defer self.muteConsole(false);
+            const saved_breaks = self.breaks;
+            self.breaks = .empty;
+            defer self.breaks = saved_breaks;
+            self.replaying = true;
+            defer self.replaying = false;
+            const saved_watches = self.watches.items.len;
+            self.watches.items.len = 0;
+            defer self.watches.items.len = saved_watches;
+            try self.go(n - from);
+            if (self.why == .stop) return; // the guest stopped before n
+        }
+        self.why = .step;
         self.hit = null;
-        self.stop = try self.s.run(budget);
-        self.why = switch (self.stop) {
-            .max_insns => blk: {
-                if (self.hit != null) break :blk .watchpoint;
-                const ran = self.s.retired() - before;
-                if (n != null and ran >= n.?) break :blk .step;
-                if (self.breaks.contains(self.s.programCounter())) break :blk .breakpoint;
-                break :blk .budget;
-            },
-            else => .stop,
-        };
+    }
+
+    /// The last breakpoint or watchpoint hit before now, if any: replay the
+    /// timeline's segments, newest first, noting every hit. Returns the
+    /// instruction count to go to, and the hit.
+    fn lastEvent(self: *EmuDebug) !?struct { at: u64, why: Why, hit: @FieldType(EmuDebug, "hit") } {
+        const now = self.s.retired();
+        var seg_end = now;
+        var i = self.timeline.items.len;
+        while (i > 0) {
+            i -= 1;
+            const k = self.timeline.items[i];
+            if (k.retired >= seg_end) continue;
+            try self.tree.restore(k.node);
+            var best: ?struct { at: u64, why: Why, hit: @FieldType(EmuDebug, "hit") } = null;
+            self.muteConsole(true);
+            defer self.muteConsole(false);
+            self.replaying = true;
+            defer self.replaying = false;
+            while (self.s.retired() < seg_end) {
+                const before = self.s.retired();
+                self.s.setDebug(if (self.breaks.count() > 0) &self.breaks else null, true);
+                self.hit = null;
+                const st = try self.s.run(seg_end - before);
+                const at = self.s.retired();
+                if (st != .max_insns) break;
+                if (self.hit != null) {
+                    if (at < now) best = .{ .at = at, .why = .watchpoint, .hit = self.hit };
+                } else if (at < seg_end and self.breaks.contains(self.s.programCounter())) {
+                    if (at < now) best = .{ .at = at, .why = .breakpoint, .hit = null };
+                } else if (at == before) break;
+            }
+            if (best) |b| return b;
+            seg_end = k.retired;
+        }
+        return null;
     }
 
     /// Can the guest go on? After a fault or the end of its budget, no.
@@ -116,7 +306,17 @@ pub const EmuDebug = struct {
 
     fn watchHook(ctx: ?*anyopaque, a: emu.space.Access) ?u64 {
         const self: *EmuDebug = @ptrCast(@alignCast(ctx.?));
-        if (a.phase != .after or a.kind == .fetch or self.hit != null) return null;
+        if (a.phase != .after or a.kind == .fetch) return null;
+        // The store log: the instruction making the access retires as
+        // number retired + 1.
+        if (a.kind == .write and !self.replaying and self.s.retired() + 1 > self.lastStoreAt()) {
+            if (self.stores.items.len < self.max_stores) {
+                self.stores.append(self.gpa, .{ .at = self.s.retired() + 1, .pc = a.pc, .addr = a.addr, .size = a.size, .value = a.value }) catch {
+                    self.stores_dropped = true;
+                };
+            } else self.stores_dropped = true;
+        }
+        if (self.hit != null) return null;
         for (self.watches.items) |wt| {
             if (wt.write != (a.kind == .write)) continue;
             if (a.addr < wt.addr + wt.len and wt.addr < a.addr + a.size) {
@@ -127,6 +327,11 @@ pub const EmuDebug = struct {
             }
         }
         return null;
+    }
+
+    fn lastStoreAt(self: *const EmuDebug) u64 {
+        // Stores are logged once, going forward past what is logged.
+        return if (self.stores.items.len == 0) 0 else self.stores.items[self.stores.items.len - 1].at -| 1;
     }
 
     fn removeHook(self: *EmuDebug) void {
