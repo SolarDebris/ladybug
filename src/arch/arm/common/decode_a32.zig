@@ -90,6 +90,31 @@ fn unconditional(arch: Arch, x: u32) Insn {
         i.op = .pld;
         return i;
     }
+    if (!arch.atLeast(.v7a)) return i;
+    // The ARMv7 memory hints and barriers, in the misc space
+    // 1111 0101 0111 1111 1111 0000 op imm4 (DDI 0406, A5.7.1). Like the
+    // Thumb forms, the barriers order nothing here -- one guest thread,
+    // in order -- but ISB ends the block, because the architecture wants
+    // one after changing how instructions are fetched or translated.
+    if (bits(x, 27, 20) == 0b0101_0111 and bits(x, 19, 16) == 0xf and bits(x, 15, 12) == 0xf and bits(x, 11, 8) == 0) {
+        i.op = switch (bits(x, 7, 4)) {
+            0b0001 => .clrex,
+            0b0100 => .dsb,
+            0b0101 => .dmb,
+            0b0110 => .isb,
+            else => return i,
+        };
+        return i;
+    }
+    // PLI (instruction preload): 1111 0100 U101 Rn 1111 imm12, and the
+    // register form. A hint, as PLD is.
+    if (bits(x, 27, 26) == 0b01 and bits(x, 24, 20) == 0b00101 and bits(x, 15, 12) == 0xf) {
+        i.op = .pld;
+        return i;
+    }
+    // SETEND is not decoded yet: it needs CPSR.E in the block key, which
+    // comes with the big-endian (BE8) work, and decoding it as anything
+    // else would run the wrong program quietly.
     return i;
 }
 

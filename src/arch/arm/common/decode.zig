@@ -406,21 +406,38 @@ pub const Profile = enum {
     /// and, from v5, BLX as the only 32-bit instructions).
     a_v4t,
     a_v5te,
+    /// Thumb-2 on the A profile (ARMv7-A, Cortex-A9/A15): the same 32-bit
+    /// set as ARMv7E-M for everything that is architecture rather than
+    /// profile -- IT, the data-processing and load/store forms, the DSP
+    /// extension -- without the M profile's own encodings (TT, SG, the
+    /// BXNS/BLXNS pair, the MSPLIM registers) and with BLX (immediate),
+    /// which the M profile does not have because it has no A32 to go to.
+    /// The A profile's own system instructions (MRS/MSR of CPSR, SPSR and
+    /// the banked registers, CPS with a mode, SRS, RFE, SMC) are not
+    /// decoded yet: a machine built for them stops at the instruction
+    /// rather than running something else.
+    a_v7a,
 
     /// ARMv8-M, any variant.
     pub fn isV8m(self: Profile) bool {
         return self == .v8m_base or self == .v8m_main or self == .v81m_main;
     }
 
+    /// The A profile, where Thumb is a second instruction set beside A32
+    /// rather than the only one.
+    pub fn isA(self: Profile) bool {
+        return self == .a_v4t or self == .a_v5te or self == .a_v7a;
+    }
+
     /// The DSP extension.
     pub fn hasDsp(self: Profile) bool {
-        return self == .v7em or self == .v8m_main or self == .v81m_main;
+        return self == .v7em or self == .v8m_main or self == .v81m_main or self == .a_v7a;
     }
 
     /// Thumb-2 as ARMv7-M has it (IT, the 32-bit data-processing forms):
-    /// the Main Extension, as ARMv8-M calls it.
+    /// the Main Extension, as ARMv8-M calls it. ARMv7-A has all of it.
     pub fn hasMain(self: Profile) bool {
-        return self == .v7m or self == .v7em or self == .v8m_main or self == .v81m_main;
+        return self == .v7m or self == .v7em or self == .v8m_main or self == .v81m_main or self == .a_v7a;
     }
 };
 
@@ -442,7 +459,8 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
         .v8m_base => if (!v8mBaseHas(i)) return undef(i.raw, i.len),
         else => {},
     }
-    if (i.op == .blx_i) return undef(i.raw, i.len); // no A32 on the M profile
+    // BLX (immediate) goes to A32, which the M profile does not have.
+    if (i.op == .blx_i and !profile.isA()) return undef(i.raw, i.len);
     if (!profile.hasDsp() and isDsp(i)) return undef(i.raw, i.len);
     if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
     if (profile != .v81m_main and isV81mOnly(i)) return undef(i.raw, i.len);
@@ -1412,7 +1430,9 @@ fn anySysm(sysm: u32) bool {
 pub fn validSysm(profile: Profile, sysm: u32) bool {
     if (!anySysm(sysm)) return false;
     return switch (profile) {
-        .a_v4t, .a_v5te => false,
+        // The A profile's MRS/MSR name CPSR, SPSR and the banked
+        // registers, not the M profile's numbered specials.
+        .a_v4t, .a_v5te, .a_v7a => false,
         .v6m, .v7m, .v7em => sysm < 10 or (sysm >= 16 and sysm <= 20),
         .v8m_main, .v81m_main => true,
         .v8m_base => switch (sysm) {
