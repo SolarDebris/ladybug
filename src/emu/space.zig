@@ -246,8 +246,25 @@ pub const Access = struct {
     /// The guest instruction that made the access. For a fetch this is the
     /// block being translated: fetch hooks fire at translation time, once per
     /// block, not every time the block runs. Use a block hook to see
-    /// execution.
+    /// execution. Zero for a host write (`host`), which no guest
+    /// instruction made.
     pc: u64 = 0,
+    /// Where the access lands, after aliases and bit-band windows: the
+    /// bytes that actually change. Equal to `addr` for a direct access.
+    /// What a watchpoint matches and what "who wrote this byte?" is
+    /// answered in.
+    pa: u64 = 0,
+    /// How many bytes `pa` covers: `size`, or 1 for the byte a bit-band
+    /// write modifies, or the whole range of a host write.
+    pa_size: u64 = 0,
+    /// ladybug wrote this on the guest's behalf -- a peripheral's DMA or
+    /// page erase, data injection -- rather than the guest itself. The
+    /// bytes are already in memory when the hook is called (there is no
+    /// `before` phase), and `value` is the first few of them.
+    host: bool = false,
+    /// The access went through an alias or a bit-band window, so `pa` is
+    /// not `addr`.
+    aliased: bool = false,
     signed: bool = false,
     endian: Endian = .little,
 };
@@ -267,8 +284,13 @@ pub const Hook = struct {
     hi: u64 = 0,
     ranged: bool = false,
 
-    pub fn covers(self: Hook, addr: u64, size: u8) bool {
-        return !self.ranged or (addr < self.hi and self.lo < addr + size);
+    /// Does this hook want `a`? A ranged hook is asked about an access
+    /// that touches its range as issued *or* as it lands (an alias of the
+    /// bytes it watches).
+    pub fn covers(self: Hook, a: Access) bool {
+        if (!self.ranged) return true;
+        if (a.addr < self.hi and self.lo < a.addr + a.size) return true;
+        return a.pa < self.hi and self.lo < a.pa + @max(a.pa_size, 1);
     }
 
     /// Does it cover any of `[lo, hi)`?
@@ -315,6 +337,10 @@ pub const AddressSpace = struct {
     /// Index of the region the last access hit. Firmware is overwhelmingly
     /// sequential within one region, so this is right most of the time.
     last: usize = 0,
+    /// The guest instruction whose access is in flight, while one is: a
+    /// write ladybug makes underneath it (a flash controller programming
+    /// a page) is that instruction's doing, and is reported with its pc.
+    in_access_pc: ?u64 = null,
     /// The fast memory path (`interp.Tlb`): the compact form reads and
     /// writes RAM and ROM pages through it directly. Filled by `tlbFill`,
     /// flushed here wherever a page's standing can change.
@@ -553,6 +579,12 @@ pub const AddressSpace = struct {
         value: u64,
         info: struct { endian: Endian = .little, pc: u64 = 0, signed: bool = false, unpriv: bool = false },
     ) AccessError!u64 {
+        // Where the access lands: a watchpoint on a byte must fire however
+        // the guest reached it (through a RAM alias, through a bit-band
+        // window), so the hooks are told the resolved address as well as
+        // the issued one. Only worked out when something is listening.
+        var land = Landing{ .pa = addr, .len = size };
+        if (self.hooks.items.len != 0) land = self.landing(addr, size);
         var a = Access{
             .kind = kind,
             .phase = .before,
@@ -562,14 +594,20 @@ pub const AddressSpace = struct {
             .pc = info.pc,
             .signed = info.signed,
             .endian = info.endian,
+            .pa = land.pa,
+            .pa_size = land.len,
+            .aliased = land.pa != addr,
         };
         var override: ?u64 = null;
         for (self.hooks.items) |h| {
-            if (!h.covers(addr, size)) continue;
+            if (!h.covers(a)) continue;
             if (h.func(h.ctx, a)) |v| {
                 if (kind == .read) override = v & sizeMask(size);
             }
         }
+        const outer_pc = self.in_access_pc;
+        self.in_access_pc = info.pc;
+        defer self.in_access_pc = outer_pc;
 
         const result = override orelse blk: {
             // Through an MMU, an access that crosses a page is two accesses:
@@ -589,12 +627,45 @@ pub const AddressSpace = struct {
         if (self.hooks.items.len != 0) {
             a.phase = .after;
             a.value = if (kind == .write) value & sizeMask(size) else result;
+            // A bit-band write changed one byte of the target, not the
+            // word the guest wrote: report the byte as it now stands, so
+            // a watchpoint on it sees what happened.
+            if (land.bitband and kind == .write) a.value = self.peek(land.pa, 1);
             for (self.hooks.items) |h| {
-                if (!h.covers(addr, size)) continue;
+                if (!h.covers(a)) continue;
                 _ = h.func(h.ctx, a);
             }
         }
         return result;
+    }
+
+    const Landing = struct { pa: u64, len: u64, bitband: bool = false };
+
+    /// Where an access to `addr` lands: through aliases to the region
+    /// that holds the bytes, and through a bit-band window to the byte it
+    /// selects. Behind an MMU the issued address is all there is.
+    fn landing(self: *AddressSpace, addr: u64, size: u8) Landing {
+        if (!self.identityMapped()) return .{ .pa = addr, .len = size };
+        const found = self.resolve(addr) orelse return .{ .pa = addr, .len = size };
+        const r = found[0];
+        if (r.kind == .bitband) {
+            // As `accessRaw`: each aliased word selects one bit of a byte
+            // of the target.
+            const off = found[1] - r.base;
+            const target = r.kind.bitband + off / 32;
+            // The target may itself be an alias.
+            const inner = self.resolve(target) orelse return .{ .pa = target, .len = 1, .bitband = true };
+            return .{ .pa = inner[1], .len = 1, .bitband = true };
+        }
+        return .{ .pa = found[1], .len = size };
+    }
+
+    /// Host-side peek of up to 8 bytes, little-endian, for a hook's
+    /// report. Zero where there is nothing to read.
+    fn peek(self: *AddressSpace, addr: u64, size: u8) u64 {
+        var buf: [8]u8 = @splat(0);
+        self.readBytes(addr, buf[0..size]) catch return 0;
+        return std.mem.readInt(u64, &buf, .little);
     }
 
     /// The smallest translation granule: an access through the MMU is split
@@ -860,6 +931,51 @@ pub const AddressSpace = struct {
         const dst = try self.hostSlice(addr, data.len);
         @memcpy(dst, data);
         self.noteWrite(found[0], found[1], data.len);
+    }
+
+    /// A write ladybug makes on the guest's behalf: a peripheral's DMA or
+    /// page erase, data injection. The bytes go in as `writeBytes` does,
+    /// and the hooks are told (`Access.host`), so a watchpoint, the
+    /// debugger's store log and the binary trace do not miss a change to
+    /// memory that no guest instruction made.
+    pub fn writeBytesHooked(self: *AddressSpace, addr: u64, data: []const u8) HostError!void {
+        try self.writeBytes(addr, data);
+        self.notifyHost(addr, data.len);
+    }
+
+    /// `fillBytes`, told to the hooks as `writeBytesHooked` is.
+    pub fn fillBytesHooked(self: *AddressSpace, addr: u64, value: u8, len: u64) HostError!void {
+        try self.fillBytes(addr, value, len);
+        self.notifyHost(addr, len);
+    }
+
+    /// Tell the hooks about bytes already written on the guest's behalf
+    /// (a caller that wrote them itself, byte by byte).
+    pub fn notifyHostWrite(self: *AddressSpace, addr: u64, len: u64) void {
+        self.notifyHost(addr, len);
+    }
+
+    fn notifyHost(self: *AddressSpace, addr: u64, len: u64) void {
+        if (self.hooks.items.len == 0 or len == 0) return;
+        const land = self.landing(addr, 1);
+        const a = Access{
+            .kind = .write,
+            .phase = .after,
+            .addr = addr,
+            .size = @intCast(@min(len, 8)),
+            .value = self.peek(addr, @intCast(@min(len, 8))),
+            // Underneath a guest access (a flash controller programming
+            // what the guest stored), that instruction is responsible.
+            .pc = self.in_access_pc orelse 0,
+            .pa = land.pa,
+            .pa_size = len,
+            .host = true,
+            .aliased = land.pa != addr,
+        };
+        for (self.hooks.items) |h| {
+            if (!h.covers(a)) continue;
+            _ = h.func(h.ctx, a);
+        }
     }
 
     pub fn readBytes(self: *AddressSpace, addr: u64, buf: []u8) HostError!void {
@@ -1455,4 +1571,57 @@ test "through an MMU, a page-crossing access is split and each half translated" 
     // The second page untranslatable: nothing is written, the fault names it.
     try std.testing.expectError(AccessError.Translation, sp.store(0x2ffe, 4, .little, 0));
     try std.testing.expectEqual(@as(u64, 0x3000), sp.last_fault.?.va);
+}
+
+test "a hook sees where a write lands, and what ladybug writes for the guest (proofreader round 15)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("sram", 0x2000_0000, 0x2000);
+    try s.addAlias("sram-alias", 0x3000_0000, 0x2000, 0x2000_0000);
+    try s.addBitband("sram-bitband", 0x2200_0000, 0x0200_0000, 0x2000_0000);
+    const Seen = struct {
+        var list: [8]Access = undefined;
+        var n: usize = 0;
+        fn hook(_: ?*anyopaque, a: Access) ?u64 {
+            if (a.phase != .after or a.kind != .write) return null;
+            if (n < list.len) list[n] = a;
+            n += 1;
+            return null;
+        }
+    };
+    Seen.n = 0;
+    try s.addHook(.{ .func = Seen.hook });
+
+    // A write through an alias lands in the target region.
+    try s.store(0x3000_0100, 4, .little, 0x1122_3344);
+    try testing.expectEqual(1, Seen.n);
+    try testing.expectEqual(0x3000_0100, Seen.list[0].addr);
+    try testing.expectEqual(0x2000_0100, Seen.list[0].pa);
+    try testing.expect(Seen.list[0].aliased and !Seen.list[0].host);
+
+    // A bit-band write lands on the one byte it modifies, and reports it.
+    Seen.n = 0;
+    try s.store(0x2000_0300, 1, .little, 0);
+    const bit0 = 0x2200_0000 + (0x300 * 32);
+    try s.store(bit0, 4, .little, 1);
+    try testing.expectEqual(2, Seen.n);
+    try testing.expectEqual(0x2000_0300, Seen.list[1].pa);
+    try testing.expectEqual(1, Seen.list[1].pa_size);
+    try testing.expectEqual(1, Seen.list[1].value);
+    try testing.expect(Seen.list[1].aliased);
+
+    // A write ladybug makes for the guest (a plugin's DMA or fill).
+    Seen.n = 0;
+    try s.writeBytesHooked(0x2000_0400, &.{ 1, 2, 3, 4 });
+    try s.fillBytesHooked(0x2000_0500, 0xff, 1024);
+    try testing.expectEqual(2, Seen.n);
+    try testing.expect(Seen.list[0].host and Seen.list[0].pa == 0x2000_0400);
+    try testing.expectEqual(4, Seen.list[0].pa_size);
+    try testing.expectEqual(0x0403_0201, Seen.list[0].value);
+    try testing.expect(Seen.list[1].host);
+    try testing.expectEqual(1024, Seen.list[1].pa_size);
+    // ...and a plain host write (an image load, a snapshot restore) does not.
+    Seen.n = 0;
+    try s.writeBytes(0x2000_0600, &.{9});
+    try testing.expectEqual(0, Seen.n);
 }

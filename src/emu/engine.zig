@@ -1023,6 +1023,16 @@ pub fn Engine(comptime Arch: type) type {
                         if (stop == .reset_request) {
                             if (self.on_reset) |h| {
                                 if (h.func(h.ctx, stop.reset_request)) |s| return s;
+                                // A warm reset belongs, in the trace, to
+                                // the line of the instruction that asked
+                                // for it -- as an exception entry does --
+                                // so that line shows the state a stop
+                                // here (a snapshot, a budget, `goto N`)
+                                // would see.
+                                if (self.trace_held) |held| {
+                                    if (self.trace_rec) |r| r.rehold(self.env.state);
+                                    self.traceHold(held);
+                                }
                                 continue; // warm reset done; keep running
                             }
                         }

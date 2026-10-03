@@ -181,7 +181,7 @@ pub const Scripts = struct {
         }
         for (one.mem.items) |cb| {
             if (cb.write != e.write) continue;
-            if (e.addr >= cb.hi or cb.lo >= e.addr + e.size) continue;
+            if (e.addr >= cb.hi or cb.lo >= e.addr + @max(e.len, 1)) continue;
             callRef(one, cb.ref, &.{ .cpu, .{ .int = e.addr }, .{ .int = e.value }, .{ .int = e.size } });
         }
     }

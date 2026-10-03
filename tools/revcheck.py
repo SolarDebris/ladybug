@@ -125,7 +125,9 @@ def check(w):
             lw_at = max(n for a, n in st if a == addr)
             rc_at = max(n for a, n in earlier if a == addr)
             out2 = debug(w, f"c\nlw {addr:#x} 1\nw {addr:#x} 1\nrc\nq\n")
-            m = re.search(r"last written by instruction (\d+)", out2)
+            # "...by instruction N, pc=...", "...by an exception entry at
+            # instruction N", "...through a peripheral".
+            m = re.search(r"last written by .*?instruction (\d+)", out2)
             if not m:
                 bad.append(f"lw 0x{addr:x} found no write (the trace says instruction {lw_at})")
             elif int(m.group(1)) != lw_at:

@@ -110,6 +110,9 @@ pub const Injector = struct {
                 w.fill;
             self.space.writeBytes(w.addr + i, &.{byte}) catch break;
         }
+        // One hook event for the whole buffer, not one per byte: this is a
+        // write ladybug made on the guest's behalf (`Access.host`).
+        if (i > 0) self.space.notifyHostWrite(w.addr, i);
         return i;
     }
 };

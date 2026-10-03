@@ -156,10 +156,29 @@ pub const Tree = struct {
         self.base = x;
     }
 
-    /// Forget node `x` and its subtree's claim on it: only a leaf that is
-    /// not the current base can go (its pages are its children's parent's).
+    /// Is `x` a leaf? Only a leaf's pages are nobody else's baseline.
     pub fn isLeaf(self: *const Tree, x: usize) bool {
         for (self.nodes.items) |n| if (n.parent == x) return false;
         return true;
+    }
+
+    /// Give up node `x`: its pages are freed and it can no longer be
+    /// restored. Only a leaf that is not the current base goes -- another
+    /// node's pages are only meaningful on top of its parent's -- so
+    /// asking for an interior node is a no-op, and the node keeps its
+    /// place in the list (indices elsewhere stay valid) with an empty
+    /// page set and the name `(forgotten)`.
+    pub fn forget(self: *Tree, x: usize) void {
+        if (x >= self.nodes.items.len or self.base == x or !self.isLeaf(x)) return;
+        const n = &self.nodes.items[x];
+        if (std.mem.eql(u8, n.name, "(forgotten)")) return;
+        for (n.pages) |p| self.gpa.free(p.data);
+        self.gpa.free(n.pages);
+        n.pages = &.{};
+        n.state.deinit();
+        n.state = Session.Snapshot.init(self.gpa);
+        self.gpa.free(n.name);
+        n.name = self.gpa.dupe(u8, "(forgotten)") catch &.{};
+        n.parent = null;
     }
 };

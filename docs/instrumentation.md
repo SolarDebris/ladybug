@@ -46,6 +46,7 @@ on_stop(function() print("calls:", calls, "after", retired(), "instructions") en
 |---|---|
 | `on_pc(addr, fn)` | before the instruction at `addr`; `fn(cpu)` |
 | `on_write(lo, hi, fn)` | after a write that touches `[lo, hi)`; `fn(cpu, addr, value, size)` |
+| | where `addr` is where the write landed -- through a RAM alias or a bit-band window, and including writes ladybug makes for the guest (a peripheral's DMA, a flash erase, data injection) |
 | `on_read(lo, hi, fn)` | the same for reads; `value` is what was read |
 | `on_block(fn)` | before each basic block; `fn(cpu, pc)` |
 | `on_exception(fn)` | `fn(cpu, kind, number, from, to)`: kind 1 entry, 2 return, 3 reset |

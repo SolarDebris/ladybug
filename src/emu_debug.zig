@@ -72,12 +72,33 @@ pub const Gate = struct {
 
 pub const Keyframe = struct { retired: u64, node: usize };
 
+/// One recorded store: where it landed (after aliases and bit-band
+/// windows), what it put there, and who did it.
+pub const Store = struct {
+    at: u64,
+    pc: u64,
+    addr: u64,
+    /// The bytes it covered: a host fill (a flash page erase) is long.
+    size: u32,
+    value: u64,
+    /// ladybug wrote it on the guest's behalf (a peripheral's DMA or page
+    /// erase, data injection): `pc` is 0 and `size` is what fits.
+    host: bool = false,
+};
+
 /// Where a guest access that a watchpoint matched happened.
-pub const Hit = struct { addr: u64, size: u8, value: u64, write: bool, pc: u64 };
+pub const Hit = struct {
+    addr: u64,
+    size: u64,
+    value: u64,
+    write: bool,
+    pc: u64,
+    /// ladybug made the access on the guest's behalf, not an instruction.
+    host: bool = false,
+};
 
 /// What `rc` found: an instruction count to go back to, and why.
 pub const Event = struct { at: u64, why: Why, hit: ?Hit };
-pub const Store = struct { at: u64, pc: u64, addr: u64, size: u8, value: u64 };
 
 pub const EmuDebug = struct {
     gpa: Allocator,
@@ -104,9 +125,11 @@ pub const EmuDebug = struct {
     timeline: std.ArrayList(Keyframe) = .empty,
     keyframe_every: u64 = 100_000,
     /// Every guest store made going forward on the current timeline.
+    /// The store log, newest last. A ring once it is full: reverse
+    /// debugging wants the recent past, so the oldest go first.
     stores: std.ArrayList(Store) = .empty,
-    /// The most stores kept (40 bytes each, so about 160 MB). Past it
-    /// `lw` says it has lost some rather than growing without bound.
+    /// The most stores kept (48 bytes each, so about 190 MB). Past that
+    /// the oldest are dropped, and `lw` says so.
     max_stores: usize = 4_000_000,
     stores_dropped: bool = false,
     /// While replaying: watchpoints still stop runs (rc collects their
@@ -169,7 +192,12 @@ pub const EmuDebug = struct {
     /// start again from here.
     fn diverged(self: *EmuDebug) !void {
         const now = self.s.retired();
-        while (self.timeline.items.len > 0 and self.timeline.items[self.timeline.items.len - 1].retired >= now) _ = self.timeline.pop();
+        // The keyframes at or past here describe a future that is no
+        // longer coming: drop them, and the tree nodes they held.
+        while (self.timeline.items.len > 0 and self.timeline.items[self.timeline.items.len - 1].retired >= now) {
+            const k = self.timeline.pop().?;
+            self.tree.forget(k.node);
+        }
         while (self.stores.items.len > 0 and self.stores.items[self.stores.items.len - 1].at > now) _ = self.stores.pop();
         try self.keyframe();
         self.frontier = now;
@@ -257,6 +285,10 @@ pub const EmuDebug = struct {
             defer self.breaks = saved_breaks;
             self.replaying = true;
             defer self.replaying = false;
+            // No watchpoints while replaying: a replay must not report
+            // hits the forward run already reported. Nothing adds to the
+            // list during one (the REPL is not reading commands), so
+            // hiding it by length and putting it back is enough.
             const saved_watches = self.watches.items.len;
             self.watches.items.len = 0;
             defer self.watches.items.len = saved_watches;
@@ -314,6 +346,14 @@ pub const EmuDebug = struct {
         };
     }
 
+    /// Why a `goto` or `rs` could not get there.
+    fn sayNoGo(self: *EmuDebug, w: *Io.Writer, want: u64, e: anyerror) !void {
+        if (e == error.BeforeTimeline) {
+            const first = if (self.timeline.items.len > 0) self.timeline.items[0].retired else 0;
+            try w.print("instruction {d} is before where this timeline starts ({d}); `goto {d}` is as far back as it goes\n", .{ want, first, first });
+        } else try w.print("cannot go to instruction {d}: {t}\n", .{ want, e });
+    }
+
     fn describe(self: *EmuDebug, w: *Io.Writer) !void {
         const pc = self.s.programCounter();
         switch (self.why) {
@@ -322,7 +362,15 @@ pub const EmuDebug = struct {
             .breakpoint => try w.print("breakpoint at pc=0x{x:0>8} ({d} retired)", .{ pc, self.s.retired() }),
             .watchpoint => {
                 const h = self.hit.?;
-                try w.print("watchpoint: {s} of {d} byte(s) at 0x{x:0>8}, value 0x{x} (by pc=0x{x:0>8}; now at pc=0x{x:0>8}, {d} retired)", .{ if (h.write) "write" else "read", h.size, h.addr, h.value, h.pc, pc, self.s.retired() });
+                try w.print("watchpoint: {s} of {d} byte(s) at 0x{x:0>8}, value 0x{x} (", .{ if (h.write) "write" else "read", h.size, h.addr, h.value });
+                if (h.host) {
+                    if (h.pc != 0) {
+                        try w.print("by pc=0x{x:0>8}, through a peripheral", .{h.pc});
+                    } else try w.writeAll("by a peripheral or an injection, not by an instruction");
+                } else if (h.pc == 0) {
+                    try w.writeAll("by the exception entry");
+                } else try w.print("by pc=0x{x:0>8}", .{h.pc});
+                try w.print("; now at pc=0x{x:0>8}, {d} retired)", .{ pc, self.s.retired() });
             },
             .restored => try w.print("restored: pc=0x{x:0>8}, {d} retired", .{ pc, self.s.retired() }),
             .budget, .stop => {
@@ -338,18 +386,43 @@ pub const EmuDebug = struct {
         if (a.phase != .after or a.kind == .fetch) return null;
         // The store log: the instruction making the access retires as
         // number retired + 1.
-        if (a.kind == .write and !self.replaying and self.s.retired() + 1 > self.frontier) {
-            if (self.stores.items.len < self.max_stores) {
-                self.stores.append(self.gpa, .{ .at = self.s.retired() + 1, .pc = a.pc, .addr = a.addr, .size = a.size, .value = a.value }) catch {
-                    self.stores_dropped = true;
-                };
-            } else self.stores_dropped = true;
+        if (a.kind == .write and a.phase == .after and !self.replaying and self.s.retired() + 1 > self.frontier) {
+            // Where it landed, not where it was aimed: a write through a
+            // RAM alias or a bit-band window changed `pa`.
+            const st = Store{
+                .at = self.s.retired() + 1,
+                .pc = a.pc,
+                .addr = a.pa,
+                .size = @intCast(@min(@max(a.pa_size, 1), std.math.maxInt(u32))),
+                .value = a.value,
+                .host = a.host,
+            };
+            if (self.stores.items.len == self.max_stores) {
+                // A ring: drop the oldest, keep the newest.
+                _ = self.stores.orderedRemove(0);
+                self.stores_dropped = true;
+            }
+            self.stores.append(self.gpa, st) catch {
+                self.stores_dropped = true;
+            };
         }
         if (self.hit != null) return null;
         for (self.watches.items) |wt| {
             if (wt.write != (a.kind == .write)) continue;
-            if (a.addr < wt.addr + wt.len and wt.addr < a.addr + a.size) {
-                self.hit = .{ .addr = a.addr, .size = a.size, .value = a.value, .write = a.kind == .write, .pc = a.pc };
+            // Match where the access lands (through an alias or a
+            // bit-band window) as well as where it was issued.
+            const n = @max(a.pa_size, 1);
+            const issued = a.addr < wt.addr + wt.len and wt.addr < a.addr + a.size;
+            const landed = a.pa < wt.addr + wt.len and wt.addr < a.pa + n;
+            if (issued or landed) {
+                self.hit = .{
+                    .addr = if (landed) a.pa else a.addr,
+                    .size = if (landed) n else a.size,
+                    .value = a.value,
+                    .write = a.kind == .write,
+                    .pc = a.pc,
+                    .host = a.host,
+                };
                 // Stop once the access's instruction is done.
                 self.s.stopSoon();
                 break;
@@ -554,7 +627,7 @@ pub const EmuDebug = struct {
                     return true;
                 }
                 self.seek(now -| n) catch |e| {
-                    try w.print("cannot go back {d}: {t}\n", .{ n, e });
+                    try self.sayNoGo(w, now -| n, e);
                     return true;
                 };
                 try reportFn(self, w);
@@ -565,7 +638,7 @@ pub const EmuDebug = struct {
                     return true;
                 }
                 self.seek(n) catch |e| {
-                    try w.print("cannot go to {d}: {t}\n", .{ n, e });
+                    try self.sayNoGo(w, n, e);
                     return true;
                 };
                 try reportFn(self, w);
@@ -604,8 +677,18 @@ pub const EmuDebug = struct {
                     }
                 }
                 if (found) |st| {
-                    try w.print("0x{x}..0x{x}: last written by instruction {d}, pc=0x{x:0>8} ({d} byte(s) at 0x{x}, value 0x{x}); `goto {d}` to be just after it\n", .{ lw.addr, lw.addr + lw.len, st.at, st.pc, st.size, st.addr, st.value, st.at });
-                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, lw.addr + lw.len, if (self.stores_dropped) " (the store log is full, so some stores were not kept)" else "" });
+                    try w.print("0x{x}..0x{x}: last written by ", .{ lw.addr, lw.addr + lw.len });
+                    if (st.host) {
+                        if (st.pc != 0) {
+                            try w.print("instruction {d}, pc=0x{x:0>8}, through a peripheral", .{ st.at, st.pc });
+                        } else try w.print("a peripheral or an injection at instruction {d}", .{st.at});
+                    } else if (st.pc == 0) {
+                        try w.print("an exception entry at instruction {d}", .{st.at});
+                    } else try w.print("instruction {d}, pc=0x{x:0>8}", .{ st.at, st.pc });
+                    try w.print(" ({d} byte(s) at 0x{x}, value 0x{x}); `goto {d}` to be just after it", .{ st.size, st.addr, st.value, st.at });
+                    if (self.stores_dropped) try w.writeAll("; the log is full, so an older write to it may have been dropped");
+                    try w.writeByte('\n');
+                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, lw.addr + lw.len, if (self.stores_dropped) " (the store log is full: the oldest writes were dropped)" else "" });
             },
             .watch => |wt| {
                 try self.watches.append(self.gpa, .{ .addr = wt.addr, .len = wt.len, .write = wt.write });

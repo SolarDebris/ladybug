@@ -100,7 +100,10 @@ pub const Ctx = struct {
 };
 
 pub const MemEvent = struct {
+    /// Where the access landed, after aliases and bit-band windows.
     addr: u64,
+    /// The bytes it covered (a host write may be long).
+    len: u64 = 0,
     size: u8,
     /// A write's value, or what a read returned (`after` only).
     value: u64,
@@ -111,6 +114,9 @@ pub const MemEvent = struct {
     pc: u64,
     /// The access is to a device, not to memory.
     mmio: bool,
+    /// ladybug made it on the guest's behalf (a peripheral's DMA or page
+    /// erase, data injection): `pc` is 0.
+    host: bool = false,
 };
 
 pub const ExcEvent = emu.trace.Event;
@@ -300,16 +306,18 @@ pub const Core = struct {
         defer self.leave();
         const write = a.kind == .write;
         const e = MemEvent{
-            .addr = a.addr,
+            .addr = a.pa,
+            .len = @max(a.pa_size, 1),
             .size = a.size,
             .value = a.value,
             .write = write,
             .after = a.phase == .after,
             .pc = a.pc,
+            .host = a.host,
             .mmio = blk: {
                 const sp = &self.s.sys.space;
                 if (!sp.identityMapped()) break :blk false;
-                const found = sp.resolve(a.addr) orelse break :blk false;
+                const found = sp.resolve(a.pa) orelse break :blk false;
                 break :blk found[0].kind == .mmio;
             },
         };
@@ -322,6 +330,7 @@ pub const Core = struct {
                 for (h.ranges) |r| {
                     if (write and !r.write) continue;
                     if (!write and !r.read) continue;
+                    if (e.addr < r.hi and r.lo < e.addr + e.len) mine = true;
                     if (a.addr < r.hi and r.lo < a.addr + a.size) mine = true;
                 }
                 if (!mine) continue;

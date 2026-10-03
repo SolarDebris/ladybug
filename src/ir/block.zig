@@ -114,7 +114,9 @@ pub const Block = struct {
     /// The guest instructions lifted into this block, in order: the pc of
     /// each `insn_start`. Every instruction's `src` indexes it (IR 3 part
     /// 2c), so the optimised form can still name the guest instruction an
-    /// op came from.
+    /// op came from -- and the engine reads it to decide whether a pc hook
+    /// forces this block into the exact form (`Tb.has_hook`), so it is
+    /// built on every block, not only under `-d`.
     insn_pcs: std.ArrayList(u64) = .empty,
     /// The `src` `emit` stamps on what it is given.
     cur_src: u16 = op.Inst.no_src,

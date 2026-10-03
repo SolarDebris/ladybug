@@ -23,7 +23,7 @@ All integers are little-endian. A *str8* is a u8 length and that many
 bytes (UTF-8). A trace is a 12-byte header and then records.
 
     header   "LBTRACE\0"   8 bytes
-             version       u16    currently 2
+             version       u16    currently 3
              reserved      u16    0
 
 Each record is a u8 tag, a u32 payload length and the payload. A reader
@@ -115,18 +115,38 @@ QEMU's `-d cpu` convention. So:
 ### mem
 
     flags    u8      bit 0 write, 1 MMIO device, 2 unmapped, 3 has old,
-                     4 sign-extending load
+                     4 sign-extending load, 5 host write, 6 aliased
     size     u8      bytes (1, 2, 4, 8)
-    pc       u64     the instruction that made the access
-    addr     u64     the guest address
-    value    u64     the value read or written
+    pc       u64     the instruction that made the access, or 0
+    addr     u64     where the access landed: after an alias or a
+                     bit-band window, the bytes that changed
+    value    u64     the value read or written; for a bit-band write, the
+                     target byte as it now stands
     old      u64     only with "has old": what a store to RAM or ROM
                      replaced
     region   u16     index into the arch record's regions, or 0xffff
                      (unmapped, or not looked up behind an MMU)
+    len      u64     only with "host write": how many bytes it covered
+    issued   u64     only with "aliased": the address the guest used,
+                     which `addr` is the resolution of
 
-Every guest data access is recorded after it completes, in the order the
-guest made them -- including an exception entry's stacking and a vector
+A **host write** (flag 5) is one ladybug made on the guest's behalf
+rather than one the guest's instruction made: a peripheral plugin's
+`mem_write` or `mem_fill` (a DMA engine, a flash page erase), or data
+injection. `len` is the whole range; `value` is its first few bytes and
+`size` how many of them. `pc` names the instruction underneath which it
+happened, where there was one (a flash controller programming what the
+guest stored), and is 0 for a write with no instruction behind it (a
+timer-driven DMA).
+
+An **aliased** access (flag 6) reached its bytes through a RAM alias or
+a Cortex-M bit-band window. `addr` is where the bytes are, so a reader
+following writes to a byte sees every write to it; `issued` is the
+address the guest named. A bit-band write records the one byte it
+modifies (`size` 1).
+
+Every data access is recorded after it completes, in the order they
+happened -- including an exception entry's stacking and a vector
 fetch -- and before the `insn` of the instruction that made it. An access
 to unmapped space that completes (the `log` and `fuzz` policies) is
 recorded with the unmapped flag; one that faults is not. The region is

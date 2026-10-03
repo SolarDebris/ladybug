@@ -34,6 +34,7 @@ A blank line repeats the last movement command. The commands:
 | `rc` | continue *backwards* to the last breakpoint or watchpoint hit |
 | `goto N` | go to instruction count N, forwards or back |
 | `lw addr [len]` | what last wrote `[addr, addr+len)`, and when |
+| | |
 | `q` | quit (the guest does not finish) |
 
 The guest's instruction count is the unit of time: `r` and every stop
@@ -76,6 +77,13 @@ not printed again and the trace stays off.
     (ladybug) goto 606
     ladybug: stepped to pc=0x000002a6 (606 retired)
 
+A watchpoint fires wherever the bytes change, not only where an
+instruction aimed: through a RAM alias or a Cortex-M bit-band window (it
+reports the target byte), and when ladybug writes them on the guest's
+behalf -- a peripheral plugin's DMA or flash page erase, or data
+injection. Such a hit names the instruction underneath which it
+happened, "through a peripheral", or says there was none.
+
 `rc` goes back to the last breakpoint or watchpoint hit before where you
 are: it replays the stretches between keyframes, newest first, and stops
 at the last hit it finds. With a watchpoint set, that answers "what
@@ -92,8 +100,9 @@ where you are, and `goto` past that point is no longer offered.
 
 A smaller `--keyframe-every` makes going back faster and uses more
 memory: each keyframe holds the pages written since the one before it.
-The store log is bounded (about four million stores); past that `lw`
-says it has lost some rather than growing without end.
+The store log is bounded (about four million stores) and keeps the
+newest: past that the oldest are dropped, and `lw` says so rather than
+reporting an ancient write as the latest.
 
 ## Snapshots
 

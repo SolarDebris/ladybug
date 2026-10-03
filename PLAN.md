@@ -1075,6 +1075,20 @@ parts expose them instead of each growing its own.
   dirty pages relative to its parent; restore any of them cheaply. This
   is what reverse execution's keyframes are.
 
+*Hardening (proofreader round 15).* What changes memory is what a
+watchpoint, the debugger's store log and the binary trace report, not
+what an instruction aimed at: an access is matched and logged at the
+address it *lands* on (through a RAM alias or a Cortex-M bit-band
+window, where a write records the one byte it modifies), and a write
+ladybug makes on the guest's behalf -- a peripheral plugin's
+`mem_write`/`mem_fill` (a DMA engine, a flash page erase) or data
+injection -- is reported too (`space.Access.host`, with the pc of the
+instruction underneath it where there is one). Trace format v3 carries
+both. The store log is a ring that keeps the newest stores and says when
+it has dropped any, and a warm reset is reheld in the trace as an
+exception entry is, so the line at a reset shows the state a stop there
+sees.
+
 *Hardening (proofreader round 14).* A snapshot file is data from
 anywhere: the reader bounds every count by the section that holds it,
 every page by its region, and the schema by the state; a restore makes

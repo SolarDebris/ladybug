@@ -399,13 +399,15 @@ pub const Instance = struct {
     pub fn memWrite(self: *Instance, addr: u64, data: []const u8) bool {
         const space = self.host.space orelse return false;
         if (data.len == 0) return true;
-        space.writeBytes(addr, data) catch return false;
+        // On the guest's behalf: watchpoints, the debugger's store log and
+        // the binary trace are told (`space.Access.host`).
+        space.writeBytesHooked(addr, data) catch return false;
         return true;
     }
 
     pub fn memFill(self: *Instance, addr: u64, value: u8, len: u64) bool {
         const space = self.host.space orelse return false;
-        space.fillBytes(addr, value, len) catch return false;
+        space.fillBytesHooked(addr, value, len) catch return false;
         return true;
     }
 

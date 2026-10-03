@@ -24,7 +24,7 @@ const AddressSpace = space_mod.AddressSpace;
 const Access = space_mod.Access;
 
 pub const magic = "LBTRACE\x00";
-pub const version: u16 = 2;
+pub const version: u16 = 3;
 
 /// Record tags. Every record is a tag byte, a u32 payload length and the
 /// payload; a reader skips tags it does not know.
@@ -96,7 +96,14 @@ pub const MemFlags = packed struct(u8) {
     /// A store to memory: `old` is what was there before.
     has_old: bool = false,
     signed: bool = false,
-    _pad: u3 = 0,
+    /// ladybug wrote this on the guest's behalf -- a peripheral's DMA or
+    /// page erase, data injection -- so no instruction made it (`pc` is
+    /// 0) and `len` is how many bytes it covered.
+    host: bool = false,
+    /// The access went through an alias or a bit-band window: `addr` is
+    /// where it landed, and the record carries the address as issued.
+    aliased: bool = false,
+    _pad: u1 = 0,
 };
 
 pub const EventKind = enum(u8) { exception_entry = 1, exception_return = 2, reset = 3, _ };
@@ -378,10 +385,10 @@ pub const Recorder = struct {
         if (a.phase == .before) {
             self.pending_old = null;
             if (a.kind == .write and sp.identityMapped()) {
-                if (sp.resolve(a.addr)) |found| switch (found[0].kind) {
+                if (sp.resolve(a.pa)) |found| switch (found[0].kind) {
                     .ram, .rom => {
                         var buf: [8]u8 = @splat(0);
-                        if (sp.readBytes(a.addr, buf[0..a.size])) |_| {
+                        if (sp.readBytes(a.pa, buf[0..a.size])) |_| {
                             self.pending_old = std.mem.readInt(u64, &buf, a.endian);
                             if (a.endian == .big) self.pending_old = self.pending_old.? >> @intCast(64 - 8 * @as(u32, a.size));
                         } else |_| {}
@@ -391,13 +398,18 @@ pub const Recorder = struct {
             }
             return null;
         }
-        var flags = MemFlags{ .write = a.kind == .write, .signed = a.signed };
+        var flags = MemFlags{
+            .write = a.kind == .write,
+            .signed = a.signed,
+            .host = a.host,
+            .aliased = a.aliased,
+        };
         var region: u16 = 0xffff;
-        // The device or memory at the address, as the guest named it (an
-        // MMU's translation is not undone here: the region is looked up by
-        // the address when there is none).
+        // The device or memory the access landed on (an MMU's translation
+        // is not undone here: the region is looked up by the address when
+        // there is none).
         if (sp.identityMapped()) {
-            if (sp.resolve(a.addr)) |found| {
+            if (sp.resolve(a.pa)) |found| {
                 for (sp.regions.items, 0..) |*r, i| if (r == found[0]) {
                     region = @intCast(i);
                 };
@@ -412,10 +424,12 @@ pub const Recorder = struct {
         self.put(u8, @bitCast(flags));
         self.put(u8, a.size);
         self.put(u64, a.pc);
-        self.put(u64, a.addr);
+        self.put(u64, a.pa);
         self.put(u64, a.value);
         if (flags.has_old) self.put(u64, self.pending_old.?);
         self.put(u16, region);
+        if (flags.host) self.put(u64, a.pa_size);
+        if (flags.aliased) self.put(u64, a.addr);
         self.pending_old = null;
         return null;
     }
@@ -490,10 +504,16 @@ pub const Mem = struct {
     flags: MemFlags,
     size: u8,
     pc: u64,
+    /// Where the access landed, after aliases and bit-band windows.
     addr: u64,
     value: u64,
     old: ?u64,
     region: ?u16,
+    /// A host write's length in bytes (`flags.host`), else `size`.
+    len: u64 = 0,
+    /// The address the guest issued, where that is not `addr`
+    /// (`flags.aliased`).
+    issued: ?u64 = null,
 };
 
 /// A decoded record. Slices point into the trace bytes.
@@ -650,7 +670,9 @@ pub const Reader = struct {
                 const old: ?u64 = if (flags.has_old) try self.int(u64) else null;
                 const region = try self.int(u16);
                 if (size == 0 or size > 8) return error.BadRecord;
-                return .{ .mem = .{ .flags = flags, .size = size, .pc = pc, .addr = addr, .value = value, .old = old, .region = if (region == 0xffff) null else region } };
+                const len: u64 = if (flags.host) try self.int(u64) else size;
+                const issued: ?u64 = if (flags.aliased) try self.int(u64) else null;
+                return .{ .mem = .{ .flags = flags, .size = size, .pc = pc, .addr = addr, .value = value, .old = old, .region = if (region == 0xffff) null else region, .len = len, .issued = issued } };
             },
             .event => {
                 const kind: EventKind = @enumFromInt(try self.int(u8));
@@ -797,6 +819,7 @@ pub fn summarize(gpa: Allocator, trace: []const u8, out: *Io.Writer) (ReadError 
     defer r.deinit();
     var counts: [256]u64 = @splat(0);
     var mmio: u64 = 0;
+    var host: u64 = 0;
     var entries: u64 = 0;
     var returns: u64 = 0;
     var resets: u64 = 0;
@@ -808,8 +831,9 @@ pub fn summarize(gpa: Allocator, trace: []const u8, out: *Io.Writer) (ReadError 
             .arch => |a| {
                 try out.print("ladybug trace v{d}: {s}, cpu {s}, {d} state bytes, {d} registers, {d} regions\n", .{ version, a.info.arch, a.info.cpu, a.state.len, a.info.schema.len, a.regions.len });
             },
-            .mem => |m| if (m.flags.mmio) {
-                mmio += 1;
+            .mem => |m| {
+                if (m.flags.mmio) mmio += 1;
+                if (m.flags.host) host += 1;
             },
             .event => |e| switch (e.kind) {
                 .exception_entry => entries += 1,
@@ -826,7 +850,7 @@ pub fn summarize(gpa: Allocator, trace: []const u8, out: *Io.Writer) (ReadError 
     }
     const T = std.meta.Tag(Record);
     try out.print("instructions {d} (+{d} retired by a fault)\n", .{ counts[@intFromEnum(T.insn)], counts[@intFromEnum(T.fault_insn)] });
-    try out.print("memory accesses {d} ({d} to devices)\n", .{ counts[@intFromEnum(T.mem)], mmio });
+    try out.print("memory accesses {d} ({d} to devices, {d} made by ladybug for the guest)\n", .{ counts[@intFromEnum(T.mem)], mmio, host });
     try out.print("exceptions {d} taken, {d} returned; resets {d}\n", .{ entries, returns, resets });
     if (stop_text) |t| try out.print("stop: {s} (retired {d})\n", .{ t, retired });
 }
@@ -972,7 +996,7 @@ test "hostile traces are refused, not rendered out of bounds (proofreader round 
             try b.appendSlice(a, payload);
         }
         fn header(b: *std.ArrayList(u8)) !void {
-            try b.appendSlice(a, magic ++ "\x02\x00\x00\x00");
+            try b.appendSlice(a, magic ++ "\x03\x00\x00\x00");
         }
         fn arch(b: *std.ArrayList(u8), name: []const u8, n: u32, off: u32, size: u8) !void {
             var p: std.ArrayList(u8) = .empty;
