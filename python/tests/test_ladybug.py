@@ -52,6 +52,15 @@ def test_log_callback(lb):
     assert isinstance(b"".join(notes), bytes)  # may be empty on a clean run
 
 
+def test_plugins_found_without_a_search_path(lb):
+    """A machine file naming "uart.lua" with no path works through the
+    library as it does through the CLI: the plugin is looked for beside
+    the machine file, then beside libladybug itself."""
+    with lb.Machine(MACHINE, IMAGE) as m:
+        m.run(1_000_000)
+        assert bytes(m.console_output) == b"hello\n"
+
+
 def test_machine_json(lb):
     with open(MACHINE) as f:
         text = f.read()

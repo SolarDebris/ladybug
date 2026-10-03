@@ -39,7 +39,7 @@ and an image. The rest is optional:
 | | |
 |---|---|
 | `plugins=[...]` | peripheral plugins to load (`.lua` or `.so`), as `--plugin` |
-| `plugin_dirs=[...]` | where to look for plugins named without a path |
+| `plugin_dirs=[...]` | more places to look for plugins named without a path |
 | `semihosting=True` | treat `BKPT 0xAB` as semihosting (default: the machine file's setting) |
 | `stop_on_fault=True` | stop at the first fault instead of delivering it |
 | `console=fn` | called with each chunk of the guest's output |
@@ -50,6 +50,14 @@ and an image. The rest is optional:
 Without `console=`, everything the guest prints is collected in
 `m.console_output`, a `bytearray`. `m.close()` releases the machine
 (writing any pending coverage file); `with` does it for you.
+
+A machine file's peripherals usually name their plugins without a path
+(`"plugin": "uart.lua"`). Those are looked for beside the machine file
+first, then beside ladybug's own library -- `zig-out/lib`, where
+`zig build` installs the plugins it ships -- so a machine file that works
+with the `ladybug` binary works here with no extra arguments.
+`plugin_dirs=[...]` adds directories to that list, and `plugins=[...]`
+loads a plugin by path up front whatever a machine file says.
 
 `m.reset()` is a power-on reset: the CPU and every peripheral, with the
 instruction count back to zero. Memory keeps what the guest wrote --

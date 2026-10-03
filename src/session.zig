@@ -8,6 +8,7 @@
 //! built" (exit status 3) apart from anything the guest did.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -108,6 +109,48 @@ pub const Session = struct {
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
 
+    /// The directory ladybug's own code lives in: beside the `ladybug`
+    /// binary when this is the CLI, and beside `libladybug.so` when
+    /// another program (a Python script, say) drove it through the C API.
+    /// Taken from the mapping that holds this function, because in that
+    /// case the running executable is the Python interpreter and its
+    /// directory means nothing -- which is what made a machine file whose
+    /// peripherals are named without a path fail from Python. Falls back
+    /// to the executable's directory where that cannot be worked out.
+    fn codeDirAlloc(io: Io, gpa: Allocator) Allocator.Error![]u8 {
+        if (builtin.os.tag == .linux) found: {
+            // A /proc file reports a size of zero, so it has to be read
+            // until EOF rather than in one piece from its stat.
+            var file = Io.Dir.cwd().openFile(io, "/proc/self/maps", .{}) catch break :found;
+            defer file.close(io);
+            const text = gpa.alloc(u8, 1 << 21) catch break :found;
+            defer gpa.free(text);
+            var rbuf: [4096]u8 = undefined;
+            var fr = file.reader(io, &rbuf);
+            var len: usize = 0;
+            while (len < text.len) {
+                const n = fr.interface.readSliceShort(text[len..]) catch break;
+                if (n == 0) break;
+                len += n;
+            }
+            const want = @intFromPtr(&codeDirAlloc);
+            var lines = std.mem.tokenizeScalar(u8, text[0..len], '\n');
+            while (lines.next()) |line| {
+                // "<lo>-<hi> perms offset dev inode   /path/to/file"
+                const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+                const dash = std.mem.indexOfScalar(u8, line[0..sp], '-') orelse continue;
+                const lo = std.fmt.parseInt(usize, line[0..dash], 16) catch continue;
+                const hi = std.fmt.parseInt(usize, line[dash + 1 .. sp], 16) catch continue;
+                if (want < lo or want >= hi) continue;
+                const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
+                const path = std.mem.trimEnd(u8, line[slash..], " \t");
+                const dir = std.fs.path.dirname(path) orelse continue;
+                if (dir.len != 0) return gpa.dupe(u8, dir);
+            }
+        }
+        return std.process.executableDirPathAlloc(io, gpa) catch gpa.dupe(u8, ".");
+    }
+
     pub fn create(gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!*Session {
         const self = try gpa.create(Session);
         errdefer gpa.destroy(self);
@@ -152,15 +195,28 @@ pub const Session = struct {
 
         const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
         var search = opts.search_dirs;
-        var lib_dir: []const u8 = "";
         if (search.len == 0) {
-            const exe_dir = std.process.executableDirPathAlloc(io, gpa) catch try gpa.dupe(u8, ".");
-            self.owned_dirs[0] = exe_dir;
-            const lib = try std.fs.path.join(gpa, &.{ exe_dir, "..", "lib" });
-            self.owned_dirs[1] = lib;
-            lib_dir = lib;
-            self.search_buf = .{ lib_dir, exe_dir, machine_dir };
-            search = &self.search_buf;
+            // A bare plugin name belongs to the machine file that names
+            // it, so its own directory is looked in first; then where
+            // ladybug's own code lives, which is where `zig build`
+            // installs the plugins it ships.
+            const code_dir = try codeDirAlloc(io, gpa);
+            self.owned_dirs[0] = code_dir;
+            var n: usize = 0;
+            self.search_buf[n] = machine_dir;
+            n += 1;
+            self.search_buf[n] = code_dir;
+            n += 1;
+            // Beside the `ladybug` binary is `bin`, whose plugins are
+            // installed one directory over in `lib`. Beside the library
+            // that is already where they are.
+            if (!std.mem.eql(u8, std.fs.path.basename(code_dir), "lib")) {
+                const lib = try std.fs.path.join(gpa, &.{ code_dir, "..", "lib" });
+                self.owned_dirs[1] = lib;
+                self.search_buf[n] = lib;
+                n += 1;
+            }
+            search = self.search_buf[0..n];
         }
 
         var sdiag = emu.system.Diagnostic{};
@@ -187,7 +243,19 @@ pub const Session = struct {
                     diag.set("peripheral {s}: {s}", .{ subject, sdiag.lua.text() })
                 else
                     diag.set("peripheral {s}: the plugin's create refused it", .{subject}),
-                error.PluginNotFound => diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so or {s}.lua in {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, subject, lib_dir }),
+                error.PluginNotFound => {
+                    // Name the directories actually searched, and the file
+                    // names actually looked for: a name that already ends
+                    // in .lua is a script, not a native plugin.
+                    var dbuf: [512]u8 = undefined;
+                    var dw = Io.Writer.fixed(&dbuf);
+                    for (search, 0..) |d, i| dw.print("{s}{s}", .{ if (i == 0) "" else ", ", if (d.len == 0) "." else d }) catch break;
+                    const dirs = dw.buffered();
+                    if (std.mem.endsWith(u8, subject, ".lua"))
+                        diag.set("plugin '{s}' not found: give a path, --plugin it, or put {s} in one of {s}", .{ subject, subject, dirs })
+                    else
+                        diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so or {s}.lua in one of {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, subject, dirs });
+                },
                 error.ModelNotFound => diag.set("no peripheral model {s}", .{subject}),
                 error.BadBuiltin => diag.set("built-in model '{s}' is misconfigured", .{subject}),
                 error.FlashControllerNotFound => diag.set("a rom region's \"writes\" names '{s}', which is not a plugin peripheral with a rom_write callback", .{subject}),
