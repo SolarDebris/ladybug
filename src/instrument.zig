@@ -187,6 +187,29 @@ pub const Core = struct {
 
     /// Wire the hooks the session needs into the engine and the address
     /// space. Nothing is installed for a callback nobody wants.
+    /// Drop the hook registered with this `ctx` and put the wiring back
+    /// the way the hooks that are left want it: its pcs leave the
+    /// instruction set, so the blocks that held them are optimised again,
+    /// and the address-space hook's range shrinks -- or goes altogether,
+    /// which is what puts the no-hook fast path back for a caller that
+    /// added a memory hook and then removed it.
+    pub fn remove(self: *Core, hook_ctx: ?*anyopaque) Allocator.Error!bool {
+        var found = false;
+        var i: usize = 0;
+        while (i < self.hooks.items.len) {
+            if (self.hooks.items[i].ctx == hook_ctx) {
+                _ = self.hooks.orderedRemove(i);
+                found = true;
+            } else i += 1;
+        }
+        if (!found) return false;
+        self.pcs.clearRetainingCapacity();
+        for (self.hooks.items) |h| for (h.pcs) |pc| try self.pcs.put(self.gpa, pc, {});
+        self.detach();
+        try self.attach();
+        return true;
+    }
+
     pub fn attach(self: *Core) Allocator.Error!void {
         const s = self.s;
         if (self.wants("on_translate")) s.setTranslateHook(.{ .ctx = self, .func = onTranslate });
@@ -275,7 +298,11 @@ pub const Core = struct {
         if (!self.enter()) return;
         defer self.leave();
         const cx = self.ctx(pc);
-        for (self.hooks.items) |h| if (h.on_translate) |f| f(h.ctx, cx, pc, pc_end, insns);
+        var i: usize = 0;
+        while (i < self.hooks.items.len) : (i += 1) {
+            const h = self.hooks.items[i];
+            if (h.on_translate) |f| f(h.ctx, cx, pc, pc_end, insns);
+        }
     }
 
     fn onBlock(c: ?*anyopaque, pc: u64) void {
@@ -283,7 +310,11 @@ pub const Core = struct {
         if (!self.enter()) return;
         defer self.leave();
         const cx = self.ctx(pc);
-        for (self.hooks.items) |h| if (h.on_block) |f| f(h.ctx, cx, pc);
+        var i: usize = 0;
+        while (i < self.hooks.items.len) : (i += 1) {
+            const h = self.hooks.items[i];
+            if (h.on_block) |f| f(h.ctx, cx, pc);
+        }
         self.applyAsks();
     }
 
@@ -363,7 +394,11 @@ pub const Core = struct {
         if (!self.enter()) return;
         defer self.leave();
         const cx = self.ctx(self.s.programCounter());
-        for (self.hooks.items) |h| if (h.on_exception) |f| f(h.ctx, cx, e);
+        var i: usize = 0;
+        while (i < self.hooks.items.len) : (i += 1) {
+            const h = self.hooks.items[i];
+            if (h.on_exception) |f| f(h.ctx, cx, e);
+        }
     }
 
     /// A hook asked for a stop or a redirect somewhere a redirect makes no
@@ -381,7 +416,11 @@ pub const Core = struct {
         if (!self.enter()) return;
         defer self.leave();
         const cx = self.ctx(self.s.programCounter());
-        for (self.hooks.items) |h| if (h.on_stop) |f| f(h.ctx, cx, stop);
+        var i: usize = 0;
+        while (i < self.hooks.items.len) : (i += 1) {
+            const h = self.hooks.items[i];
+            if (h.on_stop) |f| f(h.ctx, cx, stop);
+        }
     }
 };
 

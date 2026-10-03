@@ -80,12 +80,26 @@ and the machine file that uses it:
 1. A plugin already loaded (by `--plugin`, or by an earlier peripheral) whose
    returned `name` -- or, for a script, whose file name -- matches.
 2. A name ending in `.lua`: that path relative to the machine file, then the
-   same name in each plugin search directory (next to the ladybug binary:
-   `zig-out/lib`, where `zig build` installs `uart.lua` and `timer.lua`;
-   then the binary's directory; then the machine file's).
+   same name in each plugin search directory.
 3. A path (contains `/` or ends in `.so`): a native plugin.
 4. A bare name: `liblb_<name>.so` and `lib<name>.so` (native), then
    `<name>.lua`, in the search directories.
+
+The search directories, unless the caller gives its own, are the machine
+file's own directory first, then the directory ladybug's own code lives in
+-- `zig-out/lib` for the library, where `zig build` installs `uart.lua` and
+`timer.lua`, or the `ladybug` binary's directory and its sibling `lib`.
+
+**The machine file's directory wins.** A machine description that names
+`uart.lua` loads the `uart.lua` sitting beside it, in preference to the one
+ladybug ships, which is what makes a self-contained bundle (a board
+description and its models in one directory) work without arguments. It
+also means a bundle from someone else can replace a peripheral model: a
+script runs in the sandbox of this document, so it cannot touch your files
+or network, but it does see all of the guest's memory and can drive
+interrupts. Read a machine file you did not write before running it, as you
+would any other code, or pass the models you trust with `--plugin` (step 1
+matches them first) and keep them out of the machine file's directory.
 
 `ladybug emu --plugin path/to/model.lua` loads a script up front, like a
 native `--plugin`.

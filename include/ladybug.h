@@ -30,9 +30,16 @@
  * Threads. A machine is not thread-safe: use it from one thread at a time.
  * Every callback runs on the thread that called `lb_run` (or `lb_step`),
  * with the run paused. From inside a callback you may read and write
- * registers and memory, set the pc, ask for the run to stop, and add or
- * remove hooks; you may not call `lb_run`, `lb_step`, `lb_close`, or
- * restore a snapshot -- those return LB_ERR_REENTRANT.
+ * registers and memory, set the pc and ask for the run to stop. You may
+ * not call `lb_run`, `lb_step`, `lb_reset`, `lb_hook_add`,
+ * `lb_hook_remove`, or save or restore a snapshot -- those return
+ * LB_ERR_REENTRANT. One exception is worth knowing: from a block hook,
+ * where the machine is at an instruction boundary with every deferred
+ * write settled, `lb_snapshot_save` and `lb_snapshot_take` do work; from
+ * any other hook they are refused, because the state in the middle of an
+ * instruction would not resume the same way. `lb_close` from a callback
+ * does nothing (it returns void): close the machine once the run has
+ * returned.
  *
  * Errors. Every call that can fail returns an `lb_status`; `lb_error`
  * gives the message that goes with the last failure (per machine, or the
@@ -281,9 +288,13 @@ typedef struct {
     int writes;
 } lb_hook_options;
 
-/* Add a hook; `id` receives a handle for `lb_hook_remove`. Hooks may be
- * added and removed from inside a callback; the change takes effect
- * before the next event. */
+/* Add a hook; `id` receives a handle for `lb_hook_remove`. Neither may be
+ * called from inside a callback (LB_ERR_REENTRANT): adding or removing
+ * rewires the engine and the address space, which is not safe while one of
+ * their hooks is running. Add the hooks you may want and ignore the events
+ * you do not, or change them between runs. Removing a memory hook gives
+ * back the fast memory path, and removing an instruction hook lets its
+ * blocks be optimised again. */
 lb_status lb_hook_add(lb_machine *m, const lb_hook_options *opts, uint32_t *id);
 lb_status lb_hook_remove(lb_machine *m, uint32_t id);
 

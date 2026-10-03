@@ -158,13 +158,21 @@ def skip_delay(ev):
 ```
 
 From inside a hook you may read and write registers and memory, set the
-pc, ask for a stop, and add or remove hooks. You may not start another
-run, close the machine or restore a snapshot: those raise `Reentrant`.
+pc and ask for a stop. You may not start another run, reset the machine,
+add or remove hooks, or save or restore a snapshot: those raise
+`Reentrant`. The exception is `m.snapshot(...)` and `m.save(...)` from an
+`on_block` hook, where the machine is at an instruction boundary -- there
+they work, and from any other hook they are refused, because a snapshot
+taken in the middle of an instruction would not resume the same way.
 A hook that raises anything else stops the run, and the exception comes
 out of the `run()` call that was in progress -- it is not swallowed.
 
-`fn.hook.remove()` takes a hook off (the decorator leaves the `Hook` on
-the function), and `m.hooks` lists the ones in place.
+Each registrar returns a `Hook`, decorator or not: it is callable, so a
+decorated function still works as a function, and `hook.remove()` takes
+it off (`fn.hook.remove()` reads the same way). `m.hooks` lists the ones
+in place. Hooks cannot be added or removed from inside a hook -- that
+rewires the engine while one of its hooks is running -- so change them
+between runs; `Reentrant` says so.
 
 ## Snapshots
 

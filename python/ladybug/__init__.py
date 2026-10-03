@@ -266,16 +266,36 @@ class Event:
 
 
 class Hook:
-    """A registered hook. `remove()` takes it off; it is also removed when
-    the machine is closed."""
+    """A registered hook: what a registrar returns, decorator or not.
+
+    It is callable, so a decorated function still works as a function,
+    and `remove()` takes the hook off (closing the machine removes it
+    too). `hook.hook` is the hook itself, so either spelling reads:
+
+        @m.on_block
+        def seen(ev): ...
+        seen.remove()        # or seen.hook.remove()
+    """
 
     def __init__(self, machine: "Machine", id: int, func, trampoline, kind: HookKind):
         self._machine = machine
         self.id = id
         self.kind = kind
         self.func = func
+        self.hook = self
         self._trampoline = trampoline  # kept alive: C holds the pointer
         self.removed = False
+        # Wear the decorated function's name, so a traceback and a repr
+        # still say which hook this is.
+        for attr in ("__name__", "__qualname__", "__doc__", "__module__"):
+            try:
+                setattr(self, attr, getattr(func, attr))
+            except AttributeError:
+                pass
+        self.__wrapped__ = func
+
+    def __call__(self, *args, **kwargs):
+        return self.func(*args, **kwargs)
 
     def remove(self) -> None:
         if self.removed:
@@ -284,7 +304,7 @@ class Hook:
         self.removed = True
         m._hooks.pop(self.id, None)
         if m._handle:
-            _check(_capi.lib().lb_hook_remove(m._handle, self.id), m._handle, "lb_hook_remove")
+            _check(_capi.lib().lb_hook_remove(m._handle, self.id), m._handle, "removing a hook")
 
     def __repr__(self) -> str:
         return f"Hook({self.kind.name}, id={self.id}{', removed' if self.removed else ''})"
@@ -324,7 +344,9 @@ class Registers:
         h = m._live()
         status = _capi.lib().lb_reg_read(h, name.encode(), ctypes.byref(out))
         if status == _capi.LB_ERR_ARG:
-            raise KeyError(f"no register {name!r} (try m.regs.names())")
+            # ladybug's own words: it knows why, which "no such register"
+            # does not say (a composed register reads but does not write).
+            raise KeyError(f"{_message(h)} (try m.regs.names())")
         _check(status, h, f"reading register {name!r}")
         return out.value
 
@@ -333,7 +355,7 @@ class Registers:
         h = m._live()
         status = _capi.lib().lb_reg_write(h, name.encode(), ctypes.c_uint64(value))
         if status == _capi.LB_ERR_ARG:
-            raise KeyError(f"cannot write register {name!r} (try m.regs.names())")
+            raise KeyError(f"{_message(h)} (try m.regs.names())")
         _check(status, h, f"writing register {name!r}")
 
     def __getattr__(self, name: str) -> int:
@@ -678,23 +700,25 @@ class Machine:
         o.reads = int(bool(reads))
         o.writes = int(bool(writes))
         ident = ctypes.c_uint32(0)
-        _check(L.lb_hook_add(h, ctypes.byref(o), ctypes.byref(ident)), h, "lb_hook_add")
+        _check(L.lb_hook_add(h, ctypes.byref(o), ctypes.byref(ident)), h, "adding a hook")
         hook = Hook(self, ident.value, func, (tramp, arr), kind)
         self._hooks[ident.value] = hook
         return hook
 
     @staticmethod
     def _decorate(add):
-        """A hook registrar used as a decorator or called directly: the
-        decorated function comes back unchanged, with `.hook` on it."""
+        """A hook registrar, used as a decorator or called directly. Either
+        way it returns the `Hook`, which is callable and carries
+        `remove()`; `.hook` is also set on the function where Python
+        allows it (a plain function, not a builtin or a bound method)."""
 
         def apply(func):
             hook = add(func)
             try:
                 func.hook = hook
-            except AttributeError:  # pragma: no cover - a builtin or a bound method
+            except AttributeError:  # a builtin or a bound method
                 pass
-            return func
+            return hook
 
         return apply
 

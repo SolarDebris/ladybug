@@ -512,3 +512,147 @@ def test_struct_sizes_match_the_header():
         funcs = body.count("(*")  # function-pointer fields
         assert len(cls._fields_) >= fields + funcs, f"{name}: header has more fields"
         assert ctypes.sizeof(cls) > 0
+
+
+# -- what the proofreader probed (round 16) ---------------------------------
+
+
+def test_a_high_address_is_an_error_not_a_crash(machine, lb):
+    """The diagnostic for a failed access must not overflow computing
+    addr+len: it used to abort the whole process."""
+    for addr, size in ((0xFFFFFFFFFFFFFFFF, 16), (0xFFFFFFFFFFFFFFF0, 32), (2**64 - 1, 1)):
+        with pytest.raises(lb.LadybugError):
+            machine.read(addr, size)
+        with pytest.raises(lb.LadybugError):
+            machine.write(addr, b"x" * size)
+    assert machine.pc >= 0  # still alive
+
+
+def test_an_unknown_hook_kind_is_refused(machine, lb):
+    """An out-of-range enum from the caller is an error, not a panic."""
+    import ctypes
+
+    from ladybug import _capi
+
+    o = _capi.HookOptions()
+    o.struct_size = ctypes.sizeof(o)
+    o.kind = 99
+    o.func = _capi.HOOK_FN(lambda a, b, c: None)
+    ident = ctypes.c_uint32(0)
+    st = _capi.lib().lb_hook_add(machine._handle, ctypes.byref(o), ctypes.byref(ident))
+    assert st == _capi.LB_ERR_ARG
+    assert "99" in machine_error(machine)
+
+
+def test_a_short_options_struct_is_read_only_as_far_as_it_goes(lb):
+    """A caller built against an older header has a shorter struct; the
+    fields it does not have must read as zero, not past its end."""
+    import ctypes
+
+    from ladybug import _capi
+
+    buf = ctypes.create_string_buffer(8)
+    ctypes.memmove(buf, (ctypes.c_size_t * 1)(8), 8)
+    handle = ctypes.c_void_p()
+    st = _capi.lib().lb_open(ctypes.cast(buf, ctypes.POINTER(_capi.OpenOptions)), ctypes.byref(handle))
+    assert st == _capi.LB_ERR_ARG
+    assert "too small" in _capi.lib().lb_error(None).decode()
+
+
+def machine_error(m):
+    from ladybug import _capi
+
+    return _capi.lib().lb_error(m._handle).decode()
+
+
+def test_hooks_cannot_be_changed_from_inside_one(machine, lb):
+    seen = []
+
+    @machine.on_block
+    def b(ev):
+        if seen:
+            return
+        seen.append(ev.pc)
+        with pytest.raises(lb.Reentrant):
+            machine.on_block(lambda e: None)
+        with pytest.raises(lb.Reentrant):
+            b.hook.remove()
+
+    machine.step(3)
+    assert seen
+
+
+def test_removing_a_hook_rewires(machine):
+    """A removed memory hook stops being called -- and gives the address
+    space back its fast path, which is the same thing from outside."""
+    seen = []
+    h = machine.on_write(0x4000C000, 0x4000D000, seen.append)
+    machine.run_to(machine.symbol("uart_putc"), 1_000_000)
+    machine.step(20)
+    before = len(seen)
+    assert before
+    h.hook.remove()
+    machine.run(1_000_000)
+    assert len(seen) == before
+
+
+def test_a_snapshot_from_a_mid_instruction_hook_is_refused(machine, lb, tmp_path):
+    attempts = []
+
+    @machine.on_mem(0x4000C000, 0x4000D000)
+    def w(ev):
+        try:
+            machine.snapshot("mid")
+            attempts.append("allowed")
+        except lb.Reentrant:
+            attempts.append("refused")
+
+    machine.run(1_000_000)
+    assert attempts and set(attempts) == {"refused"}
+
+
+def test_a_snapshot_from_a_block_hook_resumes_exactly(lb, tmp_path):
+    """A block hook is at a settled instruction boundary, so a snapshot
+    taken there is a real one: it continues to the same end."""
+    with new_machine(lb) as ref:
+        ref.run(1_000_000)
+        want = (ref.retired, ref.pc, bytes(ref.console_output))
+
+    path = tmp_path / "from-hook.lbs"
+    with new_machine(lb) as m:
+        putc = m.symbol("uart_putc")
+        taken = []
+
+        @m.on_block
+        def b(ev):
+            if ev.pc == putc and not taken:
+                m.snapshot("at-putc")
+                m.save(path)
+                taken.append(m.retired)
+
+        m.run(1_000_000)
+        assert taken and 0 < taken[0] < want[0]
+        m.goto("at-putc")
+        m.console_output.clear()
+        m.run(1_000_000)
+        assert (m.retired, m.pc, bytes(m.console_output)) == want
+
+    with new_machine(lb) as m2:
+        m2.load(path)
+        m2.run(1_000_000)
+        assert (m2.retired, m2.pc, bytes(m2.console_output)) == want
+
+
+def test_machine_json_leaves_no_file_behind(lb, tmp_path):
+    """The description goes through a temporary file that is created
+    exclusively and deleted before lb_open returns."""
+    import glob
+
+    before = set(glob.glob("/tmp/ladybug-capi-*.json"))
+    with open(MACHINE) as f:
+        text = f.read()
+    for _ in range(3):
+        with lb.Machine(machine_json=text, image=IMAGE, plugin_dirs=[PLUGINS]) as m:
+            m.run(1_000_000)
+            assert bytes(m.console_output) == b"hello\n"
+    assert set(glob.glob("/tmp/ladybug-capi-*.json")) == before

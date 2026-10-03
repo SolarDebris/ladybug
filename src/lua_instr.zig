@@ -80,8 +80,12 @@ pub const Scripts = struct {
 
     pub fn load(gpa: Allocator, io: Io, s: *Session, core: *instrument.Core, paths: []const []const u8, out: *Io.Writer, err: *Io.Writer) Error!*Scripts {
         const self = try gpa.create(Scripts);
-        errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .s = s, .core = core, .out = out, .err = err };
+        // `destroy` frees `self` as well, so this is the only cleanup: an
+        // `errdefer gpa.destroy(self)` beside it freed the same pointer
+        // twice on a failing load, which corrupted the allocator for
+        // whatever ran next (the CLI exited before noticing; a program
+        // driving the library did not).
         errdefer self.destroy();
         for (paths) |path| {
             const one = try gpa.create(One);

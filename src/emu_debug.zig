@@ -86,6 +86,89 @@ pub const Store = struct {
     host: bool = false,
 };
 
+/// The store log: every store made going forward on this timeline, oldest
+/// first, in a ring once it is full. Reverse debugging wants the recent
+/// past, so the oldest entry is overwritten where it lies -- the first
+/// version shifted the whole list down instead, which at four million
+/// entries copied ~190 MB per store and turned a long run into a hang.
+pub const StoreLog = struct {
+    gpa: Allocator,
+    /// The ring, grown by doubling up to `cap` and fixed after that.
+    buf: []Store = &.{},
+    /// Index of the oldest live entry, and how many are live.
+    start: usize = 0,
+    count: usize = 0,
+    /// The most entries kept (48 bytes each, so about 190 MB at the
+    /// default). Past that the oldest go, and `lw` says so.
+    cap: usize = 4_000_000,
+    /// An entry was overwritten or could not be kept, so the log no
+    /// longer reaches back to the start of the timeline.
+    dropped: bool = false,
+
+    pub fn deinit(self: *StoreLog) void {
+        self.gpa.free(self.buf);
+        self.buf = &.{};
+        self.start = 0;
+        self.count = 0;
+    }
+
+    pub fn len(self: StoreLog) usize {
+        return self.count;
+    }
+
+    /// Entry `i`, oldest first.
+    pub fn at(self: StoreLog, i: usize) Store {
+        return self.buf[(self.start + i) % self.buf.len];
+    }
+
+    pub fn push(self: *StoreLog, st: Store) void {
+        if (self.count == self.buf.len) {
+            if (self.buf.len < self.cap) {
+                self.grow() catch {
+                    // Out of memory: keep the newest by dropping the
+                    // oldest, which is what the full ring does anyway.
+                    if (self.buf.len == 0) {
+                        self.dropped = true;
+                        return;
+                    }
+                };
+            }
+            if (self.count == self.buf.len) {
+                // Full: the oldest entry is the one being overwritten.
+                self.buf[self.start] = st;
+                self.start = (self.start + 1) % self.buf.len;
+                self.dropped = true;
+                return;
+            }
+        }
+        self.buf[(self.start + self.count) % self.buf.len] = st;
+        self.count += 1;
+    }
+
+    /// Double the ring, laying it out oldest-first so the indices stay
+    /// simple. At most log2(cap) times in a run.
+    fn grow(self: *StoreLog) Allocator.Error!void {
+        const want = @min(if (self.buf.len == 0) 4096 else self.buf.len * 2, self.cap);
+        if (want <= self.buf.len) return;
+        const next = try self.gpa.alloc(Store, want);
+        for (0..self.count) |i| next[i] = self.at(i);
+        self.gpa.free(self.buf);
+        self.buf = next;
+        self.start = 0;
+    }
+
+    /// Forget every entry made at or after instruction `now`: the future
+    /// they described is no longer coming.
+    pub fn truncateAfter(self: *StoreLog, now: u64) void {
+        while (self.count > 0 and self.at(self.count - 1).at > now) self.count -= 1;
+    }
+
+    pub fn clear(self: *StoreLog) void {
+        self.start = 0;
+        self.count = 0;
+    }
+};
+
 /// Where a guest access that a watchpoint matched happened.
 pub const Hit = struct {
     addr: u64,
@@ -124,14 +207,9 @@ pub const EmuDebug = struct {
     /// Keyframes on the current timeline, oldest first.
     timeline: std.ArrayList(Keyframe) = .empty,
     keyframe_every: u64 = 100_000,
-    /// Every guest store made going forward on the current timeline.
-    /// The store log, newest last. A ring once it is full: reverse
-    /// debugging wants the recent past, so the oldest go first.
-    stores: std.ArrayList(Store) = .empty,
-    /// The most stores kept (48 bytes each, so about 190 MB). Past that
-    /// the oldest are dropped, and `lw` says so.
-    max_stores: usize = 4_000_000,
-    stores_dropped: bool = false,
+    /// Every guest store made going forward on the current timeline
+    /// (`StoreLog`).
+    stores: StoreLog,
     /// While replaying: watchpoints still stop runs (rc collects their
     /// hits), but the store log is not written.
     replaying: bool = false,
@@ -142,7 +220,15 @@ pub const EmuDebug = struct {
     tracing: bool = false,
 
     pub fn init(gpa: Allocator, io: Io, s: *Session, trace_to: *Io.Writer, limit: ?u64) EmuDebug {
-        return .{ .gpa = gpa, .io = io, .s = s, .trace_to = trace_to, .tree = .init(gpa, s), .limit = limit };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .s = s,
+            .trace_to = trace_to,
+            .tree = .init(gpa, s),
+            .limit = limit,
+            .stores = .{ .gpa = gpa },
+        };
     }
 
     pub fn deinit(self: *EmuDebug) void {
@@ -152,7 +238,7 @@ pub const EmuDebug = struct {
         self.breaks.deinit(self.gpa);
         self.watches.deinit(self.gpa);
         self.timeline.deinit(self.gpa);
-        self.stores.deinit(self.gpa);
+        self.stores.deinit();
         self.tree.deinit();
     }
 
@@ -198,7 +284,7 @@ pub const EmuDebug = struct {
             const k = self.timeline.pop().?;
             self.tree.forget(k.node);
         }
-        while (self.stores.items.len > 0 and self.stores.items[self.stores.items.len - 1].at > now) _ = self.stores.pop();
+        self.stores.truncateAfter(now);
         try self.keyframe();
         self.frontier = now;
     }
@@ -397,14 +483,7 @@ pub const EmuDebug = struct {
                 .value = a.value,
                 .host = a.host,
             };
-            if (self.stores.items.len == self.max_stores) {
-                // A ring: drop the oldest, keep the newest.
-                _ = self.stores.orderedRemove(0);
-                self.stores_dropped = true;
-            }
-            self.stores.append(self.gpa, st) catch {
-                self.stores_dropped = true;
-            };
+            self.stores.push(st);
         }
         if (self.hit != null) return null;
         for (self.watches.items) |wt| {
@@ -607,7 +686,7 @@ pub const EmuDebug = struct {
             self.tree.reset();
             self.s.sys.space.clearDirty();
             self.timeline.clearRetainingCapacity();
-            self.stores.clearRetainingCapacity();
+            self.stores.clear();
             self.frontier = self.s.retired();
             try self.keyframe();
         }
@@ -665,11 +744,11 @@ pub const EmuDebug = struct {
             },
             .last_write => |lw| {
                 const now = self.s.retired();
-                var i = self.stores.items.len;
+                var i = self.stores.len();
                 var found: ?Store = null;
                 while (i > 0) {
                     i -= 1;
-                    const st = self.stores.items[i];
+                    const st = self.stores.at(i);
                     if (st.at > now) continue;
                     if (st.addr < lw.addr + lw.len and lw.addr < st.addr + st.size) {
                         found = st;
@@ -686,9 +765,9 @@ pub const EmuDebug = struct {
                         try w.print("an exception entry at instruction {d}", .{st.at});
                     } else try w.print("instruction {d}, pc=0x{x:0>8}", .{ st.at, st.pc });
                     try w.print(" ({d} byte(s) at 0x{x}, value 0x{x}); `goto {d}` to be just after it", .{ st.size, st.addr, st.value, st.at });
-                    if (self.stores_dropped) try w.writeAll("; the log is full, so an older write to it may have been dropped");
+                    if (self.stores.dropped) try w.writeAll("; the log is full, so an older write to it may have been dropped");
                     try w.writeByte('\n');
-                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, lw.addr + lw.len, if (self.stores_dropped) " (the store log is full: the oldest writes were dropped)" else "" });
+                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, lw.addr + lw.len, if (self.stores.dropped) " (the store log is full: the oldest writes were dropped)" else "" });
             },
             .watch => |wt| {
                 try self.watches.append(self.gpa, .{ .addr = wt.addr, .len = wt.len, .write = wt.write });
@@ -761,4 +840,48 @@ pub fn run(gpa: Allocator, io: Io, s: *Session, breaks: []const u64, stop_first:
     // Input ended: let the guest finish.
     while (d.resumable()) try d.go(null);
     return d.stop;
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "the store log is a ring, and stays in order" {
+    var log = StoreLog{ .gpa = testing.allocator, .cap = 8 };
+    defer log.deinit();
+
+    for (1..6) |i| log.push(.{ .at = i, .pc = 0, .addr = i * 4, .size = 4, .value = i });
+    try testing.expectEqual(5, log.len());
+    try testing.expectEqual(1, log.at(0).at);
+    try testing.expectEqual(5, log.at(4).at);
+    try testing.expect(!log.dropped);
+
+    // Past the cap the oldest go, the newest stay, and the order holds.
+    for (6..20) |i| log.push(.{ .at = i, .pc = 0, .addr = i * 4, .size = 4, .value = i });
+    try testing.expectEqual(8, log.len());
+    try testing.expect(log.dropped);
+    try testing.expectEqual(12, log.at(0).at); // 19 - 8 + 1
+    try testing.expectEqual(19, log.at(7).at);
+    for (0..log.len() - 1) |i| try testing.expect(log.at(i).at < log.at(i + 1).at);
+
+    // A new timeline forgets what the old one was going to do.
+    log.truncateAfter(15);
+    try testing.expectEqual(4, log.len());
+    try testing.expectEqual(15, log.at(log.len() - 1).at);
+    log.push(.{ .at = 16, .pc = 0, .addr = 0, .size = 4, .value = 0 });
+    try testing.expectEqual(16, log.at(log.len() - 1).at);
+    try testing.expectEqual(12, log.at(0).at);
+
+    log.clear();
+    try testing.expectEqual(0, log.len());
+}
+
+test "a full store log keeps the newest entries whatever the cap" {
+    // One entry: every push replaces it, and `at` still answers.
+    var log = StoreLog{ .gpa = testing.allocator, .cap = 1 };
+    defer log.deinit();
+    for (1..100) |i| log.push(.{ .at = i, .pc = 0, .addr = 0, .size = 1, .value = i });
+    try testing.expectEqual(1, log.len());
+    try testing.expectEqual(99, log.at(0).at);
+    try testing.expect(log.dropped);
 }

@@ -72,7 +72,7 @@ pub const CStop = extern struct {
 };
 
 pub const OpenOptions = extern struct {
-    struct_size: usize,
+    struct_size: usize = 0,
     machine_file: ?[*:0]const u8 = null,
     machine_json: ?[*:0]const u8 = null,
     image: ?[*:0]const u8 = null,
@@ -125,8 +125,12 @@ pub const HookEvent = extern struct {
 pub const HookFn = *const fn (?*Machine, *const HookEvent, ?*anyopaque) callconv(.c) void;
 
 pub const HookOptions = extern struct {
-    struct_size: usize,
-    kind: HookKind,
+    struct_size: usize = 0,
+    /// `lb_hook_kind` as the caller wrote it, read as an integer: a value
+    /// this build does not know -- an uninitialised struct, a newer
+    /// header -- has to be an error, and switching on it as an enum
+    /// would panic instead.
+    kind: c_int = 0,
     func: ?HookFn = null,
     user: ?*anyopaque = null,
     pcs: ?[*]const u64 = null,
@@ -205,11 +209,22 @@ pub const Machine = struct {
     next_hook_id: u32 = 1,
     /// A C hook is running: re-entering the run is refused.
     in_hook: bool = false,
+    /// Which kind, while one is. A block hook is at a settled instruction
+    /// boundary, so a snapshot taken from it resumes correctly; the others
+    /// are not, and a snapshot from them would restore to a state the
+    /// machine never really had.
+    hook_kind: HookKind = .block,
     err_buf: [512]u8 = undefined,
     err_len: usize = 0,
     stop_text: [256]u8 = undefined,
     stop_text_len: usize = 0,
     last_stop: CStop = .{},
+    /// What the trace writers buffer into, one per machine.
+    text_buf: []u8 = &.{},
+    bin_buf: []u8 = &.{},
+    /// NUL-terminated region names handed out by `lb_region_at`, made
+    /// once each: the caller is given a pointer into the machine.
+    region_names: std.ArrayList(?[*:0]const u8) = .empty,
     /// Where `lb_coverage` writes, and what it has collected.
     cov: ?emu.drcov.Coverage = null,
     cov_path: []const u8 = "",
@@ -251,6 +266,72 @@ fn span(s: ?[*:0]const u8) []const u8 {
     return if (s) |p| std.mem.span(p) else "";
 }
 
+var temp_seq: std.atomic.Value(u32) = .init(0);
+
+/// Where to put a temporary file: the caller's `TMPDIR`, or /tmp.
+fn tmpDir() []const u8 {
+    const c = struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
+    };
+    const v = c.getenv("TMPDIR") orelse return "/tmp";
+    const text = std.mem.span(v);
+    return if (text.len == 0) "/tmp" else text;
+}
+
+/// `machine_json` goes through a file, because the session reads machines
+/// from files and one path through the parser is better than two. The file
+/// is created exclusively with a random name and mode 0600, so it cannot
+/// land on a path someone else planted (the old name was predictable and
+/// followed a symlink), and the caller's description cannot be read by
+/// another user while it exists -- which is only until `lb_open` returns.
+fn writeTempJson(m: *Machine, json: []const u8) ![]const u8 {
+    const dir = tmpDir();
+    // The name only has to be unused: `exclusive` is what makes this safe,
+    // so a planted path or a symlink fails the create instead of being
+    // written through. The counter keeps two machines in one process apart.
+    const seed = @intFromPtr(m) ^ (@as(u64, temp_seq.fetchAdd(1, .monotonic)) << 32);
+    var i: u32 = 0;
+    while (i < 64) : (i += 1) {
+        const path = try std.fmt.allocPrint(m.arena.allocator(), "{s}/ladybug-capi-{d}-{x}.json", .{
+            dir, std.os.linux.getpid(), seed +% @as(u64, i) *% 0x9e37_79b9_7f4a_7c15,
+        });
+        const f = Io.Dir.cwd().createFile(m.io, path, .{ .exclusive = true }) catch |e| switch (e) {
+            error.PathAlreadyExists => continue,
+            else => return e,
+        };
+        defer f.close(m.io);
+        // `createFile` has no mode, so take the group and world bits off
+        // the file we just made: the description is the caller's, not the
+        // machine's neighbours'.
+        const cm = struct {
+            extern "c" fn fchmod(fd: c_int, mode: c_uint) c_int;
+        };
+        _ = cm.fchmod(f.handle, 0o600);
+        var buf: [256]u8 = undefined;
+        var w = f.writer(m.io, &buf);
+        w.interface.writeAll(json) catch return error.WriteFailed;
+        w.interface.flush() catch return error.WriteFailed;
+        return path;
+    }
+    return error.PathAlreadyExists;
+}
+
+/// A caller's input struct as this build sees it: their bytes up to the
+/// size they compiled against, and zero (the field's default) beyond. A
+/// program built against an older header has a shorter struct, and
+/// reading the fields it does not have would read past it -- which is a
+/// segfault, not a diagnostic. Every input struct begins with its own
+/// size, so that one field is the only thing taken on trust.
+fn inputStruct(comptime T: type, p: *const T) T {
+    var out: T = .{};
+    const given = @as(*const usize, @ptrCast(@alignCast(p))).*;
+    const n = @min(given, @sizeOf(T));
+    if (n <= @sizeOf(usize)) return out; // nothing beyond the size itself
+    @memcpy(std.mem.asBytes(&out)[0..n], @as([*]const u8, @ptrCast(p))[0..n]);
+    out.struct_size = n;
+    return out;
+}
+
 /// A caller's string, copied into the machine's arena. The session keeps
 /// the paths it is given rather than copying them -- the CLI's come from
 /// argv and outlive the run -- so a C caller's stack buffer, or a Python
@@ -279,14 +360,16 @@ export fn lb_error(m: ?*Machine) [*:0]const u8 {
 
 export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
     const out_p = out orelse return .arg;
-    const opts = opts_in orelse {
+    const given = opts_in orelse {
         setOpenError("lb_open: no options", .{});
         return .arg;
     };
-    if (opts.struct_size < @sizeOf(usize) * 2) {
-        setOpenError("lb_open: struct_size {d} is too small", .{opts.struct_size});
+    if (given.struct_size < @sizeOf(usize) * 2) {
+        setOpenError("lb_open: struct_size {d} is too small", .{given.struct_size});
         return .arg;
     }
+    // Only the caller's own fields, whatever this build's struct holds.
+    const opts = inputStruct(OpenOptions, given);
     const gpa = std.heap.smp_allocator;
     const m = gpa.create(Machine) catch return .nomem;
     m.* = .{
@@ -302,18 +385,35 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
     };
     const a = m.arena.allocator();
 
-    m.threaded = gpa.create(Io.Threaded) catch return .nomem;
+    // From here on every failure goes through `cleanup`, which frees the
+    // machine: returning .nomem without it leaks one, and `threaded` has
+    // to exist before cleanup can run at all.
+    m.threaded = gpa.create(Io.Threaded) catch {
+        m.arena.deinit();
+        gpa.destroy(m);
+        return .nomem;
+    };
     m.threaded.* = .init(gpa, .{});
     m.io = m.threaded.io();
-    m.console = a.create(Sink) catch return .nomem;
+    m.console = a.create(Sink) catch {
+        cleanup(m);
+        return .nomem;
+    };
     m.console.* = Sink.init(opts.console, opts.user);
-    m.log = a.create(Sink) catch return .nomem;
+    m.log = a.create(Sink) catch {
+        cleanup(m);
+        return .nomem;
+    };
     m.log.* = Sink.init(opts.log, opts.user);
 
     // A machine description given as JSON goes to a temporary file: the
     // session reads machines from files, and one path through the parser
     // is better than two.
-    var machine_path = own(m, opts.machine_file) catch return .nomem;
+    var machine_path = own(m, opts.machine_file) catch {
+        cleanup(m);
+        return .nomem;
+    };
+    var json_tmp: []const u8 = "";
     if (machine_path.len == 0) {
         const json = span(opts.machine_json);
         if (json.len == 0) {
@@ -321,28 +421,46 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
             cleanup(m);
             return .arg;
         }
-        const tmp = std.fmt.allocPrint(a, "/tmp/ladybug-capi-{d}-{x}.json", .{ std.os.linux.getpid(), @intFromPtr(m) }) catch return .nomem;
-        Io.Dir.cwd().writeFile(m.io, .{ .sub_path = tmp, .data = json }) catch {
-            setOpenError("lb_open: cannot write the machine description to {s}", .{tmp});
+        machine_path = writeTempJson(m, json) catch |e| {
+            setOpenError("lb_open: cannot write the machine description: {t}", .{e});
             cleanup(m);
-            return .io;
+            return if (e == error.OutOfMemory) .nomem else .io;
         };
-        machine_path = tmp;
+        json_tmp = machine_path;
     }
+    // The session reads the machine file once, in `create`: the temporary
+    // is gone before this call returns either way.
+    defer if (json_tmp.len != 0) Io.Dir.cwd().deleteFile(m.io, json_tmp) catch {};
 
     var plugins: std.ArrayList([]const u8) = .empty;
     if (opts.plugins) |p| for (0..opts.plugin_count) |i| {
-        plugins.append(a, own(m, p[i]) catch return .nomem) catch return .nomem;
+        plugins.append(a, own(m, p[i]) catch {
+            cleanup(m);
+            return .nomem;
+        }) catch {
+            cleanup(m);
+            return .nomem;
+        };
     };
     var dirs: std.ArrayList([]const u8) = .empty;
     if (opts.plugin_dirs) |p| for (0..opts.plugin_dir_count) |i| {
-        dirs.append(a, own(m, p[i]) catch return .nomem) catch return .nomem;
+        dirs.append(a, own(m, p[i]) catch {
+            cleanup(m);
+            return .nomem;
+        }) catch {
+            cleanup(m);
+            return .nomem;
+        };
     };
 
     var diag = session_mod.Diagnostic{};
+    const image_path = own(m, opts.image) catch {
+        cleanup(m);
+        return .nomem;
+    };
     m.s = Session.create(m.gpa, m.io, .{
         .machine_path = machine_path,
-        .image_path = own(m, opts.image) catch return .nomem,
+        .image_path = image_path,
         .plugins = plugins.items,
         .search_dirs = dirs.items,
         .console = &m.console.interface,
@@ -363,11 +481,17 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
     m.tree = snaptree.Tree.init(m.gpa, m.s);
 
     if (opts.input) |p| {
-        const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.input_len]) catch return .nomem;
+        const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.input_len]) catch {
+            cleanup(m);
+            return .nomem;
+        };
         m.s.sys.space.input.reset(bytes);
     }
     if (opts.console_in) |p| {
-        const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.console_in_len]) catch return .nomem;
+        const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.console_in_len]) catch {
+            cleanup(m);
+            return .nomem;
+        };
         m.s.sys.space.console_in.reset(bytes);
     }
 
@@ -396,6 +520,7 @@ export fn lb_close(m_in: ?*Machine) void {
     m.instr.deinit();
     for (m.hooks.items) |h| m.gpa.destroy(h);
     m.hooks.deinit(m.gpa);
+    m.region_names.deinit(m.gpa);
     m.tree.deinit();
     if (m.cov) |*c| c.deinit();
     stopTextTrace(m);
@@ -529,6 +654,15 @@ export fn lb_reg_name(m_in: ?*Machine, i: usize) ?[*:0]const u8 {
     return null;
 }
 
+/// The kept NUL-terminated name of region `i`.
+fn regionNameImpl(m: *Machine, i: usize, name: []const u8) Allocator.Error![*:0]const u8 {
+    while (m.region_names.items.len <= i) try m.region_names.append(m.gpa, null);
+    if (m.region_names.items[i]) |p| return p;
+    const owned = try m.arena.allocator().dupeZ(u8, name);
+    m.region_names.items[i] = owned.ptr;
+    return owned.ptr;
+}
+
 fn ctxOf(m: *Machine) instrument.Ctx {
     return .{ .s = m.s, .core = &m.instr, .pc = m.s.programCounter() };
 }
@@ -552,7 +686,11 @@ export fn lb_reg_write(m_in: ?*Machine, name: ?[*:0]const u8, value: u64) Status
         return .ok;
     }
     if (!cx.setReg(span(name), value)) {
-        m.setError("no register '{s}'", .{span(name)});
+        if (std.mem.eql(u8, span(name), m.s.derivedRegName())) {
+            m.setError("'{s}' is composed from the flags and the mode bits, not stored, so it reads but cannot be written: write the parts instead", .{span(name)});
+        } else if (std.mem.eql(u8, span(name), "retired")) {
+            m.setError("'retired' is the instruction count, which the machine keeps: it reads but cannot be written", .{});
+        } else m.setError("no register '{s}' to write", .{span(name)});
         return .arg;
     }
     return .ok;
@@ -571,7 +709,7 @@ export fn lb_mem_read(m_in: ?*Machine, addr: u64, buf: ?*anyopaque, len: usize) 
     if (len == 0) return .ok;
     const bytes = @as([*]u8, @ptrCast(p))[0..len];
     m.s.sys.space.readBytes(addr, bytes) catch |e| {
-        m.setError("cannot read 0x{x}..0x{x}: {t}", .{ addr, addr + len, e });
+        m.setError("cannot read 0x{x}..0x{x}: {t}", .{ addr, addr +| len, e });
         return .memory;
     };
     return .ok;
@@ -583,7 +721,7 @@ export fn lb_mem_write(m_in: ?*Machine, addr: u64, buf: ?*const anyopaque, len: 
     if (len == 0) return .ok;
     const bytes = @as([*]const u8, @ptrCast(p))[0..len];
     m.s.sys.space.writeBytes(addr, bytes) catch |e| {
-        m.setError("cannot write 0x{x}..0x{x}: {t}", .{ addr, addr + len, e });
+        m.setError("cannot write 0x{x}..0x{x}: {t}", .{ addr, addr +| len, e });
         return .memory;
     };
     return .ok;
@@ -601,10 +739,11 @@ export fn lb_region_at(m_in: ?*Machine, i: usize, out: ?*CRegion) Status {
     if (i >= regions.len) return .arg;
     const r = &regions[i];
     // The names come from the machine file's text, which the session
-    // keeps, and are not NUL-terminated: copy into the arena once.
-    const name = m.arena.allocator().dupeZ(u8, r.name) catch return .nomem;
+    // keeps, and are not NUL-terminated: copy each one once and keep it,
+    // rather than filling the arena a little more on every call.
+    const name = regionNameImpl(m, i, r.name) catch return .nomem;
     var out_r = CRegion{
-        .name = name.ptr,
+        .name = name,
         .base = r.base,
         .size = r.size,
         .kind = switch (r.kind) {
@@ -637,9 +776,24 @@ fn call(h: *CHook, e: HookEvent) void {
     const f = h.opts.func orelse return;
     const m = h.machine;
     const was = m.in_hook;
+    const was_kind = m.hook_kind;
     m.in_hook = true;
-    defer m.in_hook = was;
+    m.hook_kind = e.kind;
+    defer {
+        m.in_hook = was;
+        m.hook_kind = was_kind;
+    }
     f(m, &e, h.opts.user);
+}
+
+/// Where a snapshot may be taken: outside a hook, or from a block hook,
+/// which the engine calls at a block boundary with every deferred write
+/// settled. From a memory or instruction hook the machine is in the middle
+/// of an instruction, and a snapshot taken there restores to something
+/// that runs on differently -- so it is refused rather than silently
+/// wrong.
+fn snapshotHere(m: *Machine) bool {
+    return !m.in_hook or m.hook_kind == .block;
 }
 
 fn onTranslate(ctx: ?*anyopaque, _: instrument.Ctx, pc: u64, pc_end: u64, insns: u64) void {
@@ -690,15 +844,39 @@ fn onStop(ctx: ?*anyopaque, _: instrument.Ctx, stop: Stop) void {
 
 export fn lb_hook_add(m_in: ?*Machine, opts_in: ?*const HookOptions, id_out: ?*u32) Status {
     const m = m_in orelse return .arg;
-    const opts = opts_in orelse return .arg;
+    if (m.in_hook) {
+        // `add` may move the list the dispatch loop is walking, and
+        // attaching again from inside an access would change the address
+        // space's hooks while one of them is running.
+        m.setError("lb_hook_add: not from inside a hook", .{});
+        return .reentrant;
+    }
+    const given = opts_in orelse return .arg;
+    if (given.struct_size < @sizeOf(usize) * 2) {
+        m.setError("lb_hook_add: struct_size {d} is too small", .{given.struct_size});
+        return .arg;
+    }
+    const opts = inputStruct(HookOptions, given);
+    const kind: HookKind = switch (opts.kind) {
+        0 => .translate,
+        1 => .block,
+        2 => .insn,
+        3 => .mem,
+        4 => .exception,
+        5 => .stop,
+        else => {
+            m.setError("lb_hook_add: {d} is not a hook kind", .{opts.kind});
+            return .arg;
+        },
+    };
     if (opts.func == null) {
         m.setError("lb_hook_add: no callback", .{});
         return .arg;
     }
     const h = m.gpa.create(CHook) catch return .nomem;
     errdefer m.gpa.destroy(h);
-    h.* = .{ .id = m.next_hook_id, .opts = opts.*, .machine = m };
-    if (opts.kind == .insn) {
+    h.* = .{ .id = m.next_hook_id, .opts = opts, .machine = m };
+    if (kind == .insn) {
         if (opts.pc_count == 0 or opts.pcs == null) {
             m.setError("an instruction hook needs at least one pc", .{});
             m.gpa.destroy(h);
@@ -707,7 +885,7 @@ export fn lb_hook_add(m_in: ?*Machine, opts_in: ?*const HookOptions, id_out: ?*u
         h.pcs = m.arena.allocator().dupe(u64, opts.pcs.?[0..opts.pc_count]) catch return .nomem;
     }
     var hook = instrument.Hook{ .name = "c-api", .ctx = h };
-    switch (opts.kind) {
+    switch (kind) {
         .translate => hook.on_translate = onTranslate,
         .block => hook.on_block = onBlock,
         .insn => {
@@ -739,13 +917,17 @@ export fn lb_hook_add(m_in: ?*Machine, opts_in: ?*const HookOptions, id_out: ?*u
 
 export fn lb_hook_remove(m_in: ?*Machine, id: u32) Status {
     const m = m_in orelse return .arg;
+    if (m.in_hook) {
+        // The dispatch loops would be walking the list this changes.
+        m.setError("lb_hook_remove: not from inside a hook", .{});
+        return .reentrant;
+    }
     for (m.hooks.items, 0..) |h, i| {
         if (h.id != id) continue;
-        // Keep the slot, drop the callback: the instrumentation core's
-        // list is indexed by the hooks it was given.
-        for (m.instr.hooks.items) |*ih| {
-            if (ih.ctx == @as(?*anyopaque, h)) ih.* = .{ .name = "removed", .ctx = null };
-        }
+        // The core drops it and rewires: a removed memory hook's range
+        // goes away (and with it the cost on every access), and a removed
+        // instruction hook's pcs stop deoptimising their blocks.
+        _ = m.instr.remove(h) catch return .nomem;
         _ = m.hooks.orderedRemove(i);
         m.gpa.destroy(h);
         return .ok;
@@ -758,6 +940,10 @@ export fn lb_hook_remove(m_in: ?*Machine, id: u32) Status {
 
 export fn lb_snapshot_save(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
+    if (!snapshotHere(m)) {
+        m.setError("lb_snapshot_save: only outside a hook, or from a block hook (the machine is mid-instruction in a {t} hook)", .{m.hook_kind});
+        return .reentrant;
+    }
     if (path == null) return .arg;
     var snap = m.s.capture() catch |e| {
         m.setError("cannot snapshot: {t}", .{e});
@@ -801,6 +987,10 @@ export fn lb_snapshot_load(m_in: ?*Machine, path: ?[*:0]const u8, force: c_int) 
 
 export fn lb_snapshot_take(m_in: ?*Machine, name: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
+    if (!snapshotHere(m)) {
+        m.setError("lb_snapshot_take: only outside a hook, or from a block hook (the machine is mid-instruction in a {t} hook)", .{m.hook_kind});
+        return .reentrant;
+    }
     if (name == null) return .arg;
     _ = m.tree.take(span(name)) catch |e| {
         switch (e) {
@@ -860,10 +1050,11 @@ fn stopBinaryTrace(m: *Machine) void {
     }
 }
 
-const TraceBuf = struct {
-    var text: [1 << 16]u8 = undefined;
-    var bin: [1 << 16]u8 = undefined;
-};
+/// How much each trace writer buffers. One buffer per machine, from its
+/// own arena: a single static pair would be shared by every machine in
+/// the process, so two machines tracing at once would write into the same
+/// bytes.
+const TRACE_BUF = 1 << 16;
 
 export fn lb_trace_text(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
@@ -875,8 +1066,9 @@ export fn lb_trace_text(m_in: ?*Machine, path: ?[*:0]const u8) Status {
         return .io;
     };
     m.text_trace = f;
+    if (m.text_buf.len == 0) m.text_buf = m.arena.allocator().alloc(u8, TRACE_BUF) catch return .nomem;
     const w = m.gpa.create(Io.File.Writer) catch return .nomem;
-    w.* = .init(f, m.io, &TraceBuf.text);
+    w.* = .init(f, m.io, m.text_buf);
     m.text_writer = w;
     m.s.setTrace(&w.interface);
     return .ok;
@@ -892,8 +1084,9 @@ export fn lb_trace_binary(m_in: ?*Machine, path: ?[*:0]const u8) Status {
         return .io;
     };
     m.trace_file = f;
+    if (m.bin_buf.len == 0) m.bin_buf = m.arena.allocator().alloc(u8, TRACE_BUF) catch return .nomem;
     const w = m.gpa.create(Io.File.Writer) catch return .nomem;
-    w.* = .init(f, m.io, &TraceBuf.bin);
+    w.* = .init(f, m.io, m.bin_buf);
     m.trace_writer = w;
     const rec = m.gpa.create(emu.trace.Recorder) catch return .nomem;
     rec.* = .init(m.gpa, &w.interface);
