@@ -749,7 +749,7 @@ fn cmdEmu(
     if (opts.mmio_stats) try stats.report(err);
     if (opts.engine_stats) {
         const t = s.traceStats();
-        try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs });
+        try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s); {d} flush(es), {d} code-page invalidation(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs, t.flushes, t.invalidations });
     }
     try err.writeAll("stop: ");
     try stop.describe(err);

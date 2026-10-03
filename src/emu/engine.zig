@@ -320,6 +320,25 @@ pub fn Engine(comptime Arch: type) type {
             /// A trace's own head, the cached block it hangs off, so a
             /// chain that keeps going can replace it with a longer one.
             trace_owner: ?*Tb = null,
+            /// The code pages this block was fetched from (`codeKey`s): a
+            /// write to one of them drops this block and nothing else.
+            /// `npages == pages_unknown`: more than fit, so any code write
+            /// drops it.
+            pages: [4]u64 = undefined,
+            npages: u8 = 0,
+            /// One of its pages has been rewritten often enough that the
+            /// guest is evidently generating code there: never joined into
+            /// a trace (and, with a JIT, never compiled), because whatever
+            /// is built for it is about to be thrown away.
+            hot_written: bool = false,
+
+            pub const pages_unknown: u8 = 0xff;
+
+            fn onPage(self: *const Tb, key: u64) bool {
+                if (self.npages == pages_unknown) return true;
+                for (self.pages[0..self.npages]) |k| if (k == key) return true;
+                return false;
+            }
         };
 
         /// The optimised form of a block, everything the engine needs
@@ -474,6 +493,11 @@ pub fn Engine(comptime Arch: type) type {
         /// blocks should not pay for traces it will barely use. A run that
         /// goes on reaches this in its first percent.
         trace_warmup: u64 = 200_000,
+        /// Invalidations of one code page before its blocks are marked
+        /// hot-written (`Tb.hot_written`).
+        smc_limit: u16 = 4,
+        /// How many times each code page has been invalidated by a write.
+        smc_counts: std.AutoHashMapUnmanaged(u64, u16) = .empty,
         /// The most blocks one trace may join. A chain is extended while
         /// it keeps repeating; this is where it stops, so that a long
         /// chain does not rebuild itself dozens of times.
@@ -555,7 +579,7 @@ pub fn Engine(comptime Arch: type) type {
         /// in between) from a pager (a handler ran in between).
         last_fault_retired: u64 = 0,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0 } = .{},
 
         pub fn init(gpa: Allocator, arch: *Arch, space: *AddressSpace) Self {
             return .{
@@ -570,6 +594,7 @@ pub fn Engine(comptime Arch: type) type {
             self.flush();
             self.cache.deinit(self.gpa);
             self.scratch.deinit(self.gpa);
+            self.smc_counts.deinit(self.gpa);
             self.* = undefined;
         }
 
@@ -585,6 +610,84 @@ pub fn Engine(comptime Arch: type) type {
             self.last_exit = .none;
             self.space.clearCodePages();
             self.stats.flushes += 1;
+        }
+
+        /// Code was written: drop the blocks (and superblock traces) that
+        /// were fetched from the written pages, and keep everything else
+        /// (M12.P S4 step 0). The whole cache used to go on any code write,
+        /// so firmware that writes one page of code -- a trampoline, a
+        /// patched jump table, a JIT of its own -- retranslated all of its
+        /// code each time.
+        ///
+        /// What a dropped block leaves behind has to go too: chains into
+        /// it (`next`), the exit successors other blocks were optimised
+        /// against (`exit_succ`, which would otherwise let an epilogue be
+        /// skipped for a different block at the same address), the jump
+        /// cache, the last exit, and any pending epilogue (settled first).
+        fn invalidateWritten(self: *Self) Allocator.Error!void {
+            const written = self.space.takeWrittenCode() orelse {
+                self.flush();
+                return;
+            };
+            self.settle();
+            self.last_exit = .none;
+            self.jump_cache = @splat(null);
+            if (written.len == 0) return;
+            for (written) |k| {
+                const gop = try self.smc_counts.getOrPut(self.gpa, k);
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
+            }
+
+            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            defer dead.deinit(self.gpa);
+            var dead_keys: std.ArrayList(Key) = .empty;
+            defer dead_keys.deinit(self.gpa);
+            var it = self.cache.iterator();
+            while (it.next()) |e| {
+                const tb = e.value_ptr.*;
+                const hit = for (written) |k| {
+                    if (tb.onPage(k)) break true;
+                } else false;
+                if (hit) {
+                    try dead.put(self.gpa, tb, {});
+                    try dead_keys.append(self.gpa, e.key_ptr.*);
+                    continue;
+                }
+                // The block survives, but a trace through it may not.
+                if (tb.trace) |tr| {
+                    const thit = for (written) |k| {
+                        if (tr.onPage(k)) break true;
+                    } else false;
+                    if (thit) {
+                        self.freeTb(tr);
+                        tb.trace = null;
+                        tb.chain_runs = 0;
+                    }
+                }
+            }
+            if (dead.count() == 0) return;
+            for (dead_keys.items) |k| _ = self.cache.remove(k);
+
+            // Unlink the survivors from the dead, then free the dead.
+            var live = self.cache.valueIterator();
+            while (live.next()) |p| {
+                const tb = p.*;
+                self.unlinkFrom(tb, &dead);
+                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
+            }
+            var di = dead.keyIterator();
+            while (di.next()) |p| self.freeTb(p.*);
+            self.stats.invalidations += 1;
+        }
+
+        fn unlinkFrom(self: *Self, tb: *Tb, dead: *const std.AutoHashMapUnmanaged(*Tb, void)) void {
+            _ = self;
+            for (&tb.next) |*n| if (n.*) |t| if (dead.contains(t)) {
+                n.* = null;
+            };
+            if (tb.opt) |o| for (&o.exit_succ) |*n| if (n.*) |t| if (dead.contains(t)) {
+                n.* = null;
+            };
         }
 
         fn freeTb(self: *Self, tb: *Tb) void {
@@ -742,7 +845,17 @@ pub fn Engine(comptime Arch: type) type {
             errdefer tb.raw.deinit();
             const b = &tb.raw;
             b.pc = pc;
-            try self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
+            self.space.beginFetchPages();
+            const translated = self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
+            const pages = self.space.endFetchPages();
+            try translated;
+            if (pages) |ps| {
+                @memcpy(tb.pages[0..ps.len], ps);
+                tb.npages = @intCast(ps.len);
+                for (ps) |k| if ((self.smc_counts.get(k) orelse 0) >= self.smc_limit) {
+                    tb.hot_written = true;
+                };
+            } else tb.npages = Tb.pages_unknown;
             // Always verify a freshly translated block: a lifter bug or a
             // hostile encoding must be a stop, not a panic or unchecked IR.
             b.verify() catch return error.LifterError;
@@ -899,6 +1012,9 @@ pub fn Engine(comptime Arch: type) type {
             // is the case worth having.
             if (head.trace_blocks == 0 and head.trace != null) return;
             if (head.key.mode != tb.key.mode) return; // a mode change is a different block
+            // Code the guest keeps rewriting: a trace of it would be
+            // thrown away almost as soon as it was built.
+            if (head.hot_written or tb.hot_written) return;
             if (head.insns + tb.insns > self.trace_max_insns) return;
             if (head.trace_blocks >= self.trace_max_blocks) return;
             if (self.traces_built >= self.trace_max) return;
@@ -938,8 +1054,30 @@ pub fn Engine(comptime Arch: type) type {
             try joined.verify();
             const tr = try self.gpa.create(Tb);
             errdefer self.gpa.destroy(tr);
+            var pages: [4]u64 = undefined;
+            var np: u8 = 0;
+            if (head.npages == Tb.pages_unknown or tail.npages == Tb.pages_unknown) {
+                np = Tb.pages_unknown;
+            } else {
+                for ([_]*const Tb{ head, tail }) |src| for (src.pages[0..src.npages]) |k| {
+                    if (np == Tb.pages_unknown) break;
+                    var have = false;
+                    for (pages[0..np]) |q| if (q == k) {
+                        have = true;
+                    };
+                    if (have) continue;
+                    if (np == pages.len) {
+                        np = Tb.pages_unknown;
+                    } else {
+                        pages[np] = k;
+                        np += 1;
+                    }
+                };
+            }
             tr.* = .{
                 .raw = joined,
+                .pages = pages,
+                .npages = np,
                 .key = owner.key,
                 .insns = head.insns + tail.insns,
                 .trace_blocks = if (head.trace_blocks == 0) 2 else head.trace_blocks + 1,
@@ -1354,7 +1492,7 @@ pub fn Engine(comptime Arch: type) type {
                 };
                 idle_wakes = 0; // the CPU is awake and about to run a block
 
-                if (self.space.code_written) self.flush();
+                if (self.space.code_written) try self.invalidateWritten();
 
                 if (resume_at != .after_hooks) {
                     if (self.on_pc) |h| {
@@ -1419,7 +1557,7 @@ pub fn Engine(comptime Arch: type) type {
                     h.func(h.ctx, pc);
                     // It may have written the code about to run.
                     if (self.space.code_written) {
-                        self.flush();
+                        try self.invalidateWritten();
                         continue;
                     }
                 }
@@ -1973,4 +2111,73 @@ test "an exit optimised against its successor: the epilogue runs whenever anyone
         _ = try eb.run(60 + n);
         try testing.expectEqual(tb2.state, ta.state);
     }
+}
+
+test "a code write drops the blocks on that page and keeps the others, traces included" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    // Page 0: A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; jump A -- a hot
+    // chain, which becomes a superblock trace.
+    try toyProgram(&s, &.{ 0x0101, 0x0202, 0x0102, 0x0200 });
+    // Page 1: C (0x1000): r0 += 7 ; jump A -- run once, then left alone.
+    try s.writeBytes(0x1000, &.{ 0x07, 0x01, 0x00, 0x02 });
+    var toy = Toy{};
+    toy.state.pc = 0x1000;
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    e.trace_warmup = 0;
+    _ = try e.run(400);
+
+    const a = e.cache.get(.{ .pc = 0, .mode = 0 }).?;
+    const b = e.cache.get(.{ .pc = 4, .mode = 0 }).?;
+    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0 }) != null);
+    const trace = a.trace orelse return error.NoTraceFormed;
+    const flushes = e.stats.flushes;
+    const translations = e.stats.translations;
+
+    // A guest store over C's code (page 1), as self-modifying code does.
+    try s.store(0x1000, 2, .little, 0x0109);
+    try testing.expect(s.code_written);
+    toy.state.pc = 0;
+    _ = try e.run(10);
+
+    // C is gone; A, B and the trace through them are the same objects as
+    // before, and nothing on page 0 was retranslated.
+    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0 }) == null);
+    try testing.expectEqual(a, e.cache.get(.{ .pc = 0, .mode = 0 }).?);
+    try testing.expectEqual(b, e.cache.get(.{ .pc = 4, .mode = 0 }).?);
+    try testing.expectEqual(trace, a.trace.?);
+    try testing.expectEqual(flushes, e.stats.flushes);
+    try testing.expectEqual(translations, e.stats.translations);
+    try testing.expectEqual(1, e.stats.invalidations);
+
+    // And the rewritten C runs as rewritten: r0 += 9.
+    const before = toy.state.r0;
+    toy.state.pc = 0x1000;
+    _ = try e.run(1);
+    try testing.expectEqual(before + 9, toy.state.r0);
+}
+
+test "a code write on a trace's page drops the trace and the blocks there" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    try toyProgram(&s, &.{ 0x0101, 0x0202, 0x0102, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    e.trace_warmup = 0;
+    _ = try e.run(400);
+    try testing.expect(e.cache.get(.{ .pc = 0, .mode = 0 }).?.trace != null);
+
+    // Rewrite B to add 5: A, B and the trace all live on page 0.
+    try s.store(4, 2, .little, 0x0105);
+    const r0 = toy.state.r0;
+    toy.state.pc = 0;
+    _ = try e.run(40);
+    // 10 iterations of A (+1) and the new B (+5).
+    try testing.expectEqual(r0 + 60, toy.state.r0);
 }

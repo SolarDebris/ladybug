@@ -1005,6 +1005,12 @@ pub const LuaDev = struct {
     /// The model's functions, looked up once.
     fns: [std.meta.fields(Fn).len]c_int,
     aligned: bool = false,
+    /// Nothing has happened to this instance since `create` made its
+    /// `self`: no access, tick or restore. A cold reset of a model with no
+    /// `reset` runs `create` again for a fresh `self` -- and the machine's
+    /// power-on reset comes straight after instantiation, so without this
+    /// every such model was constructed twice (its prints appeared twice).
+    fresh: bool = false,
     rng: Rng,
     /// Registers the host answers without entering Lua: the model's
     /// `static` table, plus `dev:shadow(offset, value)` entries. Offset ->
@@ -1110,6 +1116,7 @@ pub const LuaDev = struct {
             return Instance.CreateError.CreateRefused;
         }
         if (!self.runCreate(in.diag)) return Instance.CreateError.CreateRefused;
+        self.fresh = true;
         return .{
             .ctx = self,
             .vtable = if (self.fns[@intFromEnum(Fn.rom_write)] != c.LUA_NOREF) &vtable else &vtable_no_rom,
@@ -1304,6 +1311,7 @@ pub const LuaDev = struct {
 
     fn read(ctx: *anyopaque, offset: u64, size: u8) AccessError!u64 {
         const self = from(ctx);
+        self.fresh = false;
         // A static or shadowed register: answered here, no Lua call.
         if (self.fast.count() != 0 or self.live.count() != 0) {
             // The register itself, or the word a narrow read falls in.
@@ -1335,6 +1343,7 @@ pub const LuaDev = struct {
 
     fn write(ctx: *anyopaque, offset: u64, size: u8, value: u64) AccessError!void {
         const self = from(ctx);
+        self.fresh = false;
         // A capture task: triggered (bit 0 set), the counter's value goes to
         // the shadowed capture register; either way no Lua call.
         if (self.captures.count() != 0) if (self.captures.get(offset)) |cap| {
@@ -1369,6 +1378,7 @@ pub const LuaDev = struct {
 
     fn romWrite(ctx: *anyopaque, addr: u64, size: u8, value: u64) AccessError!void {
         const self = from(ctx);
+        self.fresh = false;
         const L = self.script.L;
         _ = self.begin(.rom_write);
         c.lua_pushinteger(L, @bitCast(addr));
@@ -1383,16 +1393,20 @@ pub const LuaDev = struct {
         const self = from(ctx);
         const L = self.script.L;
         if (!self.begin(.reset)) {
-            // No reset: a fresh `self` from create, whichever kind.
+            // No reset: a fresh `self` from create, whichever kind -- unless
+            // it is one already.
+            if (self.fresh) return;
             _ = self.runCreate(null);
             return;
         }
+        self.fresh = false;
         _ = c.lua_pushstring(L, if (kind == .cold) "cold" else "warm");
         if (self.protectedCall(3, 0, "reset", null)) pop(L, 1);
     }
 
     fn tick(ctx: *anyopaque, key: ?u32, now: u64) void {
         const self = from(ctx);
+        self.fresh = false;
         const L = self.script.L;
         if (!self.begin(.tick)) return;
         if (key) |k| c.lua_pushinteger(L, k) else c.lua_pushnil(L);
@@ -1508,6 +1522,7 @@ pub const LuaDev = struct {
 
     fn restore(ctx: *anyopaque, blob: []const u8) device.RestoreError!void {
         const self = from(ctx);
+        self.fresh = false;
         const L = self.script.L;
         if (blob.len < 37) return device.RestoreError.RestoreRefused;
         for (&self.rng.s, 0..) |*w, i| w.* = std.mem.readInt(u64, blob[i * 8 ..][0..8], .little);

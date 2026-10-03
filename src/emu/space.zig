@@ -350,6 +350,19 @@ pub const AddressSpace = struct {
     /// Set when a store lands on a page that holds translated code. The engine
     /// polls and clears it, and throws its block cache away when it is set.
     code_written: bool = false,
+    /// Which code pages were written since the engine last looked, as
+    /// `codeKey`s, so it can drop the blocks on those pages and keep the
+    /// rest (M12.P S4 step 0). `written_all`: too many to list, or a write
+    /// that could not say which page -- drop everything.
+    written: [written_max]u64 = undefined,
+    written_n: u8 = 0,
+    written_all: bool = false,
+    /// While the engine translates a block: the code pages its fetches
+    /// touched (`fetchPages`).
+    fetch_rec: [fetch_rec_max]u64 = undefined,
+    fetch_n: u8 = 0,
+    fetch_many: bool = false,
+    fetch_recording: bool = false,
     /// Index of the region the last access hit. Firmware is overwhelmingly
     /// sequential within one region, so this is right most of the time.
     last: usize = 0,
@@ -856,10 +869,85 @@ pub const AddressSpace = struct {
                     // any, was writable.
                     if (!r.code.isSet(p)) self.tlb.flush();
                     r.code.set(p);
+                    self.recordFetchPage(r, p);
                 }
             }
         }
         return v;
+    }
+
+    pub const written_max = 32;
+    pub const fetch_rec_max = 4;
+
+    /// A code page's identity: which region, which page of it. Physical,
+    /// as code pages are tracked: a write through any alias or mapping
+    /// names the same page.
+    pub fn codeKey(region: usize, page: usize) u64 {
+        return (@as(u64, @intCast(region)) << 32) | @as(u64, @intCast(page));
+    }
+
+    fn regionIndex(self: *const AddressSpace, r: *const Region) usize {
+        return (@intFromPtr(r) - @intFromPtr(self.regions.items.ptr)) / @sizeOf(Region);
+    }
+
+    /// A write landed on a page holding code: remember which.
+    fn noteCodeWrite(self: *AddressSpace, r: *const Region, page: usize) void {
+        self.code_written = true;
+        if (self.written_all) return;
+        const key = codeKey(self.regionIndex(r), page);
+        for (self.written[0..self.written_n]) |k| if (k == key) return;
+        if (self.written_n == written_max) {
+            self.written_all = true;
+            return;
+        }
+        self.written[self.written_n] = key;
+        self.written_n += 1;
+    }
+
+    /// The code pages written since the last call, or null for "too many
+    /// to say, drop everything". Clears the record, and forgets that those
+    /// pages held code: the engine is about to drop every block on them,
+    /// and retranslating marks them again.
+    pub fn takeWrittenCode(self: *AddressSpace) ?[]const u64 {
+        defer {
+            self.code_written = false;
+            self.written_n = 0;
+            self.written_all = false;
+        }
+        if (self.written_all) return null;
+        for (self.written[0..self.written_n]) |k| {
+            const ri: usize = @intCast(k >> 32);
+            if (ri < self.regions.items.len) self.regions.items[ri].code.unset(@intCast(k & 0xffff_ffff));
+        }
+        return self.written[0..self.written_n];
+    }
+
+    /// Start recording the code pages fetches touch (one block's
+    /// translation).
+    pub fn beginFetchPages(self: *AddressSpace) void {
+        self.fetch_n = 0;
+        self.fetch_many = false;
+        self.fetch_recording = true;
+    }
+
+    /// What `beginFetchPages` recorded: the pages, or null if there were
+    /// more than fit (the block is then dropped on any code write).
+    pub fn endFetchPages(self: *AddressSpace) ?[]const u64 {
+        self.fetch_recording = false;
+        if (self.fetch_many) return null;
+        return self.fetch_rec[0..self.fetch_n];
+    }
+
+    fn recordFetchPage(self: *AddressSpace, r: *const Region, page: usize) void {
+        if (!self.fetch_recording or self.fetch_many) return;
+        const key = codeKey(self.regionIndex(r), page);
+        for (self.fetch_rec[0..self.fetch_n]) |k| if (k == key) return;
+        if (self.fetch_n == fetch_rec_max) {
+            self.fetch_many = true;
+            return;
+        }
+        self.fetch_rec[self.fetch_n] = key;
+        self.fetch_n += 1;
     }
 
     /// The physical address for `va`: through the MMU if there is one.
@@ -902,7 +990,7 @@ pub const AddressSpace = struct {
         while (p <= end_page) : (p += 1) {
             r.dirty.set(p);
             r.touched.set(p);
-            if (r.code.isSet(p)) self.code_written = true;
+            if (r.code.isSet(p)) self.noteCodeWrite(r, p);
         }
     }
 
@@ -960,6 +1048,8 @@ pub const AddressSpace = struct {
     pub fn clearCodePages(self: *AddressSpace) void {
         for (self.regions.items) |*r| r.code.unsetAll();
         self.code_written = false;
+        self.written_n = 0;
+        self.written_all = false;
         self.tlb.flush(); // entries of former code pages may be writable again
     }
 
@@ -1104,7 +1194,7 @@ pub const AddressSpace = struct {
                 // Only a restored page that held code can have made a cached
                 // block stale. Flushing on every restore would throw the
                 // whole cache away between fuzz inputs.
-                if (r.code.isSet(p)) self.code_written = true;
+                if (r.code.isSet(p)) self.noteCodeWrite(r, p);
                 copied += 1;
             }
             r.dirty.unsetAll();
