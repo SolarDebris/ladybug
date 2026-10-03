@@ -1370,7 +1370,16 @@ pub fn Engine(comptime Arch: type) type {
                 const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
-                            if (self.arch.onMemFault(self.fault(.fetch, pc, pc, error.Unmapped))) |s| return s;
+                            // Which halfword failed, and why: a Thumb-2
+                            // instruction can straddle into another page,
+                            // and then the faulting address is not the
+                            // instruction's own. The fault registers want
+                            // the address that failed; the exception
+                            // return address is still the instruction.
+                            const rec = self.space.last_fault;
+                            const va = if (rec) |f| (if (f.kind == .fetch) f.va else pc) else pc;
+                            const err = if (rec) |f| (if (f.kind == .fetch) f.err else error.Unmapped) else error.Unmapped;
+                            if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
                             // The fetch faulted: no `insn_start` ran, so
                             // this one still owes the budget.
                             if (self.retireFault(pc, true)) |stop| return stop;
