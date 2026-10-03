@@ -1,0 +1,8 @@
+irq: quiet 00000000
+irq: masked 00000007
+irq: cleared 00000000
+irq: periodic 00000003
+irq: handler 03130112
+irq: oneshot 00000001
+irq: softint 00000001
+DONE dba65f90

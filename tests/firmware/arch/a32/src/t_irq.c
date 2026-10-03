@@ -43,6 +43,7 @@
 
 /* CONTROL: one-shot 0, 32-bit 1, prescale 3:2, interrupt enable 5,
  * periodic 6, enable 7. */
+#define T_ONESHOT (1u << 0)
 #define T_32BIT (1u << 1)
 #define T_IE (1u << 5)
 #define T_PERIODIC (1u << 6)
@@ -149,7 +150,9 @@ int main(void) {
     /* A one-shot fires once. */
     irq_count = 0;
     T_LOAD = 0x80;
-    T_CTRL = T_ENABLE | T_IE | T_32BIT; /* one-shot: periodic bit clear */
+    /* One-shot is its own bit: with neither it nor periodic the timer is
+     * free-running from 0xffffffff, which is not what this phase wants. */
+    T_CTRL = T_ENABLE | T_IE | T_32BIT | T_ONESHOT;
     irq_enable();
     (void)wait_for(&irq_count);
     for (u32 i = 0; i < 100000u; i++) {
@@ -157,7 +160,10 @@ int main(void) {
     irq_disable();
     T_CTRL = 0;
     T_INTCLR = 1;
-    report("irq", "oneshot", irq_count);
+    /* How it ended matters as much as that it fired: one interrupt, the
+     * timer disabled by the hardware, and nothing still raw at the VIC. */
+    report("irq", "oneshot", irq_count | (((T_CTRL >> 7) & 1) << 8) |
+                                (((VIC_RAWINTR >> TIMER_LINE) & 1) << 9));
 
     /* The VIC's own software interrupt, on a line no device is wired to. */
     VIC_INTENABLE = 1u << SOFT_LINE;

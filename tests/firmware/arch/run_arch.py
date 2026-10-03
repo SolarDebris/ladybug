@@ -119,6 +119,13 @@ def run_qemu(a, elf, timeout=25):
 # diffed QEMU vs ladybug only; Unicorn is used where it can run to completion.
 UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
                        "t_exc", "t_sys", "t_gicv3"}
+
+# Tests whose instruction stream depends on when a timer expires, which no two
+# implementations agree on: QEMU's SP804 and generic timer count real time,
+# ladybug's count its machine clock, so the wait loop runs a different number
+# of times. Their UART output is written to be independent of that and is
+# compared as usual; only the trace diff is skipped, with the reason printed.
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer"}
 FIRMWARE = os.path.dirname(HERE)
 
 
@@ -185,10 +192,11 @@ def main(argv=None):
                 ok = got.strip() == want.strip()
             else:
                 ok = "DONE " in got
-            total_pass += ok
             last = (got.strip().splitlines() or ["(no output)"])[-1]
             tnote = ""
-            if args.trace and a.get("oracle"):
+            if args.trace and t in TIMING_DEPENDENT:
+                tnote = "  trace: skipped (timer-driven: QEMU counts real time)"
+            elif args.trace and a.get("oracle"):
                 with tempfile.TemporaryDirectory() as d:
                     ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
                     lm = args.machine or (a.get("lmachine") and os.path.join(HERE, a["lmachine"]))
@@ -209,10 +217,14 @@ def main(argv=None):
                                  else f"  trace: {who} produced nothing")
                         if fd is not None or n == 0:
                             ok = False
+            # Counted after the trace diff, so a trace regression fails the
+            # suite rather than printing FAIL beside a passing total.
+            total_pass += ok
             print(f"   {t:<16} {'ok' if ok else 'FAIL'}   {last}{tnote}")
             if not ok and args.verbose:
                 print("     got:", repr(got[-160:]))
-    print(f"\n{total_pass}/{total} arch tests match expected UART on QEMU")
+    what = "expected UART on QEMU" + (" and QEMU's trace" if args.trace else "")
+    print(f"\n{total_pass}/{total} arch tests match {what}")
     return 0 if total_pass == total else 1
 
 

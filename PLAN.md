@@ -714,6 +714,66 @@ generalises per architecture and is documented as it does.
      (usr/fiq/irq/svc/abt/und/sys), CPSR/SPSR, exception vectors at
      0/0xffff0000, and each version's ARM/Thumb interworking rules. Oracle:
      QEMU `versatilepb`.
+     **Done** (b3bbb4e, fcee298, 6495c90). `common/decode_a32.zig` decodes
+     A32 into the same `Insn` the Thumb decoder produces, so one lifter
+     (`common/lift.zig`, `translateA32`) serves both and the M-profile T32
+     decoder is reused through `decode.Profile`'s `a_v4t`/`a_v5te`;
+     `Arch{v4t, v5te, v7a}` with `atLeast` gates the encodings, and the
+     disassembler follows. CPU models `arm7tdmi` (v4T) and
+     `arm926`/`arm946` (v5TE), each with its MIDR and CTR.
+     State: r0-r15, NZCVQ, GE, ITSTATE and a `ctl` word (mode, T, F, I, A,
+     E) reassembled into CPSR on demand, plus SPSR; SP/LR/SPSR banked per
+     mode and r8-r12 banked for FIQ, swapped by `setMode`; `writeCpsr`
+     applies the per-byte masks and the privilege rule (a write from User
+     changes only the flags).
+     Exceptions: reset, undefined, SVC, prefetch and data abort, IRQ and
+     FIQ, each with its own LR offset and I/F masking, through the vector
+     table at 0 or 0xffff0000 (SCTLR.V, or the machine file's
+     `high_vectors`); the binary trace carries entry and return events.
+     Returns are the architectural shapes -- `SUBS pc, lr, #N`, `MOVS pc`
+     and `LDM ^` restoring CPSR from SPSR. Interworking is per version: BX
+     and BLX, a load to pc interworking from v5T, and ALUWritePC
+     interworking only on v7.
+     CP15 is the ARM926 minimum: MIDR and CTR, SCTLR (masked), the cache
+     and TLB operations as no-ops, and WFI through c7,c0,4. SCTLR.A gives
+     the unaligned-access trap.
+     Devices: the PL190 VIC as a core device (`a/vic.zig`: 32 lines plus
+     software interrupts, 16 vectored slots with the priority stack, FIQ
+     select, protect, the PrimeCell IDs), wired peripheral -> `irqSink` ->
+     `exit_request` -> the engine's block boundary -> `beforeBlock`; the
+     SP804 dual timer (`plugins/sp804.lua`, periodic, one-shot and
+     free-running, prescale, on the machine clock); a PL011 UART.
+     `machines/versatilepb.json` is QEMU's `-M versatilepb` map: 128 MiB
+     at 0, the VIC at 0x10140000, both SP804s (0x101e2000 line 4,
+     0x101e3000 line 5) and UART0 at 0x101f1000 line 12.
+     Verified: the six tests of `tests/firmware/arch/a32`, built for both
+     v5TE and v4T, are identical to QEMU `versatilepb` in UART output, and
+     identical to QEMU instruction by instruction (`run_arch.py --trace`)
+     for the five that are not timer-driven; `tools/a32_fuzz_diff.py`
+     single-steps random data-processing, multiply and DSP encodings
+     against unicorn's ARM926 -- 5,960 A32 and 3,000 Thumb instructions,
+     no difference -- and the decoder follows QEMU's decodetree on
+     should-be-zero fields (TST/TEQ/CMP/CMN with Rd != 0, MOV/MVN with
+     Rn != 0, MUL with Ra != 0 are UNDEFINED). `t_irq` is the interrupt
+     path end to end: nothing pending at reset; a masked timer interrupt
+     raw at the VIC and set at the timer but not at the CPU; the handler
+     entered in IRQ mode with interrupts masked and SPSR naming the
+     interrupted mode; a periodic timer re-arming after INTCLR; a one-shot
+     firing once and disabling itself; and the VIC's own software
+     interrupt. Its wait loops depend on when the timer expires, which
+     QEMU counts in real time and ladybug on its machine clock, so its
+     output is written to be independent of that and only the UART is
+     compared (`run_arch.py`'s `TIMING_DEPENDENT`).
+     *Not modelled, and item (b)'s work:* every v6/v7 encoding (SETEND,
+     RBIT, BFI/BFC/SBFX/UBFX, LDREXB/H/D, PLI, DBG, A32 SDIV/UDIV,
+     NEON/VFP); CP15 beyond the ARM926 minimum (no TTBR/TTBCR, DACR,
+     DFSR/DFAR, VBAR, CONTEXTIDR, the feature registers); no MMU, TLB,
+     domains or ASIDs; no Monitor or Hyp mode, SMC, HVC or PSCI; VFP on
+     the A profile stops the engine (`translateA32` sets
+     `fp_ready = false` and the FP helpers route to `hNotA`); CPSR.E is
+     stored but nothing sets it and it is not in the block key; and
+     `thumbProfile` maps v7a to the M profile's `v7em` until Thumb-2 on
+     the A profile is gated properly.
    - (b) ARMv7-A: CP15 system registers, short-descriptor (and LPAE) MMU with a
      TLB, caches as no-ops, domains, ASIDs; GICv2 and the generic timer as core
      devices (like the NVIC, not plugins); VFPv3/NEON (reusing item 2); Security
@@ -1041,6 +1101,15 @@ S3's debugger and S4's snapshot tree), then M12.SI's instrumentation
 (I1-I4), then Part 5 (whose C API and Python bindings expose S and I
 rather than defining their own), then 1b (traces). Then M12.4 resumes:
 the A32 part (a) report, VIC/SP804, ARMv7-A.
+
+*1b is deferred, and is the next performance step when performance comes
+up again.* The coordinator's decision at 60b23a4: the standing priority
+is every ARM architecture before MIPS, IR 3 has already met its goal
+(loop 11x, cnc-long 5.8x against fcee298), and tracing the deferred
+writes would buy about a quarter of the CNC run -- worth having, but not
+ahead of finishing the architectures. The machinery it needs is in place
+and staying: 1a's epilogues, `settle`, `resume_at` and the exit-liveness
+sets. Resume it from the IR 3 part 1b notes above, not from scratch.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
