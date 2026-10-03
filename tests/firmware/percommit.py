@@ -27,6 +27,8 @@ tracecheck.json):
   revcheck       tools/revcheck.py: reverse execution against a forward run
   instr          instr_check.py: the Lua hooks, --coverage (through
                  drcov_check.py) and --profile on GRBL
+  tracejoin      tools/tracejoin_check.py: every run with superblock traces
+                 on and off -- state hash, stop and console identical
   python         tools/pycheck.py: the Python bindings' pytest suite
   python-harness python_harness_check.py: this harness's bench and GRBL
                  analysis paths ported to the bindings, against the CLI's
@@ -81,6 +83,7 @@ CHECKS = [
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
+    ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
     ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
     ("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
@@ -97,6 +100,7 @@ CHECKS = [
 QUICK_ONLY = ("arch/v6m/t_ldst,arch/dspvfp/t_vfp,arch/v8m/m33/t_sau_tt,arch/v81m/t_lob,"
               "arch/a32/v5te/t_modes,tests/mps2-an385/t_except,upy-c,fuzz/")
 QUICK = {"reader": ["--only", QUICK_ONLY],
+         "tracejoin": ["--only", QUICK_ONLY],
          "snapfile": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.
