@@ -105,6 +105,10 @@ QUICK = {"reader": ["--only", QUICK_ONLY],
          # harness leans on and runs in a couple of seconds.
          "python-harness": ["--only", "api"]}
 
+# run.py verdicts that are not "pass" and never will be: no oracle models
+# them. Anything else in its summary is a regression.
+RUN_OK_STATUSES = {"pass", "exception-unverified", "systick-unverified", "oracle-limited"}
+
 # run.py's pass count at the time this gate was written: fewer means a
 # regression, more means the floor should be raised.
 RUN_PASS_FLOOR = 60
@@ -148,14 +152,19 @@ def summarise(name, out, rc):
     """The last line that looks like a verdict, and whether it reads as a pass."""
     lines = [l for l in out.splitlines() if l.strip()]
     if name.startswith("run-"):
-        # run.py exits 1 unless every test is a "pass", and a few are
-        # permanently "unverified" (no oracle for them); the gate's rule is
-        # that nothing regressed: no fail/mismatch/error, and the pass count
-        # is at least what it was when this gate was written.
+        # run.py exits 1 unless every case is a "pass", and a few can never be
+        # (no oracle models them). So the rule is a whitelist, not a blacklist
+        # of words: every status in the summary must be "pass" or one of the
+        # known-permanent ones, and the pass count must not have fallen.
+        # (A blacklist missed crash=, timeout=, unsupported-insn= and
+        # unmapped-access=, which the pass floor only catches when an existing
+        # case regresses, not when a new case is added broken.)
         s = next((l for l in reversed(lines) if l.startswith("summary:")), lines[-1] if lines else "")
-        n = int((re.search(r"pass=(\d+)", s) or re.match("0", "0")).group(1) or 0)
-        ok = n >= RUN_PASS_FLOOR and not re.search(r"\b(fail|mismatch|error|differ)\w*=", s)
-        return s, ok
+        counts = dict((k, int(v)) for k, v in re.findall(r"(\S+)=(\d+)", s))
+        n = counts.get("pass", 0)
+        unexpected = sorted(k for k, v in counts.items() if k not in RUN_OK_STATUSES and v)
+        ok = n >= RUN_PASS_FLOOR and not unexpected
+        return s + (f"   [unexpected: {', '.join(unexpected)}]" if unexpected else ""), ok
     if name == "determinism":
         n, bad = sum("deterministic" in l for l in lines), sum("NONDET" in l for l in lines)
         return f"{n} deterministic, {bad} not", rc == 0 and not bad

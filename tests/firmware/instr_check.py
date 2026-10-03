@@ -310,6 +310,11 @@ def main(argv=None) -> int:
                 bad += p.returncode != 0
     except Unknown as e:
         print(f"this ladybug has no Lua instrumentation yet: {e}")
+        # A skip must not swallow what was already found: the gate reads
+        # exit 2 as "this build has not got the feature".
+        if bad:
+            print(f"... but {bad} problem(s) were already found above")
+            return 1
         return 2
     finally:
         if a.keep:

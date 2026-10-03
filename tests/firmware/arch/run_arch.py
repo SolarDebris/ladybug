@@ -144,10 +144,27 @@ def oracle_trace(a, elf, kind, max_insns, out):
 
 
 def ladybug_trace(ladybug, machine, elf, max_insns, out):
+    """ladybug's trace lines, and why there are none when there are none: an
+    empty trace used to be reported as "produced nothing", which says nothing
+    about a setup error (a plugin .so being rebuilt underneath it, a machine
+    file it cannot load) -- so the exit status and its last words come too."""
     with open(out, "w") as f:
-        subprocess.run([ladybug, "emu", "--machine", machine, "--trace", "--max-insns",
-                        str(max_insns), elf], stdout=subprocess.DEVNULL, stderr=f, timeout=900)
-    return [l for l in open(out).read().splitlines() if l.startswith("pc=")]
+        p = subprocess.run([ladybug, "emu", "--machine", machine, "--trace", "--max-insns",
+                            str(max_insns), elf], stdout=subprocess.DEVNULL, stderr=f, timeout=900)
+    lines = open(out).read().splitlines()
+    pcs = [l for l in lines if l.startswith("pc=")]
+    if pcs:
+        return pcs
+    why = [l for l in lines if not l.startswith("pc=")][-2:]
+    return WhyNothing(f"exit {p.returncode}" + (": " + " / ".join(x.strip() for x in why) if why else ""))
+
+
+class WhyNothing(list):
+    """An empty trace that knows why it is empty."""
+
+    def __init__(self, why):
+        super().__init__()
+        self.why = why
 
 
 def first_diff(ref, got):
@@ -214,7 +231,8 @@ def main(argv=None):
                         fd = first_diff(ref[:n], other[:n])
                         tnote = (f"  trace: {n} insns == {who}" if fd is None and n > 0
                                  else f"  trace: DIFF vs {who} at #{fd[0]} pc={fd[1]} {fd[2]}" if fd
-                                 else f"  trace: {who} produced nothing")
+                                 else f"  trace: {who} produced nothing"
+                                      f" ({getattr(other, 'why', None) or getattr(ref, 'why', None) or 'no reason given'})")
                         if fd is not None or n == 0:
                             ok = False
             # Counted after the trace diff, so a trace regression fails the
