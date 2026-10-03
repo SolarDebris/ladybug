@@ -28,6 +28,9 @@ tracecheck.json):
   instr          instr_check.py: the Lua hooks, --coverage (through
                  drcov_check.py) and --profile on GRBL
   python         tools/pycheck.py: the Python bindings' pytest suite
+  python-harness python_harness_check.py: this harness's bench and GRBL
+                 analysis paths ported to the bindings, against the CLI's
+                 own answers for the same runs
                  (python/tests, docs/python.md) against that build
   memwatch       memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
@@ -77,8 +80,9 @@ CHECKS = [
     ("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"]),
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
-    ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}"]),
+    ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
     ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
+    ("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
     ("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua"]),
 ]
@@ -87,13 +91,19 @@ CHECKS = [
 # the line), v8m TrustZone, v81m, a32, a board test, MicroPython with C and
 # with Lua plugins, CNC, and both fuzz replays -- which is what the readers
 # can actually regress on; the full set re-reads 71 runs of the same shapes.
+# upy-lua and cnc are left out: they are 2-3M-instruction runs that cost most
+# of the time and add no record shape the others lack (upy-c covers plugins,
+# t_lob covers alias records, the fuzz replays cover injection).
 QUICK_ONLY = ("arch/v6m/t_ldst,arch/dspvfp/t_vfp,arch/v8m/m33/t_sau_tt,arch/v81m/t_lob,"
-              "arch/a32/v5te/t_modes,tests/mps2-an385/t_except,upy-c,upy-lua,cnc,fuzz/")
+              "arch/a32/v5te/t_modes,tests/mps2-an385/t_except,upy-c,fuzz/")
 QUICK = {"reader": ["--only", QUICK_ONLY],
          "snapfile": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.
-         "instr": ["--only", "count,dump,early,observe,drcov"]}
+         "instr": ["--only", "count,dump,early,observe,drcov"],
+         # cnc-long and the GRBL analysis dominate; api covers the surface a
+         # harness leans on and runs in a couple of seconds.
+         "python-harness": ["--only", "api"]}
 
 # run.py's pass count at the time this gate was written: fewer means a
 # regression, more means the floor should be raised.

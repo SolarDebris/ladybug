@@ -26,8 +26,8 @@ come from the working tree, so every commit runs the same thing.
 
 Instruction counts: a workload either runs to a fixed --max-insns (count =
 that), or to its own end (WFI after DONE) and its count is taken once from
-`ladybug emu --trace` (loop: from two short builds, count(N) = a*N + b, which
-is exact because the loop is straight-line code). Every run's console output
+`ladybug emu --trace` from `--state-hash`'s retired count, one untraced
+run of the same image that is then timed. Every run's console output
 is checked for the workload's marker, so a wrong-result run is reported, not
 timed. MIPS = instructions / median wall time. QEMU (plain TCG, no tracing)
 is timed from launch to its console showing the same marker, so it includes
@@ -173,11 +173,20 @@ def run_ladybug(exe, w, image, max_insns, trace=False):
 
 
 def count_insns(exe, w, image) -> int:
-    """Instructions a self-terminating workload retires (its trace length)."""
-    p = subprocess.Popen([exe, "emu", "--machine", w["machine"], "--trace", "--max-insns", "20000000"] + FLAGS + [image],
+    """Instructions a self-terminating workload retires, from --state-hash's
+    `retired=`, which costs one untraced run rather than reading a trace."""
+    p = subprocess.run([exe, "emu", "--machine", w["machine"], "--state-hash",
+                        "--max-insns", "200000000"] + FLAGS + [image],
+                       capture_output=True, text=True, errors="replace")
+    m = re.search(r"^state: \S+ retired=(\d+)", p.stderr, re.M)
+    if m:
+        return int(m.group(1))
+    # An older build without --state-hash: count the trace's lines instead.
+    q = subprocess.Popen([exe, "emu", "--machine", w["machine"], "--trace",
+                          "--max-insns", "20000000"] + FLAGS + [image],
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    n = sum(1 for line in p.stderr if line.startswith(b"pc="))
-    p.wait()
+    n = sum(1 for line in q.stderr if line.startswith(b"pc="))
+    q.wait()
     return n
 
 
@@ -257,10 +266,11 @@ def main(argv=None) -> int:
                     print(f"{w['name']:<10} {label}: stopped before max-insns: {err.strip().splitlines()[-1]}")
                 insns = w["max_insns"]
             elif isinstance(w["image"], tuple):
-                prog, iters = w["image"]
-                c1 = count_insns(exe, w, build_loop(10, prog))
-                c2 = count_insns(exe, w, build_loop(20, prog))
-                insns = c1 + (c2 - c1) * (iters - 10) // 10
+                # Measured on the image that is actually timed. (This was an
+                # extrapolation from two short builds, count(N) = a*N + b;
+                # that came out 4 instructions low for loop at N=100000, so
+                # the loop is not quite linear in its iteration count.)
+                insns = count_insns(exe, w, image)
             else:
                 insns = count_insns(exe, w, image)
             per[label] = dict(times=[], insns=insns, bad=0)

@@ -63,6 +63,7 @@ class Reader:
         self.stop = None
         self.mem_errors = []
         self.aliased = self.host_writes = 0
+        self.bitband_dev = set()      # device bytes reached through a bit-band window
         self.events = {}
 
     def u(self, fmt):
@@ -109,13 +110,17 @@ class Reader:
             self.aliased += 1
         if host_len is not None:
             self.host_writes += 1
-        if dev or unmapped:   # --mmio-stats counts unmapped ("unmapped": "log") accesses too
-            # An aliased device access is left out of the tally: --mmio-stats
-            # and the trace name different bytes for a bit-band write (see the
-            # report), so comparing them here would assert one of the two.
-            if issued is None:
-                e = self.mmio.setdefault(addr, [0, 0, pc])
-                e[1 if write else 0] += 1
+        if (dev or unmapped) and host_len is None:
+            # --mmio-stats counts unmapped ("unmapped": "log") accesses too,
+            # and keys every access by the address the guest named, which for
+            # an aliased access is `issued` (an AN547 device reached through
+            # its 0x5.. alias is counted at the 0x5.. address). A host write
+            # is ladybug's, not the guest's, so it is not in the table.
+            key = issued if issued is not None else addr
+            e = self.mmio.setdefault(key, [0, 0, pc])
+            e[1 if write else 0] += 1
+            if issued is not None and 0x4200_0000 <= issued < 0x4400_0000:
+                self.bitband_dev.add(key)
         ram = region != 0xffff and region < len(self.regions) and self.regions[region][0] in (0, 1)
         if dev or unmapped or not ram:
             return
@@ -220,7 +225,7 @@ def run_cmd(lb, w, flags):
     return cmd + [w["image"]]
 
 
-def check(lb, w, tmp, unknown_names):
+def check(lb, w, tmp, unknown_names, notes):
     lbt = os.path.join(tmp, "t.lbt")
     p = subprocess.run(run_cmd(lb, w, ["--trace-out", lbt, "--mmio-stats"]), capture_output=True)
     log = p.stderr.decode("latin-1").splitlines()
@@ -270,8 +275,17 @@ def check(lb, w, tmp, unknown_names):
     ms = {a: v for a, v in r.mmio.items()}
     if ms != stats:
         keys = sorted(set(ms) | set(stats))
-        d = [f"{a:#x}: trace {ms.get(a)} stats {stats.get(a)}" for a in keys if ms.get(a) != stats.get(a)]
-        bad.append("mmio: " + "; ".join(d[:4]))
+        d = [a for a in keys if ms.get(a) != stats.get(a)]
+        # Known and reported: --mmio-stats leaves out a write to a device made
+        # through a Cortex-M bit-band window, which the trace does record.
+        known = [a for a in d if a in r.bitband_dev and stats.get(a) is None]
+        rest = [a for a in d if a not in known]
+        if known:
+            notes.append(f"{len(known)} bit-band device write address(es) the trace has and "
+                         f"--mmio-stats omits, e.g. {known[0]:#x}")
+        if rest:
+            bad.append("mmio: " + "; ".join(f"{a:#x}: trace {ms.get(a)} stats {stats.get(a)}"
+                                            for a in rest[:4]))
     if r.stop is None:
         bad.append("no stop record")
     else:
@@ -295,13 +309,13 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
     ok = diff = 0
-    unknown = set()
+    unknown, notes = set(), []
     with tempfile.TemporaryDirectory(prefix="lb-trr-") as tmp:
         for w in tracecheck.runs():
             if not wanted(a.only, w["name"]) or not os.path.exists(w["image"]):
                 continue
             global ALIASED, HOST
-            bad, n, al, ho = check(lb, w, tmp, unknown)
+            bad, n, al, ho = check(lb, w, tmp, unknown, notes)
             ALIASED += al
             HOST += ho
             if bad:
@@ -312,7 +326,9 @@ def main(argv=None) -> int:
     if unknown:
         print(f"text-trace names the schema does not answer: {', '.join(sorted(unknown))}")
     if ALIASED or HOST:
-        print(f"v3 records seen: {ALIASED} aliased (left out of the MMIO tally), {HOST} host writes")
+        print(f"v3 records seen: {ALIASED} aliased, {HOST} host writes")
+    for l in dict.fromkeys(notes):
+        print("note: " + l)
     print(f"{ok} read exactly, {diff} differ (of {ok + diff})")
     return 1 if diff else 0
 
