@@ -45,9 +45,14 @@ HAS_TRACES = "--no-trace-opt" in subprocess.run([lb, "emu", "--help"], capture_o
              subprocess.run([lb, "emu", "--help"], capture_output=True, text=True).stderr
 REF = "--no-opt --no-trace-opt" if HAS_TRACES else "--no-opt"
 CONFIGS = ["", "--no-trace-opt", "--opt-after 1"] if HAS_TRACES else ["", "--opt-after 1"]
-# Short budgets land mid-loop at assorted phases of the interrupt; the last
-# is past the end of every seed (gen3 loops at most 90k times).
-BUDGETS = [1000, 9973, 100003, 10_000_000]
+# Budgets that land mid-loop at assorted phases of the interrupt, and one past
+# the end of every seed (gen3 loops at most 90k times). The engine builds no
+# trace until 200,000 block runs (Engine.trace_warmup, bc8bf9e), roughly
+# 0.5-1M instructions here, so the short budgets test the optimiser and
+# block chaining before traces exist, and 700,001 / 1,500,007 are the ones
+# that stop a seed *mid-loop with traces running*. Without them, only the
+# past-the-end budget would see a trace at all.
+BUDGETS = [1000, 9973, 100003, 700_001, 1_500_007, 10_000_000]
 tmp = tempfile.mkdtemp(prefix="irqfz-")
 
 
