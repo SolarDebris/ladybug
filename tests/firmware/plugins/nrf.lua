@@ -5,6 +5,10 @@
 -- Models: clock, uart (nRF51 UART + nRF52 UARTE by ENABLE), rng, rtc, timer,
 -- twi, instant, nvmc (ABI-style flash controller via rom_write). irq line 0.
 local NREGS = 0x400   -- words
+-- TIMER BITMODE -> counter mask. One table for the module: a table
+-- constructor in a function that runs on every access is an allocation
+-- (and later a collection) on every access.
+local MASKS = {[0]=0xffff,0xff,0xffffff,0xffffffff}
 
 local function newdev(kind, args)
   local self = { kind = kind, regs = {}, inten = 0, rng = 0x2545f491,
@@ -30,10 +34,14 @@ local function setR(self, off, v, dev)
   if dev and shadowed(self, off) then dev:shadow(off, v & 0xffffffff) end
 end
 
+-- The interrupt line: any EVENTS register set whose INTEN bit is set. Runs
+-- after every write and tick, so it looks only at enabled events and stops
+-- at the first one pending.
 local function irq(self, dev)
   local pend = false
+  local regs, inten = self.regs, self.inten
   for i = 0, 31 do
-    if R(self, 0x100 + 4*i) ~= 0 and (self.inten >> i & 1) ~= 0 then pend = true end
+    if (inten >> i & 1) ~= 0 and regs[64 + i] ~= 0 then pend = true; break end  -- 64 = 0x100 // 4
   end
   dev:irq(0, pend)
 end
@@ -57,35 +65,36 @@ local function rtc_counter(self, dev)
 end
 
 local function reschedule(self, dev)
+  -- The soonest of the candidate deadlines (0: none). Inlined rather than
+  -- a local closure, which would be allocated on every call.
   local best = 0
-  local function take(d) if d ~= 0 and (best == 0 or d < best) then best = d end end
   if self.kind == "timer" and self.running then
     -- handled in tick via keyed schedule below; approximate next compare
     local per = self.ipt << (R(self, 0x510) & 0xf)
-    local mask = ({[0]=0xffff,0xff,0xffffff,0xffffffff})[R(self,0x508)&3]
+    local mask = MASKS[R(self,0x508)&3]
     local span = mask + 1
     local t = (clk(dev) - self.base_ic) // per
     local c = t % span
     for i = 0, 3 do
       local cc = R(self, 0x540 + 4*i) & mask
       local d = (cc + span - c) % span; if d == 0 then d = span end
-      take(self.base_ic + (t + d) * per)
+      local x = self.base_ic + (t + d) * per; if x ~= 0 and (best == 0 or x < best) then best = x end
     end
   elseif self.kind == "rtc" and self.running then
     local per = self.ipt * ((R(self,0x508)&0xfff)+1)
     local t = (clk(dev) - self.base_ic) // per
     local evten = R(self,0x340) | self.inten
-    if (evten & 1) ~= 0 then take(self.base_ic + (t+1)*per) end
+    if (evten & 1) ~= 0 then local x = self.base_ic + (t+1)*per; if x ~= 0 and (best == 0 or x < best) then best = x end end
     local cc0 = t & 0xffffff
     for i = 0, 3 do
       if (evten >> (16+i) & 1) ~= 0 then
         local cc = R(self,0x540+4*i) & 0xffffff
         local d = (cc + 0x1000000 - cc0) & 0xffffff; if d == 0 then d = 0x1000000 end
-        take(self.base_ic + (t+d)*per)
+        local x = self.base_ic + (t+d)*per; if x ~= 0 and (best == 0 or x < best) then best = x end
       end
     end
   elseif self.kind == "uart" and self.rx == "fuzz" and self.rx_started and self.rx_taken then
-    take(self.rx_next)
+    local x = self.rx_next; if x ~= 0 and (best == 0 or x < best) then best = x end
   end
   local now = clk(dev)
   if best ~= 0 and best <= now then best = now + 1 end
@@ -108,7 +117,7 @@ local function rtc_update(self, dev)
   irq(self, dev)
 end
 
-local function timer_mask(self) return ({[0]=0xffff,0xff,0xffffff,0xffffffff})[R(self,0x508)&3] end
+local function timer_mask(self) return MASKS[R(self,0x508)&3] end
 local function timer_counter(self, dev)
   if not self.running then return self.last end
   local per = self.ipt << (R(self,0x510)&0xf)
@@ -203,8 +212,14 @@ local function task(self, dev, off)
 end
 
 local function timer_sync(self, dev)
-  dev:counter(0, { running = self.running, base = self.base_ic,
-                   period = self.ipt << (R(self,0x510)&0xf), mask = timer_mask(self), value = self.last })
+  local period = self.ipt << (R(self,0x510)&0xf)
+  if self.positional then
+    -- Runs on every access, and the table form builds a table each time.
+    dev:counter(0, self.running, self.base_ic, period, timer_mask(self), self.last)
+  else
+    dev:counter(0, { running = self.running, base = self.base_ic,
+                     period = period, mask = timer_mask(self), value = self.last })
+  end
 end
 local function timer_pull_cc(self, dev)
   for i = 0, 3 do
@@ -302,6 +317,10 @@ end
 local function model(kind)
   local t = { create = function(dev, args)
     local self = newdev(kind, args)
+    -- dev:counter's positional form is newer than this model: use it where
+    -- the host has it, so the same file still runs on older builds (which
+    -- is how bench.py compares commits).
+    self.positional = pcall(dev.counter, dev, 0, false, 0, 1, 0xffff, 0)
     if kind == "timer" then
       for i = 0, 3 do dev:capture(0x040 + 4*i, 0x540 + 4*i, 0) end
       timer_sync(self, dev)

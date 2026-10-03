@@ -182,7 +182,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:shadow(offset, value)` | have the host answer guest reads of `offset` with `value` itself, without calling `read`, until you change it (`dev:shadow(offset, nil)` removes it). For registers with no read side effects that are polled hot; see [Performance](#performance) and [Fast-path rules](#fast-path-rules): shadows are snapshotted, and survive reset. |
 | `dev:shadowed(offset)` | the value the host currently answers for a shadowed (or static) register, or nil -- how the model sees what a write shadow or a capture put there. |
 | `dev:write_shadow(offset, op, target)` | have the host apply guest writes to the word at `offset` to the shadowed register `target` (default: the same word) itself, without calling `write`: `op` `"store"` (the default; a narrow write merges its bytes), `"set"` (OR the bits in), `"clear"` or `"w1c"` (clear them). `dev:write_shadow(offset, nil)` removes it. |
-| `dev:counter(k, spec)` | define host counter `k` (0-3): `spec` is `{ running =, base =, period =, mask =, value = }`; while running its value is `((icount - base) // period) & mask`, stopped it is `value`. Update it wherever the hardware's counter starts, stops, clears or changes rate; nil removes it. |
+| `dev:counter(k, spec)` | define host counter `k` (0-3): `spec` is `{ running =, base =, period =, mask =, value = }`; while running its value is `((icount - base) // period) & mask`, stopped it is `value`. Update it wherever the hardware's counter starts, stops, clears or changes rate; nil removes it. `dev:counter(k, running, base, period, mask, value)` is the same without the table, for a model that re-states its counter on every access. |
 | `dev:counter_value(k)` | host counter `k` now. |
 | `dev:counter_read(offset, k)` | have the host answer reads of `offset` with counter `k` (nil for `k` removes it). |
 | `dev:capture(task, cc, k)` | a guest write to `task` with bit 0 set copies counter `k` into the shadowed register `cc`, on the host; no write to `task` calls `write`. For a capture task with no other effect (no interrupt, no reschedule). |
@@ -375,6 +375,30 @@ instructions, ReleaseFast): the tester's nRF models run in 19.3 s against
 register file (400k writes) on these fast paths, 16.0 s with identical
 output. What remains is TIMER0's compare and event handling, whose Lua
 runs on every access.
+
+What a Lua access costs, measured (M12.P S3) on the same workload: the
+host's own part -- pushing the callback and its arguments, the protected
+call, the budget -- is about 0.1-0.2 us, which is what a model like the
+CMSDK UART (a few dozen Lua instructions per access) pays. The nRF TIMER
+model's accesses cost 5-10 us each, because each runs about a thousand
+Lua instructions: re-reading its capture registers, stepping the counter,
+scanning every EVENTS register for the interrupt line, recomputing the
+next deadline, and re-stating its host counter. That is the model's work,
+not the call's, and it is where a model's speed is won:
+
+- No table constructors, closures or string building in code that runs on
+  every access: each is an allocation and, later, a collection. (A
+  `({...})[i]` lookup table belongs at the top of the file.)
+- Stop a scan as soon as the answer is known, and look only at what can
+  matter (the enabled interrupts, not all 32 events).
+- `dev:counter`'s positional form instead of a fresh table.
+- Every `dev:` call is a C call; one per access is cheap, a dozen is not.
+
+Those changes to the nRF model, with identical output, took 20M
+instructions of MicroPython from 1.59 s to 1.04 s, against 0.54 s with the
+C plugins. A `dev:` method call is also cheaper than it was: each `dev`'s
+`__index` is a plain table now rather than a C function, so a method
+call is one C call instead of two.
 
 ### Fast-path rules
 

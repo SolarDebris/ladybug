@@ -1201,6 +1201,94 @@ against 7f64897 reported after each.
   is green and measured. Flag: `--no-jit`. The bar: tracecheck, optcheck,
   xfz and revcheck identical with the JIT on.
 
+  *S4 design (proposed after S3, for the coordinator's approval before
+  any of it is built).*
+
+  - **What it compiles.** Only the compact form (`ir.fast.Code`) of an
+    optimised block -- the form the engine already chooses exactly when
+    nothing needs the exact one. Everything that forces the exact form
+    today (tracing, taint, breakpoints, watchpoints, the debugger, an
+    instruction hook in the block, a budget that ends inside it) still
+    gets the interpreted lifted block, so the JIT never has to be exact
+    at every instruction: it has to be exactly what the compact form is,
+    op for op, at its stop points. The compact form is already the right
+    input: every operand is a direct pointer (a frame slot or a CPU-state
+    field), constants are folded into the frame, and nothing is looked up
+    at run time.
+  - **Host and technique.** x86-64 first (System V), a direct emitter of
+    machine code in Zig -- not copy-and-patch, which needs stencil
+    extraction from LLVM objects in the build and relocation patching, a
+    large up-front cost for an emitter whose first versions cover a dozen
+    op shapes. Two base registers, the CPU state and the block's frame,
+    so every operand is `[base + disp32]`; no register allocation in the
+    first versions (memory to memory through two scratch registers),
+    which already removes what the threaded form pays per op -- an
+    indirect tail call, an operand-pointer load per operand. AArch64 is a
+    second emitter behind the same interface, later.
+  - **Incremental, and always green.** An op the emitter knows becomes
+    inline code; any other op becomes a call to a *single-step* variant of
+    its existing compact handler (the same handler body, generated at
+    compile time with "return to the caller" instead of "tail-call the
+    next op"), followed by a check of `Run.exit`. So the first commit can
+    JIT nothing but `insn_start` and moves and still be correct, and each
+    later commit moves a family of ops inline and is measured. Guest
+    loads and stores inline the soft-TLB hit path (tag compare,
+    permission bit, page-crossing and alignment checks) and call the
+    handler for the miss, so faults are raised by exactly the code that
+    raises them now.
+  - **Stops are the compact form's stops.** A JIT block returns the same
+    `interp.Exit` the compact form does, with the same `Loc` (the
+    instruction's `insn_start` and the op index), so the engine's
+    epilogue machinery (`stopped`, `settle`, the deferred writes), the
+    clock and `resume_at` see nothing new. `insn_start` stays an op: it
+    updates `Run.cur`, decrements the budget and checks the interrupt
+    request, as the compact form's does.
+  - **W^X.** Code is emitted into chunks of a code cache that are mapped
+    read-write while being filled and flipped to read-execute before any
+    of them runs (one `mprotect` per chunk per batch of translations, not
+    per block: translation is rare once a program is warm). Never
+    writable and executable at once.
+  - **Size and eviction.** A bounded cache, `--jit-cache` (default 32 MiB
+    of address space, committed as used), never on disk. When it fills,
+    the whole cache is dropped -- every block falls back to its compact
+    form and is JITted again if it stays hot -- which is QEMU's policy
+    and needs no per-block bookkeeping. A block is JITted only after it
+    has run a number of times *in its optimised form* (`--jit-after N`,
+    default 64), so the cache holds what is hot.
+  - **Invalidation.** JIT code belongs to its `Tb`, like `Tb.fast`, and
+    goes wherever the compact form goes: a flush, a code write, a
+    translation-register write (`takeTbFlush`), a chain break. A JIT
+    block returns to the engine loop at every exit in the first versions,
+    so there are no direct jumps between JIT blocks to patch; chaining
+    inside the JIT is a later, separately measured step.
+  - **Self-modifying code** (the tester's point: `smc` runs at 3.2 MIPS
+    because every iteration's code write retranslates, and a JIT would
+    make each retranslation dearer). Two parts. (1) Today any write to
+    *any* code page drops the *whole* block cache; that is the cliff, and
+    it is a cliff with or without a JIT. Make invalidation page-granular:
+    drop the blocks that overlap the written page (and the chains and
+    traces into them), keep the rest. (2) Count invalidations per guest
+    page; a page invalidated more than a few times (`--jit-smc-limit`,
+    default 4) is marked hot-written, and its blocks are never JITted or
+    trace-joined again (they keep the interpreted and compact forms,
+    which are cheap to rebuild). So SMC-heavy firmware pays what it pays
+    today, on its own pages only, and the rest of the program is JITted
+    as normal.
+  - **Exactness checks.** Everything in the gate runs with the JIT on (the
+    default) and must stay identical; `--no-jit` is the control. Plus a
+    `jitcheck`: every block of the corpus run once through the compact
+    form and once JITted from the same state and memory, comparing state,
+    frame, exit and memory effects -- the JIT counterpart of optcheck --
+    and xfz's random straight-line blocks through both.
+  - **Order of commits.** (0) page-granular invalidation and the
+    hot-written mark, which pay off without a JIT; (1) the code cache,
+    W^X, the single-step handlers and a JIT that only calls them -- correct,
+    and a measure of the call overhead; (2) inline `insn_start`, moves,
+    the integer ALU ops and compares/branches; (3) inline guest loads and
+    stores through the soft TLB; (4) register caching of the most used
+    globals within a block; (5) direct chaining between JIT blocks. Each
+    with bench.py against the M12.P baseline.
+
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
 The user's request, after IR 3 part 1: snapshots and instrumentation as

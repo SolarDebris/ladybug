@@ -1166,7 +1166,7 @@ pub const LuaDev = struct {
             // The `dev` handle: a userdata pointing back here.
             const ud: *?*LuaDev = @ptrCast(@alignCast(c.lua_newuserdatauv(L, @sizeOf(?*LuaDev), 0)));
             ud.* = self;
-            pushDevMetatable(L);
+            pushDevMetatable(L, self);
             _ = c.lua_setmetatable(L, -2);
             self.dev_ref = c.luaL_ref(L, REGISTRY);
 
@@ -1783,10 +1783,26 @@ const Deserializer = struct {
 
 // -- the `dev` handle ------------------------------------------------------------
 
+/// Marks a `dev` metatable: its address is the key, `true` the value.
+/// Scripts cannot reach it -- `getmetatable(dev)` answers a string -- so
+/// a userdata whose metatable has it is one ladybug made.
+var dev_tag: u8 = 0;
+
+/// The device behind a `dev` method's first argument. Every `dev:x()` call
+/// goes through here, so it is two Lua API calls and a load, rather than
+/// `luaL_checkudata`'s registry lookup by name.
 fn devOf(L: *State) *LuaDev {
-    const ud: *?*LuaDev = @ptrCast(@alignCast(c.luaL_checkudata(L, 1, "ladybug.dev")));
-    if (ud.*) |d| return d;
-    _ = c.luaL_error(L, "this dev belongs to a peripheral instance that no longer exists");
+    if (c.lua_type(L, 1) == c.LUA_TUSERDATA and c.lua_getmetatable(L, 1) != 0) {
+        const is_dev = c.lua_rawgetp(L, -1, &dev_tag) == c.LUA_TBOOLEAN;
+        pop(L, 2);
+        if (is_dev) {
+            const ud: *?*LuaDev = @ptrCast(@alignCast(c.lua_touserdata(L, 1)));
+            if (ud.*) |d| return d;
+            _ = c.luaL_error(L, "this dev belongs to a peripheral instance that no longer exists");
+            unreachable;
+        }
+    }
+    _ = c.luaL_typeerror(L, 1, "ladybug.dev");
     unreachable;
 }
 
@@ -1811,40 +1827,34 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "write_shadow", devWriteShadow },
 };
 
-/// The metatable every `dev` shares: `__index` answers base/size/name and the
-/// methods.
-fn pushDevMetatable(L: *State) void {
-    if (c.luaL_newmetatable(L, "ladybug.dev") == 0) return; // already built
-    c.lua_createtable(L, 0, methods.len);
+/// One `dev`'s metatable. Its `__index` is a plain table -- the methods,
+/// and the instance's fixed `base`, `size` and `name` -- so `dev:icount()`
+/// is a table lookup and one C call. (It used to be a C function that
+/// answered base/size/name and looked the method up, which made every
+/// method call two C calls and two userdata checks: a measurable part of a
+/// Lua model's cost per access.) Per instance, because base/size/name are.
+fn pushDevMetatable(L: *State, d: *LuaDev) void {
+    c.lua_createtable(L, 0, 4);
+    c.lua_createtable(L, 0, methods.len + 3);
     for (methods) |m| {
         pushFn(L, m[1]);
         c.lua_setfield(L, -2, m[0]);
     }
-    c.lua_pushcclosure(L, devIndex, 1);
+    const h = d.inst.host;
+    c.lua_pushinteger(L, @bitCast(h.base));
+    c.lua_setfield(L, -2, "base");
+    c.lua_pushinteger(L, @bitCast(h.size));
+    c.lua_setfield(L, -2, "size");
+    _ = c.lua_pushlstring(L, h.instance_name.ptr, h.instance_name.len);
+    c.lua_setfield(L, -2, "name");
     c.lua_setfield(L, -2, "__index");
     _ = c.lua_pushstring(L, "ladybug.dev");
     c.lua_setfield(L, -2, "__name");
     // getmetatable(dev) must not hand the script the real metatable.
     _ = c.lua_pushstring(L, "ladybug.dev");
     c.lua_setfield(L, -2, "__metatable");
-}
-
-fn devIndex(L0: ?*State) callconv(.c) c_int {
-    const L = L0.?;
-    const d = devOf(L);
-    const key = toSlice(L, 2) orelse "";
-    const h = d.inst.host;
-    if (std.mem.eql(u8, key, "base")) {
-        c.lua_pushinteger(L, @bitCast(h.base));
-    } else if (std.mem.eql(u8, key, "size")) {
-        c.lua_pushinteger(L, @bitCast(h.size));
-    } else if (std.mem.eql(u8, key, "name")) {
-        _ = c.lua_pushlstring(L, h.instance_name.ptr, h.instance_name.len);
-    } else {
-        c.lua_pushvalue(L, 2);
-        _ = c.lua_rawget(L, upvalue(1));
-    }
-    return 1;
+    c.lua_pushboolean(L, 1);
+    c.lua_rawsetp(L, -2, &dev_tag);
 }
 
 fn devIrq(L0: ?*State) callconv(.c) c_int {
@@ -1994,7 +2004,8 @@ fn optField(L: *State, name: [*:0]const u8, default: i64) i64 {
 }
 
 /// dev:counter(k, { running = bool, base = icount, period = ticks,
-/// mask = m, value = v }): define (or, with nil, remove) host counter k,
+/// mask = m, value = v }), or positionally dev:counter(k, running, base,
+/// period, mask, value): define (or, with nil, remove) host counter k,
 /// 0-3. While running it is ((icount - base) // period) & mask; stopped,
 /// `value`. The model updates it whenever the hardware's counter starts,
 /// stops, clears or changes rate.
@@ -2004,6 +2015,23 @@ fn devCounter(L0: ?*State) callconv(.c) c_int {
     const k = counterIndex(L, 2);
     if (c.lua_type(L, 3) <= 0) {
         d.counters[k] = .{};
+        return 0;
+    }
+    // The positional form, dev:counter(k, running, base, period, mask,
+    // value): the same counter, with no table to build -- a model that
+    // re-states its counter on every access pays for a table each time
+    // otherwise.
+    if (c.lua_type(L, 3) == c.LUA_TBOOLEAN) {
+        const period = c.luaL_checkinteger(L, 5);
+        if (period < 1) return c.luaL_error(L, "counter period must be at least 1");
+        d.counters[k] = .{
+            .active = 1,
+            .running = @intFromBool(c.lua_toboolean(L, 3) != 0),
+            .base = c.luaL_checkinteger(L, 4),
+            .period = @intCast(period),
+            .mask = @bitCast(c.luaL_optinteger(L, 6, 0xffff_ffff)),
+            .value = @bitCast(c.luaL_optinteger(L, 7, 0)),
+        };
         return 0;
     }
     c.luaL_checktype(L, 3, c.LUA_TTABLE);
