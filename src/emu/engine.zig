@@ -551,6 +551,9 @@ pub fn Engine(comptime Arch: type) type {
         /// times in a row: see `retireFault`.
         last_fault_pc: u64 = std.math.maxInt(u64),
         faults_here: u32 = 0,
+        /// `retired` just after that fault, to tell a fault loop (nothing
+        /// in between) from a pager (a handler ran in between).
+        last_fault_retired: u64 = 0,
 
         stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0 } = .{},
 
@@ -1214,13 +1217,21 @@ pub fn Engine(comptime Arch: type) type {
             if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
             if (self.trace_sync) |t| t.flush() catch {};
             if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
-            if (pc == self.last_fault_pc) {
+            // "In a row" means nothing retired in between: the previous
+            // fault was at this pc, and the instruction count has not
+            // moved since except by that fault. A demand pager whose
+            // handler maps the page and returns to retry the load faults
+            // at one pc hundreds of times, but runs its handler between
+            // each -- that is progress, and it must not be stopped.
+            const consecutive = pc == self.last_fault_pc and self.env.retired == self.last_fault_retired + 1;
+            if (consecutive) {
                 self.faults_here +|= 1;
                 if (self.faults_here >= fault_lockup) return .{ .lockup = pc };
             } else {
                 self.last_fault_pc = pc;
                 self.faults_here = 1;
             }
+            self.last_fault_retired = self.env.retired;
             if (charge) {
                 if (self.env.budget) |*left| {
                     if (left.* <= 1) {

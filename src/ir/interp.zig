@@ -196,8 +196,14 @@ pub const Tlb = struct {
         self.entries = @splat(.{});
     }
 
+    /// The page's slot. The low bits of the page number alone would put
+    /// pages a megabyte apart -- one per ARMv7-A section, and the classic
+    /// layout of a few tables in a few sections -- all in the same slot,
+    /// where they evict each other on every access; folding in the bits
+    /// above spreads them.
     pub fn slot(self: *Tlb, addr: u64) *Entry {
-        return &self.entries[@as(usize, @truncate(addr >> page_shift)) & (size - 1)];
+        const page = addr >> page_shift;
+        return &self.entries[@as(usize, @truncate(page ^ (page >> bits))) & (size - 1)];
     }
 
     /// After a miss: try to install the page, so the next access hits. A

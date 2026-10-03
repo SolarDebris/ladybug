@@ -83,6 +83,22 @@ pub const Device = struct {
 pub const Mmu = struct {
     ctx: *anyopaque,
     translate: *const fn (ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64,
+    /// For the fast memory path (M12.P S2): the physical address of the
+    /// 4 KiB page at `page_va` if *every* byte of it translates the same
+    /// way and allows `kind` at the core's current privilege and security
+    /// state, else null. No side effects -- no fault recorded, nothing
+    /// the guest can see -- because it is asked speculatively, after a
+    /// slow access succeeded, to decide whether the next one may skip the
+    /// translation. Null (the default): the page is never on the fast
+    /// path while this MMU is installed.
+    ///
+    /// The contract that makes caching the answer safe: whenever anything
+    /// that `probe` depends on changes -- the tables, the registers that
+    /// select them, privilege, security state -- the MMU's owner flushes
+    /// `AddressSpace.tlb`. A permission the page does not have is simply
+    /// not cached, so that access still goes the slow way and its fault is
+    /// as exact as ever.
+    probe: ?*const fn (ctx: *anyopaque, page_va: u64, kind: AccessKind) ?u64 = null,
     /// The translation never changes the address; it only checks the access
     /// (the ARMv8-M Security Extension's attribution). What a trace or a
     /// fault report looks up by address is then the address itself.
@@ -369,10 +385,28 @@ pub const AddressSpace = struct {
     /// store to code goes the slow way, which flushes the block cache.
     fn tlbFill(ctx: *anyopaque, addr: u64) ?interp.Tlb.Entry {
         const self: *AddressSpace = @ptrCast(@alignCast(ctx));
-        if (self.mmu != null) return null;
-        const page_base = addr & ~(interp.Tlb.page_size - 1);
-        // A hook watching any of this page must see every access to it.
-        for (self.hooks.items) |h| if (h.overlaps(page_base, page_base + interp.Tlb.page_size)) return null;
+        const va_page = addr & ~(interp.Tlb.page_size - 1);
+        // Under an MMU the entry maps the virtual page to the physical
+        // one, with the permissions the translation gives it right now.
+        var page_base = va_page;
+        var can_read = true;
+        var can_write = true;
+        if (self.mmu) |m| {
+            const probe = m.probe orelse return null;
+            const pr = probe(m.ctx, va_page, .read);
+            const pw = probe(m.ctx, va_page, .write);
+            if (pr == null and pw == null) return null;
+            if (pr != null and pw != null and pr.? != pw.?) return null;
+            page_base = pr orelse pw.?;
+            can_read = pr != null;
+            can_write = pw != null;
+        }
+        // A hook watching any of this page must see every access to it,
+        // by the address the guest named or where it lands.
+        for (self.hooks.items) |h| {
+            if (h.overlaps(va_page, va_page + interp.Tlb.page_size)) return null;
+            if (h.overlaps(page_base, page_base + interp.Tlb.page_size)) return null;
+        }
         const lo = self.resolve(page_base) orelse return null;
         const hi = self.resolve(page_base + interp.Tlb.page_size - 1) orelse return null;
         const r = lo[0];
@@ -390,8 +424,8 @@ pub const AddressSpace = struct {
         return .{
             .tag = addr >> interp.Tlb.page_shift,
             .host = b[@intCast(off)..].ptr,
-            .read = true,
-            .write = r.kind == .ram and !r.code.isSet(page),
+            .read = can_read,
+            .write = can_write and r.kind == .ram and !r.code.isSet(page),
         };
     }
 

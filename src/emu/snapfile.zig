@@ -69,6 +69,15 @@ pub const Engine = struct {
     input_pos: u64 = 0,
     input_exhausted: bool = false,
     console_pos: u64 = 0,
+    /// The lockup detector's state (`Engine.retireFault`): the pc of the
+    /// last delivered fault, how many times in a row it has faulted, and
+    /// the count just after. Without it a run resumed from a snapshot
+    /// inside a fault loop would take longer to call it a lockup than the
+    /// same run in one piece. Appended to ENGN, so a reader that respects
+    /// the section length reads an older file as zeros.
+    fault_pc: u64 = std.math.maxInt(u64),
+    faults_here: u32 = 0,
+    fault_retired: u64 = 0,
 };
 
 /// A machine's state, in memory: what `Session.capture` makes and
@@ -222,6 +231,9 @@ pub const Snapshot = struct {
         try s.writeInt(u64, e.console_pos, .little);
         try s.writeInt(u32, @intCast(self.models.len), .little);
         for (self.models) |m| try s.writeInt(u64, m, .little);
+        try s.writeInt(u64, e.fault_pc, .little);
+        try s.writeInt(u32, e.faults_here, .little);
+        try s.writeInt(u64, e.fault_retired, .little);
         try section(w, "ENGN", &sec);
     }
 
@@ -376,6 +388,12 @@ pub const Snapshot = struct {
                 const ms = try a.alloc(u64, nm);
                 for (ms) |*m| m.* = try r.int(u64);
                 snap.models = ms;
+                // Appended later: absent from an older file.
+                if (r.b.len - r.at >= 8 + 4 + 8) {
+                    snap.engine.fault_pc = try r.int(u64);
+                    snap.engine.faults_here = try r.int(u32);
+                    snap.engine.fault_retired = try r.int(u64);
+                }
             }
         }
         if (seen != 63) return error.MissingSection;

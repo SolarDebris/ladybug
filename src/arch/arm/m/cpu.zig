@@ -360,7 +360,7 @@ pub const Cpu = struct {
             // The Non-secure alias of the SCS, for Secure code.
             try space.addMmio("scs_ns", SCS_NS_BASE, nvic_mod.SCS_SIZE, .{ .ctx = self, .read = scsNsRead, .write = scsNsWrite });
             // Non-secure data accesses are checked against the SAU/IDAU.
-            space.mmu = .{ .ctx = self, .translate = secTranslate, .identity = true };
+            space.mmu = .{ .ctx = self, .translate = secTranslate, .identity = true, .probe = secProbe };
         }
         self.trigger = cfg.irq_trigger;
         return self;
@@ -411,6 +411,8 @@ pub const Cpu = struct {
     }
 
     pub fn restoreCore(self: *Cpu, core: Core) void {
+        // The fast path's permissions were the old machine's.
+        self.space.tlb.flush();
         self.state = core.state;
         self.nvic = core.nvic;
         // The bytes may come from a snapshot file: make the NVIC
@@ -601,6 +603,8 @@ pub const Cpu = struct {
         const next = self.v8.other;
         self.v8.other = cur;
         s.secure = @intFromBool(to_secure);
+        // What the fast path cached was allowed in the state being left.
+        self.space.tlb.flush();
         s.control = (s.control & ~@as(u32, 3)) | (next.control & 3);
         s.primask = next.primask;
         s.basepri = next.basepri;
@@ -635,6 +639,24 @@ pub const Cpu = struct {
 
     /// The Mmu hook: a Non-secure data access to Secure memory is a
     /// SecureFault (AUVIOL). Fetches are the lifter's to check.
+    /// The fast path's question (`Mmu.probe`): may every byte of this
+    /// page be accessed from the current Security state? Secure state may
+    /// touch anything; Non-secure needs the whole page attributed
+    /// Non-secure. The SAU's granule is 32 bytes and the IDAU's and the
+    /// exempt ranges' are coarser, so checking each 32-byte granule is
+    /// exact. Asked once per page per flush, so 128 lookups is nothing.
+    fn secProbe(ctx: *anyopaque, page: u64, kind: interp.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        if (self.isSecure()) return page;
+        var a: u64 = page;
+        while (a < page + 4096) : (a += 32) {
+            const at = self.nvic.attribution(@truncate(a), self.cfg.idau, false, false);
+            if (!at.ns) return null;
+        }
+        return page;
+    }
+
     fn secTranslate(ctx: *anyopaque, va: u64, kind: interp.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         _ = unpriv;
         const self: *Cpu = @ptrCast(@alignCast(ctx));
@@ -2266,7 +2288,10 @@ pub const Cpu = struct {
         switch (self.nvic.writeView(@truncate(offset), size, @truncate(value), secure)) {
             .none => {},
             .reset_request => self.deferred_stop = .{ .reset_request = self.state.r[15] },
-            .sau_changed => self.tb_flush = true,
+            .sau_changed => {
+                self.tb_flush = true;
+                self.space.tlb.flush();
+            },
         }
     }
 

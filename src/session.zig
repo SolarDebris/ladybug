@@ -454,6 +454,13 @@ pub const Session = struct {
         }
     }
 
+    /// Block runs before any trace is built.
+    pub fn setTraceWarmup(self: *Session, n: u64) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.trace_warmup = n,
+        }
+    }
+
     /// Superblock traces built and how often one ran, for `--engine-stats`.
     pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64 } {
         return switch (self.core) {
@@ -848,6 +855,9 @@ pub const Session = struct {
                 .retired = c.engine.retired(),
                 .sleep_offset = c.engine.sleep_offset,
                 .clock = c.engine.clock,
+                .fault_pc = c.engine.last_fault_pc,
+                .faults_here = c.engine.faults_here,
+                .fault_retired = c.engine.last_fault_retired,
                 .resume_at = @intFromEnum(c.engine.resume_at),
                 .resets = self.resets,
                 .input_pos = sp.input.pos,
@@ -1055,6 +1065,9 @@ pub const Session = struct {
                 // `snapfile.Engine.clock`); anything else derives it, so an
                 // older snapshot without one still restores.
                 c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired +| e.sleep_offset;
+                c.engine.last_fault_pc = e.fault_pc;
+                c.engine.faults_here = e.faults_here;
+                c.engine.last_fault_retired = e.fault_retired;
                 if (sp.code_written) c.engine.flush();
             },
         }

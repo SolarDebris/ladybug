@@ -267,6 +267,7 @@ pub const Cpu = struct {
         self.bank = c.bank;
         self.sctlr = c.sctlr;
         self.cp15 = c.cp15;
+        self.space.tlb.flush();
         // The translation cache is a cache: whatever it held described the
         // machine before this one.
         self.mmu_tlb.flush();
@@ -470,6 +471,9 @@ pub const Cpu = struct {
             s.spsr = if (nb == 0) 0 else self.bank.spsr[nb];
         }
         s.ctl = (s.ctl & ~@as(u32, 0x1f)) | new;
+        // Privilege decides what the fast path may cache under the MMU:
+        // crossing into or out of User mode drops it.
+        if ((old == MODE_USR) != (new == MODE_USR) and self.space.mmu != null) self.space.tlb.flush();
     }
 
     /// Write the CPSR (an exception return, or MSR with `mask` per byte:
@@ -1154,8 +1158,32 @@ pub const Cpu = struct {
         const want = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
         const have = self.space.mmu != null;
         if (want == have) return;
-        self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate } else null;
+        self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
         self.space.tlb.flush();
+    }
+
+    /// The fast path's question (`Mmu.probe`): the physical page for a
+    /// virtual one at the current privilege, if `kind` is allowed. The
+    /// walk works at 4 KiB granularity at the finest, so a page has one
+    /// answer. The fault it may compute goes to a scratch record, not to
+    /// the one DFSR/DFAR are built from.
+    fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        var scratch: mmu_mod.Fault = .{ .fs = 0 };
+        const pa = mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), @truncate(page), kind, self.curMode() != MODE_USR, &scratch) catch return null;
+        return pa;
+    }
+
+    fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
+        return .{
+            .ttbr0 = self.cp15.ttbr0,
+            .ttbr1 = self.cp15.ttbr1,
+            .ttbcr = self.cp15.ttbcr,
+            .dacr = self.cp15.dacr,
+            .afe = self.sctlr & (1 << 29) != 0,
+            .asid = @truncate(self.cp15.contextidr),
+        };
     }
 
     /// The address space's translation hook: the ARMv7-A walk, with this

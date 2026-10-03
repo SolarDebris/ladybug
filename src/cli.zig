@@ -267,6 +267,10 @@ pub const EmuOptions = struct {
     no_trace_opt: bool = false,
     /// `--engine-stats`: blocks, translations and traces at the stop.
     engine_stats: bool = false,
+    /// `--trace-warmup N`: block runs before any superblock trace is built
+    /// (default 200,000). 0 builds them as soon as a chain is hot, which is
+    /// what a check wants that must see traces inside a short run.
+    trace_warmup: ?u64 = null,
     /// `--no-compact`: run optimised blocks in the interpreter, not the
     /// compact form.
     no_compact: bool = false,
@@ -397,6 +401,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_trace_opt = true;
         } else if (std.mem.eql(u8, a, "--engine-stats")) {
             opts.engine_stats = true;
+        } else if (std.mem.eql(u8, a, "--trace-warmup")) {
+            opts.trace_warmup = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--no-compact")) {
             opts.no_compact = true;
         } else if (std.mem.eql(u8, a, "--no-fast-mem")) {

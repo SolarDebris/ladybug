@@ -59,6 +59,7 @@ const usage =
     \\      --no-compact       run optimised blocks in the IR interpreter
     \\      --no-trace-opt     never join hot chains of blocks into one trace
     \\      --engine-stats     at the stop, print blocks, translations and traces
+    \\      --trace-warmup N   block runs before any trace is built (default 200000)
     \\      --no-fast-mem      every guest access through the address space (no direct page access)
     \\      --opt-after N      optimise a block on its Nth run (default 8; 1: all)
     \\      --defer            deferred writes at stop points and exits (ir.defer); off by default
@@ -558,6 +559,7 @@ fn cmdEmu(
     if (trace_file != null) try s.setTraceRecorder(&rec, err);
     s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_fast_mem, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
     s.setTraceOpt(!opts.no_trace_opt);
+    if (opts.trace_warmup) |n| s.setTraceWarmup(n);
 
     if (restored) |*snap| {
         // Build the machine as a boot does, then put the snapshot's state

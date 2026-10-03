@@ -145,6 +145,15 @@ region implies, or more pages in total than the regions could hold.
     console_pos    u64  bytes of --console-in consumed
     nmodels        u32  the MMIO models' passthrough values, as pairs
       u64 ...
+    fault_pc       u64  the lockup detector: the pc of the last fault
+                        delivered as an exception (all ones: none)
+    faults_here    u32  how many times in a row it has faulted there
+    fault_retired  u64  `retired` just after that fault -- "in a row"
+                        means nothing retired in between
+
+The last three were appended to ENGN after version 2 was set; a file
+without them reads them as none, so a reader should take ENGN's length
+from its header and not assume the section ends after the models.
 
 ## Versioning
 
