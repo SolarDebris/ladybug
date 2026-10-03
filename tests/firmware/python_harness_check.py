@@ -52,7 +52,8 @@ CNC_INSNS = 6_000_000
 
 # The GRBL addresses instr/grbl.lua uses, by symbol so a different build of
 # the ELF cannot make this silently measure nothing.
-GRBL = ("protocol_execute_runtime", "report_grbl_settings", "settings")
+GRBL = ("protocol_execute_runtime", "report_grbl_settings", "settings", "protocol_execute_line")
+CONSOLE_IN = b"$$\n"     # as instr_check.py feeds it, so both analyses see the same run
 
 
 def nm(elf):
@@ -123,20 +124,20 @@ def check_bench(ladybug, lb):
     return bad
 
 
-def check_analyse(ladybug, lb):
+def check_analyse(ladybug, lb, tmpdir):
     """instr/grbl.lua's analysis in Python, against the Lua script's own run."""
     if not os.path.exists(CNC):
         return ["cnc: the image is missing (firmware/fetch.sh)"]
     s = nm(CNC)
-    runtime, settings_fn = s[GRBL[0]][0], s[GRBL[1]][0]
+    runtime, settings_fn, exec_line = s[GRBL[0]][0], s[GRBL[1]][0], s[GRBL[3]][0]
     buf, buflen = s[GRBL[2]]
     buflen = buflen or 0x40
     bad = []
 
     def analyse(early):
-        calls = {GRBL[0]: 0, GRBL[1]: 0}
+        calls = {GRBL[0]: 0, GRBL[1]: 0, GRBL[3]: 0}
         dumps, earlies = [], 0
-        with ladybug.Machine(STM32F4, CNC) as m:
+        with ladybug.Machine(STM32F4, CNC, console_in=CONSOLE_IN) as m:
             @m.on_pc(runtime)
             def _rt(ev):
                 calls[GRBL[0]] += 1
@@ -144,6 +145,10 @@ def check_analyse(ladybug, lb):
             @m.on_pc(settings_fn)
             def _st(ev):
                 calls[GRBL[1]] += 1
+
+            @m.on_pc(exec_line)
+            def _el(ev):
+                calls[GRBL[3]] += 1
 
             @m.on_write(buf, buf + buflen)
             def _w(ev):
@@ -161,8 +166,10 @@ def check_analyse(ladybug, lb):
             return calls, dumps, earlies, bytes(m.console_output), m.retired
 
     def lua(script):
+        cin = os.path.join(tmpdir, "grbl.in")
+        open(cin, "wb").write(CONSOLE_IN)
         p = subprocess.run([lb, "emu", "--machine", STM32F4, "--max-insns", str(CNC_INSNS),
-                            "--script", os.path.join(HERE, "instr", script), CNC],
+                            "--console-in", cin, "--script", os.path.join(HERE, "instr", script), CNC],
                            capture_output=True, text=True, errors="replace")
         said = {}
         for m in re.finditer(r"^lb: count (\S+) (\d+)$", p.stdout, re.M):
@@ -296,7 +303,7 @@ def main(argv=None) -> int:
     bad = []
     with tempfile.TemporaryDirectory(prefix="lb-py-") as tmp:
         for name, fn in (("bench", lambda: check_bench(ladybug, lb)),
-                         ("analyse", lambda: check_analyse(ladybug, lb)),
+                         ("analyse", lambda: check_analyse(ladybug, lb, tmp)),
                          ("api", lambda: check_api(ladybug, lb, tmp))):
             if want and name not in want:
                 continue

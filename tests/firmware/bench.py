@@ -41,6 +41,10 @@ Workloads:
   upy-lua     MicroPython micro:bit, Lua plugins, 100M insns
   cnc         P2IM CNC (GRBL) boot to its "Grbl 0.8c ['$' for help]" prompt
   cnc-long    P2IM CNC, 50M insns (steady state after the prompt)
+  a-mmu       arch/v7a/src/b_mmuram.c on virt-a15 (Cortex-A15): the
+              short-descriptor MMU on, identity-mapped, and a load/store loop
+              across four 1 MB sections, 17.1M insns (DONE at 17079924; QEMU
+              gives the same DONE 8599a21c). S2's A-profile half
   a32-alu     arch/a32 t_alu (ARMv5TE), versatilepb, 250k insns (DONE by ~200k;
               the A32 runtime idles in a loop rather than stopping)
   mmio-poll   bench/mmio_poll.c: MMIO polling (UART STATE, SysTick CVR) next to
@@ -76,6 +80,8 @@ LOOP_ITERS = 100000   # ~ 97M instructions
 POLL_ITERS = 4000     # ~ 25M instructions
 BRANCHY_ITERS = 2000  # ~ 18M instructions, in blocks of 2-8
 TZ_ITERS = 4000       # ~ 17M instructions, almost all loads and stores
+AMMU_ITERS = 3500     # DONE at 17079924 instructions (the v7-A runtime idles after it)
+AMMU_INSNS = 17_100_000
 
 CC = ["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft",
       "-ffreestanding", "-fno-builtin", "-nostdlib", "-O1", "-Wall", "-DBOARD_MPS2_AN385",
@@ -124,6 +130,37 @@ def build_v8m(iters: int, prog: str = "b_ramloop") -> str:
     return elf
 
 
+# ARMv7-A (Cortex-A15 on QEMU's virt) for the A-profile MMU workload, built
+# with arch/v7a's runtime (start.S, rt.c, svc.c) and link script.
+V7A = os.path.join(HERE, "arch", "v7a")
+CC_V7A = ["clang", "--target=armv7a-none-eabi", "-mcpu=cortex-a15", "-marm", "-O1", "-g",
+          "-ffreestanding", "-fno-builtin", "-nostdlib", "-Wall", "-DUART_BASE=0x09000000",
+          "-I", os.path.join(V7A, "src")]
+
+
+def build_v7a(iters: int, prog: str = "b_mmuram") -> str:
+    """A v7-A bench firmware, linked as arch/v7a's tests are."""
+    os.makedirs(BENCH_BUILD, exist_ok=True)
+    elf = os.path.join(BENCH_BUILD, f"{prog}_v7a_{iters}.elf")
+    if os.path.exists(elf):
+        return elf
+    objs = []
+    for src in (prog + ".c", "start.S", "rt.c", "svc.c"):
+        o = os.path.join(BENCH_BUILD, f"{os.path.splitext(src)[0]}_v7a_{iters}.o")
+        cc = CC_V7A
+        if src == prog + ".c":
+            # The workload itself as ARMv5TE: see the note in b_mmuram.c.
+            cc = [x for x in CC_V7A if not x.startswith(("--target", "-mcpu"))] + \
+                 ["--target=armv5te-none-eabi", "-mcpu=arm926ej-s"]
+        subprocess.run(cc + [f"-DITERS={iters}", "-c", "-o", o, os.path.join(V7A, "src", src)],
+                       check=True)
+        objs.append(o)
+    # start.o first, as arch/v7a's Makefile links it: the vector table leads.
+    objs = [objs[1], objs[0]] + objs[2:]
+    subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", elf] + objs, check=True)
+    return elf
+
+
 def W(name, machine, image, marker, max_insns=None, qemu=None, needs=None):
     return dict(name=name, machine=machine, image=image, marker=marker, max_insns=max_insns,
                 qemu=qemu, needs=needs)
@@ -152,6 +189,9 @@ def workloads():
           qemu=["-M", "mps2-an385"]),
         W("tz-ram", m("mps2-an505.json"), lambda: build_v8m(TZ_ITERS), r"DONE [0-9a-f]{8}",
           qemu=["-M", "mps2-an505", "-cpu", "cortex-m33"]),
+        W("a-mmu", os.path.join(REPO, "machines", "virt-a15.json"), lambda: build_v7a(AMMU_ITERS),
+          r"DONE 8599a21c", max_insns=AMMU_INSNS,
+          qemu=["-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256"]),
         W("a32-alu", os.path.join(REPO, "machines", "versatilepb.json"),
           os.path.join(HERE, "arch/a32/build/v5te/t_alu.elf"), r"DONE [0-9a-f]{8}",
           max_insns=250_000, qemu=["-M", "versatilepb", "-cpu", "arm926"], needs="armv5te"),
