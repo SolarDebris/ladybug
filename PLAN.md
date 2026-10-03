@@ -1243,24 +1243,47 @@ against 7f64897 reported after each.
     clock and `resume_at` see nothing new. `insn_start` stays an op: it
     updates `Run.cur`, decrements the budget and checks the interrupt
     request, as the compact form's does.
-  - **W^X.** Code is emitted into chunks of a code cache that are mapped
-    read-write while being filled and flipped to read-execute before any
-    of them runs (one `mprotect` per chunk per batch of translations, not
-    per block: translation is rare once a program is warm). Never
-    writable and executable at once.
-  - **Size and eviction.** A bounded cache, `--jit-cache` (default 32 MiB
-    of address space, committed as used), never on disk. When it fills,
-    the whole cache is dropped -- every block falls back to its compact
-    form and is JITted again if it stays hot -- which is QEMU's policy
-    and needs no per-block bookkeeping. A block is JITted only after it
-    has run a number of times *in its optimised form* (`--jit-after N`,
-    default 64), so the cache holds what is hot.
+  - **W^X.** `mprotect` flips, not a dual mapping. The cache is one
+    reserved region carved into 64 KiB chunks; a chunk being filled is
+    read-write, and is flipped to read-execute before any code in it runs.
+    Compiles are batched: a block that becomes JIT-worthy is queued, and
+    the queue is compiled and its chunk flipped at the next block
+    boundary, so the cost is one `mprotect` (two syscalls with the flip
+    back for the next fill) per batch, not per block -- about 1-2 us, on
+    top of a compile we expect to cost tens of microseconds per block, the
+    same order as the optimiser and compact compile that already run once
+    per hot block. A dual mapping (a memfd mapped RW and RX) saves the
+    syscalls but needs a file descriptor and doubles the address-space
+    footprint; it is the fallback if the flips show in a profile. Never
+    writable and executable at once, and nothing is ever written to disk.
+  - **Size, eviction and memory.** A bounded cache, `--jit-cache` (default
+    32 MiB of address space reserved, committed only as chunks are used),
+    anonymous memory, never on disk -- so it costs RAM, not the disk
+    that is the constraint here, and nothing about it grows the build
+    tree or `.zig-cache`. When it fills, the whole cache is dropped and
+    every block falls back to its compact form, to be JITted again if it
+    stays hot: QEMU's policy, with no per-block bookkeeping. A block is
+    JITted only after it has run `--jit-after N` times (default 64) *in
+    its optimised form*, so the cache holds what is hot; measured
+    workloads translate 60 to 1,000 blocks in total, which is well under
+    a megabyte of code at the sizes we expect. `--engine-stats` reports
+    the code cache's bytes, blocks and resets, so its footprint can be
+    watched.
   - **Invalidation.** JIT code belongs to its `Tb`, like `Tb.fast`, and
-    goes wherever the compact form goes: a flush, a code write, a
-    translation-register write (`takeTbFlush`), a chain break. A JIT
-    block returns to the engine loop at every exit in the first versions,
-    so there are no direct jumps between JIT blocks to patch; chaining
-    inside the JIT is a later, separately measured step.
+    is freed wherever the compact form is, so it inherits every existing
+    rule: `code_written` (a guest or host write to a page holding code),
+    a block-cache flush, `takeTbFlush` (ARMv7-A TLB maintenance and
+    TTBR/TTBCR/DACR/SCTLR/CONTEXTIDR writes, the v8-M SAU), and a
+    snapshot restore that brings back a code page. A freed block's code is
+    not reused piecemeal: its bytes stay in the cache until the cache is
+    reset, which keeps freeing O(1) and means nothing can jump into a
+    reused hole. A JIT block returns to the engine loop at every exit in
+    the first versions, so there are no direct jumps between JIT blocks
+    to patch on a chain break; chaining inside the JIT is a later,
+    separately measured step, and when it comes, a freed block's
+    incoming jumps are unlinked as `Tb.next` already is. The soft TLB is
+    read, not compiled in: the inline load and store paths look the entry
+    up at run time, so S2's flushes need nothing new.
   - **Self-modifying code** (the tester's point: `smc` runs at 3.2 MIPS
     because every iteration's code write retranslates, and a JIT would
     make each retranslation dearer). Two parts. (1) Today any write to
@@ -1274,12 +1297,49 @@ against 7f64897 reported after each.
     which are cheap to rebuild). So SMC-heavy firmware pays what it pays
     today, on its own pages only, and the rest of the program is JITted
     as normal.
-  - **Exactness checks.** Everything in the gate runs with the JIT on (the
-    default) and must stay identical; `--no-jit` is the control. Plus a
-    `jitcheck`: every block of the corpus run once through the compact
-    form and once JITted from the same state and memory, comparing state,
-    frame, exit and memory effects -- the JIT counterpart of optcheck --
-    and xfz's random straight-line blocks through both.
+  - **The exact form stays authoritative.** The JIT replaces only the
+    compact form, and the engine chooses the compact form only where it
+    already chooses the optimised block: so anything that needs every
+    instruction boundary -- `--trace`, `--trace-out`, taint, a
+    breakpoint, a watchpoint, the debugger and its single-step, an
+    `on_pc` hook inside the block, a budget that ends inside it -- still
+    runs the lifted block in the interpreter, exactly as today, and never
+    reaches JIT code. A superblock trace is subject to the same test over
+    its whole range. Coverage, block hooks and `--profile` see block
+    boundaries, which a JIT block keeps (it returns to the loop at every
+    exit). Memory hooks take a page off the fast path, so the JIT's
+    inline access sees a TLB miss and calls the handler, which goes
+    through the address space and fires the hook.
+  - **Proving it.** Everything in the gate runs with the JIT on, the
+    default, and must stay identical: tracecheck (against the reference
+    traces, which run the exact form, and with `--opt-after 1` so every
+    block is optimised at once), optcheck, xfz, irqfz, hazard, revcheck,
+    snapshot, snapfile, fastmem, tracejoin and the arch suites. The
+    tester's soak_check runs every long workload to 300M with
+    `--flags-off=--no-jit` and compares state, stop and console. And a
+    new `jitcheck`, the JIT's own optcheck: every hot block of the corpus
+    run once in the compact form and once JITted from the same state and
+    memory, comparing state bytes, frame, exit and memory effects; plus
+    xfz's random straight-line blocks through both. The first slice is
+    (1) above: a JIT that only calls the single-step handlers, which is
+    correct by construction and measures the call overhead; then the
+    integer ALU, moves, compares and branches inline; then loads and
+    stores through the soft TLB.
+  - **Expected gain**, to be checked against these numbers. The compact
+    form spends most of its time per op on what a JIT removes: the
+    indirect tail call to the next handler and the operand-pointer loads.
+    On CPU-bound workloads we expect **2-3x over S3** after step (3) --
+    `loop` (now 160 MIPS), `branchy`, `cnc-long`, `t_alu`-shaped code,
+    `a-mmu` and `tz-ram` (whose accesses now hit the soft TLB) -- and
+    perhaps 4x with register caching (step 4) on tight loops.
+    MicroPython with C plugins (`upy-c`) should gain less, perhaps 1.5x,
+    because a share of it is device accesses and helper calls the JIT
+    still makes. Workloads dominated by Lua (`upy-lua`, `mmio-lua`) or by
+    MMIO through plugins (`mmio-poll`) will gain little, and `smc` gains
+    nothing from the JIT itself -- its improvement, if any, comes from
+    page-granular invalidation in step (0). If step (2) does not show at
+    least 1.5x on `loop` and `branchy`, the plan stops there and says so,
+    as S1's did for traces.
   - **Order of commits.** (0) page-granular invalidation and the
     hot-written mark, which pay off without a JIT; (1) the code cache,
     W^X, the single-step handlers and a JIT that only calls them -- correct,
