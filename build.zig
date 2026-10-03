@@ -61,6 +61,23 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path(b.fmt("plugins/{s}", .{f})), .lib, f).step);
     }
 
+    // The C API (include/ladybug.h): one library with everything the CLI
+    // drives, shared and static, for a program that wants to embed the
+    // emulator. Installed with the header.
+    const capi_mod = b.createModule(.{
+        .root_source_file = b.path("src/capi_lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ladybug", .module = mod }},
+    });
+    capi_mod.addIncludePath(b.path("include"));
+    const capi_shared = b.addLibrary(.{ .name = "ladybug", .linkage = .dynamic, .root_module = capi_mod });
+    b.installArtifact(capi_shared);
+    const capi_static = b.addLibrary(.{ .name = "ladybug", .linkage = .static, .root_module = capi_mod });
+    b.installArtifact(capi_static);
+    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/ladybug.h"), "ladybug.h").step);
+
     const exe = b.addExecutable(.{
         .name = "ladybug",
         .root_module = b.createModule(.{
@@ -81,6 +98,26 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     const test_step = b.step("test", "Run tests");
+
+    // The C API from C: the header compiled by a C program linked against
+    // the static library, driving a real machine.
+    const capi_test = b.addExecutable(.{
+        .name = "capi_test",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    capi_test.root_module.addCSourceFile(.{ .file = b.path("tests/capi/test_capi.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    capi_test.root_module.addIncludePath(b.path("include"));
+    capi_test.root_module.linkLibrary(capi_static);
+    const run_capi = b.addRunArtifact(capi_test);
+    run_capi.addFileArg(b.path("machines/cortex-m-generic.json"));
+    run_capi.addFileArg(hello_elf.getEmittedBin());
+    run_capi.addDirectoryArg(b.path("plugins"));
+    run_capi.expectExitCode(0);
+    test_step.dependOn(&run_capi.step);
 
     const mod_tests = b.addTest(.{ .root_module = mod });
     test_step.dependOn(&b.addRunArtifact(mod_tests).step);
@@ -233,7 +270,10 @@ fn buildCortexMFirmware(b: *std.Build) *std.Build.Step.Compile {
     const m = b.createModule(.{
         .target = target,
         .optimize = .ReleaseSmall,
-        .strip = true,
+        // Keep the symbol table: it costs no flash (the loader reads the
+        // program headers) and it is what `--profile`, `lb_symbol` and the
+        // examples in docs/python.md look up.
+        .strip = false,
         .single_threaded = true,
         .sanitize_c = .off,
         .stack_check = false,

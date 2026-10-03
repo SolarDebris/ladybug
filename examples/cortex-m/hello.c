@@ -25,13 +25,15 @@ extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
  * erased flash. */
 static const char *volatile greeting = "hello\n";
 
-static void uart_putc(char c) {
+/* Not inlined, so there is a function to look up, hook and skip --
+ * docs/python.md and tests/capi/test_capi.c do just that. */
+__attribute__((noinline)) static void uart_putc(char c) {
     while (UART_FR & FR_TXFF) {
     }
     UART_DR = (uint32_t)c;
 }
 
-static void uart_puts(const char *s) {
+__attribute__((noinline)) static void uart_puts(const char *s) {
     while (*s) uart_putc(*s++);
 }
 

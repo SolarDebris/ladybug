@@ -25,6 +25,7 @@ pub const snaptree = @import("snaptree.zig");
 pub const emu_debug = @import("emu_debug.zig");
 pub const instrument = @import("instrument.zig");
 pub const lua_instr = @import("lua_instr.zig");
+pub const capi = @import("capi.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 
@@ -52,6 +53,7 @@ test {
     _ = emu_debug;
     _ = instrument;
     _ = lua_instr;
+    _ = capi;
     _ = debugger;
     _ = cli;
     std.testing.refAllDecls(@This());

@@ -1018,6 +1018,23 @@ bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
   hooks as decorators, memory as bytes, exceptions; pytest against
   examples/; docs/python.md.
 
+  *Done.* `include/ladybug.h` with `src/capi.zig`: struct_size-versioned
+  options, status codes with a message, a machine from a file or from
+  JSON, console and log callbacks, run / step / run-to-pc, registers by
+  name (the schema plus `sp`/`lr`/`pc` and the composed `xpsr`/`cpsr`),
+  host memory access, the region map, ELF symbols, six hook kinds
+  (translate, block, instruction, memory, exception, stop) with a
+  re-entrancy guard, snapshots to a file and in memory, the text and
+  binary traces, drcov coverage per executable segment, Lua scripts.
+  `tests/capi/test_capi.c` drives the whole surface in the `test` step,
+  including skipping an instruction from a hook. `python/ladybug` is
+  ctypes over it -- `Machine`, `m.regs.r0`, hooks as decorators, memory
+  as bytes, `LadybugError` subclasses per status, an exception from a
+  hook re-raised out of `run()` -- with 46 pytest cases
+  (`python/tests`, in the gate as `python` through `tools/pycheck.py`)
+  and docs/python.md. `examples/cortex-m/hello.c` keeps its symbols and
+  has out-of-line functions, so the example image has something to hook.
+
 *Order, revised when M12.SI was added:* Part 2a (the binary trace), then
 M12.SI's snapshots (S1-S4), then Part 2b (reverse execution, built on
 S3's debugger and S4's snapshot tree), then M12.SI's instrumentation
