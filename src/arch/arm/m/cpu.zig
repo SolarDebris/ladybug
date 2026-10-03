@@ -802,6 +802,8 @@ pub const Cpu = struct {
             .user_set = hNotM,
             .cp_read = hNotM,
             .cp_write = hNotM,
+            .cp_read64 = hNotM,
+            .cp_write64 = hNotM,
             .psr_read = hNotM,
             .psr_write = hNotM,
         };

@@ -258,6 +258,10 @@ pub const Op = enum {
     /// coproc << 16 | opc1 << 12 | CRn << 8 | CRm << 4 | opc2.
     mrc,
     mcr,
+    /// The 64-bit coprocessor transfers: `ra` is Rt (the low word) and
+    /// `rm` is Rt2 (the high word).
+    mrrc,
+    mcrr,
     /// MRS Rd, CPSR/SPSR (`imm2` 1 for SPSR) and MSR CPSR/SPSR_<fields>,
     /// op2 (`imm` the field mask, bit 0 c, 1 x, 2 s, 3 f).
     mrs_psr,

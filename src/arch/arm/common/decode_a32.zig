@@ -130,7 +130,7 @@ fn decodeCond(arch: Arch, x: u32) Insn {
             i.imm = @bitCast(@as(i32, @bitCast(bits(x, 23, 0) << 8)) >> 6);
             break :blk i;
         },
-        0b110 => undef(x), // LDC/STC: no coprocessor ladybug models
+        0b110 => coproc64(arch, x), // MCRR/MRRC; no LDC/STC coprocessor
         0b111 => if (bit(x, 24) == 1) blk: {
             var i = Insn{ .op = .svc, .len = 4, .raw = x };
             i.imm = bits(x, 23, 0);
@@ -138,6 +138,22 @@ fn decodeCond(arch: Arch, x: u32) Insn {
         } else coproc(x),
         else => unreachable,
     };
+}
+
+/// The 64-bit coprocessor transfers, which the A profile uses for LPAE's
+/// translation table bases and for every generic-timer register:
+/// `cond 1100 010L Rt2 Rt coproc opc1 CRm` (DDI 0406, A8.8.98/99). The
+/// rest of this encoding space is LDC/STC, which has no coprocessor here.
+fn coproc64(arch: Arch, x: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = x };
+    if (!arch.atLeast(.v7a)) return i;
+    if (bits(x, 27, 21) != 0b1100_010) return i;
+    i.op = if (bit(x, 20) == 1) .mrrc else .mcrr;
+    i.ra = reg(x, 12); // Rt, the low word
+    i.rm = reg(x, 16); // Rt2, the high word
+    // The same packing as MRC/MCR, with opc1 where op1 sits and no CRn.
+    i.imm = (bits(x, 11, 8) << 16) | (bits(x, 7, 4) << 12) | bits(x, 3, 0);
+    return i;
 }
 
 fn coproc(x: u32) Insn {

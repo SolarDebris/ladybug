@@ -181,6 +181,11 @@ pub const HelperId = enum(u32) {
     cp_read,
     /// (encoding, value, pc): MCR.
     cp_write,
+    /// (encoding, pc) -> value: MRRC, the whole 64 bits (Rt is the low
+    /// word, Rt2 the high one).
+    cp_read64,
+    /// (encoding, value, pc): MCRR, likewise.
+    cp_write64,
     /// (spsr) -> value: MRS of CPSR (with the flags from the state) or SPSR.
     psr_read,
     /// (spsr, mask, value, pc): MSR.
@@ -908,6 +913,28 @@ const L = struct {
             .mcr => blk: {
                 // May change the vectors, the MMU or the caches: end the block.
                 try self.call(.cp_write, null, &.{ try self.c(i.imm), try self.reg(i.ra), try self.c(self.pc) }, .{});
+                break :blk .end;
+            },
+            .mrrc => blk: {
+                // One 64-bit result, split across the pair: Rt is the low
+                // word and Rt2 the high one.
+                const v = try self.tmp64();
+                try self.call(.cp_read64, v, &.{ try self.c(i.imm), try self.c(self.pc) }, .{});
+                const rlo = try self.tmp();
+                const rhi = try self.tmp();
+                try self.b.unop(.extrl_i64_i32, .i32, rlo, v);
+                try self.b.unop(.extrh_i64_i32, .i32, rhi, v);
+                _ = try self.writeReg(i.ra, rlo);
+                break :blk self.writeReg(i.rm, rhi);
+            },
+            .mcrr => blk: {
+                // ...and one 64-bit value assembled from the pair.
+                const lo = try self.tmp64();
+                const hi = try self.tmp64();
+                try self.b.unop(.extu_i32_i64, .i64, lo, try self.reg(i.ra));
+                try self.b.unop(.extu_i32_i64, .i64, hi, try self.reg(i.rm));
+                const wide = try self.bin64(.bit_or, lo, try self.bin64(.shl, hi, try self.b.constant(.i64, 32)));
+                try self.call(.cp_write64, null, &.{ try self.c(i.imm), wide, try self.c(self.pc) }, .{});
                 break :blk .end;
             },
             .mrs_psr => blk: {

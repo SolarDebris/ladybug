@@ -4,6 +4,7 @@
 //! model, CP15 and the core interrupt controller.
 
 pub const cpu = @import("a/cpu.zig");
+pub const mmu = @import("a/mmu.zig");
 pub const vic = @import("a/vic.zig");
 
 pub const Cpu = cpu.Cpu;
@@ -11,6 +12,7 @@ pub const State = cpu.State;
 
 test {
     _ = cpu;
+    _ = mmu;
     _ = vic;
     _ = @import("a/tests.zig");
 }

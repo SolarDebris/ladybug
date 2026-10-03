@@ -208,6 +208,8 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         },
         .swp, .swpb => try w.print(" {s}, {s}, [{s}]", .{ reg_names[i.ra], reg_names[i.rm], reg_names[i.mem.rn] }),
         .mrc, .mcr => try w.print(" p{d}, {d}, {s}, c{d}, c{d}, {d}", .{ (i.imm >> 16) & 0xf, (i.imm >> 12) & 7, reg_names[i.ra], (i.imm >> 8) & 0xf, (i.imm >> 4) & 0xf, i.imm & 7 }),
+        // The 64-bit pair: Rt, Rt2 and no CRn.
+        .mrrc, .mcrr => try w.print(" p{d}, {d}, {s}, {s}, c{d}", .{ (i.imm >> 16) & 0xf, (i.imm >> 12) & 0xf, reg_names[i.ra], reg_names[i.rm], i.imm & 0xf }),
         .mrs_psr => try w.print(" {s}, {s}", .{ reg_names[i.rd], if (i.imm2 == 1) "spsr" else "cpsr" }),
         .msr_psr => {
             try w.print(" {s}_{s}{s}{s}{s}, ", .{ if (i.imm2 == 1) "spsr" else "cpsr", if (i.imm & 8 != 0) "f" else "", if (i.imm & 4 != 0) "s" else "", if (i.imm & 2 != 0) "x" else "", if (i.imm & 1 != 0) "c" else "" });

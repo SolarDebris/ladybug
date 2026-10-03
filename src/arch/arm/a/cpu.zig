@@ -22,6 +22,7 @@ const decode = @import("../common/decode.zig");
 const decode_a32 = @import("../common/decode_a32.zig");
 const dsp = @import("../common/dsp.zig");
 const vic_mod = @import("vic.zig");
+const mmu_mod = @import("mmu.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -65,6 +66,16 @@ pub const MODE_ABT: u5 = 0x17;
 pub const MODE_UND: u5 = 0x1b;
 pub const MODE_SYS: u5 = 0x1f;
 
+/// ARMv7-A SCTLR bits that read as one whatever is written (DDI 0406,
+/// B4.1.130), which is what QEMU's Cortex-A15 resets to (0x00c50078) and
+/// what a guest reading SCTLR back expects to see.
+const SCTLR_RAO: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 16) | (1 << 18) | (1 << 22) | (1 << 23);
+
+/// The bits a write can change. The rest are RAO above, or reserved.
+const SCTLR_V7_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 10) | (1 << 11) | (1 << 12) |
+    (1 << 13) | (1 << 14) | (1 << 17) | (1 << 19) | (1 << 20) | (1 << 21) |
+    (1 << 24) | (1 << 25) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
+
 const CTL_T: u32 = 1 << 5;
 const CTL_F: u32 = 1 << 6;
 const CTL_I: u32 = 1 << 7;
@@ -105,8 +116,11 @@ pub const Cp15 = extern struct {
     actlr: u32 = 0,
     cpacr: u32 = 0,
     /// c2, c3: translation table bases and their control, domain access.
-    ttbr0: u32 = 0,
-    ttbr1: u32 = 0,
+    /// The bases are 64-bit registers: the long-descriptor format uses all
+    /// of it, and a 32-bit MCR writes the low word (the architecture leaves
+    /// the rest alone, as QEMU does).
+    ttbr0: u64 = 0,
+    ttbr1: u64 = 0,
     ttbcr: u32 = 0,
     dacr: u32 = 0,
     /// c5, c6: what the last fault was, and where.
@@ -116,8 +130,9 @@ pub const Cp15 = extern struct {
     ifar: u32 = 0,
     adfsr: u32 = 0,
     aifsr: u32 = 0,
-    /// c7: the result of an address-translation operation.
-    par: u32 = 0,
+    /// c7: the result of an address-translation operation, 64-bit under
+    /// the long-descriptor format.
+    par: u64 = 0,
     /// c10: the remap registers, and LPAE's memory attributes.
     prrr: u32 = 0,
     nmrr: u32 = 0,
@@ -179,6 +194,11 @@ pub const Cpu = struct {
     /// Translation or the vectors changed, so every translated block may
     /// mean something else. Polled by the engine (`takeTbFlush`).
     tb_flush: bool = false,
+    /// The translation cache (ARMv7-A). Not snapshotted: it caches what
+    /// the tables say, and a restore flushes it.
+    mmu_tlb: mmu_mod.Tlb = .{},
+    /// What the last failed translation was, for DFSR/IFSR.
+    mmu_fault: mmu_mod.Fault = .{ .fs = 0 },
     vic: ?*vic_mod.Vic = null,
     stop: ?Stop = null,
     redirect: bool = false,
@@ -243,6 +263,10 @@ pub const Cpu = struct {
         self.bank = c.bank;
         self.sctlr = c.sctlr;
         self.cp15 = c.cp15;
+        // The translation cache is a cache: whatever it held described the
+        // machine before this one.
+        self.mmu_tlb.flush();
+        self.syncMmu();
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
         self.monitor = c.monitor;
@@ -288,11 +312,13 @@ pub const Cpu = struct {
         self.bank = .{};
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
         self.cp15 = .{};
+        self.mmu_tlb.flush();
         if (self.cfg.model.arch == .v7a) {
             // Out of reset an ARMv7-A core has the MMU and caches off and
-            // unaligned access allowed (SCTLR.A clear, U gone from v7), and
-            // CP15 c1 bits 23 and 22 read as one.
-            self.sctlr |= (1 << 23) | (1 << 22);
+            // unaligned access allowed (SCTLR.A clear); the read-as-one
+            // bits are already one, which is the 0x00c50078 a guest reads
+            // back on QEMU's Cortex-A15.
+            self.sctlr |= SCTLR_RAO;
         }
         self.stop = null;
         self.sleeping = .awake;
@@ -518,6 +544,7 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
+        if (self.cfg.model.arch == .v7a) self.setFaultRegs(f);
         if (f.kind == .fetch) {
             self.logFault(.pabt, at);
             self.takeException(.pabt, at +% 4);
@@ -526,6 +553,30 @@ pub const Cpu = struct {
             self.takeException(.dabt, at +% 8);
         }
         return null;
+    }
+
+    /// DFSR/DFAR (or IFSR/IFAR) for the fault being taken, in the
+    /// short-descriptor format: FS[3:0] in bits 3:0, the domain in 7:4,
+    /// FS[4] in bit 10 and, for a data abort, WnR in bit 11. A failure
+    /// that was not a translation fault -- nothing mapped at the physical
+    /// address, a device refusing the access -- is a synchronous external
+    /// abort, which is what it is.
+    fn setFaultRegs(self: *Cpu, f: emu.engine.MemFault) void {
+        const fs: u32 = switch (f.err) {
+            error.Translation => self.mmu_fault.fs,
+            error.Unaligned => mmu_mod.Fs.alignment,
+            else => mmu_mod.Fs.external,
+        };
+        const domain: u32 = if (f.err == error.Translation) self.mmu_fault.domain else 0;
+        var v = (fs & 0xf) | (domain << 4) | ((fs >> 4) << 10);
+        if (f.kind == .fetch) {
+            self.cp15.ifsr = v;
+            self.cp15.ifar = @truncate(f.va);
+            return;
+        }
+        if (f.kind == .write) v |= 1 << 11; // WnR
+        self.cp15.dfsr = v;
+        self.cp15.dfar = @truncate(f.va);
     }
 
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
@@ -819,8 +870,8 @@ pub const Cpu = struct {
                 else => 0,
             },
             2 => switch (op2) {
-                0 => c.ttbr0,
-                1 => c.ttbr1,
+                0 => @as(u32, @truncate(c.ttbr0)),
+                1 => @as(u32, @truncate(c.ttbr1)),
                 2 => c.ttbcr,
                 else => 0,
             },
@@ -835,7 +886,7 @@ pub const Cpu = struct {
                 2 => c.ifar,
                 else => 0,
             },
-            7 => if (crm == 4 and op2 == 0) c.par else 0,
+            7 => if (crm == 4 and op2 == 0) @as(u32, @truncate(c.par)) else 0,
             9, 11 => 0, // performance monitors, implementation defined
             10 => switch (crm) {
                 2 => switch (op2) {
@@ -857,6 +908,59 @@ pub const Cpu = struct {
             },
             else => 0,
         };
+    }
+
+    /// MRRC: the 64-bit coprocessor registers. `enc` packs the
+    /// coprocessor (19:16), opc1 (15:12) and CRm (3:0) -- there is no CRn
+    /// in this form.
+    fn hCpRead64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const at: u32 = @truncate(args[1]);
+        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if (self.mode() == MODE_USR) return self.undefAt(at);
+        const op1 = (enc >> 12) & 0xf;
+        const crm = enc & 0xf;
+        return switch (crm) {
+            2 => switch (op1) {
+                0 => self.cp15.ttbr0,
+                1 => self.cp15.ttbr1,
+                else => 0,
+            },
+            7 => self.cp15.par,
+            // c14 is the generic timer, which has no counter yet: a read
+            // gives zero rather than stopping the guest, so firmware that
+            // only reports the frequency still runs.
+            else => 0,
+        };
+    }
+
+    /// MCRR, likewise.
+    fn hCpWrite64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const v = args[1];
+        const at: u32 = @truncate(args[2]);
+        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if (self.mode() == MODE_USR) return self.undefAt(at);
+        const op1 = (enc >> 12) & 0xf;
+        const crm = enc & 0xf;
+        switch (crm) {
+            2 => switch (op1) {
+                0 => {
+                    self.cp15.ttbr0 = v;
+                    self.flushTranslations();
+                },
+                1 => {
+                    self.cp15.ttbr1 = v;
+                    self.flushTranslations();
+                },
+                else => {},
+            },
+            7 => self.cp15.par = v,
+            else => {},
+        }
+        return 0;
     }
 
     /// Is the long-descriptor (LPAE) format selected? TTBCR.EAE.
@@ -909,16 +1013,15 @@ pub const Cpu = struct {
             },
             1 => switch (op2) {
                 0 => {
-                    // The bits an ARMv7-A SCTLR keeps, as QEMU masks them:
-                    // TE (30), EE (25), U/unaligned (22), FI, VE, V (13),
-                    // I (12), Z (11), SW (10), C (2), A (1), M (0).
-                    const keep: u32 = 0x5207_3b07;
                     const old = self.sctlr;
-                    self.sctlr = (v & keep) | (1 << 23) | (1 << 22);
+                    self.sctlr = (v & SCTLR_V7_MASK) | SCTLR_RAO;
                     self.syncUnalign();
                     // M, V, TE and EE change what a block means or where
-                    // it is fetched from.
-                    if ((old ^ self.sctlr) & ((1 << 0) | (1 << 13) | (1 << 30) | (1 << 25)) != 0) self.flushTranslations();
+                    // it is fetched from; M also turns translation on.
+                    if ((old ^ self.sctlr) & ((1 << 0) | (1 << 13) | (1 << 29) | (1 << 30) | (1 << 25)) != 0) {
+                        self.flushTranslations();
+                        self.syncMmu();
+                    }
                 },
                 1 => c.actlr = v,
                 2 => c.cpacr = v & 0x0fff_ffff,
@@ -926,11 +1029,11 @@ pub const Cpu = struct {
             },
             2 => switch (op2) {
                 0 => {
-                    c.ttbr0 = v;
+                    c.ttbr0 = (c.ttbr0 & 0xffff_ffff_0000_0000) | v;
                     self.flushTranslations();
                 },
                 1 => {
-                    c.ttbr1 = v;
+                    c.ttbr1 = (c.ttbr1 & 0xffff_ffff_0000_0000) | v;
                     self.flushTranslations();
                 },
                 2 => {
@@ -967,7 +1070,22 @@ pub const Cpu = struct {
             },
             // Cache maintenance (c7) is a no-op: ladybug has no caches, and
             // a write to the code is noticed by the engine itself.
-            8 => self.flushTranslations(), // TLB maintenance, every form
+            8 => {
+                // TLB maintenance (DDI 0406, B4.2.2). The unified and the
+                // instruction/data forms are the same here, and so are the
+                // inner-shareable variants (one processor).
+                switch (op2) {
+                    1 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVA
+                    2 => self.mmu_tlb.flushAsid(@truncate(v)), // TLBIASID
+                    3 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVAA
+                    else => self.mmu_tlb.flush(), // TLBIALL and the rest
+                }
+                // The block cache and the fast path follow whatever the
+                // TLB just forgot: a block translated through a mapping
+                // that is gone must not run again.
+                self.tb_flush = true;
+                self.space.tlb.flush();
+            },
             10 => switch (crm) {
                 2 => switch (op2) {
                     0 => {
@@ -1007,10 +1125,39 @@ pub const Cpu = struct {
     }
 
     /// Everything translated so far may now mean something else: the
-    /// engine's block cache and the address space's fast-path TLB.
+    /// engine's block cache, the address space's fast-path TLB, and the
+    /// MMU's own translation cache.
     fn flushTranslations(self: *Cpu) void {
         self.tb_flush = true;
         self.space.tlb.flush();
+        self.mmu_tlb.flush();
+    }
+
+    /// Install or remove the MMU as SCTLR.M says. While it is off, the
+    /// address space translates nothing and keeps its fast path, which is
+    /// what a bootloader (and every v4T/v5TE machine) runs with.
+    fn syncMmu(self: *Cpu) void {
+        const want = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        const have = self.space.mmu != null;
+        if (want == have) return;
+        self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate } else null;
+        self.space.tlb.flush();
+    }
+
+    /// The address space's translation hook: the ARMv7-A walk, with this
+    /// core's registers and privilege.
+    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const priv = self.mode() != MODE_USR and !unpriv;
+        const regs = mmu_mod.Regs{
+            .ttbr0 = self.cp15.ttbr0,
+            .ttbr1 = self.cp15.ttbr1,
+            .ttbcr = self.cp15.ttbcr,
+            .dacr = self.cp15.dacr,
+            .afe = self.sctlr & (1 << 29) != 0,
+            .asid = @truncate(self.cp15.contextidr),
+        };
+        return mmu_mod.translate(self.space, &self.mmu_tlb, regs, @truncate(va), kind, priv, &self.mmu_fault);
     }
 
     /// Drop every translated block: translation, or where the vectors are,
@@ -1060,6 +1207,8 @@ pub const Cpu = struct {
             .user_set = hUserSet,
             .cp_read = hCpRead,
             .cp_write = hCpWrite,
+            .cp_read64 = hCpRead64,
+            .cp_write64 = hCpWrite64,
             .psr_read = hPsrRead,
             .psr_write = hPsrWrite,
         };
