@@ -24,6 +24,8 @@ pub const fuzz = @import("emu/fuzz.zig");
 pub const trace = @import("emu/trace.zig");
 pub const snapfile = @import("emu/snapfile.zig");
 pub const snapdiff = @import("emu/snapdiff.zig");
+pub const drcov = @import("emu/drcov.zig");
+pub const profile = @import("emu/profile.zig");
 
 pub const AddressSpace = space.AddressSpace;
 pub const Coverage = coverage.Coverage;
@@ -43,6 +45,8 @@ test {
     _ = trace;
     _ = snapfile;
     _ = snapdiff;
+    _ = drcov;
+    _ = profile;
     _ = inject;
     _ = mmio_stats;
     _ = native_mmio;

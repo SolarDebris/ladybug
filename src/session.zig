@@ -73,6 +73,9 @@ pub const Diagnostic = struct {
     }
 };
 
+/// How many block hooks a session will take beyond the plugins'.
+pub const max_block_hooks = 4;
+
 pub const Error = error{
     /// The machine could not be built or the firmware not loaded; see the
     /// diagnostic. Distinct from anything the guest does.
@@ -98,6 +101,9 @@ pub const Session = struct {
     image_path: []const u8 = "",
     /// Why the last `apply` refused a snapshot.
     snap_diag: Diagnostic = .{},
+    /// Block hooks beyond the plugins': instrumentation, coverage, a
+    /// profile. Few enough to fan out with no allocation.
+    block_hooks: [max_block_hooks]?emu.engine.BlockHook = @splat(null),
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
@@ -494,6 +500,64 @@ pub const Session = struct {
                 c.engine.env.breaks = breaks;
                 c.engine.debug_exact = exact;
             },
+        }
+    }
+
+    // -- instrumentation (M12.SI I1) -------------------------------------------
+
+    /// Called for every block translated (null: nobody is listening).
+    pub fn setTranslateHook(self: *Session, h: ?emu.engine.TranslateHook) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.on_translate = h,
+        }
+    }
+
+    /// Called before the instruction at one of the hook's pcs, which may
+    /// then redirect the pc or stop the run.
+    pub fn setInsnHook(self: *Session, h: ?@import("ir.zig").interp.InsnHook) void {
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.env.on_insn = h;
+                // Every block works out again whether it holds one of the
+                // hook's pcs.
+                c.engine.hook_gen +%= 1;
+                if (c.engine.hook_gen == 0) c.engine.hook_gen = 1;
+            },
+        }
+    }
+
+    /// Where the cores send exception entry, return and reset.
+    pub fn setEventSink(self: *Session, sink: ?emu.trace.EventSink) void {
+        switch (self.core) {
+            inline else => |*c| c.cpu.trace_events = sink,
+        }
+    }
+
+    /// Add a block hook, keeping the ones already there (the plugins',
+    /// the session's own). At most `max_block_hooks` of them.
+    pub fn addBlockHook(self: *Session, h: emu.engine.BlockHook) void {
+        for (&self.block_hooks) |*slot| {
+            if (slot.* == null) {
+                slot.* = h;
+                break;
+            }
+        }
+        switch (self.core) {
+            inline else => |*c| c.engine.on_block = .{ .ctx = self, .func = fanOutBlock },
+        }
+    }
+
+    /// Every block hook, in the order they were added.
+    fn fanOutBlock(ctx: ?*anyopaque, pc: u64) void {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        if (self.sys.hasBlockHooks()) onBlock(self.sys, pc);
+        for (self.block_hooks) |h| if (h) |x| x.func(x.ctx, pc);
+    }
+
+    /// Stop the run at the next block boundary.
+    pub fn requestStop(self: *Session) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.requestStop(),
         }
     }
 

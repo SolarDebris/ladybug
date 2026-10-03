@@ -259,6 +259,22 @@ pub const Access = struct {
 pub const Hook = struct {
     ctx: ?*anyopaque = null,
     func: *const fn (ctx: ?*anyopaque, access: Access) ?u64,
+    /// The address range it cares about. Null (the default) means every
+    /// access, which also turns the fast memory path off everywhere; a
+    /// hook with a range leaves the pages it does not cover on the fast
+    /// path, and is not called for accesses outside it.
+    lo: u64 = 0,
+    hi: u64 = 0,
+    ranged: bool = false,
+
+    pub fn covers(self: Hook, addr: u64, size: u8) bool {
+        return !self.ranged or (addr < self.hi and self.lo < addr + size);
+    }
+
+    /// Does it cover any of `[lo, hi)`?
+    pub fn overlaps(self: Hook, lo: u64, hi: u64) bool {
+        return !self.ranged or (lo < self.hi and self.lo < hi);
+    }
 };
 
 pub const Stats = struct {
@@ -327,8 +343,10 @@ pub const AddressSpace = struct {
     /// store to code goes the slow way, which flushes the block cache.
     fn tlbFill(ctx: *anyopaque, addr: u64) ?interp.Tlb.Entry {
         const self: *AddressSpace = @ptrCast(@alignCast(ctx));
-        if (self.hooks.items.len != 0 or self.mmu != null) return null;
+        if (self.mmu != null) return null;
         const page_base = addr & ~(interp.Tlb.page_size - 1);
+        // A hook watching any of this page must see every access to it.
+        for (self.hooks.items) |h| if (h.overlaps(page_base, page_base + interp.Tlb.page_size)) return null;
         const lo = self.resolve(page_base) orelse return null;
         const hi = self.resolve(page_base + interp.Tlb.page_size - 1) orelse return null;
         const r = lo[0];
@@ -493,7 +511,7 @@ pub const AddressSpace = struct {
     }
 
     pub fn addHook(self: *AddressSpace, hook: Hook) Allocator.Error!void {
-        self.tlb.flush(); // a hook must see every access from now on
+        self.tlb.flush(); // the pages it watches must leave the fast path
         try self.hooks.append(self.gpa, hook);
     }
 
@@ -547,6 +565,7 @@ pub const AddressSpace = struct {
         };
         var override: ?u64 = null;
         for (self.hooks.items) |h| {
+            if (!h.covers(addr, size)) continue;
             if (h.func(h.ctx, a)) |v| {
                 if (kind == .read) override = v & sizeMask(size);
             }
@@ -570,7 +589,10 @@ pub const AddressSpace = struct {
         if (self.hooks.items.len != 0) {
             a.phase = .after;
             a.value = if (kind == .write) value & sizeMask(size) else result;
-            for (self.hooks.items) |h| _ = h.func(h.ctx, a);
+            for (self.hooks.items) |h| {
+                if (!h.covers(addr, size)) continue;
+                _ = h.func(h.ctx, a);
+            }
         }
         return result;
     }

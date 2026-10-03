@@ -218,6 +218,13 @@ pub const EmuOptions = struct {
     /// `--keyframe-every N`: instructions between the debugger's
     /// reverse-execution keyframes.
     keyframe_every: ?u64 = null,
+    /// `--coverage FILE`: write the blocks the guest ran, in drcov format.
+    coverage: []const u8 = "",
+    /// `--profile`: report where the instructions went, by function.
+    profile: bool = false,
+    /// `--script FILE.lua`: an analysis script (may be repeated).
+    script_buf: [8][]const u8 = undefined,
+    script_len: usize = 0,
     /// Stop after this many instructions retire. Null is no limit.
     max_insns: ?u64 = null,
     /// A file of bytes for the fuzz input stream: what unmapped reads return
@@ -283,6 +290,11 @@ pub const EmuOptions = struct {
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
+    /// The analysis scripts (`--script`).
+    pub fn scripts(self: *const EmuOptions) []const []const u8 {
+        return self.script_buf[0..self.script_len];
+    }
+
     pub fn plugins(self: *const EmuOptions) []const []const u8 {
         return self.plugin_buf[0..self.plugin_len];
     }
@@ -319,6 +331,15 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.force = true;
         } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-i")) {
             opts.debug = true;
+        } else if (std.mem.eql(u8, a, "--coverage")) {
+            opts.coverage = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            opts.profile = true;
+        } else if (std.mem.eql(u8, a, "--script")) {
+            const p = try next(args, &i, diag);
+            if (opts.script_len == opts.script_buf.len) return ParseError.TooManyPlugins;
+            opts.script_buf[opts.script_len] = p;
+            opts.script_len += 1;
         } else if (std.mem.eql(u8, a, "--keyframe-every")) {
             opts.keyframe_every = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--break") or std.mem.eql(u8, a, "-b")) {

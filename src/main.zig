@@ -47,6 +47,10 @@ const usage =
     \\  -b, --break ADDR       the debugger at ADDR (repeatable)
     \\      --keyframe-every N instructions between the debugger's reverse-execution
     \\                         keyframes (default 100000)
+    \\      --script FILE.lua  run an analysis script (docs/instrumentation.md);
+    \\                         may be repeated
+    \\      --coverage FILE    write block coverage in drcov format (Lighthouse)
+    \\      --profile          report where the instructions went, by function
     \\      --max-insns N      stop after N instructions
     \\  -d op,op_opt           print each block's IR as lifted / as optimised
     \\      --no-opt           run the lifted IR as is (no optimiser)
@@ -609,6 +613,48 @@ fn cmdEmu(
     }
     if (restored == null and input.len > 0) s.sys.space.input.reset(input);
 
+    // Instrumentation (M12.SI I1): coverage, the profile and the analysis
+    // scripts all attach through one core, and nothing is installed for a
+    // hook nobody asked for.
+    var instr = ladybug.instrument.Core.init(gpa, s);
+    defer instr.deinit();
+    instr.out = out;
+    var cov = ladybug.emu.drcov.Coverage.init(gpa);
+    defer cov.deinit();
+    var prof = ladybug.emu.profile.Profile.init(gpa);
+    defer prof.deinit();
+    if (opts.coverage.len > 0) {
+        // The module is the image's code: a drcov entry's start is an
+        // offset into its module, so taking the data segment in too (RAM,
+        // far from flash) would make one huge module with a hole.
+        var lo: u64 = std.math.maxInt(u64);
+        var hi: u64 = 0;
+        for (s.image.segments) |seg| {
+            if (!seg.executable and s.image.format != .flat) continue;
+            lo = @min(lo, seg.addr);
+            hi = @max(hi, seg.addr + seg.data.len + seg.zero_len);
+        }
+        if (hi == 0) for (s.image.segments) |seg| {
+            lo = @min(lo, seg.addr);
+            hi = @max(hi, seg.addr + seg.data.len + seg.zero_len);
+        };
+        cov.base = if (hi == 0) 0 else lo;
+        cov.end = hi;
+        cov.entry = s.image.entry;
+        cov.path = image_path;
+        try instr.add(.{ .name = "coverage", .ctx = &cov, .on_block = coverageBlock, .on_translate = coverageTranslate });
+    }
+    if (opts.profile) try instr.add(.{ .name = "profile", .ctx = &prof, .on_block = profileBlock, .on_translate = profileTranslate });
+    var scripts: ?*ladybug.lua_instr.Scripts = null;
+    defer if (scripts) |x| x.destroy();
+    if (opts.scripts().len > 0) {
+        scripts = ladybug.lua_instr.Scripts.load(gpa, io, s, &instr, opts.scripts(), out, err) catch |e| {
+            try err.print("ladybug: {t}\n", .{e});
+            return EXIT_SETUP;
+        };
+    }
+    try instr.attach();
+
     var stats: ladybug.emu.mmio_stats.MmioStats = undefined;
     if (opts.mmio_stats) {
         stats = ladybug.emu.mmio_stats.MmioStats.init(gpa, &s.sys.space);
@@ -707,6 +753,21 @@ fn cmdEmu(
         stop.describe(&desc.writer) catch {};
         rec.stop(s.retired(), desc.written());
     }
+    instr.finish(stop);
+    out.flush() catch {};
+    if (opts.coverage.len > 0) {
+        var bytes: Io.Writer.Allocating = .init(gpa);
+        defer bytes.deinit();
+        const n = try cov.write(&bytes.writer);
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.coverage, .data = bytes.written() }) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.coverage, e });
+            return EXIT_SETUP;
+        };
+        try err.print("coverage: {s}, {d} block(s)", .{ opts.coverage, n });
+        if (cov.outside() > 0) try err.print(" (and {d} outside the image, which drcov cannot name)", .{cov.outside()});
+        try err.writeByte('\n');
+    }
+    if (opts.profile) try prof.report(&s.image, err, 20);
     if (opts.triage and stop.isFault()) try printTriage(err, &tracker, stop);
     if (opts.state_hash) try err.print("state: {x:0>16} retired={d}\n", .{ std.hash.Wyhash.hash(0, s.stateBytes()), s.retired() });
     if (opts.state_dump) {
@@ -779,6 +840,28 @@ fn printTriage(err: *Io.Writer, tracker: *ladybug.ir.taint.Tracker, stop: ladybu
             }
         },
     }
+}
+
+fn coverageBlock(ctx: ?*anyopaque, _: ladybug.instrument.Ctx, pc: u64) void {
+    const c: *ladybug.emu.drcov.Coverage = @ptrCast(@alignCast(ctx.?));
+    // The reach comes from the translate hook; a block seen before keeps
+    // the size it was recorded with.
+    c.visit(pc, pc);
+}
+
+fn coverageTranslate(ctx: ?*anyopaque, _: ladybug.instrument.Ctx, pc: u64, pc_end: u64, _: u64) void {
+    const c: *ladybug.emu.drcov.Coverage = @ptrCast(@alignCast(ctx.?));
+    c.sizes.put(c.gpa, pc, @intCast(@min(pc_end -| pc, 0xffff))) catch {};
+}
+
+fn profileBlock(ctx: ?*anyopaque, _: ladybug.instrument.Ctx, pc: u64) void {
+    const p: *ladybug.emu.profile.Profile = @ptrCast(@alignCast(ctx.?));
+    p.visit(pc, p.lengths.get(pc) orelse 1);
+}
+
+fn profileTranslate(ctx: ?*anyopaque, _: ladybug.instrument.Ctx, pc: u64, _: u64, insns: u64) void {
+    const p: *ladybug.emu.profile.Profile = @ptrCast(@alignCast(ctx.?));
+    p.lengths.put(p.gpa, pc, insns) catch {};
 }
 
 fn writeSnapshot(gpa: std.mem.Allocator, io: std.Io, s: *ladybug.session.Session, path: []const u8, err: *Io.Writer) !void {

@@ -1144,6 +1144,25 @@ all of SRAM.
   functions, with ELF symbols.
 - **I5.** Part 5's C API and Python bindings expose I1-I2 and S1-S4.
 
+*I status: I1-I4 done.* I1 `src/instrument.zig`: one `Core` with the
+hooks (block translated, block, instruction at a filtered pc, memory
+read/write with ranges and both phases, exception entry/return/reset,
+stop) wired into the engine, the address space and the cores; with
+nothing attached nothing is installed. I2 a hook is handed a `Ctx`:
+registers by schema name, memory, `setPc` (an `insn` hook that sets it
+skips the instruction and the engine dispatches again -- function
+hooking), `stopRun`, the log; the engine settles deferred writes before
+a hook and rechecks `code_written` after one (round-13 item 4). The cost
+is contained: an `on_insn` hook forces the exact form only in blocks
+whose own guest pcs it watches (`Tb.has_hook`, from 2c's `insn_pcs`), and
+a ranged memory hook leaves the pages it does not cover on the fast
+memory path. I3 `src/lua_instr.zig`: `emu --script FILE.lua` in the
+peripheral plugins' sandbox and budgets (`on_pc`, `on_write`, `on_read`,
+`on_block`, `on_exception`, `on_stop`, `cpu.<reg>` read and write,
+`mem:read`/`mem:write`, `stop`, `retired`, `print` to stdout);
+docs/instrumentation.md. I4 `--coverage FILE` in drcov format (one
+module, the image's executable segments) and `--profile` by ELF symbol.
+
 *Acceptance for I.* One Lua script, on MicroPython or CNC, that counts
 calls to a function, dumps a buffer when it is written and makes a
 function return early, with the effect of each visible. With no hook

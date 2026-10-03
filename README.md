@@ -2,6 +2,7 @@
 ## Documentation
 - [The IR](/docs/ir.md)
 - [The debugger](/docs/debugger.md) (both halves: `emu --debug`, `run -i`)
+- [Instrumentation: Lua scripts, coverage, profiling](/docs/instrumentation.md)
 - [The snapshot format](/docs/snapshot-format.md)
 - [The trace format](/docs/trace-format.md)
 - [Machine files](/docs/machine-file.md) and [peripheral plugins](/docs/plugins.md)

@@ -61,8 +61,8 @@ pub const c = @cImport({
     @cInclude("lualib.h");
 });
 
-const State = c.lua_State;
-const REGISTRY: c_int = -1_000_000 - 1000; // LUA_REGISTRYINDEX with LUAI_MAXSTACK 1000000
+pub const State = c.lua_State;
+pub const REGISTRY: c_int = -1_000_000 - 1000; // LUA_REGISTRYINDEX with LUAI_MAXSTACK 1000000
 
 /// VM instructions between two runs of the budget hook.
 const HOOK_EVERY = 10_000;
@@ -112,12 +112,15 @@ pub const Diagnostic = struct {
 };
 
 // -- small helpers over the C API (the macros do not all translate) -------------
+//
+// `pub` where `src/lua_instr.zig` (analysis scripts, which run in this same
+// sandbox) needs them.
 
-fn pop(L: *State, n: c_int) void {
+pub fn pop(L: *State, n: c_int) void {
     c.lua_settop(L, -n - 1);
 }
 
-fn pcall(L: *State, nargs: c_int, nres: c_int, msgh: c_int) c_int {
+pub fn pcall(L: *State, nargs: c_int, nres: c_int, msgh: c_int) c_int {
     const prev = stall.enter(L);
     defer stall.leave(prev);
     return c.lua_pcallk(L, nargs, nres, msgh, 0, null);
@@ -221,14 +224,14 @@ const stall = struct {
     }
 };
 
-fn toSlice(L: *State, idx: c_int) ?[]const u8 {
+pub fn toSlice(L: *State, idx: c_int) ?[]const u8 {
     if (c.lua_type(L, idx) != c.LUA_TSTRING) return null;
     var len: usize = 0;
     const p = c.lua_tolstring(L, idx, &len) orelse return null;
     return p[0..len];
 }
 
-fn pushFn(L: *State, f: c.lua_CFunction) void {
+pub fn pushFn(L: *State, f: c.lua_CFunction) void {
     c.lua_pushcclosure(L, f, 0);
 }
 
@@ -236,7 +239,7 @@ fn upvalue(i: c_int) c_int {
     return REGISTRY - i;
 }
 
-fn getRef(L: *State, ref: c_int) void {
+pub fn getRef(L: *State, ref: c_int) void {
     _ = c.lua_rawgeti(L, REGISTRY, ref);
 }
 
@@ -266,7 +269,7 @@ fn raiseSentinel(L: *State) c_int {
 
 /// Run `f(ctx)` as a protected call: a Lua error (memory, most likely) comes
 /// back as false with the message in `err`, instead of reaching Lua's panic.
-fn protect(L: *State, f: c.lua_CFunction, ctx: *anyopaque, err: ?*Diagnostic) bool {
+pub fn protect(L: *State, f: c.lua_CFunction, ctx: *anyopaque, err: ?*Diagnostic) bool {
     pushFn(L, f);
     c.lua_pushlightuserdata(L, ctx);
     if (pcall(L, 1, 0, 0) == c.LUA_OK) return true;
@@ -275,7 +278,7 @@ fn protect(L: *State, f: c.lua_CFunction, ctx: *anyopaque, err: ?*Diagnostic) bo
     return false;
 }
 
-fn ctxOf(comptime T: type, L: *State) *T {
+pub fn ctxOf(comptime T: type, L: *State) *T {
     return @ptrCast(@alignCast(c.lua_touserdata(L, 1).?));
 }
 
@@ -357,8 +360,27 @@ pub const Script = struct {
     /// The hook is registered at its normal rate (not the post-trip 1).
     hook_normal: bool = false,
 
+    /// How a host installs its own globals before the chunk runs (an
+    /// analysis script's `on_pc`, `cpu`, `mem`): called with the sandbox
+    /// built, inside a protected call.
+    pub const Install = struct {
+        ctx: *anyopaque,
+        func: *const fn (ctx: *anyopaque, L: *State) void,
+    };
+
     /// Load and run `path`, which must return the plugin table.
     pub fn load(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, limits: Limits, diag: *Diagnostic) LoadError!*Script {
+        return loadWith(gpa, io, path, log_out, limits, diag, null, true);
+    }
+
+    /// Load an analysis script (`emu --script`): the same sandbox and the
+    /// same budgets, but the chunk returns nothing and `install` puts the
+    /// host's globals in place first.
+    pub fn loadAnalysis(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, limits: Limits, diag: *Diagnostic, install: Install) LoadError!*Script {
+        return loadWith(gpa, io, path, log_out, limits, diag, install, false);
+    }
+
+    fn loadWith(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, limits: Limits, diag: *Diagnostic, install: ?Install, want_table: bool) LoadError!*Script {
         const src = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22)) catch |e| {
             diag.set("cannot read {s}: {t}", .{ path, e });
             return LoadError.ReadFailed;
@@ -392,6 +414,11 @@ pub const Script = struct {
 
         self.armBudget();
         if (!protect(L, openSandbox, self, diag)) return LoadError.ScriptFailed;
+        if (install) |ins| {
+            var h = InstallHost{ .script = self, .install = ins };
+            self.armBudget();
+            if (!protect(L, InstallHost.run, &h, diag)) return LoadError.ScriptFailed;
+        }
 
         // Load (as text only: no precompiled bytecode) and run the chunk.
         pushFn(L, msgHandler);
@@ -403,11 +430,15 @@ pub const Script = struct {
             return LoadError.ScriptFailed;
         }
         self.armBudget();
-        if (pcall(L, 0, 1, -2) != c.LUA_OK) {
+        if (pcall(L, 0, if (want_table) 1 else 0, -2) != c.LUA_OK) {
             const msg = self.errorText(-1);
             diag.set("{s}", .{firstLine(msg)});
             self.logTrace(msg);
             return LoadError.ScriptFailed;
+        }
+        if (!want_table) {
+            pop(L, 1); // the message handler
+            return self;
         }
         // Check the plugin table and keep its models, protected.
         var v = Validate{ .script = self, .diag = diag };
@@ -443,6 +474,11 @@ pub const Script = struct {
     /// deadline is only started by the first hook run (a callback that ends
     /// within 10k instructions never reads the clock), and the hook is only
     /// re-registered after a trip left it firing every instruction.
+    /// Start a callback's budget of VM instructions and wall time.
+    pub fn arm(self: *Script) void {
+        self.armBudget();
+    }
+
     fn armBudget(self: *Script) void {
         self.ticks = self.limits.ticks;
         self.deadline = 0;
@@ -566,6 +602,17 @@ pub const Script = struct {
     pub fn createInstance(self: *Script, gpa: Allocator, model: []const u8, host: device.Host, args_json: []const u8, diag: *Diagnostic) Instance.CreateError!*Instance {
         return Instance.create(gpa, host, LuaDev.Init{ .script = self, .model = model, .args_json = args_json, .diag = diag }, LuaDev.init);
     }
+
+    const InstallHost = struct {
+        script: *Script,
+        install: Install,
+
+        fn run(L0: ?*State) callconv(.c) c_int {
+            const self = ctxOf(InstallHost, L0.?);
+            self.install.func(self.install.ctx, L0.?);
+            return 0;
+        }
+    };
 
     fn logTrace(self: *Script, msg: ?[]const u8) void {
         const w = self.log_out orelse return;

@@ -91,6 +91,29 @@ pub const RetireHook = struct {
     func: *const fn (ctx: ?*anyopaque, pc: u64, extra: u32) void,
 };
 
+/// What an instruction hook does next.
+pub const Action = enum {
+    /// Run the instruction.
+    go,
+    /// The hook changed the pc (or the registers): do not run it; the
+    /// engine dispatches again from wherever the pc now is.
+    redirect,
+    /// End the run here, before the instruction.
+    stop,
+};
+
+/// A hook called before the instruction at one of `pcs`.
+pub const InsnHook = struct {
+    ctx: ?*anyopaque = null,
+    /// The addresses it wants. Null: every instruction (expensive).
+    pcs: ?*const std.AutoHashMapUnmanaged(u64, void) = null,
+    func: *const fn (ctx: ?*anyopaque, pc: u64) Action,
+
+    pub fn wants(self: *const InsnHook, pc: u64) bool {
+        return if (self.pcs) |p| p.contains(pc) else true;
+    }
+};
+
 pub const Env = struct {
     /// The guest CPU state. Globals are byte offsets into this, and `ld`/`st`
     /// address it directly.
@@ -105,6 +128,10 @@ pub const Env = struct {
     /// by the engine when a run starts.
     breaks: ?*const std.AutoHashMapUnmanaged(u64, void) = null,
     break_armed: bool = false,
+    /// Called before an instruction at one of its pcs, with the state
+    /// exact (the engine runs such a block in the exact form). What
+    /// instrumentation hooks and function hooking are built on.
+    on_insn: ?InsnHook = null,
     /// Guest instructions left to start. Null means no limit. Checked at each
     /// `insn_start`, so the budget is exact even in the middle of a block.
     budget: ?u64 = null,
@@ -231,6 +258,10 @@ pub const Exit = union(enum) {
     mem_fault: struct { at: Loc, addr: u64, kind: AccessKind, err: MemError },
     /// The budget ran out; this instruction is the first *not* run.
     budget: Loc,
+    /// An instruction hook asked for something before this instruction,
+    /// which has not started (`Env.on_insn`): `redirect` if it changed
+    /// where to go (the pc is the hook's), `stop` to end the run.
+    hook: struct { at: Loc, stop: bool },
 };
 
 pub const Error = error{
@@ -286,6 +317,11 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                     if (env.break_armed and b.contains(cur.pc)) return .{ .budget = cur };
                     env.break_armed = true;
                 }
+                if (env.on_insn) |h| if (h.wants(cur.pc)) switch (h.func(h.ctx, cur.pc)) {
+                    .go => {},
+                    .redirect => return .{ .hook = .{ .at = cur, .stop = false } },
+                    .stop => return .{ .hook = .{ .at = cur, .stop = true } },
+                };
                 if (env.budget) |*left| left.* -|= 1 + @as(u64, merged);
                 in_insn = true;
             },

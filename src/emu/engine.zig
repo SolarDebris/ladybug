@@ -210,6 +210,13 @@ pub const BlockHook = struct {
     func: *const fn (ctx: ?*anyopaque, pc: u64) void,
 };
 
+/// A block was translated: its guest address, how far it reaches and how
+/// many guest instructions it holds.
+pub const TranslateHook = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, pc: u64, pc_end: u64, insns: u64) void,
+};
+
 pub const ResetHook = struct {
     ctx: ?*anyopaque = null,
     func: *const fn (ctx: ?*anyopaque, pc: u64) ?Stop,
@@ -260,6 +267,12 @@ pub fn Engine(comptime Arch: type) type {
             live_in: ?*ir.opt.StateBits = null,
             /// Guest instructions in it (its `insn_start`s).
             insns: u64 = 0,
+            /// Does the block hold an instruction an `on_insn` hook wants?
+            /// Computed against the hook set of generation `hook_gen`,
+            /// from the block's own guest pcs: a hook forces the exact
+            /// form only in the blocks it watches.
+            has_hook: bool = false,
+            hook_gen: u32 = 0,
             /// Times it has run, up to `hot`: a block is optimised (and
             /// compiled to the compact form) once it has run `hot` times,
             /// so code that runs a few times does not pay for it.
@@ -376,6 +389,9 @@ pub fn Engine(comptime Arch: type) type {
         /// Every block in the exact form (a debugger's watchpoints stop a
         /// run at the next instruction boundary).
         debug_exact: bool = false,
+        /// Bumped whenever the `on_insn` hook or its pcs change, so each
+        /// block works out again whether it holds one.
+        hook_gen: u32 = 1,
         /// Optimise direct exits against their successors' live-in sets
         /// (M12.IR2 1a). Off: every exit writes every global.
         exit_live: bool = true,
@@ -411,6 +427,10 @@ pub fn Engine(comptime Arch: type) type {
         /// control flow (data injection setting the PC). The pc is re-read
         /// after it runs.
         on_pc: ?BlockHook = null,
+        /// Called once for every block translated, with its guest address
+        /// and how many instructions it holds: what coverage tools and
+        /// disassembly-on-demand hang off.
+        on_translate: ?TranslateHook = null,
         /// Called when the guest requests a system reset (SYSRESETREQ). It
         /// performs the warm reset and returns null to continue, or a Stop to
         /// end the run (stop-on-reset, or a reset loop). With no hook, a reset
@@ -639,6 +659,7 @@ pub fn Engine(comptime Arch: type) type {
             if (self.dump.op) if (self.dump_out) |w| {
                 ir.writeBlock(w, b.*) catch {};
             };
+            if (self.on_translate) |h| h.func(h.ctx, pc, b.pc_end, tb.insns);
             try self.cache.put(self.gpa, key, tb);
             if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
             self.stats.translations += 1;
@@ -703,6 +724,22 @@ pub fn Engine(comptime Arch: type) type {
                 tb.live_in = li;
             }
             return tb.live_in.?;
+        }
+
+        /// Does `tb` hold an instruction an `on_insn` hook asked for? Only
+        /// such a block needs the exact form; the rest keep the optimised
+        /// one, so a hook on one function leaves the others at full speed.
+        fn blockHasHook(self: *Self, tb: *Tb) bool {
+            const h = self.env.on_insn orelse return false;
+            if (tb.hook_gen == self.hook_gen) return tb.has_hook;
+            tb.hook_gen = self.hook_gen;
+            tb.has_hook = false;
+            if (h.pcs == null) {
+                tb.has_hook = true;
+            } else for (tb.raw.insn_pcs.items) |pc| {
+                if (h.wants(pc)) tb.has_hook = true;
+            }
+            return tb.has_hook;
         }
 
         /// Drop a block's optimised form, before optimising it again.
@@ -1048,7 +1085,17 @@ pub fn Engine(comptime Arch: type) type {
                 };
 
                 if (self.coverage) |c| c.visit(pc);
-                if (self.on_block) |h| h.func(h.ctx, pc);
+                if (self.on_block) |h| {
+                    // A hook reads and writes the machine: the state it
+                    // sees must be the state the guest has.
+                    self.settle();
+                    h.func(h.ctx, pc);
+                    // It may have written the code about to run.
+                    if (self.space.code_written) {
+                        self.flush();
+                        continue;
+                    }
+                }
                 self.stats.blocks_run += 1;
 
                 // Every mid-block stop puts the CPU back at the start of the
@@ -1059,7 +1106,7 @@ pub fn Engine(comptime Arch: type) type {
                 // the guest can stop (a guest access, a helper, the
                 // instruction after one, an exit); tracing, taint and a
                 // budget that ends inside the block need every boundary.
-                const exact = self.env.taint != null or self.env.on_retire != null or self.env.breaks != null or self.debug_exact or
+                const exact = self.env.taint != null or self.env.on_retire != null or self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
                     (if (self.env.budget) |left| left < tb.insns else false);
                 // The last exit's epilogue is owed unless this is the
                 // successor it was optimised for, run in the optimised form
@@ -1131,6 +1178,20 @@ pub fn Engine(comptime Arch: type) type {
                         // and the next instruction.
                         self.resume_at = .after_hooks;
                         return .max_insns;
+                    },
+                    .hook => |h| {
+                        if (use_opt) self.stopped(tb, h.at.op);
+                        if (h.stop) {
+                            // The hook asked to stop before this
+                            // instruction: leave the CPU on it.
+                            self.arch.restoreState(h.at.pc, h.at.extra);
+                            return .{ .requested = h.at.pc };
+                        }
+                        // A redirect: the hook set the pc, so put the
+                        // architecture back on the boundary it stopped at
+                        // -- keeping the pc the hook chose.
+                        self.arch.restoreState(self.arch.pc(), h.at.extra);
+                        continue;
                     },
                     .helper_stop => |at| {
                         if (use_opt) self.stopped(tb, at.op);
