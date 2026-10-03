@@ -55,9 +55,13 @@ PLUGIN_SO := $(PLUGINS:%=plugins/build/liblbt_%.so)
 PLUGIN_CFLAGS := -shared -fPIC -O2 -g -Wall -Wextra -Werror -std=c11 \
                  -fvisibility=hidden -I../../include
 
+# Compiled to a private name and renamed into place: a machine file names
+# these libraries, so another process may be dlopening one while this runs,
+# and a half-written .so makes `ladybug` exit at setup. `mv` within a
+# directory is atomic.
 plugins/build/liblbt_%.so: plugins/%.c plugins/lbt_util.h ../../include/ladybug_plugin.h
 	@mkdir -p plugins/build
-	$(CC) $(PLUGIN_CFLAGS) -o $@ $<
+	$(CC) $(PLUGIN_CFLAGS) -o $@.$$$$.new $< && mv -f $@.$$$$.new $@
 
 ALL += $(PLUGIN_SO)
 

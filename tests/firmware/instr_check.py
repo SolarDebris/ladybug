@@ -37,7 +37,8 @@ Then:
           observe-only script costs more than --max-hook-cost (default
           5x), which would mean the hook is not off the fast path.
   drcov   --coverage FILE on the same run, read by drcov_check.py against
-          the run's own trace.
+          a trace of that same run -- the same console input included, or
+          the blocks only the input reaches look unexecuted.
 
 The two scripts are committed, written by hand from docs/instrumentation.md
 as an outside user would: instr/grbl.lua (observe-only) and
@@ -69,7 +70,8 @@ MACHINE = os.path.join(HERE, "machines", "stm32f4.json")
 INSNS = 6_000_000          # enough for the defaults path, the settings dump and the banner
 BUFFER = "settings"        # the struct settings_reset fills
 EARLY_SYM = "report_grbl_settings"   # the function grbl_early.lua returns from
-COUNTED = ("protocol_execute_runtime", "report_grbl_settings")
+COUNTED = ("protocol_execute_runtime", "report_grbl_settings", "protocol_execute_line")
+CONSOLE_IN = b"$$\n"       # GRBL's "dump your settings": one line, parsed once
 EARLY = "report_grbl_settings"
 
 SCRIPTS = os.path.join(HERE, "instr")
@@ -78,7 +80,7 @@ EARLY = os.path.join(SCRIPTS, "grbl_early.lua")  # ... and returns early from re
 # The addresses the scripts hard-code, checked against the ELF so a stale
 # script is a failure rather than a silent zero count.
 WANT_ADDR = {"RUNTIME": "protocol_execute_runtime", "SETTINGS": "report_grbl_settings",
-             "BUF": BUFFER}
+             "BUF": BUFFER, "EXEC_LINE": "protocol_execute_line", "LINE": "line"}
 
 
 def syms(elf):
@@ -133,7 +135,7 @@ def check_addrs(s, path):
     return out
 
 
-def truth(lb, tmp, script=None):
+def truth(lb, tmp, script=None, console_in=None):
     """What the binary trace says: the call counts, and the buffer's contents
     after each write to it. Read with the doc-only reader, so the script is
     checked against something independent of it."""
@@ -142,7 +144,7 @@ def truth(lb, tmp, script=None):
     import struct
     s = syms(CNC)
     lbt = os.path.join(tmp, "cnc.lbt")
-    emu(lb, ["--trace-out", lbt] + (["--script", script] if script else []))
+    emu(lb, ["--trace-out", lbt] + (["--script", script] if script else []), console_in=console_in)
     r = trc.Reader(open(lbt, "rb").read())
     base, ln = s[BUFFER], sym_size(CNC, BUFFER) or 0x40
     writes, shadow = [], bytearray(ln)
@@ -192,11 +194,13 @@ def main(argv=None) -> int:
         for l in stale:
             bad += 1
             print("addresses: " + l)
-        counts, writes, base, _ = truth(lb, tmp)
+        cin = os.path.join(tmp, "grbl.in")
+        open(cin, "wb").write(CONSOLE_IN)
+        counts, writes, base, _ = truth(lb, tmp, console_in=cin)
         print(f"the trace says: {counts}, {len(writes)} writes into {BUFFER} at {base:#x}")
         # The observe-only script watches the same program the plain trace
         # recorded, so its counts must equal the trace's exactly.
-        r = emu(lb, ["--script", obs])
+        r = emu(lb, ["--script", obs], console_in=cin)
         said = {}
         for l in r["said"]:
             m = re.match(r"lb: count (\S+) (\d+)", l)
@@ -227,16 +231,31 @@ def main(argv=None) -> int:
                       f"\n    trace  {trace_states[i].hex() if i < len(trace_states) else '(no write)'}")
             else:
                 print(f"dump: ok ({len(seen)} dumps of {ln} bytes, each matching the trace)")
+        if not want or "line" in want:
+            got = re.findall(r'^lb: line (\d+) "([^"]*)"$', "\n".join(r["said"]), re.M)
+            fed = CONSOLE_IN.decode().strip()
+            if not got:
+                bad += 1
+                print("line: the script never saw protocol_execute_line")
+            elif got[0][1] != fed:
+                bad += 1
+                print(f"line: the buffer held {got[0][1]!r} when the line ran, the input was {fed!r}")
+            elif len(got) != 1 or counts.get("protocol_execute_line") != 1:
+                bad += 1
+                print(f"line: {len(got)} lines executed and the trace counts"
+                      f" {counts.get('protocol_execute_line')}, want 1 of each")
+            else:
+                print(f"line: ok (one line executed, the buffer held {fed!r} -- the input)")
         if not want or "early" in want:
-            plain = emu(lb, [])
-            e = emu(lb, ["--script", script])
+            plain = emu(lb, [], console_in=cin)
+            e = emu(lb, ["--script", script], console_in=cin)
             got = e["console"]
             lost = [k for k in ("$0=", "$23=") if k in plain["console"] and k not in got]
             kept = "Grbl 0.8c" in got
             hits = next((int(m.group(1)) for m in [re.match(r"lb: early (\d+)", l) for l in e["said"]] if m), 0)
             # The early return changes the program, so its counts are checked
             # against a trace of *that* run, and must differ from the plain one.
-            e_counts, _, _, _ = truth(lb, tmp, script=script)
+            e_counts, _, _, _ = truth(lb, tmp, script=script, console_in=cin)
             e_said = {m.group(1): int(m.group(2)) for m in
                       [re.match(r"lb: count (\S+) (\d+)", l) for l in e["said"]] if m}
             # The redirected pc is skipped, so the instruction at it never
@@ -266,8 +285,8 @@ def main(argv=None) -> int:
             else:
                 print(f"early: ok ({hits} early returns, the settings dump gone, the banner kept)")
         if not want or "observe" in want:
-            n = emu(lb, [], trace=True)
-            o = emu(lb, ["--script", obs], trace=True)
+            n = emu(lb, [], trace=True, console_in=cin)
+            o = emu(lb, ["--script", obs], trace=True, console_in=cin)
             if n["trace"] != o["trace"]:
                 bad += 1
                 i = next((k for k, (x, y) in enumerate(zip(n["trace"], o["trace"])) if x != y), None)
@@ -297,14 +316,16 @@ def main(argv=None) -> int:
                     print(f"bench: {name} costs {ratio:.2f}x with a hook, over the {a.max_hook_cost}x limit")
         if not want or "drcov" in want:
             cov = os.path.join(tmp, "cnc.drcov")
-            emu(lb, ["--coverage", cov])
+            emu(lb, ["--coverage", cov], console_in=cin)
             if not os.path.exists(cov):
                 bad += 1
                 print("drcov: --coverage wrote nothing")
             else:
+                # The comparison trace must be the same run: with the console
+                # line, or its blocks (protocol_execute_line's) look unreached.
                 p = subprocess.run([sys.executable, os.path.join(HERE, "drcov_check.py"), cov,
                                     "--ladybug", lb, "--machine", MACHINE, "--elf", CNC,
-                                    "--max-insns", str(INSNS)],
+                                    "--max-insns", str(INSNS), "--", "--console-in", cin],
                                    capture_output=True, text=True)
                 print("drcov: " + (p.stdout.strip().splitlines() or ["(no output)"])[-1])
                 bad += p.returncode != 0

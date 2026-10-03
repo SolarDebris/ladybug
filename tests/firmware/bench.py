@@ -46,6 +46,14 @@ Workloads:
   mmio-poll   bench/mmio_poll.c: MMIO polling (UART STATE, SysTick CVR) next to
               RAM loads/stores, mps2-an385 with the C plugin (~ 25M insns)
   mmio-lua    the same with the Lua CMSDK UART (mps2-an385-lua)
+  branchy     bench/branchy.c: short blocks and tight loops, mps2-an385
+              (~18M insns; the hottest blocks are 2-8 instructions, against
+              loop's 15-18, so block dispatch dominates rather than hiding)
+  tz-ram      arch/v8m/src/b_ramloop.c on mps2-an505 (Cortex-M33, secure):
+              a load/store-heavy loop over a 4 KiB table, ~17M insns. The
+              fast memory path is off whenever the address space has an MMU
+              and the Security Extension installs one, so this is the run
+              that shows what that costs
 """
 from __future__ import annotations
 
@@ -66,6 +74,8 @@ IMAGES = os.path.join(REPO, "firmware", "images")
 BENCH_BUILD = os.path.join(HERE, "bench", "build")
 LOOP_ITERS = 100000   # ~ 97M instructions
 POLL_ITERS = 4000     # ~ 25M instructions
+BRANCHY_ITERS = 2000  # ~ 18M instructions, in blocks of 2-8
+TZ_ITERS = 4000       # ~ 17M instructions, almost all loads and stores
 
 CC = ["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft",
       "-ffreestanding", "-fno-builtin", "-nostdlib", "-O1", "-Wall", "-DBOARD_MPS2_AN385",
@@ -86,6 +96,31 @@ def build_loop(iters: int, prog: str = "loop") -> str:
     subprocess.run(["ld.lld", "-T", os.path.join(HERE, "src", "link.ld"), "--gc-sections", "-nostdlib",
                     "--defsym=FLASH_BASE=0x00000000", "--defsym=RAM_SIZE=0x10000", "-o", elf] + objs,
                    check=True)
+    return elf
+
+
+# ARMv8-M (Cortex-M33, secure) for the TrustZone workloads: the fast memory
+# path is off whenever the address space has an MMU, and the Security
+# Extension installs one, so these are the runs M12.P's S2 is aimed at.
+V8M = os.path.join(HERE, "arch", "v8m")
+CC_V8M = ["clang", "--target=thumbv8m.main-none-eabi", "-mcpu=cortex-m33", "-mcmse", "-mthumb",
+          "-O1", "-g", "-ffreestanding", "-fno-builtin", "-nostdlib", "-Wall",
+          "-I", os.path.join(V8M, "src")]
+
+
+def build_v8m(iters: int, prog: str = "b_ramloop") -> str:
+    """A v8-M bench firmware, linked for mps2-an505's secure world."""
+    os.makedirs(BENCH_BUILD, exist_ok=True)
+    elf = os.path.join(BENCH_BUILD, f"{prog}_m33_{iters}.elf")
+    if os.path.exists(elf):
+        return elf
+    objs = []
+    for src, name in ((os.path.join(V8M, "src", prog + ".c"), f"{prog}_m33_{iters}.o"),
+                      (os.path.join(V8M, "src", "rt.c"), f"rt_m33_{iters}.o")):
+        o = os.path.join(BENCH_BUILD, name)
+        subprocess.run(CC_V8M + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+        objs.append(o)
+    subprocess.run(["ld.lld", "-T", os.path.join(V8M, "src", "link.ld"), "-o", elf] + objs, check=True)
     return elf
 
 
@@ -113,6 +148,10 @@ def workloads():
           qemu=["-M", "mps2-an385"]),
         W("mmio-lua", m("mps2-an385-lua.json"), ("mmio_poll", POLL_ITERS), r"DONE [0-9a-f]{8}",
           qemu=["-M", "mps2-an385"]),
+        W("branchy", m("mps2-an385.json"), ("branchy", BRANCHY_ITERS), r"DONE [0-9a-f]{8}",
+          qemu=["-M", "mps2-an385"]),
+        W("tz-ram", m("mps2-an505.json"), lambda: build_v8m(TZ_ITERS), r"DONE [0-9a-f]{8}",
+          qemu=["-M", "mps2-an505", "-cpu", "cortex-m33"]),
         W("a32-alu", os.path.join(REPO, "machines", "versatilepb.json"),
           os.path.join(HERE, "arch/a32/build/v5te/t_alu.elf"), r"DONE [0-9a-f]{8}",
           max_insns=250_000, qemu=["-M", "versatilepb", "-cpu", "arm926"], needs="armv5te"),
@@ -141,12 +180,29 @@ def build_commit(rev: str, cache: str) -> tuple[str, str]:
 
 
 def build_plugins(include_dir: str):
+    """Rebuild the C plugins against one commit's include/ -- compiling to a
+    private name and renaming into place, because another process may be
+    loading these very files.
+
+    The machine files name `plugins/build/liblbt_*.so`, so every check that
+    runs a machine with a C plugin dlopens them while this runs. Writing them
+    in place let a concurrent run see a half-written library: `ladybug` exited
+    3 at setup, which (before 66266e0) the arch runner reported as a passing
+    suite. `rename` within a directory is atomic, and a process that already
+    has the old file open keeps it, so the swap is invisible either way."""
     out = os.path.join(HERE, "plugins", "build")
     os.makedirs(out, exist_ok=True)
     for p in ("cmsdk_uart", "stm32", "nrf"):
-        subprocess.run(["cc", "-O2", "-g", "-shared", "-fPIC", "-std=c11", "-fvisibility=hidden",
-                        "-I", include_dir, "-o", os.path.join(out, f"liblbt_{p}.so"),
-                        os.path.join(HERE, "plugins", f"{p}.c")], check=True)
+        final = os.path.join(out, f"liblbt_{p}.so")
+        tmp = f"{final}.{os.getpid()}.new"
+        try:
+            subprocess.run(["cc", "-O2", "-g", "-shared", "-fPIC", "-std=c11", "-fvisibility=hidden",
+                            "-I", include_dir, "-o", tmp, os.path.join(HERE, "plugins", f"{p}.c")],
+                           check=True)
+            os.replace(tmp, final)          # atomic within the directory
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 FLAGS: list[str] = []
@@ -247,7 +303,9 @@ def main(argv=None) -> int:
         if only and w["name"] not in only:
             continue
         image = w["image"]
-        if isinstance(image, tuple):
+        if callable(image):
+            image = image()                      # a workload that builds itself
+        elif isinstance(image, tuple):
             image = build_loop(image[1], image[0])
         if not os.path.exists(image) or not os.path.exists(w["machine"]):
             print(f"{w['name']:<10} missing {image if not os.path.exists(image) else w['machine']}")
@@ -265,7 +323,7 @@ def main(argv=None) -> int:
                 if "stop: max-insns" not in err:
                     print(f"{w['name']:<10} {label}: stopped before max-insns: {err.strip().splitlines()[-1]}")
                 insns = w["max_insns"]
-            elif isinstance(w["image"], tuple):
+            elif callable(w["image"]) or isinstance(w["image"], tuple):
                 # Measured on the image that is actually timed. (This was an
                 # extrapolation from two short builds, count(N) = a*N + b;
                 # that came out 4 instructions low for loop at N=100000, so

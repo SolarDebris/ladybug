@@ -52,7 +52,8 @@ ARCHES = {
         board="virt", qemu="qemu-system-arm", cpu="cortex-a15",
         elfs="build/*.elf",
         trace="pc r0-r12 sp lr cpsr  (as A32; --trace-sys adds SCTLR/TTBR/DACR)",
-        oracle="oracle_a32.py", omachine="virt"),
+        oracle="oracle_a32.py", omachine="virt",
+        lmachine="../../../machines/virt-a15.json"),
     "a64": dict(
         dir="a64", make=["make", "-s"],
         board="virt,gic-version=3", qemu="qemu-system-aarch64", cpu="cortex-a53",
