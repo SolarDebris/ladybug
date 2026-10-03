@@ -27,8 +27,17 @@ tracecheck.json):
   revcheck       tools/revcheck.py: reverse execution against a forward run
   instr          instr_check.py: the Lua hooks, --coverage (through
                  drcov_check.py) and --profile on GRBL
+  python         tools/pycheck.py: the Python bindings' pytest suite
+                 (python/tests, docs/python.md) against that build
+  memwatch       memwatch_check.py: a write through a bit-band window is
+                 reported where the byte changed, by the trace, an
+                 on_write hook and the debugger's lw
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   arch           arch/run_arch.py --trace: every ARM profile against QEMU
+
+--quick keeps every check but narrows the slow ones (the two readers and
+fastmem to a representative subset of runs, instr without its bench), for
+per-commit use; the full set belongs at a milestone boundary.
 
 A check whose feature the build does not have (exit 2, or a tool that is
 not in the tree yet) is reported as "skipped", not as a failure. The exit
@@ -68,9 +77,24 @@ CHECKS = [
     ("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"]),
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
+    ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}"]),
+    ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
     ("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua"]),
 ]
+# --quick: extra arguments that narrow the slow checks. The runs named here
+# cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in
+# the line), v8m TrustZone, v81m, a32, a board test, MicroPython with C and
+# with Lua plugins, CNC, and both fuzz replays -- which is what the readers
+# can actually regress on; the full set re-reads 71 runs of the same shapes.
+QUICK_ONLY = ("arch/v6m/t_ldst,arch/dspvfp/t_vfp,arch/v8m/m33/t_sau_tt,arch/v81m/t_lob,"
+              "arch/a32/v5te/t_modes,tests/mps2-an385/t_except,upy-c,upy-lua,cnc,fuzz/")
+QUICK = {"reader": ["--only", QUICK_ONLY],
+         "snapfile": ["--only", QUICK_ONLY],
+         "fastmem": ["--only", QUICK_ONLY],
+         # instr's bench step is 10 bench runs; the hook checks are the point.
+         "instr": ["--only", "count,dump,early,observe,drcov"]}
+
 # run.py's pass count at the time this gate was written: fewer means a
 # regression, more means the floor should be raised.
 RUN_PASS_FLOOR = 60
@@ -149,6 +173,9 @@ def main(argv=None) -> int:
     ap.add_argument("--ref-ladybug", help="the build whose traces are the reference")
     ap.add_argument("--out", help="keep each check's full output in this directory")
     ap.add_argument("--only", help="a comma-separated subset of the check names")
+    ap.add_argument("--quick", action="store_true",
+                    help="narrow the slow checks (the readers to a representative subset of runs,"
+                         " instr without its bench): the same checks, a few minutes instead of ~15")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args(argv)
     if a.list:
@@ -175,6 +202,8 @@ def main(argv=None) -> int:
             skipped += 1
             continue
         full = [sys.executable] + [x.format(lb=lb, ref=ref or "", json=ref_json or "") for x in cmd]
+        if a.quick:
+            full += QUICK.get(name, [])
         text, rc, secs = run(full, os.path.join(a.out, name + ".txt") if a.out else None)
         if rc == 2:
             print(f"{name:<12} skipped ({(text.strip().splitlines() or ['exit 2'])[-1][:90]})")
@@ -195,6 +224,13 @@ def main(argv=None) -> int:
         print(f"{'arch':<12} " + ", ".join(out))
     for d in (HERE, os.path.join(HERE, "arch"), TOOLS):
         subprocess.run(["rm", "-rf", os.path.join(d, "__pycache__")])
+    # run.py leaves each case's `ladybug.trace` in .cache/work (about 1.1 GB
+    # for the whole set) and clears each directory before reusing it, so the
+    # files that survive a run are dead weight. The oracle traces beside them
+    # (.cache/<case>-<oracle>-...) are kept: they cost a QEMU run to rebuild.
+    work = os.path.join(HERE, ".cache", "work")
+    if os.path.isdir(work):
+        subprocess.run(["rm", "-rf", work])
     print(f"percommit: {bad} failed, {skipped} skipped")
     return 1 if bad else 0
 

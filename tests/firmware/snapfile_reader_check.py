@@ -37,6 +37,11 @@ sys.path.insert(0, HERE)
 import tracecheck  # noqa: E402
 import trace_reader_check as trc  # noqa: E402
 
+def wanted(only, name):
+    """--only is a comma-separated list of substrings; no --only means every run."""
+    return not only or any(part and part in name for part in only.split(","))
+
+
 class TraceReader(trc.Reader):
     """trace_reader_check's reader, also noting the RAM bytes stores wrote."""
 
@@ -229,7 +234,7 @@ def check(lb, w, at, tmp):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
-    ap.add_argument("--only")
+    ap.add_argument("--only", help="comma-separated substrings of run names")
     ap.add_argument("--at", type=int)
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
@@ -237,7 +242,7 @@ def main(argv=None) -> int:
     ok = diff = 0
     with tempfile.TemporaryDirectory(prefix="lb-snr-") as tmp:
         for w in tracecheck.runs():
-            if (a.only and a.only not in w["name"]) or not os.path.exists(w["image"]):
+            if not wanted(a.only, w["name"]) or not os.path.exists(w["image"]):
                 continue
             try:
                 r = check(lb, w, a.at, tmp)

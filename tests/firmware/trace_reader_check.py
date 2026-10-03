@@ -10,9 +10,11 @@ For every tracecheck run:
     prints, the pc and every `name=value` the text shows must equal the
     reader's state, looked up by name through the arch record's schema
     (sp/lr/pc as r13/r14/r15). Names the schema cannot answer are listed.
-  - memory: a byte shadow of RAM built from the mem records. A store's
-    "old" value and a RAM load's value must agree with every byte the
-    shadow already knows.
+  - memory: a byte shadow of RAM built from the mem records, following
+    v3's resolved `addr` (so an alias or bit-band write lands on the byte
+    it changed) and forgetting the tail of a host write, whose value
+    carries only its first bytes. A store's "old" value and a RAM load's
+    value must agree with every byte the shadow already knows.
   - MMIO: per-address reads, writes and first pc from the mem records with
     the MMIO flag must equal `emu --mmio-stats` on the same run.
   - counts: the stop record's retired count against the insn + fault_insn
@@ -38,14 +40,19 @@ ALIAS = {"sp": "r13", "lr": "r14", "pc": "r15"}
 TOKEN = re.compile(rb"([a-z][a-z0-9_]*)=([0-9a-f]+)")
 
 
+def wanted(only, name):
+    """--only is a comma-separated list of substrings; no --only means every run."""
+    return not only or any(part and part in name for part in only.split(","))
+
+
 class Reader:
     def __init__(self, data: bytes):
         self.d, self.p = data, 0
         if data[:8] != b"LBTRACE\0":
             raise ValueError("bad magic")
         self.version, _ = struct.unpack_from("<HH", data, 8)
-        if self.version != 2:
-            raise ValueError(f"trace version {self.version}: this reader follows the v2 doc")
+        if self.version != 3:
+            raise ValueError(f"trace version {self.version}: this reader follows the v3 doc")
         self.unknown_tags = {}
         self.p = 12
         self.state = None
@@ -55,6 +62,7 @@ class Reader:
         self.insns = self.faults = 0
         self.stop = None
         self.mem_errors = []
+        self.aliased = self.host_writes = 0
         self.events = {}
 
     def u(self, fmt):
@@ -94,10 +102,20 @@ class Reader:
         flags, size, pc, addr, value = self.u("B"), self.u("B"), self.u("Q"), self.u("Q"), self.u("Q")
         old = self.u("Q") if flags & 8 else None
         region = self.u("H")
+        host_len = self.u("Q") if flags & 32 else None    # host write: the whole range
+        issued = self.u("Q") if flags & 64 else None      # aliased: the address the guest named
         write, dev, unmapped = flags & 1, flags & 2, flags & 4
+        if issued is not None:
+            self.aliased += 1
+        if host_len is not None:
+            self.host_writes += 1
         if dev or unmapped:   # --mmio-stats counts unmapped ("unmapped": "log") accesses too
-            e = self.mmio.setdefault(addr, [0, 0, pc])
-            e[1 if write else 0] += 1
+            # An aliased device access is left out of the tally: --mmio-stats
+            # and the trace name different bytes for a bit-band write (see the
+            # report), so comparing them here would assert one of the two.
+            if issued is None:
+                e = self.mmio.setdefault(addr, [0, 0, pc])
+                e[1 if write else 0] += 1
         ram = region != 0xffff and region < len(self.regions) and self.regions[region][0] in (0, 1)
         if dev or unmapped or not ram:
             return
@@ -107,6 +125,11 @@ class Reader:
                 self.check(addr, size, old & mask, pc, "store's old")
             for i in range(size):
                 self.shadow[addr + i] = (value >> (8 * i)) & 0xff
+            # A host write carries only its first `size` bytes, so the rest of
+            # the range is no longer known: forget it rather than trust it.
+            if host_len is not None and host_len > size:
+                for k in range(addr + size, addr + host_len):
+                    self.shadow.pop(k, None)
         else:
             self.check(addr, size, value & mask, pc, "load")
             for i in range(size):
@@ -256,14 +279,18 @@ def check(lb, w, tmp, unknown_names):
             bad.append(f"stop retired {r.stop[0]} vs {r.insns} insn + {r.faults} fault_insn records")
         if r.stop[1] != tstop:
             bad.append(f"stop {r.stop[1]!r} vs text {tstop!r}")
+    al, ho = r.aliased, r.host_writes
     os.unlink(lbt)
-    return bad, n
+    return bad, n, al, ho
+
+
+ALIASED = HOST = 0
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
-    ap.add_argument("--only")
+    ap.add_argument("--only", help="comma-separated substrings of run names")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
@@ -271,9 +298,12 @@ def main(argv=None) -> int:
     unknown = set()
     with tempfile.TemporaryDirectory(prefix="lb-trr-") as tmp:
         for w in tracecheck.runs():
-            if (a.only and a.only not in w["name"]) or not os.path.exists(w["image"]):
+            if not wanted(a.only, w["name"]) or not os.path.exists(w["image"]):
                 continue
-            bad, n = check(lb, w, tmp, unknown)
+            global ALIASED, HOST
+            bad, n, al, ho = check(lb, w, tmp, unknown)
+            ALIASED += al
+            HOST += ho
             if bad:
                 diff += 1
                 print(f"{w['name']:<40} ({n} lines) " + "\n    ".join(bad))
@@ -281,6 +311,8 @@ def main(argv=None) -> int:
                 ok += 1
     if unknown:
         print(f"text-trace names the schema does not answer: {', '.join(sorted(unknown))}")
+    if ALIASED or HOST:
+        print(f"v3 records seen: {ALIASED} aliased (left out of the MMIO tally), {HOST} host writes")
     print(f"{ok} read exactly, {diff} differ (of {ok + diff})")
     return 1 if diff else 0
 

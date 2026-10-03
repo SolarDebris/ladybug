@@ -29,6 +29,11 @@ import tracecheck  # noqa: E402
 import bench  # noqa: E402
 
 
+def wanted(only, name):
+    """--only is a comma-separated list of substrings; no --only means every run."""
+    return not only or any(part and part in name for part in only.split(","))
+
+
 def runs():
     r = tracecheck.runs()
     for name, mach, iters in (("mmio-poll", "mps2-an385.json", 400), ("mmio-lua", "mps2-an385-lua.json", 400)):
@@ -64,14 +69,14 @@ def main(argv=None) -> int:
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--off", default="--no-fast-mem", help="options that turn the fast path off")
     ap.add_argument("--on", default="", help="options for the 'on' run (default: none)")
-    ap.add_argument("--only")
+    ap.add_argument("--only", help="comma-separated substrings of run names")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
     off, on = a.off.split(), a.on.split()
     same = diff = 0
     for w in runs():
-        if a.only and a.only not in w["name"]:
+        if not wanted(a.only, w["name"]):
             continue
         if not os.path.exists(w["image"]):
             continue

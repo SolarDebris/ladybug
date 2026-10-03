@@ -54,6 +54,11 @@ import bench  # noqa: E402
 STATE = re.compile(r"^state: ([0-9a-f]{16}) retired=(\d+)")
 
 
+def wanted(only, name):
+    """--only is a comma-separated list of substrings; no --only means every run."""
+    return not only or any(part and part in name for part in only.split(","))
+
+
 class Unknown(Exception):
     pass
 
@@ -225,7 +230,7 @@ def check_diff(lb, tmp):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
-    ap.add_argument("--only")
+    ap.add_argument("--only", help="comma-separated substrings of run names")
     ap.add_argument("--at", type=int, help="snapshot at this instruction (default: half the run)")
     ap.add_argument("--budget", choices=("total", "remaining"), default="total")
     ap.add_argument("--skip-runs", action="store_true")
@@ -238,7 +243,7 @@ def main(argv=None) -> int:
         try:
             if not a.skip_runs:
                 for w in tracecheck.runs():
-                    if a.only and a.only not in w["name"]:
+                    if not wanted(a.only, w["name"]):
                         continue
                     if not os.path.exists(w["image"]):
                         continue
