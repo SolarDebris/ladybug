@@ -46,7 +46,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
 
-DEFAULT = ("upy-c", "upy-lua", "cnc-long")
+# irq-loop and smc are here because a 300M-instruction soak of the first
+# three did not catch the S1 bugs they exercise: none of them has an
+# interrupt landing at a stable boundary of a hot loop, or code a hot chain
+# overwrites. Long is not the same as varied.
+DEFAULT = ("upy-c", "upy-lua", "cnc-long", "irq-loop", "smc")
 STATE = re.compile(r"^state: ([0-9a-f]+) retired=(\d+)", re.M)
 
 

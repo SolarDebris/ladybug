@@ -41,6 +41,10 @@ Workloads:
   upy-lua     MicroPython micro:bit, Lua plugins, 100M insns
   cnc         P2IM CNC (GRBL) boot to its "Grbl 0.8c ['$' for help]" prompt
   cnc-long    P2IM CNC, 50M insns (steady state after the prompt)
+  irq-loop    bench/irqloop.c: a hot loop of short blocks under SysTick at
+              eight periods, ~9.1M insns. The case superblock traces once
+              ran an interrupt handler inline for (tools/trace_hazard_check.py)
+  smc         bench/smc.c: a RAM function patched from a hot loop, ~5.4M insns
   a-mmu       arch/v7a/src/b_mmuram.c on virt-a15 (Cortex-A15): the
               short-descriptor MMU on, identity-mapped, and a load/store loop
               across four 1 MB sections, 17.1M insns (DONE at 17079924; QEMU
@@ -80,6 +84,8 @@ LOOP_ITERS = 100000   # ~ 97M instructions
 POLL_ITERS = 4000     # ~ 25M instructions
 BRANCHY_ITERS = 2000  # ~ 18M instructions, in blocks of 2-8
 TZ_ITERS = 4000       # ~ 17M instructions, almost all loads and stores
+IRQ_ITERS = 400000    # ~ 9.1M insns, SysTick at eight periods (see bench/irqloop.c)
+SMC_ITERS = 200000    # ~ 5.4M insns, a RAM function patched from a hot loop
 AMMU_ITERS = 3500     # DONE at 17079924 instructions (the v7-A runtime idles after it)
 AMMU_INSNS = 17_100_000
 
@@ -189,6 +195,10 @@ def workloads():
           qemu=["-M", "mps2-an385"]),
         W("tz-ram", m("mps2-an505.json"), lambda: build_v8m(TZ_ITERS), r"DONE [0-9a-f]{8}",
           qemu=["-M", "mps2-an505", "-cpu", "cortex-m33"]),
+        W("irq-loop", m("mps2-an385.json"), ("irqloop", IRQ_ITERS), r"DONE [0-9a-f]{8}",
+          qemu=["-M", "mps2-an385"]),
+        W("smc", m("mps2-an385.json"), ("smc", SMC_ITERS), r"DONE [0-9a-f]{8}",
+          qemu=["-M", "mps2-an385"]),
         W("a-mmu", os.path.join(REPO, "machines", "virt-a15.json"), lambda: build_v7a(AMMU_ITERS),
           r"DONE 8599a21c", max_insns=AMMU_INSNS,
           qemu=["-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256"]),

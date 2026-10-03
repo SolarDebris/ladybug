@@ -29,6 +29,11 @@ tracecheck.json):
                  drcov_check.py) and --profile on GRBL
   tracejoin      tools/tracejoin_check.py: every run with superblock traces
                  on and off -- state hash, stop and console identical
+  irqfz          tools/irqfz_check.py: 200 random hot loops under SysTick
+                 (tools/xfz/gen3.py), traces and the optimiser on vs off
+  hazard         tools/trace_hazard_check.py: the fixed cases traces can
+                 get wrong (an interrupt at a hot block boundary, code a
+                 chain overwrites, a hook's stop inside a chain)
   python         tools/pycheck.py: the Python bindings' pytest suite
   python-harness python_harness_check.py: this harness's bench and GRBL
                  analysis paths ported to the bindings, against the CLI's
@@ -84,6 +89,8 @@ CHECKS = [
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
     ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
+    ("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200"]),
+    ("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"]),
     ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
     ("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
@@ -107,7 +114,8 @@ QUICK = {"reader": ["--only", QUICK_ONLY],
          "instr": ["--only", "count,dump,early,observe,drcov"],
          # cnc-long and the GRBL analysis dominate; api covers the surface a
          # harness leans on and runs in a couple of seconds.
-         "python-harness": ["--only", "api"]}
+         "python-harness": ["--only", "api"],
+         "irqfz": ["--seeds", "0:40"]}
 
 # run.py verdicts that are not "pass" and never will be: no oracle models
 # them. Anything else in its summary is a regression.
