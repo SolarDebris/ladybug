@@ -29,6 +29,9 @@ tracecheck.json):
                  drcov_check.py) and --profile on GRBL
   tracejoin      tools/tracejoin_check.py: every run with superblock traces
                  on and off -- state hash, stop and console identical
+  a-fastmem      a_fastmem_check.py: every arch/v7a test and a demand pager,
+                 the fast memory path on vs --no-fast-mem (ARMv7-A; fastmem
+                 covers the M profile)
   irqfz          tools/irqfz_check.py: 200 random hot loops under SysTick
                  (tools/xfz/gen3.py), traces and the optimiser on vs off
   hazard         tools/trace_hazard_check.py: the fixed cases traces can
@@ -89,6 +92,7 @@ CHECKS = [
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
     ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
+    ("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"]),
     ("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200"]),
     ("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"]),
     ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
