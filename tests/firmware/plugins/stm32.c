@@ -3,7 +3,9 @@
  *
  * Models:
  *
- * "usart"   STM32 USART/UART. Args: { "layout": "v1" | "v2", "rx": "fuzz" }
+ * "usart"   STM32 USART/UART. Args: { "layout": "v1" | "v2",
+ *                                   "rx": "fuzz" | "console",
+ *                                   "rx_gap": instructions }
  *           v1 = F1/F2/F4 (SR 0x00, DR 0x04, BRR 0x08, CR1 0x0c, CR2 0x10,
  *                CR3 0x14, GTPR 0x18; CR1.UE is bit 13)
  *           v2 = F0/F3/F7/L4/G4/H7 (CR1 0x00 with UE bit 0, CR2 0x04, CR3 0x08,
@@ -12,6 +14,15 @@
  *           Transmit is instant, so TXE and TC always read 1. A byte is sent
  *           when UE and TE are both set, as on hardware. Interrupt line 0 is
  *           the USART's global interrupt: (TXE&TXEIE)|(TC&TCIE)|(RXNE&RXNEIE).
+ *           Receive: "fuzz" takes each byte from the fuzz input stream when
+ *           the guest reads a register, as it always has. "console" takes
+ *           them from --console-in and, once the guest has enabled the
+ *           receiver, delivers them on a schedule (`rx_gap` instructions
+ *           apart, default 2000) so that a firmware which enables RXNEIE and
+ *           sleeps is woken by the interrupt instead of waiting for a poll
+ *           that never comes. Nothing is scheduled until the receiver is
+ *           enabled and a byte is actually waiting, so a run with no
+ *           --console-in behaves exactly as before.
  *
  * "rcc"     Reset and clock control, as a register file in which every
  *           oscillator is ready the moment it is enabled and the clock switch
@@ -216,9 +227,16 @@ typedef struct usart_regs {
     uint32_t cr1, cr2, cr3, brr, gtpr, rtor, rxdata, rxne;
 } usart_regs;
 
+enum { RX_NONE = 0, RX_FUZZ = 1, RX_CONSOLE = 2 };
+
 typedef struct usart {
     const lb_host_api *host;
-    int v2, rx_fuzz;
+    int v2, rx_mode;
+    /* Console receive: how far apart the bytes arrive, when the next one
+     * may, and whether the stream has run out (stop scheduling then). */
+    uint32_t rx_gap;
+    uint64_t rx_next;
+    int rx_drained;
     usart_regs r;
 } usart;
 
@@ -230,13 +248,55 @@ static int usart_ue(usart *u) { return u->v2 ? (u->r.cr1 & 1) : (u->r.cr1 >> 13)
 static int usart_te(usart *u) { return (u->r.cr1 >> 3) & 1; }
 static int usart_re(usart *u) { return (u->r.cr1 >> 2) & 1; }
 
+static void usart_irq(usart *u);
+
+static int usart_has_console_read(usart *u) {
+    return u->host->struct_size >= offsetof(lb_host_api, console_read) + sizeof(void *) &&
+           u->host->console_read != NULL;
+}
+
+/* Take the next byte if one is due. For "console" this also arranges the
+ * next visit: the wire has a speed (`rx_gap`), and the guest may not read
+ * a register again before its interrupt fires. */
 static void usart_poll_rx(usart *u) {
-    if (!u->rx_fuzz || u->r.rxne || !usart_ue(u) || !usart_re(u)) return;
-    uint64_t b;
-    if (u->host->fuzz_input(u->host->host, 1, &b) == 0) {
-        u->r.rxdata = (uint32_t)b & 0x1ff;
-        u->r.rxne = 1;
+    if (u->rx_mode == RX_NONE || !usart_ue(u) || !usart_re(u)) return;
+    if (u->rx_mode == RX_FUZZ) {
+        if (u->r.rxne) return;
+        uint64_t b;
+        if (u->host->fuzz_input(u->host->host, 1, &b) == 0) {
+            u->r.rxdata = (uint32_t)b & 0x1ff;
+            u->r.rxne = 1;
+        }
+        return;
     }
+    if (u->rx_drained || !usart_has_console_read(u)) return;
+    uint64_t now = u->host->icount(u->host->host);
+    /* The byte in the data register has not been read yet: come back when
+     * the guest has had time to take it, rather than overwriting it. */
+    if (u->r.rxne || now < u->rx_next) {
+        uint64_t when = u->r.rxne ? now + u->rx_gap : u->rx_next;
+        u->host->schedule(u->host->host, when);
+        return;
+    }
+    uint8_t c;
+    if (u->host->console_read(u->host->host, &c) != 0) {
+        /* Nothing on the wire, now or ever: stop asking, and leave the
+         * clock alone, so a run without --console-in is untouched. */
+        u->rx_drained = 1;
+        u->host->schedule(u->host->host, 0);
+        return;
+    }
+    u->r.rxdata = (uint32_t)c & 0x1ff;
+    u->r.rxne = 1;
+    u->rx_next = now + u->rx_gap;
+    u->host->schedule(u->host->host, u->rx_next);
+}
+
+static void usart_tick(void *dev, uint64_t now) {
+    usart *u = dev;
+    (void)now;
+    usart_poll_rx(u);
+    usart_irq(u);
 }
 
 static uint32_t usart_status(usart *u) {
@@ -258,6 +318,8 @@ static void usart_irq(usart *u) {
 static void usart_reset(void *dev) {
     usart *u = dev;
     memset(&u->r, 0, sizeof u->r);
+    u->rx_next = 0;
+    u->rx_drained = 0;
     usart_irq(u);
 }
 
@@ -273,7 +335,19 @@ static void *usart_create(const lb_host_api *host, const char *args) {
         return NULL;
     }
     u->v2 = strcmp(s, "v2") == 0;
-    u->rx_fuzz = lbt_str(args, "rx", s, sizeof s) && strcmp(s, "fuzz") == 0;
+    u->rx_mode = RX_NONE;
+    if (lbt_str(args, "rx", s, sizeof s)) {
+        if (strcmp(s, "fuzz") == 0) {
+            u->rx_mode = RX_FUZZ;
+        } else if (strcmp(s, "console") == 0) {
+            u->rx_mode = RX_CONSOLE;
+        } else if (strcmp(s, "none") != 0) {
+            lbt_logf(host, "usart: rx must be none, fuzz or console, not '%s'", s);
+            free(u);
+            return NULL;
+        }
+    }
+    u->rx_gap = (uint32_t)lbt_num(args, "rx_gap", 2000);
     return u;
 }
 
@@ -339,6 +413,11 @@ static void usart_write(void *dev, uint64_t off, uint32_t size, uint64_t value) 
         case 0x28: usart_tx(u, value); break;
         }
     }
+    /* Enabling the receiver is what starts the wire: a console byte may be
+     * waiting, and the guest may now go to sleep expecting an interrupt.
+     * Only for "console" -- the fuzz stream is still read on a guest read,
+     * so a replay consumes its input in exactly the same order as before. */
+    if (u->rx_mode == RX_CONSOLE) usart_poll_rx(u);
     usart_irq(u);
 }
 
@@ -367,7 +446,7 @@ static int usart_restore(void *dev, const void *buf, size_t len) {
 static const lb_peripheral periphs[] = {
     {.struct_size = sizeof(lb_peripheral), .name = "usart", .create = usart_create,
      .destroy = free, .reset = usart_reset, .read = usart_read, .write = usart_write,
-     .save = usart_save, .restore = usart_restore},
+     .save = usart_save, .restore = usart_restore, .tick = usart_tick},
     {.struct_size = sizeof(lb_peripheral), .name = "rcc", .create = rcc_create,
      .destroy = rf_destroy, .reset = rf_reset, .read = rf_read, .write = rf_write,
      .save = rf_save, .restore = rf_restore},

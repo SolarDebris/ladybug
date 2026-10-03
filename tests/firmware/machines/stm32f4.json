@@ -81,7 +81,8 @@
       "size": "0x400",
       "irq": 38,
       "args": {
-        "layout": "v1"
+        "layout": "v1",
+        "rx": "console"
       }
     },
     {
