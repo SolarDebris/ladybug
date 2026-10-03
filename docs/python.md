@@ -135,9 +135,10 @@ def done(ev):
 | `on_stop(fn)` | once, when the run ends; `ev.stop` |
 
 A memory event carries `addr` (where the access landed, after an alias or
-a bit-band window), `size`, `value`, `pc` (the instruction that made it,
-0 for one ladybug made for the guest), and `is_write`, `is_mmio` and
-`is_host`.
+a bit-band window), `size` (the bytes that changed there, so
+`m.read(ev.addr, ev.size)` reads exactly what the access touched),
+`value`, `pc` (the instruction that made it, 0 for one ladybug made for
+the guest), and `is_write`, `is_mmio` and `is_host`.
 
 Setting `m.pc` from an `on_pc` hook skips that instruction and the guest
 goes on from wherever you put it: that is function hooking.

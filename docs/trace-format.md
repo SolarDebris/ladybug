@@ -116,7 +116,7 @@ QEMU's `-d cpu` convention. So:
 
     flags    u8      bit 0 write, 1 MMIO device, 2 unmapped, 3 has old,
                      4 sign-extending load, 5 host write, 6 aliased
-    size     u8      bytes (1, 2, 4, 8)
+    size     u8      bytes changed (or read) at `addr`: 1, 2, 4 or 8
     pc       u64     the instruction that made the access, or 0
     addr     u64     where the access landed: after an alias or a
                      bit-band window, the bytes that changed
@@ -143,7 +143,15 @@ An **aliased** access (flag 6) reached its bytes through a RAM alias or
 a Cortex-M bit-band window. `addr` is where the bytes are, so a reader
 following writes to a byte sees every write to it; `issued` is the
 address the guest named. A bit-band write records the one byte it
-modifies (`size` 1).
+modifies (`size` 1, `value` that byte as it now stands), not the four
+the guest's store named: `size` is always how many bytes at `addr` this
+access changed, so writing `value` over `size` bytes at `addr` is
+correct for every record. The instruction's own access width is the
+width of the window access, which `issued` identifies. A memory hook
+reports the same pair (`cpu.addr` and `cpu.size` in a Lua script,
+`addr` and `len` in the C API), with the instruction's width as
+`cpu.width` for anyone who wants it; so the trace, the hooks and the
+debugger's `lw` all say one byte for a bit-band write.
 
 Every data access is recorded after it completes, in the order they
 happened -- including an exception entry's stacking and a vector

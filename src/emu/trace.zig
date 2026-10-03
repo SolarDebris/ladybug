@@ -378,6 +378,18 @@ pub const Recorder = struct {
         return .{ .ctx = self, .func = onAccess };
     }
 
+    /// How many bytes this access changed (or read) at `a.pa`, which is
+    /// what the record's `addr` names. For a Cortex-M bit-band write that
+    /// is the one byte it modifies, not the four the guest's store named:
+    /// the record says what happened to the bytes it points at, so a
+    /// reader can write `value` over `size` bytes at `addr` and be right.
+    /// A host write keeps `size` for `value`'s width and carries the whole
+    /// range in `len`.
+    fn landedBytes(a: Access) u8 {
+        if (a.host or a.pa_size == 0 or a.pa_size >= a.size) return a.size;
+        return @intCast(a.pa_size);
+    }
+
     fn onAccess(ctx: ?*anyopaque, a: Access) ?u64 {
         const self: *Recorder = @ptrCast(@alignCast(ctx.?));
         if (!self.started or a.kind == .fetch) return null;
@@ -387,10 +399,11 @@ pub const Recorder = struct {
             if (a.kind == .write and sp.identityMapped()) {
                 if (sp.resolve(a.pa)) |found| switch (found[0].kind) {
                     .ram, .rom => {
+                        const n = landedBytes(a);
                         var buf: [8]u8 = @splat(0);
-                        if (sp.readBytes(a.pa, buf[0..a.size])) |_| {
+                        if (sp.readBytes(a.pa, buf[0..n])) |_| {
                             self.pending_old = std.mem.readInt(u64, &buf, a.endian);
-                            if (a.endian == .big) self.pending_old = self.pending_old.? >> @intCast(64 - 8 * @as(u32, a.size));
+                            if (a.endian == .big) self.pending_old = self.pending_old.? >> @intCast(64 - 8 * @as(u32, n));
                         } else |_| {}
                     },
                     else => {},
@@ -422,7 +435,7 @@ pub const Recorder = struct {
         self.sync();
         self.tag(.mem);
         self.put(u8, @bitCast(flags));
-        self.put(u8, a.size);
+        self.put(u8, landedBytes(a));
         self.put(u64, a.pc);
         self.put(u64, a.pa);
         self.put(u64, a.value);

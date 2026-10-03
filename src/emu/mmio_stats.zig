@@ -65,7 +65,13 @@ pub const MmioStats = struct {
         // Only the after-phase, once, and only for device or unmapped space.
         if (a.phase != .after) return null;
         if (a.kind == .fetch) return null;
-        if (self.space.resolve(a.addr)) |found| {
+        // Is it a register? Ask where the access *landed*: a write through
+        // a Cortex-M bit-band window names a window address that resolves
+        // to the window itself, and only the landing says which device
+        // byte it changes. The table is still keyed by the address the
+        // guest named, which is what a reader of the firmware sees.
+        const landed = if (a.pa != 0) a.pa else a.addr;
+        if (self.space.resolve(landed)) |found| {
             switch (found[0].kind) {
                 .mmio => {},
                 else => return null, // RAM/ROM/alias: not a register
@@ -158,4 +164,43 @@ test "stats record device reads and writes but not RAM" {
     // Both reads returned 0x55, so one distinct value.
     try testing.expectEqual(1, e.n_samples);
     try testing.expectEqual(0x55, e.samples[0]);
+}
+
+test "a device write through a bit-band window is still a register access" {
+    // The window address resolves to the window, not to the device: only
+    // where the access lands says which register byte changed. Before this
+    // was looked up by the landing, --mmio-stats missed the access.
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    const Dev = struct {
+        var byte: u64 = 0;
+        fn read(ctx: *anyopaque, off: u64, size: u8) u64 {
+            _ = ctx;
+            _ = off;
+            _ = size;
+            return byte;
+        }
+        fn write(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
+            _ = ctx;
+            _ = off;
+            _ = size;
+            byte = value;
+        }
+    };
+    var dummy: u8 = 0;
+    try s.addMmio("gpio", 0x4002_0000, 0x1000, .{ .ctx = &dummy, .read = Dev.read, .write = Dev.write });
+    // The standard Cortex-M peripheral window: 32 words per byte.
+    try s.addBitband("periph-bitband", 0x4200_0000, 0x0200_0000, 0x4000_0000);
+
+    var stats = MmioStats.init(testing.allocator, &s);
+    defer stats.deinit();
+    try s.addHook(stats.hook());
+
+    // Bit 1 of 0x40020000: word 0x42000000 + 0x20000 * 32 + 1 * 4.
+    const window = 0x4200_0000 + 0x2_0000 * 32 + 4;
+    try s.store(window, 4, .little, 1);
+    try testing.expectEqual(1, stats.entries.count());
+    const e = stats.entries.get(window).?;
+    try testing.expectEqual(1, e.writes);
+    try testing.expectEqual(0, e.reads);
 }
