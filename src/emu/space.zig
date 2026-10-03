@@ -577,14 +577,17 @@ pub const AddressSpace = struct {
         addr: u64,
         size: u8,
         value: u64,
-        info: struct { endian: Endian = .little, pc: u64 = 0, signed: bool = false, unpriv: bool = false },
+        info: Info,
     ) AccessError!u64 {
+        // Nothing is listening: do the access and nothing else. This is
+        // where an MMIO-heavy guest spends its time, so it pays for no
+        // hook that is not there.
+        if (self.hooks.items.len == 0) return self.accessPlain(kind, addr, size, value, info);
         // Where the access lands: a watchpoint on a byte must fire however
         // the guest reached it (through a RAM alias, through a bit-band
         // window), so the hooks are told the resolved address as well as
         // the issued one. Only worked out when something is listening.
-        var land = Landing{ .pa = addr, .len = size };
-        if (self.hooks.items.len != 0) land = self.landing(addr, size);
+        const land = self.landing(addr, size);
         var a = Access{
             .kind = kind,
             .phase = .before,
@@ -609,22 +612,9 @@ pub const AddressSpace = struct {
         self.in_access_pc = info.pc;
         defer self.in_access_pc = outer_pc;
 
-        const result = override orelse blk: {
-            // Through an MMU, an access that crosses a page is two accesses:
-            // each part translated on its own (both before either is done).
-            if (self.mmu != null and size > 1 and (addr & (PAGE - 1)) + size > PAGE)
-                break :blk try self.splitAccess(kind, addr, size, value, info.endian, info.pc, info.unpriv);
-            const pa = self.translate(kind, addr, info.unpriv) catch |e| {
-                self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
-                return e;
-            };
-            break :blk self.accessRaw(kind, pa, size, info.endian, value, info.pc) catch |e| {
-                self.last_fault = .{ .kind = kind, .va = addr, .pa = pa, .err = e };
-                return e;
-            };
-        };
+        const result = override orelse try self.accessPlain(kind, addr, size, value, info);
 
-        if (self.hooks.items.len != 0) {
+        {
             a.phase = .after;
             a.value = if (kind == .write) value & sizeMask(size) else result;
             // A bit-band write changed one byte of the target, not the
@@ -637,6 +627,26 @@ pub const AddressSpace = struct {
             }
         }
         return result;
+    }
+
+    /// What `access` is told about an access beyond the bytes themselves.
+    pub const Info = struct { endian: Endian = .little, pc: u64 = 0, signed: bool = false, unpriv: bool = false };
+
+    /// The access itself, with no hooks in it: translate (splitting an
+    /// access that straddles a page) and do it.
+    fn accessPlain(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, value: u64, info: Info) AccessError!u64 {
+        // Through an MMU, an access that crosses a page is two accesses:
+        // each part translated on its own (both before either is done).
+        if (self.mmu != null and size > 1 and (addr & (PAGE - 1)) + size > PAGE)
+            return self.splitAccess(kind, addr, size, value, info.endian, info.pc, info.unpriv);
+        const pa = self.translate(kind, addr, info.unpriv) catch |e| {
+            self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
+            return e;
+        };
+        return self.accessRaw(kind, pa, size, info.endian, value, info.pc) catch |e| {
+            self.last_fault = .{ .kind = kind, .va = addr, .pa = pa, .err = e };
+            return e;
+        };
     }
 
     const Landing = struct { pa: u64, len: u64, bitband: bool = false };

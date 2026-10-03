@@ -639,6 +639,16 @@ pub fn Engine(comptime Arch: type) type {
             return self.env.retired;
         }
 
+        /// Start the instruction count, and the clock that follows it,
+        /// over: what a power-on reset means to a machine driven from
+        /// outside (the C API's `lb_reset`). Memory, the block cache and
+        /// the hooks are untouched.
+        pub fn resetCounters(self: *Self) void {
+            self.env.retired = 0;
+            self.clock = 0;
+            self.sleep_offset = 0;
+        }
+
         fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
             const key = Key{ .pc = pc, .mode = mode };
             if (self.cache.get(key)) |tb| return tb;

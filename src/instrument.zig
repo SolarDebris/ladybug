@@ -45,11 +45,12 @@ pub const Ctx = struct {
     /// A register by schema name (`r0`, `sp`, `lr`, `pc`, `xpsr`, `nf`,
     /// `s3`...), or null if the architecture has no such register.
     pub fn reg(self: Ctx, name: []const u8) ?u64 {
-        const r = self.find(name) orelse return null;
+        const r = self.find(name) orelse return self.s.derivedReg(name);
         return emu.snapfile.readLe(self.s.stateBytes()[r.offset..][0..r.size]);
     }
 
-    /// Set one. False if there is no such register.
+    /// Set one. False if there is no such register, or if it is one the
+    /// core composes (`Session.derivedReg`), which is read-only.
     pub fn setReg(self: Ctx, name: []const u8, value: u64) bool {
         const r = self.find(name) orelse return false;
         const st = self.s.stateBytes();
@@ -193,10 +194,13 @@ pub const Core = struct {
         if (self.wants("on_insn") and self.pcs.count() > 0) {
             s.setInsnHook(.{ .ctx = self, .pcs = &self.pcs, .func = onInsn });
         }
-        if (self.wants("on_mem") and !self.mem_attached) {
+        if (self.wants("on_mem")) {
             // One range covering every hook's, so the pages nobody watches
             // stay on the fast memory path. A hook with no range at all
-            // wants everything.
+            // wants everything. Recomputed on every attach: a hook added
+            // after the first widens what the address space reports, and
+            // the installed hook is updated in place rather than left
+            // with the range it was created with.
             var lo: u64 = std.math.maxInt(u64);
             var hi: u64 = 0;
             var all = false;
@@ -208,14 +212,27 @@ pub const Core = struct {
                     hi = @max(hi, r.hi);
                 }
             }
-            try s.sys.space.addHook(.{
+            const want = emu.space.Hook{
                 .ctx = self,
                 .func = onAccess,
                 .ranged = !all and hi > lo,
                 .lo = lo,
                 .hi = hi,
-            });
-            self.mem_attached = true;
+            };
+            if (self.mem_attached) {
+                for (s.sys.space.hooks.items) |*h| {
+                    if (h.ctx == @as(?*anyopaque, self)) {
+                        if (h.ranged != want.ranged or h.lo != want.lo or h.hi != want.hi) {
+                            h.* = want;
+                            // The pages it now watches must leave the fast path.
+                            s.sys.space.tlb.flush();
+                        }
+                    }
+                }
+            } else {
+                try s.sys.space.addHook(want);
+                self.mem_attached = true;
+            }
         }
         if (self.wants("on_exception")) s.setEventSink(.{ .ctx = self, .func = onException });
     }

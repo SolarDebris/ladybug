@@ -48,7 +48,12 @@ pub const Profile = struct {
         name: []const u8,
         addr: u64,
         insns: u64,
+        /// Times one of the function's blocks ran, which is not the number
+        /// of calls: a loop inside it runs its blocks over and over.
         runs: u64,
+        /// Times the block at the function's own address ran: how often it
+        /// was entered, as long as it is entered at its first instruction.
+        entries: u64,
         blocks: u32,
     };
 
@@ -77,14 +82,15 @@ pub const Profile = struct {
         // Group the blocks by the symbol they fall in.
         var rows: std.StringArrayHashMapUnmanaged(Row) = .empty;
         defer rows.deinit(self.gpa);
-        var unknown = Row{ .name = "(no symbol)", .addr = 0, .insns = 0, .runs = 0, .blocks = 0 };
+        var unknown = Row{ .name = "(no symbol)", .addr = 0, .insns = 0, .runs = 0, .entries = 0, .blocks = 0 };
         for (self.blocks.keys(), self.blocks.values()) |pc, e| {
             const sym = find(syms.items, pc);
             if (sym) |sy| {
                 const r = try rows.getOrPut(self.gpa, sy.name);
-                if (!r.found_existing) r.value_ptr.* = .{ .name = sy.name, .addr = sy.addr, .insns = 0, .runs = 0, .blocks = 0 };
+                if (!r.found_existing) r.value_ptr.* = .{ .name = sy.name, .addr = sy.addr, .insns = 0, .runs = 0, .entries = 0, .blocks = 0 };
                 r.value_ptr.insns += e.insns;
                 r.value_ptr.runs += e.runs;
+                if (pc == sy.addr) r.value_ptr.entries += e.runs;
                 r.value_ptr.blocks += 1;
             } else {
                 unknown.insns += e.insns;
@@ -105,16 +111,21 @@ pub const Profile = struct {
         try w.print("profile: {d} instructions in {d} block(s)", .{ self.total, self.blocks.count() });
         if (syms.items.len == 0) try w.writeAll(" (the image has no symbols)");
         try w.writeAll("\n");
-        try w.writeAll("     insns     share  blocks        calls  function\n");
+        // "entries" is runs of the block at the function's address, so it
+        // is the call count for a function entered at its first
+        // instruction; "runs" counts every block of it, which a loop
+        // inflates. Both, rather than one that is sometimes wrong.
+        try w.writeAll("     insns     share  blocks     entries   block runs  function\n");
         for (list.items, 0..) |r, i| {
             if (i == top) {
                 try w.print("  ... and {d} more\n", .{list.items.len - top});
                 break;
             }
-            try w.print("{d:>10}  {d:>6.2}%  {d:>6}  {d:>11}  {s}", .{
+            try w.print("{d:>10}  {d:>6.2}%  {d:>6}  {d:>10}  {d:>11}  {s}", .{
                 r.insns,
                 if (self.total == 0) 0 else 100.0 * @as(f64, @floatFromInt(r.insns)) / @as(f64, @floatFromInt(self.total)),
                 r.blocks,
+                r.entries,
                 r.runs,
                 r.name,
             });
@@ -131,7 +142,7 @@ pub const Profile = struct {
                 return a.e.insns > b.e.insns;
             }
         }.lt);
-        try w.writeAll("the hottest blocks:\n");
+        try w.writeAll("the hottest blocks (runs, not calls):\n");
         for (hot.items, 0..) |h, i| {
             if (i == @min(top, 10)) break;
             const sym = find(syms.items, h.pc);

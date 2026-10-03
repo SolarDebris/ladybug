@@ -55,13 +55,25 @@ on_stop(function() print("calls:", calls, "after", retired(), "instructions") en
 A hook may be registered more than once for the same address, and several
 scripts may watch the same thing.
 
+A registration that can never fire is a warning on stderr, not a silent
+no-op: an empty or backwards range (`on_write(0x100, 0x80, ...)`), or an
+`on_pc` address with nothing mapped there. The run continues, since a
+plausible address may simply belong to code that this run does not
+reach.
+
 ### What a hook can do
 
 `cpu` reads and writes the guest's registers by name, as the architecture
 calls them -- `r0`..`r15`, and `sp`, `lr`, `pc` for `r13`..`r15`, plus
-everything else in the CPU state (`xpsr`, `nf`, `zf`, `cf`, `vf`,
-`control`, `s0`..`s31` on an FPU core). `cpu.retired` is the instruction
-count.
+everything else in the CPU state (`nf`, `zf`, `cf`, `vf`, `control`,
+`s0`..`s31` on an FPU core).
+
+Two names are composed rather than stored, and so are readable but not
+writable: `cpu.xpsr` on Cortex-M (and `cpu.cpsr` on the A profile), which
+are assembled from the flags and the mode bits. Write the parts instead
+(`cpu.zf = 1`). `cpu.retired` is the instruction count, and is read-only
+too. Writing any of the three says so and stops the run rather than
+silently doing nothing.
 
 ```lua
 cpu.r0 = 0            -- the function returns 0
@@ -82,7 +94,13 @@ instruction count. `print(...)` writes to ladybug's standard output,
 beside the guest's own console.
 
 In a memory hook, `cpu.addr`, `cpu.value` and `cpu.size` are the access
-as well, so a shared handler can be written once.
+as well, so a shared handler can be written once. `cpu.addr` is where
+the access landed -- through a RAM alias, through a bit-band window --
+and `cpu.size` is how many bytes changed there, so the three always
+describe each other (`mem:read(cpu.addr, cpu.size)` reads exactly what
+the access touched). `cpu.width` is the instruction's own access width,
+which differs only for a bit-band write: a 4-byte store to the window
+that moves one byte of the target.
 
 ### What a script cannot do
 
@@ -91,14 +109,18 @@ The sandbox is the one peripheral plugins run in (docs/plugins.md): base,
 `debug`, `package` or `coroutine`, no `load` or `require` of anything but
 a sibling `.lua` file. Every callback runs under a budget of VM
 instructions and of wall time and cannot exhaust memory, so a script
-cannot hang the run; one that fails says so and stops the run with a
-plugin error. `math.random` is seeded the same way every time and
+cannot hang the run; one that fails prints where it failed and ends the
+run as `stop: plugin-error <script>: ...`, with exit code 3, so a script
+that breaks cannot be mistaken for a run that finished. `math.random` is seeded the same way every time and
 `pairs` visits string keys in a fixed order, so a script is as
 deterministic as the run it watches.
 
 ### What it costs
 
-Nothing when nothing is attached. With hooks:
+Nothing when nothing is attached: an access with no hook on the address
+space takes the same path it took before instrumentation existed, which
+is measured on the MMIO-heavy `mmio-poll` bench (`tests/firmware/bench.py`),
+where a 1% regression would show. With hooks:
 
 - An `on_pc` hook forces the exact (unoptimised-state) form **only in the
   blocks that contain one of its addresses**; the rest of the program
@@ -119,10 +141,14 @@ instruction trace of a run with one is byte-identical to a run without.
 coverage plugins read directly:
 
     ladybug emu -M board.json --coverage run.drcov fw.elf
-    coverage: run.drcov, 1843 block(s)
+    coverage: run.drcov, 1843 block(s) in 2 module(s)
 
-The module is the image's executable segments, so a block's address in
-the file is an offset into the binary you opened in the disassembler.
+The modules are the image's executable segments -- one entry per segment,
+not one spanning them all, so a block's address in the file is an offset
+into the binary you opened in the disassembler and not an offset into the
+gap between two segments. (Touching segments are merged into one module.)
+The summary goes to stderr, with ladybug's other reports; the guest's
+console keeps stdout to itself.
 Blocks the guest ran elsewhere -- a ROM routine, code copied to RAM --
 are counted and reported but cannot be named in a drcov file:
 
@@ -137,13 +163,20 @@ counts, use `--profile` or a script.
 
 ```
 profile: 6000000 instructions in 412 block(s)
-     insns     share  blocks        calls  function
-   3104511   51.74%      14      1551200  protocol_execute_runtime (0x08003b04)
-    872300   14.54%       9       436150  serial_read (0x08004c10)
+     insns     share  blocks     entries   block runs  function
+   3104511   51.74%      14       155120      1551200  protocol_execute_runtime (0x08003b04)
+    872300   14.54%       9        43615       436150  serial_read (0x08004c10)
     ...
-the hottest blocks:
+the hottest blocks (runs, not calls):
    1551200   25.85%      1551200  0x08003b1c  protocol_execute_runtime+0x18  (1 insns/run)
 ```
+
+`entries` is how often the block at the symbol's own address ran, which
+is the closest thing to a call count: it counts entries through the front
+door, and misses a tail-call or a jump into the middle. `block runs` is
+every execution of every block in the function, so a loop inside it makes
+that column much larger. Neither is a call count, and the columns are
+named for what they measure.
 
 The share is of instructions offered to each block, which is within a few
 instructions of the truth (a block cut short by an exception is counted

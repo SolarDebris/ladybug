@@ -116,6 +116,13 @@ pub const Scripts = struct {
         return self;
     }
 
+    /// Something a script asked for that cannot work: said once, on the
+    /// log, as the run starts.
+    fn warn(self: *Scripts, comptime fmt: []const u8, args: anytype) void {
+        self.err.print("ladybug: " ++ fmt ++ "\n", args) catch {};
+        self.err.flush() catch {};
+    }
+
     pub fn destroy(self: *Scripts) void {
         for (self.list.items) |one| {
             one.deinit(self.gpa);
@@ -147,7 +154,11 @@ pub const Scripts = struct {
             one.scripts.err.print("ladybug: {s}: {s}\n", .{ std.fs.path.basename(one.path), msg }) catch {};
             one.scripts.err.flush() catch {};
             one.failed = true;
-            one.scripts.core.stop_asked = true;
+            // A script that failed is not a run that finished: the engine
+            // polls this between blocks and ends the run as a plugin
+            // error, which the CLI reports as such and exits 3 for --
+            // not as the `requested` stop a deliberate `stop()` gives.
+            one.scripts.s.sys.failure.set("{s}: {s}", .{ std.fs.path.basename(one.path), msg });
         }
     }
 
@@ -182,7 +193,10 @@ pub const Scripts = struct {
         for (one.mem.items) |cb| {
             if (cb.write != e.write) continue;
             if (e.addr >= cb.hi or cb.lo >= e.addr + @max(e.len, 1)) continue;
-            callRef(one, cb.ref, &.{ .cpu, .{ .int = e.addr }, .{ .int = e.value }, .{ .int = e.size } });
+            // The handler's `size` is the bytes that changed at `addr`,
+            // as `cpu.size` is: a bit-band write moves one byte of the
+            // target, whatever the width of the window store.
+            callRef(one, cb.ref, &.{ .cpu, .{ .int = e.addr }, .{ .int = e.value }, .{ .int = @max(e.len, 1) } });
         }
     }
 
@@ -274,6 +288,10 @@ pub const Scripts = struct {
         const one = selfOf(L);
         const pc: u64 = @bitCast(c.luaL_checkinteger(L, 1));
         c.luaL_checktype(L, 2, c.LUA_TFUNCTION);
+        // A typo should not look like "it never happened".
+        if (one.scripts.s.sys.space.resolve(pc) == null) {
+            one.scripts.warn("on_pc(0x{x}, ...): nothing is mapped there, so this can never fire", .{pc});
+        }
         const ref = c.luaL_ref(L, lua.REGISTRY);
         one.pc.append(one.scripts.gpa, .{ .pc = pc, .ref = ref }) catch return 0;
         // The core's filter wants each pc once.
@@ -287,6 +305,12 @@ pub const Scripts = struct {
         const lo: u64 = @bitCast(c.luaL_checkinteger(L, 1));
         const hi: u64 = @bitCast(c.luaL_checkinteger(L, 2));
         c.luaL_checktype(L, 3, c.LUA_TFUNCTION);
+        const which = if (write) "on_write" else "on_read";
+        if (hi <= lo) {
+            one.scripts.warn("{s}(0x{x}, 0x{x}, ...): the range is empty (hi must be above lo), so this can never fire", .{ which, lo, hi });
+        } else if (one.scripts.s.sys.space.resolve(lo) == null and one.scripts.s.sys.space.resolve(hi - 1) == null) {
+            one.scripts.warn("{s}(0x{x}, 0x{x}, ...): nothing is mapped there", .{ which, lo, hi });
+        }
         const ref = c.luaL_ref(L, lua.REGISTRY);
         one.mem.append(one.scripts.gpa, .{ .lo = lo, .hi = hi, .write = write, .ref = ref }) catch return 0;
         one.ranges.append(one.scripts.gpa, .{ .lo = lo, .hi = hi, .write = write, .read = !write }) catch {};
@@ -368,6 +392,14 @@ pub const Scripts = struct {
                 return 1;
             }
             if (std.mem.eql(u8, name, "size")) {
+                // The bytes that changed at `cpu.addr`, which is where
+                // the access landed -- not the width of the instruction's
+                // store, which for a bit-band write is the 4-byte window
+                // access that moved one byte. `cpu.width` is that.
+                c.lua_pushinteger(L, @bitCast(e.len));
+                return 1;
+            }
+            if (std.mem.eql(u8, name, "width")) {
                 c.lua_pushinteger(L, e.size);
                 return 1;
             }
@@ -392,7 +424,9 @@ pub const Scripts = struct {
             return 0;
         }
         if (!cx.setReg(name, value)) {
-            _ = c.luaL_error(L, "no register '%s'", name.ptr);
+            var msg: [96]u8 = undefined;
+            const text = std.fmt.bufPrintZ(&msg, "no register '{s}' to write (see docs/instrumentation.md)", .{name}) catch "no such register";
+            _ = c.luaL_error(L, "%s", text.ptr);
         }
         return 0;
     }
@@ -412,7 +446,9 @@ pub const Scripts = struct {
         const buf = c.lua_newuserdatauv(L, @intCast(n), 0) orelse return 0;
         const bytes: []u8 = @as([*]u8, @ptrCast(buf))[0..@intCast(n)];
         if (!cx.read(addr, bytes)) {
-            _ = c.luaL_error(L, "mem:read: 0x%llx is not memory", @as(c_ulonglong, addr));
+            var msg: [96]u8 = undefined;
+            const text = std.fmt.bufPrintZ(&msg, "mem:read: 0x{x} is not memory ladybug can read (a device is not read by a hook)", .{addr}) catch "mem:read: not memory";
+            _ = c.luaL_error(L, "%s", text.ptr);
             return 0;
         }
         _ = c.lua_pushlstring(L, bytes.ptr, bytes.len);
@@ -433,7 +469,9 @@ pub const Scripts = struct {
             return 0;
         };
         if (!cx.write(addr, data)) {
-            _ = c.luaL_error(L, "mem:write: 0x%llx is not writable memory", @as(c_ulonglong, addr));
+            var msg: [96]u8 = undefined;
+            const text = std.fmt.bufPrintZ(&msg, "mem:write: 0x{x} is not writable memory", .{addr}) catch "mem:write: not writable memory";
+            _ = c.luaL_error(L, "%s", text.ptr);
             return 0;
         }
         return 0;

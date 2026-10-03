@@ -569,6 +569,35 @@ pub const Session = struct {
         }
     }
 
+    /// A register the core composes rather than stores: the M profile's
+    /// `xpsr`, the A profile's `cpsr`. Read-only -- the pieces are the
+    /// state, and writing the whole would have to take it apart -- and
+    /// offered wherever a register name is taken, since that is what a
+    /// script or a debugger means by "the flags".
+    pub fn derivedReg(self: *Session, name: []const u8) ?u64 {
+        return switch (self.core) {
+            .m => |c| if (std.mem.eql(u8, name, "xpsr")) c.cpu.xpsr() else null,
+            .a => |c| if (std.mem.eql(u8, name, "cpsr")) c.cpu.cpsr() else null,
+        };
+    }
+
+    /// Start the instruction count over, as a power-on reset does for a
+    /// machine driven through the C API. Memory keeps what the guest
+    /// wrote; a snapshot is how an exact starting point is kept.
+    pub fn resetCounters(self: *Session) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.resetCounters(),
+        }
+    }
+
+    /// The name of the composed register this architecture has.
+    pub fn derivedRegName(self: *Session) [:0]const u8 {
+        return switch (self.core) {
+            .m => "xpsr",
+            .a => "cpsr",
+        };
+    }
+
     /// The address of an ELF symbol of the loaded image, if it has one.
     pub fn symbol(self: *Session, name: []const u8) ?u64 {
         return self.image.symbolAddr(name);

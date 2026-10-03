@@ -624,22 +624,18 @@ fn cmdEmu(
     var prof = ladybug.emu.profile.Profile.init(gpa);
     defer prof.deinit();
     if (opts.coverage.len > 0) {
-        // The module is the image's code: a drcov entry's start is an
-        // offset into its module, so taking the data segment in too (RAM,
-        // far from flash) would make one huge module with a hole.
-        var lo: u64 = std.math.maxInt(u64);
-        var hi: u64 = 0;
+        // A module per loaded code segment: a drcov entry's address is an
+        // offset into its own module, so an image with code at 0 and at
+        // 0x10000000 is two modules, not one 256 MB one.
+        var any = false;
         for (s.image.segments) |seg| {
             if (!seg.executable and s.image.format != .flat) continue;
-            lo = @min(lo, seg.addr);
-            hi = @max(hi, seg.addr + seg.data.len + seg.zero_len);
+            try cov.addModule(seg.addr, seg.addr + seg.data.len + seg.zero_len);
+            any = true;
         }
-        if (hi == 0) for (s.image.segments) |seg| {
-            lo = @min(lo, seg.addr);
-            hi = @max(hi, seg.addr + seg.data.len + seg.zero_len);
+        if (!any) for (s.image.segments) |seg| {
+            try cov.addModule(seg.addr, seg.addr + seg.data.len + seg.zero_len);
         };
-        cov.base = if (hi == 0) 0 else lo;
-        cov.end = hi;
         cov.entry = s.image.entry;
         cov.path = image_path;
         try instr.add(.{ .name = "coverage", .ctx = &cov, .on_block = coverageBlock, .on_translate = coverageTranslate });
@@ -649,7 +645,9 @@ fn cmdEmu(
     defer if (scripts) |x| x.destroy();
     if (opts.scripts().len > 0) {
         scripts = ladybug.lua_instr.Scripts.load(gpa, io, s, &instr, opts.scripts(), out, err) catch |e| {
-            try err.print("ladybug: {t}\n", .{e});
+            // `load` has already said what was wrong with the script;
+            // anything else is ours to explain.
+            if (e != error.ScriptFailed and e != error.ReadFailed) try err.print("ladybug: {t}\n", .{e});
             return EXIT_SETUP;
         };
     }
@@ -763,8 +761,8 @@ fn cmdEmu(
             try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.coverage, e });
             return EXIT_SETUP;
         };
-        try err.print("coverage: {s}, {d} block(s)", .{ opts.coverage, n });
-        if (cov.outside() > 0) try err.print(" (and {d} outside the image, which drcov cannot name)", .{cov.outside()});
+        try err.print("coverage: {s}, {d} block(s) in {d} module(s)", .{ opts.coverage, n, cov.modules.items.len });
+        if (cov.outside() > 0) try err.print(" (and {d} the image does not cover, which drcov cannot name)", .{cov.outside()});
         try err.writeByte('\n');
     }
     if (opts.profile) try prof.report(&s.image, err, 20);
