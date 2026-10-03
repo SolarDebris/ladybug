@@ -143,14 +143,19 @@ def oracle_trace(a, elf, kind, max_insns, out):
     return open(out).read().splitlines() if os.path.exists(out) else []
 
 
-def ladybug_trace(ladybug, machine, elf, max_insns, out):
+def ladybug_trace(ladybug, machine, elf, max_insns, out, timeout=900):
     """ladybug's trace lines, and why there are none when there are none: an
     empty trace used to be reported as "produced nothing", which says nothing
     about a setup error (a plugin .so being rebuilt underneath it, a machine
     file it cannot load) -- so the exit status and its last words come too."""
-    with open(out, "w") as f:
-        p = subprocess.run([ladybug, "emu", "--machine", machine, "--trace", "--max-insns",
-                            str(max_insns), elf], stdout=subprocess.DEVNULL, stderr=f, timeout=900)
+    try:
+        with open(out, "w") as f:
+            p = subprocess.run([ladybug, "emu", "--machine", machine, "--trace", "--max-insns",
+                                str(max_insns), elf], stdout=subprocess.DEVNULL, stderr=f,
+                               timeout=timeout)
+    except subprocess.TimeoutExpired:
+        n = sum(1 for l in open(out) if l.startswith("pc="))
+        return WhyNothing(f"no end within {timeout:g}s ({n} instructions traced)")
     lines = open(out).read().splitlines()
     pcs = [l for l in lines if l.startswith("pc=")]
     if pcs:
@@ -186,6 +191,9 @@ def main(argv=None):
                          "when --ladybug is given, else QEMU vs Unicorn as a self-check")
     ap.add_argument("--machine", help="ladybug machine file for --trace with --ladybug")
     ap.add_argument("--max-insns", type=int, default=300000)
+    ap.add_argument("--only", help="comma-separated test names (t_alu,t_mmu): a subset")
+    ap.add_argument("--lb-timeout", type=float, default=900,
+                    help="seconds a ladybug trace may take before it counts as a hang")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     names = list(ARCHES) if args.arch == "all" else [args.arch]
@@ -198,6 +206,8 @@ def main(argv=None):
         print(f"\n== {name}  (QEMU -M {a['board']} -cpu {a['cpu']}; trace: {a['trace']})")
         for elf in elfs:
             t = os.path.basename(elf)[:-4]
+            if args.only and t not in args.only.split(","):
+                continue
             # expected dir may be per-variant (a32/expected/v5te) or flat
             exp = os.path.join(d, "expected", t + ".uart")
             if not os.path.exists(exp):
@@ -219,7 +229,8 @@ def main(argv=None):
                     lm = args.machine or (a.get("lmachine") and os.path.join(HERE, a["lmachine"]))
                     if args.ladybug and lm:
                         other, who = ladybug_trace(args.ladybug, lm, elf, len(ref),
-                                                   os.path.join(d, "l")), "ladybug"
+                                                   os.path.join(d, "l"),
+                                                   args.lb_timeout), "ladybug"
                     elif t in UNICORN_UNSUPPORTED or a.get("unicorn") is False:
                         other, who = None, "unicorn"
                     else:
