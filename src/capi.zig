@@ -251,6 +251,15 @@ fn span(s: ?[*:0]const u8) []const u8 {
     return if (s) |p| std.mem.span(p) else "";
 }
 
+/// A caller's string, copied into the machine's arena. The session keeps
+/// the paths it is given rather than copying them -- the CLI's come from
+/// argv and outlive the run -- so a C caller's stack buffer, or a Python
+/// string that is collected the moment `lb_open` returns, has to be
+/// copied here. Anything that outlives the call goes through this.
+fn own(m: *Machine, s: ?[*:0]const u8) Allocator.Error![]const u8 {
+    return m.arena.allocator().dupe(u8, span(s));
+}
+
 // -- version -------------------------------------------------------------------
 
 export fn lb_api_version() u32 {
@@ -304,7 +313,7 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
     // A machine description given as JSON goes to a temporary file: the
     // session reads machines from files, and one path through the parser
     // is better than two.
-    var machine_path = span(opts.machine_file);
+    var machine_path = own(m, opts.machine_file) catch return .nomem;
     if (machine_path.len == 0) {
         const json = span(opts.machine_json);
         if (json.len == 0) {
@@ -323,17 +332,17 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
 
     var plugins: std.ArrayList([]const u8) = .empty;
     if (opts.plugins) |p| for (0..opts.plugin_count) |i| {
-        plugins.append(a, span(p[i])) catch return .nomem;
+        plugins.append(a, own(m, p[i]) catch return .nomem) catch return .nomem;
     };
     var dirs: std.ArrayList([]const u8) = .empty;
     if (opts.plugin_dirs) |p| for (0..opts.plugin_dir_count) |i| {
-        dirs.append(a, span(p[i])) catch return .nomem;
+        dirs.append(a, own(m, p[i]) catch return .nomem) catch return .nomem;
     };
 
     var diag = session_mod.Diagnostic{};
     m.s = Session.create(m.gpa, m.io, .{
         .machine_path = machine_path,
-        .image_path = span(opts.image),
+        .image_path = own(m, opts.image) catch return .nomem,
         .plugins = plugins.items,
         .search_dirs = dirs.items,
         .console = &m.console.interface,
@@ -956,7 +965,8 @@ export fn lb_script(m_in: ?*Machine, path: ?[*:0]const u8) Status {
         m.setError("one set of scripts per machine for now: lb_script was already called", .{});
         return .unsupported;
     }
-    const paths = [_][]const u8{span(path)};
+    // The scripts keep their path for their messages, so it has to be ours.
+    const paths = [_][]const u8{own(m, path) catch return .nomem};
     m.scripts = @import("lua_instr.zig").Scripts.load(m.gpa, m.io, m.s, &m.instr, &paths, &m.log.interface, &m.log.interface) catch |e| {
         m.setError("cannot load '{s}': {t}", .{ span(path), e });
         return if (e == error.OutOfMemory) .nomem else .setup;
