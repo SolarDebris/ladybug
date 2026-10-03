@@ -782,6 +782,33 @@ generalises per architecture and is documented as it does.
      QEMU. This needs an MMU-aware fetch/load path -- key the TB cache on
      physical and virtual addresses correctly, designed once so AArch64 reuses
      it.
+     *Where it stands (dd8a7d9).* Done: the `cortex-a9`/`cortex-a15` models,
+     so `"arch": "armv7a"` opens a machine, and `machines/virt-a15.json`;
+     `decode.Profile.a_v7a` for Thumb-2 on the A profile; CP15 as snapshotted
+     core state with the invalidation rules (any write that changes
+     translation or the vector base drops the block cache and both TLBs);
+     vectors from VBAR; the ARMv7 A32 barriers and hints; MCRR/MRRC through
+     `cp_read64`/`cp_write64`; and the short-descriptor MMU
+     (`a/mmu.zig`: sections, supersections, second-level tables, large and
+     small pages, domains, AP[2:0] and AFE's AP[2:1], XN/PXN, TTBCR.N, an
+     ASID-keyed TLB with per-access permission checks) with DFSR/IFSR and
+     DFAR/IFAR. Six of the eight v7-A tests are trace-identical to QEMU
+     (t_hello, t_alu, t_mul, t_modes, t_mmu, t_asid), and t_gic_timer's UART
+     matches with its trace skipped as timer-driven.
+     *Left, after M12.P:* LPAE (t_lpae runs forever without it, and is why
+     v7a is not in the gate's arch list yet); GICv2 and the generic timer as
+     core devices, which needs a second `interrupt_controller` kind in the
+     machine file; VFPv3/NEON (unpin `translateA32`'s `fp_ready` and route
+     the FP helpers off `hNotA`); BE8 with CPSR.E in the block key, which is
+     also what SETEND needs; and the A-profile system instructions in Thumb
+     (MRS/MSR of the banked registers, CPS with a mode, SRS, RFE, SMC).
+     *The Linux acceptance needs a machine file before it needs more CPU*:
+     the DTB at 0x48000000 with r0=0, r1=0xffffffff, r2=DTB and SVC entry at
+     0x40010000 (CPSR 0x400001d3), GICv2, the generic timer, a PL031 RTC and
+     PSCI over HVC. The DTB QEMU hands the kernel is recorded in
+     `tests/firmware/linux/expected/armsr-armv7-virt.dts`; plan the machine
+     file and a `"boot": "linux"` loader path alongside the GIC and timer
+     work so the boot is runnable when the CPU is ready.
 5. **AArch64** (ARMv8-A). A64 decoder and lifter (the IR is already 64-bit),
    EL0-EL3 with PSTATE/SPSR/ELR, VMSAv8-64 translation (4K/16K/64K granules),
    GICv3, generic timer, PSCI via HVC/SMC, AdvSIMD/FP. Acceptance: boot an
@@ -1102,14 +1129,68 @@ S3's debugger and S4's snapshot tree), then M12.SI's instrumentation
 rather than defining their own), then 1b (traces). Then M12.4 resumes:
 the A32 part (a) report, VIC/SP804, ARMv7-A.
 
-*1b is deferred, and is the next performance step when performance comes
-up again.* The coordinator's decision at 60b23a4: the standing priority
-is every ARM architecture before MIPS, IR 3 has already met its goal
-(loop 11x, cnc-long 5.8x against fcee298), and tracing the deferred
-writes would buy about a quarter of the CNC run -- worth having, but not
-ahead of finishing the architectures. The machinery it needs is in place
-and staying: 1a's epilogues, `settle`, `resume_at` and the exit-liveness
-sets. Resume it from the IR 3 part 1b notes above, not from scratch.
+*1b was deferred at 60b23a4, and is now M12.P's S1.* The reasoning then:
+the standing priority is every ARM architecture before MIPS, IR 3 had
+already met its goal (loop 11x, cnc-long 5.8x against fcee298), and
+tracing the deferred writes would buy about a quarter of the CNC run --
+worth having, but not ahead of finishing the architectures. The machinery
+it needs is in place and staying: 1a's epilogues, `settle`, `resume_at`
+and the exit-liveness sets. It resumes from the 1b notes above as the
+first item of the speed milestone.
+
+### M12.P — Speed (between ARMv7-A's MMU and the rest of M12.4)
+
+The user's four speed items, taken after the ARMv7-A short-descriptor
+MMU and before the rest of v7-A (LPAE, GICv2, the generic timer,
+NEON, BE8). Why here: S2 needs the MMU to exist, because the fast memory
+path is refused the moment any MMU is installed -- which today means
+every Cortex-M33/M55 machine and every ARMv7-A machine runs every access
+the slow way -- and S1's traces and S4's JIT are both easier to judge
+against a profile that is not dominated by that.
+
+The order is fixed, and each item is one green commit per logical step,
+gated on `tests/firmware/percommit.py` (tracecheck, optcheck, xfz,
+determinism, revcheck and snapshot all identical), with bench.py numbers
+against 7f64897 reported after each.
+
+- **S1. Superblock traces** -- the deferred IR 3 part 1b, on the epilogue
+  machinery 1a' left in `src/ir/defer.zig`. Form a trace from a hot chain
+  (a loop body, or a straight line of direct exits), concatenate the
+  lifted IR with the internal exits as side exits, and optimise the whole
+  as one unit. Every side exit and every stop inside a trace restores
+  exact state through `insn_start` and the epilogues; a trace is never
+  used where the exact form is needed (tracing, taint, a breakpoint, a
+  watchpoint, or an `on_pc` hook in its range); traces invalidate as
+  chains do. Flag: `--no-trace-opt`. *If traces do not pay for themselves
+  on CNC and MicroPython, say so with numbers and delete `defer.zig`
+  rather than keep 1,157 lines that are off by default.*
+- **S2. The fast memory path under an MMU.** `tlbFill` refuses whenever
+  an `Mmu` is installed, so TrustZone and ARMv7-A machines never get the
+  direct page access. Cache the translation result with its permissions
+  in the soft TLB, keyed by ASID, privilege, security state and access
+  kind, so a hit stays a pointer dereference. TrustZone first (the
+  SAU/IDAU answer is static between SAU writes), then the A-profile
+  short-descriptor MMU. Invalidate on SAU/IDAU writes, TLB maintenance,
+  TTBR/TTBCR/DACR/SCTLR/CONTEXTIDR writes, mode and security changes, and
+  snapshot restore. Permission and domain faults stay exact (DFSR/DFAR),
+  so a permission miss takes the slow path. `--no-fast-mem` stays the
+  control.
+- **S3. Lua plugin overhead.** MicroPython runs 1.8x slower with Lua
+  peripherals than with C ones. Profile where the per-access cost goes,
+  then close it: cheaper call setup, batching, or a declarative register
+  model for the common shapes (a status register with a ready bit, a
+  counter, a FIFO) that the host runs natively. Measured on upy-lua
+  against upy-c.
+- **S4. A JIT backend**, last, because it is the largest commitment and
+  benefits from S1-S3. The design goes in this document and to the
+  coordinator before any of it is written: host target (x86-64 first),
+  technique (copy-and-patch stencils, or a direct emitter), W^X, the code
+  cache's size and eviction, invalidation (`code_written`, flushes,
+  chain breaks), and how the exact interpreted form stays authoritative
+  for anything hooked, traced, tainted or stepped. Built incrementally --
+  the hottest ops first, the interpreter for the rest -- so every commit
+  is green and measured. Flag: `--no-jit`. The bar: tracecheck, optcheck,
+  xfz and revcheck identical with the JIT on.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
