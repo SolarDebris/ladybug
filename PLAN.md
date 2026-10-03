@@ -1190,6 +1190,31 @@ against 7f64897 reported after each.
   model for the common shapes (a status register with a ready bit, a
   counter, a FIFO) that the host runs natively. Measured on upy-lua
   against upy-c.
+  *Done (a579dbc), and what it was worth, as the tester separated it.*
+  The profile showed the cost was the model's own work, not the call:
+  the nRF TIMER model ran about a thousand Lua instructions per access,
+  where the host's share of a call is 0.1-0.2 us. Two changes followed --
+  in the host, a per-instance `dev` metatable whose `__index` is a plain
+  table (one C call per method instead of two, and no registry lookup by
+  name) and a positional `dev:counter`; in the script
+  (`tests/firmware/plugins/nrf.lua`), no allocations on the access path
+  and a scan of only the enabled interrupts. bench.py loads the working
+  tree's plugin scripts, so a measurement of the binary alone silently
+  ran the new script on the baseline too; the tester's 2x2 (each binary
+  with each script, 9 interleaved runs, identical state in every cell)
+  gives the true split: **S3 in full 1.54x** on upy-lua against 3f82240
+  (12.7 to 19.6 MIPS), of which **the nrf.lua rewrite alone is 1.32x and
+  the engine change 1.09-1.14x**. So a user's own Lua model gets about
+  1.1x from S3 unless it is written the same way, which is why the
+  pattern is in docs/plugins.md. mmio-lua (cmsdk_uart.lua, untouched)
+  shows no detectable change. The figures in a579dbc's commit message --
+  1.59 s to 1.03 s, the gap to C from 2.95x to 1.91x -- are the full
+  change, both halves together, and are superseded by these.
+  *Measurement rule from this:* bench.py controls the binary, not the
+  scripts, so a commit that changes a plugin script alongside the engine
+  silently upgrades the baseline. Engine and script changes go in
+  separate commits where possible, and a commit that changes a script
+  says so.
 - **S4. A JIT backend**, last, because it is the largest commitment and
   benefits from S1-S3. The design goes in this document and to the
   coordinator before any of it is written: host target (x86-64 first),

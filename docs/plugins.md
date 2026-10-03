@@ -394,11 +394,55 @@ not the call's, and it is where a model's speed is won:
 - `dev:counter`'s positional form instead of a fresh table.
 - Every `dev:` call is a C call; one per access is cheap, a dozen is not.
 
-Those changes to the nRF model, with identical output, took 20M
-instructions of MicroPython from 1.59 s to 1.04 s, against 0.54 s with the
-C plugins. A `dev:` method call is also cheaper than it was: each `dev`'s
-`__index` is a plain table now rather than a C function, so a method
-call is one C call instead of two.
+How much each part was worth, separated (each binary with the old and
+the new nrf.lua, nine interleaved runs, identical output in every case):
+rewriting the model as described above was **1.32x** on its own; the host
+changes -- each `dev`'s `__index` a plain table rather than a C function,
+so a method call is one C call instead of two, and the positional
+`dev:counter` -- were **1.09-1.14x**; together **1.54x** (12.7 to 19.6
+MIPS on MicroPython). Most of the win was in the script. A model that
+runs a lot of Lua per access gets about 1.1x from the host changes alone
+and has to be written this way for the rest.
+
+The nRF rewrite, as a pattern to copy (`tests/firmware/plugins/nrf.lua`):
+
+```lua
+-- Before: a table built on every call, a closure per call, and a scan of
+-- every event through a function call each.
+local function timer_mask(self) return ({[0]=0xffff,0xff,0xffffff,0xffffffff})[R(self,0x508)&3] end
+local function reschedule(self, dev)
+  local best = 0
+  local function take(d) if d ~= 0 and (best == 0 or d < best) then best = d end end
+  ...
+local function irq(self, dev)
+  local pend = false
+  for i = 0, 31 do
+    if R(self, 0x100 + 4*i) ~= 0 and (self.inten >> i & 1) ~= 0 then pend = true end
+  end
+  dev:irq(0, pend)
+end
+dev:counter(0, { running = r, base = b, period = p, mask = m, value = v })
+
+-- After: the table once, at load; the closure inlined; locals for the
+-- fields the loop reads; only enabled events, stopping at the first; the
+-- counter without a table.
+local MASKS = {[0]=0xffff,0xff,0xffffff,0xffffffff}
+local function timer_mask(self) return MASKS[R(self,0x508)&3] end
+...
+local function irq(self, dev)
+  local pend = false
+  local regs, inten = self.regs, self.inten
+  for i = 0, 31 do
+    if (inten >> i & 1) ~= 0 and regs[64 + i] ~= 0 then pend = true; break end
+  end
+  dev:irq(0, pend)
+end
+dev:counter(0, r, b, p, m, v)
+```
+
+(The positional `dev:counter` is newer than some hosts; nrf.lua detects it
+once in `create` with `pcall` and keeps the table form where it is
+missing, so the same script runs on both.)
 
 ### Fast-path rules
 
