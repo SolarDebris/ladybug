@@ -16,6 +16,9 @@ symbol table, driven by a console line so the interesting paths run:
   dump    `line` (0x100 bytes), the serial line buffer: the script dumps it
           when it is written, and the dump must hold the bytes of the input
           line, which the trace's memory records confirm.
+          The redirected pc itself is skipped (the doc: setting cpu.pc from
+          an on_pc hook skips that instruction), so the script counts it
+          while the trace shows it retiring zero times; both are checked.
   early   report_grbl_settings: with it made to return at once, the
           settings dump ("$0=", "$23=") disappears from the console while
           the banner ("Grbl 0.8c") stays -- a visible effect, checked on
@@ -36,8 +39,11 @@ Then:
   drcov   --coverage FILE on the same run, read by drcov_check.py against
           the run's own trace.
 
-The script is written to --script-out (default: a temp file) so a failure
-can be reproduced by hand. The spellings are PLAN.md's I3/I4
+The two scripts are committed, written by hand from docs/instrumentation.md
+as an outside user would: instr/grbl.lua (observe-only) and
+instr/grbl_early.lua (the same plus the early return), so a failure is
+reproduced by running the printed command. Their hard-coded addresses are
+checked against the ELF's symbols first. The spellings are PLAN.md's I3/I4
 (`emu --script FILE.lua`, `on_pc`, `on_write`, `cpu.r0`, `mem:read`,
 `--coverage`); if this ladybug does not know them the check says so and
 exits 2, which is how it behaves until I3 lands.
@@ -62,47 +68,17 @@ CNC = os.path.join(REPO, "firmware/images/fuzzware/02-comparison-with-state-of-t
 MACHINE = os.path.join(HERE, "machines", "stm32f4.json")
 INSNS = 6_000_000          # enough for the defaults path, the settings dump and the banner
 BUFFER = "settings"        # the struct settings_reset fills
+EARLY_SYM = "report_grbl_settings"   # the function grbl_early.lua returns from
 COUNTED = ("protocol_execute_runtime", "report_grbl_settings")
 EARLY = "report_grbl_settings"
 
-# What the script reports, as `lb:` lines on stdout, so one run produces all
-# of it: the counts, the buffer dump and a note per early return.
-SCRIPT = """-- M12.SI part I acceptance (tests/firmware/instr_check.py).
--- Counts calls, dumps a buffer when written, and makes a function return early.
-local COUNT = { [%(runtime)#x] = "protocol_execute_runtime",
-                [%(settings_fn)#x] = "report_grbl_settings" }
-local BUF, BUF_LEN = %(buf)#x, %(buf_len)d
-local EARLY = %(early)#x
-local calls, dumped, early_hits = {}, 0, 0
-
-for pc, name in pairs(COUNT) do
-  calls[name] = 0
-  on_pc(pc, function(cpu) calls[name] = calls[name] + 1 end)
-end
-
--- The buffer: dump it the first few times a byte in it is written.
-on_write(BUF, BUF + BUF_LEN, function(cpu, addr, value, size)
-  if dumped < %(dumps)d then
-    dumped = dumped + 1
-    local bytes = mem:read(BUF, BUF_LEN)
-    print(string.format("lb: dump %%d at pc=%%#x addr=%%#x: %%s", dumped, cpu.pc, addr,
-                        (bytes:gsub(".", function(c) return string.format("%%02x", c:byte()) end))))
-  end
-end)
-
-%(early_block)s
-
-on_stop(function()
-  for name, n in pairs(calls) do print(string.format("lb: count %%s %%d", name, n)) end
-  print(string.format("lb: early %%d", early_hits))
-end)
-"""
-
-EARLY_BLOCK = """-- Return early: set pc to the saved link register, as a `bx lr` would.
-on_pc(EARLY, function(cpu)
-  early_hits = early_hits + 1
-  cpu.pc = cpu.lr & ~1
-end)"""
+SCRIPTS = os.path.join(HERE, "instr")
+OBSERVE = os.path.join(SCRIPTS, "grbl.lua")      # counts and dumps, changes nothing
+EARLY = os.path.join(SCRIPTS, "grbl_early.lua")  # ... and returns early from report_grbl_settings
+# The addresses the scripts hard-code, checked against the ELF so a stale
+# script is a failure rather than a silent zero count.
+WANT_ADDR = {"RUNTIME": "protocol_execute_runtime", "SETTINGS": "report_grbl_settings",
+             "BUF": BUFFER}
 
 
 def syms(elf):
@@ -144,7 +120,20 @@ def emu(lb, flags, console_in=None, trace=False, image=CNC):
                 said=[l for l in p.stdout.decode("latin-1").splitlines() if l.startswith("lb: ")])
 
 
-def truth(lb, tmp):
+def check_addrs(s, path):
+    """Every `local NAME = 0x...` in a script must still be the ELF's symbol."""
+    text = open(path).read()
+    out = []
+    for name, sym in WANT_ADDR.items():
+        m = re.search(rf"^local {name}\b[^=]*=\s*(0x[0-9a-fA-F]+)", text, re.M)
+        if not m:
+            out.append(f"{os.path.basename(path)}: no `local {name} = 0x...`")
+        elif int(m.group(1), 16) != s[sym]:
+            out.append(f"{os.path.basename(path)}: {name} is {m.group(1)}, but {sym} is {s[sym]:#x}")
+    return out
+
+
+def truth(lb, tmp, script=None):
     """What the binary trace says: the call counts, and the buffer's contents
     after each write to it. Read with the doc-only reader, so the script is
     checked against something independent of it."""
@@ -153,7 +142,7 @@ def truth(lb, tmp):
     import struct
     s = syms(CNC)
     lbt = os.path.join(tmp, "cnc.lbt")
-    emu(lb, ["--trace-out", lbt])
+    emu(lb, ["--trace-out", lbt] + (["--script", script] if script else []))
     r = trc.Reader(open(lbt, "rb").read())
     base, ln = s[BUFFER], sym_size(CNC, BUFFER) or 0x40
     writes, shadow = [], bytearray(ln)
@@ -179,18 +168,9 @@ def truth(lb, tmp):
     return counts, writes, base, ln
 
 
-def write_script(path, s, ln, early):
-    text = SCRIPT % dict(runtime=s["protocol_execute_runtime"], settings_fn=s["report_grbl_settings"],
-                         buf=s[BUFFER], buf_len=ln, early=s[EARLY], dumps=4,
-                         early_block=EARLY_BLOCK if early else "")
-    open(path, "w").write(text)
-    return path
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
-    ap.add_argument("--script-out")
     ap.add_argument("--only")
     ap.add_argument("--max-hook-cost", type=float, default=5.0,
                     help="how much slower an observe-only script may make a run")
@@ -207,11 +187,16 @@ def main(argv=None) -> int:
     ln = sym_size(CNC, BUFFER) or 0x40
     bad = 0
     try:
+        obs, script = OBSERVE, EARLY
+        stale = check_addrs(s, obs) + check_addrs(s, script)
+        for l in stale:
+            bad += 1
+            print("addresses: " + l)
         counts, writes, base, _ = truth(lb, tmp)
         print(f"the trace says: {counts}, {len(writes)} writes into {BUFFER} at {base:#x}")
-        script = write_script(a.script_out or os.path.join(tmp, "instr.lua"), s, ln, early=True)
-        obs = write_script(os.path.join(tmp, "observe.lua"), s, ln, early=False)
-        r = emu(lb, ["--script", script])
+        # The observe-only script watches the same program the plain trace
+        # recorded, so its counts must equal the trace's exactly.
+        r = emu(lb, ["--script", obs])
         said = {}
         for l in r["said"]:
             m = re.match(r"lb: count (\S+) (\d+)", l)
@@ -220,7 +205,7 @@ def main(argv=None) -> int:
         if not want or "count" in want:
             if said != counts:
                 bad += 1
-                print(f"count: the script says {said}, the trace says {counts}")
+                print(f"count: the observe-only script says {said}, the trace says {counts}")
             else:
                 print(f"count: ok ({counts})")
         if not want or "dump" in want:
@@ -244,14 +229,40 @@ def main(argv=None) -> int:
                 print(f"dump: ok ({len(seen)} dumps of {ln} bytes, each matching the trace)")
         if not want or "early" in want:
             plain = emu(lb, [])
-            got = r["console"]
+            e = emu(lb, ["--script", script])
+            got = e["console"]
             lost = [k for k in ("$0=", "$23=") if k in plain["console"] and k not in got]
             kept = "Grbl 0.8c" in got
-            hits = next((int(m.group(1)) for m in [re.match(r"lb: early (\d+)", l) for l in r["said"]] if m), 0)
+            hits = next((int(m.group(1)) for m in [re.match(r"lb: early (\d+)", l) for l in e["said"]] if m), 0)
+            # The early return changes the program, so its counts are checked
+            # against a trace of *that* run, and must differ from the plain one.
+            e_counts, _, _, _ = truth(lb, tmp, script=script)
+            e_said = {m.group(1): int(m.group(2)) for m in
+                      [re.match(r"lb: count (\S+) (\d+)", l) for l in e["said"]] if m}
+            # The redirected pc is skipped, so the instruction at it never
+            # retires and the trace cannot see it: the script must count it,
+            # the trace must not. Every other counted pc must agree.
+            red = EARLY_SYM
+            rest = {k: v for k, v in e_said.items() if k != red}
+            rest_trace = {k: v for k, v in e_counts.items() if k != red}
+            if rest != rest_trace:
+                bad += 1
+                print(f"early: the script says {rest}, a trace of the same run says {rest_trace}")
+            elif rest == {k: v for k, v in counts.items() if k != red}:
+                bad += 1
+                print(f"early: {red} aside, the counts are unchanged ({rest}), so nothing changed")
+            elif e_counts.get(red) != 0 or not e_said.get(red):
+                bad += 1
+                print(f"early: {red} should be hooked {e_said.get(red)} times and retire 0 times"
+                      f" (the hook skips it), but the trace says {e_counts.get(red)}")
+            else:
+                print(f"early: counts match the early run's own trace ({rest}; a plain run is "
+                      f"{ {k: v for k, v in counts.items() if k != red} }), and the redirected "
+                      f"{red} retires 0 times as documented")
             if not lost or not kept or not hits:
                 bad += 1
                 print(f"early: settings gone={bool(lost)} banner kept={kept} hits={hits}"
-                      f" stop={r['stop']!r} (plain {plain['stop']!r})")
+                      f" stop={e['stop']!r} (plain {plain['stop']!r})")
             else:
                 print(f"early: ok ({hits} early returns, the settings dump gone, the banner kept)")
         if not want or "observe" in want:

@@ -25,6 +25,8 @@ tracecheck.json):
   render         trace_render_check.py: trace render == emu --trace
   snaptree       tools/snaptree_check.py: the in-memory snapshot tree
   revcheck       tools/revcheck.py: reverse execution against a forward run
+  instr          instr_check.py: the Lua hooks, --coverage (through
+                 drcov_check.py) and --profile on GRBL
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   arch           arch/run_arch.py --trace: every ARM profile against QEMU
 
@@ -65,6 +67,7 @@ CHECKS = [
     ("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"]),
     ("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"]),
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
+    ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
     ("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua"]),
 ]
