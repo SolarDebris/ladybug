@@ -242,7 +242,12 @@ pub const TimerSource = struct {
     ctx: *anyopaque,
     service: *const fn (ctx: *anyopaque, now: u64) void,
     /// The soonest pending plugin deadline (absolute clock), or null.
+    /// Walks every peripheral: for the WFI path, which is not hot.
     nextDeadline: *const fn (ctx: *anyopaque) ?u64,
+    /// The clock value at or after which `service` has something to do,
+    /// from the cached figure -- so this is a load, not a walk, and can be
+    /// asked on every dispatch (`traceUsable`).
+    dueBy: *const fn (ctx: *anyopaque) u64,
 };
 
 pub fn Engine(comptime Arch: type) type {
@@ -284,6 +289,21 @@ pub fn Engine(comptime Arch: type) type {
             /// exception) simply misses. Never outlives a flush: every Tb
             /// goes at once.
             next: [2]?*Tb = .{ null, null },
+            /// A superblock trace starting here (M12.P S1): this block's
+            /// lifted IR joined with what it runs into, optimised as one
+            /// unit, so the engine's per-block work happens once for the
+            /// chain. A `Tb` itself, with the same key, but not in the
+            /// cache: `trace_of` is where it came from. Null until the
+            /// chain proves itself; freed with this block.
+            trace: ?*Tb = null,
+            /// How many times the chain from `trace_exit` has repeated,
+            /// before it is worth joining.
+            chain_runs: u8 = 0,
+            /// Which exit that chain leaves through.
+            chain_exit: u8 = 0,
+            /// This block *is* a trace: how many blocks it joined, which
+            /// is only for the stats and the dump.
+            trace_blocks: u8 = 0,
         };
 
         /// The optimised form of a block, everything the engine needs
@@ -363,6 +383,11 @@ pub fn Engine(comptime Arch: type) type {
         /// 8 is best or close on the short ones (t_vfp, CNC to its prompt,
         /// t_alu). 1 optimises every block before its first run, which is
         /// what a test of the optimised path wants.
+        /// How the last block ended: through one of its two direct exits
+        /// (with which block that was and which exit), through a computed
+        /// one, or not yet.
+        pub const Exited = union(enum) { none, direct: struct { tb: *Tb, slot: u1 }, computed };
+
         pub const default_hot = 8;
         pub const default_defer_after = 32;
 
@@ -373,7 +398,7 @@ pub fn Engine(comptime Arch: type) type {
         jump_cache: [jump_cache_size]?*Tb = @splat(null),
         /// How the last block ended, for the next lookup: its direct exit
         /// (to fill or follow `Tb.next`), or a computed branch.
-        last_exit: union(enum) { none, direct: struct { tb: *Tb, slot: u1 }, computed } = .none,
+        last_exit: Exited = .none,
         /// Chaining on (off: every block through the hash table).
         chain: bool = true,
         /// The fast memory path (`interp.Tlb`) for the compact form.
@@ -404,6 +429,22 @@ pub fn Engine(comptime Arch: type) type {
         optimize: bool = true,
         /// Run optimised blocks in the compact form (`ir.fast`).
         compact: bool = true,
+        /// Join hot chains of blocks into superblock traces (M12.P S1):
+        /// one block's IR concatenated with what it runs into, optimised
+        /// as a unit. `emu --no-trace-opt` turns it off.
+        trace_opt: bool = true,
+        /// How many times a chain has to repeat before it is joined. A
+        /// block that runs often but goes somewhere different each time is
+        /// not a chain.
+        trace_after: u8 = 8,
+        /// The most guest instructions a trace may cover. A bound on the
+        /// IR a join can build, and on how far past a stop the engine can
+        /// be carried before it looks at the world again.
+        trace_max_insns: u64 = 128,
+        /// The most traces to build: each is another block's worth of IR,
+        /// its optimised form and its compact form.
+        trace_max: u32 = 4096,
+        traces_built: u32 = 0,
         hot: u8 = default_hot,
         /// Runs of a block before it is optimised again with deferred
         /// writes (`ir.defer`), whose planning costs a few times a plain
@@ -474,7 +515,7 @@ pub fn Engine(comptime Arch: type) type {
         /// The longest block the frontend is asked for.
         max_block_insns: u32 = 64,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0 } = .{},
 
         pub fn init(gpa: Allocator, arch: *Arch, space: *AddressSpace) Self {
             return .{
@@ -520,6 +561,8 @@ pub fn Engine(comptime Arch: type) type {
                 l.deinit(self.gpa);
                 self.gpa.destroy(l);
             }
+            // The trace hanging off it is a Tb of its own.
+            if (tb.trace) |tr| self.freeTb(tr);
             self.gpa.destroy(tb);
         }
 
@@ -734,6 +777,111 @@ pub fn Engine(comptime Arch: type) type {
                 tb.live_in = li;
             }
             return tb.live_in.?;
+        }
+
+        /// May this trace run in place of its head? Everything the engine
+        /// would otherwise do at the block boundaries inside it has to be
+        /// something the trace does not swallow.
+        ///
+        /// A trace covers several blocks, so between its first and last
+        /// instruction there is no block boundary: whatever the loop does
+        /// there would happen late. Rather than reproduce each of those
+        /// things inside the IR, the trace simply is not used when one of
+        /// them is live -- which is also what keeps the observable
+        /// behaviour identical to running the blocks one at a time, as
+        /// `tools/tracejoin_check.py` checks across the whole corpus.
+        fn traceUsable(self: *Self, tr: *Tb) bool {
+            // Everything that wants an exact instruction boundary.
+            if (self.needsExact(tr)) return false;
+            // Coverage counts blocks, and a block hook runs per block:
+            // inside a trace only the head would be seen.
+            if (self.coverage != null or self.on_block != null) return false;
+            // `stop_at` is tested between blocks, so a pc inside the trace
+            // would be run past.
+            if (self.stop_at != null) return false;
+            // A device deadline, or something the core itself does on the
+            // clock (SysTick, the interrupt trigger), must be serviced at
+            // the boundary it falls on. The trace advances the clock by at
+            // most its instruction count.
+            const until = self.clock + tr.insns;
+            if (self.timer) |t| {
+                if (t.dueBy(t.ctx) <= until) return false;
+            }
+            if (comptime @hasDecl(Arch, "nextDue")) {
+                if (self.arch.nextDue() <= until) return false;
+            }
+            return true;
+        }
+
+        /// Does anything need every instruction boundary of this block
+        /// exact? Tracing, taint, a breakpoint, the debugger, an
+        /// instruction hook inside it, or a budget that ends inside it.
+        fn needsExact(self: *Self, tb: *Tb) bool {
+            return self.env.taint != null or self.env.on_retire != null or
+                self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
+                (if (self.env.budget) |left| left < tb.insns else false);
+        }
+
+        /// Count a repeated chain, and join it once it has proved itself.
+        /// `from` is where the block now running was reached from.
+        fn noteChain(self: *Self, from: Exited, tb: *Tb) Allocator.Error!void {
+            const d = switch (from) {
+                .direct => |x| x,
+                else => return,
+            };
+            const head = d.tb;
+            if (head == tb) {
+                // A block that branches to itself: joining it to itself is
+                // exactly what unrolls the loop once, which is wanted --
+                // but only after it has proved hot like any other chain.
+            }
+            if (head.trace != null) return; // already joined
+            if (head.key.mode != tb.key.mode) return; // a mode change is a different block
+            if (head.insns + tb.insns > self.trace_max_insns) return;
+            if (self.traces_built >= self.trace_max) return;
+            // Only when both ends are hot: a chain that has run a handful
+            // of times does not pay for the join.
+            if (head.runs < self.hot or tb.runs < self.hot) return;
+            if (head.chain_exit != @as(u8, d.slot) or head.chain_runs == 0) {
+                head.chain_exit = d.slot;
+                head.chain_runs = 1;
+                return;
+            }
+            if (head.chain_runs < self.trace_after) {
+                head.chain_runs += 1;
+                return;
+            }
+            self.joinTrace(head, tb, d.slot) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                // A chain the trace builder cannot join -- an exit it does
+                // not understand, IR it cannot verify: stop trying, and
+                // run the blocks as they are.
+                head.chain_runs = 255;
+            };
+        }
+
+        /// Build the joined block for `head` -> `tail` at `slot`.
+        fn joinTrace(self: *Self, head: *Tb, tail: *Tb, slot: u8) !void {
+            var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot);
+            errdefer joined.deinit();
+            try joined.verify();
+            const tr = try self.gpa.create(Tb);
+            errdefer self.gpa.destroy(tr);
+            tr.* = .{
+                .raw = joined,
+                .key = head.key,
+                .insns = head.insns + tail.insns,
+                .trace_blocks = if (head.trace_blocks == 0) 2 else head.trace_blocks + 1,
+                // Hot from the start: it exists because the chain is hot.
+                .runs = self.hot,
+            };
+            if (self.optimize) try self.optimizeTb(tr, false);
+            head.trace = tr;
+            self.traces_built += 1;
+            self.stats.traces += 1;
+            if (self.dump.op) if (self.dump_out) |w| {
+                w.print("TRACE 0x{x} + 0x{x}: {d} instructions\n", .{ head.key.pc, tail.key.pc, tr.insns }) catch {};
+            };
         }
 
         /// Does `tb` hold an instruction an `on_insn` hook asked for? Only
@@ -1092,7 +1240,10 @@ pub fn Engine(comptime Arch: type) type {
                 if (comptime @hasDecl(Arch, "takeTbFlush")) {
                     if (self.arch.takeTbFlush()) self.flush();
                 }
-                const tb = self.find(pc, self.arch.mode()) catch |e| {
+                // Where the last block exited, before `find` consumes it:
+                // what a trace is formed from.
+                const came_from = self.last_exit;
+                const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
                             if (self.arch.onMemFault(self.fault(.fetch, pc, pc, error.Unmapped))) |s| return s;
@@ -1103,6 +1254,11 @@ pub fn Engine(comptime Arch: type) type {
                         else => return e,
                     }
                 };
+
+                // A chain that keeps repeating is worth joining into one
+                // block (M12.P S1). Counted on the predecessor, which is
+                // where the join will hang.
+                if (self.trace_opt) self.noteChain(came_from, found) catch {};
 
                 if (self.coverage) |c| c.visit(pc);
                 if (self.on_block) |h| {
@@ -1126,8 +1282,17 @@ pub fn Engine(comptime Arch: type) type {
                 // the guest can stop (a guest access, a helper, the
                 // instruction after one, an exit); tracing, taint and a
                 // budget that ends inside the block need every boundary.
-                const exact = self.env.taint != null or self.env.on_retire != null or self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
-                    (if (self.env.budget) |left| left < tb.insns else false);
+                // A trace runs in place of its head when nothing needs
+                // the exact form over the whole of it -- the same test the
+                // optimised form gets, applied to the joined block, whose
+                // `insn_pcs` covers every instruction in it. Otherwise the
+                // head runs on its own, exactly as before.
+                const tb = if (found.trace) |tr|
+                    (if (self.traceUsable(tr)) tr else found)
+                else
+                    found;
+                const exact = self.needsExact(tb);
+                if (tb != found) self.stats.trace_runs += 1;
                 // The last exit's epilogue is owed unless this is the
                 // successor it was optimised for, run in the optimised form
                 // (which reads only what the exit wrote).

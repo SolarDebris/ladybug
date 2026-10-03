@@ -447,6 +447,26 @@ pub const Session = struct {
     }
 
     /// The block optimiser on or off, and the IR dumps (`-d op,op_opt`).
+    /// Join hot chains into superblock traces (M12.P S1).
+    pub fn setTraceOpt(self: *Session, on: bool) void {
+        switch (self.core) {
+            inline else => |*c| c.engine.trace_opt = on,
+        }
+    }
+
+    /// Superblock traces built and how often one ran, for `--engine-stats`.
+    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64 } {
+        return switch (self.core) {
+            inline else => |*c| .{
+                .built = c.engine.stats.traces,
+                .runs = c.engine.stats.trace_runs,
+                .blocks = c.engine.stats.blocks_run,
+                .insns = c.engine.retired(),
+                .translations = c.engine.stats.translations,
+            },
+        };
+    }
+
     pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, compact: bool, fast_mem: bool, exit_live: bool, deferral: bool, after: ?u8, defer_after: ?u8, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
         switch (self.core) {
             inline else => |*c| {

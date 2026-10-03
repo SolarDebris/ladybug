@@ -419,6 +419,23 @@ pub const Block = struct {
         try self.emit(.{ .op = .exit_tb, .imm = value });
     }
 
+    /// A linkable direct exit: `slot` is 0 or 1, the two the engine can
+    /// chain. (The lifter numbers them in emission order; this is for
+    /// building a block by hand, and for the trace builder.)
+    pub fn gotoTbSlot(self: *Block, slot: u64) !void {
+        try self.emit(.{ .op = .goto_tb, .imm = slot });
+    }
+
+    /// Append a temporary exactly as another block declared it: what the
+    /// trace builder uses to carry a block's temps into a joined one.
+    /// Globals should be matched rather than copied -- two temps for one
+    /// piece of CPU state would hide a write from the optimiser.
+    pub fn cloneTemp(self: *Block, t: Temp) Allocator.Error!TempRef {
+        try self.temps.append(self.gpa, t);
+        self.verified = false;
+        return TempRef.from(self.temps.items.len - 1);
+    }
+
     /// Read the guest CPU state at `offset` into `dst`.
     pub fn loadState(self: *Block, ty: Type, dst: TempRef, offset: u32, mem: MemOp) !void {
         try self.emit(.{ .op = .ld, .ty = ty, .dst = dst, .mem = mem, .imm = offset });

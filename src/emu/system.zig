@@ -418,7 +418,7 @@ pub const System = struct {
 
     /// The engine's timer source for this system.
     pub fn timerSource(self: *System) engine_mod.TimerSource {
-        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext };
+        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext, .dueBy = timerDueBy };
     }
 
     fn timerService(ctx: *anyopaque, now: u64) void {
@@ -426,6 +426,10 @@ pub const System = struct {
     }
     fn timerNext(ctx: *anyopaque) ?u64 {
         return nextDeadline(@ptrCast(@alignCast(ctx)));
+    }
+    fn timerDueBy(ctx: *anyopaque) u64 {
+        const self: *System = @ptrCast(@alignCast(ctx));
+        return self.next_due;
     }
 
     /// Does any plugin want to see block starts? (Decided once the plugins

@@ -57,6 +57,8 @@ const usage =
     \\      --opt-promote      optimiser: keep globals in locals between stop points
     \\      --no-chain         look every block up (no block chaining)
     \\      --no-compact       run optimised blocks in the IR interpreter
+    \\      --no-trace-opt     never join hot chains of blocks into one trace
+    \\      --engine-stats     at the stop, print blocks, translations and traces
     \\      --no-fast-mem      every guest access through the address space (no direct page access)
     \\      --opt-after N      optimise a block on its Nth run (default 8; 1: all)
     \\      --defer            deferred writes at stop points and exits (ir.defer); off by default
@@ -555,6 +557,7 @@ fn cmdEmu(
     if (opts.trace) s.setTrace(err_raw);
     if (trace_file != null) try s.setTraceRecorder(&rec, err);
     s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_fast_mem, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
+    s.setTraceOpt(!opts.no_trace_opt);
 
     if (restored) |*snap| {
         // Build the machine as a boot does, then put the snapshot's state
@@ -742,6 +745,10 @@ fn cmdEmu(
     }
     s.saveModels(io) catch {};
     if (opts.mmio_stats) try stats.report(err);
+    if (opts.engine_stats) {
+        const t = s.traceStats();
+        try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs });
+    }
     try err.writeAll("stop: ");
     try stop.describe(err);
     try err.writeByte('\n');

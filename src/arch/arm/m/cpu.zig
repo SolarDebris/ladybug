@@ -506,6 +506,25 @@ pub const Cpu = struct {
         return m;
     }
 
+    /// The soonest machine-clock value at which this core has something
+    /// to do by itself: SysTick reaching zero, or the periodic interrupt
+    /// trigger. `maxInt` when it has nothing pending. The engine asks so
+    /// that a superblock trace is not run past a boundary where SysTick
+    /// would have fired.
+    pub fn nextDue(self: *const Cpu) u64 {
+        var due: u64 = std.math.maxInt(u64);
+        if (self.nvic.systick.enabled()) {
+            const left: u64 = if (self.nvic.systick.cvr == 0) 1 else self.nvic.systick.cvr;
+            due = @min(due, self.last_retired + left);
+        }
+        if (self.nvic.security and self.nvic.systick_ns.enabled()) {
+            const left: u64 = if (self.nvic.systick_ns.cvr == 0) 1 else self.nvic.systick_ns.cvr;
+            due = @min(due, self.last_retired + left);
+        }
+        if (self.trigger != null) due = @min(due, self.trigger_next);
+        return due;
+    }
+
     /// Drop every translated block: the SAU changed.
     pub fn takeTbFlush(self: *Cpu) bool {
         defer self.tb_flush = false;

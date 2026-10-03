@@ -262,6 +262,11 @@ pub const EmuOptions = struct {
     no_opt: bool = false,
     /// `--no-chain`: look every block up in the cache (no chaining).
     no_chain: bool = false,
+    /// `--no-trace-opt`: never join hot chains of blocks into one
+    /// (M12.P S1's superblock traces).
+    no_trace_opt: bool = false,
+    /// `--engine-stats`: blocks, translations and traces at the stop.
+    engine_stats: bool = false,
     /// `--no-compact`: run optimised blocks in the interpreter, not the
     /// compact form.
     no_compact: bool = false,
@@ -388,6 +393,10 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_opt = true;
         } else if (std.mem.eql(u8, a, "--no-chain")) {
             opts.no_chain = true;
+        } else if (std.mem.eql(u8, a, "--no-trace-opt")) {
+            opts.no_trace_opt = true;
+        } else if (std.mem.eql(u8, a, "--engine-stats")) {
+            opts.engine_stats = true;
         } else if (std.mem.eql(u8, a, "--no-compact")) {
             opts.no_compact = true;
         } else if (std.mem.eql(u8, a, "--no-fast-mem")) {
