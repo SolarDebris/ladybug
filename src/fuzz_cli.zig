@@ -129,6 +129,10 @@ fn primed(
         s.destroy();
         return null;
     }
+    // A campaign gets no superblock traces either way -- the coverage map
+    // needs every block boundary, which is exactly what a trace swallows --
+    // but the flag is accepted and applied, so a campaign can say so.
+    s.setTraceOpt(!opts.no_trace_opt);
     const fz = try s.fuzzer(.{
         .start = startSpec(opts.start, s),
         .max_insns = opts.max_insns,
@@ -156,6 +160,8 @@ const fuzz_usage =
     \\      --corpus DIR       seed inputs (standalone loop)
     \\      --out DIR          where finds and crashes are written
     \\      --afl              act as an AFL++ forkserver (testcase is @@)
+    \\      --no-trace-opt     no superblock traces (a campaign has none anyway:
+    \\                         the coverage map needs every block boundary)
     \\
     \\options:
     \\  -M, --machine FILE     the machine description (required)

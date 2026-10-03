@@ -73,6 +73,10 @@ pub const Perms = struct {
 
 const Entry = struct {
     valid: bool = false,
+    /// This entry is one 4 KiB slice of a bigger mapping -- a section, a
+    /// supersection or a large page -- so invalidating any address in
+    /// that mapping has to drop the other slices too.
+    big: bool = false,
     /// The virtual page (va >> 12) and the physical one.
     vpn: u32 = 0,
     ppn: u32 = 0,
@@ -86,13 +90,28 @@ pub const Tlb = struct {
     /// over a few hundred kilobytes of code and data does not thrash.
     pub const size = 1024;
     entries: [size]Entry = @splat(.{}),
+    /// Any entry is a slice of a section, supersection or large page, so
+    /// invalidating one address may have to drop entries at other slots.
+    any_big: bool = false,
 
     pub fn flush(self: *Tlb) void {
         self.entries = @splat(.{});
+        self.any_big = false;
     }
 
     /// Forget the entries for one virtual address (TLBIMVA/TLBIMVAA).
+    ///
+    /// A section or large page is cached as the 4 KiB slices that were
+    /// touched, at different slots; invalidating one address of it has to
+    /// drop all of them, so while any such mapping is cached this flushes
+    /// the lot. That is what the architecture asks for -- the whole
+    /// mapping goes -- and the alternative, keeping a base and size per
+    /// entry and scanning, costs more than a flush of a cache this size.
     pub fn flushVa(self: *Tlb, va: u32) void {
+        if (self.any_big) {
+            self.flush();
+            return;
+        }
         const i = (va >> 12) % size;
         self.entries[i] = .{};
     }
@@ -113,6 +132,7 @@ pub const Tlb = struct {
 
     fn put(self: *Tlb, e: Entry) void {
         self.entries[e.vpn % size] = e;
+        if (e.big) self.any_big = true;
     }
 };
 
@@ -185,6 +205,7 @@ pub fn translate(
     var perms = Perms{};
     var ppn: u32 = 0;
     var global = false;
+    var big = false;
 
     switch (l1_type) {
         0b00 => {
@@ -215,7 +236,8 @@ pub fn translate(
             perms.ap = @truncate(((l2 >> 4) & 3) | ((l2 >> 7) & 4));
             global = (l2 >> 11) & 1 == 0;
             if (l2_type == 0b01) {
-                // A large page: 64 KiB.
+                // A large page: 64 KiB, cached as the 4 KiB slice touched.
+                big = true;
                 perms.xn = (l2 >> 15) & 1 != 0;
                 ppn = ((l2 & 0xffff_0000) | (va & 0x0000_f000)) >> 12;
             } else {
@@ -225,9 +247,13 @@ pub fn translate(
             }
         },
         0b10, 0b11 => {
-            // A section (1 MiB) or supersection (16 MiB).
+            // A section (1 MiB) or supersection (16 MiB), cached as the
+            // 4 KiB slice touched.
             perms.section = true;
-            perms.domain = @truncate((l1 >> 5) & 0xf);
+            big = true;
+            // A supersection has no domain field: bits [8:5] are part of
+            // the extended base address, and it is always domain 0.
+            perms.domain = if ((l1 >> 18) & 1 != 0) 0 else @as(u4, @truncate((l1 >> 5) & 0xf));
             perms.pxn = l1 & 1 != 0;
             perms.xn = (l1 >> 4) & 1 != 0;
             perms.ap = @truncate(((l1 >> 10) & 3) | ((l1 >> 13) & 4));
@@ -266,7 +292,7 @@ pub fn translate(
             // Cache it anyway: the next access may be allowed (a read of a
             // read-only page after a refused write), and the check runs on
             // every hit.
-            tlb.put(.{ .valid = true, .vpn = vpn, .ppn = ppn, .asid = regs.asid, .global = global, .perms = perms });
+            tlb.put(.{ .valid = true, .vpn = vpn, .ppn = ppn, .asid = regs.asid, .global = global, .perms = perms, .big = big });
             return AccessError.Translation;
         }
     } else {
@@ -276,7 +302,7 @@ pub fn translate(
         perms.pxn = false;
     }
 
-    tlb.put(.{ .valid = true, .vpn = vpn, .ppn = ppn, .asid = regs.asid, .global = global, .perms = perms });
+    tlb.put(.{ .valid = true, .vpn = vpn, .ppn = ppn, .asid = regs.asid, .global = global, .perms = perms, .big = big });
     return (@as(u64, ppn) << 12) | (va & 0xfff);
 }
 
@@ -464,4 +490,27 @@ test "the TLB forgets what maintenance tells it to" {
     try testing.expect(tlb.find(0x4020_0, 7) != null); // global survives
     tlb.flush();
     try testing.expect(tlb.find(0x4020_0, 7) == null);
+}
+
+test "invalidating one address of a section drops the whole mapping" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0x4000_0000, 0x20_0000);
+    const ttb: u64 = 0x4000_0000;
+    const first: u32 = 0x4010_0000 | (0b11 << 10) | (1 << 1);
+    try s.writeBytes(ttb + (0x401 * 4), std.mem.asBytes(&first));
+    var tlb = Tlb{};
+    var f = Fault{ .fs = 0 };
+    const regs = Regs{ .ttbr0 = ttb, .dacr = 0x5555_5555 };
+    // Two pages of the one section, at two different TLB slots.
+    try testing.expectEqual(0x4010_0000, try translate(&s, &tlb, regs, 0x4010_0000, .read, true, &f));
+    try testing.expectEqual(0x4010_1000, try translate(&s, &tlb, regs, 0x4010_1000, .read, true, &f));
+    // Remap the section and invalidate only its base: the guest expects
+    // the whole section to go, which is what the architecture says.
+    // (1 MiB aligned: a section base is bits [31:20].)
+    const second: u32 = 0x4000_0000 | (0b11 << 10) | (1 << 1);
+    try s.writeBytes(ttb + (0x401 * 4), std.mem.asBytes(&second));
+    tlb.flushVa(0x4010_0000);
+    try testing.expectEqual(0x4000_0000, try translate(&s, &tlb, regs, 0x4010_0000, .read, true, &f));
+    try testing.expectEqual(0x4000_1000, try translate(&s, &tlb, regs, 0x4010_1000, .read, true, &f));
 }

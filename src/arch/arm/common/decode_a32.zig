@@ -112,6 +112,20 @@ fn unconditional(arch: Arch, x: u32) Insn {
         i.op = .pld;
         return i;
     }
+    // CPS: 1111 0001 0000 imod M 0 0 0000 0000 A I F 0 mode (DDI 0406,
+    // B9.3.1). `imm` carries the A, I and F bits as the Thumb form does
+    // (A = 4, I = 2, F = 1) and `imm2` the mode plus 0x100 when M says to
+    // change it. Linux uses `cpsid i` everywhere.
+    if (bits(x, 27, 20) == 0b0001_0000 and bit(x, 16) == 0 and bits(x, 15, 9) == 0 and bit(x, 5) == 0) {
+        const imod = bits(x, 19, 18);
+        const m = bit(x, 17);
+        if (imod == 1 or (imod == 0 and m == 0)) return i; // UNPREDICTABLE
+        i.op = if (imod == 3) .cpsid else .cpsie;
+        i.imm = (bits(x, 8, 8) << 2) | (bits(x, 7, 7) << 1) | bits(x, 6, 6);
+        if (imod == 0) i.imm = 0; // mode only
+        i.imm2 = if (m == 1) 0x100 | bits(x, 4, 0) else 0;
+        return i;
+    }
     // SETEND is not decoded yet: it needs CPSR.E in the block key, which
     // comes with the big-endian (BE8) work, and decoding it as anything
     // else would run the wrong program quietly.

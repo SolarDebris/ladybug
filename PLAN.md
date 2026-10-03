@@ -795,8 +795,17 @@ generalises per architecture and is documented as it does.
      DFAR/IFAR. Six of the eight v7-A tests are trace-identical to QEMU
      (t_hello, t_alu, t_mul, t_modes, t_mmu, t_asid), and t_gic_timer's UART
      matches with its trace skipped as timer-driven.
-     *Left, after M12.P:* LPAE (t_lpae runs forever without it, and is why
-     v7a is not in the gate's arch list yet); GICv2 and the generic timer as
+     *Left, after M12.P:* the ARMv6/v7 media instructions in A32 state,
+     which the tester found missing by probing 22 of them on virt-a15 --
+     uxtb, uxth, sxtb, sxth, uxtab, rev, rev16, ubfx, sbfx, bfi, bfc,
+     rbit, uadd8, usat, sel, pkhbt, udiv and ldrex all take an undefined
+     exception where QEMU runs them, while movw, movt, clz and mls are
+     there. None of the v7-A tests use them, which is why the suite
+     passed; compiled Cortex-A15 code uses them constantly, so the armsr
+     kernel cannot boot without them. Most already exist as Thumb-2
+     lowerings in the shared lifter, so this is largely decode work, and
+     it comes before the Linux boot. Then LPAE (t_lpae needs it, and is
+     why v7a is not in the gate's arch list yet); GICv2 and the generic timer as
      core devices, which needs a second `interrupt_controller` kind in the
      machine file; VFPv3/NEON (unpin `translateA32`'s `fp_ready` and route
      the FP helpers off `hNotA`); BE8 with CPSR.E in the block key, which is

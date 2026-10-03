@@ -308,8 +308,12 @@ pub fn Engine(comptime Arch: type) type {
             /// How many times the chain from `trace_exit` has repeated,
             /// before it is worth joining.
             chain_runs: u8 = 0,
-            /// Which exit that chain leaves through.
+            /// Which exit that chain leaves through, and where it went.
+            /// A chain is only counted when it keeps arriving at the same
+            /// pc through the same exit: an exception handler reached from
+            /// this boundary once is not a chain.
             chain_exit: u8 = 0,
+            chain_pc: u64 = 0,
             /// This block *is* a trace: how many blocks it joined. Zero
             /// for an ordinary block.
             trace_blocks: u8 = 0,
@@ -400,6 +404,13 @@ pub fn Engine(comptime Arch: type) type {
         /// one, or not yet.
         pub const Exited = union(enum) { none, direct: struct { tb: *Tb, slot: u1 }, computed };
 
+        /// How many times the same instruction may fault in a row before
+        /// the run is called a lockup. A handful is normal (an abort
+        /// handler that returns to the faulting instruction after fixing
+        /// a mapping); hundreds with nothing else running is a core going
+        /// round the vector for ever.
+        pub const fault_lockup = 256;
+
         pub const default_hot = 8;
         pub const default_defer_after = 32;
 
@@ -457,6 +468,16 @@ pub fn Engine(comptime Arch: type) type {
         /// its optimised form and its compact form.
         trace_max: u32 = 4096,
         traces_built: u32 = 0,
+        /// Block runs before any trace is built. Joining a chain costs an
+        /// optimisation and a compact compile of the joined block -- tens
+        /// of microseconds -- so a run that is over in thirty thousand
+        /// blocks should not pay for traces it will barely use. A run that
+        /// goes on reaches this in its first percent.
+        trace_warmup: u64 = 200_000,
+        /// The most blocks one trace may join. A chain is extended while
+        /// it keeps repeating; this is where it stops, so that a long
+        /// chain does not rebuild itself dozens of times.
+        trace_max_blocks: u8 = 8,
         hot: u8 = default_hot,
         /// Runs of a block before it is optimised again with deferred
         /// writes (`ir.defer`), whose planning costs a few times a plain
@@ -526,6 +547,10 @@ pub fn Engine(comptime Arch: type) type {
         stop_requested: bool = false,
         /// The longest block the frontend is asked for.
         max_block_insns: u32 = 64,
+        /// The instruction whose fault was last delivered, and how many
+        /// times in a row: see `retireFault`.
+        last_fault_pc: u64 = std.math.maxInt(u64),
+        faults_here: u32 = 0,
 
         stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0 } = .{},
 
@@ -833,6 +858,15 @@ pub fn Engine(comptime Arch: type) type {
         fn syncClockCb(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.clock = self.env.retired + self.sleep_offset;
+            // Two things the loop checks at a block boundary and a trace
+            // would otherwise swallow: code the guest has just written
+            // (the rest of the trace may *be* that code), and a stop asked
+            // for from a hook. Asking the interpreter to exit ends the
+            // trace at the next instruction boundary, where the block
+            // boundary was, and the loop then does what it always does.
+            if (self.space.code_written or self.stop_requested) {
+                if (self.env.exit_request) |p| p.* = true;
+            }
         }
 
         /// Does anything need every instruction boundary of this block
@@ -863,12 +897,15 @@ pub fn Engine(comptime Arch: type) type {
             if (head.trace_blocks == 0 and head.trace != null) return;
             if (head.key.mode != tb.key.mode) return; // a mode change is a different block
             if (head.insns + tb.insns > self.trace_max_insns) return;
+            if (head.trace_blocks >= self.trace_max_blocks) return;
             if (self.traces_built >= self.trace_max) return;
+            if (self.stats.blocks_run < self.trace_warmup) return;
             // Only when both ends are hot: a chain that has run a handful
             // of times does not pay for the join.
             if (head.runs < self.hot or tb.runs < self.hot) return;
-            if (head.chain_exit != @as(u8, d.slot) or head.chain_runs == 0) {
+            if (head.chain_exit != @as(u8, d.slot) or head.chain_pc != tb.key.pc or head.chain_runs == 0) {
                 head.chain_exit = d.slot;
+                head.chain_pc = tb.key.pc;
                 head.chain_runs = 1;
                 return;
             }
@@ -1153,12 +1190,49 @@ pub fn Engine(comptime Arch: type) type {
             return .{ .kind = kind, .va = va, .pa = if (self.space.identityMapped()) va else null, .pc = pc, .err = err };
         }
 
-        fn retireFault(self: *Self, pc: u64) void {
+        /// An instruction that faulted and had its fault delivered as an
+        /// exception: it retires (the architecture took the exception
+        /// instead of the instruction), and the trace gets its line.
+        ///
+        /// Returns a stop when the run must end here: the budget is spent,
+        /// or the same instruction has faulted so many times in a row that
+        /// nothing can make progress -- a fault on the vector fetch
+        /// delivers another exception, which faults on the same vector,
+        /// which is what a real core calls a lockup. Without this a guest
+        /// in that state ignores `--max-insns` entirely, because no block
+        /// ever runs and the interpreter is where the budget is counted.
+        ///
+        /// `charge` says whether this instruction still owes the budget.
+        /// An instruction that *started* -- one whose access or helper
+        /// faulted -- already paid at its `insn_start`; one whose fetch
+        /// faulted never reached the interpreter, so the budget has to be
+        /// charged here or a guest faulting on every fetch would run for
+        /// ever under `--max-insns`.
+        fn retireFault(self: *Self, pc: u64, charge: bool) ?Stop {
             self.env.retired += 1;
             self.traceRelease();
             if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
             if (self.trace_sync) |t| t.flush() catch {};
             if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+            if (pc == self.last_fault_pc) {
+                self.faults_here +|= 1;
+                if (self.faults_here >= fault_lockup) return .{ .lockup = pc };
+            } else {
+                self.last_fault_pc = pc;
+                self.faults_here = 1;
+            }
+            if (charge) {
+                if (self.env.budget) |*left| {
+                    if (left.* <= 1) {
+                        left.* = 0;
+                        return .max_insns;
+                    }
+                    left.* -= 1;
+                }
+            } else if (self.env.budget) |left| {
+                if (left == 0) return .max_insns;
+            }
+            return null;
         }
 
         pub const RunError = interp.Error || TranslateError || Allocator.Error;
@@ -1181,6 +1255,7 @@ pub fn Engine(comptime Arch: type) type {
             self.env.tlb = if (self.fast_mem) self.space.tlbPtr() else null;
             self.env.budget = max_insns;
             self.env.break_armed = false;
+            self.last_exit = .none;
             self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else null;
             defer if (self.tracing()) {
                 const held = self.trace_held != null;
@@ -1212,6 +1287,12 @@ pub fn Engine(comptime Arch: type) type {
                     if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
                     const pc_before = self.arch.pc();
                     const before = self.arch.beforeBlock(self.space, self.clock, self.settler());
+                    // An exception taken at this boundary means the block
+                    // did not run into its successor: the pc is a
+                    // handler's. Counting that as a chain would join a
+                    // block to a handler and later run the handler inline,
+                    // with no stacking and no exception return.
+                    if (self.arch.pc() != pc_before) self.last_exit = .none;
                     // An exception taken between instructions belongs, in the
                     // trace, to the line of the instruction before it.
                     if (self.trace_held) |held| if (self.arch.pc() != pc_before) {
@@ -1283,13 +1364,16 @@ pub fn Engine(comptime Arch: type) type {
                     if (self.arch.takeTbFlush()) self.flush();
                 }
                 // Where the last block exited, before `find` consumes it:
-                // what a trace is formed from.
+                // what a trace is formed from. Cleared above wherever
+                // something other than the exit itself decided the pc.
                 const came_from = self.last_exit;
                 const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
                             if (self.arch.onMemFault(self.fault(.fetch, pc, pc, error.Unmapped))) |s| return s;
-                            self.retireFault(pc); // delivered as an exception
+                            // The fetch faulted: no `insn_start` ran, so
+                            // this one still owes the budget.
+                            if (self.retireFault(pc, true)) |stop| return stop;
                             continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },
@@ -1300,7 +1384,12 @@ pub fn Engine(comptime Arch: type) type {
                 // A chain that keeps repeating is worth joining into one
                 // block (M12.P S1). Counted on the predecessor, which is
                 // where the join will hang.
-                if (self.trace_opt) self.noteChain(came_from, found) catch {};
+                // Two compares rather than a call for every dispatch: a
+                // chain is only worth looking at once both ends are hot
+                // and the run is long enough to repay a join.
+                if (self.trace_opt and found.runs >= self.hot and self.stats.blocks_run >= self.trace_warmup) {
+                    self.noteChain(came_from, found) catch {};
+                }
 
                 if (self.coverage) |c| c.visit(pc);
                 if (self.on_block) |h| {
@@ -1427,7 +1516,7 @@ pub fn Engine(comptime Arch: type) type {
                         // and the block just ends here, but the faulting
                         // instruction still gets its trace line.
                         if (self.arch.redirected()) {
-                            self.retireFault(at.pc);
+                            if (self.retireFault(at.pc, false)) |stop| return stop;
                             continue;
                         }
                         const why = self.arch.takeStop();
@@ -1449,7 +1538,7 @@ pub fn Engine(comptime Arch: type) type {
                         if (self.arch.onMemFault(self.fault(f.kind, f.addr, f.at.pc, f.err))) |s| return s;
                         // delivered; the faulting instruction gets its line,
                         // then carry on into the handler
-                        self.retireFault(f.at.pc);
+                        if (self.retireFault(f.at.pc, false)) |stop| return stop;
                     },
                 }
 

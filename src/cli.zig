@@ -485,6 +485,10 @@ pub const FuzzOptions = struct {
     /// AFL forkserver mode: coverage through __AFL_SHM_ID, testcase from the
     /// file argument each round.
     afl: bool = false,
+    /// `--no-trace-opt`: do not join hot chains into superblock traces.
+    /// Accepted for symmetry with `emu`; a campaign gets no traces either
+    /// way, because the coverage map needs every block boundary.
+    no_trace_opt: bool = false,
     /// Standalone mode: mutate `corpus`, write finds to `out`.
     corpus: []const u8 = "",
     out: []const u8 = "",
@@ -542,6 +546,8 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             if (opts.plugin_len == MAX_PLUGINS) return ParseError.TooManyPlugins;
             opts.plugin_buf[opts.plugin_len] = p;
             opts.plugin_len += 1;
+        } else if (std.mem.eql(u8, a, "--no-trace-opt")) {
+            opts.no_trace_opt = true;
         } else if (std.mem.eql(u8, a, "--afl")) {
             opts.afl = true;
         } else if (std.mem.eql(u8, a, "--corpus")) {

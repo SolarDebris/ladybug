@@ -369,6 +369,11 @@ pub const Cpu = struct {
     pub fn mode(self: *Cpu) u64 {
         var m: u64 = self.state.itstate;
         if (self.thumb()) m |= lift.MODE_THUMB;
+        // Privilege, where there is an MMU to care: a block fetched from a
+        // privileged-only page must not be reused in User mode, where the
+        // fetch aborts. Keyed rather than flushed, so switching mode does
+        // not throw away the blocks of the mode being left.
+        if (self.cfg.model.arch == .v7a and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
         return m;
     }
 
@@ -430,6 +435,11 @@ pub const Cpu = struct {
 
     // -- CPSR and the banks ------------------------------------------------
 
+    /// The mode CPSR says the core is in. Not `mode()`, which is the
+    /// block-cache key (the IT state and the instruction set) and is never
+    /// a mode number -- a privilege check written against it is dead code,
+    /// which is exactly how User mode came to be treated as privileged by
+    /// the MMU and by CP15.
     fn curMode(self: *const Cpu) u5 {
         return @truncate(self.state.ctl);
     }
@@ -798,7 +808,7 @@ pub const Cpu = struct {
         if (self.cfg.model.arch == .v7a) {
             // User mode may read the two thread-ID registers meant for it
             // and nothing else; everything else is UNDEFINED there.
-            const priv = self.mode() != MODE_USR;
+            const priv = self.curMode() != MODE_USR;
             if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and op2 == 3)) return self.undefAt(at);
             return self.cp15Read(op1, crn, crm, op2);
         }
@@ -922,7 +932,7 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
         if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
-        if (self.mode() == MODE_USR) return self.undefAt(at);
+        if (self.curMode() == MODE_USR) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
         return switch (crm) {
@@ -946,7 +956,7 @@ pub const Cpu = struct {
         const v = args[1];
         const at: u32 = @truncate(args[2]);
         if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
-        if (self.mode() == MODE_USR) return self.undefAt(at);
+        if (self.curMode() == MODE_USR) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
         switch (crm) {
@@ -985,7 +995,7 @@ pub const Cpu = struct {
         if (self.cfg.model.arch == .v7a) {
             // Writing any of these from User mode is UNDEFINED, including
             // the thread-ID register User mode may read.
-            if (self.mode() == MODE_USR) return self.undefAt(at);
+            if (self.curMode() == MODE_USR) return self.undefAt(at);
             self.cp15Write(op1, crn, crm, op2, v, at);
             return 0;
         }
@@ -1152,7 +1162,7 @@ pub const Cpu = struct {
     /// core's registers and privilege.
     fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        const priv = self.mode() != MODE_USR and !unpriv;
+        const priv = self.curMode() != MODE_USR and !unpriv;
         const regs = mmu_mod.Regs{
             .ttbr0 = self.cp15.ttbr0,
             .ttbr1 = self.cp15.ttbr1,
@@ -1194,7 +1204,7 @@ pub const Cpu = struct {
             .bkpt = hBkpt,
             .mrs = hNotA,
             .msr = hNotA,
-            .cps = hNotA,
+            .cps = hCps,
             .div0 = hDiv0,
             .fp_check = hNotA,
             .vmrs = hNotA,
@@ -1232,6 +1242,27 @@ pub const Cpu = struct {
     /// Which helper a trace calls at a boundary it swallowed.
     pub fn clockSyncHelper() u64 {
         return @intFromEnum(lift.HelperId.clock_sync);
+    }
+
+    /// CPS: set or clear the A, I and F masks, and optionally change
+    /// mode (DDI 0406, B9.3.1). Nothing at all in User mode, which is
+    /// what makes it safe for a guest to use unconditionally.
+    fn hCps(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.curMode() == MODE_USR) return 0;
+        const mask: u32 = @truncate(args[0]);
+        const set = args[1] != 0;
+        var ctl = self.state.ctl;
+        if (mask & 4 != 0) ctl = if (set) ctl | CTL_A else ctl & ~CTL_A;
+        if (mask & 2 != 0) ctl = if (set) ctl | CTL_I else ctl & ~CTL_I;
+        if (mask & 1 != 0) ctl = if (set) ctl | CTL_F else ctl & ~CTL_F;
+        self.state.ctl = ctl;
+        const m: u32 = @truncate(args[2]);
+        if (m & 0x100 != 0) {
+            const want: u5 = @truncate(m & 0x1f);
+            if (validMode(want)) self.setMode(want);
+        }
+        return 0;
     }
 
     fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {

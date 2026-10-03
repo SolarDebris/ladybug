@@ -107,6 +107,11 @@ pub const Target = struct {
 /// A profile: set in the block key when the core is in Thumb state.
 pub const MODE_THUMB: u64 = 1 << 10;
 
+/// A-profile: the core is in User mode, so a fetch is unprivileged. Part
+/// of the key because a block fetched from a privileged-only page must not
+/// be reused in User mode, where the fetch has to abort.
+pub const MODE_UNPRIV: u64 = 1 << 11;
+
 /// Set in the block key's mode word when the core is in Non-secure state.
 pub const MODE_NS: u64 = 1 << 9;
 
@@ -988,7 +993,10 @@ const L = struct {
                 break :blk .end;
             },
             .cpsie, .cpsid => blk: {
-                try self.call(.cps, null, &.{ try self.c(i.imm), try self.c(@intFromBool(i.op == .cpsid)) }, .{});
+                // The third argument is the A profile's optional mode
+                // change (`imm2`: 0x100 | mode, or 0); the M profile's
+                // helper ignores it.
+                try self.call(.cps, null, &.{ try self.c(i.imm), try self.c(@intFromBool(i.op == .cpsid)), try self.c(i.imm2) }, .{});
                 break :blk .end;
             },
             .dsp => self.dspInsn(),
