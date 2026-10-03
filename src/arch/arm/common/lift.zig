@@ -186,6 +186,11 @@ pub const HelperId = enum(u32) {
     cp_read64,
     /// (encoding, value, pc): MCRR, likewise.
     cp_write64,
+    /// (): a block boundary a superblock trace swallowed -- the engine
+    /// refreshes the machine clock, so a device read after it sees the
+    /// time it would have seen had the blocks run separately. Touches no
+    /// guest state.
+    clock_sync,
     /// (spsr) -> value: MRS of CPSR (with the flags from the state) or SPSR.
     psr_read,
     /// (spsr, mask, value, pc): MSR.

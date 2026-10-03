@@ -191,6 +191,10 @@ pub const Cpu = struct {
     sctlr: u32 = 0,
     /// The ARMv7-A system registers (zero, and unused, on v4T/v5TE).
     cp15: Cp15 = .{},
+    /// Set by the engine: what to call at a block boundary a superblock
+    /// trace swallowed.
+    clock_hook: ?emu.engine.ClockHook = null,
+
     /// Translation or the vectors changed, so every translated block may
     /// mean something else. Polled by the engine (`takeTbFlush`).
     tb_flush: bool = false,
@@ -1205,6 +1209,7 @@ pub const Cpu = struct {
             .exc_return = hExcReturn,
             .user_get = hUserGet,
             .user_set = hUserSet,
+            .clock_sync = hClockSync,
             .cp_read = hCpRead,
             .cp_write = hCpWrite,
             .cp_read64 = hCpRead64,
@@ -1217,6 +1222,24 @@ pub const Cpu = struct {
         for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
         break :blk t;
     };
+
+    /// Where the engine wants to be told about a block boundary a trace
+    /// swallowed (`clock_sync`).
+    pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
+        self.clock_hook = h;
+    }
+
+    /// Which helper a trace calls at a boundary it swallowed.
+    pub fn clockSyncHelper() u64 {
+        return @intFromEnum(lift.HelperId.clock_sync);
+    }
+
+    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        if (self.clock_hook) |h| h.func(h.ctx);
+        return 0;
+    }
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
         _ = self;

@@ -238,6 +238,15 @@ pub const Settle = struct {
 /// Plugin timers. `service` ticks every peripheral whose deadline has passed
 /// `now`; `wakeSoonest` ticks the soonest pending one (used to wake a
 /// sleeping CPU) and returns whether anything was ticked.
+/// What a superblock trace calls at each block boundary inside it, so that
+/// the machine clock a device reads is the one it would have seen had the
+/// blocks run separately. The engine installs it on the architecture,
+/// which calls it from the `clock_sync` helper.
+pub const ClockHook = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) void,
+};
+
 pub const TimerSource = struct {
     ctx: *anyopaque,
     service: *const fn (ctx: *anyopaque, now: u64) void,
@@ -301,9 +310,12 @@ pub fn Engine(comptime Arch: type) type {
             chain_runs: u8 = 0,
             /// Which exit that chain leaves through.
             chain_exit: u8 = 0,
-            /// This block *is* a trace: how many blocks it joined, which
-            /// is only for the stats and the dump.
+            /// This block *is* a trace: how many blocks it joined. Zero
+            /// for an ordinary block.
             trace_blocks: u8 = 0,
+            /// A trace's own head, the cached block it hangs off, so a
+            /// chain that keeps going can replace it with a longer one.
+            trace_owner: ?*Tb = null,
         };
 
         /// The optimised form of a block, everything the engine needs
@@ -813,6 +825,16 @@ pub fn Engine(comptime Arch: type) type {
             return true;
         }
 
+        /// The machine clock at a block boundary: instructions retired
+        /// plus the time skipped while asleep. Called from inside a trace
+        /// at each boundary it swallowed, so a device read in the second
+        /// block of a trace sees the clock it would have seen as its own
+        /// block (the engine does exactly this once per block).
+        fn syncClockCb(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.clock = self.env.retired + self.sleep_offset;
+        }
+
         /// Does anything need every instruction boundary of this block
         /// exact? Tracing, taint, a breakpoint, the debugger, an
         /// instruction hook inside it, or a budget that ends inside it.
@@ -835,7 +857,10 @@ pub fn Engine(comptime Arch: type) type {
                 // exactly what unrolls the loop once, which is wanted --
                 // but only after it has proved hot like any other chain.
             }
-            if (head.trace != null) return; // already joined
+            // A trace whose chain keeps going is extended rather than
+            // left at two blocks: the loop body of three or four blocks
+            // is the case worth having.
+            if (head.trace_blocks == 0 and head.trace != null) return;
             if (head.key.mode != tb.key.mode) return; // a mode change is a different block
             if (head.insns + tb.insns > self.trace_max_insns) return;
             if (self.traces_built >= self.trace_max) return;
@@ -858,29 +883,44 @@ pub fn Engine(comptime Arch: type) type {
                 // run the blocks as they are.
                 head.chain_runs = 255;
             };
+            head.chain_runs = 255; // joined (or refused): stop counting
         }
 
-        /// Build the joined block for `head` -> `tail` at `slot`.
+        /// Build the joined block for `head` -> `tail` at `slot`. `head`
+        /// is either a cached block or a trace that is being extended, in
+        /// which case the longer trace replaces it on the block it hangs
+        /// off.
         fn joinTrace(self: *Self, head: *Tb, tail: *Tb, slot: u8) !void {
-            var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot);
+            const owner = if (head.trace_blocks == 0) head else (head.trace_owner orelse return);
+            const clock_helper: ?u64 = if (comptime @hasDecl(Arch, "clockSyncHelper")) Arch.clockSyncHelper() else null;
+            var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot, clock_helper);
             errdefer joined.deinit();
             try joined.verify();
             const tr = try self.gpa.create(Tb);
             errdefer self.gpa.destroy(tr);
             tr.* = .{
                 .raw = joined,
-                .key = head.key,
+                .key = owner.key,
                 .insns = head.insns + tail.insns,
                 .trace_blocks = if (head.trace_blocks == 0) 2 else head.trace_blocks + 1,
                 // Hot from the start: it exists because the chain is hot.
                 .runs = self.hot,
+                .trace_owner = owner,
             };
             if (self.optimize) try self.optimizeTb(tr, false);
-            head.trace = tr;
+            // Replacing a trace: nothing may still owe it an epilogue, and
+            // nothing else can be holding a pointer -- a trace is never in
+            // the cache, never a chain target, and never a recorded
+            // successor.
+            if (owner.trace) |old| {
+                self.settle();
+                self.freeTb(old);
+            }
+            owner.trace = tr;
             self.traces_built += 1;
             self.stats.traces += 1;
             if (self.dump.op) if (self.dump_out) |w| {
-                w.print("TRACE 0x{x} + 0x{x}: {d} instructions\n", .{ head.key.pc, tail.key.pc, tr.insns }) catch {};
+                w.print("TRACE 0x{x} + 0x{x}: {d} block(s), {d} instructions\n", .{ owner.key.pc, tail.key.pc, tr.trace_blocks, tr.insns }) catch {};
             };
         }
 
@@ -1135,6 +1175,8 @@ pub fn Engine(comptime Arch: type) type {
             self.env.helpers = self.arch.helpers();
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
+            // A trace calls this where a block boundary used to be.
+            if (comptime @hasDecl(Arch, "setClockHook")) self.arch.setClockHook(.{ .ctx = self, .func = syncClockCb });
             if (comptime @hasDecl(Arch, "monitorPtr")) self.env.monitor = self.arch.monitorPtr();
             self.env.tlb = if (self.fast_mem) self.space.tlbPtr() else null;
             self.env.budget = max_insns;

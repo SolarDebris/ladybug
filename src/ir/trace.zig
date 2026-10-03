@@ -57,7 +57,7 @@ pub const Error = error{
 ///
 /// The result starts where `head` starts and runs into `tail` wherever
 /// `head` would have exited through `slot`.
-pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64) Error!Block {
+pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64, clock_helper: ?u64) Error!Block {
     // Where the head's exits are, and which one we are joining at.
     var join: ?usize = null;
     for (head.insts.items, 0..) |inst, i| {
@@ -102,6 +102,13 @@ pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64)
 
     // The tail's body, with every operand remapped.
     try out.setLabel(entry);
+    // The boundary the trace swallowed: tell the engine, so the machine
+    // clock a device reads in the rest of the trace is the one it would
+    // have seen as this block's own. Touches no guest state, so the
+    // optimiser need not write anything back around it.
+    if (clock_helper) |h| {
+        try out.callHelper(h, .i32, null, &.{}, .{ .reads_globals = false, .writes_globals = false });
+    }
     const inst_base = out.insts.items.len;
     for (tail.insts.items) |src_inst| {
         var inst = src_inst;
@@ -202,7 +209,7 @@ test "a trace runs both blocks, and leaves the state they would have" {
     var tail = try straightBlock(gpa, 0x104, 5, 0x108);
     defer tail.deinit();
 
-    var t = try concat(gpa, &head, &tail, 0);
+    var t = try concat(gpa, &head, &tail, 0, null);
     defer t.deinit();
     try t.verify();
     try testing.expectEqual(0x100, t.pc);
@@ -253,7 +260,7 @@ test "the optimiser sees across the join" {
         try tail.verify();
     }
 
-    var t = try concat(gpa, &head, &tail, 0);
+    var t = try concat(gpa, &head, &tail, 0, null);
     defer t.deinit();
     try t.verify();
     var o = try opt.optimize(gpa, &t);
@@ -296,7 +303,7 @@ test "the head's other exit becomes a side exit that still sets the pc" {
     var tail = try straightBlock(gpa, 0x204, 5, 0x208);
     defer tail.deinit();
 
-    var t = try concat(gpa, &head, &tail, 0);
+    var t = try concat(gpa, &head, &tail, 0, null);
     defer t.deinit();
     try t.verify();
 
@@ -341,7 +348,7 @@ test "a loop body joined to itself keeps both its exits" {
         try body.verify();
     }
 
-    var t = try concat(gpa, &body, &body, 0);
+    var t = try concat(gpa, &body, &body, 0, null);
     defer t.deinit();
     try t.verify();
     try testing.expectEqual(2, insnCount(&t));
@@ -365,5 +372,5 @@ test "joining at an exit a block does not have is refused" {
     defer head.deinit();
     try testing.expect(joinableAt(&head, 0));
     try testing.expect(!joinableAt(&head, 1));
-    try testing.expectError(Error.NoSuchExit, concat(gpa, &head, &head, 1));
+    try testing.expectError(Error.NoSuchExit, concat(gpa, &head, &head, 1, null));
 }
