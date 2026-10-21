@@ -454,6 +454,19 @@ pub const Session = struct {
         }
     }
 
+    /// Machine code for hot compact blocks (M12.P S4): on or off, after how
+    /// many compact runs, and the code cache's size in MiB.
+    /// Null `on` keeps the engine's default.
+    pub fn setJit(self: *Session, on: ?bool, after: ?u32, cache_mib: ?u32) void {
+        switch (self.core) {
+            inline else => |*c| {
+                if (on) |o| c.engine.jit_on = o and @import("ir.zig").jit.supported;
+                if (after) |n| c.engine.jit_after = n;
+                if (cache_mib) |m| c.engine.jit_cache_size = @as(usize, m) << 20;
+            },
+        }
+    }
+
     /// Block runs before any trace is built.
     pub fn setTraceWarmup(self: *Session, n: u64) void {
         switch (self.core) {
@@ -462,7 +475,7 @@ pub const Session = struct {
     }
 
     /// Superblock traces built and how often one ran, for `--engine-stats`.
-    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, invalidations: u64 } {
+    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, invalidations: u64, jit_blocks: u64, jit_bytes: u64, jit_resets: u64 } {
         return switch (self.core) {
             inline else => |*c| .{
                 .built = c.engine.stats.traces,
@@ -472,6 +485,9 @@ pub const Session = struct {
                 .translations = c.engine.stats.translations,
                 .flushes = c.engine.stats.flushes,
                 .invalidations = c.engine.stats.invalidations,
+                .jit_blocks = if (c.engine.jit) |j| j.blocks else 0,
+                .jit_bytes = if (c.engine.jit) |j| j.used else 0,
+                .jit_resets = if (c.engine.jit) |j| j.resets else 0,
             },
         };
     }

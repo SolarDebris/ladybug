@@ -233,6 +233,15 @@ first time through an entry so the page's dirty and code bits are exact,
 and any change in what a page is -- a region mapped, a page that comes to
 hold code, a snapshot or restore -- flushes the table.
 
+Each handler is built from a *step* (`fast.Step`): the op's work alone,
+returning whether to go on, stop, or jump. `--jit` compiles a block that
+has run `--jit-after N` times in the compact form (default 64) to x86-64
+machine code (`ir/jit.zig`). So far that code only calls each op's step and
+does the control between them, so it is slower than the threaded form and
+is off by default. It goes into a W^X code cache (`--jit-cache MIB`) that
+is dropped whole when full. `tools/jitcheck.py` checks that every run is
+the same with and without it.
+
 `ladybug emu -d op,op_opt` prints each block as lifted and as optimised;
 `--no-opt`, `--no-chain`, `--no-compact`, `--no-fast-mem` and
 `--opt-promote` / `--defer` switch the parts off (or on) for comparison, and `--state-hash`

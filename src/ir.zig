@@ -22,6 +22,7 @@ pub const opt = @import("ir/opt.zig");
 pub const @"defer" = @import("ir/defer.zig");
 pub const fast = @import("ir/fast.zig");
 pub const trace = @import("ir/trace.zig");
+pub const jit = @import("ir/jit.zig");
 
 const block_mod = @import("ir/block.zig");
 
@@ -55,6 +56,7 @@ test {
     _ = @"defer";
     _ = fast;
     _ = trace;
+    _ = jit;
     _ = interp;
     _ = taint;
 }

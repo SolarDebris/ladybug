@@ -274,6 +274,14 @@ pub const EmuOptions = struct {
     /// `--no-compact`: run optimised blocks in the interpreter, not the
     /// compact form.
     no_compact: bool = false,
+    /// `--jit` / `--no-jit`: compile hot compact blocks to machine code, or
+    /// run them threaded (M12.P S4). Null: the engine's default (off).
+    jit: ?bool = null,
+    /// `--jit-after N`: compact runs before a block is compiled to machine
+    /// code (default 64; 1: at once).
+    jit_after: ?u32 = null,
+    /// `--jit-cache MIB`: the machine-code cache's size (default 32).
+    jit_cache_mib: ?u32 = null,
     /// `--no-fast-mem`: every guest access through the address space (no
     /// direct RAM/ROM page access from the compact form).
     no_fast_mem: bool = false,
@@ -405,6 +413,18 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.trace_warmup = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--no-compact")) {
             opts.no_compact = true;
+        } else if (std.mem.eql(u8, a, "--jit")) {
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--no-jit")) {
+            opts.jit = false;
+        } else if (std.mem.eql(u8, a, "--jit-after")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n == 0 or n > std.math.maxInt(u32)) return ParseError.BadNumber;
+            opts.jit_after = @intCast(n);
+        } else if (std.mem.eql(u8, a, "--jit-cache")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n == 0 or n > 4096) return ParseError.BadNumber;
+            opts.jit_cache_mib = @intCast(n);
         } else if (std.mem.eql(u8, a, "--no-fast-mem")) {
             opts.no_fast_mem = true;
         } else if (std.mem.eql(u8, a, "--no-exit-live")) {

@@ -496,6 +496,19 @@ pub fn Engine(comptime Arch: type) type {
         /// Invalidations of one code page before its blocks are marked
         /// hot-written (`Tb.hot_written`).
         smc_limit: u16 = 4,
+        /// Run hot compact blocks as machine code (M12.P S4, `ir.jit`).
+        /// Off by default until it beats the threaded form: step 1 (every
+        /// op a call to its step) runs at 0.71-0.84x of it. `emu --jit`
+        /// turns it on; a host it cannot generate code for never has it.
+        jit_on: bool = false,
+        /// Runs in the compact form before a block is compiled to machine
+        /// code (`--jit-after`).
+        jit_after: u32 = 64,
+        /// Address space reserved for machine code (`--jit-cache`), committed
+        /// as it is used; when it fills, all of it is dropped at once.
+        jit_cache_size: usize = 32 << 20,
+        /// The code cache, made the first time a block is hot enough.
+        jit: ?ir.jit.Cache = null,
         /// How many times each code page has been invalidated by a write.
         smc_counts: std.AutoHashMapUnmanaged(u64, u16) = .empty,
         /// The most blocks one trace may join. A chain is extended while
@@ -595,6 +608,7 @@ pub fn Engine(comptime Arch: type) type {
             self.cache.deinit(self.gpa);
             self.scratch.deinit(self.gpa);
             self.smc_counts.deinit(self.gpa);
+            if (self.jit) |*j| j.deinit(self.gpa);
             self.* = undefined;
         }
 
@@ -1118,6 +1132,31 @@ pub fn Engine(comptime Arch: type) type {
             return tb.has_hook;
         }
 
+        /// Run a block's compact form: as machine code once it has run
+        /// `jit_after` times this way (and is not on a page the guest keeps
+        /// rewriting), else threaded. Either gives the same `Exit`.
+        fn runCompact(self: *Self, tb: *Tb, block: *const ir.Block) interp.Error!interp.Exit {
+            const f = &tb.fast.?;
+            if (self.jit_on and !tb.hot_written) jit: {
+                const jc = self.jitCache() orelse break :jit;
+                if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
+                f.runs += 1;
+                if (f.runs < self.jit_after) break :jit;
+                f.runs = 0;
+                jc.compile(self.gpa, f) catch break :jit;
+                if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
+            }
+            return ir.fast.run(f, block, &self.env);
+        }
+
+        fn jitCache(self: *Self) ?*ir.jit.Cache {
+            if (self.jit == null) self.jit = ir.jit.Cache.init(self.jit_cache_size) catch {
+                self.jit_on = false;
+                return null;
+            };
+            return &self.jit.?;
+        }
+
         /// Drop a block's optimised form, before optimising it again.
         fn dropOpt(self: *Self, tb: *Tb) void {
             // Its own exit epilogue may be pending: apply it first.
@@ -1609,7 +1648,7 @@ pub fn Engine(comptime Arch: type) type {
                 }
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
                 const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
-                    try ir.fast.run(&tb.fast.?, block, &self.env)
+                    try self.runCompact(tb, block)
                 else if (use_opt and tb.opt.?.scratch.len != 0)
                     try interp.run(block, &self.env, tb.opt.?.scratch)
                 else

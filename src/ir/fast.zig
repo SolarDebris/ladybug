@@ -50,6 +50,49 @@ const P = [*]u8;
 /// through memory LLVM cannot forward).
 pub const Handler = fn (ip: [*]const Op, r: *Run) void;
 
+/// One op's work alone, callable from generated code (`ir.jit`): it does
+/// the op and says what follows -- `go_next`, `go_stop` (the exit or error
+/// is in `Run`) or `go_jump` (to op `x`). Every `Handler` is one of these
+/// inlined into the threading (`thread`), so the two cannot differ.
+pub const Step = fn (o: *const Op, r: *Run) callconv(.c) u32;
+pub const go_next: u32 = 0;
+pub const go_stop: u32 = 1;
+pub const go_jump: u32 = 2;
+
+/// What a step can return, for a caller that wants to test only what it
+/// must.
+pub const Flow = enum {
+    /// Always `go_next`.
+    next,
+    /// `go_next` or `go_stop`.
+    may_stop,
+    /// `go_next` or `go_jump`.
+    branch,
+    /// Always `go_jump`.
+    jump,
+    /// Always `go_stop`.
+    exit,
+};
+
+/// An op's two forms: the threaded handler and the step it is made of.
+pub const Impl = struct { h: *const Handler, s: *const Step, flow: Flow };
+
+fn impl(comptime s: Step, comptime flow: Flow) Impl {
+    const H = struct {
+        fn h(ip: [*]const Op, r: *Run) void {
+            switch (@call(.always_inline, s, .{ &ip[0], r })) {
+                go_next => return next(ip, r),
+                go_jump => {
+                    const t = r.code.ops.ptr + ip[0].x;
+                    return @call(tail, t[0].h, .{ t, r });
+                },
+                else => return,
+            }
+        }
+    };
+    return .{ .h = &H.h, .s = &s, .flow = flow };
+}
+
 pub const Op = struct {
     h: *const Handler,
     d: P = undefined,
@@ -88,13 +131,30 @@ pub const Code = struct {
     /// The frame is another `Code`'s (an exit epilogue runs on its block's
     /// temps): not freed with this one.
     shared_frame: bool = false,
+    /// Per op, the step it is made of and what it can return: what
+    /// `ir.jit` compiles from.
+    steps: []Stepper,
+    /// Machine code for this block (`ir.jit`), valid while the code cache
+    /// is still in generation `jit_gen`. Its bytes belong to the cache.
+    jit: ?*const Entry = null,
+    jit_gen: u32 = 0,
+    /// Runs in this form since it was compiled (or since its machine code
+    /// went with a cache reset), up to the JIT's threshold.
+    runs: u32 = 0,
 
     pub fn deinit(self: *Code, gpa: Allocator) void {
         gpa.free(self.ops);
+        gpa.free(self.steps);
         if (!self.shared_frame) gpa.free(self.frame);
         self.* = undefined;
     }
 };
+
+pub const Stepper = struct { s: *const Step, flow: Flow };
+
+/// A block's machine code: runs `r.code` from its first op, leaving the
+/// exit (or the error) in `r` as the threaded form does.
+pub const Entry = fn (r: *Run) callconv(.c) void;
 
 /// Run `code`, compiled from `block`, against `env` (whose state must be
 /// the one it was compiled for).
@@ -144,8 +204,8 @@ fn condHolds(comptime T: type, comptime c: Cond, a: T, b: T) bool {
 
 // -- handlers -----------------------------------------------------------------
 
-fn hInsnStart(ip: [*]const Op, r: *Run) void {
-    const o = &ip[0];
+fn sInsnStart(ip: *const Op, r: *Run) callconv(.c) u32 {
+    const o = ip;
     const env = r.env;
     if (r.in_insn) interp.retire(env, r.cur);
     env.retired += o.y;
@@ -154,73 +214,71 @@ fn hInsnStart(ip: [*]const Op, r: *Run) void {
         f.* = false;
         if (r.in_insn) {
             r.exit = .{ .interrupted = r.cur };
-            return;
+            return go_stop;
         }
     };
     if (env.budget) |*left| {
         if (left.* == 0) {
             r.exit = .{ .budget = r.cur };
-            return;
+            return go_stop;
         }
         left.* -|= 1 + @as(u64, o.y);
     }
     r.in_insn = true;
-    return next(ip, r);
+    return go_next;
 }
 
-fn hExitTb(ip: [*]const Op, r: *Run) void {
+fn sExitTb(ip: *const Op, r: *Run) callconv(.c) u32 {
     if (r.in_insn) interp.retire(r.env, r.cur);
-    r.exit = .{ .exit_tb = ip[0].imm };
-    return;
+    r.exit = .{ .exit_tb = ip.imm };
+    return go_stop;
 }
 
-fn hGotoTb(ip: [*]const Op, r: *Run) void {
+fn sGotoTb(ip: *const Op, r: *Run) callconv(.c) u32 {
     if (r.in_insn) interp.retire(r.env, r.cur);
-    r.exit = .{ .goto_tb = ip[0].imm };
-    return;
+    r.exit = .{ .goto_tb = ip.imm };
+    return go_stop;
 }
 
-fn hLookup(ip: [*]const Op, r: *Run) void {
+fn sLookup(ip: *const Op, r: *Run) callconv(.c) u32 {
     _ = ip;
     if (r.in_insn) interp.retire(r.env, r.cur);
     r.exit = .lookup_and_goto_ptr;
-    return;
+    return go_stop;
 }
 
-fn hBr(ip: [*]const Op, r: *Run) void {
-    const t = r.code.ops.ptr + ip[0].x;
-    return @call(tail, t[0].h, .{ t, r });
+fn sBr(ip: *const Op, r: *Run) callconv(.c) u32 {
+    _ = ip;
+    _ = r;
+    return go_jump;
 }
 
 fn Brcond(comptime T: type, comptime c: Cond) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const o = &ip[0];
-            if (condHolds(T, c, rd(T, o.a), rd(T, o.b))) {
-                const t = r.code.ops.ptr + o.x;
-                return @call(tail, t[0].h, .{ t, r });
-            }
-            return next(ip, r);
+        fn s(ip: *const Op, r: *Run) callconv(.c) u32 {
+            const o = ip;
+            _ = r;
+            return if (condHolds(T, c, rd(T, o.a), rd(T, o.b))) go_jump else go_next;
         }
     };
 }
 
 fn Setcond(comptime T: type, comptime c: Cond) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const o = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const o = ip;
             wr(T, o.d, @intFromBool(condHolds(T, c, rd(T, o.a), rd(T, o.b))));
-            return next(ip, r);
+            return go_next;
         }
     };
 }
 
 fn Movcond(comptime T: type, comptime c: Cond) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const o = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const o = ip;
             wr(T, o.d, if (condHolds(T, c, rd(T, o.a), rd(T, o.b))) rd(T, o.c) else rd(T, o.e));
-            return next(ip, r);
+            return go_next;
         }
     };
 }
@@ -229,8 +287,8 @@ fn Bin(comptime T: type, comptime o: Opcode) type {
     const bits = @bitSizeOf(T);
     const Sh = std.math.Log2Int(T);
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const x = ip;
             const a = rd(T, x.a);
             const b = rd(T, x.b);
             const v: T = switch (o) {
@@ -250,15 +308,15 @@ fn Bin(comptime T: type, comptime o: Opcode) type {
                 else => @compileError("not a fast binary op"),
             };
             wr(T, x.d, v);
-            return next(ip, r);
+            return go_next;
         }
     };
 }
 
 fn Un(comptime T: type, comptime o: Opcode) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const x = ip;
             const a = rd(T, x.a);
             const v: T = switch (o) {
                 .mov => a,
@@ -274,7 +332,7 @@ fn Un(comptime T: type, comptime o: Opcode) type {
                 else => @compileError("not a fast unary op"),
             };
             wr(T, x.d, v);
-            return next(ip, r);
+            return go_next;
         }
     };
 }
@@ -285,8 +343,8 @@ fn Field(comptime T: type, comptime o: Opcode) type {
         fn mask(len: u32) T {
             return if (len >= bits) std.math.maxInt(T) else (@as(T, 1) << @intCast(len)) - 1;
         }
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const x = ip;
             const a = rd(T, x.a);
             const pos: std.math.Log2Int(T) = @intCast(x.x);
             const m = mask(x.y);
@@ -301,33 +359,33 @@ fn Field(comptime T: type, comptime o: Opcode) type {
                 else => @compileError("not a field op"),
             };
             wr(T, x.d, v);
-            return next(ip, r);
+            return go_next;
         }
     };
 }
 
-fn hExtu(ip: [*]const Op, r: *Run) void {
-    wr(u64, ip[0].d, rd(u32, ip[0].a));
-    return next(ip, r);
+fn sExtu(ip: *const Op, _: *Run) callconv(.c) u32 {
+    wr(u64, ip.d, rd(u32, ip.a));
+    return go_next;
 }
-fn hExts(ip: [*]const Op, r: *Run) void {
-    wr(u64, ip[0].d, @bitCast(@as(i64, @as(i32, @bitCast(rd(u32, ip[0].a))))));
-    return next(ip, r);
+fn sExts(ip: *const Op, _: *Run) callconv(.c) u32 {
+    wr(u64, ip.d, @bitCast(@as(i64, @as(i32, @bitCast(rd(u32, ip.a))))));
+    return go_next;
 }
-fn hExtrl(ip: [*]const Op, r: *Run) void {
-    wr(u32, ip[0].d, @truncate(rd(u64, ip[0].a)));
-    return next(ip, r);
+fn sExtrl(ip: *const Op, _: *Run) callconv(.c) u32 {
+    wr(u32, ip.d, @truncate(rd(u64, ip.a)));
+    return go_next;
 }
-fn hExtrh(ip: [*]const Op, r: *Run) void {
-    wr(u32, ip[0].d, @truncate(rd(u64, ip[0].a) >> 32));
-    return next(ip, r);
+fn sExtrh(ip: *const Op, _: *Run) callconv(.c) u32 {
+    wr(u32, ip.d, @truncate(rd(u64, ip.a) >> 32));
+    return go_next;
 }
 
 /// State load/store: `a` points at the state offset.
 fn Ld(comptime T: type, comptime size: op.MemOp.Size, comptime signed: bool) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const x = ip;
             const v: T = switch (size) {
                 .b => if (signed) @bitCast(@as(Signed(T), @as(i8, @bitCast(rd(u8, x.a))))) else rd(u8, x.a),
                 .w => if (signed) @bitCast(@as(Signed(T), @as(i16, @bitCast(rd(u16, x.a))))) else rd(u16, x.a),
@@ -335,15 +393,15 @@ fn Ld(comptime T: type, comptime size: op.MemOp.Size, comptime signed: bool) typ
                 else => rd(T, x.a),
             };
             wr(T, x.d, v);
-            return next(ip, r);
+            return go_next;
         }
     };
 }
 
 fn St(comptime T: type, comptime size: op.MemOp.Size) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, _: *Run) callconv(.c) u32 {
+            const x = ip;
             const v = rd(T, x.b);
             switch (size) {
                 .b => wr(u8, x.a, @truncate(v)),
@@ -351,7 +409,7 @@ fn St(comptime T: type, comptime size: op.MemOp.Size) type {
                 .l => wr(u32, x.a, @truncate(v)),
                 else => wr(T, x.a, v),
             }
-            return next(ip, r);
+            return go_next;
         }
     };
 }
@@ -385,8 +443,8 @@ fn tlbMiss(env: *interp.Env, addr: u64) void {
 /// swaps): as `interp.exec`'s, without taint (never attached here).
 fn GuestLd(comptime T: type, comptime AT: type) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, r: *Run) callconv(.c) u32 {
+            const x = ip;
             const env = r.env;
             const addr: u64 = rd(AT, x.a);
             const size = x.mem.size.bytes();
@@ -398,7 +456,7 @@ fn GuestLd(comptime T: type, comptime AT: type) type {
                     else => std.mem.readInt(u64, p[0..8], x.mem.endian),
                 };
                 wr(T, x.d, @truncate(if (x.mem.signed) signExtend(v, size) else v));
-                return next(ip, r);
+                return go_next;
             }
             const raw = access: {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
@@ -407,20 +465,20 @@ fn GuestLd(comptime T: type, comptime AT: type) type {
                 var at = r.cur;
                 at.op = x.x;
                 r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .read, .err = e } };
-                return;
+                return go_stop;
             };
             const v = if (x.mem.signed) signExtend(raw, size) else raw;
             wr(T, x.d, @truncate(v));
             tlbMiss(env, addr);
-            return next(ip, r);
+            return go_next;
         }
     };
 }
 
 fn GuestSt(comptime T: type, comptime AT: type) type {
     return struct {
-        fn h(ip: [*]const Op, r: *Run) void {
-            const x = &ip[0];
+        fn s(ip: *const Op, r: *Run) callconv(.c) u32 {
+            const x = ip;
             const env = r.env;
             const addr: u64 = rd(AT, x.a);
             const size = x.mem.size.bytes();
@@ -432,7 +490,7 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
                     .l => std.mem.writeInt(u32, p[0..4], @truncate(v), x.mem.endian),
                     else => std.mem.writeInt(u64, p[0..8], v, x.mem.endian),
                 }
-                return next(ip, r);
+                return go_next;
             }
             (access: {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
@@ -441,7 +499,7 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
                 var at = r.cur;
                 at.op = x.x;
                 r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .write, .err = e } };
-                return;
+                return go_stop;
             };
             // The slow path marked the page dirty (and noticed code): the
             // entry -- the one there, or the one this miss installs -- takes
@@ -451,7 +509,7 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
                 if (e.tag != addr >> interp.Tlb.page_shift) t.miss(addr);
                 if (e.tag == addr >> interp.Tlb.page_shift) e.first_write = false;
             }
-            return next(ip, r);
+            return go_next;
         }
     };
 }
@@ -463,40 +521,40 @@ fn signExtend(v: u64, size: u8) u64 {
 }
 
 /// Anything else: the interpreter's own code, on this frame.
-fn hFallback(ip: [*]const Op, r: *Run) void {
-    const inst = &r.block.insts.items[ip[0].x];
+fn sFallback(ip: *const Op, r: *Run) callconv(.c) u32 {
+    const inst = &r.block.insts.items[ip.x];
     var at = r.cur;
-    at.op = ip[0].x;
+    at.op = ip.x;
     const x = interp.exec(r.block, r.env, r.code.frame, inst, at) catch |e| {
         r.err = e;
-        return;
+        return go_stop;
     };
     if (x) |exit| {
         r.exit = exit;
-        return;
+        return go_stop;
     }
-    return next(ip, r);
+    return go_next;
 }
 
 // -- compiling ----------------------------------------------------------------
 
-fn pick(comptime Gen: fn (comptime type, comptime Cond) type, ty: op.Type, c: Cond) *const Handler {
+fn pick(comptime Gen: fn (comptime type, comptime Cond) type, comptime flow: Flow, ty: op.Type, c: Cond) Impl {
     switch (ty) {
         inline .i32, .i64 => |t| {
             const T = if (t == .i32) u32 else u64;
             switch (c) {
-                inline else => |cc| return &Gen(T, cc).h,
+                inline else => |cc| return impl(Gen(T, cc).s, flow),
             }
         },
         .v128 => unreachable,
     }
 }
 
-fn pickOp(comptime Gen: fn (comptime type, comptime Opcode) type, comptime ops: []const Opcode, ty: op.Type, o: Opcode) ?*const Handler {
+fn pickOp(comptime Gen: fn (comptime type, comptime Opcode) type, comptime ops: []const Opcode, ty: op.Type, o: Opcode) ?Impl {
     inline for (ops) |k| {
         if (k == o) return switch (ty) {
-            .i32 => &Gen(u32, k).h,
-            .i64 => &Gen(u64, k).h,
+            .i32 => impl(Gen(u32, k).s, .next),
+            .i64 => impl(Gen(u64, k).s, .next),
             .v128 => null,
         };
     }
@@ -507,14 +565,14 @@ const bin_ops = [_]Opcode{ .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .bit_a
 const un_ops = [_]Opcode{ .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .clz, .rbit, .bswap32 };
 const field_ops = [_]Opcode{ .extract, .sextract, .deposit };
 
-fn pickLd(ty: op.Type, mem: op.MemOp) *const Handler {
+fn pickLd(ty: op.Type, mem: op.MemOp) Impl {
     switch (ty) {
         inline .i32, .i64 => |t| {
             const T = if (t == .i32) u32 else u64;
             switch (mem.size) {
                 inline .b, .w, .l, .q => |sz| {
                     if (@sizeOf(T) < sz.bytes()) unreachable;
-                    return if (mem.signed) &Ld(T, sz, true).h else &Ld(T, sz, false).h;
+                    return if (mem.signed) impl(Ld(T, sz, true).s, .next) else impl(Ld(T, sz, false).s, .next);
                 },
                 .o => unreachable,
             }
@@ -523,20 +581,27 @@ fn pickLd(ty: op.Type, mem: op.MemOp) *const Handler {
     }
 }
 
-fn pickSt(ty: op.Type, mem: op.MemOp) *const Handler {
+fn pickSt(ty: op.Type, mem: op.MemOp) Impl {
     switch (ty) {
         inline .i32, .i64 => |t| {
             const T = if (t == .i32) u32 else u64;
             switch (mem.size) {
                 inline .b, .w, .l, .q => |sz| {
                     if (@sizeOf(T) < sz.bytes()) unreachable;
-                    return &St(T, sz).h;
+                    return impl(St(T, sz).s, .next);
                 },
                 .o => unreachable,
             }
         },
         .v128 => unreachable,
     }
+}
+
+fn pickGuest(comptime T: type, addr_ty: op.Type, store: bool) Impl {
+    return switch (addr_ty) {
+        .i32 => if (store) impl(GuestSt(T, u32).s, .may_stop) else impl(GuestLd(T, u32).s, .may_stop),
+        else => if (store) impl(GuestSt(T, u64).s, .may_stop) else impl(GuestLd(T, u64).s, .may_stop),
+    };
 }
 
 /// Compile `b` (verified) for the CPU state `state`.
@@ -569,99 +634,129 @@ fn compileOn(gpa: Allocator, b: *const Block, state: []u8, frame: []u64, shared:
 
     const ops = try gpa.alloc(Op, n);
     errdefer gpa.free(ops);
+    const steps = try gpa.alloc(Stepper, n);
+    errdefer gpa.free(steps);
     var k: usize = 0;
     for (b.insts.items, 0..) |*inst, i| {
         if (inst.op == .set_label) continue;
-        ops[k] = compileOne(b, inst, @intCast(i), frame, state, at);
+        var o = Op{ .h = undefined };
+        const im = compileOne(b, inst, @intCast(i), frame, state, at, &o);
+        o.h = im.h;
+        ops[k] = o;
+        steps[k] = .{ .s = im.s, .flow = im.flow };
         k += 1;
     }
-    return .{ .ops = ops, .frame = frame, .state = state.ptr, .shared_frame = shared };
+    return .{ .ops = ops, .steps = steps, .frame = frame, .state = state.ptr, .shared_frame = shared };
 }
 
-fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, state: []u8, at: []const u32) Op {
+fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, state: []u8, at: []const u32, o: *Op) Impl {
     const Ptrs = struct {
         fn of(bb: *const Block, fr: []u64, st: []u8, ref: TempRef) P {
             const t = bb.temps.items[ref.index()];
             return if (t.kind == .global) st.ptr + t.offset else @ptrCast(&fr[ref.index()]);
         }
     };
-    const fallback = Op{ .h = &hFallback, .x = index };
+    const fallback = impl(sFallback, .may_stop);
+    o.* = .{ .h = undefined, .x = index };
     const shape = op.shapeTable[@intFromEnum(inst.op)];
     // Any v128 operand: the interpreter's code.
     if (inst.ty == .v128) return fallback;
     for ([_]TempRef{ inst.dst, inst.dst2 } ++ inst.args) |ref| {
         if (!ref.isNone() and b.temps.items[ref.index()].ty == .v128) return fallback;
     }
-    var o = Op{ .h = &hFallback, .x = index };
     if (shape.dst and !inst.dst.isNone()) o.d = Ptrs.of(b, frame, state, inst.dst);
     const ptrs = [_]*P{ &o.a, &o.b, &o.c, &o.e };
     const nargs = if (shape.variadic) inst.argCount() else shape.args;
     for (inst.args[0..nargs], 0..) |a, i| ptrs[i].* = Ptrs.of(b, frame, state, a);
 
     switch (inst.op) {
-        .insn_start => return .{ .h = &hInsnStart, .imm = inst.imm, .extra = inst.extra, .y = inst.field.len, .x = index },
-        .exit_tb => return .{ .h = &hExitTb, .imm = inst.imm },
-        .goto_tb => return .{ .h = &hGotoTb, .imm = inst.imm },
-        .lookup_and_goto_ptr => return .{ .h = &hLookup },
-        .br => return .{ .h = &hBr, .x = at[b.labels.items[inst.label.index()].at.?] },
-        .brcond => {
-            o.h = pick(Brcond, inst.ty, inst.cond);
-            o.x = at[b.labels.items[inst.label.index()].at.?];
-            return o;
+        .insn_start => {
+            o.* = .{ .h = undefined, .imm = inst.imm, .extra = inst.extra, .y = inst.field.len, .x = index };
+            return impl(sInsnStart, .may_stop);
         },
-        .setcond => o.h = pick(Setcond, inst.ty, inst.cond),
-        .movcond => o.h = pick(Movcond, inst.ty, inst.cond),
-        .extu_i32_i64 => o.h = &hExtu,
-        .ext_i32_i64 => o.h = &hExts,
-        .extrl_i64_i32 => o.h = &hExtrl,
-        .extrh_i64_i32 => o.h = &hExtrh,
+        .exit_tb => {
+            o.* = .{ .h = undefined, .imm = inst.imm };
+            return impl(sExitTb, .exit);
+        },
+        .goto_tb => {
+            o.* = .{ .h = undefined, .imm = inst.imm };
+            return impl(sGotoTb, .exit);
+        },
+        .lookup_and_goto_ptr => {
+            o.* = .{ .h = undefined };
+            return impl(sLookup, .exit);
+        },
+        .br => {
+            o.* = .{ .h = undefined, .x = at[b.labels.items[inst.label.index()].at.?] };
+            return impl(sBr, .jump);
+        },
+        .brcond => {
+            o.x = at[b.labels.items[inst.label.index()].at.?];
+            return pick(Brcond, .branch, inst.ty, inst.cond);
+        },
+        .setcond => return pick(Setcond, .next, inst.ty, inst.cond),
+        .movcond => return pick(Movcond, .next, inst.ty, inst.cond),
+        .extu_i32_i64 => return impl(sExtu, .next),
+        .ext_i32_i64 => return impl(sExts, .next),
+        .extrl_i64_i32 => return impl(sExtrl, .next),
+        .extrh_i64_i32 => return impl(sExtrh, .next),
         .extract, .sextract, .deposit => {
-            o.h = pickOp(Field, &field_ops, inst.ty, inst.op) orelse return fallback;
+            const im = pickOp(Field, &field_ops, inst.ty, inst.op) orelse return fallback;
             o.x = inst.field.pos;
             o.y = inst.field.len;
+            return im;
         },
         .ld => {
             if (inst.mem.size == .o or inst.imm > state.len or inst.mem.size.bytes() > state.len - inst.imm) return fallback;
             o.a = state.ptr + inst.imm;
-            o.h = pickLd(inst.ty, inst.mem);
+            return pickLd(inst.ty, inst.mem);
         },
         .st => {
             if (inst.mem.size == .o or inst.imm > state.len or inst.mem.size.bytes() > state.len - inst.imm) return fallback;
             o.b = o.a;
             o.a = state.ptr + inst.imm;
-            o.h = pickSt(inst.ty, inst.mem);
+            return pickSt(inst.ty, inst.mem);
         },
         .guest_ld, .guest_st => {
             if (inst.mem.size == .o) return fallback;
             o.mem = inst.mem;
             const addr_ty = b.temps.items[inst.args[0].index()].ty;
             const st_ = inst.op == .guest_st;
-            o.h = switch (inst.ty) {
-                .i32 => if (addr_ty == .i32) (if (st_) &GuestSt(u32, u32).h else &GuestLd(u32, u32).h) else (if (st_) &GuestSt(u32, u64).h else &GuestLd(u32, u64).h),
-                .i64 => if (addr_ty == .i32) (if (st_) &GuestSt(u64, u32).h else &GuestLd(u64, u32).h) else (if (st_) &GuestSt(u64, u64).h else &GuestLd(u64, u64).h),
+            return switch (inst.ty) {
+                .i32 => pickGuest(u32, addr_ty, st_),
+                .i64 => pickGuest(u64, addr_ty, st_),
                 .v128 => unreachable,
             };
         },
         else => {
-            if (pickOp(Bin, &bin_ops, inst.ty, inst.op)) |h| {
-                o.h = h;
-            } else if (pickOp(Un, &un_ops, inst.ty, inst.op)) |h| {
-                o.h = h;
-            } else return fallback;
+            if (pickOp(Bin, &bin_ops, inst.ty, inst.op)) |im| return im;
+            if (pickOp(Un, &un_ops, inst.ty, inst.op)) |im| return im;
+            return fallback;
         },
     }
-    return o;
 }
 
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
-// Random straight-line blocks of the ops with handlers of their own, over
-// i32 and i64 globals, temps and constants: the compact form and the
-// interpreter must leave the same state.
+// Random blocks of the ops with handlers of their own, over i32 and i64
+// globals, temps and constants, with forward branches, several
+// instructions and a budget that may end among them: the compact form and
+// the interpreter must leave the same state and exit.
 test "the compact form computes what the interpreter does" {
-    var prng = std.Random.DefaultPrng.init(0x1adb06);
+    try checkAgainst(testing.allocator, 400, 0x1adb06, struct {
+        pub fn run(_: @This(), code: *Code, b: *const Block, env: *interp.Env) Err!Exit {
+            return @import("fast.zig").run(code, b, env);
+        }
+    }{});
+}
+
+/// The random comparison above, for any way of running a `Code`:
+/// `runner.run(code, block, env)` (`ir.jit`'s tests run machine code with
+/// it). Test support.
+pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytype) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     const Mem = struct {
         fn load(_: *anyopaque, addr: u64, info: interp.AccessInfo) interp.MemError!u64 {
@@ -676,26 +771,46 @@ test "the compact form computes what the interpreter does" {
     };
     var dummy: u8 = 0;
     const conds = [_]Cond{ .eq, .ne, .lt, .ge, .le, .gt, .ltu, .geu, .leu, .gtu };
-    for (0..400) |_| {
-        var b = Block.init(testing.allocator);
+    for (0..iterations) |_| {
+        var b = Block.init(gpa);
         defer b.deinit();
         var g32: [4]TempRef = undefined;
         var g64: [2]TempRef = undefined;
         for (&g32, 0..) |*g, i| g.* = try b.addGlobal("g", .i32, @intCast(4 * i));
         for (&g64, 0..) |*g, i| g.* = try b.addGlobal("w", .i64, @intCast(16 + 8 * i));
         var v32: std.ArrayList(TempRef) = .empty;
-        defer v32.deinit(testing.allocator);
+        defer v32.deinit(gpa);
         var v64: std.ArrayList(TempRef) = .empty;
-        defer v64.deinit(testing.allocator);
-        try v32.appendSlice(testing.allocator, &g32);
-        try v64.appendSlice(testing.allocator, &g64);
+        defer v64.deinit(gpa);
+        try v32.appendSlice(gpa, &g32);
+        try v64.appendSlice(gpa, &g64);
         const vals = [_]u64{ 0, 1, 31, 32, 63, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x8000_0000_0000_0000, std.math.maxInt(u64) };
         for (vals) |v| {
-            try v32.append(testing.allocator, try b.constant(.i32, v));
-            try v64.append(testing.allocator, try b.constant(.i64, v));
+            try v32.append(gpa, try b.constant(.i32, v));
+            try v64.append(gpa, try b.constant(.i64, v));
         }
-        try b.insnStart(0x100, 0);
+        var pc: u64 = 0x100;
+        try b.insnStart(pc, 0);
+        // An open forward branch: its label and the ops left before it is
+        // placed. A temp is dead across a branch or a label (the verifier's
+        // rule), so both leave only globals and constants to read, and no
+        // `insn_start` may be jumped over.
+        const n32 = v32.items.len;
+        const n64 = v64.items.len;
+        var open: ?struct { label: op.LabelRef, left: u8 } = null;
         for (0..30) |_| {
+            if (open) |*o| {
+                if (o.left == 0) {
+                    try b.setLabel(o.label);
+                    v32.shrinkRetainingCapacity(n32);
+                    v64.shrinkRetainingCapacity(n64);
+                    open = null;
+                } else o.left -= 1;
+            }
+            if (open == null and rnd.uintLessThan(u8, 6) == 0) {
+                pc += 4;
+                try b.insnStart(pc, 0);
+            }
             const wide = rnd.boolean();
             const ty: op.Type = if (wide) .i64 else .i32;
             const pool = if (wide) &v64 else &v32;
@@ -704,6 +819,15 @@ test "the compact form computes what the interpreter does" {
                     return p.items[r.uintLessThan(usize, p.items.len)];
                 }
             }.f;
+            if (open == null and rnd.uintLessThan(u8, 8) == 0) {
+                const l = try b.newLabel();
+                const c = if (rnd.uintLessThan(u8, 8) == 0) Cond.always else conds[rnd.uintLessThan(usize, conds.len)];
+                if (c == .always) try b.br(l) else try b.brcond(ty, c, src(rnd, pool), src(rnd, pool), l);
+                open = .{ .label = l, .left = rnd.uintLessThan(u8, 6) };
+                v32.shrinkRetainingCapacity(n32);
+                v64.shrinkRetainingCapacity(n64);
+                continue;
+            }
             const dst = if (rnd.uintLessThan(u8, 3) == 0) (if (wide) g64[rnd.uintLessThan(usize, 2)] else g32[rnd.uintLessThan(usize, 4)]) else try b.newTemp(ty);
             var wrote = true;
             switch (rnd.uintLessThan(u8, 9)) {
@@ -748,24 +872,27 @@ test "the compact form computes what the interpreter does" {
                     wrote = false;
                 },
             }
-            if (wrote and b.temps.items[dst.index()].kind == .temp) try pool.append(testing.allocator, dst);
+            if (wrote and b.temps.items[dst.index()].kind == .temp) try pool.append(gpa, dst);
         }
+        if (open) |o| try b.setLabel(o.label);
         try b.exitTb(3);
         try b.verify();
 
+        const budget: ?u64 = if (rnd.boolean()) null else rnd.uintLessThan(u64, 8);
         var s1: [32]u8 = undefined;
         rnd.bytes(&s1);
         var s2 = s1;
         var scratch: [512]u64 = undefined;
-        var e1 = interp.Env{ .state = &s1, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store } };
+        var e1 = interp.Env{ .state = &s1, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store }, .budget = budget };
         const x1 = try interp.run(&b, &e1, &scratch);
-        var code = try compile(testing.allocator, &b, &s2);
-        defer code.deinit(testing.allocator);
-        var e2 = interp.Env{ .state = &s2, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store } };
-        const x2 = try run(&code, &b, &e2);
+        var code = try compile(gpa, &b, &s2);
+        defer code.deinit(gpa);
+        var e2 = interp.Env{ .state = &s2, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store }, .budget = budget };
+        const x2 = try runner.run(&code, &b, &e2);
         try testing.expectEqualDeep(x1, x2);
         try testing.expectEqualSlices(u8, &s1, &s2);
         try testing.expectEqual(e1.retired, e2.retired);
+        try testing.expectEqual(e1.budget, e2.budget);
     }
 }
 

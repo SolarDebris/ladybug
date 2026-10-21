@@ -29,6 +29,8 @@ tracecheck.json):
                  drcov_check.py) and --profile on GRBL
   tracejoin      tools/tracejoin_check.py: every run with superblock traces
                  on and off -- state hash, stop and console identical
+  jit            tools/jitcheck.py: every run with the JIT on and --no-jit,
+                 as shipped and with every block compiled at once
   a-fastmem      a_fastmem_check.py: every arch/v7a test and a demand pager,
                  the fast memory path on vs --no-fast-mem (ARMv7-A; fastmem
                  covers the M profile)
@@ -92,6 +94,7 @@ CHECKS = [
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
     ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
+    ("jit", [f"{TOOLS}/jitcheck.py", "{lb}"]),
     ("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"]),
     ("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200"]),
     ("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"]),
@@ -112,6 +115,7 @@ QUICK_ONLY = ("arch/v6m/t_ldst,arch/dspvfp/t_vfp,arch/v8m/m33/t_sau_tt,arch/v81m
               "arch/a32/v5te/t_modes,tests/mps2-an385/t_except,upy-c,fuzz/")
 QUICK = {"reader": ["--only", QUICK_ONLY],
          "tracejoin": ["--only", QUICK_ONLY],
+         "jit": ["--only", QUICK_ONLY],
          "snapfile": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.

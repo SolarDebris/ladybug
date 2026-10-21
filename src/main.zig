@@ -57,6 +57,9 @@ const usage =
     \\      --opt-promote      optimiser: keep globals in locals between stop points
     \\      --no-chain         look every block up (no block chaining)
     \\      --no-compact       run optimised blocks in the IR interpreter
+    \\      --jit, --no-jit    compile hot blocks to machine code, or never (default: never)
+    \\      --jit-after N      compile a block to machine code after N compact runs (default 64)
+    \\      --jit-cache MIB    machine-code cache size, reset whole when full (default 32)
     \\      --no-trace-opt     never join hot chains of blocks into one trace
     \\      --engine-stats     at the stop, print blocks, translations and traces
     \\      --trace-warmup N   block runs before any trace is built (default 200000)
@@ -560,6 +563,7 @@ fn cmdEmu(
     s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_fast_mem, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
     s.setTraceOpt(!opts.no_trace_opt);
     if (opts.trace_warmup) |n| s.setTraceWarmup(n);
+    s.setJit(opts.jit, opts.jit_after, opts.jit_cache_mib);
 
     if (restored) |*snap| {
         // Build the machine as a boot does, then put the snapshot's state
@@ -750,6 +754,7 @@ fn cmdEmu(
     if (opts.engine_stats) {
         const t = s.traceStats();
         try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s); {d} flush(es), {d} code-page invalidation(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs, t.flushes, t.invalidations });
+        try err.print("jit: {d} block(s) compiled, {d} byte(s) of machine code in the cache, {d} reset(s)\n", .{ t.jit_blocks, t.jit_bytes, t.jit_resets });
     }
     try err.writeAll("stop: ");
     try stop.describe(err);

@@ -1374,6 +1374,30 @@ against 7f64897 reported after each.
     globals within a block; (5) direct chaining between JIT blocks. Each
     with bench.py against the M12.P baseline.
 
+  *S4 status.* (0) done in 0f68ced: smc 3.87x, nothing else moved.
+  (1) done: `src/ir/jit.zig`. Every compact handler is now a C-callable
+  step (`fast.Step`, returning next/stop/jump) inlined into its threaded
+  wrapper, so the two cannot differ; the threaded form measured 0.96-1.01x
+  of a59f0ac after the split (noise). The JIT emits, per op, a call to its
+  step and only the control that op can need (a test after a step that can
+  stop, a jump after a branch, `br` as a jump alone); rbx holds the `Run`.
+  The cache is reserved PROT_NONE, pages flipped RW for a copy and RX
+  before anything runs, reset whole by generation when full (`--jit-cache`,
+  MiB). A block on a hot-written page is never compiled. Proven by the
+  random-block test (now with branches, several instructions and budget
+  stops) run through the threaded form and the JIT, including a one-page
+  cache that resets, and by `tools/jitcheck.py` in the gate: every corpus
+  run with `--jit` and `--no-jit`, as shipped and with `--opt-after 1
+  --jit-after 1`, state, stop and console identical (146/146).
+  **The measure of the call overhead: 0.71-0.84x** of the threaded form
+  on every CPU-bound workload (loop 0.71x, upy-c 0.75x, branchy 0.76x,
+  tz-ram 0.74x, a-mmu 0.79x, cnc-long 0.81x; smc 0.98x, since its hot
+  pages are never compiled). A C-ABI call and return per op, plus the
+  result test, costs more than a threaded tail jump. So the JIT is **off by
+  default** (`--jit` turns it on), and is turned on by default only by the
+  first step that beats the threaded form. Code is about 33 bytes per op
+  (two 64-bit immediates); step 2's inline ops are what shrink it.
+
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
 The user's request, after IR 3 part 1: snapshots and instrumentation as
