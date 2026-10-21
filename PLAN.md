@@ -1397,6 +1397,25 @@ against 7f64897 reported after each.
   default** (`--jit` turns it on), and is turned on by default only by the
   first step that beats the threaded form. Code is about 33 bytes per op
   (two 64-bit immediates); step 2's inline ops are what shrink it.
+  (2) done: inline `insn_start` (its common path: no budget, no retire
+  hook, no interrupt request pending, else the step), moves, the integer
+  ALU ops, shifts and rotates (the hardware's count mask is the compact
+  form's `b % bits`), `setcond`, `movcond`, `brcond`, the width changes,
+  extract/sextract/deposit and state loads and stores, with rbx the `Run`,
+  r12 the state, r13 the frame and r14 the `Env`. clz, rbit, guest
+  accesses, exits, helpers and the fallback still call their steps. The
+  JIT is now **on by default**. Against step 1's commit (threaded), 5 runs:
+  loop 1.32x, tz-ram 1.27x, mmio-poll 1.21x, branchy 1.20x, a-mmu 1.17x,
+  irq-loop 1.12x, cnc-long 1.09x, upy-lua 1.04x, upy-c 1.01x, smc 1.00x.
+  Runs of a few milliseconds are 0.89-0.97x (t_alu, t_vfp, cnc, a32-alu),
+  where compiling costs more than it saves. Gate with it on: 0 failed.
+  **The 1.5x bar for step 2 on loop and branchy is not met** (1.32x,
+  1.20x). What is left in loop's hot block is not ALU work: by `-d op_opt`,
+  every ALU op, compare and branch in it is now inline, and what remains as
+  calls is 14 guest loads and stores per pass, the `goto_tb` exits, and the
+  engine's per-block work around them. Guest accesses are step 3's, so
+  whether to continue to step 3 despite the bar is for the coordinator to
+  decide.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 

@@ -497,10 +497,9 @@ pub fn Engine(comptime Arch: type) type {
         /// hot-written (`Tb.hot_written`).
         smc_limit: u16 = 4,
         /// Run hot compact blocks as machine code (M12.P S4, `ir.jit`).
-        /// Off by default until it beats the threaded form: step 1 (every
-        /// op a call to its step) runs at 0.71-0.84x of it. `emu --jit`
-        /// turns it on; a host it cannot generate code for never has it.
-        jit_on: bool = false,
+        /// `emu --no-jit` turns it off; a host it cannot generate code for
+        /// never has it.
+        jit_on: bool = ir.jit.supported,
         /// Runs in the compact form before a block is compiled to machine
         /// code (`--jit-after`).
         jit_after: u32 = 64,
@@ -1143,7 +1142,7 @@ pub fn Engine(comptime Arch: type) type {
                 f.runs += 1;
                 if (f.runs < self.jit_after) break :jit;
                 f.runs = 0;
-                jc.compile(self.gpa, f) catch break :jit;
+                jc.compile(self.gpa, f, block) catch break :jit;
                 if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
             }
             return ir.fast.run(f, block, &self.env);

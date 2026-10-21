@@ -119,6 +119,9 @@ pub const Run = struct {
     in_insn: bool = false,
     exit: Exit = .{ .exit_tb = 0 },
     err: ?Err = null,
+    /// Machine code (`ir.jit`) takes `insn_start`'s inline path only when
+    /// this is false: no budget, no retire hook.
+    jit_slow: bool = false,
 };
 
 pub const Code = struct {
@@ -126,8 +129,9 @@ pub const Code = struct {
     /// Slot n is temp n: constants filled in once, temps and locals written
     /// as it runs.
     frame: []u64,
-    /// The CPU state the global pointers point into.
+    /// The CPU state the global pointers point into, and its length.
     state: [*]u8,
+    state_len: usize,
     /// The frame is another `Code`'s (an exit epilogue runs on its block's
     /// temps): not freed with this one.
     shared_frame: bool = false,
@@ -150,7 +154,15 @@ pub const Code = struct {
     }
 };
 
-pub const Stepper = struct { s: *const Step, flow: Flow };
+pub const Stepper = struct {
+    s: *const Step,
+    flow: Flow,
+    /// The instruction it was compiled from (its index in the block).
+    inst: u32,
+    /// The op has a handler of its own (not the interpreter's fallback),
+    /// so its operands are the pointers in its `Op`.
+    native: bool,
+};
 
 /// A block's machine code: runs `r.code` from its first op, leaving the
 /// exit (or the error) in `r` as the threaded form does.
@@ -643,10 +655,10 @@ fn compileOn(gpa: Allocator, b: *const Block, state: []u8, frame: []u64, shared:
         const im = compileOne(b, inst, @intCast(i), frame, state, at, &o);
         o.h = im.h;
         ops[k] = o;
-        steps[k] = .{ .s = im.s, .flow = im.flow };
+        steps[k] = .{ .s = im.s, .flow = im.flow, .inst = @intCast(i), .native = im.s != &sFallback };
         k += 1;
     }
-    return .{ .ops = ops, .steps = steps, .frame = frame, .state = state.ptr, .shared_frame = shared };
+    return .{ .ops = ops, .steps = steps, .frame = frame, .state = state.ptr, .state_len = state.len, .shared_frame = shared };
 }
 
 fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, state: []u8, at: []const u32, o: *Op) Impl {

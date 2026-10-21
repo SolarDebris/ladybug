@@ -57,7 +57,7 @@ const usage =
     \\      --opt-promote      optimiser: keep globals in locals between stop points
     \\      --no-chain         look every block up (no block chaining)
     \\      --no-compact       run optimised blocks in the IR interpreter
-    \\      --jit, --no-jit    compile hot blocks to machine code, or never (default: never)
+    \\      --jit, --no-jit    compile hot blocks to machine code (the default), or never
     \\      --jit-after N      compile a block to machine code after N compact runs (default 64)
     \\      --jit-cache MIB    machine-code cache size, reset whole when full (default 32)
     \\      --no-trace-opt     never join hot chains of blocks into one trace

@@ -234,13 +234,16 @@ and any change in what a page is -- a region mapped, a page that comes to
 hold code, a snapshot or restore -- flushes the table.
 
 Each handler is built from a *step* (`fast.Step`): the op's work alone,
-returning whether to go on, stop, or jump. `--jit` compiles a block that
-has run `--jit-after N` times in the compact form (default 64) to x86-64
-machine code (`ir/jit.zig`). So far that code only calls each op's step and
-does the control between them, so it is slower than the threaded form and
-is off by default. It goes into a W^X code cache (`--jit-cache MIB`) that
-is dropped whole when full. `tools/jitcheck.py` checks that every run is
-the same with and without it.
+returning whether to go on, stop, or jump. On an x86-64 Linux host, a block
+that has run `--jit-after N` times in the compact form (default 64) is
+compiled to machine code (`ir/jit.zig`; `--no-jit` turns this off). Moves,
+the integer ALU ops, compares, branches, field ops, state loads and stores
+and the common path of `insn_start` are inline, with the CPU state in r12
+and the block's frame in r13. Every other op (guest accesses, exits,
+helpers, the fallback) is a call to its step. The code goes into a W^X
+code cache (`--jit-cache MIB`) that is dropped whole when full.
+`tools/jitcheck.py` checks that every run is the same with and without
+it.
 
 `ladybug emu -d op,op_opt` prints each block as lifted and as optimised;
 `--no-opt`, `--no-chain`, `--no-compact`, `--no-fast-mem` and

@@ -275,7 +275,7 @@ pub const EmuOptions = struct {
     /// compact form.
     no_compact: bool = false,
     /// `--jit` / `--no-jit`: compile hot compact blocks to machine code, or
-    /// run them threaded (M12.P S4). Null: the engine's default (off).
+    /// run them threaded (M12.P S4). Null: the engine's default (on).
     jit: ?bool = null,
     /// `--jit-after N`: compact runs before a block is compiled to machine
     /// code (default 64; 1: at once).

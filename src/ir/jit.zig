@@ -29,6 +29,7 @@ const Allocator = std.mem.Allocator;
 const fast = @import("fast.zig");
 const interp = @import("interp.zig");
 const Block = @import("block.zig").Block;
+const op = @import("op.zig");
 
 /// Machine code is generated only for x86-64 Linux hosts (System V).
 pub const supported = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
@@ -90,9 +91,9 @@ pub const Cache = struct {
 
     /// Compile `code` and record its entry in it. Resets the cache once if
     /// it is full; a block too big for an empty cache stays compact.
-    pub fn compile(self: *Cache, gpa: Allocator, code: *fast.Code) Error!void {
+    pub fn compile(self: *Cache, gpa: Allocator, code: *fast.Code, block: *const Block) Error!void {
         self.buf.clearRetainingCapacity();
-        try emit(self, gpa, code);
+        try emit(self, gpa, code, block);
         const n = self.buf.items.len;
         if (n > self.mem.len) return;
         if (self.used + n > self.mem.len) self.reset();
@@ -116,6 +117,7 @@ pub const Cache = struct {
 pub fn run(e: *const fast.Entry, code: *const fast.Code, block: *const Block, env: *interp.Env) interp.Error!interp.Exit {
     std.debug.assert(env.state.ptr == code.state);
     var r = fast.Run{ .env = env, .block = block, .code = code, .cur = .{ .pc = block.pc } };
+    r.jit_slow = env.budget != null or env.on_retire != null;
     e(&r);
     if (r.err) |err| return err;
     return r.exit;
@@ -123,82 +125,466 @@ pub fn run(e: *const fast.Entry, code: *const fast.Code, block: *const Block, en
 
 // -- x86-64 -------------------------------------------------------------------
 //
-// Register use: rbx holds the `*Run` (callee-saved, so it survives the
-// steps); rdi and rsi carry a step's arguments, rax its result and the
-// address it is called through. One push keeps the stack 16-aligned at
-// every call.
+// Register use: rbx holds the `*Run`, r12 the CPU state, r13 the block's
+// frame and r14 the `Env` -- all callee-saved, so they survive the calls
+// to steps. Every operand of an op is in the state or the frame, so it is
+// `[r12 + disp32]` or `[r13 + disp32]`; rax, rcx and rdx are scratch, and
+// rdi and rsi carry a step's arguments. Four pushes and an 8-byte
+// adjustment keep the stack 16-aligned at every call.
+//
+// Inline: `insn_start` (its common path), moves, the integer ALU ops,
+// shifts and rotates, compares, `setcond`, `movcond`, branches, the width
+// changes, field ops and state loads and stores. Everything else -- guest
+// accesses, exits, helpers, the interpreter's fallback -- is a call to its
+// step, as in step 1.
 
-fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code) Allocator.Error!void {
-    const b = &c.buf;
+const Reg = u4;
+const rax: Reg = 0;
+const rcx: Reg = 1;
+const rdx: Reg = 2;
+const rbx: Reg = 3;
+const r12: Reg = 12;
+const r13: Reg = 13;
+const r14: Reg = 14;
+
+/// `[base + disp]`.
+const M = struct { base: Reg, disp: i32 };
+
+const Asm = struct {
+    c: *Cache,
+    gpa: Allocator,
+
+    fn byte(a: Asm, x: u8) Allocator.Error!void {
+        try a.c.buf.append(a.gpa, x);
+    }
+    fn bytes(a: Asm, x: []const u8) Allocator.Error!void {
+        try a.c.buf.appendSlice(a.gpa, x);
+    }
+    fn int(a: Asm, comptime T: type, v: T) Allocator.Error!void {
+        var x: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &x, v, .little);
+        try a.bytes(&x);
+    }
+    fn pos(a: Asm) u32 {
+        return @intCast(a.c.buf.items.len);
+    }
+
+    fn rex(a: Asm, w: bool, reg: Reg, rm: Reg, force: bool) Allocator.Error!void {
+        const r: u8 = 0x40 | (@as(u8, @intFromBool(w)) << 3) | (@as(u8, reg >> 3) << 2) | (rm >> 3);
+        if (r != 0x40 or force) try a.byte(r);
+    }
+
+    /// `opc reg, [m]` (or `[m], reg`): [66] [REX] opc modrm [sib] disp32.
+    fn mem(a: Asm, pre66: bool, w: bool, opc: []const u8, reg: Reg, m: M) Allocator.Error!void {
+        if (pre66) try a.byte(0x66);
+        try a.rex(w, reg, m.base, false);
+        try a.bytes(opc);
+        try a.byte(0x80 | (@as(u8, reg & 7) << 3) | (m.base & 7));
+        if (m.base & 7 == 4) try a.byte(0x24);
+        try a.int(i32, m.disp);
+    }
+
+    /// `opc reg, rm` between registers.
+    fn rr(a: Asm, w: bool, opc: []const u8, reg: Reg, rm: Reg) Allocator.Error!void {
+        try a.rex(w, reg, rm, false);
+        try a.bytes(opc);
+        try a.byte(0xc0 | (@as(u8, reg & 7) << 3) | (rm & 7));
+    }
+
+    fn load(a: Asm, w: bool, reg: Reg, m: M) Allocator.Error!void {
+        try a.mem(false, w, &.{0x8b}, reg, m);
+    }
+    fn store(a: Asm, w: bool, reg: Reg, m: M) Allocator.Error!void {
+        try a.mem(false, w, &.{0x89}, reg, m);
+    }
+    /// mov reg, imm64 (or imm32, zero-extended, when it fits).
+    fn movImm(a: Asm, reg: Reg, v: u64) Allocator.Error!void {
+        if (v <= std.math.maxInt(u32)) {
+            try a.rex(false, 0, reg, false);
+            try a.byte(0xb8 + @as(u8, reg & 7));
+            try a.int(u32, @intCast(v));
+        } else {
+            try a.rex(true, 0, reg, false);
+            try a.byte(0xb8 + @as(u8, reg & 7));
+            try a.int(u64, v);
+        }
+    }
+    /// shift/rotate group 2 by an immediate: /n.
+    fn shiftImm(a: Asm, w: bool, n: u3, reg: Reg, count: u8) Allocator.Error!void {
+        try a.rr(w, &.{0xc1}, n, reg);
+        try a.byte(count);
+    }
+
+    /// A forward rel32 jump (`opc` is 0xe9 or 0x0f,0x8x) to be landed later.
+    fn fwd(a: Asm, opc: []const u8) Allocator.Error!u32 {
+        try a.bytes(opc);
+        const at = a.pos();
+        try a.int(i32, 0);
+        return at;
+    }
+    fn land(a: Asm, at: u32) void {
+        const rel: i32 = @intCast(@as(i64, a.pos()) - @as(i64, at + 4));
+        std.mem.writeInt(i32, a.c.buf.items[at..][0..4], rel, .little);
+    }
+    /// A rel32 jump to op `target` (or `out_label`), fixed up at the end.
+    fn toOp(a: Asm, opc: []const u8, target: u32) Allocator.Error!void {
+        try a.bytes(opc);
+        try a.c.fixups.append(a.gpa, .{ .at = a.pos(), .op = target });
+        try a.int(i32, 0);
+    }
+};
+
+/// x86 condition codes for `Cond` (never and always are handled apart).
+fn cc(c: op.Cond) u8 {
+    return switch (c) {
+        .eq => 0x4,
+        .ne => 0x5,
+        .ltu => 0x2,
+        .geu => 0x3,
+        .leu => 0x6,
+        .gtu => 0x7,
+        .lt => 0xc,
+        .ge => 0xd,
+        .le => 0xe,
+        .gt => 0xf,
+        .never, .always => unreachable,
+    };
+}
+
+const Bases = struct {
+    state: usize,
+    state_len: usize,
+    frame: usize,
+    frame_len: usize,
+
+    /// Where an operand pointer is, as `[r12|r13 + disp]`.
+    fn at(self: Bases, p: [*]u8, size: usize) ?M {
+        const x = @intFromPtr(p);
+        if (x >= self.state and x - self.state + size <= self.state_len) return .{ .base = r12, .disp = @intCast(x - self.state) };
+        if (x >= self.frame and x - self.frame + size <= self.frame_len) return .{ .base = r13, .disp = @intCast(x - self.frame) };
+        return null;
+    }
+};
+
+fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) Allocator.Error!void {
+    const a = Asm{ .c = c, .gpa = gpa };
     c.fixups.clearRetainingCapacity();
     c.labels.clearRetainingCapacity();
     try c.labels.resize(gpa, code.ops.len);
+    const bases = Bases{
+        .state = @intFromPtr(code.state),
+        .state_len = code.state_len,
+        .frame = @intFromPtr(code.frame.ptr),
+        .frame_len = code.frame.len * 8,
+    };
 
-    try b.appendSlice(gpa, &.{
+    // Prologue.
+    try a.bytes(&.{
         0x53, // push rbx
+        0x41, 0x54, // push r12
+        0x41, 0x55, // push r13
+        0x41, 0x56, // push r14
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8
         0x48, 0x89, 0xfb, // mov rbx, rdi
     });
+    try a.rex(true, 0, r12, false);
+    try a.byte(0xb8 + @as(u8, r12 & 7));
+    try a.int(u64, bases.state);
+    try a.rex(true, 0, r13, false);
+    try a.byte(0xb8 + @as(u8, r13 & 7));
+    try a.int(u64, bases.frame);
+    try a.load(true, r14, .{ .base = rbx, .disp = @offsetOf(fast.Run, "env") });
+
     for (code.ops, code.steps, 0..) |*o, st, i| {
-        c.labels.items[i] = @intCast(b.items.len);
+        c.labels.items[i] = a.pos();
         if (st.flow == .jump) {
-            try jmp(c, gpa, 0xe9, o.x);
+            try a.toOp(&.{0xe9}, o.x);
             continue;
         }
-        // mov rdi, imm64 (the op); mov rsi, rbx; mov rax, imm64 (the step); call rax
-        try b.appendSlice(gpa, &.{ 0x48, 0xbf });
-        try imm64(b, gpa, @intFromPtr(o));
-        try b.appendSlice(gpa, &.{ 0x48, 0x89, 0xde, 0x48, 0xb8 });
-        try imm64(b, gpa, @intFromPtr(st.s));
-        try b.appendSlice(gpa, &.{ 0xff, 0xd0 });
-        switch (st.flow) {
-            .next => {},
-            .may_stop => {
-                // test eax, eax; jnz out
-                try b.appendSlice(gpa, &.{ 0x85, 0xc0 });
-                try jcc(c, gpa, 0x85, out_label);
-            },
-            .branch => {
-                try b.appendSlice(gpa, &.{ 0x85, 0xc0 });
-                try jcc(c, gpa, 0x85, o.x);
-            },
-            .exit => try jmp(c, gpa, 0xe9, out_label),
-            .jump => unreachable,
+        if (st.native) {
+            const inst = &block.insts.items[st.inst];
+            if (inst.op == .insn_start) {
+                try insnStart(a, o, st);
+                continue;
+            }
+            if (try inline1(a, bases, o, inst)) continue;
         }
+        try callStep(a, o, st);
     }
-    // Falling off the end cannot happen in a verified block (it ends in an
-    // exit), but leave cleanly if it did.
-    const out: u32 = @intCast(b.items.len);
-    try b.appendSlice(gpa, &.{
+    const out: u32 = a.pos();
+    try a.bytes(&.{
+        0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+        0x41, 0x5e, // pop r14
+        0x41, 0x5d, // pop r13
+        0x41, 0x5c, // pop r12
         0x5b, // pop rbx
         0xc3, // ret
     });
     for (c.fixups.items) |f| {
         const target = if (f.op == out_label) out else c.labels.items[f.op];
         const rel: i32 = @intCast(@as(i64, target) - @as(i64, f.at + 4));
-        std.mem.writeInt(i32, b.items[f.at..][0..4], rel, .little);
+        std.mem.writeInt(i32, c.buf.items[f.at..][0..4], rel, .little);
     }
 }
 
 const out_label = std.math.maxInt(u32);
 
-fn imm64(b: *std.ArrayList(u8), gpa: Allocator, v: u64) Allocator.Error!void {
-    var x: [8]u8 = undefined;
-    std.mem.writeInt(u64, &x, v, .little);
-    try b.appendSlice(gpa, &x);
+/// Call the op's step and do the control its flow can need.
+fn callStep(a: Asm, o: *const fast.Op, st: fast.Stepper) Allocator.Error!void {
+    // mov rdi, imm64 (the op); mov rsi, rbx; mov rax, imm64 (the step); call rax
+    try a.bytes(&.{ 0x48, 0xbf });
+    try a.int(u64, @intFromPtr(o));
+    try a.bytes(&.{ 0x48, 0x89, 0xde, 0x48, 0xb8 });
+    try a.int(u64, @intFromPtr(st.s));
+    try a.bytes(&.{ 0xff, 0xd0 });
+    switch (st.flow) {
+        .next => {},
+        .may_stop => {
+            try a.bytes(&.{ 0x85, 0xc0 }); // test eax, eax
+            try a.toOp(&.{ 0x0f, 0x85 }, out_label);
+        },
+        .branch => {
+            try a.bytes(&.{ 0x85, 0xc0 });
+            try a.toOp(&.{ 0x0f, 0x85 }, o.x);
+        },
+        .exit => try a.toOp(&.{0xe9}, out_label),
+        .jump => unreachable,
+    }
 }
 
-/// jmp rel32 to op `target` (or `out_label`).
-fn jmp(c: *Cache, gpa: Allocator, opc: u8, target: u32) Allocator.Error!void {
-    try c.buf.append(gpa, opc);
-    try c.fixups.append(gpa, .{ .at = @intCast(c.buf.items.len), .op = target });
-    try c.buf.appendNTimes(gpa, 0, 4);
+/// `insn_start`: inline when there is no budget, no retire hook and no
+/// pending interrupt request -- count the previous instruction retired,
+/// note where this one is -- else the step, which does all of it.
+fn insnStart(a: Asm, o: *const fast.Op, st: fast.Stepper) Allocator.Error!void {
+    const run_slow = M{ .base = rbx, .disp = @offsetOf(fast.Run, "jit_slow") };
+    const in_insn = M{ .base = rbx, .disp = @offsetOf(fast.Run, "in_insn") };
+    const cur = @offsetOf(fast.Run, "cur");
+    // cmp byte [rbx+jit_slow], 0; jne slow
+    try a.mem(false, false, &.{0x80}, 7, run_slow);
+    try a.byte(0);
+    const slow1 = try a.fwd(&.{ 0x0f, 0x85 });
+    // mov rax, [r14+exit_request]; test rax, rax; jz fast; cmp byte [rax], 0; jne slow
+    try a.load(true, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "exit_request") });
+    try a.rr(true, &.{0x85}, rax, rax);
+    const fast1 = try a.fwd(&.{ 0x0f, 0x84 });
+    try a.mem(false, false, &.{0x80}, 7, .{ .base = rax, .disp = 0 });
+    try a.byte(0);
+    const slow2 = try a.fwd(&.{ 0x0f, 0x85 });
+    a.land(fast1);
+    // retired += in_insn + merged
+    try a.mem(false, false, &.{ 0x0f, 0xb6 }, rax, in_insn); // movzx eax, byte [in_insn]
+    if (o.y != 0) {
+        try a.bytes(&.{ 0x48, 0x05 }); // add rax, imm32
+        try a.int(u32, o.y);
+    }
+    try a.mem(false, true, &.{0x01}, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "retired") });
+    // cur = .{ pc, extra, op }
+    try a.movImm(rax, o.imm);
+    try a.store(true, rax, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "pc") });
+    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "extra") });
+    try a.int(u32, o.extra);
+    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "op") });
+    try a.int(u32, o.x);
+    // in_insn = true
+    try a.mem(false, false, &.{0xc6}, 0, in_insn);
+    try a.byte(1);
+    const done = try a.fwd(&.{0xe9});
+    a.land(slow1);
+    a.land(slow2);
+    try callStep(a, o, st);
+    a.land(done);
 }
 
-/// jcc rel32 (0x0f, `cc`) to op `target` (or `out_label`).
-fn jcc(c: *Cache, gpa: Allocator, cc: u8, target: u32) Allocator.Error!void {
-    try c.buf.appendSlice(gpa, &.{ 0x0f, cc });
-    try c.fixups.append(gpa, .{ .at = @intCast(c.buf.items.len), .op = target });
-    try c.buf.appendNTimes(gpa, 0, 4);
+/// An op inline, if it is one of the shapes this knows and its operands
+/// are where it can address them. False: call its step.
+fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst) Allocator.Error!bool {
+    const w = inst.ty == .i64;
+    const n: usize = if (w) 8 else 4;
+    switch (inst.op) {
+        .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .bswap32 => {
+            const d = bs.at(o.d, n) orelse return false;
+            const s = bs.at(o.a, n) orelse return false;
+            switch (inst.op) {
+                .mov => try a.load(w, rax, s),
+                .neg => {
+                    try a.load(w, rax, s);
+                    try a.rr(w, &.{0xf7}, 3, rax);
+                },
+                .bit_not => {
+                    try a.load(w, rax, s);
+                    try a.rr(w, &.{0xf7}, 2, rax);
+                },
+                .ext8s => try a.mem(false, w, &.{ 0x0f, 0xbe }, rax, s),
+                .ext8u => try a.mem(false, false, &.{ 0x0f, 0xb6 }, rax, s),
+                .ext16s => try a.mem(false, w, &.{ 0x0f, 0xbf }, rax, s),
+                .ext16u => try a.mem(false, false, &.{ 0x0f, 0xb7 }, rax, s),
+                .bswap32 => {
+                    try a.load(false, rax, s);
+                    try a.bytes(&.{ 0x0f, 0xc8 }); // bswap eax
+                },
+                else => unreachable,
+            }
+            try a.store(w, rax, d);
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .bit_andc, .bit_orc => {
+            const d = bs.at(o.d, n) orelse return false;
+            const x = bs.at(o.a, n) orelse return false;
+            const y = bs.at(o.b, n) orelse return false;
+            try a.load(w, rax, x);
+            switch (inst.op) {
+                .add => try a.mem(false, w, &.{0x03}, rax, y),
+                .sub => try a.mem(false, w, &.{0x2b}, rax, y),
+                .mul => try a.mem(false, w, &.{ 0x0f, 0xaf }, rax, y),
+                .bit_and => try a.mem(false, w, &.{0x23}, rax, y),
+                .bit_or => try a.mem(false, w, &.{0x0b}, rax, y),
+                .bit_xor => try a.mem(false, w, &.{0x33}, rax, y),
+                .bit_andc, .bit_orc => {
+                    try a.load(w, rcx, y);
+                    try a.rr(w, &.{0xf7}, 2, rcx); // not rcx
+                    try a.rr(w, &.{if (inst.op == .bit_andc) 0x21 else 0x09}, rcx, rax);
+                },
+                else => unreachable,
+            }
+            try a.store(w, rax, d);
+        },
+        .shl, .shr, .sar, .rotl, .rotr => {
+            // The hardware masks the count to 5 or 6 bits: `b % bits`, as
+            // the compact form computes it.
+            const d = bs.at(o.d, n) orelse return false;
+            const x = bs.at(o.a, n) orelse return false;
+            const y = bs.at(o.b, 4) orelse return false;
+            try a.load(w, rax, x);
+            try a.load(false, rcx, y);
+            const ext: u3 = switch (inst.op) {
+                .shl => 4,
+                .shr => 5,
+                .sar => 7,
+                .rotl => 0,
+                .rotr => 1,
+                else => unreachable,
+            };
+            try a.rr(w, &.{0xd3}, ext, rax);
+            try a.store(w, rax, d);
+        },
+        .setcond => {
+            if (inst.cond == .never or inst.cond == .always) return false;
+            const d = bs.at(o.d, n) orelse return false;
+            const x = bs.at(o.a, n) orelse return false;
+            const y = bs.at(o.b, n) orelse return false;
+            try a.load(w, rcx, x);
+            try a.rr(false, &.{0x31}, rax, rax); // xor eax, eax
+            try a.mem(false, w, &.{0x3b}, rcx, y); // cmp rcx, [y]
+            try a.bytes(&.{ 0x0f, 0x90 + cc(inst.cond), 0xc0 }); // setcc al
+            try a.store(w, rax, d);
+        },
+        .movcond => {
+            if (inst.cond == .never or inst.cond == .always) return false;
+            const d = bs.at(o.d, n) orelse return false;
+            const x = bs.at(o.a, n) orelse return false;
+            const y = bs.at(o.b, n) orelse return false;
+            const t = bs.at(o.c, n) orelse return false;
+            const f = bs.at(o.e, n) orelse return false;
+            try a.load(w, rax, f);
+            try a.load(w, rcx, t);
+            try a.load(w, rdx, x);
+            try a.mem(false, w, &.{0x3b}, rdx, y);
+            try a.rr(w, &.{ 0x0f, 0x40 + cc(inst.cond) }, rax, rcx); // cmovcc rax, rcx
+            try a.store(w, rax, d);
+        },
+        .brcond => {
+            if (inst.cond == .never) return true;
+            if (inst.cond == .always) {
+                try a.toOp(&.{0xe9}, o.x);
+                return true;
+            }
+            const x = bs.at(o.a, n) orelse return false;
+            const y = bs.at(o.b, n) orelse return false;
+            try a.load(w, rax, x);
+            try a.mem(false, w, &.{0x3b}, rax, y);
+            try a.toOp(&.{ 0x0f, 0x80 + cc(inst.cond) }, o.x);
+        },
+        .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => {
+            const src_n: usize = if (inst.op == .extu_i32_i64 or inst.op == .ext_i32_i64) 4 else 8;
+            const dst_n: usize = 12 - src_n;
+            const d = bs.at(o.d, dst_n) orelse return false;
+            var s = bs.at(o.a, src_n) orelse return false;
+            switch (inst.op) {
+                .extu_i32_i64, .extrl_i64_i32 => try a.load(false, rax, s),
+                .ext_i32_i64 => try a.mem(false, true, &.{0x63}, rax, s), // movsxd
+                .extrh_i64_i32 => {
+                    s.disp += 4;
+                    try a.load(false, rax, s);
+                },
+                else => unreachable,
+            }
+            try a.store(dst_n == 8, rax, d);
+        },
+        .extract, .sextract, .deposit => {
+            const bits: u8 = if (w) 64 else 32;
+            const p: u8 = inst.field.pos;
+            const len: u8 = inst.field.len;
+            const d = bs.at(o.d, n) orelse return false;
+            const x = bs.at(o.a, n) orelse return false;
+            const all: u64 = if (w) std.math.maxInt(u64) else std.math.maxInt(u32);
+            const m: u64 = if (len >= bits) all else (@as(u64, 1) << @intCast(len)) - 1;
+            try a.load(w, rax, x);
+            switch (inst.op) {
+                .extract => {
+                    if (p != 0) try a.shiftImm(w, 5, rax, p);
+                    if (len < bits) {
+                        try a.movImm(rcx, m);
+                        try a.rr(w, &.{0x21}, rcx, rax); // and rax, rcx
+                    }
+                },
+                .sextract => {
+                    if (bits - p - len != 0) try a.shiftImm(w, 4, rax, bits - p - len);
+                    if (bits - len != 0) try a.shiftImm(w, 7, rax, bits - len);
+                },
+                .deposit => {
+                    const y = bs.at(o.b, n) orelse return false;
+                    const fm = (m << @intCast(p)) & all;
+                    try a.movImm(rcx, ~fm & all);
+                    try a.rr(w, &.{0x21}, rcx, rax); // and rax, ~mask
+                    try a.load(w, rdx, y);
+                    if (p != 0) try a.shiftImm(w, 4, rdx, p);
+                    try a.movImm(rcx, fm);
+                    try a.rr(w, &.{0x21}, rcx, rdx); // and rdx, mask
+                    try a.rr(w, &.{0x09}, rdx, rax); // or rax, rdx
+                },
+                else => unreachable,
+            }
+            try a.store(w, rax, d);
+        },
+        .ld => {
+            const size = inst.mem.size.bytes();
+            const d = bs.at(o.d, n) orelse return false;
+            const s = bs.at(o.a, size) orelse return false;
+            const sg = inst.mem.signed;
+            switch (inst.mem.size) {
+                .b => try a.mem(false, w and sg, &.{ 0x0f, if (sg) 0xbe else 0xb6 }, rax, s),
+                .w => try a.mem(false, w and sg, &.{ 0x0f, if (sg) 0xbf else 0xb7 }, rax, s),
+                .l => if (w and sg) try a.mem(false, true, &.{0x63}, rax, s) else try a.load(false, rax, s),
+                .q => try a.load(true, rax, s),
+                .o => return false,
+            }
+            try a.store(w, rax, d);
+        },
+        .st => {
+            const size = inst.mem.size.bytes();
+            const v = bs.at(o.b, n) orelse return false;
+            const t = bs.at(o.a, size) orelse return false;
+            try a.load(w, rax, v);
+            switch (inst.mem.size) {
+                .b => try a.mem(false, false, &.{0x88}, rax, t),
+                .w => try a.mem(true, false, &.{0x89}, rax, t),
+                .l => try a.store(false, rax, t),
+                .q => try a.store(true, rax, t),
+                .o => return false,
+            }
+        },
+        else => return false,
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +611,7 @@ test "a full cache resets, and stale code is not used" {
 const JitRunner = struct {
     cache: *Cache,
     pub fn run(self: JitRunner, code: *fast.Code, b: *const Block, env: *interp.Env) interp.Error!interp.Exit {
-        self.cache.compile(testing.allocator, code) catch @panic("jit: compile failed");
+        self.cache.compile(testing.allocator, code, b) catch @panic("jit: compile failed");
         const e = self.cache.entry(code) orelse return fast.run(code, b, env);
         return @import("jit.zig").run(e, code, b, env);
     }
