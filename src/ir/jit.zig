@@ -128,21 +128,23 @@ pub fn run(e: *const fast.Entry, code: *const fast.Code, block: *const Block, en
 // Register use: rbx holds the `*Run`, r12 the CPU state, r13 the block's
 // frame and r14 the `Env` -- all callee-saved, so they survive the calls
 // to steps. Every operand of an op is in the state or the frame, so it is
-// `[r12 + disp32]` or `[r13 + disp32]`; rax, rcx and rdx are scratch, and
-// rdi and rsi carry a step's arguments. Four pushes and an 8-byte
+// `[r12 + disp32]` or `[r13 + disp32]`; rax, rcx, rdx and rdi are scratch,
+// and rdi and rsi carry a step's arguments. Four pushes and an 8-byte
 // adjustment keep the stack 16-aligned at every call.
 //
 // Inline: `insn_start` (its common path), moves, the integer ALU ops,
 // shifts and rotates, compares, `setcond`, `movcond`, branches, the width
-// changes, field ops and state loads and stores. Everything else -- guest
-// accesses, exits, helpers, the interpreter's fallback -- is a call to its
-// step, as in step 1.
+// changes, field ops, state loads and stores, and a guest access's TLB hit
+// (step 3). Everything else -- a TLB miss, exits, helpers, the
+// interpreter's fallback -- is a call to its step, as in step 1.
 
 const Reg = u4;
 const rax: Reg = 0;
 const rcx: Reg = 1;
 const rdx: Reg = 2;
 const rbx: Reg = 3;
+const rsi: Reg = 6;
+const rdi: Reg = 7;
 const r12: Reg = 12;
 const r13: Reg = 13;
 const r14: Reg = 14;
@@ -308,6 +310,7 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
                 continue;
             }
             if (try inline1(a, bases, o, inst)) continue;
+            if ((inst.op == .guest_ld or inst.op == .guest_st) and try guest(a, bases, o, st, block, inst)) continue;
         }
         try callStep(a, o, st);
     }
@@ -584,6 +587,97 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst) Allocator
         },
         else => return false,
     }
+    return true;
+}
+
+/// A guest load or store with the TLB's fast path inline: a naturally
+/// aligned access (so it stays in its page) to a page the TLB holds with
+/// the permission it needs goes straight to the host bytes; anything else
+/// -- no TLB, a miss, a misaligned address, the first store to a page --
+/// calls the step, which does all of it from the start. Little-endian
+/// accesses only; unprivileged ones always call (an MMU decides those).
+fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const Block, inst: *const op.Inst) Allocator.Error!bool {
+    const m = inst.mem;
+    if (m.unpriv or m.endian != .little or m.size == .o) return false;
+    const w = inst.ty == .i64;
+    const n: usize = if (w) 8 else 4;
+    const size = m.size.bytes();
+    if (size > n) return false;
+    const aw = block.temps.items[inst.args[0].index()].ty == .i64;
+    const addr = bs.at(o.a, if (aw) 8 else 4) orelse return false;
+    const store = inst.op == .guest_st;
+    const val = bs.at(if (store) o.b else o.d, n) orelse return false;
+
+    const E = interp.Tlb.Entry;
+    const ents: i32 = @offsetOf(interp.Tlb, "entries");
+    // rdx = env.tlb; null: the step.
+    try a.load(true, rdx, .{ .base = r14, .disp = @offsetOf(interp.Env, "tlb") });
+    try a.rr(true, &.{0x85}, rdx, rdx);
+    const slow1 = try a.fwd(&.{ 0x0f, 0x84 });
+    // rax = the address; misaligned: the step.
+    try a.load(aw, rax, addr);
+    var slow2: ?u32 = null;
+    if (size > 1) {
+        try a.byte(0xa8); // test al, size-1
+        try a.byte(size - 1);
+        slow2 = try a.fwd(&.{ 0x0f, 0x85 });
+    }
+    // rcx = page; rdi = &entries[(page ^ page >> bits) % size]
+    try a.rr(true, &.{0x89}, rax, rcx); // mov rcx, rax
+    try a.shiftImm(true, 5, rcx, interp.Tlb.page_shift);
+    try a.rr(true, &.{0x89}, rcx, rdi); // mov rdi, rcx
+    try a.shiftImm(true, 5, rdi, interp.Tlb.bits);
+    try a.rr(true, &.{0x31}, rcx, rdi); // xor rdi, rcx
+    try a.rr(false, &.{0x81}, 4, rdi); // and edi, size-1
+    try a.int(u32, interp.Tlb.size - 1);
+    try a.rr(true, &.{0x69}, rdi, rdi); // imul rdi, rdi, @sizeOf(Entry)
+    try a.int(u32, @sizeOf(E));
+    try a.rr(true, &.{0x01}, rdx, rdi); // add rdi, rdx
+    // The tag, then the permission (and for a store, not its first).
+    try a.mem(false, true, &.{0x3b}, rcx, .{ .base = rdi, .disp = ents + @offsetOf(E, "tag") }); // cmp rcx, [tag]
+    const slow3 = try a.fwd(&.{ 0x0f, 0x85 });
+    try a.mem(false, false, &.{0x80}, 7, .{ .base = rdi, .disp = ents + @as(i32, if (store) @offsetOf(E, "write") else @offsetOf(E, "read")) });
+    try a.byte(0);
+    const slow4 = try a.fwd(&.{ 0x0f, 0x84 });
+    var slow5: ?u32 = null;
+    if (store) {
+        try a.mem(false, false, &.{0x80}, 7, .{ .base = rdi, .disp = ents + @offsetOf(E, "first_write") });
+        try a.byte(0);
+        slow5 = try a.fwd(&.{ 0x0f, 0x85 });
+    }
+    // rax = host + (addr & page mask)
+    try a.rr(false, &.{0x81}, 4, rax); // and eax, page_size-1
+    try a.int(u32, interp.Tlb.page_size - 1);
+    try a.mem(false, true, &.{0x03}, rax, .{ .base = rdi, .disp = ents + @offsetOf(E, "host") }); // add rax, [host]
+    const at = M{ .base = rax, .disp = 0 };
+    if (store) {
+        try a.load(w, rcx, val);
+        switch (m.size) {
+            .b => try a.mem(false, false, &.{0x88}, rcx, at),
+            .w => try a.mem(true, false, &.{0x89}, rcx, at),
+            .l => try a.store(false, rcx, at),
+            .q => try a.store(true, rcx, at),
+            .o => unreachable,
+        }
+    } else {
+        const sg = m.signed;
+        switch (m.size) {
+            .b => try a.mem(false, w and sg, &.{ 0x0f, if (sg) 0xbe else 0xb6 }, rax, at),
+            .w => try a.mem(false, w and sg, &.{ 0x0f, if (sg) 0xbf else 0xb7 }, rax, at),
+            .l => if (w and sg) try a.mem(false, true, &.{0x63}, rax, at) else try a.load(false, rax, at),
+            .q => try a.load(true, rax, at),
+            .o => unreachable,
+        }
+        try a.store(w, rax, val);
+    }
+    const done = try a.fwd(&.{0xe9});
+    a.land(slow1);
+    if (slow2) |x| a.land(x);
+    a.land(slow3);
+    a.land(slow4);
+    if (slow5) |x| a.land(x);
+    try callStep(a, o, st);
+    a.land(done);
     return true;
 }
 

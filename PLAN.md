@@ -1416,6 +1416,28 @@ against 7f64897 reported after each.
   engine's per-block work around them. Guest accesses are step 3's, so
   whether to continue to step 3 despite the bar is for the coordinator to
   decide.
+  (3) done, on the coordinator's go-ahead: a guest load or store whose
+  address is naturally aligned, little-endian and not unprivileged reads
+  `Env.tlb`, hashes the page as `Tlb.slot` does, checks the tag and the
+  permission (and for a store, that it is not the page's first) and goes
+  straight to the host bytes; anything else -- no TLB, a miss, a
+  misaligned address -- calls the step, which does the whole access from
+  the start. `fast.checkAgainst` now gives its blocks RAM behind a TLB
+  (a read-only page, unmapped pages, big-endian, unaligned, `unpriv` and
+  page-crossing accesses, and guest stores), and breaking the inline load
+  or store makes it fail. Against step 1's commit (threaded), 5 runs, with
+  step 2 for comparison: loop 1.45x (1.29x), tz-ram 1.39x (1.25x),
+  mmio-poll 1.24x, branchy 1.18x (1.21x), a-mmu 1.18x (1.21x), upy-lua
+  1.09x, upy-c 1.08x, cnc-long 1.08x, irq-loop 1.07x, mmio-lua 1.07x,
+  smc 1.04x; runs of a few ms 0.92-1.00x. So step 3 moved what is
+  RAM-heavy (loop, tz-ram) and nothing else; branchy, a-mmu and the
+  MicroPython runs most likely spend their time between blocks rather
+  than in the ops (not yet profiled). The
+  expected 2-3x over S3 after step 3 is **not reached** (loop 1.45x).
+  Step 4 (register caching) shrinks the ops further, which is no longer
+  where the time is; step 5 (direct chaining between JIT blocks, so a
+  `goto_tb` to a compiled block is a jump rather than a return to the
+  engine) is the one that addresses what remains.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 

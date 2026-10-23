@@ -770,18 +770,62 @@ test "the compact form computes what the interpreter does" {
 pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytype) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
+    // Guest memory: a few pages of RAM at `base` the TLB maps (one of
+    // them read-only, every third not at all, as a device page would be),
+    // a hash of the address elsewhere, and nothing at all from 0x9000_0000.
     const Mem = struct {
-        fn load(_: *anyopaque, addr: u64, info: interp.AccessInfo) interp.MemError!u64 {
+        const base: u64 = 0x2000_0000;
+        const pages = 6;
+        ram: [pages * 4096]u8,
+        tlb: interp.Tlb,
+
+        fn in(addr: u64, n: u8) ?usize {
+            if (addr < base or addr + n > base + pages * 4096) return null;
+            return @intCast(addr - base);
+        }
+        fn load(ctx: *anyopaque, addr: u64, info: interp.AccessInfo) interp.MemError!u64 {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            const n = info.mem.size.bytes();
+            if (in(addr, n)) |i| {
+                var v: u64 = 0;
+                for (0..n) |k| {
+                    const sh: u6 = @intCast(8 * (if (info.mem.endian == .little) k else n - 1 - k));
+                    v |= @as(u64, m.ram[i + k]) << sh;
+                }
+                return v;
+            }
             if (addr >= 0x9000_0000) return interp.MemError.Unmapped;
             const x = addr *% 0x9e37_79b9_7f4a_7c15;
-            const bits = @as(u32, info.mem.size.bytes()) * 8;
+            const bits = @as(u32, n) * 8;
             return if (bits >= 64) x else x & ((@as(u64, 1) << @intCast(bits)) - 1);
         }
-        fn store(_: *anyopaque, addr: u64, _: interp.AccessInfo, _: u64) interp.MemError!void {
+        fn store(ctx: *anyopaque, addr: u64, info: interp.AccessInfo, v: u64) interp.MemError!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            const n = info.mem.size.bytes();
+            if (in(addr, n)) |i| {
+                for (0..n) |k| {
+                    const sh: u6 = @intCast(8 * (if (info.mem.endian == .little) k else n - 1 - k));
+                    m.ram[i + k] = @truncate(v >> sh);
+                }
+                return;
+            }
             if (addr >= 0x9000_0000) return interp.MemError.Unmapped;
         }
+        fn fill(ctx: *anyopaque, addr: u64) ?interp.Tlb.Entry {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            const i = in(addr, 1) orelse return null;
+            const pg = i >> 12;
+            if (pg % 3 == 2) return null;
+            return .{ .tag = addr >> 12, .host = m.ram[pg << 12 ..].ptr, .read = true, .write = pg != 1 };
+        }
+        fn init(m: *@This(), bytes: [*]const u8) void {
+            @memcpy(&m.ram, bytes[0..m.ram.len]);
+            m.tlb = .{ .fill = fill, .ctx = m };
+        }
+        fn env(m: *@This(), state: []u8, budget: ?u64) interp.Env {
+            return .{ .state = state, .memory = .{ .ctx = m, .load = load, .store = store }, .budget = budget, .tlb = &m.tlb };
+        }
     };
-    var dummy: u8 = 0;
     const conds = [_]Cond{ .eq, .ne, .lt, .ge, .le, .gt, .ltu, .geu, .leu, .gtu };
     for (0..iterations) |_| {
         var b = Block.init(gpa);
@@ -842,7 +886,7 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
             }
             const dst = if (rnd.uintLessThan(u8, 3) == 0) (if (wide) g64[rnd.uintLessThan(usize, 2)] else g32[rnd.uintLessThan(usize, 4)]) else try b.newTemp(ty);
             var wrote = true;
-            switch (rnd.uintLessThan(u8, 9)) {
+            ops: switch (rnd.uintLessThan(u8, 9)) {
                 0, 1 => try b.binop(bin_ops[rnd.uintLessThan(usize, bin_ops.len)], ty, dst, src(rnd, pool), src(rnd, pool)),
                 2 => {
                     const o = un_ops[rnd.uintLessThan(usize, un_ops.len)];
@@ -872,11 +916,28 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
                     // State and guest memory.
                     const sizes = [_]op.MemOp.Size{ .b, .w, .l, .q };
                     const size = sizes[rnd.uintLessThan(usize, if (wide) 4 else 3)];
-                    const mem = op.MemOp{ .size = size, .signed = rnd.boolean() };
+                    if (rnd.uintLessThan(u8, 4) == 0) {
+                        try b.loadState(ty, dst, @intCast(rnd.uintLessThan(u32, 24)), .{ .size = size, .signed = rnd.boolean() });
+                        break :ops;
+                    }
+                    // Mostly in and around the RAM, mostly aligned.
+                    const n = size.bytes();
+                    var at: u64 = Mem.base - 8 + rnd.uintLessThan(u64, Mem.pages * 4096 + 16);
+                    if (rnd.uintLessThan(u8, 3) != 0) at &= ~@as(u64, n - 1);
+                    const addr = if (rnd.uintLessThan(u8, 6) == 0) src(rnd, &v32) else try b.constant(.i32, at);
+                    const mem = op.MemOp{
+                        .size = size,
+                        .signed = rnd.boolean(),
+                        .endian = if (rnd.uintLessThan(u8, 6) == 0) .big else .little,
+                        .align_required = rnd.uintLessThan(u8, 8) == 0,
+                        .unaligned_traps = rnd.uintLessThan(u8, 8) == 0,
+                        .unpriv = rnd.uintLessThan(u8, 8) == 0,
+                    };
                     if (rnd.boolean()) {
-                        try b.loadState(ty, dst, @intCast(rnd.uintLessThan(u32, 24)), mem);
+                        try b.guestLoad(ty, dst, addr, mem);
                     } else {
-                        try b.guestLoad(ty, dst, src(rnd, &v32), mem);
+                        try b.guestStore(ty, addr, src(rnd, pool), mem);
+                        wrote = false;
                     }
                 },
                 else => {
@@ -895,14 +956,21 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         rnd.bytes(&s1);
         var s2 = s1;
         var scratch: [512]u64 = undefined;
-        var e1 = interp.Env{ .state = &s1, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store }, .budget = budget };
+        var ram: [Mem.pages * 4096]u8 = undefined;
+        rnd.bytes(&ram);
+        var m1: Mem = undefined;
+        var m2: Mem = undefined;
+        m1.init(&ram);
+        m2.init(&ram);
+        var e1 = m1.env(&s1, budget);
         const x1 = try interp.run(&b, &e1, &scratch);
         var code = try compile(gpa, &b, &s2);
         defer code.deinit(gpa);
-        var e2 = interp.Env{ .state = &s2, .memory = .{ .ctx = &dummy, .load = Mem.load, .store = Mem.store }, .budget = budget };
+        var e2 = m2.env(&s2, budget);
         const x2 = try runner.run(&code, &b, &e2);
         try testing.expectEqualDeep(x1, x2);
         try testing.expectEqualSlices(u8, &s1, &s2);
+        try testing.expectEqualSlices(u8, &m1.ram, &m2.ram);
         try testing.expectEqual(e1.retired, e2.retired);
         try testing.expectEqual(e1.budget, e2.budget);
     }
