@@ -104,10 +104,16 @@ pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64,
     try out.setLabel(entry);
     // The boundary the trace swallowed: tell the engine, so the machine
     // clock a device reads in the rest of the trace is the one it would
-    // have seen as this block's own. Touches no guest state, so the
-    // optimiser need not write anything back around it.
+    // have seen as this block's own, and so that code the head just wrote
+    // or a stop a hook asked for ends the trace here. Touches no guest
+    // state, so the optimiser need not write anything back around it.
+    // Needed only if something could have done either since the last
+    // such call (an access or a helper in the head after it) or could
+    // read the clock before the next (one in the tail): between blocks of
+    // nothing but arithmetic and branches there is nothing to tell.
     if (clock_helper) |h| {
-        try out.callHelper(h, .i32, null, &.{}, .{ .reads_globals = false, .writes_globals = false });
+        if (sinceSync(head, h) or touches(tail.insts.items, h))
+            try out.callHelper(h, .i32, null, &.{}, .{ .reads_globals = false, .writes_globals = false });
     }
     const inst_base = out.insts.items.len;
     for (tail.insts.items) |src_inst| {
@@ -131,6 +137,32 @@ pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64,
     out.verified = false;
     out.emitted = 0;
     return out;
+}
+
+/// Could any of `insts` reach a device, a hook or the address space's
+/// code tracking: a guest access, or a helper other than the clock sync?
+fn touches(insts: []const op.Inst, clock_helper: u64) bool {
+    for (insts) |inst| switch (inst.op) {
+        .guest_ld, .guest_st, .guest_ld_excl, .guest_st_cond => return true,
+        .call => if (inst.imm != clock_helper) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// `touches` for the head after its last clock sync (all of it if none).
+fn sinceSync(head: *const Block, clock_helper: u64) bool {
+    const insts = head.insts.items;
+    var from: usize = 0;
+    var i = insts.len;
+    while (i > 0) {
+        i -= 1;
+        if (insts[i].op == .call and insts[i].imm == clock_helper) {
+            from = i + 1;
+            break;
+        }
+    }
+    return touches(insts[from..], clock_helper);
 }
 
 fn mapTemp(map: []const TempRef, t: TempRef) TempRef {
@@ -227,6 +259,57 @@ test "a trace runs both blocks, and leaves the state they would have" {
     try testing.expectEqual(0x108, std.mem.readInt(u32, s2[4..8], .little));
     // It left through the tail's own exit, which is still linkable.
     try testing.expect(exit == .goto_tb);
+}
+
+test "a join tells the engine about the boundary only where something could notice" {
+    const gpa = testing.allocator;
+    const clock: u64 = 7;
+    const syncs = struct {
+        fn n(b: *const Block) usize {
+            var k: usize = 0;
+            for (b.insts.items) |inst| {
+                if (inst.op == .call and inst.imm == clock) k += 1;
+            }
+            return k;
+        }
+    }.n;
+    var a = try straightBlock(gpa, 0x100, 3, 0x104);
+    defer a.deinit();
+    var b = try straightBlock(gpa, 0x104, 5, 0x108);
+    defer b.deinit();
+    // Arithmetic into arithmetic: nothing to tell.
+    var ab = try concat(gpa, &a, &b, 0, clock);
+    defer ab.deinit();
+    try testing.expectEqual(0, syncs(&ab));
+
+    // A tail that reads memory, which could be a device reading the clock.
+    var c = Block.init(gpa);
+    defer c.deinit();
+    {
+        const r0 = try c.addGlobal("r0", .i32, 0);
+        const r15 = try c.addGlobal("pc", .i32, 4);
+        try c.insnStart(0x108, 0);
+        try c.guestLoad(.i32, r0, try c.constant(.i32, 0x4000_0000), .{ .size = .l });
+        try c.mov(.i32, r15, try c.constant(.i32, 0x10c));
+        try c.gotoTbSlot(0);
+        c.pc = 0x108;
+        c.pc_end = 0x10c;
+        try c.verify();
+    }
+    var abc = try concat(gpa, &ab, &c, 0, clock);
+    defer abc.deinit();
+    try testing.expectEqual(1, syncs(&abc));
+    try abc.verify();
+
+    // A head whose last part reads memory (a store there could have written
+    // code the tail is): told, even before pure arithmetic.
+    var abca = try concat(gpa, &abc, &a, 0, clock);
+    defer abca.deinit();
+    try testing.expectEqual(2, syncs(&abca));
+    // ...and the next join, after that sync and pure arithmetic, is not.
+    var abcab = try concat(gpa, &abca, &b, 0, clock);
+    defer abcab.deinit();
+    try testing.expectEqual(2, syncs(&abcab));
 }
 
 test "the optimiser sees across the join" {

@@ -1472,6 +1472,14 @@ against 7f64897 reported after each.
   1.41x, irq-loop 1.32x, upy-c 1.28x, upy-lua 1.21x, mmio-lua 1.12x, smc
   1.04x; runs of a few ms 0.94-1.05x. So the 2-3x expected over S3 is
   reached on loop and tz-ram, and branchy is close.
+  After step 4, a quarter of branchy's samples were the trace's clock
+  sync (`sCall` -> `hClockSync` -> `syncClockCb`) at every boundary it
+  swallowed. `trace.concat` now emits it only where something could
+  notice: a guest access or a helper in the head since its last sync
+  (which could have written code or asked for a stop) or in the tail
+  (which could read the clock). Joins of pure arithmetic and branches
+  get none. Against a59f0ac, 5 runs: branchy 2.33x (step 4: 1.83x), the
+  rest unchanged within noise (loop 2.26x, tz-ram 2.10x).
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
