@@ -240,7 +240,9 @@ compiled to machine code (`ir/jit.zig`; `--no-jit` turns this off). Moves,
 the integer ALU ops, compares, branches, field ops, state loads and stores
 the common path of `insn_start` and a guest access that hits the soft TLB
 (aligned, little-endian) are inline, with the CPU state in r12 and the
-block's frame in r13. Every other op (a TLB miss, exits, helpers, the
+block's frame in r13. Every result is still written to memory, and a copy
+stays in one of five registers for the ops after it to read; copies are
+dropped where a branch lands and after any call. Every other op (a TLB miss, exits, helpers, the
 fallback) is a call to its step. The code goes into a W^X
 code cache (`--jit-cache MIB`) that is dropped whole when full.
 `tools/jitcheck.py` checks that every run is the same with and without

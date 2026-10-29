@@ -858,6 +858,9 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         fn init(m: *@This(), bytes: [*]const u8) void {
             @memcpy(&m.ram, bytes[0..m.ram.len]);
             m.tlb = .{ .fill = fill, .ctx = m };
+            // Most pages already in the TLB (stores still take the slow
+            // path first), so the fast paths run from a block's start.
+            for (0..pages) |pg| if (bytes[pg] % 4 != 0) m.tlb.miss(base + pg * 4096);
         }
         // Helpers: a hash of the arguments, and one that stops the guest
         // when its first argument is a multiple of 8.

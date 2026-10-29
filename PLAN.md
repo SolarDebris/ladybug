@@ -1456,6 +1456,22 @@ against 7f64897 reported after each.
   55% of branchy's samples, so step 5 (which removes the engine's ~30
   cycles a block) is no longer the larger lever; step 4 (fewer loads and
   stores per op) is.
+  (4) done, as a write-through value cache rather than register
+  allocation: every result is still stored (so the state, the frame and
+  an exit epilogue reading the frame see exactly what they did), and a
+  copy stays in one of rsi, r8-r11 for later ops to read -- what it
+  removes is each op's store-to-load round trip on the dependency chain.
+  Copies are dropped where a branch lands and after a step call, reloaded
+  from memory after the slow paths inside `insn_start` and guest accesses
+  (so they survive across instructions), and killed by a state store or
+  a guest load to the same place. `checkAgainst` now starts with most
+  pages in the TLB, so fast paths run from a block's first access; six
+  mutations of the cache's rules (each reload, each drop, each kill) all
+  fail it. Against a59f0ac (S3, before any of S4), 5 runs: loop 2.27x,
+  tz-ram 2.09x, branchy 1.88x, a-mmu 1.49x, mmio-poll 1.47x, cnc-long
+  1.41x, irq-loop 1.32x, upy-c 1.28x, upy-lua 1.21x, mmio-lua 1.12x, smc
+  1.04x; runs of a few ms 0.94-1.05x. So the 2-3x expected over S3 is
+  reached on loop and tz-ram, and branchy is close.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
