@@ -312,16 +312,16 @@ pub const Nvic = struct {
         };
     }
 
-    fn bfhfnmins(self: Nvic) bool {
+    fn bfhfnmins(self: *const Nvic) bool {
         return self.aircr_s & AIRCR_BFHFNMINS != 0;
     }
 
-    fn pris(self: Nvic) bool {
+    fn pris(self: *const Nvic) bool {
         return self.aircr_s & AIRCR_PRIS != 0;
     }
 
     /// Is `id` an exception (or a Non-secure instance of one) this NVIC has?
-    fn valid(self: Nvic, id: u32) bool {
+    fn valid(self: *const Nvic, id: u32) bool {
         if (id >= NS_BASE) return self.security and id < NUM_IDS and isBanked(id - NS_BASE);
         return id < IRQ0 + self.num_irq and id < NUM_EXCEPTIONS;
     }
@@ -332,14 +332,14 @@ pub const Nvic = struct {
 
     /// The exception `n`, banked for Security state `secure`: the id the
     /// NVIC tracks it by.
-    pub fn idFor(self: Nvic, n: u32, secure: bool) u32 {
+    pub fn idFor(self: *const Nvic, n: u32, secure: bool) u32 {
         if (self.security and !secure and isBanked(n)) return NS_BASE + n;
         return n;
     }
 
     /// Does exception `id` target Secure state? (Always, in effect, without
     /// the Security Extension: there is only the one bank.)
-    pub fn targetsSecure(self: Nvic, id: u32) bool {
+    pub fn targetsSecure(self: *const Nvic, id: u32) bool {
         if (!self.security) return true;
         if (id >= NS_BASE) return false;
         if (id >= IRQ0) return !self.itns.isSet(id);
@@ -362,7 +362,7 @@ pub const Nvic = struct {
     /// The configured or fixed priority of exception `id`. With AIRCR.PRIS
     /// set, a configurable priority of a Non-secure exception is squeezed
     /// into the lower half of the range.
-    pub fn priority(self: Nvic, id: u32) i16 {
+    pub fn priority(self: *const Nvic, id: u32) i16 {
         // An id outside the table (only reachable from a corrupt restore
         // that `sanitize` did not catch) has the lowest priority there is.
         if (id >= NUM_IDS) return std.math.maxInt(i16);
@@ -379,11 +379,11 @@ pub const Nvic = struct {
     /// The group priority: the part of a priority that decides preemption.
     /// PRIGROUP (of the Security state the priority belongs to) says how
     /// many low bits are subpriority instead.
-    pub fn group(self: Nvic, p: i16) i16 {
+    pub fn group(self: *const Nvic, p: i16) i16 {
         return self.groupIn(p, true);
     }
 
-    fn groupIn(self: Nvic, p: i16, secure: bool) i16 {
+    fn groupIn(self: *const Nvic, p: i16, secure: bool) i16 {
         if (p < 0) return p;
         const pg = if (secure or !self.security) self.prigroup else self.prigroup_ns;
         const sub_bits: u4 = @as(u4, pg) + 1;
@@ -391,18 +391,18 @@ pub const Nvic = struct {
         return p & mask;
     }
 
-    pub fn groupOfId(self: Nvic, id: u32) i16 {
+    pub fn groupOfId(self: *const Nvic, id: u32) i16 {
         return self.groupOf(id);
     }
 
-    fn groupOf(self: Nvic, id: u32) i16 {
+    fn groupOf(self: *const Nvic, id: u32) i16 {
         return self.groupIn(self.priority(id), self.targetsSecure(id));
     }
 
     /// The priority execution is running at, from the active exceptions and
     /// the mask registers of both Security states (DDI 0553,
     /// ExecutionPriority).
-    pub fn executionPriorityM(self: Nvic, m: Masks) i16 {
+    pub fn executionPriorityM(self: *const Nvic, m: Masks) i16 {
         var p: i16 = THREAD_PRIORITY;
         var it = self.active.iterator(.{});
         while (it.next()) |id| p = @min(p, self.groupOf(@intCast(id)));
@@ -421,11 +421,11 @@ pub const Nvic = struct {
         return p;
     }
 
-    pub fn executionPriority(self: Nvic, primask: u32, faultmask: u32, basepri: u32) i16 {
+    pub fn executionPriority(self: *const Nvic, primask: u32, faultmask: u32, basepri: u32) i16 {
         return self.executionPriorityM(.single(primask, faultmask, basepri));
     }
 
-    fn isEnabled(self: Nvic, id: u32) bool {
+    fn isEnabled(self: *const Nvic, id: u32) bool {
         if (id >= NUM_IDS) return false;
         // System exceptions are always enabled for pending purposes; the
         // configurable faults are escalated when raised, not here.
@@ -435,7 +435,7 @@ pub const Nvic = struct {
     /// Is the configurable fault handler for exception `id` enabled in
     /// SHCSR (of its Security state)? MEMFAULTENA 16, BUSFAULTENA 17,
     /// USGFAULTENA 18, SECUREFAULTENA 19.
-    pub fn faultEnabled(self: Nvic, id: u32) bool {
+    pub fn faultEnabled(self: *const Nvic, id: u32) bool {
         const ns = id >= NS_BASE;
         const sh = if (ns) self.shcsr_ns else self.shcsr;
         return switch (if (ns) id - NS_BASE else id) {
@@ -450,7 +450,7 @@ pub const Nvic = struct {
     /// The most urgent pending, enabled exception, whatever the current
     /// priority. Ties go to the lower exception number, as the architecture
     /// says (and, for the two instances of a banked one, to Secure).
-    pub fn bestPending(self: Nvic) ?u32 {
+    pub fn bestPending(self: *const Nvic) ?u32 {
         var best: ?u32 = null;
         var best_p: i16 = std.math.maxInt(i16);
         var it = self.pending.iterator(.{});
@@ -468,31 +468,31 @@ pub const Nvic = struct {
     }
 
     /// The pending exception that should be taken now, if any.
-    pub fn preemptingM(self: Nvic, m: Masks) ?u32 {
+    pub fn preemptingM(self: *const Nvic, m: Masks) ?u32 {
         const id = self.bestPending() orelse return null;
         if (self.groupOf(id) < self.executionPriorityM(m)) return id;
         return null;
     }
 
-    pub fn preempting(self: Nvic, primask: u32, faultmask: u32, basepri: u32) ?u32 {
+    pub fn preempting(self: *const Nvic, primask: u32, faultmask: u32, basepri: u32) ?u32 {
         return self.preemptingM(.single(primask, faultmask, basepri));
     }
 
     /// Would exception `id` be taken right now if it were pended?
-    pub fn canPreemptM(self: Nvic, id: u32, m: Masks) bool {
+    pub fn canPreemptM(self: *const Nvic, id: u32, m: Masks) bool {
         return self.groupOf(id) < self.executionPriorityM(m);
     }
 
-    pub fn canPreempt(self: Nvic, id: u32, primask: u32, faultmask: u32, basepri: u32) bool {
+    pub fn canPreempt(self: *const Nvic, id: u32, primask: u32, faultmask: u32, basepri: u32) bool {
         return self.canPreemptM(id, .single(primask, faultmask, basepri));
     }
 
     /// Is anything pending and enabled, even if masked? WFI wakes on that.
-    pub fn anyPending(self: Nvic) bool {
+    pub fn anyPending(self: *const Nvic) bool {
         return self.bestPending() != null;
     }
 
-    fn activeCount(self: Nvic) usize {
+    fn activeCount(self: *const Nvic) usize {
         return self.active.count();
     }
 
@@ -502,7 +502,7 @@ pub const Nvic = struct {
     /// v8m_security_lookup does it): the SAU's answer, overridden by an
     /// IDAU that says the address is more secure. `fetch` asks for an
     /// instruction fetch.
-    pub fn attribution(self: Nvic, addr: u32, idau: Idau, fetch: bool, current_secure: bool) Attribution {
+    pub fn attribution(self: *const Nvic, addr: u32, idau: Idau, fetch: bool, current_secure: bool) Attribution {
         var a = Attribution{};
         const id = idau.check(addr);
         if (fetch and addr >> 28 == 0xf) return a; // always Secure for fetches
@@ -580,11 +580,11 @@ pub const Nvic = struct {
 
     /// May a view see IRQ exception `n`? The Non-secure view sees only the
     /// IRQs ITNS gives it.
-    fn irqVisible(self: Nvic, n: u32, secure: bool) bool {
+    fn irqVisible(self: *const Nvic, n: u32, secure: bool) bool {
         return secure or self.itns.isSet(n);
     }
 
-    fn setWord(self: Nvic, set: Set, word: u32, secure: bool) u32 {
+    fn setWord(self: *const Nvic, set: Set, word: u32, secure: bool) u32 {
         var v: u32 = 0;
         for (0..32) |b| {
             const n = IRQ0 + word * 32 + @as(u32, @intCast(b));
@@ -593,7 +593,7 @@ pub const Nvic = struct {
         return v;
     }
 
-    fn applyBits(self: Nvic, set: *Set, word: u32, bits: u32, on: bool, secure: bool) void {
+    fn applyBits(self: *const Nvic, set: *Set, word: u32, bits: u32, on: bool, secure: bool) void {
         for (0..32) |b| {
             if (bits & (@as(u32, 1) << @intCast(b)) == 0) continue;
             const n = IRQ0 + word * 32 + @as(u32, @intCast(b));
@@ -613,7 +613,7 @@ pub const Nvic = struct {
 
     /// Does exception `n` have a configurable priority register? Without
     /// the Main Extension only SVCall, PendSV, SysTick and the IRQs do.
-    fn hasPriority(self: Nvic, n: u32) bool {
+    fn hasPriority(self: *const Nvic, n: u32) bool {
         if (!self.v6m or n >= IRQ0) return true;
         return n == SVCALL or n == PENDSV or n == SYSTICK;
     }
@@ -653,7 +653,7 @@ pub const Nvic = struct {
 
     /// Registers this core does not implement: they read as zero and ignore
     /// writes.
-    fn absent(self: Nvic, off: u32) bool {
+    fn absent(self: *const Nvic, off: u32) bool {
         if (!self.has_systick and off >= 0x010 and off <= 0x01c) return true;
         if (!self.has_fpu and (off == 0xd88 or off == 0xd8c or (off >= 0xf34 and off <= 0xf48))) return true;
         if (!self.has_vtor and off == 0xd08) return true;

@@ -1438,6 +1438,24 @@ against 7f64897 reported after each.
   where the time is; step 5 (direct chaining between JIT blocks, so a
   `goto_tb` to a compiled block is a jump rather than a return to the
   engine) is the one that addresses what remains.
+  *Profile before step 5* (no perf on the host: rdtsc around each stage of
+  the engine loop, and gdb sampling the running process). branchy's time
+  was not between blocks: the loop's own stages came to about 30 cycles a
+  block, the block itself to about 250. Inside it, two things that were
+  not ops: every helper call -- the clock sync a trace makes at each block
+  boundary it swallowed, BX's PC write -- ran through `sFallback` and
+  `interp.exec` (about 15%), and `beforeBlock` copied the whole `Nvic` by
+  value on every block, for `bestPending` (about 6%). Fixed: a `call`
+  step of its own (`sCall`; `checkAgainst` now makes calls, with mixed
+  argument widths and a helper that stops), and the NVIC's read-only
+  methods take `*const Nvic`. Against b2a99cd (step 2), 5 runs: upy-c
+  1.21x, tz-ram 1.20x, cnc-long 1.19x, loop 1.18x, branchy 1.15x,
+  irq-loop 1.15x, mmio-poll 1.13x, upy-lua 1.08x, the rest 0.97-1.09x.
+  Chained with step 2's own numbers, that is roughly 1.5x on loop and
+  1.4x on branchy over the threaded form. JIT code itself is now about
+  55% of branchy's samples, so step 5 (which removes the engine's ~30
+  cycles a block) is no longer the larger lever; step 4 (fewer loads and
+  stores per op) is.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 

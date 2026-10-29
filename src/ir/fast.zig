@@ -532,6 +532,33 @@ fn signExtend(v: u64, size: u8) u64 {
     return @bitCast(@as(i64, @bitCast(v << sh)) >> sh);
 }
 
+/// A helper call: up to four arguments (`y` bit i: argument i is i64),
+/// the helper number in `imm`, and in `extra` whether there is a result
+/// (bit 0) and whether it is i64 (bit 1). As `interp.exec`'s, without
+/// taint (never attached here).
+fn sCall(ip: *const Op, r: *Run) callconv(.c) u32 {
+    const x = ip;
+    const env = r.env;
+    if (x.imm >= env.helpers.len) {
+        r.err = Err.NoSuchHelper;
+        return go_stop;
+    }
+    var vals: [op.MAX_ARGS]u64 = undefined;
+    const ptrs = [op.MAX_ARGS]P{ x.a, x.b, x.c, x.e };
+    const n = x.y >> 4;
+    for (0..n) |i| vals[i] = if (x.y & (@as(u32, 1) << @intCast(i)) != 0) rd(u64, ptrs[i]) else rd(u32, ptrs[i]);
+    const v = env.helpers[@intCast(x.imm)](env.helper_ctx, vals[0..n]) catch {
+        var at = r.cur;
+        at.op = x.x;
+        r.exit = .{ .helper_stop = at };
+        return go_stop;
+    };
+    if (x.extra & 1 != 0) {
+        if (x.extra & 2 != 0) wr(u64, x.d, v) else wr(u32, x.d, @truncate(v));
+    }
+    return go_next;
+}
+
 /// Anything else: the interpreter's own code, on this frame.
 fn sFallback(ip: *const Op, r: *Run) callconv(.c) u32 {
     const inst = &r.block.insts.items[ip.x];
@@ -729,6 +756,16 @@ fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, stat
             o.a = state.ptr + inst.imm;
             return pickSt(inst.ty, inst.mem);
         },
+        .call => {
+            var widths: u32 = 0;
+            for (inst.args[0..nargs], 0..) |a, i| {
+                if (b.temps.items[a.index()].ty == .i64) widths |= @as(u32, 1) << @intCast(i);
+            }
+            o.imm = inst.imm;
+            o.y = widths | (@as(u32, @intCast(nargs)) << 4);
+            o.extra = if (inst.dst.isNone()) 0 else 1 | (if (inst.ty == .i64) @as(u32, 2) else 0);
+            return impl(sCall, .may_stop);
+        },
         .guest_ld, .guest_st => {
             if (inst.mem.size == .o) return fallback;
             o.mem = inst.mem;
@@ -822,8 +859,20 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
             @memcpy(&m.ram, bytes[0..m.ram.len]);
             m.tlb = .{ .fill = fill, .ctx = m };
         }
+        // Helpers: a hash of the arguments, and one that stops the guest
+        // when its first argument is a multiple of 8.
+        fn mix(_: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+            var h: u64 = 0x1234 + args.len;
+            for (args) |a| h = (h ^ a) *% 0x9e37_79b9_7f4a_7c15;
+            return h;
+        }
+        fn stopper(_: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+            if (args[0] % 8 == 0) return error.Stop;
+            return ~args[0];
+        }
+        const helpers = [_]interp.Helper{ mix, stopper };
         fn env(m: *@This(), state: []u8, budget: ?u64) interp.Env {
-            return .{ .state = state, .memory = .{ .ctx = m, .load = load, .store = store }, .budget = budget, .tlb = &m.tlb };
+            return .{ .state = state, .memory = .{ .ctx = m, .load = load, .store = store }, .budget = budget, .tlb = &m.tlb, .helpers = &helpers };
         }
     };
     const conds = [_]Cond{ .eq, .ne, .lt, .ge, .le, .gt, .ltu, .geu, .leu, .gtu };
@@ -940,7 +989,19 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
                         wrote = false;
                     }
                 },
-                else => {
+                else => if (rnd.uintLessThan(u8, 3) == 0) {
+                    // A helper call: mixed argument widths, a result or not.
+                    var args: [op.MAX_ARGS]TempRef = undefined;
+                    const nargs = 1 + rnd.uintLessThan(usize, op.MAX_ARGS);
+                    for (args[0..nargs]) |*a| a.* = if (rnd.boolean()) src(rnd, &v64) else src(rnd, &v32);
+                    const h: u64 = if (rnd.uintLessThan(u8, 4) == 0) 1 else 0;
+                    if (rnd.boolean()) {
+                        try b.callHelper(h, ty, dst, args[0..nargs], .{});
+                    } else {
+                        try b.callHelper(h, ty, null, args[0..nargs], .{});
+                        wrote = false;
+                    }
+                } else {
                     try b.storeState(ty, src(rnd, pool), @intCast(rnd.uintLessThan(u32, 24)), .{ .size = if (wide) .q else .l });
                     wrote = false;
                 },
