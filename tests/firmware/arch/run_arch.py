@@ -52,7 +52,7 @@ ARCHES = {
         board="virt", qemu="qemu-system-arm", cpu="cortex-a15",
         elfs="build/*.elf",
         trace="pc r0-r12 sp lr cpsr  (as A32; --trace-sys adds SCTLR/TTBR/DACR)",
-        oracle="oracle_a32.py", omachine="virt",
+        oracle="oracle_a32.py", omachine="virt", oflags=["--mem", "256"],
         lmachine="../../../machines/virt-a15.json"),
     "a64": dict(
         dir="a64", make=["make", "-s"],
@@ -165,6 +165,18 @@ def ladybug_trace(ladybug, machine, elf, max_insns, out, timeout=900):
     return WhyNothing(f"exit {p.returncode}" + (": " + " / ".join(x.strip() for x in why) if why else ""))
 
 
+def ladybug_uart(ladybug, machine, elf, max_insns=50_000_000, timeout=300):
+    """What the program prints on ladybug, run to its end: the same contract
+    as the QEMU run (stdout is the UART; ladybug's stop line is on stderr)."""
+    try:
+        p = subprocess.run([ladybug, "emu", "--machine", machine, "--max-insns", str(max_insns), elf],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        return (e.stdout or b"").decode("latin-1"), f"no end within {timeout:g}s"
+    stop = [l for l in p.stderr.decode("latin-1").splitlines() if l.startswith("stop:")]
+    return p.stdout.decode("latin-1"), (stop[-1] if stop else f"exit {p.returncode}")
+
+
 class WhyNothing(list):
     """An empty trace that knows why it is empty."""
 
@@ -222,6 +234,18 @@ def main(argv=None):
                 ok = "DONE " in got
             last = (got.strip().splitlines() or ["(no output)"])[-1]
             tnote = ""
+            # ladybug's own UART against the same expectation: the trace
+            # diff below stops at --max-insns, and a timer-driven test has
+            # none, so without this a test can pass with ladybug never
+            # printing its result.
+            lm = args.machine or (a.get("lmachine") and os.path.join(HERE, a["lmachine"]))
+            if args.ladybug and lm:
+                lgot, lstop = ladybug_uart(args.ladybug, lm, elf)
+                lok = (lgot.strip() == want.strip()) if os.path.exists(exp) else ("DONE " in lgot)
+                if not lok:
+                    ok = False
+                    tnote += f"  ladybug UART differs ({lstop}; last: " \
+                             f"{(lgot.strip().splitlines() or ['(no output)'])[-1]!r})"
             if args.trace and t in TIMING_DEPENDENT:
                 tnote = "  trace: skipped (timer-driven: QEMU counts real time)"
             elif args.trace and a.get("oracle"):

@@ -75,13 +75,13 @@ def parse_states(text):
     return out
 
 
-def run_qemu(machine, image, timeout, done_regex, trace, workdir):
+def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128"):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     for p in (serial, log):
         if os.path.exists(p):
             os.unlink(p)
-    cmd = ["qemu-system-arm", "-M", machine, "-m", "128", "-display", "none",
+    cmd = ["qemu-system-arm", "-M", machine, "-m", mem, "-display", "none",
            "-monitor", "none", "-serial", f"file:{serial}", "-kernel", image]
     if trace:
         cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", "cpu,exec,nochain", "-D", log]
@@ -192,6 +192,10 @@ def main(argv=None):
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{8}$|^UNHANDLED")
     ap.add_argument("--max-insns", type=int, default=20_000_000)
     ap.add_argument("--workdir")
+    # The board's RAM in MiB, as the ladybug machine file being compared
+    # sizes it: past the end, QEMU takes an external abort where ladybug
+    # reads RAM (virt-a15.json has 256).
+    ap.add_argument("--mem", default="128")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     uart = a.uart if a.uart is not None else BOARD_UART.get(a.machine, 0x101F1000)
@@ -204,7 +208,7 @@ def main(argv=None):
         atexit.register(shutil.rmtree, wd, True)
     os.makedirs(wd, exist_ok=True)
     text, log, reason = run_qemu(a.machine, a.image, a.timeout, a.done_regex,
-                                 bool(a.trace_file), wd)
+                                 bool(a.trace_file), wd, a.mem)
     sys.stdout.write(text)
     if a.trace_file:
         st = parse_states(open(log, errors="replace").read())

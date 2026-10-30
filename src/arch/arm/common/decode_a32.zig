@@ -187,8 +187,9 @@ fn dataOrMisc(arch: Arch, x: u32, imm: bool) Insn {
     const s = bit(x, 20) == 1;
     if (!imm) {
         if (bits(x, 7, 4) == 0b1001) {
-            if (bits(x, 24, 23) == 0b00) return multiply(x);
+            if (bits(x, 24, 23) == 0b00) return multiply(arch, x);
             if (bits(x, 24, 23) == 0b01) return longMultiply(x);
+            if (bits(x, 24, 23) == 0b11) return exclusive(arch, x);
             if (bits(x, 24, 23) == 0b10 and bits(x, 21, 20) == 0 and bits(x, 11, 8) == 0) {
                 // SWP/SWPB
                 var i = Insn{ .op = if (bit(x, 22) == 1) .swpb else .swp, .len = 4, .raw = x };
@@ -206,6 +207,7 @@ fn dataOrMisc(arch: Arch, x: u32, imm: bool) Insn {
         // MSR immediate (opc 1x01 / 1x11), MOVW (1000), MOVT (1010).
         switch (bits(x, 22, 20)) {
             0b010, 0b110 => {
+                if (bits(x, 22, 16) == 0b010_0000 and arch.atLeast(.v7a)) return hint(x);
                 var i = Insn{ .op = .msr_psr, .len = 4, .raw = x };
                 i.imm2 = bit(x, 22);
                 i.imm = bits(x, 19, 16);
@@ -290,7 +292,60 @@ fn dataOrMisc(arch: Arch, x: u32, imm: bool) Insn {
     return i;
 }
 
-fn multiply(x: u32) Insn {
+/// The hints, MSR immediate's encoding with no fields written (ARMv6K
+/// and ARMv7, A5.2.11): NOP, YIELD, WFE, WFI, SEV and DBG. Anything else
+/// in the space is a NOP too, as the architecture reserves it.
+fn hint(x: u32) Insn {
+    var i = Insn{ .op = .nop, .len = 4, .raw = x };
+    i.op = switch (bits(x, 7, 0)) {
+        1 => .yield,
+        2 => .wfe,
+        3 => .wfi,
+        4 => .sev,
+        else => .nop,
+    };
+    return i;
+}
+
+/// LDREX{,D,B,H} and STREX{,D,B,H} (ARMv6K/v7): `cond 0001 1 op L Rn Rt
+/// 1111 1001 Rt2`, where a store's status register is bits 15:12 and its
+/// value bits 3:0. op is word, doubleword, byte, halfword. The doubleword
+/// forms take an even Rt (not LR) and Rt+1.
+fn exclusive(arch: Arch, x: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = x };
+    if (!arch.atLeast(.v7a) or bits(x, 11, 8) != 0xf) return i;
+    const load = bit(x, 20) == 1;
+    const size: u8 = switch (bits(x, 22, 21)) {
+        0 => 4,
+        1 => 8,
+        2 => 1,
+        else => 2,
+    };
+    const rn = reg(x, 16);
+    i.mem = .{ .rn = rn, .size = size };
+    if (load) {
+        if (bits(x, 3, 0) != 0xf) return undef(x);
+        i.ra = reg(x, 12);
+    } else {
+        i.rd = reg(x, 12);
+        i.ra = reg(x, 0);
+        if (i.rd == PC or i.rd == rn or i.rd == i.ra or (size == 8 and i.rd == i.ra + 1)) return undef(x);
+    }
+    i.op = switch (size) {
+        4 => if (load) .ldrex else .strex,
+        8 => if (load) .ldrexd else .strexd,
+        1 => if (load) .ldrexb else .strexb,
+        else => if (load) .ldrexh else .strexh,
+    };
+    if (size == 8) {
+        if (i.ra & 1 == 1 or i.ra == 14) return undef(x);
+        i.rm = i.ra + 1;
+    }
+    if (rn == PC or i.ra == PC) return undef(x);
+    return i;
+}
+
+fn multiply(arch: Arch, x: u32) Insn {
     var i = Insn{ .op = .undefined, .len = 4, .raw = x };
     i.s = bit(x, 20) == 1;
     i.rd = reg(x, 16);
@@ -303,9 +358,18 @@ fn multiply(x: u32) Insn {
             if (i.ra != 0) return undef(x); // SBZ
         },
         0b001 => i.op = .mla,
+        0b010 => {
+            // UMAAL RdLo, RdHi, Rn, Rm (ARMv6): RdHi in 19:16, RdLo in 15:12.
+            if (i.s or !arch.atLeast(.v7a)) return undef(x);
+            i.op = .dsp;
+            i.dsp = .umaal;
+            i.ra = reg(x, 16);
+            i.rd = reg(x, 12);
+            if (i.rd == i.ra) return undef(x);
+        },
         0b011 => {
             // MLS (ARMv6T2), no S.
-            if (i.s) return undef(x);
+            if (i.s or !arch.atLeast(.v7a)) return undef(x);
             i.op = .mls;
         },
         else => return undef(x),
@@ -513,10 +577,209 @@ fn loadStore(arch: Arch, x: u32, reg_form: bool) Insn {
     return i;
 }
 
-/// ARMv6 media instructions: none implemented before ARMv7-A support.
+/// The media space, `cond 011 op1(24:20) ... op2(7:5) 1 ...` (DDI 0406,
+/// A5.4): the ARMv6 SIMD adds and subtracts, packing, extends, saturation
+/// and reversal, the dual and most-significant-word multiplies, the
+/// divides, USAD8 and the ARMv6T2 bitfields. Each decodes to the `Insn`
+/// the T32 decoder makes for the same instruction, so the lifter has one
+/// lowering for both. PC as a destination is UNPREDICTABLE throughout and
+/// decodes as undefined.
 fn media(arch: Arch, x: u32) Insn {
-    _ = arch;
-    return undef(x);
+    if (!arch.atLeast(.v7a)) return undef(x);
+    const i = switch (bits(x, 24, 23)) {
+        0b00 => parallelAddSub(x),
+        0b01 => packSatRev(x),
+        0b10 => signedMultiply(x),
+        else => mediaOther(x),
+    };
+    if (i.op != .undefined and i.rd == PC) return undef(x);
+    return i;
+}
+
+/// SADD16 ... UHSUB8: `Rd = Rn op Rm`. op1 bit 22 is U, bits 21:20 plain,
+/// saturating or halving; op2 the shape. `DspOp` lists them in the same
+/// order, six shapes per kind.
+fn parallelAddSub(x: u32) Insn {
+    var i = Insn{ .op = .dsp, .len = 4, .raw = x };
+    const k = bits(x, 21, 20);
+    if (k == 0 or bits(x, 11, 8) != 0xf) return undef(x);
+    const shape: u32 = switch (bits(x, 7, 5)) {
+        0b000 => 0, // add16
+        0b001 => 1, // asx
+        0b010 => 2, // sax
+        0b011 => 3, // sub16
+        0b100 => 4, // add8
+        0b111 => 5, // sub8
+        else => return undef(x),
+    };
+    const kind = (k - 1) + 3 * bits(x, 22, 22);
+    i.dsp = @enumFromInt(kind * 6 + shape);
+    i.rn = reg(x, 16);
+    i.rd = reg(x, 12);
+    i.rm = reg(x, 0);
+    return i;
+}
+
+/// Packing, unpacking, saturation and reversal (A5.4.3): op1 is bits
+/// 22:20, op2 bits 7:5.
+fn packSatRev(x: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = x };
+    const op1 = bits(x, 22, 20);
+    const op2 = bits(x, 7, 5);
+    i.rd = reg(x, 12);
+    i.rn = reg(x, 16);
+    i.rm = reg(x, 0);
+    if (op1 >> 1 == 0b01 or op1 >> 1 == 0b11) {
+        if (op2 & 1 == 0) {
+            // SSAT/USAT Rd, #sat, Rn{, shift}: sat_imm in 20:16, the
+            // shift LSL or ASR (ASR #0 is ASR #32 here, unlike T32).
+            const sat = bits(x, 20, 16);
+            i.op = if (op1 >> 1 == 0b01) .ssat else .usat;
+            const sh: u2 = @intCast(@as(u32, bit(x, 6)) << 1);
+            i.op2 = .{ .reg = .{ .rm = reg(x, 0), .shift = decode.decodeImmShift(sh, @intCast(bits(x, 11, 7))) } };
+            i.imm2 = if (i.op == .ssat) sat + 1 else sat;
+            return i;
+        }
+    }
+    if (op2 == 0b011) {
+        // The extends, with an optional add when Rn is not PC; the
+        // rotation is in bytes, bits 11:10. Bits 9:8 are zero.
+        if (bits(x, 9, 8) != 0) return undef(x);
+        i.imm = bits(x, 11, 10) * 8;
+        const add = i.rn != PC;
+        i.op = switch (op1) {
+            0b000, 0b100 => blk: {
+                i.dsp = if (op1 == 0b000) (if (add) .sxtab16 else .sxtb16) else (if (add) .uxtab16 else .uxtb16);
+                break :blk .dsp;
+            },
+            0b010 => if (add) .sxtab else .sxtb,
+            0b011 => if (add) .sxtah else .sxth,
+            0b110 => if (add) .uxtab else .uxtb,
+            0b111 => if (add) .uxtah else .uxth,
+            else => return undef(x),
+        };
+        if (i.rm == PC) return undef(x);
+        return i;
+    }
+    if (op1 == 0b000 and op2 & 1 == 0) {
+        // PKHBT/PKHTB Rd, Rn, Rm{, shift}: tb (bit 6) is ASR, else LSL.
+        i.op = .dsp;
+        i.dsp = if (bit(x, 6) == 1) .pkhtb else .pkhbt;
+        const sh: u2 = @intCast(@as(u32, bit(x, 6)) << 1);
+        i.imm = decode.decodeImmShift(sh, @intCast(bits(x, 11, 7))).n;
+        return i;
+    }
+    if (op1 == 0b000 and op2 == 0b101) {
+        if (bits(x, 11, 8) != 0xf) return undef(x);
+        i.op = .dsp;
+        i.dsp = .sel;
+        return i;
+    }
+    if ((op1 == 0b010 or op1 == 0b110) and op2 == 0b001) {
+        // SSAT16/USAT16 Rd, #sat, Rn: sat_imm in 19:16, Rn in 3:0.
+        if (bits(x, 11, 8) != 0xf) return undef(x);
+        i.op = .dsp;
+        i.dsp = if (op1 == 0b010) .ssat16 else .usat16;
+        i.imm = if (i.dsp == .ssat16) bits(x, 19, 16) + 1 else bits(x, 19, 16);
+        i.rn = reg(x, 0);
+        return i;
+    }
+    // REV, REV16, RBIT, REVSH Rd, Rm: 19:16 and 11:8 are should-be-one.
+    if (bits(x, 19, 16) != 0xf or bits(x, 11, 8) != 0xf) return undef(x);
+    i.op = switch ((op1 << 3) | op2) {
+        0b011_001 => .rev,
+        0b011_101 => .rev16,
+        0b111_001 => .rbit,
+        0b111_101 => .revsh,
+        else => return undef(x),
+    };
+    if (i.rm == PC) return undef(x);
+    return i;
+}
+
+/// The signed multiplies and the divides (A5.4.4): `Rd` in 19:16, `Ra`
+/// in 15:12, `Rm` in 11:8, `Rn` in 3:0; bit 5 is X (or R).
+fn signedMultiply(x: u32) Insn {
+    var i = Insn{ .op = .dsp, .len = 4, .raw = x };
+    const op1 = bits(x, 22, 20);
+    const op2 = bits(x, 7, 5);
+    const m = bit(x, 5) == 1;
+    i.rd = reg(x, 16);
+    i.ra = reg(x, 12);
+    i.rm = reg(x, 8);
+    i.rn = reg(x, 0);
+    const acc = i.ra != PC;
+    switch (op1) {
+        0b000 => i.dsp = switch (op2 >> 1) {
+            0b00 => if (acc) (if (m) .smladx else .smlad) else (if (m) .smuadx else .smuad),
+            0b01 => if (acc) (if (m) .smlsdx else .smlsd) else (if (m) .smusdx else .smusd),
+            else => return undef(x),
+        },
+        0b001, 0b011 => {
+            // SDIV/UDIV Rd, Rn, Rm (ARMv7VE); 15:12 are should-be-one.
+            if (op2 != 0 or i.ra != PC) return undef(x);
+            i.op = if (op1 == 0b001) .sdiv else .udiv;
+            if (i.rn == PC or i.rm == PC) return undef(x);
+            return i;
+        },
+        0b100 => {
+            // SMLALD/SMLSLD RdLo, RdHi: RdHi in 19:16, RdLo in 15:12.
+            i.dsp = switch (op2 >> 1) {
+                0b00 => if (m) .smlaldx else .smlald,
+                0b01 => if (m) .smlsldx else .smlsld,
+                else => return undef(x),
+            };
+            i.ra = reg(x, 16);
+            i.rd = reg(x, 12);
+            if (i.ra == PC) return undef(x);
+        },
+        0b101 => i.dsp = switch (op2 >> 1) {
+            0b00 => if (acc) (if (m) .smmlar else .smmla) else (if (m) .smmulr else .smmul),
+            0b11 => if (!acc) return undef(x) else if (m) .smmlsr else .smmls,
+            else => return undef(x),
+        },
+        else => return undef(x),
+    }
+    return i;
+}
+
+/// USAD8/USADA8 and the bitfield instructions (op1 11xxx).
+fn mediaOther(x: u32) Insn {
+    var i = Insn{ .op = .undefined, .len = 4, .raw = x };
+    const op1 = bits(x, 24, 20);
+    const op2 = bits(x, 7, 5);
+    const lsb = bits(x, 11, 7);
+    const hi = bits(x, 20, 16); // msb, or the width less one
+    i.rd = reg(x, 12);
+    i.rn = reg(x, 0);
+    if (op1 == 0b11000 and op2 == 0) {
+        // USAD8/USADA8 Rd, Rn, Rm{, Ra}: Rd in 19:16, Ra in 15:12.
+        i.op = .dsp;
+        i.rd = reg(x, 16);
+        i.ra = reg(x, 12);
+        i.rm = reg(x, 8);
+        i.dsp = if (i.ra == PC) .usad8 else .usada8;
+        return i;
+    }
+    switch (op1 >> 1) {
+        0b1101, 0b1111 => {
+            if (op2 & 0b011 != 0b010) return undef(x);
+            i.op = if (op1 >> 1 == 0b1101) .sbfx else .ubfx;
+            i.imm = lsb;
+            i.imm2 = hi + 1;
+            if (i.rn == PC) return undef(x);
+        },
+        0b1110 => {
+            if (op2 & 0b011 != 0) return undef(x);
+            if (hi < lsb) return undef(x);
+            i.op = if (i.rn == PC) .bfc else .bfi;
+            i.rn = if (i.op == .bfc) 0 else i.rn;
+            i.imm = lsb;
+            i.imm2 = hi - lsb + 1;
+        },
+        else => return undef(x),
+    }
+    return i;
 }
 
 fn blockTransfer(x: u32) Insn {
@@ -610,4 +873,107 @@ test "A32 loads, stores, multiplies and the v5TE additions" {
     i = decodeA32(.v5te, 0xfb000001);
     try testing.expectEqual(Op.blx_i, i.op);
     try testing.expectEqual(6, i.imm);
+}
+
+test "A32 media: the ARMv6/v7 instructions decode as T32 does, and not before v7" {
+    // Encodings from the LLVM assembler (-mcpu=cortex-a15 -marm).
+    // uxtab r1, r2, r3, ror #16
+    var i = decodeA32(.v7a, 0xe6e21873);
+    try testing.expectEqual(Op.uxtab, i.op);
+    try testing.expectEqual(.{ 1, 2, 3, 16 }, .{ i.rd, i.rn, i.rm, i.imm });
+    try testing.expectEqual(Op.undefined, decodeA32(.v5te, 0xe6e21873).op);
+    // uxth r0, r4 (Rn 15: no add)
+    try testing.expectEqual(Op.uxth, decodeA32(.v7a, 0xe6ff0074).op);
+    // ubfx r0, r1, #3, #9 ; sbfx r2, r3, #31, #1
+    i = decodeA32(.v7a, 0xe7e801d1);
+    try testing.expectEqual(Op.ubfx, i.op);
+    try testing.expectEqual(.{ 0, 1, 3, 9 }, .{ i.rd, i.rn, i.imm, i.imm2 });
+    i = decodeA32(.v7a, 0xe7a02fd3);
+    try testing.expectEqual(Op.sbfx, i.op);
+    try testing.expectEqual(.{ 31, 1 }, .{ i.imm, i.imm2 });
+    // bfc r5, #7, #17 ; bfi r5, r6, #4, #12
+    i = decodeA32(.v7a, 0xe7d7539f);
+    try testing.expectEqual(Op.bfc, i.op);
+    try testing.expectEqual(.{ 5, 7, 17 }, .{ i.rd, i.imm, i.imm2 });
+    i = decodeA32(.v7a, 0xe7cf5216);
+    try testing.expectEqual(Op.bfi, i.op);
+    try testing.expectEqual(.{ 5, 6, 4, 12 }, .{ i.rd, i.rn, i.imm, i.imm2 });
+    // ssat r0, #32, r1, asr #32: A32's ASR #0 is ASR #32, not SSAT16.
+    i = decodeA32(.v7a, 0xe6bf0051);
+    try testing.expectEqual(Op.ssat, i.op);
+    try testing.expectEqual(32, i.imm2);
+    try testing.expectEqual(ShiftType.asr, i.op2.reg.shift.t);
+    try testing.expectEqual(32, i.op2.reg.shift.n);
+    // usat r0, #8, r1, lsl #3 ; usat16 r0, #7, r1
+    i = decodeA32(.v7a, 0xe6e80191);
+    try testing.expectEqual(Op.usat, i.op);
+    try testing.expectEqual(8, i.imm2);
+    i = decodeA32(.v7a, 0xe6e70f31);
+    try testing.expectEqual(DspOp.usat16, i.dsp);
+    try testing.expectEqual(.{ 7, 1 }, .{ i.imm, i.rn });
+    // pkhtb r0, r1, r2, asr #32 ; pkhbt r0, r1, r2, lsl #12
+    i = decodeA32(.v7a, 0xe6810052);
+    try testing.expectEqual(DspOp.pkhtb, i.dsp);
+    try testing.expectEqual(32, i.imm);
+    i = decodeA32(.v7a, 0xe6810612);
+    try testing.expectEqual(DspOp.pkhbt, i.dsp);
+    try testing.expectEqual(.{ 0, 1, 2, 12 }, .{ i.rd, i.rn, i.rm, i.imm });
+    // uqsub8, shasx, sel r0, r1, r2
+    try testing.expectEqual(DspOp.uqsub8, decodeA32(.v7a, 0xe6610ff2).dsp);
+    try testing.expectEqual(DspOp.shasx, decodeA32(.v7a, 0xe6310f32).dsp);
+    try testing.expectEqual(DspOp.sel, decodeA32(.v7a, 0xe6810fb2).dsp);
+    // rev16, revsh, rbit r0, r1
+    try testing.expectEqual(Op.rev16, decodeA32(.v7a, 0xe6bf0fb1).op);
+    try testing.expectEqual(Op.revsh, decodeA32(.v7a, 0xe6ff0fb1).op);
+    i = decodeA32(.v7a, 0xe6ff0f31);
+    try testing.expectEqual(Op.rbit, i.op);
+    try testing.expectEqual(.{ 0, 1 }, .{ i.rd, i.rm });
+    // smlald r0, r1, r2, r3: RdLo r0, RdHi r1.
+    i = decodeA32(.v7a, 0xe7410312);
+    try testing.expectEqual(DspOp.smlald, i.dsp);
+    try testing.expectEqual(.{ 0, 1, 2, 3 }, .{ i.rd, i.ra, i.rn, i.rm });
+    // smmulr r0, r1, r2 ; smlsdx r0, r1, r2, r3 ; usada8 r0, r1, r2, r3
+    i = decodeA32(.v7a, 0xe750f231);
+    try testing.expectEqual(DspOp.smmulr, i.dsp);
+    try testing.expectEqual(.{ 0, 1, 2 }, .{ i.rd, i.rn, i.rm });
+    i = decodeA32(.v7a, 0xe7003271);
+    try testing.expectEqual(DspOp.smlsdx, i.dsp);
+    try testing.expectEqual(3, i.ra);
+    i = decodeA32(.v7a, 0xe7803211);
+    try testing.expectEqual(DspOp.usada8, i.dsp);
+    try testing.expectEqual(.{ 0, 1, 2, 3 }, .{ i.rd, i.rn, i.rm, i.ra });
+    // udiv, sdiv r0, r1, r2
+    i = decodeA32(.v7a, 0xe730f211);
+    try testing.expectEqual(Op.udiv, i.op);
+    try testing.expectEqual(.{ 0, 1, 2 }, .{ i.rd, i.rn, i.rm });
+    try testing.expectEqual(Op.sdiv, decodeA32(.v7a, 0xe710f211).op);
+    // umaal r0, r1, r2, r3
+    i = decodeA32(.v7a, 0xe0410392);
+    try testing.expectEqual(DspOp.umaal, i.dsp);
+    try testing.expectEqual(.{ 0, 1, 2, 3 }, .{ i.rd, i.ra, i.rn, i.rm });
+    try testing.expectEqual(Op.undefined, decodeA32(.v5te, 0xe0410392).op);
+}
+
+test "A32 exclusives and hints" {
+    // ldrexd r4, r5, [r6] ; strexd r0, r4, r5, [r6]
+    var i = decodeA32(.v7a, 0xe1b64f9f);
+    try testing.expectEqual(Op.ldrexd, i.op);
+    try testing.expectEqual(.{ 4, 5, 6, 8 }, .{ i.ra, i.rm, i.mem.rn, i.mem.size });
+    i = decodeA32(.v7a, 0xe1a60f94);
+    try testing.expectEqual(Op.strexd, i.op);
+    try testing.expectEqual(.{ 0, 4, 5 }, .{ i.rd, i.ra, i.rm });
+    // An odd first register is UNPREDICTABLE: ldrexd r5, r6, [r6]
+    try testing.expectEqual(Op.undefined, decodeA32(.v7a, 0xe1b65f9f).op);
+    // strexh r1, r2, [r3] ; ldrexb r1, [r3]
+    i = decodeA32(.v7a, 0xe1e31f92);
+    try testing.expectEqual(Op.strexh, i.op);
+    try testing.expectEqual(.{ 1, 2, 3 }, .{ i.rd, i.ra, i.mem.rn });
+    i = decodeA32(.v7a, 0xe1d31f9f);
+    try testing.expectEqual(Op.ldrexb, i.op);
+    try testing.expectEqual(1, i.ra);
+    try testing.expectEqual(Op.undefined, decodeA32(.v5te, 0xe1d31f9f).op);
+    // wfi ; yield ; and on v5TE MSR with no fields stays an MSR.
+    try testing.expectEqual(Op.wfi, decodeA32(.v7a, 0xe320f003).op);
+    try testing.expectEqual(Op.yield, decodeA32(.v7a, 0xe320f001).op);
+    try testing.expectEqual(Op.msr_psr, decodeA32(.v5te, 0xe320f003).op);
 }

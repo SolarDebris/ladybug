@@ -167,6 +167,10 @@ pub const Op = enum {
     strex,
     strexb,
     strexh,
+    /// A32 LDREXD/STREXD: `ra` Rt, `rm` Rt+1 (the high word); a store's
+    /// status register is `rd`.
+    ldrexd,
+    strexd,
     /// ARMv8-M load-acquire / store-release (plain and exclusive).
     lda,
     ldab,

@@ -193,8 +193,12 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.writeByte(' ');
             try writeMem(w, i, pc);
         },
-        .ldrd, .strd => {
+        .ldrd, .strd, .ldrexd => {
             try w.print(" {s}, {s}, ", .{ reg_names[i.ra], reg_names[i.rm] });
+            try writeMem(w, i, pc);
+        },
+        .strexd => {
+            try w.print(" {s}, {s}, {s}, ", .{ reg_names[i.rd], reg_names[i.ra], reg_names[i.rm] });
             try writeMem(w, i, pc);
         },
         .strex, .strexb, .strexh, .stlex, .stlexb, .stlexh => {

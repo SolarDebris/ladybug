@@ -795,16 +795,23 @@ generalises per architecture and is documented as it does.
      DFAR/IFAR. Six of the eight v7-A tests are trace-identical to QEMU
      (t_hello, t_alu, t_mul, t_modes, t_mmu, t_asid), and t_gic_timer's UART
      matches with its trace skipped as timer-driven.
-     *Left, after M12.P:* the ARMv6/v7 media instructions in A32 state,
-     which the tester found missing by probing 22 of them on virt-a15 --
-     uxtb, uxth, sxtb, sxth, uxtab, rev, rev16, ubfx, sbfx, bfi, bfc,
-     rbit, uadd8, usat, sel, pkhbt, udiv and ldrex all take an undefined
-     exception where QEMU runs them, while movw, movt, clz and mls are
-     there. None of the v7-A tests use them, which is why the suite
-     passed; compiled Cortex-A15 code uses them constantly, so the armsr
-     kernel cannot boot without them. Most already exist as Thumb-2
-     lowerings in the shared lifter, so this is largely decode work, and
-     it comes before the Linux boot. Then LPAE (t_lpae needs it, and is
+     *Done after M12.P:* the ARMv6/v7 media instructions in A32 state,
+     which the tester had found missing (uxtb, rev, ubfx, bfi, uadd8,
+     sel, pkhbt, udiv, ldrex and the rest took an undefined exception
+     where QEMU runs them). `decode_a32.media` decodes the whole media
+     space -- the SIMD adds and subtracts, packing, the extends,
+     saturation, reversal, the dual and most-significant-word multiplies,
+     the divides, USAD8 and the bitfields -- into the `Insn` the T32
+     decoder makes, so they share its lowerings; plus UMAAL, the
+     exclusives with LDREXD/STREXD (one doubleword exclusive access), and
+     the hints (WFI, WFE, YIELD, SEV) in MSR's space. Divide follows the
+     model: Cortex-A15 has it in both instruction sets (ID_ISAR0 2),
+     Cortex-A9 in neither (0); before, both said Thumb only. New test
+     t_media is trace-identical to QEMU. t_dpage is now too: it had
+     failed on a media instruction clang emitted, and behind that on the
+     oracle, which ran virt with 128 MiB where virt-a15.json has 256 (its
+     pages at 0x48000000 were an external abort in QEMU only;
+     `oracle_a32.py --mem`). Then LPAE (t_lpae needs it, and is
      why v7a is not in the gate's arch list yet); GICv2 and the generic timer as
      core devices, which needs a second `interrupt_controller` kind in the
      machine file; VFPv3/NEON (unpin `translateA32`'s `fp_ready` and route
@@ -1480,6 +1487,13 @@ against 7f64897 reported after each.
   (which could read the clock). Joins of pure arithmetic and branches
   get none. Against a59f0ac, 5 runs: branchy 2.33x (step 4: 1.83x), the
   rest unchanged within noise (loop 2.26x, tz-ram 2.10x).
+  *M12.P closes here.* The 2-3x over S3 is reached on the CPU-bound
+  workloads (branchy 2.33x, loop 2.26x, tz-ram 2.10x; a-mmu, mmio-poll
+  and cnc-long 1.4-1.5x). Step (5), direct chaining between JIT blocks,
+  is not done: the engine's work between blocks is about 30 cycles of a
+  block's ~250, so it would be a modest gain, and the rest of v7-A comes
+  first. Runs of a few milliseconds still break even, compile against
+  run.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 

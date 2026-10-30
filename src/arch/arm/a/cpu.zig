@@ -88,6 +88,9 @@ pub const Model = struct {
     midr: u32,
     /// CP15 c0 cache type register.
     ctr: u32 = 0,
+    /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
+    /// has them; without, neither (0).
+    idiv: bool = false,
 
     pub fn named(name: []const u8) ?Model {
         const eql = std.ascii.eqlIgnoreCase;
@@ -99,7 +102,7 @@ pub const Model = struct {
         // ("CPU: ARMv7 Processor [414fc0f0]") and sizes its cache
         // maintenance from the CTR.
         if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003 };
-        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004 };
+        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true };
         return null;
     }
 
@@ -387,7 +390,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv }, @truncate(at), m, max_insns, b);
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -859,7 +862,7 @@ pub const Cpu = struct {
                         else => 0,
                     },
                     2 => switch (op2) {
-                        0 => 0x0101_0110, // ID_ISAR0
+                        0 => 0x0001_0110 | @as(u32, if (self.cfg.model.idiv) 0x0200_0000 else 0), // ID_ISAR0
                         1 => 0x1311_1011, // ID_ISAR1
                         2 => 0x2111_2041, // ID_ISAR2
                         3 => 0x1111_2131, // ID_ISAR3

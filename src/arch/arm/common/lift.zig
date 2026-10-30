@@ -102,6 +102,9 @@ pub const Target = struct {
     /// profile. The block key's MODE_THUMB bit says which instruction set
     /// a block is in.
     a_arch: ?decode_a32.Arch = null,
+    /// SDIV and UDIV exist (in both instruction sets on the A profile).
+    /// Cortex-A9 has neither; Cortex-A15 (ARMv7VE) has both.
+    idiv: bool = true,
 };
 
 /// A profile: set in the block key when the core is in Thumb state.
@@ -296,7 +299,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .a_arch = target.a_arch, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
+        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -371,6 +374,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             .fp_ready = false,
             .arm = true,
             .a_arch = arch,
+            .idiv = target.idiv,
         };
         var skip: ?LabelRef = null;
         if (cond != .al and insn.op != .undefined) {
@@ -458,6 +462,7 @@ const L = struct {
     sec_ext: bool = false,
     ns: bool = false,
     sg_gate: bool = false,
+    idiv: bool = true,
     /// The A profile: the ARM version, and whether this instruction is A32
     /// (PC reads 8 ahead, and no Thumb bit in link values).
     a_arch: ?decode_a32.Arch = null,
@@ -815,13 +820,14 @@ const L = struct {
         return switch (i.op) {
             .@"and", .eor, .orr, .orn, .bic, .mov, .mvn, .lsl, .lsr, .asr, .ror, .rrx, .tst, .teq => self.logical(),
             .add, .adc, .sub, .sbc, .rsb, .rsc, .cmp, .cmn => self.arith(),
-            .mul, .mla, .mls, .umull, .smull, .umlal, .smlal, .udiv, .sdiv => self.multiply(),
+            .mul, .mla, .mls, .umull, .smull, .umlal, .smlal => self.multiply(),
+            .udiv, .sdiv => if (self.idiv) self.multiply() else self.undefined_(),
             .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
             .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
             .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh => self.load(),
-            .ldrex, .ldrexb, .ldrexh, .ldaex, .ldaexb, .ldaexh => self.loadExclusive(),
+            .ldrex, .ldrexb, .ldrexh, .ldrexd, .ldaex, .ldaexb, .ldaexh => self.loadExclusive(),
             .str, .strb, .strh => self.store(),
-            .strex, .strexb, .strexh, .stlex, .stlexb, .stlexh => self.storeExclusive(),
+            .strex, .strexb, .strexh, .strexd, .stlex, .stlexb, .stlexh => self.storeExclusive(),
             .lda, .ldab, .ldah, .stl, .stlb, .stlh => self.acquireRelease(),
             .tt => self.testTarget(),
             .sg => blk: {
@@ -1228,6 +1234,7 @@ const L = struct {
             .size = switch (size) {
                 1 => .b,
                 2 => .w,
+                8 => .q,
                 else => .l,
             },
             .signed = signed,
@@ -1281,6 +1288,19 @@ const L = struct {
     fn loadExclusive(self: *L) !Flow {
         const i = self.i;
         const addr = (try self.address()).addr;
+        if (i.mem.size == 8) {
+            // LDREXD: one doubleword access, Rt the low word.
+            const v = try self.tmp64();
+            var mo = memop(8, false);
+            mo.align_required = true;
+            try self.b.emit(.{ .op = .guest_ld_excl, .ty = .i64, .dst = v, .args = .{ addr, .none, .none, .none }, .mem = mo });
+            const lo = try self.tmp();
+            const hi = try self.tmp();
+            try self.b.unop(.extrl_i64_i32, .i32, lo, v);
+            try self.b.unop(.extrh_i64_i32, .i32, hi, v);
+            _ = try self.writeReg(i.ra, lo);
+            return self.writeReg(i.rm, hi);
+        }
         const v = try self.tmp();
         var mo = memop(i.mem.size, false);
         mo.align_required = i.mem.size != 1;
@@ -1293,6 +1313,21 @@ const L = struct {
     fn storeExclusive(self: *L) !Flow {
         const i = self.i;
         const addr = (try self.address()).addr;
+        if (i.mem.size == 8) {
+            // STREXD: Rt the low word, Rt+1 the high.
+            const lo = try self.tmp64();
+            const hi = try self.tmp64();
+            try self.b.unop(.extu_i32_i64, .i64, lo, try self.reg(i.ra));
+            try self.b.unop(.extu_i32_i64, .i64, hi, try self.reg(i.rm));
+            const v = try self.bin64(.bit_or, lo, try self.bin64(.shl, hi, try self.b.constant(.i64, 32)));
+            var mo = memop(8, false);
+            mo.align_required = true;
+            const ok = try self.tmp64();
+            try self.b.emit(.{ .op = .guest_st_cond, .ty = .i64, .dst = ok, .args = .{ addr, v, .none, .none }, .mem = mo });
+            const ok32 = try self.tmp();
+            try self.b.unop(.extrl_i64_i32, .i32, ok32, ok);
+            return self.writeReg(i.rd, try self.bin(.bit_xor, ok32, try self.c(1)));
+        }
         var mo = memop(i.mem.size, false);
         mo.align_required = i.mem.size != 1;
         const ok = try self.tmp();
