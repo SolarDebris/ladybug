@@ -126,7 +126,7 @@ UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
 # ladybug's count its machine clock, so the wait loop runs a different number
 # of times. Their UART output is written to be independent of that and is
 # compared as usual; only the trace diff is skipped, with the reason printed.
-TIMING_DEPENDENT = {"t_irq", "t_gic_timer"}
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2"}
 FIRMWARE = os.path.dirname(HERE)
 
 

@@ -379,7 +379,11 @@ pub const Session = struct {
         const acpu = arm_a.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .high_vectors = self.desc.high_vectors,
-            .vic_base = if (self.desc.interrupt_controller) |ic| @truncate(ic.base) else null,
+            .vic_base = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .pl190) @as(u32, @truncate(ic.base)) else null) else null,
+            .gic = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .gicv2) .{
+                .dist = @truncate(ic.base),
+                .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
+            } else null) else null,
             .fault_log = opts.fault_log,
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,

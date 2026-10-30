@@ -935,7 +935,7 @@ const L = struct {
                 // One 64-bit result, split across the pair: Rt is the low
                 // word and Rt2 the high one.
                 const v = try self.tmp64();
-                try self.call(.cp_read64, v, &.{ try self.c(i.imm), try self.c(self.pc) }, .{});
+                try self.b.callHelper(@intFromEnum(HelperId.cp_read64), .i64, v, &.{ try self.c(i.imm), try self.c(self.pc) }, .{});
                 const rlo = try self.tmp();
                 const rhi = try self.tmp();
                 try self.b.unop(.extrl_i64_i32, .i32, rlo, v);

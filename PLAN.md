@@ -793,8 +793,8 @@ generalises per architecture and is documented as it does.
      small pages, domains, AP[2:0] and AFE's AP[2:1], XN/PXN, TTBCR.N, an
      ASID-keyed TLB with per-access permission checks) with DFSR/IFSR and
      DFAR/IFAR. Six of the eight v7-A tests are trace-identical to QEMU
-     (t_hello, t_alu, t_mul, t_modes, t_mmu, t_asid), and t_gic_timer's UART
-     matches with its trace skipped as timer-driven.
+     (t_hello, t_alu, t_mul, t_modes, t_mmu, t_asid). (t_gic_timer's UART
+     was recorded as matching, but only QEMU's had been run; see below.)
      *Done after M12.P:* the ARMv6/v7 media instructions in A32 state,
      which the tester had found missing (uxtb, rev, ubfx, bfi, uadd8,
      sel, pkhbt, udiv, ldrex and the rest took an undefined exception
@@ -811,10 +811,27 @@ generalises per architecture and is documented as it does.
      failed on a media instruction clang emitted, and behind that on the
      oracle, which ran virt with 128 MiB where virt-a15.json has 256 (its
      pages at 0x48000000 were an external abort in QEMU only;
-     `oracle_a32.py --mem`). Then LPAE (t_lpae needs it, and is
-     why v7a is not in the gate's arch list yet); GICv2 and the generic timer as
-     core devices, which needs a second `interrupt_controller` kind in the
-     machine file; VFPv3/NEON (unpin `translateA32`'s `fp_ready` and route
+     `oracle_a32.py --mem`).
+     *Done next:* GICv2 and the generic timer as core devices
+     (`a/gic.zig`, `a/timer.zig`; `"interrupt_controller": { "kind":
+     "gicv2", "base", "cpu_base" }`, a peripheral's irq n being SPI n).
+     The GIC is QEMU's virt one: 288 INTIDs, eight priority bits, no
+     Security Extensions, one CPU, with the priority mask, binary point,
+     running priority and preemption, EOImode and GICC_DIR, SGIs through
+     GICD_SGIR. The timer's counter is the machine clock (one tick an
+     instruction, CNTFRQ 62.5 MHz as QEMU's), the physical and virtual
+     timers drive PPIs 30 and 27, a sleeping core wakes at the next one
+     (`wakeDeadline`), a trace is not run past it (`nextDue`), and CNTKCTL
+     opens them to User mode. t_gic_timer passes on ladybug for the first
+     time -- the earlier note that its UART matched was QEMU's alone, as
+     run_arch.py never ran ladybug's UART; it does now -- and new t_gic2
+     (identification, SGIs, priority order and preemption, the
+     pending/active/config registers, EOImode, the virtual timer)
+     matches QEMU line for line. MRRC's helper call had an i32 result in
+     an i64 temp, a TypeMismatch no test had reached. Then LPAE (t_lpae
+     needs it, and is why v7a is not in the gate's arch list yet; the
+     armsr kernel does not, being a generic v7 build that also runs on
+     Cortex-A9); VFPv3/NEON (unpin `translateA32`'s `fp_ready` and route
      the FP helpers off `hNotA`); BE8 with CPSR.E in the block key, which is
      also what SETEND needs; and the A-profile system instructions in Thumb
      (MRS/MSR of the banked registers, CPS with a mode, SRS, RFE, SMC).

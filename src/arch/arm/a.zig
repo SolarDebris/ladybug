@@ -6,6 +6,8 @@
 pub const cpu = @import("a/cpu.zig");
 pub const mmu = @import("a/mmu.zig");
 pub const vic = @import("a/vic.zig");
+pub const gic = @import("a/gic.zig");
+pub const timer = @import("a/timer.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
@@ -14,5 +16,7 @@ test {
     _ = cpu;
     _ = mmu;
     _ = vic;
+    _ = gic;
+    _ = timer;
     _ = @import("a/tests.zig");
 }

@@ -22,6 +22,8 @@ const decode = @import("../common/decode.zig");
 const decode_a32 = @import("../common/decode_a32.zig");
 const dsp = @import("../common/dsp.zig");
 const vic_mod = @import("vic.zig");
+const gic_mod = @import("gic.zig");
+const timer_mod = @import("timer.zig");
 const mmu_mod = @import("mmu.zig");
 
 pub const HelperId = lift.HelperId;
@@ -150,14 +152,18 @@ pub const Cp15 = extern struct {
     tpidrprw: u32 = 0,
     /// c0: which cache CCSIDR describes.
     csselr: u32 = 0,
+    /// c14: the generic timer.
+    timer: timer_mod.Timer = .{},
 };
 
 pub const Config = struct {
     model: Model,
     /// Where the vectors are with SCTLR.V clear (0) -- or 0xffff0000 set.
     high_vectors: bool = false,
-    /// The interrupt controller, if the machine has one in the core.
+    /// The interrupt controller, if the machine has one in the core: a
+    /// PL190 VIC, or a GICv2 (distributor and CPU interface).
     vic_base: ?u32 = null,
+    gic: ?struct { dist: u32, cpu: u32 } = null,
     fault_log: ?*std.Io.Writer = null,
     stop_on_fault: bool = false,
     console: ?*std.Io.Writer = null,
@@ -207,6 +213,7 @@ pub const Cpu = struct {
     /// What the last failed translation was, for DFSR/IFSR.
     mmu_fault: mmu_mod.Fault = .{ .fs = 0 },
     vic: ?*vic_mod.Vic = null,
+    gic: ?*gic_mod.Gic = null,
     stop: ?Stop = null,
     redirect: bool = false,
     /// Exception entry and return, for the binary trace (`emu.trace`).
@@ -241,6 +248,8 @@ pub const Cpu = struct {
         last_retired: u64,
         /// The VIC's registers (its `notify` is the core's own).
         vic: ?[@sizeOf(vic_mod.Vic)]u8,
+        /// The GIC's, likewise.
+        gic: ?[@sizeOf(gic_mod.Gic)]u8,
     };
 
     pub fn saveCore(self: *const Cpu) Core {
@@ -256,11 +265,17 @@ pub const Cpu = struct {
             .exit_request = self.exit_request,
             .last_retired = self.last_retired,
             .vic = null,
+            .gic = null,
         };
         if (self.vic) |v| {
             var copy = v.*;
             copy.notify = undefined;
             c.vic = std.mem.toBytes(copy);
+        }
+        if (self.gic) |g| {
+            var copy = g.*;
+            copy.notify = undefined;
+            c.gic = std.mem.toBytes(copy);
         }
         return c;
     }
@@ -288,6 +303,11 @@ pub const Cpu = struct {
             v.* = std.mem.bytesToValue(vic_mod.Vic, &bytes);
             v.notify = notify;
         };
+        if (self.gic) |g| if (c.gic) |bytes| {
+            const notify = g.notify;
+            g.* = std.mem.bytesToValue(gic_mod.Gic, &bytes);
+            g.notify = notify;
+        };
     }
 
     pub const Banks = struct {
@@ -305,11 +325,15 @@ pub const Cpu = struct {
         if (cfg.vic_base) |base| {
             self.vic = try vic_mod.Vic.create(gpa, space, base, .{ .ctx = self, .func = vicLines });
         }
+        if (cfg.gic) |g| {
+            self.gic = try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = vicLines });
+        }
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
         if (self.vic) |v| v.destroy(gpa);
+        if (self.gic) |g| g.destroy(gpa);
         gpa.destroy(self);
     }
 
@@ -340,6 +364,11 @@ pub const Cpu = struct {
         if (entry & 1 != 0) self.state.ctl |= CTL_T;
         self.syncUnalign();
         if (self.vic) |v| v.reset();
+        if (self.gic) |g| {
+            g.reset();
+            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
+            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+        }
         return null;
     }
 
@@ -423,10 +452,27 @@ pub const Cpu = struct {
         return self.sleeping != .awake;
     }
 
+    /// The generic timer's next rising output, the only thing the core
+    /// wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
-        _ = self;
-        _ = now;
-        return null;
+        if (self.gic == null) return null;
+        return self.cp15.timer.nextDue(now);
+    }
+
+    /// The soonest clock at which the core has something to do by itself
+    /// (the generic timer firing), so a superblock trace is not run past
+    /// the boundary where it would have been taken.
+    pub fn nextDue(self: *const Cpu) u64 {
+        if (self.gic == null) return std.math.maxInt(u64);
+        return self.cp15.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+    }
+
+    /// Drive the timer PPIs from the counter at `now`.
+    fn updateTimer(self: *Cpu, now: u64) void {
+        const g = self.gic orelse return;
+        const t = &self.cp15.timer;
+        g.setInput(gic_mod.PPI_PHYS_TIMER, t.phys.output(now));
+        g.setInput(gic_mod.PPI_VIRT_TIMER, t.virt.output(t.virtCount(now)));
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -603,9 +649,10 @@ pub const Cpu = struct {
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
+        self.updateTimer(now);
         const s = &self.state;
-        const irq = if (self.vic) |v| v.irqOut() else false;
-        const fiq = if (self.vic) |v| v.fiqOut() else false;
+        const irq = if (self.vic) |v| v.irqOut() else if (self.gic) |g| g.irqOut() else false;
+        const fiq = if (self.vic) |v| v.fiqOut() else if (self.gic) |g| g.fiqOut() else false;
         if (fiq and s.ctl & CTL_F == 0) {
             settle.run(); // the entry reads the CPSR and banks registers
             self.takeException(.fiq, s.r[15] +% 4);
@@ -664,6 +711,7 @@ pub const Cpu = struct {
         _ = source;
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         if (self.vic) |v| v.setLine(irq, level);
+        if (self.gic) |g| g.setLine(irq, level);
     }
 
     // -- helpers -------------------------------------------------------------
@@ -734,7 +782,7 @@ pub const Cpu = struct {
     fn hIdle(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         // A branch to itself with interrupts that can come: keep running.
-        if (self.vic != null and self.state.ctl & CTL_I == 0) return 0;
+        if ((self.vic != null or self.gic != null) and self.state.ctl & CTL_I == 0) return 0;
         self.sleeping = .idle;
         self.sleep_pc = @truncate(args[0]);
         return 0;
@@ -816,7 +864,8 @@ pub const Cpu = struct {
             // User mode may read the two thread-ID registers meant for it
             // and nothing else; everything else is UNDEFINED there.
             const priv = self.curMode() != MODE_USR;
-            if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and op2 == 3)) return self.undefAt(at);
+            if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and op2 == 3) and
+                !(crn == 14 and self.pl0Timer(crm, op2, false))) return self.undefAt(at);
             return self.cp15Read(op1, crn, crm, op2);
         }
         return switch (crn) {
@@ -852,7 +901,9 @@ pub const Cpu = struct {
                     },
                     1 => switch (op2) {
                         0 => 0x0000_1131, // ID_PFR0: A32 and T32, no ThumbEE
-                        1 => 0x0000_0011, // ID_PFR1: programmers model v7, no Security/Virt
+                        // ID_PFR1: programmers model v7, no Security/Virt;
+                        // the generic timer with a GIC to deliver it.
+                        1 => if (self.gic != null) 0x0001_0011 else 0x0000_0011,
                         2 => 0x0000_0000, // ID_DFR0: no debug
                         3 => 0, // ID_AFR0
                         4 => 0x1010_1105, // ID_MMFR0: VMSAv7, PXN, no shareability levels
@@ -919,6 +970,7 @@ pub const Cpu = struct {
                 else => 0,
             },
             12 => if (crm == 0 and op2 == 0) c.vbar else 0,
+            14 => self.timerRead(op1, crm, op2),
             13 => switch (op2) {
                 0 => 0, // FCSEIDR: not implemented (reads as zero)
                 1 => c.contextidr,
@@ -939,7 +991,7 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
         if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
-        if (self.curMode() == MODE_USR) return self.undefAt(at);
+        if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, false)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
         return switch (crm) {
@@ -949,9 +1001,13 @@ pub const Cpu = struct {
                 else => 0,
             },
             7 => self.cp15.par,
-            // c14 is the generic timer, which has no counter yet: a read
-            // gives zero rather than stopping the guest, so firmware that
-            // only reports the frequency still runs.
+            14 => switch (op1) {
+                0 => self.last_retired, // CNTPCT
+                1 => self.cp15.timer.virtCount(self.last_retired), // CNTVCT
+                2 => self.cp15.timer.phys.cval,
+                3 => self.cp15.timer.virt.cval,
+                else => 0,
+            },
             else => 0,
         };
     }
@@ -963,7 +1019,7 @@ pub const Cpu = struct {
         const v = args[1];
         const at: u32 = @truncate(args[2]);
         if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
-        if (self.curMode() == MODE_USR) return self.undefAt(at);
+        if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, true)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
         switch (crm) {
@@ -979,9 +1035,93 @@ pub const Cpu = struct {
                 else => {},
             },
             7 => self.cp15.par = v,
+            14 => {
+                switch (op1) {
+                    2 => self.cp15.timer.phys.cval = v,
+                    3 => self.cp15.timer.virt.cval = v,
+                    else => {},
+                }
+                self.updateTimer(self.last_retired);
+            },
             else => {},
         }
         return 0;
+    }
+
+    /// May User mode reach this c14 register? CNTKCTL decides: PL0PCTEN
+    /// (bit 0) and PL0VCTEN (1) open the counters and, either, CNTFRQ for
+    /// reading; PL0VTEN (8) and PL0PTEN (9) the virtual and physical timer
+    /// registers. Linux opens the virtual counter for its vDSO.
+    fn pl0Timer(self: *const Cpu, crm: u32, op2: u32, write: bool) bool {
+        if (self.gic == null) return false;
+        const k = self.cp15.timer.kctl;
+        return switch (crm) {
+            0 => op2 == 0 and !write and k & 3 != 0,
+            2 => op2 <= 1 and k & (1 << 9) != 0,
+            3 => op2 <= 1 and k & (1 << 8) != 0,
+            else => false,
+        };
+    }
+
+    fn pl0Timer64(self: *const Cpu, enc: u32, write: bool) bool {
+        if (self.gic == null or enc & 0xf != 14) return false;
+        const k = self.cp15.timer.kctl;
+        return switch ((enc >> 12) & 0xf) {
+            0 => !write and k & 1 != 0, // CNTPCT
+            1 => !write and k & 2 != 0, // CNTVCT
+            2 => k & (1 << 9) != 0, // CNTP_CVAL
+            3 => k & (1 << 8) != 0, // CNTV_CVAL
+            else => false,
+        };
+    }
+
+    /// The generic timer's 32-bit registers (c14). With no GIC to deliver
+    /// its interrupts there is no timer, and they read as zero.
+    fn timerRead(self: *const Cpu, op1: u32, crm: u32, op2: u32) u32 {
+        if (self.gic == null or op1 != 0) return 0;
+        const t = &self.cp15.timer;
+        const now = self.last_retired;
+        return switch (crm) {
+            0 => if (op2 == 0) t.frq else 0,
+            1 => if (op2 == 0) t.kctl else 0,
+            2 => switch (op2) {
+                0 => t.phys.readTval(now),
+                1 => t.phys.readCtl(now),
+                else => 0,
+            },
+            3 => switch (op2) {
+                0 => t.virt.readTval(t.virtCount(now)),
+                1 => t.virt.readCtl(t.virtCount(now)),
+                else => 0,
+            },
+            else => 0,
+        };
+    }
+
+    fn timerWrite(self: *Cpu, op1: u32, crm: u32, op2: u32, v: u32) void {
+        if (self.gic == null or op1 != 0) return;
+        const t = &self.cp15.timer;
+        const now = self.last_retired;
+        switch (crm) {
+            0 => if (op2 == 0) {
+                t.frq = v;
+            },
+            1 => if (op2 == 0) {
+                t.kctl = v & 0x3ff;
+            },
+            2 => switch (op2) {
+                0 => t.phys.writeTval(now, v),
+                1 => t.phys.writeCtl(v),
+                else => {},
+            },
+            3 => switch (op2) {
+                0 => t.virt.writeTval(t.virtCount(now), v),
+                1 => t.virt.writeCtl(v),
+                else => {},
+            },
+            else => {},
+        }
+        self.updateTimer(now);
     }
 
     /// Is the long-descriptor (LPAE) format selected? TTBCR.EAE.
@@ -1001,8 +1141,9 @@ pub const Cpu = struct {
         const op2 = enc & 7;
         if (self.cfg.model.arch == .v7a) {
             // Writing any of these from User mode is UNDEFINED, including
-            // the thread-ID register User mode may read.
-            if (self.curMode() == MODE_USR) return self.undefAt(at);
+            // the thread-ID register User mode may read -- but for the
+            // timers CNTKCTL hands it.
+            if (self.curMode() == MODE_USR and !(crn == 14 and op1 == 0 and self.pl0Timer(crm, op2, true))) return self.undefAt(at);
             self.cp15Write(op1, crn, crm, op2, v, at);
             return 0;
         }
@@ -1129,6 +1270,7 @@ pub const Cpu = struct {
             12 => if (crm == 0 and op2 == 0) {
                 c.vbar = v;
             },
+            14 => self.timerWrite(op1, crm, op2, v),
             13 => switch (op2) {
                 1 => {
                     // The ASID changes which translations apply.
