@@ -4,6 +4,7 @@
 
 pub const cpu = @import("mips/cpu.zig");
 pub const lift = @import("mips/lift.zig");
+pub const tlb = @import("mips/tlb.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
@@ -11,4 +12,5 @@ pub const State = cpu.State;
 test {
     _ = cpu;
     _ = lift;
+    _ = tlb;
 }

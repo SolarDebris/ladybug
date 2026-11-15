@@ -1,6 +1,7 @@
 #include "common.h"
 
 u32 g_sum = 0x1badb002u;
+volatile u32 refill_count;
 volatile u32 result;
 
 const u32 edge_vals[] = {

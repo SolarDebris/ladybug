@@ -1,7 +1,8 @@
 /* MIPS Malta (qemu-system-mips -M malta): RAM at physical 0, run from KSEG0.
- * Code at 0x80100000 like Linux; the general exception vector (BEV=0,
- * EBase=0x80000000) at 0x80000180, in a segment of its own so it does not
- * cover QEMU's PROM environment block at physical 0x2000. */
+ * Code at 0x80100000 like Linux; the TLB refill and general exception
+ * vectors (BEV=0, EBase=0x80000000) at 0x80000000 and 0x80000180, in a
+ * segment of their own so it does not cover QEMU's PROM environment block
+ * at physical 0x2000. */
 ENTRY(_start)
 PHDRS
 {
@@ -11,6 +12,7 @@ PHDRS
 }
 SECTIONS
 {
+    .tlb_refill 0x80000000 : { KEEP(*(.tlb_refill)) } :vec
     .exc_vector 0x80000180 : { KEEP(*(.exc_vector)) } :vec
     .text 0x80100000 : { KEEP(*(.text.start)) *(.text*) } :text
     .rodata : { *(.rodata*) } :text

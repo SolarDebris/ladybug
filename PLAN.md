@@ -59,8 +59,8 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13, MIPS (MIPS-1 and MIPS-2 done: the ISA, CP0 and
-exceptions; MIPS-3, the TLB, next) and RISC-V. Open on ARM: half-precision
+**Next** (§4): M13, MIPS (MIPS-1 to MIPS-3 done: the ISA, CP0 and
+exceptions, the TLB; MIPS-4, the Malta board, next) and RISC-V. Open on ARM: half-precision
 arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
 at about a third of A32's per instruction.
 
@@ -2092,6 +2092,26 @@ as the oracle has it).
   refill vector, ASIDs; KUSEG/KSEG2 mapped. Blocks are already
   physically keyed and remap per half (M12.P); MIPS supplies its epochs.
   Acceptance: a t_tlb matching QEMU.
+  **Done (2026-11-15).** src/arch/mips/tlb.zig: 16 entries as QEMU's
+  r4k TLB keeps them (VPN2 not reduced by PageMask; G as G0 & G1), its
+  Random LCG exactly (t_tlb reads the sequence), TLBR/TLBWI/TLBWR/TLBP
+  (a miss sets P, keeping the index). The CPU maps by privilege --
+  kernel, supervisor (KUSEG and SSEG), user (KUSEG) -- with KUSEG
+  unmapped while ERL is set; a miss is a refill (offset 0 while EXL is
+  clear), V clear invalid, a store to a clean page TLB Modified, a
+  segment the mode may not use an address error, each leaving BadVAddr,
+  Context and EntryHi as QEMU does (a misaligned access sets only
+  BadVAddr). Translation changes flush the fast path and remap the
+  halves they touch (KUSEG below 0x80000000, the rest above; an ASID
+  change remaps the upper half only once a non-global entry maps it);
+  the block key gains user mode and "CP0 unusable", which the lifter
+  turns into Coprocessor Unusable for CP0 instructions and CACHE. RDHWR
+  follows HWREna (no UserLocal: Config3.ULRI is clear on this core).
+  New t_tlb (CP0's TLB registers and writable bits, Random, the TLB
+  instructions, ASIDs and global entries, 4K and 16K pages, KSEG2,
+  refill, invalid and modified, ERL, user mode, and a user page remapped
+  to other code) matches QEMU's UART and full trace in both byte orders;
+  the suites are 10/10.
 - **MIPS-4. Malta.** The board the kernel expects: the GT-64120 system
   controller with PCI config space enough for the kernel to find the
   PIIX4, the PIIX4's i8259 pair (to IP2) and 16550 UART, its MC146818

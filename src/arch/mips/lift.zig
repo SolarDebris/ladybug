@@ -56,7 +56,8 @@ pub const HelperId = enum(u32) {
     /// (): a block boundary a superblock trace swallowed. Touches no guest
     /// state.
     clock_sync,
-    /// (pc, word): RDHWR. Returns the hardware register's value.
+    /// (pc, word, bd): RDHWR. Returns the hardware register's value, or
+    /// raises Reserved Instruction.
     rdhwr,
 };
 
@@ -85,11 +86,18 @@ pub const Layout = struct {
 /// bits above (privilege, byte order).
 pub const MODE_DS: u64 = 1;
 
+/// The block runs in supervisor or user mode.
+pub const MODE_USER: u64 = 2;
+/// ... with Status.CU0 clear: CP0 instructions are Coprocessor Unusable.
+pub const MODE_NO_CP0: u64 = 4;
+
 /// An `insn_start` extra: this instruction is in a delay slot.
 pub const EXTRA_DELAY_SLOT: u32 = 1;
 
 pub const Options = struct {
     endian: std.builtin.Endian,
+    /// CP0 instructions raise Coprocessor Unusable (MODE_NO_CP0).
+    no_cp0: bool = false,
 };
 
 const G = struct {
@@ -169,8 +177,10 @@ const Flow = union(enum) {
 };
 
 /// Lift a block of MIPS32 instructions starting at `start`.
-pub fn translate(space: *AddressSpace, layout: Layout, opts: Options, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
+pub fn translate(space: *AddressSpace, layout: Layout, opts_in: Options, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     const g = try globals(b, layout);
+    var opts = opts_in;
+    opts.no_cp0 = mode & MODE_NO_CP0 != 0;
     var pc: u32 = @truncate(start);
     var n: u32 = 0;
     // A jump to a misaligned address faults on the fetch (AdEL, with the
@@ -446,7 +456,8 @@ const L = struct {
             28 => self.special2(),
             31 => self.special3(),
             32...38, 40...43, 46 => self.loadStore(),
-            47 => .next, // CACHE: caches are not modelled
+            // CACHE: caches are not modelled, but it is privileged.
+            47 => if (self.opts.no_cp0) self.exception(Exc.cpu) else .next,
             48 => self.ll(),
             51 => .next, // PREF
             56 => self.sc(),
@@ -775,7 +786,7 @@ const L = struct {
                 if (self.rs() != 0 or lsb != 0) return self.reserved();
                 const d = try self.tmp();
                 try self.b.movi(.i32, self.g.pc, self.pc);
-                try self.call(.rdhwr, d, &.{ try self.k(self.pc), try self.k(self.w) });
+                try self.call(.rdhwr, d, &.{ try self.k(self.pc), try self.k(self.w), try self.k(@intFromBool(self.slot)) });
                 try self.setReg(self.rt(), d);
             },
             else => return self.reserved(),
@@ -787,6 +798,7 @@ const L = struct {
 
     fn cop0(self: *L) !Flow {
         const x = self.w;
+        if (self.opts.no_cp0) return self.exception(Exc.cpu);
         const sel = (self.rd() << 3) | (x & 7);
         switch (self.rs()) {
             0 => {

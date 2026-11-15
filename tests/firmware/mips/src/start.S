@@ -26,6 +26,18 @@ _start:
 3:  b       3b
     nop
 
+/* TLB refill vector (EXL clear, BEV clear): count it, then the general
+ * handler, which sees the same Cause. */
+    .section .tlb_refill, "ax"
+    .globl tlb_refill
+tlb_refill:
+    lui     $k0, %hi(refill_count)
+    lw      $k1, %lo(refill_count)($k0)
+    addiu   $k1, $k1, 1
+    sw      $k1, %lo(refill_count)($k0)
+    j       exc_vector
+    nop
+
 /* General exception vector: save state and call the C handler, which
  * returns the new EPC. */
     .section .exc_vector, "ax"

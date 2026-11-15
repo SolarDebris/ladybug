@@ -2,9 +2,10 @@
 //! engine interface, coprocessor 0 and -- as the steps land -- exceptions,
 //! the TLB and interrupts.
 //!
-//! The user ISA (MIPS-1) and, from MIPS-2, kernel mode with the unmapped
-//! segments -- KSEG0 and KSEG1 reach physical memory directly; KUSEG,
-//! KSEG2 and KSEG3 wait for the TLB (MIPS-3) -- and the exception model:
+//! The user ISA (MIPS-1); kernel, supervisor and user mode over the
+//! segments -- KSEG0 and KSEG1 reach physical memory directly, KUSEG
+//! (unmapped while ERL is set), KSEG2 and KSEG3 go through the 16-entry
+//! TLB (MIPS-3, tlb.zig) -- and the exception model (MIPS-2):
 //! the exceptions an instruction raises, address errors and bus errors,
 //! the six hardware interrupt lines and the two software ones, and the
 //! CP0 timer (Count/Compare on IP7). The CP0 registers read and write as
@@ -25,6 +26,7 @@ const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
+const tlb_mod = @import("tlb.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -144,17 +146,28 @@ pub const CA = struct {
 /// Cause.ExcCode values the CPU raises itself.
 pub const Exc = struct {
     pub const int: u32 = 0;
+    pub const mod: u32 = 1;
+    pub const tlbl: u32 = 2;
+    pub const tlbs: u32 = 3;
     pub const adel: u32 = 4;
     pub const ades: u32 = 5;
     pub const ibe: u32 = 6;
     pub const dbe: u32 = 7;
 };
 
+/// Why the last translation failed, for the exception it becomes.
+pub const MmuFault = enum(u8) { none, refill, invalid, modified, address };
+
 pub const Cpu = struct {
     state: State = .{},
     space: *AddressSpace,
     cfg: Config,
     cp0: Cp0 = .{},
+    tlb: tlb_mod.Tlb = .{},
+    mmu_fault: MmuFault = .none,
+    /// Halves of the address space whose translations may have changed
+    /// since the engine last asked (bit 0 KUSEG, bit 1 the rest).
+    remap: u2 = 0,
     clock_hook: ?emu.engine.ClockHook = null,
     stop: ?Stop = null,
     redirect: bool = false,
@@ -173,6 +186,7 @@ pub const Cpu = struct {
     pub const Core = struct {
         state: State,
         cp0: Cp0,
+        tlb: tlb_mod.Tlb,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u64,
         monitor: interp.Monitor,
@@ -184,6 +198,7 @@ pub const Cpu = struct {
         return .{
             .state = self.state,
             .cp0 = self.cp0,
+            .tlb = self.tlb,
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
             .monitor = self.monitor,
@@ -195,6 +210,8 @@ pub const Cpu = struct {
     pub fn restoreCore(self: *Cpu, c: Core) void {
         self.state = c.state;
         self.cp0 = c.cp0;
+        self.tlb = c.tlb;
+        self.remap = 3;
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
         self.monitor = c.monitor;
@@ -262,19 +279,95 @@ pub const Cpu = struct {
 
     // -- address translation ---------------------------------------------------
 
-    /// KSEG0 (0x80000000) and KSEG1 (0xa0000000) are the low 512 MiB of
-    /// physical memory; KUSEG, KSEG2 and KSEG3 go through the TLB (MIPS-3).
-    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
-        _ = ctx;
-        _ = kind;
-        _ = unpriv;
-        const a: u32 = @truncate(va);
-        if (a >= 0x8000_0000 and a < 0xc000_0000) return a & 0x1fff_ffff;
-        return error.Translation;
+    /// The privilege the segments are checked against: kernel while EXL
+    /// or ERL is set, else Status.KSU.
+    const Priv = enum { kernel, supervisor, user };
+
+    fn priv(self: *const Cpu) Priv {
+        const st = self.cp0.status;
+        if (st & (ST.exl | ST.erl) != 0) return .kernel;
+        return switch ((st >> 3) & 3) {
+            0 => .kernel,
+            1 => .supervisor,
+            else => .user,
+        };
     }
 
+    /// `va` to a physical address, or the fault: KSEG0 and KSEG1 are the
+    /// low 512 MiB of physical memory, KUSEG is unmapped while ERL is set,
+    /// the rest goes through the TLB; user mode reaches only KUSEG and
+    /// supervisor mode KUSEG and SSEG (KSEG2).
+    fn mapVa(self: *const Cpu, va: u32, store: bool) union(enum) { pa: u32, fault: MmuFault } {
+        const p = self.priv();
+        if (va >= 0x8000_0000) {
+            const allowed = p == .kernel or (p == .supervisor and va >= 0xc000_0000 and va < 0xe000_0000);
+            if (!allowed) return .{ .fault = .address };
+            if (va < 0xc000_0000) return .{ .pa = va & 0x1fff_ffff };
+        } else if (self.cp0.status & ST.erl != 0) return .{ .pa = va };
+        return switch (self.tlb.lookup(va, self.cp0.entryhi & 0xff, store)) {
+            .hit => |h| .{ .pa = h.pa },
+            .miss => |m| .{ .fault = switch (m) {
+                .refill => .refill,
+                .invalid => .invalid,
+                .modified => .modified,
+            } },
+        };
+    }
+
+    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        _ = unpriv;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        return switch (self.mapVa(@truncate(va), kind == .write)) {
+            .pa => |pa| pa,
+            .fault => |f| {
+                self.mmu_fault = f;
+                return error.Translation;
+            },
+        };
+    }
+
+    /// The fast path's question: the page's physical address if the whole
+    /// page maps the same way and allows `kind`. A TLB page is at least
+    /// 4K, so a 4K page is always one mapping.
     fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
-        return mmuTranslate(ctx, page, kind, false) catch null;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        return switch (self.mapVa(@truncate(page), kind == .write)) {
+            .pa => |pa| pa,
+            .fault => null,
+        };
+    }
+
+    /// What translation depends on changed (the TLB, the ASID, the
+    /// privilege, ERL): the fast path forgets, and blocks in `halves`
+    /// are checked again before they run.
+    fn mappingChanged(self: *Cpu, halves: u2) void {
+        self.space.tlb.flush();
+        self.remap |= halves;
+    }
+
+    /// Which halves an entry's pages are in.
+    fn entryHalves(en: tlb_mod.Entry) u2 {
+        const sp = en.span();
+        return (if (sp.lo < 0x8000_0000) @as(u2, 1) else 0) | (if (sp.hi >= 0x8000_0000) @as(u2, 2) else 0);
+    }
+
+    /// The halves an ASID change remaps: KUSEG, and the rest if a
+    /// non-global entry maps any of it.
+    fn asidHalves(self: *const Cpu) u2 {
+        for (self.tlb.e) |en| {
+            if (en.g == 0 and entryHalves(en) & 2 != 0) return 3;
+        }
+        return 1;
+    }
+
+    pub fn takeRemap(self: *Cpu) u2 {
+        defer self.remap = 0;
+        return self.remap;
+    }
+
+    /// KUSEG is the lower half, everything from 0x80000000 the upper.
+    pub fn codeHalf(va: u64) u1 {
+        return @truncate(va >> 31);
     }
 
     // -- engine interface ----------------------------------------------------
@@ -300,8 +393,15 @@ pub const Cpu = struct {
         self.state.ds = if (extra & lift.EXTRA_DELAY_SLOT != 0) 1 else 0;
     }
 
+    /// The block key's mode: a pending delay slot, not kernel mode, and
+    /// whether CP0 is unusable (not kernel mode and Status.CU0 clear).
     pub fn mode(self: *Cpu) u64 {
-        return self.state.ds & lift.MODE_DS;
+        var m: u64 = self.state.ds & lift.MODE_DS;
+        if (self.priv() != .kernel) {
+            m |= lift.MODE_USER;
+            if (self.cp0.status & (1 << 28) == 0) m |= lift.MODE_NO_CP0;
+        }
+        return m;
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
@@ -367,11 +467,30 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         const store = f.kind == .write;
-        const code: u32 = switch (f.err) {
-            error.Unaligned, error.Translation => if (store) Exc.ades else Exc.adel,
-            else => if (f.kind == .fetch) Exc.ibe else Exc.dbe,
+        const tlb_fault: MmuFault = if (f.err == error.Translation) self.mmu_fault else .none;
+        self.mmu_fault = .none;
+        const code: u32 = switch (tlb_fault) {
+            .refill, .invalid => if (store) Exc.tlbs else Exc.tlbl,
+            .modified => Exc.mod,
+            .address => if (store) Exc.ades else Exc.adel,
+            .none => switch (f.err) {
+                error.Unaligned, error.Translation => if (store) Exc.ades else Exc.adel,
+                else => if (f.kind == .fetch) Exc.ibe else Exc.dbe,
+            },
         };
         const bad: ?u32 = if (code == Exc.ibe or code == Exc.dbe) null else @truncate(f.va);
+        if (tlb_fault != .none) {
+            // What the MMU refuses -- the TLB exceptions, and an address
+            // error for a segment the mode may not use -- also leaves the
+            // page in Context and EntryHi (a misaligned access does not).
+            const va: u32 = @truncate(f.va);
+            const c = &self.cp0;
+            c.context = (c.context & 0xff80_0000) | ((va >> 9) & 0x007f_fff0);
+            c.entryhi = (c.entryhi & 0xff) | (va & 0xffff_e000);
+            self.logFault("tlb", f.pc, 0);
+            self.takeExceptionAt(code, @truncate(f.pc), self.state.ds != 0, bad, tlb_fault == .refill);
+            return null;
+        }
         self.logFault(switch (code) {
             Exc.adel => "address error (load or fetch)",
             Exc.ades => "address error (store)",
@@ -477,7 +596,15 @@ pub const Cpu = struct {
     /// and on to the vector -- 0x180 from EBase, or from 0xbfc00200 while
     /// BEV is set; an interrupt with Cause.IV at 0x200.
     fn takeException(self: *Cpu, code: u32, at: u32, bd: bool, badvaddr: ?u32) void {
+        self.takeExceptionAt(code, at, bd, badvaddr, false);
+    }
+
+    /// As `takeException`; `refill`: a TLB refill, at offset 0 while EXL is
+    /// clear.
+    fn takeExceptionAt(self: *Cpu, code: u32, at: u32, bd: bool, badvaddr: ?u32, refill: bool) void {
         const c = &self.cp0;
+        const was_exl = c.status & ST.exl != 0;
+        const was_kernel = self.priv() == .kernel;
         if (c.status & ST.exl == 0) {
             c.epc = if (bd) at -% 4 else at;
             if (bd) c.cause |= CA.bd else c.cause &= ~CA.bd;
@@ -486,7 +613,8 @@ pub const Cpu = struct {
         if (badvaddr) |v| c.badvaddr = v;
         c.status |= ST.exl;
         const base: u32 = if (c.status & ST.bev != 0) 0xbfc0_0200 else c.ebase & 0xffff_f000;
-        const offset: u32 = if (code == Exc.int and c.cause & CA.iv != 0) 0x200 else 0x180;
+        const offset: u32 = if (refill and !was_exl) 0 else if (code == Exc.int and c.cause & CA.iv != 0) 0x200 else 0x180;
+        if (!was_kernel) self.mappingChanged(0);
         self.state.pc = base +% offset;
         self.state.ds = 0;
         self.sleeping = .awake;
@@ -523,7 +651,7 @@ pub const Cpu = struct {
         const c = &self.cp0;
         return switch (sel) {
             0 << 3 => c.index,
-            1 << 3 => c.random,
+            1 << 3 => self.tlb.random(c.wired),
             2 << 3 => c.entrylo0,
             3 << 3 => c.entrylo1,
             4 << 3 => c.context,
@@ -556,27 +684,40 @@ pub const Cpu = struct {
     fn cp0Write(self: *Cpu, sel: u32, v: u32) void {
         const c = &self.cp0;
         switch (sel) {
-            0 << 3 => c.index = v,
-            2 << 3 => c.entrylo0 = v,
-            3 << 3 => c.entrylo1 = v,
-            4 << 3 => c.context = v,
+            // An index past the TLB is ignored; P is read-only.
+            0 << 3 => if (v & 0x7fff_ffff < tlb_mod.ENTRIES) {
+                c.index = (c.index & 0x8000_0000) | (v & 0x7fff_ffff);
+            },
+            2 << 3 => c.entrylo0 = v & tlb_mod.ENTRYLO_MASK,
+            3 << 3 => c.entrylo1 = v & tlb_mod.ENTRYLO_MASK,
+            // PTEBase; BadVPN2 is the hardware's.
+            4 << 3 => c.context = (c.context & 0x007f_ffff) | (v & 0xff80_0000),
             4 << 3 | 2 => c.userlocal = v,
-            5 << 3 => c.pagemask = v,
-            6 << 3 => c.wired = v,
+            5 << 3 => c.pagemask = v & tlb_mod.PAGEMASK_MASK,
+            6 << 3 => c.wired = v % tlb_mod.ENTRIES,
             7 << 3 => c.hwrena = v,
             9 << 3 => {
                 c.count = v;
                 c.count_clock = self.last_retired;
                 self.timerReschedule(self.last_retired);
             },
-            10 << 3 => c.entryhi = v,
+            10 << 3 => {
+                const old = c.entryhi;
+                c.entryhi = v & tlb_mod.ENTRYHI_MASK;
+                if ((old ^ c.entryhi) & 0xff != 0) self.mappingChanged(self.asidHalves());
+            },
             11 << 3 => {
                 // Writing Compare acknowledges the timer.
                 c.compare = v;
                 c.cause &= ~CA.ti;
                 self.timerReschedule(self.last_retired);
             },
-            12 << 3 => c.status = (c.status & ~ST.writable) | (v & ST.writable),
+            12 << 3 => {
+                const old_priv = self.priv();
+                const old_erl = c.status & ST.erl;
+                c.status = (c.status & ~ST.writable) | (v & ST.writable);
+                if (c.status & ST.erl != old_erl) self.mappingChanged(1) else if (self.priv() != old_priv) self.mappingChanged(0);
+            },
             // IntCtl.VS; vectored interrupts are not implemented (Config3).
             12 << 3 | 1 => c.intctl = (c.intctl & ~@as(u32, 0x3e0)) | (v & 0x3e0),
             13 << 3 => c.cause = (c.cause & ~CA.writable) | (v & CA.writable),
@@ -629,8 +770,19 @@ pub const Cpu = struct {
             return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
         }
         self.takeException(code, @truncate(at), bd, null);
-        // Coprocessor Unusable names the unit in Cause.CE.
-        if (code == lift.Exc.cpu) self.cp0.cause |= ((word >> 26) & 3) << 28;
+        // Coprocessor Unusable names the unit in Cause.CE: COPz and the
+        // LWCz/SWCz/LDCz/SDCz family by their low bits, COP1X as 1, CP0's
+        // instructions and CACHE as 0.
+        if (code == lift.Exc.cpu) {
+            const op = word >> 26;
+            const ce: u32 = switch (op) {
+                16, 17, 18 => op & 3,
+                19 => 1,
+                49, 50, 53, 54, 57, 58, 61, 62 => op & 3,
+                else => 0,
+            };
+            self.cp0.cause |= ce << 28;
+        }
         self.redirect = true;
         return interp.HelperError.Stop;
     }
@@ -653,15 +805,41 @@ pub const Cpu = struct {
         const at = args[1];
         const c = &self.cp0;
         switch (op) {
+            1 => {
+                // TLBR.
+                const r = self.tlb.read(c.index & 0xf);
+                if ((c.entryhi ^ r[0]) & 0xff != 0) self.mappingChanged(self.asidHalves());
+                c.entryhi = r[0];
+                c.entrylo0 = r[1];
+                c.entrylo1 = r[2];
+                c.pagemask = r[3];
+                return 0;
+            },
+            2, 6 => {
+                // TLBWI, TLBWR.
+                const i = if (op == 2) c.index & 0xf else self.tlb.random(c.wired);
+                const before = entryHalves(self.tlb.e[i]);
+                self.tlb.write(i, c.entryhi, c.entrylo0, c.entrylo1, c.pagemask);
+                self.mappingChanged(before | entryHalves(self.tlb.e[i]));
+                return 0;
+            },
+            8 => {
+                // TLBP: P set on a miss, the index kept.
+                if (self.tlb.probe(c.entryhi)) |i| c.index = i else c.index |= 0x8000_0000;
+                return 0;
+            },
             24 => {
                 // ERET: from ErrorEPC if ERL, else EPC; LLbit cleared.
+                const old_priv = self.priv();
                 if (c.status & ST.erl != 0) {
                     self.state.pc = c.errorepc;
                     c.status &= ~ST.erl;
+                    self.mappingChanged(1);
                 } else {
                     self.state.pc = c.epc;
                     c.status &= ~ST.exl;
                 }
+                if (self.priv() != old_priv) self.mappingChanged(0);
                 self.state.ds = 0;
                 self.monitor.clear();
                 return 0;
@@ -678,24 +856,34 @@ pub const Cpu = struct {
                 return old;
             },
             else => {
-                self.logFault("tlb instruction", at, op);
+                self.logFault("cop0 operation", at, op);
                 return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = op } });
             },
         }
     }
 
     /// RDHWR: CPUNum (0), SYNCI_Step (1), CC (2), CCRes (3), and
-    /// UserLocal (29). Kernel mode reads them whatever HWREna says.
+    /// UserLocal (29) -- this core has no UserLocal (Config3.ULRI), so a
+    /// Linux kernel emulates it. Kernel mode reads what exists whatever
+    /// HWREna says; anything else is a Reserved Instruction.
     fn hRdhwr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        const at: u32 = @truncate(args[0]);
         const word: u32 = @truncate(args[1]);
-        return switch ((word >> 11) & 0x1f) {
+        const reg = (word >> 11) & 0x1f;
+        const exists = reg <= 3;
+        const allowed = self.priv() == .kernel or self.cp0.hwrena & (@as(u32, 1) << @intCast(reg)) != 0;
+        if (!exists or !allowed) {
+            if (self.cfg.stop_on_fault) return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
+            self.takeException(lift.Exc.ri, at, args[2] != 0, null);
+            self.redirect = true;
+            return interp.HelperError.Stop;
+        }
+        return switch (reg) {
             0 => 0,
             1 => 32,
-            2 => self.cp0.count,
-            3 => 2,
-            29 => self.cp0.userlocal,
-            else => self.stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = word } }),
+            2 => self.countAt(self.last_retired),
+            else => 2,
         };
     }
 

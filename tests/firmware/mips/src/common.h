@@ -20,6 +20,8 @@ void putc_(char c);
 void puts_(const char *s);
 void puthex(u32 v);
 extern u32 g_sum;
+/* TLB refills taken (the vector at 0x80000000 counts them). */
+extern volatile u32 refill_count;
 static inline void mix(u32 v) { g_sum = ((g_sum << 5) | (g_sum >> 27)) ^ v; g_sum += 0x9e3779b9u; }
 void report(const char *name, const char *label, u32 v);
 void finish(void) __attribute__((noreturn));
