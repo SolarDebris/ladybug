@@ -24,49 +24,44 @@ the fast path for x86 guests, which is what M1-M4 built and what still works.
 
 ## 1. Where things stand
 
-**M1 through M5 are done.** ladybug boots a guest, shows you what it touches,
-lets you stop it where you want, rewinds it, and now has an IR to lift it into.
+*Rewritten 2026-11-15; the milestone sections in §4 have the detail and
+the history.*
 
-| Module | State |
-|---|---|
-| `kvm/abi.zig` | KVM ABI, verified against `linux/kvm.h` |
-| `kvm/ioctl.zig` | errno mapped to a typed error set |
-| `kvm/system.zig`, `vm.zig`, `vcpu.zig` | the three file descriptors |
-| `mem.zig` | guest RAM, split around the MMIO hole |
-| `arch/x86_64.zig` | real/protected/long mode, GDT, identity map, DR7 |
-| `loader.zig` | flat images, ELF32/ELF64 at physical addresses |
-| `devices.zig` | port I/O and MMIO buses |
-| `devices/serial.zig` | 16550A at 0x3f8 |
-| `devices/debug.zig` | exit port, debug console, control port |
-| `machine.zig` | exit loop, breakpoints, watchpoints, stepping, tracing |
-| `snapshot.zig` | whole-machine save and restore |
-| `debugger.zig` | the interactive REPL |
-| `ir/op.zig` | the IR instruction set and its validator |
-| `ir/block.zig` | temporaries, labels, translation blocks, the builder |
-| `ir/print.zig` | TCG-shaped textual dumps |
-| `ir/interp.zig` | the IR interpreter |
-| `emu/space.zig` | the emulated address space: RAM, ROM, MMIO, aliases, one hook |
-| `emu/coverage.zig` | AFL-style edge coverage |
-| `emu/engine.zig` | block cache, run loop, the frontend interface |
-| `emu/plugin.zig` | the plugin C ABI mirror and its `dlopen` loader |
-| `emu/machine_file.zig` | JSON machine descriptions |
-| `emu/system.zig` | address space + plugins + peripherals from a machine file |
-| `include/ladybug_plugin.h` | the plugin ABI, version 1 |
-| `plugins/uart.c` | example PL011 UART plugin |
-| `machines/` | `cortex-m-generic.json`, `lm3s6965evb.json` |
-| `arch/arm/common/` | the T32 decoder, disassembler and lifter, shared by the ARM profiles |
-| `arch/arm/m/` | the M profile: CPU state, NVIC/SCB, exception model |
-| `examples/cortex-m/` | `hello`, built with clang and ld.lld |
-| `cli.zig`, `main.zig` | `run`, `info`, `snapshot` |
-| `examples/` | three freestanding guests |
+**M1-M12 are done but for what §4 marks deferred**, and the emulator is
+past the target the M6 re-plan set: `ladybug emu` runs firmware from
+JSON machine files with C and Lua peripheral plugins, on its own IR, for
+every ARM profile.
 
-`zig build test` runs 238 tests, and all of them pass -- including the 36 in
-`tests/guest.zig` that boot a real guest. The KVM half was first exercised on a
-KVM host after M5; that run found two genuine failures, both now fixed (see §7
-and the lessons in §5).
+- **ARM, all of it**: ARMv6-M, v7-M, v7E-M (DSP, FPv4/FPv5), v8-M
+  Baseline/Mainline with TrustZone, v8.1-M (Cortex-M55, no MVE); A32 and
+  T32 from v4T to ARMv7-A (VFP, NEON, the MMU short and LPAE formats,
+  GICv2, the generic timer, BE8); AArch64 at EL0/EL1 (VMSAv8-64,
+  FP/AdvSIMD, the Cryptographic Extension and CRC32, GICv2 and GICv3,
+  PSCI). Each is checked against QEMU instruction by instruction and
+  differentially fuzzed against unicorn.
+- **Linux**: OpenWrt's armsr armv7 and armv8 kernels boot to a root shell
+  (19 and 18 of 18-19 milestones; armv8 on a GICv2 or a GICv3), in about
+  80 s and 48 s.
+- **The engine**: IR 3 with an optimiser (constant folding, cross-block
+  deferred writes, superblock traces), a compact threaded form and an
+  x86-64 JIT with direct chaining; physically keyed blocks that survive
+  translation changes; a soft TLB fast path (tests/firmware/bench.py has
+  the numbers, against QEMU too).
+- **For reverse engineering**: instruction traces (text and binary,
+  rendered and diffed), snapshots to file and a snapshot tree, reverse
+  execution, a debugger for `emu` (breakpoints, watchpoints, last writer),
+  instrumentation hooks from Lua and C, coverage (drcov), taint, MMIO
+  model inference, fuzzing with Fuzzware-style models, a C API and Python
+  bindings; disassemblers for T32, A32 and A64 (the last held to
+  capstone's output by the gate).
+- **The KVM half** (M1-M4) still boots x86 guests as before.
 
-Nothing is lifted into the IR yet. The next stages (M6 onward, §4) turn it into
-an interpreter-driven emulator for embedded firmware.
+`zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
+the gate every commit passes on a Debug build.
+
+**Next** (§4): M13, MIPS and RISC-V. Open on ARM: half-precision
+arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
+at about a third of A32's per instruction.
 
 ## 2. Why Zig, concretely
 
@@ -2134,11 +2129,11 @@ against capstone, the same pattern `abi_verify.zig` uses against the kernel
 headers. Vendoring capstone as a Zig package was the original preference and is
 not viable here: the egress policy blocks the tarball.
 
-**How far the IR goes.** The interpreter is the only backend planned, and since
-the M6 re-plan it is the primary engine rather than a study tool. A host
-code generator would make ladybug faster at emulation and no better at
-reverse engineering, and it is a large, ongoing commitment. Revisit only if
-emulation speed becomes the thing standing in the way.
+**How far the IR goes — settled by M12.P.** The interpreter was to be the
+only backend; Linux boots made emulation speed the thing standing in the
+way, and M12.P S4 added an x86-64 JIT under the compact form. The exact
+interpreter stays authoritative: everything that needs every instruction
+boundary (tracing, taint, breakpoints, hooks) still runs there.
 
 **Where KVM and the IR meet.** Assumed: a snapshot. Run under KVM to reach an
 interesting state, snapshot, then lift and interpret from there. That keeps the
