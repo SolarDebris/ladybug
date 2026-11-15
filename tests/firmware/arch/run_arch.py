@@ -63,7 +63,9 @@ ARCHES = {
         lmachine="../../../machines/virt-a53.json",
         # Tests of the GICv2 run on virt's default GIC (oracle_a64.py's
         # board too); the rest keep gic-version=3 for t_gicv3.
-        boards={"t_gic2": "virt", "t_timer": "virt"}),
+        boards={"t_gic2": "virt", "t_timer": "virt"},
+        # ... and ladybug runs t_gicv3 on a GICv3 machine of its own.
+        lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json"}),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.
@@ -91,6 +93,12 @@ ARCHES = {
         oracle="oracle_qemu.py", omachine="mps3-an547", unicorn=False,
         lmachine="../machines/mps3-an547.json"),
 }
+
+
+def ladybug_machine(a, t):
+    """The machine file ladybug runs test `t` of arch `a` on."""
+    m = a.get("lmachines", {}).get(t) or a.get("lmachine")
+    return m and os.path.join(HERE, m)
 
 
 def run_qemu(a, elf, timeout=25):
@@ -279,7 +287,7 @@ def main(argv=None):
             # diff below stops at --max-insns, and a timer-driven test has
             # none, so without this a test can pass with ladybug never
             # printing its result.
-            lm = args.machine or (a.get("lmachine") and os.path.join(HERE, a["lmachine"]))
+            lm = args.machine or ladybug_machine(a, t)
             if args.ladybug and lm:
                 lgot, lstop = ladybug_uart(args.ladybug, lm, elf)
                 lok = (lgot.strip() == want.strip()) if os.path.exists(exp) else ("DONE " in lgot)
@@ -292,7 +300,7 @@ def main(argv=None):
             elif args.trace and a.get("oracle"):
                 with tempfile.TemporaryDirectory() as d:
                     ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
-                    lm = args.machine or (a.get("lmachine") and os.path.join(HERE, a["lmachine"]))
+                    lm = args.machine or ladybug_machine(a, t)
                     if args.ladybug and lm:
                         other, who = ladybug_trace(args.ladybug, lm, elf, len(ref),
                                                    os.path.join(d, "l"),

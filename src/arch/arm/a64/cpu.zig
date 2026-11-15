@@ -116,7 +116,10 @@ pub const Config = struct {
     psci: bool = false,
     /// A GICv2 in the core (distributor and CPU interface), which the
     /// generic timer's PPIs and every peripheral's line go to.
-    gic: ?struct { dist: u32, cpu: u32 } = null,
+    /// The GIC: a GICv2's distributor and CPU interface, or with `v3` a
+    /// GICv3's distributor and this core's redistributor (`cpu`), whose
+    /// CPU interface is the ICC_* system registers.
+    gic: ?struct { v3: bool = false, dist: u32, cpu: u32 } = null,
     /// Text traces carry the SIMD&FP registers, FPCR and FPSR too (the
     /// machine file names an "fpu").
     trace_fp: bool = false,
@@ -299,7 +302,11 @@ pub const Cpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
         if (cfg.gic) |g| {
-            self.gic = try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = gicNotify });
+            const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify };
+            self.gic = if (g.v3)
+                try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n)
+            else
+                try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, n);
         }
         return self;
     }
@@ -1039,7 +1046,58 @@ pub const Cpu = struct {
 
     /// MRS: the value, or null when the register does not exist here or
     /// this EL may not read it.
+    /// A GICv3's CPU interface: the ICC_*_EL1 registers (op0 3, op1 0, CRn
+    /// 4 or 12), EL1 only. ICC_SRE_EL1 reads SRE, DFB and DIB as one: there
+    /// is no memory-mapped interface to fall back on.
+    fn iccRead(self: *Cpu, enc: u32) ?u64 {
+        const g = self.gic orelse return null;
+        if (g.version != .v3 or self.state.el == 0) return null;
+        return switch (enc) {
+            sysreg(3, 0, 4, 6, 0) => g.iccPmr(),
+            sysreg(3, 0, 12, 8, 0) => g.iccAck(false),
+            sysreg(3, 0, 12, 8, 2) => g.iccHppir(false),
+            sysreg(3, 0, 12, 8, 3) => g.iccBpr(false),
+            sysreg(3, 0, 12, 8, 4) => g.iccApr(false),
+            sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => 0,
+            sysreg(3, 0, 12, 9, 0) => g.iccApr(true),
+            sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => 0,
+            sysreg(3, 0, 12, 11, 3) => g.iccRpr(),
+            sysreg(3, 0, 12, 12, 0) => g.iccAck(true),
+            sysreg(3, 0, 12, 12, 2) => g.iccHppir(true),
+            sysreg(3, 0, 12, 12, 3) => g.iccBpr(true),
+            sysreg(3, 0, 12, 12, 4) => g.iccCtlr(),
+            sysreg(3, 0, 12, 12, 5) => 7,
+            sysreg(3, 0, 12, 12, 6) => g.iccIgrpen(false),
+            sysreg(3, 0, 12, 12, 7) => g.iccIgrpen(true),
+            else => null,
+        };
+    }
+
+    fn iccWrite(self: *Cpu, enc: u32, v: u64) bool {
+        const g = self.gic orelse return false;
+        if (g.version != .v3 or self.state.el == 0) return false;
+        switch (enc) {
+            sysreg(3, 0, 4, 6, 0) => g.iccSetPmr(v),
+            sysreg(3, 0, 12, 8, 1), sysreg(3, 0, 12, 12, 1) => g.iccEoi(v),
+            sysreg(3, 0, 12, 8, 3) => g.iccSetBpr(false, v),
+            sysreg(3, 0, 12, 12, 3) => g.iccSetBpr(true, v),
+            // The active priorities: Linux clears them at start; there is
+            // nothing to clear that an EOI would not.
+            sysreg(3, 0, 12, 8, 4), sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
+            sysreg(3, 0, 12, 9, 0), sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
+            sysreg(3, 0, 12, 11, 1) => g.iccDir(v),
+            sysreg(3, 0, 12, 11, 5), sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => g.iccSgi(v),
+            sysreg(3, 0, 12, 12, 4) => g.iccSetCtlr(v),
+            sysreg(3, 0, 12, 12, 5) => {}, // SRE: RAO/WI
+            sysreg(3, 0, 12, 12, 6) => g.iccSetIgrpen(false, v),
+            sysreg(3, 0, 12, 12, 7) => g.iccSetIgrpen(true, v),
+            else => return false,
+        }
+        return true;
+    }
+
     fn readSys(self: *Cpu, enc: u32) ?u64 {
+        if (self.iccRead(enc)) |v| return v;
         const el0 = self.state.el == 0;
         const r = &self.sys;
         const m = &self.cfg.model;
@@ -1135,6 +1193,7 @@ pub const Cpu = struct {
     /// MSR: false when the register does not exist here or this EL may not
     /// write it.
     fn writeSys(self: *Cpu, enc: u32, v: u64) bool {
+        if (self.iccWrite(enc, v)) return true;
         const el0 = self.state.el == 0;
         const r = &self.sys;
         switch (enc) {

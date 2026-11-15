@@ -1020,6 +1020,30 @@ generalises per architecture and is documented as it does.
      plain `virt`). GICv3 (the redistributor, the ICC_* system-register
      CPU interface) waits until after the Linux boot, which QEMU's `virt`
      does with a GICv2.
+     *GICv3 done (after A64-6).* The GIC model takes a version: a GICv3
+     (`Gic.createV3`) as QEMU's `virt,gic-version=3` has it for one core
+     without EL3 -- one Security state (DS reads as one; group 0 is
+     signalled as FIQ, group 1 as IRQ), affinity routing always on (ARE
+     reads as one, as QEMU has no legacy mode), no LPIs, five priority
+     bits in the CPU interface (the A53/A57's; PMR reads back masked, BPR
+     minimums 2 and 3). The distributor keeps the SPIs, with IROUTER kept
+     but not acted on; the redistributor's RD frame has CTLR, IIDR, TYPER
+     (the last one) and WAKER, its SGI frame the SGIs' and PPIs' groups,
+     enables, pending, active, priorities and configuration; the CPU
+     interface is the ICC_*_EL1 system registers (PMR, IAR/EOIR/HPPIR/BPR
+     0 and 1, AP0R/AP1R, DIR, RPR, SGI0R/SGI1R/ASGI1R, CTLR, SRE reading 7,
+     IGRPEN0/1). Machine files: `"kind": "gicv3"` with `"redist_base"`
+     (AArch64 only), machines/virt-a53-gicv3.json, and
+     machines/virt-a57-gicv3-linux.json with QEMU's gic-version=3 device
+     tree (seeds fixed; linux/expected/armsr-armv8-virt-gicv3.dts).
+     Checked: t_gicv3 matches QEMU (run_arch.py now picks a machine per
+     test), so the a64 suite is 11 of 11; new unit tests of the
+     redistributor, the ICC interface by group, SGIs, IROUTER and the
+     IDs; and **OpenWrt armsr armv8 boots to a shell on the GICv3, 18 of
+     18 milestones** (`armsr_armv8.py --machine
+     machines/virt-a57-gicv3-linux.json`; the ITS QEMU's tree lists goes
+     unused, as no LPIs are advertised). v7a's 18 and both GICv2 Linux
+     boots unchanged.
    - **A64-5. FP and AdvSIMD.** Scalar FP on the FP ops, AdvSIMD on the
      v128 lane ops (rare ones as helpers, the line documented as NEON's),
      FPCR/FPSR. Acceptance: new t_fp/t_simd as t_vfp/t_neon, matching QEMU.

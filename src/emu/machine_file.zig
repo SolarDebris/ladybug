@@ -119,7 +119,10 @@ pub const Machine = struct {
     /// A profile: the interrupt controller in the core (`{ "kind": "pl190",
     /// "base": ... }`, or `{ "kind": "gicv2", "base": <distributor>,
     /// "cpu_base": <CPU interface> }`, the CPU interface defaulting to
-    /// base + 0x10000 as on QEMU's virt board), the boot convention ("bare"
+    /// base + 0x10000 as on QEMU's virt board, or `{ "kind": "gicv3",
+    /// "base": <distributor>, "redist_base": <redistributor> }` (AArch64
+    /// only; the redistributor defaulting to base + 0xa0000, QEMU's virt
+    /// layout)), the boot convention ("bare"
     /// or "linux"), and whether the vectors start high (SCTLR.V at reset).
     /// With a GIC, a peripheral's `"irq": n` is SPI n (INTID 32 + n), as a
     /// device tree's `<0 n flags>` names it.
@@ -135,8 +138,8 @@ pub const Machine = struct {
     /// "hvc"` in its device tree).
     psci: bool = false,
 
-    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null };
-    pub const IcKind = enum { pl190, gicv2 };
+    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null };
+    pub const IcKind = enum { pl190, gicv2, gicv3 };
     pub const Boot = enum { bare, linux };
 
     pub const Idau = enum { none, armsse };
@@ -421,6 +424,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
                 return Error.BadValue;
             },
             .cpu_base = try optNumber(o, "cpu_base", diag),
+            .redist_base = try optNumber(o, "redist_base", diag),
         };
     }
     if (try optString(obj, "boot", diag)) |v| m.boot = std.meta.stringToEnum(Machine.Boot, v) orelse {

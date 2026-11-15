@@ -396,6 +396,10 @@ pub const Session = struct {
             load_at = ram.base + 0x10000;
             dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
         }
+        if (self.desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
+            diag.set("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
+            return Error.SetupFailed;
+        };
         const acpu = arm_a.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .high_vectors = self.desc.high_vectors,
@@ -454,10 +458,11 @@ pub const Session = struct {
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,
             .psci = self.desc.psci,
-            .gic = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .gicv2) .{
-                .dist = @truncate(ic.base),
-                .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
-            } else null) else null,
+            .gic = if (self.desc.interrupt_controller) |ic| switch (ic.kind) {
+                .gicv2 => .{ .dist = @truncate(ic.base), .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000) },
+                .gicv3 => .{ .v3 = true, .dist = @truncate(ic.base), .cpu = @truncate(ic.redist_base orelse ic.base + 0xa0000) },
+                .pl190 => null,
+            } else null,
             .trace_fp = self.desc.fpu != null,
             .linux_dtb = dtb_at,
         }) catch |e| {
