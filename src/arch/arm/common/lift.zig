@@ -216,6 +216,15 @@ pub const HelperId = enum(u32) {
     neon,
     /// (e): SETEND, CPSR.E = e. The block ends after it (E is in the key).
     setend,
+    /// (mode, pc, next) -> value: SRS's base, the SP of `mode`; UNDEFINED
+    /// (at `pc`, returning to `next`) in User or System mode, or for a
+    /// mode that does not exist.
+    banked_sp,
+    /// (mode, value): SRS's writeback to the SP of `mode`.
+    banked_sp_set,
+    /// (cpsr, target): RFE -- CPSR = `cpsr` (the instruction set too),
+    /// then branch to `target`.
+    rfe,
 };
 
 const G = struct {
@@ -563,6 +572,51 @@ const L = struct {
     fn loadPc(self: *L, v: TempRef) !Flow {
         if (self.loadInterworks()) return self.bxTo(v);
         return self.branchTo(v);
+    }
+
+    /// SRS: LR and SPSR to the stack of mode `imm`, two words from the
+    /// address P and U pick as LDM's would (DDI 0406C B9.3.16).
+    fn srs(self: *L) !Flow {
+        const i = self.i;
+        const mode = try self.c(i.imm);
+        const base = try self.tmp();
+        try self.call(.banked_sp, base, &.{ mode, try self.c(self.pc), try self.c(self.next) }, .{ .writes_globals = false });
+        const inc = i.imm2 & 2 != 0;
+        const higher = (i.imm2 >> 2) & 1 == (i.imm2 >> 1) & 1;
+        var off: u32 = if (inc) 0 else @bitCast(@as(i32, -8));
+        if (higher) off +%= 4;
+        const addr = try self.bin(.add, base, try self.c(off));
+        const mo = ir.MemOp{ .size = .l, .align_required = true };
+        try self.b.guestStore(.i32, addr, try self.reg(14), mo);
+        const spsr = try self.tmp();
+        try self.call(.psr_read, spsr, &.{try self.c(1)}, .{ .writes_globals = false });
+        try self.b.guestStore(.i32, try self.bin(.add, addr, try self.c(4)), spsr, mo);
+        if (i.imm2 & 1 != 0) {
+            const nb = try self.bin(.add, base, try self.c(if (inc) 8 else @as(u32, @bitCast(@as(i32, -8)))));
+            try self.call(.banked_sp_set, null, &.{ mode, nb }, .{});
+        }
+        return .next;
+    }
+
+    /// RFE: PC and CPSR from [Rn], two words addressed as SRS's are; both
+    /// loads before anything is written, so an abort changes nothing.
+    fn rfe(self: *L) !Flow {
+        const i = self.i;
+        const base = try self.reg(i.rn);
+        const inc = i.imm2 & 2 != 0;
+        const higher = (i.imm2 >> 2) & 1 == (i.imm2 >> 1) & 1;
+        var off: u32 = if (inc) 0 else @bitCast(@as(i32, -8));
+        if (higher) off +%= 4;
+        const addr = try self.bin(.add, base, try self.c(off));
+        const mo = ir.MemOp{ .size = .l, .align_required = true };
+        const target = try self.tmp();
+        try self.b.guestLoad(.i32, target, addr, mo);
+        const psr = try self.tmp();
+        try self.b.guestLoad(.i32, psr, try self.bin(.add, addr, try self.c(4)), mo);
+        if (i.imm2 & 1 != 0) try self.setReg(i.rn, try self.bin(.add, base, try self.c(if (inc) 8 else @as(u32, @bitCast(@as(i32, -8))))));
+        try self.call(.rfe, null, &.{ psr, target }, .{});
+        try self.b.exitTb(0);
+        return .jumped;
     }
 
     /// An S-flagged write to PC in A32: the exception return.
@@ -1073,6 +1127,8 @@ const L = struct {
                 try self.b.emit(.{ .op = .excl_clear });
                 break :blk .next;
             },
+            .srs => self.srs(),
+            .rfe => self.rfe(),
             .setend => blk: {
                 // Nothing to do when E already has that value; otherwise
                 // the block ends, for E is in the key.

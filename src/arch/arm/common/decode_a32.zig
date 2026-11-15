@@ -152,6 +152,21 @@ fn unconditional(arch: Arch, x: u32) Insn {
         i.imm2 = if (m == 1) 0x100 | bits(x, 4, 0) else 0;
         return i;
     }
+    // SRS{DA,IA,DB,IB} SP{!}, #mode: 1111 100P U1W0 1101 0000 0101 000 mode.
+    if (x & 0xfe5f_ffe0 == 0xf84d_0500 and arch.atLeast(.v7a)) {
+        i.op = .srs;
+        i.imm = bits(x, 4, 0);
+        i.imm2 = (@as(u32, bit(x, 24)) << 2) | (@as(u32, bit(x, 23)) << 1) | bit(x, 21);
+        return i;
+    }
+    // RFE{DA,IA,DB,IB} Rn{!}: 1111 100P U0W1 Rn 0000 1010 0000 0000.
+    if (x & 0xfe50_ffff == 0xf810_0a00 and arch.atLeast(.v7a)) {
+        i.rn = reg(x, 16);
+        if (i.rn == PC) return i;
+        i.op = .rfe;
+        i.imm2 = (@as(u32, bit(x, 24)) << 2) | (@as(u32, bit(x, 23)) << 1) | bit(x, 21);
+        return i;
+    }
     // SETEND: 1111 0001 0000 0001 0000 00E0 0000 0000 (ARMv6 on).
     if (x & 0xffff_fdff == 0xf101_0000 and arch.atLeast(.v7a)) {
         i.op = .setend;
@@ -1095,5 +1110,26 @@ test "T32 LDREXD/STREXD on ARMv7-A decode as their A32 forms; not on the M profi
         try testing.expectEqual(a.mem.size, t.mem.size);
         if (a.op == .strexd) try testing.expectEqual(a.rd, t.rd);
         try testing.expectEqual(Op.undefined, decode.decodeWith(.v7em, null, @intCast(p[1]), @intCast(p[2]), false).op);
+    }
+}
+
+test "SRS and RFE: T32 forms decode as their A32 twins" {
+    const pairs = [_][3]u32{
+        .{ 0xf96d0512, 0xe82d, 0xc012 }, // srsdb sp!, #0x12
+        .{ 0xf8cd0517, 0xe98d, 0xc017 }, // srsia sp, #0x17
+        .{ 0xf8b30a00, 0xe9b3, 0xc000 }, // rfeia r3!
+        .{ 0xf9150a00, 0xe815, 0xc000 }, // rfedb r5
+    };
+    for (pairs) |p| {
+        const a = decodeA32(.v7a, p[0]);
+        const t = decode.decodeWith(.a_v7a, null, @intCast(p[1]), @intCast(p[2]), false);
+        try testing.expect(a.op == .srs or a.op == .rfe);
+        try testing.expectEqual(a.op, t.op);
+        try testing.expectEqual(a.imm, t.imm);
+        try testing.expectEqual(a.imm2, t.imm2);
+        if (a.op == .rfe) try testing.expectEqual(a.rn, t.rn);
+        // Not on the M profile, nor A32 before ARMv6.
+        try testing.expect(decode.decodeWith(.v7em, null, @intCast(p[1]), @intCast(p[2]), false).op != a.op);
+        try testing.expectEqual(Op.undefined, decodeA32(.v5te, p[0]).op);
     }
 }

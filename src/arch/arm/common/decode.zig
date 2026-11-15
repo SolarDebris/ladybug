@@ -221,6 +221,11 @@ pub const Op = enum {
     cpsid,
     /// SETEND (A profile, ARMv6 on): `imm` the new CPSR.E.
     setend,
+    /// SRS (A profile): LR and SPSR to the stack of mode `imm`. `imm2` is
+    /// P << 2 | U << 1 | W: before, increment, writeback, as for LDM.
+    srs,
+    /// RFE (A profile): PC and CPSR from [`rn`]; `imm2` as for SRS.
+    rfe,
     /// ARMv8-M Security Extension: Test Target (`imm` bit 0 T, bit 1 A:
     /// TT, TTT, TTA, TTAT), Secure Gateway, and the non-secure branches.
     tt,
@@ -542,11 +547,12 @@ fn systemCoprocessor(hw1: u16, hw2: u16) ?Insn {
 }
 
 /// The A profile's system instructions in T32 where the M profile has
-/// others in the same encodings, decoded as their A32 forms are so they
-/// share the lifting: MRS and MSR of CPSR/SPSR (the M profile's MRS/MSR
-/// name special registers there), and CPS with A and a mode (in the
-/// hints' space when imod or M is set). Null for anything else. Banked
-/// MRS/MSR (bit 5) are not decoded yet: undefined.
+/// others (or none) in the same encodings, decoded as their A32 forms are
+/// so they share the lifting: MRS and MSR of CPSR/SPSR (the M profile's
+/// MRS/MSR name special registers there), CPS with A and a mode (in the
+/// hints' space when imod or M is set), SRS and RFE. Null for anything
+/// else. Banked MRS/MSR (bit 5; the Virtualization Extensions) are not
+/// decoded: undefined.
 fn systemA(hw1: u16, hw2: u16) ?Insn {
     const raw = (@as(u32, hw1) << 16) | hw2;
     var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
@@ -568,6 +574,23 @@ fn systemA(hw1: u16, hw2: u16) ?Insn {
         i.imm2 = bit(hw1, 4);
         i.imm = bits(hw2, 11, 8);
         i.op2 = .{ .reg = .{ .rm = rn } };
+        return i;
+    }
+    // SRS{DB,IA} SP!, #mode: 1110 100x x0W0 1101 | 1100 0000 000 mode.
+    if ((hw1 & 0xffdf == 0xe80d or hw1 & 0xffdf == 0xe98d) and hw2 & 0xffe0 == 0xc000) {
+        i.op = .srs;
+        const ia: u32 = if (hw1 & 0x0100 != 0) 1 else 0;
+        i.imm = bits(hw2, 4, 0);
+        i.imm2 = ((ia ^ 1) << 2) | (ia << 1) | bit(hw1, 5);
+        return i;
+    }
+    // RFE{DB,IA} Rn{!}: 1110 100x x0W1 Rn | 1100 0000 0000 0000.
+    if ((hw1 & 0xffd0 == 0xe810 or hw1 & 0xffd0 == 0xe990) and hw2 == 0xc000) {
+        const ia: u32 = if (hw1 & 0x0100 != 0) 1 else 0;
+        i.rn = reg(hw1, 0);
+        if (i.rn == 15) return i;
+        i.op = .rfe;
+        i.imm2 = ((ia ^ 1) << 2) | (ia << 1) | bit(hw1, 5);
         return i;
     }
     // CPS: 1111 0011 1010 1111 | 1000 0 imod M A I F mode, with imod or M

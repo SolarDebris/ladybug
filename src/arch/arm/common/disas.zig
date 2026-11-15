@@ -23,6 +23,17 @@ pub fn regName(r: u4) []const u8 {
 
 /// The mnemonic, with its `s` suffix and branch condition, but no width
 /// qualifier.
+/// SRS/RFE's addressing mode from P << 2 | U << 1, written straight after
+/// the mnemonic: `srsdb`, `rfeia`.
+fn ldmSuffix(pu: u32) []const u8 {
+    return switch ((pu >> 1) & 3) {
+        0 => "da",
+        1 => "ia",
+        2 => "db",
+        else => "ib",
+    };
+}
+
 pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
     const base: []const u8 = switch (i.op) {
         .@"and" => "and",
@@ -272,6 +283,8 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .mrs => try w.print(" {s}, {s}", .{ reg_names[i.rd], sysmName(i.imm) }),
         .msr => try w.print(" {s}, {s}", .{ sysmName(i.imm), reg_names[i.rn] }),
         .setend => try w.writeAll(if (i.imm != 0) " be" else " le"),
+        .srs => try w.print("{s} sp{s}, #{d}", .{ ldmSuffix(i.imm2), if (i.imm2 & 1 != 0) "!" else "", i.imm }),
+        .rfe => try w.print("{s} {s}{s}", .{ ldmSuffix(i.imm2), reg_names[i.rn], if (i.imm2 & 1 != 0) "!" else "" }),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),
         .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
         .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex, .sg => {},

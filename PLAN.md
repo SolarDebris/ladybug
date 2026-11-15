@@ -902,9 +902,13 @@ generalises per architecture and is documented as it does.
      found: with the MMU off every access is Strongly-ordered, so an
      unaligned one faults whatever SCTLR.A says (as QEMU). In T32 on the A
      profile: MRS/MSR of CPSR/SPSR, CPS with A and a mode, LDREXD/STREXD.
-     Left of the Thumb system instructions: banked MRS/MSR, SRS, RFE, SMC;
-     and BE page-table walks (SCTLR.EE), which only a big-endian kernel
-     needs.
+     SRS and RFE in both instruction sets (every addressing mode each
+     has): SRS reads the other mode's SP through `banked_sp` and stores
+     with ordinary guest accesses; RFE loads both words before writing
+     anything, then `rfe` restores CPSR (T too). New t_srs/t_srs_t match
+     QEMU. SMC is UNDEFINED, as on QEMU's virt without EL3. Not done:
+     banked MRS/MSR (the Virtualization Extensions: Hyp code only), and
+     BE page-table walks (SCTLR.EE), which only a big-endian kernel needs.
      *The Linux acceptance needs a machine file before it needs more CPU*:
      the DTB at 0x48000000 with r0=0, r1=0xffffffff, r2=DTB and SVC entry at
      0x40010000 (CPSR 0x400001d3), GICv2, the generic timer, a PL031 RTC and

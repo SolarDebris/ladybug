@@ -840,6 +840,44 @@ pub const Cpu = struct {
     /// (target/arm/psci.c) -- one CPU, so CPU_ON finds it already on. A
     /// function ID that is not PSCI is UNDEFINED, as HVC is on a core
     /// with no Hyp mode. r15 already holds the next instruction.
+    /// Where mode `m`'s SP lives now: r13 if it is the current bank's,
+    /// else its bank slot.
+    fn bankedSp(self: *Cpu, m: u5) *u32 {
+        return if (bankOf(m) == bankOf(self.curMode())) &self.state.r[13] else &self.bank.sp[bankOf(m)];
+    }
+
+    fn hBankedSp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const m: u5 = @truncate(args[0]);
+        const at: u32 = @truncate(args[1]);
+        const next: u32 = @truncate(args[2]);
+        // SRS is UNDEFINED in User mode; in System mode, or to a mode that
+        // does not exist, UNPREDICTABLE -- undefined here too.
+        if (bankOf(self.curMode()) == 0 or !validMode(m) or m == MODE_USR or m == MODE_SYS) {
+            self.state.r[15] = at;
+            return self.raise(.undef, next, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        return self.bankedSp(m).*;
+    }
+
+    fn hBankedSpSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.bankedSp(@truncate(args[0])).* = @truncate(args[1]);
+        return 0;
+    }
+
+    /// RFE: as an exception return, with the CPSR from memory. In User
+    /// mode (UNPREDICTABLE) only the flags change, as MSR's would.
+    fn hRfe(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const target: u32 = @truncate(args[1]);
+        const old_mode = self.curMode();
+        self.writeCpsr(@truncate(args[0]), 0xf, true);
+        self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = old_mode, .from = target, .to = self.state.r[15] });
+        return 0;
+    }
+
     fn hSetend(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         self.state.ctl = (self.state.ctl & ~CTL_E) | (if (args[0] != 0) CTL_E else 0);
@@ -1603,6 +1641,9 @@ pub const Cpu = struct {
             .hvc = hHvc,
             .neon = hNeon,
             .setend = hSetend,
+            .banked_sp = hBankedSp,
+            .banked_sp_set = hBankedSpSet,
+            .rfe = hRfe,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

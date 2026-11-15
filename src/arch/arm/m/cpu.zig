@@ -855,6 +855,9 @@ pub const Cpu = struct {
             .hvc = hNotM,
             .neon = hNotM,
             .setend = hNotM,
+            .banked_sp = hNotM,
+            .banked_sp_set = hNotM,
+            .rfe = hNotM,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
