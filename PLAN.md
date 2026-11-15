@@ -893,7 +893,9 @@ generalises per architecture and is documented as it does.
      addresses, new in the debugger and scripts), real work at ladybug's
      speed. A PL031 (plugins/pl031.lua, QEMU's register for register,
      counting the machine clock from a machine-file epoch) is the last
-     milestone: 19 of 19 expected, to be confirmed by a full recording.
+     milestone. **M12.4's acceptance is met: 19 of 19 milestones**
+     (`armsr_armv7.py --record OUT --ladybug BIN`, about 6.5 min wall; the
+     transcript is linux/expected/armsr-armv7.ladybug.console).
      BE8: CPSR.E is MODE_BE in the block key, and under it every data
      access is big-endian (a pass after lifting); a VFP double's and
      LDREXD/STREXD's words swap; SETEND in A32 and T32 (a helper, ending
@@ -920,6 +922,66 @@ generalises per architecture and is documented as it does.
    EL0-EL3 with PSTATE/SPSR/ELR, VMSAv8-64 translation (4K/16K/64K granules),
    GICv3, generic timer, PSCI via HVC/SMC, AdvSIMD/FP. Acceptance: boot an
    AArch64 Linux on `virt` to a shell vs QEMU.
+
+   *Design (2026-11-15), for approval before any of it is built.*
+
+   The target is what the acceptance needs, then what QEMU's `virt` with a
+   Cortex-A53/A57 gives a guest by default: EL1 and EL0 only (no EL2/EL3,
+   as `-M virt` without `virtualization=on,secure=on`; HVC is PSCI, SMC
+   UNDEFINED), AArch64 at both (no AArch32 EL0 at first), GICv2 first
+   (QEMU's `virt` default, what the armsr armv8 kernel probes; GICv3 after),
+   the 4K granule first (Linux's default; 16K/64K after). What exists and
+   is reused: the engine and IR (64-bit addresses, v128 lanes, FP ops,
+   exclusives, the JIT for scalar ops), `gic.zig` and `timer.zig` (the
+   timer's registers become system registers), the PL011/PL031 plugins,
+   PSCI, softfloat, and the tester's `tests/firmware/arch/a64` suite with
+   `oracle_a64.py` (QEMU and unicorn) and its pinned trace format.
+
+   New: `src/arch/arm/a64/` -- `decode.zig` (A64 into an `Insn` of its
+   own: the encoding is regular enough that the decoder is tables of
+   classes, not the T32 shape), `lift.zig` (onto the IR, no helpers for
+   data processing, loads/stores or FP; helpers for system registers,
+   exceptions, ERET, WFI, DC/IC/TLBI, and AdvSIMD's rare ops as for NEON),
+   `cpu.zig` (state, exceptions, system registers), `mmu.zig` (VMSAv8-64:
+   TCR_EL1.T0SZ/T1SZ/TG0/TG1, 4-level walks, the access flag faulting
+   rather than hardware-updated, ASIDs from TTBRn_EL1, MAIR only for the
+   Device-vs-Normal alignment rule), `disas.zig`. Machine files say
+   `"arch": "armv8a"`, `"cpu": "cortex-a53" | "cortex-a57"`.
+
+   Steps, each committed and checked against QEMU before the next (the
+   a64 suite's UART, and `oracle_a64.py` traces where a test has them),
+   decoders differentially fuzzed against unicorn as Thumb's was:
+
+   - **A64-1. Skeleton and integer core.** State (X0-X30, SP_EL0/SP_EL1,
+     PC, NZCV, DAIF, CurrentEL, SPSel), bare boot at EL1, the whole
+     integer ISA: data processing (immediate, register, shifted/extended,
+     bitfield, conditional select/compare, multiply/divide, CLZ/REV/RBIT),
+     branches, loads/stores in every addressing mode (pairs, unscaled,
+     register offset, literal, acquire/release, exclusives). Acceptance:
+     t_hello, t_alu, t_ldst match QEMU; unicorn diff fuzz clean.
+   - **A64-2. Exceptions and system registers.** SVC/HVC, synchronous
+     aborts with ESR/FAR, IRQ/FIQ/SError routing by DAIF, VBAR_EL1 and the
+     four vector groups, ELR/SPSR, ERET, EL0, MRS/MSR of the EL1 system
+     registers QEMU's `virt` exposes (ID registers with QEMU's values),
+     WFI/WFE, PSCI over HVC. Acceptance: t_exc, t_sys match QEMU.
+   - **A64-3. MMU.** VMSAv8-64 with the 4K granule, TLBI, the fast memory
+     path's probe; then 16K/64K. Acceptance: a new t_mmu (two ASIDs, a
+     demand pager as t_dpage) matches QEMU.
+   - **A64-4. Timer and interrupt controller.** CNT* as system registers on
+     `timer.zig`, GICv2 as on v7-A; then GICv3 with its system-register CPU
+     interface. Acceptance: a t_gic2 port, then t_gicv3, match QEMU.
+   - **A64-5. FP and AdvSIMD.** Scalar FP on the FP ops, AdvSIMD on the
+     v128 lane ops (rare ones as helpers, the line documented as NEON's),
+     FPCR/FPSR. Acceptance: new t_fp/t_simd as t_vfp/t_neon, matching QEMU.
+   - **A64-6. Linux.** The arm64 `Image` loader (its header: text_offset,
+     image size; x0 = the DTB), `machines/virt-a57-linux.json`, and the
+     OpenWrt armsr armv8 image (already in firmware/images) through
+     `tests/firmware/linux/` like armv7's. Acceptance: boot to a shell,
+     every milestone QEMU's transcript has.
+
+   Not in scope until asked: EL2/EL3 and the Security/Virtualization
+   Extensions, AArch32 at EL0, SVE, pointer authentication, MTE (the
+   Cortex-A53/A57 have none of the last three).
 
 ### M12.IR — IR 2 (between M12.4 part 2 and the rest of M12.4)
 
