@@ -12,6 +12,7 @@
 //! inconsistent, out of range); it does not yet say which header or segment.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 const GuestMemory = @import("mem.zig").GuestMemory;
@@ -243,7 +244,7 @@ pub fn loadFile(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64) !I
 
 /// The architectures an ELF image may be for. The KVM half runs x86; the
 /// emulator starts with 32-bit ARM.
-pub const ElfArch = enum { x86, arm, aarch64 };
+pub const ElfArch = enum { x86, arm, aarch64, mips, mipsel };
 
 /// As `loadFile`, for an image of the given architecture.
 pub fn loadFileFor(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64, arch: ElfArch) !Image {
@@ -278,10 +279,17 @@ pub fn looksLikeElf(bytes: []const u8) bool {
 
 /// Read a `T` at `off`, or fail if the file is too short for it.
 fn readStruct(comptime T: type, bytes: []const u8, off: usize, what: []const u8) Error!T {
+    return readStructEndian(T, bytes, off, what, .little);
+}
+
+/// As `readStruct`, from an image of the given byte order (big-endian MIPS).
+fn readStructEndian(comptime T: type, bytes: []const u8, off: usize, what: []const u8, endian: std.builtin.Endian) Error!T {
     _ = what;
     const end = std.math.add(usize, off, @sizeOf(T)) catch return Error.TruncatedElf;
     if (end > bytes.len) return Error.TruncatedElf;
-    return std.mem.bytesToValue(T, bytes[off..end]);
+    var v = std.mem.bytesToValue(T, bytes[off..end]);
+    if (endian != builtin.cpu.arch.endian()) std.mem.byteSwapAllFields(T, &v);
+    return v;
 }
 
 /// Parse a little-endian x86 ELF32 or ELF64 image, taking its `PT_LOAD`
@@ -295,7 +303,13 @@ pub fn parseElf(gpa: Allocator, bytes: []u8) !Image {
 /// linked to run from flash, and `p_paddr` is where flash is.
 pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
     if (bytes.len < elf.EI.NIDENT) return Error.TruncatedElf;
-    if (bytes[elf.EI.DATA] != elf.ELFDATA2LSB) return Error.UnsupportedElf;
+    // Big-endian images are MIPS's (the Malta and most router SoCs).
+    const endian: std.builtin.Endian = switch (bytes[elf.EI.DATA]) {
+        elf.ELFDATA2LSB => .little,
+        elf.ELFDATA2MSB => if (arch == .mips) .big else return Error.UnsupportedElf,
+        else => return Error.UnsupportedElf,
+    };
+    if (arch == .mips and endian != .big) return Error.WrongMachine;
 
     const is64 = switch (bytes[elf.EI.CLASS]) {
         elf.ELFCLASS64 => true,
@@ -315,17 +329,18 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
         switch (arch) {
             .x86 => if (eh.e_machine != .X86_64) return Error.NotX86,
             .aarch64 => if (eh.e_machine != .AARCH64) return Error.WrongMachine,
-            .arm => return Error.WrongMachine,
+            .arm, .mips, .mipsel => return Error.WrongMachine,
         }
         entry = eh.e_entry;
         phoff = @intCast(eh.e_phoff);
         phentsize = eh.e_phentsize;
         phnum = eh.e_phnum;
     } else {
-        const eh = try readStruct(elf.Elf32_Ehdr, bytes, 0, "ELF32 header");
+        const eh = try readStructEndian(elf.Elf32_Ehdr, bytes, 0, "ELF32 header", endian);
         switch (arch) {
             .x86 => if (eh.e_machine != .@"386") return Error.NotX86,
             .arm => if (eh.e_machine != .ARM) return Error.WrongMachine,
+            .mips, .mipsel => if (eh.e_machine != .MIPS) return Error.WrongMachine,
             .aarch64 => return Error.WrongMachine,
         }
         entry = eh.e_entry;
@@ -359,7 +374,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
             p_memsz = ph.p_memsz;
             p_flags = ph.p_flags;
         } else {
-            const ph = try readStruct(elf.Elf32_Phdr, bytes, off, "program header");
+            const ph = try readStructEndian(elf.Elf32_Phdr, bytes, off, "program header", endian);
             p_type = ph.p_type;
             p_offset = ph.p_offset;
             p_paddr = ph.p_paddr;

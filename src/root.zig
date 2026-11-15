@@ -13,6 +13,8 @@ pub const arch = @import("arch/x86_64.zig");
 pub const arm = @import("arch/arm.zig");
 /// The M-profile ARM frontend (Cortex-M0 to M7).
 pub const arm_m = arm.m;
+/// The MIPS32 frontend.
+pub const mips = @import("arch/mips.zig");
 pub const loader = @import("loader.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
@@ -41,6 +43,7 @@ test {
     _ = mem;
     _ = arch;
     _ = arm;
+    _ = mips;
     _ = loader;
     _ = devices;
     _ = machine;

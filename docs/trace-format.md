@@ -47,7 +47,7 @@ append fields).
 
 ### arch
 
-    arch     str8    "arm-m", "arm-a" or "arm-a64": which text formatter renders lines
+    arch     str8    "arm-m", "arm-a", "arm-a64" or "mips32": which text formatter renders lines
     cpu      str8    the machine file's "cpu" (may be empty: the default)
     flags    u32     formatter flags; bit 0: FP registers in each line
     size     u32     bytes of CPU state
@@ -83,6 +83,12 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
   tests/firmware/oracle_a64.py pins: `pc x0..x30 sp` in %016x, then
   `nzcv` (N<<3 | Z<<2 | C<<1 | V), `el`, `daif` and `spsel` in %x. The
   SIMD&FP registers are `v0..v63`: Q<n> is v<2n> (low half) and v<2n+1>.
+- MIPS32 (`mips32`), `status`: CP0 Status (not in the state words). Its
+  text line is the one tests/firmware/oracle_mips.py pins: `pc r1..r31 hi
+  lo` in %08x. A branch and its delay slot are two lines, the branch's
+  with its link register written; a branch-likely's annulled delay slot
+  has none. `btarget` and `ds` are the state of a delay slot pending
+  across a stop.
 
 ### delta
 

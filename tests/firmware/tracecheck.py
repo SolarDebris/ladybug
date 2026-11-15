@@ -68,6 +68,12 @@ def runs():
             sub = os.path.basename(os.path.dirname(elf))
             name = f"arch/{d}/{'' if sub == 'build' else sub + '/'}{os.path.basename(elf)[:-4]}"
             r.append(dict(name=name, machine=mach, image=elf, max_insns=300_000))
+    # MIPS32r2, both byte orders: the delay-slot machinery gets every
+    # budget, JIT and snapshot check the ARM runs do.
+    for e, mach in (("eb", RM("malta-bare.json")), ("el", RM("malta-bare-el.json"))):
+        for elf in sorted(glob.glob(os.path.join(HERE, "mips", "build", e, "*.elf"))):
+            r.append(dict(name=f"mips/{e}/{os.path.basename(elf)[:-4]}", machine=mach, image=elf,
+                          max_insns=300_000))
     for b in ("lm3s6965evb", "mps2-an385", "stm32vldiscovery", "netduinoplus2"):
         bm = boards.BOARDS[b].ladybug_machine if b in boards.BOARDS else None
         mach = os.path.join(REPO, bm) if bm and bm.endswith(".json") else RM(b + ".json")

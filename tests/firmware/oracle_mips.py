@@ -47,7 +47,7 @@ import tempfile
 import time
 
 STATE_RE = re.compile(
-    r"pc=0x([0-9a-f]+) HI=0x([0-9a-f]+) LO=0x([0-9a-f]+) ds ([0-9a-f]+) [0-9a-f]+ \d+\s*\n"
+    r"pc=0x([0-9a-f]+) HI=0x([0-9a-f]+) LO=0x([0-9a-f]+) ds ([0-9a-f]+) [0-9a-f]+ (\d+)\s*\n"
     r"GPR00: r0 (\w+) at (\w+) v0 (\w+) v1 (\w+)\s*\n"
     r"GPR04: a0 (\w+) a1 (\w+) a2 (\w+) a3 (\w+)\s*\n"
     r"GPR08: t0 (\w+) t1 (\w+) t2 (\w+) t3 (\w+)\s*\n"
@@ -56,6 +56,9 @@ STATE_RE = re.compile(
     r"GPR20: s4 (\w+) s5 (\w+) s6 (\w+) s7 (\w+)\s*\n"
     r"GPR24: t8 (\w+) t9 (\w+) k0 (\w+) k1 (\w+)\s*\n"
     r"GPR28: gp (\w+) sp (\w+) s8 (\w+) ra (\w+)")
+# QEMU's hflags: the pending-branch kind (target/mips/internal.h).
+MIPS_HFLAG_BMASK = 0x3800
+MIPS_HFLAG_BL = 0x1800
 STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
 EXEC_RE = re.compile(r"^Trace \d+: \S+ \[[0-9a-f]+/([0-9a-f]+)/", re.M)
 
@@ -70,9 +73,15 @@ def parse_states(text):
             if out and out[-1][0] == int(m.group(1), 16) & 0xFFFFFFFF:
                 out.pop()
             continue
-        g = [int(x, 16) & 0xFFFFFFFF for x in m.groups()]
+        bcond = int(m.group(5))
+        g = [int(x, 16) & 0xFFFFFFFF for i, x in enumerate(m.groups()) if i != 4]
         pc, hi, lo, ds = g[0], g[1], g[2], g[3]
         gpr = g[4:36]
+        # One instruction per TB makes QEMU visit the delay slot of a
+        # branch-likely that was not taken (hflags BL, bcond 0) only to
+        # skip it: an annulled slot, which does not retire.
+        if ds & MIPS_HFLAG_BMASK == MIPS_HFLAG_BL and bcond == 0:
+            continue
         out.append((pc, gpr, hi, lo, ds))
     return out
 

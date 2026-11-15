@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -66,6 +66,21 @@ ARCHES = {
         boards={"t_gic2": "virt", "t_timer": "virt"},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own.
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json"}),
+    # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
+    "mips": dict(
+        dir="../mips", make=["make", "-s"],
+        board="malta", qemu="qemu-system-mips", cpu="24Kc", mem="128",
+        elfs="build/eb/*.elf",
+        trace="pc r1-r31 hi lo (%08x; a branch and its delay slot two lines)",
+        oracle="oracle_mips.py", omachine=None, unicorn=False,
+        lmachine="../../../machines/malta-bare.json"),
+    "mipsel": dict(
+        dir="../mips", make=["make", "-s", "ENDIAN=el"],
+        board="malta", qemu="qemu-system-mipsel", cpu="24Kc", mem="128",
+        elfs="build/el/*.elf",
+        trace="pc r1-r31 hi lo (as mips)",
+        oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el"],
+        lmachine="../../../machines/malta-bare-el.json"),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.
@@ -154,7 +169,8 @@ def oracle_trace(a, elf, kind, max_insns, out):
     if a.get("omachine"):
         cmd += ["--machine", a["omachine"]]
     subprocess.run(cmd + [elf], capture_output=True, timeout=900)
-    return open(out).read().splitlines() if os.path.exists(out) else []
+    # Comment lines (oracle_mips.py's boot state) are not instructions.
+    return [l for l in open(out).read().splitlines() if not l.startswith("#")] if os.path.exists(out) else []
 
 
 def ladybug_trace(ladybug, machine, elf, max_insns, out, timeout=900):

@@ -160,6 +160,24 @@ pub const Machine = struct {
         return false;
     }
 
+    /// The MIPS architecture `"arch"` names, or null: "mips32r2" is
+    /// big-endian (as the Malta and most router SoCs run), "mips32r2el"
+    /// little-endian.
+    pub fn mipsArch(self: *const Machine) ?MipsArch {
+        if (std.mem.eql(u8, self.arch, "mips32r2")) return .mips32r2;
+        if (std.mem.eql(u8, self.arch, "mips32r2el")) return .mips32r2el;
+        return null;
+    }
+
+    pub const MipsArch = enum {
+        mips32r2,
+        mips32r2el,
+
+        pub fn endian(self: MipsArch) std.builtin.Endian {
+            return if (self == .mips32r2) .big else .little;
+        }
+    };
+
     /// Is the architecture an M-profile ARM ladybug runs?
     pub fn isMProfile(self: *const Machine) bool {
         return self.mArch() != null;

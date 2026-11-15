@@ -59,7 +59,7 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13, MIPS and RISC-V. Open on ARM: half-precision
+**Next** (§4): M13, MIPS (MIPS-1, the ISA, done; MIPS-2 next) and RISC-V. Open on ARM: half-precision
 arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
 at about a third of A32's per instruction.
 
@@ -2043,6 +2043,25 @@ as the oracle has it).
   format; a tools/mips_fuzz_diff.py against unicorn's MIPS32 as for
   A64. Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv,
   t_bitfield match QEMU's UART and trace, both endiannesses.
+  **Done (2026-11-15).** src/arch/mips/ (lift.zig, cpu.zig); machines
+  malta-bare(-el).json with a 16550 (plugins/ns16550.lua); the loader
+  takes big-endian ELF and places KSEG0/KSEG1 segments physically. The
+  six match QEMU's UART and trace in both byte orders (run_arch.py
+  `mips`, `mipsel`); t_except stops at its SYSCALL for MIPS-2. The
+  delay slot went as designed, with one change: the pending target is
+  not in the slot's `insn_start` extra (a JR's is not a constant) but in
+  a `btarget` global the branch writes, with a `ds` flag `restoreState`
+  sets and the block key carries; a block at a pending slot runs it and
+  jumps to `btarget`. A value the jump reads after the slot is an IR
+  local, since a slot may have labels of its own (ADD's overflow
+  check). tools/mips_fuzz_diff.py: ~96k instructions straight-line (ALU,
+  HI/LO, traps; `--mem` every load and store) and 1500 programs of
+  forward branches with random delay slots (`--branch`), both byte
+  orders, identical to unicorn. Snapshots taken right after 30 branches
+  resume exactly; optcheck and jitcheck clean on the 14 runs, which are
+  in the tracecheck corpus now. Found on the way: oracle_mips.py gave an
+  annulled branch-likely slot a line (QEMU's one-insn-per-TB visits it to
+  skip it), now dropped by its hflags, as the oracle's contract said.
 - **MIPS-2. CP0 and exceptions.** Status/Cause/EPC/ErrorEPC/BadVAddr,
   EXL/ERL, the exception vectors (BEV, EBase), SYSCALL/BREAK/the traps,
   address errors, ERET, WAIT, DI/EI, Count/Compare with IP7, the six

@@ -17,11 +17,13 @@ const arm_m = @import("arch/arm.zig").m;
 const arm_a = @import("arch/arm.zig").a;
 const arm_common = @import("arch/arm.zig").common;
 const arm_a64 = @import("arch/arm.zig").a64;
+const mips = @import("arch/mips.zig");
 const loader = @import("loader.zig");
 
 pub const Engine = emu.engine.Engine(arm_m.Cpu);
 pub const AEngine = emu.engine.Engine(arm_a.Cpu);
 pub const A64Engine = emu.engine.Engine(arm_a64.Cpu);
+pub const MipsEngine = emu.engine.Engine(mips.Cpu);
 pub const RunError = Engine.RunError;
 
 /// The CPU and engine, per architecture family.
@@ -29,6 +31,7 @@ pub const Core = union(enum) {
     m: struct { cpu: *arm_m.Cpu, engine: Engine },
     a: struct { cpu: *arm_a.Cpu, engine: AEngine },
     a64: struct { cpu: *arm_a64.Cpu, engine: A64Engine },
+    mips: struct { cpu: *mips.Cpu, engine: MipsEngine },
 };
 pub const Stop = emu.engine.Stop;
 
@@ -187,8 +190,8 @@ pub const Session = struct {
         };
         errdefer self.desc.deinit();
 
-        if (!self.desc.isMProfile() and self.desc.aArch() == null) {
-            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base, armv8m.main, armv8.1m.main, armv4t, armv5te are)", .{ opts.machine_path, self.desc.arch });
+        if (!self.desc.isMProfile() and self.desc.aArch() == null and self.desc.mipsArch() == null) {
+            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base, armv8m.main, armv8.1m.main, armv4t, armv5te, armv7a, armv8a, mips32r2, mips32r2el are)", .{ opts.machine_path, self.desc.arch });
             return Error.SetupFailed;
         }
         const flash = self.desc.flashRegion() orelse {
@@ -274,6 +277,10 @@ pub const Session = struct {
             } else try self.createA(gpa, io, opts, aarch, flash.base, diag);
             return self;
         }
+        if (self.desc.mipsArch()) |march| {
+            try self.createMips(gpa, io, opts, march, flash.base, diag);
+            return self;
+        }
         // No "cpu": the arch's representative core ("armv6m" is a Cortex-M0,
         // "armv8m.main" a Cortex-M33).
         const march = self.desc.mArch().?;
@@ -345,13 +352,20 @@ pub const Session = struct {
 
     /// Load the firmware image into the machine's memory.
     fn loadImage(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
-        const elf_arch: loader.ElfArch = if (self.core == .a64) .aarch64 else .arm;
+        const elf_arch: loader.ElfArch = switch (self.core) {
+            .a64 => .aarch64,
+            .mips => |c| if (c.cpu.cfg.endian == .big) .mips else .mipsel,
+            else => .arm,
+        };
         self.image = loader.loadFileFor(gpa, io, opts.image_path, flash_base, elf_arch) catch |e| {
             diag.set("cannot load '{s}': {t}", .{ opts.image_path, e });
             return Error.SetupFailed;
         };
         errdefer self.image.deinit();
-        for (self.image.segments) |seg| {
+        for (self.image.segments) |*seg| {
+            // A MIPS image is linked at KSEG0 or KSEG1 addresses, which
+            // are the low 512 MiB of physical memory.
+            if (self.core == .mips and seg.addr >= 0x8000_0000 and seg.addr < 0xc000_0000) seg.addr &= 0x1fff_ffff;
             self.sys.space.writeBytes(seg.addr, seg.data) catch |e| {
                 diag.set("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ opts.image_path, seg.addr, seg.data.len, e });
                 return Error.SetupFailed;
@@ -489,6 +503,38 @@ pub const Session = struct {
         r.interface.readSliceAll(&hdr) catch return null;
         if (!std.mem.eql(u8, hdr[0x38..0x3c], "ARM\x64")) return null;
         return std.mem.readInt(u64, hdr[8..16], .little);
+    }
+
+    /// A MIPS32 core. MIPS-1: a bare-metal boot in kernel mode, entered
+    /// as QEMU's Malta boot stub enters a `-kernel` ELF.
+    fn createMips(self: *Session, gpa: Allocator, io: Io, opts: Options, march: emu.machine_file.Machine.MipsArch, flash_base: u64, diag: *Diagnostic) Error!void {
+        const cpu_name = if (self.desc.cpu.len == 0) "24kc" else self.desc.cpu;
+        const model = mips.cpu.Model.named(cpu_name) orelse {
+            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, mips.cpu.Model.known });
+            return Error.SetupFailed;
+        };
+        if (self.desc.boot == .linux) {
+            diag.set("{s}: a MIPS Linux boot is not supported yet", .{opts.machine_path});
+            return Error.SetupFailed;
+        }
+        const ram = self.desc.flashRegion().?;
+        const cpu = mips.Cpu.create(gpa, &self.sys.space, .{
+            .model = model,
+            .endian = march.endian(),
+            .ram_size = @truncate(ram.size),
+            .fault_log = opts.fault_log,
+            .stop_on_fault = opts.stop_on_fault,
+            .console = opts.console,
+        }) catch |e| {
+            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
+            return Error.SetupFailed;
+        };
+        errdefer cpu.destroy(gpa);
+        self.sys.setIrqSink(cpu.irqSink());
+        self.core = .{ .mips = .{ .cpu = cpu, .engine = undefined } };
+        try self.loadImage(gpa, io, opts, flash_base, diag);
+        errdefer self.image.deinit();
+        try self.finish(gpa, io, opts, diag);
     }
 
     /// The machine file's device tree, into RAM at `at` -- after the
@@ -685,6 +731,7 @@ pub const Session = struct {
             .m => |c| c.cpu.reset(),
             .a => |c| c.cpu.resetAt(@truncate(self.image.entry)),
             .a64 => |c| c.cpu.resetAt(self.image.entry),
+            .mips => |c| c.cpu.resetAt(self.image.entry),
         };
         if (self.trace_rec) |r| r.event(.{ .kind = .reset, .to = self.programCounter() });
         return s;
@@ -720,6 +767,14 @@ pub const Session = struct {
                 }
             },
             .a64 => try arm_a64.disas.listing(&text.writer, buf[0..len], addr),
+            // No MIPS disassembler yet (MIPS-6): the words.
+            .mips => |c| {
+                var off: usize = 0;
+                while (off + 4 <= len) : (off += 4) {
+                    const word = std.mem.readInt(u32, buf[off..][0..4], c.cpu.cfg.endian);
+                    try text.writer.print("{x:0>8}:  {x:0>8}\n", .{ addr + off, word });
+                }
+            },
         }
         var lines = std.mem.splitScalar(u8, text.written(), '\n');
         var k: u32 = 0;
@@ -824,6 +879,7 @@ pub const Session = struct {
             .m => |c| if (std.mem.eql(u8, name, "xpsr")) c.cpu.xpsr() else null,
             .a => |c| if (std.mem.eql(u8, name, "cpsr")) c.cpu.cpsr() else null,
             .a64 => |c| if (std.mem.eql(u8, name, "pstate")) c.cpu.pstate() else null,
+            .mips => |c| if (std.mem.eql(u8, name, "status")) c.cpu.status() else null,
         };
     }
 
@@ -842,6 +898,7 @@ pub const Session = struct {
             .m => "xpsr",
             .a => "cpsr",
             .a64 => "pstate",
+            .mips => "status",
         };
     }
 
@@ -872,6 +929,7 @@ pub const Session = struct {
             .m => |c| .{ .arch = "arm-m", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_m.cpu.State) },
             .a => .{ .arch = "arm-a", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a.cpu.State) },
             .a64 => |c| .{ .arch = "arm-a64", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_a64.cpu.State) },
+            .mips => |c| .{ .arch = "mips32", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(mips.cpu.State) },
         };
     }
 
@@ -880,6 +938,7 @@ pub const Session = struct {
         if (std.mem.eql(u8, arch, "arm-m")) return .{ .func = arm_m.Cpu.formatTrace, .state_size = @sizeOf(arm_m.cpu.State) };
         if (std.mem.eql(u8, arch, "arm-a")) return .{ .func = arm_a.Cpu.formatTrace, .state_size = @sizeOf(arm_a.cpu.State) };
         if (std.mem.eql(u8, arch, "arm-a64")) return .{ .func = arm_a64.Cpu.formatTrace, .state_size = @sizeOf(arm_a64.cpu.State) };
+        if (std.mem.eql(u8, arch, "mips32")) return .{ .func = mips.Cpu.formatTrace, .state_size = @sizeOf(mips.cpu.State) };
         return null;
     }
 
@@ -977,6 +1036,12 @@ pub const Session = struct {
                 const core = c.cpu.saveCore();
                 snap.schema = comptime emu.trace.schemaOf(arm_a64.cpu.State);
                 snap.core_layout = comptime emu.snapfile.layoutHash(arm_a64.Cpu.Core);
+                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
+            },
+            .mips => |c| {
+                const core = c.cpu.saveCore();
+                snap.schema = comptime emu.trace.schemaOf(mips.cpu.State);
+                snap.core_layout = comptime emu.snapfile.layoutHash(mips.Cpu.Core);
                 snap.core = try a.dupe(u8, std.mem.asBytes(&core));
             },
         }
@@ -1085,11 +1150,13 @@ pub const Session = struct {
             .m => comptime emu.trace.schemaOf(arm_m.cpu.State),
             .a => comptime emu.trace.schemaOf(arm_a.cpu.State),
             .a64 => comptime emu.trace.schemaOf(arm_a64.cpu.State),
+            .mips => comptime emu.trace.schemaOf(mips.cpu.State),
         };
         const layout = switch (self.core) {
             .m => comptime emu.snapfile.layoutHash(arm_m.Cpu.Core),
             .a => comptime emu.snapfile.layoutHash(arm_a.Cpu.Core),
             .a64 => comptime emu.snapfile.layoutHash(arm_a64.Cpu.Core),
+            .mips => comptime emu.snapfile.layoutHash(mips.Cpu.Core),
         };
         var same = schema.len == snap.schema.len;
         if (same) for (schema, snap.schema) |x, y| {
@@ -1199,6 +1266,10 @@ pub const Session = struct {
             .a64 => |c| {
                 if (snap.core.len != @sizeOf(arm_a64.Cpu.Core)) return error.Refused;
                 c.cpu.restoreCore(std.mem.bytesToValue(arm_a64.Cpu.Core, snap.core));
+            },
+            .mips => |c| {
+                if (snap.core.len != @sizeOf(mips.Cpu.Core)) return error.Refused;
+                c.cpu.restoreCore(std.mem.bytesToValue(mips.Cpu.Core, snap.core));
             },
         }
         // The devices, through the system's own restore.
@@ -1374,7 +1445,7 @@ pub const Session = struct {
         if (o.reset_counter == null) o.reset_counter = &self.resets;
         return switch (self.core) {
             .m => |*c| emu.fuzz.Fuzzer.create(self.gpa, self.sys, c.cpu, &c.engine, o),
-            .a, .a64 => error.UnsupportedArch, // the fuzzer drives M-profile cores only, so far
+            .a, .a64, .mips => error.UnsupportedArch, // the fuzzer drives M-profile cores only, so far
         };
     }
 
