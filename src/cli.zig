@@ -282,6 +282,9 @@ pub const EmuOptions = struct {
     jit_after: ?u32 = null,
     /// `--jit-cache MIB`: the machine-code cache's size (default 32).
     jit_cache_mib: ?u32 = null,
+    /// `--no-jit-chain`: a direct exit of machine code always returns to
+    /// the engine, never jumps into the next block's (M12.P S4 step 5).
+    no_jit_chain: bool = false,
     /// `--no-fast-mem`: every guest access through the address space (no
     /// direct RAM/ROM page access from the compact form).
     no_fast_mem: bool = false,
@@ -421,6 +424,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             const n = try parseAddr(try next(args, &i, diag));
             if (n == 0 or n > std.math.maxInt(u32)) return ParseError.BadNumber;
             opts.jit_after = @intCast(n);
+        } else if (std.mem.eql(u8, a, "--no-jit-chain")) {
+            opts.no_jit_chain = true;
         } else if (std.mem.eql(u8, a, "--jit-cache")) {
             const n = try parseAddr(try next(args, &i, diag));
             if (n == 0 or n > 4096) return ParseError.BadNumber;

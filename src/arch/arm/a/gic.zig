@@ -192,6 +192,12 @@ pub const Gic = struct {
         self.notify.func(self.notify.ctx);
     }
 
+    /// The level an input was last set to (`setInput`).
+    pub fn inputLevel(self: *const Gic, id: u32) bool {
+        if (id >= N) return false;
+        return get(&self.level, id);
+    }
+
     /// GICC_IAR (and AIAR): acknowledge the signalled interrupt.
     fn acknowledge(self: *Gic) u32 {
         const id = self.signalled();

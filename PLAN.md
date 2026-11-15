@@ -1764,6 +1764,37 @@ against 7f64897 reported after each.
   epoch back, so the user blocks a kernel entry and exit swapped out need
   no recheck (a valid translation cannot change without a TLBI). Rechecks
   per 300M instructions 1.7M -> 453k, the boot 66 s -> 62 s.
+  (5) done: direct chaining between machine-code blocks. A `goto_tb` in
+  machine code, after its step, calls the engine's `chainStep` (through
+  `Env.chain`, null when chaining is off for the run), which returns the
+  next block's code to jump to -- entered at `jit.chain_entry`, past the
+  pushes, so every chained block shares the first one's frame and
+  epilogue -- or 0 to return to the loop. Each direct exit holds a link
+  (`Tb.links`) to the block it last led to, made by the loop once that
+  block is in its last optimised form and compiled, and only from an exit
+  that owes no deferred writes; any freed block or dropped optimised form
+  moves `link_gen` on, which kills every link. The step makes, at the
+  boundary, the test a superblock trace makes for those it swallows: the
+  target still current (epochs), at the guest's pc and mode, its code
+  still in the cache; no code written, no stop asked, no device deadline
+  due, no budget that would end inside it; and the arch's new optional
+  `quietBoundary(now)` -- would `beforeBlock` do anything but note the
+  time? For A64 and v7-A: no `exit_request` (a GIC or VIC change), no
+  flush or remap pending, and the timer outputs still what the GIC holds;
+  a write to PSTATE.DAIF or the CPSR mask bits ends its block with a
+  non-direct exit, so no interrupt can have become deliverable otherwise.
+  The M profile, whose `beforeBlock` ages SysTick and works the NVIC every
+  block, does not chain yet. Chaining is off when anything watches every
+  boundary or instruction (tracing, taint, breakpoints, hooks, coverage,
+  `stop_at`, MMIO model inference) and for a run that starts owing a
+  predecessor's epilogue; `--no-jit-chain` turns it off. The loop then
+  handles the exit, or the stop, of the block that ran last. A lookup
+  that frees blocks now also forgets the exit it came from (it could
+  have been freed). Checked: state hashes with chaining, `--no-jit-chain`
+  and `--no-jit` identical on the armv8 kernel at 20M/123M/700M and the
+  armv7 kernel at 20M/300M, and on every a64 and v7a test program; 71% of
+  the armv8 boot's block runs are chained. **The armv8 boot 62 s -> 47.5
+  s, armv7's 91 s -> 79 s.**
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 

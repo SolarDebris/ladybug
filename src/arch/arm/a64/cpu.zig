@@ -218,6 +218,9 @@ pub const Cpu = struct {
     /// Linux swaps TTBR0 to an empty table and back on every kernel entry
     /// and exit.
     epochs: [2]u32 = .{ 1, 2 },
+    /// What the engine last read (`codeEpochs`): a block boundary where
+    /// they differ is not a quiet one.
+    epochs_polled: [2]u32 = .{ 0, 0 },
     epoch_next: u32 = 3,
     lower_gen: u32 = 0,
     lower_ctx: [8]LowerCtx = @splat(.{}),
@@ -395,7 +398,26 @@ pub const Cpu = struct {
     }
 
     pub fn codeEpochs(self: *Cpu) [2]u32 {
+        self.epochs_polled = self.epochs;
         return self.epochs;
+    }
+
+    /// Would `beforeBlock` at `now` do anything but note the time? Not if
+    /// a device or the GIC asked to be looked at (`exit_request`), the
+    /// blocks are to go or translation moved, or the timer outputs are no
+    /// longer what the GIC was last given; an interrupt cannot have become
+    /// deliverable otherwise, since a PSTATE.DAIF write ends its block
+    /// with `exit_tb`, never a direct exit.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.tb_flush or self.sleeping != .awake) return false;
+        if (self.epochs[0] != self.epochs_polled[0] or self.epochs[1] != self.epochs_polled[1]) return false;
+        if (self.gic) |g| {
+            const t = &self.sys.timer;
+            if (g.inputLevel(gic_mod.PPI_PHYS_TIMER) != t.phys.output(now)) return false;
+            if (g.inputLevel(gic_mod.PPI_VIRT_TIMER) != t.virt.output(t.virtCount(now))) return false;
+        }
+        self.last_retired = now;
+        return true;
     }
 
     /// A lower-half context seen recently, and the epoch it had.

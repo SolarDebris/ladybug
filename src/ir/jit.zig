@@ -375,6 +375,9 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
         0x48, 0x83, 0xec, 0x08, // sub rsp, 8
         0x48, 0x89, 0xfb, // mov rbx, rdi
     });
+    // Where a chained jump enters (`chain_entry`): the stack and rbx are
+    // the caller's, the bases this block's own.
+    std.debug.assert(a.pos() == chain_entry);
     try a.rex(true, 0, r12, false);
     try a.byte(0xb8 + @as(u8, r12 & 7));
     try a.int(u64, bases.state);
@@ -407,6 +410,11 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
             }
             if (try inline1(a, bases, o, inst, &v)) continue;
             if ((inst.op == .guest_ld or inst.op == .guest_st) and try guest(a, bases, o, st, block, inst, &v)) continue;
+            if (inst.op == .goto_tb) {
+                try gotoTb(a, o, st, @intCast(inst.imm & 1));
+                v.drop();
+                continue;
+            }
         }
         try callStep(a, o, st);
         v.drop();
@@ -428,6 +436,34 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
 }
 
 const out_label = std.math.maxInt(u32);
+
+/// The offset into a block's machine code a chained jump enters at: past
+/// the pushes and the stack adjustment (the first block's are still in
+/// place, and its epilogue is the one every block shares), at the loads of
+/// the state, frame and `Env` bases (M12.P S4 step 5).
+pub const chain_entry = 14;
+
+/// `goto_tb n`: its step (which counts the last instruction retired and
+/// sets the exit), then, if the engine allows chaining, ask it where to go:
+/// the next block's machine code, entered at `chain_entry`, or out.
+fn gotoTb(a: Asm, o: *const fast.Op, st: fast.Stepper, n: u32) Allocator.Error!void {
+    try a.bytes(&.{ 0x48, 0xbf });
+    try a.int(u64, @intFromPtr(o));
+    try a.bytes(&.{ 0x48, 0x89, 0xde, 0x48, 0xb8 });
+    try a.int(u64, @intFromPtr(st.s));
+    try a.bytes(&.{ 0xff, 0xd0 });
+    // mov rax, [r14+chain]; test rax, rax; jz out
+    try a.load(true, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain") });
+    try a.rr(true, &.{0x85}, rax, rax);
+    try a.toOp(&.{ 0x0f, 0x84 }, out_label);
+    // mov rdi, rbx; mov esi, n; call rax; test rax, rax; jz out; jmp rax
+    try a.bytes(&.{ 0x48, 0x89, 0xdf, 0xbe });
+    try a.int(u32, n);
+    try a.bytes(&.{ 0xff, 0xd0 });
+    try a.rr(true, &.{0x85}, rax, rax);
+    try a.toOp(&.{ 0x0f, 0x84 }, out_label);
+    try a.bytes(&.{ 0xff, 0xe0 });
+}
 
 /// Call the op's step and do the control its flow can need.
 fn callStep(a: Asm, o: *const fast.Op, st: fast.Stepper) Allocator.Error!void {

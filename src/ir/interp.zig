@@ -154,6 +154,13 @@ pub const Env = struct {
     monitor: ?*Monitor = null,
     /// The fast memory path, if any (`Tlb`): used by the compact form only.
     tlb: ?*Tlb = null,
+    /// Machine code's direct chaining (`ir.jit`): at a `goto_tb`, called
+    /// with the `fast.Run` and the exit's number; returns where to jump --
+    /// the next block's machine code, the run already moved over to it --
+    /// or 0 to return to the engine. Null: always return. `chain_ctx` is
+    /// the engine's.
+    chain: ?*const fn (run: *anyopaque, n: u32) callconv(.c) usize = null,
+    chain_ctx: ?*anyopaque = null,
     /// Optional taint tracker for crash triage. Null on the fuzzing hot path
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.

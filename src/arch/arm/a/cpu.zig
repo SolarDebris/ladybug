@@ -740,6 +740,23 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Would `beforeBlock` at `now` do anything but note the time? Not if
+    /// the VIC or GIC asked to be looked at (`exit_request`), translation
+    /// or the blocks are to change, or the timer outputs are no longer
+    /// what the GIC was last given; an interrupt cannot have become
+    /// deliverable otherwise, since MSR, CPS and every exception return end
+    /// their block with `exit_tb` or a computed exit, never a direct one.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.tb_flush or self.remap != 0 or self.sleeping != .awake) return false;
+        if (self.gic) |g| {
+            const t = &self.cp15.timer;
+            if (g.inputLevel(gic_mod.PPI_PHYS_TIMER) != t.phys.output(now)) return false;
+            if (g.inputLevel(gic_mod.PPI_VIRT_TIMER) != t.virt.output(t.virtCount(now))) return false;
+        }
+        self.last_retired = now;
+        return true;
+    }
+
     fn vicLines(ctx: ?*anyopaque) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         self.exit_request = true;

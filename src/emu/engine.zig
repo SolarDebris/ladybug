@@ -50,6 +50,13 @@
 //!                                             change back, to a context
 //!                                             whose translations nothing has
 //!                                             touched since); polled per block
+//!     fn quietBoundary(self: *Arch, now: u64) bool
+//!                                             would beforeBlock at clock
+//!                                             `now` only note the time? If
+//!                                             so, note it and say so: machine
+//!                                             code may then jump straight on
+//!                                             into the next block (M12.P S4
+//!                                             step 5; without it, never)
 //!     fn codeHalf(va: u64) u1                which half a VA is in, for
 //!                                             takeRemap and codeEpochs
 //!                                             (default: all low)
@@ -350,6 +357,10 @@ pub fn Engine(comptime Arch: type) type {
             /// a trace (and, with a JIT, never compiled), because whatever
             /// is built for it is about to be thrown away.
             hot_written: bool = false,
+            /// Direct chaining (M12.P S4 step 5): per direct exit, the
+            /// block its machine code may jump straight into, while the
+            /// engine's `link_gen` is still `gen`.
+            links: [2]Link = .{ .{}, .{} },
 
             /// Which virtual pages it was fetched through, to which
             /// physical ones; `nvmap == pages_unknown`: more than fit, so
@@ -435,6 +446,7 @@ pub fn Engine(comptime Arch: type) type {
         /// direct-mapped by PC, checked by key, cleared on a flush.
         const jump_cache_size = 1024;
         const VPage = AddressSpace.VPage;
+        const Link = struct { to: ?*Tb = null, gen: u32 = 0 };
 
         pub const Resume = enum(u8) {
             fresh,
@@ -540,6 +552,17 @@ pub fn Engine(comptime Arch: type) type {
         jit_cache_size: usize = 32 << 20,
         /// The code cache, made the first time a block is hot enough.
         jit: ?ir.jit.Cache = null,
+        /// Direct chaining between machine-code blocks (`--no-jit-chain`).
+        jit_chain: bool = true,
+        /// Every link (`Tb.links`) made before this moved on is dead: it
+        /// does whenever a block is freed or loses its optimised form.
+        link_gen: u32 = 1,
+        /// While machine code runs: the block it is in, which chaining
+        /// moves on. The exit the engine sees is this block's.
+        chain_tb: ?*Tb = null,
+        /// Chaining is allowed this run (`runLoop`): nothing that wants
+        /// every block boundary is attached.
+        chain_quiet: bool = false,
         /// How many times each code page has been invalidated by a write.
         smc_counts: std.AutoHashMapUnmanaged(u64, u16) = .empty,
         /// The most blocks one trace may join. A chain is extended while
@@ -623,7 +646,7 @@ pub fn Engine(comptime Arch: type) type {
         /// in between) from a pager (a handler ran in between).
         last_fault_retired: u64 = 0,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0 } = .{},
         /// Per half of the address space, bumped when its translation may
         /// have changed (`takeRemap`); see `Tb.seen`.
         epochs: [2]u32 = .{ 0, 0 },
@@ -759,6 +782,7 @@ pub fn Engine(comptime Arch: type) type {
             // The trace hanging off it is a Tb of its own.
             if (tb.trace) |tr| self.freeTb(tr);
             self.gpa.destroy(tb);
+            self.link_gen +%= 1;
         }
 
         fn freeDeferred(self: *Self, d: *Deferred) void {
@@ -1286,7 +1310,19 @@ pub fn Engine(comptime Arch: type) type {
             const f = &tb.fast.?;
             if (self.jit_on and !tb.hot_written) jit: {
                 const jc = self.jitCache() orelse break :jit;
-                if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
+                if (jc.entry(f)) |e| {
+                    // Chaining only from a clean start: an epilogue owed
+                    // to this block's predecessor is discharged at its
+                    // exit by the loop, which a chained jump would skip.
+                    const chain = comptime @hasDecl(Arch, "quietBoundary");
+                    if (chain and self.chain_quiet and self.pending == null) {
+                        self.env.chain = chainStep;
+                        self.env.chain_ctx = self;
+                        self.chain_tb = tb;
+                    }
+                    defer self.env.chain = null;
+                    return ir.jit.run(e, f, block, &self.env);
+                }
                 f.runs += 1;
                 if (f.runs < self.jit_after) break :jit;
                 f.runs = 0;
@@ -1294,6 +1330,46 @@ pub fn Engine(comptime Arch: type) type {
                 if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
             }
             return ir.fast.run(f, block, &self.env);
+        }
+
+        /// A machine-code block's `goto_tb n` (M12.P S4 step 5): go straight
+        /// on into the block that exit last led to, if it is still that
+        /// block's machine code, and if the loop would do nothing at this
+        /// boundary but find it. The same test a superblock trace passes
+        /// for the boundaries it swallows, made at the boundary itself.
+        fn chainStep(rp: *anyopaque, n: u32) callconv(.c) usize {
+            const r: *ir.fast.Run = @ptrCast(@alignCast(rp));
+            const self: *Self = @ptrCast(@alignCast(r.env.chain_ctx.?));
+            const from = self.chain_tb orelse return 0;
+            const l = from.links[n & 1];
+            const to = l.to orelse return 0;
+            if (l.gen != self.link_gen) return 0;
+            // Still its translation, at the pc and in the mode the guest
+            // is now in.
+            if (!self.current(to)) return 0;
+            if (self.arch.pc() != to.key.pc or self.arch.mode() != to.key.mode) return 0;
+            const f = &to.fast.?;
+            const e = self.jit.?.entry(f) orelse return 0;
+            // What the loop looks at between blocks, besides the arch's
+            // own (`quietBoundary`): code written, a stop asked for, the
+            // fuzz input gone, a device deadline, a failed plugin.
+            if (self.space.code_written or self.stop_requested or self.space.input.exhausted) return 0;
+            // A budget that would end inside it wants the exact form (and
+            // one already spent, the loop's stop at the boundary).
+            if (self.env.budget) |left| if (left < to.insns or left == 0) return 0;
+            const now = self.env.retired + self.sleep_offset;
+            if (self.timer) |t| if (t.dueBy(t.ctx) <= now) return 0;
+            if (self.health) |h| if (h.func(h.ctx) != null) return 0;
+            if (!self.arch.quietBoundary(now)) return 0;
+            self.clock = now;
+            self.chain_tb = to;
+            r.block = &to.opt.?.block;
+            r.code = f;
+            r.cur = .{ .pc = to.key.pc };
+            r.in_insn = false;
+            self.stats.blocks_run += 1;
+            self.stats.chained += 1;
+            return @intFromPtr(e) + ir.jit.chain_entry;
         }
 
         fn jitCache(self: *Self) ?*ir.jit.Cache {
@@ -1318,6 +1394,7 @@ pub fn Engine(comptime Arch: type) type {
             }
             if (tb.fast) |*f| f.deinit(self.gpa);
             tb.fast = null;
+            self.link_gen +%= 1;
         }
 
         fn optimizeTb(self: *Self, tb: *Tb, deferral: bool) Allocator.Error!void {
@@ -1592,6 +1669,14 @@ pub fn Engine(comptime Arch: type) type {
             self.env.break_armed = false;
             self.last_exit = .none;
             self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else null;
+            // Direct chaining skips the loop between blocks: only when
+            // nothing attached wants to see each boundary or instruction
+            // (the test `needsExact` and `traceUsable` make per block).
+            self.chain_quiet = self.jit_chain and self.chain and
+                self.env.on_retire == null and self.env.taint == null and self.env.breaks == null and
+                self.env.on_insn == null and !self.debug_exact and self.coverage == null and
+                self.on_block == null and self.on_pc == null and self.stop_at == null and
+                self.space.models == null;
             defer if (self.tracing()) {
                 const held = self.trace_held != null;
                 self.traceRelease();
@@ -1714,7 +1799,8 @@ pub fn Engine(comptime Arch: type) type {
                 // Where the last block exited, before `find` consumes it:
                 // what a trace is formed from. Cleared above wherever
                 // something other than the exit itself decided the pc.
-                const came_from = self.last_exit;
+                var came_from = self.last_exit;
+                const gen_before = self.link_gen;
                 const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
@@ -1737,6 +1823,9 @@ pub fn Engine(comptime Arch: type) type {
                         else => return e,
                     }
                 };
+                // A lookup that dropped blocks (a stale one, or the whole
+                // cache at its cap) may have dropped the one just left.
+                if (self.link_gen != gen_before) came_from = .none;
 
                 // A chain that keeps repeating is worth joining into one
                 // block (M12.P S1). Counted on the predecessor, which is
@@ -1815,13 +1904,36 @@ pub fn Engine(comptime Arch: type) type {
                 if (self.pending) |p| {
                     if (!use_opt or p.tb.opt.?.exit_succ[p.n] != tb) self.settle();
                 }
+                // The exit that led here may now jump straight into this
+                // block's machine code next time (M12.P S4 step 5): if it
+                // owes no deferred writes, and this block is in its last
+                // optimised form, compiled, and not a trace (which has its
+                // own test of how far it may run).
+                link: {
+                    if (comptime !@hasDecl(Arch, "quietBoundary")) break :link;
+                    if (!self.chain_quiet or came_from != .direct) break :link;
+                    const d = came_from.direct;
+                    if (!use_opt or tb.trace_blocks != 0 or tb.hot_written) break :link;
+                    if (self.optimize and tb.runs < self.defer_after) break :link;
+                    if (tb.fast == null or self.jit == null) break :link;
+                    if (self.jit.?.entry(&tb.fast.?) == null) break :link;
+                    const from = d.tb.opt orelse break :link;
+                    if (from.deferred.exit_epi[d.slot] != null) break :link;
+                    d.tb.links[d.slot] = .{ .to = tb, .gen = self.link_gen };
+                }
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
+                self.chain_tb = null;
                 const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
                     try self.runCompact(tb, block)
                 else if (use_opt and tb.opt.?.scratch.len != 0)
                     try interp.run(block, &self.env, tb.opt.?.scratch)
                 else
                     try interp.run(block, &self.env, self.scratch.items);
+                // Machine code may have chained on: the exit, or the stop,
+                // is the last block's.
+                const ran = self.chain_tb orelse tb;
+                const ran_block = if (ran == tb) block else &ran.opt.?.block;
+                self.chain_tb = null;
                 // Deferred writes (ir.defer): at an exit, what the block
                 // did not write itself is discharged from the predecessor's
                 // pending epilogue (masked by what this block wrote), and
@@ -1829,32 +1941,32 @@ pub fn Engine(comptime Arch: type) type {
                 // inside the block, both are applied there.
                 switch (result) {
                     .exit_tb => if (use_opt and self.pending != null) {
-                        if (self.ensureStops(tb)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
+                        if (self.ensureStops(ran)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
                     },
                     .goto_tb => |n| {
-                        self.last_exit = .{ .direct = .{ .tb = tb, .slot = @intCast(n & 1) } };
+                        self.last_exit = .{ .direct = .{ .tb = ran, .slot = @intCast(n & 1) } };
                         if (use_opt) {
                             if (self.pending != null) {
-                                if (self.ensureStops(tb)) |dd| self.discharge(dd.exit_must[n & 1]);
+                                if (self.ensureStops(ran)) |dd| self.discharge(dd.exit_must[n & 1]);
                             }
-                            const dd = &tb.opt.?.deferred;
-                            if (dd.exit_epi[n & 1]) |ei| self.pending = .{ .tb = tb, .epi = ei, .n = @intCast(n & 1) };
+                            const dd = &ran.opt.?.deferred;
+                            if (dd.exit_epi[n & 1]) |ei| self.pending = .{ .tb = ran, .epi = ei, .n = @intCast(n & 1) };
                         }
                     },
                     .lookup_and_goto_ptr => {
                         self.last_exit = .computed;
                         if (use_opt and self.pending != null) {
-                            if (self.ensureStops(tb)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
+                            if (self.ensureStops(ran)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
                         }
                     },
                     // An interrupt became pending mid-block: stop before the
                     // next instruction, so it is taken there (as QEMU does).
                     .interrupted => |at| {
-                        if (use_opt) self.stopped(tb, at.op);
+                        if (use_opt) self.stopped(ran, at.op);
                         self.arch.restoreState(at.pc, at.extra);
                     },
                     .budget => |at| {
-                        if (use_opt) self.stopped(tb, at.op);
+                        if (use_opt) self.stopped(ran, at.op);
                         self.arch.restoreState(at.pc, at.extra);
                         // In the middle of a block: nothing between here
                         // and the next instruction.
@@ -1862,7 +1974,7 @@ pub fn Engine(comptime Arch: type) type {
                         return .max_insns;
                     },
                     .hook => |h| {
-                        if (use_opt) self.stopped(tb, h.at.op);
+                        if (use_opt) self.stopped(ran, h.at.op);
                         if (h.stop) {
                             // The hook asked to stop before this
                             // instruction: leave the CPU on it.
@@ -1876,7 +1988,7 @@ pub fn Engine(comptime Arch: type) type {
                         continue;
                     },
                     .helper_stop => |at| {
-                        if (use_opt) self.stopped(tb, at.op);
+                        if (use_opt) self.stopped(ran, at.op);
                         // A helper that redirected control -- delivered an
                         // exception, set PC to a handler -- leaves PC alone
                         // and the block just ends here, but the faulting
@@ -1890,7 +2002,7 @@ pub fn Engine(comptime Arch: type) type {
                         return why orelse .{ .undefined_instruction = .{ .pc = at.pc, .insn = 0 } };
                     },
                     .mem_fault => |f| {
-                        if (use_opt) self.stopped(tb, f.at.op);
+                        if (use_opt) self.stopped(ran, f.at.op);
                         if (f.err == error.InputExhausted) return .input_exhausted;
                         if (f.err == error.PluginError) {
                             self.arch.restoreState(f.at.pc, f.at.extra);
@@ -1911,7 +2023,7 @@ pub fn Engine(comptime Arch: type) type {
                 // Infer models for any MMIO read sites this block discovered,
                 // from the block's own IR.
                 if (self.space.models) |m| {
-                    if (m.pending.items.len != 0) inferPending(block, m);
+                    if (m.pending.items.len != 0) inferPending(ran_block, m);
                 }
             }
         }
