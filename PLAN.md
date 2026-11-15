@@ -959,6 +959,19 @@ generalises per architecture and is documented as it does.
      branches, loads/stores in every addressing mode (pairs, unscaled,
      register offset, literal, acquire/release, exclusives). Acceptance:
      t_hello, t_alu, t_ldst match QEMU; unicorn diff fuzz clean.
+     *Status: done.* `src/arch/arm/a64/` (lift.zig decodes as it lifts;
+     cpu.zig the state and engine interface), `machines/virt-a53.json`,
+     the session's third core. t_hello, t_alu and t_ldst match QEMU's
+     UART and its trace instruction for instruction (13717 for t_alu);
+     new tools/a64_fuzz_diff.py (random data processing, and with --mem
+     loads/stores through a re-pointed base) is clean over ~80k
+     instructions against unicorn, after it found that a writeback to a
+     base the load also writes must come last (QEMU's order), computed
+     from the base before the load replaced it. Binary traces, render and
+     snapshots work; the SIMD registers are 64-bit halves in the state so
+     trace schemas stay 8 bytes wide. Not yet: the 128-bit exclusive pair
+     (LDXP/STXP of X registers), CRC32, an A64 disassembler (the debugger
+     shows words).
    - **A64-2. Exceptions and system registers.** SVC/HVC, synchronous
      aborts with ESR/FAR, IRQ/FIQ/SError routing by DAIF, VBAR_EL1 and the
      four vector groups, ELR/SPSR, ERET, EL0, MRS/MSR of the EL1 system
