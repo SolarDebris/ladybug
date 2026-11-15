@@ -60,7 +60,8 @@ pub const EMU_HELP =
     \\step back from there with rs, rc or goto.
     \\  q                     quit
     \\
-    \\Addresses are guest addresses; `pc` or `.` means the current instruction.
+    \\Addresses are guest addresses -- virtual with an MMU on, for x, set and
+    \\disas; `pc` or `.` means the current instruction.
     \\An empty line repeats the last movement command.
     \\
 ;

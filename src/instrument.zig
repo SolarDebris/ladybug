@@ -67,14 +67,15 @@ pub const Ctx = struct {
 
     /// Guest memory into `buf`. False if any of it is not memory (a
     /// device is not read: a hook must not have side effects it did not
-    /// ask for).
+    /// ask for). With an MMU on, `addr` is virtual, mapped as the core
+    /// would map a read now.
     pub fn read(self: Ctx, addr: u64, buf: []u8) bool {
-        self.s.sys.space.readBytes(addr, buf) catch return false;
+        self.s.sys.space.readVirtual(addr, buf) catch return false;
         return true;
     }
 
     pub fn write(self: Ctx, addr: u64, bytes: []const u8) bool {
-        self.s.sys.space.writeBytes(addr, bytes) catch return false;
+        self.s.sys.space.writeVirtual(addr, bytes) catch return false;
         return true;
     }
 

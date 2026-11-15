@@ -605,7 +605,7 @@ pub const EmuDebug = struct {
         const self = from(ctx);
         const buf = try self.gpa.alloc(u8, @min(len, 1 << 20));
         defer self.gpa.free(buf);
-        self.s.sys.space.readBytes(at, buf) catch |e| {
+        self.s.sys.space.readVirtual(at, buf) catch |e| {
             try w.print("cannot read 0x{x}: {t} (memory only: not a device)\n", .{ at, e });
             return;
         };
@@ -613,7 +613,7 @@ pub const EmuDebug = struct {
     }
     fn writeFn(ctx: *anyopaque, addr: u64, bytes: []const u8, w: *Io.Writer) anyerror!void {
         const self = from(ctx);
-        self.s.sys.space.writeBytes(addr, bytes) catch |e| {
+        self.s.sys.space.writeVirtual(addr, bytes) catch |e| {
             try w.print("cannot write 0x{x}: {t}\n", .{ addr, e });
             return;
         };

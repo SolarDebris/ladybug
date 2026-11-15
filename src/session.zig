@@ -603,14 +603,14 @@ pub const Session = struct {
         return s;
     }
 
-    /// Disassemble `n` instructions from `addr` in the core's current
-    /// instruction set.
+    /// Disassemble `n` instructions from `addr` (virtual, with an MMU on)
+    /// in the core's current instruction set.
     pub fn disassemble(self: *Session, addr: u64, n: u32, w: *Io.Writer) !void {
         var buf: [4096]u8 = undefined;
         var len: usize = @min(buf.len, @as(usize, n) * 4);
         // As many bytes as are readable, up to what n instructions need.
         while (len > 0) : (len -= 2) {
-            if (self.sys.space.readBytes(addr, buf[0..len])) |_| break else |_| {}
+            if (self.sys.space.readVirtual(addr, buf[0..len])) |_| break else |_| {}
         }
         if (len == 0) {
             try w.print("cannot read 0x{x:0>8}\n", .{addr});

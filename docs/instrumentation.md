@@ -87,7 +87,8 @@ anywhere else just sets a register.
 `mem:read(addr, n)` returns `n` bytes as a string; `mem:write(addr, s)`
 writes a string. Both are host accesses: they do not fire hooks, do not
 count as guest accesses, and refuse device addresses (reading a device
-would change it).
+would change it). With an MMU on, `addr` is virtual, mapped as the core
+would map a read at that moment; a page the core cannot read is refused.
 
 `stop()` ends the run, as `--max-insns` does. `retired()` is the
 instruction count. `print(...)` writes to ladybug's standard output,

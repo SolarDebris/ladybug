@@ -1152,6 +1152,43 @@ pub const AddressSpace = struct {
         @memcpy(buf, try self.hostSlice(addr, buf.len));
     }
 
+    /// The physical address a debugger or a script means by `va`: through
+    /// the MMU as the core would read it now, or `va` itself without one.
+    /// Asked through `Mmu.probe`, so no fault is recorded (the walk may
+    /// fill the core's TLB, which a TLB is always allowed to do). Null when
+    /// the current mapping does not let the core read it.
+    pub fn debugPa(self: *AddressSpace, va: u64) ?u64 {
+        const m = self.mmu orelse return va;
+        if (m.identity) return va;
+        const probe = m.probe orelse return null;
+        const page = probe(m.ctx, va & ~@as(u64, 0xfff), .read) orelse return null;
+        return page | (va & 0xfff);
+    }
+
+    /// `readBytes` at a virtual address, a page at a time (`debugPa`).
+    pub fn readVirtual(self: *AddressSpace, va: u64, buf: []u8) HostError!void {
+        var i: usize = 0;
+        while (i < buf.len) {
+            const at = va + i;
+            const n = @min(buf.len - i, 0x1000 - @as(usize, @intCast(at & 0xfff)));
+            const pa = self.debugPa(at) orelse return HostError.Unmapped;
+            try self.readBytes(pa, buf[i..][0..n]);
+            i += n;
+        }
+    }
+
+    /// `writeBytes` at a virtual address, a page at a time (`debugPa`).
+    pub fn writeVirtual(self: *AddressSpace, va: u64, data: []const u8) HostError!void {
+        var i: usize = 0;
+        while (i < data.len) {
+            const at = va + i;
+            const n = @min(data.len - i, 0x1000 - @as(usize, @intCast(at & 0xfff)));
+            const pa = self.debugPa(at) orelse return HostError.Unmapped;
+            try self.writeBytes(pa, data[i..][0..n]);
+            i += n;
+        }
+    }
+
     /// Zero `[addr, addr+len)` in backing memory, without allocating a buffer
     /// the size of the range. What a loader uses for `.bss`: a bad segment is
     /// rejected by the bounds check before a single byte is touched.
