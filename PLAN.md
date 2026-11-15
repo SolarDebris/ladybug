@@ -981,11 +981,14 @@ generalises per architecture and is documented as it does.
      (tools/gen_a64_sysnames.py -> a64/sysnames.zig); what it does not
      know it leaves as `.inst`, never a guess. `ladybug disas --arch
      armv8a` and the debugger's listings use it. tools/a64_disas_diff.py
-     holds every line it prints to capstone's: 0 differences in 200k
-     random words over every class, 91% of what capstone decodes covered
-     -- all of the base ISA, loads and stores, system and scalar FP;
-     Advanced SIMD and its structure loads and stores next, the rest
-     (MTE, PAC, SHA3/SM3, RCpc, FP16, BC.cond: not ARMv8.0) left out.
+     holds every line it prints to capstone's, and is now in the gate
+     (`a64-disas`, 60k words): 0 differences in 450k random words over
+     every class, 95.7% of what capstone decodes covered -- all of
+     ARMv8.0: the base ISA, loads and stores, system, scalar FP, Advanced
+     SIMD (vector and scalar, every group), the Cryptographic Extension and
+     the structure loads and stores. What it leaves as `.inst` is later
+     than the A53/A57 (MTE, PAC, SHA3/SM3/SHA512, the dot products, FCMLA,
+     BF16, SQRDMLAH, RCpc, MOPS, BC.cond) or half precision.
    - **A64-2. Exceptions and system registers.** SVC/HVC, synchronous
      aborts with ESR/FAR, IRQ/FIQ/SError routing by DAIF, VBAR_EL1 and the
      four vector groups, ELR/SPSR, ERET, EL0, MRS/MSR of the EL1 system

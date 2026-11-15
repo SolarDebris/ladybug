@@ -99,13 +99,14 @@ def main():
             stats["MISMATCH"] += 1
             bad.append((w, pc, want, mine))
     known = stats["match"] + stats["gap"] + stats["MISMATCH"]
-    print(f"{a.count} words ({a.cls}): {stats['match']} match, {stats['MISMATCH']} differ, "
-          f"{stats['gap']} not covered, {stats['both undefined']} undefined in both"
-          + (f"; coverage {100 * stats['match'] / known:.1f}% of what capstone decodes" if known else ""))
     for w, pc, want, mine in bad[:a.show]:
         print(f"  {w:08x} @{pc:x}: capstone {want!r}, ladybug {mine!r}")
     if gaps:
         print("  not covered, by capstone mnemonic:", ", ".join(f"{k} {v}" for k, v in gaps.most_common(25)))
+    # The verdict last (tests/firmware/percommit.py reads the last line).
+    print(f"{a.count} words ({a.cls}): {stats['match']} match, {stats['MISMATCH']} differ, "
+          f"{stats['gap']} not covered, {stats['both undefined']} undefined in both"
+          + (f"; coverage {100 * stats['match'] / known:.1f}% of what capstone decodes" if known else ""))
     sys.exit(1 if bad else 0)
 
 

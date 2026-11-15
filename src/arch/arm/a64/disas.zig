@@ -515,6 +515,8 @@ fn loadStore(w: *Writer, x: u32, pc: u64) Error!bool {
         try target(w, pc, off);
         return true;
     }
+    // SIMD structures, multiple and single.
+    if (bit(x, 31) == 0 and bits(x, 29, 25) == 0b00110) return structure(w, x);
     // Load/store pair.
     if (bits(x, 29, 27) == 0b101) return pair(w, x);
     if (bits(x, 29, 27) == 0b111) return single(w, x, v, rt, rn);
@@ -729,7 +731,7 @@ fn single(w: *Writer, x: u32, v: bool, rt: u32, rn: u32) Error!bool {
         },
         2 => {
             if (v or prfm) return false;
-            if (load and rn == rt and rn != 31) return false;
+            if (load and rn == rt and rn != 31 and !(sign and reg64)) return false;
             try access(w, if (load) "ldtr" else "sttr", sign, suffix, false, rt, scale, reg64, false);
             try base(w, rn);
             if (off != 0) {
@@ -741,8 +743,8 @@ fn single(w: *Writer, x: u32, v: bool, rt: u32, rn: u32) Error!bool {
         else => |k| {
             if (prfm) return false;
             // A load that writes back to its own destination: capstone's
-            // UNPREDICTABLE.
-            if (load and !v and rn == rt and rn != 31) return false;
+            // UNPREDICTABLE -- except a sign-extending one into X.
+            if (load and !v and rn == rt and rn != 31 and !(sign and reg64)) return false;
             try access(w, if (load) "ldr" else "str", sign, suffix, v, rt, scale, reg64, false);
             try base(w, rn);
             if (k == 1) {
@@ -1031,8 +1033,9 @@ fn fpImm(w: *Writer, imm8: u32) Error!void {
 }
 
 /// Scalar floating point (bits 28:24 11110, or 11111 for the three-source
-/// forms); Advanced SIMD is not covered yet.
+/// forms, with bit 30 clear), and Advanced SIMD.
 fn fpSimd(w: *Writer, x: u32) Error!bool {
+    if (bit(x, 31) == 0 and try simd(w, x)) return true;
     if (bit(x, 30) != 0) return false;
     if (bits(x, 28, 24) == 0b11110) return fpScalar(w, x);
     if (bits(x, 28, 24) == 0b11111 and bits(x, 31, 29) == 0) return fp3(w, x);
@@ -1271,6 +1274,890 @@ fn fpInt(w: *Writer, x: u32) Error!bool {
     return true;
 }
 
+// -- Advanced SIMD -----------------------------------------------------------
+
+/// An arrangement: 8b 16b 4h 8h 2s 4s 1d 2d by element size and Q.
+const arrs = [4][2][]const u8{ .{ "8b", "16b" }, .{ "4h", "8h" }, .{ "2s", "4s" }, .{ "1d", "2d" } };
+
+fn vec(w: *Writer, n: u32, size: u32, q: bool) Error!void {
+    try w.print("v{d}.{s}", .{ n, arrs[size][@intFromBool(q)] });
+}
+
+fn velem(w: *Writer, n: u32, size: u32, index: u32) Error!void {
+    try w.print("v{d}.{c}[", .{ n, "bhsd"[size] });
+    try lane(w, index);
+    try w.writeByte(']');
+}
+
+/// A lane number, as capstone prints it: decimal to 9, hex above.
+fn lane(w: *Writer, index: u32) Error!void {
+    if (index > 9) try w.print("0x{x}", .{index}) else try w.print("{d}", .{index});
+}
+
+/// `Vd.T, Vn.T[, Vm.T]` with one arrangement.
+fn vecs(w: *Writer, m: []const u8, regs: []const u32, size: u32, q: bool) Error!void {
+    try w.print("{s} ", .{m});
+    for (regs, 0..) |r, i| {
+        if (i != 0) try w.writeAll(", ");
+        try vec(w, r, size, q);
+    }
+}
+
+/// `Sd, Sn[, Sm]`: scalar registers of one size.
+fn scal(w: *Writer, m: []const u8, regs: []const u32, size: u32) Error!void {
+    try w.print("{s} ", .{m});
+    for (regs, 0..) |r, i| {
+        if (i != 0) try w.writeAll(", ");
+        try vreg(w, r, size);
+    }
+}
+
+fn simd(w: *Writer, x: u32) Error!bool {
+    const scalar = bit(x, 28) == 1;
+    if (scalar and bit(x, 30) == 0) return false;
+    // The Cryptographic Extension (AES 0x4e28..., SHA 0x5e...).
+    if (x & 0xfffe_0c00 == 0x4e28_0800) return aes(w, x);
+    if (x & 0xffe0_8c00 == 0x5e00_0000) return sha3reg(w, x);
+    if (x & 0xfffe_0c00 == 0x5e28_0800) return sha2reg(w, x);
+    const top = bits(x, 28, 24);
+    if (top == 0b01110 or top == 0b11110) {
+        if (bit(x, 21) == 1) {
+            if (bit(x, 10) == 1) return threeSame(w, x, scalar);
+            if (bits(x, 11, 10) == 0) return threeDiff(w, x, scalar);
+            if (bits(x, 11, 10) == 2 and bits(x, 20, 17) == 0) return twoMisc(w, x, scalar);
+            if (bits(x, 11, 10) == 2 and bits(x, 20, 17) == 0b1000) return if (scalar) pairwise(w, x) else across(w, x);
+            return false;
+        }
+        if (bits(x, 23, 22) == 0 and bit(x, 15) == 0 and bit(x, 10) == 1) return copy(w, x, scalar);
+        if (scalar) return false;
+        if (bit(x, 29) == 0 and bits(x, 23, 22) == 0 and bits(x, 11, 10) == 0 and bit(x, 15) == 0) return tableLookup(w, x);
+        if (bit(x, 29) == 0 and bits(x, 11, 10) == 2 and bit(x, 15) == 0) return permute(w, x);
+        if (bit(x, 29) == 1 and bits(x, 23, 22) == 0 and bit(x, 15) == 0 and bit(x, 10) == 0) return extract(w, x);
+        return false;
+    }
+    if ((top == 0b01111 or top == 0b11111) and bit(x, 23) == 0 and bit(x, 10) == 1) {
+        if (bits(x, 22, 19) == 0) return if (scalar) false else modImm(w, x);
+        return shiftImm(w, x, scalar);
+    }
+    if ((top == 0b01111 or top == 0b11111) and bit(x, 10) == 0) return byElement(w, x, scalar);
+    return false;
+}
+
+fn aes(w: *Writer, x: u32) Error!bool {
+    const m: []const u8 = switch (bits(x, 16, 12)) {
+        0b00100 => "aese",
+        0b00101 => "aesd",
+        0b00110 => "aesmc",
+        0b00111 => "aesimc",
+        else => return false,
+    };
+    try vecs(w, m, &.{ bits(x, 4, 0), bits(x, 9, 5) }, 0, true);
+    return true;
+}
+
+fn sha3reg(w: *Writer, x: u32) Error!bool {
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    const mm = bits(x, 20, 16);
+    switch (bits(x, 14, 12)) {
+        0, 1, 2 => |op| try w.print("{s} q{d}, s{d}, v{d}.4s", .{ ([3][]const u8{ "sha1c", "sha1p", "sha1m" })[op], d, n, mm }),
+        3 => try vecs(w, "sha1su0", &.{ d, n, mm }, 2, true),
+        4, 5 => |op| try w.print("{s} q{d}, q{d}, v{d}.4s", .{ if (op == 4) "sha256h" else "sha256h2", d, n, mm }),
+        6 => try vecs(w, "sha256su1", &.{ d, n, mm }, 2, true),
+        else => return false,
+    }
+    return true;
+}
+
+fn sha2reg(w: *Writer, x: u32) Error!bool {
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    switch (bits(x, 16, 12)) {
+        0 => try w.print("sha1h s{d}, s{d}", .{ d, n }),
+        1 => try vecs(w, "sha1su1", &.{ d, n }, 2, true),
+        2 => try vecs(w, "sha256su0", &.{ d, n }, 2, true),
+        else => return false,
+    }
+    return true;
+}
+
+/// Three registers of the same type, vector and scalar.
+fn threeSame(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const size = bits(x, 23, 22);
+    const opc = bits(x, 15, 11);
+    const regs = [_]u32{ bits(x, 4, 0), bits(x, 9, 5), bits(x, 20, 16) };
+    if (opc >= 0x18) {
+        // Floating point: bit 23 picks the variant, bit 22 the size.
+        const a = size >> 1;
+        const sz = size & 1;
+        const table = [2][2][8]?[]const u8{
+            .{ .{ "fmaxnm", "fmla", "fadd", "fmulx", "fcmeq", null, "fmax", "frecps" }, .{ "fminnm", "fmls", "fsub", null, null, null, "fmin", "frsqrts" } },
+            .{ .{ "fmaxnmp", null, "faddp", "fmul", "fcmge", "facge", "fmaxp", "fdiv" }, .{ "fminnmp", null, "fabd", null, "fcmgt", "facgt", "fminp", null } },
+        };
+        const m = table[u][a][opc - 0x18] orelse return false;
+        if (scalar) {
+            // FMULX, FCMEQ, FRECPS, FRSQRTS, FCMGE, FACGE, FABD, FCMGT, FACGT.
+            const ok = switch (opc - 0x18) {
+                3 => u == 0 and a == 0,
+                4 => true,
+                5 => u == 1,
+                7 => u == 0,
+                2 => u == 1 and a == 1,
+                else => false,
+            };
+            if (!ok) return false;
+            try scal(w, m, &regs, 2 + sz);
+            return true;
+        }
+        if (sz == 1 and !q) return false;
+        try vecs(w, m, &regs, 2 + sz, q);
+        return true;
+    }
+    if (opc == 0x03) {
+        if (scalar) return false;
+        const logic = [2][4][]const u8{ .{ "and", "bic", "orr", "orn" }, .{ "eor", "bsl", "bit", "bif" } };
+        if (u == 0 and size == 2 and regs[1] == regs[2]) {
+            try vecs(w, "mov", regs[0..2], 0, q);
+            return true;
+        }
+        try vecs(w, logic[u][size], &regs, 0, q);
+        return true;
+    }
+    const names3 = [2][0x18]?[]const u8{
+        .{ "shadd", "sqadd", "srhadd", null, "shsub", "sqsub", "cmgt", "cmge", "sshl", "sqshl", "srshl", "sqrshl", "smax", "smin", "sabd", "saba", "add", "cmtst", "mla", "mul", "smaxp", "sminp", "sqdmulh", "addp" },
+        .{ "uhadd", "uqadd", "urhadd", null, "uhsub", "uqsub", "cmhi", "cmhs", "ushl", "uqshl", "urshl", "uqrshl", "umax", "umin", "uabd", "uaba", "sub", "cmeq", "mls", "pmul", "umaxp", "uminp", "sqrdmulh", null },
+    };
+    const m = names3[u][opc] orelse return false;
+    if (scalar) {
+        // The saturating ops at any size; the rest on D only; SQDMULH and
+        // SQRDMULH on H and S.
+        switch (opc) {
+            0x01, 0x05, 0x09, 0x0b => {},
+            0x06, 0x07, 0x08, 0x0a, 0x10, 0x11 => if (size != 3) return false,
+            0x16 => if (size == 0 or size == 3) return false,
+            else => return false,
+        }
+        try scal(w, m, &regs, size);
+        return true;
+    }
+    switch (opc) {
+        // No 64-bit lanes.
+        0x00, 0x02, 0x04, 0x0c, 0x0d, 0x0e, 0x0f, 0x12, 0x14, 0x15 => if (size == 3) return false,
+        0x13 => if (if (u == 1) size != 0 else size == 3) return false,
+        0x16 => if (size == 0 or size == 3) return false,
+        else => {},
+    }
+    if (size == 3 and !q) return false;
+    try vecs(w, m, &regs, size, q);
+    return true;
+}
+
+/// Three registers of different types: long, wide and narrow.
+fn threeDiff(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const size = bits(x, 23, 22);
+    const opc = bits(x, 15, 12);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    const m = bits(x, 20, 16);
+    if (scalar) {
+        if (u == 1 or size == 0 or size == 3) return false;
+        const name: []const u8 = switch (opc) {
+            9 => "sqdmlal",
+            11 => "sqdmlsl",
+            13 => "sqdmull",
+            else => return false,
+        };
+        try w.print("{s} ", .{name});
+        try vreg(w, d, size + 1);
+        try w.writeAll(", ");
+        try vreg(w, n, size);
+        try w.writeAll(", ");
+        try vreg(w, m, size);
+        return true;
+    }
+    const diff_names = [2][15]?[]const u8{
+        .{ "saddl", "saddw", "ssubl", "ssubw", "addhn", "sabal", "subhn", "sabdl", "smlal", "sqdmlal", "smlsl", "sqdmlsl", "smull", "sqdmull", "pmull" },
+        .{ "uaddl", "uaddw", "usubl", "usubw", "raddhn", "uabal", "rsubhn", "uabdl", "umlal", null, "umlsl", null, "umull", null, null },
+    };
+    if (opc == 15) return false;
+    const name = diff_names[u][opc] orelse return false;
+    if (opc == 14) {
+        if (size == 1 or size == 2) return false;
+    } else if (size == 3) return false;
+    if ((opc == 9 or opc == 11 or opc == 13) and size == 0) return false;
+    try w.print("{s}{s} ", .{ name, if (q) "2" else "" });
+    const wide = struct {
+        fn t(ww: *Writer, r: u32, s: u32) Error!void {
+            if (s == 3) try ww.print("v{d}.1q", .{r}) else try vec(ww, r, s + 1, true);
+        }
+    };
+    switch (opc) {
+        1, 3 => {
+            try wide.t(w, d, size);
+            try w.writeAll(", ");
+            try wide.t(w, n, size);
+            try w.writeAll(", ");
+            try vec(w, m, size, q);
+        },
+        4, 6 => {
+            try vec(w, d, size, q);
+            try w.writeAll(", ");
+            try wide.t(w, n, size);
+            try w.writeAll(", ");
+            try wide.t(w, m, size);
+        },
+        else => {
+            try wide.t(w, d, size);
+            try w.writeAll(", ");
+            try vec(w, n, size, q);
+            try w.writeAll(", ");
+            try vec(w, m, size, q);
+        },
+    }
+    return true;
+}
+
+/// Two-register miscellaneous, vector and scalar.
+fn twoMisc(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const size = bits(x, 23, 22);
+    const opc = bits(x, 16, 12);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    // Floating point: opcode 01100-01111 with bit 23 set, and 10110-11111.
+    if ((opc >= 0b01100 and opc <= 0b01111 and size >= 2) or opc >= 0b10110) {
+        return twoMiscFp(w, x, scalar);
+    }
+    const Op = struct { m: []const u8, sizes: u4, zero: bool = false, narrow: bool = false, long: bool = false };
+    const table = [2][20]?Op{
+        .{
+            .{ .m = "rev64", .sizes = 0b0111 },  .{ .m = "rev16", .sizes = 0b0001 }, .{ .m = "saddlp", .sizes = 0b0111, .long = true },
+            .{ .m = "suqadd", .sizes = 0b1111 }, .{ .m = "cls", .sizes = 0b0111 },   .{ .m = "cnt", .sizes = 0b0001 },
+            .{ .m = "sadalp", .sizes = 0b0111, .long = true }, .{ .m = "sqabs", .sizes = 0b1111 }, .{ .m = "cmgt", .sizes = 0b1111, .zero = true },
+            .{ .m = "cmeq", .sizes = 0b1111, .zero = true }, .{ .m = "cmlt", .sizes = 0b1111, .zero = true }, .{ .m = "abs", .sizes = 0b1111 },
+            null, null, null, null, null, null, .{ .m = "xtn", .sizes = 0b0111, .narrow = true }, null,
+        },
+        .{
+            .{ .m = "rev32", .sizes = 0b0011 }, null, .{ .m = "uaddlp", .sizes = 0b0111, .long = true },
+            .{ .m = "usqadd", .sizes = 0b1111 }, .{ .m = "clz", .sizes = 0b0111 }, .{ .m = "mvn", .sizes = 0b0011 },
+            .{ .m = "uadalp", .sizes = 0b0111, .long = true }, .{ .m = "sqneg", .sizes = 0b1111 }, .{ .m = "cmge", .sizes = 0b1111, .zero = true },
+            .{ .m = "cmle", .sizes = 0b1111, .zero = true }, null, .{ .m = "neg", .sizes = 0b1111 },
+            null, null, null, null, null, null, .{ .m = "sqxtun", .sizes = 0b0111, .narrow = true }, .{ .m = "shll", .sizes = 0b0111 },
+        },
+    };
+    var op: Op = if (opc < 20) (table[u][opc] orelse return false) else if (opc == 0b10100)
+        (if (u == 0) Op{ .m = "sqxtn", .sizes = 0b0111, .narrow = true } else Op{ .m = "uqxtn", .sizes = 0b0111, .narrow = true })
+    else
+        return false;
+    if (opc == 0b10100) {} else if (opc >= 20) return false;
+    if (u == 1 and opc == 5 and size == 1) op.m = "rbit";
+    if (op.sizes >> @intCast(size) & 1 == 0) return false;
+    if (scalar) {
+        // SUQADD/USQADD, SQABS/SQNEG, SQXTN/UQXTN/SQXTUN at any size; the
+        // compares with zero, ABS and NEG on D.
+        switch (opc) {
+            3, 7 => {},
+            8, 9, 10, 11 => if (size != 3) return false,
+            0b10010 => if (u == 0) return false,
+            0b10100 => {},
+            else => return false,
+        }
+        if (op.narrow) {
+            try scal(w, op.m, &.{d}, size);
+            try w.writeAll(", ");
+            try vreg(w, n, size + 1);
+        } else {
+            try scal(w, op.m, &.{ d, n }, size);
+            if (op.zero) try w.writeAll(", #0");
+        }
+        return true;
+    }
+    if (op.narrow) {
+        try w.print("{s}{s} ", .{ op.m, if (q) "2" else "" });
+        try vec(w, d, size, q);
+        try w.writeAll(", ");
+        try vec(w, n, size + 1, true);
+        return true;
+    }
+    if (opc == 0b10011) {
+        // SHLL: the shift is the element size.
+        try w.print("shll{s} ", .{if (q) "2" else ""});
+        try vec(w, d, size + 1, true);
+        try w.writeAll(", ");
+        try vec(w, n, size, q);
+        try w.print(", #{d}", .{@as(u32, 8) << @intCast(size)});
+        return true;
+    }
+    if (size == 3 and !q) return false;
+    if (op.long) {
+        try w.print("{s} ", .{op.m});
+        try vec(w, d, size + 1, q);
+        try w.writeAll(", ");
+        try vec(w, n, size, q);
+        return true;
+    }
+    try vecs(w, op.m, &.{ d, n }, size, q);
+    if (op.zero) try w.writeAll(", #0");
+    return true;
+}
+
+fn twoMiscFp(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const a = bit(x, 23);
+    const sz = bit(x, 22);
+    const opc = bits(x, 16, 12);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    // The narrowing and lengthening conversions (bit 23 clear).
+    if (opc == 0b10110 or opc == 0b10111) {
+        if (a != 0) return false;
+        if (opc == 0b10110 and u == 1) {
+            // FCVTXN: double to single only.
+            if (sz == 0) return false;
+            if (scalar) {
+                try w.print("fcvtxn s{d}, d{d}", .{ d, n });
+                return true;
+            }
+            try w.print("fcvtxn{s} ", .{if (q) "2" else ""});
+            try vec(w, d, 2, q);
+            try w.writeAll(", ");
+            try vec(w, n, 3, true);
+            return true;
+        }
+        if (scalar or u == 1) return false;
+        const narrow = opc == 0b10110;
+        try w.print("{s}{s} ", .{ if (narrow) "fcvtn" else "fcvtl", if (q) "2" else "" });
+        if (narrow) {
+            try vec(w, d, 1 + sz, q);
+            try w.writeAll(", ");
+            try vec(w, n, 2 + sz, true);
+        } else {
+            try vec(w, d, 2 + sz, true);
+            try w.writeAll(", ");
+            try vec(w, n, 1 + sz, q);
+        }
+        return true;
+    }
+    const Op = struct { m: []const u8, zero: bool = false, scalar_ok: bool = true, single: bool = false };
+    // By U, a, opcode - 0b01100 (01100..11111).
+    const t = [2][2][20]?Op{
+        .{
+            .{ null, null, null, null, null, null, null, null, null, null, null, null, .{ .m = "frintn", .scalar_ok = false }, .{ .m = "frintm", .scalar_ok = false }, .{ .m = "fcvtns" }, .{ .m = "fcvtms" }, .{ .m = "fcvtas" }, .{ .m = "scvtf" }, null, null },
+            .{ .{ .m = "fcmgt", .zero = true }, .{ .m = "fcmeq", .zero = true }, .{ .m = "fcmlt", .zero = true }, .{ .m = "fabs", .scalar_ok = false }, null, null, null, null, null, null, null, null, .{ .m = "frintp", .scalar_ok = false }, .{ .m = "frintz", .scalar_ok = false }, .{ .m = "fcvtps" }, .{ .m = "fcvtzs" }, .{ .m = "urecpe", .scalar_ok = false, .single = true }, .{ .m = "frecpe" }, null, .{ .m = "frecpx" } },
+        },
+        .{
+            .{ null, null, null, null, null, null, null, null, null, null, null, null, .{ .m = "frinta", .scalar_ok = false }, .{ .m = "frintx", .scalar_ok = false }, .{ .m = "fcvtnu" }, .{ .m = "fcvtmu" }, .{ .m = "fcvtau" }, .{ .m = "ucvtf" }, null, null },
+            .{ .{ .m = "fcmge", .zero = true }, .{ .m = "fcmle", .zero = true }, null, .{ .m = "fneg", .scalar_ok = false }, null, null, null, null, null, null, null, null, null, .{ .m = "frinti", .scalar_ok = false }, .{ .m = "fcvtpu" }, .{ .m = "fcvtzu" }, .{ .m = "ursqrte", .scalar_ok = false, .single = true }, .{ .m = "frsqrte" }, null, .{ .m = "fsqrt", .scalar_ok = false } },
+        },
+    };
+    if (opc < 0b01100) return false;
+    const op = t[u][a][opc - 0b01100] orelse return false;
+    if (std.mem.eql(u8, op.m, "frecpx") and !scalar) return false;
+    if (scalar) {
+        if (!op.scalar_ok) return false;
+        try scal(w, op.m, &.{ d, n }, 2 + sz);
+        if (op.zero) try w.writeAll(", #0.0");
+        return true;
+    }
+    if (op.single and sz == 1) return false;
+    if (sz == 1 and !q) return false;
+    try vecs(w, op.m, &.{ d, n }, 2 + sz, q);
+    if (op.zero) try w.writeAll(", #0.0");
+    return true;
+}
+
+/// Across lanes: ADDV, the long add, the maxima and minima.
+fn across(w: *Writer, x: u32) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const size = bits(x, 23, 22);
+    const opc = bits(x, 16, 12);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    if (opc == 0b01100 or opc == 0b01111) {
+        // FMAXNMV/FMINNMV, FMAXV/FMINV: on 4S only (U set).
+        if (u == 0 or size & 1 != 0 or !q) return false;
+        const min = size >> 1 == 1;
+        try w.print("{s} s{d}, ", .{ if (opc == 0b01100) (if (min) "fminnmv" else "fmaxnmv") else (if (min) "fminv" else "fmaxv"), d });
+        try vec(w, n, 2, true);
+        return true;
+    }
+    const m: []const u8 = switch (opc) {
+        0b00011 => if (u == 0) "saddlv" else "uaddlv",
+        0b01010 => if (u == 0) "smaxv" else "umaxv",
+        0b11010 => if (u == 0) "sminv" else "uminv",
+        0b11011 => if (u == 0) "addv" else return false,
+        else => return false,
+    };
+    if (size == 3 or (size == 2 and !q)) return false;
+    try w.print("{s} ", .{m});
+    try vreg(w, d, if (opc == 0b00011) size + 1 else size);
+    try w.writeAll(", ");
+    try vec(w, n, size, q);
+    return true;
+}
+
+/// Scalar pairwise: ADDP on D, and the FP pairwise reductions.
+fn pairwise(w: *Writer, x: u32) Error!bool {
+    const u = bit(x, 29);
+    const size = bits(x, 23, 22);
+    const opc = bits(x, 16, 12);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    if (u == 0) {
+        if (opc != 0b11011 or size != 3) return false;
+        try w.print("addp d{d}, ", .{d});
+        try vec(w, n, 3, true);
+        return true;
+    }
+    const a = size >> 1;
+    const sz = size & 1;
+    const m: []const u8 = switch (opc) {
+        0b01100 => if (a == 0) "fmaxnmp" else "fminnmp",
+        0b01101 => if (a == 0) "faddp" else return false,
+        0b01111 => if (a == 0) "fmaxp" else "fminp",
+        else => return false,
+    };
+    try w.print("{s} ", .{m});
+    try vreg(w, d, 2 + sz);
+    try w.writeAll(", ");
+    try vec(w, n, 2 + sz, sz == 1);
+    return true;
+}
+
+/// DUP, INS, SMOV, UMOV (and their MOV aliases).
+fn copy(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const op = bit(x, 29);
+    const imm5 = bits(x, 20, 16);
+    const imm4 = bits(x, 14, 11);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    if (imm5 & 0xf == 0) return false;
+    const size: u32 = @ctz(imm5);
+    const index = imm5 >> @intCast(size + 1);
+    if (scalar) {
+        // DUP (element), scalar: capstone prints MOV.
+        if (op != 0 or imm4 != 0) return false;
+        try w.writeAll("mov ");
+        try vreg(w, d, size);
+        try w.writeAll(", ");
+        try velem(w, n, size, index);
+        return true;
+    }
+    if (op == 1) {
+        // INS (element).
+        if (!q) return false;
+        try w.writeAll("mov ");
+        try velem(w, d, size, index);
+        try w.writeAll(", ");
+        try velem(w, n, size, imm4 >> @intCast(size));
+        return true;
+    }
+    switch (imm4) {
+        0 => {
+            if (size == 3 and !q) return false;
+            try w.writeAll("dup ");
+            try vec(w, d, size, q);
+            try w.writeAll(", ");
+            try velem(w, n, size, index);
+        },
+        1 => {
+            if (size == 3 and !q) return false;
+            try w.writeAll("dup ");
+            try vec(w, d, size, q);
+            try w.writeAll(", ");
+            try gpr(w, n, size == 3, false);
+        },
+        3 => {
+            if (!q) return false;
+            try w.writeAll("mov ");
+            try velem(w, d, size, index);
+            try w.writeAll(", ");
+            try gpr(w, n, size == 3, false);
+        },
+        5 => {
+            if (size == 3 or (size == 2 and !q)) return false;
+            try w.writeAll("smov ");
+            try gpr(w, d, q, false);
+            try w.writeAll(", ");
+            try velem(w, n, size, index);
+        },
+        7 => {
+            if (q != (size == 3)) return false;
+            try w.writeAll(if (size >= 2) "mov " else "umov ");
+            try gpr(w, d, q, false);
+            try w.writeAll(", ");
+            try velem(w, n, size, index);
+        },
+        else => return false,
+    }
+    return true;
+}
+
+fn regList(w: *Writer, first: u32, count: u32, size: u32, q: bool, elem: bool) Error!void {
+    try w.writeByte('{');
+    for (0..count) |i| {
+        if (i != 0) try w.writeAll(", ");
+        const r = (first + @as(u32, @intCast(i))) % 32;
+        if (elem) try w.print("v{d}.{c}", .{ r, "bhsd"[size] }) else try vec(w, r, size, q);
+    }
+    try w.writeByte('}');
+}
+
+fn tableLookup(w: *Writer, x: u32) Error!bool {
+    const q = bit(x, 30) == 1;
+    try w.print("{s} ", .{if (bit(x, 12) == 1) "tbx" else "tbl"});
+    try vec(w, bits(x, 4, 0), 0, q);
+    try w.writeAll(", ");
+    try regList(w, bits(x, 9, 5), bits(x, 14, 13) + 1, 0, true, false);
+    try w.writeAll(", ");
+    try vec(w, bits(x, 20, 16), 0, q);
+    return true;
+}
+
+fn permute(w: *Writer, x: u32) Error!bool {
+    const q = bit(x, 30) == 1;
+    const size = bits(x, 23, 22);
+    const m: []const u8 = switch (bits(x, 14, 12)) {
+        1 => "uzp1",
+        2 => "trn1",
+        3 => "zip1",
+        5 => "uzp2",
+        6 => "trn2",
+        7 => "zip2",
+        else => return false,
+    };
+    if (size == 3 and !q) return false;
+    try vecs(w, m, &.{ bits(x, 4, 0), bits(x, 9, 5), bits(x, 20, 16) }, size, q);
+    return true;
+}
+
+fn extract(w: *Writer, x: u32) Error!bool {
+    const q = bit(x, 30) == 1;
+    const pos = bits(x, 14, 11);
+    if (!q and pos >= 8) return false;
+    try vecs(w, "ext", &.{ bits(x, 4, 0), bits(x, 9, 5), bits(x, 20, 16) }, 0, q);
+    try w.writeAll(", ");
+    try uimm(w, pos);
+    return true;
+}
+
+/// MOVI, MVNI, ORR, BIC (vector, immediate) and FMOV (vector, immediate).
+fn modImm(w: *Writer, x: u32) Error!bool {
+    const q = bit(x, 30) == 1;
+    const op = bit(x, 29);
+    const cmode = bits(x, 15, 12);
+    if (bit(x, 11) != 0) return false;
+    const d = bits(x, 4, 0);
+    const imm8: u32 = (bits(x, 18, 16) << 5) | bits(x, 9, 5);
+    if (cmode == 0b1111) {
+        if (op == 1 and !q) return false;
+        try w.writeAll("fmov ");
+        try vec(w, d, if (op == 1) 3 else 2, q);
+        try w.writeAll(", ");
+        try fpImm(w, imm8);
+        return true;
+    }
+    if (cmode == 0b1110) {
+        if (op == 0) {
+            try w.writeAll("movi ");
+            try vec(w, d, 0, q);
+            try w.writeAll(", ");
+            try uimm(w, imm8);
+            return true;
+        }
+        var v: u64 = 0;
+        for (0..8) |k| {
+            if (imm8 >> @intCast(k) & 1 != 0) v |= @as(u64, 0xff) << @intCast(8 * k);
+        }
+        try w.writeAll("movi ");
+        if (q) try w.print("v{d}.2d", .{d}) else try w.print("d{d}", .{d});
+        // Capstone's "%#016llx": sixteen characters with the 0x, and none
+        // for zero.
+        if (v == 0) {
+            try w.writeAll(", #0000000000000000");
+        } else try w.print(", #0x{x:0>14}", .{v});
+        return true;
+    }
+    const sixteen = cmode >> 2 == 0b10;
+    const ones = cmode >> 1 == 0b110;
+    const logic = cmode & 1 == 1 and !ones;
+    const m: []const u8 = if (logic) (if (op == 0) "orr" else "bic") else (if (op == 0) "movi" else "mvni");
+    try w.print("{s} ", .{m});
+    try vec(w, d, if (sixteen) 1 else 2, q);
+    try w.writeAll(", ");
+    try uimm(w, imm8);
+    if (ones) {
+        try w.print(", msl #{d}", .{@as(u32, 8) << @intCast(cmode & 1)});
+    } else {
+        const amount = 8 * ((cmode >> 1) & (if (sixteen) @as(u32, 1) else 3));
+        if (amount != 0) try w.print(", lsl #{d}", .{amount});
+    }
+    return true;
+}
+
+/// Shift by immediate, vector and scalar.
+fn shiftImm(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const immh = bits(x, 22, 19);
+    const immhb = bits(x, 22, 16);
+    const opc = bits(x, 15, 11);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    const size: u32 = 31 - @clz(immh);
+    const esize: u32 = @as(u32, 8) << @intCast(size);
+    const right = 2 * esize - immhb;
+    const left = immhb - esize;
+    const Kind = enum { right, left, narrow, long, fixed };
+    const Op = struct { m: []const u8, kind: Kind };
+    const op: Op = switch (opc) {
+        0b00000 => .{ .m = if (u == 0) "sshr" else "ushr", .kind = .right },
+        0b00010 => .{ .m = if (u == 0) "ssra" else "usra", .kind = .right },
+        0b00100 => .{ .m = if (u == 0) "srshr" else "urshr", .kind = .right },
+        0b00110 => .{ .m = if (u == 0) "srsra" else "ursra", .kind = .right },
+        0b01000 => if (u == 1) .{ .m = "sri", .kind = .right } else return false,
+        0b01010 => .{ .m = if (u == 0) "shl" else "sli", .kind = .left },
+        0b01100 => if (u == 1) .{ .m = "sqshlu", .kind = .left } else return false,
+        0b01110 => .{ .m = if (u == 0) "sqshl" else "uqshl", .kind = .left },
+        0b10000 => .{ .m = if (u == 0) "shrn" else "sqshrun", .kind = .narrow },
+        0b10001 => .{ .m = if (u == 0) "rshrn" else "sqrshrun", .kind = .narrow },
+        0b10010 => .{ .m = if (u == 0) "sqshrn" else "uqshrn", .kind = .narrow },
+        0b10011 => .{ .m = if (u == 0) "sqrshrn" else "uqrshrn", .kind = .narrow },
+        0b10100 => .{ .m = if (u == 0) "sshll" else "ushll", .kind = .long },
+        0b11100 => .{ .m = if (u == 0) "scvtf" else "ucvtf", .kind = .fixed },
+        0b11111 => .{ .m = if (u == 0) "fcvtzs" else "fcvtzu", .kind = .fixed },
+        else => return false,
+    };
+    if (op.kind == .fixed) {
+        // On S and D (H is ARMv8.2).
+        if (size < 2) return false;
+        if (scalar) {
+            try scal(w, op.m, &.{ d, n }, size);
+        } else {
+            if (size == 3 and !q) return false;
+            try vecs(w, op.m, &.{ d, n }, size, q);
+        }
+        try w.writeAll(", ");
+        try uimm(w, right);
+        return true;
+    }
+    if (op.kind == .narrow or op.kind == .long) {
+        if (size == 3) return false;
+        if (scalar) {
+            if (op.kind == .long or (u == 0 and (opc == 0b10000 or opc == 0b10001))) return false;
+            try scal(w, op.m, &.{d}, size);
+            try w.writeAll(", ");
+            try vreg(w, n, size + 1);
+            try w.writeAll(", ");
+            try uimm(w, right);
+            return true;
+        }
+        try w.print("{s}{s} ", .{ op.m, if (q) "2" else "" });
+        if (op.kind == .narrow) {
+            try vec(w, d, size, q);
+            try w.writeAll(", ");
+            try vec(w, n, size + 1, true);
+            try w.writeAll(", ");
+            try uimm(w, right);
+        } else {
+            try vec(w, d, size + 1, true);
+            try w.writeAll(", ");
+            try vec(w, n, size, q);
+            try w.writeAll(", ");
+            try uimm(w, left);
+        }
+        return true;
+    }
+    if (scalar) {
+        // The saturating left shifts at any size; the rest on D only.
+        if (opc != 0b01100 and opc != 0b01110 and size != 3) return false;
+        try scal(w, op.m, &.{ d, n }, size);
+    } else {
+        if (size == 3 and !q) return false;
+        try vecs(w, op.m, &.{ d, n }, size, q);
+    }
+    try w.writeAll(", ");
+    try uimm(w, if (op.kind == .right) right else left);
+    return true;
+}
+
+/// By element (an indexed lane of Vm), vector and scalar.
+fn byElement(w: *Writer, x: u32, scalar: bool) Error!bool {
+    const q = bit(x, 30) == 1;
+    const u = bit(x, 29);
+    const size = bits(x, 23, 22);
+    const opc = bits(x, 15, 12);
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    const l = bit(x, 21);
+    const mbit = bit(x, 20);
+    const h = bit(x, 11);
+    const fp = u == 0 and (opc == 1 or opc == 5 or opc == 9) or u == 1 and opc == 9;
+    // The lane and Vm: H:L:M with Vm in v0-v15 for halfwords, H:L for
+    // words, H for doublewords.
+    var rm = bits(x, 19, 16);
+    var index: u32 = 0;
+    var esize: u32 = size;
+    if (fp) {
+        // FP: S (size 10) and D (11); H (00) is ARMv8.2.
+        if (size < 2) return false;
+        esize = size;
+        if (size == 3) {
+            if (l != 0 or (!q and !scalar)) return false;
+            index = h;
+        } else index = (h << 1) | l;
+        rm |= mbit << 4;
+    } else switch (size) {
+        1 => index = (h << 2) | (l << 1) | mbit,
+        2 => {
+            index = (h << 1) | l;
+            rm |= mbit << 4;
+        },
+        else => return false,
+    }
+    const Op = struct { m: []const u8, long: bool = false };
+    const op: Op = if (u == 0) switch (opc) {
+        1 => .{ .m = "fmla" },
+        5 => .{ .m = "fmls" },
+        9 => .{ .m = "fmul" },
+        2 => .{ .m = "smlal", .long = true },
+        3 => .{ .m = "sqdmlal", .long = true },
+        6 => .{ .m = "smlsl", .long = true },
+        7 => .{ .m = "sqdmlsl", .long = true },
+        8 => .{ .m = "mul" },
+        10 => .{ .m = "smull", .long = true },
+        11 => .{ .m = "sqdmull", .long = true },
+        12 => .{ .m = "sqdmulh" },
+        13 => .{ .m = "sqrdmulh" },
+        else => return false,
+    } else switch (opc) {
+        0 => .{ .m = "mla" },
+        2 => .{ .m = "umlal", .long = true },
+        4 => .{ .m = "mls" },
+        6 => .{ .m = "umlsl", .long = true },
+        9 => .{ .m = "fmulx" },
+        10 => .{ .m = "umull", .long = true },
+        else => return false,
+    };
+    if (scalar) {
+        // FP, and the saturating doubling ones.
+        const ok = fp or opc == 3 or opc == 7 or opc == 11 or opc == 12 or opc == 13;
+        if (!ok or u == 1 and !fp) return false;
+        try w.print("{s} ", .{op.m});
+        try vreg(w, d, if (op.long) esize + 1 else esize);
+        try w.writeAll(", ");
+        try vreg(w, n, esize);
+        try w.writeAll(", ");
+        try velem(w, rm, esize, index);
+        return true;
+    }
+    if (op.long) {
+        try w.print("{s}{s} ", .{ op.m, if (q) "2" else "" });
+        try vec(w, d, esize + 1, true);
+        try w.writeAll(", ");
+        try vec(w, n, esize, q);
+    } else {
+        try w.print("{s} ", .{op.m});
+        try vec(w, d, esize, q);
+        try w.writeAll(", ");
+        try vec(w, n, esize, q);
+    }
+    try w.writeAll(", ");
+    try velem(w, rm, esize, index);
+    return true;
+}
+
+/// LD1-LD4/ST1-ST4, multiple and single structures, and LD1R-LD4R.
+fn structure(w: *Writer, x: u32) Error!bool {
+    const q = bit(x, 30) == 1;
+    const l = bit(x, 22) == 1;
+    const post = bit(x, 23) == 1;
+    const rm = bits(x, 20, 16);
+    const rn = bits(x, 9, 5);
+    const rt = bits(x, 4, 0);
+    const size = bits(x, 11, 10);
+    if (!post and rm != 0) return false;
+    var bytes: u32 = 0;
+    if (bit(x, 24) == 0) {
+        // Multiple structures.
+        if (bit(x, 21) != 0) return false;
+        const Form = struct { selem: u32, regs: u32 };
+        const form: Form = switch (bits(x, 15, 12)) {
+            0b0000 => .{ .selem = 4, .regs = 4 },
+            0b0010 => .{ .selem = 1, .regs = 4 },
+            0b0100 => .{ .selem = 3, .regs = 3 },
+            0b0110 => .{ .selem = 1, .regs = 3 },
+            0b0111 => .{ .selem = 1, .regs = 1 },
+            0b1000 => .{ .selem = 2, .regs = 2 },
+            0b1010 => .{ .selem = 1, .regs = 2 },
+            else => return false,
+        };
+        if (size == 3 and !q and form.selem != 1) return false;
+        try w.print("{s}{d} ", .{ if (l) "ld" else "st", form.selem });
+        try regList(w, rt, form.regs, size, q, false);
+        bytes = form.regs * (if (q) @as(u32, 16) else 8);
+    } else {
+        // Single structure, or replicate.
+        const opcode = bits(x, 15, 13);
+        const s = bit(x, 12);
+        const r = bit(x, 21);
+        const selem = ((opcode & 1) << 1 | r) + 1;
+        if (opcode >= 6) {
+            if (!l or s != 0) return false;
+            try w.print("ld{d}r ", .{selem});
+            try regList(w, rt, selem, size, q, false);
+            bytes = selem << @intCast(size);
+        } else {
+            var esize: u32 = undefined;
+            var index: u32 = undefined;
+            switch (opcode >> 1) {
+                0 => {
+                    esize = 0;
+                    index = (@as(u32, @intFromBool(q)) << 3) | (s << 2) | size;
+                },
+                1 => {
+                    if (size & 1 != 0) return false;
+                    esize = 1;
+                    index = (@as(u32, @intFromBool(q)) << 2) | (s << 1) | (size >> 1);
+                },
+                else => {
+                    if (size == 0) {
+                        esize = 2;
+                        index = (@as(u32, @intFromBool(q)) << 1) | s;
+                    } else if (size == 1 and s == 0) {
+                        esize = 3;
+                        index = @intFromBool(q);
+                    } else return false;
+                },
+            }
+            try w.print("{s}{d} ", .{ if (l) "ld" else "st", selem });
+            try regList(w, rt, selem, esize, q, true);
+            try w.writeByte('[');
+            try lane(w, index);
+            try w.writeByte(']');
+            bytes = selem << @intCast(esize);
+        }
+    }
+    try w.writeAll(", ");
+    try base(w, rn);
+    try w.writeByte(']');
+    if (post) {
+        if (rm == 31) try w.print(", #{d}", .{bytes}) else {
+            try w.writeAll(", ");
+            try gpr(w, rm, true, false);
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -1296,6 +2183,14 @@ test "a few of each class, as capstone prints them" {
     try expectDis(0x1ac24020, 0x1000, "crc32b w0, w1, w2");
     try expectDis(0x1e2e1000, 0x1000, "fmov s0, #1.00000000");
     try expectDis(0x9a9f17e0, 0x1000, "cset x0, eq");
+    // Advanced SIMD and the structures.
+    try expectDis(0x4ea28420, 0x1000, "add v0.4s, v1.4s, v2.4s");
+    try expectDis(0x4ea11c20, 0x1000, "mov v0.16b, v1.16b");
+    try expectDis(0x0e143c20, 0x1000, "mov w0, v1.s[2]");
+    try expectDis(0x4c40a000, 0x1000, "ld1 {v0.16b, v1.16b}, [x0]");
+    try expectDis(0x6e035ccc, 0x1000, "mov v12.b[1], v6.b[0xb]");
+    try expectDis(0x6f01e490, 0x1000, "movi v16.2d, #0x00ff0000ff0000");
+    try expectDis(0x4e284820, 0x1000, "aese v0.16b, v1.16b");
 }
 
 test "an unknown encoding prints nothing" {
