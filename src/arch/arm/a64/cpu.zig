@@ -22,6 +22,10 @@ const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
 const mmu_mod = @import("mmu.zig");
+// The GIC and the generic timer are the ARMv7-A core's: the same devices,
+// the timer's registers system registers here instead of CP15.
+const gic_mod = @import("../a/gic.zig");
+const timer_mod = @import("../a/timer.zig");
 const sysreg = lift.sysreg;
 
 pub const HelperId = lift.HelperId;
@@ -106,6 +110,9 @@ pub const Config = struct {
     /// HVC is answered by PSCI firmware, as QEMU's virt does for a guest
     /// with no EL2 of its own; otherwise HVC is UNDEFINED.
     psci: bool = false,
+    /// A GICv2 in the core (distributor and CPU interface), which the
+    /// generic timer's PPIs and every peripheral's line go to.
+    gic: ?struct { dist: u32, cpu: u32 } = null,
 };
 
 /// The EL1 and EL0 system registers the core keeps: core state (in a
@@ -132,7 +139,8 @@ pub const Sys = extern struct {
     tpidr_el0: u64 = 0,
     tpidrro_el0: u64 = 0,
     csselr: u64 = 0,
-    cntkctl: u64 = 0,
+    /// The generic timer, CNTKCTL_EL1 included (as `kctl`).
+    timer: timer_mod.Timer = .{},
     mdscr: u64 = 0,
     oslsr: u64 = 0xa, // OSLK set out of reset (OSLM 0b10)
     pmuserenr: u64 = 0,
@@ -195,6 +203,7 @@ pub const Cpu = struct {
     mmu_tlb: mmu_mod.Tlb = .{},
     /// Why the last translation failed, for ESR's DFSC/IFSC.
     mmu_fault: mmu_mod.Fault = .{},
+    gic: ?*gic_mod.Gic = null,
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures.
@@ -209,10 +218,19 @@ pub const Cpu = struct {
         unalign_trap: bool,
         exit_request: bool,
         last_retired: u64,
+        /// The GIC's registers (its `notify` is the core's own).
+        gic: ?[@sizeOf(gic_mod.Gic)]u8,
     };
 
     pub fn saveCore(self: *const Cpu) Core {
+        var gic_bytes: ?[@sizeOf(gic_mod.Gic)]u8 = null;
+        if (self.gic) |g| {
+            var copy = g.*;
+            copy.notify = undefined;
+            gic_bytes = std.mem.toBytes(copy);
+        }
         return .{
+            .gic = gic_bytes,
             .state = self.state,
             .sys = self.sys,
             .sp_el0 = self.sp_el0,
@@ -239,18 +257,33 @@ pub const Cpu = struct {
         self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
+        if (self.gic) |g| if (c.gic) |bytes| {
+            const notify = g.notify;
+            g.* = std.mem.bytesToValue(gic_mod.Gic, &bytes);
+            g.notify = notify;
+        };
         self.flushTranslation();
         self.syncMmu();
     }
 
     pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
         const self = try gpa.create(Cpu);
+        errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
+        if (cfg.gic) |g| {
+            self.gic = try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = gicNotify });
+        }
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
+        if (self.gic) |g| g.destroy(gpa);
         gpa.destroy(self);
+    }
+
+    fn gicNotify(ctx: ?*anyopaque) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        self.exit_request = true;
     }
 
     /// Reset at EL1h with every exception masked, at `entry` -- what QEMU's
@@ -271,6 +304,11 @@ pub const Cpu = struct {
         self.syncUnalign();
         self.flushTranslation();
         self.syncMmu();
+        if (self.gic) |g| {
+            g.reset();
+            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
+            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+        }
         return null;
     }
 
@@ -334,15 +372,26 @@ pub const Cpu = struct {
         return self.sleeping != .awake;
     }
 
+    /// The generic timer's next rising output, the only thing the core
+    /// wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
-        _ = self;
-        _ = now;
-        return null;
+        if (self.gic == null) return null;
+        return self.sys.timer.nextDue(now);
     }
 
+    /// The soonest clock at which the core has something to do by itself,
+    /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
-        _ = self;
-        return std.math.maxInt(u64);
+        if (self.gic == null) return std.math.maxInt(u64);
+        return self.sys.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+    }
+
+    /// Drive the timer PPIs from the counter at `now`.
+    fn updateTimer(self: *Cpu, now: u64) void {
+        const g = self.gic orelse return;
+        const t = &self.sys.timer;
+        g.setInput(gic_mod.PPI_PHYS_TIMER, t.phys.output(now));
+        g.setInput(gic_mod.PPI_VIRT_TIMER, t.virt.output(t.virtCount(now)));
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -418,10 +467,27 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Between blocks: the timer's outputs, then an IRQ or FIQ the GIC
+    /// signals and PSTATE does not mask (D A I F in bits 3:0) -- taken
+    /// with the next instruction as the return address. A pending one wakes
+    /// WFI even when masked.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
-        _ = settle;
         self.last_retired = now;
+        self.updateTimer(now);
+        const g = self.gic orelse return null;
+        const irq = g.irqOut();
+        const fiq = g.fiqOut();
+        const s = &self.state;
+        if (fiq and s.daif & 1 == 0) {
+            settle.run();
+            self.takeException(.fiq, s.pc, null, null);
+        } else if (irq and s.daif & 2 == 0) {
+            settle.run();
+            self.takeException(.irq, s.pc, null, null);
+        } else if (self.sleeping != .awake and (irq or fiq)) {
+            self.sleeping = .awake;
+        }
         return null;
     }
 
@@ -471,10 +537,9 @@ pub const Cpu = struct {
     }
 
     fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
-        _ = ctx;
         _ = source;
-        _ = irq;
-        _ = level;
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        if (self.gic) |g| g.setLine(irq, level);
     }
 
     // -- the exception model ---------------------------------------------------
@@ -793,10 +858,24 @@ pub const Cpu = struct {
             sysreg(3, 3, 13, 0, 3) => return r.tpidrro_el0,
             sysreg(3, 3, 0, 0, 1) => return if (el0 and r.sctlr & (1 << 15) == 0) null else m.ctr, // CTR_EL0 (UCT)
             sysreg(3, 3, 0, 0, 7) => return @as(u64, m.dcz_bs) | (if (el0 and r.sctlr & (1 << 14) == 0) @as(u64, 1 << 4) else 0), // DCZID_EL0 (DZP)
-            sysreg(3, 3, 14, 0, 0) => return 62_500_000, // CNTFRQ_EL0: QEMU's
-            sysreg(3, 3, 14, 0, 1), sysreg(3, 3, 14, 0, 2) => return self.last_retired, // CNTPCT, CNTVCT
             sysreg(3, 3, 9, 14, 0) => return r.pmuserenr,
             else => {},
+        }
+        if (self.timerReg(enc)) |which| {
+            if (el0 and !self.el0Timer(which, false)) return null;
+            const t = &r.timer;
+            const now = self.last_retired;
+            return switch (which) {
+                .frq => t.frq,
+                .pct => now,
+                .vct => t.virtCount(now),
+                .p_tval => t.phys.readTval(now),
+                .p_ctl => t.phys.readCtl(now),
+                .p_cval => t.phys.cval,
+                .v_tval => t.virt.readTval(t.virtCount(now)),
+                .v_ctl => t.virt.readCtl(t.virtCount(now)),
+                .v_cval => t.virt.cval,
+            };
         }
         if (el0) return null;
         return switch (enc) {
@@ -822,7 +901,11 @@ pub const Cpu = struct {
             sysreg(3, 0, 12, 1, 1) => r.disr,
             sysreg(3, 0, 13, 0, 1) => r.contextidr,
             sysreg(3, 0, 13, 0, 4) => r.tpidr_el1,
-            sysreg(3, 0, 14, 1, 0) => r.cntkctl,
+            sysreg(3, 0, 14, 1, 0) => r.timer.kctl,
+            sysreg(3, 0, 12, 1, 0) => blk: { // ISR_EL1: I (7) and F (6) pending
+                const g = self.gic orelse break :blk 0;
+                break :blk (@as(u64, @intFromBool(g.irqOut())) << 7) | (@as(u64, @intFromBool(g.fiqOut())) << 6);
+            },
             // Identification.
             sysreg(3, 0, 0, 0, 0) => m.midr,
             sysreg(3, 0, 0, 0, 5) => 0x8000_0000, // MPIDR: one CPU, affinity 0
@@ -885,6 +968,26 @@ pub const Cpu = struct {
             },
             else => {},
         }
+        if (self.timerReg(enc)) |which| {
+            if (el0 and !self.el0Timer(which, true)) return false;
+            const t = &r.timer;
+            const now = self.last_retired;
+            switch (which) {
+                .frq => {
+                    if (el0) return false;
+                    t.frq = @truncate(v);
+                },
+                .pct, .vct => return false,
+                .p_tval => t.phys.writeTval(now, @truncate(v)),
+                .p_ctl => t.phys.writeCtl(@truncate(v)),
+                .p_cval => t.phys.cval = v,
+                .v_tval => t.virt.writeTval(t.virtCount(now), @truncate(v)),
+                .v_ctl => t.virt.writeCtl(@truncate(v)),
+                .v_cval => t.virt.cval = v,
+            }
+            self.updateTimer(now);
+            return true;
+        }
         if (el0) return false;
         switch (enc) {
             sysreg(3, 0, 4, 2, 0) => {
@@ -937,7 +1040,7 @@ pub const Cpu = struct {
             sysreg(3, 0, 12, 1, 1) => r.disr = v,
             sysreg(3, 0, 13, 0, 1) => r.contextidr = v,
             sysreg(3, 0, 13, 0, 4) => r.tpidr_el1 = v,
-            sysreg(3, 0, 14, 1, 0) => r.cntkctl = v,
+            sysreg(3, 0, 14, 1, 0) => r.timer.kctl = @truncate(v & 0x3ff),
             sysreg(3, 3, 13, 0, 3) => r.tpidrro_el0 = v,
             sysreg(3, 2, 0, 0, 0) => r.csselr = v & 0xf,
             sysreg(2, 0, 0, 2, 2) => r.mdscr = v,
@@ -957,6 +1060,45 @@ pub const Cpu = struct {
             else => return false,
         }
         return true;
+    }
+
+    const TimerReg = enum { frq, pct, vct, p_tval, p_ctl, p_cval, v_tval, v_ctl, v_cval };
+
+    /// Which generic-timer register an encoding is (op0 3, op1 3, CRn 14),
+    /// if the core has the timer (a GIC to deliver it); CNTFRQ and the
+    /// counters read without one, as on QEMU.
+    fn timerReg(self: *const Cpu, enc: u32) ?TimerReg {
+        const always: ?TimerReg = switch (enc) {
+            sysreg(3, 3, 14, 0, 0) => .frq,
+            sysreg(3, 3, 14, 0, 1) => .pct,
+            sysreg(3, 3, 14, 0, 2) => .vct,
+            else => null,
+        };
+        if (always) |w| return w;
+        if (self.gic == null) return null;
+        return switch (enc) {
+            sysreg(3, 3, 14, 2, 0) => .p_tval,
+            sysreg(3, 3, 14, 2, 1) => .p_ctl,
+            sysreg(3, 3, 14, 2, 2) => .p_cval,
+            sysreg(3, 3, 14, 3, 0) => .v_tval,
+            sysreg(3, 3, 14, 3, 1) => .v_ctl,
+            sysreg(3, 3, 14, 3, 2) => .v_cval,
+            else => null,
+        };
+    }
+
+    /// May EL0 reach this timer register? CNTKCTL_EL1 decides: EL0PCTEN
+    /// (bit 0) and EL0VCTEN (1) open the counters and, either, CNTFRQ for
+    /// reading; EL0VTEN (8) and EL0PTEN (9) the timers.
+    fn el0Timer(self: *const Cpu, which: TimerReg, write: bool) bool {
+        const k = self.sys.timer.kctl;
+        return switch (which) {
+            .frq => !write and k & 3 != 0,
+            .pct => !write and k & 1 != 0,
+            .vct => !write and k & 2 != 0,
+            .p_tval, .p_ctl, .p_cval => k & (1 << 9) != 0,
+            .v_tval, .v_ctl, .v_cval => k & (1 << 8) != 0,
+        };
     }
 
     const helper_table = blk: {

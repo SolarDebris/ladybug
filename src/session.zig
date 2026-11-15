@@ -439,6 +439,10 @@ pub const Session = struct {
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,
             .psci = self.desc.psci,
+            .gic = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .gicv2) .{
+                .dist = @truncate(ic.base),
+                .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
+            } else null) else null,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;

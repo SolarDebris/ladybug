@@ -1009,6 +1009,17 @@ generalises per architecture and is documented as it does.
    - **A64-4. Timer and interrupt controller.** CNT* as system registers on
      `timer.zig`, GICv2 as on v7-A; then GICv3 with its system-register CPU
      interface. Acceptance: a t_gic2 port, then t_gicv3, match QEMU.
+     *Status: GICv2 done; GICv3 deferred.* The GICv2 is v7-A's device; the
+     timer (v7-A's too) lives in the core's system registers with CNTP_*
+     and CNTV_* gated for EL0 by CNTKCTL_EL1; IRQ and FIQ are taken in
+     beforeBlock when DAIF allows, wake WFI when it does not, and show in
+     ISR_EL1; the next timer deadline wakes a sleeping core and bounds
+     superblock traces. virt-a53.json has QEMU's default GICv2. New
+     t_timer matches QEMU (its output is what does not depend on the
+     clock's speed; run_arch.py runs it, and gets per-test QEMU boards, on
+     plain `virt`). GICv3 (the redistributor, the ICC_* system-register
+     CPU interface) waits until after the Linux boot, which QEMU's `virt`
+     does with a GICv2.
    - **A64-5. FP and AdvSIMD.** Scalar FP on the FP ops, AdvSIMD on the
      v128 lane ops (rare ones as helpers, the line documented as NEON's),
      FPCR/FPSR. Acceptance: new t_fp/t_simd as t_vfp/t_neon, matching QEMU.

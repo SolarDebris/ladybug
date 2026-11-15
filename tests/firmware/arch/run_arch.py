@@ -60,7 +60,10 @@ ARCHES = {
         elfs="build/*.elf",
         trace="pc x0-x30 sp nzcv el daif spsel (%016x)",
         oracle="oracle_a64.py", omachine=None,
-        lmachine="../../../machines/virt-a53.json"),
+        lmachine="../../../machines/virt-a53.json",
+        # Tests of the GICv2 run on virt's default GIC (oracle_a64.py's
+        # board too); the rest keep gic-version=3 for t_gicv3.
+        boards={"t_gic2": "virt", "t_timer": "virt"}),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.
@@ -91,9 +94,10 @@ ARCHES = {
 
 
 def run_qemu(a, elf, timeout=25):
+    board = a.get("boards", {}).get(os.path.splitext(os.path.basename(elf))[0], a["board"])
     with tempfile.TemporaryDirectory() as d:
         ser = os.path.join(d, "s")
-        cmd = [a["qemu"], "-M", a["board"], "-cpu", a["cpu"], "-m", a.get("mem", "256"),
+        cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}",
                "-kernel", elf]
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -127,7 +131,7 @@ UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
 # ladybug's count its machine clock, so the wait loop runs a different number
 # of times. Their UART output is written to be independent of that and is
 # compared as usual; only the trace diff is skipped, with the reason printed.
-TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2"}
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3"}
 FIRMWARE = os.path.dirname(HERE)
 
 
