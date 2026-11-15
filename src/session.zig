@@ -429,9 +429,24 @@ pub const Session = struct {
             diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, arm_a64.cpu.Model.known });
             return Error.SetupFailed;
         };
+        // A Linux boot puts the Image and the device tree where QEMU's
+        // `-kernel` does: the Image at RAM + its text_offset, moved past
+        // QEMU's 2 MiB boot stub when that is smaller; the tree at RAM +
+        // min(RAM/2, 128 MiB), as on 32-bit ARM; x0 = the tree.
+        var load_at = flash_base;
+        var dtb_at: ?u64 = null;
         if (self.desc.boot == .linux) {
-            diag.set("{s}: an AArch64 Linux boot is not supported yet", .{opts.machine_path});
-            return Error.SetupFailed;
+            const ram = self.desc.flashRegion().?;
+            if (self.desc.dtb == null) {
+                diag.set("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
+                return Error.SetupFailed;
+            }
+            const text_offset = arm64TextOffset(io, opts.image_path) orelse {
+                diag.set("{s}: not an arm64 Linux Image (no \"ARM\\x64\" magic)", .{opts.image_path});
+                return Error.SetupFailed;
+            };
+            load_at = ram.base + (if (text_offset < 2 << 20) text_offset + (2 << 20) else text_offset);
+            dtb_at = ram.base + @min(ram.size / 2, 128 << 20);
         }
         const cpu = arm_a64.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
@@ -444,6 +459,7 @@ pub const Session = struct {
                 .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
             } else null) else null,
             .trace_fp = self.desc.fpu != null,
+            .linux_dtb = dtb_at,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;
@@ -451,9 +467,23 @@ pub const Session = struct {
         errdefer cpu.destroy(gpa);
         self.sys.setIrqSink(cpu.irqSink());
         self.core = .{ .a64 = .{ .cpu = cpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, flash_base, diag);
+        try self.loadImage(gpa, io, opts, load_at, diag);
         errdefer self.image.deinit();
+        if (dtb_at) |at| try self.loadDtb(gpa, io, opts, @intCast(at), diag);
         try self.finish(gpa, io, opts, diag);
+    }
+
+    /// An arm64 Linux Image's text_offset (header bytes 8-15), if the file
+    /// is one: "ARM\x64" at offset 0x38.
+    fn arm64TextOffset(io: Io, path: []const u8) ?u64 {
+        var file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+        defer file.close(io);
+        var hdr: [64]u8 = undefined;
+        var buf: [64]u8 = undefined;
+        var r = file.reader(io, &buf);
+        r.interface.readSliceAll(&hdr) catch return null;
+        if (!std.mem.eql(u8, hdr[0x38..0x3c], "ARM\x64")) return null;
+        return std.mem.readInt(u64, hdr[8..16], .little);
     }
 
     /// The machine file's device tree, into RAM at `at` -- after the

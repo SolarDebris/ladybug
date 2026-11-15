@@ -120,6 +120,8 @@ pub const Config = struct {
     /// Text traces carry the SIMD&FP registers, FPCR and FPSR too (the
     /// machine file names an "fpu").
     trace_fp: bool = false,
+    /// A Linux boot: at reset x0 = the device tree's address (x1-x3 zero).
+    linux_dtb: ?u64 = null,
 };
 
 /// The EL1 and EL0 system registers the core keeps: core state (in a
@@ -300,6 +302,7 @@ pub const Cpu = struct {
         self.state.pc = entry;
         // QEMU's reset leaves Z set (its internal ZF is zero), as on A32.
         self.state.zf = 1;
+        if (self.cfg.linux_dtb) |dtb| self.state.x[0] = dtb;
         self.sys = .{ .sctlr = self.cfg.model.sctlr_reset };
         self.sp_el0 = 0;
         self.sp_el1 = 0;

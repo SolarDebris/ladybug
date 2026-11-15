@@ -1045,6 +1045,16 @@ generalises per architecture and is documented as it does.
      OpenWrt armsr armv8 image (already in firmware/images) through
      `tests/firmware/linux/` like armv7's. Acceptance: boot to a shell,
      every milestone QEMU's transcript has.
+     *Status: done.* The session loads an arm64 Image as QEMU's -kernel
+     does (RAM + text_offset, moved past QEMU's 2 MiB boot stub; the DTB
+     at RAM + min(RAM/2, 128 MiB); x0 = the DTB), machines/virt-a57-
+     linux.json with QEMU's DTB (seeds fixed) beside it, and the LDXP/
+     STXP of X registers the kernel's atomics need (the monitor on the
+     first doubleword, 16-byte aligned). tests/firmware/linux/
+     armsr_armv8.py drives it as armsr_armv7.py does (now waiting for the
+     hostname under QEMU too): **OpenWrt armsr armv8 boots to a root shell,
+     18 of 18 milestones** (about 9 min wall; the transcript is
+     linux/expected/armsr-armv8.ladybug.console).
 
    Not in scope until asked: EL2/EL3 and the Security/Virtualization
    Extensions, AArch32 at EL0, SVE, pointer authentication, MTE (the

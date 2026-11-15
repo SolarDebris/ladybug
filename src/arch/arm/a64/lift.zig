@@ -1251,8 +1251,12 @@ pub const L = struct {
             } else try self.b.guestStore(t, addr, try self.reg(rt, t), mo);
             return .next;
         }
-        // The pairs: two words as one doubleword access. A pair of
-        // doublewords (128 bits) is not in the IR's exclusives yet.
+        // A pair of doublewords: 128 bits, wider than the IR's exclusives.
+        // One core runs in order, so the monitor need only guard the first
+        // doubleword: an exclusive access to it, a plain one to the second
+        // (the store only if the first succeeded); 16-byte aligned.
+        if (o1 == 1 and size == 3) return self.exclusivePair128(load, addr, rt, rt2, rs);
+        // The pairs of words: two words as one doubleword access.
         if (o1 == 1 and size != 2) return self.undef();
         const access: u32 = if (o1 == 1) 3 else size;
         var mo = memop(access, false);
@@ -1277,6 +1281,35 @@ pub const L = struct {
         try self.b.emit(.{ .op = .guest_st_cond, .ty = t, .dst = ok, .args = .{ addr, v, .none, .none }, .mem = mo });
         // Ws: 0 on success, 1 on failure.
         const status = try self.bin(.i32, .bit_xor, try self.low32(t, ok), try self.k(.i32, 1));
+        try self.setReg(rs, .i32, status);
+        return .next;
+    }
+
+    /// LDXP/LDAXP and STXP/STLXP of two X registers (see `exclusive`).
+    pub fn exclusivePair128(self: *L, load: bool, addr: TempRef, rt: u32, rt2: u32, rs: u32) !Flow {
+        const first = MemOp{ .size = .q, .align_to = 16 };
+        const second = MemOp{ .size = .q };
+        if (load) {
+            const addr2 = try self.bin(.i64, .add, addr, try self.k(.i64, 8));
+            const lo = try self.tmp(.i64);
+            const hi = try self.tmp(.i64);
+            try self.b.emit(.{ .op = .guest_ld_excl, .ty = .i64, .dst = lo, .args = .{ addr, .none, .none, .none }, .mem = first });
+            try self.b.guestLoad(.i64, hi, addr2, second);
+            try self.setReg(rt, .i64, lo);
+            try self.setReg(rt2, .i64, hi);
+            return .next;
+        }
+        // The address survives the branch in a local (a temp would not).
+        const a = try self.b.newLocal(.i64);
+        try self.b.mov(.i64, a, addr);
+        const ok = try self.b.newLocal(.i64);
+        try self.b.emit(.{ .op = .guest_st_cond, .ty = .i64, .dst = ok, .args = .{ a, try self.reg(rt, .i64), .none, .none }, .mem = first });
+        const failed = try self.b.newLabel();
+        try self.b.brcond(.i64, .eq, ok, try self.k(.i64, 0), failed);
+        const addr2 = try self.bin(.i64, .add, a, try self.k(.i64, 8));
+        try self.b.guestStore(.i64, addr2, try self.reg(rt2, .i64), second);
+        try self.b.setLabel(failed);
+        const status = try self.bin(.i32, .bit_xor, try self.low32(.i64, ok), try self.k(.i32, 1));
         try self.setReg(rs, .i32, status);
         return .next;
     }
