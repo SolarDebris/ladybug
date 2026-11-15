@@ -836,10 +836,6 @@ pub const Cpu = struct {
         return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
     }
 
-    /// HVC: PSCI, as QEMU implements it for a guest without EL2/EL3
-    /// (target/arm/psci.c) -- one CPU, so CPU_ON finds it already on. A
-    /// function ID that is not PSCI is UNDEFINED, as HVC is on a core
-    /// with no Hyp mode. r15 already holds the next instruction.
     /// Where mode `m`'s SP lives now: r13 if it is the current bank's,
     /// else its bank slot.
     fn bankedSp(self: *Cpu, m: u5) *u32 {
@@ -884,6 +880,11 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// HVC: PSCI, as QEMU implements it for a guest without EL2/EL3
+    /// (target/arm/psci.c) -- one CPU, so CPU_ON finds it already on. With
+    /// no PSCI on the machine HVC is UNDEFINED, as on a core with no Hyp
+    /// mode; with it, every HVC is a PSCI call and a function it does not
+    /// know answers NOT_SUPPORTED. r15 already holds the next instruction.
     fn hHvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[0]);
@@ -893,8 +894,14 @@ pub const Cpu = struct {
         const DENIED: u32 = @bitCast(@as(i32, -3));
         const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
         const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
-        if (!self.cfg.psci or std.mem.indexOfScalar(u32, &known, r[0]) == null) {
+        if (!self.cfg.psci) {
             return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        // With PSCI on the HVC conduit every HVC is a PSCI call, as in
+        // QEMU: a function it does not know answers NOT_SUPPORTED.
+        if (std.mem.indexOfScalar(u32, &known, r[0]) == null) {
+            r[0] = NOT_SUPPORTED;
+            return 0;
         }
         const mpidr_ok = struct {
             fn f(m: u32) bool {

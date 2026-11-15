@@ -71,6 +71,12 @@ pub const Layout = struct {
     vf: u32,
 };
 
+/// What the lifter needs to know about the core.
+pub const Target = struct {
+    /// DC ZVA zeroes this many bytes (DCZID_EL0: 4 << BS).
+    dcz_bytes: u64 = 64,
+};
+
 /// The block key's mode word: the exception level (0 or 1). EL0 fetches
 /// are unprivileged, so a block fetched at EL1 must not be reused at EL0.
 pub const MODE_EL_MASK: u64 = 3;
@@ -104,7 +110,7 @@ fn globals(b: *Block, l: Layout) !G {
 }
 
 /// Lift a block of A64 instructions starting at `start`.
-pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
+pub fn translate(space: *AddressSpace, layout: Layout, target: Target, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     _ = mode;
     const g = try globals(b, layout);
     var pc = start;
@@ -124,6 +130,7 @@ pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, ma
             .pc = pc,
             .next = next,
             .w = @truncate(raw),
+            .target = target,
         };
         switch (try l.liftOne()) {
             .next => {},
@@ -231,6 +238,7 @@ const L = struct {
     pc: u64,
     next: u64,
     w: u32,
+    target: Target,
 
     // -- temps and constants ---------------------------------------------
 
@@ -660,6 +668,20 @@ const L = struct {
         if (op0 == 1) {
             // SYS / SYSL: DC, IC, TLBI, AT.
             if (l == 1) return self.undef();
+            if (op1 == 3 and crn == 7 and crm == 4 and op2 == 1) {
+                // DC ZVA: zero the aligned block holding Xt, as stores (so
+                // translation and faults are a store's), a doubleword at a
+                // time.
+                const n = self.target.dcz_bytes;
+                const base = try self.bin(.i64, .bit_and, try self.reg(rt, .i64), try self.k(.i64, ~(n - 1)));
+                const zero = try self.k(.i64, 0);
+                var off: u64 = 0;
+                while (off < n) : (off += 8) {
+                    const a = if (off == 0) base else try self.bin(.i64, .add, base, try self.k(.i64, off));
+                    try self.b.guestStore(.i64, a, zero, .{ .size = .q });
+                }
+                return .next;
+            }
             try self.call(.sys, .i64, null, &.{ try self.k(.i64, x), try self.reg(rt, .i64), try self.k(.i64, self.pc) }, .{});
             return .end;
         }

@@ -977,6 +977,20 @@ generalises per architecture and is documented as it does.
      four vector groups, ELR/SPSR, ERET, EL0, MRS/MSR of the EL1 system
      registers QEMU's `virt` exposes (ID registers with QEMU's values),
      WFI/WFE, PSCI over HVC. Acceptance: t_exc, t_sys match QEMU.
+     *Status: done but for what needs the MMU.* Exception entry and ERET
+     (SPSR/ELR/ESR/FAR, the vector group by origin, SP_EL0/SP_EL1 banked
+     and swapped, NZCV cleared on entry as QEMU does), SVC, BRK (a stop
+     with --stop-on-fault, which the fuzzer uses), UNDEFINED as an
+     exception, aborts as EC 0x20/0x21/0x24/0x25, PSCI over HVC (every
+     HVC a PSCI call, unknown functions NOT_SUPPORTED -- the A32 core
+     changed to match), SMC UNDEFINED, MSR to SPSel/DAIFSet/DAIFClr, the
+     EL1/EL0 system registers with QEMU's A53/A57 ID values, DC ZVA as
+     stores, TLBI dropping the soft TLB. t_exc and new t_el0 (EL0, SPSel,
+     five kinds of exception) match QEMU's trace instruction for
+     instruction; t_sys matches but for its data abort, which needs the
+     MMU. Not yet: EC 0x18 traps (EL0 DAIF access with UMA clear is
+     UNDEFINED here), PC/SP alignment faults, CPACR's FP trap (with
+     A64-5), SError.
    - **A64-3. MMU.** VMSAv8-64 with the 4K granule, TLBI, the fast memory
      path's probe; then 16K/64K. Acceptance: a new t_mmu (two ASIDs, a
      demand pager as t_dpage) matches QEMU.
