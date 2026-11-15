@@ -39,10 +39,11 @@ const TranslateError = emu.engine.TranslateError;
 /// The helpers lifted MIPS code calls, by index; the CPU supplies a table
 /// in this order.
 pub const HelperId = enum(u32) {
-    /// (pc, code, word): take exception `code` (Cause.ExcCode) at `pc`:
-    /// SYSCALL, BREAK, a trap, an overflow, a reserved instruction or a
-    /// coprocessor unusable (`word` the instruction, for the fault log).
-    /// PC is the instruction's own.
+    /// (pc, code, word, bd): take exception `code` (Cause.ExcCode) at
+    /// `pc`: SYSCALL, BREAK, a trap, an overflow, a reserved instruction
+    /// or a coprocessor unusable (`word` the instruction, for the fault
+    /// log and Cause.CE; `bd` 1 in a delay slot). PC is the instruction's
+    /// own.
     exception,
     /// (sel, pc) -> value: MFC0 of CP0 register `sel` (rd << 3 | sel).
     mfc0,
@@ -172,11 +173,17 @@ pub fn translate(space: *AddressSpace, layout: Layout, opts: Options, start: u64
     const g = try globals(b, layout);
     var pc: u32 = @truncate(start);
     var n: u32 = 0;
+    // A jump to a misaligned address faults on the fetch (AdEL, with the
+    // address in BadVAddr).
+    if (pc & 3 != 0) {
+        space.last_fault = .{ .kind = .fetch, .va = pc, .pa = null, .err = error.Unaligned };
+        return TranslateError.FetchFault;
+    }
     if (mode & MODE_DS != 0) {
         // The delay slot of a branch that has retired: run it, then go
         // where the branch said.
         const raw = space.fetch(pc, 4, opts.endian) catch return TranslateError.FetchFault;
-        var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = @truncate(raw) };
+        var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = @truncate(raw), .slot = true };
         try b.insnStart(pc, EXTRA_DELAY_SLOT);
         const f = if (hasDelaySlot(l.w)) try l.reserved() else try l.liftOne();
         b.pc_end = pc +% 4;
@@ -242,6 +249,8 @@ const L = struct {
     opts: Options,
     pc: u32,
     w: u32,
+    /// In a delay slot: an exception's EPC is the branch, with Cause.BD.
+    slot: bool = false,
 
     // -- temps and constants ---------------------------------------------
 
@@ -339,7 +348,7 @@ const L = struct {
     /// Raise exception `code` at this instruction.
     fn exception(self: *L, code: u32) !Flow {
         try self.b.movi(.i32, self.g.pc, self.pc);
-        try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(code), try self.k(self.w) });
+        try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(code), try self.k(self.w), try self.k(@intFromBool(self.slot)) });
         try self.b.exitTb(0);
         return .jumped;
     }
@@ -394,7 +403,7 @@ const L = struct {
             return;
         }
         try b.insnStart(slot, EXTRA_DELAY_SLOT);
-        var l = L{ .b = b, .g = self.g, .opts = self.opts, .pc = slot, .w = @truncate(raw.?) };
+        var l = L{ .b = b, .g = self.g, .opts = self.opts, .pc = slot, .w = @truncate(raw.?), .slot = true };
         const f = if (hasDelaySlot(l.w)) try l.reserved() else try l.liftOne();
         switch (f) {
             .jumped => return,

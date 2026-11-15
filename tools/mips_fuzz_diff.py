@@ -270,7 +270,7 @@ def main():
             code, body_at, notes = program(t, rng, a)
             img, seg = elf(t, code)
             open(path, "wb").write(img)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpaths[e], "--trace", "--max-insns", "100000", path],
+            lb = subprocess.run([a.ladybug, "emu", "--machine", mpaths[e], "--trace", "--stop-on-fault", "--max-insns", "100000", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")

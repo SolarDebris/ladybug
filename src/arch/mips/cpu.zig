@@ -2,12 +2,17 @@
 //! engine interface, coprocessor 0 and -- as the steps land -- exceptions,
 //! the TLB and interrupts.
 //!
-//! MIPS-1 (this step) is the user ISA in kernel mode with the unmapped
-//! segments: KSEG0 and KSEG1 reach physical memory directly, everything
-//! else is not mapped yet. Exceptions (SYSCALL, BREAK, traps, overflow,
-//! reserved instructions, address errors) stop the run with a reason, as
-//! do the TLB instructions; CP0 holds its registers and ERET, DI/EI and
-//! WAIT work, so bare-metal start-up code runs.
+//! The user ISA (MIPS-1) and, from MIPS-2, kernel mode with the unmapped
+//! segments -- KSEG0 and KSEG1 reach physical memory directly; KUSEG,
+//! KSEG2 and KSEG3 wait for the TLB (MIPS-3) -- and the exception model:
+//! the exceptions an instruction raises, address errors and bus errors,
+//! the six hardware interrupt lines and the two software ones, and the
+//! CP0 timer (Count/Compare on IP7). The CP0 registers read and write as
+//! QEMU's 24Kc has them (tests/firmware/mips t_cp0).
+//!
+//! Count advances once every two instructions of the machine clock (the
+//! 24Kc's CCRes is 2), so a run is as deterministic with the timer as
+//! without it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -48,11 +53,25 @@ const layout = lift.Layout{
 
 /// What differs between the cores ladybug models.
 pub const Model = struct {
-    /// PRId, as QEMU reports it.
+    /// PRId, Config1-3 and IntCtl, as QEMU reports them (Config0 is built
+    /// from the byte order).
     prid: u32,
+    config1: u32,
+    config2: u32,
+    config3: u32,
+    intctl: u32,
 
     pub fn named(name: []const u8) ?Model {
-        if (std.mem.eql(u8, name, "24kc")) return .{ .prid = 0x0001_9300 };
+        if (std.mem.eql(u8, name, "24kc")) return .{
+            .prid = 0x0001_9300,
+            // 16 TLB entries; 64-set 4-way 16-byte-line I and D caches;
+            // no FPU (QEMU's default Malta core, the 24Kf, has FP set).
+            .config1 = 0x9e19_0c8e,
+            .config2 = 0x8000_0000,
+            .config3 = 0,
+            // IPTI = 7: the timer is on IP7.
+            .intctl = 0xe000_0000,
+        };
         return null;
     }
 
@@ -80,6 +99,7 @@ pub const Cp0 = extern struct {
     wired: u32 = 0,
     hwrena: u32 = 0,
     badvaddr: u32 = 0,
+    /// Count at clock `count_clock`.
     count: u32 = 0,
     entryhi: u32 = 0,
     compare: u32 = 0,
@@ -94,6 +114,12 @@ pub const Cp0 = extern struct {
     errorepc: u32 = 0,
     desave: u32 = 0,
     lladdr: u32 = 0,
+    count_clock: u64 = 0,
+    /// The clock at which Count next equals Compare.
+    timer_due: u64 = std.math.maxInt(u64),
+    /// The hardware interrupt lines 0-5 (Cause.IP2-IP7), as devices drive
+    /// them.
+    ip_hw: u32 = 0,
 };
 
 /// Status bits.
@@ -102,6 +128,26 @@ pub const ST = struct {
     pub const exl: u32 = 1 << 1;
     pub const erl: u32 = 1 << 2;
     pub const bev: u32 = 1 << 22;
+    /// What MTC0 can change on a 24Kc (QEMU's CP0_Status_rw_bitmask).
+    pub const writable: u32 = 0x1278_ff17;
+};
+
+/// Cause bits.
+pub const CA = struct {
+    pub const bd: u32 = 1 << 31;
+    pub const ti: u32 = 1 << 30;
+    pub const iv: u32 = 1 << 23;
+    /// DC, IV, WP and the software interrupts IP1:0.
+    pub const writable: u32 = 0x08c0_0300;
+};
+
+/// Cause.ExcCode values the CPU raises itself.
+pub const Exc = struct {
+    pub const int: u32 = 0;
+    pub const adel: u32 = 4;
+    pub const ades: u32 = 5;
+    pub const ibe: u32 = 6;
+    pub const dbe: u32 = 7;
 };
 
 pub const Cpu = struct {
@@ -196,6 +242,8 @@ pub const Cpu = struct {
         self.cp0 = .{};
         self.cp0.status = ST.bev;
         self.cp0.config0 = self.config0();
+        self.cp0.intctl = self.cfg.model.intctl;
+        self.timerUpdate(0);
         self.stop = null;
         self.sleeping = .awake;
         self.monitor.clear();
@@ -205,11 +253,11 @@ pub const Cpu = struct {
         return null;
     }
 
-    /// Config0: M (Config1 follows), BE, MT = standard TLB, K0 = 2
-    /// (uncached) out of reset.
+    /// Config0: M (Config1 follows), BE, AR = 1 (Release 2), MT = 1
+    /// (standard TLB), K0 = 2 (uncached) out of reset.
     fn config0(self: *const Cpu) u32 {
         const be: u32 = if (self.cfg.endian == .big) 1 << 15 else 0;
-        return (1 << 31) | be | (1 << 7) | 2;
+        return (1 << 31) | be | (1 << 10) | (1 << 7) | 2;
     }
 
     // -- address translation ---------------------------------------------------
@@ -286,15 +334,20 @@ pub const Cpu = struct {
         return self.sleeping != .awake;
     }
 
+    /// While waiting: when the timer will wake the core, if its
+    /// interrupt could be taken then.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
-        _ = self;
         _ = now;
-        return null;
+        const c = &self.cp0;
+        if (c.status & 0x8000 == 0 or !self.interruptsEnabled()) return null;
+        if (c.timer_due == std.math.maxInt(u64)) return null;
+        return c.timer_due;
     }
 
+    /// The soonest clock at which the core has something to do by itself,
+    /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
-        _ = self;
-        return std.math.maxInt(u64);
+        return self.cp0.timer_due;
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -305,16 +358,42 @@ pub const Cpu = struct {
         self.last_retired = now;
     }
 
-    /// No exception model yet (MIPS-2): a fault stops the run.
+    /// A fetch, load or store failed: an Address Error (misaligned, or a
+    /// mapped segment with no TLB yet), or a Bus Error -- or a stop, with
+    /// --stop-on-fault. The engine has put the CPU on the instruction,
+    /// with `ds` saying whether it is in a delay slot.
     pub fn onMemFault(self: *Cpu, f: emu.engine.MemFault) ?Stop {
-        _ = self;
-        return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
+        if (self.cfg.stop_on_fault) {
+            return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
+        }
+        const store = f.kind == .write;
+        const code: u32 = switch (f.err) {
+            error.Unaligned, error.Translation => if (store) Exc.ades else Exc.adel,
+            else => if (f.kind == .fetch) Exc.ibe else Exc.dbe,
+        };
+        const bad: ?u32 = if (code == Exc.ibe or code == Exc.dbe) null else @truncate(f.va);
+        self.logFault(switch (code) {
+            Exc.adel => "address error (load or fetch)",
+            Exc.ades => "address error (store)",
+            Exc.ibe => "bus error (fetch)",
+            else => "bus error (data)",
+        }, f.pc, 0);
+        self.takeException(code, @truncate(f.pc), self.state.ds != 0, bad);
+        return null;
     }
 
+    /// Between blocks: the timer, then an interrupt the core would take.
+    /// A pending one wakes WAIT only when it would be taken, as QEMU's
+    /// pre-Release 6 cores do.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
-        _ = settle;
         self.last_retired = now;
+        self.timerUpdate(now);
+        if (self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled()) {
+            settle.run();
+            self.sleeping = .awake;
+            self.takeException(Exc.int, self.state.pc, self.state.ds != 0, null);
+        }
         return null;
     }
 
@@ -365,12 +444,77 @@ pub const Cpu = struct {
         return .{ .ctx = self, .func = irqLine };
     }
 
-    /// The six hardware interrupt lines: MIPS-2.
+    /// The six hardware interrupt lines, 0-5, are Cause.IP2-IP7.
     fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
-        _ = ctx;
         _ = source;
-        _ = irq;
-        _ = level;
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        if (irq > 5) return;
+        const bit = @as(u32, 1) << @intCast(irq);
+        const was = self.cp0.ip_hw;
+        if (level) self.cp0.ip_hw |= bit else self.cp0.ip_hw &= ~bit;
+        if (self.cp0.ip_hw != was) self.exit_request = true;
+    }
+
+    // -- the exception model ---------------------------------------------------
+
+    fn interruptsEnabled(self: *const Cpu) bool {
+        const st = self.cp0.status;
+        return st & ST.ie != 0 and st & (ST.exl | ST.erl) == 0;
+    }
+
+    /// Cause.IP7:0 as software reads it: the software bits, the hardware
+    /// lines, and the timer on IP7 (IntCtl.IPTI).
+    fn pendingIp(self: *const Cpu) u32 {
+        const c = &self.cp0;
+        var ip = (c.cause & 0x300) | (c.ip_hw << 10);
+        if (c.cause & CA.ti != 0) ip |= 0x8000;
+        return ip;
+    }
+
+    /// Take exception `code` at the instruction `at` (`bd`: in a delay
+    /// slot, whose branch is at `at` - 4): EPC and Cause.BD unless EXL is
+    /// already set, Cause.ExcCode, BadVAddr for an address error, EXL,
+    /// and on to the vector -- 0x180 from EBase, or from 0xbfc00200 while
+    /// BEV is set; an interrupt with Cause.IV at 0x200.
+    fn takeException(self: *Cpu, code: u32, at: u32, bd: bool, badvaddr: ?u32) void {
+        const c = &self.cp0;
+        if (c.status & ST.exl == 0) {
+            c.epc = if (bd) at -% 4 else at;
+            if (bd) c.cause |= CA.bd else c.cause &= ~CA.bd;
+        }
+        c.cause = (c.cause & ~@as(u32, 0x3000_007c)) | (code << 2);
+        if (badvaddr) |v| c.badvaddr = v;
+        c.status |= ST.exl;
+        const base: u32 = if (c.status & ST.bev != 0) 0xbfc0_0200 else c.ebase & 0xffff_f000;
+        const offset: u32 = if (code == Exc.int and c.cause & CA.iv != 0) 0x200 else 0x180;
+        self.state.pc = base +% offset;
+        self.state.ds = 0;
+        self.sleeping = .awake;
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = code, .from = at, .to = self.state.pc });
+    }
+
+    // -- the timer ---------------------------------------------------------------
+
+    fn countAt(self: *const Cpu, now: u64) u32 {
+        const c = &self.cp0;
+        return c.count +% @as(u32, @truncate((now -% c.count_clock) >> 1));
+    }
+
+    /// Cause.TI once Count has reached Compare, and when it next will.
+    fn timerUpdate(self: *Cpu, now: u64) void {
+        const c = &self.cp0;
+        if (now >= c.timer_due) {
+            c.cause |= CA.ti;
+            c.timer_due +|= 1 << 33;
+        }
+    }
+
+    /// Count or Compare changed at `now`: when Count next equals Compare.
+    fn timerReschedule(self: *Cpu, now: u64) void {
+        const c = &self.cp0;
+        var due = c.count_clock +% 2 * @as(u64, c.compare -% c.count);
+        while (due <= now) due += 1 << 33;
+        c.timer_due = due;
     }
 
     // -- coprocessor 0 ------------------------------------------------------
@@ -388,17 +532,20 @@ pub const Cpu = struct {
             6 << 3 => c.wired,
             7 << 3 => c.hwrena,
             8 << 3 => c.badvaddr,
-            9 << 3 => c.count,
+            9 << 3 => self.countAt(self.last_retired),
             10 << 3 => c.entryhi,
             11 << 3 => c.compare,
             12 << 3 => c.status,
             12 << 3 | 1 => c.intctl,
             12 << 3 | 2 => c.srsctl,
-            13 << 3 => c.cause,
+            13 << 3 => (c.cause & ~@as(u32, 0xfc00)) | (self.pendingIp() & 0xfc00),
             14 << 3 => c.epc,
             15 << 3 => self.cfg.model.prid,
             15 << 3 | 1 => c.ebase,
             16 << 3 => c.config0,
+            16 << 3 | 1 => self.cfg.model.config1,
+            16 << 3 | 2 => self.cfg.model.config2,
+            16 << 3 | 3 => self.cfg.model.config3,
             17 << 3 => c.lladdr,
             30 << 3 => c.errorepc,
             31 << 3 => c.desave,
@@ -417,13 +564,22 @@ pub const Cpu = struct {
             5 << 3 => c.pagemask = v,
             6 << 3 => c.wired = v,
             7 << 3 => c.hwrena = v,
-            9 << 3 => c.count = v,
+            9 << 3 => {
+                c.count = v;
+                c.count_clock = self.last_retired;
+                self.timerReschedule(self.last_retired);
+            },
             10 << 3 => c.entryhi = v,
-            11 << 3 => c.compare = v,
-            12 << 3 => c.status = v,
-            12 << 3 | 1 => c.intctl = v,
-            12 << 3 | 2 => c.srsctl = v,
-            13 << 3 => c.cause = (c.cause & ~@as(u32, 0x300)) | (v & 0x300),
+            11 << 3 => {
+                // Writing Compare acknowledges the timer.
+                c.compare = v;
+                c.cause &= ~CA.ti;
+                self.timerReschedule(self.last_retired);
+            },
+            12 << 3 => c.status = (c.status & ~ST.writable) | (v & ST.writable),
+            // IntCtl.VS; vectored interrupts are not implemented (Config3).
+            12 << 3 | 1 => c.intctl = (c.intctl & ~@as(u32, 0x3e0)) | (v & 0x3e0),
+            13 << 3 => c.cause = (c.cause & ~CA.writable) | (v & CA.writable),
             14 << 3 => c.epc = v,
             15 << 3 | 1 => c.ebase = 0x8000_0000 | (v & 0x3fff_f000),
             16 << 3 => c.config0 = (c.config0 & ~@as(u32, 7)) | (v & 7),
@@ -451,15 +607,16 @@ pub const Cpu = struct {
         }
     }
 
-    /// The exceptions the lifter raises. MIPS-2 takes them; for now BREAK
-    /// is a breakpoint stop and the rest stop as undefined.
+    /// The exceptions the lifter raises, taken -- or, with
+    /// --stop-on-fault, a stop: BREAK as a breakpoint, the rest as
+    /// undefined.
     fn hException(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at = args[0];
         const code: u32 = @truncate(args[1]);
         const word: u32 = @truncate(args[2]);
-        if (code == lift.Exc.bp) return self.stopWith(.{ .bkpt = .{ .pc = at, .imm = (word >> 6) & 0xfffff } });
-        self.logFault(switch (code) {
+        const bd = args[3] != 0;
+        if (code != lift.Exc.bp and code != lift.Exc.sys) self.logFault(switch (code) {
             lift.Exc.sys => "syscall",
             lift.Exc.ri => "reserved instruction",
             lift.Exc.cpu => "coprocessor unusable",
@@ -467,7 +624,15 @@ pub const Cpu = struct {
             lift.Exc.tr => "trap",
             else => "exception",
         }, at, word);
-        return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
+        if (self.cfg.stop_on_fault) {
+            if (code == lift.Exc.bp) return self.stopWith(.{ .bkpt = .{ .pc = at, .imm = (word >> 6) & 0xfffff } });
+            return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
+        }
+        self.takeException(code, @truncate(at), bd, null);
+        // Coprocessor Unusable names the unit in Cause.CE.
+        if (code == lift.Exc.cpu) self.cp0.cause |= ((word >> 26) & 3) << 28;
+        self.redirect = true;
+        return interp.HelperError.Stop;
     }
 
     fn hMfc0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {

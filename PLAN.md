@@ -59,7 +59,8 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13, MIPS (MIPS-1, the ISA, done; MIPS-2 next) and RISC-V. Open on ARM: half-precision
+**Next** (§4): M13, MIPS (MIPS-1 and MIPS-2 done: the ISA, CP0 and
+exceptions; MIPS-3, the TLB, next) and RISC-V. Open on ARM: half-precision
 arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
 at about a third of A32's per instruction.
 
@@ -2067,6 +2068,25 @@ as the oracle has it).
   address errors, ERET, WAIT, DI/EI, Count/Compare with IP7, the six
   hardware interrupt lines; KSEG0/KSEG1 unmapped. Acceptance: t_except
   and new t_cp0/t_timer match QEMU.
+  **Done (2026-11-15).** Exceptions are taken (EPC and Cause.BD only
+  while EXL is clear; BEV and EBase vectors; Cause.IV's 0x200), with
+  AdEL/AdES for misaligned accesses and fetches (BadVAddr), IBE/DBE for
+  bus errors, CE for Coprocessor Unusable; interrupts from IP0-IP7 in
+  beforeBlock, waking WAIT only when they would be taken (QEMU's pre-R6
+  rule); Count at one tick per two instructions of the machine clock,
+  TI and IP7 at Compare, cleared by writing it. CP0 reads and writes as
+  t_cp0 recorded it on QEMU: PRId, Config0-3, IntCtl, and the writable
+  bits of Status (0x1278ff17), Cause (0x08c00300) and EBase. New t_cp0
+  (ID and config registers, writable bits, a software interrupt, DI/EI,
+  a trap in a delay slot, EXL already set, ERET via ErrorEPC, AdES, a
+  fetch AdEL) and t_timer (Count runs; IP7 out of WAIT and polled):
+  t_except, t_cp0 and t_timer match QEMU in both byte orders, the first
+  two with full traces (t_timer by its output: QEMU's Count is real
+  time); mips and mipsel join the gate's arch check. Two corrections on
+  the way: QEMU's Malta defaults to a 24Kf, so oracle_mips.py now runs a
+  24Kc as the design says (only Config1.FP differs), and the tests that
+  read Cause mask the Malta's 8259s first, whose PIT interrupt QEMU
+  shows on IP2 at a real-time moment (a board device: MIPS-4).
 - **MIPS-3. The TLB.** The 24Kc's 16-entry JTLB (EntryHi/Lo0/Lo1,
   PageMask, Index, Random, Wired, Context), TLBWI/TLBWR/TLBP/TLBR, the
   refill vector, ASIDs; KUSEG/KSEG2 mapped. Blocks are already

@@ -56,6 +56,10 @@ STATE_RE = re.compile(
     r"GPR20: s4 (\w+) s5 (\w+) s6 (\w+) s7 (\w+)\s*\n"
     r"GPR24: t8 (\w+) t9 (\w+) k0 (\w+) k1 (\w+)\s*\n"
     r"GPR28: gp (\w+) sp (\w+) s8 (\w+) ra (\w+)")
+# The core ladybug models: a 24Kc, which is QEMU's default Malta core (a
+# 24Kf) without the FPU -- only Config1.FP tells them apart.
+CPU = "24Kc"
+
 # QEMU's hflags: the pending-branch kind (target/mips/internal.h).
 MIPS_HFLAG_BMASK = 0x3800
 MIPS_HFLAG_BL = 0x1800
@@ -102,7 +106,7 @@ def run_qemu(image, el, timeout, done_regex, dflags, workdir, mem="128"):
     for p in (serial, log):
         if os.path.exists(p):
             os.unlink(p)
-    cmd = ["qemu-system-mipsel" if el else "qemu-system-mips", "-M", "malta", "-m", mem,
+    cmd = ["qemu-system-mipsel" if el else "qemu-system-mips", "-M", "malta", "-cpu", CPU, "-m", mem,
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image]
     if dflags:
@@ -138,7 +142,7 @@ def census(image, el, n, timeout, workdir):
     if os.path.exists(fifo):
         os.unlink(fifo)
     os.mkfifo(fifo)
-    cmd = ["qemu-system-mipsel" if el else "qemu-system-mips", "-M", "malta", "-m", "128",
+    cmd = ["qemu-system-mipsel" if el else "qemu-system-mips", "-M", "malta", "-cpu", CPU, "-m", "128",
            "-display", "none", "-monitor", "none", "-serial", "null", "-kernel", image,
            "-accel", "tcg,one-insn-per-tb=on", "-d", "exec,nochain", "-D", fifo]
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

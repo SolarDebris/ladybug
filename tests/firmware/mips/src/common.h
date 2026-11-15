@@ -23,6 +23,10 @@ extern u32 g_sum;
 static inline void mix(u32 v) { g_sum = ((g_sum << 5) | (g_sum >> 27)) ^ v; g_sum += 0x9e3779b9u; }
 void report(const char *name, const char *label, u32 v);
 void finish(void) __attribute__((noreturn));
+/* Mask both of the PIIX4's 8259s (OCW1 = 0xff), which QEMU's Malta resets
+ * unmasked: its PIT interrupt would otherwise show as IP2 in Cause, at a
+ * moment that depends on QEMU's real-time clock. For tests that read Cause. */
+static inline void pic_mask(void) { REG8(0xb8000021u) = 0xff; REG8(0xb80000a1u) = 0xff; }
 extern const u32 edge_vals[];
 extern const u32 n_edge_vals;
 /* Tests may override: called from the exception vector with Cause and EPC;
