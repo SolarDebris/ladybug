@@ -448,8 +448,10 @@ pub const L = struct {
         return .jumped;
     }
 
-    /// Advanced SIMD data processing: a helper on the register file.
+    /// Advanced SIMD data processing: a helper on the register file (but
+    /// the copies to and from the general registers, which are lifted).
     pub fn simd(self: *L) !Flow {
+        if (try fp.copyGeneral(self)) |f| return f;
         try self.call(.simd, .i64, null, &.{ try self.k(.i64, self.w), try self.k(.i64, self.pc) }, .{});
         return .next;
     }
@@ -1297,4 +1299,26 @@ test "decodeBitMasks matches the logical immediates the assembler makes" {
     try testing.expectEqual(@as(u64, 0x5555_5555_5555_5555), decodeBitMasks(0, 0b111100, 0, true, 64).?.w);
     // All ones is not a logical immediate.
     try testing.expect(decodeBitMasks(1, 0b111111, 0, true, 64) == null);
+}
+
+test "every A64 encoding lifts to IR that verifies, or to UNDEFINED, without a panic" {
+    // Guest-controlled input: random words, at EL0 and EL1, SIMD&FP on and
+    // off. A Debug build checks every cast; `verify` checks the IR.
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x1000);
+    const layout = Layout{ .x = 0, .sp = 248, .pc = 256, .nf = 264, .zf = 268, .cf = 272, .vf = 276, .v = 304, .fpcr = 288, .fpsr = 292 };
+    var prng = std.Random.DefaultPrng.init(0xa64_11f7);
+    const rnd = prng.random();
+    var i: u32 = 0;
+    while (i < 200_000) : (i += 1) {
+        var w: [4]u8 = undefined;
+        std.mem.writeInt(u32, &w, rnd.int(u32), .little);
+        try space.writeBytes(0x100, &w);
+        var b = Block.init(testing.allocator);
+        defer b.deinit();
+        const mode: u64 = rnd.int(u2) & 1 | (if (rnd.boolean()) MODE_FP else 0);
+        try translate(&space, layout, .{}, 0x100, mode, 1, &b);
+        try b.verify();
+    }
 }

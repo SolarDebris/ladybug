@@ -348,6 +348,55 @@ fn single(l: *L) !Flow {
     return .next;
 }
 
+// -- AdvSIMD copies to and from the general registers ------------------------
+
+/// DUP (general), INS (general), SMOV, UMOV: `0 Q 0 01110000 imm5 0 imm4
+/// 1 Rn Rd` with imm4 0001, 0011, 0101, 0111. Null for anything else in
+/// the AdvSIMD space, which the executor runs.
+pub fn copyGeneral(l: *L) !?Flow {
+    const x = l.w;
+    if (bits(x, 31, 31) != 0 or bits(x, 29, 21) != 0b001110000 or bit(x, 15) != 0 or bit(x, 10) != 1) return null;
+    const imm4 = bits(x, 14, 11);
+    if (imm4 != 0b0001 and imm4 != 0b0011 and imm4 != 0b0101 and imm4 != 0b0111) return null;
+    const q = bit(x, 30) == 1;
+    const imm5 = bits(x, 20, 16);
+    const size: u32 = @ctz(imm5 | 0x20);
+    if (size > 3) return try l.undef();
+    const esize: u32 = @as(u32, 1) << @intCast(size);
+    const index = imm5 >> @intCast(size + 1);
+    const rn = bits(x, 9, 5);
+    const rd = bits(x, 4, 0);
+    const et: Type = if (esize == 8) .i64 else .i32;
+    switch (imm4) {
+        0b0001 => {
+            // DUP (general): every lane = the low element of Wn/Xn.
+            if (size == 3 and !q) return try l.undef();
+            const v = try l.reg(rn, et);
+            const lanes = (if (q) @as(u32, 16) else 8) / esize;
+            var e: u32 = 0;
+            while (e < lanes) : (e += 1) try l.b.storeState(et, v, laneOff(l, rd, e, esize), .{ .size = sizeOf(esize) });
+            if (!q) try zeroHigh(l, rd);
+        },
+        0b0011 => {
+            // INS (general): one lane, the rest kept.
+            try l.b.storeState(et, try l.reg(rn, et), laneOff(l, rd, index, esize), .{ .size = sizeOf(esize) });
+        },
+        0b0101, 0b0111 => {
+            // SMOV (sign-extend into W or X), UMOV (zero-extend: W for 8-32
+            // bits, X for 64).
+            const signed = imm4 == 0b0101;
+            const ok = if (signed) (if (q) size <= 2 else size <= 1) else (if (q) size == 3 else size <= 2);
+            if (!ok) return try l.undef();
+            const t: Type = if (q) .i64 else .i32;
+            const v = try l.tmp(t);
+            try l.b.loadState(t, v, laneOff(l, rn, index, esize), .{ .size = sizeOf(esize), .signed = signed });
+            try l.setReg(rd, t, v);
+        },
+        else => unreachable,
+    }
+    return .next;
+}
+
 // -- scalar floating point -------------------------------------------------------------
 
 /// The FP ops' plumbing for one instruction: FPCR as the control word, the

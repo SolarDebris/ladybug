@@ -1023,6 +1023,23 @@ generalises per architecture and is documented as it does.
    - **A64-5. FP and AdvSIMD.** Scalar FP on the FP ops, AdvSIMD on the
      v128 lane ops (rare ones as helpers, the line documented as NEON's),
      FPCR/FPSR. Acceptance: new t_fp/t_simd as t_vfp/t_neon, matching QEMU.
+     *Status: done.* a64/fp.zig lifts the SIMD&FP loads and stores (every
+     addressing mode, pairs, literal, LD1-4/ST1-4 by structure, lane and
+     replicate) and scalar FP onto the IR's FP ops (FPCR the control word,
+     flags into FPSR); a64/advsimd.zig runs Advanced SIMD data processing
+     on the register file through one helper, as neon.zig does for A32,
+     with FPCR (not A32's standard mode) for its FP lanes; the copies to
+     and from the general registers are lifted. CPACR_EL1.FPEN is
+     MODE_FP, EC 0x07 when it traps. Checked: tools/a64_fuzz_diff.py --fp
+     and --simd against unicorn's Cortex-A53 (~80k instructions, Q0-Q31
+     and FPSR after each; it found FMULX/FRECPS/FRSQRTS needing FZ's
+     flush before their special cases, and SLI #0 panicking), random-
+     encoding tests that the executor and the lifter never panic and
+     always emit IR that verifies, and new t_simd (the FP trap, ~140
+     instructions over edge vectors under a non-default FPCR, the moves
+     and the structure loads and stores) matching QEMU line for line. Not
+     done: the crypto extensions and CRC32 (ID_AA64ISAR0 still says
+     QEMU's, which claims them), half-precision arithmetic (ARMv8.2).
    - **A64-6. Linux.** The arm64 `Image` loader (its header: text_offset,
      image size; x0 = the DTB), `machines/virt-a57-linux.json`, and the
      OpenWrt armsr armv8 image (already in firmware/images) through

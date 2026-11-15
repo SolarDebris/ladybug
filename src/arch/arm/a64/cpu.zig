@@ -22,6 +22,7 @@ const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
 const mmu_mod = @import("mmu.zig");
+const advsimd = @import("advsimd.zig");
 // The GIC and the generic timer are the ARMv7-A core's: the same devices,
 // the timer's registers system registers here instead of CP15.
 const gic_mod = @import("../a/gic.zig");
@@ -866,10 +867,12 @@ pub const Cpu = struct {
         return self.raise(at, at, esrOf(EC.fp, (1 << 24) | (0xe << 20)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
-    /// Advanced SIMD data processing: not yet.
+    /// Advanced SIMD data processing, on the register file; an encoding it
+    /// does not have is UNDEFINED.
     fn hSimd(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at = args[1];
+        if (advsimd.exec(@truncate(args[0]), &self.state.v, self.state.fpcr, &self.state.fpsr)) |_| return 0 else |_| {}
         if (self.cfg.fault_log) |w| {
             w.print("fault: undef at pc=0x{x:0>16} (insn 0x{x:0>8}: Advanced SIMD)\n", .{ at, @as(u32, @truncate(args[0])) }) catch {};
             w.flush() catch {};

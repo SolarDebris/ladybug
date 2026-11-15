@@ -119,7 +119,7 @@ fn num(x: u64, esize: u32, unsigned: bool) i128 {
 }
 
 /// Saturate `v` to an `esize`-bit signed or unsigned integer.
-fn sat(v: i128, esize: u32, unsigned: bool, qc: *bool) u64 {
+pub fn sat(v: i128, esize: u32, unsigned: bool, qc: *bool) u64 {
     const lo: i128 = if (unsigned) 0 else -(@as(i128, 1) << @intCast(esize - 1));
     const hi: i128 = if (unsigned) (@as(i128, 1) << @intCast(esize)) - 1 else (@as(i128, 1) << @intCast(esize - 1)) - 1;
     if (v < lo) {
@@ -241,7 +241,7 @@ fn rsqrtStep(fp: *Fp, a: u32, b: u32) u32 {
 }
 
 /// The 9-bit reciprocal estimate (RecipEstimate, ARMv7).
-fn recipEstimate(a: u32) u32 {
+pub fn recipEstimate(a: u32) u32 {
     const aa = a * 2 + 1;
     const b = (@as(u32, 1) << 19) / aa;
     return (b + 1) >> 1;
@@ -249,7 +249,7 @@ fn recipEstimate(a: u32) u32 {
 
 /// The 9-bit reciprocal square root estimate (RecipSqrtEstimate, ARMv7):
 /// `a` in [128, 512), already scaled.
-fn rsqrtEstimate(a0: u32) u32 {
+pub fn rsqrtEstimate(a0: u32) u32 {
     var a = a0;
     if (a < 256) {
         a = a * 2 + 1;
@@ -313,13 +313,13 @@ fn rsqrteF32(fp: *Fp, x: u32) u32 {
 }
 
 /// VRECPE.U32 (UnsignedRecipEstimate).
-fn recpeU32(x: u32) u32 {
+pub fn recpeU32(x: u32) u32 {
     if (x & 0x8000_0000 == 0) return 0xffff_ffff;
     return recipEstimate(x >> 23) << 23;
 }
 
 /// VRSQRTE.U32 (UnsignedRSqrtEstimate).
-fn rsqrteU32(x: u32) u32 {
+pub fn rsqrteU32(x: u32) u32 {
     if (x & 0xc000_0000 == 0) return 0xffff_ffff;
     return rsqrtEstimate(x >> 23) << 23;
 }
@@ -351,7 +351,7 @@ fn dataProcessing(x: u32, r: *[64]u32, fpscr: *u32) Error!void {
 
 /// The shift-by-register family: `v` shifted by the signed low byte of
 /// `sh`, rounding and saturating as asked.
-fn shiftReg(v: u64, sh: u64, esize: u32, unsigned: bool, round: bool, saturate: bool, qc: *bool) u64 {
+pub fn shiftReg(v: u64, sh: u64, esize: u32, unsigned: bool, round: bool, saturate: bool, qc: *bool) u64 {
     const s: i32 = @as(i8, @bitCast(@as(u8, @truncate(sh))));
     const a = num(v, esize, unsigned);
     var res: i128 = undefined;
@@ -542,7 +542,7 @@ fn threeSame(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
 }
 
 /// Carry-less multiply of two `w`-bit polynomials.
-fn polyMul(a: u64, b: u64, w: u32) u64 {
+pub fn polyMul(a: u64, b: u64, w: u32) u64 {
     var res: u64 = 0;
     for (0..w) |k| {
         if ((b >> @intCast(k)) & 1 != 0) res ^= a << @intCast(k);

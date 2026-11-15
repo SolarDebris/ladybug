@@ -24,7 +24,10 @@ values (zeros, infinities, NaNs, denormals) as well as random ones, under
 a random FPCR (rounding mode, FZ, DN, AHP); Q0-Q31 and FPSR are compared
 too (ladybug's trace carries them when the machine names an "fpu").
 
-Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem | --fp]
+With --simd, the instructions are Advanced SIMD data processing, vector
+and scalar (the crypto extensions left out), compared as --fp compares.
+
+Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem | --fp | --simd]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, struct, subprocess, sys, tempfile
@@ -63,13 +66,21 @@ F64 = [0, 1 << 63, 0x3ff0000000000000, 0xbff0000000000000, 0x7ff0000000000000, 0
        0x43e0000000000000, 0xc3e0000000000000, 0x3fe0000000000000, 0x400921fb54442d18]
 
 md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+
+
+def new_uc():
+    # A Cortex-A53, as ladybug's: no FP16, dot product or other later
+    # extensions for a random word to land on.
+    uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    uc.ctl_set_cpu_model(AC.UC_CPU_ARM64_A53)
+    return uc
 _probe = None
 
 
 def unicorn_accepts(b):
     global _probe
     if _probe is None:
-        _probe = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        _probe = new_uc()
         _probe.mem_map(0, 0x1000)
     _probe.mem_write(0x100, b + struct.pack("<I", 0xD4200000))  # brk #0
     _probe.ctl_remove_cache(0x100, 0x108)
@@ -111,7 +122,7 @@ _probe_mem = None
 def unicorn_accepts_mem(b):
     global _probe_mem
     if _probe_mem is None:
-        _probe_mem = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        _probe_mem = new_uc()
         _probe_mem.mem_map(0, 0x10000)
     _probe_mem.mem_write(0x100, b + struct.pack("<I", 0xD4200000))
     _probe_mem.ctl_remove_cache(0x100, 0x108)
@@ -149,7 +160,7 @@ _probe_fp = None
 def unicorn_accepts_fp(b):
     global _probe_fp
     if _probe_fp is None:
-        _probe_fp = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        _probe_fp = new_uc()
         _probe_fp.mem_map(0, 0x1000)
         _probe_fp.reg_write(AC.UC_ARM64_REG_CPACR_EL1, 3 << 20)
     _probe_fp.mem_write(0x100, b + struct.pack("<I", 0xD4200000))
@@ -161,7 +172,34 @@ def unicorn_accepts_fp(b):
         return False
 
 
+SIMD = False
+CRYPTO = re.compile(r"^(aes|sha|sm3|sm4|eor3|bcax|rax1|xar|pmull2?$)")
+
+
+def random_simd_insn(rng):
+    while True:
+        w = rng.randrange(1 << 32)
+        if rng.random() < 0.75:
+            # Vector: 0 Q U 0 111 ...
+            w = (w & ~(0xf << 25) & ~(1 << 31)) | (0b0111 << 25)
+        else:
+            # Scalar: 0 1 U 1 111 ...
+            w = (w & ~(1 << 31)) | (1 << 30) | (0b1111 << 25)
+        b = struct.pack("<I", w)
+        ins = list(md.disasm(b, 0, count=1))
+        if not ins:
+            continue
+        mn = ins[0].mnemonic.split(".")[0]
+        if CRYPTO.match(mn) and not (mn.startswith("pmull") and ".8h" in ins[0].op_str):
+            continue
+        if not unicorn_accepts_fp(b):
+            continue
+        return b, f"{ins[0].mnemonic} {ins[0].op_str}"
+
+
 def random_insn(rng):
+    if SIMD:
+        return random_simd_insn(rng)
     if FP:
         return random_fp_insn(rng)
     if MEM and rng.random() < 0.5:
@@ -264,7 +302,7 @@ def image(regs, nzcv, body):
 
 
 def run_unicorn(img, body_start, stop_at):
-    uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    uc = new_uc()
     uc.mem_map(0, 0x10000)
     uc.reg_write(AC.UC_ARM64_REG_CPACR_EL1, 0)
     uc.mem_write(0, img)
@@ -295,10 +333,12 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mem", action="store_true")
     ap.add_argument("--fp", action="store_true")
+    ap.add_argument("--simd", action="store_true")
     a = ap.parse_args()
-    global MEM, FP
+    global MEM, FP, SIMD
     MEM = a.mem
-    FP = a.fp
+    SIMD = a.simd
+    FP = a.fp or a.simd
     rng = random.Random(a.seed)
     failures = checked = skipped = 0
     with tempfile.TemporaryDirectory() as d:

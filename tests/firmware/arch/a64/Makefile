@@ -3,7 +3,7 @@
 CC := clang
 CFLAGS := --target=aarch64-none-elf -mcpu=cortex-a53 -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -mgeneral-regs-only -Wall -Wextra -Wno-unused-parameter
-TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3 t_el0 t_mmu t_gran t_timer
+TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3 t_el0 t_mmu t_gran t_timer t_simd
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
@@ -11,6 +11,8 @@ build/start.o: src/start.S
 build/vectors.o: src/vectors.S
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
+# SIMD&FP code: the rest of the suite is general-registers-only.
+build/t_simd.o: CFLAGS := $(filter-out -mgeneral-regs-only,$(CFLAGS))
 build/%.o: src/%.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
