@@ -156,8 +156,11 @@ const EXIT_SETUP: u8 = 3;
 const EXIT_UNIMPLEMENTED: u8 = EXIT_SETUP;
 
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(gpa);
+    // The arguments live as long as the process; everything else frees what
+    // it is done with. An emulator drops translated code all the time (a
+    // Linux guest on every exec), so an arena here grows without bound.
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const io = init.io;
 
     var out_buf: [4096]u8 = undefined;
@@ -197,6 +200,7 @@ fn dispatch(
 
     // The rest of argv, as plain slices for the parser.
     var rest = try gpa.alloc([]const u8, args.len - 2);
+    defer gpa.free(rest);
     for (args[2..], 0..) |a, i| rest[i] = a;
 
     return switch (command) {

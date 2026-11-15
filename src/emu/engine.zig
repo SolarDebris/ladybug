@@ -1045,14 +1045,18 @@ pub fn Engine(comptime Arch: type) type {
                 head.chain_runs += 1;
                 return;
             }
+            const extending = head.trace_blocks != 0;
             self.joinTrace(head, tb, d.slot) catch |e| {
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 // A chain the trace builder cannot join -- an exit it does
                 // not understand, IR it cannot verify: stop trying, and
                 // run the blocks as they are.
                 head.chain_runs = 255;
+                return;
             };
-            head.chain_runs = 255; // joined (or refused): stop counting
+            // Joined: stop counting. Extending a trace replaced it, and
+            // `head` went with it; the longer trace counts afresh.
+            if (!extending) head.chain_runs = 255;
         }
 
         /// Build the joined block for `head` -> `tail` at `slot`. `head`
@@ -1102,7 +1106,8 @@ pub fn Engine(comptime Arch: type) type {
             // Replacing a trace: nothing may still owe it an epilogue, and
             // nothing else can be holding a pointer -- a trace is never in
             // the cache, never a chain target, and never a recorded
-            // successor.
+            // successor. (The caller's `head` can be it: `noteChain` must
+            // not touch `head` after extending.)
             if (owner.trace) |old| {
                 self.settle();
                 self.freeTb(old);
