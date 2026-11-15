@@ -65,6 +65,10 @@ const Perms = packed struct(u8) {
 pub const Tlb = struct {
     pub const size = 512;
     entries: [size]Entry = @splat(.{}),
+    /// A non-global translation in the upper (TTBR1) half has been seen:
+    /// then an ASID change can change what upper-half addresses mean, and
+    /// otherwise (Linux without KPTI) it cannot. Sticky.
+    upper_ng: bool = false,
 
     pub const Entry = struct {
         valid: bool = false,
@@ -84,6 +88,20 @@ pub const Tlb = struct {
 
     fn slot(vpn: u64) usize {
         return @intCast((vpn ^ (vpn >> 9)) % size);
+    }
+
+    /// TLBI by VA: forget `vpn`'s translation, for every ASID (more than
+    /// a by-ASID operation must, which is allowed).
+    pub fn flushVpn(self: *Tlb, vpn: u64) void {
+        const e = &self.entries[slot(vpn)];
+        if (e.vpn == vpn) e.valid = false;
+    }
+
+    /// TLBI by ASID: forget the non-global translations (of any ASID).
+    pub fn flushNonGlobal(self: *Tlb) void {
+        for (&self.entries) |*e| if (!e.global) {
+            e.valid = false;
+        };
     }
 
     fn find(self: *Tlb, vpn: u64, asid: u16) ?*Entry {
@@ -209,6 +227,7 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
         p.x0 = (desc >> 54) & 1 == 0 and !uxn_table and !(wxn and writable0);
         const out = (desc & 0x0000_ffff_ffff_ffff & ~((@as(u64, 1) << @intCast(shift)) - 1)) | (clean & ((@as(u64, 1) << @intCast(shift)) - 1));
         fault.leaf = desc;
+        if ((desc >> 11) & 1 != 0 and half == 1) tlb.upper_ng = true;
         tlb.put(.{
             .valid = true,
             .global = (desc >> 11) & 1 == 0,

@@ -1725,6 +1725,39 @@ against 7f64897 reported after each.
   first. Runs of a few milliseconds still break even, compile against
   run.
 
+  *Reopened for Linux (2026-11-15), before step 5.* Profiling the arm64
+  OpenWrt boot (A64-6) for step 5 found something far larger: **4.9M
+  whole-cache flushes in 3B instructions**, a translated block thrown
+  away every ~600 instructions, because every TLBI and every TTBR write
+  dropped the block cache -- and arm64 Linux writes TTBR0 on each kernel
+  entry and exit (software PAN) and the ASID in TTBR1 with it. 37% of
+  block runs were fresh translations. Fixed as QEMU does it: a block is
+  keyed by its VA, mode *and* the PA of its pc, and records which VA page
+  went to which PA page when it was fetched (`AddressSpace.fetchMap`).
+  A translation change is no longer a flush but a remap of one or both
+  halves of the address space (`takeRemap`; on A64, `codeHalf` is VA bit
+  55): the half's epoch moves on, chained exits and the jump cache only
+  follow blocks stamped with the current epochs, and the hash-table
+  lookup rechecks a stale block's pages (dropping it if one now goes
+  elsewhere) instead of translating it again. Two processes' code at one
+  VA are two blocks, both kept across switches. A64: TTBR writes remap
+  only the half whose base moved, plus, for an ASID change, the lower half
+  and the upper only once a non-global upper mapping has been seen (none
+  without KPTI); TLBI by VA or ASID now forgets that page or the
+  non-global entries rather than the whole MMU TLB. v7-A: its TLBI and
+  TTBR/TTBCR/DACR/PRRR/NMRR/CONTEXTIDR writes remap both halves; SCTLR's
+  M/V/TE/EE still flush. A restored snapshot remaps everything (a v7-A
+  restore under other page tables could before run stale blocks). The
+  cache, no longer emptied by flushes, is capped at 65536 blocks (about
+  650 MB; a larger cap measured no faster). **The armv8 boot to a shell:
+  555 s -> 66 s** (300M instructions: 90.2 s -> 10.3 s, same state hash);
+  armv7's, 91 s. New engine tests: two physical pages at one VA kept
+  across remaps with no chain into the stale one, and a block whose
+  second page remapped translated again (each fails when its check is
+  removed). What remains between blocks is now ~40% of the boot's
+  samples -- Linux blocks average 5.5 instructions -- so step 5 matters
+  here as it did not on the M-profile workloads.
+
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 
 The user's request, after IR 3 part 1: snapshots and instrumentation as

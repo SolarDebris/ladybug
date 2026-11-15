@@ -205,8 +205,12 @@ pub const Cpu = struct {
     unalign_trap: bool = true,
     exit_request: bool = false,
     last_retired: u64 = 0,
-    /// Translation or the vectors changed: polled by the engine.
+    /// Every translated block goes (reset, a restored snapshot): polled by
+    /// the engine.
     tb_flush: bool = false,
+    /// Which halves' translation (bit 0 TTBR0's, bit 1 TTBR1's) may have
+    /// changed: the engine checks their blocks again (`takeRemap`).
+    remap: u2 = 0,
     /// The translation cache. Not snapshotted: it caches what the tables
     /// say, and a restore flushes it.
     mmu_tlb: mmu_mod.Tlb = .{},
@@ -272,6 +276,7 @@ pub const Cpu = struct {
             g.notify = notify;
         };
         self.flushTranslation();
+        self.tb_flush = true;
         self.syncMmu();
     }
 
@@ -313,6 +318,7 @@ pub const Cpu = struct {
         self.last_retired = 0;
         self.syncUnalign();
         self.flushTranslation();
+        self.tb_flush = true;
         self.syncMmu();
         if (self.gic) |g| {
             g.reset();
@@ -377,6 +383,17 @@ pub const Cpu = struct {
         return self.tb_flush;
     }
 
+    pub fn takeRemap(self: *Cpu) u2 {
+        defer self.remap = 0;
+        return self.remap;
+    }
+
+    /// TTBR0's half or TTBR1's: bit 55, whether or not the top byte is a
+    /// tag.
+    pub fn codeHalf(va: u64) u1 {
+        return @truncate(va >> 55);
+    }
+
     pub fn takeStop(self: *Cpu) ?Stop {
         defer self.stop = null;
         return self.stop;
@@ -432,7 +449,23 @@ pub const Cpu = struct {
     fn flushTranslation(self: *Cpu) void {
         self.mmu_tlb.flush();
         self.space.tlb.flush();
-        self.tb_flush = true;
+        self.remap = 3;
+    }
+
+    /// The halves a write of TTBR`half` from `old` to `new` remaps: its own
+    /// if the table base moved; if the ASID in use moved (TCR_EL1.A1 says
+    /// which TTBR holds it), every half with non-global translations --
+    /// the lower always, the upper once one has been seen there.
+    fn ttbrRemap(self: *const Cpu, half: u1, old: u64, new: u64) u2 {
+        var halves: u2 = 0;
+        if ((old ^ new) & 0x0000_ffff_ffff_ffff != 0) halves |= @as(u2, 1) << half;
+        const a1: u1 = @truncate(self.sys.tcr >> 22);
+        if (a1 == half and (old ^ new) >> 48 != 0) halves |= self.asidRemap();
+        return halves;
+    }
+
+    fn asidRemap(self: *const Cpu) u2 {
+        return if (self.mmu_tlb.upper_ng) 3 else 1;
     }
 
     /// The MMU is in the address space while SCTLR_EL1.M is set.
@@ -833,10 +866,35 @@ pub const Cpu = struct {
         }
         if (crn == 8) {
             if (self.state.el == 0) return self.undefAt(at);
-            self.flushTranslation();
+            self.tlbi(op1, crm, op2, args[1]);
             return 0;
         }
         return self.undefAt(at);
+    }
+
+    /// TLB maintenance. The EL1 forms by VA forget that page (for every
+    /// ASID) and remap its half; by ASID, the non-global translations and
+    /// the halves that have them; anything else (VMALLE1, the EL2/EL3
+    /// forms an EL1 core never needs) all of it. Inner-shareable and not
+    /// are the same here (one core).
+    fn tlbi(self: *Cpu, op1: u32, crm: u32, op2: u32, xt: u64) void {
+        self.space.tlb.flush();
+        if (op1 == 0 and (crm == 3 or crm == 7)) switch (op2) {
+            // VAE1, VALE1, VAAE1, VAALE1: Xt[43:0] is VA[55:12].
+            1, 3, 5, 7 => {
+                const va: u64 = @bitCast(@as(i64, @bitCast(xt << 20)) >> 8);
+                self.mmu_tlb.flushVpn(va >> 12);
+                self.remap |= @as(u2, 1) << codeHalf(va);
+                return;
+            },
+            2 => { // ASIDE1
+                self.mmu_tlb.flushNonGlobal();
+                self.remap |= self.asidRemap();
+                return;
+            },
+            else => {},
+        };
+        self.flushTranslation();
     }
 
     /// AT: PAR_EL1 = the physical page, with the memory attributes MAIR
@@ -1065,14 +1123,14 @@ pub const Cpu = struct {
             // path's TLB and the translated blocks (keyed by VA) go. The
             // core's TLB is tagged by ASID and keeps its entries.
             sysreg(3, 0, 2, 0, 0) => {
+                self.remap |= self.ttbrRemap(0, r.ttbr0, v);
                 r.ttbr0 = v;
                 self.space.tlb.flush();
-                self.tb_flush = true;
             },
             sysreg(3, 0, 2, 0, 1) => {
+                self.remap |= self.ttbrRemap(1, r.ttbr1, v);
                 r.ttbr1 = v;
                 self.space.tlb.flush();
-                self.tb_flush = true;
             },
             sysreg(3, 0, 2, 0, 2) => {
                 r.tcr = v;

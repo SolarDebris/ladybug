@@ -230,9 +230,12 @@ pub const Cpu = struct {
     /// trace swallowed.
     clock_hook: ?emu.engine.ClockHook = null,
 
-    /// Translation or the vectors changed, so every translated block may
-    /// mean something else. Polled by the engine (`takeTbFlush`).
+    /// SCTLR changed what every translated block means. Polled by the
+    /// engine (`takeTbFlush`).
     tb_flush: bool = false,
+    /// Translation may have changed: the engine checks each block's pages
+    /// again before it next runs (`takeRemap`; one half, the whole space).
+    remap: u2 = 0,
     /// The translation cache (ARMv7-A). Not snapshotted: it caches what
     /// the tables say, and a restore flushes it.
     mmu_tlb: mmu_mod.Tlb = .{},
@@ -1371,6 +1374,7 @@ pub const Cpu = struct {
                     // it is fetched from; M also turns translation on.
                     if ((old ^ self.sctlr) & ((1 << 0) | (1 << 13) | (1 << 29) | (1 << 30) | (1 << 25)) != 0) {
                         self.flushTranslations();
+                        self.tb_flush = true;
                         self.syncMmu();
                     }
                 },
@@ -1434,7 +1438,7 @@ pub const Cpu = struct {
                 // The block cache and the fast path follow whatever the
                 // TLB just forgot: a block translated through a mapping
                 // that is gone must not run again.
-                self.tb_flush = true;
+                self.remap = 3;
                 self.space.tlb.flush();
             },
             10 => switch (crm) {
@@ -1477,10 +1481,10 @@ pub const Cpu = struct {
     }
 
     /// Everything translated so far may now mean something else: the
-    /// engine's block cache, the address space's fast-path TLB, and the
-    /// MMU's own translation cache.
+    /// address space's fast-path TLB and the MMU's own translation cache
+    /// go, and the engine checks its blocks' pages again.
     fn flushTranslations(self: *Cpu) void {
-        self.tb_flush = true;
+        self.remap = 3;
         self.space.tlb.flush();
         self.mmu_tlb.flush();
     }
@@ -1540,6 +1544,11 @@ pub const Cpu = struct {
     pub fn takeTbFlush(self: *Cpu) bool {
         defer self.tb_flush = false;
         return self.tb_flush;
+    }
+
+    pub fn takeRemap(self: *Cpu) u2 {
+        defer self.remap = 0;
+        return self.remap;
     }
 
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {

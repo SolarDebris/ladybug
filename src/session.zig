@@ -590,7 +590,7 @@ pub const Session = struct {
     }
 
     /// Superblock traces built and how often one ran, for `--engine-stats`.
-    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, invalidations: u64, jit_blocks: u64, jit_bytes: u64, jit_resets: u64 } {
+    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, invalidations: u64, remaps: u64, rechecks: u64, jit_blocks: u64, jit_bytes: u64, jit_resets: u64 } {
         return switch (self.core) {
             inline else => |*c| .{
                 .built = c.engine.stats.traces,
@@ -600,6 +600,8 @@ pub const Session = struct {
                 .translations = c.engine.stats.translations,
                 .flushes = c.engine.stats.flushes,
                 .invalidations = c.engine.stats.invalidations,
+                .remaps = c.engine.stats.remaps,
+                .rechecks = c.engine.stats.rechecks,
                 .jit_blocks = if (c.engine.jit) |j| j.blocks else 0,
                 .jit_bytes = if (c.engine.jit) |j| j.used else 0,
                 .jit_resets = if (c.engine.jit) |j| j.resets else 0,
@@ -1227,6 +1229,9 @@ pub const Session = struct {
                 c.engine.faults_here = e.faults_here;
                 c.engine.last_fault_retired = e.fault_retired;
                 if (sp.code_written) c.engine.flush();
+                // The restored core may translate differently (its own
+                // TTBRs, ASID, SCTLR): every block is checked again.
+                c.engine.remap(3);
             },
         }
         self.resets = e.resets;

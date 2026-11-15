@@ -398,6 +398,12 @@ pub const AddressSpace = struct {
     fetch_rec: [fetch_rec_max]u64 = undefined,
     fetch_n: u8 = 0,
     fetch_many: bool = false,
+    /// ... and which virtual page each fetch went through to which
+    /// physical one (`VPage`), so the engine can tell, after translation
+    /// changes, whether the block still means the same code.
+    fetch_map: [fetch_rec_max]VPage = undefined,
+    fetch_map_n: u8 = 0,
+    fetch_map_many: bool = false,
     fetch_recording: bool = false,
     /// Index of the region the last access hit. Firmware is overwhelmingly
     /// sequential within one region, so this is right most of the time.
@@ -895,6 +901,13 @@ pub const AddressSpace = struct {
         // Code pages are tracked physically, so a write through any alias or
         // mapping of the page is noticed.
         const pa = try self.translate(.fetch, addr, false);
+        self.recordFetchMap(addr, pa);
+        // A fetch that straddles into the next virtual page went through
+        // that page's translation too.
+        const last_va = addr +% size -% 1;
+        if ((last_va ^ addr) >> interp.Tlb.page_shift != 0) {
+            self.recordFetchMap(last_va, try self.translate(.fetch, last_va, false));
+        }
         if (self.resolve(pa)) |found| {
             const r = found[0];
             if (r.kind == .ram or r.kind == .rom) {
@@ -914,6 +927,10 @@ pub const AddressSpace = struct {
 
     pub const written_max = 32;
     pub const fetch_rec_max = 4;
+
+    /// A virtual page fetched from and the physical page it translated to,
+    /// both `Tlb.page_size` aligned.
+    pub const VPage = struct { va: u64, pa: u64 };
 
     /// A code page's identity: which region, which page of it. Physical,
     /// as code pages are tracked: a write through any alias or mapping
@@ -963,7 +980,28 @@ pub const AddressSpace = struct {
     pub fn beginFetchPages(self: *AddressSpace) void {
         self.fetch_n = 0;
         self.fetch_many = false;
+        self.fetch_map_n = 0;
+        self.fetch_map_many = false;
         self.fetch_recording = true;
+    }
+
+    /// The virtual-to-physical pages `beginFetchPages` recorded, or null
+    /// if there were more than fit. Call after `endFetchPages`.
+    pub fn fetchMap(self: *const AddressSpace) ?[]const VPage {
+        if (self.fetch_map_many) return null;
+        return self.fetch_map[0..self.fetch_map_n];
+    }
+
+    fn recordFetchMap(self: *AddressSpace, va: u64, pa: u64) void {
+        if (!self.fetch_recording or self.fetch_map_many) return;
+        const m = VPage{ .va = va & ~(interp.Tlb.page_size - 1), .pa = pa & ~(interp.Tlb.page_size - 1) };
+        for (self.fetch_map[0..self.fetch_map_n]) |e| if (e.va == m.va) return;
+        if (self.fetch_map_n == fetch_rec_max) {
+            self.fetch_map_many = true;
+            return;
+        }
+        self.fetch_map[self.fetch_map_n] = m;
+        self.fetch_map_n += 1;
     }
 
     /// What `beginFetchPages` recorded: the pages, or null if there were

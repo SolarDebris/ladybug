@@ -34,9 +34,17 @@
 //!
 //! Optional:
 //!
-//!     fn takeTbFlush(self: *Arch) bool       drop every translated block
+//!     fn takeTbFlush(self: *Arch) bool       drop every translated block;
+//!                                             polled per block
+//!     fn takeRemap(self: *Arch) u2           which halves of the address
+//!                                             space (bit 0 low, bit 1 high)
+//!                                             may now translate differently
 //!                                             (TLB maintenance, TTBR/SCTLR
-//!                                             writes); polled per block
+//!                                             writes): their blocks are
+//!                                             checked again before they run;
+//!                                             polled per block
+//!     fn codeHalf(va: u64) u1                which half a VA is in, for
+//!                                             takeRemap (default: all low)
 //!     fn monitorPtr(self: *Arch) *interp.Monitor  the exclusive monitor the
 //!                                             IR's exclusive ops use
 //!     fn exitRequestPtr(self: *Arch) *bool   a flag a device sets mid-block
@@ -263,7 +271,10 @@ pub fn Engine(comptime Arch: type) type {
     return struct {
         const Self = @This();
 
-        const Key = struct { pc: u64, mode: u64 };
+        /// A block is the code at a virtual pc, in a mode, from a physical
+        /// address: two processes' code at one VA are two blocks, and both
+        /// stay cached across the switches between them.
+        const Key = struct { pc: u64, mode: u64, pa: u64 };
 
         /// A translated block: the lifter's IR, and the optimiser's.
         pub const Tb = struct {
@@ -291,7 +302,7 @@ pub fn Engine(comptime Arch: type) type {
             /// compiled to the compact form) once it has run `hot` times,
             /// so code that runs a few times does not pay for it.
             runs: u8 = 0,
-            key: Key = .{ .pc = 0, .mode = 0 },
+            key: Key = .{ .pc = 0, .mode = 0, .pa = 0 },
             /// Chaining: the block each direct exit (`goto_tb n`) last led
             /// to. Used only if its key matches the PC and mode at the next
             /// block, so a changed mode (Thumb/ARM, IT, Security state, an
@@ -331,6 +342,18 @@ pub fn Engine(comptime Arch: type) type {
             /// a trace (and, with a JIT, never compiled), because whatever
             /// is built for it is about to be thrown away.
             hot_written: bool = false,
+
+            /// Which virtual pages it was fetched through, to which
+            /// physical ones; `nvmap == pages_unknown`: more than fit, so
+            /// the block cannot be checked and goes when its half remaps.
+            vmap: [4]VPage = undefined,
+            nvmap: u8 = 0,
+            /// The halves of the address space (`codeHalf`) its pages are
+            /// in, and each half's epoch when it was last checked against
+            /// the current translation. A block whose halves' epochs have
+            /// not moved since is known good without looking.
+            halves: u2 = 0,
+            seen: [2]u32 = .{ 0, 0 },
 
             pub const pages_unknown: u8 = 0xff;
 
@@ -403,6 +426,7 @@ pub fn Engine(comptime Arch: type) type {
         /// The jump cache for computed branches (`lookup_and_goto_ptr`):
         /// direct-mapped by PC, checked by key, cleared on a flush.
         const jump_cache_size = 1024;
+        const VPage = AddressSpace.VPage;
 
         pub const Resume = enum(u8) {
             fresh,
@@ -591,7 +615,14 @@ pub fn Engine(comptime Arch: type) type {
         /// in between) from a pager (a handler ran in between).
         last_fault_retired: u64 = 0,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0 } = .{},
+        /// Per half of the address space, bumped when its translation may
+        /// have changed (`takeRemap`); see `Tb.seen`.
+        epochs: [2]u32 = .{ 0, 0 },
+        /// Blocks cached before the whole cache is dropped. Translation
+        /// changes no longer flush it, so this is what bounds it: code
+        /// from processes long gone would otherwise stay forever.
+        max_blocks: u32 = 1 << 16,
 
         pub fn init(gpa: Allocator, arch: *Arch, space: *AddressSpace) Self {
             return .{
@@ -848,9 +879,76 @@ pub fn Engine(comptime Arch: type) type {
             self.sleep_offset = 0;
         }
 
+        fn codeHalf(va: u64) u1 {
+            return if (comptime @hasDecl(Arch, "codeHalf")) Arch.codeHalf(va) else 0;
+        }
+
+        /// Is `tb` known to mean what it did when translated: have none of
+        /// its halves remapped since it was last checked?
+        fn current(self: *const Self, tb: *const Tb) bool {
+            inline for (0..2) |h| {
+                if (tb.halves >> h & 1 != 0 and tb.seen[h] != self.epochs[h]) return false;
+            }
+            return true;
+        }
+
+        /// Check `tb`'s pages against the translation as it is now, and
+        /// mark it current if each still goes where it went.
+        fn recheck(self: *Self, tb: *Tb) bool {
+            self.stats.rechecks += 1;
+            if (tb.nvmap == Tb.pages_unknown) return false;
+            for (tb.vmap[0..tb.nvmap]) |m| {
+                const pa = self.space.translate(.fetch, m.va, false) catch return false;
+                if (pa != m.pa) return false;
+            }
+            tb.seen = self.epochs;
+            return true;
+        }
+
+        /// The translation of some halves of the address space may have
+        /// changed. Blocks stay; the ones there are checked again before
+        /// they next run, through the hash table (the chains and the jump
+        /// cache only lead to current blocks, so they stay too: Linux
+        /// remaps the user half on every kernel entry and exit, and the
+        /// kernel's own blocks should not notice).
+        pub fn remap(self: *Self, halves: u2) void {
+            self.settle();
+            inline for (0..2) |h| {
+                if (halves >> h & 1 != 0) self.epochs[h] +%= 1;
+            }
+            self.last_exit = .none;
+            self.stats.remaps += 1;
+        }
+
+        /// Drop one block that no longer means what it did (`recheck`
+        /// failed), as `invalidateWritten` drops the blocks on a written
+        /// page.
+        fn dropStale(self: *Self, key: Key, tb: *Tb) Allocator.Error!void {
+            self.settle();
+            self.last_exit = .none;
+            self.jump_cache = @splat(null);
+            _ = self.cache.remove(key);
+            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            defer dead.deinit(self.gpa);
+            try dead.put(self.gpa, tb, {});
+            var live = self.cache.valueIterator();
+            while (live.next()) |p| {
+                self.unlinkFrom(p.*, &dead);
+                if (p.*.trace) |tr| self.unlinkFrom(tr, &dead);
+            }
+            self.freeTb(tb);
+        }
+
         fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
-            const key = Key{ .pc = pc, .mode = mode };
-            if (self.cache.get(key)) |tb| return tb;
+            // A pc that does not translate is left to the arch's own
+            // translate below, which takes the fault properly.
+            const pa = self.space.translate(.fetch, pc, false) catch pc;
+            const key = Key{ .pc = pc, .mode = mode, .pa = pa };
+            if (self.cache.get(key)) |tb| {
+                if (self.current(tb) or self.recheck(tb)) return tb;
+                try self.dropStale(key, tb);
+            }
+            if (self.cache.count() >= self.max_blocks) self.flush();
 
             const tb = try self.gpa.create(Tb);
             errdefer self.gpa.destroy(tb);
@@ -869,6 +967,15 @@ pub fn Engine(comptime Arch: type) type {
                     tb.hot_written = true;
                 };
             } else tb.npages = Tb.pages_unknown;
+            if (self.space.fetchMap()) |ms| {
+                @memcpy(tb.vmap[0..ms.len], ms);
+                tb.nvmap = @intCast(ms.len);
+                for (ms) |m| tb.halves |= @as(u2, 1) << codeHalf(m.va);
+            } else {
+                tb.nvmap = Tb.pages_unknown;
+                tb.halves = 3;
+            }
+            tb.seen = self.epochs;
             // Always verify a freshly translated block: a lifter bug or a
             // hostile encoding must be a stop, not a panic or unchecked IR.
             b.verify() catch return error.LifterError;
@@ -891,7 +998,6 @@ pub fn Engine(comptime Arch: type) type {
         /// blocks (interrupts, budget, stop points, code writes and
         /// flushes) is checked before this, chained or not.
         fn find(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
-            const key = Key{ .pc = pc, .mode = mode };
             const last = self.last_exit;
             self.last_exit = .none;
             if (!self.chain) return self.lookup(pc, mode);
@@ -900,15 +1006,15 @@ pub fn Engine(comptime Arch: type) type {
             const slot = &self.jump_cache[@as(usize, @truncate((pc >> 1) ^ (pc >> 11))) % jump_cache_size];
             switch (last) {
                 .direct => |d| {
-                    if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode) return t;
+                    if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t;
                     const t = try self.lookup(pc, mode);
                     d.tb.next[d.slot] = t;
                     return t;
                 },
-                .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode) return t,
+                .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t,
                 .none => {},
             }
-            const t = try self.lookup(key.pc, key.mode);
+            const t = try self.lookup(pc, mode);
             slot.* = t;
             return t;
         }
@@ -1091,10 +1197,36 @@ pub fn Engine(comptime Arch: type) type {
                     }
                 };
             }
+            var vmap: [4]VPage = undefined;
+            var nv: u8 = 0;
+            if (head.nvmap == Tb.pages_unknown or tail.nvmap == Tb.pages_unknown) {
+                nv = Tb.pages_unknown;
+            } else {
+                for ([_]*const Tb{ head, tail }) |src| for (src.vmap[0..src.nvmap]) |m| {
+                    if (nv == Tb.pages_unknown) break;
+                    var have = false;
+                    for (vmap[0..nv]) |q| if (q.va == m.va) {
+                        have = true;
+                    };
+                    if (have) continue;
+                    if (nv == vmap.len) {
+                        nv = Tb.pages_unknown;
+                    } else {
+                        vmap[nv] = m;
+                        nv += 1;
+                    }
+                };
+            }
             tr.* = .{
                 .raw = joined,
                 .pages = pages,
                 .npages = np,
+                .vmap = vmap,
+                .nvmap = nv,
+                // Both ends were current when the chain ran (a remap
+                // breaks a chain), so the trace is current too.
+                .halves = head.halves | tail.halves,
+                .seen = self.epochs,
                 .key = owner.key,
                 .insns = head.insns + tail.insns,
                 .trace_blocks = if (head.trace_blocks == 0) 2 else head.trace_blocks + 1,
@@ -1555,6 +1687,10 @@ pub fn Engine(comptime Arch: type) type {
                 if (comptime @hasDecl(Arch, "takeTbFlush")) {
                     if (self.arch.takeTbFlush()) self.flush();
                 }
+                if (comptime @hasDecl(Arch, "takeRemap")) {
+                    const halves = self.arch.takeRemap();
+                    if (halves != 0) self.remap(halves);
+                }
                 // Where the last block exited, before `find` consumes it:
                 // what a trace is formed from. Cleared above wherever
                 // something other than the exit itself decided the pc.
@@ -1619,6 +1755,15 @@ pub fn Engine(comptime Arch: type) type {
                 // optimised form gets, applied to the joined block, whose
                 // `insn_pcs` covers every instruction in it. Otherwise the
                 // head runs on its own, exactly as before.
+                // A trace is only as current as every page it joined: one
+                // that a remap has made wrong goes, as a trace through a
+                // written page does.
+                if (found.trace) |tr| if (!self.current(tr) and !self.recheck(tr)) {
+                    self.settle();
+                    self.freeTb(tr);
+                    found.trace = null;
+                    found.chain_runs = 0;
+                };
                 const tb = if (found.trace) |tr|
                     (if (self.traceUsable(tr)) tr else found)
                 else
@@ -1895,8 +2040,9 @@ const Toy = struct {
                 // In mode 1 the add is doubled: a block is only valid in
                 // the mode it was translated in.
                 1 => try b.binop(.add, .i32, r0, r0, try b.constant(.i32, if (m == 1) @as(u64, arg) * 2 else arg)),
-                2 => {
-                    try b.movi(.i32, pcg, @as(u64, arg) * 2);
+                // 02 nn: jump to nn * 2; 08 nn: to 0x1000 + nn * 2.
+                2, 8 => {
+                    try b.movi(.i32, pcg, (if (opc == 8) @as(u64, 0x1000) else 0) + @as(u64, arg) * 2);
                     try b.emit(.{ .op = .goto_tb, .imm = 0 });
                     b.pc_end = at;
                     return;
@@ -1928,9 +2074,13 @@ const Toy = struct {
 };
 
 fn toyProgram(s: *AddressSpace, code: []const u16) !void {
+    try toyProgramAt(s, 0, code);
+}
+
+fn toyProgramAt(s: *AddressSpace, at: u64, code: []const u16) !void {
     for (code, 0..) |w, i| {
         const bytes = [2]u8{ @truncate(w), @truncate(w >> 8) };
-        try s.writeBytes(i * 2, &bytes);
+        try s.writeBytes(at + i * 2, &bytes);
     }
 }
 
@@ -2096,6 +2246,87 @@ test "a flush drops the chains with the blocks" {
     try testing.expectEqual(10 + 50, toy.state.r0);
 }
 
+/// The remap tests' MMU: VA page 0 maps to itself, VA page 1 to `hi`,
+/// anything else is unmapped.
+const ToyMmu = struct {
+    hi: u64,
+    fn translate(ctx: *anyopaque, va: u64, kind: space_mod.AccessKind, unpriv: bool) space_mod.AccessError!u64 {
+        _ = kind;
+        _ = unpriv;
+        const self: *ToyMmu = @ptrCast(@alignCast(ctx));
+        if (va < 0x1000) return va;
+        if (va < 0x2000) return self.hi + (va - 0x1000);
+        return error.Unmapped;
+    }
+    fn hook(self: *ToyMmu) space_mod.Mmu {
+        return .{ .ctx = self, .translate = translate };
+    }
+};
+
+test "a remap keeps the blocks: each physical page's code at one VA, and no chain into the old one" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x3000);
+    // 0: jump 0x1000. At VA 0x1000, one of two "processes": r0 += 1 or
+    // r0 += 5, then jump 0. The block at 0 does not change, and its exit
+    // is chained to whichever ran last.
+    try toyProgramAt(&s, 0, &.{0x0800});
+    try toyProgramAt(&s, 0x1000, &.{ 0x0101, 0x0200 });
+    try toyProgramAt(&s, 0x2000, &.{ 0x0105, 0x0200 });
+    var mmu = ToyMmu{ .hi = 0x1000 };
+    s.mmu = mmu.hook();
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    _ = try e.run(30);
+    try testing.expectEqual(10, toy.state.r0);
+    // Switch: the block at 0 checks out, but its chain must not lead to
+    // the first process's block.
+    mmu.hi = 0x2000;
+    e.remap(1);
+    _ = try e.run(30);
+    try testing.expectEqual(10 + 50, toy.state.r0);
+    // And back: all three blocks were kept, so nothing is translated again.
+    mmu.hi = 0x1000;
+    e.remap(1);
+    _ = try e.run(30);
+    try testing.expectEqual(10 + 50 + 10, toy.state.r0);
+    try testing.expectEqual(3, e.stats.translations);
+    try testing.expectEqual(0, e.stats.flushes);
+    // A remap of the other half does not touch them.
+    const rechecks = e.stats.rechecks;
+    e.remap(2);
+    _ = try e.run(30);
+    try testing.expectEqual(rechecks, e.stats.rechecks);
+}
+
+test "a block whose second page remapped is translated again" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x3000);
+    var mmu = ToyMmu{ .hi = 0x1000 };
+    s.mmu = mmu.hook();
+    // One block across the page boundary: 0xffc: r0 += 1 ; 0xffe: r0 += 1 ;
+    // 0x1000: r0 += 1 (or 7, from the other physical page) ; 0x1002: stop.
+    try toyProgramAt(&s, 0xffc, &.{ 0x0101, 0x0101 });
+    try toyProgramAt(&s, 0x1000, &.{ 0x0101, 0x0300 });
+    try toyProgramAt(&s, 0x2000, &.{ 0x0107, 0x0300 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    toy.state.pc = 0xffc;
+    try testing.expectEqual(Stop{ .halt = 0x1002 }, try e.run(null));
+    try testing.expectEqual(3, toy.state.r0);
+    // Its first page still translates the same, so the key matches: the
+    // recheck of the second is what catches it.
+    mmu.hi = 0x2000;
+    e.remap(1);
+    toy.state.pc = 0xffc;
+    try testing.expectEqual(Stop{ .halt = 0x1002 }, try e.run(null));
+    try testing.expectEqual(3 + 9, toy.state.r0);
+    try testing.expectEqual(2, e.stats.translations);
+}
+
 test "an exit optimised against its successor: the epilogue runs whenever anyone else looks" {
     var s = AddressSpace.init(testing.allocator);
     defer s.deinit();
@@ -2173,9 +2404,9 @@ test "a code write drops the blocks on that page and keeps the others, traces in
     e.trace_warmup = 0;
     _ = try e.run(400);
 
-    const a = e.cache.get(.{ .pc = 0, .mode = 0 }).?;
-    const b = e.cache.get(.{ .pc = 4, .mode = 0 }).?;
-    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0 }) != null);
+    const a = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    const b = e.cache.get(.{ .pc = 4, .mode = 0, .pa = 4 }).?;
+    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }) != null);
     const trace = a.trace orelse return error.NoTraceFormed;
     const flushes = e.stats.flushes;
     const translations = e.stats.translations;
@@ -2188,9 +2419,9 @@ test "a code write drops the blocks on that page and keeps the others, traces in
 
     // C is gone; A, B and the trace through them are the same objects as
     // before, and nothing on page 0 was retranslated.
-    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0 }) == null);
-    try testing.expectEqual(a, e.cache.get(.{ .pc = 0, .mode = 0 }).?);
-    try testing.expectEqual(b, e.cache.get(.{ .pc = 4, .mode = 0 }).?);
+    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }) == null);
+    try testing.expectEqual(a, e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?);
+    try testing.expectEqual(b, e.cache.get(.{ .pc = 4, .mode = 0, .pa = 4 }).?);
     try testing.expectEqual(trace, a.trace.?);
     try testing.expectEqual(flushes, e.stats.flushes);
     try testing.expectEqual(translations, e.stats.translations);
@@ -2214,7 +2445,7 @@ test "a code write on a trace's page drops the trace and the blocks there" {
     e.hot = 2;
     e.trace_warmup = 0;
     _ = try e.run(400);
-    try testing.expect(e.cache.get(.{ .pc = 0, .mode = 0 }).?.trace != null);
+    try testing.expect(e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?.trace != null);
 
     // Rewrite B to add 5: A, B and the trace all live on page 0.
     try s.store(4, 2, .little, 0x0105);
