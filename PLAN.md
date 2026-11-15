@@ -994,6 +994,18 @@ generalises per architecture and is documented as it does.
    - **A64-3. MMU.** VMSAv8-64 with the 4K granule, TLBI, the fast memory
      path's probe; then 16K/64K. Acceptance: a new t_mmu (two ASIDs, a
      demand pager as t_dpage) matches QEMU.
+     *Status: done.* `a64/mmu.zig`: TTBR0/TTBR1 by TxSZ, TBI, EPD; 4K and
+     64K granules (16K too, but the A53/A57 have none, so it falls back
+     to 4K as QEMU's does); tables with APTable/UXNTable/PXNTable; blocks
+     and pages with AP, PXN/UXN (EL0-writable never EL1-executable), WXN,
+     the access flag faulting; faults with their level; an ASID-tagged
+     TLB; AT into PAR_EL1 in QEMU's format. New t_mmu (48-bit, 4 levels,
+     MAIR, permission/AF/translation faults at each level, TTBR1, TBI, two
+     ASIDs with no TLBI between, a demand pager, EL0 faults, AT) and
+     t_gran (64K, and 4K/64K halves at once) match QEMU's traces, as now
+     does t_sys. run_arch.py folds ladybug's line for a fetch that faults
+     into the branch before it, which is how the QEMU oracle records a
+     prefetch abort.
    - **A64-4. Timer and interrupt controller.** CNT* as system registers on
      `timer.zig`, GICv2 as on v7-A; then GICv3 with its system-register CPU
      interface. Acceptance: a t_gic2 port, then t_gicv3, match QEMU.

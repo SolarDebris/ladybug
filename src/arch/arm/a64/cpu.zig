@@ -21,6 +21,7 @@ const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
+const mmu_mod = @import("mmu.zig");
 const sysreg = lift.sysreg;
 
 pub const HelperId = lift.HelperId;
@@ -189,6 +190,11 @@ pub const Cpu = struct {
     last_retired: u64 = 0,
     /// Translation or the vectors changed: polled by the engine.
     tb_flush: bool = false,
+    /// The translation cache. Not snapshotted: it caches what the tables
+    /// say, and a restore flushes it.
+    mmu_tlb: mmu_mod.Tlb = .{},
+    /// Why the last translation failed, for ESR's DFSC/IFSC.
+    mmu_fault: mmu_mod.Fault = .{},
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures.
@@ -233,8 +239,8 @@ pub const Cpu = struct {
         self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
-        self.space.tlb.flush();
-        self.tb_flush = true;
+        self.flushTranslation();
+        self.syncMmu();
     }
 
     pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
@@ -263,7 +269,8 @@ pub const Cpu = struct {
         self.exit_request = false;
         self.last_retired = 0;
         self.syncUnalign();
-        self.tb_flush = true;
+        self.flushTranslation();
+        self.syncMmu();
         return null;
     }
 
@@ -350,6 +357,44 @@ pub const Cpu = struct {
         self.unalign_trap = self.sys.sctlr & 2 != 0 or self.sys.sctlr & 1 == 0;
     }
 
+    // -- translation --------------------------------------------------------------
+
+    /// Whatever caches translation -- the core's TLB, the fast path's, the
+    /// translated blocks -- forgets it.
+    fn flushTranslation(self: *Cpu) void {
+        self.mmu_tlb.flush();
+        self.space.tlb.flush();
+        self.tb_flush = true;
+    }
+
+    /// The MMU is in the address space while SCTLR_EL1.M is set.
+    fn syncMmu(self: *Cpu) void {
+        const want = self.sys.sctlr & 1 != 0;
+        if (want == (self.space.mmu != null)) return;
+        self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
+        self.space.tlb.flush();
+    }
+
+    fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
+        return .{ .sctlr = self.sys.sctlr, .tcr = self.sys.tcr, .ttbr0 = self.sys.ttbr0, .ttbr1 = self.sys.ttbr1 };
+    }
+
+    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const priv = self.state.el == 1 and !unpriv;
+        return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), va, kind, priv, &self.mmu_fault);
+    }
+
+    /// The fast path's question: the physical page for a virtual one at the
+    /// current EL, if `kind` is allowed. The fault it may compute goes to a
+    /// scratch record, not to the one ESR is built from.
+    fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        var scratch: mmu_mod.Fault = .{};
+        return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), page, kind, self.state.el == 1, &scratch) catch null;
+    }
+
     /// A fetch, load or store failed: an Instruction or Data Abort (or a
     /// stop, with --stop-on-fault).
     pub fn onMemFault(self: *Cpu, f: emu.engine.MemFault) ?Stop {
@@ -359,7 +404,7 @@ pub const Cpu = struct {
         const lower = self.state.el == 0;
         const fsc: u64 = switch (f.err) {
             error.Unaligned => 0x21,
-            error.Translation => 0x04, // level 0 until the MMU (A64-3) says which
+            error.Translation => self.mmu_fault.fsc,
             else => 0x10, // synchronous external abort
         };
         if (f.kind == .fetch) {
@@ -680,6 +725,14 @@ pub const Cpu = struct {
         const at = args[2];
         const op1 = (x >> 16) & 7;
         const crn = (x >> 12) & 0xf;
+        const crm = (x >> 8) & 0xf;
+        const op2 = (x >> 5) & 7;
+        if (crn == 7 and crm == 8 and op1 == 0 and op2 < 4) {
+            // AT S1E1R/W, S1E0R/W: translate, and say how in PAR_EL1.
+            if (self.state.el == 0) return self.undefAt(at);
+            self.addressTranslate(args[1], op2 & 1 == 1, op2 >= 2);
+            return 0;
+        }
         if (crn == 7) {
             // EL0 may use the cache operations SCTLR.UCI allows; nothing else.
             if (self.state.el == 0 and (op1 != 3 or self.sys.sctlr & (1 << 26) == 0)) return self.undefAt(at);
@@ -687,11 +740,33 @@ pub const Cpu = struct {
         }
         if (crn == 8) {
             if (self.state.el == 0) return self.undefAt(at);
-            self.space.tlb.flush();
-            self.tb_flush = true;
+            self.flushTranslation();
             return 0;
         }
         return self.undefAt(at);
+    }
+
+    /// AT: PAR_EL1 = the physical page, with the memory attributes MAIR
+    /// names (63:56), NS (9) and the shareability (8:7) -- or F set with the
+    /// fault's status code (6:1); bit 11 reads as one either way, as QEMU
+    /// has it. The walk is a fresh one (the TLB keeps no attributes). With
+    /// the MMU off the address is its own translation.
+    fn addressTranslate(self: *Cpu, va: u64, write: bool, el0: bool) void {
+        const kind: emu.space.AccessKind = if (write) .write else .read;
+        if (self.sys.sctlr & 1 == 0) {
+            self.sys.par = (va & 0x0000_ffff_ffff_f000) | (1 << 11);
+            return;
+        }
+        var tlb: mmu_mod.Tlb = .{};
+        var f: mmu_mod.Fault = .{};
+        const pa = mmu_mod.translate(self.space, &tlb, self.mmuRegs(), va, kind, !el0, &f) catch {
+            self.sys.par = (1 << 11) | (@as(u64, f.fsc) << 1) | 1;
+            return;
+        };
+        const attr_idx: u6 = @truncate((f.leaf >> 2) & 7);
+        const attr = (self.sys.mair >> (attr_idx * 8)) & 0xff;
+        const sh = (f.leaf >> 8) & 3;
+        self.sys.par = (pa & 0x0000_ffff_ffff_f000) | (attr << 56) | (1 << 11) | (1 << 9) | (sh << 7);
     }
 
     fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -826,25 +901,30 @@ pub const Cpu = struct {
             sysreg(3, 0, 1, 0, 0) => {
                 r.sctlr = v;
                 self.syncUnalign();
-                self.space.tlb.flush();
-                self.tb_flush = true;
+                self.flushTranslation();
+                self.syncMmu();
             },
             sysreg(3, 0, 1, 0, 1) => r.actlr = v,
             sysreg(3, 0, 1, 0, 2) => {
                 r.cpacr = v & (3 << 20);
                 self.tb_flush = true;
             },
+            // A new table base or ASID changes what a VA means: the fast
+            // path's TLB and the translated blocks (keyed by VA) go. The
+            // core's TLB is tagged by ASID and keeps its entries.
             sysreg(3, 0, 2, 0, 0) => {
                 r.ttbr0 = v;
+                self.space.tlb.flush();
                 self.tb_flush = true;
             },
             sysreg(3, 0, 2, 0, 1) => {
                 r.ttbr1 = v;
+                self.space.tlb.flush();
                 self.tb_flush = true;
             },
             sysreg(3, 0, 2, 0, 2) => {
                 r.tcr = v;
-                self.tb_flush = true;
+                self.flushTranslation();
             },
             sysreg(3, 0, 5, 1, 0) => r.afsr0 = v,
             sysreg(3, 0, 5, 1, 1) => r.afsr1 = v,

@@ -5,6 +5,7 @@
 
 pub const cpu = @import("a64/cpu.zig");
 pub const lift = @import("a64/lift.zig");
+pub const mmu = @import("a64/mmu.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
@@ -12,4 +13,5 @@ pub const State = cpu.State;
 test {
     _ = cpu;
     _ = lift;
+    _ = mmu;
 }

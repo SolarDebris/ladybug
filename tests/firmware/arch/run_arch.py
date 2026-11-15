@@ -186,6 +186,42 @@ class WhyNothing(list):
         self.why = why
 
 
+def fold_fetch_faults(ref, got):
+    """ladybug's trace in the oracle's convention for a prefetch abort.
+
+    ladybug retires a fetch that faults as an event of its own: the branch
+    to the faulting address has its line (its own state), then the fault
+    has one at the address it could not fetch (the state after the abort
+    was taken). QEMU's oracle writes a line per instruction it executes,
+    with the state before the next one -- so the branch's line already
+    shows the abort taken, and the fetch has none. Where ladybug has that
+    pair and the oracle the one line, fold the pair into it."""
+    def split(line):
+        pc, _, rest = line.partition(" ")
+        return pc, rest
+    out, j = [], 0
+    for i, want in enumerate(ref):
+        if j >= len(got):
+            break
+        if got[j] == want:
+            out.append(got[j])
+            j += 1
+            continue
+        if j + 1 < len(got):
+            wpc, wrest = split(want)
+            gpc, _ = split(got[j])
+            npc, nrest = split(got[j + 1])
+            nxt = split(ref[i + 1])[0] if i + 1 < len(ref) else None
+            if gpc == wpc and nrest == wrest and npc != nxt:
+                out.append(want)
+                j += 2
+                continue
+        out.extend(got[j:])
+        return out
+    out.extend(got[j:])
+    return out
+
+
 def first_diff(ref, got):
     import re
     for i, (x, y) in enumerate(zip(ref, got)):
@@ -264,6 +300,8 @@ def main(argv=None):
                     if other is None:
                         tnote = f"  trace: {who} n/a"
                     else:
+                        if who == "ladybug":
+                            other = fold_fetch_faults(ref, other)
                         n = min(len(ref), len(other))
                         fd = first_diff(ref[:n], other[:n])
                         tnote = (f"  trace: {n} insns == {who}" if fd is None and n > 0
