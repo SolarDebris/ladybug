@@ -9,6 +9,7 @@ pub const mmu = @import("a64/mmu.zig");
 pub const fp = @import("a64/fp.zig");
 pub const advsimd = @import("a64/advsimd.zig");
 pub const crypto = @import("a64/crypto.zig");
+pub const disas = @import("a64/disas.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
@@ -20,4 +21,5 @@ test {
     _ = fp;
     _ = advsimd;
     _ = crypto;
+    _ = disas;
 }

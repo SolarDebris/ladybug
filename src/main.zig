@@ -91,8 +91,9 @@ const usage =
     \\      --arch ARCH        armv7m (Thumb-2, Cortex-M3), armv7em (plus DSP,
     \\                         Cortex-M4/M7), armv6m (Cortex-M0 Thumb subset),
     \\                         armv8m.base (Cortex-M23), armv8m.main
-    \\                         (Cortex-M33) or armv8.1m.main (Cortex-M55, no
-    \\                         MVE); what the profile lacks shows as undefined
+    \\                         (Cortex-M33), armv8.1m.main (Cortex-M55, no
+    \\                         MVE) or armv8a (AArch64 A64, Cortex-A53/A57);
+    \\                         what the profile lacks shows as undefined
     \\                         [default: armv7m]
     \\      --base ADDR        address of a flat file's first byte
     \\
@@ -421,7 +422,7 @@ fn cmdDisas(
     var diag = cli.Diagnostic{};
     const opts = cli.parseDisas(args, &diag) catch |e| return usageError(err, e, diag);
 
-    var image = loader.loadFileFor(gpa, io, opts.image, opts.base, .arm) catch |e| {
+    var image = loader.loadFileFor(gpa, io, opts.image, opts.base, if (opts.arch == .armv8a) .aarch64 else .arm) catch |e| {
         try err.print("ladybug: cannot read '{s}': {t}\n", .{ opts.image, e });
         return 1;
     };
@@ -431,6 +432,10 @@ fn cmdDisas(
     for (image.segments) |seg| {
         // An ELF's data segments are not code; a flat file is all code.
         if (image.format != .flat and !seg.executable) continue;
+        if (opts.arch == .armv8a) {
+            try ladybug.arm.a64.disas.listing(out, seg.data, seg.addr);
+            continue;
+        }
         const profile: arm_m.decode.Profile = switch (opts.arch) {
             .armv7m => .v7m,
             .armv7em => .v7em,
@@ -438,6 +443,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
+            .armv8a => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }

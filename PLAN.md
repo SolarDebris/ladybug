@@ -971,7 +971,21 @@ generalises per architecture and is documented as it does.
      snapshots work; the SIMD registers are 64-bit halves in the state so
      trace schemas stay 8 bytes wide. Not yet: the 128-bit exclusive pair
      (LDXP/STXP of X registers), CRC32, an A64 disassembler (the debugger
-     shows words).
+     shows words). *All three since done*: LDXP/STXP with A64-6, CRC32
+     with the Cryptographic Extension (after A64-6). The disassembler
+     (a64/disas.zig, after A64-6) prints capstone's syntax -- LLVM's
+     aliases, capstone's immediates and its quirks (post-index offsets
+     unsigned, ANDS's X immediates signed, BFC from the zero register,
+     what it rejects as UNPREDICTABLE) -- with system-register, SYS,
+     hint, barrier and PSTATE names generated from capstone
+     (tools/gen_a64_sysnames.py -> a64/sysnames.zig); what it does not
+     know it leaves as `.inst`, never a guess. `ladybug disas --arch
+     armv8a` and the debugger's listings use it. tools/a64_disas_diff.py
+     holds every line it prints to capstone's: 0 differences in 200k
+     random words over every class, 91% of what capstone decodes covered
+     -- all of the base ISA, loads and stores, system and scalar FP;
+     Advanced SIMD and its structure loads and stores next, the rest
+     (MTE, PAC, SHA3/SM3, RCpc, FP16, BC.cond: not ARMv8.0) left out.
    - **A64-2. Exceptions and system registers.** SVC/HVC, synchronous
      aborts with ESR/FAR, IRQ/FIQ/SError routing by DAIF, VBAR_EL1 and the
      four vector groups, ELR/SPSR, ERET, EL0, MRS/MSR of the EL1 system

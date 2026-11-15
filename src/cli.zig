@@ -622,7 +622,7 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
     return opts;
 }
 
-pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main };
+pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a };
 
 pub const DisasOptions = struct {
     image: []const u8 = "",
@@ -653,6 +653,10 @@ pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasO
                 opts.arch = .armv8m_main;
             } else if (std.mem.eql(u8, v, "armv8.1m.main") or std.mem.eql(u8, v, "cortex-m55")) {
                 opts.arch = .armv81m_main;
+            } else if (std.mem.eql(u8, v, "armv8a") or std.mem.eql(u8, v, "aarch64") or std.mem.eql(u8, v, "a64") or
+                std.mem.eql(u8, v, "cortex-a53") or std.mem.eql(u8, v, "cortex-a57"))
+            {
+                opts.arch = .armv8a;
             } else return ParseError.UnknownArch;
         } else if (std.mem.eql(u8, a, "--base")) {
             opts.base = try parseAddr(try next(args, &i, diag));

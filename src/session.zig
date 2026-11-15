@@ -719,14 +719,7 @@ pub const Session = struct {
                     try text.writer.writeByte('\n');
                 }
             },
-            // No A64 disassembler yet: the words.
-            .a64 => {
-                var off: usize = 0;
-                while (off + 4 <= len) : (off += 4) {
-                    const word = std.mem.readInt(u32, buf[off..][0..4], .little);
-                    try text.writer.print("{x:0>16}:  {x:0>8}\n", .{ addr + off, word });
-                }
-            },
+            .a64 => try arm_a64.disas.listing(&text.writer, buf[0..len], addr),
         }
         var lines = std.mem.splitScalar(u8, text.written(), '\n');
         var k: u32 = 0;
