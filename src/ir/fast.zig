@@ -427,6 +427,7 @@ fn St(comptime T: type, comptime size: op.MemOp.Size) type {
 }
 
 inline fn misaligned(mem: op.MemOp, env: *const interp.Env, addr: u64, size: u8) bool {
+    if (mem.align_to > 1 and addr % mem.align_to != 0) return true;
     if (addr % size == 0) return false;
     const trap = if (env.trap_unaligned) |p| p.* else false;
     return mem.align_required or (mem.unaligned_traps and trap);

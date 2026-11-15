@@ -1010,3 +1010,41 @@ test "A32 exclusives and hints" {
     try testing.expectEqual(Op.yield, decodeA32(.v7a, 0xe320f001).op);
     try testing.expectEqual(Op.msr_psr, decodeA32(.v5te, 0xe320f003).op);
 }
+
+test "T32 MRC/MCR/MRRC/MCRR on ARMv7-A decode as their A32 forms" {
+    // The low 28 bits of each are the same word in both instruction sets.
+    const words = [_]u32{
+        0xee110f50, // mrc p15, 0, r0, c1, c0, 2 (CPACR)
+        0xee1d3f70, // mrc p15, 0, r3, c13, c0, 3 (TPIDRURO)
+        0xee07cf15, // mcr p15, 0, r12, c7, c5, 0
+        0xee3e1e5e, // mrc p14, 1, r1, c14, c14, 2
+        0xec510f2e, // mrrc p15, 2, r0, r1, c14
+        0xec4a3f02, // mcrr p15, 0, r3, r10, c2
+    };
+    for (words) |w| {
+        const a = decodeA32(.v7a, w);
+        const t = decode.decodeWith(.a_v7a, null, @truncate(w >> 16), @truncate(w), false);
+        try testing.expectEqual(a.op, t.op);
+        try testing.expectEqual(a.ra, t.ra);
+        try testing.expectEqual(a.imm, t.imm);
+        if (a.op == .mrrc or a.op == .mcrr) try testing.expectEqual(a.rm, t.rm);
+    }
+    // Coprocessors 10 and 11 stay the FPU's; CDP and MRC2 are undefined.
+    try testing.expectEqual(Op.undefined, decode.decodeWith(.a_v7a, null, 0xee11, 0x0f00, false).op);
+    try testing.expectEqual(Op.undefined, decode.decodeWith(.a_v7a, null, 0xfe11, 0x0f10, false).op);
+    // vmax.f32 q10, q8, q9 (ef40 4fe2) has 1111 where a coprocessor
+    // number would be: Advanced SIMD's, not CP15's.
+    const a15 = decode.vfp.Features{ .double = true, .d32 = true, .neon = true };
+    try testing.expectEqual(Op.neon, decode.decodeWith(.a_v7a, a15, 0xef40, 0x4fe2, false).op);
+    // vmov.s8 r2, d16[5]: a scalar transfer VFP does not have.
+    try testing.expectEqual(Op.neon, decode.decodeWith(.a_v7a, a15, 0xee70, 0x2bb0, false).op);
+}
+
+test "T32 VLDM of D16-D31 decodes where the FPU has 32 D registers" {
+    const a15 = decode.vfp.Features{ .double = true, .d32 = true, .neon = true };
+    const m7 = decode.vfp.Features{ .double = true };
+    // vldmia r10, {d16-d17} : ecda 0b04
+    try testing.expectEqual(Op.vldst, decode.decodeWith(.a_v7a, a15, 0xecda, 0x0b04, false).op);
+    try testing.expectEqual(Op.undefined, decode.decodeWith(.v7em, m7, 0xecda, 0x0b04, false).op);
+    try testing.expectEqual(Op.vldst, decode.decodeWith(.v7em, m7, 0xec9a, 0x0b04, false).op);
+}

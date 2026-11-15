@@ -689,10 +689,11 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
 /// the permission it needs goes straight to the host bytes; anything else
 /// -- no TLB, a miss, a misaligned address, the first store to a page --
 /// calls the step, which does all of it from the start. Little-endian
-/// accesses only; unprivileged ones always call (an MMU decides those).
+/// accesses only; unprivileged ones, and those that must be aligned to
+/// more than their size, always call.
 fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const Block, inst: *const op.Inst, v: *Vals) Allocator.Error!bool {
     const m = inst.mem;
-    if (m.unpriv or m.endian != .little or m.size == .o) return false;
+    if (m.unpriv or m.endian != .little or m.size == .o or m.align_to > m.size.bytes()) return false;
     const w = inst.ty == .i64;
     const n: usize = if (w) 8 else 4;
     const size = m.size.bytes();

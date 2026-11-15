@@ -146,6 +146,11 @@ pub const MemOp = struct {
     /// single load's alignment depend on state that can change in the same
     /// block. Ignored by `ld`/`st`.
     unaligned_traps: bool = false,
+    /// The access faults unless its address is a multiple of this many
+    /// bytes, whatever its size (NEON's alignment qualifiers: a VLD1.8 of
+    /// four D registers that asks for 32). 0 or 1: no such requirement.
+    /// Ignored by `ld`/`st`.
+    align_to: u8 = 0,
     /// An unprivileged access (ARM LDRT/STRT): checked by an MMU as if from
     /// user mode whatever the current mode. Ignored without an MMU.
     unpriv: bool = false,

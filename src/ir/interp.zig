@@ -891,6 +891,7 @@ fn signExtendBytes(v: u64, size: u8) u64 {
 
 /// Does this access violate an alignment rule that applies right now?
 fn misaligned(mem: op.MemOp, env: *const Env, addr: u64, size: u8) bool {
+    if (mem.align_to > 1 and addr % mem.align_to != 0) return true;
     if (addr % size == 0) return false;
     const trap = if (env.trap_unaligned) |p| p.* else false;
     return mem.align_required or (mem.unaligned_traps and trap);

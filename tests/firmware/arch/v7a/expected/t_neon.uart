@@ -1,0 +1,344 @@
+neon: vadd.i8 q10, q8, q9 b576c2b7
+neon: vadd.i16 q10, q8, q9 b76b2a40
+neon: vadd.i32 d20, d16, d18 8adb201b
+neon: vadd.i64 q10, q8, q9 165074cc
+neon: vsub.i8 d20, d16, d19 70ff9bac
+neon: vsub.i64 q10, q8, q9 958315b0
+neon: vqadd.s8 q10, q8, q9 818cb3e0
+neon: vqadd.u16 q10, q8, q9 538b1e1f
+neon: vqadd.s32 q10, q8, q9 a50a914d
+neon: vqadd.u64 q10, q8, q9 29e328f2
+neon: vqsub.u8 q10, q8, q9 a3d6d8a9
+neon: vqsub.s64 q10, q8, q9 4a54d33b
+neon: vhadd.s8 q10, q8, q9 a3a31a52
+neon: vhadd.u32 q10, q8, q9 1e65f7dd
+neon: vhsub.u16 q10, q8, q9 f1ceab0d
+neon: vrhadd.u8 q10, q8, q9 80e30aca
+neon: vrhadd.s32 q10, q8, q9 ada2cfa6
+neon: vand q10, q8, q9 0a1126fe
+neon: vbic q10, q8, q9 6937b92f
+neon: vorr q10, q8, q9 5ff5a468
+neon: vorn q10, q8, q9 c4d7c77b
+neon: veor q10, q8, q9 bf6ec62b
+neon: vmov q10, q9 1f6ce268
+neon: vbsl q10, q8, q9 301c9870
+neon: vbit q10, q8, q9 c4c6cade
+neon: vbif d20, d16, d18 dacf0606
+neon: vcgt.s8 q10, q8, q9 a7d3b58d
+neon: vcgt.u16 q10, q8, q9 6f1870df
+neon: vcge.s32 q10, q8, q9 b11d06df
+neon: vcge.u8 q10, q8, q9 31849779
+neon: vceq.i16 q10, q8, q9 7686d1a3
+neon: vtst.32 q10, q8, q9 46d0bfc0
+neon: vshl.s8 q10, q8, q9 5e0988f0
+neon: vshl.u32 q10, q8, q9 9a505ae3
+neon: vshl.s64 q10, q8, q9 80911e6a
+neon: vqshl.s16 q10, q8, q9 4297af21
+neon: vqshl.u8 q10, q8, q9 7ec7f02c
+neon: vqshl.u64 q10, q8, q9 91c80200
+neon: vrshl.s32 q10, q8, q9 4618e479
+neon: vrshl.u64 q10, q8, q9 64007507
+neon: vrshl.u8 q10, q8, q9 8b52167d
+neon: vqrshl.s8 q10, q8, q9 4dad1b77
+neon: vqrshl.u16 q10, q8, q9 34b998d0
+neon: vqrshl.s64 q10, q8, q9 ede45a9b
+neon: vmax.s8 q10, q8, q9 9c01ebde
+neon: vmax.u32 q10, q8, q9 8a0df75d
+neon: vmin.u16 q10, q8, q9 a0819923
+neon: vmin.s32 q10, q8, q9 ab694c00
+neon: vabd.s8 q10, q8, q9 d7cbe6ca
+neon: vabd.u16 q10, q8, q9 f4141f5e
+neon: vaba.u32 q10, q8, q9 d67c79ba
+neon: vaba.s8 q10, q8, q9 425d4177
+neon: vmul.i8 q10, q8, q9 c9b9fd4f
+neon: vmul.i16 q10, q8, q9 1e6bbe29
+neon: vmul.i32 q10, q8, q9 cd315f79
+neon: vmul.p8 q10, q8, q9 17767432
+neon: vmla.i16 q10, q8, q9 edebc3c9
+neon: vmls.i32 q10, q8, q9 94c640a5
+neon: vqdmulh.s16 q10, q8, q9 86d36071
+neon: vqdmulh.s32 q10, q8, q9 6ffceb2f
+neon: vqrdmulh.s16 q10, q8, q9 4d78d096
+neon: vqrdmulh.s32 q10, q8, q9 d3a41e36
+neon: vpadd.i8 d20, d16, d18 c6b8c5ee
+neon: vpadd.i16 d20, d16, d19 dbc12751
+neon: vpadd.i32 d20, d17, d18 553fffcd
+neon: vpmax.s16 d20, d16, d18 df9f94c8
+neon: vpmax.u8 d20, d16, d18 c1e0d730
+neon: vpmin.u8 d20, d16, d18 dbb23977
+neon: vpmin.s32 d20, d16, d18 1d01b800
+neon: vadd.f32 q10, q8, q9 751ec147
+neon: vsub.f32 q10, q8, q9 147a9aee
+neon: vmul.f32 q10, q8, q9 9abe057e
+neon: vmla.f32 q10, q8, q9 386c0d83
+neon: vmls.f32 q10, q8, q9 17e5173f
+neon: vfma.f32 q10, q8, q9 3f11d195
+neon: vfms.f32 q10, q8, q9 91aecce9
+neon: vabd.f32 q10, q8, q9 8b44e9cf
+neon: vpadd.f32 d20, d16, d18 2c3c824c
+neon: vmax.f32 q10, q8, q9 48dfdcd2
+neon: vmin.f32 q10, q8, q9 e4f81d1b
+neon: vpmax.f32 d20, d16, d18 f812cc14
+neon: vpmin.f32 d20, d16, d18 6dc11a3e
+neon: vceq.f32 q10, q8, q9 2d259b5e
+neon: vcge.f32 q10, q8, q9 dcf54015
+neon: vcgt.f32 q10, q8, q9 55cd25c4
+neon: vacge.f32 q10, q8, q9 07d9fa8d
+neon: vacgt.f32 q10, q8, q9 2a0789bb
+neon: vrecps.f32 q10, q8, q9 d72b6b60
+neon: vrsqrts.f32 q10, q8, q9 fe497b57
+neon: vaddl.s8 q10, d16, d18 0dc7847e
+neon: vaddl.u32 q10, d16, d19 a0457929
+neon: vaddw.u16 q10, q8, d18 6db24377
+neon: vaddw.s32 q10, q8, d19 77647e95
+neon: vsubl.u8 q10, d16, d18 a4d6ca28
+neon: vsubl.s16 q10, d17, d18 28f1c427
+neon: vsubw.s8 q10, q8, d18 1266d5a9
+neon: vsubw.u32 q10, q8, d18 35d17cb0
+neon: vaddhn.i16 d20, q8, q9 b10f7702
+neon: vraddhn.i32 d20, q8, q9 c4eff41c
+neon: vsubhn.i64 d20, q8, q9 d33796a6
+neon: vrsubhn.i16 d21, q8, q9 c8cbf93d
+neon: vabal.u8 q10, d16, d18 132d04fb
+neon: vabal.s32 q10, d16, d18 af64f73f
+neon: vabdl.s16 q10, d16, d18 096ecd95
+neon: vabdl.u8 q10, d17, d19 a3f16584
+neon: vmlal.s8 q10, d16, d18 87f664fd
+neon: vmlal.u32 q10, d16, d18 3dc44a88
+neon: vmlsl.u16 q10, d16, d18 5e4b879b
+neon: vmlsl.s32 q10, d17, d19 23f0b892
+neon: vqdmlal.s16 q10, d16, d18 322c3f88
+neon: vqdmlal.s32 q10, d16, d18 de0f4a8c
+neon: vqdmlsl.s16 q10, d16, d18 0a3d7423
+neon: vqdmlsl.s32 q10, d17, d19 02f9367d
+neon: vmull.u8 q10, d16, d18 a3004e49
+neon: vmull.s16 q10, d16, d18 bac7e2a0
+neon: vmull.s32 q10, d16, d19 3fa820f8
+neon: vmull.u32 q10, d17, d18 878e48e9
+neon: vmull.p8 q10, d16, d18 74891ec3
+neon: vqdmull.s16 q10, d16, d18 f860b03f
+neon: vqdmull.s32 q10, d17, d19 f1d02ab8
+neon: vmul.i16 q10, q8, d1[2] ddf3b0b2
+neon: vmul.i32 d20, d16, d1[1] e5771683
+neon: vmul.f32 q10, q8, d0[1] 3e30b90a
+neon: vmla.i16 q10, q8, d0[3] 562ae14e
+neon: vmla.f32 q10, q8, d1[0] e8a79e96
+neon: vmls.i32 q10, q8, d1[1] 3e39d7a6
+neon: vmls.f32 d20, d16, d0[0] 0fd8d470
+neon: vmull.s16 q10, d16, d1[3] 559469df
+neon: vmull.u32 q10, d17, d0[1] e8dcf82e
+neon: vmlal.u16 q10, d16, d0[1] a697cc6b
+neon: vmlal.s32 q10, d16, d1[0] 472c0514
+neon: vmlsl.s16 q10, d16, d1[1] c70d1c61
+neon: vmlsl.u32 q10, d17, d0[0] 32488db6
+neon: vqdmulh.s16 q10, q8, d1[1] 5d651551
+neon: vqdmulh.s32 q10, q8, d0[1] 0c9a19c9
+neon: vqrdmulh.s16 q10, q8, d0[2] 426cec66
+neon: vqrdmulh.s32 q10, q8, d1[0] f75a1e07
+neon: vqdmull.s16 q10, d16, d0[0] 0fef0a2e
+neon: vqdmull.s32 q10, d16, d1[1] 433035a9
+neon: vqdmlal.s16 q10, d16, d1[3] 6583cbd5
+neon: vqdmlal.s32 q10, d16, d0[0] 22b958d7
+neon: vqdmlsl.s16 q10, d17, d0[1] cbe7ba4b
+neon: vqdmlsl.s32 q10, d17, d1[1] 107a2a84
+neon: vshr.s8 q10, q8, #3 d23facce
+neon: vshr.u16 q10, q8, #16 4b590a2c
+neon: vshr.s32 q10, q8, #31 cc595ea9
+neon: vshr.u64 q10, q8, #63 220039c5
+neon: vshr.s64 q10, q8, #1 d1ff6e0e
+neon: vsra.u16 q10, q8, #5 d42404a9
+neon: vsra.s64 q10, q8, #40 deb6e5cf
+neon: vrshr.s32 q10, q8, #7 0735d7db
+neon: vrshr.u8 q10, q8, #8 5e86cc3f
+neon: vrshr.u64 q10, q8, #64 220039c5
+neon: vrsra.u8 q10, q8, #1 4429adfa
+neon: vrsra.s16 q10, q8, #9 a76e05a6
+neon: vsri.32 q10, q8, #9 8109926b
+neon: vsri.8 q10, q8, #8 b2640ceb
+neon: vsri.64 q10, q8, #33 1cc1619d
+neon: vshl.i16 q10, q8, #4 afc4fda6
+neon: vshl.i64 q10, q8, #63 4e80d7fc
+neon: vsli.8 q10, q8, #2 2dfb5311
+neon: vsli.32 q10, q8, #0 3ea9baf2
+neon: vsli.64 q10, q8, #17 4e73ee16
+neon: vqshl.s32 q10, q8, #5 c74071d4
+neon: vqshl.u16 q10, q8, #15 a2bf87c9
+neon: vqshl.s64 q10, q8, #3 8c3582ae
+neon: vqshlu.s8 q10, q8, #3 135c894c
+neon: vqshlu.s64 q10, q8, #2 a53fd63a
+neon: vshrn.i32 d20, q8, #7 58caa1b0
+neon: vshrn.i16 d20, q8, #8 126b1d2c
+neon: vrshrn.i64 d20, q8, #13 60727b40
+neon: vqshrn.s16 d20, q8, #3 4a3c21b4
+neon: vqshrn.u64 d20, q8, #32 008807c6
+neon: vqrshrn.u32 d20, q8, #9 acfacc51
+neon: vqrshrn.s16 d20, q8, #1 b18d23f3
+neon: vqshrun.s64 d20, q8, #17 36977d37
+neon: vqshrun.s32 d20, q8, #4 754630fc
+neon: vqrshrun.s16 d20, q8, #2 42821f18
+neon: vshll.s16 q10, d16, #3 a86d08e2
+neon: vshll.u8 q10, d17, #7 7dc01100
+neon: vmovl.s8 q10, d16 dcc22f29
+neon: vmovl.u32 q10, d17 9e7fb2d7
+neon: vshll.i8 q10, d16, #8 c6994db8
+neon: vshll.i32 q10, d16, #32 a25169b4
+neon: vcvt.s32.f32 q10, q8, #16 3f428315
+neon: vcvt.u32.f32 q10, q8, #1 cecb85ca
+neon: vcvt.f32.u32 q10, q8, #8 ba2bb29f
+neon: vcvt.f32.s32 q10, q8, #32 57841b70
+neon: vrev16.8 q10, q8 927841a4
+neon: vrev32.8 q10, q8 0bec73a7
+neon: vrev32.16 q10, q8 b5259ba5
+neon: vrev64.8 q10, q8 c6b0ee17
+neon: vrev64.16 d20, d16 7e826f27
+neon: vrev64.32 q10, q8 4a247e43
+neon: vpaddl.s8 q10, q8 c671bf71
+neon: vpaddl.u16 q10, q8 1eb850c4
+neon: vpaddl.s32 d20, d16 212ee668
+neon: vpadal.u8 q10, q8 61f88f4b
+neon: vpadal.s32 q10, q8 3d6aa35e
+neon: vpadal.s16 d20, d17 79e3dc38
+neon: vcls.s8 q10, q8 56179b95
+neon: vcls.s16 q10, q8 b084a18c
+neon: vcls.s32 q10, q8 e3bcd626
+neon: vclz.i8 q10, q8 36d86923
+neon: vclz.i16 q10, q8 b50c126b
+neon: vclz.i32 q10, q8 0b319b7f
+neon: vcnt.8 q10, q8 ac4085c0
+neon: vmvn q10, q8 a9ad46bd
+neon: vqabs.s8 q10, q8 12ac8736
+neon: vqabs.s32 q10, q8 29536e2c
+neon: vqneg.s16 q10, q8 7eafcab9
+neon: vqneg.s8 q10, q8 076af1b8
+neon: vabs.s32 q10, q8 fab869a4
+neon: vabs.s8 q10, q8 d5a11ddb
+neon: vneg.s8 q10, q8 5de5c54c
+neon: vneg.s16 q10, q8 bd2b5599
+neon: vabs.f32 q10, q8 da50147b
+neon: vneg.f32 q10, q8 93a05618
+neon: vcgt.s8 q10, q8, #0 af58201e
+neon: vcge.s16 q10, q8, #0 c134c116
+neon: vceq.i32 q10, q8, #0 2882ae4a
+neon: vcle.s8 q10, q8, #0 4d2ff454
+neon: vclt.s32 q10, q8, #0 cc595ea9
+neon: vcgt.f32 q10, q8, #0 6aac492e
+neon: vcge.f32 q10, q8, #0 da52480d
+neon: vceq.f32 q10, q8, #0 4ca8097b
+neon: vcle.f32 q10, q8, #0 453c74c8
+neon: vclt.f32 q10, q8, #0 24a40e9c
+neon: vswp q8, q9 dc91d288
+neon: vswp d16, d19 1bcbf967
+neon: vtrn.8 q8, q9 7d621535
+neon: vtrn.16 d16, d18 abf17a0f
+neon: vtrn.32 q8, q9 cfa52308
+neon: vuzp.8 q8, q9 a1841188
+neon: vuzp.16 q8, q9 b96162b8
+neon: vuzp.32 q8, q9 ad98d763
+neon: vuzp.8 d16, d18 6ba7a829
+neon: vuzp.16 d16, d18 020dfa16
+neon: vzip.8 q8, q9 6ea8f772
+neon: vzip.16 q8, q9 9751ad37
+neon: vzip.32 q8, q9 1e283bd1
+neon: vzip.8 d16, d18 ddd407c3
+neon: vzip.16 d16, d18 ef2abfa2
+neon: vmovn.i16 d20, q8 3ec32fb6
+neon: vmovn.i64 d20, q8 0aca5905
+neon: vqmovn.s32 d20, q8 d06de317
+neon: vqmovn.u16 d20, q8 d4204820
+neon: vqmovn.s64 d20, q8 8050fe5e
+neon: vqmovun.s16 d20, q8 61402e68
+neon: vqmovun.s32 d20, q8 c7afdef7
+neon: vcvt.f16.f32 d20, q8 5e28db8e
+neon: vcvt.f32.f16 q10, d16 16818bd8
+neon: vrecpe.u32 q10, q8 7a4dd864
+neon: vrecpe.f32 q10, q8 da5e85ae
+neon: vrsqrte.u32 q10, q8 068e1602
+neon: vrsqrte.f32 q10, q8 77c3f422
+neon: vcvt.s32.f32 q10, q8 aa5907d4
+neon: vcvt.u32.f32 q10, q8 5e5ab121
+neon: vcvt.f32.s32 q10, q8 54654e59
+neon: vcvt.f32.u32 q10, q8 8a46a149
+neon: vext.8 q10, q8, q9, #3 c6329352
+neon: vext.8 d20, d16, d18, #7 585a1574
+neon: vext.16 q10, q8, q9, #5 a89ceced
+neon: vext.32 q10, q8, q9, #1 51c89556
+neon: vext.64 q10, q8, q9, #1 74a54a38
+neon: vtbl.8 d20, {d16}, d18 b563c408
+neon: vtbl.8 d20, {d16-d17}, d18 b563c408
+neon: vtbl.8 d20, {d16-d18}, d19 4aa007de
+neon: vtbl.8 d20, {d16-d19}, d0 36d55506
+neon: vtbx.8 d20, {d16}, d18 72ac5971
+neon: vtbx.8 d20, {d16-d17}, d19 00c4bc01
+neon: vtbx.8 d20, {d16-d19}, d1 e72006e6
+neon: vdup.8 q10, d16[3] 6f830bb3
+neon: vdup.16 d20, d17[2] b80e4894
+neon: vdup.32 q10, d16[1] c0fbf515
+neon: vmov.i8 q10, #0xa5 138428bf
+neon: vmov.i16 q10, #0xab00 f0370149
+neon: vmov.i32 q10, #0x5c0000 c3004d8a
+neon: vmov.i32 d20, #0x12ffff 83f18631
+neon: vmov.i32 q10, #0x34ff 1bdf40ed
+neon: vmov.i64 q10, #0xff00ff0000ff00ff 463cc7b0
+neon: vmov.f32 q10, #-2.5 febadbf2
+neon: vmvn.i16 q10, #0x7f 0d5d7fac
+neon: vmvn.i32 q10, #0x3fff 18250462
+neon: vorr.i32 q10, #0x8000 8b11aec5
+neon: vorr.i16 q10, #0x11 875e17ee
+neon: vbic.i16 q10, #0x9900 c53fc5ba
+neon: vbic.i32 q10, #0xff 85a05b5f
+neon: core 312364db
+neon: vld1.8 {d16}, [%0] 492e7228
+neon: vld1.16 {d16-d17}, [%0]! 2ad4ce37
+neon: vld1.32 {d16-d18}, [%0], %1 153b4df2
+neon: vld1.64 {d16-d19}, [%0:128]! 6ef0f000
+neon: vld1.8 {q8-q9}, [%0:256] 98327c2f
+neon: vld2.8 {d16-d17}, [%0] a91b81ed
+neon: vld2.16 {d16, d18}, [%0]! 7a0ab7ef
+neon: vld2.32 {d16-d19}, [%0], %1 1ebe3921
+neon: vld3.8 {d16-d18}, [%0] df4cb381
+neon: vld3.16 {d16, d18, d20}, [%0]! db48e735
+neon: vld3.32 {d17-d19}, [%0], %1 2e5d6682
+neon: vld4.8 {d16-d19}, [%0] 06980ac9
+neon: vld4.16 {d16, d18, d20, d22}, [%0]! f2877864
+neon: vld4.32 {d17-d20}, [%0:64], %1 785bbd8d
+neon: vld1.8 {d16[5]}, [%0] bdf1ca20
+neon: vld1.16 {d17[2]}, [%0:16]! 400f0e81
+neon: vld1.32 {d18[1]}, [%0], %1 95258a91
+neon: vld2.8 {d16[1], d17[1]}, [%0] 7495f0f0
+neon: vld2.16 {d16[3], d18[3]}, [%0]! 2ed3b7ba
+neon: vld2.32 {d17[0], d18[0]}, [%0] 4bb7efc8
+neon: vld3.8 {d16[7], d17[7], d18[7]}, [%0] 7d8ad2ac
+neon: vld3.16 {d16[1], d18[1], d20[1]}, [%0]! 71873bc2
+neon: vld3.32 {d16[1], d17[1], d18[1]}, [%0], %1 faadf57f
+neon: vld4.8 {d16[2], d17[2], d18[2], d19[2]}, [%0] 0fdbc7f7
+neon: vld4.16 {d16[0], d18[0], d20[0], d22[0]}, [%0]! 51a6646f
+neon: vld4.32 {d16[1], d17[1], d18[1], d19[1]}, [%0:64] 09e65018
+neon: vld1.8 {d16[]}, [%0] 1de3286c
+neon: vld1.16 {d16[], d17[]}, [%0]! 422b8390
+neon: vld1.32 {d18[]}, [%0], %1 03f4343e
+neon: vld2.8 {d16[], d17[]}, [%0] a9bf1f67
+neon: vld2.32 {d16[], d18[]}, [%0]! 9ef739e7
+neon: vld3.16 {d16[], d17[], d18[]}, [%0] 55bd2495
+neon: vld3.8 {d16[], d18[], d20[]}, [%0]! 5e9fa709
+neon: vld4.8 {d16[], d17[], d18[], d19[]}, [%0] ec83b42b
+neon: vld4.32 {d16[], d18[], d20[], d22[]}, [%0], %1 4ec485bb
+neon: vst1.8 {d16}, [%0] 010a0ea8
+neon: vst1.16 {d16-d17}, [%0]! c308fa00
+neon: vst1.32 {d16-d18}, [%0], %1 c037575d
+neon: vst1.64 {d16-d19}, [%0:64]! db2b9cdf
+neon: vst2.8 {d16-d17}, [%0] 3c784a69
+neon: vst2.16 {d16, d18}, [%0]! b17813b8
+neon: vst2.32 {d16-d19}, [%0], %1 6a1a9a4a
+neon: vst3.8 {d16-d18}, [%0] 31e999df
+neon: vst3.16 {d16, d18, d20}, [%0]! 0f7c5dfd
+neon: vst4.8 {d16-d19}, [%0] 1a4406ed
+neon: vst4.32 {d16, d18, d20, d22}, [%0], %1 c67043b4
+neon: vst1.8 {d16[5]}, [%0] b7359f40
+neon: vst1.16 {d17[2]}, [%0]! 5319c5fa
+neon: vst1.32 {d18[1]}, [%0], %1 8c081780
+neon: vst2.8 {d16[1], d17[1]}, [%0] 2a0e9e17
+neon: vst2.32 {d17[0], d18[0]}, [%0]! fd80cb98
+neon: vst3.16 {d16[1], d18[1], d20[1]}, [%0] 49e232e5
+neon: vst4.8 {d16[2], d17[2], d18[2], d19[2]}, [%0], %1 683bcc7f
+neon: vst4.32 {d16[1], d17[1], d18[1], d19[1]}, [%0]! ac9402d8
+DONE c81418eb

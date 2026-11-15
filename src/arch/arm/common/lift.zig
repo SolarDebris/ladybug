@@ -710,8 +710,9 @@ const L = struct {
 
     /// VLDn/VSTn: each element a guest access of its own size, to or from
     /// its place in the register file; every load before any register is
-    /// written, so a fault leaves the registers as they were. (The
-    /// alignment an encoding asks for is not checked yet.)
+    /// written, so a fault leaves the registers as they were. The
+    /// alignment an encoding asks for is checked on the access at the base
+    /// address, whatever SCTLR.A says.
     fn neonLoadStore(self: *L) !Flow {
         try self.fpCheck();
         const ls = neon.decodeLoadStore(self.i.imm).?;
@@ -724,7 +725,7 @@ const L = struct {
                 2 => .w,
                 4 => .l,
                 else => .q,
-            } };
+            }, .align_to = if (acc.offset == 0) @intCast(ls.alignment) else 0 };
             const ty: ir.Type = if (acc.bytes == 8) .i64 else .i32;
             const at = self.fpWord(0) + acc.reg_byte;
             if (ls.load) {

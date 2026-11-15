@@ -10,7 +10,8 @@
 //! defined at all (`valid`), so the two cannot disagree.
 //!
 //! Floating-point lanes use the "standard FPSCR value" the architecture
-//! gives Advanced SIMD -- flush-to-zero, default NaN, round to nearest --
+//! gives Advanced SIMD -- flush-to-zero, default NaN, round to nearest,
+//! FPSCR.AHP kept --
 //! and their exception flags accumulate into FPSCR as VFP's do; saturating
 //! integer operations set FPSCR.QC.
 
@@ -157,6 +158,9 @@ fn evens(regs: []const u32) Error!void {
 
 const Fp = struct {
     flags: u32 = 0,
+    /// FPSCR.AHP: the standard FPSCR value keeps it, so the half
+    /// conversions follow it.
+    ahp: bool = false,
 
     fn take(self: *Fp, res: sf.Result(u32)) u32 {
         self.flags |= res.flags;
@@ -324,7 +328,7 @@ fn rsqrteU32(x: u32) u32 {
 
 fn dataProcessing(x: u32, r: *[64]u32, fpscr: *u32) Error!void {
     var qc = false;
-    var fp = Fp{};
+    var fp = Fp{ .ahp = fpscr.* & (1 << 26) != 0 };
     defer {
         if (qc) fpscr.* |= QC;
         fpscr.* |= fp.flags;
@@ -902,11 +906,13 @@ fn twoMisc(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
         if (size != 1) return error.Undefined;
         const to_half = b == 0b11000;
         if (to_half) try evens(&.{m}) else try evens(&.{d});
-        const M = get(r, m, !to_half);
+        // Four lanes: a Q of singles in, a D of halves out, or the reverse.
+        const M = get(r, m, to_half);
         var res: u128 = 0;
+        var mode = standard;
+        mode.ahp = fp.ahp;
         for (0..4) |k| {
             const i: u32 = @intCast(k);
-            const mode = sf.Mode{ .rmode = .nearest, .fz = false, .dn = true };
             if (to_half) {
                 const c = sf.convert(sf.F16, F32, @truncate(elem(M, i, 32)), mode);
                 fp.flags |= c.flags;
@@ -1156,7 +1162,7 @@ fn vtbl(x: u32, r: *[64]u32) Error!void {
     const old = getD(r, d);
     var res: u64 = 0;
     for (0..8) |j| {
-        const ix: u32 = @truncate(idx >> @intCast(8 * j));
+        const ix: u8 = @truncate(idx >> @intCast(8 * j));
         const v: u64 = if (ix < 8 * len) table[ix] else if (tbx) (old >> @intCast(8 * j)) & 0xff else 0;
         res |= v << @intCast(8 * j);
     }

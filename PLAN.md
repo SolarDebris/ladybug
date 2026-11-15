@@ -852,9 +852,30 @@ generalises per architecture and is documented as it does.
      does; init then dies of SIGILL on `vdup.32 d0, r1` (musl's memset):
      the user space is built for NEON, which is next. Known differences
      from QEMU's transcript so far: no GICv2m frame (0x08020000), PL061
-     (0x09030000) or PL031 (0x09010000), so those probes fail. Then NEON (unpin `translateA32`'s `fp_ready` and route
-     the FP helpers off `hNotA`); BE8 with CPSR.E in the block key, which is
-     also what SETEND needs; and the A-profile system instructions in Thumb
+     (0x09030000) or PL031 (0x09010000), so those probes fail. NEON
+     (`common/neon.zig`, one `exec` per encoding the decoder also asks
+     whether an encoding is defined; VLDn/VSTn lifted to guest accesses).
+     New t_neon, run as A32 and as T32 (t_neon_t), hashes some 340
+     instructions over a pool of edge vectors and matches QEMU line for
+     line; it found VTBL/VTBX reading every index but the top one as out of
+     range, VCVT.F16.F32 converting two lanes of four, the half conversions
+     ignoring FZ on single inputs and FPSCR.AHP, and the alignment
+     qualifiers never checked (new `MemOp.align_to`; the JIT leaves such an
+     access to the step). In T32 on the A profile: MRC/MCR and MRRC/MCRR of
+     CP14/CP15, VLDM/VSTM of D16-D31 (plain `decode`'s feature set lacked
+     D32, so they came back undefined before the core's features were
+     asked) and NEON's 8/16-bit scalar transfers. *Memory*: `main` handed
+     every command a process-lifetime arena, so nothing the engine freed
+     was ever freed; a Linux user space (every exec drops code pages)
+     reached 86 GB and was OOM-killed. Now `init.gpa`; the boot holds at
+     ~270 MB. The arena had also hidden a use-after-free: extending a
+     superblock trace freed it while `noteChain` still wrote to it (Debug
+     builds crashed on 30 irqfz seeds; 0 now). Where the boot is: init runs
+     preinit, where something segfaults four times ("Failed to parse message
+     data"), and after `procd: - early -` a loop prints "open: No such file
+     or directory"; QEMU goes on to ubus, init and the console prompt.
+     Then BE8 with CPSR.E in the block key, which is also what SETEND
+     needs; and the rest of the A-profile system instructions in Thumb
      (MRS/MSR of the banked registers, CPS with a mode, SRS, RFE, SMC).
      *The Linux acceptance needs a machine file before it needs more CPU*:
      the DTB at 0x48000000 with r0=0, r1=0xffffffff, r2=DTB and SVC entry at

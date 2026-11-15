@@ -484,6 +484,7 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     if (i.op == .mrs or i.op == .msr) {
         if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
     }
+    if (profile == .a_v7a and i.len == 4) if (systemCoprocessor(hw1, hw2)) |c| return c;
     if (fpu) |f| if (f.neon and i.len == 4) {
         // Advanced SIMD in T32: data processing and loads/stores map onto
         // their A32 forms; transfers are in the coprocessor space below.
@@ -493,7 +494,10 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
             return undef(i.raw, 4);
         }
     };
-    if (i.op == .vfp or i.op == .vldst or i.op == .vxfer) {
+    // Coprocessors 10 and 11 again, with this core's features; also what
+    // plain `decode` left undefined there, which may be Advanced SIMD's.
+    const fp_space = i.op == .undefined and i.len == 4 and hw1 & 0xec00 == 0xec00 and bits(hw2, 11, 9) == 0b101;
+    if (i.op == .vfp or i.op == .vldst or i.op == .vxfer or fp_space) {
         const f = fpu orelse return undef(i.raw, i.len);
         const v = coprocessor(hw1, hw2, i.raw, f);
         // A core-register transfer VFP does not know may be Advanced SIMD's
@@ -504,8 +508,36 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     return i;
 }
 
+/// MRC/MCR and MRRC/MCRR of coprocessors 14 and 15 in T32 on the A
+/// profile (CP15's system registers, TPIDRURO for TLS, the generic timer),
+/// packed as `decode_a32` packs their A32 forms; null for anything else
+/// in the coprocessor space. The other encodings of 14 and 15 (CDP,
+/// LDC/STC) are undefined. Only 1110 110x / 1110 1110: 1111 11xx holds
+/// the unconditional `2` forms, and 111x 1111 is Advanced SIMD, whose
+/// operands can look like coprocessor 15.
+fn systemCoprocessor(hw1: u16, hw2: u16) ?Insn {
+    if (hw1 >> 8 < 0xec or hw1 >> 8 > 0xee) return null;
+    const cp = bits(hw2, 11, 8);
+    if (cp != 14 and cp != 15) return null;
+    var i = Insn{ .op = .undefined, .len = 4, .raw = (@as(u32, hw1) << 16) | hw2 };
+    if (hw1 & 0xff00 == 0xee00 and bit(hw2, 4) == 1) {
+        i.op = if (bit(hw1, 4) == 1) .mrc else .mcr;
+        i.ra = reg(hw2, 12);
+        i.imm = (cp << 16) | (bits(hw1, 7, 5) << 12) | (bits(hw1, 3, 0) << 8) | (bits(hw2, 3, 0) << 4) | bits(hw2, 7, 5);
+    } else if (hw1 & 0xffe0 == 0xec40) {
+        i.op = if (bit(hw1, 4) == 1) .mrrc else .mcrr;
+        i.ra = reg(hw2, 12); // Rt, the low word
+        i.rm = reg(hw1, 0); // Rt2, the high word
+        i.imm = (cp << 16) | (bits(hw2, 7, 4) << 12) | bits(hw2, 3, 0);
+    }
+    return i;
+}
+
 /// Every feature, for plain `decode` (the disassembler's view).
-const all_fp = vfp.Features{ .double = true, .v8 = true };
+/// `decodeWith` decodes the FP space again with the core's own features,
+/// so nothing here may be missing: a D16-D31 encoding that came back
+/// undefined would never get there.
+const all_fp = vfp.Features{ .double = true, .v8 = true, .d32 = true };
 
 /// The VFP encodings of an A32 word: coprocessors 10 and 11 in the
 /// coprocessor space, which are the T32 encodings in the low 28 bits.
