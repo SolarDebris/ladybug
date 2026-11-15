@@ -119,6 +119,10 @@ pub const MODE_UNPRIV: u64 = 1 << 11;
 /// Set in the block key's mode word when the core is in Non-secure state.
 pub const MODE_NS: u64 = 1 << 9;
 
+/// A profile: CPSR.E is set, so data accesses are big-endian (BE8: byte
+/// order swapped per access; instruction fetches stay little-endian).
+pub const MODE_BE: u64 = 1 << 12;
+
 /// Bits of the block key's mode word the lifter reads. Bits 7:0 are
 /// ITSTATE.
 pub const MODE_FP_READY: u64 = 1 << 8;
@@ -210,6 +214,8 @@ pub const HelperId = enum(u32) {
     /// instruction or transfer, in its A32 form; `core` is the register a
     /// transfer from the core reads, the result what one to it writes.
     neon,
+    /// (e): SETEND, CPSR.E = e. The block ends after it (E is in the key).
+    setend,
 };
 
 const G = struct {
@@ -254,7 +260,21 @@ pub fn advanceIt(it: u8) u8 {
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
 pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
-    if (target.a_arch) |arch| if (mode & MODE_THUMB == 0) return translateA32(space, target, arch, start, mode, max_insns, b);
+    if (target.a_arch) |arch| if (mode & MODE_THUMB == 0) {
+        try translateA32(space, target, arch, start, mode, max_insns, b);
+    } else {
+        try translateT32(space, target, start, mode, max_insns, b);
+    } else try translateT32(space, target, start, mode, max_insns, b);
+    // BE8: every data access the block makes is big-endian, element by
+    // element. What a multi-word access has to do on top of that (the
+    // word order of a doubleword) the lifter did itself.
+    if (mode & MODE_BE != 0) for (b.insts.items) |*inst| switch (inst.op) {
+        .guest_ld, .guest_st, .guest_ld_excl, .guest_st_cond => inst.mem.endian = .big,
+        else => {},
+    };
+}
+
+fn translateT32(space: *AddressSpace, target: Target, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     const profile = target.profile;
     const fp_ready = mode & MODE_FP_READY != 0;
     const ns = target.security != null and mode & MODE_NS != 0;
@@ -306,7 +326,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate };
+        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate, .be = mode & MODE_BE != 0 };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -380,6 +400,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             .layout = &target.layout,
             .fp_ready = mode & MODE_FP_READY != 0,
             .arm = true,
+            .be = mode & MODE_BE != 0,
             .a_arch = arch,
             .idiv = target.idiv,
         };
@@ -474,6 +495,8 @@ const L = struct {
     /// (PC reads 8 ahead, and no Thumb bit in link values).
     a_arch: ?decode_a32.Arch = null,
     arm: bool = false,
+    /// CPSR.E (MODE_BE): data is big-endian.
+    be: bool = false,
 
     /// What PC reads as: the instruction's address plus 8 (A32) or 4.
     fn pcRead(self: *L) u32 {
@@ -622,6 +645,9 @@ const L = struct {
             try self.bin(.add, base, try self.c(@bitCast(l.offset)))
         else if (l.increment) base else try self.bin(.sub, base, try self.c(4 * words));
         const mo = ir.MemOp{ .size = .l, .align_required = true };
+        // A double is two word accesses; big-endian, the word at the lower
+        // address is its high half.
+        const swap: u32 = if (l.dp and self.be) 1 else 0;
         if (l.load) {
             // Every load first; only then the registers.
             var vals: [64]TempRef = undefined;
@@ -630,12 +656,12 @@ const L = struct {
                 vals[k] = try self.tmp();
                 try self.b.guestLoad(.i32, vals[k], addr, mo);
             }
-            for (0..words) |k| try self.b.storeState(.i32, vals[k], self.fpWord(first_word + @as(u32, @intCast(k))), .{ .size = .l });
+            for (0..words) |k| try self.b.storeState(.i32, vals[k], self.fpWord(first_word + (@as(u32, @intCast(k)) ^ swap)), .{ .size = .l });
         } else {
             for (0..words) |k| {
                 const addr = if (k == 0) start else try self.bin(.add, start, try self.c(@intCast(4 * k)));
                 const v = try self.tmp();
-                try self.b.loadState(.i32, v, self.fpWord(first_word + @as(u32, @intCast(k))), .{ .size = .l });
+                try self.b.loadState(.i32, v, self.fpWord(first_word + (@as(u32, @intCast(k)) ^ swap)), .{ .size = .l });
                 try self.b.guestStore(.i32, addr, v, mo);
             }
         }
@@ -1047,6 +1073,13 @@ const L = struct {
                 try self.b.emit(.{ .op = .excl_clear });
                 break :blk .next;
             },
+            .setend => blk: {
+                // Nothing to do when E already has that value; otherwise
+                // the block ends, for E is in the key.
+                if ((i.imm != 0) == self.be) break :blk .next;
+                try self.call(.setend, null, &.{try self.c(i.imm)}, .{ .writes_globals = false });
+                break :blk .end;
+            },
             .it, .nop, .yield, .sev, .wfe, .pld, .dmb, .dsb => .next,
             // ISB: whatever came before must be visible to the next fetch,
             // so end the block.
@@ -1379,7 +1412,8 @@ const L = struct {
         const i = self.i;
         const addr = (try self.address()).addr;
         if (i.mem.size == 8) {
-            // LDREXD: one doubleword access, Rt the low word.
+            // LDREXD: one doubleword access, Rt the low word -- or, big-
+            // endian, the high one: Rt is always the word at the address.
             const v = try self.tmp64();
             var mo = memop(8, false);
             mo.align_required = true;
@@ -1388,8 +1422,8 @@ const L = struct {
             const hi = try self.tmp();
             try self.b.unop(.extrl_i64_i32, .i32, lo, v);
             try self.b.unop(.extrh_i64_i32, .i32, hi, v);
-            _ = try self.writeReg(i.ra, lo);
-            return self.writeReg(i.rm, hi);
+            _ = try self.writeReg(i.ra, if (self.be) hi else lo);
+            return self.writeReg(i.rm, if (self.be) lo else hi);
         }
         const v = try self.tmp();
         var mo = memop(i.mem.size, false);
@@ -1404,11 +1438,12 @@ const L = struct {
         const i = self.i;
         const addr = (try self.address()).addr;
         if (i.mem.size == 8) {
-            // STREXD: Rt the low word, Rt+1 the high.
+            // STREXD: Rt the low word, Rt+1 the high (big-endian, the
+            // reverse: Rt is always the word at the address).
             const lo = try self.tmp64();
             const hi = try self.tmp64();
-            try self.b.unop(.extu_i32_i64, .i64, lo, try self.reg(i.ra));
-            try self.b.unop(.extu_i32_i64, .i64, hi, try self.reg(i.rm));
+            try self.b.unop(.extu_i32_i64, .i64, lo, try self.reg(if (self.be) i.rm else i.ra));
+            try self.b.unop(.extu_i32_i64, .i64, hi, try self.reg(if (self.be) i.ra else i.rm));
             const v = try self.bin64(.bit_or, lo, try self.bin64(.shl, hi, try self.b.constant(.i64, 32)));
             var mo = memop(8, false);
             mo.align_required = true;

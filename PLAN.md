@@ -887,9 +887,24 @@ generalises per architecture and is documented as it does.
      when QEMU's transcript would have it, because the guest gets there at
      ~50 MIPS and spends some 15 s of guest time between `kmodloader: done`
      and urngd, where QEMU spends 0.5 s (being looked at).
-     Then BE8 with CPSR.E in the block key, which is also what SETEND
-     needs; and the rest of the A-profile system instructions in Thumb
-     (MRS/MSR of the banked registers, CPS with a mode, SRS, RFE, SMC).
+     Waiting for the hostname (the recorder presses Enter until the prompt
+     has it, up to 20 min) passes that milestone too: the 15 s were
+     Dropbear generating its host keys (found with `x`/`disas` at virtual
+     addresses, new in the debugger and scripts), real work at ladybug's
+     speed. A PL031 (plugins/pl031.lua, QEMU's register for register,
+     counting the machine clock from a machine-file epoch) is the last
+     milestone: 19 of 19 expected, to be confirmed by a full recording.
+     BE8: CPSR.E is MODE_BE in the block key, and under it every data
+     access is big-endian (a pass after lifting); a VFP double's and
+     LDREXD/STREXD's words swap; SETEND in A32 and T32 (a helper, ending
+     the block); MSR writes E at any privilege; exceptions take E from
+     SCTLR.EE. New t_be/t_be_t match QEMU, after one more difference they
+     found: with the MMU off every access is Strongly-ordered, so an
+     unaligned one faults whatever SCTLR.A says (as QEMU). In T32 on the A
+     profile: MRS/MSR of CPSR/SPSR, CPS with A and a mode, LDREXD/STREXD.
+     Left of the Thumb system instructions: banked MRS/MSR, SRS, RFE, SMC;
+     and BE page-table walks (SCTLR.EE), which only a big-endian kernel
+     needs.
      *The Linux acceptance needs a machine file before it needs more CPU*:
      the DTB at 0x48000000 with r0=0, r1=0xffffffff, r2=DTB and SVC entry at
      0x40010000 (CPSR 0x400001d3), GICv2, the generic timer, a PL031 RTC and

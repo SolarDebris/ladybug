@@ -271,6 +271,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .neon, .neon_ls => try w.print(" 0x{x:0>8}", .{i.imm}),
         .mrs => try w.print(" {s}, {s}", .{ reg_names[i.rd], sysmName(i.imm) }),
         .msr => try w.print(" {s}, {s}", .{ sysmName(i.imm), reg_names[i.rn] }),
+        .setend => try w.writeAll(if (i.imm != 0) " be" else " le"),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),
         .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
         .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex, .sg => {},

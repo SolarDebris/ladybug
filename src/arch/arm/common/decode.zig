@@ -219,6 +219,8 @@ pub const Op = enum {
     msr,
     cpsie,
     cpsid,
+    /// SETEND (A profile, ARMv6 on): `imm` the new CPSR.E.
+    setend,
     /// ARMv8-M Security Extension: Test Target (`imm` bit 0 T, bit 1 A:
     /// TT, TTT, TTA, TTAT), Secure Gateway, and the non-secure branches.
     tt,
@@ -476,15 +478,21 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
         .v8m_base => if (!v8mBaseHas(i)) return undef(i.raw, i.len),
         else => {},
     }
-    // BLX (immediate) goes to A32, which the M profile does not have.
-    if (i.op == .blx_i and !profile.isA()) return undef(i.raw, i.len);
+    // The A profile's own meanings of encodings the M profile reads
+    // otherwise, before any M-profile check sees them.
+    if (profile == .a_v7a and i.len == 4) {
+        if (systemCoprocessor(hw1, hw2)) |c| return c;
+        if (systemA(hw1, hw2)) |s| return s;
+    }
+    // BLX (immediate) goes to A32, which the M profile does not have; nor
+    // has it an E bit for SETEND.
+    if ((i.op == .blx_i or i.op == .setend or i.op == .ldrexd or i.op == .strexd) and !profile.isA()) return undef(i.raw, i.len);
     if (!profile.hasDsp() and isDsp(i)) return undef(i.raw, i.len);
     if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
     if (profile != .v81m_main and isV81mOnly(i)) return undef(i.raw, i.len);
     if (i.op == .mrs or i.op == .msr) {
         if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
     }
-    if (profile == .a_v7a and i.len == 4) if (systemCoprocessor(hw1, hw2)) |c| return c;
     if (fpu) |f| if (f.neon and i.len == 4) {
         // Advanced SIMD in T32: data processing and loads/stores map onto
         // their A32 forms; transfers are in the coprocessor space below.
@@ -531,6 +539,52 @@ fn systemCoprocessor(hw1: u16, hw2: u16) ?Insn {
         i.imm = (cp << 16) | (bits(hw2, 7, 4) << 12) | bits(hw2, 3, 0);
     }
     return i;
+}
+
+/// The A profile's system instructions in T32 where the M profile has
+/// others in the same encodings, decoded as their A32 forms are so they
+/// share the lifting: MRS and MSR of CPSR/SPSR (the M profile's MRS/MSR
+/// name special registers there), and CPS with A and a mode (in the
+/// hints' space when imod or M is set). Null for anything else. Banked
+/// MRS/MSR (bit 5) are not decoded yet: undefined.
+fn systemA(hw1: u16, hw2: u16) ?Insn {
+    const raw = (@as(u32, hw1) << 16) | hw2;
+    var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
+    // MRS Rd, <psr>: 1111 0011 111R 1111 | 1000 Rd 00x0 0000.
+    if (hw1 & 0xffef == 0xf3ef and hw2 & 0xf000 == 0x8000 and hw2 & 0xdf == 0) {
+        if (bit(hw2, 5) == 1) return i;
+        i.op = .mrs_psr;
+        i.rd = reg(hw2, 8);
+        i.imm2 = bit(hw1, 4);
+        if (i.rd == 13 or i.rd == 15) i.op = .undefined;
+        return i;
+    }
+    // MSR <psr>_<fields>, Rn: 1111 0011 100R Rn | 1000 mask 00x0 0000.
+    if (hw1 & 0xffe0 == 0xf380 and hw2 & 0xf000 == 0x8000 and hw2 & 0xdf == 0) {
+        if (bit(hw2, 5) == 1) return i;
+        const rn = reg(hw1, 0);
+        if (bits(hw2, 11, 8) == 0 or rn == 13 or rn == 15) return i;
+        i.op = .msr_psr;
+        i.imm2 = bit(hw1, 4);
+        i.imm = bits(hw2, 11, 8);
+        i.op2 = .{ .reg = .{ .rm = rn } };
+        return i;
+    }
+    // CPS: 1111 0011 1010 1111 | 1000 0 imod M A I F mode, with imod or M
+    // set (otherwise a hint). `imm` A, I, F as A = 4, I = 2, F = 1, and
+    // `imm2` the mode plus 0x100 when M says to change it, as in A32.
+    if (hw1 == 0xf3af and hw2 & 0xf800 == 0x8000 and bits(hw2, 10, 8) != 0) {
+        const imod = bits(hw2, 10, 9);
+        const m = bit(hw2, 8);
+        if (imod == 1 or (imod == 0 and m == 0)) return i; // UNPREDICTABLE
+        if ((imod == 0) != (bits(hw2, 7, 5) == 0)) return i; // AIF with no imod, or none with one
+        if (m == 0 and bits(hw2, 4, 0) != 0) return i;
+        i.op = if (imod == 3) .cpsid else .cpsie;
+        i.imm = if (imod == 0) 0 else bits(hw2, 7, 5);
+        i.imm2 = if (m == 1) 0x100 | bits(hw2, 4, 0) else 0;
+        return i;
+    }
+    return null;
 }
 
 /// Every feature, for plain `decode` (the disassembler's view).
@@ -618,7 +672,7 @@ fn thumb1Has(profile: Profile, i: Insn) bool {
     const v5 = profile == .a_v5te;
     if (i.len == 4) return i.op == .bl or (v5 and i.op == .blx_i);
     return switch (i.op) {
-        .cbz, .cbnz, .it, .cpsie, .cpsid, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .udf => false,
+        .cbz, .cbnz, .it, .cpsie, .cpsid, .setend, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .udf => false,
         .blx, .bkpt => v5,
         .bxns, .blxns => false,
         else => true,
@@ -969,6 +1023,12 @@ fn decodeMisc16(x: u32) Insn {
             i.list = @intCast(bits(x, 7, 0) | (bits(x, 8, 8) << 14));
             if (i.list == 0) return undef(x, 2);
         },
+        0b0110010 => {
+            // SETEND: 1011 0110 0101 E000.
+            if (x & 0xfff7 != 0xb650) return undef(x, 2);
+            i.op = .setend;
+            i.imm = bits(x, 3, 3);
+        },
         0b0110011 => {
             // CPS: bit 4 is `im`, bits 1:0 are I and F.
             if (bits(x, 3, 3) != 0 or bits(x, 2, 2) != 0) return undef(x, 2);
@@ -1176,6 +1236,15 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         i.ra = reg(hw2, 12);
                         i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
                     },
+                    0b0111 => {
+                        // LDREXD Rt, Rt2, [Rn] (A profile): Rt Rt2 0111 1111.
+                        if (bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
+                        i.op = .ldrexd;
+                        i.ra = reg(hw2, 12);
+                        i.rm = reg(hw2, 8);
+                        if (i.ra >= SP or i.rm >= SP or i.ra == i.rm or rn == PC) return undef(raw, 4);
+                        i.mem = .{ .rn = rn, .size = 8 };
+                    },
                     0b1000, 0b1001, 0b1010, 0b1100, 0b1101, 0b1110 => {
                         // LDA{B,H}, LDAEX{B,H}: Rt 1111 1 ex sz 1111.
                         if (bits(hw2, 11, 8) != 0xf or bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
@@ -1194,6 +1263,16 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         i.ra = reg(hw2, 12);
                         i.rd = reg(hw2, 0);
                         i.mem = .{ .rn = rn, .size = if (op3 == 0b0100) 1 else 2 };
+                    },
+                    0b0111 => {
+                        // STREXD Rd, Rt, Rt2, [Rn] (A profile): Rt Rt2 0111 Rd.
+                        i.op = .strexd;
+                        i.ra = reg(hw2, 12);
+                        i.rm = reg(hw2, 8);
+                        i.rd = reg(hw2, 0);
+                        if (i.ra >= SP or i.rm >= SP or i.rd >= SP or rn == PC) return undef(raw, 4);
+                        if (i.rd == rn or i.rd == i.ra or i.rd == i.rm) return undef(raw, 4);
+                        i.mem = .{ .rn = rn, .size = 8 };
                     },
                     0b1000, 0b1001, 0b1010 => {
                         // STL{B,H}: Rt 1111 10 sz 1111.

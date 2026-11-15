@@ -152,8 +152,9 @@ def record(out: str, timeout: float, ladybug: str | None = None, machine: str | 
     if ladybug and ok:
         # Guest time runs slower than wall time, so init is further behind
         # than under QEMU: the hostname (/etc/init.d/system) comes after the
-        # console prompt. Press Enter until the prompt has it.
-        end = time.time() + step
+        # console prompt, behind first-boot work such as Dropbear's host
+        # keys. Press Enter until the prompt has it.
+        end = time.time() + 4 * step
         while time.time() < end and not re.search(rb"root@OpenWrt", buf):
             mark = len(buf)
             p.stdin.write(b"\n"); p.stdin.flush()

@@ -152,9 +152,11 @@ fn unconditional(arch: Arch, x: u32) Insn {
         i.imm2 = if (m == 1) 0x100 | bits(x, 4, 0) else 0;
         return i;
     }
-    // SETEND is not decoded yet: it needs CPSR.E in the block key, which
-    // comes with the big-endian (BE8) work, and decoding it as anything
-    // else would run the wrong program quietly.
+    // SETEND: 1111 0001 0000 0001 0000 00E0 0000 0000 (ARMv6 on).
+    if (x & 0xffff_fdff == 0xf101_0000 and arch.atLeast(.v7a)) {
+        i.op = .setend;
+        i.imm = bits(x, 9, 9);
+    }
     return i;
 }
 
@@ -1047,4 +1049,51 @@ test "T32 VLDM of D16-D31 decodes where the FPU has 32 D registers" {
     try testing.expectEqual(Op.vldst, decode.decodeWith(.a_v7a, a15, 0xecda, 0x0b04, false).op);
     try testing.expectEqual(Op.undefined, decode.decodeWith(.v7em, m7, 0xecda, 0x0b04, false).op);
     try testing.expectEqual(Op.vldst, decode.decodeWith(.v7em, m7, 0xec9a, 0x0b04, false).op);
+}
+
+test "T32 system instructions on ARMv7-A decode as their A32 forms" {
+    // { A32 word, T32 hw1, T32 hw2 } from the assembler.
+    const pairs = [_][3]u32{
+        .{ 0xe10f3000, 0xf3ef, 0x8300 }, // mrs r3, cpsr
+        .{ 0xe14f3000, 0xf3ff, 0x8300 }, // mrs r3, spsr
+        .{ 0xe129f002, 0xf382, 0x8900 }, // msr cpsr_fc, r2
+        .{ 0xe16ff001, 0xf391, 0x8f00 }, // msr spsr_fsxc, r1
+        .{ 0xf10a01d3, 0xf3af, 0x85f3 }, // cpsie aif, #0x13
+        .{ 0xf102001f, 0xf3af, 0x811f }, // cps #0x1f
+    };
+    for (pairs) |p| {
+        const a = decodeA32(.v7a, p[0]);
+        const t = decode.decodeWith(.a_v7a, null, @intCast(p[1]), @intCast(p[2]), false);
+        try testing.expectEqual(a.op, t.op);
+        try testing.expectEqual(a.rd, t.rd);
+        try testing.expectEqual(a.imm, t.imm);
+        try testing.expectEqual(a.imm2, t.imm2);
+        if (a.op == .msr_psr) try testing.expectEqual(a.op2.reg.rm, t.op2.reg.rm);
+    }
+    // SETEND BE in both; the M profile has no SETEND, nor A32's on ARMv5.
+    try testing.expectEqual(Op.setend, decodeA32(.v7a, 0xf1010200).op);
+    try testing.expectEqual(@as(u32, 1), decodeA32(.v7a, 0xf1010200).imm);
+    try testing.expectEqual(Op.undefined, decodeA32(.v5te, 0xf1010200).op);
+    try testing.expectEqual(Op.setend, decode.decodeWith(.a_v7a, null, 0xb658, 0, false).op);
+    try testing.expectEqual(Op.undefined, decode.decodeWith(.v7m, null, 0xb658, 0, false).op);
+    // The M profile keeps its own MRS: APSR, not CPSR.
+    try testing.expectEqual(Op.mrs, decode.decodeWith(.v7m, null, 0xf3ef, 0x8300, false).op);
+}
+
+test "T32 LDREXD/STREXD on ARMv7-A decode as their A32 forms; not on the M profile" {
+    const pairs = [_][3]u32{
+        .{ 0xe1bc2f9f, 0xe8dc, 0x237f }, // ldrexd r2, r3, [r12]
+        .{ 0xe1a10f92, 0xe8c1, 0x2370 }, // strexd r0, r2, r3, [r1]
+    };
+    for (pairs) |p| {
+        const a = decodeA32(.v7a, p[0]);
+        const t = decode.decodeWith(.a_v7a, null, @intCast(p[1]), @intCast(p[2]), false);
+        try testing.expectEqual(a.op, t.op);
+        try testing.expectEqual(a.ra, t.ra);
+        try testing.expectEqual(a.rm, t.rm);
+        try testing.expectEqual(a.mem.rn, t.mem.rn);
+        try testing.expectEqual(a.mem.size, t.mem.size);
+        if (a.op == .strexd) try testing.expectEqual(a.rd, t.rd);
+        try testing.expectEqual(Op.undefined, decode.decodeWith(.v7em, null, @intCast(p[1]), @intCast(p[2]), false).op);
+    }
 }

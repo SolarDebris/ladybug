@@ -86,6 +86,8 @@ const SCTLR_V7_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 10) | (1 << 11
     (1 << 24) | (1 << 25) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
 
 const CTL_T: u32 = 1 << 5;
+/// CPSR.E: data accesses are big-endian (BE8).
+const CTL_E: u32 = 1 << 9;
 const CTL_F: u32 = 1 << 6;
 const CTL_I: u32 = 1 << 7;
 const CTL_A: u32 = 1 << 8;
@@ -437,6 +439,7 @@ pub const Cpu = struct {
         // not throw away the blocks of the mode being left.
         if (self.cfg.model.arch == .v7a and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
         if (self.fpReady()) m |= lift.MODE_FP_READY;
+        if (self.state.ctl & CTL_E != 0) m |= lift.MODE_BE;
         return m;
     }
 
@@ -481,8 +484,13 @@ pub const Cpu = struct {
         return &self.exit_request;
     }
 
+    /// Unaligned word and halfword accesses fault with SCTLR.A -- and, on
+    /// ARMv7-A, whenever the MMU is off: every data access is then to
+    /// Strongly-ordered memory, where an unaligned one faults whatever A
+    /// says (DDI 0406C A3.5.1, B3.2.1). QEMU does the same.
     fn syncUnalign(self: *Cpu) void {
-        self.unalign_trap = self.sctlr & 2 != 0;
+        const mmu_off = self.cfg.model.arch == .v7a and self.sctlr & 1 == 0;
+        self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
     }
 
     pub fn takeStop(self: *Cpu) ?Stop {
@@ -585,6 +593,9 @@ pub const Cpu = struct {
             if (self.cfg.model.arch != .v4t) s.qf = (v >> 27) & 1;
             if (allow_t) s.itstate = (s.itstate & 0xfc) | ((v >> 25) & 3);
         }
+        // E may be written at any privilege (DDI 0406C B1.3.3), as SETEND
+        // can; the rest of that byte only at PL1.
+        if (mask & 2 != 0 and self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (v & CTL_E);
         if (!privileged) return;
         if (mask & 4 != 0 and self.cfg.model.arch == .v7a) s.ge = (v >> 16) & 0xf;
         if (mask & 2 != 0) {
@@ -620,6 +631,8 @@ pub const Cpu = struct {
         s.ctl &= ~CTL_T;
         s.ctl |= CTL_I;
         if (e == .fiq or e == .reset) s.ctl |= CTL_F;
+        // Exceptions are taken in the endianness SCTLR.EE names.
+        if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (if (self.sctlr & (1 << 25) != 0) CTL_E else 0);
         if (self.cfg.model.arch == .v7a and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
         s.itstate = 0;
         self.monitor.clear();
@@ -827,6 +840,12 @@ pub const Cpu = struct {
     /// (target/arm/psci.c) -- one CPU, so CPU_ON finds it already on. A
     /// function ID that is not PSCI is UNDEFINED, as HVC is on a core
     /// with no Hyp mode. r15 already holds the next instruction.
+    fn hSetend(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.state.ctl = (self.state.ctl & ~CTL_E) | (if (args[0] != 0) CTL_E else 0);
+        return 0;
+    }
+
     fn hHvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[0]);
@@ -1583,6 +1602,7 @@ pub const Cpu = struct {
             .psr_write = hPsrWrite,
             .hvc = hHvc,
             .neon = hNeon,
+            .setend = hSetend,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
