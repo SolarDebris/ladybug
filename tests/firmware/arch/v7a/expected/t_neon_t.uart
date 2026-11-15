@@ -287,6 +287,7 @@ neon_t: vorr.i16 q10, #0x11 875e17ee
 neon_t: vbic.i16 q10, #0x9900 c53fc5ba
 neon_t: vbic.i32 q10, #0xff 85a05b5f
 neon_t: core 312364db
+neon_t: vldr literal 15c4036a
 neon_t: vld1.8 {d16}, [%0] 492e7228
 neon_t: vld1.16 {d16-d17}, [%0]! 2ad4ce37
 neon_t: vld1.32 {d16-d18}, [%0], %1 153b4df2
@@ -341,4 +342,4 @@ neon_t: vst2.32 {d17[0], d18[0]}, [%0]! fd80cb98
 neon_t: vst3.16 {d16[1], d18[1], d20[1]}, [%0] 49e232e5
 neon_t: vst4.8 {d16[2], d17[2], d18[2], d19[2]}, [%0], %1 683bcc7f
 neon_t: vst4.32 {d16[1], d17[1], d18[1], d19[1]}, [%0]! ac9402d8
-DONE c81418eb
+DONE bf41ac01

@@ -2,8 +2,8 @@
  * NEON data-processing instruction -- three registers of the same and of
  * different lengths, two registers and a scalar, shifts by immediate, the
  * two-register miscellaneous group, VEXT/VTBL/VTBX/VDUP, the modified
- * immediates and the core-register transfers -- then the element and
- * structure loads and stores with each writeback form.
+ * immediates and the core-register transfers, VLDR from a literal -- then
+ * the element and structure loads and stores with each writeback form.
  *
  * Each data-processing instruction runs on every pair from a pool of edge
  * vectors (integer extremes, float specials, small table indices) and is
@@ -241,6 +241,37 @@ static void core(void) {
     report(NAME, "core", h);
 }
 
+/* VLDR from a literal: the base is Align(PC, 4), and PC reads 8 ahead in
+ * A32 but 4 in T32 -- forwards and backwards, single and double, and (the
+ * 16-bit NOP, in T32) from a halfword-aligned instruction. */
+static void literal(void) {
+    u32 v[8];
+    __asm__ volatile(
+        "b 3f\n\t"
+        ".balign 8\n"
+        "1: .word 0x01020304, 0x05060708\n"
+        "3:\n\t"
+        "vldr d16, 1b\n\t"
+        "nop\n\t"
+        "vldr s0, 1b\n\t"
+        "vldr d17, 2f\n\t"
+        "nop\n\t"
+        "vldr s1, 2f\n\t"
+        "b 4f\n\t"
+        ".balign 8\n"
+        "2: .word 0x11223344, 0x55667788\n"
+        "4:\n\t"
+        "vmov %0, %1, d16\n\t"
+        "vmov %2, %3, d17\n\t"
+        "vmov %4, s0\n\t"
+        "vmov %5, s1\n\t"
+        : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]), "=r"(v[4]), "=r"(v[5])
+        :: "d16", "d17", "s0", "s1");
+    h = 0;
+    for (u32 k = 0; k < 6; k++) m(v[k]);
+    report(NAME, "vldr literal", h);
+}
+
 /* The element and structure loads and stores. Each starts from a known
  * register file and buffer; the hash takes the registers, the buffer and
  * the address register after its writeback. */
@@ -322,6 +353,7 @@ int main(void) {
     two_misc();
     misc();
     core();
+    literal();
     loadstore();
     return 0;
 }

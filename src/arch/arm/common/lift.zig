@@ -615,8 +615,9 @@ const L = struct {
         if (!l.single and self.checksSp(l.rn, l.wback)) {
             _ = try self.spLimit(if (l.increment) self.g.r[13] else try self.bin(.sub, self.g.r[13], try self.c(4 * words)));
         }
-        // PC as a base (VLDR literal) is Align(PC, 4).
-        const base = if (l.rn == 15) try self.c((self.pc +% 4) & ~@as(u32, 3)) else try self.reg(l.rn);
+        // PC as a base (VLDR literal) is Align(PC, 4): this instruction's
+        // address plus 4 in T32, plus 8 in A32.
+        const base = if (l.rn == 15) try self.c(self.pcRead() & ~@as(u32, 3)) else try self.reg(l.rn);
         const start = if (l.single)
             try self.bin(.add, base, try self.c(@bitCast(l.offset)))
         else if (l.increment) base else try self.bin(.sub, base, try self.c(4 * words));
