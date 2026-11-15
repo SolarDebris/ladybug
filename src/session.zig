@@ -443,6 +443,7 @@ pub const Session = struct {
                 .dist = @truncate(ic.base),
                 .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
             } else null) else null,
+            .trace_fp = self.desc.fpu != null,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;
@@ -832,7 +833,7 @@ pub const Session = struct {
         return switch (self.core) {
             .m => |c| .{ .arch = "arm-m", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_m.cpu.State) },
             .a => .{ .arch = "arm-a", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a.cpu.State) },
-            .a64 => .{ .arch = "arm-a64", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a64.cpu.State) },
+            .a64 => |c| .{ .arch = "arm-a64", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_a64.cpu.State) },
         };
     }
 

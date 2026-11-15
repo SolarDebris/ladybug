@@ -27,6 +27,7 @@ const emu = @import("../../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const TranslateError = emu.engine.TranslateError;
 const emit_mod = @import("../common/emit.zig");
+const fp = @import("fp.zig");
 const Cond = @import("../common/decode.zig").Cond;
 
 /// The helpers lifted A64 code calls, by index; the CPU supplies a table
@@ -58,6 +59,12 @@ pub const HelperId = enum(u32) {
     /// (): a block boundary a superblock trace swallowed (see the A32
     /// lifter's helper of the same name). Touches no guest state.
     clock_sync,
+    /// (pc): a SIMD&FP instruction while CPACR_EL1.FPEN traps them: the
+    /// Access to SIMD&FP exception (EC 0x07).
+    fp_trap,
+    /// (encoding, pc): an Advanced SIMD data-processing instruction, run
+    /// on the register file by `advsimd.zig`.
+    simd,
 };
 
 /// Where the lifter's globals live in the CPU state.
@@ -69,6 +76,10 @@ pub const Layout = struct {
     zf: u32,
     cf: u32,
     vf: u32,
+    /// V0-V31, 16 bytes each, least significant first.
+    v: u32,
+    fpcr: u32,
+    fpsr: u32,
 };
 
 /// What the lifter needs to know about the core.
@@ -80,6 +91,10 @@ pub const Target = struct {
 /// The block key's mode word: the exception level (0 or 1). EL0 fetches
 /// are unprivileged, so a block fetched at EL1 must not be reused at EL0.
 pub const MODE_EL_MASK: u64 = 3;
+
+/// SIMD&FP instructions may run (CPACR_EL1.FPEN allows them at this EL);
+/// otherwise each traps.
+pub const MODE_FP: u64 = 1 << 2;
 
 const G = struct {
     x: [31]TempRef,
@@ -111,7 +126,6 @@ fn globals(b: *Block, l: Layout) !G {
 
 /// Lift a block of A64 instructions starting at `start`.
 pub fn translate(space: *AddressSpace, layout: Layout, target: Target, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
-    _ = mode;
     const g = try globals(b, layout);
     var pc = start;
     var n: u32 = 0;
@@ -131,6 +145,8 @@ pub fn translate(space: *AddressSpace, layout: Layout, target: Target, start: u6
             .next = next,
             .w = @truncate(raw),
             .target = target,
+            .layout = layout,
+            .fp_ok = mode & MODE_FP != 0,
         };
         switch (try l.liftOne()) {
             .next => {},
@@ -164,7 +180,7 @@ fn gotoTb(b: *Block) !void {
     try b.emit(.{ .op = .lookup_and_goto_ptr });
 }
 
-const Flow = enum {
+pub const Flow = enum {
     /// Fall through to the next instruction.
     next,
     /// The instruction left the block itself.
@@ -174,20 +190,20 @@ const Flow = enum {
     end,
 };
 
-fn bits(x: u32, comptime hi: u5, comptime lo: u5) u32 {
+pub fn bits(x: u32, comptime hi: u5, comptime lo: u5) u32 {
     return (x >> lo) & ((@as(u32, 1) << (hi - lo + 1)) - 1);
 }
 
-fn bit(x: u32, comptime n: u5) u32 {
+pub fn bit(x: u32, comptime n: u5) u32 {
     return (x >> n) & 1;
 }
 
-fn sext(v: u64, comptime width: u7) u64 {
+pub fn sext(v: u64, comptime width: u7) u64 {
     const shift: u6 = @intCast(64 - width);
     return @bitCast(@as(i64, @bitCast(v << shift)) >> shift);
 }
 
-fn ones(n: u7) u64 {
+pub fn ones(n: u7) u64 {
     return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
 }
 
@@ -226,12 +242,12 @@ pub fn decodeBitMasks(n: u32, imms: u32, immr: u32, immediate: bool, datasize: u
 }
 
 /// Flags as temps (i32, each 0 or 1), before they are committed.
-const Nzcv = struct { n: TempRef, z: TempRef, c: TempRef, v: TempRef };
+pub const Nzcv = struct { n: TempRef, z: TempRef, c: TempRef, v: TempRef };
 
 /// The carry into an addition.
 const Cin = union(enum) { zero, one, reg: TempRef };
 
-const L = struct {
+pub const L = struct {
     b: *Block,
     g: *const G,
     e: emit_mod.Emit,
@@ -239,95 +255,98 @@ const L = struct {
     next: u64,
     w: u32,
     target: Target,
+    layout: Layout,
+    /// SIMD&FP instructions are enabled (MODE_FP).
+    fp_ok: bool,
 
     // -- temps and constants ---------------------------------------------
 
-    fn k(self: *L, t: Type, v: u64) !TempRef {
+    pub fn k(self: *L, t: Type, v: u64) !TempRef {
         return self.b.constant(t, if (t == .i32) v & 0xffff_ffff else v);
     }
 
-    fn tmp(self: *L, t: Type) !TempRef {
+    pub fn tmp(self: *L, t: Type) !TempRef {
         return self.b.newTemp(t);
     }
 
-    fn bin(self: *L, t: Type, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+    pub fn bin(self: *L, t: Type, o: Opcode, a: TempRef, x: TempRef) !TempRef {
         const d = try self.tmp(t);
         try self.b.binop(o, t, d, a, x);
         return d;
     }
 
-    fn un(self: *L, t: Type, o: Opcode, a: TempRef) !TempRef {
+    pub fn un(self: *L, t: Type, o: Opcode, a: TempRef) !TempRef {
         const d = try self.tmp(t);
         try self.b.unop(o, t, d, a);
         return d;
     }
 
     /// A value of type `t` as i32 (its low word), for a flag.
-    fn low32(self: *L, t: Type, v: TempRef) !TempRef {
+    pub fn low32(self: *L, t: Type, v: TempRef) !TempRef {
         if (t == .i32) return v;
         return self.un(.i32, .extrl_i64_i32, v);
     }
 
-    fn zext64(self: *L, v: TempRef) !TempRef {
+    pub fn zext64(self: *L, v: TempRef) !TempRef {
         return self.un(.i64, .extu_i32_i64, v);
     }
 
-    fn sext64(self: *L, v: TempRef) !TempRef {
+    pub fn sext64(self: *L, v: TempRef) !TempRef {
         return self.un(.i64, .ext_i32_i64, v);
     }
 
-    fn setcond(self: *L, t: Type, cc: ir.Cond, a: TempRef, x: TempRef) !TempRef {
+    pub fn setcond(self: *L, t: Type, cc: ir.Cond, a: TempRef, x: TempRef) !TempRef {
         const d = try self.tmp(t);
         try self.b.setcond(t, cc, d, a, x);
         return d;
     }
 
-    fn movcond(self: *L, t: Type, cc: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
+    pub fn movcond(self: *L, t: Type, cc: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
         const d = try self.tmp(t);
         try self.b.movcond(t, cc, d, a, x, yes, no);
         return d;
     }
 
-    fn call(self: *L, id: HelperId, ret: Type, dst: ?TempRef, args: []const TempRef, flags: ir.op.CallFlags) !void {
+    pub fn call(self: *L, id: HelperId, ret: Type, dst: ?TempRef, args: []const TempRef, flags: ir.op.CallFlags) !void {
         try self.b.callHelper(@intFromEnum(id), ret, dst, args, flags);
     }
 
     // -- registers --------------------------------------------------------
 
     /// Xn or Wn; 31 is the zero register.
-    fn reg(self: *L, n: u32, t: Type) !TempRef {
+    pub fn reg(self: *L, n: u32, t: Type) !TempRef {
         if (n == 31) return self.k(t, 0);
         if (t == .i64) return self.g.x[n];
         return self.un(.i32, .extrl_i64_i32, self.g.x[n]);
     }
 
     /// Xn or Wn; 31 is SP (WSP).
-    fn regSp(self: *L, n: u32, t: Type) !TempRef {
+    pub fn regSp(self: *L, n: u32, t: Type) !TempRef {
         if (n != 31) return self.reg(n, t);
         if (t == .i64) return self.g.sp;
         return self.un(.i32, .extrl_i64_i32, self.g.sp);
     }
 
-    fn put(self: *L, dst: TempRef, t: Type, v: TempRef) !void {
+    pub fn put(self: *L, dst: TempRef, t: Type, v: TempRef) !void {
         if (t == .i64) return self.b.mov(.i64, dst, v);
         try self.b.unop(.extu_i32_i64, .i64, dst, v);
     }
 
     /// Write Xn or Wn (zero-extended); 31 is the zero register.
-    fn setReg(self: *L, n: u32, t: Type, v: TempRef) !void {
+    pub fn setReg(self: *L, n: u32, t: Type, v: TempRef) !void {
         if (n == 31) return;
         try self.put(self.g.x[n], t, v);
     }
 
     /// Write Xn or Wn; 31 is SP.
-    fn setRegSp(self: *L, n: u32, t: Type, v: TempRef) !void {
+    pub fn setRegSp(self: *L, n: u32, t: Type, v: TempRef) !void {
         if (n == 31) return self.put(self.g.sp, t, v);
         try self.setReg(n, t, v);
     }
 
     // -- flags --------------------------------------------------------------
 
-    fn nz(self: *L, t: Type, res: TempRef) !struct { n: TempRef, z: TempRef } {
+    pub fn nz(self: *L, t: Type, res: TempRef) !struct { n: TempRef, z: TempRef } {
         const top: u64 = if (t == .i64) 63 else 31;
         const n = try self.low32(t, try self.bin(t, .shr, res, try self.k(t, top)));
         const z = try self.low32(t, try self.setcond(t, .eq, res, try self.k(t, 0)));
@@ -335,7 +354,7 @@ const L = struct {
     }
 
     /// `a + x + cin` and its flags (AddWithCarry).
-    fn addWithCarry(self: *L, t: Type, a: TempRef, x: TempRef, cin: Cin) !struct { res: TempRef, f: Nzcv } {
+    pub fn addWithCarry(self: *L, t: Type, a: TempRef, x: TempRef, cin: Cin) !struct { res: TempRef, f: Nzcv } {
         var res = try self.bin(t, .add, a, x);
         const c = switch (cin) {
             .zero => try self.setcond(t, .ltu, res, a),
@@ -358,7 +377,7 @@ const L = struct {
         return .{ .res = res, .f = .{ .n = f.n, .z = f.z, .c = try self.low32(t, c), .v = v } };
     }
 
-    fn setFlags(self: *L, f: Nzcv) !void {
+    pub fn setFlags(self: *L, f: Nzcv) !void {
         try self.b.mov(.i32, self.g.nf, f.n);
         try self.b.mov(.i32, self.g.zf, f.z);
         try self.b.mov(.i32, self.g.cf, f.c);
@@ -366,32 +385,32 @@ const L = struct {
     }
 
     /// N and Z from a logical result; C and V cleared.
-    fn setLogicalFlags(self: *L, t: Type, res: TempRef) !void {
+    pub fn setLogicalFlags(self: *L, t: Type, res: TempRef) !void {
         const f = try self.nz(t, res);
         const zero = try self.k(.i32, 0);
         try self.setFlags(.{ .n = f.n, .z = f.z, .c = zero, .v = zero });
     }
 
-    fn cond(self: *L, c: u32) !TempRef {
+    pub fn cond(self: *L, c: u32) !TempRef {
         return self.e.condTemp(@enumFromInt(c));
     }
 
     // -- exits ------------------------------------------------------------
 
-    fn exitTo(self: *L, target: u64) !Flow {
+    pub fn exitTo(self: *L, target: u64) !Flow {
         try self.b.movi(.i64, self.g.pc, target);
         try gotoTb(self.b);
         return .jumped;
     }
 
-    fn branchTo(self: *L, v: TempRef) !Flow {
+    pub fn branchTo(self: *L, v: TempRef) !Flow {
         try self.b.mov(.i64, self.g.pc, v);
         try self.b.emit(.{ .op = .lookup_and_goto_ptr });
         return .jumped;
     }
 
     /// Branch to `target` if `c` (an i32 0/1) is set, else fall to `next`.
-    fn condBranch(self: *L, c: TempRef, target: u64) !Flow {
+    pub fn condBranch(self: *L, c: TempRef, target: u64) !Flow {
         const skip = try self.b.newLabel();
         try self.b.brcond(.i32, .eq, c, try self.k(.i32, 0), skip);
         _ = try self.exitTo(target);
@@ -399,7 +418,7 @@ const L = struct {
         return self.exitTo(self.next);
     }
 
-    fn undef(self: *L) !Flow {
+    pub fn undef(self: *L) !Flow {
         try self.b.movi(.i64, self.g.pc, self.pc);
         try self.call(.undefined_insn, .i64, null, &.{ try self.k(.i64, self.pc), try self.k(.i64, self.w) }, .{});
         try self.b.exitTb(0);
@@ -408,7 +427,7 @@ const L = struct {
 
     // -- dispatch -----------------------------------------------------------
 
-    fn liftOne(self: *L) !Flow {
+    pub fn liftOne(self: *L) !Flow {
         const x = self.w;
         const op0 = bits(x, 28, 25);
         return switch (op0) {
@@ -416,13 +435,28 @@ const L = struct {
             0b1010, 0b1011 => self.branchSys(),
             0b0100, 0b0110, 0b1100, 0b1110 => self.loadStore(),
             0b0101, 0b1101 => self.dpReg(),
+            0b0111, 0b1111 => if (!self.fp_ok) self.fpTrap() else if (bit(x, 28) == 1 and bit(x, 30) == 0) fp.scalar(self) else self.simd(),
             else => self.undef(),
         };
     }
 
+    /// A SIMD&FP instruction while CPACR_EL1.FPEN traps it.
+    pub fn fpTrap(self: *L) !Flow {
+        try self.b.movi(.i64, self.g.pc, self.pc);
+        try self.call(.fp_trap, .i64, null, &.{try self.k(.i64, self.pc)}, .{});
+        try self.b.exitTb(0);
+        return .jumped;
+    }
+
+    /// Advanced SIMD data processing: a helper on the register file.
+    pub fn simd(self: *L) !Flow {
+        try self.call(.simd, .i64, null, &.{ try self.k(.i64, self.w), try self.k(.i64, self.pc) }, .{});
+        return .next;
+    }
+
     // -- data processing, immediate -------------------------------------------
 
-    fn dpImm(self: *L) !Flow {
+    pub fn dpImm(self: *L) !Flow {
         const x = self.w;
         const sf = bit(x, 31) == 1;
         const t: Type = if (sf) .i64 else .i32;
@@ -513,7 +547,7 @@ const L = struct {
     }
 
     /// `a + x` or `a - x`, setting NZCV if `s`.
-    fn addSub(self: *L, t: Type, a: TempRef, x: TempRef, sub: bool, s: bool) !TempRef {
+    pub fn addSub(self: *L, t: Type, a: TempRef, x: TempRef, sub: bool, s: bool) !TempRef {
         if (!s) return self.bin(t, if (sub) .sub else .add, a, x);
         const r = if (sub)
             try self.addWithCarry(t, a, try self.un(t, .bit_not, x), .one)
@@ -526,7 +560,7 @@ const L = struct {
     /// SBFM, BFM, UBFM -- with their aliases (LSL/LSR/ASR by immediate,
     /// SXTB/UXTH, SBFX/UBFX, BFI/BFXIL) -- by the architecture's own
     /// definition: rotate, mask, and for SBFM the replicated sign.
-    fn bitfield(self: *L, t: Type, sf: bool) !Flow {
+    pub fn bitfield(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         const opc = bits(x, 30, 29);
         const n = bit(x, 22);
@@ -563,7 +597,7 @@ const L = struct {
 
     // -- branches, exceptions, system ------------------------------------------
 
-    fn branchSys(self: *L) !Flow {
+    pub fn branchSys(self: *L) !Flow {
         const x = self.w;
         // B / BL.
         if (bits(x, 30, 26) == 0b00101) {
@@ -603,7 +637,7 @@ const L = struct {
         return self.undef();
     }
 
-    fn exceptionGen(self: *L) !Flow {
+    pub fn exceptionGen(self: *L) !Flow {
         const x = self.w;
         if (bits(x, 4, 2) != 0) return self.undef();
         const imm = try self.k(.i64, bits(x, 20, 5));
@@ -623,7 +657,7 @@ const L = struct {
         return .jumped;
     }
 
-    fn system(self: *L) !Flow {
+    pub fn system(self: *L) !Flow {
         const x = self.w;
         const l = bit(x, 21);
         const op0 = bits(x, 20, 19);
@@ -714,7 +748,7 @@ const L = struct {
     }
 
     /// NZCV in bits 31:28 of an X register.
-    fn nzcvValue(self: *L) !TempRef {
+    pub fn nzcvValue(self: *L) !TempRef {
         var acc = try self.k(.i64, 0);
         inline for (.{ .{ "nf", 31 }, .{ "zf", 30 }, .{ "cf", 29 }, .{ "vf", 28 } }) |f| {
             const w = try self.zext64(@field(self.g, f[0]));
@@ -723,7 +757,7 @@ const L = struct {
         return acc;
     }
 
-    fn branchReg(self: *L) !Flow {
+    pub fn branchReg(self: *L) !Flow {
         const x = self.w;
         const opc = bits(x, 24, 21);
         if (bits(x, 20, 16) != 0b11111 or bits(x, 15, 10) != 0 or bits(x, 4, 0) != 0) {
@@ -752,7 +786,7 @@ const L = struct {
 
     // -- data processing, register ----------------------------------------------
 
-    fn dpReg(self: *L) !Flow {
+    pub fn dpReg(self: *L) !Flow {
         const x = self.w;
         const sf = bit(x, 31) == 1;
         const t: Type = if (sf) .i64 else .i32;
@@ -775,7 +809,7 @@ const L = struct {
         }
     }
 
-    fn shifted(self: *L, t: Type, v: TempRef, kind: u32, amount: u32) !TempRef {
+    pub fn shifted(self: *L, t: Type, v: TempRef, kind: u32, amount: u32) !TempRef {
         if (amount == 0 and kind != 3) return v;
         const a = try self.k(t, amount);
         return self.bin(t, switch (kind) {
@@ -786,7 +820,7 @@ const L = struct {
         }, v, a);
     }
 
-    fn logicalShifted(self: *L, t: Type, sf: bool) !Flow {
+    pub fn logicalShifted(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         const imm6 = bits(x, 15, 10);
         if (!sf and imm6 >= 32) return self.undef();
@@ -805,7 +839,7 @@ const L = struct {
         return .next;
     }
 
-    fn addSubShifted(self: *L, t: Type, sf: bool) !Flow {
+    pub fn addSubShifted(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         const kind = bits(x, 23, 22);
         const imm6 = bits(x, 15, 10);
@@ -819,7 +853,7 @@ const L = struct {
 
     /// ExtendReg: the low byte, halfword, word or all of Rm, extended,
     /// then shifted left by 0-4.
-    fn extendReg(self: *L, t: Type, rm: u32, option: u32, shift: u32) !TempRef {
+    pub fn extendReg(self: *L, t: Type, rm: u32, option: u32, shift: u32) !TempRef {
         const src = try self.reg(rm, .i64);
         const v = switch (option) {
             0 => try self.un(.i64, .ext8u, src),
@@ -834,7 +868,7 @@ const L = struct {
         return if (t == .i64) s else self.low32(.i64, s);
     }
 
-    fn addSubExtended(self: *L, t: Type) !Flow {
+    pub fn addSubExtended(self: *L, t: Type) !Flow {
         const x = self.w;
         const shift = bits(x, 12, 10);
         if (bits(x, 23, 22) != 0 or shift > 4) return self.undef();
@@ -846,7 +880,7 @@ const L = struct {
         return .next;
     }
 
-    fn addSubCarry(self: *L, t: Type) !Flow {
+    pub fn addSubCarry(self: *L, t: Type) !Flow {
         const x = self.w;
         if (bits(x, 15, 10) != 0) return self.undef();
         const sub = bit(x, 30) == 1;
@@ -862,7 +896,7 @@ const L = struct {
 
     /// CCMN/CCMP (register or immediate): the comparison's flags if the
     /// condition holds, else the immediate NZCV.
-    fn condCompare(self: *L, t: Type) !Flow {
+    pub fn condCompare(self: *L, t: Type) !Flow {
         const x = self.w;
         if (bit(x, 29) == 0 or bit(x, 10) != 0 or bit(x, 4) != 0) return self.undef();
         const sub = bit(x, 30) == 1;
@@ -885,7 +919,7 @@ const L = struct {
     }
 
     /// CSEL, CSINC, CSINV, CSNEG.
-    fn condSelect(self: *L, t: Type) !Flow {
+    pub fn condSelect(self: *L, t: Type) !Flow {
         const x = self.w;
         if (bit(x, 29) != 0 or bit(x, 11) != 0) return self.undef();
         const c = try self.cond(bits(x, 15, 12));
@@ -905,7 +939,7 @@ const L = struct {
     }
 
     /// Data processing, one source: RBIT, REV16, REV32, REV, CLZ, CLS.
-    fn dp1(self: *L, t: Type, sf: bool) !Flow {
+    pub fn dp1(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         if (bit(x, 29) != 0 or bits(x, 20, 16) != 0) return self.undef();
         const v = try self.reg(bits(x, 9, 5), t);
@@ -942,7 +976,7 @@ const L = struct {
     }
 
     /// Data processing, two sources: UDIV, SDIV, LSLV, LSRV, ASRV, RORV.
-    fn dp2(self: *L, t: Type, sf: bool) !Flow {
+    pub fn dp2(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         if (bit(x, 29) != 0) return self.undef();
         const a = try self.reg(bits(x, 9, 5), t);
@@ -968,7 +1002,7 @@ const L = struct {
 
     /// Data processing, three sources: MADD, MSUB, SMADDL, SMSUBL, SMULH,
     /// UMADDL, UMSUBL, UMULH.
-    fn dp3(self: *L, t: Type, sf: bool) !Flow {
+    pub fn dp3(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         if (bits(x, 30, 29) != 0) return self.undef();
         const op31 = bits(x, 23, 21);
@@ -1011,7 +1045,7 @@ const L = struct {
 
     // -- loads and stores ---------------------------------------------------
 
-    fn memop(size: u32, signed: bool) MemOp {
+    pub fn memop(size: u32, signed: bool) MemOp {
         return .{
             .size = switch (size) {
                 0 => .b,
@@ -1026,10 +1060,12 @@ const L = struct {
         };
     }
 
-    fn loadStore(self: *L) !Flow {
+    pub fn loadStore(self: *L) !Flow {
         const x = self.w;
-        // SIMD&FP loads and stores come with A64-5.
-        if (bit(x, 26) == 1) return self.undef();
+        if (bit(x, 26) == 1) {
+            if (!self.fp_ok) return self.fpTrap();
+            return fp.loadStore(self);
+        }
         const op0 = bits(x, 29, 28);
         if (bits(x, 29, 24) == 0b001000) return self.exclusive();
         if (op0 == 0b01 and bits(x, 25, 24) == 0b00) return self.literal();
@@ -1048,11 +1084,11 @@ const L = struct {
         return self.undef();
     }
 
-    const Addressing = enum { unsigned_offset, unscaled, post, pre, unprivileged, register };
+    pub const Addressing = enum { unsigned_offset, unscaled, post, pre, unprivileged, register };
 
     /// LDR/STR and their sized, signed and unprivileged forms, in every
     /// addressing mode; PRFM is a no-op.
-    fn single(self: *L, mode: Addressing) !Flow {
+    pub fn single(self: *L, mode: Addressing) !Flow {
         const x = self.w;
         const size = bits(x, 31, 30);
         const opc = bits(x, 23, 22);
@@ -1110,7 +1146,7 @@ const L = struct {
     }
 
     /// What Rn becomes after a pre- or post-indexed access, if it changes.
-    fn writebackValue(self: *L, mode: Addressing, base: TempRef, addr: TempRef, x: u32) !?TempRef {
+    pub fn writebackValue(self: *L, mode: Addressing, base: TempRef, addr: TempRef, x: u32) !?TempRef {
         return switch (mode) {
             .pre => addr,
             .post => try self.bin(.i64, .add, base, try self.k(.i64, sext(bits(x, 20, 12), 9))),
@@ -1119,7 +1155,7 @@ const L = struct {
     }
 
     /// LDR (literal), LDRSW (literal), PRFM (literal).
-    fn literal(self: *L) !Flow {
+    pub fn literal(self: *L) !Flow {
         const x = self.w;
         const addr = self.pc +% (sext(bits(x, 23, 5), 19) << 2);
         const rt = bits(x, 4, 0);
@@ -1148,7 +1184,7 @@ const L = struct {
     /// LDP/STP/LDPSW and the no-allocate forms: two registers from or to
     /// consecutive locations, both loads before either register is
     /// written.
-    fn pair(self: *L) !Flow {
+    pub fn pair(self: *L) !Flow {
         const x = self.w;
         const opc = bits(x, 31, 30);
         const load = bit(x, 22) == 1;
@@ -1188,7 +1224,7 @@ const L = struct {
     /// The exclusives (LDXR/STXR, their acquire/release forms, the 32-bit
     /// pairs) and LDAR/STLR. One core runs in order, so acquire and release
     /// add nothing beyond the access itself.
-    fn exclusive(self: *L) !Flow {
+    pub fn exclusive(self: *L) !Flow {
         const x = self.w;
         const size = bits(x, 31, 30);
         const o2 = bit(x, 23);

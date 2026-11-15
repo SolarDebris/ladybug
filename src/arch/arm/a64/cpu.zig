@@ -62,6 +62,9 @@ const layout = lift.Layout{
     .zf = @offsetOf(State, "zf"),
     .cf = @offsetOf(State, "cf"),
     .vf = @offsetOf(State, "vf"),
+    .v = @offsetOf(State, "v"),
+    .fpcr = @offsetOf(State, "fpcr"),
+    .fpsr = @offsetOf(State, "fpsr"),
 };
 
 /// What differs between the cores ladybug models: the ID registers, with
@@ -113,6 +116,9 @@ pub const Config = struct {
     /// A GICv2 in the core (distributor and CPU interface), which the
     /// generic timer's PPIs and every peripheral's line go to.
     gic: ?struct { dist: u32, cpu: u32 } = null,
+    /// Text traces carry the SIMD&FP registers, FPCR and FPSR too (the
+    /// machine file names an "fpu").
+    trace_fp: bool = false,
 };
 
 /// The EL1 and EL0 system registers the core keeps: core state (in a
@@ -334,7 +340,16 @@ pub const Cpu = struct {
     }
 
     pub fn mode(self: *Cpu) u64 {
-        return self.state.el & lift.MODE_EL_MASK;
+        var m: u64 = self.state.el & lift.MODE_EL_MASK;
+        if (self.fpEnabled()) m |= lift.MODE_FP;
+        return m;
+    }
+
+    /// May SIMD&FP instructions run at this EL? CPACR_EL1.FPEN: 0b11 at
+    /// EL0 and EL1, 0b01 at EL1 only, otherwise neither (QEMU's reset).
+    fn fpEnabled(self: *const Cpu) bool {
+        const fpen = (self.sys.cpacr >> 20) & 3;
+        return fpen == 3 or (fpen == 1 and self.state.el == 1);
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
@@ -500,20 +515,29 @@ pub const Cpu = struct {
     }
 
     pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
+        return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
+    }
+
+    pub fn traceFlags(self: *const Cpu) u32 {
+        return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
     }
 
     /// The pinned A64 trace line (tests/firmware/oracle_a64.py): `pc x0-x30
     /// sp` in %016x, then `nzcv el daif spsel` in %x (NZCV as one nibble).
+    /// With FLAG_FP, `q0..q31` (%032x) and `fpcr fpsr` (%08x) follow.
     pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
-        _ = flags;
         var st: State = .{};
         const n = @min(bytes.len, @sizeOf(State));
         @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
         try w.print("pc={x:0>16}", .{at});
         for (0..31) |i| try w.print(" x{d}={x:0>16}", .{ i, st.x[i] });
         const nzcv: u64 = (@as(u64, st.nf) << 3) | (@as(u64, st.zf) << 2) | (@as(u64, st.cf) << 1) | st.vf;
-        try w.print(" sp={x:0>16} nzcv={x} el={x} daif={x} spsel={x}\n", .{ st.sp, nzcv, st.el, st.daif, st.spsel });
+        try w.print(" sp={x:0>16} nzcv={x} el={x} daif={x} spsel={x}", .{ st.sp, nzcv, st.el, st.daif, st.spsel });
+        if (flags & emu.trace.FLAG_FP != 0) {
+            for (0..32) |i| try w.print(" q{d}={x:0>16}{x:0>16}", .{ i, st.v[2 * i + 1], st.v[2 * i] });
+            try w.print(" fpcr={x:0>8} fpsr={x:0>8}", .{ st.fpcr, st.fpsr });
+        }
+        try w.writeByte('\n');
     }
 
     /// PSTATE as SPSR holds it: NZCV, DAIF, and M[3:0] = EL << 2 | SP.
@@ -834,6 +858,25 @@ pub const Cpu = struct {
         self.sys.par = (pa & 0x0000_ffff_ffff_f000) | (attr << 56) | (1 << 11) | (1 << 9) | (sh << 7);
     }
 
+    /// Access to SIMD&FP trapped by CPACR_EL1.FPEN: EC 0x07, with the
+    /// condition-valid "always" syndrome QEMU gives an AArch64 trap.
+    fn hFpTrap(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        return self.raise(at, at, esrOf(EC.fp, (1 << 24) | (0xe << 20)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// Advanced SIMD data processing: not yet.
+    fn hSimd(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[1];
+        if (self.cfg.fault_log) |w| {
+            w.print("fault: undef at pc=0x{x:0>16} (insn 0x{x:0>8}: Advanced SIMD)\n", .{ at, @as(u32, @truncate(args[0])) }) catch {};
+            w.flush() catch {};
+        }
+        return self.raise(at, at, esrOf(EC.unknown, 0), null, .{ .undefined_instruction = .{ .pc = at, .insn = @truncate(args[0]) } });
+    }
+
     fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         _ = args;
         const self = from(ctx);
@@ -1115,6 +1158,8 @@ pub const Cpu = struct {
             .sys = hSys,
             .eret = hEret,
             .clock_sync = hClockSync,
+            .fp_trap = hFpTrap,
+            .simd = hSimd,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

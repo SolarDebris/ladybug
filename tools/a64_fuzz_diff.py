@@ -17,7 +17,14 @@ scratch buffer again before each one; stores show up in the loads after
 them. Offsets are multiples of 8: with the MMU off an unaligned access
 faults (QEMU and ladybug), which unicorn's older QEMU does not do.
 
-Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem]
+With --fp, the instructions are scalar floating point -- arithmetic, fused
+multiply-add, compares, selects, FMOV, the precision, integer and
+fixed-point conversions, FRINT -- from FP registers holding the special
+values (zeros, infinities, NaNs, denormals) as well as random ones, under
+a random FPCR (rounding mode, FZ, DN, AHP); Q0-Q31 and FPSR are compared
+too (ladybug's trace carries them when the machine names an "fpu").
+
+Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem | --fp]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, struct, subprocess, sys, tempfile
@@ -42,6 +49,18 @@ sttr sttrb sttrh ldar ldarb ldarh stlr stlrb stlrh
 """.split())
 SCRATCH = 0x8000
 MEM = False
+FP = False
+FPBASE = set("""
+fadd fsub fmul fdiv fnmul fmax fmin fmaxnm fminnm fabs fneg fsqrt fmov fcvt
+frintn frintp frintm frintz frinta frintx frinti fmadd fmsub fnmadd fnmsub
+fcmp fcmpe fccmp fccmpe fcsel fcvtns fcvtnu fcvtps fcvtpu fcvtms fcvtmu fcvtzs fcvtzu
+fcvtas fcvtau scvtf ucvtf
+""".split())
+F32 = [0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001,
+       0x00000001, 0x807fffff, 0x7f7fffff, 0x4f000000, 0xcf000000, 0x3f000000, 0x40490fdb]
+F64 = [0, 1 << 63, 0x3ff0000000000000, 0xbff0000000000000, 0x7ff0000000000000, 0xfff0000000000000,
+       0x7ff8000000000000, 0x7ff0000000000001, 1, 0x800fffffffffffff, 0x7fefffffffffffff,
+       0x43e0000000000000, 0xc3e0000000000000, 0x3fe0000000000000, 0x400921fb54442d18]
 
 md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
 _probe = None
@@ -104,7 +123,47 @@ def unicorn_accepts_mem(b):
         return False
 
 
+def random_fp_insn(rng):
+    while True:
+        w = rng.randrange(1 << 32)
+        # Scalar FP: bits 28:25 = 1111, bit 30 = 0.
+        w = (w | (0xf << 25)) & ~(1 << 30)
+        b = struct.pack("<I", w)
+        ins = list(md.disasm(b, 0, count=1))
+        if not ins or ins[0].mnemonic not in FPBASE:
+            continue
+        ops = ins[0].op_str
+        if re.search(r"\bv\d|\bsp\b|wsp", ops):
+            continue
+        # Half precision only in the conversions between precisions.
+        if re.search(r"\bh\d", ops) and ins[0].mnemonic != "fcvt":
+            continue
+        if not unicorn_accepts_fp(b):
+            continue
+        return b, f"{ins[0].mnemonic} {ops}"
+
+
+_probe_fp = None
+
+
+def unicorn_accepts_fp(b):
+    global _probe_fp
+    if _probe_fp is None:
+        _probe_fp = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        _probe_fp.mem_map(0, 0x1000)
+        _probe_fp.reg_write(AC.UC_ARM64_REG_CPACR_EL1, 3 << 20)
+    _probe_fp.mem_write(0x100, b + struct.pack("<I", 0xD4200000))
+    _probe_fp.ctl_remove_cache(0x100, 0x108)
+    try:
+        _probe_fp.emu_start(0x100, 0x104, count=1)
+        return True
+    except UcError:
+        return False
+
+
 def random_insn(rng):
+    if FP:
+        return random_fp_insn(rng)
     if MEM and rng.random() < 0.5:
         return random_mem_insn(rng)
     while True:
@@ -128,11 +187,21 @@ def random_insn(rng):
 CODE = 0x100
 
 
+def random_q(rng):
+    lo = rng.choice([rng.randrange(1 << 64), rng.choice(F64), rng.choice(F32) | (rng.randrange(1 << 32) << 32),
+                     rng.choice(F32)])
+    return lo | (rng.randrange(1 << 64) << 64)
+
+
 def build(rng, length):
     edge = [0, 1, 2, 31, 32, 63, 64, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000,
             0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff]
     regs = [rng.randrange(1 << 64) if rng.random() < 0.7 else rng.choice(edge) for _ in range(31)]
     nzcv = rng.randrange(16) << 28
+    if FP:
+        regs = [rng.choice(F64 + F32 + edge) if rng.random() < 0.5 else rng.randrange(1 << 64) for _ in range(31)]
+        build.q = [random_q(rng) for _ in range(32)]
+        build.fpcr = rng.randrange(32) << 22
     body, notes = b"", []
     for _ in range(length):
         b, t = random_insn(rng)
@@ -147,9 +216,10 @@ def image(regs, nzcv, body):
     """At 0: a branch to CODE. At CODE: x0 = the flags, msr nzcv; x0-x30
     from a literal pool; the body; BRK #0; the pool."""
     pre = []
-    n_pre = 2 + 31
+    n_fp = (3 + 2 + 32) if FP else 0
+    n_pre = 2 + 31 + n_fp
     pool_at = CODE + n_pre * 4 + len(body) + 4
-    pool_at = (pool_at + 7) & ~7
+    pool_at = (pool_at + 15) & ~15
     pool = [nzcv] + regs
 
     def ldr_x(rt, k, at):
@@ -157,6 +227,18 @@ def image(regs, nzcv, body):
         return 0x58000000 | ((off & 0x7ffff) << 5) | rt
 
     at = CODE
+    if FP:
+        # FP on (CPACR_EL1.FPEN = 3), FPCR, then Q0-Q31 from the pool.
+        q_at = pool_at + 8 * (32 + 1)
+        q_at = (q_at + 15) & ~15
+        pre.append(0xD2A00600); at += 4    # movz x0, #0x30, lsl #16
+        pre.append(0xD5181040); at += 4    # msr cpacr_el1, x0
+        pre.append(0xD5033FDF); at += 4    # isb
+        pre.append(ldr_x(0, 32, at)); at += 4
+        pre.append(0xD51B4400); at += 4    # msr fpcr, x0
+        for r in range(32):
+            off = (q_at + 16 * r - at) >> 2
+            pre.append(0x9C000000 | ((off & 0x7ffff) << 5) | r); at += 4
     pre.append(ldr_x(0, 0, at)); at += 4
     pre.append(0xD51B4200); at += 4  # msr nzcv, x0
     for r in range(31):
@@ -167,7 +249,13 @@ def image(regs, nzcv, body):
     brk_at = body_start + len(body)
     code += struct.pack("<I", 0xD4200000)
     code += b"\0" * (pool_at - CODE - len(code))
+    if FP:
+        pool = pool + [build.fpcr]
     code += b"".join(struct.pack("<Q", v) for v in pool)
+    if FP:
+        code += b"\0" * (((len(code) + 15) & ~15) - len(code))
+        assert CODE + len(code) == q_at
+        code += b"".join(struct.pack("<QQ", q & (2**64 - 1), q >> 64) for q in build.q)
     img = struct.pack("<I", 0x14000000 | (CODE >> 2)) + b"\0" * (CODE - 4) + code
     # The scratch buffer: a pattern the loads can tell apart.
     img += b"\0" * (SCRATCH - 0x1000 - len(img))
@@ -178,6 +266,7 @@ def image(regs, nzcv, body):
 def run_unicorn(img, body_start, stop_at):
     uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     uc.mem_map(0, 0x10000)
+    uc.reg_write(AC.UC_ARM64_REG_CPACR_EL1, 0)
     uc.mem_write(0, img)
     pc = 0
     states = []
@@ -190,6 +279,10 @@ def run_unicorn(img, body_start, stop_at):
         st["x29"] = uc.reg_read(AC.UC_ARM64_REG_X29)
         st["x30"] = uc.reg_read(AC.UC_ARM64_REG_X30)
         st["nzcv"] = (uc.reg_read(AC.UC_ARM64_REG_NZCV) >> 28) & 0xf
+        if FP:
+            for i in range(32):
+                st[f"q{i}"] = uc.reg_read(getattr(AC, f"UC_ARM64_REG_Q{i}"))
+            st["fpsr"] = uc.reg_read(AC.UC_ARM64_REG_FPSR)
         states.append((pc, st))
     return states
 
@@ -201,16 +294,21 @@ def main():
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mem", action="store_true")
+    ap.add_argument("--fp", action="store_true")
     a = ap.parse_args()
-    global MEM
+    global MEM, FP
     MEM = a.mem
+    FP = a.fp
     rng = random.Random(a.seed)
     failures = checked = skipped = 0
     with tempfile.TemporaryDirectory() as d:
         mpath = os.path.join(d, "m.json")
-        json.dump({"name": "a53-fuzz", "arch": "armv8a", "cpu": "cortex-a53",
-                   "memory": [{"name": "ram", "kind": "ram", "base": 0, "size": "64K"}],
-                   "flash": "ram", "unmapped": "log"}, open(mpath, "w"))
+        m = {"name": "a53-fuzz", "arch": "armv8a", "cpu": "cortex-a53",
+             "memory": [{"name": "ram", "kind": "ram", "base": 0, "size": "64K"}],
+             "flash": "ram", "unmapped": "log"}
+        if FP:
+            m["fpu"] = "neon"
+        json.dump(m, open(mpath, "w"))
         path = os.path.join(d, "fw.bin")
         for prog in range(a.programs):
             regs, nzcv, body, notes = build(rng, a.length)
@@ -245,7 +343,7 @@ def main():
                     print(f"program {prog}: unicorn reached 0x{pc:x}, ladybug never did")
                     break
                 checked += 1
-                diff = [f"{r} ladybug={got[r]:016x} unicorn={want[r]:016x}" for r in want if got[r] != want[r]]
+                diff = [f"{r} ladybug={got.get(r, -1):x} unicorn={want[r]:x}" for r in want if got.get(r) != want[r]]
                 if diff:
                     failures += 1
                     if failures <= 10:
