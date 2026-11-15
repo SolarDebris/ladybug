@@ -2009,6 +2009,67 @@ MIPS32 (big- and little-endian), then RISC-V32. Only after every ARM profile
 above. Each is a new directory under `src/arch/`; an engine change needed by one
 is a frontend-interface design bug, fixed there first.
 
+**MIPS design (proposed 2026-11-15, for approval).** The target is what
+router firmware runs: MIPS32r2, big-endian first (ath79, ramips and
+QEMU's Malta are big-endian; little-endian is the same lifter with the
+other byte order), as a 24Kc -- the core QEMU's Malta reports to this
+kernel (PRId 0x00019300), no FPU, no DSP. The material is ready:
+tests/firmware/mips/ (seven ground-truth programs, expected UART for both
+endiannesses), tests/firmware/oracle_mips.py (QEMU Malta traces in a
+pinned line format, `pc r1-r31 hi lo`, the branch and its delay slot two
+lines), the census of the OpenWrt Malta kernel's first 5M instructions
+(76 mnemonics, all MIPS32r2 integer: loads/stores including LWL/LWR,
+branches and jumps, MUL/MULT/DIV, EXT/INS/WSBH/SEB/SEH, LL/SC, CLZ, ROTR,
+MOVZ/MOVN, traps, CACHE/PREF/SYNC/EHB, MFC0/MTC0, DI, TLBWI), and the
+OpenWrt malta-be kernel itself (firmware/MANIFEST.md), which QEMU boots
+to a shell.
+
+The one engine question is the **branch delay slot**. Lifted as QEMU
+does: the branch's condition and target go into temps, the delay slot
+is lifted after it, then the branch is taken; a block never ends between
+the two (a block that would is cut before the branch). Each keeps its own
+`insn_start`, so the trace has both lines and budgets stay exact; the
+delay slot's `insn_start` carries "a branch is pending, to here" in its
+extra word, and `restoreState` puts that back into the CPU (as QEMU's
+btarget/hflags) so a stop between them resumes correctly. An exception
+in the delay slot sets EPC to the branch and Cause.BD, as the
+architecture says. Branch-likely skips the slot when not taken (no line,
+as the oracle has it).
+
+- **MIPS-1. The ISA.** Decoder, lifter and CPU state for the MIPS32r2
+  user ISA in both byte orders; HI/LO; LWL/LWR/SWL/SWR; LL/SC on the
+  exclusive monitor; `tests/firmware/mips` on a bare Malta machine
+  (RAM, the CBUS UART QEMU's Malta has); the trace in oracle_mips.py's
+  format; a tools/mips_fuzz_diff.py against unicorn's MIPS32 as for
+  A64. Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv,
+  t_bitfield match QEMU's UART and trace, both endiannesses.
+- **MIPS-2. CP0 and exceptions.** Status/Cause/EPC/ErrorEPC/BadVAddr,
+  EXL/ERL, the exception vectors (BEV, EBase), SYSCALL/BREAK/the traps,
+  address errors, ERET, WAIT, DI/EI, Count/Compare with IP7, the six
+  hardware interrupt lines; KSEG0/KSEG1 unmapped. Acceptance: t_except
+  and new t_cp0/t_timer match QEMU.
+- **MIPS-3. The TLB.** The 24Kc's 16-entry JTLB (EntryHi/Lo0/Lo1,
+  PageMask, Index, Random, Wired, Context), TLBWI/TLBWR/TLBP/TLBR, the
+  refill vector, ASIDs; KUSEG/KSEG2 mapped. Blocks are already
+  physically keyed and remap per half (M12.P); MIPS supplies its epochs.
+  Acceptance: a t_tlb matching QEMU.
+- **MIPS-4. Malta.** The board the kernel expects: the GT-64120 system
+  controller with PCI config space enough for the kernel to find the
+  PIIX4, the PIIX4's i8259 pair (to IP2) and 16550 UART, its MC146818
+  RTC, the Malta FPGA registers (the display and reset), as plugins
+  where they are devices; `"boot": "linux"` with QEMU's boot-stub
+  register state (a0-a3, sp; oracle_mips.py lists it). Acceptance: the
+  kernel's first 5M instructions match QEMU's trace.
+- **MIPS-5. Linux.** OpenWrt malta-be to a shell through
+  tests/firmware/linux/ like armsr's, milestones from QEMU's transcript.
+- **MIPS-6. Little-endian and a disassembler.** mipsel through the same
+  tests; a MIPS disassembler held to capstone's output as A64's is.
+
+Not in scope until asked: MIPS16e/microMIPS, the DSP ASE, the FPU
+(OpenWrt's MIPS userland is soft-float, and the kernel emulates an
+absent FPU), MIPS64, multi-core. RISC-V32 follows MIPS with its own
+design.
+
 ### M14 — x86 frontend and IR optimisation
 
 The old M7 and M8: an x86 decoder and lifter, differentially tested against
