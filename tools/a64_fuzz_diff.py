@@ -27,7 +27,11 @@ too (ladybug's trace carries them when the machine names an "fpu").
 With --simd, the instructions are Advanced SIMD data processing, vector
 and scalar (the crypto extensions left out), compared as --fp compares.
 
-Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem | --fp | --simd]
+With --crypto, they are the Cryptographic Extension (AESE/AESD/AESMC/
+AESIMC, SHA1C/P/M/H/SU0/SU1, SHA256H/H2/SU0/SU1, PMULL/PMULL2 .1q) and
+CRC32/CRC32C of every width, compared as --fp compares.
+
+Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem | --fp | --simd | --crypto]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, struct, subprocess, sys, tempfile
@@ -173,6 +177,7 @@ def unicorn_accepts_fp(b):
 
 
 SIMD = False
+CRYPTO_MODE = False
 CRYPTO = re.compile(r"^(aes|sha|sm3|sm4|eor3|bcax|rax1|xar|pmull2?$)")
 
 
@@ -197,7 +202,29 @@ def random_simd_insn(rng):
         return b, f"{ins[0].mnemonic} {ins[0].op_str}"
 
 
+def random_crypto_insn(rng):
+    r = lambda: rng.randrange(32)
+    kind = rng.randrange(5)
+    if kind == 0:   # AES
+        w = 0x4e280800 | (rng.randrange(4, 8) << 12) | (r() << 5) | r()
+    elif kind == 1:  # SHA, three registers
+        w = 0x5e000000 | (r() << 16) | (rng.randrange(7) << 12) | (r() << 5) | r()
+    elif kind == 2:  # SHA, two registers
+        w = 0x5e280800 | (rng.randrange(3) << 12) | (r() << 5) | r()
+    elif kind == 3:  # PMULL/PMULL2 .1q
+        w = 0x0ee0e000 | (rng.randrange(2) << 30) | (r() << 16) | (r() << 5) | r()
+    else:            # CRC32/CRC32C: X only with sf
+        sz = rng.randrange(4)
+        rd, rn, rm = (rng.choice([i for i in range(31) if i != 28]) for _ in range(3))
+        w = 0x1ac04000 | ((sz == 3) << 31) | (rm << 16) | (rng.randrange(2) << 12) | (sz << 10) | (rn << 5) | rd
+    b = struct.pack("<I", w)
+    ins = list(md.disasm(b, 0, count=1))
+    return b, (f"{ins[0].mnemonic} {ins[0].op_str}" if ins else f".word 0x{w:08x}")
+
+
 def random_insn(rng):
+    if CRYPTO_MODE:
+        return random_crypto_insn(rng)
     if SIMD:
         return random_simd_insn(rng)
     if FP:
@@ -334,11 +361,13 @@ def main():
     ap.add_argument("--mem", action="store_true")
     ap.add_argument("--fp", action="store_true")
     ap.add_argument("--simd", action="store_true")
+    ap.add_argument("--crypto", action="store_true")
     a = ap.parse_args()
-    global MEM, FP, SIMD
+    global MEM, FP, SIMD, CRYPTO_MODE
     MEM = a.mem
     SIMD = a.simd
-    FP = a.fp or a.simd
+    CRYPTO_MODE = a.crypto
+    FP = a.fp or a.simd or a.crypto
     rng = random.Random(a.seed)
     failures = checked = skipped = 0
     with tempfile.TemporaryDirectory() as d:

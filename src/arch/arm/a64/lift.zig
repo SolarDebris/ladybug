@@ -65,6 +65,9 @@ pub const HelperId = enum(u32) {
     /// (encoding, pc): an Advanced SIMD data-processing instruction, run
     /// on the register file by `advsimd.zig`.
     simd,
+    /// (accumulator, data, bytes | castagnoli << 8) -> value: CRC32 and
+    /// CRC32C (`crypto.crc32`). Pure.
+    crc32,
 };
 
 /// Where the lifter's globals live in the CPU state.
@@ -977,10 +980,29 @@ pub const L = struct {
         return .next;
     }
 
-    /// Data processing, two sources: UDIV, SDIV, LSLV, LSRV, ASRV, RORV.
+    /// CRC32{B,H,W,X} and CRC32C{B,H,W,X} Wd, Wn, Rm: the accumulator in
+    /// Wn updated with Rm's low 1, 2, 4 or 8 bytes. X (sz 3) wants sf set,
+    /// the others clear.
+    fn crc32(self: *L, sf: bool) !Flow {
+        const x = self.w;
+        const sz = bits(x, 11, 10);
+        if (sf != (sz == 3)) return self.undef();
+        // The helper takes Wn's low 32 bits of the X register.
+        const acc = try self.reg(bits(x, 9, 5), .i64);
+        const data = try self.reg(bits(x, 20, 16), .i64);
+        const how = try self.k(.i64, (@as(u64, 1) << @intCast(sz)) | (@as(u64, bit(x, 12)) << 8));
+        const r = try self.tmp(.i32);
+        try self.call(.crc32, .i32, r, &.{ acc, data, how }, .{ .pure = true, .reads_globals = false, .writes_globals = false });
+        try self.setReg(bits(x, 4, 0), .i32, r);
+        return .next;
+    }
+
+    /// Data processing, two sources: UDIV, SDIV, LSLV, LSRV, ASRV, RORV,
+    /// CRC32 and CRC32C.
     pub fn dp2(self: *L, t: Type, sf: bool) !Flow {
         const x = self.w;
         if (bit(x, 29) != 0) return self.undef();
+        if (bits(x, 15, 13) == 0b010) return self.crc32(sf);
         const a = try self.reg(bits(x, 9, 5), t);
         const m = try self.reg(bits(x, 20, 16), t);
         const width: u64 = if (sf) 64 else 32;
@@ -996,7 +1018,7 @@ pub const L = struct {
                     else => .rotr,
                 }, a, amt);
             },
-            else => return self.undef(), // CRC32 and the rest: not yet
+            else => return self.undef(),
         };
         try self.setReg(bits(x, 4, 0), t, r);
         return .next;

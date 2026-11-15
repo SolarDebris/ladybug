@@ -23,6 +23,7 @@ const TranslateError = emu.engine.TranslateError;
 const lift = @import("lift.zig");
 const mmu_mod = @import("mmu.zig");
 const advsimd = @import("advsimd.zig");
+const crypto = @import("crypto.zig");
 // The GIC and the generic timer are the ARMv7-A core's: the same devices,
 // the timer's registers system registers here instead of CP15.
 const gic_mod = @import("../a/gic.zig");
@@ -1035,6 +1036,11 @@ pub const Cpu = struct {
         return self.raise(at, at, esrOf(EC.unknown, 0), null, .{ .undefined_instruction = .{ .pc = at, .insn = @truncate(args[0]) } });
     }
 
+    fn hCrc32(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = ctx;
+        return crypto.crc32(@truncate(args[0]), args[1], @truncate(args[2] & 0xf), args[2] >> 8 & 1 != 0);
+    }
+
     fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         _ = args;
         const self = from(ctx);
@@ -1372,6 +1378,7 @@ pub const Cpu = struct {
             .clock_sync = hClockSync,
             .fp_trap = hFpTrap,
             .simd = hSimd,
+            .crc32 = hCrc32,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

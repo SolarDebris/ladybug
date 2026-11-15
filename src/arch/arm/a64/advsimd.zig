@@ -18,6 +18,7 @@ const sf = @import("../../../ir/softfloat.zig");
 const F32 = sf.F32;
 const F64 = sf.F64;
 const neon = @import("../common/neon.zig");
+const crypto = @import("crypto.zig");
 
 pub const Error = error{Undefined};
 
@@ -259,11 +260,62 @@ pub fn exec(x: u32, r: *[64]u64, fpcr: u32, fpsr: *u32) Error!void {
         fpsr.* |= c.fl;
     }
     if (bit(x, 31) != 0) return error.Undefined;
+    if (try cryptoGroup(&c, x)) return;
     if (bit(x, 28) == 1) {
         if (bit(x, 30) != 1) return error.Undefined;
         return scalarGroup(&c, x);
     }
     return vectorGroup(&c, x);
+}
+
+/// The Cryptographic Extension's AES and SHA groups (`crypto.zig`): true
+/// if `x` is one of theirs.
+fn cryptoGroup(c: *Ctx, x: u32) Error!bool {
+    const d = bits(x, 4, 0);
+    const n = bits(x, 9, 5);
+    if (x & 0xfffe_0c00 == 0x4e28_0800) {
+        // AES: 0100 1110 0010 100 opcode(5) 10 Rn Rd.
+        const dv = c.get(d);
+        const nv = c.get(n);
+        c.set(d, switch (bits(x, 16, 12)) {
+            0b00100 => crypto.aese(dv, nv),
+            0b00101 => crypto.aesd(dv, nv),
+            0b00110 => crypto.aesmc(nv),
+            0b00111 => crypto.aesimc(nv),
+            else => return error.Undefined,
+        }, true);
+        return true;
+    }
+    if (x & 0xffe0_8c00 == 0x5e00_0000) {
+        // SHA, three registers: 0101 1110 000 Rm 0 opcode(3) 00 Rn Rd.
+        const dv = c.get(d);
+        const nv = c.get(n);
+        const mv = c.get(bits(x, 20, 16));
+        c.set(d, switch (bits(x, 14, 12)) {
+            0b000 => crypto.sha1Hash(dv, @truncate(nv), mv, .c),
+            0b001 => crypto.sha1Hash(dv, @truncate(nv), mv, .p),
+            0b010 => crypto.sha1Hash(dv, @truncate(nv), mv, .m),
+            0b011 => crypto.sha1su0(dv, nv, mv),
+            0b100 => crypto.sha256h(dv, nv, mv),
+            0b101 => crypto.sha256h2(dv, nv, mv),
+            0b110 => crypto.sha256su1(dv, nv, mv),
+            else => return error.Undefined,
+        }, true);
+        return true;
+    }
+    if (x & 0xfffe_0c00 == 0x5e28_0800) {
+        // SHA, two registers: 0101 1110 0010 100 opcode(5) 10 Rn Rd.
+        const dv = c.get(d);
+        const nv = c.get(n);
+        c.set(d, switch (bits(x, 16, 12)) {
+            0b00000 => crypto.sha1h(@truncate(nv)),
+            0b00001 => crypto.sha1su1(dv, nv),
+            0b00010 => crypto.sha256su0(dv, nv),
+            else => return error.Undefined,
+        }, true);
+        return true;
+    }
+    return false;
 }
 
 fn vectorGroup(c: *Ctx, x: u32) Error!void {
@@ -550,8 +602,14 @@ fn threeDiff(c: *Ctx, x: u32, scalar: bool) Error!void {
         return;
     }
     if (op == 0b1110) {
-        // PMULL/PMULL2: polynomial, 8x8->16 (size 0); 64x64 is crypto.
-        if (u or size != 0) return error.Undefined;
+        // PMULL/PMULL2: polynomial, 8x8->16 (size 0), or the Cryptographic
+        // Extension's 64x64->128 (size 3, the .1Q form).
+        if (u or size == 1 or size == 2) return error.Undefined;
+        if (size == 3) {
+            const half: u7 = if (q) 64 else 0;
+            c.set(d, crypto.pmull64(@truncate(n >> half), @truncate(m >> half)), true);
+            return;
+        }
         for (0..elements) |k| {
             const i: u32 = @intCast(k);
             put(&res, i, wide, neon.polyMul(elem(n, part + i, esize), elem(m, part + i, esize), esize));

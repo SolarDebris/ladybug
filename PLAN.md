@@ -1062,8 +1062,21 @@ generalises per architecture and is documented as it does.
      always emit IR that verifies, and new t_simd (the FP trap, ~140
      instructions over edge vectors under a non-default FPCR, the moves
      and the structure loads and stores) matching QEMU line for line. Not
-     done: the crypto extensions and CRC32 (ID_AA64ISAR0 still says
-     QEMU's, which claims them), half-precision arithmetic (ARMv8.2).
+     done: half-precision arithmetic (ARMv8.2).
+     *The Cryptographic Extension and CRC32, done after A64-6*, so
+     ID_AA64ISAR0 (QEMU's 0x11120: AES with 64-bit PMULL, SHA1, SHA256,
+     CRC32) is no longer a promise ladybug does not keep. a64/crypto.zig
+     has AESE/AESD/AESMC/AESIMC, SHA1C/P/M/H/SU0/SU1, SHA256H/H2/SU0/SU1
+     and the 64x64 PMULL as pure functions after the Arm ARM's pseudocode,
+     decoded ahead of everything else in advsimd.exec (PMULL .1Q in three
+     different); CRC32{B,H,W,X} and CRC32C* are a pure helper (`crc32`)
+     the integer lifter calls. Checked: unit tests run FIPS-197's AES-128
+     through AESE/AESMC (and back through AESD/AESIMC), SHA-1 and SHA-256
+     of "abc" through the hash and schedule instructions, and the CRC-32
+     and CRC-32C check values; tools/a64_fuzz_diff.py --crypto (27k
+     instructions, three seeds) matches unicorn's A53; new t_crypto (the
+     known answers, every instruction over a pool of vectors, every CRC
+     width) matches QEMU, trace and all, so the a64 suite is 12.
    - **A64-6. Linux.** The arm64 `Image` loader (its header: text_offset,
      image size; x0 = the DTB), `machines/virt-a57-linux.json`, and the
      OpenWrt armsr armv8 image (already in firmware/images) through
