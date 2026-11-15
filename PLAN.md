@@ -1757,6 +1757,13 @@ against 7f64897 reported after each.
   removed). What remains between blocks is now ~40% of the boot's
   samples -- Linux blocks average 5.5 instructions -- so step 5 matters
   here as it did not on the M-profile workloads.
+  Then per-context epochs: an arch may own its epochs (`codeEpochs`,
+  instead of `takeRemap`). A64 gives the lower half's epoch to its
+  context, TTBR0's table and the ASID, and remembers eight; switching back
+  to one that no TLBI, TCR or SCTLR write has touched since gets its old
+  epoch back, so the user blocks a kernel entry and exit swapped out need
+  no recheck (a valid translation cannot change without a TLBI). Rechecks
+  per 300M instructions 1.7M -> 453k, the boot 66 s -> 62 s.
 
 ### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
 

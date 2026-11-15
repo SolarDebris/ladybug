@@ -208,9 +208,20 @@ pub const Cpu = struct {
     /// Every translated block goes (reset, a restored snapshot): polled by
     /// the engine.
     tb_flush: bool = false,
-    /// Which halves' translation (bit 0 TTBR0's, bit 1 TTBR1's) may have
-    /// changed: the engine checks their blocks again (`takeRemap`).
-    remap: u2 = 0,
+    /// The translation epoch of each half (bit 55 of the VA), for the
+    /// engine's `codeEpochs`: it changes whenever what the half translates
+    /// to may have, and the engine then checks that half's blocks again.
+    /// The lower half's belongs to its context -- TTBR0's table and the
+    /// ASID -- so going back to a context nothing has touched since (no
+    /// TLBI, no TCR or SCTLR write: a valid translation cannot change
+    /// without one) gets its old epoch back, and its blocks need no check.
+    /// Linux swaps TTBR0 to an empty table and back on every kernel entry
+    /// and exit.
+    epochs: [2]u32 = .{ 1, 2 },
+    epoch_next: u32 = 3,
+    lower_gen: u32 = 0,
+    lower_ctx: [8]LowerCtx = @splat(.{}),
+    lower_ctx_next: u3 = 0,
     /// The translation cache. Not snapshotted: it caches what the tables
     /// say, and a restore flushes it.
     mmu_tlb: mmu_mod.Tlb = .{},
@@ -383,9 +394,61 @@ pub const Cpu = struct {
         return self.tb_flush;
     }
 
-    pub fn takeRemap(self: *Cpu) u2 {
-        defer self.remap = 0;
-        return self.remap;
+    pub fn codeEpochs(self: *Cpu) [2]u32 {
+        return self.epochs;
+    }
+
+    /// A lower-half context seen recently, and the epoch it had.
+    const LowerCtx = struct { valid: bool = false, base: u64 = 0, asid: u16 = 0, gen: u32 = 0, epoch: u32 = 0 };
+
+    fn freshEpoch(self: *Cpu) u32 {
+        const e = self.epoch_next;
+        self.epoch_next +%= 1;
+        if (self.epoch_next == 0) self.epoch_next = 1;
+        return e;
+    }
+
+    /// The upper half's translations may have changed.
+    fn remapUpper(self: *Cpu) void {
+        self.epochs[1] = self.freshEpoch();
+    }
+
+    /// Any lower-half context's translations may have changed: none of
+    /// the remembered ones is good any more.
+    fn remapLower(self: *Cpu) void {
+        self.lower_gen +%= 1;
+        self.enterLowerContext();
+    }
+
+    fn remapHalves(self: *Cpu, halves: u2) void {
+        if (halves & 1 != 0) self.remapLower();
+        if (halves & 2 != 0) self.remapUpper();
+    }
+
+    /// TTBR0 or the ASID changed: the lower half is now the context they
+    /// name, with its old epoch if it is one remembered and untouched.
+    fn enterLowerContext(self: *Cpu) void {
+        const base = self.sys.ttbr0 & 0x0000_ffff_ffff_fffe;
+        const asid = self.currentAsid();
+        for (self.lower_ctx) |c| {
+            if (c.valid and c.gen == self.lower_gen and c.base == base and c.asid == asid) {
+                self.epochs[0] = c.epoch;
+                return;
+            }
+        }
+        const e = self.freshEpoch();
+        self.lower_ctx[self.lower_ctx_next] = .{ .valid = true, .base = base, .asid = asid, .gen = self.lower_gen, .epoch = e };
+        self.lower_ctx_next +%= 1;
+        self.epochs[0] = e;
+    }
+
+    /// The ASID translation tags non-global entries with: from TTBR1 or
+    /// TTBR0 as TCR_EL1.A1 says, 16 bits or 8 as TCR_EL1.AS does (as
+    /// `mmu.translate` reads it).
+    fn currentAsid(self: *const Cpu) u16 {
+        const t = if ((self.sys.tcr >> 22) & 1 == 1) self.sys.ttbr1 else self.sys.ttbr0;
+        const a: u16 = @truncate(t >> 48);
+        return if ((self.sys.tcr >> 36) & 1 == 1) a else a & 0xff;
     }
 
     /// TTBR0's half or TTBR1's: bit 55, whether or not the top byte is a
@@ -449,19 +512,21 @@ pub const Cpu = struct {
     fn flushTranslation(self: *Cpu) void {
         self.mmu_tlb.flush();
         self.space.tlb.flush();
-        self.remap = 3;
+        self.remapHalves(3);
     }
 
-    /// The halves a write of TTBR`half` from `old` to `new` remaps: its own
-    /// if the table base moved; if the ASID in use moved (TCR_EL1.A1 says
-    /// which TTBR holds it), every half with non-global translations --
-    /// the lower always, the upper once one has been seen there.
-    fn ttbrRemap(self: *const Cpu, half: u1, old: u64, new: u64) u2 {
-        var halves: u2 = 0;
-        if ((old ^ new) & 0x0000_ffff_ffff_ffff != 0) halves |= @as(u2, 1) << half;
+    /// TTBR`half` was written, from `old`: the upper half remaps if its
+    /// table moved, the lower changes context if its table or the ASID
+    /// did, and an ASID change remaps the upper half too once a non-global
+    /// translation has been seen there (never, without KPTI).
+    fn ttbrWritten(self: *Cpu, half: u1, old: u64) void {
+        const new = if (half == 0) self.sys.ttbr0 else self.sys.ttbr1;
         const a1: u1 = @truncate(self.sys.tcr >> 22);
-        if (a1 == half and (old ^ new) >> 48 != 0) halves |= self.asidRemap();
-        return halves;
+        const asid_moved = a1 == half and (old ^ new) >> 48 != 0;
+        const base_moved = (old ^ new) & 0x0000_ffff_ffff_ffff != 0;
+        if (half == 1 and base_moved) self.remapUpper();
+        if ((half == 0 and base_moved) or asid_moved) self.enterLowerContext();
+        if (asid_moved and self.mmu_tlb.upper_ng) self.remapUpper();
     }
 
     fn asidRemap(self: *const Cpu) u2 {
@@ -884,12 +949,12 @@ pub const Cpu = struct {
             1, 3, 5, 7 => {
                 const va: u64 = @bitCast(@as(i64, @bitCast(xt << 20)) >> 8);
                 self.mmu_tlb.flushVpn(va >> 12);
-                self.remap |= @as(u2, 1) << codeHalf(va);
+                self.remapHalves(@as(u2, 1) << codeHalf(va));
                 return;
             },
             2 => { // ASIDE1
                 self.mmu_tlb.flushNonGlobal();
-                self.remap |= self.asidRemap();
+                self.remapHalves(self.asidRemap());
                 return;
             },
             else => {},
@@ -1123,14 +1188,16 @@ pub const Cpu = struct {
             // path's TLB and the translated blocks (keyed by VA) go. The
             // core's TLB is tagged by ASID and keeps its entries.
             sysreg(3, 0, 2, 0, 0) => {
-                self.remap |= self.ttbrRemap(0, r.ttbr0, v);
+                const old = r.ttbr0;
                 r.ttbr0 = v;
                 self.space.tlb.flush();
+                self.ttbrWritten(0, old);
             },
             sysreg(3, 0, 2, 0, 1) => {
-                self.remap |= self.ttbrRemap(1, r.ttbr1, v);
+                const old = r.ttbr1;
                 r.ttbr1 = v;
                 self.space.tlb.flush();
+                self.ttbrWritten(1, old);
             },
             sysreg(3, 0, 2, 0, 2) => {
                 r.tcr = v;

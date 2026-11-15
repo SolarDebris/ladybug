@@ -43,8 +43,16 @@
 //!                                             writes): their blocks are
 //!                                             checked again before they run;
 //!                                             polled per block
+//!     fn codeEpochs(self: *Arch) [2]u32      instead of takeRemap: the arch's
+//!                                             own epoch per half, which it
+//!                                             changes when that half's
+//!                                             translation may have (and may
+//!                                             change back, to a context
+//!                                             whose translations nothing has
+//!                                             touched since); polled per block
 //!     fn codeHalf(va: u64) u1                which half a VA is in, for
-//!                                             takeRemap (default: all low)
+//!                                             takeRemap and codeEpochs
+//!                                             (default: all low)
 //!     fn monitorPtr(self: *Arch) *interp.Monitor  the exclusive monitor the
 //!                                             IR's exclusive ops use
 //!     fn exitRequestPtr(self: *Arch) *bool   a flag a device sets mid-block
@@ -912,6 +920,9 @@ pub fn Engine(comptime Arch: type) type {
         /// remaps the user half on every kernel entry and exit, and the
         /// kernel's own blocks should not notice).
         pub fn remap(self: *Self, halves: u2) void {
+            // An arch that owns its epochs remaps itself (its restore
+            // does); bumping ours could meet one of its values later.
+            if (comptime @hasDecl(Arch, "codeEpochs")) return;
             self.settle();
             inline for (0..2) |h| {
                 if (halves >> h & 1 != 0) self.epochs[h] +%= 1;
@@ -1688,8 +1699,17 @@ pub fn Engine(comptime Arch: type) type {
                     if (self.arch.takeTbFlush()) self.flush();
                 }
                 if (comptime @hasDecl(Arch, "takeRemap")) {
+                    if (comptime @hasDecl(Arch, "codeEpochs")) @compileError("an arch has takeRemap or codeEpochs, not both");
                     const halves = self.arch.takeRemap();
                     if (halves != 0) self.remap(halves);
+                }
+                if (comptime @hasDecl(Arch, "codeEpochs")) {
+                    const ep = self.arch.codeEpochs();
+                    if (ep[0] != self.epochs[0] or ep[1] != self.epochs[1]) {
+                        self.epochs = ep;
+                        self.last_exit = .none;
+                        self.stats.remaps += 1;
+                    }
                 }
                 // Where the last block exited, before `find` consumes it:
                 // what a trace is formed from. Cleared above wherever
