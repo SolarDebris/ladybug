@@ -243,7 +243,7 @@ pub fn loadFile(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64) !I
 
 /// The architectures an ELF image may be for. The KVM half runs x86; the
 /// emulator starts with 32-bit ARM.
-pub const ElfArch = enum { x86, arm };
+pub const ElfArch = enum { x86, arm, aarch64 };
 
 /// As `loadFile`, for an image of the given architecture.
 pub fn loadFileFor(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64, arch: ElfArch) !Image {
@@ -312,8 +312,11 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
 
     if (is64) {
         const eh = try readStruct(elf.Elf64_Ehdr, bytes, 0, "ELF64 header");
-        if (arch != .x86) return Error.WrongMachine;
-        if (eh.e_machine != .X86_64) return Error.NotX86;
+        switch (arch) {
+            .x86 => if (eh.e_machine != .X86_64) return Error.NotX86,
+            .aarch64 => if (eh.e_machine != .AARCH64) return Error.WrongMachine,
+            .arm => return Error.WrongMachine,
+        }
         entry = eh.e_entry;
         phoff = @intCast(eh.e_phoff);
         phentsize = eh.e_phentsize;
@@ -323,6 +326,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
         switch (arch) {
             .x86 => if (eh.e_machine != .@"386") return Error.NotX86,
             .arm => if (eh.e_machine != .ARM) return Error.WrongMachine,
+            .aarch64 => return Error.WrongMachine,
         }
         entry = eh.e_entry;
         phoff = eh.e_phoff;

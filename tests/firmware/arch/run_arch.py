@@ -59,7 +59,8 @@ ARCHES = {
         board="virt,gic-version=3", qemu="qemu-system-aarch64", cpu="cortex-a53",
         elfs="build/*.elf",
         trace="pc x0-x30 sp nzcv el daif spsel (%016x)",
-        oracle="oracle_a64.py", omachine=None),
+        oracle="oracle_a64.py", omachine=None,
+        lmachine="../../../machines/virt-a53.json"),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.

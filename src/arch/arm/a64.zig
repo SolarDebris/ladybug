@@ -1,0 +1,15 @@
+//! AArch64 (ARMv8-A): the A64 lifter and the AArch64 CPU -- register
+//! state, exceptions, system registers, and (as PLAN.md M12.4 part 5
+//! lands) the MMU, timer and GIC. Shares only the condition-code emitter
+//! with the 32-bit ARM code; the encodings have nothing else in common.
+
+pub const cpu = @import("a64/cpu.zig");
+pub const lift = @import("a64/lift.zig");
+
+pub const Cpu = cpu.Cpu;
+pub const State = cpu.State;
+
+test {
+    _ = cpu;
+    _ = lift;
+}

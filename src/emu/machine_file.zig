@@ -201,6 +201,7 @@ pub const Machine = struct {
             .{ "armv4t", .v4t },
             .{ "armv5te", .v5te },
             .{ "armv7a", .v7a },
+            .{ "armv8a", .v8a },
         };
         for (table) |e| if (std.mem.eql(u8, self.arch, e[0])) return e[1];
         return null;
@@ -210,12 +211,15 @@ pub const Machine = struct {
         v4t,
         v5te,
         v7a,
+        /// ARMv8-A in AArch64 state.
+        v8a,
 
         pub fn defaultCpu(self: AArch) []const u8 {
             return switch (self) {
                 .v4t => "arm7tdmi",
                 .v5te => "arm926",
                 .v7a => "cortex-a15",
+                .v8a => "cortex-a53",
             };
         }
     };

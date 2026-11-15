@@ -23,6 +23,7 @@ pub const common = struct {
 
 pub const m = @import("arm/m.zig");
 pub const a = @import("arm/a.zig");
+pub const a64 = @import("arm/a64.zig");
 
 test {
     _ = common.decode;
@@ -34,4 +35,5 @@ test {
     _ = common.vfp;
     _ = m;
     _ = a;
+    _ = a64;
 }

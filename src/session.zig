@@ -16,16 +16,19 @@ const emu = @import("emu.zig");
 const arm_m = @import("arch/arm.zig").m;
 const arm_a = @import("arch/arm.zig").a;
 const arm_common = @import("arch/arm.zig").common;
+const arm_a64 = @import("arch/arm.zig").a64;
 const loader = @import("loader.zig");
 
 pub const Engine = emu.engine.Engine(arm_m.Cpu);
 pub const AEngine = emu.engine.Engine(arm_a.Cpu);
+pub const A64Engine = emu.engine.Engine(arm_a64.Cpu);
 pub const RunError = Engine.RunError;
 
 /// The CPU and engine, per architecture family.
 pub const Core = union(enum) {
     m: struct { cpu: *arm_m.Cpu, engine: Engine },
     a: struct { cpu: *arm_a.Cpu, engine: AEngine },
+    a64: struct { cpu: *arm_a64.Cpu, engine: A64Engine },
 };
 pub const Stop = emu.engine.Stop;
 
@@ -266,7 +269,9 @@ pub const Session = struct {
         errdefer self.sys.destroy();
 
         if (self.desc.aArch()) |aarch| {
-            try self.createA(gpa, io, opts, aarch, flash.base, diag);
+            if (aarch == .v8a) {
+                try self.createA64(gpa, io, opts, flash.base, diag);
+            } else try self.createA(gpa, io, opts, aarch, flash.base, diag);
             return self;
         }
         // No "cpu": the arch's representative core ("armv6m" is a Cortex-M0,
@@ -340,7 +345,8 @@ pub const Session = struct {
 
     /// Load the firmware image into the machine's memory.
     fn loadImage(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
-        self.image = loader.loadFileFor(gpa, io, opts.image_path, flash_base, .arm) catch |e| {
+        const elf_arch: loader.ElfArch = if (self.core == .a64) .aarch64 else .arm;
+        self.image = loader.loadFileFor(gpa, io, opts.image_path, flash_base, elf_arch) catch |e| {
             diag.set("cannot load '{s}': {t}", .{ opts.image_path, e });
             return Error.SetupFailed;
         };
@@ -371,6 +377,7 @@ pub const Session = struct {
             .v4t => .v4t,
             .v5te => .v5te,
             .v7a => .v7a,
+            .v8a => unreachable, // createA64
         };
         if (model.arch != want) {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
@@ -412,6 +419,34 @@ pub const Session = struct {
         try self.loadImage(gpa, io, opts, load_at, diag);
         errdefer self.image.deinit();
         if (dtb_at) |at| try self.loadDtb(gpa, io, opts, at, diag);
+        try self.finish(gpa, io, opts, diag);
+    }
+
+    /// An AArch64 core (ARMv8-A). A64-1: a bare-metal boot at EL1.
+    fn createA64(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
+        const cpu_name = if (self.desc.cpu.len == 0) "cortex-a53" else self.desc.cpu;
+        const model = arm_a64.cpu.Model.named(cpu_name) orelse {
+            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, arm_a64.cpu.Model.known });
+            return Error.SetupFailed;
+        };
+        if (self.desc.boot == .linux) {
+            diag.set("{s}: an AArch64 Linux boot is not supported yet", .{opts.machine_path});
+            return Error.SetupFailed;
+        }
+        const cpu = arm_a64.Cpu.create(gpa, &self.sys.space, .{
+            .model = model,
+            .fault_log = opts.fault_log,
+            .stop_on_fault = opts.stop_on_fault,
+            .console = opts.console,
+        }) catch |e| {
+            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
+            return Error.SetupFailed;
+        };
+        errdefer cpu.destroy(gpa);
+        self.sys.setIrqSink(cpu.irqSink());
+        self.core = .{ .a64 = .{ .cpu = cpu, .engine = undefined } };
+        try self.loadImage(gpa, io, opts, flash_base, diag);
+        errdefer self.image.deinit();
         try self.finish(gpa, io, opts, diag);
     }
 
@@ -598,6 +633,7 @@ pub const Session = struct {
         const s = switch (self.core) {
             .m => |c| c.cpu.reset(),
             .a => |c| c.cpu.resetAt(@truncate(self.image.entry)),
+            .a64 => |c| c.cpu.resetAt(self.image.entry),
         };
         if (self.trace_rec) |r| r.event(.{ .kind = .reset, .to = self.programCounter() });
         return s;
@@ -630,6 +666,14 @@ pub const Session = struct {
                     try text.writer.print("{x:0>8}:  {x:0>8}   ", .{ pc, word });
                     try arm_common.disas.format(&text.writer, arm_common.decode_a32.decodeA32(c.cpu.cfg.model.arch, word), pc);
                     try text.writer.writeByte('\n');
+                }
+            },
+            // No A64 disassembler yet: the words.
+            .a64 => {
+                var off: usize = 0;
+                while (off + 4 <= len) : (off += 4) {
+                    const word = std.mem.readInt(u32, buf[off..][0..4], .little);
+                    try text.writer.print("{x:0>16}:  {x:0>8}\n", .{ addr + off, word });
                 }
             },
         }
@@ -735,6 +779,7 @@ pub const Session = struct {
         return switch (self.core) {
             .m => |c| if (std.mem.eql(u8, name, "xpsr")) c.cpu.xpsr() else null,
             .a => |c| if (std.mem.eql(u8, name, "cpsr")) c.cpu.cpsr() else null,
+            .a64 => |c| if (std.mem.eql(u8, name, "pstate")) c.cpu.pstate() else null,
         };
     }
 
@@ -752,6 +797,7 @@ pub const Session = struct {
         return switch (self.core) {
             .m => "xpsr",
             .a => "cpsr",
+            .a64 => "pstate",
         };
     }
 
@@ -781,6 +827,7 @@ pub const Session = struct {
         return switch (self.core) {
             .m => |c| .{ .arch = "arm-m", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_m.cpu.State) },
             .a => .{ .arch = "arm-a", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a.cpu.State) },
+            .a64 => .{ .arch = "arm-a64", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a64.cpu.State) },
         };
     }
 
@@ -788,6 +835,7 @@ pub const Session = struct {
     pub fn traceFormatter(arch: []const u8) ?emu.trace.Formatter {
         if (std.mem.eql(u8, arch, "arm-m")) return .{ .func = arm_m.Cpu.formatTrace, .state_size = @sizeOf(arm_m.cpu.State) };
         if (std.mem.eql(u8, arch, "arm-a")) return .{ .func = arm_a.Cpu.formatTrace, .state_size = @sizeOf(arm_a.cpu.State) };
+        if (std.mem.eql(u8, arch, "arm-a64")) return .{ .func = arm_a64.Cpu.formatTrace, .state_size = @sizeOf(arm_a64.cpu.State) };
         return null;
     }
 
@@ -879,6 +927,12 @@ pub const Session = struct {
                 const core = c.cpu.saveCore();
                 snap.schema = comptime emu.trace.schemaOf(arm_a.cpu.State);
                 snap.core_layout = comptime emu.snapfile.layoutHash(arm_a.Cpu.Core);
+                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
+            },
+            .a64 => |c| {
+                const core = c.cpu.saveCore();
+                snap.schema = comptime emu.trace.schemaOf(arm_a64.cpu.State);
+                snap.core_layout = comptime emu.snapfile.layoutHash(arm_a64.Cpu.Core);
                 snap.core = try a.dupe(u8, std.mem.asBytes(&core));
             },
         }
@@ -986,10 +1040,12 @@ pub const Session = struct {
         const schema = switch (self.core) {
             .m => comptime emu.trace.schemaOf(arm_m.cpu.State),
             .a => comptime emu.trace.schemaOf(arm_a.cpu.State),
+            .a64 => comptime emu.trace.schemaOf(arm_a64.cpu.State),
         };
         const layout = switch (self.core) {
             .m => comptime emu.snapfile.layoutHash(arm_m.Cpu.Core),
             .a => comptime emu.snapfile.layoutHash(arm_a.Cpu.Core),
+            .a64 => comptime emu.snapfile.layoutHash(arm_a64.Cpu.Core),
         };
         var same = schema.len == snap.schema.len;
         if (same) for (schema, snap.schema) |x, y| {
@@ -1095,6 +1151,10 @@ pub const Session = struct {
             .a => |c| {
                 if (snap.core.len != @sizeOf(arm_a.Cpu.Core)) return error.Refused;
                 c.cpu.restoreCore(std.mem.bytesToValue(arm_a.Cpu.Core, snap.core));
+            },
+            .a64 => |c| {
+                if (snap.core.len != @sizeOf(arm_a64.Cpu.Core)) return error.Refused;
+                c.cpu.restoreCore(std.mem.bytesToValue(arm_a64.Cpu.Core, snap.core));
             },
         }
         // The devices, through the system's own restore.
@@ -1267,7 +1327,7 @@ pub const Session = struct {
         if (o.reset_counter == null) o.reset_counter = &self.resets;
         return switch (self.core) {
             .m => |*c| emu.fuzz.Fuzzer.create(self.gpa, self.sys, c.cpu, &c.engine, o),
-            .a => error.UnsupportedArch, // the fuzzer drives M-profile cores only, so far
+            .a, .a64 => error.UnsupportedArch, // the fuzzer drives M-profile cores only, so far
         };
     }
 
