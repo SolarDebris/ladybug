@@ -127,6 +127,17 @@ pub const InputStream = struct {
     /// between blocks to end the run -- otherwise a plugin that swallows the
     /// failure leaves the guest spinning until the instruction budget.
     exhausted: bool = false,
+    /// A live source (`--console-in -`, the terminal): what arrives on it
+    /// is appended to `data` as it comes, so a run with one is not
+    /// reproducible. Null for a file read whole.
+    live: ?*Live = null,
+
+    pub const Live = struct {
+        fd: std.posix.fd_t,
+        gpa: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        eof: bool = false,
+    };
 
     /// The next `size` bytes as a little-endian value.
     pub fn take(self: *InputStream, size: u8) AccessError!u64 {
@@ -152,9 +163,34 @@ pub const InputStream = struct {
     /// One byte, or null at end -- without latching `exhausted`. For data
     /// injection, where running short of input is not the end of the run.
     pub fn nextByteSoft(self: *InputStream) ?u8 {
+        if (self.pos >= self.data.len) self.poll();
         if (self.pos >= self.data.len) return null;
         defer self.pos += 1;
         return self.data[self.pos];
+    }
+
+    /// Is a byte waiting? Reads what a live source has, without blocking.
+    pub fn pending(self: *InputStream) bool {
+        if (self.pos >= self.data.len) self.poll();
+        return self.pos < self.data.len;
+    }
+
+    /// Take what a live source has ready, without waiting for more. The
+    /// bytes already read stay where they are (`pos` indexes them).
+    fn poll(self: *InputStream) void {
+        const l = self.live orelse return;
+        if (l.eof) return;
+        var fds = [_]std.posix.pollfd{.{ .fd = l.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, 0) catch return;
+        if (ready == 0) return;
+        var tmp: [4096]u8 = undefined;
+        const n = std.posix.read(l.fd, &tmp) catch 0;
+        if (n == 0) {
+            l.eof = true;
+            return;
+        }
+        l.buf.appendSlice(l.gpa, tmp[0..n]) catch return;
+        self.data = l.buf.items;
     }
 };
 

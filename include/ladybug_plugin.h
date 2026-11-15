@@ -49,7 +49,7 @@ extern "C" {
  * structs below, so a host accepts any plugin from LB_PLUGIN_ABI_MIN_COMPAT up
  * to its own version: it reads only the plugin's struct_size bytes and treats
  * later fields as absent. A future incompatible change bumps both. */
-#define LB_PLUGIN_ABI_VERSION 5u
+#define LB_PLUGIN_ABI_VERSION 6u
 #define LB_PLUGIN_ABI_MIN_COMPAT 1u
 
 /* Mark the init function visible even under -fvisibility=hidden, which
@@ -148,6 +148,11 @@ typedef struct lb_host_api {
     /* Fill guest RAM/ROM with one byte value (a flash page erase to 0xff).
      * No hooks fire. Returns 0, or nonzero if any byte is not memory. */
     int (*mem_fill)(void *host, uint64_t addr, uint8_t value, size_t len);
+
+    /* ABI 6. Is console receive data waiting (what `console_read` would
+     * return)? Nonzero if so; consumes nothing. For a UART that raises its
+     * receive interrupt on its own rather than waiting to be polled. */
+    int (*console_pending)(void *host);
 } lb_host_api;
 
 #define LB_MAX_TIMER_KEYS 16u

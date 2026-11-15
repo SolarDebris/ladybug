@@ -26,7 +26,8 @@
       "size": "0x1000",
       "irq": 1,
       "args": {
-        "id": "arm"
+        "id": "arm",
+        "rx": "console"
       }
     }
   ],

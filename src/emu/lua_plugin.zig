@@ -1825,6 +1825,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "irq", devIrq },
     .{ "console_write", devConsoleWrite },
     .{ "console_read", devConsoleRead },
+    .{ "console_pending", devConsolePending },
     .{ "log", devLog },
     .{ "icount", devIcount },
     .{ "schedule", devSchedule },
@@ -1903,6 +1904,13 @@ fn devConsoleRead(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
     if (d.inst.consoleRead()) |b| c.lua_pushinteger(L, b) else c.lua_pushnil(L);
+    return 1;
+}
+
+fn devConsolePending(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    c.lua_pushboolean(L, @intFromBool(d.inst.consolePending()));
     return 1;
 }
 

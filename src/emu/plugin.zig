@@ -18,7 +18,7 @@ const AddressSpace = space_mod.AddressSpace;
 const AccessError = space_mod.AccessError;
 const device = @import("device.zig");
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 /// The oldest plugin ABI this host still accepts. Every version from here to
 /// `ABI_VERSION` only appended fields to the end of the structs, so an older
 /// plugin loads: the host reads just its `struct_size` bytes and treats the
@@ -58,6 +58,9 @@ pub const HostApi = extern struct {
     arg_map: *const fn (host: ?*anyopaque, key: [*:0]const u8, f: ?ArgMapFn, ctx: ?*anyopaque) callconv(.c) c_int,
     schedule_keyed: *const fn (host: ?*anyopaque, key: u32, deadline: u64) callconv(.c) void,
     mem_fill: *const fn (host: ?*anyopaque, addr: u64, value: u8, len: usize) callconv(.c) c_int,
+    // ABI 6.
+    /// Nonzero while console receive data is waiting; consumes nothing.
+    console_pending: *const fn (host: ?*anyopaque) callconv(.c) c_int,
 };
 
 /// Pointers a plugin supplies are optional here, even where the header
@@ -306,6 +309,7 @@ pub const NativeBackend = struct {
                 .arg_map = argMap,
                 .schedule_keyed = scheduleKeyed,
                 .mem_fill = memFill,
+                .console_pending = consolePending,
             },
         };
         errdefer self.args_arena.deinit();
@@ -505,6 +509,10 @@ pub const NativeBackend = struct {
     fn consoleRead(h: ?*anyopaque, out: *u8) callconv(.c) c_int {
         out.* = host(h).inst.consoleRead() orelse return 1;
         return 0;
+    }
+
+    fn consolePending(h: ?*anyopaque) callconv(.c) c_int {
+        return @intFromBool(host(h).inst.consolePending());
     }
 
     fn consoleWrite(h: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {

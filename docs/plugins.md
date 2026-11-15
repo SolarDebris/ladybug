@@ -172,6 +172,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:irq(line, level)` | drive one of the device's interrupt lines. `line` is the device's own numbering (0, 1, ...); the machine file maps it (`"irq": 5`, `"irqs": [5, 6]`). `level` is `true`/`false` (or a number, nonzero = high). Level-sensitive: keep it high while the condition holds. Two devices on one machine interrupt are wired-OR. |
 | `dev:console_write(str)` | guest output for a human: ladybug's stdout |
 | `dev:console_read()` | one byte of console input (`--console-in`), or `nil` when there is none -- which does not end the run |
+| `dev:console_pending()` | is console input waiting? Consumes nothing: for a UART that raises its receive interrupt itself. With `--console-in -` input comes live from the terminal |
 | `dev:log(str)` | a diagnostic line on stderr, prefixed with the instance name |
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
@@ -600,6 +601,7 @@ Passed to `create`, valid until `destroy` returns. Every call takes `host`
 | `irq_set(host, line, level)` | Raise (`level != 0`) or lower one of this device's interrupt lines. `line` is the device's own numbering; the machine file maps it to a machine interrupt (see IRQs). |
 | `console_write(host, data, len)` | Guest output for a human (a UART's TX). Goes to ladybug's stdout. |
 | `console_read(host, out)` | One byte of console receive data (`--console-in`). Returns nonzero when none is available — which does **not** end the run. |
+| `console_pending(host)` | (ABI 6) Nonzero while console receive data is waiting; consumes nothing. |
 | `log(host, msg)` | A diagnostic line on ladybug's stderr. |
 | `fuzz_input(host, size, out)` | The next `size` bytes of the fuzz input. Returns nonzero once exhausted, which **does** end the run. |
 | `mem_read` / `mem_write` | Read or write guest RAM/ROM directly (DMA). Returns nonzero if the range is not memory. |
@@ -728,6 +730,7 @@ plugin built against an older header still loads and behaves identically
 | 3 | `tick`, host `schedule`, `console_read` |
 | 4 | `read2`/`write2` (bus errors), `tick_keyed` + host `schedule_keyed`, `rom_write` + host `mem_fill` (flash controllers), `flags` (`LB_PERIPH_ALIGNED32`), host `dev_base`/`dev_size`/`instance_name` and `arg_u64`/`arg_str`/`arg_map` |
 | 5 | `reset2(dev, kind)`: cold vs warm reset |
+| 6 | host `console_pending` |
 
 A machine file's `"plugin"` field is resolved in this order:
 

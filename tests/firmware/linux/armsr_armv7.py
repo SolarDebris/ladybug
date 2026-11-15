@@ -41,6 +41,10 @@ The reference transcript is linux/expected/armsr-armv7.qemu.console
 Modes:
   --record OUT     boot under QEMU, press Enter, run a few commands, and save
                    the console transcript to OUT
+  --record OUT --ladybug BIN
+                   ... the same under `BIN emu -M machines/virt-a15-linux.json`
+                   (its stderr, the fault log, goes to OUT.stderr); --machine
+                   picks another machine file
   --check FILE     check a console transcript (from QEMU or ladybug) against
                    the boot milestones below, in order; exit 0 if all are there
   --dtb OUT        write QEMU's DTB for exactly this configuration
@@ -61,6 +65,7 @@ IMAGE = os.path.join(REPO, "firmware/images/linux/openwrt-23.05.5-armsr-armv7-ge
 QEMU = ["qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256", "-smp", "1",
         "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-nic", "none"]
 APPEND = "console=ttyAMA0"
+LADYBUG_MACHINE = os.path.join(REPO, "machines/virt-a15-linux.json")
 
 # Milestones in boot order; each a regex that must match a later line than
 # the previous one. Timestamps and sizes are not compared.
@@ -107,9 +112,20 @@ def check(text: str) -> list[str]:
     return missing
 
 
-def record(out: str, timeout: float) -> int:
-    p = subprocess.Popen(QEMU + ["-kernel", IMAGE, "-append", APPEND],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def record(out: str, timeout: float, ladybug: str | None = None, machine: str | None = None) -> int:
+    if ladybug:
+        # ladybug's stdout is the UART alone; its fault log would interleave.
+        # Slower than QEMU, so every wait is longer.
+        err = open(out + ".stderr", "wb")
+        p = subprocess.Popen([ladybug, "emu", "-M", machine or LADYBUG_MACHINE, "--console-in", "-", IMAGE],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+        step = 300
+        settle = 2.0
+    else:
+        p = subprocess.Popen(QEMU + ["-kernel", IMAGE, "-append", APPEND],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        step = 30
+        settle = 2.0
     buf = b""
     t0 = time.time()
     stage = 0
@@ -132,14 +148,23 @@ def record(out: str, timeout: float) -> int:
     if ok:
         time.sleep(1.0)
         p.stdin.write(b"\n"); p.stdin.flush()
-        ok = pump(PROMPT, 30)
-    time.sleep(2.0)   # let the boot-time kernel messages settle
+        ok = pump(PROMPT, step)
+    if ladybug and ok:
+        # Guest time runs slower than wall time, so init is further behind
+        # than under QEMU: the hostname (/etc/init.d/system) comes after the
+        # console prompt. Press Enter until the prompt has it.
+        end = time.time() + step
+        while time.time() < end and not re.search(rb"root@OpenWrt", buf):
+            mark = len(buf)
+            p.stdin.write(b"\n"); p.stdin.flush()
+            pump(PROMPT, 30, mark)
+    time.sleep(settle)   # let the boot-time kernel messages settle
     for cmd in COMMANDS:
         if not ok:
             break
         mark = len(buf)
         p.stdin.write(cmd.encode() + b"\n"); p.stdin.flush()
-        ok = pump(rb"\n[^\n]*" + PROMPT, 30, mark + len(cmd))
+        ok = pump(rb"\n[^\n]*" + PROMPT, step, mark + len(cmd))
     p.kill()
     p.wait()
     text = buf.decode("latin-1").replace("\r", "")
@@ -156,13 +181,15 @@ def main(argv=None) -> int:
     ap.add_argument("--check")
     ap.add_argument("--dtb")
     ap.add_argument("--timeout", type=float, default=120)
+    ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
+    ap.add_argument("--machine", help="with --ladybug: the machine file")
     a = ap.parse_args(argv)
     if a.dtb:
         subprocess.run([QEMU[0], "-M", "virt,highmem=off,dumpdtb=" + a.dtb] + QEMU[3:9] + ["-nic", "none", "-nographic", "-kernel", IMAGE, "-append", APPEND],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"wrote {a.dtb}")
     if a.record:
-        return record(a.record, a.timeout)
+        return record(a.record, a.timeout, a.ladybug, a.machine)
     if a.check:
         missing = check(open(a.check, encoding="latin-1").read())
         for m in missing:

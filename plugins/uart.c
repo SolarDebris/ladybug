@@ -5,7 +5,11 @@
  * Cortex-M parts) for firmware that polls the flag register and writes the
  * data register: every byte written to DR comes out on ladybug's stdout.
  * Receive is empty unless the machine file says `"rx": "fuzz"`, in which case
- * the fuzz input stream is the other end of the wire.
+ * the fuzz input stream is the other end of the wire, or `"rx": "console"`
+ * (--console-in). On an ABI 6 host, console receive is interrupt-driven as an
+ * OS's driver wants: RXFE is clear and the receive and receive-timeout
+ * interrupts are raised exactly while input is waiting (`console_pending`),
+ * checked when DR is read and every RX_POLL clock ticks.
  *
  * Machine file args (all optional):
  *   { "rx": "none" | "fuzz" | "console", "id": "luminary" | "arm", "verbose": true }
@@ -52,6 +56,10 @@
 /* Interrupt bits, in RIS/MIS/IMSC/ICR. */
 #define INT_RX (1u << 4)
 #define INT_TX (1u << 5)
+#define INT_RT (1u << 6)
+
+/* How often a console receiver looks for input, in clock ticks. */
+#define RX_POLL 100000u
 
 /* Flag register bits. */
 #define FR_RXFE (1u << 4)
@@ -75,6 +83,8 @@ typedef struct uart {
     const lb_host_api *host;
     int rx_fuzz;
     int rx_console;
+    int rx_live;        /* rx_console on a host with console_pending (ABI 6) */
+    int rx_ready;       /* rx_live: input was waiting when last looked at */
     const uint8_t *id;  /* the peripheral and cell IDs it reports */
     uint64_t base;      /* where the machine file mapped us (ABI 4), for logs */
     char name[32];      /* our machine-file instance name (ABI 4) */
@@ -87,6 +97,15 @@ typedef struct uart {
 
 static void update_irq(uart *u) {
     u->host->irq_set(u->host->host, 0, (u->r.ris & u->r.imsc) != 0);
+}
+
+/* Console receive: the receive interrupts follow whether input is waiting. */
+static void rx_update(uart *u) {
+    if (!u->rx_live) return;
+    u->rx_ready = u->host->console_pending(u->host->host) != 0;
+    if (u->rx_ready) u->r.ris |= INT_RX | INT_RT;
+    else u->r.ris &= ~(INT_RX | INT_RT);
+    update_irq(u);
 }
 
 static int has_value(const char *json, const char *key, const char *value) {
@@ -103,6 +122,9 @@ static void uart_reset(void *dev) {
     memset(&u->r, 0, sizeof u->r);
     u->r.cr = 0x300;     /* TXE | RXE, as the PL011 resets */
     u->r.ris = INT_TX;   /* the transmit FIFO is empty */
+    rx_update(u);
+    /* A reset clears a device's timers, so the poll is armed here. */
+    if (u->rx_live) u->host->schedule(u->host->host, u->host->icount(u->host->host) + RX_POLL);
 }
 
 static void *uart_create(const lb_host_api *host, const char *args_json) {
@@ -131,8 +153,15 @@ static void *uart_create(const lb_host_api *host, const char *args_json) {
         u->rx_console = has_value(args_json, "rx", "console");
         u->id = has_value(args_json, "id", "arm") ? arm_id : luminary_id;
     }
+    u->rx_live = u->rx_console && HOST_HAS(host, console_pending);
     uart_reset(u);
     return u;
+}
+
+static void uart_tick(void *dev, uint64_t now) {
+    uart *u = dev;
+    rx_update(u);
+    u->host->schedule(u->host->host, now + RX_POLL);
 }
 
 static size_t uart_save(void *dev, void *buf, size_t cap) {
@@ -170,14 +199,16 @@ static uint64_t uart_read(void *dev, uint64_t offset, uint32_t size) {
             if (u->host->fuzz_input(u->host->host, 1, &v) == 0) return v & 0xff;
         } else if (u->rx_console) {
             uint8_t c = 0;
-            if (u->host->console_read(u->host->host, &c) == 0) return c;
+            if (u->host->console_read(u->host->host, &c) != 0) c = 0;
+            rx_update(u);
+            return c;
         }
         return 0;
     case UART_FR: {
         /* Transmit is instant, so the FIFO is always empty and never full.
          * Receive is empty unless a source is feeding it. */
         uint32_t fr = FR_TXFE;
-        if (!u->rx_fuzz && !u->rx_console) fr |= FR_RXFE;
+        if (u->rx_live ? !u->rx_ready : !u->rx_fuzz && !u->rx_console) fr |= FR_RXFE;
         return fr;
     }
     case UART_IBRD: return u->r.ibrd;
@@ -208,9 +239,11 @@ static void uart_write(void *dev, uint64_t offset, uint32_t size, uint64_t value
     case UART_IFLS: u->r.ifls = (uint32_t)value; break;
     case UART_IMSC: u->r.imsc = (uint32_t)value & 0x7ff; update_irq(u); break;
     case UART_ICR:
-        /* TX is re-asserted at once: the FIFO is still empty. */
+        /* TX is re-asserted at once: the FIFO is still empty; so is
+         * receive while input is waiting. */
         u->r.ris = (u->r.ris & ~(uint32_t)value) | INT_TX;
         update_irq(u);
+        rx_update(u);
         break;
     default: break;
     }
@@ -227,6 +260,7 @@ static const lb_peripheral peripherals[] = {
         .write = uart_write,
         .save = uart_save,
         .restore = uart_restore,
+        .tick = uart_tick,
     },
 };
 

@@ -70,7 +70,8 @@ const usage =
     \\      --no-exit-live     with --defer: every direct exit writes every global
     \\      --state-hash       at the stop, print a hash of the CPU state and the count retired
     \\      --input FILE       bytes for the fuzz input stream
-    \\      --console-in FILE  UART receive data (separate from --input)
+    \\      --console-in FILE  UART receive data (separate from --input); `-`:
+    \\                         the terminal, live (not reproducible)
     \\      --mmio-models FILE per-site MMIO models (read-only input)
     \\      --mmio-models-out F  write discovered/inferred models here
     \\      --deliver-faults   deliver faults even when replaying an input
@@ -555,12 +556,19 @@ fn cmdEmu(
             return EXIT_SETUP;
         };
     }
-    if (opts.console_in.len > 0) {
-        const data = Io.Dir.cwd().readFileAlloc(io, opts.console_in, gpa, .limited(1 << 30)) catch |e| {
+    defer if (input.len > 0) gpa.free(input);
+    var console_live: ladybug.emu.space.InputStream.Live = .{ .fd = std.posix.STDIN_FILENO, .gpa = gpa };
+    defer console_live.buf.deinit(gpa);
+    var console_data: []const u8 = "";
+    defer if (console_data.len > 0) gpa.free(console_data);
+    if (std.mem.eql(u8, opts.console_in, "-")) {
+        s.sys.space.console_in.live = &console_live;
+    } else if (opts.console_in.len > 0) {
+        console_data = Io.Dir.cwd().readFileAlloc(io, opts.console_in, gpa, .limited(1 << 30)) catch |e| {
             try err.print("ladybug: cannot read console input '{s}': {t}\n", .{ opts.console_in, e });
             return EXIT_SETUP;
         };
-        s.sys.space.console_in.reset(data);
+        s.sys.space.console_in.reset(console_data);
     }
     if (opts.trace) s.setTrace(err_raw);
     if (trace_file != null) try s.setTraceRecorder(&rec, err);

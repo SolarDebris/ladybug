@@ -870,10 +870,23 @@ generalises per architecture and is documented as it does.
      reached 86 GB and was OOM-killed. Now `init.gpa`; the boot holds at
      ~270 MB. The arena had also hidden a use-after-free: extending a
      superblock trace freed it while `noteChain` still wrote to it (Debug
-     builds crashed on 30 irqfz seeds; 0 now). Where the boot is: init runs
-     preinit, where something segfaults four times ("Failed to parse message
-     data"), and after `procd: - early -` a loop prints "open: No such file
-     or directory"; QEMU goes on to ubus, init and the console prompt.
+     builds crashed on 30 irqfz seeds; 0 now). Preinit's segfaults (jshn,
+     "Failed to parse message data") were A32 VLDR from a literal reading
+     Align(PC, 4) with T32's PC (+4, not +8): json-c's
+     `json_object_new_object` loads its {type, refcount} pair that way, and
+     got the branch before it; found with `lw` on the object's type word.
+     t_neon now has literal loads too. Console receive for an OS: `--console-in
+     -` reads the terminal live (not reproducible), `dev:console_pending()` /
+     host `console_pending` (ABI 6) says whether a byte waits, and the PL011
+     (uart.lua and uart.c alike) with "rx": "console" raises RX/RT while one
+     does, polled every 100k clock ticks (a reset clears a device's timers:
+     the poll is armed in reset). `armsr_armv7.py --record OUT --ladybug BIN`
+     drives the same boot as QEMU's: **the kernel boots to a root shell and
+     runs commands**; 17 of 19 milestones. Missing: the PL031 (no model), and
+     `uname` reporting the hostname -- /etc/init.d/system has not run yet
+     when QEMU's transcript would have it, because the guest gets there at
+     ~50 MIPS and spends some 15 s of guest time between `kmodloader: done`
+     and urngd, where QEMU spends 0.5 s (being looked at).
      Then BE8 with CPSR.E in the block key, which is also what SETEND
      needs; and the rest of the A-profile system instructions in Thumb
      (MRS/MSR of the banked registers, CPS with a mode, SRS, RFE, SMC).
