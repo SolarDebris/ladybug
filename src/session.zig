@@ -376,6 +376,19 @@ pub const Session = struct {
             diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
             return Error.SetupFailed;
         }
+        // A Linux boot puts the kernel and the device tree where QEMU's
+        // `-kernel` does on the same board.
+        var load_at = flash_base;
+        var dtb_at: ?u32 = null;
+        if (self.desc.boot == .linux) {
+            const ram = self.desc.flashRegion().?;
+            if (self.desc.dtb == null) {
+                diag.set("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
+                return Error.SetupFailed;
+            }
+            load_at = ram.base + 0x10000;
+            dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
+        }
         const acpu = arm_a.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .high_vectors = self.desc.high_vectors,
@@ -387,6 +400,8 @@ pub const Session = struct {
             .fault_log = opts.fault_log,
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,
+            .psci = self.desc.psci,
+            .linux_dtb = dtb_at,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;
@@ -394,9 +409,34 @@ pub const Session = struct {
         errdefer acpu.destroy(gpa);
         self.sys.setIrqSink(acpu.irqSink());
         self.core = .{ .a = .{ .cpu = acpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, flash_base, diag);
+        try self.loadImage(gpa, io, opts, load_at, diag);
         errdefer self.image.deinit();
+        if (dtb_at) |at| try self.loadDtb(gpa, io, opts, at, diag);
         try self.finish(gpa, io, opts, diag);
+    }
+
+    /// The machine file's device tree, into RAM at `at` -- after the
+    /// kernel, which must not run into it.
+    fn loadDtb(self: *Session, gpa: Allocator, io: Io, opts: Options, at: u32, diag: *Diagnostic) Error!void {
+        const name = self.desc.dtb.?;
+        const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
+        const path = if (std.fs.path.isAbsolute(name)) name else std.fs.path.join(gpa, &.{ machine_dir, name }) catch return Error.OutOfMemory;
+        defer if (path.ptr != name.ptr) gpa.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(2 << 20)) catch |e| {
+            diag.set("cannot read the device tree '{s}': {t}", .{ path, e });
+            return Error.SetupFailed;
+        };
+        defer gpa.free(bytes);
+        for (self.image.segments) |seg| {
+            if (seg.addr + seg.data.len + seg.zero_len > at and seg.addr < at + bytes.len) {
+                diag.set("'{s}' (0x{x:0>8}, {d} bytes) runs into the device tree at 0x{x:0>8}", .{ opts.image_path, seg.addr, seg.data.len, at });
+                return Error.SetupFailed;
+            }
+        }
+        self.sys.space.writeBytes(at, bytes) catch |e| {
+            diag.set("the device tree at 0x{x:0>8} is not in the machine's memory: {t}", .{ at, e });
+            return Error.SetupFailed;
+        };
     }
 
     /// Everything after the CPU and the image: MMIO models, the engine and

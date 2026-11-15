@@ -1,0 +1,9 @@
+vfp: fpsid 410430f0
+vfp: mvfr0 10110222
+vfp: mvfr1 11111111
+vfp: fpexc 40000000
+vfp: single 0aa1eb05
+vfp: double 78a38853
+vfp: convert b95fbbf9
+vfp: regs cc135f7e
+DONE 3c1f407e

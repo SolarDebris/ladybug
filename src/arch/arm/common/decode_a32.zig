@@ -21,6 +21,7 @@ const Cond = decode.Cond;
 const Shift = decode.Shift;
 const ShiftType = decode.ShiftType;
 const DspOp = decode.DspOp;
+const neon = decode.neon;
 
 pub const Arch = enum {
     v4t,
@@ -64,10 +65,35 @@ fn immShift(x: u32) Shift {
     return decode.decodeImmShift(@intCast(bits(x, 6, 5)), @intCast(bits(x, 11, 7)));
 }
 
-/// Decode one A32 instruction for `arch`.
+/// Decode one A32 instruction for `arch`, with no floating point.
 pub fn decodeA32(arch: Arch, x: u32) Insn {
+    return decodeA32With(arch, null, x);
+}
+
+/// Decode one A32 instruction for `arch` and its FPU, if it has one: the
+/// VFP instructions are coprocessors 10 and 11.
+pub fn decodeA32With(arch: Arch, fpu: ?decode.vfp.Features, x: u32) Insn {
     const cond = bits(x, 31, 28);
-    if (cond == 0xf) return unconditional(arch, x);
+    if (cond == 0xf) {
+        if (fpu) |f| if (f.neon) {
+            if (neon.isDataProcessing(x)) return if (neon.valid(x)) .{ .op = .neon, .len = 4, .raw = x, .imm = x } else undef(x);
+            if (bits(x, 27, 24) == 0b0100 and bit(x, 20) == 0) return if (neon.decodeLoadStore(x) != null) .{ .op = .neon_ls, .len = 4, .raw = x, .imm = x } else undef(x);
+        };
+        return unconditional(arch, x);
+    }
+    const op = bits(x, 27, 25);
+    if ((op == 0b110 or (op == 0b111 and bit(x, 24) == 0)) and bits(x, 11, 9) == 0b101) {
+        // Coprocessors 10 and 11: the FPU, or nothing.
+        const f = fpu orelse return undef(x);
+        var v = decode.coprocessorA32(x, f);
+        if (v.op == .undefined) {
+            // VMOV of an 8- or 16-bit scalar, and VDUP: Advanced SIMD.
+            if (!(f.neon and neon.isTransfer(x) and neon.valid(x))) return v;
+            v = .{ .op = .neon, .len = 4, .raw = x, .imm = x };
+        }
+        v.cond = @enumFromInt(cond);
+        return v;
+    }
     var i = decodeCond(arch, x);
     if (i.op == .undefined) return i;
     // Branches carry the condition in `cond` too; everything else as well.
@@ -540,6 +566,13 @@ fn misc(arch: Arch, x: u32) Insn {
             if (i.rd == PC or i.rm == PC or i.rn == PC) return undef(x);
         },
         0b111 => {
+            if (op == 0b10 and arch.atLeast(.v7a) and bits(x, 31, 28) == 0xe) {
+                // HVC #imm16 (always, condition AL). SMC (op 0b11) is
+                // left undefined: there are no Security Extensions.
+                i.op = .hvc;
+                i.imm = (bits(x, 19, 8) << 4) | bits(x, 3, 0);
+                return i;
+            }
             // BKPT (always, condition AL).
             if (op != 0b01 or !arch.atLeast(.v5te) or bits(x, 31, 28) != 0xe) return i;
             i.op = .bkpt;

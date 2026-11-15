@@ -15,6 +15,7 @@
 const std = @import("std");
 pub const DspOp = @import("dsp.zig").DspOp;
 pub const vfp = @import("vfp.zig");
+pub const neon = @import("neon.zig");
 
 pub const Cond = enum(u4) {
     eq = 0,
@@ -272,6 +273,14 @@ pub const Op = enum {
     msr_psr,
     /// BLX <label>: a call that switches between ARM and Thumb state.
     blx_i,
+    /// Advanced SIMD: a data-processing instruction or a core-register
+    /// transfer (`neon`), or an element/structure load or store
+    /// (`neon_ls`); `imm` is the encoding in its A32 form.
+    neon,
+    neon_ls,
+    /// HVC #imm16 (`imm`): a hypervisor call. With no Hyp mode here, it
+    /// is what the machine's firmware answers (PSCI), or UNDEFINED.
+    hvc,
     /// Nothing ARMv7-M defines, or something ladybug does not implement.
     undefined,
 };
@@ -475,15 +484,36 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     if (i.op == .mrs or i.op == .msr) {
         if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
     }
+    if (fpu) |f| if (f.neon and i.len == 4) {
+        // Advanced SIMD in T32: data processing and loads/stores map onto
+        // their A32 forms; transfers are in the coprocessor space below.
+        if (neon.fromT32(i.raw)) |a| {
+            if (neon.isDataProcessing(a) and neon.valid(a)) return .{ .op = .neon, .len = 4, .raw = i.raw, .imm = a };
+            if (!neon.isDataProcessing(a) and neon.decodeLoadStore(a) != null) return .{ .op = .neon_ls, .len = 4, .raw = i.raw, .imm = a };
+            return undef(i.raw, 4);
+        }
+    };
     if (i.op == .vfp or i.op == .vldst or i.op == .vxfer) {
         const f = fpu orelse return undef(i.raw, i.len);
-        return coprocessor(hw1, hw2, i.raw, f);
+        const v = coprocessor(hw1, hw2, i.raw, f);
+        // A core-register transfer VFP does not know may be Advanced SIMD's
+        // (8- and 16-bit scalars, VDUP).
+        if (v.op == .undefined and f.neon and neon.isTransfer(i.raw) and neon.valid(i.raw)) return .{ .op = .neon, .len = 4, .raw = i.raw, .imm = i.raw };
+        return v;
     }
     return i;
 }
 
 /// Every feature, for plain `decode` (the disassembler's view).
 const all_fp = vfp.Features{ .double = true, .v8 = true };
+
+/// The VFP encodings of an A32 word: coprocessors 10 and 11 in the
+/// coprocessor space, which are the T32 encodings in the low 28 bits.
+pub fn coprocessorA32(x: u32, f: vfp.Features) Insn {
+    var i = coprocessor(0xe000 | ((x >> 16) & 0x0fff), x & 0xffff, x, f);
+    i.raw = x;
+    return i;
+}
 
 /// The coprocessor space: on ARMv7-M, coprocessors 10 and 11 are the FPU.
 fn coprocessor(h1: u32, h2: u32, raw: u32, f: vfp.Features) Insn {

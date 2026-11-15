@@ -9,7 +9,12 @@
 -- Machine file:
 --   { "name": "uart0", "plugin": "uart.lua", "model": "pl011",
 --     "base": "0x4000c000", "size": "0x1000", "irq": 5,
---     "args": { "rx": "none" | "fuzz" | "console", "verbose": true } }
+--     "args": { "rx": "none" | "fuzz" | "console", "id": "luminary" | "arm",
+--               "verbose": true } }
+--
+-- "id" picks the peripheral ID the part reports: the Luminary variant's
+-- (the default, as on QEMU's lm3s boards) or Arm's own PL011 (QEMU's virt
+-- and Versatile boards), which is what Linux's amba-pl011 driver binds to.
 --
 -- Interrupt line 0 is the PL011's combined interrupt: raised while any
 -- enabled (IMSC) raw interrupt (RIS) is pending. Transmit is instant, so the
@@ -25,16 +30,14 @@ local ID = 0xfe0 -- 0xfe0..0xffc: peripheral and cell IDs
 local INT_TX = 1 << 5
 local FR_RXFE, FR_TXFE = 1 << 4, 1 << 7
 
--- The IDs QEMU's pl011_luminary returns, so firmware that checks them is
--- satisfied.
-local luminary_id = { 0x11, 0x00, 0x18, 0x01, 0x0d, 0xf0, 0x05, 0xb1 }
+-- The IDs QEMU's pl011_luminary and pl011 return, so firmware that checks
+-- them is satisfied.
+local ids = {
+  luminary = { 0x11, 0x00, 0x18, 0x01, 0x0d, 0xf0, 0x05, 0xb1 },
+  arm = { 0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1 },
+}
 
 local pl011 = {}
-
--- The ID registers never change: the host answers them without calling
--- into Lua.
-pl011.static = {}
-for i, v in ipairs(luminary_id) do pl011.static[ID + (i - 1) * 4] = v end
 
 -- Registers only: `self` is what a snapshot copies.
 local function power_on(self)
@@ -63,10 +66,13 @@ local function shadow(self, dev)
   dev:shadow(IMSC, self.imsc)
   dev:shadow(RIS, self.ris)
   dev:shadow(MIS, self.ris & self.imsc)
+  -- The ID registers never change.
+  for i, v in ipairs(ids[self.id]) do dev:shadow(ID + (i - 1) * 4, v) end
 end
 
 function pl011.create(dev, args)
-  local self = { rx = args.rx or "none" }
+  local self = { rx = args.rx or "none", id = args.id or "luminary" }
+  if not ids[self.id] then error("uart: id must be \"luminary\" or \"arm\", not " .. tostring(self.id)) end
   power_on(self)
   shadow(self, dev)
   if args.verbose then
@@ -82,7 +88,7 @@ end
 
 function pl011.read(self, dev, offset, size)
   if offset >= ID and offset < ID + 0x20 then
-    return luminary_id[(offset - ID) // 4 + 1]
+    return ids[self.id][(offset - ID) // 4 + 1]
   end
   if offset == DR then
     if self.rx == "fuzz" then

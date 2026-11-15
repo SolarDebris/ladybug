@@ -852,6 +852,8 @@ pub const Cpu = struct {
             .cp_write64 = hNotM,
             .psr_read = hNotM,
             .psr_write = hNotM,
+            .hvc = hNotM,
+            .neon = hNotM,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

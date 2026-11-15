@@ -828,10 +828,31 @@ generalises per architecture and is documented as it does.
      (identification, SGIs, priority order and preemption, the
      pending/active/config registers, EOImode, the virtual timer)
      matches QEMU line for line. MRRC's helper call had an i32 result in
-     an i64 temp, a TypeMismatch no test had reached. Then LPAE (t_lpae
-     needs it, and is why v7a is not in the gate's arch list yet; the
-     armsr kernel does not, being a generic v7 build that also runs on
-     Cortex-A9); VFPv3/NEON (unpin `translateA32`'s `fp_ready` and route
+     an i64 temp, a TypeMismatch no test had reached. *Then, for the Linux boot:* LPAE (`mmu.translateLong`: TTBCR.EAE,
+     the T0SZ/T1SZ split, 1 GiB/2 MiB/4 KiB levels, XNTable/PXNTable/
+     APTable, the access flag, the ASID from the TTBR TTBCR.A1 names,
+     long-format DFSR/IFSR) -- the armsr kernel *is* an LPAE build, the
+     earlier note here that it was not was wrong; t_lpae passes and v7a
+     is in the gate's arch list, 11/11. A Linux loader (`"boot":
+     "linux"`, `"dtb"`: the zImage at RAM + 0x10000, the device tree at
+     RAM + min(RAM/2, 128 MiB), r0 = 0, r1 = ~0, r2 = the tree), PSCI over
+     HVC (`"psci": true`, QEMU's function set, anything else UNDEFINED),
+     ThumbEE's TEECR/TEEHBR (ID_PFR0 promises them and __v7_setup writes
+     them), and the PL011's Arm peripheral ID (`"id": "arm"`; the
+     Luminary one the plugin reported kept amba-pl011 from binding).
+     `machines/virt-a15-linux.json` boots the OpenWrt armsr kernel through
+     its whole init, console on ttyAMA0, to `Run /init`. VFPv4-D32 on the
+     A profile: D0-D31, FPSCR and FPEXC in the state; A32's coprocessor
+     10/11 encodings through the shared VFP decoder; the A profile's FP
+     check (FPEXC.EN and CPACR's grant at this level, else UNDEFINED --
+     Linux's lazy switching) folded into the block key as MODE_FP_READY;
+     VMRS/VMSR of FPSID, MVFR0/1 and FPEXC with the FPU off; QEMU's ID
+     values. New t_vfp matches QEMU. The kernel now reports "VFP support
+     v0.3: implementor 41 architecture 4 part 30 variant f rev 0" as QEMU
+     does; init then dies of SIGILL on `vdup.32 d0, r1` (musl's memset):
+     the user space is built for NEON, which is next. Known differences
+     from QEMU's transcript so far: no GICv2m frame (0x08020000), PL061
+     (0x09030000) or PL031 (0x09010000), so those probes fail. Then NEON (unpin `translateA32`'s `fp_ready` and route
      the FP helpers off `hNotA`); BE8 with CPSR.E in the block key, which is
      also what SETEND needs; and the A-profile system instructions in Thumb
      (MRS/MSR of the banked registers, CPS with a mode, SRS, RFE, SMC).

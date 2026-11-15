@@ -46,6 +46,11 @@ pub const State = extern struct {
     ctl: u32 = 0,
     /// The current mode's SPSR (zero in User/System mode).
     spsr: u32 = 0,
+    /// The VFP register file, D0-D31 as 32-bit words (S<n> is word n, D<n>
+    /// words 2n and 2n+1), FPSCR, and FPEXC (bit 30 EN: the FPU is on).
+    fp: [64]u32 = @splat(0),
+    fpscr: u32 = 0,
+    fpexc: u32 = 0,
 };
 
 const layout = lift.Layout{
@@ -57,6 +62,8 @@ const layout = lift.Layout{
     .itstate = @offsetOf(State, "itstate"),
     .qf = @offsetOf(State, "qf"),
     .ge = @offsetOf(State, "ge"),
+    .fp = @offsetOf(State, "fp"),
+    .fpscr = @offsetOf(State, "fpscr"),
     .sp_align = false,
 };
 
@@ -90,6 +97,12 @@ pub const Model = struct {
     midr: u32,
     /// CP15 c0 cache type register.
     ctr: u32 = 0,
+    /// The FPU: VFPv3 or VFPv4 with 32 double registers on the Cortex-A
+    /// cores, none before. With `fpsid`, MVFR0 and MVFR1 as QEMU reports.
+    fpu: ?decode.vfp.Features = null,
+    fpsid: u32 = 0,
+    mvfr0: u32 = 0,
+    mvfr1: u32 = 0,
     /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
     /// has them; without, neither (0).
     idiv: bool = false,
@@ -103,8 +116,8 @@ pub const Model = struct {
         // the guests being compared against see: Linux prints the MIDR
         // ("CPU: ARMv7 Processor [414fc0f0]") and sizes its cache
         // maintenance from the CTR.
-        if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003 };
-        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true };
+        if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4103_3090, .mvfr0 = 0x1111_0222, .mvfr1 = 0x0111_1111 };
+        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111 };
         return null;
     }
 
@@ -154,6 +167,11 @@ pub const Cp15 = extern struct {
     csselr: u32 = 0,
     /// c14: the generic timer.
     timer: timer_mod.Timer = .{},
+    /// CP14: the ThumbEE configuration (bit 0 XED, User access to TEEHBR
+    /// disabled) and handler base registers, which ID_PFR0 promises and
+    /// Linux's __v7_setup initialises.
+    teecr: u32 = 0,
+    teehbr: u32 = 0,
 };
 
 pub const Config = struct {
@@ -168,6 +186,12 @@ pub const Config = struct {
     stop_on_fault: bool = false,
     console: ?*std.Io.Writer = null,
     semihosting: bool = false,
+    /// HVC is answered by PSCI firmware, as QEMU's virt board does for a
+    /// guest with no Hyp mode of its own; otherwise it is UNDEFINED.
+    psci: bool = false,
+    /// A Linux boot: at reset r0 = 0, r1 = ~0 (no machine number: the
+    /// device tree describes the board) and r2 = the device tree's address.
+    linux_dtb: ?u32 = null,
 };
 
 /// Bank indices: User/System share one.
@@ -362,6 +386,11 @@ pub const Cpu = struct {
         self.state.zf = 1;
         self.state.r[15] = entry & ~@as(u32, 1);
         if (entry & 1 != 0) self.state.ctl |= CTL_T;
+        if (self.cfg.linux_dtb) |dtb| {
+            self.state.r[0] = 0;
+            self.state.r[1] = 0xffff_ffff;
+            self.state.r[2] = dtb;
+        }
         self.syncUnalign();
         if (self.vic) |v| v.reset();
         if (self.gic) |g| {
@@ -407,7 +436,25 @@ pub const Cpu = struct {
         // fetch aborts. Keyed rather than flushed, so switching mode does
         // not throw away the blocks of the mode being left.
         if (self.cfg.model.arch == .v7a and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
+        if (self.fpReady()) m |= lift.MODE_FP_READY;
         return m;
+    }
+
+    /// May an FP instruction run now: FPEXC.EN set, and CPACR granting
+    /// coprocessors 10 and 11 at this privilege level (01: PL1 only, 11:
+    /// PL0 too)? Otherwise it is UNDEFINED -- which is how Linux switches
+    /// FP contexts lazily.
+    fn fpReady(self: *const Cpu) bool {
+        return self.fpAccess() and self.state.fpexc & (1 << 30) != 0;
+    }
+
+    /// CPACR's grant of coprocessors 10 and 11 at the current level.
+    fn fpAccess(self: *const Cpu) bool {
+        if (self.cfg.model.fpu == null) return false;
+        const cp10 = (self.cp15.cpacr >> 20) & 3;
+        const cp11 = (self.cp15.cpacr >> 22) & 3;
+        const need: u32 = if (self.curMode() == MODE_USR) 3 else 1;
+        return cp10 & need == need and cp11 & need == need and cp10 != 2 and cp11 != 2;
     }
 
     fn thumbProfile(self: *const Cpu) decode.Profile {
@@ -419,7 +466,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu }, @truncate(at), m, max_insns, b);
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -592,7 +639,12 @@ pub const Cpu = struct {
     /// An exception raised inside a helper at the instruction `at`: taken,
     /// or a stop.
     fn raise(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop) interp.HelperError!u64 {
-        self.logFault(e, at);
+        if (why == .undefined_instruction and why.undefined_instruction.insn != 0) {
+            if (self.cfg.fault_log) |w| {
+                w.print("fault: undef at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ at, why.undefined_instruction.insn }) catch {};
+                w.flush() catch {};
+            }
+        } else self.logFault(e, at);
         if (self.cfg.stop_on_fault) return self.stopWith(why);
         self.takeException(e, lr);
         self.redirect = true;
@@ -629,13 +681,20 @@ pub const Cpu = struct {
     /// address, a device refusing the access -- is a synchronous external
     /// abort, which is what it is.
     fn setFaultRegs(self: *Cpu, f: emu.engine.MemFault) void {
-        const fs: u32 = switch (f.err) {
+        // With TTBCR.EAE every abort reports in the long format (bit 9).
+        var v: u32 = if (self.lpae()) @as(u32, switch (f.err) {
             error.Translation => self.mmu_fault.fs,
-            error.Unaligned => mmu_mod.Fs.alignment,
-            else => mmu_mod.Fs.external,
+            error.Unaligned => mmu_mod.LongFs.alignment,
+            else => mmu_mod.LongFs.external,
+        }) | (1 << 9) else blk: {
+            const fs: u32 = switch (f.err) {
+                error.Translation => self.mmu_fault.fs,
+                error.Unaligned => mmu_mod.Fs.alignment,
+                else => mmu_mod.Fs.external,
+            };
+            const domain: u32 = if (f.err == error.Translation) self.mmu_fault.domain else 0;
+            break :blk (fs & 0xf) | (domain << 4) | ((fs >> 4) << 10);
         };
-        const domain: u32 = if (f.err == error.Translation) self.mmu_fault.domain else 0;
-        var v = (fs & 0xf) | (domain << 4) | ((fs >> 4) << 10);
         if (f.kind == .fetch) {
             self.cp15.ifsr = v;
             self.cp15.ifar = @truncate(f.va);
@@ -764,6 +823,52 @@ pub const Cpu = struct {
         return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
     }
 
+    /// HVC: PSCI, as QEMU implements it for a guest without EL2/EL3
+    /// (target/arm/psci.c) -- one CPU, so CPU_ON finds it already on. A
+    /// function ID that is not PSCI is UNDEFINED, as HVC is on a core
+    /// with no Hyp mode. r15 already holds the next instruction.
+    fn hHvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[0]);
+        const r = &self.state.r;
+        const NOT_SUPPORTED: u32 = @bitCast(@as(i32, -1));
+        const INVALID: u32 = @bitCast(@as(i32, -2));
+        const DENIED: u32 = @bitCast(@as(i32, -3));
+        const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
+        const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
+        if (!self.cfg.psci or std.mem.indexOfScalar(u32, &known, r[0]) == null) {
+            return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        const mpidr_ok = struct {
+            fn f(m: u32) bool {
+                return m & 0x00ff_ffff == 0; // affinity 0.0.0: the only CPU
+            }
+        }.f;
+        r[0] = switch (r[0]) {
+            0x8400_0000 => 0x0001_0001, // PSCI_VERSION: 1.1
+            0x8400_0006 => 2, // MIGRATE_INFO_TYPE: no Trusted OS to migrate
+            0x8400_000a => switch (r[1]) {
+                // PSCI_FEATURES: what QEMU implements.
+                0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004 => 0,
+                else => NOT_SUPPORTED,
+            },
+            0x8400_0004, 0xc400_0004 => if (r[2] != 0 or !mpidr_ok(r[1])) INVALID else 0, // AFFINITY_INFO: on
+            0x8400_0003, 0xc400_0003 => if (mpidr_ok(r[1])) ALREADY_ON else INVALID, // CPU_ON
+            0x8400_0005, 0xc400_0005 => NOT_SUPPORTED, // MIGRATE
+            0x8400_0001, 0xc400_0001 => blk: {
+                // CPU_SUSPEND: a power-down state is refused; standby is WFI.
+                if (r[1] & (1 << 16) != 0) break :blk DENIED;
+                self.sleeping = .wfi;
+                self.sleep_pc = at;
+                break :blk 0;
+            },
+            0x8400_0002, 0x8400_0008 => return self.stopWith(.{ .halt = at }), // CPU_OFF, SYSTEM_OFF
+            0x8400_0009 => return self.stopWith(.{ .reset_request = at }), // SYSTEM_RESET
+            else => unreachable,
+        };
+        return 0;
+    }
+
     fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         _ = args;
@@ -855,6 +960,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
+        if (self.thumbEeReg(enc, false)) |r| return r.*;
         if ((enc >> 16) & 0xf != 15) return self.undefAt(at);
         const op1 = (enc >> 12) & 7;
         const crn = (enc >> 8) & 0xf;
@@ -1048,6 +1154,21 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// CP14 opc1 6 on ARMv7-A: TEECR (c0, c0, 0) and TEEHBR (c1, c0, 0),
+    /// if this access may reach them. TEECR is privileged; User mode may
+    /// use TEEHBR unless TEECR.XED says not.
+    fn thumbEeReg(self: *Cpu, enc: u32, write: bool) ?*u32 {
+        _ = write;
+        if (self.cfg.model.arch != .v7a or (enc >> 16) & 0xf != 14) return null;
+        if ((enc >> 12) & 7 != 6 or (enc >> 4) & 0xf != 0 or enc & 7 != 0) return null;
+        const user = self.curMode() == MODE_USR;
+        return switch ((enc >> 8) & 0xf) {
+            0 => if (user) null else &self.cp15.teecr,
+            1 => if (user and self.cp15.teecr & 1 != 0) null else &self.cp15.teehbr,
+            else => null,
+        };
+    }
+
     /// May User mode reach this c14 register? CNTKCTL decides: PL0PCTEN
     /// (bit 0) and PL0VCTEN (1) open the counters and, either, CNTFRQ for
     /// reading; PL0VTEN (8) and PL0PTEN (9) the virtual and physical timer
@@ -1134,6 +1255,10 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const v: u32 = @truncate(args[1]);
         const at: u32 = @truncate(args[2]);
+        if (self.thumbEeReg(enc, true)) |r| {
+            r.* = if (r == &self.cp15.teecr) v & 1 else v & ~@as(u32, 3);
+            return 0;
+        }
         if ((enc >> 16) & 0xf != 15) return self.undefAt(at);
         const op1 = (enc >> 12) & 7;
         const crn = (enc >> 8) & 0xf;
@@ -1321,13 +1446,20 @@ pub const Cpu = struct {
     }
 
     fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
+        const lpae_on = self.lpae();
+        // With LPAE the ASID is in the TTBR TTBCR.A1 names, bits 55:48.
+        const asid: u8 = if (lpae_on)
+            @truncate((if (self.cp15.ttbcr & (1 << 22) != 0) self.cp15.ttbr1 else self.cp15.ttbr0) >> 48)
+        else
+            @truncate(self.cp15.contextidr);
         return .{
             .ttbr0 = self.cp15.ttbr0,
             .ttbr1 = self.cp15.ttbr1,
             .ttbcr = self.cp15.ttbcr,
             .dacr = self.cp15.dacr,
             .afe = self.sctlr & (1 << 29) != 0,
-            .asid = @truncate(self.cp15.contextidr),
+            .asid = asid,
+            .lpae = lpae_on,
         };
     }
 
@@ -1336,15 +1468,7 @@ pub const Cpu = struct {
     fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         const priv = self.curMode() != MODE_USR and !unpriv;
-        const regs = mmu_mod.Regs{
-            .ttbr0 = self.cp15.ttbr0,
-            .ttbr1 = self.cp15.ttbr1,
-            .ttbcr = self.cp15.ttbcr,
-            .dacr = self.cp15.dacr,
-            .afe = self.sctlr & (1 << 29) != 0,
-            .asid = @truncate(self.cp15.contextidr),
-        };
-        return mmu_mod.translate(self.space, &self.mmu_tlb, regs, @truncate(va), kind, priv, &self.mmu_fault);
+        return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), @truncate(va), kind, priv, &self.mmu_fault);
     }
 
     /// Drop every translated block: translation, or where the vectors are,
@@ -1361,6 +1485,64 @@ pub const Cpu = struct {
     }
 
     /// Helpers only the M profile has: an A-profile block never calls them.
+    fn hNeon(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const x: u32 = @truncate(args[0]);
+        return decode.neon.exec(x, &self.state.fp, &self.state.fpscr, @truncate(args[1])) catch {
+            // The decoder only lets defined encodings through.
+            return self.stopWith(.{ .lifter_error = self.state.r[15] });
+        };
+    }
+
+    fn hFpCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.fpReady()) return 0;
+        const at: u32 = @truncate(args[0]);
+        return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// May VMRS/VMSR reach `reg` now? FPSCR needs the FPU on; FPSID, MVFR0/1
+    /// and FPEXC need only CPACR's grant and privilege.
+    fn fpSysOk(self: *const Cpu, reg: u64) bool {
+        if (!self.fpAccess()) return false;
+        if (reg == 1) return self.state.fpexc & (1 << 30) != 0;
+        if (self.curMode() == MODE_USR) return false;
+        return switch (reg) {
+            0, 6, 7, 8 => true,
+            else => false,
+        };
+    }
+
+    fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[1]);
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        const m = &self.cfg.model;
+        return switch (args[0]) {
+            0 => m.fpsid,
+            1 => self.state.fpscr,
+            6 => m.mvfr1,
+            7 => m.mvfr0,
+            8 => self.state.fpexc,
+            else => 0,
+        };
+    }
+
+    fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[2]);
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        const v: u32 = @truncate(args[1]);
+        switch (args[0]) {
+            // NZCV, QC, AHP, DN, FZ, RMode and the cumulative flags; no
+            // short vectors and no trapped exceptions on these cores.
+            1 => self.state.fpscr = v & 0xffc0_009f,
+            8 => self.state.fpexc = v & 0x4000_0000,
+            else => {},
+        }
+        return 0;
+    }
+
     fn hNotA(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         _ = args;
         const self = from(ctx);
@@ -1379,9 +1561,9 @@ pub const Cpu = struct {
             .msr = hNotA,
             .cps = hCps,
             .div0 = hDiv0,
-            .fp_check = hNotA,
-            .vmrs = hNotA,
-            .vmsr = hNotA,
+            .fp_check = hFpCheck,
+            .vmrs = hVmrs,
+            .vmsr = hVmsr,
             .tt = hNotA,
             .sg = hNotA,
             .bxns = hNotA,
@@ -1399,6 +1581,8 @@ pub const Cpu = struct {
             .cp_write64 = hCpWrite64,
             .psr_read = hPsrRead,
             .psr_write = hPsrWrite,
+            .hvc = hHvc,
+            .neon = hNeon,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

@@ -132,7 +132,7 @@ RUN_OK_STATUSES = {"pass", "exception-unverified", "systick-unverified", "oracle
 # run.py's pass count at the time this gate was written: fewer means a
 # regression, more means the floor should be raised.
 RUN_PASS_FLOOR = 60
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32")
+ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a")
 
 
 def build(commit) -> str:

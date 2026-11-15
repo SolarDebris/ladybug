@@ -27,6 +27,8 @@ pub const Features = struct {
     /// 32 double registers (A-profile VFPv3-D32); otherwise D0-D15, and an
     /// encoding naming D16-D31 is UNDEFINED.
     d32: bool = false,
+    /// Advanced SIMD (NEON), on the same register file.
+    neon: bool = false,
 };
 
 pub const Op = enum {

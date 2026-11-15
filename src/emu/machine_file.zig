@@ -126,6 +126,14 @@ pub const Machine = struct {
     interrupt_controller: ?InterruptController = null,
     boot: Boot = .bare,
     high_vectors: bool = false,
+    /// A Linux boot ("boot": "linux"): the flattened device tree to hand
+    /// the kernel (a .dtb, relative to the machine file), placed as QEMU
+    /// places it -- RAM base + min(RAM / 2, 128 MiB) -- with the kernel
+    /// image at RAM base + 0x10000.
+    dtb: ?[]const u8 = null,
+    /// HVC is answered by PSCI firmware (QEMU's virt board, `method =
+    /// "hvc"` in its device tree).
+    psci: bool = false,
 
     pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null };
     pub const IcKind = enum { pl190, gicv2 };
@@ -320,7 +328,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "flash",                "vector_table", "peripherals",  "injections",     "unmapped",
         "semihosting",          "bitband",      "nvic_irqs",    "nvic_prio_bits", "interrupts",
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
-        "interrupt_controller", "boot",         "high_vectors",
+        "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -414,6 +422,14 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     if (try optString(obj, "boot", diag)) |v| m.boot = std.meta.stringToEnum(Machine.Boot, v) orelse {
         diag.set("boot", .{});
         return Error.BadValue;
+    };
+    m.dtb = try optString(obj, "dtb", diag);
+    if (obj.get("psci")) |v| m.psci = switch (v) {
+        .bool => |b| b,
+        else => {
+            diag.set("psci", .{});
+            return Error.BadValue;
+        },
     };
     if (obj.get("high_vectors")) |v| m.high_vectors = switch (v) {
         .bool => |b| b,

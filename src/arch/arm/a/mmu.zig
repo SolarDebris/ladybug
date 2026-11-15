@@ -1,6 +1,7 @@
 //! The ARMv7-A MMU: the short-descriptor translation table walk, with
 //! domains, access permissions and the fault status an abort reports
-//! (DDI 0406C, B3.3 and B3.5).
+//! (DDI 0406C, B3.3 and B3.5), and the Large Physical Address Extension's
+//! long-descriptor walk (B3.6) that TTBCR.EAE selects.
 //!
 //! The walk reads the tables through the address space's *host* side, so a
 //! table that lives in guest RAM is read without recursing into
@@ -39,10 +40,23 @@ pub const Fs = struct {
     pub const external: u5 = 0b01000; // synchronous, not on a walk
 };
 
-/// Why a translation failed, as the fault registers want it.
+/// Long-format STATUS[5:0] codes (LPAE), each but the last two plus the
+/// lookup level.
+pub const LongFs = struct {
+    pub const translation: u6 = 0b000100;
+    pub const access_flag: u6 = 0b001000;
+    pub const permission: u6 = 0b001100;
+    pub const external_walk: u6 = 0b010100;
+    pub const external: u6 = 0b010000;
+    pub const alignment: u6 = 0b100001;
+};
+
+/// Why a translation failed, as the fault registers want it: a short-
+/// format FS with its domain, or (`long`) a long-format STATUS.
 pub const Fault = struct {
-    fs: u5,
+    fs: u6,
     domain: u4 = 0,
+    long: bool = false,
 };
 
 /// The registers the walk reads. Passed in rather than reached for, so the
@@ -55,8 +69,11 @@ pub const Regs = struct {
     /// SCTLR.AFE: AP[0] is an access flag and permissions come from
     /// AP[2:1] -- the model Linux uses.
     afe: bool = false,
-    /// The current ASID (CONTEXTIDR[7:0]).
+    /// The current ASID (CONTEXTIDR[7:0]; with LPAE, the ASID field of the
+    /// TTBR that TTBCR.A1 names).
     asid: u8 = 0,
+    /// TTBCR.EAE: the long-descriptor format.
+    lpae: bool = false,
 };
 
 /// What a page allows, kept so a TLB hit can be checked again.
@@ -69,6 +86,10 @@ pub const Perms = struct {
     /// A section or supersection, rather than a second-level page: the
     /// fault codes differ.
     section: bool = false,
+    /// From a long-descriptor walk, at this level: the fault codes are the
+    /// long format's, and AP[2:1] is the only permission model.
+    long: bool = false,
+    level: u2 = 0,
 };
 
 const Entry = struct {
@@ -138,13 +159,14 @@ pub const Tlb = struct {
 
 /// Is this access allowed? Null if it is, else why not.
 pub fn check(p: Perms, afe: bool, kind: AccessKind, priv: bool) ?Fault {
-    const dom_fault: u5 = if (p.section) Fs.domain_section else Fs.domain_page;
-    _ = dom_fault;
-    const perm_fault: u5 = if (p.section) Fs.permission_section else Fs.permission_page;
+    const perm: Fault = if (p.long)
+        .{ .fs = LongFs.permission | p.level, .long = true }
+    else
+        .{ .fs = if (p.section) Fs.permission_section else Fs.permission_page, .domain = p.domain };
     // Execute-never, which is a permission fault for a fetch only.
-    if (kind == .fetch and (p.xn or (priv and p.pxn))) return .{ .fs = perm_fault, .domain = p.domain };
+    if (kind == .fetch and (p.xn or (priv and p.pxn))) return perm;
     const write = kind == .write;
-    const ok = if (afe) switch (@as(u2, @truncate(p.ap >> 1))) {
+    const ok = if (afe or p.long) switch (@as(u2, @truncate(p.ap >> 1))) {
         // AP[2:1], with AP[0] the access flag checked during the walk.
         0b00 => priv, // privileged read/write, no user access
         0b01 => true, // read/write at both levels
@@ -159,7 +181,7 @@ pub fn check(p: Perms, afe: bool, kind: AccessKind, priv: bool) ?Fault {
         0b101 => priv and !write, // privileged read-only
         0b110, 0b111 => !write, // read-only at both levels
     };
-    if (!ok) return .{ .fs = perm_fault, .domain = p.domain };
+    if (!ok) return perm;
     return null;
 }
 
@@ -183,6 +205,7 @@ pub fn translate(
         }
         return (@as(u64, e.ppn) << 12) | (va & 0xfff);
     }
+    if (regs.lpae) return translateLong(space, tlb, regs, va, kind, priv, fault);
 
     // -- the first level ----------------------------------------------------
     const n: u5 = @truncate(regs.ttbcr & 7);
@@ -304,6 +327,109 @@ pub fn translate(
 
     tlb.put(.{ .valid = true, .vpn = vpn, .ppn = ppn, .asid = regs.asid, .global = global, .perms = perms, .big = big });
     return (@as(u64, ppn) << 12) | (va & 0xfff);
+}
+
+/// The long-descriptor walk (DDI 0406C, B3.6), with the 4 KiB granule
+/// and a 32-bit input address. T0SZ and T1SZ split the space between
+/// TTBR0 (from the bottom) and TTBR1 (from the top); a region of more than
+/// 1 GiB starts at the first level (1 GiB blocks), one of 1 GiB or less at
+/// the second (2 MiB blocks); the third holds 4 KiB pages. A table
+/// descriptor's XNTable, PXNTable and APTable restrict everything below
+/// it. There are no domains, and the access flag is always on.
+fn translateLong(
+    space: *AddressSpace,
+    tlb: *Tlb,
+    regs: Regs,
+    va: u32,
+    kind: AccessKind,
+    priv: bool,
+    fault: *Fault,
+) AccessError!u64 {
+    const t0sz: u5 = @truncate(regs.ttbcr & 7);
+    const t1sz: u5 = @truncate((regs.ttbcr >> 16) & 7);
+    const use1 = if (t1sz != 0 and va >> @intCast(32 - @as(u6, t1sz)) == (@as(u32, 1) << t1sz) - 1)
+        true
+    else if (t0sz == 0 or va >> @intCast(32 - @as(u6, t0sz)) == 0)
+        false
+    else {
+        fault.* = .{ .fs = LongFs.translation | 1, .long = true };
+        return AccessError.Translation;
+    };
+    const epd = if (use1) regs.ttbcr & (1 << 23) != 0 else regs.ttbcr & (1 << 7) != 0;
+    if (epd) {
+        fault.* = .{ .fs = LongFs.translation | 1, .long = true };
+        return AccessError.Translation;
+    }
+    const tsz: u6 = if (use1) t1sz else t0sz;
+    const inputsize: u6 = 32 - tsz;
+    var level: u2 = if (inputsize > 30) 1 else 2;
+    // The first table: its index bits are what the input size leaves above
+    // the level's block size, and it is aligned to its own size.
+    const lsb: u6 = if (level == 1) 30 else 21;
+    const align_bits: u6 = inputsize - lsb + 3;
+    const ttbr = if (use1) regs.ttbr1 else regs.ttbr0;
+    var base: u64 = ttbr & 0xff_ffff_ffff & ~((@as(u64, 1) << align_bits) - 1);
+    var index: u64 = (va >> @intCast(lsb)) & ((@as(u32, 1) << @intCast(inputsize - lsb)) - 1);
+    var xn_table = false;
+    var pxn_table = false;
+    var ap_table: u2 = 0;
+    const desc: u64 = while (true) {
+        const d = readTable64(space, base + index * 8) orelse {
+            fault.* = .{ .fs = LongFs.external_walk | level, .long = true };
+            return AccessError.Translation;
+        };
+        const kind_bits: u2 = @truncate(d);
+        if (level < 3 and kind_bits == 0b11) {
+            // A table: the next level, and its restrictions.
+            xn_table = xn_table or (d >> 60) & 1 != 0;
+            pxn_table = pxn_table or (d >> 59) & 1 != 0;
+            ap_table |= @truncate(d >> 61);
+            base = d & 0xff_ffff_f000;
+            level += 1;
+            index = (va >> (if (level == 2) @as(u5, 21) else 12)) & 0x1ff;
+            continue;
+        }
+        if ((level < 3 and kind_bits == 0b01) or (level == 3 and kind_bits == 0b11)) break d;
+        fault.* = .{ .fs = LongFs.translation | level, .long = true };
+        return AccessError.Translation;
+    };
+    if ((desc >> 10) & 1 == 0) {
+        fault.* = .{ .fs = LongFs.access_flag | level, .long = true };
+        return AccessError.Translation;
+    }
+    const block_bits: u6 = switch (level) {
+        1 => 30,
+        2 => 21,
+        else => 12,
+    };
+    const oa = desc & 0xff_ffff_ffff & ~((@as(u64, 1) << block_bits) - 1);
+    const pa = oa | (va & ((@as(u64, 1) << block_bits) - 1));
+    // AP[2:1] in bits 7:6, as the short format's AFE model reads them;
+    // APTable[1] takes write access away, APTable[0] User access.
+    const ap2: u3 = @intCast(((desc >> 7) & 1) | ((ap_table >> 1) & 1));
+    const ap1: u3 = if (ap_table & 1 != 0) 0 else @intCast((desc >> 6) & 1);
+    const perms = Perms{
+        .ap = (ap2 << 2) | (ap1 << 1) | 1,
+        .xn = xn_table or (desc >> 54) & 1 != 0,
+        .pxn = pxn_table or (desc >> 53) & 1 != 0,
+        .section = level < 3,
+        .long = true,
+        .level = level,
+    };
+    const vpn = va >> 12;
+    const entry = Entry{ .valid = true, .vpn = vpn, .ppn = @intCast(pa >> 12), .asid = regs.asid, .global = (desc >> 11) & 1 == 0, .perms = perms, .big = level < 3 };
+    tlb.put(entry);
+    if (check(perms, true, kind, priv)) |f| {
+        fault.* = f;
+        return AccessError.Translation;
+    }
+    return pa;
+}
+
+fn readTable64(space: *AddressSpace, pa: u64) ?u64 {
+    var buf: [8]u8 = undefined;
+    space.readBytes(pa, &buf) catch return null;
+    return std.mem.readInt(u64, &buf, .little);
 }
 
 /// DACR for one domain: null to check permissions (client), true to skip
@@ -513,4 +639,59 @@ test "invalidating one address of a section drops the whole mapping" {
     tlb.flushVa(0x4010_0000);
     try testing.expectEqual(0x4000_0000, try translate(&s, &tlb, regs, 0x4010_0000, .read, true, &f));
     try testing.expectEqual(0x4000_1000, try translate(&s, &tlb, regs, 0x4010_1000, .read, true, &f));
+}
+
+fn put64(s: *AddressSpace, pa: u64, v: u64) !void {
+    try s.writeBytes(pa, std.mem.asBytes(&v));
+}
+
+test "LPAE: three levels, table restrictions, the TTBR1 split and long-format faults" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try testSpace(&s);
+    // TTBR0 (T0SZ 0, T1SZ 2: the top GiB is TTBR1's): a 4-entry first
+    // level at 0x40000000. GiB 1 is a table at 0x40001000 with XNTable and
+    // APTable[0] (no User access below); its 2 MiB entry 8 (0x41000000) is
+    // a table at 0x40002000, whose page 3 maps 0x40180000 read/write.
+    // GiB 0 is a 1 GiB block, User read-only, without the access flag.
+    const AF: u64 = 1 << 10;
+    try put64(&s, 0x4000_0000, 0x0000_0000 | AF | (0b11 << 6) | 0b01);
+    try put64(&s, 0x4000_0008, 0x4000_1000 | (1 << 60) | (1 << 61) | 0b11);
+    try put64(&s, 0x4000_1000 + 8 * 8, 0x4000_2000 | 0b11);
+    try put64(&s, 0x4000_2000 + 3 * 8, 0x4018_0000 | AF | (0b01 << 6) | 0b11);
+    // Page 4 has no access flag; page 5 is invalid.
+    try put64(&s, 0x4000_2000 + 4 * 8, 0x4018_1000 | 0b11);
+    // TTBR1: a 512-entry second level at 0x40003000 for 0xc0000000..;
+    // entry 0 a 2 MiB block onto 0x40000000, privileged read-only.
+    try put64(&s, 0x4000_3000, 0x4000_0000 | AF | (0b10 << 6) | 0b01);
+    var tlb = Tlb{};
+    var f = Fault{ .fs = 0 };
+    const regs = Regs{ .ttbr0 = 0x4000_0000, .ttbr1 = 0x4000_3000, .ttbcr = (1 << 31) | (2 << 16), .lpae = true };
+
+    try testing.expectEqual(0x4018_0abc, try translate(&s, &tlb, regs, 0x4100_3abc, .write, true, &f));
+    // APTable[0]: no User access, though the page says read/write for all.
+    tlb.flush();
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0x4100_3000, .read, false, &f));
+    try testing.expectEqual(LongFs.permission | 3, f.fs);
+    try testing.expect(f.long);
+    // XNTable: no fetch.
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0x4100_3000, .fetch, true, &f));
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0x4100_4000, .read, true, &f));
+    try testing.expectEqual(LongFs.access_flag | 3, f.fs);
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0x4100_5000, .read, true, &f));
+    try testing.expectEqual(LongFs.translation | 3, f.fs);
+    // A level-1 block: User may read, not write.
+    try testing.expectEqual(0x0012_3456, try translate(&s, &tlb, regs, 0x0012_3456, .read, false, &f));
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0x0012_3456, .write, false, &f));
+    try testing.expectEqual(LongFs.permission | 1, f.fs);
+    // TTBR1, starting at the second level.
+    try testing.expectEqual(0x4001_2345, try translate(&s, &tlb, regs, 0xc001_2345, .read, true, &f));
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0xc001_2345, .write, true, &f));
+    try testing.expectEqual(LongFs.permission | 2, f.fs);
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, regs, 0xc020_0000, .read, true, &f));
+    try testing.expectEqual(LongFs.translation | 2, f.fs);
+    // EPD1 turns TTBR1's walks off.
+    tlb.flush();
+    try testing.expectError(AccessError.Translation, translate(&s, &tlb, Regs{ .ttbr0 = regs.ttbr0, .ttbr1 = regs.ttbr1, .ttbcr = regs.ttbcr | (1 << 23), .lpae = true }, 0xc001_2345, .read, true, &f));
+    try testing.expectEqual(LongFs.translation | 1, f.fs);
 }

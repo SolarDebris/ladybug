@@ -266,7 +266,9 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             const c: decode.Cond = @enumFromInt(i.imm);
             try w.print(" {s}", .{@tagName(c)});
         },
-        .svc, .bkpt, .udf => try w.print(" #{d}", .{i.imm}),
+        .svc, .bkpt, .udf, .hvc => try w.print(" #{d}", .{i.imm}),
+        // Advanced SIMD has no listing of its own yet: the A32 encoding.
+        .neon, .neon_ls => try w.print(" 0x{x:0>8}", .{i.imm}),
         .mrs => try w.print(" {s}, {s}", .{ reg_names[i.rd], sysmName(i.imm) }),
         .msr => try w.print(" {s}, {s}", .{ sysmName(i.imm), reg_names[i.rn] }),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),

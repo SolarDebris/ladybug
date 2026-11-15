@@ -8,7 +8,9 @@
  * the fuzz input stream is the other end of the wire.
  *
  * Machine file args (all optional):
- *   { "rx": "none" | "fuzz" | "console", "verbose": true }
+ *   { "rx": "none" | "fuzz" | "console", "id": "luminary" | "arm", "verbose": true }
+ * "id" picks the peripheral ID: the Luminary variant's (default) or Arm's own
+ * PL011's, which Linux's amba-pl011 driver binds to.
  *
  * This is also the reference for the ABI 4 create-time services: on a host
  * that has them it reads its args through `arg_str`/`arg_u64` (no JSON parsing
@@ -59,6 +61,7 @@
 /* The IDs QEMU's pl011_luminary returns, so firmware that checks them is
  * satisfied. */
 static const uint8_t luminary_id[8] = {0x11, 0x00, 0x18, 0x01, 0x0d, 0xf0, 0x05, 0xb1};
+static const uint8_t arm_id[8] = {0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1};
 
 /* Everything a snapshot has to capture: the registers. Kept apart from the
  * host pointer so save/restore can copy it whole. */
@@ -72,6 +75,7 @@ typedef struct uart {
     const lb_host_api *host;
     int rx_fuzz;
     int rx_console;
+    const uint8_t *id;  /* the peripheral and cell IDs it reports */
     uint64_t base;      /* where the machine file mapped us (ABI 4), for logs */
     char name[32];      /* our machine-file instance name (ABI 4) */
     uart_regs r;
@@ -111,6 +115,9 @@ static void *uart_create(const lb_host_api *host, const char *args_json) {
         host->arg_str(host->host, "rx", rx, sizeof rx);
         u->rx_fuzz = strcmp(rx, "fuzz") == 0;
         u->rx_console = strcmp(rx, "console") == 0;
+        char id[16] = "luminary";
+        host->arg_str(host->host, "id", id, sizeof id);
+        u->id = strcmp(id, "arm") == 0 ? arm_id : luminary_id;
         u->base = host->dev_base;
         snprintf(u->name, sizeof u->name, "%s", host->instance_name);
         if (host->arg_u64(host->host, "verbose", 0)) {
@@ -122,6 +129,7 @@ static void *uart_create(const lb_host_api *host, const char *args_json) {
     } else {
         u->rx_fuzz = has_value(args_json, "rx", "fuzz");
         u->rx_console = has_value(args_json, "rx", "console");
+        u->id = has_value(args_json, "id", "arm") ? arm_id : luminary_id;
     }
     uart_reset(u);
     return u;
@@ -154,7 +162,7 @@ static void uart_destroy(void *dev) { free(dev); }
 static uint64_t uart_read(void *dev, uint64_t offset, uint32_t size) {
     uart *u = dev;
     (void)size;
-    if (offset >= UART_ID && offset < UART_ID + 0x20) return luminary_id[(offset - UART_ID) / 4];
+    if (offset >= UART_ID && offset < UART_ID + 0x20) return u->id[(offset - UART_ID) / 4];
     switch (offset) {
     case UART_DR:
         if (u->rx_fuzz) {

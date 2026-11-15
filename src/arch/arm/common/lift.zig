@@ -33,6 +33,7 @@ const TranslateError = emu.engine.TranslateError;
 
 const decode = @import("decode.zig");
 const decode_a32 = @import("decode_a32.zig");
+const neon = @import("neon.zig");
 const dsp_lift = @import("dsp_lift.zig");
 const vfp_lift = @import("vfp_lift.zig");
 const Insn = decode.Insn;
@@ -203,6 +204,12 @@ pub const HelperId = enum(u32) {
     psr_read,
     /// (spsr, mask, value, pc): MSR.
     psr_write,
+    /// (pc, imm): HVC. The lifter has pointed PC at the next instruction.
+    hvc,
+    /// (encoding, core) -> value: an Advanced SIMD data-processing
+    /// instruction or transfer, in its A32 form; `core` is the register a
+    /// transfer from the core reads, the result what one to it writes.
+    neon,
 };
 
 const G = struct {
@@ -247,7 +254,7 @@ pub fn advanceIt(it: u8) u8 {
 
 /// Lift a block starting at `start`, with ITSTATE `it0`.
 pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
-    if (target.a_arch) |arch| if (mode & MODE_THUMB == 0) return translateA32(space, target, arch, start, max_insns, b);
+    if (target.a_arch) |arch| if (mode & MODE_THUMB == 0) return translateA32(space, target, arch, start, mode, max_insns, b);
     const profile = target.profile;
     const fp_ready = mode & MODE_FP_READY != 0;
     const ns = target.security != null and mode & MODE_NS != 0;
@@ -347,7 +354,7 @@ pub fn translate(space: *AddressSpace, target: Target, start: u32, mode: u64, ma
 
 /// Lift a block of A32 instructions. Each instruction's condition skips its
 /// body with a forward branch (there is no IT state; the extra word is 0).
-fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, start: u32, max_insns: u32, b: *Block) TranslateError!void {
+fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, start: u32, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     const g = try globals(b, target.layout);
     var pc = start;
     var n: u32 = 0;
@@ -356,7 +363,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             if (n == 0) return TranslateError.FetchFault;
             break;
         };
-        var insn = decode_a32.decodeA32(arch, @truncate(raw));
+        var insn = decode_a32.decodeA32With(arch, target.fpu, @truncate(raw));
         const next = pc +% 4;
         try b.insnStart(pc, 0);
         n += 1;
@@ -371,7 +378,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             .i = insn,
             .in_it = false,
             .layout = &target.layout,
-            .fp_ready = false,
+            .fp_ready = mode & MODE_FP_READY != 0,
             .arm = true,
             .a_arch = arch,
             .idiv = target.idiv,
@@ -639,7 +646,11 @@ const L = struct {
     }
 
     fn fpTransfer(self: *L) !Flow {
-        try self.fpCheck();
+        // On the A profile VMRS and VMSR check their own access: the ID
+        // registers and FPEXC are reachable with the FPU disabled, which
+        // is how a kernel finds and turns it on.
+        const sys = self.a_arch != null and (self.i.fp.xfer == .vmrs or self.i.fp.xfer == .vmsr);
+        if (!sys) try self.fpCheck();
         switch (self.i.fp.xfer) {
             .core_single => |x| return self.fpMove(x.to_core, x.rt, x.s),
             .core_scalar => |x| return self.fpMove(x.to_core, x.rt, @as(u32, x.d) * 2 + x.index),
@@ -660,7 +671,7 @@ const L = struct {
             },
             .vmrs => |x| {
                 const v = try self.tmp();
-                try self.call(.vmrs, v, &.{try self.c(x.reg)}, .{});
+                try self.call(.vmrs, v, &.{ try self.c(x.reg), try self.c(self.pc) }, .{});
                 if (x.rt != 15) return self.writeReg(x.rt, v);
                 // VMRS APSR_nzcv, FPSCR: the FP flags into the core's.
                 const g = self.g;
@@ -672,10 +683,77 @@ const L = struct {
                 return .next;
             },
             .vmsr => |x| {
-                try self.call(.vmsr, null, &.{ try self.c(x.reg), try self.reg(x.rt) }, .{});
-                return .next;
+                try self.call(.vmsr, null, &.{ try self.c(x.reg), try self.reg(x.rt), try self.c(self.pc) }, .{});
+                // FPEXC decides whether blocks are FP-ready: re-key.
+                return if (self.a_arch != null) .end else .next;
             },
         }
+    }
+
+    fn neonInsn(self: *L) !Flow {
+        try self.fpCheck();
+        const x = self.i.imm;
+        if (neon.isTransfer(x)) {
+            const rt: u4 = @truncate(x >> 12);
+            if (x & (1 << 20) != 0) {
+                // A scalar to the core.
+                const v = try self.tmp();
+                try self.call(.neon, v, &.{ try self.c(x), try self.c(0) }, .{});
+                return self.writeReg(rt, v);
+            }
+            try self.call(.neon, null, &.{ try self.c(x), try self.reg(rt) }, .{});
+            return .next;
+        }
+        try self.call(.neon, null, &.{ try self.c(x), try self.c(0) }, .{});
+        return .next;
+    }
+
+    /// VLDn/VSTn: each element a guest access of its own size, to or from
+    /// its place in the register file; every load before any register is
+    /// written, so a fault leaves the registers as they were. (The
+    /// alignment an encoding asks for is not checked yet.)
+    fn neonLoadStore(self: *L) !Flow {
+        try self.fpCheck();
+        const ls = neon.decodeLoadStore(self.i.imm).?;
+        const base = try self.reg(ls.rn);
+        var vals: [32]TempRef = undefined;
+        for (ls.accesses[0..ls.count], 0..) |acc, k| {
+            const addr = if (acc.offset == 0) base else try self.bin(.add, base, try self.c(acc.offset));
+            const mo = ir.MemOp{ .size = switch (acc.bytes) {
+                1 => .b,
+                2 => .w,
+                4 => .l,
+                else => .q,
+            } };
+            const ty: ir.Type = if (acc.bytes == 8) .i64 else .i32;
+            const at = self.fpWord(0) + acc.reg_byte;
+            if (ls.load) {
+                vals[k] = if (acc.bytes == 8) try self.tmp64() else try self.tmp();
+                try self.b.guestLoad(ty, vals[k], addr, mo);
+            } else {
+                const v = if (acc.bytes == 8) try self.tmp64() else try self.tmp();
+                try self.b.loadState(ty, v, at, mo);
+                try self.b.guestStore(ty, addr, v, mo);
+            }
+        }
+        if (ls.load) for (ls.accesses[0..ls.count], 0..) |acc, k| {
+            const ty: ir.Type = if (acc.bytes == 8) .i64 else .i32;
+            const mo = ir.MemOp{ .size = switch (acc.bytes) {
+                1 => .b,
+                2 => .w,
+                4 => .l,
+                else => .q,
+            } };
+            for (0..acc.copies) |cpy| {
+                try self.b.storeState(ty, vals[k], self.fpWord(0) + acc.reg_byte + @as(u32, @intCast(cpy)) * acc.bytes, mo);
+            }
+        };
+        switch (ls.rm) {
+            15 => {},
+            13 => try self.setReg(ls.rn, try self.bin(.add, base, try self.c(ls.total))),
+            else => try self.setReg(ls.rn, try self.bin(.add, base, try self.reg(ls.rm))),
+        }
+        return .next;
     }
 
     /// Rt <-> FP register word `w`.
@@ -977,6 +1055,14 @@ const L = struct {
                 try self.b.exitTb(0);
                 break :blk .jumped;
             },
+            .hvc => blk: {
+                // Firmware (PSCI) answers in r0, or it is UNDEFINED; either
+                // way the block ends here.
+                try self.b.movi(.i32, self.g.r[15], self.next);
+                try self.call(.hvc, null, &.{ try self.c(self.pc), try self.c(i.imm) }, .{});
+                try self.b.exitTb(0);
+                break :blk .jumped;
+            },
             .svc => blk: {
                 // The exception returns to the next instruction.
                 try self.b.movi(.i32, self.g.r[15], self.next);
@@ -1006,6 +1092,8 @@ const L = struct {
                 break :blk .end;
             },
             .dsp => self.dspInsn(),
+            .neon => self.neonInsn(),
+            .neon_ls => self.neonLoadStore(),
             .vfp => self.fpDataProcessing(),
             .vldst => self.fpLoadStore(),
             .vxfer => self.fpTransfer(),
