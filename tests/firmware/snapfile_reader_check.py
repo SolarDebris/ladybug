@@ -139,11 +139,12 @@ def image_hash(elf):
     p_vaddr -- and whether the entry is a u64 the doc does not say: try both.)"""
     d = open(elf, "rb").read()
     assert d[:4] == b"\x7fELF" and d[4] == 1, "32-bit ELF only"
-    entry, phoff = struct.unpack_from("<II", d, 24)
-    phentsize, phnum = struct.unpack_from("<HH", d, 42)
+    e = ">" if d[5] == 2 else "<"   # big-endian MIPS
+    entry, phoff = struct.unpack_from(e + "II", d, 24)
+    phentsize, phnum = struct.unpack_from(e + "HH", d, 42)
     segs = []
     for i in range(phnum):
-        t, off, va, pa, fsz, msz = struct.unpack_from("<IIIIII", d, phoff + i * phentsize)
+        t, off, va, pa, fsz, msz = struct.unpack_from(e + "IIIIII", d, phoff + i * phentsize)
         if t == 1 and msz:
             segs.append((va, pa, d[off:off + fsz], msz - fsz))
     out = {}
@@ -196,11 +197,12 @@ def check(lb, w, at, tmp):
     else:
         sv = {k: int.from_bytes(s["state"][o:o + wd], "little") for k, (o, wd) in s["schema"].items()}
         tv = {k: int.from_bytes(t.state[o:o + wd], "little") for k, (o, wd) in t.schema.items()}
-        # r15 is skipped: in the trace's state it is only current at block
-        # ends (the text trace takes each line's pc from the insn record), so
-        # it is stale mid-block; the snapshot's r15 is the next pc, which
-        # snapshot_check.py covers by restoring.
-        d = [f"{k} {sv[k]:x} vs trace {tv[k]:x}" for k in sv if sv[k] != tv[k] and k != "r15"]
+        # r15 (MIPS: pc and ds) is skipped: in the trace's state it is only
+        # current at block ends (the text trace takes each line's pc from
+        # the insn record), so it is stale mid-block; the snapshot's is
+        # where the next instruction is (and whether it is a pending delay
+        # slot), which snapshot_check.py covers by restoring.
+        d = [f"{k} {sv[k]:x} vs trace {tv[k]:x}" for k in sv if sv[k] != tv[k] and k not in ("r15", "pc", "ds")]
         if d:
             bad.append("registers: " + ", ".join(d[:5]))
     if [(k, b, z, nm) for k, b, z, nm in s["regions"]] != t.regions:

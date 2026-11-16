@@ -106,6 +106,7 @@ class Reader:
         host_len = self.u("Q") if flags & 32 else None    # host write: the whole range
         issued = self.u("Q") if flags & 64 else None      # aliased: the address the guest named
         write, dev, unmapped = flags & 1, flags & 2, flags & 4
+        self.big = flags & 128   # value's most significant byte at addr
         if issued is not None:
             self.aliased += 1
         if host_len is not None:
@@ -129,7 +130,7 @@ class Reader:
             if old is not None:
                 self.check(addr, size, old & mask, pc, "store's old")
             for i in range(size):
-                self.shadow[addr + i] = (value >> (8 * i)) & 0xff
+                self.shadow[addr + i] = self.byte(value, size, i)
             # A host write carries only its first `size` bytes, so the rest of
             # the range is no longer known: forget it rather than trust it.
             if host_len is not None and host_len > size:
@@ -138,12 +139,16 @@ class Reader:
         else:
             self.check(addr, size, value & mask, pc, "load")
             for i in range(size):
-                self.shadow[addr + i] = (value >> (8 * i)) & 0xff
+                self.shadow[addr + i] = self.byte(value, size, i)
+
+    def byte(self, v, size, i):
+        """The byte of a `size`-byte value at addr + i, in the access's order."""
+        return (v >> (8 * (size - 1 - i if self.big else i))) & 0xff
 
     def check(self, addr, size, v, pc, what):
         for i in range(size):
             k = self.shadow.get(addr + i)
-            if k is not None and k != (v >> (8 * i)) & 0xff:
+            if k is not None and k != self.byte(v, size, i):
                 if len(self.mem_errors) < 5:
                     self.mem_errors.append(f"{what} at pc={pc:#x} addr={addr:#x}/{size}: {v:#x}, shadow byte {i} is {k:#x}")
                 return

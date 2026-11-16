@@ -68,9 +68,11 @@ pub const MmioStats = struct {
         // Is it a register? Ask where the access *landed*: a write through
         // a Cortex-M bit-band window names a window address that resolves
         // to the window itself, and only the landing says which device
-        // byte it changes. The table is still keyed by the address the
+        // byte it changes; behind an MMU only the translation says what
+        // the address is. The table is still keyed by the address the
         // guest named, which is what a reader of the firmware sees.
-        const landed = if (a.pa != 0) a.pa else a.addr;
+        // Behind an MMU, the physical address the access used.
+        const landed = a.phys orelse if (a.pa != 0) a.pa else a.addr;
         if (self.space.resolve(landed)) |found| {
             switch (found[0].kind) {
                 .mmio => {},

@@ -23,9 +23,11 @@ lb = os.path.abspath(args.ladybug)
 def ram(machine):
     import json
     d = json.load(open(machine))
+    # The debugger reads virtual addresses: MIPS reaches RAM through KSEG0.
+    kseg0 = 0x8000_0000 if d.get("arch", "").startswith("mips") else 0
     for r in d.get("memory", []):
         if r.get("kind") == "ram":
-            return int(str(r["base"]), 0), min(int(str(r["size"]).rstrip("KkMm"), 0) * (1024 if str(r["size"])[-1] in "Kk" else 1048576 if str(r["size"])[-1] in "Mm" else 1), 1 << 18)
+            return kseg0 | int(str(r["base"]), 0), min(int(str(r["size"]).rstrip("KkMm"), 0) * (1024 if str(r["size"])[-1] in "Kk" else 1048576 if str(r["size"])[-1] in "Mm" else 1), 1 << 18)
     return None
 
 

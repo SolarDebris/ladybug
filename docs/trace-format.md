@@ -126,17 +126,19 @@ QEMU's `-d cpu` convention. So:
 ### mem
 
     flags    u8      bit 0 write, 1 MMIO device, 2 unmapped, 3 has old,
-                     4 sign-extending load, 5 host write, 6 aliased
+                     4 sign-extending load, 5 host write, 6 aliased,
+                     7 big-endian (`value`'s most significant byte is
+                     at `addr`; else its least)
     size     u8      bytes changed (or read) at `addr`: 1, 2, 4 or 8
     pc       u64     the instruction that made the access, or 0
-    addr     u64     where the access landed: after an alias or a
-                     bit-band window, the bytes that changed
+    addr     u64     where the access landed: after an MMU, an alias or
+                     a bit-band window, the bytes that changed
     value    u64     the value read or written; for a bit-band write, the
                      target byte as it now stands
     old      u64     only with "has old": what a store to RAM or ROM
                      replaced
     region   u16     index into the arch record's regions, or 0xffff
-                     (unmapped, or not looked up behind an MMU)
+                     (unmapped, or an access an MMU split across pages)
     len      u64     only with "host write": how many bytes it covered
     issued   u64     only with "aliased": the address the guest used,
                      which `addr` is the resolution of
@@ -150,8 +152,9 @@ happened, where there was one (a flash controller programming what the
 guest stored), and is 0 for a write with no instruction behind it (a
 timer-driven DMA).
 
-An **aliased** access (flag 6) reached its bytes through a RAM alias or
-a Cortex-M bit-band window. `addr` is where the bytes are, so a reader
+An **aliased** access (flag 6) reached its bytes through a RAM alias, a
+Cortex-M bit-band window or an MMU's translation (a virtual address).
+`addr` is where the bytes are, so a reader
 following writes to a byte sees every write to it; `issued` is the
 address the guest named. A bit-band write records the one byte it
 modifies (`size` 1, `value` that byte as it now stands), not the four

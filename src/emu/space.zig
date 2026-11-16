@@ -319,6 +319,10 @@ pub const Access = struct {
     aliased: bool = false,
     signed: bool = false,
     endian: Endian = .little,
+    /// After an access through an MMU: the physical address it used (null
+    /// before it, without an MMU, or for an access split across pages).
+    /// `pa` stays the issued address there -- what a watchpoint matches.
+    phys: ?u64 = null,
 };
 
 /// Called for every guest access, twice: see `Access.phase`. In the `before`
@@ -412,6 +416,9 @@ pub const AddressSpace = struct {
     /// write ladybug makes underneath it (a flash controller programming
     /// a page) is that instruction's doing, and is reported with its pc.
     in_access_pc: ?u64 = null,
+    /// The physical address the last access through `accessPlain` used,
+    /// for the hooks' `Access.phys`.
+    last_phys: ?u64 = null,
     /// The fast memory path (`interp.Tlb`): the compact form reads and
     /// writes RAM and ROM pages through it directly. Filled by `tlbFill`,
     /// flushed here wherever a page's standing can change.
@@ -701,10 +708,12 @@ pub const AddressSpace = struct {
         self.in_access_pc = info.pc;
         defer self.in_access_pc = outer_pc;
 
+        self.last_phys = null;
         const result = override orelse try self.accessPlain(kind, addr, size, value, info);
 
         {
             a.phase = .after;
+            if (!self.identityMapped()) a.phys = self.last_phys;
             a.value = if (kind == .write) value & sizeMask(size) else result;
             // A bit-band write changed one byte of the target, not the
             // word the guest wrote: report the byte as it now stands, so
@@ -732,6 +741,7 @@ pub const AddressSpace = struct {
             self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
             return e;
         };
+        self.last_phys = pa;
         return self.accessRaw(kind, pa, size, info.endian, value, info.pc) catch |e| {
             self.last_fault = .{ .kind = kind, .va = addr, .pa = pa, .err = e };
             return e;

@@ -100,10 +100,12 @@ pub const MemFlags = packed struct(u8) {
     /// page erase, data injection -- so no instruction made it (`pc` is
     /// 0) and `len` is how many bytes it covered.
     host: bool = false,
-    /// The access went through an alias or a bit-band window: `addr` is
-    /// where it landed, and the record carries the address as issued.
+    /// The access went through an alias, a bit-band window or an MMU:
+    /// `addr` is where it landed, and the record carries the address as
+    /// issued.
     aliased: bool = false,
-    _pad: u1 = 0,
+    /// A big-endian access: `value`'s most significant byte is at `addr`.
+    big: bool = false,
 };
 
 pub const EventKind = enum(u8) { exception_entry = 1, exception_return = 2, reset = 3, _ };
@@ -411,18 +413,22 @@ pub const Recorder = struct {
             }
             return null;
         }
+        // Where the bytes are: behind an MMU, the physical address the
+        // access used, recorded as an alias is, with the issued address
+        // beside it.
+        const landed = a.phys orelse a.pa;
         var flags = MemFlags{
             .write = a.kind == .write,
             .signed = a.signed,
             .host = a.host,
-            .aliased = a.aliased,
+            .aliased = a.aliased or landed != a.pa,
+            .big = a.endian == .big,
         };
         var region: u16 = 0xffff;
-        // The device or memory the access landed on (an MMU's translation
-        // is not undone here: the region is looked up by the address when
-        // there is none).
-        if (sp.identityMapped()) {
-            if (sp.resolve(a.pa)) |found| {
+        // The device or memory the access landed on (without the physical
+        // address -- an MMU's access split across pages -- there is none).
+        if (sp.identityMapped() or a.phys != null) {
+            if (sp.resolve(landed)) |found| {
                 for (sp.regions.items, 0..) |*r, i| if (r == found[0]) {
                     region = @intCast(i);
                 };
@@ -437,7 +443,7 @@ pub const Recorder = struct {
         self.put(u8, @bitCast(flags));
         self.put(u8, landedBytes(a));
         self.put(u64, a.pc);
-        self.put(u64, a.pa);
+        self.put(u64, landed);
         self.put(u64, a.value);
         if (flags.has_old) self.put(u64, self.pending_old.?);
         self.put(u16, region);
@@ -767,6 +773,17 @@ pub fn renderText(gpa: Allocator, trace: []const u8, out: *Io.Writer, formatter:
     if (held_pc != null) try out.writeAll(held.written());
 }
 
+/// The address Tenet shows for an access: where a RAM alias or a bit-band
+/// window landed (the byte that changed), but for an MMU's translation the
+/// virtual address the guest used -- the one its disassembly names.
+fn tenetAddr(m: Mem, regions: []const Region) u64 {
+    const issued = m.issued orelse return m.addr;
+    for (regions) |rg| {
+        if (issued >= rg.base and issued - rg.base < rg.size and (rg.kind == 3 or rg.kind == 4)) return m.addr;
+    }
+    return issued;
+}
+
 /// Tenet's trace format (one line per instruction: the registers that
 /// changed, then the memory it read and wrote), for its IDA and Binary
 /// Ninja plugins. Registers are the schema's `r0`..`r15` (sp, lr and pc
@@ -779,11 +796,13 @@ pub fn renderTenet(gpa: Allocator, trace: []const u8, out: *Io.Writer) RenderErr
     var first = true;
     var mem: std.ArrayList(Mem) = .empty;
     defer mem.deinit(gpa);
+    var regions: []const Region = &.{};
     while (try r.next()) |rec| switch (rec) {
-        .arch => {
+        .arch => |a| {
             gpa.free(last);
             last = try gpa.dupe(u8, r.stateBytes());
             first = true;
+            regions = a.regions;
         },
         .mem => |m| try mem.append(gpa, m),
         .insn, .fault_insn => {
@@ -814,8 +833,12 @@ pub fn renderTenet(gpa: Allocator, trace: []const u8, out: *Io.Writer) RenderErr
             if (sep) try out.writeByte(',');
             try out.print("pc=0x{x}", .{pc});
             for (mem.items) |m| {
-                try out.print(",{s}=0x{x}:", .{ if (m.flags.write) "mw" else "mr", m.addr });
-                for (0..m.size) |k| try out.print("{X:0>2}", .{@as(u8, @truncate(m.value >> @intCast(8 * k)))});
+                try out.print(",{s}=0x{x}:", .{ if (m.flags.write) "mw" else "mr", tenetAddr(m, regions) });
+                // The bytes in memory order.
+                for (0..m.size) |k| {
+                    const i = if (m.flags.big) m.size - 1 - k else k;
+                    try out.print("{X:0>2}", .{@as(u8, @truncate(m.value >> @intCast(8 * i)))});
+                }
             }
             try out.writeByte('\n');
             mem.clearRetainingCapacity();

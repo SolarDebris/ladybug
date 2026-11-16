@@ -362,17 +362,18 @@ pub const Session = struct {
             return Error.SetupFailed;
         };
         errdefer self.image.deinit();
-        for (self.image.segments) |*seg| {
+        for (self.image.segments) |seg| {
             // A MIPS image is linked at KSEG0 or KSEG1 addresses, which
-            // are the low 512 MiB of physical memory.
-            if (self.core == .mips and seg.addr >= 0x8000_0000 and seg.addr < 0xc000_0000) seg.addr &= 0x1fff_ffff;
-            self.sys.space.writeBytes(seg.addr, seg.data) catch |e| {
+            // are the low 512 MiB of physical memory. (The image keeps its
+            // own addresses: they are what its hash covers.)
+            const at = if (self.core == .mips and seg.addr >= 0x8000_0000 and seg.addr < 0xc000_0000) seg.addr & 0x1fff_ffff else seg.addr;
+            self.sys.space.writeBytes(at, seg.data) catch |e| {
                 diag.set("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ opts.image_path, seg.addr, seg.data.len, e });
                 return Error.SetupFailed;
             };
             // .bss: zeroed in place, never a buffer the size of the segment
             // (a hostile memsz of 0xdfffffff must not allocate 3.5 GiB).
-            self.sys.space.zeroBytes(seg.addr +% seg.data.len, seg.zero_len) catch |e| {
+            self.sys.space.zeroBytes(at +% seg.data.len, seg.zero_len) catch |e| {
                 diag.set("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ opts.image_path, seg.addr +% seg.data.len, e });
                 return Error.SetupFailed;
             };
