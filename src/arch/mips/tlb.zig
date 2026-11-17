@@ -6,6 +6,8 @@
 const std = @import("std");
 
 pub const ENTRIES = 16;
+/// QEMU's MIPS_TLB_MAX: the entries and the shadows behind them.
+pub const MAX = 128;
 
 /// EntryHi's writable bits: VPN2 (31:13) and the ASID (7:0).
 pub const ENTRYHI_MASK: u32 = 0xffff_e0ff;
@@ -42,6 +44,13 @@ pub const Entry = extern struct {
 
 pub const Tlb = extern struct {
     e: [ENTRIES]Entry = @splat(.{}),
+    /// QEMU keeps an entry TLBWR replaces as a shadow behind the 16, which
+    /// still translates "as long as the guest can not tell that it's
+    /// there" -- until a TLBWI changes a mapping, a TLBR, or a TLBP that
+    /// finds one. Software sees it all the same: a store hits a page a
+    /// real 24Kc would have taken a refill for.
+    shadow: [MAX - ENTRIES]Entry = @splat(.{}),
+    shadows: u32 = 0,
     /// QEMU's Random: a linear congruential generator, never the same
     /// index twice running. Process-wide statics in QEMU, so a reset
     /// keeps them.
@@ -54,7 +63,7 @@ pub const Tlb = extern struct {
 
     /// Translate `va` for ASID `asid`: the physical address, or why not.
     pub fn lookup(self: *const Tlb, va: u32, asid: u32, store: bool) union(enum) { hit: Hit, miss: Miss } {
-        for (self.e, 0..) |en, i| {
+        for (self.inUse(), 0..) |en, i| {
             if (!en.matches(va, asid)) continue;
             const m = en.pairMask();
             const odd: u1 = @intFromBool(va & m & ~(m >> 1) != 0);
@@ -67,16 +76,68 @@ pub const Tlb = extern struct {
         return .{ .miss = .refill };
     }
 
-    /// TLBP: the matching entry's index, or null.
-    pub fn probe(self: *const Tlb, entryhi: u32) ?u32 {
-        const va = entryhi & ~@as(u32, 0x1fff);
-        for (self.e, 0..) |en, i| {
-            if (en.matches(va, entryhi & 0xff)) return @intCast(i);
-        }
-        return null;
+    /// The entries, then the shadows: the order lookups go in.
+    pub fn inUseEntries(self: *const Tlb) []const Entry {
+        return self.inUse();
     }
 
-    /// TLBWI/TLBWR: entry `i` from EntryHi, EntryLo0/1 and PageMask.
+    fn inUse(self: *const Tlb) []const Entry {
+        const all: *const [MAX]Entry = @ptrCast(&self.e);
+        return all[0 .. ENTRIES + self.shadows];
+    }
+
+    /// Drop the shadows from `first` on; they are returned, for remapping
+    /// the pages they mapped (valid until the next TLB write).
+    pub fn dropShadows(self: *Tlb, first: u32) []const Entry {
+        if (first >= self.shadows) return &.{};
+        const gone = self.shadow[first..self.shadows];
+        self.shadows = first;
+        return gone;
+    }
+
+    /// TLBP: the matching entry's index, or null -- and on a miss, any
+    /// shadow that matches goes, with those after it.
+    pub fn probe(self: *Tlb, entryhi: u32) struct { index: ?u32, dropped: []const Entry } {
+        const va = entryhi & ~@as(u32, 0x1fff);
+        for (self.e, 0..) |en, i| {
+            if (en.matches(va, entryhi & 0xff)) return .{ .index = @intCast(i), .dropped = &.{} };
+        }
+        for (self.shadow[0..self.shadows], 0..) |en, i| {
+            if (en.matches(va, entryhi & 0xff)) return .{ .index = null, .dropped = self.dropShadows(@intCast(i)) };
+        }
+        return .{ .index = null, .dropped = &.{} };
+    }
+
+    /// TLBWR: entry `i`, the one it replaces kept as a shadow if there is
+    /// room and it could be in use (global, or the current ASID's).
+    pub fn writeRandom(self: *Tlb, i: u32, entryhi: u32, lo0: u32, lo1: u32, pagemask: u32) void {
+        const old = self.e[i % ENTRIES];
+        if ((old.g != 0 or old.asid == entryhi & 0xff) and self.shadows < self.shadow.len) {
+            self.shadow[self.shadows] = old;
+            self.shadows += 1;
+        }
+        self.write(i, entryhi, lo0, lo1, pagemask);
+    }
+
+    /// TLBWI: entry `i`; unless the write only upgrades the entry's
+    /// permissions, every shadow goes (returned).
+    pub fn writeIndexed(self: *Tlb, i: u32, entryhi: u32, lo0: u32, lo1: u32, pagemask: u32) []const Entry {
+        const old = self.e[i % ENTRIES];
+        const vpn = entryhi & ~@as(u32, 0x1fff);
+        const g = lo0 & lo1 & 1;
+        const lost = struct {
+            fn bit(was: u32, now: u32, m: u32) bool {
+                return was & m != 0 and now & m == 0;
+            }
+        }.bit;
+        const changed = old.vpn2 != vpn or old.asid != entryhi & 0xff or old.g != g or
+            lost(old.lo[0], lo0, 2) or lost(old.lo[0], lo0, 4) or lost(old.lo[1], lo1, 2) or lost(old.lo[1], lo1, 4);
+        const gone = if (changed) self.dropShadows(0) else &.{};
+        self.write(i, entryhi, lo0, lo1, pagemask);
+        return gone;
+    }
+
+    /// Entry `i` from EntryHi, EntryLo0/1 and PageMask.
     pub fn write(self: *Tlb, i: u32, entryhi: u32, lo0: u32, lo1: u32, pagemask: u32) void {
         self.e[i % ENTRIES] = .{
             .vpn2 = entryhi & ~@as(u32, 0x1fff),
@@ -126,7 +187,7 @@ test "a pair of 4K pages: even, odd, ASID, global, invalid, clean" {
     try testing.expectEqual(@as(u32, 0x201ffc), t.lookup(0x0040_1ffc, 5, false).hit.pa);
     try testing.expectEqual(Tlb.Miss.refill, t.lookup(0x0040_0000, 6, false).miss);
     try testing.expectEqual(Tlb.Miss.modified, t.lookup(0x0040_1000, 5, true).miss);
-    try testing.expectEqual(@as(?u32, 3), t.probe(0x0040_0005));
+    try testing.expectEqual(@as(?u32, 3), t.probe(0x0040_0005).index);
     try testing.expectEqual([4]u32{ 0x0040_0005, 0x8016, 0x8052, 0 }, t.read(3));
     t.write(4, 0x0060_0009, 0x8017, 0x8057, 0);
     try testing.expectEqual(@as(u32, 0x200000), t.lookup(0x0060_0000, 6, false).hit.pa);
@@ -139,4 +200,25 @@ test "16K pages: the odd page of a 32K pair" {
     t.write(6, 0x0100_0005, (0x400 << 6) | 0x16, (0x404 << 6) | 0x16, 0x6000);
     try testing.expectEqual(@as(u32, 0x405000), t.lookup(0x0100_5000, 5, false).hit.pa);
     try testing.expectEqual(@as(u32, 0x403ffc), t.lookup(0x0100_3ffc, 5, false).hit.pa);
+}
+
+test "TLBWR shadows the entry it replaces; TLBWI and TLBP drop shadows" {
+    var t: Tlb = .{};
+    t.write(2, 0x0040_0005, 0x8016, 0x8052, 0);
+    t.writeRandom(2, 0x0060_0005, 0x8016, 0x8056, 0);
+    // The old mapping still translates, behind the new one.
+    try testing.expectEqual(@as(u32, 0x200123), t.lookup(0x0040_0123, 5, false).hit.pa);
+    try testing.expectEqual(@as(u32, 1), t.shadows);
+    // A probe that misses the 16 but finds the shadow drops it.
+    try testing.expectEqual(@as(?u32, null), t.probe(0x0040_0005).index);
+    try testing.expectEqual(Tlb.Miss.refill, t.lookup(0x0040_0123, 5, false).miss);
+    // Not a shadow when the entry is another ASID's and not global.
+    t.writeRandom(2, 0x0080_0006, 0x8016, 0x8056, 0);
+    try testing.expectEqual(@as(u32, 0), t.shadows);
+    t.writeRandom(2, 0x00a0_0006, 0x8016, 0x8056, 0);
+    try testing.expectEqual(@as(u32, 1), t.shadows);
+    // A TLBWI that only adds permission keeps them; one that moves a page drops them.
+    try testing.expectEqual(@as(usize, 0), t.writeIndexed(2, 0x00a0_0006, 0x8016, 0x8056, 0).len);
+    try testing.expectEqual(@as(usize, 1), t.writeIndexed(2, 0x00c0_0006, 0x8016, 0x8056, 0).len);
+    try testing.expectEqual(@as(u32, 0), t.shadows);
 }

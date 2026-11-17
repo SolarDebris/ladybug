@@ -1126,11 +1126,6 @@ pub fn Engine(comptime Arch: type) type {
             return true;
         }
 
-        /// The machine clock at a block boundary: instructions retired
-        /// plus the time skipped while asleep. Called from inside a trace
-        /// at each boundary it swallowed, so a device read in the second
-        /// block of a trace sees the clock it would have seen as its own
-        /// block (the engine does exactly this once per block).
         /// The hook that brings the machine clock up to the instruction
         /// now running: for the core (`setClockHook`), and for devices on
         /// a machine with exact time (`System.setClockSync`).
@@ -1138,6 +1133,11 @@ pub fn Engine(comptime Arch: type) type {
             return .{ .ctx = self, .func = syncClockCb, .now = &self.clock };
         }
 
+        /// The machine clock at a block boundary: instructions retired
+        /// plus the time skipped while asleep. Called from inside a trace
+        /// at each boundary it swallowed, so a device read in the second
+        /// block of a trace sees the clock it would have seen as its own
+        /// block (the engine does exactly this once per block).
         fn syncClockCb(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.clock = self.env.retired +% self.sleep_offset;

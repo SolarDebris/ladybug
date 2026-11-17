@@ -13,7 +13,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | Field | Meaning |
 |---|---|
 | `name` | A label for the board. Optional. |
-| `arch` | The architecture: `"armv6m"`, `"armv7m"` (also the ARMv7E-M cores), `"armv8m.base"`, `"armv8m.main"` or `"armv8.1m.main"`. Required. |
+| `arch` | The architecture: `"armv6m"`, `"armv7m"` (also the ARMv7E-M cores), `"armv8m.base"`, `"armv8m.main"` or `"armv8.1m.main"`; `"armv4t"`, `"armv5te"`, `"armv7a"`, `"armv8a"`; `"mips32r2"`, `"mips32r2el"` ([MIPS](#mips)). Required. |
 | `cpu` | The core (below). Selects the profile, CPUID and optional features. |
 | `memory` | The memory regions (below). Required. |
 | `flash` | Which region a flat `.bin` image loads into. Defaults to the first `rom`. |
@@ -70,6 +70,21 @@ UNALIGN_TRP set). `machines/microbit.json` is an nRF51822 (micro:bit v1).
 ARMv8-M Baseline (Cortex-M23) is the same small system, plus CBZ/CBNZ,
 MOVW/MOVT, SDIV/UDIV, B.W, the exclusives, load-acquire/store-release and
 the Security Extension's instructions.
+
+## MIPS
+
+`"arch": "mips32r2"` (big-endian) or `"mips32r2el"`, `"cpu": "24kc"`: a
+MIPS32r2 24Kc as QEMU models it (`machines/malta-bare.json` for bare-metal
+test firmware, `machines/malta.json` for Linux). An ELF is entered as
+QEMU's Malta boot stub leaves a `-kernel`: kernel mode with BEV set, a0-a3,
+sp, t9, k0, k1 and ra as the stub sets them.
+
+| Field | Meaning |
+|---|---|
+| `timebase` | Time to the instruction, as QEMU's `-icount` keeps it: `{ "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }` is `-icount shift=9` on QEMU's Malta (each instruction 512 ns, Count at half the 320 MHz CPU clock, 61 instructions of boot stub before the entry). Count reads and writes see the instruction doing them, the timer fires on the instruction it falls on, a wake from WAIT lands on the timer's deadline (`sleep=off`), a faulting instruction takes no time, and devices see the time of the access. Without it Count runs at half the instruction rate and time moves per block. |
+| `boot` | `"linux"`: also write the PROM environment QEMU's Malta leaves at physical 0x2000 (argv[0] the image's file name, argv[1] `cmdline`, then memsize, ememsize, modetty0 and `rngseed`) and the board ID (0x420, a CoreLV) in the boot ROM's revision word at 0x1fc00010. |
+| `cmdline` | The kernel command line (QEMU's `-append`). Default empty. |
+| `rngseed` | The PROM environment's `rngseed`: 64 hex digits, what QEMU's `-seed` makes. The kernel parses it, so a fixed one keeps a run reproducible. |
 
 ## Memory regions
 

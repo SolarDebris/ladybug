@@ -104,6 +104,11 @@ CHECKS = [
     ("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
     ("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua"]),
+    # The OpenWrt Malta kernel against QEMU -icount's trace, by fingerprint
+    # (PLAN.md M13, MIPS-4); skipped without the image (firmware/fetch.sh).
+    ("malta-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
+                      f"{HERE}/mips/expected/malta-be.kernel.sha1", "--max-insns", "20000000",
+                      f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"]),
 ]
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

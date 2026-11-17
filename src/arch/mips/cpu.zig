@@ -391,10 +391,17 @@ pub const Cpu = struct {
     /// The halves an ASID change remaps: KUSEG, and the rest if a
     /// non-global entry maps any of it.
     fn asidHalves(self: *const Cpu) u2 {
-        for (self.tlb.e) |en| {
+        for (self.tlb.inUseEntries()) |en| {
             if (en.g == 0 and entryHalves(en) & 2 != 0) return 3;
         }
         return 1;
+    }
+
+    /// Shadow entries (tlb.zig) that went: their pages remap.
+    fn dropped(self: *Cpu, gone: []const tlb_mod.Entry) void {
+        var halves: u2 = 0;
+        for (gone) |en| halves |= entryHalves(en);
+        if (halves != 0) self.mappingChanged(halves);
     }
 
     pub fn takeRemap(self: *Cpu) u2 {
@@ -910,6 +917,7 @@ pub const Cpu = struct {
         switch (op) {
             1 => {
                 // TLBR.
+                self.dropped(self.tlb.dropShadows(0));
                 const r = self.tlb.read(c.index & 0xf);
                 if ((c.entryhi ^ r[0]) & 0xff != 0) self.mappingChanged(self.asidHalves());
                 c.entryhi = r[0];
@@ -922,13 +930,17 @@ pub const Cpu = struct {
                 // TLBWI, TLBWR.
                 const i = if (op == 2) c.index & 0xf else self.tlb.random(c.wired);
                 const before = entryHalves(self.tlb.e[i]);
-                self.tlb.write(i, c.entryhi, c.entrylo0, c.entrylo1, c.pagemask);
+                if (op == 2) {
+                    self.dropped(self.tlb.writeIndexed(i, c.entryhi, c.entrylo0, c.entrylo1, c.pagemask));
+                } else self.tlb.writeRandom(i, c.entryhi, c.entrylo0, c.entrylo1, c.pagemask);
                 self.mappingChanged(before | entryHalves(self.tlb.e[i]));
                 return 0;
             },
             8 => {
                 // TLBP: P set on a miss, the index kept.
-                if (self.tlb.probe(c.entryhi)) |i| c.index = i else c.index |= 0x8000_0000;
+                const p = self.tlb.probe(c.entryhi);
+                self.dropped(p.dropped);
+                if (p.index) |i| c.index = i else c.index |= 0x8000_0000;
                 return 0;
             },
             24 => {

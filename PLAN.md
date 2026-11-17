@@ -59,8 +59,9 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13, MIPS (MIPS-1 to MIPS-3 done: the ISA, CP0 and
-exceptions, the TLB; MIPS-4, the Malta board, next) and RISC-V. Open on ARM: half-precision
+**Next** (§4): M13, MIPS (MIPS-1 to MIPS-4 done: the ISA, CP0 and
+exceptions, the TLB, the Malta board in step with QEMU's icount;
+MIPS-5, Linux to a shell, next -- its userland is MIPS16e) and RISC-V. Open on ARM: half-precision
 arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
 at about a third of A32's per instruction.
 
@@ -2119,8 +2120,44 @@ as the oracle has it).
   where they are devices; `"boot": "linux"` with QEMU's boot-stub
   register state (a0-a3, sp; oracle_mips.py lists it). Acceptance: the
   kernel's first 5M instructions match QEMU's trace.
+  **Done (2026-11-16).** QEMU's own Malta runs Count and the RTC on
+  real time, so its trace of a kernel is not reproducible past the RTC
+  calibration loop. Under `-icount shift=9,sleep=off -rtc clock=vm`
+  it is, and ladybug now keeps the same time: a machine `"timebase"`
+  (512 ns an instruction, Count at 160 MHz, the boot stub's 61
+  instructions) gives the core QEMU's arithmetic -- Count is a base
+  plus ticks of virtual time, read and written at the instruction
+  itself; the timer's deadline is QEMU's, in ns; a wake from WAIT lands
+  on the deadline, off the tick grid (sleep=off); a faulting
+  instruction takes no time (icount counts only instructions that
+  complete). The engine stops a block where a deadline falls inside it
+  (an arch's `exactTime`), and devices read the clock at the access.
+  `machines/malta.json` is `-M malta -cpu 24Kc -m 256 -nodefaults`
+  with `-seed 1` (the PROM environment's rngseed, which the kernel
+  parses): `"boot": "linux"` writes QEMU's PROM environment and the
+  board ID. plugins/malta.lua is the board as QEMU builds it: the
+  GT-64120 (registers as the boot stub leaves them, PCI bus 0's
+  configuration space read from QEMU), the PIIX4's 8259 pair, 8254,
+  MC146818, 8237, empty IDE channels, bus-master DMA and USB
+  controller, the Super I/O's 16550s, and the FPGA registers and CBUS
+  UART -- one model for 0x18000000-0x1bffffff because the GT answers
+  interrupt acknowledge cycles from the 8259s. The core gained QEMU's
+  watch registers, Debug, ErrCtl, the cache tag/data registers,
+  Performance0 and Framemask, and QEMU's shadow TLB entries (an entry
+  TLBWR replaces still translates until TLBWI, TLBR or TLBP drops it --
+  the kernel's own stores can tell). tests/firmware/mips/kernel_check.py
+  compares a run with oracle_mips.py --stream's trace of QEMU, line by
+  line, or with a fingerprint (SHA-1 per million lines,
+  tests/firmware/mips/expected/malta-be.kernel.sha1); the gate checks
+  the first 20M instructions. The OpenWrt malta-be kernel agrees with
+  QEMU for all 120M instructions of the reference -- through the RTC calibration,
+  the timer and PIT interrupts, PCI enumeration and the ATA probe -- and
+  boots to `Run /init`, where its MIPS16e userland stops it (MIPS-5).
 - **MIPS-5. Linux.** OpenWrt malta-be to a shell through
   tests/firmware/linux/ like armsr's, milestones from QEMU's transcript.
+  The userland is MIPS16e (busybox, procd and libc carry the mips16
+  ELF flag; QEMU's 24Kc has the ASE): the 16-bit encodings, EXTEND,
+  JALX and the ISA bit in jump targets and EPC.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
 

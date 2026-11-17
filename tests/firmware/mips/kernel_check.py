@@ -9,16 +9,27 @@ zstd-compressed), made with the QEMU options the machine file describes --
 for machines/malta.json:
 
     oracle_mips.py --stream --trace-file Q.trace --max-insns N --mem 256 --seed 1 \\
-        --qemu-args "-icount shift=9,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00" image.elf
+        --qemu-args "-nodefaults -icount shift=9,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00" \\
+        image.elf
 
 ladybug runs the same image with --trace; the two streams are compared line
 by line and the first difference is shown with the lines before it. Exit 0
 if the first N instructions agree.
+
+The reference is gigabytes; what the repository keeps is its fingerprint,
+a SHA-1 of each million lines:
+
+    kernel_check.py --reference Q.trace.zst --fingerprint-out F image.elf
+    kernel_check.py --fingerprint F [--max-insns N] image.elf
+
+The second form checks ladybug against the fingerprint, a million lines at
+a time; a chunk that differs is found again with --reference to see where.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import os
 import subprocess
 import sys
@@ -62,13 +73,26 @@ def reference_lines(path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--reference", required=True)
+    ap.add_argument("--reference")
+    ap.add_argument("--fingerprint", help="check against a fingerprint file instead of a reference")
+    ap.add_argument("--fingerprint-out", help="write the reference's fingerprint")
     ap.add_argument("--machine", default=os.path.join(ROOT, "machines", "malta.json"))
     ap.add_argument("--ladybug", default=os.path.join(ROOT, "zig-out", "bin", "ladybug"))
     ap.add_argument("--max-insns", type=int, default=5_000_000)
     ap.add_argument("--context", type=int, default=4)
     ap.add_argument("image")
     a = ap.parse_args(argv)
+    if not os.path.exists(a.image):
+        print(f"kernel_check: no {a.image} (firmware/fetch.sh --linux)")
+        return 2
+    if a.fingerprint_out:
+        if not a.reference:
+            ap.error("--fingerprint-out needs --reference")
+        return write_fingerprint(a.reference, a.fingerprint_out)
+    if a.fingerprint:
+        return check_fingerprint(a)
+    if not a.reference:
+        ap.error("give --reference or --fingerprint")
 
     lb = subprocess.Popen([a.ladybug, "emu", "--machine", a.machine, "--trace", "--max-insns",
                            str(a.max_insns), a.image],
@@ -98,6 +122,63 @@ def main(argv=None):
             print(f"kernel_check: {n} instructions agree")
     lb.kill()
     lb.wait()
+    return status
+
+
+CHUNK = 1_000_000
+
+
+def chunks(lines):
+    """(count, SHA-1) of each run of CHUNK lines; the last may be short."""
+    h, n = hashlib.sha1(), 0
+    for line in lines:
+        h.update(line.encode() + b"\n")
+        n += 1
+        if n == CHUNK:
+            yield n, h.hexdigest()
+            h, n = hashlib.sha1(), 0
+    if n:
+        yield n, h.hexdigest()
+
+
+def write_fingerprint(reference, out):
+    total = 0
+    with open(out, "w") as f:
+        f.write(f"# kernel_check.py fingerprint: SHA-1 of each {CHUNK} trace lines of {os.path.basename(reference)}\n")
+        for n, digest in chunks(reference_lines(reference)):
+            if n != CHUNK:
+                break  # a short last chunk is a trace cut off, not a fingerprint
+            f.write(f"{digest}\n")
+            total += n
+    print(f"kernel_check: fingerprint of {total} instructions written to {out}")
+    return 0
+
+
+def check_fingerprint(a):
+    want = [l.strip() for l in open(a.fingerprint) if l.strip() and not l.startswith("#")]
+    limit = min(a.max_insns, len(want) * CHUNK)
+    lb = subprocess.Popen([a.ladybug, "emu", "--machine", a.machine, "--trace", "--max-insns",
+                           str(limit), a.image],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, bufsize=1 << 20)
+    ours = (l.rstrip("\n") for l in lb.stderr if l.startswith("pc="))
+    status, done = 0, 0
+    for i, (n, digest) in enumerate(chunks(ours)):
+        if n != CHUNK:
+            print(f"kernel_check: ladybug's trace ended after {done + n} instructions")
+            status = 1
+            break
+        if digest != want[i]:
+            print(f"kernel_check: instructions {done}-{done + n - 1} differ from QEMU's (chunk {i}); "
+                  f"find the first with --reference")
+            status = 1
+            break
+        done += n
+        if done >= limit:
+            break
+    lb.kill()
+    lb.wait()
+    if status == 0:
+        print(f"kernel_check: {done} instructions agree with the fingerprint")
     return status
 
 
