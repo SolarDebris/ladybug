@@ -629,7 +629,9 @@ pub fn Engine(comptime Arch: type) type {
         /// The machine's virtual clock: instructions retired plus time spent
         /// asleep. What plugins read through `icount`, and it only moves
         /// forward -- so a timer that fires during WFI reschedules from the
-        /// right instant. `sleep_offset` is the accumulated sleep.
+        /// right instant. `sleep_offset` is the accumulated sleep, less (on
+        /// an arch with `exactTime`) the instructions that faulted, which
+        /// QEMU's icount does not count either; clock arithmetic wraps.
         clock: u64 = 0,
         sleep_offset: u64 = 0,
         /// When set, `run` stops with `.requested` at the next block that
@@ -1138,7 +1140,7 @@ pub fn Engine(comptime Arch: type) type {
 
         fn syncClockCb(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            self.clock = self.env.retired + self.sleep_offset;
+            self.clock = self.env.retired +% self.sleep_offset;
             // Two things the loop checks at a block boundary and a trace
             // would otherwise swallow: code the guest has just written
             // (the rest of the trace may *be* that code), and a stop asked
@@ -1168,7 +1170,7 @@ pub fn Engine(comptime Arch: type) type {
         fn deadlineInside(self: *Self, tb: *Tb) ?u64 {
             if (comptime !@hasDecl(Arch, "exactTime")) return null;
             if (!self.arch.exactTime()) return null;
-            const now = self.env.retired + self.sleep_offset;
+            const now = self.env.retired +% self.sleep_offset;
             var d: u64 = std.math.maxInt(u64);
             if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
             if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
@@ -1385,7 +1387,7 @@ pub fn Engine(comptime Arch: type) type {
             // A budget that would end inside it wants the exact form (and
             // one already spent, the loop's stop at the boundary).
             if (self.env.budget) |left| if (left < to.insns or left == 0) return 0;
-            const now = self.env.retired + self.sleep_offset;
+            const now = self.env.retired +% self.sleep_offset;
             if (self.timer) |t| if (t.dueBy(t.ctx) <= now) return 0;
             if (self.health) |h| if (h.func(h.ctx) != null) return 0;
             if (!self.arch.quietBoundary(now)) return 0;
@@ -1642,6 +1644,12 @@ pub fn Engine(comptime Arch: type) type {
         /// ever under `--max-insns`.
         fn retireFault(self: *Self, pc: u64, charge: bool) ?Stop {
             self.env.retired += 1;
+            // The faulting instruction has its trace line, but with exact
+            // time it takes none: QEMU's icount counts only instructions
+            // that complete.
+            if (comptime @hasDecl(Arch, "exactTime")) {
+                if (self.arch.exactTime()) self.sleep_offset -%= 1;
+            }
             self.traceRelease();
             if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
             if (self.trace_sync) |t| t.flush() catch {};
@@ -1729,7 +1737,7 @@ pub fn Engine(comptime Arch: type) type {
                 // of one (`after_hooks`) keeps the clock that block began
                 // with, or a device read in the rest of it would see time
                 // the uninterrupted run did not.
-                if (resume_at != .after_hooks) self.clock = self.env.retired + self.sleep_offset;
+                if (resume_at != .after_hooks) self.clock = self.env.retired +% self.sleep_offset;
                 if (resume_at == .fresh) {
                     if (self.timer) |t| t.service(t.ctx, self.clock);
                     if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
@@ -1780,7 +1788,7 @@ pub fn Engine(comptime Arch: type) type {
                         };
                         const w = wake orelse return self.arch.sleepStop();
                         if (idle_wakes >= (1 << 20)) return self.arch.sleepStop();
-                        if (w > self.clock) self.sleep_offset += w - self.clock;
+                        if (w > self.clock) self.sleep_offset +%= w - self.clock;
                         idle_wakes += 1;
                         continue;
                     }

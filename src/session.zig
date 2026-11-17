@@ -1357,7 +1357,7 @@ pub const Session = struct {
                 // Only a resume inside a block keeps its own clock (see
                 // `snapfile.Engine.clock`); anything else derives it, so an
                 // older snapshot without one still restores.
-                c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired +| e.sleep_offset;
+                c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired +% e.sleep_offset;
                 c.engine.last_fault_pc = e.fault_pc;
                 c.engine.faults_here = e.faults_here;
                 c.engine.last_fault_retired = e.fault_retired;

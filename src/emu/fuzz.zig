@@ -289,7 +289,7 @@ pub const Fuzzer = struct {
         // reproducible fuzzer needs.
         self.engine.env.retired = snap.retired;
         self.engine.sleep_offset = snap.sleep_offset;
-        self.engine.clock = snap.retired + snap.sleep_offset;
+        self.engine.clock = snap.retired +% snap.sleep_offset;
         // Every input starts as the first did: the between-blocks work at
         // the start point runs again.
         self.engine.resume_at = .fresh;

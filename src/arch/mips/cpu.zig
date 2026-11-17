@@ -142,6 +142,19 @@ pub const Cp0 = extern struct {
     skew: u64 = 0,
     /// The machine clock after the last WAIT.
     sleep_at: u64 = 0,
+    /// Registers QEMU keeps without acting on them: eight watch pairs
+    /// (WatchHi.M chains them), Debug (EJTAG), ErrCtl, the cache tag and
+    /// data registers, Performance0, Framemask.
+    watchlo: [8]u32 = @splat(0),
+    watchhi: [8]u32 = .{ 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0 },
+    debug: u32 = 1 << 25 | 1 << 15,
+    errctl: u32 = 0,
+    taglo: u32 = 0,
+    datalo: u32 = 0,
+    taghi: u32 = 0,
+    datahi: u32 = 0,
+    perf0: u32 = 0,
+    framemask: u32 = 0,
     /// The hardware interrupt lines 0-5 (Cause.IP2-IP7), as devices drive
     /// them.
     ip_hw: u32 = 0,
@@ -740,6 +753,16 @@ pub const Cpu = struct {
             16 << 3 | 2 => self.cfg.model.config2,
             16 << 3 | 3 => self.cfg.model.config3,
             17 << 3 => c.lladdr,
+            18 << 3...18 << 3 | 7 => c.watchlo[sel & 7],
+            19 << 3...19 << 3 | 7 => c.watchhi[sel & 7],
+            21 << 3 => c.framemask,
+            23 << 3 => c.debug,
+            25 << 3 => c.perf0,
+            26 << 3 => c.errctl,
+            28 << 3, 28 << 3 | 2, 28 << 3 | 4, 28 << 3 | 6 => c.taglo,
+            28 << 3 | 1, 28 << 3 | 3, 28 << 3 | 5, 28 << 3 | 7 => c.datalo,
+            29 << 3, 29 << 3 | 2, 29 << 3 | 4, 29 << 3 | 6 => c.taghi,
+            29 << 3 | 1, 29 << 3 | 3, 29 << 3 | 5, 29 << 3 | 7 => c.datahi,
             30 << 3 => c.errorepc,
             31 << 3 => c.desave,
             else => 0,
@@ -760,7 +783,7 @@ pub const Cpu = struct {
             4 << 3 | 2 => c.userlocal = v,
             5 << 3 => c.pagemask = v & tlb_mod.PAGEMASK_MASK,
             6 << 3 => c.wired = v % tlb_mod.ENTRIES,
-            7 << 3 => c.hwrena = v,
+            7 << 3 => c.hwrena = v & 0xf,
             9 << 3 => {
                 const ns = self.nsAt(self.last_retired + 1);
                 c.count_base = v -% self.countTicks(ns);
@@ -791,6 +814,19 @@ pub const Cpu = struct {
             16 << 3 => c.config0 = (c.config0 & ~@as(u32, 7)) | (v & 7),
             30 << 3 => c.errorepc = v,
             31 << 3 => c.desave = v,
+            // No watch exceptions: WatchLo keeps the address, WatchHi the
+            // ASID, G and mask; M is read-only.
+            18 << 3...18 << 3 | 7 => c.watchlo[sel & 7] = v & ~@as(u32, 7),
+            19 << 3...19 << 3 | 7 => c.watchhi[sel & 7] = (c.watchhi[sel & 7] & 0x8000_0000) | (v & 0x40ff_0ff8),
+            21 << 3 => c.framemask = v,
+            23 << 3 => c.debug = (c.debug & 0x8c03_fc1f) | (v & 0x1330_0120),
+            25 << 3 => c.perf0 = v & 0x7ff,
+            // WST and SPR.
+            26 << 3 => c.errctl = v & 0x3000_0000,
+            28 << 3, 28 << 3 | 2, 28 << 3 | 4, 28 << 3 | 6 => c.taglo = v & 0xffff_fcf6,
+            28 << 3 | 1, 28 << 3 | 3, 28 << 3 | 5, 28 << 3 | 7 => c.datalo = v,
+            29 << 3, 29 << 3 | 2, 29 << 3 | 4, 29 << 3 | 6 => c.taghi = v,
+            29 << 3 | 1, 29 << 3 | 3, 29 << 3 | 5, 29 << 3 | 7 => c.datahi = v,
             else => {},
         }
     }
