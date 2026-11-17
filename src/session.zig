@@ -514,18 +514,20 @@ pub const Session = struct {
             diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, mips.cpu.Model.known });
             return Error.SetupFailed;
         };
-        if (self.desc.boot == .linux) {
-            diag.set("{s}: a MIPS Linux boot is not supported yet", .{opts.machine_path});
-            return Error.SetupFailed;
-        }
         const ram = self.desc.flashRegion().?;
+        const tb = self.desc.timebase;
         const cpu = mips.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .endian = march.endian(),
-            .ram_size = @truncate(ram.size),
+            // The low RAM: what the Malta decodes below its I/O at 256 MiB.
+            .ram_size = @truncate(@min(ram.size, 256 << 20)),
             .fault_log = opts.fault_log,
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,
+            .tick_ns = if (tb) |t| t.tick_ns else 1,
+            .count_hz = if (tb) |t| t.count_hz else 500_000_000,
+            .boot_ticks = if (tb) |t| t.boot_ticks else 0,
+            .exact_time = tb != null,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;
@@ -535,7 +537,54 @@ pub const Session = struct {
         self.core = .{ .mips = .{ .cpu = cpu, .engine = undefined } };
         try self.loadImage(gpa, io, opts, flash_base, diag);
         errdefer self.image.deinit();
+        if (self.desc.boot == .linux) try self.mipsPromEnv(gpa, opts, ram.size, march.endian(), diag);
         try self.finish(gpa, io, opts, diag);
+    }
+
+    /// What QEMU's Malta leaves for a `-kernel` beside the register state
+    /// (hw/mips/malta.c): the PROM environment at physical 0x2000 -- a
+    /// table of KSEG0 pointers, argv[0], argv[1] (the command line), then
+    /// the variables, each string in its own 256 bytes from 0x2040, the
+    /// table ended by a null -- and the board ID in the boot ROM's
+    /// revision word (0x420: a Malta with a CoreLV).
+    fn mipsPromEnv(self: *Session, gpa: Allocator, opts: Options, ram_size: u64, endian: std.builtin.Endian, diag: *Diagnostic) Error!void {
+        var low_buf: [24]u8 = undefined;
+        var all_buf: [24]u8 = undefined;
+        const low = std.fmt.bufPrint(&low_buf, "{d}", .{@min(ram_size, 256 << 20)}) catch unreachable;
+        const all = std.fmt.bufPrint(&all_buf, "{d}", .{ram_size}) catch unreachable;
+        var strings: [12][]const u8 = undefined;
+        var n: usize = 0;
+        for ([_][]const u8{ std.fs.path.basename(opts.image_path), self.desc.cmdline, "memsize", low, "ememsize", all, "modetty0", "38400n8r" }) |s| {
+            strings[n] = s;
+            n += 1;
+        }
+        if (self.desc.rngseed) |seed| {
+            strings[n] = "rngseed";
+            strings[n + 1] = seed;
+            n += 2;
+        }
+        const area = gpa.alloc(u8, 0x40 + (n + 1) * 0x100) catch return Error.OutOfMemory;
+        defer gpa.free(area);
+        @memset(area, 0);
+        for (strings[0..n], 0..) |s, i| {
+            if (s.len >= 0x100) {
+                diag.set("{s}: a PROM environment string is longer than 255 bytes", .{opts.machine_path});
+                return Error.SetupFailed;
+            }
+            const at = 0x40 + i * 0x100;
+            std.mem.writeInt(u32, area[i * 4 ..][0..4], 0x8000_2000 + @as(u32, @intCast(at)), endian);
+            @memcpy(area[at..][0..s.len], s);
+        }
+        self.sys.space.writeBytes(0x2000, area) catch |e| {
+            diag.set("{s}: the PROM environment at 0x2000 is not in RAM: {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
+        var id: [4]u8 = undefined;
+        std.mem.writeInt(u32, &id, 0x420, endian);
+        self.sys.space.writeBytes(0x1fc0_0010, &id) catch |e| {
+            diag.set("{s}: a MIPS Linux boot wants the boot ROM at 0x1fc00000: {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
     }
 
     /// The machine file's device tree, into RAM at `at` -- after the
@@ -588,6 +637,12 @@ pub const Session = struct {
                 c.engine.timer = self.sys.timerSource();
                 c.engine.health = self.sys.health();
                 self.sys.setClock(&c.engine.clock);
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
+                    if (c.cpu.exactTime()) {
+                        const h = c.engine.clockHook();
+                        self.sys.setClockSync(.{ .ctx = h.ctx, .func = h.func });
+                    }
+                }
                 if (self.sys.hasBlockHooks()) c.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
                 if (!opts.stop_on_reset) c.engine.on_reset = .{ .ctx = self, .func = onReset };
                 if (self.desc.injections.len > 0) {

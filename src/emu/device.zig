@@ -44,6 +44,13 @@ pub const IrqSink = struct {
 
 pub const ResetKind = enum(u32) { cold = 0, warm = 1 };
 
+/// Brings the machine clock up to date (the engine's `ClockHook`, without
+/// a dependency on the engine).
+pub const ClockSync = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) void,
+};
+
 /// A script error that stops the run: the first one wins. The machine owns
 /// one; every instance points at it.
 pub const Failure = struct {
@@ -76,6 +83,9 @@ pub const Host = struct {
     /// counter), which is wired up after instances are created -- so a
     /// pointer to the source pointer, read at call time. Null reads as 0.
     clock: ?*const ?*const u64 = null,
+    /// Brings the clock up to the instruction now running before a read,
+    /// on a machine with exact time (`System.setClockSync`).
+    clock_sync: ?*const ?ClockSync = null,
     /// Console receive stream (`--console-in`), for a UART whose rx is
     /// "console". Non-terminating: EOF is "no data", not the end of the run.
     console_in: ?*InputStream = null,
@@ -420,6 +430,7 @@ pub const Instance = struct {
 
     /// The machine's clock (instructions retired plus sleep).
     pub fn icount(self: *Instance) u64 {
+        if (self.host.clock_sync) |ps| if (ps.*) |s| s.func(s.ctx);
         const pp = self.host.clock orelse return 0;
         const p = pp.* orelse return 0;
         return p.*;

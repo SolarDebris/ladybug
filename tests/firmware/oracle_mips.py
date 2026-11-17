@@ -30,6 +30,14 @@ starts at the first instruction of the ELF entry (--from-entry), so a
 ladybug Malta machine must reproduce that register state (listed at the
 top of the trace file as a comment).
 
+--stream: for a kernel, stream QEMU's log through a FIFO and write the
+trace as it comes, stopping after --max-insns (or at --stop-pc): a log file
+would grow by gigabytes a second. --mem and --seed set QEMU's -m and -seed;
+the seed fixes the "rngseed" QEMU puts in the PROM environment, which the
+kernel parses (the digits steer its branches), so a fixed seed is what makes
+a kernel's trace reproducible. -kernel is given as a bare name, run from the
+image's directory, so argv[0] in the PROM environment is that name.
+
 --census N: instead of a trace, run the first N instructions (from reset)
 with `-d exec,nochain` only and print a histogram of instruction forms
 executed (capstone MIPS32), for sizing the frontend.
@@ -41,6 +49,7 @@ import collections
 import io
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -134,6 +143,88 @@ def run_qemu(image, el, timeout, done_regex, dflags, workdir, mem="128"):
     return uart, log, reason
 
 
+def stream_trace(image, el, max_insns, stop_pc, timeout, mem, seed, append, extra, out, workdir, done_regex=None):
+    fifo = os.path.join(workdir, "trace.fifo")
+    serial = os.path.join(workdir, "serial.txt")
+    for f in (fifo, serial):
+        if os.path.exists(f):
+            os.unlink(f)
+    os.mkfifo(fifo)
+    cmd = ["qemu-system-mipsel" if el else "qemu-system-mips", "-M", "malta", "-cpu", CPU, "-m", mem,
+           "-display", "none", "-monitor", "none", "-serial", f"file:{serial}", "-nic", "none",
+           "-kernel", os.path.basename(image), "-accel", "tcg,one-insn-per-tb=on",
+           "-d", "cpu,exec,nochain,int", "-D", fifo]
+    if seed is not None:
+        cmd += ["-seed", str(seed)]
+    if append is not None:
+        cmd += ["-append", append]
+    cmd += extra
+    p = subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(image)),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    entry = entry_of(image)
+    t0 = time.time()
+    n = 0
+    prev = None      # the last state: final once the next one comes
+    started = False
+    buf = ""
+    import select
+    done = re.compile(done_regex, re.M) if done_regex else None
+    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    stop = False
+    with open(out, "w") as o:
+        while not stop and n < max_insns and time.time() - t0 < timeout:
+            if not select.select([fd], [], [], 0.5)[0]:
+                # Quiet: a program idle after its last line is done.
+                if done and os.path.exists(serial) and done.search(open(serial, "rb").read().decode("latin-1")):
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 1 << 20)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if p.poll() is not None:
+                    break
+                time.sleep(0.05)
+                continue
+            buf += chunk.decode("latin-1")
+            ev = [(m.start(), m.end(), "s", m) for m in STATE_RE.finditer(buf)]
+            ev += [(m.start(), m.end(), "x", m) for m in STOPPED_RE.finditer(buf)]
+            ev.sort(key=lambda e: e[0])
+            # The last state may be cut short at the chunk's end: keep it.
+            cut = ev[-1][0] if ev else 0
+            for start, _, k, m in ev[:-1] if ev else []:
+                if k == "x":
+                    if prev and prev[0] == int(m.group(1), 16) & 0xFFFFFFFF:
+                        prev = None
+                    continue
+                st = parse_states(m.group(0))
+                if not st:
+                    continue
+                cur = st[0]
+                if not started:
+                    if cur[0] != entry:
+                        continue
+                    started = True
+                    o.write("# boot state at entry: " + fmt(cur[0], cur[1], cur[2], cur[3]) + "\n")
+                    prev = cur
+                    continue
+                if prev is not None:
+                    o.write(fmt(prev[0], cur[1], cur[2], cur[3]) + "\n")
+                    n += 1
+                    if n >= max_insns or (stop_pc is not None and prev[0] == stop_pc):
+                        stop = True
+                        break
+                prev = cur
+            buf = buf[cut:]
+    p.kill()
+    p.wait()
+    os.close(fd)
+    os.unlink(fifo)
+    uart = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+    return uart, n
+
+
 def census(image, el, n, timeout, workdir):
     """Stream QEMU's exec log through a FIFO and stop QEMU after n
     instructions: a file would grow by gigabytes while QEMU keeps booting."""
@@ -207,6 +298,12 @@ def main(argv=None):
     ap.add_argument("--max-insns", type=int, default=50_000_000)
     ap.add_argument("--from-reset", action="store_true", help="include QEMU's boot stub")
     ap.add_argument("--census", type=int, metavar="N")
+    ap.add_argument("--stream", action="store_true", help="stream a long trace (a kernel's) through a FIFO")
+    ap.add_argument("--stop-pc", type=lambda v: int(v, 16), help="with --stream: end after this pc's line")
+    ap.add_argument("--mem", default="128")
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--append")
+    ap.add_argument("--qemu-args", default="", help="more QEMU options, e.g. \"-icount shift=9,sleep=off\"")
     ap.add_argument("--workdir")
     ap.add_argument("image")
     a = ap.parse_args(argv)
@@ -217,6 +314,15 @@ def main(argv=None):
     os.makedirs(wd, exist_ok=True)
     if a.census:
         return census(a.image, a.el, a.census, a.timeout, wd)
+    if a.stream:
+        if not a.trace_file:
+            ap.error("--stream needs --trace-file")
+        uart, n = stream_trace(a.image, a.el, a.max_insns, a.stop_pc, a.timeout, a.mem, a.seed,
+                               a.append, shlex.split(a.qemu_args), a.trace_file, wd,
+                               a.done_regex)
+        sys.stdout.write(uart)
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
+        return 0
     uart, log, reason = run_qemu(a.image, a.el, a.timeout, a.done_regex,
                                  "cpu,exec,nochain,int" if a.trace_file else None, wd)
     sys.stdout.write(uart)

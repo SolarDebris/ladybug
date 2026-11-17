@@ -268,6 +268,10 @@ pub const Settle = struct {
 pub const ClockHook = struct {
     ctx: *anyopaque,
     func: *const fn (ctx: *anyopaque) void,
+    /// The engine's machine clock, which `func` brings up to date: for a
+    /// core that reads the time to the instruction (an arch with
+    /// `exactTime`).
+    now: *const u64,
 };
 
 pub const TimerSource = struct {
@@ -1125,6 +1129,13 @@ pub fn Engine(comptime Arch: type) type {
         /// at each boundary it swallowed, so a device read in the second
         /// block of a trace sees the clock it would have seen as its own
         /// block (the engine does exactly this once per block).
+        /// The hook that brings the machine clock up to the instruction
+        /// now running: for the core (`setClockHook`), and for devices on
+        /// a machine with exact time (`System.setClockSync`).
+        pub fn clockHook(self: *Self) ClockHook {
+            return .{ .ctx = self, .func = syncClockCb, .now = &self.clock };
+        }
+
         fn syncClockCb(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.clock = self.env.retired + self.sleep_offset;
@@ -1145,7 +1156,24 @@ pub fn Engine(comptime Arch: type) type {
         fn needsExact(self: *Self, tb: *Tb) bool {
             return self.env.taint != null or self.env.on_retire != null or
                 self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
-                (if (self.env.budget) |left| left < tb.insns else false);
+                (if (self.env.budget) |left| left < tb.insns else false) or
+                self.deadlineInside(tb) != null;
+        }
+
+        /// With exact time (an arch whose `exactTime` says so), the retired
+        /// count at which a deadline -- the core's own or a device's --
+        /// falls inside `tb`: the block stops there, so the deadline is
+        /// serviced on the instruction it falls on rather than at the
+        /// block's end, as QEMU's icount mode does.
+        fn deadlineInside(self: *Self, tb: *Tb) ?u64 {
+            if (comptime !@hasDecl(Arch, "exactTime")) return null;
+            if (!self.arch.exactTime()) return null;
+            const now = self.env.retired + self.sleep_offset;
+            var d: u64 = std.math.maxInt(u64);
+            if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
+            if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
+            if (d <= now or d - now >= tb.insns) return null;
+            return self.env.retired + (d - now);
         }
 
         /// Count a repeated chain, and join it once it has proved itself.
@@ -1662,7 +1690,7 @@ pub fn Engine(comptime Arch: type) type {
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
             // A trace calls this where a block boundary used to be.
-            if (comptime @hasDecl(Arch, "setClockHook")) self.arch.setClockHook(.{ .ctx = self, .func = syncClockCb });
+            if (comptime @hasDecl(Arch, "setClockHook")) self.arch.setClockHook(self.clockHook());
             if (comptime @hasDecl(Arch, "monitorPtr")) self.env.monitor = self.arch.monitorPtr();
             self.env.tlb = if (self.fast_mem) self.space.tlbPtr() else null;
             self.env.budget = max_insns;
@@ -1923,12 +1951,14 @@ pub fn Engine(comptime Arch: type) type {
                 }
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
                 self.chain_tb = null;
+                self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;
                 const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
                     try self.runCompact(tb, block)
                 else if (use_opt and tb.opt.?.scratch.len != 0)
                     try interp.run(block, &self.env, tb.opt.?.scratch)
                 else
                     try interp.run(block, &self.env, self.scratch.items);
+                self.env.stop_retired = null;
                 // Machine code may have chained on: the exit, or the stop,
                 // is the last block's.
                 const ran = self.chain_tb orelse tb;

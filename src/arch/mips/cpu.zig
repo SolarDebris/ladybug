@@ -88,6 +88,21 @@ pub const Config = struct {
     fault_log: ?*std.Io.Writer = null,
     stop_on_fault: bool = false,
     console: ?*std.Io.Writer = null,
+    /// Time. The machine clock ticks once an instruction (plus whatever is
+    /// skipped asleep), each tick `tick_ns` of virtual time, the first
+    /// `boot_ticks` of it spent before the entry (QEMU's boot stub); Count
+    /// runs at `count_hz`. The default is Count at half the instruction
+    /// rate. QEMU's Malta under `-icount shift=9,sleep=off` is 512 ns a
+    /// tick, Count at 160 MHz (half its 320 MHz CPU clock), and 61
+    /// instructions of boot stub.
+    tick_ns: u32 = 1,
+    count_hz: u64 = 500_000_000,
+    boot_ticks: u32 = 0,
+    /// Time to the instruction, as QEMU's icount has it: Count reads and
+    /// writes see the instruction doing them, the timer fires on the
+    /// instruction it falls on (the engine stops a block there), and
+    /// devices see the time of the access.
+    exact_time: bool = false,
 };
 
 /// Coprocessor 0: the registers MIPS-1 keeps. MIPS-2 makes them behave.
@@ -101,8 +116,9 @@ pub const Cp0 = extern struct {
     wired: u32 = 0,
     hwrena: u32 = 0,
     badvaddr: u32 = 0,
-    /// Count at clock `count_clock`.
-    count: u32 = 0,
+    /// Count is this plus the Count ticks in the virtual time (QEMU keeps
+    /// it so; reset leaves Count 1 at time 0).
+    count_base: u32 = 1,
     entryhi: u32 = 0,
     compare: u32 = 0,
     status: u32 = 0,
@@ -116,9 +132,16 @@ pub const Cp0 = extern struct {
     errorepc: u32 = 0,
     desave: u32 = 0,
     lladdr: u32 = 0,
-    count_clock: u64 = 0,
-    /// The clock at which Count next equals Compare.
+    /// The virtual time (ns) at which Count next reaches Compare, and the
+    /// first machine clock at or past it.
+    timer_deadline: u64 = std.math.maxInt(u64),
     timer_due: u64 = std.math.maxInt(u64),
+    /// How far virtual time is behind the machine clock (ns, less than a
+    /// tick): a wake from WAIT lands on the timer's deadline itself, as
+    /// QEMU's sleep=off warps there, which need not be on a tick.
+    skew: u64 = 0,
+    /// The machine clock after the last WAIT.
+    sleep_at: u64 = 0,
     /// The hardware interrupt lines 0-5 (Cause.IP2-IP7), as devices drive
     /// them.
     ip_hw: u32 = 0,
@@ -260,7 +283,8 @@ pub const Cpu = struct {
         self.cp0.status = ST.bev;
         self.cp0.config0 = self.config0();
         self.cp0.intctl = self.cfg.model.intctl;
-        self.timerUpdate(0);
+        // Reset armed the timer for Compare 0, at time 0.
+        self.timerReschedule(0);
         self.stop = null;
         self.sleeping = .awake;
         self.monitor.clear();
@@ -450,6 +474,10 @@ pub const Cpu = struct {
         return self.cp0.timer_due;
     }
 
+    pub fn exactTime(self: *const Cpu) bool {
+        return self.cfg.exact_time;
+    }
+
     pub fn sleepStop(self: *Cpu) Stop {
         return .{ .wfi = self.sleep_pc };
     }
@@ -623,26 +651,63 @@ pub const Cpu = struct {
 
     // -- the timer ---------------------------------------------------------------
 
-    fn countAt(self: *const Cpu, now: u64) u32 {
-        const c = &self.cp0;
-        return c.count +% @as(u32, @truncate((now -% c.count_clock) >> 1));
+    /// Virtual time (ns) at machine clock `t`.
+    fn nsAt(self: *const Cpu, t: u64) u64 {
+        return (t + self.cfg.boot_ticks) * self.cfg.tick_ns - self.cp0.skew;
     }
 
-    /// Cause.TI once Count has reached Compare, and when it next will.
-    fn timerUpdate(self: *Cpu, now: u64) void {
-        const c = &self.cp0;
-        if (now >= c.timer_due) {
-            c.cause |= CA.ti;
-            c.timer_due +|= 1 << 33;
+    /// One Count tick, in 2^-32 ns (QEMU's Clock period).
+    fn countPeriod(self: *const Cpu) u128 {
+        return (@as(u128, std.time.ns_per_s) << 32) / self.cfg.count_hz;
+    }
+
+    /// The Count ticks in `ns` (QEMU's clock_ns_to_ticks).
+    fn countTicks(self: *const Cpu, ns: u64) u32 {
+        return @truncate((@as(u128, ns) << 32) / self.countPeriod());
+    }
+
+    /// Count as the instruction running at clock `now` reads it: QEMU's
+    /// icount includes that instruction.
+    fn countAt(self: *const Cpu, now: u64) u32 {
+        return self.cp0.count_base +% self.countTicks(self.nsAt(now + 1));
+    }
+
+    /// The exact clock, in the middle of a block (a CP0 access).
+    fn syncClock(self: *Cpu) void {
+        if (!self.cfg.exact_time) return;
+        if (self.clock_hook) |h| {
+            h.func(h.ctx);
+            self.last_retired = h.now.*;
         }
     }
 
-    /// Count or Compare changed at `now`: when Count next equals Compare.
-    fn timerReschedule(self: *Cpu, now: u64) void {
+    /// Cause.TI once Count has reached Compare. Woken from WAIT by it, the
+    /// time is the deadline itself.
+    fn timerUpdate(self: *Cpu, now: u64) void {
         const c = &self.cp0;
-        var due = c.count_clock +% 2 * @as(u64, c.compare -% c.count);
-        while (due <= now) due += 1 << 33;
-        c.timer_due = due;
+        if (now >= c.timer_due) {
+            if (self.sleeping != .awake and now > c.sleep_at and now == c.timer_due) {
+                c.skew = (now + self.cfg.boot_ticks) * self.cfg.tick_ns - c.timer_deadline;
+            }
+            c.cause |= CA.ti;
+            // QEMU re-arms as it fires, with Count one ahead so that a
+            // Count equal to Compare is a wrap away.
+            self.timerSchedule(self.nsAt(now), 1);
+        }
+    }
+
+    /// Count or Compare written at time `ns`: when Count next equals
+    /// Compare (QEMU's cpu_mips_timer_update).
+    fn timerReschedule(self: *Cpu, ns: u64) void {
+        self.timerSchedule(ns, 0);
+    }
+
+    fn timerSchedule(self: *Cpu, ns: u64, ahead: u32) void {
+        const c = &self.cp0;
+        const wait = c.compare -% (c.count_base +% self.countTicks(ns) +% ahead);
+        c.timer_deadline = ns + @as(u64, @truncate((@as(u128, wait) * self.countPeriod()) >> 32));
+        const tick = self.cfg.tick_ns;
+        c.timer_due = ((c.timer_deadline + c.skew + tick - 1) / tick) -| self.cfg.boot_ticks;
     }
 
     // -- coprocessor 0 ------------------------------------------------------
@@ -697,9 +762,9 @@ pub const Cpu = struct {
             6 << 3 => c.wired = v % tlb_mod.ENTRIES,
             7 << 3 => c.hwrena = v,
             9 << 3 => {
-                c.count = v;
-                c.count_clock = self.last_retired;
-                self.timerReschedule(self.last_retired);
+                const ns = self.nsAt(self.last_retired + 1);
+                c.count_base = v -% self.countTicks(ns);
+                self.timerReschedule(ns);
             },
             10 << 3 => {
                 const old = c.entryhi;
@@ -710,7 +775,7 @@ pub const Cpu = struct {
                 // Writing Compare acknowledges the timer.
                 c.compare = v;
                 c.cause &= ~CA.ti;
-                self.timerReschedule(self.last_retired);
+                self.timerReschedule(self.nsAt(self.last_retired + 1));
             },
             12 << 3 => {
                 const old_priv = self.priv();
@@ -789,11 +854,13 @@ pub const Cpu = struct {
 
     fn hMfc0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        if (args[0] == 9 << 3) self.syncClock();
         return self.cp0Read(@truncate(args[0]));
     }
 
     fn hMtc0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        if (args[0] == 9 << 3 or args[0] == 11 << 3) self.syncClock();
         self.cp0Write(@truncate(args[0]), @truncate(args[1]));
         return 0;
     }
@@ -845,8 +912,10 @@ pub const Cpu = struct {
                 return 0;
             },
             32 => {
+                self.syncClock();
                 self.sleeping = .wait;
                 self.sleep_pc = at;
+                c.sleep_at = self.last_retired + 1;
                 return 0;
             },
             0x100, 0x101 => {
@@ -879,6 +948,7 @@ pub const Cpu = struct {
             self.redirect = true;
             return interp.HelperError.Stop;
         }
+        if (reg == 2) self.syncClock();
         return switch (reg) {
             0 => 0,
             1 => 32,

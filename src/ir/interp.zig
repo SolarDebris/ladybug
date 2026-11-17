@@ -138,6 +138,11 @@ pub const Env = struct {
     /// Guest instructions retired so far, across every block run with this
     /// environment.
     retired: u64 = 0,
+    /// Stop before the instruction that starts with `retired` at this
+    /// value (as for an interrupt, `.interrupted`): where a deadline falls
+    /// inside a block, for an architecture with exact time. Never before
+    /// the block's first instruction.
+    stop_retired: ?u64 = null,
     /// A single access marked `unaligned_traps` faults on misalignment while
     /// the pointed-at flag is set (ARM CCR.UNALIGN_TRP). A live pointer, not
     /// a copy, so a store to CCR takes effect on the next access in the same
@@ -323,6 +328,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                     f.* = false;
                     if (in_insn) return .{ .interrupted = cur };
                 };
+                if (env.stop_retired) |r| if (in_insn and env.retired >= r) return .{ .interrupted = cur };
                 if (env.budget) |*left| {
                     if (left.* == 0) return .{ .budget = cur };
                 }

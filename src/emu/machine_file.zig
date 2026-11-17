@@ -137,6 +137,19 @@ pub const Machine = struct {
     /// HVC is answered by PSCI firmware (QEMU's virt board, `method =
     /// "hvc"` in its device tree).
     psci: bool = false,
+    /// MIPS: time to the instruction, as QEMU's icount keeps it (`{
+    /// "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }`: each
+    /// instruction 512 ns, Count at 160 MHz, 61 instructions of boot stub
+    /// before the entry). Without it, Count runs at half the instruction
+    /// rate and time is per block.
+    timebase: ?Timebase = null,
+    /// MIPS Malta, a Linux boot: the kernel command line (argv[1] of the
+    /// PROM environment QEMU's -append fills), and the environment's
+    /// "rngseed" (64 hex digits; QEMU makes it from -seed).
+    cmdline: []const u8 = "",
+    rngseed: ?[]const u8 = null,
+
+    pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
     pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null };
     pub const IcKind = enum { pl190, gicv2, gicv3 };
@@ -354,6 +367,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "semihosting",          "bitband",      "nvic_irqs",    "nvic_prio_bits", "interrupts",
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
+        "timebase",             "cmdline",      "rngseed",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -457,6 +471,31 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             return Error.BadValue;
         },
     };
+    if (obj.get("timebase")) |v| {
+        const o = switch (v) {
+            .object => |o| o,
+            else => {
+                diag.set("timebase", .{});
+                return Error.BadValue;
+            },
+        };
+        const tick = try optNumber(o, "tick_ns", diag) orelse 0;
+        const hz = try optNumber(o, "count_hz", diag) orelse 0;
+        if (tick == 0 or tick > 1 << 20 or hz == 0 or hz > 1 << 40) {
+            diag.set("timebase", .{});
+            return Error.BadValue;
+        }
+        m.timebase = .{
+            .tick_ns = @intCast(tick),
+            .count_hz = hz,
+            .boot_ticks = std.math.cast(u32, try optNumber(o, "boot_ticks", diag) orelse 0) orelse {
+                diag.set("timebase.boot_ticks", .{});
+                return Error.BadValue;
+            },
+        };
+    }
+    m.cmdline = try optString(obj, "cmdline", diag) orelse "";
+    m.rngseed = try optString(obj, "rngseed", diag);
     if (obj.get("high_vectors")) |v| m.high_vectors = switch (v) {
         .bool => |b| b,
         else => {

@@ -90,6 +90,9 @@ pub const IrqHigh = struct { source: usize, irq: u32 };
 pub const Clock = struct {
     src: ?*const u64 = null,
     zero: u64 = 0,
+    /// On a machine with exact time, how a device read brings `src` up to
+    /// the instruction doing it.
+    sync: ?device.ClockSync = null,
 
     fn ptr(self: *const Clock) *const u64 {
         return self.src orelse &self.zero;
@@ -188,6 +191,7 @@ pub const System = struct {
                 .irq_lines = p.irqs,
                 .space = &self.space,
                 .clock = &self.clock.src,
+                .clock_sync = &self.clock.sync,
                 .instance_name = p.name,
                 .base = p.base,
                 .size = p.size,
@@ -267,6 +271,13 @@ pub const System = struct {
     /// the engine's. The counter must outlive the system.
     pub fn setClock(self: *System, retired: *const u64) void {
         self.clock.src = retired;
+    }
+
+    /// Have every device read of the clock first bring it up to the
+    /// instruction doing the read (a machine with exact time: QEMU's
+    /// icount, where a device sees the time of the access itself).
+    pub fn setClockSync(self: *System, sync: device.ClockSync) void {
+        self.clock.sync = sync;
     }
 
     /// Install the interrupt controller the wired-OR forwards to.
