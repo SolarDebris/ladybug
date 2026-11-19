@@ -12,7 +12,9 @@ for machines/malta.json:
         --qemu-args "-nodefaults -icount shift=9,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00" \\
         image.elf
 
-ladybug runs the same image with --trace; the two streams are compared line
+(for machines/malta-el.json, oracle_mips.py --el as well; the reference can
+be a FIFO the oracle is writing, for a run too long to keep -- give the
+oracle --timeout to match). ladybug runs the same image with --trace; the two streams are compared line
 by line and the first difference is shown with the lines before it. Exit 0
 if the first N instructions agree.
 

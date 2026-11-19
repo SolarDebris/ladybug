@@ -100,6 +100,8 @@ CHECKS = [
     ("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200"]),
     ("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"]),
     ("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"]),
+    ("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"]),
+    ("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--endian", "el"]),
     ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
     ("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"]),
     ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
@@ -109,6 +111,11 @@ CHECKS = [
     ("malta-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
                       f"{HERE}/mips/expected/malta-be.kernel.sha1", "--max-insns", "20000000",
                       f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"]),
+    # ... and the little-endian one (MIPS-6).
+    ("malta-le-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
+                         f"{HERE}/mips/expected/malta-le.kernel.sha1", "--max-insns", "20000000",
+                         "--machine", f"{REPO}/machines/malta-el.json",
+                         f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"]),
 ]
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

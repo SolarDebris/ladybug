@@ -2220,6 +2220,23 @@ as the oracle has it).
   stores between the last agreeing tick and it identical.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
+  *Design (2026-11-19).* (1) OpenWrt 23.05.5's malta-le initramfs ELF
+  in firmware/fetch.sh and MANIFEST.md; machines/malta-el.json, malta.json
+  with the other byte order (the board model already takes `endian`);
+  tests/firmware/linux/malta_be.py becomes malta.py with `--endian
+  be|le` (malta_be.py kept as a name for the big-endian run), each with
+  QEMU's transcript (`qemu-system-mipsel`, same options) in
+  linux/expected/; a kernel_check fingerprint of the le kernel's first
+  20M instructions in the gate beside be's. (2) src/arch/mips/disas.zig:
+  MIPS32r2 as capstone 5 prints it -- its aliases (nop, ssnop, move, b,
+  bal, beqz/bnez, negu, not), register names, CP0 registers as GPR names
+  with the select, `div $zero, ...`, a zero offset as `($r)`, immediates
+  decimal to 9 and hex beyond, branch targets absolute -- `ladybug disas
+  --arch mips32r2|mips32r2el`; tools/mips_disas_diff.py feeds random
+  words by major opcode to both and requires every line ladybug prints
+  to be capstone's (a word ladybug leaves as `.word` is a coverage gap),
+  and joins the gate. Capstone has no MIPS16, so MIPS16 stays out of the
+  disassembler until something can check it.
 
 Not in scope until asked: MIPS16e/microMIPS, the DSP ASE, the FPU
 (OpenWrt's MIPS userland is soft-float, and the kernel emulates an

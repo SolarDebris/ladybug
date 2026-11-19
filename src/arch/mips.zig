@@ -3,6 +3,7 @@
 //! land, exceptions, the TLB and interrupts.
 
 pub const cpu = @import("mips/cpu.zig");
+pub const disas = @import("mips/disas.zig");
 pub const lift = @import("mips/lift.zig");
 pub const tlb = @import("mips/tlb.zig");
 
@@ -11,6 +12,7 @@ pub const State = cpu.State;
 
 test {
     _ = cpu;
+    _ = disas;
     _ = lift;
     _ = tlb;
 }

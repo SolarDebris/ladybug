@@ -92,7 +92,8 @@ const usage =
     \\                         Cortex-M4/M7), armv6m (Cortex-M0 Thumb subset),
     \\                         armv8m.base (Cortex-M23), armv8m.main
     \\                         (Cortex-M33), armv8.1m.main (Cortex-M55, no
-    \\                         MVE) or armv8a (AArch64 A64, Cortex-A53/A57);
+    \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57) or
+    \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16);
     \\                         what the profile lacks shows as undefined
     \\                         [default: armv7m]
     \\      --base ADDR        address of a flat file's first byte
@@ -422,7 +423,13 @@ fn cmdDisas(
     var diag = cli.Diagnostic{};
     const opts = cli.parseDisas(args, &diag) catch |e| return usageError(err, e, diag);
 
-    var image = loader.loadFileFor(gpa, io, opts.image, opts.base, if (opts.arch == .armv8a) .aarch64 else .arm) catch |e| {
+    const elf_arch: loader.ElfArch = switch (opts.arch) {
+        .armv8a => .aarch64,
+        .mips32r2 => .mips,
+        .mips32r2el => .mipsel,
+        else => .arm,
+    };
+    var image = loader.loadFileFor(gpa, io, opts.image, opts.base, elf_arch) catch |e| {
         try err.print("ladybug: cannot read '{s}': {t}\n", .{ opts.image, e });
         return 1;
     };
@@ -436,6 +443,10 @@ fn cmdDisas(
             try ladybug.arm.a64.disas.listing(out, seg.data, seg.addr);
             continue;
         }
+        if (opts.arch == .mips32r2 or opts.arch == .mips32r2el) {
+            try ladybug.mips.disas.listing(out, seg.data, @truncate(seg.addr), if (opts.arch == .mips32r2) .big else .little);
+            continue;
+        }
         const profile: arm_m.decode.Profile = switch (opts.arch) {
             .armv7m => .v7m,
             .armv7em => .v7em,
@@ -443,7 +454,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a => unreachable,
+            .armv8a, .mips32r2, .mips32r2el => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }

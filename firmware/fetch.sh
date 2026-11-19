@@ -116,6 +116,10 @@ if [[ $WANT_LINUX == 1 ]]; then
     fetch "$OW/malta/be/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf" \
           02743beed2db90750fcc85fd11d5a9b5d8602c948176bcef37a272c364db8c15 \
           "$LX/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"
+    # Little-endian Malta: OpenWrt builds none before 24.10.
+    fetch "https://downloads.openwrt.org/releases/24.10.4/targets/malta/le/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf" \
+          3fe0135922c539dd2a54866fd26a536b29cf9eab5e7814b4beccb5f742fb463b \
+          "$LX/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"
     fetch "$OW/armsr/armv7/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin" \
           64b3bfc0224aadf3fe442732423ac46655a997eedd0ca4a5a8f4e744588b0cd2 \
           "$LX/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin"
