@@ -16,6 +16,8 @@ SECTIONS
     .exc_vector 0x80000180 : { KEEP(*(.exc_vector)) } :vec
     .text 0x80100000 : { KEEP(*(.text.start)) *(.text*) } :text
     .rodata : { *(.rodata*) } :text
+    /* t_mips16's hand-encoded MIPS16 code, at src/mips16.h's M16_BASE. */
+    .m16 0x80180000 : { KEEP(*(.m16)) } :text
     .data : { *(.data*) *(.sdata*) } :data
     .bss : { _sbss = .; *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(4); _ebss = .; } :data
     . = ALIGN(16);

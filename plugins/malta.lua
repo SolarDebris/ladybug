@@ -63,6 +63,10 @@ end
 
 -- Timer keys.
 local K_PIT, K_RTC_UPDATE, K_RTC_PERIODIC = 0, 1, 2
+-- COM1's console input ("rx": "console"; the chunk is near Lua's limit of
+-- 200 locals, so this is one table): its timer keys, how often
+-- (instructions) it polls, and the helpers below.
+local rx = { K_POLL = 3, K_TIMEOUT = 4, POLL = 100000 }
 
 -------------------------------------------------------------------------------
 -- 8259 pair (hw/intc/i8259.c)
@@ -831,6 +835,8 @@ local LCR_DLAB = 0x80
 
 local function uart_new(console, irq)
   return { console = console, irq = irq, rbr = 0, ier = 0, iir = IIR_NO_INT, lcr = 0,
+           -- (The receive side's timeouts need the board's clock.)
+           t = nil,
            lsr = LSR_TEMT | LSR_THRE, msr = 0xb0, divider = 0x0c, mcr = 0x08, scr = 0,
            fcr = 0, thr = 0, thr_ipending = 0, timeout_ipending = 0, recv = {}, xmit_n = 0,
            recv_itl = 1 }
@@ -854,10 +860,37 @@ local function uart_update_irq(raise, u)
   raise(u.irq, tmp ~= IIR_NO_INT)
 end
 
-local function uart_receive1(raise, u, ch)
+-- QEMU's char_transmit_time: one frame at the divisor's speed, in ns.
+function rx.char_ns(u)
+  if u.divider == 0 then return 0 end
+  local frame = 1 + (u.lcr & 3) + 5 + ((u.lcr & 4 ~= 0) and 2 or 1) + ((u.lcr & 8 ~= 0) and 1 or 0)
+  return math.floor(NS / (115200 / u.divider)) * frame
+end
+
+-- With the FIFO on, a character timeout interrupt four frames after the
+-- last byte in, unless the FIFO is read (QEMU's fifo_timeout_timer).
+function rx.timeout_arm(dev, u)
+  if not u.t then return end
+  dev:schedule(rx.K_TIMEOUT, clock_for(u.t, ns_access(u.t, dev) + rx.char_ns(u) * 4))
+end
+
+-- How many bytes the receiver takes now (QEMU's serial_can_receive).
+function rx.can_receive(u)
+  if u.fcr & FCR_FE ~= 0 then
+    local n = #u.recv
+    if n >= 16 then return 0 end
+    if n <= u.recv_itl then return u.recv_itl - n end
+    return 1
+  end
+  return (u.lsr & LSR_DR == 0) and 1 or 0
+end
+
+local function uart_receive1(raise, u, ch, dev)
   if u.fcr & FCR_FE ~= 0 then
     if #u.recv < 16 then u.recv[#u.recv + 1] = ch else u.lsr = u.lsr | LSR_OE end
     u.lsr = u.lsr | LSR_DR
+    u.timeout_ipending = 0
+    if dev then rx.timeout_arm(dev, u) end
   else
     if u.lsr & LSR_DR ~= 0 then u.lsr = u.lsr | LSR_OE end
     u.rbr = ch
@@ -942,7 +975,7 @@ local function uart_read(raise, dev, u, addr)
     if u.fcr & FCR_FE ~= 0 then
       ret = 0
       if #u.recv > 0 then ret = table.remove(u.recv, 1) end
-      if #u.recv == 0 then u.lsr = u.lsr & ~(LSR_DR | LSR_BI) end
+      if #u.recv == 0 then u.lsr = u.lsr & ~(LSR_DR | LSR_BI) else rx.timeout_arm(dev, u) end
       u.timeout_ipending = 0
     else
       ret = u.rbr
@@ -1431,6 +1464,8 @@ local function power_on(self, dev)
   for i = 0, 15 do self.isa_level[i] = false end
   self.dma = dma_new()
   self.uart = { [0x3f8] = uart_new(true, 4), [0x2f8] = uart_new(false, 3) }
+  self.uart[0x3f8].t = self.t
+  if self.rx_console then dev:schedule(rx.K_POLL, dev:icount() + rx.POLL) end
   self.rcr = 0
   self.uhci = {}
   uhci_reset(self.uhci)
@@ -1444,6 +1479,8 @@ function malta_io.create(dev, args)
     little = (args.endian == "little"),
     t = { tick = args.tick_ns or 512, boot = args.boot_ticks or 0 },
     epoch = args.epoch or 0,
+    -- COM1 receives what --console-in gives.
+    rx_console = (args.rx == "console"),
     -- Log interrupt lines and timer loads on stderr.
     debug = args.debug,
   }
@@ -1474,6 +1511,20 @@ function malta_io.tick(self, dev, key, now)
     repeat
       rtc_periodic_timer(self, dev)
     until not self.rtc.next_periodic_time or self.rtc.next_periodic_time > ns
+  elseif key == rx.K_POLL then
+    local u = self.uart[0x3f8]
+    while rx.can_receive(u) > 0 and dev:console_pending() do
+      local ch = dev:console_read()
+      if not ch then break end
+      uart_receive1(function(irq, level) isa_irq(self, dev, irq, level) end, u, ch, dev)
+    end
+    dev:schedule(rx.K_POLL, now + rx.POLL)
+  elseif key == rx.K_TIMEOUT then
+    local u = self.uart[0x3f8]
+    if #u.recv > 0 then
+      u.timeout_ipending = 1
+      uart_update_irq(function(irq, level) isa_irq(self, dev, irq, level) end, u)
+    end
   end
 end
 

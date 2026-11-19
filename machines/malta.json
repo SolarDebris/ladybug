@@ -16,7 +16,7 @@
       "base": "0x18000000",
       "size": "0x4000000",
       "irq": 0,
-      "args": { "endian": "big", "tick_ns": 512, "boot_ticks": 61, "epoch": 1790812800 }
+      "args": { "endian": "big", "tick_ns": 512, "boot_ticks": 61, "epoch": 1790812800, "rx": "console" }
     },
     {
       "name": "fpga",

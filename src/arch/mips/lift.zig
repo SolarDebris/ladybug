@@ -24,6 +24,17 @@
 //! SWL/SWR and LL/SC, branches and jumps with their likely and linking
 //! forms, and the traps. Coprocessor 0, SYSCALL/BREAK, ERET, WAIT and the
 //! TLB instructions go through helpers: the CPU decides what they do.
+//!
+//! **MIPS16e** (MIPS-5). The ISA mode is bit 0 of the PC, as EPC, a link
+//! register and a JR target already carry it: a block at an odd address
+//! is MIPS16 code, fetched from the even one, and every `insn_start`,
+//! `btarget` and PC value keeps the bit, so a jump or ERET switches mode
+//! by its target alone. The decode follows QEMU's decode_ase_mips16e form
+//! for form (target/mips/tcg/mips16e_translate.c.inc). B, BEQZ, BNEZ,
+//! BTEQZ, BTNEZ, JRC and JALRC are compact: they leave the block at once.
+//! JR and JALR have a 16-bit delay slot, JAL and JALX (32-bit) too; an
+//! exception in the slot of a 16-bit jump has EPC 2 bytes back, so the
+//! slot's extra word and `ds` say how long its branch was (`EXTRA_DS16`).
 
 const std = @import("std");
 const ir = @import("../../ir.zig");
@@ -86,6 +97,9 @@ pub const Layout = struct {
 /// bits above (privilege, byte order).
 pub const MODE_DS: u64 = 1;
 
+/// ... and the branch is 16 bits long (a MIPS16 JR or JALR).
+pub const MODE_DS16: u64 = 8;
+
 /// The block runs in supervisor or user mode.
 pub const MODE_USER: u64 = 2;
 /// ... with Status.CU0 clear: CP0 instructions are Coprocessor Unusable.
@@ -93,6 +107,8 @@ pub const MODE_NO_CP0: u64 = 4;
 
 /// An `insn_start` extra: this instruction is in a delay slot.
 pub const EXTRA_DELAY_SLOT: u32 = 1;
+/// ... of a 16-bit branch. These two bits are also `ds`'s values.
+pub const EXTRA_DS16: u32 = 2;
 
 pub const Options = struct {
     endian: std.builtin.Endian,
@@ -149,7 +165,7 @@ pub fn hasDelaySlot(w: u32) bool {
             0, 1, 2, 3, 16, 17, 18, 19 => true,
             else => false,
         },
-        2, 3, 4, 5, 6, 7, 20, 21, 22, 23 => true,
+        2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 29 => true,
         else => false,
     };
 }
@@ -176,27 +192,30 @@ const Flow = union(enum) {
     branch: Branch,
 };
 
-/// Lift a block of MIPS32 instructions starting at `start`.
+/// Lift a block of MIPS32 (or, at an odd `start`, MIPS16e) instructions
+/// starting at `start`.
 pub fn translate(space: *AddressSpace, layout: Layout, opts_in: Options, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
     const g = try globals(b, layout);
     var opts = opts_in;
     opts.no_cp0 = mode & MODE_NO_CP0 != 0;
     var pc: u32 = @truncate(start);
+    const m16 = pc & 1 != 0;
     var n: u32 = 0;
     // A jump to a misaligned address faults on the fetch (AdEL, with the
     // address in BadVAddr).
-    if (pc & 3 != 0) {
+    if (!m16 and pc & 3 != 0) {
         space.last_fault = .{ .kind = .fetch, .va = pc, .pa = null, .err = error.Unaligned };
         return TranslateError.FetchFault;
     }
     if (mode & MODE_DS != 0) {
         // The delay slot of a branch that has retired: run it, then go
         // where the branch said.
-        const raw = space.fetch(pc, 4, opts.endian) catch return TranslateError.FetchFault;
-        var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = @truncate(raw), .slot = true };
-        try b.insnStart(pc, EXTRA_DELAY_SLOT);
-        const f = if (hasDelaySlot(l.w)) try l.reserved() else try l.liftOne();
-        b.pc_end = pc +% 4;
+        const in = fetchInsn(space, pc, opts.endian) orelse return TranslateError.FetchFault;
+        const code = EXTRA_DELAY_SLOT | (if (mode & MODE_DS16 != 0) EXTRA_DS16 else 0);
+        var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = in.w, .size = in.size, .slot = code };
+        try b.insnStart(pc, code);
+        const f = try l.liftSlot();
+        b.pc_end = pc +% in.size;
         if (f == .jumped) return;
         try b.mov(.i32, g.pc, g.btarget);
         try b.movi(.i32, g.ds, 0);
@@ -204,41 +223,79 @@ pub fn translate(space: *AddressSpace, layout: Layout, opts_in: Options, start: 
         return b.emit(.{ .op = .lookup_and_goto_ptr });
     }
     while (n < max_insns) {
-        const raw = space.fetch(pc, 4, opts.endian) catch {
+        const in = fetchInsn(space, pc, opts.endian) orelse {
             if (n == 0) return TranslateError.FetchFault;
             break;
         };
-        const w: u32 = @truncate(raw);
         // A branch whose delay slot will not fit waits for the next block,
         // unless it is the first instruction: then it leaves the slot to
         // a block of its own (MODE_DS).
-        if (hasDelaySlot(w) and n > 0 and n + 1 >= max_insns) break;
+        const delayed = if (m16) m16HasDelaySlot(in.w, in.size) else hasDelaySlot(in.w);
+        if (delayed and n > 0 and n + 1 >= max_insns) break;
         try b.insnStart(pc, 0);
         n += 1;
-        var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = w };
-        switch (try l.liftOne()) {
+        var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = in.w, .size = in.size };
+        switch (try if (m16) l.liftM16() else l.liftOne()) {
             .next => {},
             .jumped => {
-                b.pc_end = pc +% 4;
+                b.pc_end = pc +% in.size;
                 return;
             },
             .end => {
-                try b.movi(.i32, g.pc, pc +% 4);
+                try b.movi(.i32, g.pc, pc +% in.size);
                 try b.exitTb(0);
-                b.pc_end = pc +% 4;
+                b.pc_end = pc +% in.size;
                 return;
             },
             .branch => |br| {
                 try l.branch(space, br, n < max_insns);
-                b.pc_end = pc +% 8;
+                b.pc_end = pc +% in.size +% 4;
                 return;
             },
         }
-        pc +%= 4;
+        pc +%= in.size;
     }
     try b.movi(.i32, g.pc, pc);
     try gotoTb(b);
     b.pc_end = pc;
+}
+
+/// An instruction as fetched: MIPS32's word, or MIPS16's halfword -- with
+/// EXTEND's in the upper half for an extended one, and JAL/JALX's first
+/// halfword in the upper half and its second in the lower.
+const Insn = struct { w: u32, size: u32 };
+
+/// Fetch the instruction at `pc` (odd: MIPS16, from `pc` - 1), or null if
+/// the fetch faults (`space.last_fault` says where).
+fn fetchInsn(space: *AddressSpace, pc: u32, endian: std.builtin.Endian) ?Insn {
+    if (pc & 1 == 0) {
+        const raw = space.fetch(pc, 4, endian) catch return null;
+        return .{ .w = @truncate(raw), .size = 4 };
+    }
+    const at = pc & ~@as(u32, 1);
+    const h: u32 = @truncate(space.fetch(at, 2, endian) catch return null);
+    const op = h >> 11;
+    if (op != 3 and op != 30) return .{ .w = h, .size = 2 };
+    const h2: u32 = @truncate(space.fetch(at +% 2, 2, endian) catch return null);
+    return .{ .w = h << 16 | h2, .size = 4 };
+}
+
+/// Does the MIPS16 instruction have a delay slot (JR, JALR, JAL, JALX)?
+pub fn m16HasDelaySlot(w: u32, size: u32) bool {
+    if (size == 4) return w >> 27 == 3;
+    return w >> 11 == 29 and w & 0x1f == 0 and w & 0x80 == 0;
+}
+
+/// Is it any MIPS16 branch or jump -- reserved in a delay slot?
+fn m16IsBranch(w: u32, size: u32) bool {
+    const x = if (size == 4 and w >> 27 == 30) w & 0xffff else w;
+    if (size == 4 and w >> 27 == 3) return true;
+    return switch (x >> 11) {
+        2, 4, 5 => true,
+        12 => (x >> 8) & 7 <= 1,
+        29 => size == 2 and x & 0x1f == 0,
+        else => false,
+    };
 }
 
 /// A direct exit: PC already holds a constant. The first two in a block
@@ -257,10 +314,14 @@ const L = struct {
     b: *Block,
     g: *const G,
     opts: Options,
+    /// With the ISA bit: odd in MIPS16 code.
     pc: u32,
     w: u32,
-    /// In a delay slot: an exception's EPC is the branch, with Cause.BD.
-    slot: bool = false,
+    /// 2 or 4 bytes (an extended MIPS16 instruction, JAL and JALX are 4).
+    size: u32 = 4,
+    /// In a delay slot (`EXTRA_DELAY_SLOT`, with `EXTRA_DS16` after a
+    /// 16-bit jump): an exception's EPC is the branch, with Cause.BD.
+    slot: u32 = 0,
 
     // -- temps and constants ---------------------------------------------
 
@@ -358,7 +419,7 @@ const L = struct {
     /// Raise exception `code` at this instruction.
     fn exception(self: *L, code: u32) !Flow {
         try self.b.movi(.i32, self.g.pc, self.pc);
-        try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(code), try self.k(self.w), try self.k(@intFromBool(self.slot)) });
+        try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(code), try self.k(self.w), try self.k(self.slot) });
         try self.b.exitTb(0);
         return .jumped;
     }
@@ -384,8 +445,9 @@ const L = struct {
     /// the jump. `room`: may the delay slot go in this block?
     fn branch(self: *L, space: *AddressSpace, br: Branch, room: bool) !void {
         const b = self.b;
-        const slot = self.pc +% 4;
+        const slot = self.pc +% self.size;
         const after = self.pc +% 8;
+        const code = EXTRA_DELAY_SLOT | (if (self.size == 2) EXTRA_DS16 else 0);
         const target: TempRef = switch (br.target) {
             .direct => |t| try self.k(t),
             .reg => |t| t,
@@ -404,18 +466,17 @@ const L = struct {
             try self.local(try self.movcond(.ne, br.cond.?, try self.k(0), target, try self.k(after)))
         else if (br.target == .reg) try self.local(target) else target;
         try b.mov(.i32, self.g.btarget, final);
-        const raw = if (room) space.fetch(slot, 4, self.opts.endian) catch null else null;
-        if (raw == null) {
+        const in = if (room) fetchInsn(space, slot, self.opts.endian) else null;
+        if (in == null) {
             // The delay slot is a block of its own.
-            try b.movi(.i32, self.g.ds, 1);
+            try b.movi(.i32, self.g.ds, code);
             try b.movi(.i32, self.g.pc, slot);
             try b.exitTb(0);
             return;
         }
-        try b.insnStart(slot, EXTRA_DELAY_SLOT);
-        var l = L{ .b = b, .g = self.g, .opts = self.opts, .pc = slot, .w = @truncate(raw.?), .slot = true };
-        const f = if (hasDelaySlot(l.w)) try l.reserved() else try l.liftOne();
-        switch (f) {
+        try b.insnStart(slot, code);
+        var l = L{ .b = b, .g = self.g, .opts = self.opts, .pc = slot, .w = in.?.w, .size = in.?.size, .slot = code };
+        switch (try l.liftSlot()) {
             .jumped => return,
             .end => {
                 try b.mov(.i32, self.g.pc, self.g.btarget);
@@ -442,12 +503,22 @@ const L = struct {
 
     // -- dispatch -----------------------------------------------------------
 
+    /// An instruction in a delay slot: a branch there is reserved.
+    fn liftSlot(self: *L) !Flow {
+        if (self.pc & 1 != 0) {
+            if (m16IsBranch(self.w, self.size)) return self.reserved();
+            return self.liftM16();
+        }
+        if (hasDelaySlot(self.w)) return self.reserved();
+        return self.liftOne();
+    }
+
     pub fn liftOne(self: *L) !Flow {
         const x = self.w;
         return switch (x >> 26) {
             0 => self.special(),
             1 => self.regimm(),
-            2, 3 => self.jump(),
+            2, 3, 29 => self.jump(),
             4, 5, 6, 7, 20, 21, 22, 23 => self.branchImm(),
             8...15 => self.aluImm(),
             16 => self.cop0(),
@@ -531,7 +602,7 @@ const L = struct {
             },
             26, 27 => {
                 if (self.acc() != 0) return self.reserved();
-                try self.divide(funct == 26);
+                try self.divide(funct == 26, try self.reg(self.rs()), try self.reg(self.rt()));
             },
             32, 34 => {
                 // ADD, SUB: trap on signed overflow, leaving rd alone.
@@ -578,9 +649,7 @@ const L = struct {
     /// division by zero (and, for DIV, of 0x80000000 / -1) is UNPREDICTABLE;
     /// QEMU divides by 1 instead, leaving LO the dividend and HI zero, and
     /// so does this.
-    fn divide(self: *L, signed: bool) !void {
-        const a = try self.reg(self.rs());
-        const d = try self.reg(self.rt());
+    fn divide(self: *L, signed: bool, a: TempRef, d: TempRef) !void {
         const zero = try self.k(0);
         var bad = try self.setcond(.eq, d, zero);
         if (signed) {
@@ -644,9 +713,11 @@ const L = struct {
 
     // -- jumps and branches -------------------------------------------------
 
+    /// J, JAL, and JALX, which goes to MIPS16 code.
     fn jump(self: *L) !Flow {
-        const target = ((self.pc +% 4) & 0xf000_0000) | ((self.w & 0x03ff_ffff) << 2);
-        if (self.w >> 26 == 3) try self.setReg(31, try self.k(self.pc +% 8));
+        const op = self.w >> 26;
+        const target = ((self.pc +% 4) & 0xf000_0000) | ((self.w & 0x03ff_ffff) << 2) | @intFromBool(op == 29);
+        if (op != 2) try self.setReg(31, try self.k(self.pc +% 8));
         return .{ .branch = .{ .target = .{ .direct = target } } };
     }
 
@@ -786,7 +857,7 @@ const L = struct {
                 if (self.rs() != 0 or lsb != 0) return self.reserved();
                 const d = try self.tmp();
                 try self.b.movi(.i32, self.g.pc, self.pc);
-                try self.call(.rdhwr, d, &.{ try self.k(self.pc), try self.k(self.w), try self.k(@intFromBool(self.slot)) });
+                try self.call(.rdhwr, d, &.{ try self.k(self.pc), try self.k(self.w), try self.k(self.slot) });
                 try self.setReg(self.rt(), d);
             },
             else => return self.reserved(),
@@ -955,6 +1026,350 @@ const L = struct {
             break :blk try self.bin(.bit_or, try self.bin(.bit_and, w, try self.un(.bit_not, m)), try self.bin(.shl, v, s));
         };
         try self.b.guestStore(.i32, p.aligned, r, mo);
+    }
+
+    // -- MIPS16e --------------------------------------------------------------
+
+    /// The registers a 3-bit MIPS16 field names.
+    const xlat = [8]u32{ 16, 17, 2, 3, 4, 5, 6, 7 };
+
+    fn sextN(x: u32, comptime n: u5) u32 {
+        const sh: u5 = 32 - @as(u6, n);
+        return @bitCast(@as(i32, @bitCast(x << sh)) >> sh);
+    }
+
+    /// One MIPS16e instruction (see QEMU's decode_ase_mips16e).
+    fn liftM16(self: *L) !Flow {
+        if (self.size == 4 and self.w >> 27 == 30) return self.liftM16Ext();
+        if (self.size == 4) return self.jal16();
+        const x = self.w;
+        const rx = xlat[(x >> 8) & 7];
+        const ry = xlat[(x >> 5) & 7];
+        const off5 = x & 0x1f;
+        const imm8 = x & 0xff;
+        switch (x >> 11) {
+            0 => try self.addiu(rx, 29, imm8 << 2), // ADDIUSP
+            1 => return self.addiupc(rx, imm8 << 2, false),
+            2 => return self.compact(null, sextN(x & 0x7ff, 11) << 1), // B
+            4, 5 => return self.compact(try self.setcond(if (x >> 11 == 4) .eq else .ne, try self.reg(rx), try self.k(0)), sextN(imm8, 8) << 1),
+            6 => {
+                const amt = (x >> 2) & 7;
+                return self.shift16(x & 3, rx, ry, if (amt == 0) 8 else amt);
+            },
+            8 => {
+                // RRI-A: ADDIU ry, rx, imm4 (bit 4 is MIPS64's DADDIU).
+                if ((x >> 4) & 1 != 0) return self.reserved();
+                try self.addiu(ry, rx, sextN(x & 0xf, 4));
+            },
+            9 => try self.addiu(rx, rx, sextN(imm8, 8)), // ADDIU8
+            10 => try self.setReg(24, try self.setcond(.lt, try self.reg(rx), try self.k(imm8))), // SLTI
+            11 => try self.setReg(24, try self.setcond(.ltu, try self.reg(rx), try self.k(imm8))), // SLTIU
+            12 => return self.group8(x, null),
+            13 => try self.setReg(rx, try self.k(imm8)), // LI
+            14 => try self.setReg(24, try self.bin(.bit_xor, try self.reg(rx), try self.k(imm8))), // CMPI
+            16 => try self.load16(self.memop(.b, true), ry, rx, off5),
+            17 => try self.load16(self.memop(.w, true), ry, rx, off5 << 1),
+            18 => try self.load16(self.memop(.l, false), rx, 29, imm8 << 2), // LWSP
+            19 => try self.load16(self.memop(.l, false), ry, rx, off5 << 2),
+            20 => try self.load16(self.memop(.b, false), ry, rx, off5),
+            21 => try self.load16(self.memop(.w, false), ry, rx, off5 << 1),
+            22 => try self.lwpc(rx, imm8 << 2),
+            24 => try self.store16(.b, ry, rx, off5),
+            25 => try self.store16(.w, ry, rx, off5 << 1),
+            26 => try self.store16(.l, rx, 29, imm8 << 2), // SWSP
+            27 => try self.store16(.l, ry, rx, off5 << 2),
+            28 => {
+                // RRR: ADDU, SUBU rz, rx, ry (0 and 2 are MIPS64's).
+                const rz = xlat[(x >> 2) & 7];
+                const o: Opcode = switch (x & 3) {
+                    1 => .add,
+                    3 => .sub,
+                    else => return self.reserved(),
+                };
+                try self.setReg(rz, try self.bin(o, try self.reg(rx), try self.reg(ry)));
+            },
+            29 => return self.rr(x, rx, ry),
+            else => return self.reserved(), // LD, SD, LWU, I64: MIPS64
+        }
+        return .next;
+    }
+
+    /// An EXTENDed instruction: the extend's 11 bits widen the immediate.
+    fn liftM16Ext(self: *L) !Flow {
+        const e = (self.w >> 16) & 0x7ff;
+        const x = self.w & 0xffff;
+        const rx = xlat[(x >> 8) & 7];
+        const ry = xlat[(x >> 5) & 7];
+        const v16 = sextN((e & 0x1f) << 11 | ((e >> 5) & 0x3f) << 5 | (x & 0x1f), 16);
+        switch (x >> 11) {
+            0 => try self.addiu(rx, 29, v16),
+            1 => return self.addiupc(rx, v16, true),
+            2 => return self.compact(null, v16 << 1),
+            4, 5 => return self.compact(try self.setcond(if (x >> 11 == 4) .eq else .ne, try self.reg(rx), try self.k(0)), v16 << 1),
+            6 => return self.shift16(x & 3, rx, ry, e >> 6),
+            8 => {
+                if ((x >> 4) & 1 != 0) return self.reserved();
+                try self.addiu(ry, rx, sextN((x & 0xf) | ((e >> 4) & 0x7f) << 4 | (e & 0xf) << 11, 15));
+            },
+            9 => try self.addiu(rx, rx, v16),
+            10 => try self.setReg(24, try self.setcond(.lt, try self.reg(rx), try self.k(v16))),
+            11 => try self.setReg(24, try self.setcond(.ltu, try self.reg(rx), try self.k(v16))),
+            12 => return self.group8(x, e),
+            13 => try self.setReg(rx, try self.k(v16 & 0xffff)),
+            14 => try self.setReg(24, try self.bin(.bit_xor, try self.reg(rx), try self.k(v16 & 0xffff))),
+            16 => try self.load16(self.memop(.b, true), ry, rx, v16),
+            17 => try self.load16(self.memop(.w, true), ry, rx, v16),
+            18 => try self.load16(self.memop(.l, false), rx, 29, v16),
+            19 => try self.load16(self.memop(.l, false), ry, rx, v16),
+            20 => try self.load16(self.memop(.b, false), ry, rx, v16),
+            21 => try self.load16(self.memop(.w, false), ry, rx, v16),
+            22 => try self.lwpc(rx, v16),
+            24 => try self.store16(.b, ry, rx, v16),
+            25 => try self.store16(.w, ry, rx, v16),
+            26 => try self.store16(.l, rx, 29, v16),
+            27 => try self.store16(.l, ry, rx, v16),
+            else => return self.reserved(),
+        }
+        return .next;
+    }
+
+    /// The I8 group; `e` the extend's bits, if extended.
+    fn group8(self: *L, x: u32, e: ?u32) !Flow {
+        const imm8 = x & 0xff;
+        const ext_imm = if (e) |v| sextN((v & 0x1f) << 11 | ((v >> 5) & 0x3f) << 5 | (x & 0x1f), 16) else 0;
+        switch ((x >> 8) & 7) {
+            0, 1 => {
+                // BTEQZ, BTNEZ.
+                const c = try self.setcond(if ((x >> 8) & 1 == 0) .eq else .ne, try self.reg(24), try self.k(0));
+                return self.compact(c, if (e != null) ext_imm << 1 else sextN(imm8, 8) << 1);
+            },
+            2 => try self.store16(.l, 31, 29, if (e != null) ext_imm else imm8 << 2), // SWRASP
+            3 => try self.addiu(29, 29, if (e != null) ext_imm else sextN(imm8, 8) << 3), // ADJSP
+            4 => {
+                // SAVE, RESTORE.
+                const xsregs, const aregs, const frame = if (e) |v|
+                    .{ v >> 8, v & 0xf, (((v >> 4) & 0xf) << 4 | (x & 0xf)) << 3 }
+                else
+                    .{ 0, 0, if (x & 0xf == 0) 128 else (x & 0xf) << 3 };
+                return self.saveRestore(x & 0x80 != 0, xsregs, aregs, x & 0x40 != 0, x & 0x20 != 0, x & 0x10 != 0, frame);
+            },
+            5 => {
+                // MOV32R r32, rz: r32's field is split, its low bits above.
+                if (e != null) return self.reserved();
+                const r32 = ((x >> 3) & 3) << 3 | ((x >> 5) & 7);
+                try self.setReg(r32, try self.reg(xlat[x & 7]));
+            },
+            7 => {
+                // MOVR32 ry, r32.
+                if (e != null) return self.reserved();
+                try self.setReg(xlat[(x >> 5) & 7], try self.reg(x & 0x1f));
+            },
+            else => return self.reserved(),
+        }
+        return .next;
+    }
+
+    /// The RR group.
+    fn rr(self: *L, x: u32, rx: u32, ry: u32) !Flow {
+        const a = try self.reg(rx);
+        const c = try self.reg(ry);
+        switch (x & 0x1f) {
+            0 => {
+                // JR, JALR, JRC, JALRC: bit 7 no delay slot, bit 6 link,
+                // bit 5 through ra.
+                const nd = x & 0x80 != 0;
+                const t = try self.regCopy(if (x & 0x20 != 0) 31 else rx);
+                if (x & 0x40 != 0) try self.setReg(31, try self.k(self.pc +% 2 +% @as(u32, if (nd) 0 else 2)));
+                if (!nd) return .{ .branch = .{ .target = .{ .reg = t } } };
+                try self.b.mov(.i32, self.g.pc, t);
+                try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+                return .jumped;
+            },
+            1 => return self.exception(Exc.bp), // SDBBP, as MIPS32's
+            2 => try self.setReg(24, try self.setcond(.lt, a, c)),
+            3 => try self.setReg(24, try self.setcond(.ltu, a, c)),
+            4, 6, 7 => {
+                // SLLV, SRLV, SRAV ry, rx: ry shifted by rx.
+                const o: Opcode = switch (x & 0x1f) {
+                    4 => .shl,
+                    6 => .shr,
+                    else => .sar,
+                };
+                try self.setReg(ry, try self.bin(o, c, try self.bin(.bit_and, a, try self.k(31))));
+            },
+            5 => return self.exception(Exc.bp),
+            10 => try self.setReg(24, try self.bin(.bit_xor, a, c)), // CMP
+            11 => try self.setReg(rx, try self.bin(.sub, try self.k(0), c)), // NEG
+            12 => try self.setReg(rx, try self.bin(.bit_and, a, c)),
+            13 => try self.setReg(rx, try self.bin(.bit_or, a, c)),
+            14 => try self.setReg(rx, try self.bin(.bit_xor, a, c)),
+            15 => try self.setReg(rx, try self.un(.bit_not, c)),
+            16 => try self.setReg(rx, self.g.hi),
+            18 => try self.setReg(rx, self.g.lo),
+            17 => {
+                // CNVT: ZEB, ZEH, SEB, SEH rx (by the ry field).
+                const r = switch ((x >> 5) & 7) {
+                    0 => try self.bin(.bit_and, a, try self.k(0xff)),
+                    1 => try self.bin(.bit_and, a, try self.k(0xffff)),
+                    4 => try self.un(.ext8s, a),
+                    5 => try self.un(.ext16s, a),
+                    else => return self.reserved(),
+                };
+                try self.setReg(rx, r);
+            },
+            24, 25 => try self.b.op2(if (x & 1 == 0) .muls2 else .mulu2, .i32, self.g.lo, self.g.hi, &.{ a, c }),
+            26, 27 => try self.divide(x & 1 == 0, a, c),
+            else => return self.reserved(),
+        }
+        return .next;
+    }
+
+    /// JAL, JALX: a 26-bit target, its high five bits in the first
+    /// halfword. QEMU keeps bit 27 of the PC for JAL (a 0xf8000000 mask),
+    /// so this does too. JALX goes to MIPS32 code.
+    fn jal16(self: *L) !Flow {
+        const h = self.w >> 16;
+        const off = ((h & 0x1f) << 21 | ((h >> 5) & 0x1f) << 16 | (self.w & 0xffff)) << 2;
+        const next = (self.pc & ~@as(u32, 1)) +% 4;
+        const x = (h >> 10) & 1 != 0;
+        const target = if (x) (next & 0xf000_0000) | off else (next & 0xf800_0000) | off | 1;
+        try self.setReg(31, try self.k(self.pc +% 6));
+        return .{ .branch = .{ .target = .{ .direct = target } } };
+    }
+
+    /// A compact branch: taken (`c` set, or always) to this instruction's
+    /// end plus `off`, else on.
+    fn compact(self: *L, c: ?TempRef, off: u32) !Flow {
+        const next = self.pc +% self.size;
+        if (c) |cond| {
+            const no = try self.b.newLabel();
+            try self.b.brcond(.i32, .eq, cond, try self.k(0), no);
+            try self.exitTo(next +% off);
+            try self.b.setLabel(no);
+        } else {
+            try self.exitTo(next +% off);
+            return .jumped;
+        }
+        try self.exitTo(next);
+        return .jumped;
+    }
+
+    fn shift16(self: *L, f: u32, rx: u32, ry: u32, amt: u32) !Flow {
+        const o: Opcode = switch (f) {
+            0 => .shl,
+            2 => .shr,
+            3 => .sar,
+            else => return self.reserved(), // DSLL
+        };
+        try self.setReg(rx, try self.bin(o, try self.reg(ry), try self.k(amt)));
+        return .next;
+    }
+
+    fn addiu(self: *L, dst: u32, src: u32, v16: u32) !void {
+        try self.setReg(dst, try self.bin(.add, try self.reg(src), try self.k(v16)));
+    }
+
+    /// The base of ADDIUPC and LWPC: this instruction's word-aligned
+    /// address -- in a delay slot, 2 bytes back (QEMU's pc_relative_pc).
+    fn pcBase(self: *L) u32 {
+        const at = (self.pc & ~@as(u32, 1)) -% @as(u32, if (self.slot != 0) 2 else 0);
+        return at & ~@as(u32, 3);
+    }
+
+    fn addiupc(self: *L, rx: u32, v16: u32, extended: bool) !Flow {
+        if (extended and self.slot != 0) return self.reserved();
+        try self.setReg(rx, try self.k(self.pcBase() +% v16));
+        return .next;
+    }
+
+    fn lwpc(self: *L, rx: u32, off: u32) !void {
+        const d = try self.tmp();
+        try self.b.guestLoad(.i32, d, try self.k(self.pcBase() +% off), self.memop(.l, false));
+        try self.setReg(rx, d);
+    }
+
+    fn load16(self: *L, mo: MemOp, dst: u32, base: u32, off: u32) !void {
+        const d = try self.tmp();
+        try self.b.guestLoad(.i32, d, try self.bin(.add, try self.reg(base), try self.k(off)), mo);
+        try self.setReg(dst, d);
+    }
+
+    fn store16(self: *L, size: MemOp.Size, src: u32, base: u32, off: u32) !void {
+        try self.b.guestStore(.i32, try self.bin(.add, try self.reg(base), try self.k(off)), try self.reg(src), self.memop(size, false));
+    }
+
+    /// SAVE and RESTORE, access for access as QEMU's gen_mips16_save and
+    /// gen_mips16_restore: the argument registers `aregs` names go above
+    /// the frame (SAVE only), then ra, the extra statics (s2-s8), s1, s0
+    /// and the static argument registers below sp, top down; sp moves last.
+    fn saveRestore(self: *L, save: bool, xsregs: u32, aregs: u32, ra: bool, s0: bool, s1: bool, frame: u32) !Flow {
+        const args: u32, const astatic: u32 = switch (aregs) {
+            0 => .{ 0, 0 },
+            1 => .{ 0, 1 },
+            2 => .{ 0, 2 },
+            3 => .{ 0, 3 },
+            4 => .{ 1, 0 },
+            5 => .{ 1, 1 },
+            6 => .{ 1, 2 },
+            7 => .{ 1, 3 },
+            8 => .{ 2, 0 },
+            9 => .{ 2, 1 },
+            10 => .{ 2, 2 },
+            11 => .{ 0, 4 },
+            12 => .{ 3, 0 },
+            13 => .{ 3, 1 },
+            14 => .{ 4, 0 },
+            // QEMU's SAVE checks first; its RESTORE has loaded the rest.
+            else => .{ 0, 0xff },
+        };
+        if (save and astatic == 0xff) return self.reserved();
+        var regs: [16]u32 = undefined;
+        var n: usize = 0;
+        if (ra) {
+            regs[n] = 31;
+            n += 1;
+        }
+        const xs = [7]u32{ 30, 23, 22, 21, 20, 19, 18 };
+        if (xsregs > 0) for (xs[7 - xsregs ..]) |r| {
+            regs[n] = r;
+            n += 1;
+        };
+        if (s1) {
+            regs[n] = 17;
+            n += 1;
+        }
+        if (s0) {
+            regs[n] = 16;
+            n += 1;
+        }
+        if (astatic != 0xff) for (0..astatic) |i| {
+            regs[n] = 7 - @as(u32, @intCast(i));
+            n += 1;
+        };
+        const sp = try self.reg(29);
+        const mo = self.memop(.l, false);
+        if (save) {
+            var i: u32 = args;
+            while (i > 0) {
+                i -= 1;
+                try self.b.guestStore(.i32, try self.bin(.add, sp, try self.k(i * 4)), try self.reg(4 + i), mo);
+            }
+            const base = try self.local(sp);
+            for (regs[0..n], 1..) |r, j| {
+                try self.b.guestStore(.i32, try self.bin(.sub, base, try self.k(@intCast(j * 4))), try self.reg(r), mo);
+            }
+            try self.setReg(29, try self.bin(.sub, base, try self.k(frame)));
+        } else {
+            const top = try self.local(try self.bin(.add, sp, try self.k(frame)));
+            for (regs[0..n], 1..) |r, j| {
+                const d = try self.tmp();
+                try self.b.guestLoad(.i32, d, try self.bin(.sub, top, try self.k(@intCast(j * 4))), mo);
+                try self.setReg(r, d);
+            }
+            if (astatic == 0xff) return self.reserved();
+            try self.setReg(29, top);
+        }
+        return .next;
     }
 
     fn ll(self: *L) !Flow {

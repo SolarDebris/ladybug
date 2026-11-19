@@ -37,10 +37,12 @@ pub const State = extern struct {
     r: [32]u32 = @splat(0),
     hi: u32 = 0,
     lo: u32 = 0,
+    /// With the ISA mode in bit 0: set in MIPS16e code.
     pc: u32 = 0,
     btarget: u32 = 0,
-    /// 1 while the instruction at `pc` is a delay slot whose branch has
-    /// retired and goes to `btarget`.
+    /// Nonzero while the instruction at `pc` is a delay slot whose branch
+    /// has retired and goes to `btarget`: `lift.EXTRA_DELAY_SLOT`, with
+    /// `lift.EXTRA_DS16` if the branch was a 16-bit MIPS16 jump.
     ds: u32 = 0,
 };
 
@@ -434,13 +436,15 @@ pub const Cpu = struct {
     /// pending (the branch wrote `btarget` before it).
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
         self.state.pc = @truncate(at);
-        self.state.ds = if (extra & lift.EXTRA_DELAY_SLOT != 0) 1 else 0;
+        self.state.ds = if (extra & lift.EXTRA_DELAY_SLOT != 0) @truncate(extra & 3) else 0;
     }
 
-    /// The block key's mode: a pending delay slot, not kernel mode, and
-    /// whether CP0 is unusable (not kernel mode and Status.CU0 clear).
+    /// The block key's mode: a pending delay slot (and its branch's size),
+    /// not kernel mode, and whether CP0 is unusable (not kernel mode and
+    /// Status.CU0 clear). The ISA mode is in the PC.
     pub fn mode(self: *Cpu) u64 {
         var m: u64 = self.state.ds & lift.MODE_DS;
+        if (self.state.ds & lift.EXTRA_DS16 != 0) m |= lift.MODE_DS16;
         if (self.priv() != .kernel) {
             m |= lift.MODE_USER;
             if (self.cp0.status & (1 << 28) == 0) m |= lift.MODE_NO_CP0;
@@ -536,7 +540,7 @@ pub const Cpu = struct {
             c.context = (c.context & 0xff80_0000) | ((va >> 9) & 0x007f_fff0);
             c.entryhi = (c.entryhi & 0xff) | (va & 0xffff_e000);
             self.logFault("tlb", f.pc, 0);
-            self.takeExceptionAt(code, @truncate(f.pc), self.state.ds != 0, bad, tlb_fault == .refill);
+            self.takeExceptionAt(code, @truncate(f.pc), self.state.ds, bad, tlb_fault == .refill);
             return null;
         }
         self.logFault(switch (code) {
@@ -545,7 +549,7 @@ pub const Cpu = struct {
             Exc.ibe => "bus error (fetch)",
             else => "bus error (data)",
         }, f.pc, 0);
-        self.takeException(code, @truncate(f.pc), self.state.ds != 0, bad);
+        self.takeException(code, @truncate(f.pc), self.state.ds, bad);
         return null;
     }
 
@@ -559,7 +563,7 @@ pub const Cpu = struct {
         if (self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled()) {
             settle.run();
             self.sleeping = .awake;
-            self.takeException(Exc.int, self.state.pc, self.state.ds != 0, null);
+            self.takeException(Exc.int, self.state.pc, self.state.ds, null);
         }
         return null;
     }
@@ -582,13 +586,13 @@ pub const Cpu = struct {
     }
 
     /// The pinned MIPS trace line (tests/firmware/oracle_mips.py): `pc
-    /// r1-r31 hi lo`, each %08x.
+    /// r1-r31 hi lo`, each %08x; the pc without the ISA bit, as QEMU's.
     pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
         _ = flags;
         var st: State = .{};
         const n = @min(bytes.len, @sizeOf(State));
         @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
-        try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
+        try w.print("pc={x:0>8}", .{@as(u32, @truncate(at)) & ~@as(u32, 1)});
         for (1..32) |i| try w.print(" r{d}={x:0>8}", .{ i, st.r[i] });
         try w.print(" hi={x:0>8} lo={x:0>8}\n", .{ st.hi, st.lo });
     }
@@ -638,23 +642,25 @@ pub const Cpu = struct {
         return ip;
     }
 
-    /// Take exception `code` at the instruction `at` (`bd`: in a delay
-    /// slot, whose branch is at `at` - 4): EPC and Cause.BD unless EXL is
+    /// Take exception `code` at the instruction `at` (`ds`: in a delay
+    /// slot, as `State.ds` says, whose branch is at `at` - 4, or - 2 for a
+    /// 16-bit one): EPC (with the ISA bit) and Cause.BD unless EXL is
     /// already set, Cause.ExcCode, BadVAddr for an address error, EXL,
     /// and on to the vector -- 0x180 from EBase, or from 0xbfc00200 while
     /// BEV is set; an interrupt with Cause.IV at 0x200.
-    fn takeException(self: *Cpu, code: u32, at: u32, bd: bool, badvaddr: ?u32) void {
-        self.takeExceptionAt(code, at, bd, badvaddr, false);
+    fn takeException(self: *Cpu, code: u32, at: u32, ds: u32, badvaddr: ?u32) void {
+        self.takeExceptionAt(code, at, ds, badvaddr, false);
     }
 
     /// As `takeException`; `refill`: a TLB refill, at offset 0 while EXL is
     /// clear.
-    fn takeExceptionAt(self: *Cpu, code: u32, at: u32, bd: bool, badvaddr: ?u32, refill: bool) void {
+    fn takeExceptionAt(self: *Cpu, code: u32, at: u32, ds: u32, badvaddr: ?u32, refill: bool) void {
+        const bd = ds & lift.EXTRA_DELAY_SLOT != 0;
         const c = &self.cp0;
         const was_exl = c.status & ST.exl != 0;
         const was_kernel = self.priv() == .kernel;
         if (c.status & ST.exl == 0) {
-            c.epc = if (bd) at -% 4 else at;
+            c.epc = if (bd) at -% @as(u32, if (ds & lift.EXTRA_DS16 != 0) 2 else 4) else at;
             if (bd) c.cause |= CA.bd else c.cause &= ~CA.bd;
         }
         c.cause = (c.cause & ~@as(u32, 0x3000_007c)) | (code << 2);
@@ -864,7 +870,7 @@ pub const Cpu = struct {
         const at = args[0];
         const code: u32 = @truncate(args[1]);
         const word: u32 = @truncate(args[2]);
-        const bd = args[3] != 0;
+        const ds: u32 = @truncate(args[3]);
         if (code != lift.Exc.bp and code != lift.Exc.sys) self.logFault(switch (code) {
             lift.Exc.sys => "syscall",
             lift.Exc.ri => "reserved instruction",
@@ -877,7 +883,7 @@ pub const Cpu = struct {
             if (code == lift.Exc.bp) return self.stopWith(.{ .bkpt = .{ .pc = at, .imm = (word >> 6) & 0xfffff } });
             return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
         }
-        self.takeException(code, @truncate(at), bd, null);
+        self.takeException(code, @truncate(at), ds, null);
         // Coprocessor Unusable names the unit in Cause.CE: COPz and the
         // LWCz/SWCz/LDCz/SDCz family by their low bits, COP1X as 1, CP0's
         // instructions and CACHE as 0.
@@ -992,7 +998,7 @@ pub const Cpu = struct {
         const allowed = self.priv() == .kernel or self.cp0.hwrena & (@as(u32, 1) << @intCast(reg)) != 0;
         if (!exists or !allowed) {
             if (self.cfg.stop_on_fault) return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
-            self.takeException(lift.Exc.ri, at, args[2] != 0, null);
+            self.takeException(lift.Exc.ri, at, @truncate(args[2]), null);
             self.redirect = true;
             return interp.HelperError.Stop;
         }

@@ -12,7 +12,7 @@ CC  := clang
 LD  := ld.lld
 CFLAGS := --target=$(TARGET_$(ENDIAN)) -march=mips32r2 -mno-abicalls -fno-pic -G0 \
           -msoft-float -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
-TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_bitfield t_except t_cp0 t_timer t_tlb
+TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_bitfield t_except t_cp0 t_timer t_tlb t_mips16
 OUT := build/$(ENDIAN)
 
 all: $(TESTS:%=$(OUT)/%.elf)
@@ -23,6 +23,12 @@ $(OUT)/%.o: src/%.c src/common.h
 $(OUT)/start.o: src/start.S
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ $<
+$(OUT)/t_mips16_code.o: src/t_mips16_code.S src/mips16.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -c -o $@ $<
+# t_mips16 links its hand-encoded MIPS16 code too.
+$(OUT)/t_mips16.elf: $(OUT)/t_mips16.o $(OUT)/t_mips16_code.o $(OUT)/common.o $(OUT)/start.o src/link.ld
+	$(LD) -T src/link.ld -o $@ $(OUT)/start.o $< $(OUT)/t_mips16_code.o $(OUT)/common.o
 $(OUT)/%.elf: $(OUT)/%.o $(OUT)/common.o $(OUT)/start.o src/link.ld
 	$(LD) -T src/link.ld -o $@ $(OUT)/start.o $< $(OUT)/common.o
 

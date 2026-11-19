@@ -2156,8 +2156,38 @@ as the oracle has it).
 - **MIPS-5. Linux.** OpenWrt malta-be to a shell through
   tests/firmware/linux/ like armsr's, milestones from QEMU's transcript.
   The userland is MIPS16e (busybox, procd and libc carry the mips16
-  ELF flag; QEMU's 24Kc has the ASE): the 16-bit encodings, EXTEND,
-  JALX and the ISA bit in jump targets and EPC.
+  ELF flag; QEMU's 24Kc has the ASE, Config1.CA): the 16-bit encodings,
+  EXTEND, JALX and the ISA bit in jump targets and EPC.
+  *Design (2026-11-19).* **The ISA mode is bit 0 of the PC**, as the
+  architecture already writes it into EPC, ErrorEPC, a link register and
+  a JR target: `state.pc`, `btarget` and every `insn_start` hold the
+  address with the bit, so a MIPS16 block is keyed apart from MIPS32
+  code at the same address with no mode bit, an exception's EPC is the
+  faulting pc as it stands, ERET and JR/JALR switch mode by assigning
+  it, and a pending delay slot resumes in the right mode. QEMU keeps
+  the bit in hflags instead and its trace prints the PC without it, so
+  the trace line masks it off. Fetches are of `pc & ~1`; a MIPS32 pc
+  with bit 1 set is still AdEL. Following QEMU's decode_ase_mips16e
+  (target/mips/tcg/mips16e_translate.c.inc) form for form: the eight
+  registers xlat maps (s0 s1 v0-v3... a3), RRR/RR/RRI-A/I8 groups,
+  SAVE/RESTORE in QEMU's store order, the extended forms' 16-bit (15 for
+  RRI-A, 5-bit sa for shifts) immediates, ADDIUPC/LWPC from the
+  word-aligned pc (of the jump, in a delay slot), MOV32R's split field.
+  B/BEQZ/BNEZ/BTEQZ/BTNEZ are compact (no delay slot); JR/JALR have a
+  16-bit delay slot and JRC/JALRC none; JAL/JALX are 32-bit with a
+  16-bit slot (JALX switches to MIPS32 after it; MIPS32's JALX, opcode
+  29, to MIPS16). Link values carry the bit (pc + size + 1). A branch in
+  a delay slot is RI. The delay-slot marker learns the branch's size:
+  EPC of an instruction in a 16-bit jump's slot is pc - 2 (QEMU's
+  MIPS_HFLAG_B16), so `ds` and the extra word say 16 or 32. Tests: a
+  t_mips16 (every form, the mode switches, an exception and ERET in each
+  mode, SAVE/RESTORE, a fault in a JR's slot), hand-encoded with
+  assembler macros because clang cannot emit MIPS16, matching QEMU's
+  trace in both byte orders; tools/mips_fuzz_diff.py --mips16 against
+  unicorn, which runs MIPS16 from an odd pc. Then the boot: a
+  tests/firmware/linux/malta_be.py on armsr's pattern, the console
+  milestones from QEMU's transcript (-icount keeps it reproducible),
+  and the shell answering commands.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
 
