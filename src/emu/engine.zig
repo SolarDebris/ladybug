@@ -1636,19 +1636,21 @@ pub fn Engine(comptime Arch: type) type {
         /// in that state ignores `--max-insns` entirely, because no block
         /// ever runs and the interpreter is where the budget is counted.
         ///
-        /// `charge` says whether this instruction still owes the budget.
+        /// `charge` says whether this instruction still owes the budget;
+        /// `timed`, that with exact time it takes its time all the same.
         /// An instruction that *started* -- one whose access or helper
         /// faulted -- already paid at its `insn_start`; one whose fetch
         /// faulted never reached the interpreter, so the budget has to be
         /// charged here or a guest faulting on every fetch would run for
         /// ever under `--max-insns`.
-        fn retireFault(self: *Self, pc: u64, charge: bool) ?Stop {
+        fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool) ?Stop {
             self.env.retired += 1;
             // The faulting instruction has its trace line, but with exact
             // time it takes none: QEMU's icount counts only instructions
-            // that complete.
+            // that complete -- except those whose exception QEMU raises
+            // without rewinding (`timed`).
             if (comptime @hasDecl(Arch, "exactTime")) {
-                if (self.arch.exactTime()) self.sleep_offset -%= 1;
+                if (self.arch.exactTime() and !timed) self.sleep_offset -%= 1;
             }
             self.traceRelease();
             if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
@@ -1852,7 +1854,7 @@ pub fn Engine(comptime Arch: type) type {
                             if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
                             // The fetch faulted: no `insn_start` ran, so
                             // this one still owes the budget.
-                            if (self.retireFault(pc, true)) |stop| return stop;
+                            if (self.retireFault(pc, true, false)) |stop| return stop;
                             continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },
@@ -2032,7 +2034,8 @@ pub fn Engine(comptime Arch: type) type {
                         // and the block just ends here, but the faulting
                         // instruction still gets its trace line.
                         if (self.arch.redirected()) {
-                            if (self.retireFault(at.pc, false)) |stop| return stop;
+                            const timed = if (comptime @hasDecl(Arch, "exceptionTimed")) self.arch.exceptionTimed() else false;
+                            if (self.retireFault(at.pc, false, timed)) |stop| return stop;
                             continue;
                         }
                         const why = self.arch.takeStop();
@@ -2054,7 +2057,7 @@ pub fn Engine(comptime Arch: type) type {
                         if (self.arch.onMemFault(self.fault(f.kind, f.addr, f.at.pc, f.err))) |s| return s;
                         // delivered; the faulting instruction gets its line,
                         // then carry on into the handler
-                        if (self.retireFault(f.at.pc, false)) |stop| return stop;
+                        if (self.retireFault(f.at.pc, false, false)) |stop| return stop;
                     },
                 }
 

@@ -256,6 +256,10 @@ def check(lb, w, tmp, unknown_names, notes):
             bad.append(f"text line {n}: the reader has no more lines")
             break
         pc, regs = got
+        # A MIPS16 pc carries the ISA bit; the text line, like QEMU's,
+        # prints it without.
+        if r.arch.startswith("mips"):
+            pc &= ~1
         toks = TOKEN.findall(line)
         if int(toks[0][1], 16) != pc:
             bad.append(f"line {n}: pc {toks[0][1].decode()} vs reader {pc:#x}")
@@ -272,6 +276,10 @@ def check(lb, w, tmp, unknown_names, notes):
         if diffs:
             bad.append(f"line {n} pc={pc:#x}: {', '.join(diffs[:4])}")
             break
+    # Stopped early on a difference, the text run may still be writing
+    # into a pipe nobody reads.
+    if bad:
+        text.kill()
     text.wait()
     extra = sum(1 for _ in gen)
     if extra and not bad:

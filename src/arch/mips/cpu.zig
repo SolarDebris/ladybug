@@ -209,6 +209,9 @@ pub const Cpu = struct {
     clock_hook: ?emu.engine.ClockHook = null,
     stop: ?Stop = null,
     redirect: bool = false,
+    /// The exception just raised takes its instruction's time (see
+    /// `exceptionTimed`).
+    exc_timed: bool = false,
     trace_events: ?emu.trace.EventSink = null,
     sleeping: enum { awake, wait } = .awake,
     sleep_pc: u64 = 0,
@@ -500,6 +503,15 @@ pub const Cpu = struct {
 
     pub fn exactTime(self: *const Cpu) bool {
         return self.cfg.exact_time;
+    }
+
+    /// Does the exception a helper just raised take its instruction's
+    /// time? QEMU raises SYSCALL, BREAK, the traps and what it finds while
+    /// decoding (RI, CpU) without rewinding icount, so those count; RDHWR
+    /// refusing a register HWREna hides rewinds, like a memory fault.
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -898,6 +910,7 @@ pub const Cpu = struct {
             self.cp0.cause |= ce << 28;
         }
         self.redirect = true;
+        self.exc_timed = true;
         return interp.HelperError.Stop;
     }
 
@@ -1000,6 +1013,9 @@ pub const Cpu = struct {
             if (self.cfg.stop_on_fault) return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = word } });
             self.takeException(lift.Exc.ri, at, @truncate(args[2]), null);
             self.redirect = true;
+            // QEMU decodes RDHWR of a register it lacks (29, UserLocal,
+            // here) as RI; 0-3 are refused at run time, rewinding icount.
+            self.exc_timed = !exists;
             return interp.HelperError.Stop;
         }
         if (reg == 2) self.syncClock();

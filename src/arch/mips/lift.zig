@@ -210,7 +210,7 @@ pub fn translate(space: *AddressSpace, layout: Layout, opts_in: Options, start: 
     if (mode & MODE_DS != 0) {
         // The delay slot of a branch that has retired: run it, then go
         // where the branch said.
-        const in = fetchInsn(space, pc, opts.endian) orelse return TranslateError.FetchFault;
+        const in = fetchInsn(space, pc, opts.endian) catch return TranslateError.FetchFault;
         const code = EXTRA_DELAY_SLOT | (if (mode & MODE_DS16 != 0) EXTRA_DS16 else 0);
         var l = L{ .b = b, .g = &g, .opts = opts, .pc = pc, .w = in.w, .size = in.size, .slot = code };
         try b.insnStart(pc, code);
@@ -223,8 +223,15 @@ pub fn translate(space: *AddressSpace, layout: Layout, opts_in: Options, start: 
         return b.emit(.{ .op = .lookup_and_goto_ptr });
     }
     while (n < max_insns) {
-        const in = fetchInsn(space, pc, opts.endian) orelse {
-            if (n == 0) return TranslateError.FetchFault;
+        // MIPS16 blocks end at a page boundary, as QEMU's TBs do: an
+        // instruction that starts on the next page starts a block.
+        if (m16 and n > 0 and (pc ^ @as(u32, @truncate(start))) & ~@as(u32, 0xfff) != 0) break;
+        const in = fetchInsn(space, pc, opts.endian) catch |e| {
+            // An extended instruction or JAL whose second halfword is on a
+            // page that faults: QEMU meets it translating the block and
+            // takes the fault before any of the block runs, with the
+            // block's start as EPC -- and so does this.
+            if (n == 0 or e == error.SecondHalf) return TranslateError.FetchFault;
             break;
         };
         // A branch whose delay slot will not fit waits for the next block,
@@ -265,18 +272,19 @@ pub fn translate(space: *AddressSpace, layout: Layout, opts_in: Options, start: 
 /// halfword in the upper half and its second in the lower.
 const Insn = struct { w: u32, size: u32 };
 
-/// Fetch the instruction at `pc` (odd: MIPS16, from `pc` - 1), or null if
-/// the fetch faults (`space.last_fault` says where).
-fn fetchInsn(space: *AddressSpace, pc: u32, endian: std.builtin.Endian) ?Insn {
+/// Fetch the instruction at `pc` (odd: MIPS16, from `pc` - 1); on a fault
+/// `space.last_fault` says where, and `SecondHalf` that only a MIPS16
+/// instruction's second halfword faulted.
+fn fetchInsn(space: *AddressSpace, pc: u32, endian: std.builtin.Endian) error{ Fault, SecondHalf }!Insn {
     if (pc & 1 == 0) {
-        const raw = space.fetch(pc, 4, endian) catch return null;
+        const raw = space.fetch(pc, 4, endian) catch return error.Fault;
         return .{ .w = @truncate(raw), .size = 4 };
     }
     const at = pc & ~@as(u32, 1);
-    const h: u32 = @truncate(space.fetch(at, 2, endian) catch return null);
+    const h: u32 = @truncate(space.fetch(at, 2, endian) catch return error.Fault);
     const op = h >> 11;
     if (op != 3 and op != 30) return .{ .w = h, .size = 2 };
-    const h2: u32 = @truncate(space.fetch(at +% 2, 2, endian) catch return null);
+    const h2: u32 = @truncate(space.fetch(at +% 2, 2, endian) catch return error.SecondHalf);
     return .{ .w = h << 16 | h2, .size = 4 };
 }
 
@@ -466,7 +474,7 @@ const L = struct {
             try self.local(try self.movcond(.ne, br.cond.?, try self.k(0), target, try self.k(after)))
         else if (br.target == .reg) try self.local(target) else target;
         try b.mov(.i32, self.g.btarget, final);
-        const in = if (room) fetchInsn(space, slot, self.opts.endian) else null;
+        const in = if (room) fetchInsn(space, slot, self.opts.endian) catch null else null;
         if (in == null) {
             // The delay slot is a block of its own.
             try b.movi(.i32, self.g.ds, code);
@@ -1006,26 +1014,34 @@ const L = struct {
         try self.setReg(self.rt(), r);
     }
 
-    /// SWL and SWR, as a read-modify-write of the aligned word.
+    /// SWL and SWR, as QEMU's helper_swl and helper_swr: byte stores,
+    /// the first at the address itself, then on toward the word's end
+    /// (SWL: up in a big-endian core) or start (SWR) -- so a fault is a
+    /// store's (TLBS, TLB Modified), at the first byte that faults.
     fn storeUnaligned(self: *L, left: bool, a: TempRef) !void {
-        const p = try self.byteInWord(a);
-        const w = try self.tmp();
-        var mo = self.memop(.l, false);
-        mo.align_required = false;
-        try self.b.guestLoad(.i32, w, p.aligned, mo);
-        const v = try self.reg(self.rt());
-        const ones = try self.k(0xffff_ffff);
-        const r = if (left) blk: {
-            // Bytes b..3 of the word get rt's top 4-b bytes.
-            const m = try self.bin(.shr, ones, p.shift8);
-            break :blk try self.bin(.bit_or, try self.bin(.bit_and, w, try self.un(.bit_not, m)), try self.bin(.shr, v, p.shift8));
-        } else blk: {
-            // Bytes 0..b get rt's low b+1 bytes.
-            const s = try self.bin(.sub, try self.k(24), p.shift8);
-            const m = try self.bin(.shl, ones, s);
-            break :blk try self.bin(.bit_or, try self.bin(.bit_and, w, try self.un(.bit_not, m)), try self.bin(.shl, v, s));
-        };
-        try self.b.guestStore(.i32, p.aligned, r, mo);
+        const ea = try self.local(a);
+        const v = try self.local(try self.reg(self.rt()));
+        // lmask: the byte in the word, counted from the big-endian end.
+        var lm = try self.bin(.bit_and, ea, try self.k(3));
+        if (self.opts.endian == .little) lm = try self.bin(.bit_xor, lm, try self.k(3));
+        lm = try self.local(lm);
+        const up = (self.opts.endian == .big) == left;
+        const mo = self.memop(.b, false);
+        const done = try self.b.newLabel();
+        for (0..4) |i| {
+            const n: u32 = @intCast(i);
+            if (n > 0) {
+                // SWL stores byte n while lmask <= 3 - n, SWR while lmask >= n.
+                if (left)
+                    try self.b.brcond(.i32, .gtu, lm, try self.k(3 - n), done)
+                else
+                    try self.b.brcond(.i32, .ltu, lm, try self.k(n), done);
+            }
+            const at = if (n == 0) ea else try self.bin(if (up) .add else .sub, ea, try self.k(n));
+            const shift: u32 = if (left) 24 - 8 * n else 8 * n;
+            try self.b.guestStore(.i32, at, try self.bin(.shr, v, try self.k(shift)), mo);
+        }
+        try self.b.setLabel(done);
     }
 
     // -- MIPS16e --------------------------------------------------------------

@@ -2204,7 +2204,20 @@ as the oracle has it).
   checks the boot: ladybug's transcript
   (linux/expected/malta-be.ladybug.console) has every milestone through
   `uname -a` and the shell's arithmetic, and is QEMU's line for line,
-  timestamps included, through the kernel and `Run /init`.
+  timestamps included, to `procd: - ubus -` (371 s of guest time);
+  `procd: - init -` is 30 us late. Found by diffing exception and
+  interrupt sequences with QEMU's (tools/qemu_plugins/discon.c, a TCG
+  plugin logging them with instruction counts, a register-free PC
+  window, TLB instructions and stores), three fixes on the way: SWL and
+  SWR are QEMU's byte stores, so their faults are TLBS/TLB Modified at
+  the first byte; the exceptions QEMU raises without rewinding icount
+  (SYSCALL, BREAK, the traps, decode-time RI and CpU -- RDHWR 29 among
+  them) take their instruction's time (the arch's `exceptionTimed`); and
+  MIPS16 blocks end at a page, and an EXTEND or JAL whose second halfword
+  faults takes the fault at the block's start, as QEMU's translator does.
+  Open: the 30 us -- around instruction 627.5M a timer interrupt lands
+  one instruction earlier than QEMU's, with the PC stream, exceptions and
+  stores between the last agreeing tick and it identical.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
 
