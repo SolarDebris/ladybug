@@ -2189,7 +2189,7 @@ as the oracle has it).
   tests/firmware/linux/malta_be.py on armsr's pattern, the console
   milestones from QEMU's transcript (-icount keeps it reproducible),
   and the shell answering commands.
-  **Shell reached (2026-11-19).** As designed: the ISA bit in the PC,
+  **Done (2026-11-19).** As designed: the ISA bit in the PC,
   `ds`/the slot's extra word saying 16 or 32 bits (`EXTRA_DS16`,
   `MODE_DS16`), MIPS32's JALX, and the MIPS16e decode in lift.zig.
   t_mips16 (src/mips16.h is the hand encoder: every form, both JAL kinds
