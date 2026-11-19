@@ -77,7 +77,10 @@ the Security Extension's instructions.
 MIPS32r2 24Kc as QEMU models it (`machines/malta-bare.json` for bare-metal
 test firmware, `machines/malta.json` for Linux). An ELF is entered as
 QEMU's Malta boot stub leaves a `-kernel`: kernel mode with BEV set, a0-a3,
-sp, t9, k0, k1 and ra as the stub sets them.
+sp, t9, k0, k1 and ra as the stub sets them. The core has the MIPS16e ASE:
+code at an odd address is MIPS16, as a jump or EPC with bit 0 set says (the
+trace prints the PC without the bit, as QEMU's does). plugins/malta.lua's
+`malta_io` takes `"rx": "console"` to feed `--console-in` to COM1.
 
 | Field | Meaning |
 |---|---|

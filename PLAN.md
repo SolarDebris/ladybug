@@ -59,9 +59,10 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13, MIPS (MIPS-1 to MIPS-4 done: the ISA, CP0 and
-exceptions, the TLB, the Malta board in step with QEMU's icount;
-MIPS-5, Linux to a shell, next -- its userland is MIPS16e) and RISC-V. Open on ARM: half-precision
+**Next** (§4): M13, MIPS (MIPS-1 to MIPS-5 done: the ISA, CP0 and
+exceptions, the TLB, the Malta board in step with QEMU's icount, MIPS16e
+and OpenWrt to a shell; MIPS-6, little-endian Linux and a disassembler,
+next) and RISC-V. Open on ARM: half-precision
 arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
 at about a third of A32's per instruction.
 
@@ -2188,6 +2189,22 @@ as the oracle has it).
   tests/firmware/linux/malta_be.py on armsr's pattern, the console
   milestones from QEMU's transcript (-icount keeps it reproducible),
   and the shell answering commands.
+  **Shell reached (2026-11-19).** As designed: the ISA bit in the PC,
+  `ds`/the slot's extra word saying 16 or 32 bits (`EXTRA_DS16`,
+  `MODE_DS16`), MIPS32's JALX, and the MIPS16e decode in lift.zig.
+  t_mips16 (src/mips16.h is the hand encoder: every form, both JAL kinds
+  and JALR/JRC/JALRC with mode switches, SAVE/RESTORE with xsregs and
+  aregs, BREAK, AdEL, faults in a JR's, a JAL's and a JALX's slot, a
+  branch in a slot, SAVE's reserved aregs) matches QEMU's UART and all
+  21677 trace lines in both byte orders; the suites are 11/11.
+  tools/mips_fuzz_diff.py --mips16 (straight-line, --mem with SAVE and
+  RESTORE, --branch) agrees with unicorn. plugins/malta.lua's COM1 takes
+  console input (`"rx": "console"`: polled, QEMU's FIFO trigger levels
+  and character timeout). tests/firmware/linux/malta_be.py records and
+  checks the boot: ladybug's transcript
+  (linux/expected/malta-be.ladybug.console) has every milestone through
+  `uname -a` and the shell's arithmetic, and is QEMU's line for line,
+  timestamps included, through the kernel and `Run /init`.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
 
