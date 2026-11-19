@@ -59,10 +59,11 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13, MIPS (MIPS-1 to MIPS-5 done: the ISA, CP0 and
-exceptions, the TLB, the Malta board in step with QEMU's icount, MIPS16e
-and OpenWrt to a shell; MIPS-6, little-endian Linux and a disassembler,
-next) and RISC-V. Open on ARM: half-precision
+**Next** (§4): M13's RISC-V32, which needs its own design first (MIPS-1
+to MIPS-6 done: the ISA, CP0 and exceptions, the TLB, the Malta board in
+step with QEMU's icount, MIPS16e, OpenWrt to a shell in both byte orders
+and a disassembler; open, a timer interrupt one instruction early around
+the 600Mth). Open on ARM: half-precision
 arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
 at about a third of A32's per instruction.
 
@@ -2237,6 +2238,21 @@ as the oracle has it).
   to be capstone's (a word ladybug leaves as `.word` is a coverage gap),
   and joins the gate. Capstone has no MIPS16, so MIPS16 stays out of the
   disassembler until something can check it.
+  **Done (2026-11-19).** OpenWrt 23.05.5 has no little-endian Malta, so
+  the le image is 24.10.4's (Linux 6.6.110). It reaches the shell with
+  every milestone of malta.py --endian le, its console QEMU's line for
+  line, timestamps included, to `preinit` (procd's `early` at 369 s is the
+  first line apart, as be's 30 us), and its kernel agrees with QEMU's
+  trace for the 20M instructions the gate fingerprints -- after one fix:
+  QEMU's boot stub writes the PIIX4 PIRQ routing as one big-endian word,
+  which the GT swaps twice for a big-endian CPU and once for a
+  little-endian one, so little-endian Malta has the four bytes reversed
+  (IRQ 11, 11, 10, 10), and so does plugins/malta.lua's. The disassembler
+  matches capstone on 1M random words a seed and on every word of both
+  kernels (10M lines); what it leaves as `.word` is what capstone decodes
+  and a 24Kc does not run (FPU, COP2, MSA, DSP, Release 6), encodings
+  whose spare fields the lifter ignores but capstone refuses, and RDHWR
+  of anything but 29, which capstone does not know.
 
 Not in scope until asked: MIPS16e/microMIPS, the DSP ASE, the FPU
 (OpenWrt's MIPS userland is soft-float, and the kernel emulates an

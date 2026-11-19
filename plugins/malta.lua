@@ -26,7 +26,10 @@
 --
 -- The GT-64120 starts as QEMU's boot stub leaves it for a -kernel boot:
 -- its registers moved to 0x1be00000, the PCI windows set, and the PIIX4's
--- PIRQ routing at IRQ 10, 10, 11, 11.
+-- PIRQ routing at IRQ 10, 10, 11, 11 -- or, little-endian, 11, 11, 10, 10:
+-- the stub writes the four bytes as one big-endian word, which the GT
+-- swaps twice for a big-endian CPU but once for a little-endian one (its
+-- MByteSwap already set at reset).
 --
 -- Machine file:
 --   { "name": "io", "plugin": "malta.lua", "model": "malta_io",
@@ -1366,7 +1369,7 @@ local pci_dump = {
   },
 }
 
-local function pci_functions()
+local function pci_functions(little)
   local fns = {}
   for devfn, d in pairs(pci_dump) do
     local f = { cfg = {}, wmask = {}, w1c = {} }
@@ -1379,6 +1382,10 @@ local function pci_functions()
     end
     f.w1c[0x07] = 0xf9
     fns[devfn] = f
+  end
+  if little then
+    local isa = fns[0x50].cfg
+    isa[0x60], isa[0x61], isa[0x62], isa[0x63] = isa[0x63], isa[0x62], isa[0x61], isa[0x60]
   end
   return fns
 end
@@ -1456,7 +1463,7 @@ local function power_on(self, dev)
   self.gt[GT_PCI1_CMD] = self.little and 1 or 0
   for _, w in ipairs(gt_stub_writes) do gt_store(self, nil, w[1], w[2]) end
   self.cfgaddr = 0
-  self.pci = pci_functions()
+  self.pci = pci_functions(self.little)
 
   self.pic = { pic_new(true, 0xf8), pic_new(false, 0xde) }
   self.int_out, self.slave_int = false, false
