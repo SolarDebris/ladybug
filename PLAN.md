@@ -24,13 +24,13 @@ the fast path for x86 guests, which is what M1-M4 built and what still works.
 
 ## 1. Where things stand
 
-*Rewritten 2026-11-15; the milestone sections in §4 have the detail and
-the history.*
+*Rewritten 2026-11-15, MIPS and RISC-V added 2026-11-21; the milestone
+sections in §4 have the detail and the history.*
 
-**M1-M12 are done but for what §4 marks deferred**, and the emulator is
+**M1-M13 are done but for what §4 marks deferred**, and the emulator is
 past the target the M6 re-plan set: `ladybug emu` runs firmware from
 JSON machine files with C and Lua peripheral plugins, on its own IR, for
-every ARM profile.
+every ARM profile, MIPS32 and RISC-V32.
 
 - **ARM, all of it**: ARMv6-M, v7-M, v7E-M (DSP, FPv4/FPv5), v8-M
   Baseline/Mainline with TrustZone, v8.1-M (Cortex-M55, no MVE); A32 and
@@ -39,9 +39,16 @@ every ARM profile.
   FP/AdvSIMD, the Cryptographic Extension and CRC32, GICv2 and GICv3,
   PSCI). Each is checked against QEMU instruction by instruction and
   differentially fuzzed against unicorn.
+- **MIPS32r2** (a 24Kc, either byte order: CP0, the TLB, MIPS16e, QEMU's
+  Malta board) and **RV32IMAC** (Zicsr, Zifencei, M/S/U, PMP, Sv32, the
+  ACLINT and PLIC of QEMU's virt), checked the same way, with QEMU's time
+  under -icount kept to the instruction.
 - **Linux**: OpenWrt's armsr armv7 and armv8 kernels boot to a root shell
   (19 and 18 of 18-19 milestones; armv8 on a GICv2 or a GICv3), in about
-  80 s and 48 s.
+  80 s and 48 s; OpenWrt on the Malta, both byte orders, and a Buildroot
+  RISC-V32 (firmware/build_riscv32.sh) under OpenSBI, to a shell whose
+  console is QEMU's word for word (the Malta's to 370 s of guest time,
+  RISC-V's to the end).
 - **The engine**: IR 3 with an optimiser (constant folding, cross-block
   deferred writes, superblock traces), a compact threaded form and an
   x86-64 JIT with direct chaining; physically keyed blocks that survive
@@ -52,20 +59,19 @@ every ARM profile.
   execution, a debugger for `emu` (breakpoints, watchpoints, last writer),
   instrumentation hooks from Lua and C, coverage (drcov), taint, MMIO
   model inference, fuzzing with Fuzzware-style models, a C API and Python
-  bindings; disassemblers for T32, A32 and A64 (the last held to
-  capstone's output by the gate).
+  bindings; disassemblers for T32, A32, A64, MIPS32 and RV32IMAC (the
+  last three held to capstone's output by the gate).
 - **The KVM half** (M1-M4) still boots x86 guests as before.
 
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13's RISC-V32, designed in §4 (RV-1 to RV-5; MIPS-1
-to MIPS-6 done: the ISA, CP0 and exceptions, the TLB, the Malta board in
-step with QEMU's icount, MIPS16e, OpenWrt to a shell in both byte orders
-and a disassembler; open, a timer interrupt one instruction early around
-the 600Mth). Open on ARM: half-precision
-arithmetic (ARMv8.2), EL2/EL3, and the speed of arm64 code, which runs
-at about a third of A32's per instruction.
+**Next** (§4): M13 is done (MIPS-1 to MIPS-6, RV-1 to RV-5); M14, the
+x86 frontend, needs its design. Open on MIPS: a timer interrupt one
+instruction early around the 600Mth (MIPS-5). Open on RISC-V: what §4's
+"not in scope" lists (F/D, B, V, RV64, vendor interrupt controllers).
+Open on ARM: half-precision arithmetic (ARMv8.2), EL2/EL3, and the speed
+of arm64 code, which runs at about a third of A32's per instruction.
 
 ## 2. Why Zig, concretely
 
@@ -2392,6 +2398,40 @@ tests/firmware/linux/ for the boot.
   kernel's console QEMU's line for line under -icount, the shell
   answering commands (tests/firmware/linux/riscv_virt.py), and a
   kernel_check fingerprint of the first 20M instructions in the gate.
+  **Done (2026-11-21).** Built, not downloaded: firmware/build_riscv32.sh
+  is Buildroot 2025.11.3 (by the SHA-256 its signed release statement
+  gives) building its own GCC 15.2 toolchain -- Bootlin ships rv32 only
+  for ilp32d -- for an RV32IMAC ilp32 musl/BusyBox userland, the
+  initramfs of Linux 6.12.47's rv32_defconfig, and OpenSBI 1.6's
+  fw_dynamic; two clean builds give the same bytes (pinned in the
+  script), once `git describe` is fenced out of this repository (it
+  stamped our commit into GCC's identification, so into every build ID)
+  and the host g++ is held to C++17 (GCC's libcody). Changes from the
+  design: the ACLINT and the PLIC are in the core (`"interrupt_controller":
+  {"kind": "plic"}`; a peripheral's `"irq"` is its PLIC source), as the
+  GIC is for ARM -- the `time` CSR is the ACLINT's mtime, and the PLIC's
+  lines were too easily confused with the hart's; QEMU 11's PLIC latches
+  a source's pending bit and re-pends a claimed one whose line is still
+  high (t_plic, a new bare test of it through the UART's THRE). QEMU
+  gets the same device tree (`-dtb machines/riscv-virt-linux.dtb`: its
+  own, less PCIe, the flash, fw_cfg, the platform bus, the empty virtio
+  slots and the rng-seed it would randomise), so neither has devices the
+  other lacks. plugins/ns16550.lua is now QEMU's serial.c (interrupts,
+  FIFO, console input), plugins/goldfish_rtc.lua the RTC; the sifive_test
+  power-off is a core device (`"test_device"`). The boot (riscv_virt.py)
+  reaches the shell in about 11 s with every milestone, and its console
+  -- OpenSBI's banner, the kernel's log with its timestamps, the login,
+  `uname -a`, the shell's arithmetic -- is QEMU's word for word. Found on
+  the way, by watching QEMU's own mcycle and minstret over the boot: its
+  clock counts ECALL, EBREAK and a decoded illegal instruction (raised
+  without rewinding icount) but not what a CSR helper refuses, while
+  minstret counts none of them and nothing asleep; a wake from WFI lands
+  on the deadline, off the tick grid (MIPS's skew); a fetch that faults
+  is no instruction at all, in QEMU's count and its trace (so not in
+  ladybug's on RISC-V: `fetch_fault_uncounted`); a host write's trace
+  record says it is physical, so Sv32's A/D updates reach a binary
+  trace; and interrupt sources keep their identity across a snapshot
+  restore (the wired-OR named them by address).
 - **RV-5. A disassembler.** src/arch/riscv/disas.zig as capstone 5
   prints RV32IMAC and the privileged instructions (its aliases: nop, li,
   mv, not, neg, j, jr, ret, beqz/bnez, csrr/csrw...), `ladybug disas
@@ -2408,7 +2448,8 @@ tests/firmware/linux/ for the boot.
   unless the immediate is negative, the hints that write x0 are not
   instructions. What it decodes and the hart does not run -- F/D's
   compressed forms, RV32 shifts by 32-63, uret, c.unimp -- stays data.
-  The RV-4 kernel's words wait for RV-4.
+  With RV-4: every instruction of its kernel's vmlinux, 3.4M lines,
+  matches too (the gaps are the FPU save code's F/D instructions).
 
 Not in scope until asked: F/D (and the soft-float choice they imply),
 B, V, the hypervisor extension, RV32E, RV64, vendor extensions

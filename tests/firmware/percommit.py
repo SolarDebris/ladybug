@@ -117,6 +117,12 @@ CHECKS = [
                          f"{HERE}/mips/expected/malta-le.kernel.sha1", "--max-insns", "20000000",
                          "--machine", f"{REPO}/machines/malta-el.json",
                          f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"]),
+    # The RISC-V32 kernel under OpenSBI (PLAN.md M13, RV-4); skipped without
+    # the image (firmware/build_riscv32.sh).
+    ("riscv-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
+                      f"{HERE}/riscv/expected/riscv-virt.kernel.sha1", "--max-insns", "20000000",
+                      "--machine", f"{REPO}/machines/riscv-virt-linux.json",
+                      f"{REPO}/firmware/images/linux/riscv32/Image"]),
 ]
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

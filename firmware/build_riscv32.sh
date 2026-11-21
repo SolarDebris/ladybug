@@ -74,6 +74,11 @@ fetch "https://buildroot.org/downloads/buildroot-$BR_VER.tar.xz" "$BR_SHA" "$DL/
 BR="$SRC/buildroot-$BR_VER"
 [[ -d "$BR" ]] || tar -xf "$DL/buildroot-$BR_VER.tar.xz" -C "$SRC"
 
+# Buildroot names its version with `git describe`, which would climb out of
+# the unpacked tree into this repository and stamp its commit into GCC's
+# identification -- into every object, and every build ID. Not above here.
+export GIT_CEILING_DIRECTORIES="$IMG"
+
 TOOLS="$IMG/_build/hosttools"
 mkdir -p "$TOOLS/bin"
 

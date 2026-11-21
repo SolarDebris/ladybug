@@ -27,9 +27,10 @@ snapshot format.
 
 **The emulator** lifts guest code to an IR and interprets it against a machine
 you describe in JSON, with peripherals from runtime plugins. It runs firmware
-KVM cannot -- ARM, and later MIPS and RISC-V -- and is built for fuzzing (see
-below). The Cortex-M model is complete enough that a firmware's trace matches
-`qemu-system-arm` instruction for instruction. See
+KVM cannot -- ARM, MIPS32 and RISC-V32 -- and is built for fuzzing (see
+below). Each is checked against QEMU instruction for instruction, and Linux
+boots to a shell on ARMv7-A, AArch64, MIPS32 (both byte orders) and
+RISC-V32 with a console that is QEMU's word for word. See
 [The emulator](#the-emulator-embedded-firmware).
 
 **The hypervisor** runs an x86 guest on the real CPU through KVM. Fast, and
@@ -76,8 +77,8 @@ The IR core is built: the instruction set, temporaries and translation blocks,
 and the dump above. Nothing produces IR except by hand yet.
 
 **Where it is going**: ladybug is becoming an emulator for reverse engineering
-embedded-device firmware -- ARM Cortex-M first, then ARM A32, MIPS and RISC-V,
-none of which KVM can run on an x86 host. The IR interpreter becomes the main
+embedded-device firmware -- ARM (Cortex-M first), MIPS and RISC-V, none of
+which KVM can run on an x86 host. The IR interpreter becomes the main
 engine, machines are described in JSON, and peripherals are plugins -- Lua
 scripts or C-ABI shared objects -- loaded at runtime, with coverage, MMIO input injection and cheap snapshots built
 in for fuzzing. KVM stays as the fast path for x86 guests. See §4 of
@@ -96,9 +97,10 @@ zig build test --summary all          # look for "skip" in the output
 
 ## The emulator: embedded firmware
 
-For firmware KVM cannot run -- ARM Cortex-M today (ARMv6-M: M0/M0+/M1;
-ARMv7-M: M3; ARMv7E-M with the DSP extension and FPv4-SP/FPv5 floating
-point: M4/M7), the other ARM profiles next, then MIPS and RISC-V --
+For firmware KVM cannot run -- ARM Cortex-M (ARMv6-M: M0/M0+/M1; ARMv7-M:
+M3; ARMv7E-M with the DSP extension and FPv4-SP/FPv5 floating point: M4/M7;
+ARMv8-M and v8.1-M), A32/T32 to ARMv7-A, AArch64, MIPS32r2 in either byte
+order, and RV32IMAC with M/S/U and Sv32 --
 ladybug lifts each block to its IR and interprets it, against a machine you
 describe in JSON with peripherals loaded from plugins at run time:
 
