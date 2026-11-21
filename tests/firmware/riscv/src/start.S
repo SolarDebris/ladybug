@@ -65,3 +65,83 @@ trap_vector:
     lw      t6, 0(sp)
     addi    sp, sp, 64
     mret
+
+/* run_in(priv, f): run f() in U-mode (0) or S-mode (1). It comes back by
+ * the ECALL at run_in_ecall when f returns, which a test's trap_c answers
+ * with lower_return(). Callee-saved registers survive. */
+    .globl run_in, run_in_ecall, run_in_resume
+run_in:
+    addi    sp, sp, -64
+    sw      ra, 60(sp)
+    sw      s0, 56(sp)
+    sw      s1, 52(sp)
+    sw      s2, 48(sp)
+    sw      s3, 44(sp)
+    sw      s4, 40(sp)
+    sw      s5, 36(sp)
+    sw      s6, 32(sp)
+    sw      s7, 28(sp)
+    sw      s8, 24(sp)
+    sw      s9, 20(sp)
+    sw      s10, 16(sp)
+    sw      s11, 12(sp)
+    la      t0, run_sp
+    sw      sp, 0(t0)
+    csrw    mepc, a1
+    li      t0, 3 << 11
+    csrc    mstatus, t0
+    slli    a0, a0, 11
+    csrs    mstatus, a0
+    la      ra, run_in_ecall
+    mret
+run_in_ecall:
+    ecall
+run_in_resume:
+    la      t0, run_sp
+    lw      sp, 0(t0)
+    lw      ra, 60(sp)
+    lw      s0, 56(sp)
+    lw      s1, 52(sp)
+    lw      s2, 48(sp)
+    lw      s3, 44(sp)
+    lw      s4, 40(sp)
+    lw      s5, 36(sp)
+    lw      s6, 32(sp)
+    lw      s7, 28(sp)
+    lw      s8, 24(sp)
+    lw      s9, 20(sp)
+    lw      s10, 16(sp)
+    lw      s11, 12(sp)
+    addi    sp, sp, 64
+    ret
+
+/* An S-mode trap vector for delegated traps: records scause, sepc and
+ * stval in s_rec[0..2] and resumes after the (4-byte) instruction -- or,
+ * for an interrupt (SSIP), clears it and resumes at sepc. */
+    .balign 4
+    .globl s_vector
+s_vector:
+    csrw    sscratch, t0
+    la      t0, s_rec
+    sw      t1, 12(t0)
+    csrr    t1, scause
+    sw      t1, 0(t0)
+    csrr    t1, sepc
+    sw      t1, 4(t0)
+    csrr    t1, stval
+    sw      t1, 8(t0)
+    csrr    t1, scause
+    bltz    t1, 1f
+    csrr    t1, sepc
+    addi    t1, t1, 4
+    csrw    sepc, t1
+    j       2f
+1:  csrci   sip, 2          /* an interrupt: SSIP is the only one sent here */
+2:  lw      t1, 12(t0)
+    csrr    t0, sscratch
+    sret
+
+    .data
+run_sp: .word 0
+    .globl s_rec
+s_rec:  .word 0, 0, 0, 0

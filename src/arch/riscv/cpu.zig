@@ -107,6 +107,14 @@ pub const Csr = extern struct {
     hpm: [16]u32 = @splat(0),
     hpmh: [16]u32 = @splat(0),
     hpmevent: [29]u32 = @splat(0),
+    /// Sdtrig's two triggers, as QEMU 11 has them (which oracle_riscv.py
+    /// has to keep): tselect, tdata1-3 per trigger, mcontext. Triggers are
+    /// not acted on -- nothing in the corpus arms one.
+    tselect: u32 = 0,
+    tdata1: [2]u32 = @splat(0x2000_0000),
+    tdata2: [2]u32 = @splat(0),
+    tdata3: [2]u32 = @splat(0),
+    mcontext: u32 = 0,
     /// The interrupt lines devices drive, as mip bits (MSIP, MTIP, MEIP,
     /// SEIP).
     ip_hw: u32 = 0,
@@ -182,10 +190,10 @@ pub const Cpu = struct {
     csr: Csr = .{},
     stop: ?Stop = null,
     redirect: bool = false,
-    /// The exception just raised takes its instruction's time (see
-    /// `exceptionTimed`).
-    exc_timed: bool = false,
     trace_events: ?emu.trace.EventSink = null,
+    /// Halves of the address space whose translations may have changed
+    /// since the engine last asked (bit 0 below 0x80000000, bit 1 above).
+    remap: u2 = 0,
     sleeping: enum { awake, wfi } = .awake,
     sleep_pc: u64 = 0,
     clock_hook: ?emu.engine.ClockHook = null,
@@ -230,17 +238,22 @@ pub const Cpu = struct {
         self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
+        self.remap = 3;
         self.space.tlb.flush();
     }
 
     pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
         const self = try gpa.create(Cpu);
         self.* = .{ .space = space, .cfg = cfg };
+        space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe };
         space.tlb.flush();
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
+        if (self.space.mmu) |m| if (m.ctx == @as(*anyopaque, self)) {
+            self.space.mmu = null;
+        };
         gpa.destroy(self);
     }
 
@@ -261,8 +274,100 @@ pub const Cpu = struct {
         self.monitor.clear();
         self.exit_request = false;
         self.last_retired = 0;
-        self.space.tlb.flush();
+        self.mappingChanged();
         return null;
+    }
+
+    // -- address translation and PMP -------------------------------------------
+
+    /// What translation depends on changed (PMP, and with RV-3 satp): the
+    /// fast path forgets, and blocks are checked again before they run.
+    fn mappingChanged(self: *Cpu) void {
+        self.space.tlb.flush();
+        self.remap = 3;
+    }
+
+    pub fn takeRemap(self: *Cpu) u2 {
+        defer self.remap = 0;
+        return self.remap;
+    }
+
+    pub fn codeHalf(va: u64) u1 {
+        return @truncate(va >> 31);
+    }
+
+    /// The privilege an access is checked at: a load or store in M-mode
+    /// with MPRV set is MPP's.
+    fn accessPriv(self: *const Cpu, kind: emu.space.AccessKind) Priv {
+        const c = &self.csr;
+        if (kind != .fetch and c.priv == .machine and c.mstatus & MS.mprv != 0)
+            return @enumFromInt((c.mstatus & MS.mpp) >> 11);
+        return c.priv;
+    }
+
+    /// PMP entry `i`'s configuration byte.
+    fn pmpCfg(self: *const Cpu, i: usize) u8 {
+        return @truncate(self.csr.pmpcfg[i / 4] >> @intCast(8 * (i % 4)));
+    }
+
+    /// The bytes entry `i` covers, [lo, hi) of the 34-bit physical space;
+    /// null while it is off.
+    fn pmpRange(self: *const Cpu, i: usize) ?struct { lo: u64, hi: u64 } {
+        const a = self.csr.pmpaddr[i];
+        return switch ((self.pmpCfg(i) >> 3) & 3) {
+            0 => null,
+            1 => .{ .lo = if (i == 0) 0 else @as(u64, self.csr.pmpaddr[i - 1]) << 2, .hi = @as(u64, a) << 2 },
+            2 => .{ .lo = @as(u64, a) << 2, .hi = (@as(u64, a) << 2) + 4 },
+            else => blk: {
+                // NAPOT: the trailing ones give the size.
+                const ones: u6 = @intCast(@ctz(~@as(u64, a)));
+                const size = @as(u64, 8) << ones;
+                const lo = (@as(u64, a) << 2) & ~(size - 1);
+                break :blk .{ .lo = lo, .hi = lo + size };
+            },
+        };
+    }
+
+    /// The PMP's answer for [lo, hi) at privilege `p`: allowed, denied, or
+    /// (`partial`) an entry covers only some of it.
+    fn pmpCheck(self: *const Cpu, lo: u64, hi: u64, kind: emu.space.AccessKind, p: Priv) enum { allow, deny, partial } {
+        for (0..16) |i| {
+            const r = self.pmpRange(i) orelse continue;
+            if (r.hi <= lo or r.lo >= hi) continue;
+            if (r.lo > lo or r.hi < hi) return .partial;
+            const cfg = self.pmpCfg(i);
+            // M-mode is bound by locked entries only.
+            if (p == .machine and cfg & 0x80 == 0) return .allow;
+            const need: u8 = switch (kind) {
+                .read => 1,
+                .write => 2,
+                .fetch => 4,
+            };
+            return if (cfg & need != 0) .allow else .deny;
+        }
+        // Nothing matched: M-mode may, S and U may not.
+        return if (p == .machine) .allow else .deny;
+    }
+
+    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        _ = unpriv;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const pa = va & 0xffff_ffff;
+        return switch (self.pmpCheck(pa, pa + 1, kind, self.accessPriv(kind))) {
+            .allow => pa,
+            else => error.Translation,
+        };
+    }
+
+    /// The fast path's question: the page's physical address if all of it
+    /// allows `kind`.
+    fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const pa = page & 0xffff_ffff;
+        return switch (self.pmpCheck(pa, pa + 0x1000, kind, self.accessPriv(kind))) {
+            .allow => pa,
+            else => null,
+        };
     }
 
     // -- engine interface ----------------------------------------------------
@@ -327,16 +432,6 @@ pub const Cpu = struct {
         _ = self;
         _ = now;
         return null;
-    }
-
-    /// Does the exception a helper just raised take its instruction's
-    /// time? QEMU raises ECALL, EBREAK and what its decoder finds illegal
-    /// without rewinding icount, so they count; what its helpers refuse
-    /// at run time (a CSR, MRET/SRET/WFI/SFENCE.VMA by privilege) rewinds,
-    /// as a memory fault does.
-    pub fn exceptionTimed(self: *Cpu) bool {
-        defer self.exc_timed = false;
-        return self.exc_timed;
     }
 
     pub fn exactTime(self: *const Cpu) bool {
@@ -624,6 +719,12 @@ pub const Cpu = struct {
             0xb03...0xb12 => c.hpm[n - 0xb03],
             0xb83...0xb92 => c.hpmh[n - 0xb83],
             0x323...0x33f => c.hpmevent[n - 0x323],
+            0x7a0 => c.tselect,
+            0x7a1 => c.tdata1[c.tselect],
+            0x7a2 => c.tdata2[c.tselect],
+            0x7a3 => c.tdata3[c.tselect],
+            0x7a4 => 0x44, // tinfo: types 2 (mcontrol) and 6 (mcontrol6)
+            0x7a8 => c.mcontext,
             0xf11 => self.cfg.model.mvendorid,
             0xf12 => self.cfg.model.marchid,
             0xf13 => self.cfg.model.mimpid,
@@ -654,7 +755,7 @@ pub const Cpu = struct {
             0x180 => {
                 // Bare or Sv32.
                 c.satp = v;
-                self.space.tlb.flush();
+                self.mappingChanged();
             },
             0x300 => {
                 var nv = (c.mstatus & ~MS.writable) | (v & MS.writable);
@@ -687,11 +788,44 @@ pub const Cpu = struct {
             0x342 => c.mcause = v,
             0x343 => c.mtval = v,
             0x344 => c.mip_sw = v & IP.sw,
-            0x3a0...0x3a3 => c.pmpcfg[n - 0x3a0] = v,
-            0x3b0...0x3bf => c.pmpaddr[n - 0x3b0] = v,
+            0x3a0...0x3a3 => {
+                // A locked entry's byte stays; RW = 01 is reserved (the
+                // byte's write is dropped, as QEMU does).
+                const r = n - 0x3a0;
+                var nv = c.pmpcfg[r];
+                for (0..4) |b| {
+                    const sh: u5 = @intCast(8 * b);
+                    const old: u8 = @truncate(nv >> sh);
+                    const new: u8 = @truncate(v >> sh);
+                    if (old & 0x80 != 0) continue;
+                    if (new & 3 == 2) continue;
+                    nv = (nv & ~(@as(u32, 0xff) << sh)) | @as(u32, new) << sh;
+                }
+                c.pmpcfg[r] = nv;
+                self.mappingChanged();
+            },
+            0x3b0...0x3bf => {
+                // Not while the entry is locked, or the next is a locked TOR.
+                const i = n - 0x3b0;
+                if (self.pmpCfg(i) & 0x80 != 0) return true;
+                if (i + 1 < 16 and self.pmpCfg(i + 1) & 0x98 == 0x88) return true;
+                c.pmpaddr[i] = v;
+                self.mappingChanged();
+            },
             0xb03...0xb12 => c.hpm[n - 0xb03] = v,
             0xb83...0xb92 => c.hpmh[n - 0xb83] = v,
             0x323...0x33f => c.hpmevent[n - 0x323] = v,
+            0x7a0 => if (v < 2) {
+                c.tselect = v;
+            },
+            // A trigger type QEMU does not support leaves tdata1 alone.
+            0x7a1 => if (v >> 28 == 2 or v >> 28 == 6) {
+                c.tdata1[c.tselect] = v;
+            },
+            0x7a2 => c.tdata2[c.tselect] = v,
+            0x7a3 => c.tdata3[c.tselect] = v & 0xfe00_0000,
+            0x7a4 => {},
+            0x7a8 => c.mcontext = v & 0x3f,
             0xb00, 0xb80, 0xb02, 0xb82 => self.setCounterHalf(n & 0x1f, @intFromBool(n >= 0xb80), v),
             else => {},
         }
@@ -717,9 +851,10 @@ pub const Cpu = struct {
     }
 
     /// Raise an exception from a helper: the trap is taken (or, with
-    /// --stop-on-fault, a stop), and the block is left. `timed`: it takes
-    /// its instruction's time (see `exceptionTimed`).
-    fn raise(self: *Cpu, cause: u32, at: u32, tval: u32, word: u32, timed: bool) interp.HelperError {
+    /// --stop-on-fault, a stop), and the block is left. The instruction
+    /// takes no time: QEMU counts none that raises an exception (minstret
+    /// and the clock both leave it out, ECALL and EBREAK included).
+    fn raise(self: *Cpu, cause: u32, at: u32, tval: u32, word: u32) interp.HelperError {
         if (cause != lift.Cause.breakpoint and cause < lift.Cause.ecall_u) self.logFault(switch (cause) {
             lift.Cause.illegal => "illegal instruction",
             else => "exception",
@@ -730,7 +865,6 @@ pub const Cpu = struct {
         }
         self.trap(cause, false, at, tval);
         self.redirect = true;
-        self.exc_timed = timed;
         return interp.HelperError.Stop;
     }
 
@@ -741,7 +875,7 @@ pub const Cpu = struct {
         var cause: u32 = @truncate(args[1]);
         const tval: u32 = @truncate(args[2]);
         if (cause == lift.Cause.ecall_u) cause += @intFromEnum(self.csr.priv);
-        return self.raise(cause, at, tval, tval, true);
+        return self.raise(cause, at, tval, tval);
     }
 
     /// CSRRW/CSRRS/CSRRC (and the immediate forms): read unless CSRRW
@@ -761,14 +895,14 @@ pub const Cpu = struct {
             0xb00, 0xb02, 0xb80, 0xb82, 0xc00...0xc02, 0xc80...0xc82 => self.syncClock(),
             else => {},
         }
-        const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w, false);
+        const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w);
         if (writes) {
             const nv = switch (f3) {
                 1 => v,
                 2 => old | v,
                 else => old & ~v,
             };
-            if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w, false);
+            if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w);
         }
         return old;
     }
@@ -782,7 +916,7 @@ pub const Cpu = struct {
         const c = &self.csr;
         switch (op) {
             lift.Sys.mret => {
-                if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
+                if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word);
                 const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
                 var st = c.mstatus & ~(MS.mie | MS.mpp);
                 if (c.mstatus & MS.mpie != 0) st |= MS.mie;
@@ -794,7 +928,7 @@ pub const Cpu = struct {
             },
             lift.Sys.sret => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tsr != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word, false);
+                    return self.raise(lift.Cause.illegal, at, word, word);
                 const to: Priv = if (c.mstatus & MS.spp != 0) .supervisor else .user;
                 var st = c.mstatus & ~(MS.sie | MS.spp);
                 if (c.mstatus & MS.spie != 0) st |= MS.sie;
@@ -807,7 +941,7 @@ pub const Cpu = struct {
             lift.Sys.wfi => {
                 // Below M-mode it is illegal with TW, and always in U-mode.
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tw != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word, false);
+                    return self.raise(lift.Cause.illegal, at, word, word);
                 if (self.mip() & c.mie == 0) {
                     self.sleeping = .wfi;
                     self.sleep_pc = at;
@@ -816,7 +950,7 @@ pub const Cpu = struct {
             },
             lift.Sys.sfence_vma => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tvm != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word, false);
+                    return self.raise(lift.Cause.illegal, at, word, word);
                 self.space.tlb.flush();
                 return 0;
             },

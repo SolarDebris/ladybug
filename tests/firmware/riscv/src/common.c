@@ -37,3 +37,15 @@ __attribute__((weak)) u32 trap_c(u32 cause, u32 epc, u32 tval) {
 }
 void *memcpy(void *d, const void *s, unsigned n) { u8 *dd = d; const u8 *ss = s; while (n--) *dd++ = *ss++; return d; }
 void *memset(void *d, int c, unsigned n) { u8 *dd = d; while (n--) *dd++ = (u8)c; return d; }
+
+extern char run_in_ecall[], run_in_resume[];
+int lower_return(u32 cause, u32 epc, u32 *resume) {
+    if ((cause != 8 && cause != 9) || epc != (u32)run_in_ecall) return 0;
+    __asm__ volatile("li t0, 3 << 11\n\tcsrs mstatus, t0" ::: "t0");
+    *resume = (u32)run_in_resume;
+    return 1;
+}
+void pmp_open(void) {
+    __asm__ volatile("li t0, 0x1fffffff\n\tcsrw pmpaddr15, t0\n\t"
+                     "li t0, 0x1f << 24\n\tcsrs pmpcfg3, t0" ::: "t0");
+}

@@ -29,4 +29,17 @@ extern const u32 n_edge_vals;
  * mtval; returns the mepc to resume at. */
 u32 trap_c(u32 cause, u32 epc, u32 tval);
 int main(void);
+/* Run f() in U-mode (0) or S-mode (1); it returns by an ECALL the test's
+ * trap_c hands to lower_return(). */
+void run_in(u32 priv, void (*f)(void));
+/* In trap_c: the ECALL run_in's f came back with? Then M-mode resumes
+ * where run_in left off (*epc), and the result is 1. */
+int lower_return(u32 cause, u32 epc, u32 *resume);
+/* PMP entry 15: everything, RWX, for S and U (which otherwise may touch
+ * nothing). */
+void pmp_open(void);
+/* The S-mode vector (stvec) and what it last recorded: scause, sepc, stval. */
+extern char s_vector[];
+extern volatile u32 s_rec[4];
+static inline u32 insn_len(u32 epc) { return (*(volatile u16 *)epc & 3) == 3 ? 4 : 2; }
 #endif

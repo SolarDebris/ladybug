@@ -44,9 +44,11 @@ import time
 
 MACHINE = "virt"
 # QEMU 11's rv32 less everything ladybug does not model; misa reads
-# 0x40141105 (A C I M S U). tests check `riscv,isa` against ISA below.
+# 0x40141105 (A C I M S U). Sdtrig stays: QEMU 11.1 segfaults on a
+# privilege change under -icount without it (its icount-trigger code runs
+# regardless), so its two triggers' CSRs are part of the hart.
 CPU = ("rv32,f=off,d=off,h=off,zfa=off,zba=off,zbb=off,zbc=off,zbs=off,"
-       "zicbom=off,zicbop=off,zicboz=off,zawrs=off,sdtrig=off,sstc=off,svadu=off")
+       "zicbom=off,zicbop=off,zicboz=off,zawrs=off,sstc=off,svadu=off")
 
 _X = r"\s+x\d+/\w+\s+([0-9a-f]+)"
 STATE_RE = re.compile(
