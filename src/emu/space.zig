@@ -746,7 +746,7 @@ pub const AddressSpace = struct {
             self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
             return e;
         };
-        if (size > 1) if (self.mmu.?.check) |c| c(self.mmu.?.ctx, pa, size, kind, info.unpriv) catch |e| {
+        if (size > 1) if (self.mmu) |m| if (m.check) |c| c(m.ctx, pa, size, kind, info.unpriv) catch |e| {
             self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
             return e;
         };
