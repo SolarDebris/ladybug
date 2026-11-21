@@ -1643,17 +1643,20 @@ pub fn Engine(comptime Arch: type) type {
         /// faulted never reached the interpreter, so the budget has to be
         /// charged here or a guest faulting on every fetch would run for
         /// ever under `--max-insns`.
-        fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool, traced: bool) ?Stop {
-            self.env.retired += 1;
+        /// `counted`: the fault is an instruction of the count (and the
+        /// budget) and has its trace line; a fetch that never ran is not,
+        /// on an arch whose traces (QEMU's) leave it out.
+        fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool, counted: bool) ?Stop {
+            if (counted) self.env.retired += 1;
             // The faulting instruction has its trace line, but with exact
             // time it takes none: QEMU's icount counts only instructions
             // that complete -- except those whose exception QEMU raises
             // without rewinding (`timed`).
             if (comptime @hasDecl(Arch, "exactTime")) {
-                if (self.arch.exactTime() and !timed) self.sleep_offset -%= 1;
+                if (counted and self.arch.exactTime() and !timed) self.sleep_offset -%= 1;
             }
             self.traceRelease();
-            if (traced) {
+            if (counted) {
                 if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
                 if (self.trace_sync) |t| t.flush() catch {};
                 if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
@@ -1664,7 +1667,7 @@ pub fn Engine(comptime Arch: type) type {
             // handler maps the page and returns to retry the load faults
             // at one pc hundreds of times, but runs its handler between
             // each -- that is progress, and it must not be stopped.
-            const consecutive = pc == self.last_fault_pc and self.env.retired == self.last_fault_retired + 1;
+            const consecutive = pc == self.last_fault_pc and self.env.retired == self.last_fault_retired + @intFromBool(counted);
             if (consecutive) {
                 self.faults_here +|= 1;
                 if (self.faults_here >= fault_lockup) return .{ .lockup = pc };
@@ -1673,7 +1676,7 @@ pub fn Engine(comptime Arch: type) type {
                 self.faults_here = 1;
             }
             self.last_fault_retired = self.env.retired;
-            if (charge) {
+            if (charge and counted) {
                 if (self.env.budget) |*left| {
                     if (left.* <= 1) {
                         left.* = 0;
@@ -1857,11 +1860,12 @@ pub fn Engine(comptime Arch: type) type {
                             // The fetch faulted: no `insn_start` ran, so
                             // this one still owes the budget. Its trace
                             // line holds the state the fault left -- unless
-                            // the arch's traces, like QEMU's for it, have
-                            // none for a fetch that never ran (RISC-V: the
-                            // trap changes no register the line shows).
-                            const traced = comptime !@hasDecl(Arch, "fetch_fault_untraced");
-                            if (self.retireFault(pc, true, false, traced)) |stop| return stop;
+                            // the arch counts, as QEMU does for it, no
+                            // instruction for a fetch that never ran
+                            // (RISC-V: the trap changes no register a line
+                            // shows, and icount leaves it out).
+                            const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
+                            if (self.retireFault(pc, true, false, counted)) |stop| return stop;
                             continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },

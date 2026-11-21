@@ -181,11 +181,14 @@ def check(lb, w, at, tmp):
         bad.append(f"arch/cpu {s['arch']}/{s['cpu']} vs trace {t.arch}/{t.cpu}")
     if s["retired"] != n or s["engn_retired"] != n:
         bad.append(f"retired HEAD {s['retired']} ENGN {s['engn_retired']}, want {n}")
-    if s["resume_at"] != 2 and s["clock"] != s["engn_retired"] + s["sleep_offset"]:
+    # The engine adds the two as u64: an offset below zero (faults that take
+    # no time, with exact time) wraps.
+    slept_clock = (s["engn_retired"] + s["sleep_offset"]) & 0xFFFFFFFFFFFFFFFF
+    if s["resume_at"] != 2 and s["clock"] != slept_clock:
         bad.append(f"clock {s['clock']} != retired {s['engn_retired']} + slept {s['sleep_offset']}"
                    f" (resume_at {s['resume_at']})")
-    elif s["resume_at"] == 2 and s["clock"] > s["engn_retired"] + s["sleep_offset"]:
-        bad.append(f"clock {s['clock']} is past retired + slept {s['engn_retired'] + s['sleep_offset']}")
+    elif s["resume_at"] == 2 and s["clock"] > slept_clock:
+        bad.append(f"clock {s['clock']} is past retired + slept {slept_clock}")
     if s["machine"] != hashlib.sha256(open(w["machine"], "rb").read()).digest():
         bad.append("machine hash is not sha256 of the machine file")
     if w["image"].endswith(".elf"):
