@@ -439,7 +439,7 @@ pub const Cpu = struct {
                 if (!update) return .none;
                 var out: [4]u8 = undefined;
                 std.mem.writeInt(u32, &out, pte | ad, .little);
-                self.space.writeBytes(at, &out) catch return .access;
+                self.space.writeBytesHooked(at, &out) catch return .access;
             }
             const ppn = @as(u64, pte >> 10);
             return .{ .pa = if (level == 1)

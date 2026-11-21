@@ -1195,6 +1195,9 @@ pub const AddressSpace = struct {
             // what the guest stored), that instruction is responsible.
             .pc = self.in_access_pc orelse 0,
             .pa = land.pa,
+            // A host write is to physical memory: say so, so that behind an
+            // MMU a recorder still knows what the bytes landed on.
+            .phys = land.pa,
             .pa_size = len,
             .host = true,
             .aliased = land.pa != addr,
