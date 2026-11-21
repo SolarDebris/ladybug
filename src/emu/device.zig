@@ -91,6 +91,12 @@ pub const Host = struct {
     console_in: ?*InputStream = null,
     /// For log lines, so a user can tell two UARTs apart.
     instance_name: []const u8 = "",
+    /// The instance's identity as an interrupt source, the same in every
+    /// process for the same machine (its place among the machine file's
+    /// peripherals, from 1): a snapshot records which sources hold a line
+    /// high, and a restore in another process must recognise them. 0: the
+    /// instance's address stands in (a host that never restores).
+    source_id: usize = 0,
     /// Where the instance is mapped.
     base: u64 = 0,
     size: u64 = 0,
@@ -367,7 +373,8 @@ pub const Instance = struct {
         const sink = self.host.irq;
         // The instance is the source token; each line is a distinct source,
         // so a device driving two lines to one IRQ is handled too.
-        const source = @intFromPtr(self) ^ (@as(usize, @intCast(line)) << 48);
+        const id = if (self.host.source_id != 0) self.host.source_id else @intFromPtr(self);
+        const source = id ^ (@as(usize, @intCast(line)) << 48);
         if (sink.func) |f| f(sink.ctx, source, self.host.irq_lines[@intCast(line)], level);
     }
 

@@ -20,8 +20,8 @@
 #
 # Needs: the usual Buildroot host tools (gcc, g++, make, perl, rsync, cpio,
 # unzip, wget, file, patch); a `bc` is built here if the host lacks one.
-# The target GCC is 15: 14's libcody does not build with a host g++ that
-# defaults to C++20 or later (char8_t).
+# A host g++ that defaults to C++20 or later gets a wrapper (below) that
+# asks for C++17: GCC's libcody does not build otherwise (char8_t).
 
 set -euo pipefail
 
@@ -74,9 +74,24 @@ fetch "https://buildroot.org/downloads/buildroot-$BR_VER.tar.xz" "$BR_SHA" "$DL/
 BR="$SRC/buildroot-$BR_VER"
 [[ -d "$BR" ]] || tar -xf "$DL/buildroot-$BR_VER.tar.xz" -C "$SRC"
 
+TOOLS="$IMG/_build/hosttools"
+mkdir -p "$TOOLS/bin"
+
+# The host C++ compiler at C++17 unless told otherwise: GCC's libcody does
+# not build as C++20 (char8_t), which a current host g++ defaults to.
+for cxx in g++ c++; do
+    real="$(PATH="${PATH#"$TOOLS/bin:"}" command -v "$cxx")"
+    cat > "$TOOLS/bin/$cxx" <<EOF2
+#!/bin/sh
+case " \$* " in *" -std="*) exec "$real" "\$@" ;; esac
+exec "$real" -std=gnu++17 "\$@"
+EOF2
+    chmod +x "$TOOLS/bin/$cxx"
+done
+export PATH="$TOOLS/bin:$PATH"
+
 # A bc for the kernel build (Gavin Howard's: plain C, no dependencies).
 if ! command -v bc >/dev/null; then
-    TOOLS="$IMG/_build/hosttools"
     if [[ ! -x "$TOOLS/bin/bc" ]]; then
         fetch "https://github.com/gavinhoward/bc/releases/download/$BC_VER/bc-$BC_VER.tar.xz" "$BC_SHA" "$DL/bc-$BC_VER.tar.xz"
         rm -rf "$SRC/bc-$BC_VER"
@@ -84,7 +99,6 @@ if ! command -v bc >/dev/null; then
         say "build bc $BC_VER"
         (cd "$SRC/bc-$BC_VER" && PREFIX="$TOOLS" ./configure -G -N -O2 >/dev/null && make -j"$(nproc)" >/dev/null && make install >/dev/null)
     fi
-    export PATH="$TOOLS/bin:$PATH"
 fi
 
 # The kernel: rv32_defconfig as is (the FPU code is there but finds no F;

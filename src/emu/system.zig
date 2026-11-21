@@ -168,7 +168,7 @@ pub const System = struct {
             } else _ = try self.loadPlugin(p, diag);
         }
 
-        for (desc.peripherals) |p| {
+        for (desc.peripherals, 0..) |p, index| {
             diag.set(p.name);
             if (std.mem.eql(u8, p.plugin, "builtin")) {
                 const nat = native_mmio.NativeMmio.create(gpa, p.model, p.args_json, p.size) catch |e| switch (e) {
@@ -193,6 +193,7 @@ pub const System = struct {
                 .clock = &self.clock.src,
                 .clock_sync = &self.clock.sync,
                 .instance_name = p.name,
+                .source_id = index + 1,
                 .base = p.base,
                 .size = p.size,
                 .failure = &self.failure,
