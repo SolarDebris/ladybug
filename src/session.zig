@@ -484,7 +484,7 @@ pub const Session = struct {
             .gic = if (self.desc.interrupt_controller) |ic| switch (ic.kind) {
                 .gicv2 => .{ .dist = @truncate(ic.base), .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000) },
                 .gicv3 => .{ .v3 = true, .dist = @truncate(ic.base), .cpu = @truncate(ic.redist_base orelse ic.base + 0xa0000) },
-                .pl190 => null,
+                .pl190, .clint, .plic => null,
             } else null,
             .trace_fp = self.desc.fpu != null,
             .linux_dtb = dtb_at,
@@ -572,6 +572,12 @@ pub const Session = struct {
             .boot_ticks = if (tb) |t| t.boot_ticks else 0,
             .time_hz = if (tb) |t| t.count_hz else 10_000_000,
             .exact_time = tb != null,
+            .aclint_base = if (self.desc.interrupt_controller) |ic| switch (ic.kind) {
+                .clint => @truncate(ic.base),
+                .plic => @truncate(ic.clint_base orelse 0x0200_0000),
+                else => null,
+            } else null,
+            .plic_base = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .plic) @as(u32, @truncate(ic.base)) else null) else null,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;

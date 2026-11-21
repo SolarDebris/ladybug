@@ -122,7 +122,9 @@ pub const Machine = struct {
     /// base + 0x10000 as on QEMU's virt board, or `{ "kind": "gicv3",
     /// "base": <distributor>, "redist_base": <redistributor> }` (AArch64
     /// only; the redistributor defaulting to base + 0xa0000, QEMU's virt
-    /// layout)), the boot convention ("bare"
+    /// layout); RISC-V: `{ "kind": "clint", "base": <ACLINT> }`, or `{
+    /// "kind": "plic", "base": <PLIC>, "clint_base": <ACLINT> }` -- with a
+    /// PLIC a peripheral's `"irq": n` is its source n), the boot convention ("bare"
     /// or "linux"), and whether the vectors start high (SCTLR.V at reset).
     /// With a GIC, a peripheral's `"irq": n` is SPI n (INTID 32 + n), as a
     /// device tree's `<0 n flags>` names it.
@@ -153,8 +155,8 @@ pub const Machine = struct {
 
     pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
-    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null };
-    pub const IcKind = enum { pl190, gicv2, gicv3 };
+    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null };
+    pub const IcKind = enum { pl190, gicv2, gicv3, clint, plic };
     pub const Boot = enum { bare, linux };
 
     pub const Idau = enum { none, armsse };
@@ -465,6 +467,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             },
             .cpu_base = try optNumber(o, "cpu_base", diag),
             .redist_base = try optNumber(o, "redist_base", diag),
+            .clint_base = try optNumber(o, "clint_base", diag),
         };
     }
     if (try optString(obj, "boot", diag)) |v| m.boot = std.meta.stringToEnum(Machine.Boot, v) orelse {

@@ -4,6 +4,7 @@
 pub const cpu = @import("riscv/cpu.zig");
 pub const disas = @import("riscv/disas.zig");
 pub const lift = @import("riscv/lift.zig");
+pub const plic = @import("riscv/plic.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
@@ -12,4 +13,5 @@ test {
     _ = cpu;
     _ = disas;
     _ = lift;
+    _ = plic;
 }

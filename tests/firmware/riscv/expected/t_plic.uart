@@ -1,0 +1,31 @@
+t_plic: prio10 00000000
+t_plic: prio10 ones 00000007
+t_plic: enable ones ffffffff
+t_plic: threshold ones 00000007
+t_plic: pending idle 00000000
+t_plic: pending thre 00000400
+t_plic: mip prio 0 00000080
+t_plic: mip enabled prio 0 00000080
+t_plic: mip prio 3 00000880
+t_plic: mip threshold 3 00000080
+t_plic: mip threshold 2 00000880
+t_plic: claim 0000000a
+t_plic: pending claimed 00000400
+t_plic: mip claimed 00000080
+t_plic: claim again 00000000
+t_plic: mip completed 00000880
+t_plic: pending redriven 00000400
+t_plic: mip redriven 00000880
+t_plic: iir 00000002
+t_plic: pending acked 00000400
+t_plic: mip acked 00000880
+t_plic: iir in handler 00000002
+t_plic: iir in handler 00000001
+t_plic: iir in handler 00000002
+t_plic: iir in handler 00000001
+t_plic: taken 00000004
+t_plic: claimed 0000000a
+t_plic: mip s context 00000280
+t_plic: claim s 0000000a
+t_plic: mip done 00000280
+DONE 95e01896

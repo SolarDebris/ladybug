@@ -15,6 +15,7 @@ const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
+const plic_mod = @import("plic.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -70,12 +71,17 @@ pub const Config = struct {
     /// `tick_ns` ns of virtual time, the first `boot_ticks` of them the
     /// reset ROM's. mcycle counts ns, minstret instructions (both with
     /// the one reading them), and `time` the ACLINT's mtime at `time_hz`
-    /// (plugins/clint.lua keeps the same).
+    /// (the ACLINT keeps the same).
     tick_ns: u32 = 1,
     boot_ticks: u32 = 0,
     time_hz: u64 = 10_000_000,
     /// Time to the instruction: CSR reads see the instruction doing them.
     exact_time: bool = false,
+    /// The ACLINT (virt's: MSWI at +0, MTIMER's mtimecmp at +0x4000 and
+    /// mtime at +0xbff8), and the PLIC whose context outputs are MEIP and
+    /// SEIP -- with one, a device's interrupt lines are its sources.
+    aclint_base: ?u32 = null,
+    plic_base: ?u32 = null,
 };
 
 /// The privilege levels.
@@ -124,6 +130,12 @@ pub const Csr = extern struct {
     /// The interrupt lines devices drive, as mip bits (MSIP, MTIP, MEIP,
     /// SEIP).
     ip_hw: u32 = 0,
+    /// The ACLINT's timer: mtimecmp, what writes to mtime added, and the
+    /// first machine clock at which mtime reaches mtimecmp (QEMU's
+    /// riscv_aclint.c arithmetic).
+    mtimecmp: u64 = 0,
+    mtime_delta: u64 = 0,
+    timer_due: u64 = std.math.maxInt(u64),
     /// mcycle is the virtual time (ns), minstret the instructions
     /// retired, each half (QEMU keeps an RV32 counter's halves apart: a
     /// write to one never carries into the other) less its base: [0]
@@ -197,6 +209,7 @@ pub const Cpu = struct {
     stop: ?Stop = null,
     redirect: bool = false,
     trace_events: ?emu.trace.EventSink = null,
+    plic: plic_mod.Plic = .{},
     /// Halves of the address space whose translations may have changed
     /// since the engine last asked (bit 0 below 0x80000000, bit 1 above).
     remap: u2 = 0,
@@ -217,6 +230,7 @@ pub const Cpu = struct {
     pub const Core = struct {
         state: State,
         csr: Csr,
+        plic: plic_mod.Plic,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u64,
         monitor: interp.Monitor,
@@ -228,6 +242,7 @@ pub const Cpu = struct {
         return .{
             .state = self.state,
             .csr = self.csr,
+            .plic = self.plic,
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
             .monitor = self.monitor,
@@ -239,6 +254,7 @@ pub const Cpu = struct {
     pub fn restoreCore(self: *Cpu, c: Core) void {
         self.state = c.state;
         self.csr = c.csr;
+        self.plic = c.plic;
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
         self.monitor = c.monitor;
@@ -253,6 +269,9 @@ pub const Cpu = struct {
     pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
         const self = try gpa.create(Cpu);
         self.* = .{ .space = space, .cfg = cfg };
+        errdefer gpa.destroy(self);
+        if (cfg.aclint_base) |b| try space.addMmio("aclint", b, 0x10000, .{ .ctx = self, .read = aclintRead, .write = aclintWrite });
+        if (cfg.plic_base) |b| try space.addMmio("plic", b, plic_mod.SIZE, .{ .ctx = self, .read = plicRead, .write = plicWrite });
         space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
         space.tlb.flush();
         return self;
@@ -274,14 +293,17 @@ pub const Cpu = struct {
         self.state.x[11] = self.cfg.fdt_addr;
         self.state.x[12] = self.cfg.dynamic_info;
         self.state.pc = @truncate(entry);
-        // The interrupt lines are the devices' (reset first: the ACLINT's
-        // MTIP is high out of reset).
-        self.csr = .{ .ip_hw = self.csr.ip_hw };
+        // The lines of devices outside the core are theirs (reset first);
+        // the ACLINT's and the PLIC's start over.
+        self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
+        self.plic = .{};
         self.stop = null;
         self.sleeping = .awake;
         self.monitor.clear();
         self.exit_request = false;
         self.last_retired = 0;
+        // mtime is cleared, then mtimecmp written 0: MTIP.
+        if (self.cfg.aclint_base != null) self.writeTimecmp(0);
         self.mappingChanged();
         return null;
     }
@@ -516,12 +538,18 @@ pub const Cpu = struct {
         return self.sleeping != .awake;
     }
 
-    /// While waiting: nothing of the core's own wakes it (the timer is a
-    /// device).
+    /// While waiting: when the timer will wake the hart (it wakes for a
+    /// pending interrupt that is enabled in mie, whatever MIE says).
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
-        _ = self;
         _ = now;
-        return null;
+        if (self.csr.mie & IP.mti == 0 or self.csr.timer_due == std.math.maxInt(u64)) return null;
+        return self.csr.timer_due;
+    }
+
+    /// The soonest clock at which the core has something to do by itself,
+    /// so a superblock trace is not run past it.
+    pub fn nextDue(self: *const Cpu) u64 {
+        return self.csr.timer_due;
     }
 
     pub fn exactTime(self: *const Cpu) bool {
@@ -583,6 +611,11 @@ pub const Cpu = struct {
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
+        if (now >= self.csr.timer_due) {
+            // QEMU's timer callback raises MTIP.
+            self.csr.timer_due = std.math.maxInt(u64);
+            self.csr.ip_hw |= IP.mti;
+        }
         const pend = self.mip() & self.csr.mie;
         if (pend != 0) self.sleeping = .awake;
         if (self.pendingInterrupt()) |cause| {
@@ -631,10 +664,16 @@ pub const Cpu = struct {
         return .{ .ctx = self, .func = irqLine };
     }
 
-    /// Interrupt lines by their mip bit: 3 MSIP, 7 MTIP, 9 SEIP, 11 MEIP.
+    /// A device's interrupt line: with a PLIC, source `irq` of it; without,
+    /// a line by its mip bit (3 MSIP, 7 MTIP, 9 SEIP, 11 MEIP).
     fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
         _ = source;
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        if (self.cfg.plic_base != null) {
+            self.plic.setLine(irq, level);
+            self.plicOutputs();
+            return;
+        }
         if (irq > 11) return;
         const b = @as(u32, 1) << @intCast(irq);
         if (b & (IP.msi | IP.mti | IP.sei | IP.mei) == 0) return;
@@ -727,9 +766,109 @@ pub const Cpu = struct {
         return self.last_retired + 1 + self.cfg.boot_ticks;
     }
 
-    /// mtime now (QEMU's muldiv64 of the ns).
+    /// mtime at virtual time `ns` (QEMU's muldiv64 of the ns, plus what
+    /// writes to mtime added).
+    fn rtc(self: *const Cpu, ns: u64) u64 {
+        const t: u64 = @truncate(@as(u128, ns) * self.cfg.time_hz / std.time.ns_per_s);
+        return t +% self.csr.mtime_delta;
+    }
+
+    /// mtime now.
     fn mtime(self: *const Cpu) u64 {
-        return @truncate(@as(u128, self.nsAt(self.last_retired)) * self.cfg.time_hz / std.time.ns_per_s);
+        return self.rtc(self.nsAt(self.last_retired));
+    }
+
+    /// The first machine clock at or past virtual time `ns`.
+    fn clockFor(self: *const Cpu, ns: u64) u64 {
+        const tick = self.cfg.tick_ns;
+        return ((ns + tick - 1) / tick) -| self.cfg.boot_ticks;
+    }
+
+    /// riscv_aclint_mtimer_write_timecmp: MTIP at once if mtimecmp is not
+    /// above mtime, else lowered until the clock reaches the moment it is
+    /// (the difference in ns, rounded down).
+    fn writeTimecmp(self: *Cpu, v: u64) void {
+        const c = &self.csr;
+        const ns = self.nsAt(self.last_retired);
+        const r = self.rtc(ns);
+        c.mtimecmp = v;
+        c.timer_due = std.math.maxInt(u64);
+        if (v <= r) {
+            c.ip_hw |= IP.mti;
+            return;
+        }
+        c.ip_hw &= ~IP.mti;
+        const diff = v - r;
+        if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
+        c.timer_due = self.clockFor(ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz)));
+    }
+
+    // -- the ACLINT and the PLIC, as devices ---------------------------------
+
+    fn aclintRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = size;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        return switch (off) {
+            0 => @intFromBool(self.csr.ip_hw & IP.msi != 0),
+            0x4000 => @as(u32, @truncate(self.csr.mtimecmp)),
+            0x4004 => @as(u32, @truncate(self.csr.mtimecmp >> 32)),
+            0xbff8, 0xbffc => blk: {
+                self.syncClock();
+                const r = self.mtime();
+                break :blk @as(u32, @truncate(if (off == 0xbff8) r else r >> 32));
+            },
+            else => 0,
+        };
+    }
+
+    fn aclintWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
+        _ = size;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const v: u64 = value & 0xffff_ffff;
+        const c = &self.csr;
+        switch (off) {
+            0 => {
+                if (v & 1 != 0) c.ip_hw |= IP.msi else c.ip_hw &= ~IP.msi;
+            },
+            0x4000, 0x4004 => {
+                self.syncClock();
+                self.writeTimecmp(if (off == 0x4000) (c.mtimecmp & ~@as(u64, 0xffff_ffff)) | v else (c.mtimecmp & 0xffff_ffff) | v << 32);
+            },
+            0xbff8, 0xbffc => {
+                self.syncClock();
+                const r = self.mtime();
+                const new = if (off == 0xbff8) (r & ~@as(u64, 0xffff_ffff)) | v else (r & 0xffff_ffff) | v << 32;
+                c.mtime_delta +%= new -% r;
+                self.writeTimecmp(c.mtimecmp);
+            },
+            else => return,
+        }
+        self.exit_request = true;
+    }
+
+    /// MEIP and SEIP as the PLIC's contexts drive them.
+    fn plicOutputs(self: *Cpu) void {
+        const c = &self.csr;
+        const was = c.ip_hw;
+        c.ip_hw &= ~(IP.mei | IP.sei);
+        if (self.plic.output(0)) c.ip_hw |= IP.mei;
+        if (self.plic.output(1)) c.ip_hw |= IP.sei;
+        if (c.ip_hw != was) self.exit_request = true;
+    }
+
+    fn plicRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = size;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const v = self.plic.read(off);
+        self.plicOutputs();
+        return v;
+    }
+
+    fn plicWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
+        _ = size;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        self.plic.write(off, @truncate(value));
+        self.plicOutputs();
     }
 
     /// The uncorrected half `h` of counter `i` (0 cycle, 2 instret).
