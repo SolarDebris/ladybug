@@ -382,8 +382,8 @@ Buildroot's userland licences (busybox GPL-2.0, musl MIT).
 
 | Image | Arch | Format | Facts | Expected behaviour (QEMU) |
 |---|---|---|---|---|
-| `riscv32/fw_dynamic.bin` | RV32IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic (reads QEMU's fw_dynamic_info through a2) | `-bios` for the kernel below |
-| `riscv32/Image` | RV32IMAC, ilp32 (soft-float) | raw Linux Image (34 MB with its initramfs), loaded at 0x80400000 | Linux 6.12.47 rv32_defconfig, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv32 -M virt -cpu <oracle_riscv.CPU> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py's -icount options): `ladybug login:`, and `root` gives the shell |
+| `riscv32/fw_dynamic.bin` (sha256 `46ab8b9a00fe82e7c5c89c86ce2037ccef96e7140a1b4916287b2a0b079c618d`) | RV32IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic (reads QEMU's fw_dynamic_info through a2) | `-bios` for the kernel below |
+| `riscv32/Image` (sha256 `2c34280e5804f183adfbefd1ec50656a41d8da3816fb7686b47e2ef57d336f98`) | RV32IMAC, ilp32 (soft-float) | raw Linux Image (34 MB with its initramfs), loaded at 0x80400000 | Linux 6.12.47 rv32_defconfig, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv32 -M virt -cpu <oracle_riscv.CPU> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py's -icount options): `ladybug login:`, and `root` gives the shell |
 
 ## Per-architecture acceptance material (all-ARM roadmap)
 

@@ -38,9 +38,9 @@ BR_SHA=de145eae6b7757504ce39f3e3d3626a2e7379a8acbf1077f1d5a911a56831860
 BC_VER=7.0.3
 BC_SHA=91eb74caed0ee6655b669711a4f350c25579778694df248e28363318e03c7fc4
 
-# What a reproducible build gives (filled in from the first build).
-FW_SHA=
-IMAGE_SHA=
+# What the build gives, every time (two clean builds, 2026-11-21).
+FW_SHA=46ab8b9a00fe82e7c5c89c86ce2037ccef96e7140a1b4916287b2a0b079c618d
+IMAGE_SHA=2c34280e5804f183adfbefd1ec50656a41d8da3816fb7686b47e2ef57d336f98
 
 say() { printf '==> %s\n' "$*"; }
 
