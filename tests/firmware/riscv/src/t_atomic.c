@@ -1,5 +1,5 @@
 /* t_atomic: LR/SC (success, a second SC failing, SC with no reservation, SC
- * to another address) and every AMO over edge values; a misaligned AMO and
+ * to another address, a store in between that changes the word or not) and every AMO over edge values; a misaligned AMO and
  * LR fault (store/AMO and load misaligned, mtval the address). */
 #include "common.h"
 
@@ -54,6 +54,18 @@ int main(void) {
                      : "r"(&word[0]), "r"(&word[1]) : "memory");
     report("t_atomic", "lr/sc", ok1 | ok2 << 4 | ok3 << 8 | ok4 << 12);
     report("t_atomic", "words", word[0] << 16 | word[1]);
+    /* QEMU's SC is a compare-and-swap against what LR read: a store that
+     * changes the word in between fails it, one that leaves it alone does
+     * not. */
+    __asm__ volatile("lr.w %0, (%3)\n\t"
+                     "sw %0, 0(%3)\n\t"
+                     "sc.w %1, %0, (%3)\n\t"
+                     "lr.w %0, (%3)\n\t"
+                     "addi t0, %0, 1\n\t"
+                     "sw t0, 0(%3)\n\t"
+                     "sc.w %2, %0, (%3)"
+                     : "=&r"(v), "=&r"(ok1), "=&r"(ok2) : "r"(&word[0]) : "t0", "memory");
+    report("t_atomic", "sc after store", ok1 | ok2 << 4);
     report("t_atomic", "amoswap", op_swap());
     report("t_atomic", "amoadd", op_add());
     report("t_atomic", "amoxor", op_xor());

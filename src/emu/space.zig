@@ -103,6 +103,11 @@ pub const Mmu = struct {
     /// (the ARMv8-M Security Extension's attribution). What a trace or a
     /// fault report looks up by address is then the address itself.
     identity: bool = false,
+    /// A check of the whole access, after `translate` passed its first
+    /// byte: for protection finer than a page that an access can straddle
+    /// (RISC-V's PMP faults an access that is not wholly inside the entry
+    /// that matches it). Null (the default): none.
+    check: ?*const fn (ctx: *anyopaque, pa: u64, size: u8, kind: AccessKind, unpriv: bool) AccessError!void = null,
 };
 
 /// A failed guest access (`AddressSpace.last_fault`).
@@ -738,6 +743,10 @@ pub const AddressSpace = struct {
         if (self.mmu != null and size > 1 and (addr & (PAGE - 1)) + size > PAGE)
             return self.splitAccess(kind, addr, size, value, info.endian, info.pc, info.unpriv);
         const pa = self.translate(kind, addr, info.unpriv) catch |e| {
+            self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
+            return e;
+        };
+        if (size > 1) if (self.mmu.?.check) |c| c(self.mmu.?.ctx, pa, size, kind, info.unpriv) catch |e| {
             self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
             return e;
         };

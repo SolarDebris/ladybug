@@ -136,7 +136,9 @@ s_vector:
     addi    t1, t1, 4
     csrw    sepc, t1
     j       2f
-1:  csrci   sip, 2          /* an interrupt: SSIP is the only one sent here */
+1:  csrci   sip, 2          /* an interrupt: SSIP (and t_timer's STIP, which */
+    li      t1, 1 << 5      /* S cannot clear: M-mode does, in mip) */
+    csrc    sie, t1
 2:  lw      t1, 12(t0)
     csrr    t0, sscratch
     sret

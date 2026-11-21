@@ -18,15 +18,21 @@ const lift = @import("lift.zig");
 
 pub const HelperId = lift.HelperId;
 
-/// The state the IR sees: the GPRs (x0 stays zero) and the PC.
+/// The state the IR sees: the GPRs (x0 stays zero), the PC, and the A
+/// extension's reservation as QEMU keeps it (the address, all ones for
+/// none, and the value LR read).
 pub const State = extern struct {
     x: [32]u32 = @splat(0),
     pc: u32 = 0,
+    res_addr: u32 = 0xffff_ffff,
+    res_val: u32 = 0,
 };
 
 const layout = lift.Layout{
     .x = @offsetOf(State, "x"),
     .pc = @offsetOf(State, "pc"),
+    .res_addr = @offsetOf(State, "res_addr"),
+    .res_val = @offsetOf(State, "res_val"),
 };
 
 /// What differs between the cores ladybug models.
@@ -245,7 +251,7 @@ pub const Cpu = struct {
     pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
         const self = try gpa.create(Cpu);
         self.* = .{ .space = space, .cfg = cfg };
-        space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe };
+        space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
         space.tlb.flush();
         return self;
     }
@@ -357,6 +363,14 @@ pub const Cpu = struct {
             .allow => pa,
             else => error.Translation,
         };
+    }
+
+    /// The whole access: one that only begins inside the entry that
+    /// matches it faults (QEMU's pmp_hart_has_privs).
+    fn mmuCheck(ctx: *anyopaque, pa: u64, size: u8, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!void {
+        _ = unpriv;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (self.pmpCheck(pa, pa + size, kind, self.accessPriv(kind)) != .allow) return error.Translation;
     }
 
     /// The fast path's question: the page's physical address if all of it
@@ -789,16 +803,14 @@ pub const Cpu = struct {
             0x343 => c.mtval = v,
             0x344 => c.mip_sw = v & IP.sw,
             0x3a0...0x3a3 => {
-                // A locked entry's byte stays; RW = 01 is reserved (the
-                // byte's write is dropped, as QEMU does).
+                // A locked entry's byte stays; bits 5 and 6 are zero.
                 const r = n - 0x3a0;
                 var nv = c.pmpcfg[r];
                 for (0..4) |b| {
                     const sh: u5 = @intCast(8 * b);
                     const old: u8 = @truncate(nv >> sh);
-                    const new: u8 = @truncate(v >> sh);
+                    const new: u8 = @as(u8, @truncate(v >> sh)) & 0x9f;
                     if (old & 0x80 != 0) continue;
-                    if (new & 3 == 2) continue;
                     nv = (nv & ~(@as(u32, 0xff) << sh)) | @as(u32, new) << sh;
                 }
                 c.pmpcfg[r] = nv;

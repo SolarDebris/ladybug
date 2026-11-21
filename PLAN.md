@@ -2322,6 +2322,37 @@ tests/firmware/linux/ for the boot.
   Acceptance: t_csr (writable bits, as recorded on QEMU), t_trap (every
   cause, in a compressed and a full instruction, mtval), t_timer
   (mtimecmp and WFI, under -icount) and t_pmp match QEMU.
+  **Done (2026-11-21).** The bare tests now all run under `-icount
+  shift=3,sleep=off` (run_arch.py, oracle_riscv.py --qemu-args), and
+  riscv-virt-bare.json keeps that time ("timebase": 8 ns an instruction,
+  mtime at 10 MHz, the reset ROM's 6 instructions), so t_timer is traced
+  like the rest. plugins/clint.lua is virt's ACLINT (QEMU's
+  riscv_aclint.c arithmetic; MTIP high out of reset, since mtimecmp
+  resets to 0 -- the CPU's reset now keeps the device lines); the `time`
+  CSR is the same mtime, computed by the core. What QEMU showed: t_csr
+  probes all 4096 CSR numbers through code it writes and runs after
+  FENCE.I -- 64 pmpaddr CSRs for 16 entries, mhpmcounter3-18 and
+  mhpmevent3-31 that hold values, envcfg's 0xf1, medeleg 0x00f4b7ff,
+  mideleg and mip 0x2666, mie 0xffff0aaa; mcountinhibit freezes mcycle
+  and minstret, an RV32 counter's halves are separate registers. No
+  instruction that raises an exception is counted (minstret and the
+  clock both leave out ECALL, EBREAK and every illegal instruction).
+  PMP as pmp.c: S and U may touch nothing until an entry matches, M only
+  through locked entries or MPRV, the whole access must be inside the
+  entry (a new optional `Mmu.check` sees its size), bits 5-6 of a cfg
+  byte read zero, a lock also keeps the entry's address and a TOR
+  entry's lower bound. Unmapped accesses are access faults
+  (`"unmapped": "fault"`), the fetch's line folded as run_arch.py
+  already does for ARM. SC.W is QEMU's: a compare-and-swap against the
+  value LR read (found by the fuzz differ). Two QEMU 11.1 facts shaped
+  the oracle: it segfaults on a privilege change under -icount without
+  Sdtrig, so the pinned hart keeps Sdtrig (its two triggers' CSRs are
+  modelled, not acted on); and its read-back of a written mcycleh or
+  minstreth is the carry of value plus elapsed time, which t_csr leaves
+  unprobed (nothing writes them). t_csr, t_trap (42 traps: every cause,
+  ECALL from M/S/U, the privilege checks, delegation to the S vector,
+  MSIP direct and vectored, SSIP), t_timer and t_pmp match QEMU's UART
+  and full trace; the suite is 11/11.
 - **RV-3. S-mode, U-mode and Sv32.** medeleg/mideleg, the supervisor
   CSRs and their views of mstatus/mie/mip, SRET, satp and the Sv32 walk
   (4K and 4M pages, A/D as QEMU without Svadu: a page fault when A is

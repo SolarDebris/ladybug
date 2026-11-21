@@ -62,6 +62,8 @@ pub const Sys = struct {
 pub const Layout = struct {
     x: u32,
     pc: u32,
+    res_addr: u32,
+    res_val: u32,
 };
 
 /// The block key's mode word: the privilege (0 U, 1 S, 3 M), which the
@@ -73,6 +75,8 @@ pub const Options = struct {};
 const G = struct {
     x: [32]TempRef,
     pc: TempRef,
+    res_addr: TempRef,
+    res_val: TempRef,
 };
 
 pub const reg_names = [32][]const u8{
@@ -87,6 +91,8 @@ fn globals(b: *Block, l: Layout) !G {
     g.x[0] = .none;
     for (1..32) |i| g.x[i] = try b.addGlobal(reg_names[i], .i32, l.x + @as(u32, @intCast(i)) * 4);
     g.pc = try b.addGlobal("pc", .i32, l.pc);
+    g.res_addr = try b.addGlobal("res_addr", .i32, l.res_addr);
+    g.res_val = try b.addGlobal("res_val", .i32, l.res_val);
     return g;
 }
 
@@ -348,6 +354,14 @@ const L = struct {
     fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
         const d = try self.tmp();
         try self.b.binop(o, .i32, d, a, x);
+        return d;
+    }
+
+    /// `v` in a local: a value that must outlive a label (a temp dies at
+    /// one).
+    fn local(self: *L, v: TempRef) !TempRef {
+        const d = try self.b.newLocal(.i32);
+        try self.b.mov(.i32, d, v);
         return d;
     }
 
@@ -690,17 +704,34 @@ const L = struct {
         const a = try self.reg(self.rs1());
         switch (f5) {
             2 => {
-                // LR.W.
+                // LR.W: the reservation is the address and the value read.
                 if (self.rs2() != 0) return self.illegal();
                 const d = try self.tmp();
-                try self.b.emit(.{ .op = .guest_ld_excl, .ty = .i32, .dst = d, .args = .{ a, .none, .none, .none }, .mem = mo });
+                const ea = try self.local(a);
+                try self.b.guestLoad(.i32, d, ea, mo);
+                try self.b.mov(.i32, self.g.res_addr, ea);
+                try self.b.mov(.i32, self.g.res_val, d);
                 try self.setReg(self.rd(), d);
             },
             3 => {
-                // SC.W: rd is 0 on success.
-                const ok = try self.tmp();
-                try self.b.emit(.{ .op = .guest_st_cond, .ty = .i32, .dst = ok, .args = .{ a, try self.reg(self.rs2()), .none, .none }, .mem = mo });
-                try self.setReg(self.rd(), try self.bin(.bit_xor, ok, try self.k(1)));
+                // SC.W, as QEMU does it: at the reserved address, a
+                // compare-and-swap against the value LR read (so a store
+                // that changed the word in between fails it); elsewhere a
+                // failure with no access. rd is 0 on success; the
+                // reservation goes either way.
+                const ea = try self.local(a);
+                const v = try self.local(try self.reg(self.rs2()));
+                const res = try self.local(self.g.res_addr);
+                const done = try self.b.newLabel();
+                try self.b.movi(.i32, self.g.res_addr, 0xffff_ffff);
+                const r = try self.b.newLocal(.i32);
+                try self.b.movi(.i32, r, 1);
+                try self.b.brcond(.i32, .ne, ea, res, done);
+                const old = try self.tmp();
+                try self.b.emit(.{ .op = .cmpxchg, .ty = .i32, .dst = old, .args = .{ ea, self.g.res_val, v, .none }, .mem = mo });
+                try self.b.mov(.i32, r, try self.setcond(.ne, old, self.g.res_val));
+                try self.b.setLabel(done);
+                try self.setReg(self.rd(), r);
             },
             0, 1, 4, 8, 12, 16, 20, 24, 28 => {
                 // The AMOs: one read-modify-write (a single hart: nothing

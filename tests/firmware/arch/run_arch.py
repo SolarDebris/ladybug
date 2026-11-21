@@ -92,6 +92,9 @@ ARCHES = {
         trace="pc x1-x31 (%08x)",
         oracle="oracle_riscv.py", omachine=None, unicorn=False,
         oflags=["--qemu-args", "-icount shift=3,sleep=off"],
+        # Under -icount QEMU's time is the instruction count's, which
+        # ladybug keeps: its timer tests are traced too.
+        exact_time=True,
         lmachine="../../../machines/riscv-virt-bare.json"),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
@@ -329,7 +332,7 @@ def main(argv=None):
                     ok = False
                     tnote += f"  ladybug UART differs ({lstop}; last: " \
                              f"{(lgot.strip().splitlines() or ['(no output)'])[-1]!r})"
-            if args.trace and t in TIMING_DEPENDENT:
+            if args.trace and t in TIMING_DEPENDENT and not a.get("exact_time"):
                 tnote = "  trace: skipped (timer-driven: QEMU counts real time)"
             elif args.trace and a.get("oracle"):
                 with tempfile.TemporaryDirectory() as d:

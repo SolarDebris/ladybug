@@ -1,0 +1,25 @@
+t_timer: time 00000004
+t_timer: mcycle 000001b0
+t_timer: minstret 00000037
+t_timer: dcycle 00000030
+t_timer: dinstret 00000006
+t_timer: dtime 00000000
+t_timer: mtime-time 00000000
+t_timer: mtime hi 00000000
+t_timer: mip at start 00000080
+t_timer: mip off 00000000
+t_timer: tick at 000000f5
+t_timer: spun 0000009a
+t_timer: woke at 00000312
+t_timer: mip woken 00000080
+t_timer: tick at 0000033f
+t_timer: ticks 00000002
+t_timer: tick at 0000083e
+t_timer: ticks 00000003
+t_timer: mip far 00000000
+t_timer: mip past 00000080
+t_timer: tick at 000009c0
+t_timer: spins 000002e7
+t_timer: ticks 00000001
+t_timer: stip scause 80000005
+DONE b1f432a3
