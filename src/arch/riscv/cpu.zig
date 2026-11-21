@@ -507,6 +507,10 @@ pub const Cpu = struct {
         return self.state.pc;
     }
 
+    /// A fetch that faults has no trace line: QEMU's trace (oracle_riscv.py)
+    /// has none, and the trap changes no register a line shows.
+    pub const fetch_fault_untraced = {};
+
     /// What `pc` and `mode` read between blocks.
     pub const engine_state: []const [2]u32 = &.{
         .{ @offsetOf(State, "pc"), 4 },

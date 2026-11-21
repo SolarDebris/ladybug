@@ -372,6 +372,19 @@ machine:
 | `openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin` (sha256 `64b3bfc0224aadf3fe442732423ac46655a997eedd0ca4a5a8f4e744588b0cd2`) | ARMv7-A (A32/T32), little-endian | zImage (magic 0x016f2818 at 0x24, size 0x566200), XZ payload at 0xDA86 | Linux 5.15.167 generic armv7 (EFI stub) + initramfs | `qemu-system-arm -M virt -m 256 -kernel <bin> -serial stdio`: `Linux version 5.15.167 ... (arm-openwrt-linux-muslgnueabi-gcc ...)`, `CPU: ARMv7 Processor [414fc0f0]`, reaches `br-lan: port 1(eth0) entered forwarding state`. M12.4 acceptance recipe (boot to a root shell, `-nic none`, `console=ttyAMA0`, fixed DTB, milestone checker): `tests/firmware/linux/armsr_armv7.py`, transcript `tests/firmware/linux/expected/armsr-armv7.qemu.console` |
 | `openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin` (sha256 `4e22524a1a59090d8f316ad48b13a61ab46f748d9b6215ec0926f9747369fcd5`) | MIPS 74Kc (QCA9558 SoC), big-endian | TP-Link v1 firmware header (0x200 bytes, "OpenWrt r24106-10cc5fcd00"), LZMA kernel at 0x200 (2 338 109 bytes, 7 837 801 unpacked), SquashFS 4.0 xz at 0x23AF40 | real router image: a rehosting target, no QEMU board | none (needs a QCA9558 machine file) |
 
+## RISC-V32 Linux (built, not downloaded)
+
+No OpenWrt target or distribution ships an rv32 kernel, so
+`firmware/build_riscv32.sh` builds one with Buildroot 2025.11.3 (pinned by
+the SHA-256 of its signed release statement; every package by Buildroot's
+own .hash files) into `images/linux/riscv32/`. GPL-2.0 kernel, BSD-2 OpenSBI,
+Buildroot's userland licences (busybox GPL-2.0, musl MIT).
+
+| Image | Arch | Format | Facts | Expected behaviour (QEMU) |
+|---|---|---|---|---|
+| `riscv32/fw_dynamic.bin` | RV32IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic (reads QEMU's fw_dynamic_info through a2) | `-bios` for the kernel below |
+| `riscv32/Image` | RV32IMAC, ilp32 (soft-float) | raw Linux Image (34 MB with its initramfs), loaded at 0x80400000 | Linux 6.12.47 rv32_defconfig, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv32 -M virt -cpu <oracle_riscv.CPU> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py's -icount options): `ladybug login:`, and `root` gives the shell |
+
 ## Per-architecture acceptance material (all-ARM roadmap)
 
 Ground-truth test programs, QEMU + Unicorn oracles, and real images for each

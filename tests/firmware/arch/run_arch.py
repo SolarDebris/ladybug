@@ -259,12 +259,6 @@ def fold_fetch_faults(ref, got):
                 out.append(want)
                 j += 2
                 continue
-            # A trap that changes no register (RISC-V's): the fault's line
-            # repeats the branch's state, and the next one is the oracle's.
-            if got[j + 1] == want and out and split(got[j])[1] == split(out[-1])[1]:
-                out.append(want)
-                j += 2
-                continue
         out.extend(got[j:])
         return out
     out.extend(got[j:])

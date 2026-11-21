@@ -140,9 +140,9 @@ end
 function ns16550.tick(self, dev, key, now)
   if key == K_POLL then
     while can_receive(self) > 0 and dev:console_pending() do
-      local s = dev:console_read(1)
-      if not s or #s == 0 then break end
-      receive1(dev, self, s:byte(1), true)
+      local ch = dev:console_read()
+      if not ch then break end
+      receive1(dev, self, ch, true)
     end
     dev:schedule(K_POLL, now + self.poll)
   elseif key == K_TIMEOUT then

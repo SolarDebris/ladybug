@@ -1643,7 +1643,7 @@ pub fn Engine(comptime Arch: type) type {
         /// faulted never reached the interpreter, so the budget has to be
         /// charged here or a guest faulting on every fetch would run for
         /// ever under `--max-insns`.
-        fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool) ?Stop {
+        fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool, traced: bool) ?Stop {
             self.env.retired += 1;
             // The faulting instruction has its trace line, but with exact
             // time it takes none: QEMU's icount counts only instructions
@@ -1653,9 +1653,11 @@ pub fn Engine(comptime Arch: type) type {
                 if (self.arch.exactTime() and !timed) self.sleep_offset -%= 1;
             }
             self.traceRelease();
-            if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
-            if (self.trace_sync) |t| t.flush() catch {};
-            if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+            if (traced) {
+                if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
+                if (self.trace_sync) |t| t.flush() catch {};
+                if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+            }
             // "In a row" means nothing retired in between: the previous
             // fault was at this pc, and the instruction count has not
             // moved since except by that fault. A demand pager whose
@@ -1853,8 +1855,13 @@ pub fn Engine(comptime Arch: type) type {
                             const err = if (rec) |f| (if (f.kind == .fetch) f.err else error.Unmapped) else error.Unmapped;
                             if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
                             // The fetch faulted: no `insn_start` ran, so
-                            // this one still owes the budget.
-                            if (self.retireFault(pc, true, false)) |stop| return stop;
+                            // this one still owes the budget. Its trace
+                            // line holds the state the fault left -- unless
+                            // the arch's traces, like QEMU's for it, have
+                            // none for a fetch that never ran (RISC-V: the
+                            // trap changes no register the line shows).
+                            const traced = comptime !@hasDecl(Arch, "fetch_fault_untraced");
+                            if (self.retireFault(pc, true, false, traced)) |stop| return stop;
                             continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },
@@ -2035,7 +2042,7 @@ pub fn Engine(comptime Arch: type) type {
                         // instruction still gets its trace line.
                         if (self.arch.redirected()) {
                             const timed = if (comptime @hasDecl(Arch, "exceptionTimed")) self.arch.exceptionTimed() else false;
-                            if (self.retireFault(at.pc, false, timed)) |stop| return stop;
+                            if (self.retireFault(at.pc, false, timed, true)) |stop| return stop;
                             continue;
                         }
                         const why = self.arch.takeStop();
@@ -2057,7 +2064,7 @@ pub fn Engine(comptime Arch: type) type {
                         if (self.arch.onMemFault(self.fault(f.kind, f.addr, f.at.pc, f.err))) |s| return s;
                         // delivered; the faulting instruction gets its line,
                         // then carry on into the handler
-                        if (self.retireFault(f.at.pc, false, false)) |stop| return stop;
+                        if (self.retireFault(f.at.pc, false, false, true)) |stop| return stop;
                     },
                 }
 

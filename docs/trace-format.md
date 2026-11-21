@@ -92,8 +92,8 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
 - RISC-V32 (`riscv32`), `mstatus` (not in the state words). Its text
   line is the one tests/firmware/oracle_riscv.py pins: `pc x1..x31` in
   %08x. An instruction that traps has its line, with the state the trap
-  leaves; a fetch that faults has one more, at the address it could not
-  fetch. `res_addr` and `res_val` are LR's reservation (the address, all
+  leaves; a fetch that faults has none (QEMU's trace has none, and the
+  trap changes no register the line shows). `res_addr` and `res_val` are LR's reservation (the address, all
   ones for none, and the value read).
 
 ### delta
