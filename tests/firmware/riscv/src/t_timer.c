@@ -2,8 +2,11 @@
  * keeps): time, mcycle and minstret against each other; mtime by MMIO and
  * the time CSR; mtimecmp interrupts taken while spinning, waking WFI with
  * MIE clear (not taken) and set (taken), and in U-mode; a write that moves
- * mtimecmp back below mtime (MTIP at once); and STIP set by M-mode,
- * delegated to S. */
+ * mtimecmp back below mtime (MTIP at once); STIP set by M-mode, delegated
+ * to S; what an exception costs mcycle and minstret (QEMU's clock counts
+ * ECALL, EBREAK and a decoded illegal instruction, not a CSR's; minstret
+ * none); and WFI woken off the 8 ns grid, where the clock goes on from the
+ * deadline itself. */
 #include "common.h"
 
 #define MTIMECMP_LO REG32(0x02004000u)
@@ -26,9 +29,22 @@ u32 trap_c(u32 cause, u32 epc, u32 tval) {
         cmp_off();
         return epc;
     }
+    if (cause == 2 || cause == 3 || cause == 5 || cause == 11) return epc + insn_len(epc);
     puts_("EXCEPTION cause="); puthex(cause); puts_(" epc="); puthex(epc); puts_(" tval="); puthex(tval); putc_('\n');
     finish();
 }
+
+#define COST(name, insn)                                                   \
+    do {                                                                   \
+        u32 c0, c1, i0, i1;                                                \
+        __asm__ volatile(".option push\n\t.option norvc\n\t"              \
+                         "csrr %0, mcycle\n\tcsrr %1, minstret\n\t"         \
+                         insn "\n\t"                                        \
+                         "csrr %2, mcycle\n\tcsrr %3, minstret\n\t.option pop" \
+                         : "=&r"(c0), "=&r"(i0), "=&r"(c1), "=&r"(i1) :: "memory"); \
+        report("t_timer", name " cycles", c1 - c0);                        \
+        report("t_timer", name " instret", i1 - i0);                       \
+    } while (0)
 
 static void spin_u(void) {
     while (ticks < 1) spins++;
@@ -98,5 +114,24 @@ int main(void) {
     run_in(0, spin_u);
     report("t_timer", "stip scause", s_rec[0]);
     __asm__ volatile("csrc mip, %0" :: "r"(1 << 5));
+    /* What an exception costs (the handler is the same each time). */
+    __asm__ volatile("csrw mideleg, zero\n\tcsrw mie, zero");
+    COST("nop", "nop");
+    COST("ebreak", "ebreak");
+    COST("ecall", "ecall");
+    COST("illegal", ".word 0xffffffff");
+    COST("csr illegal", "csrw mvendorid, zero");
+    COST("load fault", "lw zero, 0(zero)");
+    /* WFI woken off the 8 ns grid: the time after it, in ns (mcycle). */
+    __asm__ volatile("csrw mie, %0" :: "r"(1 << 7));
+    for (u32 k = 1; k <= 4; k++) {
+        set_cmp(rd_time() + 3 * k + 1);
+        u32 c;
+        __asm__ volatile("wfi\n\tcsrr %0, mcycle" : "=r"(c));
+        report("t_timer", "woke mcycle", c);
+        report("t_timer", "woke time", rd_time());
+        cmp_off();
+    }
+    __asm__ volatile("csrw mie, zero");
     return 0;
 }

@@ -143,6 +143,14 @@ pub const Csr = extern struct {
     mtimecmp: u64 = 0,
     mtime_delta: u64 = 0,
     timer_due: u64 = std.math.maxInt(u64),
+    /// The virtual time (ns) the timer fires at.
+    timer_deadline: u64 = std.math.maxInt(u64),
+    /// How far virtual time is behind the machine clock (ns, less than a
+    /// tick): a wake from WFI lands on the timer's deadline itself, as
+    /// QEMU's sleep=off warps there, which need not be on a tick.
+    skew: u64 = 0,
+    /// The machine clock after the last WFI.
+    sleep_at: u64 = 0,
     /// mcycle is the virtual time (ns), minstret the instructions
     /// retired, each half (QEMU keeps an RV32 counter's halves apart: a
     /// write to one never carries into the other) less its base: [0]
@@ -150,6 +158,9 @@ pub const Csr = extern struct {
     ctr_base: [2][2]u32 = @splat(@splat(0)),
     /// Their halves while mcountinhibit stops them.
     ctr_frozen: [2][2]u32 = @splat(@splat(0)),
+    /// Instructions the clock counts and minstret does not: those whose
+    /// exception takes its instruction's time (`exceptionTimed`).
+    instret_lost: u64 = 0,
     priv: Priv = .machine,
 };
 
@@ -214,6 +225,9 @@ pub const Cpu = struct {
     cfg: Config,
     csr: Csr = .{},
     stop: ?Stop = null,
+    /// The exception just raised takes its instruction's time (see
+    /// `exceptionTimed`).
+    exc_timed: bool = false,
     /// A stop a device asked for, returned at the next block boundary.
     deferred_stop: ?Stop = null,
     redirect: bool = false,
@@ -572,6 +586,17 @@ pub const Cpu = struct {
         return self.csr.timer_due;
     }
 
+    /// Does the exception a helper just raised take its instruction's
+    /// time? QEMU raises what its decoder finds -- ECALL, EBREAK, an
+    /// illegal instruction -- without rewinding icount, so the clock (time,
+    /// mcycle) counts the instruction; what a helper refuses at run time (a
+    /// CSR, MRET/SRET/WFI/SFENCE.VMA by privilege) rewinds, as a memory
+    /// fault does. minstret counts neither (`Csr.instret_lost`).
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
+    }
+
     pub fn exactTime(self: *const Cpu) bool {
         return self.cfg.exact_time;
     }
@@ -635,13 +660,18 @@ pub const Cpu = struct {
             return s;
         }
         self.last_retired = now;
-        if (now >= self.csr.timer_due) {
+        const c = &self.csr;
+        if (now >= c.timer_due) {
+            // Woken from WFI by it, the time is the deadline itself.
+            if (self.sleeping != .awake and now > c.sleep_at and now == c.timer_due) {
+                c.skew = (now + self.cfg.boot_ticks) * self.cfg.tick_ns - c.timer_deadline;
+            }
             // QEMU's timer callback raises MTIP.
-            self.csr.timer_due = std.math.maxInt(u64);
-            self.csr.ip_hw |= IP.mti;
+            c.timer_due = std.math.maxInt(u64);
+            c.ip_hw |= IP.mti;
         }
         const pend = self.mip() & self.csr.mie;
-        if (pend != 0) self.sleeping = .awake;
+        if (pend != 0) self.wake(now);
         if (self.pendingInterrupt()) |cause| {
             settle.run();
             self.trap(cause, true, self.state.pc, 0);
@@ -733,6 +763,13 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Leave WFI at clock `now`: minstret did not count the time asleep.
+    fn wake(self: *Cpu, now: u64) void {
+        if (self.sleeping == .awake) return;
+        self.sleeping = .awake;
+        self.csr.instret_lost +%= now -| self.csr.sleep_at;
+    }
+
     /// Take trap `cause` (an interrupt if `int`) at `at`: to S-mode if it
     /// is delegated and the hart is not in M-mode, else to M-mode.
     fn trap(self: *Cpu, cause: u32, int: bool, at: u32, tval: u32) void {
@@ -763,7 +800,7 @@ pub const Cpu = struct {
             self.state.pc = vector(c.mtvec, cause, int);
         }
         if (was != c.priv) self.space.tlb.flush();
-        self.sleeping = .awake;
+        self.wake(self.last_retired);
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = code, .from = at, .to = self.state.pc });
     }
 
@@ -779,7 +816,7 @@ pub const Cpu = struct {
     /// Virtual time (ns) as the instruction after `t` retired ones sees
     /// it: QEMU's icount includes the instruction reading the clock.
     fn nsAt(self: *const Cpu, t: u64) u64 {
-        return (t + 1 + self.cfg.boot_ticks) * self.cfg.tick_ns;
+        return (t + 1 + self.cfg.boot_ticks) * self.cfg.tick_ns - self.csr.skew;
     }
 
     /// mcycle and minstret now, before their bases come off.
@@ -787,7 +824,7 @@ pub const Cpu = struct {
         return self.nsAt(self.last_retired);
     }
     fn instructions(self: *const Cpu) u64 {
-        return self.last_retired + 1 + self.cfg.boot_ticks;
+        return self.last_retired + 1 + self.cfg.boot_ticks -% self.csr.instret_lost;
     }
 
     /// mtime at virtual time `ns` (QEMU's muldiv64 of the ns, plus what
@@ -805,7 +842,7 @@ pub const Cpu = struct {
     /// The first machine clock at or past virtual time `ns`.
     fn clockFor(self: *const Cpu, ns: u64) u64 {
         const tick = self.cfg.tick_ns;
-        return ((ns + tick - 1) / tick) -| self.cfg.boot_ticks;
+        return ((ns + self.csr.skew + tick - 1) / tick) -| self.cfg.boot_ticks;
     }
 
     /// riscv_aclint_mtimer_write_timecmp: MTIP at once if mtimecmp is not
@@ -817,6 +854,7 @@ pub const Cpu = struct {
         const r = self.rtc(ns);
         c.mtimecmp = v;
         c.timer_due = std.math.maxInt(u64);
+        c.timer_deadline = std.math.maxInt(u64);
         if (v <= r) {
             c.ip_hw |= IP.mti;
             return;
@@ -824,7 +862,8 @@ pub const Cpu = struct {
         c.ip_hw &= ~IP.mti;
         const diff = v - r;
         if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
-        c.timer_due = self.clockFor(ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz)));
+        c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz));
+        c.timer_due = self.clockFor(c.timer_deadline);
     }
 
     // -- the ACLINT and the PLIC, as devices ---------------------------------
@@ -1128,10 +1167,9 @@ pub const Cpu = struct {
     }
 
     /// Raise an exception from a helper: the trap is taken (or, with
-    /// --stop-on-fault, a stop), and the block is left. The instruction
-    /// takes no time: QEMU counts none that raises an exception (minstret
-    /// and the clock both leave it out, ECALL and EBREAK included).
-    fn raise(self: *Cpu, cause: u32, at: u32, tval: u32, word: u32) interp.HelperError {
+    /// --stop-on-fault, a stop), and the block is left. `timed`: the clock
+    /// counts the instruction (see `exceptionTimed`); minstret never does.
+    fn raise(self: *Cpu, cause: u32, at: u32, tval: u32, word: u32, timed: bool) interp.HelperError {
         if (cause != lift.Cause.breakpoint and cause < lift.Cause.ecall_u) self.logFault(switch (cause) {
             lift.Cause.illegal => "illegal instruction",
             else => "exception",
@@ -1142,6 +1180,8 @@ pub const Cpu = struct {
         }
         self.trap(cause, false, at, tval);
         self.redirect = true;
+        self.exc_timed = timed;
+        if (timed) self.csr.instret_lost += 1;
         return interp.HelperError.Stop;
     }
 
@@ -1152,7 +1192,7 @@ pub const Cpu = struct {
         var cause: u32 = @truncate(args[1]);
         const tval: u32 = @truncate(args[2]);
         if (cause == lift.Cause.ecall_u) cause += @intFromEnum(self.csr.priv);
-        return self.raise(cause, at, tval, tval);
+        return self.raise(cause, at, tval, tval, true);
     }
 
     /// CSRRW/CSRRS/CSRRC (and the immediate forms): read unless CSRRW
@@ -1172,14 +1212,14 @@ pub const Cpu = struct {
             0xb00, 0xb02, 0xb80, 0xb82, 0xc00...0xc02, 0xc80...0xc82 => self.syncClock(),
             else => {},
         }
-        const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w);
+        const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w, false);
         if (writes) {
             const nv = switch (f3) {
                 1 => v,
                 2 => old | v,
                 else => old & ~v,
             };
-            if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w);
+            if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w, false);
         }
         return old;
     }
@@ -1193,7 +1233,7 @@ pub const Cpu = struct {
         const c = &self.csr;
         switch (op) {
             lift.Sys.mret => {
-                if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word);
+                if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
                 const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
                 var st = c.mstatus & ~(MS.mie | MS.mpp);
                 if (c.mstatus & MS.mpie != 0) st |= MS.mie;
@@ -1205,7 +1245,7 @@ pub const Cpu = struct {
             },
             lift.Sys.sret => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tsr != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word);
+                    return self.raise(lift.Cause.illegal, at, word, word, false);
                 const to: Priv = if (c.mstatus & MS.spp != 0) .supervisor else .user;
                 var st = c.mstatus & ~(MS.sie | MS.spp);
                 if (c.mstatus & MS.spie != 0) st |= MS.sie;
@@ -1218,16 +1258,18 @@ pub const Cpu = struct {
             lift.Sys.wfi => {
                 // Below M-mode it is illegal with TW, and always in U-mode.
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tw != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word);
+                    return self.raise(lift.Cause.illegal, at, word, word, false);
                 if (self.mip() & c.mie == 0) {
+                    self.syncClock();
                     self.sleeping = .wfi;
                     self.sleep_pc = at;
+                    c.sleep_at = self.last_retired + 1;
                 }
                 return 0;
             },
             lift.Sys.sfence_vma => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tvm != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word);
+                    return self.raise(lift.Cause.illegal, at, word, word, false);
                 self.mappingChanged();
                 return 0;
             },

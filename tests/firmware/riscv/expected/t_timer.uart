@@ -14,12 +14,36 @@ t_timer: woke at 00000312
 t_timer: mip woken 00000080
 t_timer: tick at 0000033f
 t_timer: ticks 00000002
-t_timer: tick at 0000083e
+t_timer: tick at 0000083f
 t_timer: ticks 00000003
 t_timer: mip far 00000000
 t_timer: mip past 00000080
 t_timer: tick at 000009c0
-t_timer: spins 000002e7
+t_timer: spins 000002e5
 t_timer: ticks 00000001
 t_timer: stip scause 80000005
-DONE b1f432a3
+t_timer: nop cycles 00000018
+t_timer: nop instret 00000003
+t_timer: ebreak cycles 000002b0
+t_timer: ebreak instret 00000055
+t_timer: ecall cycles 000002b0
+t_timer: ecall instret 00000055
+t_timer: illegal cycles 000002b0
+t_timer: illegal instret 00000055
+t_timer: csr illegal cycles 000002a8
+t_timer: csr illegal instret 00000055
+t_timer: load fault cycles 000002a8
+t_timer: load fault instret 00000055
+t_timer: tick at 00000b70
+t_timer: woke mcycle 000480b0
+t_timer: woke time 00000b9c
+t_timer: tick at 00000bbd
+t_timer: woke mcycle 00049e94
+t_timer: woke time 00000be9
+t_timer: tick at 00000c0c
+t_timer: woke mcycle 0004bda4
+t_timer: woke time 00000c38
+t_timer: tick at 00000c5f
+t_timer: woke mcycle 0004dde0
+t_timer: woke time 00000c8b
+DONE 88898c1b
