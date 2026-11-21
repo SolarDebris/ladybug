@@ -562,9 +562,27 @@ pub const Session = struct {
         const ram = self.desc.flashRegion().?;
         const ram_end = @min(ram.base + ram.size, 0x1_0000_0000);
         const tb = self.desc.timebase;
+        // A Linux boot, as QEMU's virt lays out -bios, -kernel and its device
+        // tree: the firmware at the start of RAM, the kernel at the next 4 MiB
+        // after it, the device tree as high as RAM goes, on 2 MiB.
+        const linux = self.desc.boot == .linux;
+        var bios: []u8 = &.{};
+        defer gpa.free(bios);
+        var dtb_size: u64 = 2 << 20;
+        var kernel_at = flash_base;
+        if (linux) {
+            if (self.desc.bios == null or self.desc.dtb == null) {
+                diag.set("{s}: a RISC-V \"boot\": \"linux\" needs a \"bios\" and a \"dtb\"", .{opts.machine_path});
+                return Error.SetupFailed;
+            }
+            bios = try self.readBeside(gpa, io, opts, self.desc.bios.?, 4 << 20, "firmware", diag);
+            kernel_at = std.mem.alignForward(u64, ram.base + bios.len, 4 << 20);
+            dtb_size = try self.dtbSize(gpa, io, opts, diag);
+        }
+        const fdt_at = (ram_end - dtb_size) & ~@as(u64, (2 << 20) - 1);
         const cpu = riscv.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
-            .fdt_addr = @truncate((ram_end - (2 << 20)) & ~@as(u64, (2 << 20) - 1)),
+            .fdt_addr = @truncate(fdt_at),
             .fault_log = opts.fault_log,
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,
@@ -578,6 +596,8 @@ pub const Session = struct {
                 else => null,
             } else null,
             .plic_base = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .plic) @as(u32, @truncate(ic.base)) else null) else null,
+            .test_base = if (self.desc.test_device) |t| @truncate(t) else null,
+            .boot_entry = if (linux) @truncate(ram.base) else null,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;
@@ -585,9 +605,59 @@ pub const Session = struct {
         errdefer cpu.destroy(gpa);
         self.sys.setIrqSink(cpu.irqSink());
         self.core = .{ .riscv = .{ .cpu = cpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, flash_base, diag);
+        try self.loadImage(gpa, io, opts, kernel_at, diag);
         errdefer self.image.deinit();
+        if (linux) {
+            self.sys.space.writeBytes(ram.base, bios) catch |e| {
+                diag.set("the firmware does not fit at 0x{x:0>8}: {t}", .{ ram.base, e });
+                return Error.SetupFailed;
+            };
+            try self.loadDtb(gpa, io, opts, @truncate(fdt_at), diag);
+            try self.riscvResetRom(@truncate(ram.base), @truncate(fdt_at), @truncate(kernel_at), diag, opts);
+        }
         try self.finish(gpa, io, opts, diag);
+    }
+
+    /// A file named by the machine file, relative to it, up to `limit` bytes.
+    fn readBeside(self: *Session, gpa: Allocator, io: Io, opts: Options, name: []const u8, limit: usize, what: []const u8, diag: *Diagnostic) Error![]u8 {
+        _ = self;
+        const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
+        const path = if (std.fs.path.isAbsolute(name)) name else std.fs.path.join(gpa, &.{ machine_dir, name }) catch return Error.OutOfMemory;
+        defer if (path.ptr != name.ptr) gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit)) catch |e| {
+            diag.set("cannot read the {s} '{s}': {t}", .{ what, path, e });
+            return Error.SetupFailed;
+        };
+    }
+
+    /// The machine file's device tree's size (its header's totalsize).
+    fn dtbSize(self: *Session, gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!u64 {
+        const bytes = try self.readBeside(gpa, io, opts, self.desc.dtb.?, 2 << 20, "device tree", diag);
+        defer gpa.free(bytes);
+        if (bytes.len < 8) {
+            diag.set("the device tree is too short", .{});
+            return Error.SetupFailed;
+        }
+        return std.mem.readInt(u32, bytes[4..8], .big);
+    }
+
+    /// QEMU's virt reset ROM at 0x1000 for -bios with -kernel
+    /// (riscv_setup_rom_reset_vec): the six instructions, the firmware's
+    /// address and the device tree's (64-bit), and the fw_dynamic_info
+    /// OpenSBI reads through a2 -- magic "OSBI", version 2, the kernel's
+    /// address, S-mode next, no options, boot hart 0.
+    fn riscvResetRom(self: *Session, start: u32, fdt: u32, kernel: u32, diag: *Diagnostic, opts: Options) Error!void {
+        const words = [_]u32{
+            0x00000297, 0x02828613, 0xf1402573, 0x0202a583, 0x0182a283, 0x00028067,
+            start,      0,          fdt,        0,
+            0x4942534f, 2,          kernel,     1,          0,          0,
+        };
+        var bytes: [words.len * 4]u8 = undefined;
+        for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
+        self.sys.space.writeBytes(0x1000, &bytes) catch |e| {
+            diag.set("{s}: a RISC-V Linux boot wants the reset ROM at 0x1000: {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
     }
 
     /// What QEMU's Malta leaves for a `-kernel` beside the register state

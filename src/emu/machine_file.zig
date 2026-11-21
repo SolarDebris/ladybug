@@ -136,6 +136,12 @@ pub const Machine = struct {
     /// places it -- RAM base + min(RAM / 2, 128 MiB) -- with the kernel
     /// image at RAM base + 0x10000.
     dtb: ?[]const u8 = null,
+    /// RISC-V, a Linux boot: the firmware QEMU's -bios loads at the start of
+    /// RAM (OpenSBI's fw_dynamic), relative to the machine file; the image
+    /// is the kernel, placed at the next 4 MiB after it.
+    bios: ?[]const u8 = null,
+    /// RISC-V: virt's sifive_test device (poweroff, reboot), or null.
+    test_device: ?u64 = null,
     /// HVC is answered by PSCI firmware (QEMU's virt board, `method =
     /// "hvc"` in its device tree).
     psci: bool = false,
@@ -377,6 +383,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "semihosting",          "bitband",      "nvic_irqs",    "nvic_prio_bits", "interrupts",
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
+        "bios",                 "test_device",
         "timebase",             "cmdline",      "rngseed",
     };
     var kit = obj.iterator();
@@ -475,6 +482,8 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         return Error.BadValue;
     };
     m.dtb = try optString(obj, "dtb", diag);
+    m.bios = try optString(obj, "bios", diag);
+    m.test_device = try optNumber(obj, "test_device", diag);
     if (obj.get("psci")) |v| m.psci = switch (v) {
         .bool => |b| b,
         else => {

@@ -117,7 +117,8 @@ def run_qemu(image, timeout, done_regex, dflags, workdir, mem="128", extra=()):
     return uart, log, reason
 
 
-def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, out, workdir, done_regex=None):
+def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, out, workdir, done_regex=None,
+                 start_pc=None):
     fifo = os.path.join(workdir, "trace.fifo")
     serial = os.path.join(workdir, "serial.txt")
     for f in (fifo, serial):
@@ -133,7 +134,7 @@ def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, o
     cmd += extra
     p = subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(image)),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    entry = entry_of(image)
+    entry = start_pc if start_pc is not None else entry_of(image)
     t0 = time.time()
     n = 0
     prev = None      # the last state: final once the next one comes
@@ -207,6 +208,8 @@ def main(argv=None):
     ap.add_argument("--stream", action="store_true", help="stream a long trace (a kernel's) through a FIFO")
     ap.add_argument("--stop-pc", type=lambda v: int(v, 16), help="with --stream: end after this pc's line")
     ap.add_argument("--bios", default="none", help="with --stream: the firmware QEMU runs first")
+    ap.add_argument("--start-pc", type=lambda v: int(v, 16),
+                    help="with --stream: start the trace here (a -bios's entry, or a flat image's)")
     ap.add_argument("--mem", default="128")
     ap.add_argument("--append")
     ap.add_argument("--qemu-args", default="", help="more QEMU options, e.g. \"-icount shift=9,sleep=off\"")
@@ -223,7 +226,7 @@ def main(argv=None):
             ap.error("--stream needs --trace-file")
         uart, n = stream_trace(a.image, a.bios, a.max_insns, a.stop_pc, a.timeout, a.mem,
                                a.append, shlex.split(a.qemu_args), a.trace_file, wd,
-                               a.done_regex)
+                               a.done_regex, a.start_pc)
         sys.stdout.write(uart)
         print(f"oracle: {n} instructions traced", file=sys.stderr)
         return 0

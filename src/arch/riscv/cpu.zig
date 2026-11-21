@@ -82,6 +82,13 @@ pub const Config = struct {
     /// SEIP -- with one, a device's interrupt lines are its sources.
     aclint_base: ?u32 = null,
     plic_base: ?u32 = null,
+    /// virt's sifive_test device (its "test" node: the syscon the device
+    /// tree's poweroff and reboot write): 0x5555 or 0x3333 stops the run,
+    /// 0x7777 asks for a reset.
+    test_base: ?u32 = null,
+    /// Where a Linux boot enters (OpenSBI, at the start of RAM) instead of
+    /// the image's entry; t0 holds it, as QEMU's reset ROM leaves it.
+    boot_entry: ?u32 = null,
 };
 
 /// The privilege levels.
@@ -207,6 +214,8 @@ pub const Cpu = struct {
     cfg: Config,
     csr: Csr = .{},
     stop: ?Stop = null,
+    /// A stop a device asked for, returned at the next block boundary.
+    deferred_stop: ?Stop = null,
     redirect: bool = false,
     trace_events: ?emu.trace.EventSink = null,
     plic: plic_mod.Plic = .{},
@@ -231,6 +240,7 @@ pub const Cpu = struct {
         state: State,
         csr: Csr,
         plic: plic_mod.Plic,
+        deferred_stop: ?Stop,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u64,
         monitor: interp.Monitor,
@@ -243,6 +253,7 @@ pub const Cpu = struct {
             .state = self.state,
             .csr = self.csr,
             .plic = self.plic,
+            .deferred_stop = self.deferred_stop,
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
             .monitor = self.monitor,
@@ -255,6 +266,7 @@ pub const Cpu = struct {
         self.state = c.state;
         self.csr = c.csr;
         self.plic = c.plic;
+        self.deferred_stop = c.deferred_stop;
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
         self.monitor = c.monitor;
@@ -272,6 +284,7 @@ pub const Cpu = struct {
         errdefer gpa.destroy(self);
         if (cfg.aclint_base) |b| try space.addMmio("aclint", b, 0x10000, .{ .ctx = self, .read = aclintRead, .write = aclintWrite });
         if (cfg.plic_base) |b| try space.addMmio("plic", b, plic_mod.SIZE, .{ .ctx = self, .read = plicRead, .write = plicWrite });
+        if (cfg.test_base) |b| try space.addMmio("test", b, 0x1000, .{ .ctx = self, .read = testRead, .write = testWrite });
         space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
         space.tlb.flush();
         return self;
@@ -287,7 +300,8 @@ pub const Cpu = struct {
     /// Start at `entry` as QEMU's virt does after its reset ROM (at
     /// 0x1000) has run for a `-kernel`: M-mode, a0 = the hart ID (0), a1
     /// = the device tree, a2 = the fw_dynamic_info, t0 = the entry.
-    pub fn resetAt(self: *Cpu, entry: u64) ?Stop {
+    pub fn resetAt(self: *Cpu, image_entry: u64) ?Stop {
+        const entry: u64 = self.cfg.boot_entry orelse image_entry;
         self.state = .{};
         self.state.x[5] = @truncate(entry);
         self.state.x[11] = self.cfg.fdt_addr;
@@ -298,6 +312,7 @@ pub const Cpu = struct {
         self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
         self.plic = .{};
         self.stop = null;
+        self.deferred_stop = null;
         self.sleeping = .awake;
         self.monitor.clear();
         self.exit_request = false;
@@ -610,6 +625,10 @@ pub const Cpu = struct {
     /// enabled one wakes WFI whether or not it is taken.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
+        if (self.deferred_stop) |s| {
+            self.deferred_stop = null;
+            return s;
+        }
         self.last_retired = now;
         if (now >= self.csr.timer_due) {
             // QEMU's timer callback raises MTIP.
@@ -854,6 +873,27 @@ pub const Cpu = struct {
         if (self.plic.output(0)) c.ip_hw |= IP.mei;
         if (self.plic.output(1)) c.ip_hw |= IP.sei;
         if (c.ip_hw != was) self.exit_request = true;
+    }
+
+    fn testRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = ctx;
+        _ = off;
+        _ = size;
+        return 0;
+    }
+
+    /// sifive_test: the low half says what (QEMU: FINISHER_PASS 0x5555 and
+    /// FINISHER_FAIL 0x3333 exit, FINISHER_RESET 0x7777 resets).
+    fn testWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
+        _ = size;
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (off != 0) return;
+        switch (value & 0xffff) {
+            0x5555, 0x3333 => self.deferred_stop = .{ .halt = self.state.pc },
+            0x7777 => self.deferred_stop = .{ .reset_request = self.state.pc },
+            else => return,
+        }
+        self.exit_request = true;
     }
 
     fn plicRead(ctx: *anyopaque, off: u64, size: u8) u64 {
