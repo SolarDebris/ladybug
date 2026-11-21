@@ -2397,6 +2397,18 @@ tests/firmware/linux/ for the boot.
   mv, not, neg, j, jr, ret, beqz/bnez, csrr/csrw...), `ladybug disas
   --arch rv32imac`, tools/riscv_disas_diff.py in the gate on random
   words and on every word of the RV-4 kernel.
+  **Done (2026-11-21, ahead of RV-4).** src/arch/riscv/disas.zig,
+  `ladybug disas --arch rv32imac` (and the debugger's listing). It
+  matches capstone on 800k random instructions (32-bit over the major
+  opcodes, with real CSR numbers, and compressed halfwords) and on every
+  instruction of the twelve test programs; tools/riscv_disas_diff.py is
+  in the gate. Capstone's own quirks are kept: its CSR table names
+  0x3bd pmpaddr14 and 0x3be pmpaddr13, BLT x0, x0 is bltz but BGE x0, x0
+  blez, a fence with an empty set says `unknown`, C.ADDI to x0 is c.nop
+  unless the immediate is negative, the hints that write x0 are not
+  instructions. What it decodes and the hart does not run -- F/D's
+  compressed forms, RV32 shifts by 32-63, uret, c.unimp -- stays data.
+  The RV-4 kernel's words wait for RV-4.
 
 Not in scope until asked: F/D (and the soft-float choice they imply),
 B, V, the hypervisor extension, RV32E, RV64, vendor extensions

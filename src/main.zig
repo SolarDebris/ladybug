@@ -92,8 +92,9 @@ const usage =
     \\                         Cortex-M4/M7), armv6m (Cortex-M0 Thumb subset),
     \\                         armv8m.base (Cortex-M23), armv8m.main
     \\                         (Cortex-M33), armv8.1m.main (Cortex-M55, no
-    \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57) or
-    \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16);
+    \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57),
+    \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16)
+    \\                         or rv32imac (RV32IMAC, Zicsr, Zifencei);
     \\                         what the profile lacks shows as undefined
     \\                         [default: armv7m]
     \\      --base ADDR        address of a flat file's first byte
@@ -427,6 +428,7 @@ fn cmdDisas(
         .armv8a => .aarch64,
         .mips32r2 => .mips,
         .mips32r2el => .mipsel,
+        .rv32imac => .riscv32,
         else => .arm,
     };
     var image = loader.loadFileFor(gpa, io, opts.image, opts.base, elf_arch) catch |e| {
@@ -447,6 +449,10 @@ fn cmdDisas(
             try ladybug.mips.disas.listing(out, seg.data, @truncate(seg.addr), if (opts.arch == .mips32r2) .big else .little);
             continue;
         }
+        if (opts.arch == .rv32imac) {
+            try ladybug.riscv.disas.listing(out, seg.data, @truncate(seg.addr));
+            continue;
+        }
         const profile: arm_m.decode.Profile = switch (opts.arch) {
             .armv7m => .v7m,
             .armv7em => .v7em,
@@ -454,7 +460,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }

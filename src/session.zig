@@ -875,14 +875,7 @@ pub const Session = struct {
                     try text.writer.print("{x:0>8}:  {x:0>8}\n", .{ addr + off, word });
                 }
             },
-            // No RISC-V disassembler yet (RV-5): the halfwords.
-            .riscv => {
-                var off: usize = 0;
-                while (off + 2 <= len) : (off += 2) {
-                    const h = std.mem.readInt(u16, buf[off..][0..2], .little);
-                    try text.writer.print("{x:0>8}:  {x:0>4}\n", .{ addr + off, h });
-                }
-            },
+            .riscv => try riscv.disas.listing(&text.writer, buf[0..len], @truncate(addr)),
         }
         var lines = std.mem.splitScalar(u8, text.written(), '\n');
         var k: u32 = 0;

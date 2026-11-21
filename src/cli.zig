@@ -622,7 +622,7 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
     return opts;
 }
 
-pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el };
+pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el, rv32imac };
 
 pub const DisasOptions = struct {
     image: []const u8 = "",
@@ -630,7 +630,7 @@ pub const DisasOptions = struct {
     base: u64 = 0,
 };
 
-/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el [--base ADDR] FILE`.
+/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac [--base ADDR] FILE`.
 pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasOptions {
     var opts = DisasOptions{};
     var have_image = false;
@@ -661,6 +661,8 @@ pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasO
                 opts.arch = .mips32r2;
             } else if (std.mem.eql(u8, v, "mips32r2el") or std.mem.eql(u8, v, "mipsel")) {
                 opts.arch = .mips32r2el;
+            } else if (std.mem.eql(u8, v, "rv32imac") or std.mem.eql(u8, v, "riscv32") or std.mem.eql(u8, v, "rv32")) {
+                opts.arch = .rv32imac;
             } else return ParseError.UnknownArch;
         } else if (std.mem.eql(u8, a, "--base")) {
             opts.base = try parseAddr(try next(args, &i, diag));

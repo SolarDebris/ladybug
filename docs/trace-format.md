@@ -47,7 +47,7 @@ append fields).
 
 ### arch
 
-    arch     str8    "arm-m", "arm-a", "arm-a64" or "mips32": which text formatter renders lines
+    arch     str8    "arm-m", "arm-a", "arm-a64", "mips32" or "riscv32": which text formatter renders lines
     cpu      str8    the machine file's "cpu" (may be empty: the default)
     flags    u32     formatter flags; bit 0: FP registers in each line
     size     u32     bytes of CPU state
@@ -89,6 +89,12 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
   with its link register written; a branch-likely's annulled delay slot
   has none. `btarget` and `ds` are the state of a delay slot pending
   across a stop.
+- RISC-V32 (`riscv32`), `mstatus` (not in the state words). Its text
+  line is the one tests/firmware/oracle_riscv.py pins: `pc x1..x31` in
+  %08x. An instruction that traps has its line, with the state the trap
+  leaves; a fetch that faults has one more, at the address it could not
+  fetch. `res_addr` and `res_val` are LR's reservation (the address, all
+  ones for none, and the value read).
 
 ### delta
 
