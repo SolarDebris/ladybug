@@ -2355,12 +2355,26 @@ tests/firmware/linux/ for the boot.
   and full trace; the suite is 11/11.
 - **RV-3. S-mode, U-mode and Sv32.** medeleg/mideleg, the supervisor
   CSRs and their views of mstatus/mie/mip, SRET, satp and the Sv32 walk
-  (4K and 4M pages, A/D as QEMU without Svadu: a page fault when A is
-  clear or D is clear on a store), SUM and MXR, MPRV, SFENCE.VMA (ASID
+  (4K and 4M pages, A/D as QEMU has them -- see Done), SUM and MXR, MPRV, SFENCE.VMA (ASID
   and address forms, through the same epoch and remap machinery as
   MIPS's TLB). Blocks key on privilege as MIPS's do. Acceptance: a
   t_sv32 (mappings, the faults with stval, SUM/MXR, MPRV, ASIDs, a user
   page remapped to other code) matching QEMU's full trace.
+  **Done (2026-11-21).** One correction to the design: QEMU's hart with
+  neither Svade nor Svadu sets A, and D for a store, in the PTE during
+  the walk instead of faulting -- so does ladybug's (the fast path's
+  side-effect-free probe declines such a page, so the slow path does the
+  write). The walk is QEMU's get_physical_address for Sv32: PTE reads
+  are S-mode accesses to PMP (a refusal is an access fault of the
+  original kind), then the page faults (V clear, W without R, a pointer
+  at level 0, a misaligned superpage, U pages from S without SUM or
+  fetched, supervisor pages from U, MXR), then PMP on the final address.
+  satp writes and SFENCE.VMA remap both halves (codeHalf splits at
+  0x80000000, as MIPS's). t_sv32 (4M and 4K pages, every fault with
+  mtval, the A/D updates, a PTE PMP hides, SFENCE.VMA after a data and a
+  code page are retargeted, two ASIDs and roots, U-mode, MPRV through
+  MPP = S, a 32-bit instruction straddling into an unmapped page) matches
+  QEMU's UART and full trace; the suite is 12/12.
 - **RV-4. Linux on virt.** OpenSBI (QEMU's own
   opensbi-riscv32-generic-fw_dynamic.bin, pinned by sha256) then a
   kernel with an initramfs, the device tree QEMU's virt generates

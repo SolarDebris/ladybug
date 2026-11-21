@@ -200,6 +200,8 @@ pub const Cpu = struct {
     /// Halves of the address space whose translations may have changed
     /// since the engine last asked (bit 0 below 0x80000000, bit 1 above).
     remap: u2 = 0,
+    /// Why the last translation failed, for the exception it becomes.
+    mmu_fault: enum { page, access } = .access,
     sleeping: enum { awake, wfi } = .awake,
     sleep_pc: u64 = 0,
     clock_hook: ?emu.engine.ClockHook = null,
@@ -355,14 +357,81 @@ pub const Cpu = struct {
         return if (p == .machine) .allow else .deny;
     }
 
+    /// Sv32: `va` to a physical address at privilege `p`, or why not (a
+    /// page fault, or an access fault when PMP refuses a PTE read). M-mode
+    /// and Bare are untranslated. As QEMU's get_physical_address with
+    /// neither Svade nor Svadu: the walk sets A, and D for a store, in the
+    /// PTE itself -- when `update` allows (the fast path's probe must not
+    /// write: such a page is not cached, `none`).
+    fn mapVa(self: *const Cpu, va: u64, kind: emu.space.AccessKind, p: Priv, update: bool) union(enum) { pa: u64, page, access, none } {
+        const c = &self.csr;
+        if (p == .machine or c.satp >> 31 == 0) return .{ .pa = va & 0xffff_ffff };
+        var table = @as(u64, c.satp & 0x3f_ffff) << 12;
+        var level: u1 = 1;
+        while (true) {
+            const vpn = if (level == 1) (va >> 22) & 0x3ff else (va >> 12) & 0x3ff;
+            const at = table + vpn * 4;
+            // The walk's reads are S-mode accesses to PMP.
+            if (self.pmpCheck(at, at + 4, .read, .supervisor) != .allow) return .access;
+            var buf: [4]u8 = undefined;
+            self.space.readBytes(at, &buf) catch return .access;
+            const pte = std.mem.readInt(u32, &buf, .little);
+            if (pte & 1 == 0 or pte & 6 == 4) return .page;
+            if (pte & 0xa == 0) {
+                // A pointer to the next level; none below level 0.
+                if (level == 0) return .page;
+                table = @as(u64, pte >> 10) << 12;
+                level = 0;
+                continue;
+            }
+            // A leaf. U pages: not S-mode's to run, nor to touch without SUM;
+            // other pages are not U-mode's.
+            if (pte & 0x10 != 0) {
+                if (p == .supervisor and (kind == .fetch or c.mstatus & MS.sum == 0)) return .page;
+            } else if (p == .user) return .page;
+            // A superpage's PPN[0] must be zero.
+            if (level == 1 and (pte >> 10) & 0x3ff != 0) return .page;
+            const ok = switch (kind) {
+                .read => pte & 2 != 0 or (c.mstatus & MS.mxr != 0 and pte & 8 != 0),
+                .write => pte & 4 != 0,
+                .fetch => pte & 8 != 0,
+            };
+            if (!ok) return .page;
+            const ad: u32 = if (kind == .write) 0xc0 else 0x40;
+            if (pte & ad != ad) {
+                if (!update) return .none;
+                var out: [4]u8 = undefined;
+                std.mem.writeInt(u32, &out, pte | ad, .little);
+                self.space.writeBytes(at, &out) catch return .access;
+            }
+            const ppn = @as(u64, pte >> 10);
+            return .{ .pa = if (level == 1)
+                ((ppn >> 10) << 22) | (va & 0x3f_ffff)
+            else
+                (ppn << 12) | (va & 0xfff) };
+        }
+    }
+
     fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         _ = unpriv;
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        const pa = va & 0xffff_ffff;
-        return switch (self.pmpCheck(pa, pa + 1, kind, self.accessPriv(kind))) {
-            .allow => pa,
-            else => error.Translation,
+        const p = self.accessPriv(kind);
+        const pa = switch (self.mapVa(va, kind, p, true)) {
+            .pa => |pa| pa,
+            .page, .none => {
+                self.mmu_fault = .page;
+                return error.Translation;
+            },
+            .access => {
+                self.mmu_fault = .access;
+                return error.Translation;
+            },
         };
+        if (self.pmpCheck(pa, pa + 1, kind, p) != .allow) {
+            self.mmu_fault = .access;
+            return error.Translation;
+        }
+        return pa;
     }
 
     /// The whole access: one that only begins inside the entry that
@@ -370,15 +439,22 @@ pub const Cpu = struct {
     fn mmuCheck(ctx: *anyopaque, pa: u64, size: u8, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!void {
         _ = unpriv;
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        if (self.pmpCheck(pa, pa + size, kind, self.accessPriv(kind)) != .allow) return error.Translation;
+        if (self.pmpCheck(pa, pa + size, kind, self.accessPriv(kind)) != .allow) {
+            self.mmu_fault = .access;
+            return error.Translation;
+        }
     }
 
     /// The fast path's question: the page's physical address if all of it
     /// allows `kind`.
     fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        const pa = page & 0xffff_ffff;
-        return switch (self.pmpCheck(pa, pa + 0x1000, kind, self.accessPriv(kind))) {
+        const p = self.accessPriv(kind);
+        const pa = switch (self.mapVa(page, kind, p, false)) {
+            .pa => |pa| pa,
+            else => return null,
+        };
+        return switch (self.pmpCheck(pa, pa + 0x1000, kind, p)) {
             .allow => pa,
             else => null,
         };
@@ -474,17 +550,22 @@ pub const Cpu = struct {
         }
         const store = f.kind == .write or (f.kind == .read and self.isAmo(@truncate(f.pc)));
         const misaligned = f.err == error.Unaligned;
+        const page = f.err == error.Translation and self.mmu_fault == .page;
+        self.mmu_fault = .access;
         const cause: u32 = switch (f.kind) {
-            .fetch => Exc.fetch_access,
+            .fetch => if (page) Exc.fetch_page else Exc.fetch_access,
             else => if (store)
-                (if (misaligned) Exc.store_misaligned else Exc.store_access)
-            else if (misaligned) Exc.load_misaligned else Exc.load_access,
+                (if (misaligned) Exc.store_misaligned else if (page) Exc.store_page else Exc.store_access)
+            else if (misaligned) Exc.load_misaligned else if (page) Exc.load_page else Exc.load_access,
         };
         self.logFault(switch (cause) {
             Exc.fetch_access => "instruction access fault",
             Exc.load_misaligned => "load address misaligned",
             Exc.load_access => "load access fault",
             Exc.store_misaligned => "store/AMO address misaligned",
+            Exc.fetch_page => "instruction page fault",
+            Exc.load_page => "load page fault",
+            Exc.store_page => "store/AMO page fault",
             else => "store/AMO access fault",
         }, f.pc, 0);
         self.trap(cause, false, @truncate(f.pc), @truncate(f.va));
@@ -963,7 +1044,7 @@ pub const Cpu = struct {
             lift.Sys.sfence_vma => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tvm != 0))
                     return self.raise(lift.Cause.illegal, at, word, word);
-                self.space.tlb.flush();
+                self.mappingChanged();
                 return 0;
             },
             else => unreachable,
