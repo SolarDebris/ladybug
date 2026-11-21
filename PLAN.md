@@ -59,7 +59,7 @@ every ARM profile.
 `zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
 the gate every commit passes on a Debug build.
 
-**Next** (§4): M13's RISC-V32, which needs its own design first (MIPS-1
+**Next** (§4): M13's RISC-V32, designed in §4 (RV-1 to RV-5; MIPS-1
 to MIPS-6 done: the ISA, CP0 and exceptions, the TLB, the Malta board in
 step with QEMU's icount, MIPS16e, OpenWrt to a shell in both byte orders
 and a disassembler; open, a timer interrupt one instruction early around
@@ -2256,8 +2256,92 @@ as the oracle has it).
 
 Not in scope until asked: MIPS16e/microMIPS, the DSP ASE, the FPU
 (OpenWrt's MIPS userland is soft-float, and the kernel emulates an
-absent FPU), MIPS64, multi-core. RISC-V32 follows MIPS with its own
-design.
+absent FPU), MIPS64, multi-core.
+
+**RISC-V32 design (proposed 2026-11-21).** The target is what RISC-V
+firmware runs on: RV32IMAC with Zicsr and Zifencei, the base of every
+32-bit part in the field (ESP32-C3/C6, GD32VF103, CH32V2/V3, the
+OpenTitan and SiFive E cores), with M, S and U modes and Sv32 so that
+Linux runs too. No F/D, no bit-manipulation extensions, no hypervisor;
+the oracle is QEMU 11's `virt` with the CPU pinned to exactly that --
+`-cpu rv32,f=off,d=off,h=off,zfa=off,zba=off,zbb=off,zbc=off,zbs=off,
+zicbom=off,zicbop=off,zicboz=off,zawrs=off,sdtrig=off,sstc=off,svadu=off`
+-- whose `riscv,isa` the test checks so a QEMU upgrade that adds a
+default extension is noticed instead of diverging. The engine needs
+nothing new: no delay slot, no ISA mode bit (compressed instructions
+are 2-byte fetches at any even pc, like Thumb), one byte order.
+
+What carries over from MIPS: the oracle pattern (oracle_riscv.py on
+`qemu-system-riscv32 -accel tcg,one-insn-per-tb=on -d cpu,exec,nochain`,
+`pc x1-x31` lines, `--stream` and kernel fingerprints; -icount for
+anything with a timer), the fuzz differ against unicorn (which has
+RISCV32), a disassembler held to capstone's RISC-V, the machine file
+with plugins/ns16550.lua (virt's UART is a 16550 at 0x10000000), and
+tests/firmware/linux/ for the boot.
+
+- **RV-1. The ISA.** src/arch/riscv/ (lift.zig, cpu.zig): RV32I, M, A
+  (LR/SC on the exclusive monitor; AMOs as one block-atomic
+  read-modify-write), C, Zicsr, Zifencei (a FENCE.I ends the block and
+  flushes the code it may have changed, as the ARM IC invalidates do);
+  the trace in oracle_riscv.py's format. machines/riscv-virt-bare.json:
+  RAM at 0x80000000, the 16550, and virt's "test" device at 0x100000
+  (the exit QEMU's semihosting-free tests use). tests/firmware/riscv/
+  built with clang (`--target=riscv32-unknown-elf -march=rv32imac`, no
+  libc), entered in M-mode at 0x80000000 as QEMU's `-bios none -kernel`
+  does: t_hello, t_alu, t_branch, t_ldst (misaligned loads and stores --
+  QEMU's virt does them in hardware for M-mode, which the test records),
+  t_muldiv (the division-by-zero and overflow results), t_atomic, t_rvc
+  (every compressed form, a 4-byte instruction straddling a page).
+  tools/riscv_fuzz_diff.py against unicorn: straight-line random words
+  through the same filters as MIPS's, `--mem`, `--branch`, `--rvc`.
+  Acceptance: the seven match QEMU's UART and full trace.
+- **RV-2. M-mode, traps and the CLINT.** The machine CSRs (mstatus,
+  misa, mie/mip, mtvec direct and vectored, mepc, mcause, mtval,
+  mscratch, mcycle/minstret and their h halves, the read-only IDs, the
+  counter CSRs and mcountinhibit), every synchronous exception with
+  QEMU's mtval, ECALL/EBREAK/MRET/WFI, illegal-instruction for anything
+  outside the pinned ISA (with mtval the instruction bits, as QEMU sets
+  them), and the CLINT (msip, mtimecmp, mtime at virt's 10 MHz off the
+  machine timebase) as a plugin. PMP as QEMU's virt has it (16 entries,
+  checked on M-mode only when locked) since OpenSBI programs it.
+  Acceptance: t_csr (writable bits, as recorded on QEMU), t_trap (every
+  cause, in a compressed and a full instruction, mtval), t_timer
+  (mtimecmp and WFI, under -icount) and t_pmp match QEMU.
+- **RV-3. S-mode, U-mode and Sv32.** medeleg/mideleg, the supervisor
+  CSRs and their views of mstatus/mie/mip, SRET, satp and the Sv32 walk
+  (4K and 4M pages, A/D as QEMU without Svadu: a page fault when A is
+  clear or D is clear on a store), SUM and MXR, MPRV, SFENCE.VMA (ASID
+  and address forms, through the same epoch and remap machinery as
+  MIPS's TLB). Blocks key on privilege as MIPS's do. Acceptance: a
+  t_sv32 (mappings, the faults with stval, SUM/MXR, MPRV, ASIDs, a user
+  page remapped to other code) matching QEMU's full trace.
+- **RV-4. Linux on virt.** OpenSBI (QEMU's own
+  opensbi-riscv32-generic-fw_dynamic.bin, pinned by sha256) then a
+  kernel with an initramfs, the device tree QEMU's virt generates
+  (`-machine dumpdtb`, checked in beside the machine file), and the
+  devices the kernel uses: the PLIC (as a plugin), the CLINT, the
+  16550 with console input, goldfish RTC, the syscon test device for
+  reboot and poweroff; virtio-mmio slots present and empty. There is no
+  OpenWrt rv32 target and no distribution ships an rv32 kernel, so the
+  image is Buildroot's qemu_riscv32_virt_defconfig, changed to an
+  RV32IMAC ilp32 soft-float userland (no F/D, matching the core) with
+  an initramfs, built by a pinned script (firmware/build_riscv32.sh: a
+  Buildroot release tarball and Bootlin's prebuilt toolchain, both by
+  sha256) -- the first image the project builds rather than downloads,
+  which needs network once. Acceptance as Malta's: OpenSBI's banner, the
+  kernel's console QEMU's line for line under -icount, the shell
+  answering commands (tests/firmware/linux/riscv_virt.py), and a
+  kernel_check fingerprint of the first 20M instructions in the gate.
+- **RV-5. A disassembler.** src/arch/riscv/disas.zig as capstone 5
+  prints RV32IMAC and the privileged instructions (its aliases: nop, li,
+  mv, not, neg, j, jr, ret, beqz/bnez, csrr/csrw...), `ladybug disas
+  --arch rv32imac`, tools/riscv_disas_diff.py in the gate on random
+  words and on every word of the RV-4 kernel.
+
+Not in scope until asked: F/D (and the soft-float choice they imply),
+B, V, the hypervisor extension, RV32E, RV64, vendor extensions
+(ESP32's or WCH's interrupt controllers -- a machine file and plugin
+each, once the core is in), multi-hart.
 
 ### M14 — x86 frontend and IR optimisation
 
