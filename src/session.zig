@@ -561,12 +561,17 @@ pub const Session = struct {
         };
         const ram = self.desc.flashRegion().?;
         const ram_end = @min(ram.base + ram.size, 0x1_0000_0000);
+        const tb = self.desc.timebase;
         const cpu = riscv.Cpu.create(gpa, &self.sys.space, .{
             .model = model,
             .fdt_addr = @truncate((ram_end - (2 << 20)) & ~@as(u64, (2 << 20) - 1)),
             .fault_log = opts.fault_log,
             .stop_on_fault = opts.stop_on_fault,
             .console = opts.console,
+            .tick_ns = if (tb) |t| t.tick_ns else 1,
+            .boot_ticks = if (tb) |t| t.boot_ticks else 0,
+            .time_hz = if (tb) |t| t.count_hz else 10_000_000,
+            .exact_time = tb != null,
         }) catch |e| {
             diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
             return Error.SetupFailed;

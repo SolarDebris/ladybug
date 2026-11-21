@@ -2295,6 +2295,21 @@ tests/firmware/linux/ for the boot.
   tools/riscv_fuzz_diff.py against unicorn: straight-line random words
   through the same filters as MIPS's, `--mem`, `--branch`, `--rvc`.
   Acceptance: the seven match QEMU's UART and full trace.
+  **Done (2026-11-21).** src/arch/riscv/ (lift.zig, cpu.zig): a
+  compressed instruction is expanded to the 32-bit one it stands for and
+  lifted as that; the trap model (M, S and U, medeleg/mideleg, MRET/SRET,
+  WFI, the CSRs as far as RV-2 will check them) is in from the start,
+  since the A extension's misaligned faults need it. Plain loads and
+  stores may be misaligned (QEMU's virt performs them); LR/SC and the
+  AMOs fault, an AMO's fault a store's whichever half faulted (the CPU
+  knows one by its opcode). machines/riscv-virt-bare.json (the test
+  device waits for RV-4, which powers off with it). The seven tests
+  match QEMU's UART and full trace (run_arch.py `riscv`, in the gate;
+  the corpus has them). tools/riscv_fuzz_diff.py agrees with unicorn on
+  2800 programs over every mode, less one thing: unicorn's older QEMU
+  runs RV32's compressed shifts by 32-63, which QEMU 11 makes illegal
+  (mtval the halfword) -- as ladybug does, so the generator leaves them
+  out.
 - **RV-2. M-mode, traps and the CLINT.** The machine CSRs (mstatus,
   misa, mie/mip, mtvec direct and vectored, mepc, mcause, mtval,
   mscratch, mcycle/minstret and their h halves, the read-only IDs, the

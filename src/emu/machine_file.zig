@@ -141,7 +141,9 @@ pub const Machine = struct {
     /// "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }`: each
     /// instruction 512 ns, Count at 160 MHz, 61 instructions of boot stub
     /// before the entry). Without it, Count runs at half the instruction
-    /// rate and time is per block.
+    /// rate and time is per block. RISC-V: the same, with `count_hz` the
+    /// ACLINT's mtime frequency (virt's is 10 MHz) and `boot_ticks` the
+    /// reset ROM's 6 instructions.
     timebase: ?Timebase = null,
     /// MIPS Malta, a Linux boot: the kernel command line (argv[1] of the
     /// PROM environment QEMU's -append fills), and the environment's

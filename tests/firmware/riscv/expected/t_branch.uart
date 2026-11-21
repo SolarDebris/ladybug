@@ -1,0 +1,10 @@
+t_branch: beq c35fea2b
+t_branch: bne 67ecedca
+t_branch: blt df0565c6
+t_branch: bge 8ae63025
+t_branch: bltu 2339643e
+t_branch: bgeu ae79d364
+t_branch: loop 0000006f
+t_branch: jumps 00000c00
+t_branch: compressed fb0c81f4
+DONE 2df3e3ea

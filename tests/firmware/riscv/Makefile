@@ -7,7 +7,7 @@ CC  := clang
 LD  := ld.lld
 CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -mno-relax \
           -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
-TESTS := t_hello
+TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr
 OUT := build
 
 all: $(TESTS:%=$(OUT)/%.elf)

@@ -48,8 +48,8 @@ tracecheck.json):
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
-  arch           arch/run_arch.py --trace: every ARM profile and MIPS32
-                 (both byte orders) against QEMU
+  arch           arch/run_arch.py --trace: every ARM profile, MIPS32
+                 (both byte orders) and RV32IMAC against QEMU
 
 --quick keeps every check but narrows the slow ones (the two readers and
 fastmem to a representative subset of runs, instr without its bench), for
@@ -146,7 +146,7 @@ RUN_OK_STATUSES = {"pass", "exception-unverified", "systick-unverified", "oracle
 # run.py's pass count at the time this gate was written: fewer means a
 # regression, more means the floor should be raised.
 RUN_PASS_FLOOR = 60
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel")
+ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel", "riscv")
 
 
 def build(commit) -> str:

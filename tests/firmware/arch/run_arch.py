@@ -87,10 +87,11 @@ ARCHES = {
     "riscv": dict(
         dir="../riscv", make=["make", "-s"],
         board="virt", qemu="qemu-system-riscv32", cpu=RISCV_CPU, mem="128",
-        qemu_extra=["-bios", "none"],
+        qemu_extra=["-bios", "none", "-icount", "shift=3,sleep=off"],
         elfs="build/*.elf",
         trace="pc x1-x31 (%08x)",
         oracle="oracle_riscv.py", omachine=None, unicorn=False,
+        oflags=["--qemu-args", "-icount shift=3,sleep=off"],
         lmachine="../../../machines/riscv-virt-bare.json"),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the

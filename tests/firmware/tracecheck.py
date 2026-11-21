@@ -74,6 +74,10 @@ def runs():
         for elf in sorted(glob.glob(os.path.join(HERE, "mips", "build", e, "*.elf"))):
             r.append(dict(name=f"mips/{e}/{os.path.basename(elf)[:-4]}", machine=mach, image=elf,
                           max_insns=300_000))
+    # RV32IMAC (PLAN.md M13, RV-1).
+    for elf in sorted(glob.glob(os.path.join(HERE, "riscv", "build", "*.elf"))):
+        r.append(dict(name=f"riscv/{os.path.basename(elf)[:-4]}", machine=RM("riscv-virt-bare.json"),
+                      image=elf, max_insns=300_000))
     for b in ("lm3s6965evb", "mps2-an385", "stm32vldiscovery", "netduinoplus2"):
         bm = boards.BOARDS[b].ladybug_machine if b in boards.BOARDS else None
         mach = os.path.join(REPO, bm) if bm and bm.endswith(".json") else RM(b + ".json")

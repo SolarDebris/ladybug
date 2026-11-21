@@ -60,6 +60,16 @@ pub const Config = struct {
     fault_log: ?*std.Io.Writer = null,
     stop_on_fault: bool = false,
     console: ?*std.Io.Writer = null,
+    /// Time, as QEMU's virt keeps it under -icount: each instruction
+    /// `tick_ns` ns of virtual time, the first `boot_ticks` of them the
+    /// reset ROM's. mcycle counts ns, minstret instructions (both with
+    /// the one reading them), and `time` the ACLINT's mtime at `time_hz`
+    /// (plugins/clint.lua keeps the same).
+    tick_ns: u32 = 1,
+    boot_ticks: u32 = 0,
+    time_hz: u64 = 10_000_000,
+    /// Time to the instruction: CSR reads see the instruction doing them.
+    exact_time: bool = false,
 };
 
 /// The privilege levels.
@@ -92,12 +102,21 @@ pub const Csr = extern struct {
     satp: u32 = 0,
     pmpcfg: [4]u32 = @splat(0),
     pmpaddr: [16]u32 = @splat(0),
+    /// mhpmcounter3-18 (low and high halves) and mhpmevent3-31: registers
+    /// that hold what is written (no events count).
+    hpm: [16]u32 = @splat(0),
+    hpmh: [16]u32 = @splat(0),
+    hpmevent: [29]u32 = @splat(0),
     /// The interrupt lines devices drive, as mip bits (MSIP, MTIP, MEIP,
     /// SEIP).
     ip_hw: u32 = 0,
-    /// The cycle and instret counters are the machine clock less these.
-    cycle_base: u64 = 0,
-    instret_base: u64 = 0,
+    /// mcycle is the virtual time (ns), minstret the instructions
+    /// retired, each half (QEMU keeps an RV32 counter's halves apart: a
+    /// write to one never carries into the other) less its base: [0]
+    /// mcycle, [1] minstret; [_][0] the low half, [_][1] the high.
+    ctr_base: [2][2]u32 = @splat(@splat(0)),
+    /// Their halves while mcountinhibit stops them.
+    ctr_frozen: [2][2]u32 = @splat(@splat(0)),
     priv: Priv = .machine,
 };
 
@@ -129,11 +148,13 @@ pub const IP = struct {
     pub const mti: u32 = 1 << 7;
     pub const sei: u32 = 1 << 9;
     pub const mei: u32 = 1 << 11;
-    /// The ones software writes in mip (SEIP is or-ed with the line).
-    pub const sw: u32 = ssi | sti | sei;
-    pub const all: u32 = ssi | msi | sti | mti | sei | mei;
-    /// What S-mode may delegate.
-    pub const s_all: u32 = ssi | sti | sei;
+    /// The ones software writes in mip (SEIP is or-ed with the line):
+    /// QEMU's, the VS ones and LCOFIP among them.
+    pub const sw: u32 = 0x2666;
+    /// What mie holds: the six, and the local interrupts 16-31.
+    pub const enable: u32 = 0xffff_0aaa;
+    /// What mideleg can delegate (QEMU's, as for `sw`).
+    pub const delegable: u32 = 0x2666;
     /// Priority, highest first.
     pub const order = [_]u5{ 11, 3, 7, 9, 1, 5 };
 };
@@ -149,9 +170,9 @@ pub const Exc = struct {
     pub const fetch_page: u32 = 12;
     pub const load_page: u32 = 13;
     pub const store_page: u32 = 15;
-    /// What medeleg can delegate: everything but ECALL from M (11) and
-    /// the reserved causes.
-    pub const delegable: u32 = 0xb3ff;
+    /// What medeleg can delegate (QEMU's): everything but ECALL from M
+    /// (11) and the reserved causes.
+    pub const delegable: u32 = 0x00f4_b7ff;
 };
 
 pub const Cpu = struct {
@@ -167,6 +188,7 @@ pub const Cpu = struct {
     trace_events: ?emu.trace.EventSink = null,
     sleeping: enum { awake, wfi } = .awake,
     sleep_pc: u64 = 0,
+    clock_hook: ?emu.engine.ClockHook = null,
     monitor: interp.Monitor = .{},
     /// Misalignment faults only where an access asks for it (the A
     /// extension's): the runtime flag stays clear.
@@ -231,7 +253,9 @@ pub const Cpu = struct {
         self.state.x[11] = self.cfg.fdt_addr;
         self.state.x[12] = self.cfg.dynamic_info;
         self.state.pc = @truncate(entry);
-        self.csr = .{};
+        // The interrupt lines are the devices' (reset first: the ACLINT's
+        // MTIP is high out of reset).
+        self.csr = .{ .ip_hw = self.csr.ip_hw };
         self.stop = null;
         self.sleeping = .awake;
         self.monitor.clear();
@@ -306,11 +330,21 @@ pub const Cpu = struct {
     }
 
     /// Does the exception a helper just raised take its instruction's
-    /// time? QEMU raises ECALL, EBREAK and an illegal instruction without
-    /// rewinding icount, so they count; a memory fault does not.
+    /// time? QEMU raises ECALL, EBREAK and what its decoder finds illegal
+    /// without rewinding icount, so they count; what its helpers refuse
+    /// at run time (a CSR, MRET/SRET/WFI/SFENCE.VMA by privilege) rewinds,
+    /// as a memory fault does.
     pub fn exceptionTimed(self: *Cpu) bool {
         defer self.exc_timed = false;
         return self.exc_timed;
+    }
+
+    pub fn exactTime(self: *const Cpu) bool {
+        return self.cfg.exact_time;
+    }
+
+    pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
+        self.clock_hook = h;
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -489,9 +523,56 @@ pub const Cpu = struct {
 
     // -- the CSRs ---------------------------------------------------------------
 
-    /// The cycle and instret counters' value now.
-    fn counter(self: *const Cpu, base: u64) u64 {
-        return self.last_retired +% 1 -% base;
+    /// Virtual time (ns) as the instruction after `t` retired ones sees
+    /// it: QEMU's icount includes the instruction reading the clock.
+    fn nsAt(self: *const Cpu, t: u64) u64 {
+        return (t + 1 + self.cfg.boot_ticks) * self.cfg.tick_ns;
+    }
+
+    /// mcycle and minstret now, before their bases come off.
+    fn cycles(self: *const Cpu) u64 {
+        return self.nsAt(self.last_retired);
+    }
+    fn instructions(self: *const Cpu) u64 {
+        return self.last_retired + 1 + self.cfg.boot_ticks;
+    }
+
+    /// mtime now (QEMU's muldiv64 of the ns).
+    fn mtime(self: *const Cpu) u64 {
+        return @truncate(@as(u128, self.nsAt(self.last_retired)) * self.cfg.time_hz / std.time.ns_per_s);
+    }
+
+    /// The uncorrected half `h` of counter `i` (0 cycle, 2 instret).
+    fn rawHalf(self: *const Cpu, i: u32, h: u1) u32 {
+        const v = if (i == 0) self.cycles() else self.instructions();
+        return @truncate(v >> (@as(u6, h) * 32));
+    }
+
+    /// Half `h` of counter `i` (0 cycle, 1 time, 2 instret) now;
+    /// mcountinhibit holds cycle and instret where they were.
+    fn counterHalf(self: *const Cpu, i: u32, h: u1) u32 {
+        const c = &self.csr;
+        if (i == 1) return @truncate(self.mtime() >> (@as(u6, h) * 32));
+        const k = i >> 1;
+        if (c.mcountinhibit & (@as(u32, 1) << @intCast(i)) != 0) return c.ctr_frozen[k][h];
+        return self.rawHalf(i, h) -% c.ctr_base[k][h];
+    }
+
+    /// Set half `h` of counter `i` (0 cycle, 2 instret) to `v` from now on.
+    fn setCounterHalf(self: *Cpu, i: u32, h: u1, v: u32) void {
+        const c = &self.csr;
+        const k = i >> 1;
+        c.ctr_frozen[k][h] = v;
+        c.ctr_base[k][h] = self.rawHalf(i, h) -% v;
+    }
+
+    /// The exact clock, in the middle of a block (a counter's CSR).
+    fn syncClock(self: *Cpu) void {
+        if (!self.cfg.exact_time) return;
+        if (self.clock_hook) |h| {
+            h.func(h.ctx);
+            self.last_retired = h.now.*;
+        }
     }
 
     /// Read CSR `n`, or null if it does not exist or the privilege may not
@@ -501,12 +582,13 @@ pub const Cpu = struct {
         if (@intFromEnum(c.priv) < (n >> 8) & 3) return null;
         return switch (n) {
             // The user counters, as mcounteren/scounteren allow them.
-            0xc00, 0xc02, 0xc80, 0xc82 => {
-                const b: u32 = if (n & 0x7f == 0) 1 else 4;
+            0xc00...0xc12, 0xc80...0xc92 => {
+                const i = n & 0x1f;
+                const b = @as(u32, 1) << @intCast(i);
                 if (c.priv != .machine and c.mcounteren & b == 0) return null;
                 if (c.priv == .user and c.scounteren & b == 0) return null;
-                const v = self.counter(if (n & 0x7f == 0) c.cycle_base else c.instret_base);
-                return @truncate(if (n >= 0xc80) v >> 32 else v);
+                if (i >= 3) return if (n >= 0xc80) c.hpmh[i - 3] else c.hpm[i - 3];
+                return self.counterHalf(i, @intFromBool(n >= 0xc80));
             },
             0x100 => c.mstatus & MS.sview,
             0x104 => c.mie & c.mideleg,
@@ -527,7 +609,7 @@ pub const Cpu = struct {
             0x305 => c.mtvec,
             0x306 => c.mcounteren,
             0x30a => c.menvcfg,
-            0x310, 0x31a => 0, // mstatush, menvcfgh
+            0x310, 0x312, 0x31a => 0, // mstatush, medelegh, menvcfgh
             0x320 => c.mcountinhibit,
             0x340 => c.mscratch,
             0x341 => c.mepc,
@@ -536,11 +618,12 @@ pub const Cpu = struct {
             0x344 => self.mip(),
             0x3a0...0x3a3 => c.pmpcfg[n - 0x3a0],
             0x3b0...0x3bf => c.pmpaddr[n - 0x3b0],
-            0xb00, 0xb02, 0xb80, 0xb82 => {
-                const v = self.counter(if (n & 0x7f == 0) c.cycle_base else c.instret_base);
-                return @truncate(if (n >= 0xb80) v >> 32 else v);
-            },
-            0xb03...0xb1f, 0xb83...0xb9f, 0x323...0x33f => 0, // hpm counters and events
+            // QEMU has the CSRs of 64 entries; this hart implements 16.
+            0x3a4...0x3af, 0x3c0...0x3ef => 0,
+            0xb00, 0xb02, 0xb80, 0xb82 => self.counterHalf(n & 0x1f, @intFromBool(n >= 0xb80)),
+            0xb03...0xb12 => c.hpm[n - 0xb03],
+            0xb83...0xb92 => c.hpmh[n - 0xb83],
+            0x323...0x33f => c.hpmevent[n - 0x323],
             0xf11 => self.cfg.model.mvendorid,
             0xf12 => self.cfg.model.marchid,
             0xf13 => self.cfg.model.mimpid,
@@ -557,12 +640,12 @@ pub const Cpu = struct {
         if ((n >> 10) & 3 == 3) return false;
         switch (n) {
             0x100 => c.mstatus = (c.mstatus & ~MS.sview) | (v & MS.sview),
-            0x104 => c.mie = (c.mie & ~c.mideleg) | (v & c.mideleg),
+            0x104 => c.mie = (c.mie & ~c.mideleg) | (v & c.mideleg & IP.enable),
             0x105 => if (v & 3 < 2) {
                 c.stvec = v;
             },
-            0x106 => c.scounteren = v,
-            0x10a => c.senvcfg = v & 1,
+            0x106 => c.scounteren = v & 0x7ffff,
+            0x10a => c.senvcfg = v & 0xf1,
             0x140 => c.sscratch = v,
             0x141 => c.sepc = v & ~@as(u32, 1),
             0x142 => c.scause = v,
@@ -582,15 +665,23 @@ pub const Cpu = struct {
             },
             0x301 => {}, // misa: fixed
             0x302 => c.medeleg = v & Exc.delegable,
-            0x303 => c.mideleg = v & IP.s_all,
-            0x304 => c.mie = v & IP.all,
+            0x303 => c.mideleg = v & IP.delegable,
+            0x304 => c.mie = v & IP.enable,
             0x305 => if (v & 3 < 2) {
                 c.mtvec = v;
             },
-            0x306 => c.mcounteren = v,
-            0x30a => c.menvcfg = v & 1,
-            0x310, 0x31a => {},
-            0x320 => c.mcountinhibit = v & ~@as(u32, 2),
+            0x306 => c.mcounteren = v & 0x7ffff,
+            0x30a => c.menvcfg = v & 0xf1,
+            0x320 => {
+                // Stopping a counter keeps its value; starting it counts on
+                // from there.
+                var before: [2][2]u32 = undefined;
+                for (0..2) |k| for (0..2) |h| {
+                    before[k][h] = self.counterHalf(@intCast(k * 2), @intCast(h));
+                };
+                c.mcountinhibit = v & 0x7fffd;
+                for (0..2) |k| for (0..2) |h| self.setCounterHalf(@intCast(k * 2), @intCast(h), before[k][h]);
+            },
             0x340 => c.mscratch = v,
             0x341 => c.mepc = v & ~@as(u32, 1),
             0x342 => c.mcause = v,
@@ -598,16 +689,10 @@ pub const Cpu = struct {
             0x344 => c.mip_sw = v & IP.sw,
             0x3a0...0x3a3 => c.pmpcfg[n - 0x3a0] = v,
             0x3b0...0x3bf => c.pmpaddr[n - 0x3b0] = v,
-            0xb00, 0xb80 => {
-                const cur = self.counter(c.cycle_base);
-                const nv: u64 = if (n == 0xb00) (cur & ~@as(u64, 0xffff_ffff)) | v else (cur & 0xffff_ffff) | @as(u64, v) << 32;
-                c.cycle_base = self.last_retired +% 1 -% nv;
-            },
-            0xb02, 0xb82 => {
-                const cur = self.counter(c.instret_base);
-                const nv: u64 = if (n == 0xb02) (cur & ~@as(u64, 0xffff_ffff)) | v else (cur & 0xffff_ffff) | @as(u64, v) << 32;
-                c.instret_base = self.last_retired +% 1 -% nv;
-            },
+            0xb03...0xb12 => c.hpm[n - 0xb03] = v,
+            0xb83...0xb92 => c.hpmh[n - 0xb83] = v,
+            0x323...0x33f => c.hpmevent[n - 0x323] = v,
+            0xb00, 0xb80, 0xb02, 0xb82 => self.setCounterHalf(n & 0x1f, @intFromBool(n >= 0xb80), v),
             else => {},
         }
         return true;
@@ -632,8 +717,9 @@ pub const Cpu = struct {
     }
 
     /// Raise an exception from a helper: the trap is taken (or, with
-    /// --stop-on-fault, a stop), and the block is left.
-    fn raise(self: *Cpu, cause: u32, at: u32, tval: u32, word: u32) interp.HelperError {
+    /// --stop-on-fault, a stop), and the block is left. `timed`: it takes
+    /// its instruction's time (see `exceptionTimed`).
+    fn raise(self: *Cpu, cause: u32, at: u32, tval: u32, word: u32, timed: bool) interp.HelperError {
         if (cause != lift.Cause.breakpoint and cause < lift.Cause.ecall_u) self.logFault(switch (cause) {
             lift.Cause.illegal => "illegal instruction",
             else => "exception",
@@ -644,7 +730,7 @@ pub const Cpu = struct {
         }
         self.trap(cause, false, at, tval);
         self.redirect = true;
-        self.exc_timed = true;
+        self.exc_timed = timed;
         return interp.HelperError.Stop;
     }
 
@@ -655,7 +741,7 @@ pub const Cpu = struct {
         var cause: u32 = @truncate(args[1]);
         const tval: u32 = @truncate(args[2]);
         if (cause == lift.Cause.ecall_u) cause += @intFromEnum(self.csr.priv);
-        return self.raise(cause, at, tval, tval);
+        return self.raise(cause, at, tval, tval, true);
     }
 
     /// CSRRW/CSRRS/CSRRC (and the immediate forms): read unless CSRRW
@@ -670,14 +756,19 @@ pub const Cpu = struct {
         const f3 = (w >> 12) & 3;
         const src = (w >> 15) & 0x1f;
         const writes = f3 == 1 or src != 0;
-        const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w);
+        switch (n) {
+            // The clock counters read (and write) the instruction's time.
+            0xb00, 0xb02, 0xb80, 0xb82, 0xc00...0xc02, 0xc80...0xc82 => self.syncClock(),
+            else => {},
+        }
+        const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w, false);
         if (writes) {
             const nv = switch (f3) {
                 1 => v,
                 2 => old | v,
                 else => old & ~v,
             };
-            if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w);
+            if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w, false);
         }
         return old;
     }
@@ -691,7 +782,7 @@ pub const Cpu = struct {
         const c = &self.csr;
         switch (op) {
             lift.Sys.mret => {
-                if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word);
+                if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
                 const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
                 var st = c.mstatus & ~(MS.mie | MS.mpp);
                 if (c.mstatus & MS.mpie != 0) st |= MS.mie;
@@ -703,7 +794,7 @@ pub const Cpu = struct {
             },
             lift.Sys.sret => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tsr != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word);
+                    return self.raise(lift.Cause.illegal, at, word, word, false);
                 const to: Priv = if (c.mstatus & MS.spp != 0) .supervisor else .user;
                 var st = c.mstatus & ~(MS.sie | MS.spp);
                 if (c.mstatus & MS.spie != 0) st |= MS.sie;
@@ -716,7 +807,7 @@ pub const Cpu = struct {
             lift.Sys.wfi => {
                 // Below M-mode it is illegal with TW, and always in U-mode.
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tw != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word);
+                    return self.raise(lift.Cause.illegal, at, word, word, false);
                 if (self.mip() & c.mie == 0) {
                     self.sleeping = .wfi;
                     self.sleep_pc = at;
@@ -725,7 +816,7 @@ pub const Cpu = struct {
             },
             lift.Sys.sfence_vma => {
                 if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tvm != 0))
-                    return self.raise(lift.Cause.illegal, at, word, word);
+                    return self.raise(lift.Cause.illegal, at, word, word, false);
                 self.space.tlb.flush();
                 return 0;
             },
