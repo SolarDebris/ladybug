@@ -191,6 +191,12 @@ pub const Machine = struct {
         }
     };
 
+    /// Is the architecture RISC-V32 ("rv32imac": RV32IMAC with Zicsr and
+    /// Zifencei, M/S/U and Sv32; PLAN.md M13)?
+    pub fn isRiscv(self: *const Machine) bool {
+        return std.mem.eql(u8, self.arch, "rv32imac");
+    }
+
     /// Is the architecture an M-profile ARM ladybug runs?
     pub fn isMProfile(self: *const Machine) bool {
         return self.mArch() != null;

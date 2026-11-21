@@ -1,0 +1,13 @@
+//! RISC-V32 (RV32IMAC with Zicsr and Zifencei; M, S and U modes; PLAN.md
+//! M13): the lifter and the CPU.
+
+pub const cpu = @import("riscv/cpu.zig");
+pub const lift = @import("riscv/lift.zig");
+
+pub const Cpu = cpu.Cpu;
+pub const State = cpu.State;
+
+test {
+    _ = cpu;
+    _ = lift;
+}

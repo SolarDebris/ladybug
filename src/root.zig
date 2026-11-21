@@ -15,6 +15,8 @@ pub const arm = @import("arch/arm.zig");
 pub const arm_m = arm.m;
 /// The MIPS32 frontend.
 pub const mips = @import("arch/mips.zig");
+/// The RISC-V32 frontend.
+pub const riscv = @import("arch/riscv.zig");
 pub const loader = @import("loader.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
@@ -44,6 +46,7 @@ test {
     _ = arch;
     _ = arm;
     _ = mips;
+    _ = riscv;
     _ = loader;
     _ = devices;
     _ = machine;

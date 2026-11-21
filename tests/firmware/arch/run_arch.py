@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -23,6 +23,8 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from oracle_riscv import CPU as RISCV_CPU  # noqa: E402
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
 ARCHES = {
@@ -81,6 +83,15 @@ ARCHES = {
         trace="pc r1-r31 hi lo (as mips)",
         oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el"],
         lmachine="../../../machines/malta-bare-el.json"),
+    # RV32IMAC on QEMU's virt, the hart pinned as oracle_riscv.py has it.
+    "riscv": dict(
+        dir="../riscv", make=["make", "-s"],
+        board="virt", qemu="qemu-system-riscv32", cpu=RISCV_CPU, mem="128",
+        qemu_extra=["-bios", "none"],
+        elfs="build/*.elf",
+        trace="pc x1-x31 (%08x)",
+        oracle="oracle_riscv.py", omachine=None, unicorn=False,
+        lmachine="../../../machines/riscv-virt-bare.json"),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.
@@ -122,7 +133,7 @@ def run_qemu(a, elf, timeout=25):
         ser = os.path.join(d, "s")
         cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}",
-               "-kernel", elf]
+               "-kernel", elf] + a.get("qemu_extra", [])
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t0 = time.time()
         while time.time() - t0 < timeout:
