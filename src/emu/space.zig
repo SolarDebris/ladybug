@@ -56,6 +56,11 @@ pub const UnmappedPolicy = enum {
 
 /// A peripheral, as the address space sees it. Offsets are relative to the
 /// region base; the value is the logical value in the access's endianness.
+/// x86's port space: a 64 KiB window of the physical space above anything
+/// a CPU addresses (52 bits), where IN and OUT are accesses at `io_base +
+/// port` and a machine file maps a device with `"io": PORT`.
+pub const io_base: u64 = 1 << 52;
+
 pub const Device = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque, offset: u64, size: u8) u64,

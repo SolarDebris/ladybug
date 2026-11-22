@@ -158,6 +158,10 @@ pub const Machine = struct {
     /// "rngseed" (64 hex digits; QEMU makes it from -seed).
     cmdline: []const u8 = "",
     rngseed: ?[]const u8 = null,
+    /// x86: the register state to start from, as oracle_x86.py's `# entry
+    /// state:` comment writes it (`key=value` words; arch/x86/cpu.zig's
+    /// `parseEntry`). Without it, the reset vector in real mode.
+    entry_state: ?[]const u8 = null,
 
     pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
@@ -205,6 +209,12 @@ pub const Machine = struct {
     /// Zifencei, M/S/U and Sv32; PLAN.md M13)?
     pub fn isRiscv(self: *const Machine) bool {
         return std.mem.eql(u8, self.arch, "rv32imac");
+    }
+
+    /// Is the architecture x86 ("x86_64": qemu64, from real mode to long
+    /// mode; PLAN.md M14)?
+    pub fn isX86(self: *const Machine) bool {
+        return std.mem.eql(u8, self.arch, "x86_64");
     }
 
     /// Is the architecture an M-profile ARM ladybug runs?
@@ -383,8 +393,8 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "semihosting",          "bitband",      "nvic_irqs",    "nvic_prio_bits", "interrupts",
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
-        "bios",                 "test_device",
-        "timebase",             "cmdline",      "rngseed",
+        "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
+        "entry_state",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -516,6 +526,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     }
     m.cmdline = try optString(obj, "cmdline", diag) orelse "";
     m.rngseed = try optString(obj, "rngseed", diag);
+    m.entry_state = try optString(obj, "entry_state", diag);
     if (obj.get("high_vectors")) |v| m.high_vectors = switch (v) {
         .bool => |b| b,
         else => {
@@ -619,7 +630,16 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .name = try reqStringAt(p, "name", "peripherals", i, diag),
             .plugin = try reqStringAt(p, "plugin", "peripherals", i, diag),
             .model = try reqStringAt(p, "model", "peripherals", i, diag),
-            .base = try reqNumberAt(p, "base", "peripherals", i, diag),
+            .base = if (p.get("io")) |v| blk: {
+                // x86 ports: `"io": PORT` in place of `"base"` maps the
+                // device into the port window (space.io_base).
+                const port = try number(v) orelse 1 << 16;
+                if (port >= 1 << 16) {
+                    diag.set("peripherals[{d}].io", .{i});
+                    return Error.BadValue;
+                }
+                break :blk @import("space.zig").io_base + port;
+            } else try reqNumberAt(p, "base", "peripherals", i, diag),
             .size = try reqNumberAt(p, "size", "peripherals", i, diag),
             .irqs = irqs,
             .args_json = args_json,
@@ -983,6 +1003,22 @@ test "every shipped machine file parses and has a flash region" {
         try testing.expect(m.flashRegion() != null);
         try testing.expect(m.peripherals.len > 0);
     }
+}
+
+test "an x86 device on a port, and the entry state" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "x86_64", "memory": [], "entry_state": "rip=fff0",
+        \\  "peripherals": [ { "name": "u", "plugin": "p", "model": "m", "io": "0x3f8", "size": 8 } ] }
+    , &diag);
+    defer m.deinit();
+    try testing.expect(m.isX86());
+    try testing.expectEqual(@import("space.zig").io_base + 0x3f8, m.peripherals[0].base);
+    try testing.expectEqualStrings("rip=fff0", m.entry_state.?);
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "x86_64", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "p", "model": "m", "io": "0x10000", "size": 8 } ] }
+    , &diag));
 }
 
 test "several interrupt lines map in order" {

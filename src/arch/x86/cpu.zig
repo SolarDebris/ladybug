@@ -174,6 +174,74 @@ pub const Entry = struct {
 
 pub const Table = struct { base: u64 = 0, limit: u32 = 0xffff };
 
+/// Parse an entry state as oracle_x86.py's `# entry state:` comment
+/// writes it (a machine file's `"entry_state"`): `key=value` words, hex,
+/// the GPRs by name, `rip`, `rflags`, `cpl`, each segment (and `ldtr`,
+/// `tr`) as selector:base:limit:attributes, `gdtr`/`idtr` as base:limit,
+/// `cr0`..`cr4`, `dr6`, `dr7`, `efer`. Others (`pc`, `mode`, `a20`, `ii`)
+/// are ignored. Null on a malformed word.
+pub fn parseEntry(text: []const u8) ?Entry {
+    var e: Entry = .{};
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    const gprs = [16][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+    const segs = [6][]const u8{ "es", "cs", "ss", "ds", "fs", "gs" };
+    words: while (it.next()) |w| {
+        const eq = std.mem.indexOfScalar(u8, w, '=') orelse continue;
+        const key = w[0..eq];
+        const val = w[eq + 1 ..];
+        for (gprs, 0..) |g, i| if (std.mem.eql(u8, key, g)) {
+            e.r[i] = hex(val) orelse return null;
+            continue :words;
+        };
+        for (segs, 0..) |g, i| if (std.mem.eql(u8, key, g)) {
+            e.segs[i] = parseSeg(val) orelse return null;
+            continue :words;
+        };
+        if (std.mem.eql(u8, key, "ldtr")) {
+            e.ldtr = parseSeg(val) orelse return null;
+        } else if (std.mem.eql(u8, key, "tr")) {
+            e.tr = parseSeg(val) orelse return null;
+        } else if (std.mem.eql(u8, key, "gdtr") or std.mem.eql(u8, key, "idtr")) {
+            var p = std.mem.splitScalar(u8, val, ':');
+            const t: Table = .{ .base = hex(p.next() orelse return null) orelse return null, .limit = @truncate(hex(p.next() orelse return null) orelse return null) };
+            if (key[0] == 'g') e.gdtr = t else e.idtr = t;
+        } else {
+            const fields = .{ "rip", "rflags", "cr0", "cr2", "cr3", "cr4", "dr6", "dr7", "efer" };
+            inline for (fields) |name| if (std.mem.eql(u8, key, name)) {
+                @field(e, name) = hex(val) orelse return null;
+            };
+            if (std.mem.eql(u8, key, "cpl")) e.cpl = @truncate(hex(val) orelse return null);
+        }
+    }
+    return e;
+}
+
+fn hex(s: []const u8) ?u64 {
+    const t = if (std.mem.startsWith(u8, s, "0x")) s[2..] else s;
+    return std.fmt.parseInt(u64, t, 16) catch null;
+}
+
+fn parseSeg(s: []const u8) ?SegInit {
+    var p = std.mem.splitScalar(u8, s, ':');
+    const sel = hex(p.next() orelse return null) orelse return null;
+    const base = hex(p.next() orelse return null) orelse return null;
+    const limit = hex(p.next() orelse return null) orelse return null;
+    const attr = hex(p.next() orelse return null) orelse return null;
+    return .{ .sel = @truncate(sel), .base = base, .limit = @truncate(limit), .attr = @truncate(attr) };
+}
+
+test "an entry state as oracle_x86.py writes it" {
+    const e = parseEntry("pc=00000000ffffe056 mode=long rax=0000000080000011 rcx=00000000c0000080 rip=00000000ffffe056 rflags=00000046 cpl=0 cs=0018:0000000000000000:ffffffff:00af9b00 tr=0000:0000000000000000:0000ffff:00008b00 gdtr=00000000ffffe090:001f cr0=0000000080000011 efer=0000000000000d00 a20=1 ii=0").?;
+    try std.testing.expectEqual(@as(u64, 0x8000_0011), e.r[0]);
+    try std.testing.expectEqual(@as(u64, 0xffff_e056), e.rip);
+    try std.testing.expectEqual(@as(u32, 0x00af_9b00), e.segs[cs].attr);
+    try std.testing.expectEqual(@as(u16, 0x18), e.segs[cs].sel);
+    try std.testing.expectEqual(@as(u64, 0xffff_e090), e.gdtr.base);
+    try std.testing.expectEqual(@as(u32, 0x1f), e.gdtr.limit);
+    try std.testing.expectEqual(@as(u64, 0xd00), e.efer);
+    try std.testing.expect(parseEntry("rax=zz") == null);
+}
+
 pub const Config = struct {
     model: Model = .{},
     /// The state to start from: the reset vector's, unless a machine file
@@ -512,7 +580,6 @@ pub const Cpu = struct {
     /// `sub`, as EAX EBX ECX EDX. A leaf past the highest of its range is
     /// the highest basic leaf, as QEMU answers.
     pub fn cpuid(leaf_in: u32, sub: u32) [4]u32 {
-        _ = sub;
         var leaf = leaf_in;
         if (leaf >= 0x8000_0000) {
             if (leaf > 0x8000_000a) leaf = 0xd;
@@ -521,6 +588,15 @@ pub const Cpu = struct {
         return switch (leaf) {
             0 => .{ 0xd, vendor[0], vendor[1], vendor[2] },
             1 => .{ 0x0006_0fb1, 0x0000_0800, 0x8000_2001, 0x078b_fbfd },
+            // MONITOR's leaf: ECX's EMX and IBE bits, though the CPU has
+            // no MONITOR.
+            5 => .{ 0, 0, 3, 0 },
+            // The topology: one thread of one core; ECX echoes the subleaf.
+            0xb => switch (sub) {
+                0 => .{ 0, 1, 0x100, 0 },
+                1 => .{ 0, 1, 0x201, 0 },
+                else => .{ 0, 0, sub & 0xff, 0 },
+            },
             0x8000_0000 => .{ 0x8000_000a, vendor[0], vendor[1], vendor[2] },
             0x8000_0001 => .{ 0x0006_0fb1, 0, 0x0000_0001, 0x2193_fbfd },
             // "QEMU Virtual CPU version 2.5+".
@@ -715,11 +791,11 @@ pub const Cpu = struct {
     }
 
     const vec_names = [_][]const u8{
-        "#DE divide error",  "#DB debug",           "NMI",                 "#BP breakpoint",
-        "#OF overflow",      "#BR bound",           "#UD invalid opcode",  "#NM no FPU",
-        "#DF double fault",  "coprocessor overrun", "#TS invalid TSS",     "#NP not present",
-        "#SS stack fault",   "#GP protection",      "#PF page fault",      "reserved",
-        "#MF x87 error",     "#AC alignment check", "#MC machine check",   "#XM SIMD error",
+        "#DE divide error", "#DB debug",           "NMI",                "#BP breakpoint",
+        "#OF overflow",     "#BR bound",           "#UD invalid opcode", "#NM no FPU",
+        "#DF double fault", "coprocessor overrun", "#TS invalid TSS",    "#NP not present",
+        "#SS stack fault",  "#GP protection",      "#PF page fault",     "reserved",
+        "#MF x87 error",    "#AC alignment check", "#MC machine check",  "#XM SIMD error",
     };
 
     /// Raise exception `vec` at linear `at`. X86-2 delivers none: the run
@@ -1007,3 +1083,31 @@ pub const Cpu = struct {
         return @intFromEnum(HelperId.clock_sync);
     }
 };
+
+test "CPUID answers as QEMU 11's qemu64 less SVM" {
+    // Values from QEMU itself (a probe image under oracle_x86.py's command
+    // line).
+    const t = std.testing;
+    try t.expectEqual([4]u32{ 0xd, 0x6874_7541, 0x444d_4163, 0x6974_6e65 }, Cpu.cpuid(0, 0));
+    try t.expectEqual([4]u32{ 0x0006_0fb1, 0x800, 0x8000_2001, 0x078b_fbfd }, Cpu.cpuid(1, 0));
+    try t.expectEqual([4]u32{ 0, 0, 3, 0 }, Cpu.cpuid(5, 0));
+    try t.expectEqual([4]u32{ 0, 1, 0x201, 0 }, Cpu.cpuid(0xb, 1));
+    try t.expectEqual([4]u32{ 0, 0, 2, 0 }, Cpu.cpuid(0xb, 2));
+    try t.expectEqual([4]u32{ 0, 0, 0, 0 }, Cpu.cpuid(0x13, 0));
+    try t.expectEqual([4]u32{ 0x0006_0fb1, 0, 1, 0x2193_fbfd }, Cpu.cpuid(0x8000_0001, 0));
+    try t.expectEqual([4]u32{ 0, 0, 0, 0 }, Cpu.cpuid(0x8000_0013, 0));
+}
+
+test "a TSC write moves the clock, not the instruction count" {
+    var space = AddressSpace.init(std.testing.allocator);
+    defer space.deinit();
+    const c = try Cpu.create(std.testing.allocator, &space, .{ .tsc_boot = 24 });
+    defer c.destroy(std.testing.allocator);
+    _ = c.reset();
+    c.last_retired = 10;
+    try std.testing.expectEqual(@as(u64, 35), c.rdmsr(Cpu.Msr.tsc));
+    c.wrmsr(Cpu.Msr.tsc, 1000);
+    try std.testing.expectEqual(@as(u64, 1000), c.rdmsr(Cpu.Msr.tsc));
+    c.last_retired = 20;
+    try std.testing.expectEqual(@as(u64, 1010), c.rdmsr(Cpu.Msr.tsc));
+}

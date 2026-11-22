@@ -10,9 +10,10 @@ turned into a Zig test that runs the same bytes through ladybug's engine
 and the bytes at 0x2000.
 
 The snippets keep to what QEMU 5 (unicorn) and QEMU 11 with one
-instruction per TB (the oracle) agree on: no BT* or rotate right after a
-multiply or shift, whose undefined flags QEMU 5 takes from the lazy
-flags.
+instruction per TB (the oracle) agree on: no BT* after a multiply or
+shift, whose undefined flags QEMU 5 takes from the lazy flags, and no ROL
+or ROR by more than one, whose OF QEMU 11 takes from the sign bit's change
+and QEMU 5 from the SDM's count-of-one formula.
 
 Usage: tools/gen_x86_tests.py   (from the repo root; needs GNU as, objcopy
 and the python `unicorn` package)
@@ -152,7 +153,7 @@ pushfq
 pop r9
 cmp r15, r15
 mov rsi, 0x81
-rol sil, cl
+rol sil, 1
 pushfq
 pop r10
 cmp r15, r15
@@ -350,6 +351,16 @@ mov si, [ecx]
 lea edi, [ebx + 0x10]
 neg cx
 not edx
+"""),
+    ("a store into the running block's code takes effect at once", {}, """
+lea rax, [rip + 1f]
+mov byte ptr [rax + 1], 0x42
+1:
+mov cl, 0
+mov byte ptr [rip + 2f + 1], 0x43
+nop
+2:
+mov dl, 0
 """),
     ("negative and overflow edge cases", {"rax": 0x8000000000000000, "rbx": 0}, """
 neg rax

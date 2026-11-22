@@ -54,7 +54,7 @@ const Insn = dec.Insn;
 
 /// Where port 0 is in the physical address space: above anything the CPU
 /// can address (52 bits), so no RAM or MMIO collides with it.
-pub const io_base: u64 = 1 << 52;
+pub const io_base = emu.space.io_base;
 
 /// The helpers lifted x86 code calls, by index; the CPU supplies a table in
 /// this order.
@@ -545,6 +545,25 @@ const L = struct {
             16 => try self.b.deposit(.i64, full, full, v, 0, 16),
             else => try self.b.deposit(.i64, full, full, v, 0, 8),
         }
+    }
+
+    /// The whole register `r` is part of, as writing `v` to `r` would
+    /// leave it (unwritten).
+    fn regAfter(self: *L, r: Reg, v: TempRef) !TempRef {
+        const p = gprOf(r);
+        const full = self.g.r[p.n];
+        const d = try self.tmp();
+        if (p.high) {
+            try self.b.deposit(.i64, d, full, v, 8, 8);
+            return d;
+        }
+        switch (r.bits()) {
+            64 => try self.b.mov(.i64, d, v),
+            32 => try self.b.unop(.ext32u, .i64, d, v),
+            16 => try self.b.deposit(.i64, d, full, v, 0, 16),
+            else => try self.b.deposit(.i64, d, full, v, 0, 8),
+        }
+        return d;
     }
 
     /// GPR `n` at `sz` bytes.
@@ -1243,10 +1262,17 @@ const L = struct {
         } else a = try self.readPlace(p, sz);
         const eq = try self.setc(.eq, acc, a);
         const r = try self.trunc(try self.bin(.sub, acc, a), sz);
-        // Without LOCK the destination is written either way, with its own
-        // value when the compare fails (a 32-bit register's high half is
-        // cleared).
-        if (!(p == .mem and self.i.lock)) try self.writePlace(p, sz, try self.mvc(.ne, eq, zero, src, a));
+        switch (p) {
+            // Without LOCK memory is written either way, with its own value
+            // when the compare fails.
+            .mem => if (!self.i.lock) try self.writePlace(p, sz, try self.mvc(.ne, eq, zero, src, a)),
+            // A register only when it succeeds (QEMU 11: a failed 32-bit
+            // compare leaves the high half).
+            .reg => |d| {
+                const full = self.g.r[gprOf(d).n];
+                try self.b.mov(.i64, full, try self.mvc(.ne, eq, zero, try self.regAfter(d, src), full));
+            },
+        }
         // The accumulator takes the old value only when the compare failed.
         const rax = self.g.r[0];
         const failed = switch (sz) {
@@ -1492,9 +1518,11 @@ const L = struct {
                 else
                     try self.trunc(try self.bin(.bit_or, try self.bin(.shr, a, n), try self.bin(.shl, a, back)), sz);
                 try self.writePlace(p, sz, r);
-                const top = try self.msb(r, sz);
-                const cf = if (i.op == .rol) try self.bin(.bit_and, r, one) else top;
-                const of = if (i.op == .rol) try self.bin(.bit_xor, top, cf) else try self.bin(.bit_xor, top, try self.bit(r, @intCast(bits - 2)));
+                const cf = if (i.op == .rol) try self.bin(.bit_and, r, one) else try self.msb(r, sz);
+                // QEMU 11's OF for any count: the sign bit's change (for a
+                // count of one, the SDM's MSB(r) xor CF, and for ROR its two
+                // top bits).
+                const of = try self.msb(try self.bin(.bit_xor, a, r), sz);
                 try self.flagUnlessZero(g.cf, c, cf, imm);
                 try self.flagUnlessZero(g.of, c, of, imm);
             },
