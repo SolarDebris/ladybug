@@ -248,6 +248,11 @@ pub const EmuOptions = struct {
     vector_table: ?u64 = null,
     /// `--console-in FILE`: UART receive data, separate from the fuzz input.
     console_in: []const u8 = "",
+    /// `--record-input FILE`: log when each byte of console input arrived,
+    /// so the run can be replayed (src/emu/input_log.zig).
+    record_input: []const u8 = "",
+    /// `--replay-input FILE`: console input from such a log, not the terminal.
+    replay_input: []const u8 = "",
     /// `--mmio-models FILE`: per-site MMIO model file (read-only input).
     mmio_models: []const u8 = "",
     /// `--mmio-models-out FILE`: where discovered/inferred sites are written.
@@ -400,6 +405,10 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.vector_table = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--console-in")) {
             opts.console_in = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--record-input")) {
+            opts.record_input = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--replay-input")) {
+            opts.replay_input = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--mmio-models")) {
             opts.mmio_models = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--mmio-models-out")) {
@@ -1214,6 +1223,9 @@ test "emu parses the contract's options" {
     const o2 = try parseEmu(&.{ "--machine", "m", "--stop-on-fault", "--mmio-stats", "--semihosting", "fw" }, &diag);
     try testing.expect(o2.stop_on_fault and o2.mmio_stats and o2.semihosting);
     // --max-insns 0 means no limit.
+    const o4 = try parseEmu(&.{ "--machine", "m", "--record-input", "a.log", "--replay-input", "b.log", "fw" }, &diag);
+    try testing.expectEqualStrings("a.log", o4.record_input);
+    try testing.expectEqualStrings("b.log", o4.replay_input);
     const o3 = try parseEmu(&.{ "--machine", "m", "--max-insns", "0", "fw" }, &diag);
     try testing.expect(o3.max_insns == null);
 

@@ -76,7 +76,13 @@ const usage =
     \\      --state-hash       at the stop, print a hash of the CPU state and the count retired
     \\      --input FILE       bytes for the fuzz input stream
     \\      --console-in FILE  UART receive data (separate from --input); `-`:
-    \\                         the terminal, live (not reproducible)
+    \\                         the terminal, live (not reproducible
+    \\                         unless recorded)
+    \\      --record-input FILE  log when each byte of console input reached
+    \\                         the guest; the run stops when the input
+    \\                         closes and the guest has read it all
+    \\      --replay-input FILE  console input from such a log, at the same
+    \\                         instants (instead of --console-in)
     \\      --mmio-models FILE per-site MMIO models (read-only input)
     \\      --mmio-models-out F  write discovered/inferred models here
     \\      --deliver-faults   deliver faults even when replaying an input
@@ -634,6 +640,63 @@ fn cmdEmu(
         };
         s.sys.space.console_in.reset(console_data);
     }
+    // Console input with a timeline (src/emu/input_log.zig): replayed from
+    // a log, recorded to one, or live -- which keeps it in memory, so the
+    // debugger's reverse execution feeds the input at the times it came.
+    const InputLog = ladybug.emu.input_log;
+    var timeline: InputLog.Timeline = .{ .gpa = gpa };
+    defer timeline.deinit();
+    var replay_log: ?InputLog.Log = null;
+    defer if (replay_log) |*l| l.deinit(gpa);
+    var rec_file: ?Io.File = null;
+    var rec_buf: [4096]u8 = undefined;
+    var rec_fw: Io.File.Writer = undefined;
+    defer if (rec_file) |f| f.close(io);
+    // Where the run starts: a log recorded from a snapshot replays from it.
+    const start_retired: u64 = if (restored) |*r| r.engine.retired else 0;
+    if (opts.replay_input.len > 0) {
+        if (opts.console_in.len > 0 or opts.record_input.len > 0) {
+            try err.print("ladybug: --replay-input is the console input; it takes neither --console-in nor --record-input\n", .{});
+            return EXIT_SETUP;
+        }
+        const bytes = Io.Dir.cwd().readFileAlloc(io, opts.replay_input, gpa, .limited(1 << 30)) catch |e| {
+            try err.print("ladybug: cannot read input log '{s}': {t}\n", .{ opts.replay_input, e });
+            return EXIT_SETUP;
+        };
+        defer gpa.free(bytes);
+        var d: InputLog.Diagnostic = .{};
+        replay_log = InputLog.parse(gpa, bytes, &d) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {
+                try err.print("ladybug: cannot replay '{s}': {s}\n", .{ opts.replay_input, d.message() });
+                return EXIT_SETUP;
+            },
+        };
+        const log = &replay_log.?;
+        if (log.check(s.inputIdentity(), &d)) |m| {
+            try err.print("ladybug: cannot replay '{s}': {s}\n", .{ opts.replay_input, m });
+            return EXIT_SETUP;
+        }
+        if (start_retired < log.start) {
+            try err.print("ladybug: cannot replay '{s}': it was recorded from a snapshot at {d} instructions, and this run starts at {d}; --restore that snapshot (or one taken later under the replay)\n", .{ opts.replay_input, log.start, start_retired });
+            return EXIT_SETUP;
+        }
+        timeline = try .replay(gpa, &s.sys.space.console_in, log);
+        s.setConsoleTimeline(&timeline);
+    } else if (opts.record_input.len > 0 or s.sys.space.console_in.live != null) {
+        if (opts.record_input.len > 0) {
+            const f = Io.Dir.cwd().createFile(io, opts.record_input, .{}) catch |e| {
+                try err.print("ladybug: cannot create '{s}': {t}\n", .{ opts.record_input, e });
+                return EXIT_SETUP;
+            };
+            rec_file = f;
+            rec_fw = .init(f, io, &rec_buf);
+            InputLog.writeHeader(&rec_fw.interface, s.inputIdentity(), start_retired) catch {};
+            rec_fw.interface.flush() catch {};
+            timeline.out = &rec_fw.interface;
+        }
+        s.setConsoleTimeline(&timeline);
+    }
     if (opts.trace) s.setTrace(err_raw);
     if (trace_file != null) try s.setTraceRecorder(&rec, err);
     s.setOpt(!opts.no_opt, opts.opt_promote, !opts.no_chain, !opts.no_compact, !opts.no_fast_mem, !opts.no_exit_live, opts.do_defer, opts.opt_after, opts.defer_after, if (opts.dump_op or opts.dump_op_opt) err else null, opts.dump_op, opts.dump_op_opt);
@@ -834,9 +897,12 @@ fn cmdEmu(
         if (t.remaps != 0) try err.print("translation: {d} remap(s), {d} block recheck(s)\n", .{ t.remaps, t.rechecks });
         try err.print("jit: {d} block(s) compiled, {d} byte(s) of machine code in the cache, {d} reset(s), {d} chained block run(s)\n", .{ t.jit_blocks, t.jit_bytes, t.jit_resets, t.chained });
     }
+    // The same words recording and replaying: stderr is in the trace.
+    if (timeline.ended and stop == .requested) try err.writeAll("input: the console input log ends here\n");
     try err.writeAll("stop: ");
     try stop.describe(err);
     try err.writeByte('\n');
+    if (timeline.write_failed) try err_raw.print("ladybug: could not write all of the input log '{s}'\n", .{opts.record_input});
     if (trace_file != null) {
         var desc: Io.Writer.Allocating = .init(gpa);
         defer desc.deinit();

@@ -815,6 +815,22 @@ pub const Session = struct {
         return out.items;
     }
 
+    /// What an input log is recorded on, and checked against: the machine
+    /// file and the image, hashed as a snapshot's provenance has them.
+    pub fn inputIdentity(self: *Session) emu.input_log.Identity {
+        return .{ .machine = emu.snapfile.sha256(self.text), .image = self.imageHash() };
+    }
+
+    /// Give console input a timeline (live, recorded or replayed): devices
+    /// see only what had arrived when they ask, and the timeline's end
+    /// stops the run at the next block boundary.
+    pub fn setConsoleTimeline(self: *Session, t: *emu.input_log.Timeline) void {
+        self.sys.space.console_in.timeline = t;
+        switch (self.core) {
+            inline else => |*c| t.stop = &c.engine.stop_requested,
+        }
+    }
+
     /// The image, as loaded: its segments' addresses, bytes and .bss.
     fn imageHash(self: *Session) [32]u8 {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -902,6 +918,13 @@ pub const Session = struct {
                 .input_exhausted = sp.input.exhausted,
                 .console_pos = sp.console_in.pos,
             },
+        }
+        if (sp.console_in.timeline) |t| {
+            const p = t.position(&sp.console_in);
+            snap.engine.console_seen = p.seen;
+            snap.engine.console_hash = p.hash;
+            snap.engine.console_q_at = p.q_at;
+            snap.engine.console_q_ord = p.q_ord;
         }
         if (sp.models) |m| {
             const st = try m.saveState(self.gpa);
@@ -1008,6 +1031,15 @@ pub const Session = struct {
             if (!force or structural) return error.Refused;
         }
         const sp = &self.sys.space;
+        // Console input under a timeline (a replay, a recording) must be
+        // able to carry on from where the snapshot's run had got to.
+        if (sp.console_in.timeline) |t| {
+            var d: emu.input_log.Diagnostic = .{};
+            if (t.checkRestore(&sp.console_in, consolePosition(snap), &d)) |m| {
+                self.snap_diag.set("{s}", .{m});
+                return error.Refused;
+            }
+        }
         // A snapshot holds every page written since the image was loaded,
         // as it was then. Anything written since -- this machine may have
         // run on past the snapshot, or be another run of it -- has to go
@@ -1054,6 +1086,15 @@ pub const Session = struct {
                 } else sp.zeroBytes(from, to - from) catch {};
             }
         }
+    }
+
+    fn consolePosition(snap: *const Snapshot) emu.input_log.Timeline.Position {
+        const e = snap.engine;
+        // Taken with no timeline: no query yet, as of the snapshot's clock
+        // (so a replay's input from before it is not taken for unread).
+        const none = e.console_q_at == 0 and e.console_q_ord == 0;
+        const clock = if (e.clock != 0) e.clock else e.retired +% e.sleep_offset;
+        return .{ .seen = e.console_seen, .hash = e.console_hash, .q_at = if (none) clock else e.console_q_at, .q_ord = e.console_q_ord };
     }
 
     /// Everything of `snap` but its memory pages, unchecked: the core, the
@@ -1111,6 +1152,7 @@ pub const Session = struct {
         sp.input.pos = @min(e.input_pos, sp.input.data.len);
         sp.input.exhausted = e.input_exhausted;
         sp.console_in.pos = @min(e.console_pos, sp.console_in.data.len);
+        if (sp.console_in.timeline) |t| t.restore(consolePosition(snap));
         if (sp.models) |m| m.restoreState(snap.models);
     }
 

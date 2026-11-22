@@ -150,10 +150,17 @@ region implies, or more pages in total than the regions could hold.
     faults_here    u32  how many times in a row it has faulted there
     fault_retired  u64  `retired` just after that fault -- "in a row"
                         means nothing retired in between
+    console_seen   u64  console input with a timeline (live, recorded or
+                        replayed: src/emu/input_log.zig): bytes arrived
+                        as of the last query -- the input log position
+    console_hash   u64  Wyhash (seed 0) of those bytes
+    console_q_at   u64  the last console query's clock
+    console_q_ord  u32  queries so far at that clock
 
-The last three were appended to ENGN after version 2 was set; a file
+The fault fields were appended to ENGN after version 2 was set; a file
 without them reads them as none, so a reader should take ENGN's length
-from its header and not assume the section ends after the models.
+from its header and not assume the section ends after the models. The
+console fields came after them (M18), and read as zeros when absent.
 
 ## Versioning
 

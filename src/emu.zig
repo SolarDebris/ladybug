@@ -23,6 +23,7 @@ pub const triage = @import("emu/triage.zig");
 pub const fuzz = @import("emu/fuzz.zig");
 pub const trace = @import("emu/trace.zig");
 pub const snapfile = @import("emu/snapfile.zig");
+pub const input_log = @import("emu/input_log.zig");
 pub const snapdiff = @import("emu/snapdiff.zig");
 pub const drcov = @import("emu/drcov.zig");
 pub const profile = @import("emu/profile.zig");
@@ -44,6 +45,7 @@ test {
     _ = fuzz;
     _ = trace;
     _ = snapfile;
+    _ = input_log;
     _ = snapdiff;
     _ = drcov;
     _ = profile;

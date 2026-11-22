@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const interp = @import("../ir/interp.zig");
 const MemOp = @import("../ir/op.zig").MemOp;
 const mmio_model = @import("mmio_model.zig");
+const input_log = @import("input_log.zig");
 
 /// Pages for dirty tracking and code invalidation. 4 KiB matches the host and
 /// is fine-grained enough that a fuzz input dirties a handful, not thousands.
@@ -141,6 +142,11 @@ pub const InputStream = struct {
     /// is appended to `data` as it comes, so a run with one is not
     /// reproducible. Null for a file read whole.
     live: ?*Live = null,
+    /// When each byte arrived, for console input that is live, recorded or
+    /// replayed (`input_log.Timeline`): a device then sees only what had
+    /// arrived by the time it asks. Null: all of `data` is there from the
+    /// start.
+    timeline: ?*input_log.Timeline = null,
 
     pub const Live = struct {
         fd: std.posix.fd_t,
@@ -187,7 +193,7 @@ pub const InputStream = struct {
 
     /// Take what a live source has ready, without waiting for more. The
     /// bytes already read stay where they are (`pos` indexes them).
-    fn poll(self: *InputStream) void {
+    pub fn poll(self: *InputStream) void {
         const l = self.live orelse return;
         if (l.eof) return;
         var fds = [_]std.posix.pollfd{.{ .fd = l.fd, .events = std.posix.POLL.IN, .revents = 0 }};
