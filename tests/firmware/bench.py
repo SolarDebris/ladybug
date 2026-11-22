@@ -51,6 +51,10 @@ Workloads:
               gives the same DONE 8599a21c). S2's A-profile half
   a32-alu     arch/a32 t_alu (ARMv5TE), versatilepb, 250k insns (DONE by ~200k;
               the A32 runtime idles in a loop rather than stopping)
+  a64-loop, a32-loop, a64-branchy, a32-branchy
+              loop.c and branchy.c built for AArch64 (virt-a53, arch/a64's
+              runtime) and for A32 (virt-a15, arch/v7a's): what an A64
+              instruction costs against an A32 one, on the same C (M21)
   mmio-poll   bench/mmio_poll.c: MMIO polling (UART STATE, SysTick CVR) next to
               RAM loads/stores, mps2-an385 with the C plugin (~ 25M insns)
   mmio-lua    the same with the Lua CMSDK UART (mps2-an385-lua)
@@ -167,6 +171,38 @@ def build_v7a(iters: int, prog: str = "b_mmuram") -> str:
     return elf
 
 
+# The same bench C (loop.c, branchy.c) for the A profile, per instruction
+# set: AArch64 with arch/a64's runtime (virt-a53) and A32 with arch/v7a's
+# (virt-a15), bench/aprof/common.h standing in for the M-profile one. What
+# A64 costs per instruction against A32 is the comparison these make.
+A64 = os.path.join(HERE, "arch", "a64")
+CC_A64 = ["clang", "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-O1", "-g", "-ffreestanding",
+          "-fno-builtin", "-nostdlib", "-mgeneral-regs-only", "-Wall"]
+
+
+def build_aprof(isa: str, prog: str, iters: int) -> str:
+    os.makedirs(BENCH_BUILD, exist_ok=True)
+    elf = os.path.join(BENCH_BUILD, f"{prog}_{isa}_{iters}.elf")
+    if os.path.exists(elf):
+        return elf
+    rt = A64 if isa == "a64" else V7A
+    cc = (CC_A64 if isa == "a64" else CC_V7A) + ["-I", os.path.join(HERE, "bench", "aprof"),
+                                                 "-I", os.path.join(rt, "src")]
+    srcs = [os.path.join(HERE, "bench", prog + ".c")] + \
+        [os.path.join(rt, "src", s) for s in (("start.S", "vectors.S", "rt.c") if isa == "a64"
+                                               else ("start.S", "rt.c", "svc.c"))]
+    objs = []
+    for src in srcs:
+        o = os.path.join(BENCH_BUILD, f"{os.path.splitext(os.path.basename(src))[0]}_{prog}_{isa}_{iters}.o")
+        subprocess.run(cc + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+        objs.append(o)
+    # The runtime's start.o first, as the arch Makefiles link it.
+    objs = [objs[1]] + [objs[0]] + objs[2:]
+    subprocess.run(["ld.lld", "-T", os.path.join(HERE, "bench", "aprof", isa + ".ld"), "-o", elf] + objs,
+                   check=True)
+    return elf
+
+
 def W(name, machine, image, marker, max_insns=None, qemu=None, needs=None):
     return dict(name=name, machine=machine, image=image, marker=marker, max_insns=max_insns,
                 qemu=qemu, needs=needs)
@@ -205,6 +241,18 @@ def workloads():
         W("a32-alu", os.path.join(REPO, "machines", "versatilepb.json"),
           os.path.join(HERE, "arch/a32/build/v5te/t_alu.elf"), r"DONE [0-9a-f]{8}",
           max_insns=250_000, qemu=["-M", "versatilepb", "-cpu", "arm926"], needs="armv5te"),
+        W("a64-loop", os.path.join(REPO, "machines", "virt-a53.json"),
+          lambda: build_aprof("a64", "loop", LOOP_ITERS), r"DONE [0-9a-f]+",
+          qemu=["-M", "virt", "-cpu", "cortex-a53"]),
+        W("a32-loop", os.path.join(REPO, "machines", "virt-a15.json"),
+          lambda: build_aprof("a32", "loop", LOOP_ITERS), r"DONE [0-9a-f]+",
+          qemu=["-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256"]),
+        W("a64-branchy", os.path.join(REPO, "machines", "virt-a53.json"),
+          lambda: build_aprof("a64", "branchy", BRANCHY_ITERS), r"DONE [0-9a-f]+",
+          qemu=["-M", "virt", "-cpu", "cortex-a53"]),
+        W("a32-branchy", os.path.join(REPO, "machines", "virt-a15.json"),
+          lambda: build_aprof("a32", "branchy", BRANCHY_ITERS), r"DONE [0-9a-f]+",
+          qemu=["-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256"]),
     ]
 
 

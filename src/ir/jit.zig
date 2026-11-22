@@ -410,8 +410,8 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
             }
             if (try inline1(a, bases, o, inst, &v)) continue;
             if ((inst.op == .guest_ld or inst.op == .guest_st) and try guest(a, bases, o, st, block, inst, &v)) continue;
-            if (inst.op == .goto_tb) {
-                try gotoTb(a, o, st, @intCast(inst.imm & 1));
+            if (inst.op == .goto_tb or inst.op == .lookup_and_goto_ptr) {
+                try gotoTb(a, o, st, if (inst.op == .goto_tb) @intCast(inst.imm & 1) else 2);
                 v.drop();
                 continue;
             }
@@ -443,8 +443,9 @@ const out_label = std.math.maxInt(u32);
 /// the state, frame and `Env` bases (M12.P S4 step 5).
 pub const chain_entry = 14;
 
-/// `goto_tb n`: its step (which counts the last instruction retired and
-/// sets the exit), then, if the engine allows chaining, ask it where to go:
+/// `goto_tb n` (or `lookup_and_goto_ptr`, n = 2): its step (which counts
+/// the last instruction retired and sets the exit), then, if the engine
+/// allows chaining, ask it where to go:
 /// the next block's machine code, entered at `chain_entry`, or out.
 fn gotoTb(a: Asm, o: *const fast.Op, st: fast.Stepper, n: u32) Allocator.Error!void {
     try a.bytes(&.{ 0x48, 0xbf });
@@ -538,6 +539,19 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
     const w = inst.ty == .i64;
     const n: usize = if (w) 8 else 4;
     switch (inst.op) {
+        // i64 only: A64's W-register results and REV.
+        .ext32s, .ext32u, .bswap64 => {
+            const d = bs.at(o.d, 8) orelse return false;
+            const s = bs.at(o.a, 8) orelse return false;
+            try v.ld(a, true, rax, s);
+            switch (inst.op) {
+                .ext32s => try a.rr(true, &.{0x63}, rax, rax), // movsxd rax, eax
+                .ext32u => try a.rr(false, &.{0x8b}, rax, rax), // mov eax, eax
+                .bswap64 => try a.bytes(&.{ 0x48, 0x0f, 0xc8 }), // bswap rax
+                else => unreachable,
+            }
+            try v.st(a, true, rax, d);
+        },
         .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .bswap32 => {
             const d = bs.at(o.d, n) orelse return false;
             const s = bs.at(o.a, n) orelse return false;
