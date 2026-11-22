@@ -26,6 +26,9 @@ const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
 const paging = @import("paging.zig");
+const simd = @import("simd.zig");
+const x87 = @import("x87.zig");
+const vec_lift = @import("vec_lift.zig");
 const F = lift.F;
 const M = lift.M;
 const Vec = lift.Vec;
@@ -2094,6 +2097,86 @@ pub const Cpu = struct {
         return 0;
     }
 
+    fn hSse(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        return simd.exec(&self.state, @enumFromInt(args[0]), @truncate(args[1]), @truncate(args[2]), args[3]);
+    }
+
+    fn hX87(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        return x87.exec(&self.state, @bitCast(args[0]), args[1], args[2]);
+    }
+
+    /// (pc, op | data32 << 8, address, next): the FPU's state in memory,
+    /// and FWAIT.
+    fn hFpu(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        const op = args[1] & 0xff;
+        const data32 = args[1] & 0x100 != 0;
+        const va = args[2];
+        const st = &self.state;
+        const Fpu = vec_lift.Fpu;
+        switch (op) {
+            Fpu.fwait => {
+                if (st.fpus & x87.SE != 0 and st.cr0 & Cr0.ne != 0) return self.raise(16, 0, .fault, at, at);
+                return 0;
+            },
+            Fpu.fxsave, Fpu.fxrstor => {
+                if (va & 0xf != 0) return self.raise(Vec.gp, 0, .fault, at, at);
+                var buf: [512]u8 = undefined;
+                const save = op == Fpu.fxsave;
+                const pages = self.blockPages(va, buf.len, if (save) .write else .read) catch return self.raisePending(at);
+                self.blockCopy(pages, va, &buf, false);
+                const sse = self.sys.cr4 & Cr4.osfxsr != 0;
+                const nx: usize = if (st.code64()) 16 else 8;
+                if (save) {
+                    fpuEnvFx(st, &buf, sse, nx);
+                    self.blockCopy(pages, va, &buf, true);
+                } else fpuLoadFx(st, &buf, sse, nx);
+            },
+            Fpu.fnstenv, Fpu.fldenv, Fpu.fnsave, Fpu.frstor => {
+                const env_len: usize = if (data32) 28 else 14;
+                const full = op == Fpu.fnsave or op == Fpu.frstor;
+                const len = env_len + if (full) @as(usize, 80) else 0;
+                var buf: [108]u8 = @splat(0);
+                // QEMU's FLDENV prepares its access as a store.
+                const kind: emu.space.AccessKind = if (op == Fpu.frstor) .read else .write;
+                const pages = self.blockPages(va, len, kind) catch return self.raisePending(at);
+                if (op == Fpu.fnstenv or op == Fpu.fnsave) {
+                    fpuStoreEnv(st, buf[0..len], data32);
+                    self.blockCopy(pages, va, buf[0..len], true);
+                    if (op == Fpu.fnsave) x87.fninit(st);
+                } else {
+                    self.blockCopy(pages, va, buf[0..len], false);
+                    fpuLoadEnv(st, buf[0..len], data32);
+                }
+            },
+            else => {},
+        }
+        return 0;
+    }
+
+    /// The physical pages under [va, va + len) (at most two), translated
+    /// for `kind` before anything is read or written.
+    fn blockPages(self: *Cpu, va: u64, len: usize, kind: emu.space.AccessKind) Fault![2]u64 {
+        const first: u64 = 0x1000 - (va & 0xfff);
+        const p0 = try self.xlate(va, kind, self.cpl() == 3);
+        const p1 = if (len > first) try self.xlate(va +% first, kind, self.cpl() == 3) else 0;
+        return .{ p0, p1 };
+    }
+
+    fn blockCopy(self: *Cpu, pages: [2]u64, va: u64, buf: []u8, write: bool) void {
+        const first: usize = @intCast(@min(buf.len, 0x1000 - (va & 0xfff)));
+        const parts = [2][]u8{ buf[0..first], buf[first..] };
+        for (parts, pages) |part, pa| {
+            if (part.len == 0) continue;
+            if (write) {
+                self.space.writeBytesHooked(pa, part) catch {};
+            } else self.space.readBytes(pa, part) catch @memset(part, 0);
+        }
+    }
+
     const helper_table = blk: {
         const impl = .{
             .exception = hException,
@@ -2109,6 +2192,9 @@ pub const Cpu = struct {
             .control = hControl,
             .bcd = hBcd,
             .clock_sync = hClockSync,
+            .sse = hSse,
+            .x87 = hX87,
+            .fpu = hFpu,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
@@ -2125,6 +2211,95 @@ pub const Cpu = struct {
         return @intFromEnum(HelperId.clock_sync);
     }
 };
+
+fn put16(b: []u8, at: usize, v: u64) void {
+    std.mem.writeInt(u16, b[at..][0..2], @truncate(v), .little);
+}
+fn put32(b: []u8, at: usize, v: u64) void {
+    std.mem.writeInt(u32, b[at..][0..4], @truncate(v), .little);
+}
+fn put64(b: []u8, at: usize, v: u64) void {
+    std.mem.writeInt(u64, b[at..][0..8], v, .little);
+}
+fn get16(b: []const u8, at: usize) u16 {
+    return std.mem.readInt(u16, b[at..][0..2], .little);
+}
+fn get32(b: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, b[at..][0..4], .little);
+}
+fn get64(b: []const u8, at: usize) u64 {
+    return std.mem.readInt(u64, b[at..][0..8], .little);
+}
+
+/// FXSAVE into the 512 bytes that were there (QEMU's do_fxsave): FOP,
+/// the high six bytes of each x87 slot and 416-511 keep what they held,
+/// FIP and FDP are zeros, MXCSR_MASK is 0000ffff; MXCSR and the XMM
+/// registers only under CR4.OSFXSR.
+fn fpuEnvFx(st: *const State, b: *[512]u8, sse: bool, nx: usize) void {
+    var tags: u16 = 0;
+    for (st.fptags, 0..) |t, i| tags |= @as(u16, t & 1) << @intCast(i);
+    put16(b, 0, st.fpuc);
+    put16(b, 2, st.fsw());
+    put16(b, 4, tags ^ 0xff);
+    put64(b, 8, 0);
+    put64(b, 16, 0);
+    for (0..8) |i| {
+        const v = x87.st(st, @intCast(i));
+        put64(b, 32 + 16 * i, @truncate(v));
+        put16(b, 40 + 16 * i, @truncate(v >> 64));
+    }
+    if (!sse) return;
+    put32(b, 24, st.mxcsr);
+    put32(b, 28, 0xffff);
+    for (0..nx) |i| {
+        put64(b, 160 + 16 * i, st.xmm[2 * i]);
+        put64(b, 168 + 16 * i, st.xmm[2 * i + 1]);
+    }
+}
+
+fn fpuLoadFx(st: *State, b: *const [512]u8, sse: bool, nx: usize) void {
+    st.fpuc = get16(b, 0);
+    x87.setFsw(st, get16(b, 2));
+    const tags = get16(b, 4) ^ 0xff;
+    for (&st.fptags, 0..) |*t, i| t.* = @truncate((tags >> @intCast(i)) & 1);
+    for (0..8) |i| x87.setSt(st, @intCast(i), (@as(u80, get16(b, 40 + 16 * i)) << 64) | get64(b, 32 + 16 * i));
+    if (!sse) return;
+    st.mxcsr = get32(b, 24);
+    for (0..nx) |i| {
+        st.xmm[2 * i] = get64(b, 160 + 16 * i);
+        st.xmm[2 * i + 1] = get64(b, 168 + 16 * i);
+    }
+}
+
+/// FNSTENV (and FNSAVE's first part, then the registers), as QEMU's
+/// do_fstenv: FIP, FCS, FDP and FDS as it keeps them (FOP never).
+fn fpuStoreEnv(st: *const State, b: []u8, data32: bool) void {
+    const words = [_]u64{ st.fpuc, st.fsw(), x87.fullTags(st), st.fpip, st.fpcs, st.fpdp, st.fpds };
+    for (words, 0..) |w, i| {
+        if (data32) put32(b, 4 * i, w) else put16(b, 2 * i, w);
+    }
+    if (b.len < 80) return;
+    const base: usize = if (data32) 28 else 14;
+    for (0..8) |i| {
+        const v = x87.st(st, @intCast(i));
+        put64(b, base + 10 * i, @truncate(v));
+        put16(b, base + 10 * i + 8, @truncate(v >> 64));
+    }
+}
+
+fn fpuLoadEnv(st: *State, b: []const u8, data32: bool) void {
+    const step: usize = if (data32) 4 else 2;
+    st.fpuc = get16(b, 0);
+    x87.setFsw(st, get16(b, step));
+    var tags = get16(b, 2 * step);
+    for (&st.fptags) |*t| {
+        t.* = @intFromBool(tags & 3 == 3);
+        tags >>= 2;
+    }
+    if (b.len < 80) return;
+    const base: usize = 7 * step;
+    for (0..8) |i| x87.setSt(st, @intCast(i), (@as(u80, get16(b, base + 10 * i + 8)) << 64) | get64(b, base + 10 * i));
+}
 
 fn sizeMask(sz: u8) u64 {
     return if (sz >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sz * 8)) - 1;

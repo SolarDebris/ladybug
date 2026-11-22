@@ -592,7 +592,7 @@ pub fn scale(comptime F: type, x: F.Bits, n: i32, env: *Env) F.Bits {
         .zero, .inf => return pack(F, p, env),
         .normal => {},
     }
-    if (p.denormal) env.flags |= DE;
+    // No DE for a denormal: what QEMU's FSCALE shows.
     const e = std.math.clamp(@as(i64, p.exp) + n, -0x10000, 0x10000);
     return round(F, p.sign, p.sig, @intCast(e), env);
 }

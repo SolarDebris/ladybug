@@ -35,9 +35,9 @@
 //! do CPUID, RDTSC, the MSRs, DIV and IDIV (128-bit dividends, #DE) and
 //! exceptions, and so do the far transfers, IRET, the fast system calls and
 //! TF's single step (`control`), which set CS and RIP themselves and end
-//! the block. What ladybug does not lift (ARPL, BOUND, LAR, LSL, VERR,
-//! VERW, the x87 and SSE) raises the `not_implemented` pseudo vector,
-//! which the CPU turns into a stop.
+//! the block. MMX, SSE and the x87 are vec_lift.zig's. What ladybug does
+//! not lift (ARPL, BOUND, LAR, LSL, VERR, VERW, FBLD, FBSTP) raises the
+//! `not_implemented` pseudo vector, which the CPU turns into a stop.
 
 const std = @import("std");
 const ir = @import("../../ir.zig");
@@ -49,6 +49,7 @@ const emu = @import("../../emu.zig");
 const AddressSpace = emu.space.AddressSpace;
 const TranslateError = emu.engine.TranslateError;
 const dec = @import("decode.zig");
+const vec_lift = @import("vec_lift.zig");
 const Reg = dec.Reg;
 const Operand = dec.Operand;
 const Insn = dec.Insn;
@@ -92,6 +93,14 @@ pub const HelperId = enum(u32) {
     /// (): a block boundary a superblock trace swallowed. Touches no guest
     /// state.
     clock_sync,
+    /// (op, dst, src, imm) -> value: an MMX or SSE operation on the
+    /// register file (simd.zig), a memory operand already in `xtmp`.
+    sse,
+    /// (code, a, b) -> value: an x87 operation (x87.zig's `Code`).
+    x87,
+    /// (pc, op | data32 << 8, address, next): FXSAVE, FXRSTOR, FNSTENV,
+    /// FLDENV, FNSAVE, FRSTOR and FWAIT (vec_lift.zig's `Fpu`).
+    fpu,
 };
 
 /// Exception vectors.
@@ -283,7 +292,7 @@ fn linMask(mode: u64) u64 {
     return if (mode & M.code == 2) std.math.maxInt(u64) else 0xffff_ffff;
 }
 
-fn sizeMask(sz: u8) u64 {
+pub fn sizeMask(sz: u8) u64 {
     return if (sz >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sz * 8)) - 1;
 }
 
@@ -353,7 +362,7 @@ fn gotoTb(b: *Block) !void {
     try b.emit(.{ .op = .lookup_and_goto_ptr });
 }
 
-const Flow = enum {
+pub const Flow = enum {
     /// Fall through to the next instruction.
     next,
     /// The instruction left the block itself.
@@ -429,14 +438,14 @@ fn ipMask(mode: u64) u64 {
 }
 
 /// Where a register operand is: its GPR and whether it is AH-BH.
-fn gprOf(r: Reg) struct { n: u4, high: bool } {
+pub fn gprOf(r: Reg) struct { n: u4, high: bool } {
     return switch (r) {
         .ah, .ch, .dh, .bh => .{ .n = @intCast(@as(u8, r.num()) - 4), .high = true },
         else => .{ .n = r.num(), .high = false },
     };
 }
 
-fn memBytes(s: dec.MemSize) u8 {
+pub fn memBytes(s: dec.MemSize) u8 {
     return switch (s) {
         .byte => 1,
         .word => 2,
@@ -448,7 +457,7 @@ fn memBytes(s: dec.MemSize) u8 {
 }
 
 /// An operand's size in bytes.
-fn opSize(o: Operand) u8 {
+pub fn opSize(o: Operand) u8 {
     return switch (o) {
         .reg => |r| r.bits() / 8,
         .mem => |m| memBytes(m.size),
@@ -467,9 +476,9 @@ fn isSeg(r: Reg) bool {
 
 /// A destination resolved once for a read-modify-write: a register, or a
 /// linear address.
-const Place = union(enum) { reg: Reg, mem: TempRef };
+pub const Place = union(enum) { reg: Reg, mem: TempRef };
 
-const L = struct {
+pub const L = struct {
     b: *Block,
     g: *const G,
     i: Insn = .{},
@@ -481,55 +490,55 @@ const L = struct {
 
     // -- temps and constants ---------------------------------------------
 
-    fn k(self: *L, v: u64) !TempRef {
+    pub fn k(self: *L, v: u64) !TempRef {
         return self.b.constant(.i64, v);
     }
 
-    fn tmp(self: *L) !TempRef {
+    pub fn tmp(self: *L) !TempRef {
         return self.b.newTemp(.i64);
     }
 
-    fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+    pub fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
         const d = try self.tmp();
         try self.b.binop(o, .i64, d, a, x);
         return d;
     }
 
-    fn bini(self: *L, o: Opcode, a: TempRef, v: u64) !TempRef {
+    pub fn bini(self: *L, o: Opcode, a: TempRef, v: u64) !TempRef {
         return self.bin(o, a, try self.k(v));
     }
 
-    fn un(self: *L, o: Opcode, a: TempRef) !TempRef {
+    pub fn un(self: *L, o: Opcode, a: TempRef) !TempRef {
         const d = try self.tmp();
         try self.b.unop(o, .i64, d, a);
         return d;
     }
 
-    fn setc(self: *L, cc: ir.Cond, a: TempRef, x: TempRef) !TempRef {
+    pub fn setc(self: *L, cc: ir.Cond, a: TempRef, x: TempRef) !TempRef {
         const d = try self.tmp();
         try self.b.setcond(.i64, cc, d, a, x);
         return d;
     }
 
-    fn mvc(self: *L, cc: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
+    pub fn mvc(self: *L, cc: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
         const d = try self.tmp();
         try self.b.movcond(.i64, cc, d, a, x, yes, no);
         return d;
     }
 
-    fn bit(self: *L, v: TempRef, pos: u8) !TempRef {
+    pub fn bit(self: *L, v: TempRef, pos: u8) !TempRef {
         const d = try self.tmp();
         try self.b.extract(.i64, d, v, pos, 1, false);
         return d;
     }
 
     /// The sign bit of a `sz`-byte value.
-    fn msb(self: *L, v: TempRef, sz: u8) !TempRef {
+    pub fn msb(self: *L, v: TempRef, sz: u8) !TempRef {
         return self.bit(v, sz * 8 - 1);
     }
 
     /// `v` truncated to `sz` bytes, zero-extended.
-    fn trunc(self: *L, v: TempRef, sz: u8) !TempRef {
+    pub fn trunc(self: *L, v: TempRef, sz: u8) !TempRef {
         return switch (sz) {
             1 => self.un(.ext8u, v),
             2 => self.un(.ext16u, v),
@@ -539,7 +548,7 @@ const L = struct {
     }
 
     /// `v` truncated to `sz` bytes, sign-extended.
-    fn sext(self: *L, v: TempRef, sz: u8) !TempRef {
+    pub fn sext(self: *L, v: TempRef, sz: u8) !TempRef {
         return switch (sz) {
             1 => self.un(.ext8s, v),
             2 => self.un(.ext16s, v),
@@ -548,27 +557,27 @@ const L = struct {
         };
     }
 
-    fn call(self: *L, id: HelperId, dst: ?TempRef, args: []const TempRef) !void {
+    pub fn call(self: *L, id: HelperId, dst: ?TempRef, args: []const TempRef) !void {
         try self.b.callHelper(@intFromEnum(id), .i64, dst, args, .{});
     }
 
-    fn m64(self: *const L) bool {
+    pub fn m64(self: *const L) bool {
         return self.mode & M.code == 2;
     }
 
     /// The RIP of linear address `lin`.
-    fn ripOf(self: *const L, lin: u64) u64 {
+    pub fn ripOf(self: *const L, lin: u64) u64 {
         return (lin -% self.cs_base) & ipMask(self.mode);
     }
 
-    fn linOf(self: *const L, rip: u64) u64 {
+    pub fn linOf(self: *const L, rip: u64) u64 {
         return (rip +% self.cs_base) & linMask(self.mode);
     }
 
     // -- registers -----------------------------------------------------------
 
     /// A general register's value, zero-extended from its size.
-    fn getReg(self: *L, r: Reg) !TempRef {
+    pub fn getReg(self: *L, r: Reg) !TempRef {
         const p = gprOf(r);
         const full = self.g.r[p.n];
         if (p.high) {
@@ -589,7 +598,7 @@ const L = struct {
 
     /// Write a general register: 64 and 32 bits replace the register (32
     /// zero-extended), 16 and 8 bits deposit into it.
-    fn setReg(self: *L, r: Reg, v: TempRef) !void {
+    pub fn setReg(self: *L, r: Reg, v: TempRef) !void {
         const p = gprOf(r);
         const full = self.g.r[p.n];
         if (p.high) return self.b.deposit(.i64, full, full, v, 8, 8);
@@ -603,7 +612,7 @@ const L = struct {
 
     /// The whole register `r` is part of, as writing `v` to `r` would
     /// leave it (unwritten).
-    fn regAfter(self: *L, r: Reg, v: TempRef) !TempRef {
+    pub fn regAfter(self: *L, r: Reg, v: TempRef) !TempRef {
         const p = gprOf(r);
         const full = self.g.r[p.n];
         const d = try self.tmp();
@@ -621,27 +630,27 @@ const L = struct {
     }
 
     /// GPR `n` at `sz` bytes.
-    fn gpr(sz: u8, n: u4) Reg {
+    pub fn gpr(sz: u8, n: u4) Reg {
         return Reg.gpr(sz * 8, n, true);
     }
 
-    fn getGpr(self: *L, sz: u8, n: u4) !TempRef {
+    pub fn getGpr(self: *L, sz: u8, n: u4) !TempRef {
         return self.getReg(gpr(sz, n));
     }
 
-    fn setGpr(self: *L, sz: u8, n: u4, v: TempRef) !void {
+    pub fn setGpr(self: *L, sz: u8, n: u4, v: TempRef) !void {
         return self.setReg(gpr(sz, n), v);
     }
 
     // -- addresses and memory -------------------------------------------------
 
-    fn asz(self: *const L) u8 {
+    pub fn asz(self: *const L) u8 {
         return self.i.asize / 8;
     }
 
     /// The offset of a memory operand (plus `extra`, BT's bit offset in
     /// bytes), wrapped to the address size.
-    fn ea(self: *L, m: dec.Mem, extra: ?TempRef) !TempRef {
+    pub fn ea(self: *L, m: dec.Mem, extra: ?TempRef) !TempRef {
         var a: ?TempRef = null;
         if (m.base) |base| switch (base) {
             .rip, .eip => a = try self.k(self.ripOf(self.next)),
@@ -661,7 +670,7 @@ const L = struct {
     }
 
     /// The linear address of offset `off` through segment `seg`.
-    fn segAddr(self: *L, seg: Reg, off: TempRef) !TempRef {
+    pub fn segAddr(self: *L, seg: Reg, off: TempRef) !TempRef {
         const s = seg.num();
         if (self.m64()) {
             if (seg != .fs and seg != .gs) return off;
@@ -673,21 +682,21 @@ const L = struct {
         return self.trunc(try self.bin(.add, off, base), 4);
     }
 
-    fn addr(self: *L, m: dec.Mem) !TempRef {
+    pub fn addr(self: *L, m: dec.Mem) !TempRef {
         return self.segAddr(m.seg, try self.ea(m, null));
     }
 
-    fn load(self: *L, a: TempRef, sz: u8) !TempRef {
+    pub fn load(self: *L, a: TempRef, sz: u8) !TempRef {
         const d = try self.tmp();
         try self.b.guestLoad(.i64, d, a, memOp(sz));
         return d;
     }
 
-    fn store(self: *L, a: TempRef, v: TempRef, sz: u8) !void {
+    pub fn store(self: *L, a: TempRef, v: TempRef, sz: u8) !void {
         try self.b.guestStore(.i64, a, v, memOp(sz));
     }
 
-    fn place(self: *L, o: Operand) !Place {
+    pub fn place(self: *L, o: Operand) !Place {
         return switch (o) {
             .reg => |r| .{ .reg = r },
             .mem => |m| .{ .mem = try self.addr(m) },
@@ -695,14 +704,14 @@ const L = struct {
         };
     }
 
-    fn readPlace(self: *L, p: Place, sz: u8) !TempRef {
+    pub fn readPlace(self: *L, p: Place, sz: u8) !TempRef {
         return switch (p) {
             .reg => |r| self.getReg(r),
             .mem => |a| self.load(a, sz),
         };
     }
 
-    fn writePlace(self: *L, p: Place, sz: u8, v: TempRef) !void {
+    pub fn writePlace(self: *L, p: Place, sz: u8, v: TempRef) !void {
         return switch (p) {
             .reg => |r| self.setReg(r, v),
             .mem => |a| self.store(a, v, sz),
@@ -710,7 +719,7 @@ const L = struct {
     }
 
     /// A source operand's value at `sz` bytes.
-    fn read(self: *L, o: Operand, sz: u8) !TempRef {
+    pub fn read(self: *L, o: Operand, sz: u8) !TempRef {
         return switch (o) {
             .reg => |r| self.getReg(r),
             .mem => |m| self.load(try self.addr(m), sz),
@@ -722,26 +731,26 @@ const L = struct {
     // -- the stack -------------------------------------------------------------
 
     /// The stack's address size: 8 in 64-bit code, else SS.B's.
-    fn ssz(self: *const L) u8 {
+    pub fn ssz(self: *const L) u8 {
         if (self.m64()) return 8;
         return if (self.mode & M.ss32 != 0) 4 else 2;
     }
 
-    fn stackAddr(self: *L, sp: TempRef) !TempRef {
+    pub fn stackAddr(self: *L, sp: TempRef) !TempRef {
         return self.segAddr(.ss, try self.trunc(sp, self.ssz()));
     }
 
     /// RSP less `n`, wrapped to the stack size (unwritten).
-    fn spMinus(self: *L, n: u64) !TempRef {
+    pub fn spMinus(self: *L, n: u64) !TempRef {
         return self.trunc(try self.bini(.sub, self.g.r[4], n), self.ssz());
     }
 
-    fn setSp(self: *L, v: TempRef) !void {
+    pub fn setSp(self: *L, v: TempRef) !void {
         return self.setGpr(self.ssz(), 4, v);
     }
 
     /// Push `v` (`sz` bytes): the store, then RSP.
-    fn push(self: *L, v: TempRef, sz: u8) !void {
+    pub fn push(self: *L, v: TempRef, sz: u8) !void {
         const sp = try self.spMinus(sz);
         try self.store(try self.stackAddr(sp), v, sz);
         try self.setSp(sp);
@@ -749,25 +758,25 @@ const L = struct {
 
     /// The value on top of the stack (`sz` bytes), and RSP past it
     /// (unwritten).
-    fn pop(self: *L, sz: u8) !struct { v: TempRef, sp: TempRef } {
+    pub fn pop(self: *L, sz: u8) !struct { v: TempRef, sp: TempRef } {
         const sp = self.g.r[4];
         const v = try self.load(try self.stackAddr(sp), sz);
         return .{ .v = v, .sp = try self.trunc(try self.bini(.add, sp, sz), self.ssz()) };
     }
 
     /// PUSH/POP's operand size: 64 or 16 in 64-bit code, else 32 or 16.
-    fn stackOp(self: *const L) u8 {
+    pub fn stackOp(self: *const L) u8 {
         return self.i.osize / 8;
     }
 
     // -- flags -----------------------------------------------------------------
 
-    fn setFlag(self: *L, f: TempRef, v: TempRef) !void {
+    pub fn setFlag(self: *L, f: TempRef, v: TempRef) !void {
         try self.b.mov(.i64, f, v);
     }
 
     /// ZF, SF and PF from a result truncated to `sz`.
-    fn zsp(self: *L, r: TempRef, sz: u8) !void {
+    pub fn zsp(self: *L, r: TempRef, sz: u8) !void {
         const z = try self.setc(.eq, r, try self.k(0));
         const s = try self.msb(r, sz);
         try self.setFlag(self.g.zf, z);
@@ -775,7 +784,7 @@ const L = struct {
         try self.setFlag(self.g.pf, r);
     }
 
-    fn flagsLogic(self: *L, r: TempRef, sz: u8) !void {
+    pub fn flagsLogic(self: *L, r: TempRef, sz: u8) !void {
         const zero = try self.k(0);
         try self.zsp(r, sz);
         try self.setFlag(self.g.cf, zero);
@@ -784,7 +793,7 @@ const L = struct {
     }
 
     /// r = a + b (+ carry), all truncated to `sz`.
-    fn flagsAdd(self: *L, a: TempRef, x: TempRef, r: TempRef, sz: u8, carry: ?TempRef, keep_cf: bool) !void {
+    pub fn flagsAdd(self: *L, a: TempRef, x: TempRef, r: TempRef, sz: u8, carry: ?TempRef, keep_cf: bool) !void {
         var cf = try self.setc(.ltu, r, a);
         if (carry) |c| cf = try self.bin(.bit_or, cf, try self.bin(.bit_and, c, try self.setc(.eq, r, a)));
         const of = try self.msb(try self.bin(.bit_and, try self.bin(.bit_xor, a, r), try self.bin(.bit_xor, x, r)), sz);
@@ -796,7 +805,7 @@ const L = struct {
     }
 
     /// r = a - b (- borrow), all truncated to `sz`.
-    fn flagsSub(self: *L, a: TempRef, x: TempRef, r: TempRef, sz: u8, borrow: ?TempRef, keep_cf: bool) !void {
+    pub fn flagsSub(self: *L, a: TempRef, x: TempRef, r: TempRef, sz: u8, borrow: ?TempRef, keep_cf: bool) !void {
         var cf = try self.setc(.ltu, a, x);
         if (borrow) |c| cf = try self.bin(.bit_or, cf, try self.bin(.bit_and, c, try self.setc(.eq, a, x)));
         const of = try self.msb(try self.bin(.bit_and, try self.bin(.bit_xor, a, x), try self.bin(.bit_xor, a, r)), sz);
@@ -808,13 +817,13 @@ const L = struct {
     }
 
     /// PF as a bit: the parity of the result's low byte.
-    fn parity(self: *L) !TempRef {
+    pub fn parity(self: *L) !TempRef {
         const c = try self.un(.ctpop, try self.bini(.bit_and, self.g.pf, 0xff));
         return self.bini(.bit_xor, try self.bini(.bit_and, c, 1), 1);
     }
 
     /// Condition `cc` (the opcode's low nibble) as 0 or 1.
-    fn cond(self: *L, cc: u4) !TempRef {
+    pub fn cond(self: *L, cc: u4) !TempRef {
         const g = self.g;
         const v = switch (cc >> 1) {
             0 => g.of,
@@ -831,7 +840,7 @@ const L = struct {
     }
 
     /// RFLAGS as the flags make it.
-    fn rflags(self: *L) !TempRef {
+    pub fn rflags(self: *L) !TempRef {
         const g = self.g;
         var v = g.eflags;
         v = try self.bin(.bit_or, v, g.cf);
@@ -845,7 +854,7 @@ const L = struct {
 
     /// Set the arithmetic flags from the bits of `v` in `mask` (a subset
     /// of CF PF AF ZF SF, and OF and DF).
-    fn setFlagsFrom(self: *L, v: TempRef, mask: u64) !void {
+    pub fn setFlagsFrom(self: *L, v: TempRef, mask: u64) !void {
         const g = self.g;
         if (mask & F.cf != 0) try self.setFlag(g.cf, try self.bit(v, 0));
         if (mask & F.pf != 0) try self.setFlag(g.pf, try self.bini(.bit_xor, try self.bit(v, 2), 1));
@@ -860,7 +869,7 @@ const L = struct {
 
     /// Raise exception `vec` (with error code `err`, if it has one) at this
     /// instruction.
-    fn raise(self: *L, vec: u32, err: ?u32) !Flow {
+    pub fn raise(self: *L, vec: u32, err: ?u32) !Flow {
         const code = vec | (if (err != null) Vec.has_error else 0);
         try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(code), try self.k(err orelse 0), try self.k(self.next) });
         try self.b.exitTb(0);
@@ -868,30 +877,30 @@ const L = struct {
     }
 
     /// #UD, `w` the instruction's first bytes (for the stop's report).
-    fn raiseBytes(self: *L, vec: u32, w: [4]u8) !Flow {
+    pub fn raiseBytes(self: *L, vec: u32, w: [4]u8) !Flow {
         self.next = self.pc;
         try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(vec), try self.k(std.mem.readInt(u32, &w, .little)), try self.k(self.pc) });
         try self.b.exitTb(0);
         return .jumped;
     }
 
-    fn ud(self: *L) !Flow {
+    pub fn ud(self: *L) !Flow {
         return self.raise(Vec.ud, null);
     }
 
-    fn notImplemented(self: *L) !Flow {
+    pub fn notImplemented(self: *L) !Flow {
         return self.raise(Vec.not_implemented, null);
     }
 
     /// With TF set as the instruction began: #DB once it is done, at the
     /// RIP it left (written by then).
-    fn stepTrap(self: *L) !void {
+    pub fn stepTrap(self: *L) !void {
         if (self.mode & M.tf == 0) return;
         try self.call(.control, null, &.{ try self.k(self.pc), try self.k(Ctl.single_step), try self.k(0), try self.k(0) });
     }
 
     /// Jump to RIP `target` (a constant).
-    fn exitTo(self: *L, target: u64) !void {
+    pub fn exitTo(self: *L, target: u64) !void {
         try self.b.movi(.i64, self.g.rip, target);
         if (self.mode & M.tf != 0) {
             try self.stepTrap();
@@ -901,7 +910,7 @@ const L = struct {
     }
 
     /// Jump to the RIP in `v`.
-    fn exitDyn(self: *L, v: TempRef) !void {
+    pub fn exitDyn(self: *L, v: TempRef) !void {
         try self.b.mov(.i64, self.g.rip, v);
         if (self.mode & M.tf != 0) {
             try self.stepTrap();
@@ -911,7 +920,7 @@ const L = struct {
     }
 
     /// After a helper that set CS and RIP itself: leave the block.
-    fn exitHelper(self: *L) !Flow {
+    pub fn exitHelper(self: *L) !Flow {
         try self.stepTrap();
         try self.b.exitTb(0);
         return .jumped;
@@ -919,7 +928,7 @@ const L = struct {
 
     /// The far transfers and fast system calls (`Ctl`): `sel` the target
     /// selector (a constant or a temp), `v` the offset or immediate.
-    fn control(self: *L, op: u8, sel: ?TempRef, v: TempRef) !Flow {
+    pub fn control(self: *L, op: u8, sel: ?TempRef, v: TempRef) !Flow {
         var packed_op = try self.k(op | @as(u64, self.i.osize / 8) << 8);
         if (sel) |s| packed_op = try self.bin(.bit_or, packed_op, try self.bini(.shl, try self.trunc(s, 2), 16));
         try self.call(.control, null, &.{ try self.k(self.pc), packed_op, v, try self.k(self.next) });
@@ -928,12 +937,12 @@ const L = struct {
 
     /// A near branch's target RIP: the next RIP plus `rel`, at the operand
     /// size.
-    fn relTarget(self: *L, rel: i64) u64 {
+    pub fn relTarget(self: *L, rel: i64) u64 {
         return (self.ripOf(self.next) +% @as(u64, @bitCast(rel))) & sizeMask(self.i.osize / 8) & ipMask(self.mode);
     }
 
     /// Branch to `target` if `c` (0 or 1) is set, else fall through.
-    fn branchIf(self: *L, c: TempRef, target: u64) !Flow {
+    pub fn branchIf(self: *L, c: TempRef, target: u64) !Flow {
         const taken = try self.b.newLabel();
         try self.b.brcond(.i64, .ne, c, try self.k(0), taken);
         try self.exitTo(self.ripOf(self.next));
@@ -944,15 +953,16 @@ const L = struct {
 
     // -- dispatch ---------------------------------------------------------------
 
-    fn op0(self: *const L) Operand {
+    pub fn op0(self: *const L) Operand {
         return self.i.ops[0];
     }
-    fn op1(self: *const L) Operand {
+    pub fn op1(self: *const L) Operand {
         return self.i.ops[1];
     }
 
     pub fn liftOne(self: *L) !Flow {
         const i = &self.i;
+        if (try vec_lift.lift(self)) |f| return f;
         return switch (i.op) {
             .add, .@"or", .adc, .sbb, .@"and", .sub, .xor, .cmp, .@"test" => self.alu(),
             .inc, .dec => self.incDec(),
@@ -1133,7 +1143,7 @@ const L = struct {
                 try self.exitTo(self.ripOf(self.next));
                 return .jumped;
             },
-            .nop, .pause, .endbr64, .endbr32, .wait, .lfence, .mfence, .sfence, .prefetch, .prefetchw, .prefetchnta, .prefetcht0, .prefetcht1, .prefetcht2, .clflush => .next,
+            .nop, .pause, .endbr64, .endbr32, .lfence, .mfence, .sfence, .prefetch, .prefetchw, .prefetchnta, .prefetcht0, .prefetcht1, .prefetcht2, .clflush => .next,
             .movnti => {
                 const sz = opSize(self.op1());
                 try self.store(try self.addr(self.op0().mem), try self.getReg(self.op1().reg), sz);
@@ -1234,7 +1244,7 @@ const L = struct {
     }
 
     /// What is neither in X86-2 nor an encoding the qemu64 CPU has.
-    fn other(self: *L) !Flow {
+    pub fn other(self: *L) !Flow {
         const i = &self.i;
         // MOV to and from CRn, and segment registers, come in as `mov`;
         // what remains: the instructions qemu64 lacks (#UD), and the rest
@@ -1248,32 +1258,32 @@ const L = struct {
         };
     }
 
-    fn cpl(self: *const L) u2 {
+    pub fn cpl(self: *const L) u2 {
         return @intCast((self.mode & M.cpl) >> M.cpl_shift);
     }
 
     /// CLI/STI's check: CPL at most IOPL (the key carries both).
-    fn ioplOk(self: *const L) bool {
+    pub fn ioplOk(self: *const L) bool {
         return self.cpl() <= (self.mode >> M.iopl_shift) & 3;
     }
 
     /// IN, OUT, INS and OUTS: in protected mode CPL at most IOPL, and not
     /// in virtual-8086 mode (the TSS's I/O bitmap is not consulted: as if
     /// it denied every port).
-    fn ioOk(self: *const L) bool {
+    pub fn ioOk(self: *const L) bool {
         if (self.mode & M.pe == 0) return true;
         return self.mode & M.vm86 == 0 and self.ioplOk();
     }
 
     /// Linear `a` plus `n`, wrapped as linear addresses are.
-    fn linAdd(self: *L, a: TempRef, n: u64) !TempRef {
+    pub fn linAdd(self: *L, a: TempRef, n: u64) !TempRef {
         const v = try self.bini(.add, a, n);
         return if (self.m64()) v else self.trunc(v, 4);
     }
 
     /// PUSHA: AX CX DX BX, the SP before, BP SI DI, every store before SP
     /// moves.
-    fn pusha(self: *L) !Flow {
+    pub fn pusha(self: *L) !Flow {
         const sz = self.stackOp();
         const sp0 = try self.getGpr(8, 4);
         for (0..8) |n| {
@@ -1285,7 +1295,7 @@ const L = struct {
     }
 
     /// POPA: DI SI BP, SP's slot skipped, BX DX CX AX; the loads first.
-    fn popa(self: *L) !Flow {
+    pub fn popa(self: *L) !Flow {
         const sz = self.stackOp();
         const sp0 = try self.getGpr(8, 4);
         var v: [8]TempRef = undefined;
@@ -1300,7 +1310,7 @@ const L = struct {
         return .next;
     }
 
-    fn softInt(self: *L, vec: u32) !Flow {
+    pub fn softInt(self: *L, vec: u32) !Flow {
         try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(vec | Vec.soft), try self.k(0), try self.k(self.next) });
         try self.b.exitTb(0);
         return .jumped;
@@ -1308,7 +1318,7 @@ const L = struct {
 
     // -- arithmetic --------------------------------------------------------------
 
-    fn alu(self: *L) !Flow {
+    pub fn alu(self: *L) !Flow {
         const i = &self.i;
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
@@ -1336,7 +1346,7 @@ const L = struct {
         return .next;
     }
 
-    fn incDec(self: *L) !Flow {
+    pub fn incDec(self: *L) !Flow {
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
         const a = try self.readPlace(p, sz);
@@ -1348,7 +1358,7 @@ const L = struct {
         return .next;
     }
 
-    fn notNeg(self: *L) !Flow {
+    pub fn notNeg(self: *L) !Flow {
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
         const a = try self.readPlace(p, sz);
@@ -1363,7 +1373,7 @@ const L = struct {
         return .next;
     }
 
-    fn mov(self: *L) !Flow {
+    pub fn mov(self: *L) !Flow {
         const d = self.op0();
         const s = self.op1();
         // Segment registers.
@@ -1419,13 +1429,13 @@ const L = struct {
 
     /// A segment register's selector (from the CPU state, which the trace
     /// shows; the lifter has no global for it).
-    fn call1(self: *L, seg: Reg) !TempRef {
+    pub fn call1(self: *L, seg: Reg) !TempRef {
         const v = try self.tmp();
         try self.call(.sys, v, &.{ try self.k(Sys.sel_base + seg.num()), try self.k(0), try self.k(0) });
         return v;
     }
 
-    fn movx(self: *L) !Flow {
+    pub fn movx(self: *L) !Flow {
         const d = self.op0().reg;
         const s = self.op1();
         const from = opSize(s);
@@ -1435,7 +1445,7 @@ const L = struct {
         return .next;
     }
 
-    fn xchg(self: *L) !Flow {
+    pub fn xchg(self: *L) !Flow {
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
         const r = self.op1().reg;
@@ -1446,7 +1456,7 @@ const L = struct {
         return .next;
     }
 
-    fn xadd(self: *L) !Flow {
+    pub fn xadd(self: *L) !Flow {
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
         const r = self.op1().reg;
@@ -1460,7 +1470,7 @@ const L = struct {
         return .next;
     }
 
-    fn cmpxchg(self: *L) !Flow {
+    pub fn cmpxchg(self: *L) !Flow {
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
         const acc = try self.getGpr(sz, 0);
@@ -1498,13 +1508,13 @@ const L = struct {
         return .next;
     }
 
-    fn depositT(self: *L, into: TempRef, v: TempRef, len: u8) !TempRef {
+    pub fn depositT(self: *L, into: TempRef, v: TempRef, len: u8) !TempRef {
         const d = try self.tmp();
         try self.b.deposit(.i64, d, into, v, 0, len);
         return d;
     }
 
-    fn cmpxchgWide(self: *L) !Flow {
+    pub fn cmpxchgWide(self: *L) !Flow {
         const wide = self.i.op == .cmpxchg16b;
         const h: u8 = if (wide) 8 else 4;
         const a = try self.addr(self.op0().mem);
@@ -1533,7 +1543,7 @@ const L = struct {
         return .next;
     }
 
-    fn portOf(self: *L, o: Operand) !TempRef {
+    pub fn portOf(self: *L, o: Operand) !TempRef {
         return switch (o) {
             .imm => |v| self.k(v.value & 0xff),
             else => self.getReg(.dx),
@@ -1542,7 +1552,7 @@ const L = struct {
 
     // -- the stack ------------------------------------------------------------------
 
-    fn pushOp(self: *L) !Flow {
+    pub fn pushOp(self: *L) !Flow {
         const sz = self.stackOp();
         const o = self.op0();
         if (o == .reg and isSeg(o.reg)) {
@@ -1557,7 +1567,7 @@ const L = struct {
         return .next;
     }
 
-    fn popOp(self: *L) !Flow {
+    pub fn popOp(self: *L) !Flow {
         const sz = self.stackOp();
         const o = self.op0();
         const p = try self.pop(sz);
@@ -1588,7 +1598,7 @@ const L = struct {
         return .next;
     }
 
-    fn popf(self: *L) !Flow {
+    pub fn popf(self: *L) !Flow {
         const sz = self.stackOp();
         const p = try self.pop(sz);
         // What POPF may change: at CPL 0 everything but VM, VIF and VIP
@@ -1606,7 +1616,7 @@ const L = struct {
         return .end;
     }
 
-    fn enter(self: *L) !Flow {
+    pub fn enter(self: *L) !Flow {
         const sz = self.stackOp();
         const ss = self.ssz();
         const frame: u64 = self.op0().imm.value;
@@ -1630,7 +1640,7 @@ const L = struct {
         return .next;
     }
 
-    fn callNear(self: *L) !Flow {
+    pub fn callNear(self: *L) !Flow {
         const sz = self.i.osize / 8;
         const ret_rip = try self.k(self.ripOf(self.next) & sizeMask(sz));
         switch (self.op0()) {
@@ -1647,7 +1657,7 @@ const L = struct {
         return .jumped;
     }
 
-    fn ret(self: *L) !Flow {
+    pub fn ret(self: *L) !Flow {
         const sz = self.i.osize / 8;
         const p = try self.pop(sz);
         var sp = p.sp;
@@ -1661,7 +1671,7 @@ const L = struct {
 
     /// The count operand, masked as the hardware masks it (31, 63 for 64-bit
     /// operands).
-    fn count(self: *L, o: Operand, sz: u8) !TempRef {
+    pub fn count(self: *L, o: Operand, sz: u8) !TempRef {
         const m: u64 = if (sz == 8) 63 else 31;
         return switch (o) {
             .imm => |v| self.k(v.value & m),
@@ -1671,12 +1681,12 @@ const L = struct {
 
     /// `flag = c == 0 ? flag : v` -- or just `v` when the count is a
     /// non-zero constant.
-    fn flagUnlessZero(self: *L, f: TempRef, c: TempRef, v: TempRef, const_count: bool) !void {
+    pub fn flagUnlessZero(self: *L, f: TempRef, c: TempRef, v: TempRef, const_count: bool) !void {
         if (const_count) return self.setFlag(f, v);
         try self.setFlag(f, try self.mvc(.eq, c, try self.k(0), f, v));
     }
 
-    fn shift(self: *L) !Flow {
+    pub fn shift(self: *L) !Flow {
         const i = &self.i;
         const sz = opSize(self.op0());
         const bits: u64 = @as(u64, sz) * 8;
@@ -1774,7 +1784,7 @@ const L = struct {
     /// SHLD and SHRD, as QEMU does them: 16-bit operands concatenate
     /// A:B:A (Intel's behaviour for counts above 16), 16 and 32 shift a
     /// 64-bit concatenation, 64 shift each half.
-    fn shiftDouble(self: *L) !Flow {
+    pub fn shiftDouble(self: *L) !Flow {
         const right = self.i.op == .shrd;
         const sz = opSize(self.op0());
         const p = try self.place(self.op0());
@@ -1837,7 +1847,7 @@ const L = struct {
         return .next;
     }
 
-    fn op2(self: *const L) Operand {
+    pub fn op2(self: *const L) Operand {
         return self.i.ops[2];
     }
 
@@ -1845,7 +1855,7 @@ const L = struct {
 
     /// BT, BTS, BTR, BTC. A register bit offset into memory addresses the
     /// word it names (signed); only CF changes.
-    fn bitTest(self: *L) !Flow {
+    pub fn bitTest(self: *L) !Flow {
         const i = &self.i;
         const sz = opSize(self.op0());
         const bits: u64 = @as(u64, sz) * 8;
@@ -1892,7 +1902,7 @@ const L = struct {
     /// BSF and BSR (TZCNT and LZCNT are these on qemu64, which lacks BMI1
     /// and ABM): a zero source leaves the destination's value (a 32-bit one
     /// still zero-extends); the flags are the logic flags of the source.
-    fn bitScan(self: *L) !Flow {
+    pub fn bitScan(self: *L) !Flow {
         const sz = opSize(self.op0());
         const d = self.op0().reg;
         const s = try self.read(self.op1(), sz);
@@ -1907,7 +1917,7 @@ const L = struct {
 
     // -- multiplication ------------------------------------------------------------
 
-    fn multiply(self: *L) !Flow {
+    pub fn multiply(self: *L) !Flow {
         const i = &self.i;
         const signed = i.op == .imul;
         const zero = try self.k(0);
@@ -1963,7 +1973,7 @@ const L = struct {
 
     /// QEMU's CC_OP_MUL: CF = OF = the overflow, ZF/SF/PF of the low half,
     /// AF clear.
-    fn mulFlags(self: *L, lo: TempRef, ovf: TempRef, sz: u8) !void {
+    pub fn mulFlags(self: *L, lo: TempRef, ovf: TempRef, sz: u8) !void {
         try self.zsp(lo, sz);
         try self.setFlag(self.g.cf, ovf);
         try self.setFlag(self.g.of, ovf);
@@ -1973,12 +1983,12 @@ const L = struct {
     // -- strings ------------------------------------------------------------------
 
     /// rSI or rDI (`n`) moved on by `delta` at the address size.
-    fn advance(self: *L, n: u4, delta: TempRef) !void {
+    pub fn advance(self: *L, n: u4, delta: TempRef) !void {
         const a = self.asz();
         try self.setGpr(a, n, try self.trunc(try self.bin(.add, try self.getGpr(a, n), delta), a));
     }
 
-    fn string(self: *L) !Flow {
+    pub fn string(self: *L) !Flow {
         const i = &self.i;
         const cmp = i.op == .cmps or i.op == .scas;
         if (i.rep == .none) {
@@ -2003,7 +2013,7 @@ const L = struct {
     }
 
     /// One iteration of a string instruction.
-    fn stringBody(self: *L) !void {
+    pub fn stringBody(self: *L) !void {
         const i = &self.i;
         // The operands: X (DS:rSI, overridable) and Y (ES:rDI).
         var xseg: Reg = .ds;
@@ -2066,7 +2076,7 @@ const L = struct {
 
     // -- system ------------------------------------------------------------------
 
-    fn system(self: *L) !Flow {
+    pub fn system(self: *L) !Flow {
         const i = &self.i;
         if (self.cpl() != 0 and i.op != .sgdt and i.op != .sidt and i.op != .str and i.op != .sldt and i.op != .smsw)
             return self.raise(Vec.gp, 0);
@@ -2152,7 +2162,13 @@ test "every x86 encoding lifts to IR that verifies, or to an exception, without 
         defer b.deinit();
         var mode: u64 = rnd.uintLessThan(u64, 3) | (rnd.int(u64) & 0xfffc & ~M.code);
         if (mode & M.code != 2) mode |= @as(u64, rnd.int(u16)) << M.cs_base_shift;
-        try translate(&space, layout, 0x100, mode, 1, &b);
-        try b.verify();
+        translate(&space, layout, 0x100, mode, 1, &b) catch |e| {
+            std.debug.print("translate {x} mode {x}: {t}\n", .{ w, mode, e });
+            return e;
+        };
+        b.verify() catch |e| {
+            std.debug.print("verify {x} mode {x}: {t}\n", .{ w, mode, e });
+            return e;
+        };
     }
 }
