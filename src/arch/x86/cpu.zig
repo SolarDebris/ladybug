@@ -2021,6 +2021,8 @@ pub const Cpu = struct {
                     7 => s.dr7,
                     else => s.dr[n],
                 };
+                // DR6 and DR7's upper halves are reserved: #GP(0).
+                if (n >= 6 and b >> 32 != 0) return self.raise(Vec.gp, 0, .fault, a, a);
                 switch (n) {
                     6 => s.dr6 = (b & 0xffff_ffff) | 0xffff_0ff0,
                     7 => s.dr7 = (b & 0xffff_ffff) | 0x400,
@@ -2328,4 +2330,15 @@ test "INT1 raises #DB past itself and leaves DR6 alone" {
     try t.expectEqual(Stop{ .wfi = 0x3000 }, s.stop);
     try t.expectEqual(@as(u64, 0x1001), try s.qword(s.cpu.state.r[4]));
     try t.expectEqual(@as(u64, 0xffff_0ff0), s.cpu.sys.dr6);
+}
+
+test "MOV to DR7 with a bit of 63:32 set is #GP(0)" {
+    const t = std.testing;
+    // mov rax, 1 << 32; mov dr7, rax
+    const s = try SysTest.run(&.{ 0x48, 0xb8, 0, 0, 0, 0, 1, 0, 0, 0, 0x0f, 0x23, 0xf8 }, null);
+    defer s.deinit();
+    try t.expectEqual(Stop{ .wfi = 0x3000 }, s.stop);
+    try t.expectEqual(@as(u64, 0), try s.qword(s.cpu.state.r[4]));
+    try t.expectEqual(@as(u64, 0x100a), try s.qword(s.cpu.state.r[4] + 8));
+    try t.expectEqual(@as(u64, 0x400), s.cpu.sys.dr7);
 }
