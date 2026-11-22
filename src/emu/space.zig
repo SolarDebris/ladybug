@@ -402,6 +402,11 @@ pub const AddressSpace = struct {
     written: [written_max]u64 = undefined,
     written_n: u8 = 0,
     written_all: bool = false,
+    /// Set (when not null) by every write to a code page: an architecture
+    /// whose code is written as it runs (x86, which has no flush
+    /// instruction) points it at its exit request, so the running block
+    /// ends after the store and what follows is lifted afresh.
+    smc_exit: ?*bool = null,
     /// While the engine translates a block: the code pages its fetches
     /// touched (`fetchPages`).
     fetch_rec: [fetch_rec_max]u64 = undefined,
@@ -965,6 +970,7 @@ pub const AddressSpace = struct {
     /// A write landed on a page holding code: remember which.
     fn noteCodeWrite(self: *AddressSpace, r: *const Region, page: usize) void {
         self.code_written = true;
+        if (self.smc_exit) |p| p.* = true;
         if (self.written_all) return;
         const key = codeKey(self.regionIndex(r), page);
         for (self.written[0..self.written_n]) |k| if (k == key) return;

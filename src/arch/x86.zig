@@ -1,10 +1,19 @@
-//! x86 (16-, 32- and 64-bit; PLAN.md M14): the decoder and the
-//! disassembler. The KVM half's boot state lives in x86_64.zig.
+//! x86 (16-, 32- and 64-bit; PLAN.md M14): the decoder, the disassembler,
+//! the lifter and the CPU. The KVM half's boot state lives in x86_64.zig.
 
+pub const cpu = @import("x86/cpu.zig");
 pub const decode = @import("x86/decode.zig");
 pub const disas = @import("x86/disas.zig");
+pub const lift = @import("x86/lift.zig");
+pub const tests = @import("x86/tests.zig");
+
+pub const Cpu = cpu.Cpu;
+pub const State = cpu.State;
 
 test {
+    _ = cpu;
     _ = decode;
     _ = disas;
+    _ = lift;
+    _ = tests;
 }
