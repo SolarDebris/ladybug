@@ -33,10 +33,11 @@
 //!
 //! What touches the system state goes through helpers (`HelperId`), and so
 //! do CPUID, RDTSC, the MSRs, DIV and IDIV (128-bit dividends, #DE) and
-//! exceptions. X86-2 lifts the integer ISA at CPL 0; what the system phase
-//! (X86-3) adds -- far transfers, IRET, SYSCALL, task and descriptor
-//! instructions beyond LGDT/LIDT -- raises the `not_implemented` pseudo
-//! vector, which the CPU turns into a stop.
+//! exceptions, and so do the far transfers, IRET, the fast system calls and
+//! TF's single step (`control`), which set CS and RIP themselves and end
+//! the block. What ladybug does not lift (ARPL, BOUND, LAR, LSL, VERR,
+//! VERW, the x87 and SSE) raises the `not_implemented` pseudo vector,
+//! which the CPU turns into a stop.
 
 const std = @import("std");
 const ir = @import("../../ir.zig");
@@ -66,7 +67,7 @@ pub const HelperId = enum(u32) {
     exception,
     /// (): CPUID, from EAX and ECX into EAX, EBX, ECX and EDX.
     cpuid,
-    /// (): RDTSC into EDX:EAX.
+    /// (pc): RDTSC into EDX:EAX (#GP at CPL > 0 under CR4.TSD).
     rdtsc,
     /// (pc): RDMSR (ECX) into EDX:EAX.
     rdmsr,
@@ -83,6 +84,11 @@ pub const HelperId = enum(u32) {
     load_seg,
     /// (op, a, b) -> value: the descriptor-table instructions (`Sys`).
     sys,
+    /// (pc, op | osize << 8 | selector << 16, value, next): far
+    /// transfers, the fast system calls, and TF's single step (`Ctl`).
+    control,
+    /// (pc, op, imm): DAA, DAS, AAA, AAS, AAM, AAD (`Bcd`).
+    bcd,
     /// (): a block boundary a superblock trace swallowed. Touches no guest
     /// state.
     clock_sync,
@@ -95,11 +101,44 @@ pub const Vec = struct {
     pub const bp: u32 = 3;
     pub const of: u32 = 4;
     pub const ud: u32 = 6;
+    pub const df: u32 = 8;
+    pub const ts: u32 = 10;
+    pub const np: u32 = 11;
+    pub const ss: u32 = 12;
     pub const gp: u32 = 13;
+    pub const pf: u32 = 14;
     /// Not an exception: an instruction ladybug does not lift (yet).
     pub const not_implemented: u32 = 0xff;
     pub const has_error: u32 = 1 << 8;
     pub const soft: u32 = 1 << 9;
+    /// A trap: it returns past the instruction (INT1).
+    pub const trap: u32 = 1 << 10;
+};
+
+/// What `HelperId.control` does.
+pub const Ctl = struct {
+    pub const jmp_far: u8 = 0;
+    pub const call_far: u8 = 1;
+    /// `value` is RET's immediate.
+    pub const ret_far: u8 = 2;
+    pub const iret: u8 = 3;
+    pub const syscall: u8 = 4;
+    pub const sysret: u8 = 5;
+    pub const sysenter: u8 = 6;
+    pub const sysexit: u8 = 7;
+    pub const swapgs: u8 = 8;
+    /// #DB after an instruction that began with TF set, at the RIP it left.
+    pub const single_step: u8 = 9;
+};
+
+/// What `HelperId.bcd` does.
+pub const Bcd = struct {
+    pub const daa: u64 = 0;
+    pub const das: u64 = 1;
+    pub const aaa: u64 = 2;
+    pub const aas: u64 = 3;
+    pub const aam: u64 = 4;
+    pub const aad: u64 = 5;
 };
 
 /// What `HelperId.sys` does.
@@ -120,6 +159,9 @@ pub const Sys = struct {
     pub const lldt: u64 = 12;
     /// -> segment register `op - sel_base`'s selector.
     pub const sel_base: u64 = 16;
+    /// `dr_read + n` (pc) -> DRn; `dr_write + n` (pc, value).
+    pub const dr_read: u64 = 32;
+    pub const dr_write: u64 = 40;
 };
 
 /// RFLAGS bits.
@@ -324,7 +366,9 @@ pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, ma
     var pc = start;
     var n: u32 = 0;
     const cs_base = mode >> M.cs_base_shift;
-    while (n < max_insns) {
+    // TF: one instruction, then #DB (QEMU's single step).
+    const limit: u32 = if (mode & M.tf != 0) 1 else max_insns;
+    while (n < limit) {
         if (n > 0 and (pc ^ start) >> 12 != 0) break;
         const f = fetchInsn(space, pc, mode);
         if (f == .fault) {
@@ -358,6 +402,7 @@ pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, ma
             },
             .end => {
                 try b.movi(.i64, g.rip, l.ripOf(l.next));
+                try l.stepTrap();
                 try b.exitTb(0);
                 b.pc_end = l.next;
                 return;
@@ -366,7 +411,11 @@ pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, ma
         pc = l.next;
     }
     try b.movi(.i64, g.rip, (pc -% cs_base) & ipMask(mode));
-    try gotoTb(b);
+    if (mode & M.tf != 0) {
+        var l = L{ .b = b, .g = &g, .pc = pc, .mode = mode, .cs_base = cs_base };
+        try l.stepTrap();
+        try b.exitTb(0);
+    } else try gotoTb(b);
     b.pc_end = pc;
 }
 
@@ -829,16 +878,47 @@ const L = struct {
         return self.raise(Vec.not_implemented, null);
     }
 
+    /// With TF set as the instruction began: #DB once it is done, at the
+    /// RIP it left (written by then).
+    fn stepTrap(self: *L) !void {
+        if (self.mode & M.tf == 0) return;
+        try self.call(.control, null, &.{ try self.k(self.pc), try self.k(Ctl.single_step), try self.k(0), try self.k(0) });
+    }
+
     /// Jump to RIP `target` (a constant).
     fn exitTo(self: *L, target: u64) !void {
         try self.b.movi(.i64, self.g.rip, target);
+        if (self.mode & M.tf != 0) {
+            try self.stepTrap();
+            return self.b.exitTb(0);
+        }
         try gotoTb(self.b);
     }
 
     /// Jump to the RIP in `v`.
     fn exitDyn(self: *L, v: TempRef) !void {
         try self.b.mov(.i64, self.g.rip, v);
+        if (self.mode & M.tf != 0) {
+            try self.stepTrap();
+            return self.b.exitTb(0);
+        }
         try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+    }
+
+    /// After a helper that set CS and RIP itself: leave the block.
+    fn exitHelper(self: *L) !Flow {
+        try self.stepTrap();
+        try self.b.exitTb(0);
+        return .jumped;
+    }
+
+    /// The far transfers and fast system calls (`Ctl`): `sel` the target
+    /// selector (a constant or a temp), `v` the offset or immediate.
+    fn control(self: *L, op: u8, sel: ?TempRef, v: TempRef) !Flow {
+        var packed_op = try self.k(op | @as(u64, self.i.osize / 8) << 8);
+        if (sel) |s| packed_op = try self.bin(.bit_or, packed_op, try self.bini(.shl, try self.trunc(s, 2), 16));
+        try self.call(.control, null, &.{ try self.k(self.pc), packed_op, v, try self.k(self.next) });
+        return self.exitHelper();
     }
 
     /// A near branch's target RIP: the next RIP plus `rel`, at the operand
@@ -993,8 +1073,10 @@ const L = struct {
                 try self.call(.div, null, &.{ try self.k(self.pc), try self.k(kind), v });
                 return .next;
             },
-            .movs, .cmps, .stos, .lods, .scas, .ins, .outs => self.string(),
+            .movs, .cmps, .stos, .lods, .scas => self.string(),
+            .ins, .outs => if (!self.ioOk()) self.raise(Vec.gp, 0) else self.string(),
             .in => {
+                if (!self.ioOk()) return self.raise(Vec.gp, 0);
                 const sz = opSize(self.op0());
                 const port = try self.portOf(self.op1());
                 const v = try self.load(try self.bini(.add, port, io_base), sz);
@@ -1002,6 +1084,7 @@ const L = struct {
                 return .next;
             },
             .out => {
+                if (!self.ioOk()) return self.raise(Vec.gp, 0);
                 const sz = opSize(self.op1());
                 const port = try self.portOf(self.op0());
                 try self.store(try self.bini(.add, port, io_base), try self.getGpr(sz, 0), sz);
@@ -1056,7 +1139,7 @@ const L = struct {
                 return .next;
             },
             .rdtsc => {
-                try self.call(.rdtsc, null, &.{});
+                try self.call(.rdtsc, null, &.{try self.k(self.pc)});
                 return .next;
             },
             .rdmsr, .wrmsr => {
@@ -1066,8 +1149,79 @@ const L = struct {
             },
             .int3 => self.softInt(Vec.bp),
             .int => self.softInt(@intCast(self.op0().imm.value)),
-            .into => self.notImplemented(),
-            .int1 => self.raise(Vec.db, null),
+            .into => {
+                // #OF when OF is set (a software interrupt), else nothing.
+                const take = try self.b.newLabel();
+                try self.b.brcond(.i64, .ne, self.g.of, try self.k(0), take);
+                try self.exitTo(self.ripOf(self.next));
+                try self.b.setLabel(take);
+                return self.softInt(Vec.of);
+            },
+            .int1 => {
+                try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(Vec.db | Vec.trap), try self.k(0), try self.k(self.next) });
+                try self.b.exitTb(0);
+                return .jumped;
+            },
+            .jmp_far, .call_far => {
+                const op: u8 = if (i.op == .jmp_far) Ctl.jmp_far else Ctl.call_far;
+                switch (self.op0()) {
+                    .far => |f| return self.control(op, try self.k(f.seg), try self.k(f.off & sizeMask(i.osize / 8))),
+                    else => |o| {
+                        const osz = i.osize / 8;
+                        const a = try self.addr(o.mem);
+                        const off = try self.load(a, osz);
+                        const sel = try self.load(try self.linAdd(a, osz), 2);
+                        return self.control(op, sel, off);
+                    },
+                }
+            },
+            .ret_far => return self.control(Ctl.ret_far, null, try self.k(if (i.nops > 0) self.op0().imm.value & 0xffff else 0)),
+            .iret => return self.control(Ctl.iret, null, try self.k(0)),
+            .syscall => return self.control(Ctl.syscall, null, try self.k(0)),
+            .sysret => return self.control(Ctl.sysret, null, try self.k(0)),
+            .sysenter => return self.control(Ctl.sysenter, null, try self.k(0)),
+            .sysexit => return self.control(Ctl.sysexit, null, try self.k(0)),
+            .swapgs => {
+                try self.call(.control, null, &.{ try self.k(self.pc), try self.k(Ctl.swapgs), try self.k(0), try self.k(self.next) });
+                return .next;
+            },
+            .lds, .les, .lss, .lfs, .lgs => {
+                // A far pointer: the offset at the operand size, then the
+                // selector; the segment is loaded before the register.
+                const osz = i.osize / 8;
+                const a = try self.addr(self.op1().mem);
+                const off = try self.load(a, osz);
+                const sel = try self.load(try self.linAdd(a, osz), 2);
+                const seg: Reg = switch (i.op) {
+                    .lds => .ds,
+                    .les => .es,
+                    .lss => .ss,
+                    .lfs => .fs,
+                    else => .gs,
+                };
+                try self.call(.load_seg, null, &.{ try self.k(self.pc), try self.k(seg.num()), sel });
+                try self.setReg(self.op0().reg, off);
+                return .end;
+            },
+            .pusha => self.pusha(),
+            .popa => self.popa(),
+            .daa, .das, .aaa, .aas, .aam, .aad => {
+                const op: u64 = switch (i.op) {
+                    .daa => Bcd.daa,
+                    .das => Bcd.das,
+                    .aaa => Bcd.aaa,
+                    .aas => Bcd.aas,
+                    .aam => Bcd.aam,
+                    else => Bcd.aad,
+                };
+                const imm: u64 = if (i.nops > 0) self.op0().imm.value & 0xff else 10;
+                try self.call(.bcd, null, &.{ try self.k(self.pc), try self.k(op), try self.k(imm) });
+                return .next;
+            },
+            .salc => {
+                try self.setReg(.al, try self.un(.neg, self.g.cf));
+                return .next;
+            },
             .ud2, .ud0, .ud1 => self.ud(),
             .lgdt, .lidt, .sgdt, .sidt, .str, .sldt, .smsw, .lmsw, .clts, .invlpg, .ltr, .lldt, .invd, .wbinvd => self.system(),
             else => self.other(),
@@ -1096,6 +1250,49 @@ const L = struct {
     /// CLI/STI's check: CPL at most IOPL (the key carries both).
     fn ioplOk(self: *const L) bool {
         return self.cpl() <= (self.mode >> M.iopl_shift) & 3;
+    }
+
+    /// IN, OUT, INS and OUTS: in protected mode CPL at most IOPL, and not
+    /// in virtual-8086 mode (the TSS's I/O bitmap is not consulted: as if
+    /// it denied every port).
+    fn ioOk(self: *const L) bool {
+        if (self.mode & M.pe == 0) return true;
+        return self.mode & M.vm86 == 0 and self.ioplOk();
+    }
+
+    /// Linear `a` plus `n`, wrapped as linear addresses are.
+    fn linAdd(self: *L, a: TempRef, n: u64) !TempRef {
+        const v = try self.bini(.add, a, n);
+        return if (self.m64()) v else self.trunc(v, 4);
+    }
+
+    /// PUSHA: AX CX DX BX, the SP before, BP SI DI, every store before SP
+    /// moves.
+    fn pusha(self: *L) !Flow {
+        const sz = self.stackOp();
+        const sp0 = try self.getGpr(8, 4);
+        for (0..8) |n| {
+            const at = try self.stackAddr(try self.trunc(try self.bini(.sub, sp0, sz * (n + 1)), self.ssz()));
+            try self.store(at, try self.getGpr(sz, @intCast(n)), sz);
+        }
+        try self.setSp(try self.trunc(try self.bini(.sub, sp0, sz * 8), self.ssz()));
+        return .next;
+    }
+
+    /// POPA: DI SI BP, SP's slot skipped, BX DX CX AX; the loads first.
+    fn popa(self: *L) !Flow {
+        const sz = self.stackOp();
+        const sp0 = try self.getGpr(8, 4);
+        var v: [8]TempRef = undefined;
+        for (0..8) |n| {
+            v[n] = try self.load(try self.stackAddr(try self.trunc(try self.bini(.add, sp0, sz * n), self.ssz())), sz);
+        }
+        for (0..8) |n| {
+            if (n == 3) continue;
+            try self.setGpr(sz, @intCast(7 - n), v[n]);
+        }
+        try self.setSp(try self.trunc(try self.bini(.add, sp0, sz * 8), self.ssz()));
+        return .next;
     }
 
     fn softInt(self: *L, vec: u32) !Flow {
@@ -1192,8 +1389,19 @@ const L = struct {
             try self.setReg(d.reg, try self.trunc(v, d.reg.bits() / 8));
             return .next;
         }
-        if ((d == .reg and isIn(d.reg, .dr0, .dr15)) or (s == .reg and isIn(s.reg, .dr0, .dr15)))
-            return self.notImplemented();
+        if (d == .reg and isIn(d.reg, .dr0, .dr15)) {
+            if (self.cpl() != 0) return self.raise(Vec.gp, 0);
+            const v = try self.getReg(s.reg);
+            try self.call(.sys, null, &.{ try self.k(Sys.dr_write + (d.reg.num() & 7)), try self.k(self.pc), v });
+            return .next;
+        }
+        if (s == .reg and isIn(s.reg, .dr0, .dr15)) {
+            if (self.cpl() != 0) return self.raise(Vec.gp, 0);
+            const v = try self.tmp();
+            try self.call(.sys, v, &.{ try self.k(Sys.dr_read + (s.reg.num() & 7)), try self.k(self.pc), try self.k(0) });
+            try self.setReg(d.reg, try self.trunc(v, d.reg.bits() / 8));
+            return .next;
+        }
         const sz = opSize(d);
         const v = try self.read(s, sz);
         switch (d) {
@@ -1899,6 +2107,11 @@ const L = struct {
             },
             .clts => {
                 try self.call(.sys, null, &.{ try self.k(Sys.clts), zero, zero });
+                return .end;
+            },
+            .lmsw => {
+                const v = try self.read(self.op0(), 2);
+                try self.call(.mov_cr, null, &.{ try self.k(self.pc), try self.k(16 | 32), v });
                 return .end;
             },
             .invlpg => {

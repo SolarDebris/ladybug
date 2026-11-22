@@ -902,6 +902,9 @@ pub const AddressSpace = struct {
         // Fetching from nowhere is never survivable: there is no instruction to
         // run, and inventing one would send the guest somewhere meaningless.
         if (kind == .fetch) return AccessError.Unmapped;
+        // x86's port window: a port nothing claims reads all ones and
+        // drops writes, whatever the policy (QEMU's unassigned ports).
+        if (addr >= io_base and addr - io_base < 0x1_0000) return if (kind == .write) 0 else sizeMask(size);
         switch (self.policy) {
             .fault => return AccessError.Unmapped,
             .log => {

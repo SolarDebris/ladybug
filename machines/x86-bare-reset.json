@@ -1,0 +1,37 @@
+{
+  "name": "x86-bare-reset",
+  "description": "QEMU's microvm (qemu-system-x86_64 -M microvm,acpi=off,x-option-roms=off,pic=off,pit=off,rtc=off -cpu qemu64,-svm -icount shift=0,sleep=off) as tests/firmware/x86's images use it, entered at the reset vector: real mode, CS f000 (base ffff0000), EIP fff0, EDX 00060fb1 (CPUID 1's signature), EFLAGS 2, CR0 60000010. 128 MiB of RAM at 0, the 128 KiB ROM (-bios) at the top of 4 GiB, the ISA 16550 on port 0x3f8. Memory nothing claims reads 0 and drops writes, and a port nothing claims reads all ones, as QEMU's do. The TSC is QEMU's icount clock, one tick an instruction from reset.",
+  "arch": "x86_64",
+  "cpu": "qemu64",
+  "memory": [
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x0",
+      "size": "128M"
+    },
+    {
+      "name": "rom",
+      "kind": "rom",
+      "base": "0xfffe0000",
+      "size": "128K"
+    }
+  ],
+  "flash": "rom",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "io": "0x3f8",
+      "size": "8",
+      "args": {}
+    }
+  ],
+  "unmapped": "log",
+  "timebase": {
+    "tick_ns": 1,
+    "count_hz": 1000000000,
+    "boot_ticks": 0
+  }
+}

@@ -1,11 +1,18 @@
-//! The x86 CPU (PLAN.md M14, X86-2): register state, the engine interface,
-//! CPUID, the TSC, the MSRs, the control registers and segment loads, as
+//! The x86 CPU (PLAN.md M14, X86-2 and X86-3): register state, the engine
+//! interface, CPUID, the TSC, the MSRs, the control and debug registers,
+//! segment and descriptor loads, paging (paging.zig) as the address
+//! space's MMU, far transfers, the fast system calls, and exception and
+//! interrupt delivery through the IVT and the 32- and 64-bit IDTs, as
 //! QEMU's `qemu64` less SVM has them (the CPU oracle_x86.py pins).
 //!
-//! X86-2 runs flat long mode at CPL 0: no MMU, and an exception stops the
-//! run (with no IDT the oracle's QEMU triple-faults and exits there too).
-//! X86-3 adds paging, the modes and their transitions, and delivery
-//! through the IVT and IDT.
+//! What a helper raises is delivered there and then (the helper ends its
+//! block, redirected); a fault in the delivery is a double fault, and one
+//! in that a triple fault, which stops the run (`lockup`) as QEMU
+//! -no-reboot exits. Not modelled: task switches (a task gate, a far
+//! transfer to a TSS or through a call gate, IRET with NT: #GP), the I/O
+//! permission bitmap, virtual-8086 mode's entry and exit, debug
+//! breakpoints (DR0-DR7 are read and written only), and the STI/MOV SS
+//! interrupt shadow (nothing interrupts the CPU before X86-6).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -18,6 +25,7 @@ const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
+const paging = @import("paging.zig");
 const F = lift.F;
 const M = lift.M;
 const Vec = lift.Vec;
@@ -267,6 +275,7 @@ pub const Sys = extern struct {
     idtr_base: u64 = 0,
     ldtr: Seg = .{ .attr = 0x8200 },
     tr: Seg = .{ .attr = 0x8b00 },
+    dr: [4]u64 = @splat(0),
     dr6: u64 = 0xffff_0ff0,
     dr7: u64 = 0x400,
     star: u64 = 0,
@@ -282,10 +291,34 @@ pub const Sys = extern struct {
     /// What a TSC write added.
     tsc_adjust: u64 = 0,
     cpl: u8 = 0,
-    /// The interrupt shadow (STI, MOV SS): X86-3.
+    /// The interrupt shadow (STI, MOV SS): not modelled -- nothing
+    /// interrupts the CPU yet (the LAPIC is X86-6's).
     shadow: u8 = 0,
     _pad: [6]u8 = @splat(0),
 };
+
+/// An exception raised inside a helper or a delivery, before it is
+/// delivered: the error code goes with it when the vector has one.
+pub const Pending = struct { vec: u8 = 0, err: u32 = 0 };
+
+/// How an event returns: a fault to the instruction (pushing its RIP),
+/// a trap or a software interrupt past it; a software interrupt (INT n,
+/// INT3, INTO) also checks the gate's DPL and pushes no error code.
+pub const Kind = enum { fault, trap, soft };
+
+/// Raised inside the CPU's own work; `Cpu.pending` says what.
+const Fault = error{Fault};
+
+const Cr0 = paging.CR0;
+const Cr4 = paging.CR4;
+
+/// The vectors that push an error code.
+fn hasErrorCode(vec: u8) bool {
+    return switch (vec) {
+        8, 10, 11, 12, 13, 14, 17 => true,
+        else => false,
+    };
+}
 
 pub const Cpu = struct {
     state: State = .{},
@@ -294,8 +327,7 @@ pub const Cpu = struct {
     sys: Sys = .{},
     stop: ?Stop = null,
     redirect: bool = false,
-    /// Where exception entry and return are reported (X86-3 delivers
-    /// them).
+    /// Where exception entry and return are reported.
     trace_events: ?emu.trace.EventSink = null,
     deferred_stop: ?Stop = null,
     sleeping: bool = false,
@@ -306,6 +338,16 @@ pub const Cpu = struct {
     /// `smc_exit`), and by devices: the block ends after the instruction.
     exit_request: bool = false,
     last_retired: u64 = 0,
+    /// Halves of the address space whose translations may have changed
+    /// since the engine last asked (all of it: CR3, INVLPG, CR0, CR4).
+    remap: u2 = 0,
+    /// Why the last translation through the MMU failed.
+    mmu_fault: union(enum) { none, gp, pf: u32 } = .none,
+    /// The exception a `Fault` stands for.
+    pending: Pending = .{},
+    /// The exception being delivered, for the double-fault rules (QEMU's
+    /// `old_exception`); -1 between deliveries.
+    old_exception: i16 = -1,
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures.
@@ -341,7 +383,8 @@ pub const Cpu = struct {
         self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
-        self.space.tlb.flush();
+        self.old_exception = -1;
+        self.mappingChanged();
     }
 
     pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
@@ -350,11 +393,16 @@ pub const Cpu = struct {
         // Code is written as it runs: a store to a code page ends the
         // block after it, so the next instruction is lifted afresh.
         space.smc_exit = &self.exit_request;
+        space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe };
+        space.tlb.flush();
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
         if (self.space.smc_exit == &self.exit_request) self.space.smc_exit = null;
+        if (self.space.mmu) |m| if (m.ctx == @as(*anyopaque, self)) {
+            self.space.mmu = null;
+        };
         gpa.destroy(self);
     }
 
@@ -368,6 +416,7 @@ pub const Cpu = struct {
         self.sleeping = false;
         self.exit_request = false;
         self.last_retired = 0;
+        self.old_exception = -1;
         return null;
     }
 
@@ -404,7 +453,153 @@ pub const Cpu = struct {
             .dr7 = e.dr7,
             .cpl = e.cpl,
         };
+        self.mappingChanged();
+    }
+
+    // -- address translation -----------------------------------------------------
+
+    /// What translation depends on changed (CR0, CR3, CR4, EFER, INVLPG,
+    /// CPL): the fast path forgets, and blocks are checked again before
+    /// they run.
+    fn mappingChanged(self: *Cpu) void {
         self.space.tlb.flush();
+        self.remap = 3;
+    }
+
+    pub fn takeRemap(self: *Cpu) u2 {
+        defer self.remap = 0;
+        return self.remap;
+    }
+
+    /// The CPL now: CR0.PE clear is real mode, CPL 0.
+    fn cpl(self: *const Cpu) u2 {
+        return if (self.state.cr0 & Cr0.pe == 0) 0 else @intCast(self.sys.cpl & 3);
+    }
+
+    fn setCpl(self: *Cpu, c: u2) void {
+        if (self.sys.cpl == c) return;
+        self.sys.cpl = c;
+        // The U/S checks the fast path cached were the old CPL's.
+        self.space.tlb.flush();
+    }
+
+    fn pagingRegs(self: *const Cpu) paging.Regs {
+        return .{ .cr0 = self.state.cr0, .cr3 = self.sys.cr3, .cr4 = self.sys.cr4, .efer = self.state.efer };
+    }
+
+    fn physRead(ctx: *anyopaque, pa: u64, size: u8) u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        var buf: [8]u8 = @splat(0);
+        self.space.readBytes(pa, buf[0..size]) catch return 0;
+        return std.mem.readInt(u64, &buf, .little);
+    }
+
+    fn physWrite(ctx: *anyopaque, pa: u64, size: u8, v: u64) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, v, .little);
+        self.space.writeBytesHooked(pa, buf[0..size]) catch {};
+    }
+
+    fn phys(self: *Cpu) paging.Phys {
+        return .{ .ctx = self, .read = physRead, .write = physWrite };
+    }
+
+    /// `va` translated as the MMU does: the port window (`io_base`, which
+    /// only IN and OUT reach: in long mode the window is not canonical,
+    /// outside it a linear address has 32 bits) is physical.
+    fn mapVa(self: *Cpu, va: u64, kind: emu.space.AccessKind, user: bool, update: bool) paging.Result {
+        if (va >= lift.io_base and va - lift.io_base < 0x1_0000) return .{ .pa = va };
+        return paging.walk(self.pagingRegs(), self.phys(), va, kind, user, update);
+    }
+
+    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        switch (self.mapVa(va, kind, unpriv or self.cpl() == 3, true)) {
+            .pa => |pa| return pa,
+            .gp => self.mmu_fault = .gp,
+            .pf => |e| self.mmu_fault = .{ .pf = e },
+            .none => unreachable,
+        }
+        return error.Translation;
+    }
+
+    /// The fast path's question: the page's physical address if all of it
+    /// allows `kind` without the walk writing an A or D bit.
+    fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        return switch (self.mapVa(page, kind, self.cpl() == 3, false)) {
+            .pa => |pa| pa,
+            else => null,
+        };
+    }
+
+    /// Raise `vec` (with `err`, if it has an error code) from inside the
+    /// CPU's own work.
+    fn fail(self: *Cpu, vec: u8, err: u32) Fault {
+        self.pending = .{ .vec = vec, .err = err };
+        return error.Fault;
+    }
+
+    /// Linear `va` to physical for the CPU's own accesses (descriptor
+    /// tables, the TSS, the stack an exception pushes to): supervisor ones
+    /// unless `user`. A #PF sets CR2.
+    fn xlate(self: *Cpu, va_in: u64, kind: emu.space.AccessKind, user: bool) Fault!u64 {
+        const va = if (self.state.efer & EFER.lma != 0) va_in else va_in & 0xffff_ffff;
+        return switch (paging.walk(self.pagingRegs(), self.phys(), va, kind, user, true)) {
+            .pa => |pa| pa,
+            .gp => self.fail(Vec.gp, 0),
+            .pf => |e| {
+                self.sys.cr2 = va;
+                return self.fail(Vec.pf, e);
+            },
+            .none => unreachable,
+        };
+    }
+
+    /// Read `size` bytes at linear `va` (supervisor), page by page.
+    fn readLin(self: *Cpu, va: u64, size: u8) Fault!u64 {
+        const first: u64 = 0x1000 - (va & 0xfff);
+        const pa0 = try self.xlate(va, .read, false);
+        if (size <= first) return physRead(self, pa0, size);
+        const pa1 = try self.xlate(va +% first, .read, false);
+        const lo = physRead(self, pa0, @intCast(first));
+        const hi = physRead(self, pa1, @intCast(size - first));
+        return lo | hi << @intCast(first * 8);
+    }
+
+    /// Writes the CPU makes as one: every page translated (and its fault
+    /// raised) before any byte is written.
+    const Writes = struct {
+        n: usize = 0,
+        va: [12]u64 = undefined,
+        size: [12]u8 = undefined,
+        v: [12]u64 = undefined,
+
+        fn add(self: *Writes, va: u64, size: u8, v: u64) void {
+            self.va[self.n] = va;
+            self.size[self.n] = size;
+            self.v[self.n] = v;
+            self.n += 1;
+        }
+    };
+
+    fn commit(self: *Cpu, w: *const Writes) Fault!void {
+        var pa: [12][2]u64 = undefined;
+        for (0..w.n) |i| {
+            const first: u64 = 0x1000 - (w.va[i] & 0xfff);
+            pa[i][0] = try self.xlate(w.va[i], .write, false);
+            pa[i][1] = if (w.size[i] > first) try self.xlate(w.va[i] +% first, .write, false) else 0;
+        }
+        for (0..w.n) |i| {
+            const first: u64 = 0x1000 - (w.va[i] & 0xfff);
+            if (w.size[i] <= first) {
+                physWrite(self, pa[i][0], w.size[i], w.v[i]);
+            } else {
+                physWrite(self, pa[i][0], @intCast(first), w.v[i]);
+                physWrite(self, pa[i][1], @intCast(w.size[i] - first), w.v[i] >> @intCast(first * 8));
+            }
+        }
     }
 
     // -- engine interface ----------------------------------------------------
@@ -442,7 +637,7 @@ pub const Cpu = struct {
             m |= 2;
         } else if (st.seg_attr[cs] & A.db != 0) m |= 1;
         if (st.seg_attr[ss] & A.db != 0) m |= M.ss32;
-        m |= @as(u64, self.sys.cpl & 3) << M.cpl_shift;
+        m |= @as(u64, self.cpl()) << M.cpl_shift;
         if (st.cr0 & 1 != 0) m |= M.pe;
         if (st.eflags & F.vm != 0) m |= M.vm86;
         if (st.efer & EFER.lma != 0) m |= M.lma;
@@ -510,12 +705,27 @@ pub const Cpu = struct {
     /// line: QEMU never translates it.
     pub const fetch_fault_uncounted = {};
 
-    /// A fetch, load or store failed. X86-2 has no exception delivery, so
-    /// it stops the run (QEMU, with no IDT, triple-faults there).
+    /// A fetch, load or store failed. A translation that failed is #PF
+    /// (CR2 the address) or, for a non-canonical address, #GP(0); anything
+    /// else (a write to ROM, a fetch from nowhere) stops the run, as does
+    /// every fault with --stop-on-fault.
     pub fn onMemFault(self: *Cpu, f: emu.engine.MemFault) ?Stop {
-        self.logFault(if (f.kind == .fetch) "fetch fault" else "memory fault", f.pc);
-        if (f.kind == .fetch) return .{ .unmapped_fetch = f.va };
-        return .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
+        const mf = self.mmu_fault;
+        self.mmu_fault = .none;
+        if (self.cfg.stop_on_fault or f.err != error.Translation or mf == .none) {
+            self.logFault(if (f.kind == .fetch) "fetch fault" else "memory fault", f.pc);
+            if (f.kind == .fetch) return .{ .unmapped_fetch = f.va };
+            return .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
+        }
+        const rip = self.state.rip;
+        switch (mf) {
+            .pf => |e| {
+                self.sys.cr2 = f.va;
+                if (!self.raiseEvent(Vec.pf, e, .fault, rip, rip, f.pc)) return .{ .lockup = f.pc };
+            },
+            else => if (!self.raiseEvent(Vec.gp, 0, .fault, rip, rip, f.pc)) return .{ .lockup = f.pc },
+        }
+        return null;
     }
 
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
@@ -577,7 +787,7 @@ pub const Cpu = struct {
         if (reg < 16) self.state.r[reg] = value;
     }
 
-    /// Devices' interrupt lines: nothing in X86-2 takes them (the PIC,
+    /// Devices' interrupt lines: nothing in X86-3 takes them (the PIC,
     /// IOAPIC and LAPIC are X86-6's).
     pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
         return .{ .ctx = self, .func = irqLine };
@@ -677,7 +887,10 @@ pub const Cpu = struct {
             Msr.sysenter_esp => s.sysenter_esp = v,
             Msr.sysenter_eip => s.sysenter_eip = v,
             Msr.pat => s.pat = v,
-            Msr.efer => self.state.efer = (self.state.efer & ~EFER.writable) | (v & EFER.writable),
+            Msr.efer => {
+                self.state.efer = (self.state.efer & ~EFER.writable) | (v & EFER.writable);
+                self.mappingChanged();
+            },
             Msr.star => s.star = v,
             Msr.lstar => s.lstar = v,
             Msr.cstar => s.cstar = v,
@@ -708,12 +921,64 @@ pub const Cpu = struct {
 
     // -- segments ------------------------------------------------------------------
 
+    fn setSeg(self: *Cpu, n: usize, sel: u16, base: u64, limit: u32, attr: u32) void {
+        const st = &self.state;
+        st.seg_sel[n] = sel;
+        st.seg_base[n] = base;
+        st.seg_limit[n] = limit;
+        st.seg_attr[n] = attr;
+    }
+
+    fn descBase(d: u64) u64 {
+        const lo: u32 = @truncate(d);
+        const hi: u32 = @truncate(d >> 32);
+        return (lo >> 16) | ((hi & 0xff) << 16) | (hi & 0xff00_0000);
+    }
+
+    fn descLimit(d: u64) u32 {
+        const lo: u32 = @truncate(d);
+        const hi: u32 = @truncate(d >> 32);
+        var limit: u32 = (lo & 0xffff) | (hi & 0xf_0000);
+        if (hi & A.g != 0) limit = (limit << 12) | 0xfff;
+        return limit;
+    }
+
+    fn descAttr(d: u64) u32 {
+        return @as(u32, @truncate(d >> 32)) & 0x00ff_ff00;
+    }
+
+    fn setSegFromDesc(self: *Cpu, n: usize, sel: u16, d: u64) void {
+        self.setSeg(n, sel, descBase(d), descLimit(d), descAttr(d));
+    }
+
+    /// The 8-byte descriptor `sel` names, or null if it is beyond its
+    /// table's limit. Read as the CPU reads the tables (supervisor; a #PF
+    /// is the instruction's).
+    fn descriptor(self: *Cpu, sel: u16) Fault!?u64 {
+        const ti = sel & 4 != 0;
+        const base = if (ti) self.sys.ldtr.base else self.sys.gdtr_base;
+        const limit = if (ti) self.sys.ldtr.limit else self.sys.gdtr_limit;
+        const off: u64 = sel & 0xfff8;
+        if (off + 7 > limit) return null;
+        return try self.readLin(base + off, 8);
+    }
+
+    /// Set a descriptor's accessed bit, as the CPU does on a load.
+    fn setAccessed(self: *Cpu, sel: u16, d: u64) Fault!void {
+        if (d & (@as(u64, A.accessed) << 32) != 0) return;
+        const base = if (sel & 4 != 0) self.sys.ldtr.base else self.sys.gdtr_base;
+        var w: Writes = .{};
+        w.add(base + (sel & 0xfff8) + 5, 1, (d >> 40) | 1);
+        // In ROM the write is dropped (the GDT the boot uses presets it).
+        try self.commit(&w);
+    }
+
     /// Load segment register `n` with `sel`: in real and virtual-8086 mode
     /// the selector times 16; otherwise the descriptor from the GDT or LDT
     /// (a null selector to DS, ES, FS or GS, and to SS in 64-bit mode at
     /// CPL 0, loads an unusable segment). The checks QEMU makes that fail
     /// raise #GP, #SS or #NP with the selector.
-    fn loadSeg(self: *Cpu, n: usize, sel: u16, at: u64) interp.HelperError!void {
+    fn loadSeg(self: *Cpu, n: usize, sel: u16) Fault!void {
         const st = &self.state;
         if (st.cr0 & 1 == 0 or st.eflags & F.vm != 0) {
             st.seg_sel[n] = sel;
@@ -724,68 +989,566 @@ pub const Cpu = struct {
             }
             return;
         }
+        const c = self.cpl();
         if (sel & ~@as(u16, 3) == 0) {
-            if (n == ss and !(st.code64() and self.sys.cpl != 3 and sel & 3 == self.sys.cpl)) return self.raise(Vec.gp, at, 0, true);
-            st.seg_sel[n] = sel;
-            st.seg_base[n] = 0;
-            st.seg_limit[n] = 0;
-            st.seg_attr[n] = 0;
-            if (n == ss) st.seg_attr[n] = @as(u32, self.sys.cpl) << A.dpl_shift;
+            if (n == ss and !(st.code64() and c != 3 and sel & 3 == c)) return self.fail(Vec.gp, 0);
+            self.setSeg(n, sel, 0, 0, if (n == ss) @as(u32, c) << A.dpl_shift else 0);
             return;
         }
-        const d = self.descriptor(sel) orelse return self.raise(Vec.gp, at, sel & 0xfffc, true);
+        const d = try self.descriptor(sel) orelse return self.fail(Vec.gp, sel & 0xfffc);
         const hi: u32 = @truncate(d >> 32);
         const dpl: u8 = @intCast((hi >> 13) & 3);
         const rpl: u8 = @intCast(sel & 3);
         const code = hi & (1 << 11) != 0;
         const readable = hi & (1 << 9) != 0;
         const writable = !code and readable;
-        if (hi & A.s == 0) return self.raise(Vec.gp, at, sel & 0xfffc, true);
+        if (hi & A.s == 0) return self.fail(Vec.gp, sel & 0xfffc);
         if (n == ss) {
-            if (!writable or rpl != self.sys.cpl or dpl != self.sys.cpl) return self.raise(Vec.gp, at, sel & 0xfffc, true);
+            if (!writable or rpl != c or dpl != c) return self.fail(Vec.gp, sel & 0xfffc);
         } else {
-            if (code and !readable) return self.raise(Vec.gp, at, sel & 0xfffc, true);
-            const conforming = code and hi & (1 << 10) != 0;
-            if (!conforming and (dpl < self.sys.cpl or dpl < rpl)) return self.raise(Vec.gp, at, sel & 0xfffc, true);
+            if (code and !readable) return self.fail(Vec.gp, sel & 0xfffc);
+            const conf = code and hi & (1 << 10) != 0;
+            if (!conf and (dpl < c or dpl < rpl)) return self.fail(Vec.gp, sel & 0xfffc);
         }
-        if (hi & A.p == 0) return self.raise(if (n == ss) 12 else 11, at, sel & 0xfffc, true);
-        self.setAccessed(sel, d);
+        if (hi & A.p == 0) return self.fail(if (n == ss) Vec.ss else Vec.np, sel & 0xfffc);
+        try self.setAccessed(sel, d);
         self.setSegFromDesc(n, sel, d | (@as(u64, A.accessed) << 32));
     }
 
-    fn setSegFromDesc(self: *Cpu, n: usize, sel: u16, d: u64) void {
-        const st = &self.state;
-        const lo: u32 = @truncate(d);
+    /// A code segment's descriptor for a far transfer to `sel`, checked
+    /// as QEMU's ljmp/lcall/lret do up to the privilege rules, which the
+    /// callers make.
+    fn codeDesc(self: *Cpu, sel: u16) Fault!u64 {
+        if (sel & 0xfffc == 0) return self.fail(Vec.gp, 0);
+        const d = try self.descriptor(sel) orelse return self.fail(Vec.gp, sel & 0xfffc);
         const hi: u32 = @truncate(d >> 32);
-        var limit: u32 = (lo & 0xffff) | (hi & 0xf_0000);
-        if (hi & A.g != 0) limit = (limit << 12) | 0xfff;
-        st.seg_sel[n] = sel;
-        st.seg_base[n] = (lo >> 16) | ((hi & 0xff) << 16) | (hi & 0xff00_0000);
-        st.seg_limit[n] = limit;
-        st.seg_attr[n] = hi & 0x00ff_ff00;
+        if (hi & A.s == 0 or hi & (1 << 11) == 0) return self.fail(Vec.gp, sel & 0xfffc);
+        return d;
     }
 
-    /// The 8-byte descriptor `sel` names, or null if it is beyond its
-    /// table's limit.
-    fn descriptor(self: *Cpu, sel: u16) ?u64 {
-        const ti = sel & 4 != 0;
-        const base = if (ti) self.sys.ldtr.base else self.sys.gdtr_base;
-        const limit = if (ti) self.sys.ldtr.limit else self.sys.gdtr_limit;
-        const off: u64 = sel & 0xfff8;
-        if (off + 7 > limit) return null;
-        var buf: [8]u8 = undefined;
-        self.space.readBytes(base + off, &buf) catch return null;
-        return std.mem.readInt(u64, &buf, .little);
+    fn dplOf(d: u64) u2 {
+        return @intCast((d >> 45) & 3);
     }
 
-    /// Set a descriptor's accessed bit, as the CPU does on a load (a
-    /// table in ROM keeps it clear: the write is the guest's problem).
-    fn setAccessed(self: *Cpu, sel: u16, d: u64) void {
-        if (d & (@as(u64, A.accessed) << 32) != 0) return;
-        const base = if (sel & 4 != 0) self.sys.ldtr.base else self.sys.gdtr_base;
-        const at = base + (sel & 0xfff8) + 5;
-        const b: [1]u8 = .{@truncate((d >> 40) | 1)};
-        self.space.writeBytesHooked(at, &b) catch {};
+    fn conforming(d: u64) bool {
+        return (d >> 42) & 1 != 0;
+    }
+
+    fn present(d: u64) bool {
+        return (d >> 47) & 1 != 0;
+    }
+
+    /// The stack's address mask: SS.B's 32 bits or 16 (attributes `attr`).
+    fn spMask(attr: u32) u64 {
+        return if (attr & A.db != 0) 0xffff_ffff else 0xffff;
+    }
+
+    /// `v` into RSP under `mask`, keeping the bits above it.
+    fn setSp(self: *Cpu, v: u64, mask: u64) void {
+        const r = &self.state.r[4];
+        // A 32-bit stack's write zero-extends, as any 32-bit write does.
+        r.* = if (mask == 0xffff_ffff) v & mask else if (mask == 0xffff) (r.* & ~mask) | (v & mask) else v;
+    }
+
+    // -- exceptions -------------------------------------------------------------
+
+    /// QEMU's check_exception: a contributory fault while delivering one,
+    /// or a #PF's or a contributory one while delivering a #PF, is a double
+    /// fault; a fault while delivering a double fault shuts the CPU down
+    /// (null). `err` becomes #DF's.
+    fn checkException(self: *Cpu, vec: u8, err: *u32) ?u8 {
+        const old = self.old_exception;
+        if (old == Vec.df) return null;
+        const first = old == 0 or (old >= 10 and old <= 13);
+        const second = vec == 0 or (vec >= 10 and vec <= 13);
+        var v = vec;
+        if ((first and second) or (old == Vec.pf and (second or vec == Vec.pf))) {
+            v = Vec.df;
+            err.* = 0;
+        }
+        if (second or v == Vec.pf or v == Vec.df) self.old_exception = v;
+        return v;
+    }
+
+    /// Deliver `vec`, a fault at `rip` or a trap or software interrupt
+    /// returning to `next`, through the IVT or the IDT; a fault in the
+    /// delivery is delivered in turn (double fault, shutdown). False when
+    /// the CPU shuts down (a triple fault: QEMU -no-reboot exits).
+    fn raiseEvent(self: *Cpu, vec_in: u8, err_in: u32, kind_in: Kind, rip: u64, next: u64, at: u64) bool {
+        var vec = vec_in;
+        var err = err_in;
+        var kind = kind_in;
+        if (kind == .fault) vec = self.checkException(vec, &err) orelse return false;
+        while (true) {
+            self.deliver(vec, err, kind, if (kind == .fault) rip else next) catch {
+                err = self.pending.err;
+                vec = self.checkException(self.pending.vec, &err) orelse return false;
+                kind = .fault;
+                continue;
+            };
+            break;
+        }
+        self.old_exception = -1;
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = vec, .from = at, .to = self.pc() });
+        return true;
+    }
+
+    /// One delivery: everything checked and every push's page translated
+    /// before any state changes (a fault in it leaves the CPU as it was).
+    fn deliver(self: *Cpu, vec: u8, err: u32, kind: Kind, ret: u64) Fault!void {
+        const st = &self.state;
+        const has_err = kind == .fault and hasErrorCode(vec);
+        // The RFLAGS pushed: QEMU 11 sets RF in it for a fault, and for a
+        // software interrupt from CPL 3 (not CPL 0).
+        var fl = st.rflags();
+        if (kind == .fault or (kind == .soft and self.cpl() == 3)) fl |= F.rf;
+        if (st.cr0 & Cr0.pe == 0) return self.deliverReal(vec, ret, fl);
+        if (st.efer & EFER.lma != 0) return self.deliver64(vec, err, has_err, kind, ret, fl);
+        return self.deliverProt(vec, err, has_err, kind, ret, fl);
+    }
+
+    /// Real mode: the IVT's far pointer; FLAGS, CS and IP pushed.
+    fn deliverReal(self: *Cpu, vec: u8, ret: u64, fl: u64) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        if (@as(u64, vec) * 4 + 3 > s.idtr_limit) return self.fail(Vec.gp, @as(u32, vec) * 8 + 2);
+        const ent = try self.readLin(s.idtr_base + @as(u64, vec) * 4, 4);
+        const ssb = st.seg_base[ss];
+        var sp = st.r[4];
+        var w: Writes = .{};
+        for ([_]u64{ fl, st.seg_sel[cs], ret }) |v| {
+            sp -%= 2;
+            w.add(ssb + (sp & 0xffff), 2, v & 0xffff);
+        }
+        try self.commit(&w);
+        st.r[4] = (st.r[4] & ~@as(u64, 0xffff)) | (sp & 0xffff);
+        const sel: u16 = @truncate(ent >> 16);
+        st.seg_sel[cs] = sel;
+        st.seg_base[cs] = @as(u64, sel) << 4;
+        st.rip = ent & 0xffff;
+        st.eflags &= ~(F.if_ | F.tf | F.ac | F.rf);
+    }
+
+    /// A gate's checks common to both protected-mode IDTs: its type, its
+    /// DPL for a software interrupt, P, then its code segment. Returns the
+    /// code segment's descriptor and the DPL the handler runs at.
+    fn gateTarget(self: *Cpu, vec: u8, kind: Kind, gate: u64, ok_types: []const u5) Fault!struct { d: u64, dpl: u2 } {
+        const idt_err = @as(u32, vec) * 8 + 2;
+        const typ: u5 = @truncate(gate >> 40);
+        for (ok_types) |t| {
+            if (t == typ) break;
+        } else return self.fail(Vec.gp, idt_err);
+        const c = self.cpl();
+        if (kind == .soft and dplOf(gate) < c) return self.fail(Vec.gp, idt_err);
+        if (!present(gate)) return self.fail(Vec.np, idt_err);
+        const sel: u16 = @truncate(gate >> 16);
+        if (sel & 0xfffc == 0) return self.fail(Vec.gp, 0);
+        const d = try self.descriptor(sel) orelse return self.fail(Vec.gp, sel & 0xfffc);
+        const hi: u32 = @truncate(d >> 32);
+        if (hi & A.s == 0 or hi & (1 << 11) == 0) return self.fail(Vec.gp, sel & 0xfffc);
+        var dpl = dplOf(d);
+        if (dpl > c) return self.fail(Vec.gp, sel & 0xfffc);
+        if (!present(d)) return self.fail(Vec.np, sel & 0xfffc);
+        if (conforming(d)) dpl = c;
+        return .{ .d = d, .dpl = dpl };
+    }
+
+    /// The 64-bit IDT: 16-byte gates, the stack from the TSS (RSP0-2 for a
+    /// change of privilege, ISTn for a gate that names one), aligned to 16;
+    /// SS:RSP, RFLAGS, CS:RIP and the error code pushed as quadwords.
+    fn deliver64(self: *Cpu, vec: u8, err: u32, has_err: bool, kind: Kind, ret: u64, fl: u64) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        const off = @as(u64, vec) * 16;
+        if (off + 15 > s.idtr_limit) return self.fail(Vec.gp, @as(u32, vec) * 8 + 2);
+        const gate = try self.readLin(s.idtr_base + off, 8);
+        const gate_hi = try self.readLin(s.idtr_base + off + 8, 4);
+        const t = try self.gateTarget(vec, kind, gate, &.{ 14, 15 });
+        const hi: u32 = @truncate(t.d >> 32);
+        if (hi & A.l == 0 or hi & A.db != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
+        const ist: u3 = @truncate(gate >> 32);
+        const c = self.cpl();
+        const new_stack = t.dpl < c or ist != 0;
+        var rsp = st.r[4];
+        if (new_stack) {
+            const level: u64 = if (ist != 0) @as(u64, ist) + 3 else t.dpl;
+            const index = 8 * level + 4;
+            if (index + 7 > s.tr.limit) return self.fail(Vec.ts, s.tr.sel & 0xfffc);
+            rsp = try self.readLin(s.tr.base + index, 8);
+        } else if (st.eflags & F.vm != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
+        rsp &= ~@as(u64, 0xf);
+        var w: Writes = .{};
+        for ([_]u64{ st.seg_sel[ss], st.r[4], fl, st.seg_sel[cs], ret }) |v| {
+            rsp -%= 8;
+            w.add(rsp, 8, v);
+        }
+        if (has_err) {
+            rsp -%= 8;
+            w.add(rsp, 8, err);
+        }
+        try self.commit(&w);
+        if ((gate >> 40) & 1 == 0) st.eflags &= ~F.if_;
+        st.eflags &= ~(F.tf | F.vm | F.rf | F.nt);
+        if (new_stack) self.setSeg(ss, t.dpl, 0, 0, @as(u32, t.dpl) << A.dpl_shift);
+        st.r[4] = rsp;
+        const sel: u16 = @truncate(gate >> 16);
+        self.setSegFromDesc(cs, (sel & 0xfffc) | t.dpl, t.d);
+        self.setCpl(t.dpl);
+        st.rip = (gate & 0xffff) | ((gate >> 32) & 0xffff_0000) | (gate_hi << 32);
+    }
+
+    /// The 32-bit IDT: 8-byte interrupt and trap gates, 32- or 16-bit
+    /// (task gates are not modelled: #GP); a change of privilege takes
+    /// SS:ESP from the TSS.
+    fn deliverProt(self: *Cpu, vec: u8, err: u32, has_err: bool, kind: Kind, ret: u64, fl: u64) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        const off = @as(u64, vec) * 8;
+        if (off + 7 > s.idtr_limit) return self.fail(Vec.gp, @as(u32, vec) * 8 + 2);
+        const gate = try self.readLin(s.idtr_base + off, 8);
+        const t = try self.gateTarget(vec, kind, gate, &.{ 6, 7, 14, 15 });
+        const c = self.cpl();
+        var ssp: u64 = st.seg_base[ss];
+        var esp: u64 = st.r[4];
+        var mask = spMask(st.seg_attr[ss]);
+        var new_ss: ?struct { sel: u16, d: u64 } = null;
+        if (t.dpl < c) {
+            const tss = try self.stackFromTss(t.dpl);
+            esp = tss.esp;
+            new_ss = .{ .sel = tss.ss, .d = tss.d };
+            ssp = descBase(tss.d);
+            mask = spMask(descAttr(tss.d));
+        } else if (st.eflags & F.vm != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
+        const size: u8 = if ((gate >> 43) & 1 != 0) 4 else 2;
+        var w: Writes = .{};
+        var vals: [6]u64 = undefined;
+        var n: usize = 0;
+        if (new_ss != null) {
+            vals[0] = st.seg_sel[ss];
+            vals[1] = st.r[4];
+            n = 2;
+        }
+        for ([_]u64{ fl, st.seg_sel[cs], ret }) |v| {
+            vals[n] = v;
+            n += 1;
+        }
+        if (has_err) {
+            vals[n] = err;
+            n += 1;
+        }
+        for (vals[0..n]) |v| {
+            esp -%= size;
+            w.add((ssp + (esp & mask)) & 0xffff_ffff, size, v & sizeMask(size));
+        }
+        try self.commit(&w);
+        if ((gate >> 40) & 1 == 0) st.eflags &= ~F.if_;
+        st.eflags &= ~(F.tf | F.vm | F.rf | F.nt);
+        if (new_ss) |n_ss| self.setSegFromDesc(ss, (n_ss.sel & 0xfffc) | t.dpl, n_ss.d);
+        self.setSp(esp, mask);
+        const sel: u16 = @truncate(gate >> 16);
+        self.setSegFromDesc(cs, (sel & 0xfffc) | t.dpl, t.d);
+        self.setCpl(t.dpl);
+        st.rip = (gate & 0xffff) | (if (size == 4) (gate >> 32) & 0xffff_0000 else 0);
+    }
+
+    /// SS:ESP for privilege `dpl` from a 32- or 16-bit TSS, with QEMU's
+    /// checks (#TS with the selector at fault).
+    fn stackFromTss(self: *Cpu, dpl: u2) Fault!struct { ss: u16, esp: u64, d: u64 } {
+        const s = &self.sys;
+        const shift: u6 = @intCast((s.tr.attr >> 11) & 1);
+        const index = (@as(u64, dpl) * 4 + 2) << shift;
+        if (index + (@as(u64, 4) << shift) - 1 > s.tr.limit) return self.fail(Vec.ts, s.tr.sel & 0xfffc);
+        var esp: u64 = undefined;
+        var sel: u16 = undefined;
+        if (shift == 0) {
+            esp = try self.readLin(s.tr.base + index, 2);
+            sel = @truncate(try self.readLin(s.tr.base + index + 2, 2));
+        } else {
+            esp = try self.readLin(s.tr.base + index, 4);
+            sel = @truncate(try self.readLin(s.tr.base + index + 4, 2));
+        }
+        if (sel & 0xfffc == 0 or sel & 3 != dpl) return self.fail(Vec.ts, sel & 0xfffc);
+        const d = try self.descriptor(sel) orelse return self.fail(Vec.ts, sel & 0xfffc);
+        const hi: u32 = @truncate(d >> 32);
+        if (dplOf(d) != dpl or hi & A.s == 0 or hi & (1 << 11) != 0 or hi & (1 << 9) == 0 or !present(d))
+            return self.fail(Vec.ts, sel & 0xfffc);
+        return .{ .ss = sel, .esp = esp, .d = d };
+    }
+
+    // -- far transfers -------------------------------------------------------------
+
+    /// JMP FAR: in real mode the selector times 16; in protected mode to a
+    /// code segment (call and task gates are not modelled: #GP).
+    fn farJump(self: *Cpu, sel: u16, off: u64) Fault!void {
+        const st = &self.state;
+        if (st.cr0 & Cr0.pe == 0 or st.eflags & F.vm != 0) {
+            st.seg_sel[cs] = sel;
+            st.seg_base[cs] = @as(u64, sel) << 4;
+            st.rip = off;
+            return;
+        }
+        const d = try self.codeDesc(sel);
+        try self.checkFarTarget(sel, d);
+        self.setSegFromDesc(cs, (sel & 0xfffc) | self.cpl(), d);
+        st.rip = off;
+    }
+
+    /// The privilege rules of JMP and CALL FAR to a code segment, P, and
+    /// the new RIP against the limit (outside 64-bit code).
+    fn checkFarTarget(self: *Cpu, sel: u16, d: u64) Fault!void {
+        const c = self.cpl();
+        const dpl = dplOf(d);
+        if (conforming(d)) {
+            if (dpl > c) return self.fail(Vec.gp, sel & 0xfffc);
+        } else if (sel & 3 > c or dpl != c) return self.fail(Vec.gp, sel & 0xfffc);
+        if (!present(d)) return self.fail(Vec.np, sel & 0xfffc);
+    }
+
+    /// CALL FAR: push CS and the return RIP at the operand size (`osz`
+    /// bytes), then jump.
+    fn farCall(self: *Cpu, sel: u16, off: u64, osz: u8, next: u64) Fault!void {
+        const st = &self.state;
+        const real = st.cr0 & Cr0.pe == 0 or st.eflags & F.vm != 0;
+        var d: u64 = 0;
+        if (!real) {
+            d = try self.codeDesc(sel);
+            try self.checkFarTarget(sel, d);
+        }
+        var w: Writes = .{};
+        const sp = self.pushTwo(&w, st.seg_sel[cs], next, osz);
+        try self.commit(&w);
+        self.setSp(sp.sp, sp.mask);
+        if (real) {
+            st.seg_sel[cs] = sel;
+            st.seg_base[cs] = @as(u64, sel) << 4;
+        } else self.setSegFromDesc(cs, (sel & 0xfffc) | self.cpl(), d);
+        st.rip = off;
+    }
+
+    /// Two pushes of `osz` bytes on the current stack (64-bit: no base,
+    /// no mask); the new SP and its mask.
+    fn pushTwo(self: *Cpu, w: *Writes, a: u64, b: u64, osz: u8) struct { sp: u64, mask: u64 } {
+        const st = &self.state;
+        var sp = st.r[4];
+        const mask: u64 = if (st.code64()) std.math.maxInt(u64) else spMask(st.seg_attr[ss]);
+        const base: u64 = if (st.code64()) 0 else st.seg_base[ss];
+        const lin: u64 = if (st.code64()) std.math.maxInt(u64) else 0xffff_ffff;
+        for ([_]u64{ a, b }) |v| {
+            sp -%= osz;
+            w.add((base +% (sp & mask)) & lin, osz, v & sizeMask(osz));
+        }
+        return .{ .sp = sp, .mask = mask };
+    }
+
+    /// A pop for RET FAR and IRET: `osz` bytes at SP, SP moved on.
+    fn popFar(self: *Cpu, sp: *u64, mask: u64, osz: u8) Fault!u64 {
+        const st = &self.state;
+        const v = if (osz == 8)
+            try self.readLin(sp.*, 8)
+        else
+            try self.readLin((st.seg_base[ss] +% (sp.* & mask)) & 0xffff_ffff, osz);
+        sp.* +%= osz;
+        return v;
+    }
+
+    /// RET FAR (`iret` false, `addend` its immediate) and IRET, at operand
+    /// size `osz`, as QEMU's helper_ret_protected (and helper_iret_real in
+    /// real mode).
+    fn farReturn(self: *Cpu, osz: u8, iret: bool, addend: u64) Fault!void {
+        const st = &self.state;
+        const real = st.cr0 & Cr0.pe == 0 or st.eflags & F.vm != 0;
+        const mask: u64 = if (osz == 8) std.math.maxInt(u64) else if (real) 0xffff else spMask(st.seg_attr[ss]);
+        var sp = st.r[4];
+        const new_rip = try self.popFar(&sp, mask, osz);
+        const new_cs: u16 = @truncate(try self.popFar(&sp, mask, osz));
+        const new_fl = if (iret) try self.popFar(&sp, mask, osz) else 0;
+        if (real) {
+            sp +%= addend;
+            self.setSp(sp, mask);
+            st.seg_sel[cs] = new_cs;
+            st.seg_base[cs] = @as(u64, new_cs) << 4;
+            st.rip = new_rip;
+            if (iret) {
+                var m: u64 = F.tf | F.ac | F.id | F.if_ | F.iopl | F.rf | F.nt;
+                if (osz == 2) m &= 0xffff;
+                self.loadFlags(new_fl, m);
+            }
+            return;
+        }
+        if (iret and st.eflags & F.nt != 0) return self.fail(Vec.gp, 0); // task return: not modelled
+        const c = self.cpl();
+        const d = try self.codeDesc(new_cs);
+        const rpl: u2 = @truncate(new_cs);
+        if (rpl < c) return self.fail(Vec.gp, new_cs & 0xfffc);
+        if (conforming(d)) {
+            if (dplOf(d) > rpl) return self.fail(Vec.gp, new_cs & 0xfffc);
+        } else if (dplOf(d) != rpl) return self.fail(Vec.gp, new_cs & 0xfffc);
+        if (!present(d)) return self.fail(Vec.np, new_cs & 0xfffc);
+        sp +%= addend;
+        const cs64 = st.code64();
+        if (rpl == c and !(cs64 and iret)) {
+            self.setSegFromDesc(cs, new_cs, d);
+            self.setSp(sp, mask);
+        } else {
+            // To another privilege (and IRET in 64-bit code always): SS:RSP
+            // come off the stack too.
+            const new_sp = try self.popFar(&sp, mask, osz);
+            const new_ss: u16 = @truncate(try self.popFar(&sp, mask, osz));
+            var ss_attr: u32 = 0;
+            if (new_ss & 0xfffc == 0) {
+                // A null SS is allowed in long mode below CPL 3.
+                if (!(st.efer & EFER.lma != 0 and rpl != 3)) return self.fail(Vec.gp, 0);
+                ss_attr = A.g | A.db | A.p | A.s | (@as(u32, rpl) << A.dpl_shift) | 0x200 | A.accessed;
+                self.setSeg(ss, new_ss, 0, 0xffff_ffff, ss_attr);
+            } else {
+                if (new_ss & 3 != rpl) return self.fail(Vec.gp, new_ss & 0xfffc);
+                const sd = try self.descriptor(new_ss) orelse return self.fail(Vec.gp, new_ss & 0xfffc);
+                const hi: u32 = @truncate(sd >> 32);
+                if (hi & A.s == 0 or hi & (1 << 11) != 0 or hi & (1 << 9) == 0) return self.fail(Vec.gp, new_ss & 0xfffc);
+                if (dplOf(sd) != rpl) return self.fail(Vec.gp, new_ss & 0xfffc);
+                if (!present(sd)) return self.fail(Vec.np, new_ss & 0xfffc);
+                self.setSegFromDesc(ss, new_ss, sd);
+                ss_attr = descAttr(sd);
+            }
+            self.setSegFromDesc(cs, new_cs, d);
+            const nmask: u64 = if (st.code64()) std.math.maxInt(u64) else spMask(ss_attr);
+            if (rpl != c) {
+                // Data segments the new privilege may not use become null.
+                for ([_]usize{ es, ds, fs, gs }) |n| self.validateSeg(n, rpl);
+            }
+            self.setSp(new_sp +% addend, nmask);
+        }
+        self.setCpl(rpl);
+        st.rip = new_rip;
+        if (iret) {
+            // What IRET may change: by the *old* CPL.
+            var m: u64 = F.tf | F.ac | F.id | F.rf | F.nt;
+            if (c == 0) m |= F.iopl;
+            if (c <= (st.eflags >> 12) & 3) m |= F.if_;
+            if (osz == 2) m &= 0xffff;
+            self.loadFlags(new_fl, m);
+        }
+    }
+
+    /// QEMU's validate_seg: a data (or non-conforming code) segment more
+    /// privileged than `c` is made unusable, its selector null (a null FS
+    /// or GS keeps its base).
+    fn validateSeg(self: *Cpu, n: usize, c: u2) void {
+        const st = &self.state;
+        if ((n == fs or n == gs) and st.seg_sel[n] & 0xfffc == 0) return;
+        const attr = st.seg_attr[n];
+        const dpl: u2 = @truncate(attr >> A.dpl_shift);
+        const code = attr & (1 << 11) != 0;
+        if ((!code or attr & (1 << 10) == 0) and dpl < c) {
+            st.seg_sel[n] = 0;
+            st.seg_attr[n] = attr & ~A.p;
+        }
+    }
+
+    /// RFLAGS from `v`: the bits of `mask` and the arithmetic flags and DF
+    /// (QEMU's cpu_load_eflags), the rest kept.
+    fn loadFlags(self: *Cpu, v: u64, mask: u64) void {
+        const st = &self.state;
+        const old = st.rflags();
+        const keep = F.arith | F.df | mask;
+        st.setRflags((old & ~keep) | (v & keep));
+    }
+
+    // -- fast system calls --------------------------------------------------------
+
+    fn flatCode(long: bool, dpl: u2) u32 {
+        return A.g | A.p | A.s | (@as(u32, dpl) << A.dpl_shift) | (1 << 11) | 0x200 | A.accessed | (if (long) A.l else A.db);
+    }
+
+    fn flatData(dpl: u2) u32 {
+        return A.g | A.db | A.p | A.s | (@as(u32, dpl) << A.dpl_shift) | 0x200 | A.accessed;
+    }
+
+    /// SYSCALL: #UD without EFER.SCE. In long mode RCX and R11 take RIP and
+    /// RFLAGS, and RFLAGS loses FMASK's bits -- and, in QEMU 11.1, every
+    /// arithmetic flag (R11 is right); CS and SS from STAR, RIP from LSTAR
+    /// (CSTAR in compatibility mode).
+    fn syscall(self: *Cpu, next: u64) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        if (st.efer & EFER.sce == 0) return self.fail(Vec.ud, 0);
+        const sel: u16 = @truncate(s.star >> 32);
+        if (st.efer & EFER.lma != 0) {
+            const code64 = st.code64();
+            st.r[1] = next;
+            st.r[11] = st.rflags() & ~F.rf;
+            st.setRflags(st.rflags() & ~(s.fmask | F.rf | F.arith));
+            self.setSeg(cs, sel & 0xfffc, 0, 0xffff_ffff, flatCode(true, 0));
+            self.setSeg(ss, (sel +% 8) & 0xfffc, 0, 0xffff_ffff, flatData(0));
+            st.rip = if (code64) s.lstar else s.cstar;
+        } else {
+            st.r[1] = next & 0xffff_ffff;
+            st.eflags &= ~(F.if_ | F.rf | F.vm);
+            self.setSeg(cs, sel & 0xfffc, 0, 0xffff_ffff, flatCode(false, 0));
+            self.setSeg(ss, (sel +% 8) & 0xfffc, 0, 0xffff_ffff, flatData(0));
+            st.rip = s.star & 0xffff_ffff;
+        }
+        self.setCpl(0);
+    }
+
+    /// SYSRET (`osz` 8: to 64-bit code): CS and SS from STAR's SYSRET
+    /// base, RPL 3 ORed into SS's selector as Intel (and QEMU) do.
+    fn sysret(self: *Cpu, osz: u8) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        if (st.efer & EFER.sce == 0) return self.fail(Vec.ud, 0);
+        if (st.cr0 & Cr0.pe == 0 or self.cpl() != 0) return self.fail(Vec.gp, 0);
+        const sel: u16 = @truncate(s.star >> 48);
+        if (st.efer & EFER.lma != 0) {
+            self.loadFlags(st.r[11], F.tf | F.ac | F.id | F.if_ | F.iopl | F.vm | F.rf | F.nt);
+            if (osz == 8) {
+                self.setSeg(cs, (sel +% 16) | 3, 0, 0xffff_ffff, flatCode(true, 3));
+                st.rip = st.r[1];
+            } else {
+                self.setSeg(cs, sel | 3, 0, 0xffff_ffff, flatCode(false, 3));
+                st.rip = st.r[1] & 0xffff_ffff;
+            }
+        } else {
+            st.eflags |= F.if_;
+            self.setSeg(cs, sel | 3, 0, 0xffff_ffff, flatCode(false, 3));
+            st.rip = st.r[1] & 0xffff_ffff;
+        }
+        self.setSeg(ss, (sel +% 8) | 3, 0, 0xffff_ffff, flatData(3));
+        self.setCpl(3);
+    }
+
+    /// SYSENTER: #GP(0) with SYSENTER_CS zero, as QEMU (which runs it in
+    /// long mode too).
+    fn sysenter(self: *Cpu) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs & 0xfffc == 0) return self.fail(Vec.gp, 0);
+        st.eflags &= ~(F.vm | F.if_ | F.rf);
+        const sel: u16 = @truncate(s.sysenter_cs);
+        self.setSeg(cs, sel & 0xfffc, 0, 0xffff_ffff, flatCode(st.efer & EFER.lma != 0, 0));
+        self.setSeg(ss, (sel +% 8) & 0xfffc, 0, 0xffff_ffff, flatData(0));
+        st.r[4] = s.sysenter_esp;
+        st.rip = s.sysenter_eip;
+        self.setCpl(0);
+    }
+
+    fn sysexit(self: *Cpu, osz: u8) Fault!void {
+        const st = &self.state;
+        const s = &self.sys;
+        if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs & 0xfffc == 0 or self.cpl() != 0) return self.fail(Vec.gp, 0);
+        const sel: u16 = @truncate(s.sysenter_cs);
+        if (osz == 8) {
+            self.setSeg(cs, ((sel +% 32) & 0xfffc) | 3, 0, 0xffff_ffff, flatCode(true, 3));
+            self.setSeg(ss, ((sel +% 40) & 0xfffc) | 3, 0, 0xffff_ffff, flatData(3));
+            st.r[4] = st.r[1];
+            st.rip = st.r[2];
+        } else {
+            self.setSeg(cs, ((sel +% 16) & 0xfffc) | 3, 0, 0xffff_ffff, flatCode(false, 3));
+            self.setSeg(ss, ((sel +% 24) & 0xfffc) | 3, 0, 0xffff_ffff, flatData(3));
+            st.r[4] = st.r[1] & 0xffff_ffff;
+            st.rip = st.r[2] & 0xffff_ffff;
+        }
+        self.setCpl(3);
     }
 
     // -- helpers ---------------------------------------------------------------
@@ -814,22 +1577,38 @@ pub const Cpu = struct {
         "#MF x87 error",    "#AC alignment check", "#MC machine check",  "#XM SIMD error",
     };
 
-    /// Raise exception `vec` at linear `at`. X86-2 delivers none: the run
-    /// stops, as QEMU's does at the triple fault that, with no IDT, it
-    /// becomes.
-    fn raise(self: *Cpu, vec: u32, at: u64, err: u32, has_err: bool) interp.HelperError {
-        _ = err;
-        _ = has_err;
+    /// The RIP of linear `at` in the current code segment.
+    fn ripAt(self: *const Cpu, at: u64) u64 {
+        return (at -% self.state.seg_base[cs]) & self.linMask();
+    }
+
+    /// Raise exception `vec` (a `kind`) from the instruction at linear
+    /// `at`, whose successor is linear `next`: delivered (the helper ends
+    /// the block, redirected) or, on a triple fault, the run's end.
+    fn raise(self: *Cpu, vec: u8, err: u32, kind: Kind, at: u64, next: u64) interp.HelperError {
         if (vec == Vec.not_implemented) {
             self.logFault("instruction not implemented", at);
             return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = self.firstBytes(at) } });
         }
         self.logFault(if (vec < vec_names.len) vec_names[vec] else "interrupt", at);
-        return switch (vec) {
-            Vec.ud => self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = self.firstBytes(at) } }),
-            Vec.bp => self.stopWith(.{ .bkpt = .{ .pc = at, .imm = 3 } }),
-            else => self.stopWith(.{ .lockup = at }),
-        };
+        if (self.cfg.stop_on_fault and kind == .fault) {
+            return switch (vec) {
+                Vec.ud => self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = self.firstBytes(at) } }),
+                else => self.stopWith(.{ .lockup = at }),
+            };
+        }
+        if (!self.raiseEvent(vec, err, kind, self.ripAt(at), self.ripAt(next), at)) {
+            self.logFault("triple fault: shutdown", at);
+            return self.stopWith(.{ .lockup = at });
+        }
+        self.redirect = true;
+        return interp.HelperError.Stop;
+    }
+
+    /// What a helper's work raised (`pending`), as a fault of the
+    /// instruction at `at`.
+    fn raisePending(self: *Cpu, at: u64) interp.HelperError {
+        return self.raise(self.pending.vec, self.pending.err, .fault, at, at);
     }
 
     /// The first four bytes at `at`, for a stop's report.
@@ -844,12 +1623,16 @@ pub const Cpu = struct {
     fn hException(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const code: u32 = @truncate(args[1]);
-        if (code & 0xff == Vec.ud and args[3] == args[0]) {
+        const vec: u8 = @truncate(code);
+        if (vec == Vec.ud and args[3] == args[0] and self.cfg.stop_on_fault) {
             // A decode-time #UD: the bytes came with it.
             self.logFault(vec_names[Vec.ud], args[0]);
             return self.stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = @truncate(args[2]) } });
         }
-        return self.raise(code & 0xff, args[0], @truncate(args[2]), code & Vec.has_error != 0);
+        const kind: Kind = if (code & Vec.soft != 0) .soft else if (code & Vec.trap != 0) .trap else .fault;
+        if (vec == Vec.db and kind == .trap) self.sys.dr6 |= 0x4000;
+        const err: u32 = if (vec == Vec.ud and kind == .fault) 0 else @truncate(args[2]);
+        return self.raise(vec, err, kind, args[0], args[3]);
     }
 
     fn hCpuid(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -864,9 +1647,10 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// (pc, next): RDTSC; #GP at CPL > 0 under CR4.TSD.
     fn hRdtsc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
         const self = from(ctx);
+        if (self.sys.cr4 & Cr4.tsd != 0 and self.cpl() != 0) return self.raise(Vec.gp, 0, .fault, args[0], args[0]);
         self.syncClock();
         const t = self.tsc();
         self.state.r[0] = t & 0xffff_ffff;
@@ -895,33 +1679,48 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// (pc, cr | write << 4 | lmsw << 5, value) -> value: MOV from and to
+    /// CRn, and LMSW (CR0's low four bits; PE cannot be cleared by it).
     fn hMovCr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const n: u32 = @truncate(args[1] & 15);
-        const v = args[2];
+        var v = args[2];
         const s = &self.sys;
+        const st = &self.state;
         if (args[1] & 16 == 0) return switch (n) {
-            0 => self.state.cr0,
+            0 => st.cr0,
             2 => s.cr2,
             3 => s.cr3,
             4 => s.cr4,
             else => 0,
         };
+        if (args[1] & 32 != 0) v = (st.cr0 & ~@as(u64, 0xe)) | (v & 0xf);
         switch (n) {
             0 => {
-                // ET is hardwired; LMA follows LME once paging is on.
+                // ET is hardwired; PG needs PE; LMA follows LME once paging
+                // is on (with PAE, or the write is ignored, as QEMU does).
                 var nv = (v & 0xffff_ffff) | 0x10;
                 nv &= 0xe005_003f;
-                self.state.cr0 = nv;
-                if (nv & (1 << 31) != 0 and self.state.efer & EFER.lme != 0) self.state.efer |= EFER.lma;
-                if (nv & (1 << 31) == 0) self.state.efer &= ~EFER.lma;
+                if (nv & Cr0.pg != 0 and nv & Cr0.pe == 0) return self.raise(Vec.gp, 0, .fault, args[0], args[0]);
+                const was_pg = st.cr0 & Cr0.pg != 0;
+                if (!was_pg and nv & Cr0.pg != 0 and st.efer & EFER.lme != 0) {
+                    if (s.cr4 & Cr4.pae == 0) return 0;
+                    st.efer |= EFER.lma;
+                } else if (was_pg and nv & Cr0.pg == 0 and st.efer & EFER.lma != 0) {
+                    if (st.code64()) return self.raise(Vec.gp, 0, .fault, args[0], args[0]);
+                    st.efer &= ~EFER.lma;
+                }
+                st.cr0 = nv;
             },
             2 => s.cr2 = v,
-            3 => s.cr3 = v,
-            4 => s.cr4 = v,
+            3 => s.cr3 = if (st.efer & EFER.lma != 0) v else v & 0xffff_ffff,
+            4 => {
+                if (st.efer & EFER.lma != 0 and v & Cr4.pae == 0) return self.raise(Vec.gp, 0, .fault, args[0], args[0]);
+                s.cr4 = v;
+            },
             else => {},
         }
-        self.space.tlb.flush();
+        self.mappingChanged();
         return 0;
     }
 
@@ -936,7 +1735,7 @@ pub const Cpu = struct {
         const r = &self.state.r;
         const mask: u128 = (@as(u128, 1) << @intCast(bits)) - 1;
         const d: u128 = args[2] & @as(u64, @truncate(mask));
-        if (d == 0) return self.raise(Vec.de, at, 0, false);
+        if (d == 0) return self.raise(Vec.de, 0, .fault, at, at);
         // The dividend: AX for a byte, else rDX:rAX.
         const n: u128 = if (sz == 1)
             r[0] & 0xffff
@@ -950,17 +1749,17 @@ pub const Cpu = struct {
             const dsh: u8 = 128 - bits;
             const sd: i128 = @as(i128, @bitCast(d << @intCast(dsh))) >> @intCast(dsh);
             // The one quotient i128 cannot hold overflows any size too.
-            if (sd == -1 and sn == std.math.minInt(i128)) return self.raise(Vec.de, at, 0, false);
+            if (sd == -1 and sn == std.math.minInt(i128)) return self.raise(Vec.de, 0, .fault, at, at);
             const sq = @divTrunc(sn, sd);
             const sr = @rem(sn, sd);
             const lim: i128 = @as(i128, 1) << @intCast(bits - 1);
-            if (sq >= lim or sq < -lim) return self.raise(Vec.de, at, 0, false);
+            if (sq >= lim or sq < -lim) return self.raise(Vec.de, 0, .fault, at, at);
             q = @as(u128, @bitCast(sq)) & mask;
             rem = @as(u128, @bitCast(sr)) & mask;
         } else {
             q = n / d;
             rem = n % d;
-            if (q > mask) return self.raise(Vec.de, at, 0, false);
+            if (q > mask) return self.raise(Vec.de, 0, .fault, at, at);
         }
         const q64: u64 = @truncate(q);
         const r64: u64 = @truncate(rem);
@@ -991,8 +1790,136 @@ pub const Cpu = struct {
 
     fn hLoadSeg(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
-        try self.loadSeg(@intCast(args[1] & 7), @truncate(args[2]), args[0]);
+        self.loadSeg(@intCast(args[1] & 7), @truncate(args[2])) catch return self.raisePending(args[0]);
         return 0;
+    }
+
+    /// (pc, op | osize << 8 | selector << 16, value, next): the far
+    /// transfers and fast system calls (`lift.Ctl`). They set CS and RIP
+    /// themselves; the block ends after.
+    fn hControl(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        const op: u8 = @truncate(args[1]);
+        const osz: u8 = @truncate(args[1] >> 8);
+        const sel: u16 = @truncate(args[1] >> 16);
+        const v = args[2];
+        const next_rip = self.ripAt(args[3]);
+        const st = &self.state;
+        const r = switch (op) {
+            lift.Ctl.jmp_far => self.farJump(sel, v),
+            lift.Ctl.call_far => self.farCall(sel, v, osz, next_rip),
+            lift.Ctl.ret_far => self.farReturn(osz, false, v),
+            lift.Ctl.iret => self.farReturn(osz, true, 0),
+            lift.Ctl.syscall => self.syscall(next_rip),
+            lift.Ctl.sysret => self.sysret(osz),
+            lift.Ctl.sysenter => self.sysenter(),
+            lift.Ctl.sysexit => self.sysexit(osz),
+            lift.Ctl.swapgs => blk: {
+                if (self.cpl() != 0) break :blk self.fail(Vec.gp, 0);
+                const t = st.seg_base[gs];
+                st.seg_base[gs] = self.sys.kernel_gs_base;
+                self.sys.kernel_gs_base = t;
+                break :blk {};
+            },
+            lift.Ctl.single_step => {
+                // TF was set when the instruction began: #DB after it, at
+                // the RIP it left.
+                self.sys.dr6 |= 0x4000;
+                return self.raise(Vec.db, 0, .trap, at, (st.seg_base[cs] +% st.rip) & self.linMask());
+            },
+            else => unreachable,
+        };
+        r catch return self.raisePending(at);
+        return 0;
+    }
+
+    /// (pc, op, imm): the BCD instructions on AL/AH and the flags, as
+    /// QEMU's helpers compute them (`lift.Bcd`).
+    fn hBcd(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const st = &self.state;
+        const r = &st.r[0];
+        var al: u8 = @truncate(r.*);
+        var ah: u8 = @truncate(r.* >> 8);
+        const af = st.af & 1 != 0;
+        const cf = st.cf & 1 != 0;
+        var ncf = false;
+        var naf = false;
+        switch (args[1]) {
+            lift.Bcd.daa => {
+                const old = al;
+                if ((al & 0xf) > 9 or af) {
+                    al +%= 6;
+                    naf = true;
+                }
+                if (old > 0x99 or cf) {
+                    al +%= 0x60;
+                    ncf = true;
+                }
+                r.* = (r.* & ~@as(u64, 0xff)) | al;
+                self.bcdFlags(al, ncf, naf);
+            },
+            lift.Bcd.das => {
+                const old = al;
+                if ((al & 0xf) > 9 or af) {
+                    naf = true;
+                    if (al < 6 or cf) ncf = true;
+                    al -%= 6;
+                }
+                if (old > 0x99 or cf) {
+                    al -%= 0x60;
+                    ncf = true;
+                }
+                r.* = (r.* & ~@as(u64, 0xff)) | al;
+                self.bcdFlags(al, ncf, naf);
+            },
+            lift.Bcd.aaa, lift.Bcd.aas => {
+                // CF and AF only; the other flags stay.
+                const add = args[1] == lift.Bcd.aaa;
+                if ((al & 0xf) > 9 or af) {
+                    if (add) {
+                        ah = ah +% 1 +% @intFromBool(al > 0xf9);
+                        al = (al +% 6) & 0xf;
+                    } else {
+                        ah = ah -% 1 -% @intFromBool(al < 6);
+                        al = (al -% 6) & 0xf;
+                    }
+                    ncf = true;
+                    naf = true;
+                } else al &= 0xf;
+                r.* = (r.* & ~@as(u64, 0xffff)) | @as(u64, ah) << 8 | al;
+                st.cf = @intFromBool(ncf);
+                st.af = @intFromBool(naf);
+            },
+            lift.Bcd.aam => {
+                const base: u8 = @truncate(args[2]);
+                if (base == 0) return self.raise(Vec.de, 0, .fault, args[0], args[0]);
+                ah = al / base;
+                al = al % base;
+                r.* = (r.* & ~@as(u64, 0xffff)) | @as(u64, ah) << 8 | al;
+                self.bcdFlags(al, false, false);
+            },
+            lift.Bcd.aad => {
+                const base: u8 = @truncate(args[2]);
+                al = al +% ah *% base;
+                r.* = (r.* & ~@as(u64, 0xffff)) | al;
+                self.bcdFlags(al, false, false);
+            },
+            else => unreachable,
+        }
+        return 0;
+    }
+
+    /// ZF, SF and PF of `v`; CF and AF as given; OF clear.
+    fn bcdFlags(self: *Cpu, v: u8, cf: bool, af: bool) void {
+        const st = &self.state;
+        st.zf = @intFromBool(v == 0);
+        st.sf = v >> 7;
+        st.pf = v;
+        st.cf = @intFromBool(cf);
+        st.af = @intFromBool(af);
+        st.of = 0;
     }
 
     fn hSys(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -1017,45 +1944,27 @@ pub const Cpu = struct {
             lift.Sys.sldt => return s.ldtr.sel,
             lift.Sys.smsw => return self.state.cr0 & 0xffff_ffff,
             lift.Sys.clts => self.state.cr0 &= ~@as(u64, 8),
-            lift.Sys.invlpg => self.space.tlb.flush(),
-            lift.Sys.ltr, lift.Sys.lldt => {
-                const sel: u16 = @truncate(a);
-                const ltr = args[0] == lift.Sys.ltr;
-                if (sel & ~@as(u16, 3) == 0 and !ltr) {
-                    s.ldtr = .{ .attr = 0 };
-                    return 0;
+            lift.Sys.invlpg => self.mappingChanged(),
+            lift.Sys.ltr, lift.Sys.lldt => self.loadSysSeg(args[0] == lift.Sys.ltr, @truncate(a)) catch return self.raisePending(b),
+            lift.Sys.dr_read...lift.Sys.dr_read + 7, lift.Sys.dr_write...lift.Sys.dr_write + 7 => {
+                // (op + n, pc, value); DR4 and DR5 are DR6 and DR7 unless
+                // CR4.DE (then #UD).
+                const write = args[0] >= lift.Sys.dr_write;
+                var n: u8 = @truncate(args[0] & 7);
+                if (n == 4 or n == 5) {
+                    if (s.cr4 & Cr4.de != 0) return self.raise(Vec.ud, 0, .fault, a, a);
+                    n += 2;
                 }
-                if (sel & 4 != 0) return self.raise(Vec.gp, b, sel & 0xfffc, true);
-                const lo = self.descriptor(sel) orelse return self.raise(Vec.gp, b, sel & 0xfffc, true);
-                // A system descriptor is 16 bytes in long mode.
-                var hi_base: u64 = 0;
-                if (self.state.code64()) {
-                    var buf: [4]u8 = undefined;
-                    self.space.readBytes(s.gdtr_base + (sel & 0xfff8) + 8, &buf) catch {};
-                    hi_base = @as(u64, std.mem.readInt(u32, &buf, .little)) << 32;
-                }
-                const typ = (lo >> 40) & 0xf;
-                if (ltr and typ != 1 and typ != 9) return self.raise(Vec.gp, b, sel & 0xfffc, true);
-                if (!ltr and typ != 2) return self.raise(Vec.gp, b, sel & 0xfffc, true);
-                if ((lo >> 47) & 1 == 0) return self.raise(11, b, sel & 0xfffc, true);
-                // Loading TR marks the TSS busy.
-                const d = if (ltr) lo | (@as(u64, 2) << 40) else lo;
-                if (ltr) {
-                    var buf: [8]u8 = undefined;
-                    std.mem.writeInt(u64, &buf, d, .little);
-                    self.space.writeBytesHooked(s.gdtr_base + (sel & 0xfff8), &buf) catch {};
-                }
-                const dl: u32 = @truncate(d);
-                const dh: u32 = @truncate(d >> 32);
-                var limit: u32 = (dl & 0xffff) | (dh & 0xf_0000);
-                if (dh & A.g != 0) limit = (limit << 12) | 0xfff;
-                const seg: Seg = .{
-                    .sel = sel,
-                    .base = ((dl >> 16) | ((dh & 0xff) << 16) | (dh & 0xff00_0000)) | hi_base,
-                    .limit = limit,
-                    .attr = dh & 0x00ff_ff00,
+                if (!write) return switch (n) {
+                    6 => s.dr6,
+                    7 => s.dr7,
+                    else => s.dr[n],
                 };
-                if (ltr) s.tr = seg else s.ldtr = seg;
+                switch (n) {
+                    6 => s.dr6 = (b & 0xffff_ffff) | 0xffff_0ff0,
+                    7 => s.dr7 = (b & 0xffff_ffff) | 0x400,
+                    else => s.dr[n] = b,
+                }
             },
             else => {
                 const n = args[0] -% lift.Sys.sel_base;
@@ -1063,6 +1972,35 @@ pub const Cpu = struct {
             },
         }
         return 0;
+    }
+
+    /// LTR and LLDT: a system descriptor (16 bytes in long mode) from the
+    /// GDT; LTR marks the TSS busy.
+    fn loadSysSeg(self: *Cpu, ltr: bool, sel: u16) Fault!void {
+        const s = &self.sys;
+        if (sel & ~@as(u16, 3) == 0) {
+            if (ltr) return self.fail(Vec.gp, 0);
+            s.ldtr = .{ .sel = sel, .limit = 0, .attr = 0 };
+            return;
+        }
+        if (sel & 4 != 0) return self.fail(Vec.gp, sel & 0xfffc);
+        const long = self.state.efer & EFER.lma != 0;
+        const off: u64 = sel & 0xfff8;
+        if (off + @as(u64, if (long) 15 else 7) > s.gdtr_limit) return self.fail(Vec.gp, sel & 0xfffc);
+        const lo = try self.readLin(s.gdtr_base + off, 8);
+        const hi_base: u64 = if (long) (try self.readLin(s.gdtr_base + off + 8, 4)) << 32 else 0;
+        const typ = (lo >> 40) & 0x1f;
+        if (ltr and typ != 1 and typ != 9) return self.fail(Vec.gp, sel & 0xfffc);
+        if (!ltr and typ != 2) return self.fail(Vec.gp, sel & 0xfffc);
+        if (!present(lo)) return self.fail(Vec.np, sel & 0xfffc);
+        const d = if (ltr) lo | (@as(u64, 2) << 40) else lo;
+        if (ltr) {
+            var w: Writes = .{};
+            w.add(s.gdtr_base + off + 4, 4, d >> 32);
+            try self.commit(&w);
+        }
+        const seg: Seg = .{ .sel = sel, .base = descBase(d) | hi_base, .limit = descLimit(d), .attr = descAttr(d) };
+        if (ltr) s.tr = seg else s.ldtr = seg;
     }
 
     fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -1083,6 +2021,8 @@ pub const Cpu = struct {
             .hlt = hHlt,
             .load_seg = hLoadSeg,
             .sys = hSys,
+            .control = hControl,
+            .bcd = hBcd,
             .clock_sync = hClockSync,
         };
         const ids = std.enums.values(HelperId);
@@ -1100,6 +2040,10 @@ pub const Cpu = struct {
         return @intFromEnum(HelperId.clock_sync);
     }
 };
+
+fn sizeMask(sz: u8) u64 {
+    return if (sz >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sz * 8)) - 1;
+}
 
 test "CPUID answers as QEMU 11's qemu64 less SVM" {
     // Values from QEMU itself (a probe image under oracle_x86.py's command
@@ -1141,6 +2085,7 @@ test "random code runs to a stop without a panic" {
         var space = AddressSpace.init(t.allocator);
         defer space.deinit();
         try space.addRam("ram", 0, 0x10000);
+        try @import("tests.zig").identityMap(&space);
         var code: [4096]u8 = undefined;
         rnd.bytes(&code);
         try space.writeBytes(0x1000, &code);

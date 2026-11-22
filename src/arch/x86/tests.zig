@@ -21,16 +21,35 @@ const Cpu = cpu_mod.Cpu;
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
 
-/// Flat 64-bit long mode at CPL 0, as the X86-2 tests start.
+/// Flat 64-bit long mode at CPL 0, as the X86-2 tests start, on the page
+/// tables `identityMap` builds.
 pub fn longMode(rip: u64) cpu_mod.Entry {
     var e: cpu_mod.Entry = .{};
     e.rip = rip;
     e.rflags = 2;
     for (&e.segs, 0..) |*s, i| s.* = .{ .sel = if (i == 1) 0x18 else 0x10, .limit = 0xffff_ffff, .attr = if (i == 1) 0x00af_9b00 else 0x00cf_9300 };
     e.cr0 = 0x8000_0011;
+    e.cr3 = TABLES;
     e.cr4 = 0x20;
     e.efer = 0xd00;
     return e;
+}
+
+/// Where `identityMap` puts the page tables.
+pub const TABLES: u64 = 0xc000;
+
+/// 4-level tables at `TABLES` (three pages) mapping the first 1 GiB to
+/// itself with 2 MiB pages, RW, A and D preset.
+pub fn identityMap(space: *AddressSpace) !void {
+    var q: [8]u8 = undefined;
+    std.mem.writeInt(u64, &q, (TABLES + 0x1000) | 0x27, .little);
+    try space.writeBytes(TABLES, &q);
+    std.mem.writeInt(u64, &q, (TABLES + 0x2000) | 0x27, .little);
+    try space.writeBytes(TABLES + 0x1000, &q);
+    for (0..512) |i| {
+        std.mem.writeInt(u64, &q, (@as(u64, i) << 21) | 0xe7, .little);
+        try space.writeBytes(TABLES + 0x2000 + i * 8, &q);
+    }
 }
 
 /// RAM at 0 with `code` (and a HLT) at 0x1000, the pattern at 0x2000, and
@@ -46,6 +65,7 @@ const T = struct {
         self.space = AddressSpace.init(testing.allocator);
         errdefer self.space.deinit();
         try self.space.addRam("ram", 0, 0x10000);
+        try identityMap(&self.space);
         try self.space.writeBytes(CODE, code);
         try self.space.writeBytes(CODE + code.len, &.{0xf4});
         var pat: [256]u8 = undefined;
