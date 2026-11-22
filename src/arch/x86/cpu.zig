@@ -1691,7 +1691,7 @@ pub const Cpu = struct {
             return self.stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = @truncate(args[2]) } });
         }
         const kind: Kind = if (code & Vec.soft != 0) .soft else if (code & Vec.trap != 0) .trap else .fault;
-        if (vec == Vec.db and kind == .trap) self.sys.dr6 |= 0x4000;
+        // INT1 leaves DR6 alone, as QEMU does (TF's #DB sets BS itself).
         const err: u32 = if (vec == Vec.ud and kind == .fault) 0 else @truncate(args[2]);
         return self.raise(vec, err, kind, args[0], args[3]);
     }
@@ -2319,4 +2319,13 @@ test "far JMP and CALL to 32-bit code check the offset against CS's limit as QEM
         try t.expectEqual(c.err, try s.qword(sp));
         try t.expectEqual(@as(u64, 0x1000), try s.qword(sp + 8));
     }
+}
+
+test "INT1 raises #DB past itself and leaves DR6 alone" {
+    const t = std.testing;
+    const s = try SysTest.run(&.{0xf1}, null);
+    defer s.deinit();
+    try t.expectEqual(Stop{ .wfi = 0x3000 }, s.stop);
+    try t.expectEqual(@as(u64, 0x1001), try s.qword(s.cpu.state.r[4]));
+    try t.expectEqual(@as(u64, 0xffff_0ff0), s.cpu.sys.dr6);
 }
