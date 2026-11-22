@@ -1342,12 +1342,16 @@ pub const Cpu = struct {
         }
         const d = try self.codeDesc(sel);
         try self.checkFarTarget(sel, d);
+        // The limit, unless the target is 64-bit code (QEMU's
+        // helper_ljmp_protected: #GP(0)).
+        if (off > descLimit(d) and (st.efer & EFER.lma == 0 or d & (@as(u64, A.l) << 32) == 0))
+            return self.fail(Vec.gp, 0);
         self.setSegFromDesc(cs, (sel & 0xfffc) | self.cpl(), d);
         st.rip = off;
     }
 
-    /// The privilege rules of JMP and CALL FAR to a code segment, P, and
-    /// the new RIP against the limit (outside 64-bit code).
+    /// The privilege rules of JMP and CALL FAR to a code segment, and P.
+    /// (The new RIP's limit check differs between the two: theirs.)
     fn checkFarTarget(self: *Cpu, sel: u16, d: u64) Fault!void {
         const c = self.cpl();
         const dpl = dplOf(d);
@@ -1370,6 +1374,10 @@ pub const Cpu = struct {
         var w: Writes = .{};
         const sp = self.pushTwo(&w, st.seg_sel[cs], next, osz);
         try self.commit(&w);
+        // A 16- or 32-bit call checks the limit after its pushes, before
+        // RSP moves (QEMU's helper_lcall_protected: #GP(selector)); a
+        // 64-bit one does not.
+        if (!real and osz != 8 and off > descLimit(d)) return self.fail(Vec.gp, sel & 0xfffc);
         self.setSp(sp.sp, sp.mask);
         if (real) {
             st.seg_sel[cs] = sel;
@@ -2229,4 +2237,86 @@ test "long mode: a #PF is delivered with its error code and CR2" {
     try t.expectEqual(@as(u64, 0x18), w.at(&frame, 2));
     try t.expectEqual(@as(u64, 0x10002), w.at(&frame, 3));
     try t.expectEqual(@as(u64, 0x8000), w.at(&frame, 4));
+}
+
+/// A long-mode machine for the system tests: RAM at 0, identity paging,
+/// code at 0x1000, RSP 0x8000, an IDT at 0x4000 whose 32 exception gates
+/// go to a HLT at 0x3000, and a GDT at 0x4800: 0x10 flat data, 0x18
+/// 64-bit code, 0x50 32-bit code with a 4 KiB limit.
+const SysTest = struct {
+    space: AddressSpace,
+    cpu: *Cpu,
+    stop: Stop = undefined,
+
+    fn run(code: []const u8, setup: ?*const fn (*Entry) void) !*SysTest {
+        const t = std.testing;
+        const tests = @import("tests.zig");
+        const self = try t.allocator.create(SysTest);
+        self.space = AddressSpace.init(t.allocator);
+        try self.space.addRam("ram", 0, 0x20000);
+        try tests.identityMap(&self.space);
+        try self.space.writeBytes(0x1000, code);
+        try self.space.writeBytes(0x3000, &.{0xf4});
+        var q: [8]u8 = undefined;
+        for (0..32) |v| {
+            std.mem.writeInt(u64, &q, 0x3000 | (0x18 << 16) | (@as(u64, 0x8e) << 40), .little);
+            try self.space.writeBytes(0x4000 + v * 16, &q);
+        }
+        const gdt = [_]struct { sel: u64, d: u64 }{
+            .{ .sel = 0x10, .d = 0x00cf_9300_0000_ffff },
+            .{ .sel = 0x18, .d = 0x00af_9b00_0000_ffff },
+            .{ .sel = 0x50, .d = 0x0040_9b00_0000_0fff },
+        };
+        for (gdt) |g| {
+            std.mem.writeInt(u64, &q, g.d, .little);
+            try self.space.writeBytes(0x4800 + g.sel, &q);
+        }
+        var e = tests.longMode(0x1000);
+        e.r[4] = 0x8000;
+        e.idtr = .{ .base = 0x4000, .limit = 0xfff };
+        e.gdtr = .{ .base = 0x4800, .limit = 0xff };
+        if (setup) |f| f(&e);
+        self.cpu = try Cpu.create(t.allocator, &self.space, .{ .entry = e });
+        _ = self.cpu.reset();
+        var eng = emu.engine.Engine(Cpu).init(t.allocator, self.cpu, &self.space);
+        defer eng.deinit();
+        self.stop = try eng.run(200);
+        return self;
+    }
+
+    fn deinit(self: *SysTest) void {
+        self.cpu.destroy(std.testing.allocator);
+        self.space.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    /// The qword at `at`.
+    fn qword(self: *SysTest, at: u64) !u64 {
+        var b: [8]u8 = undefined;
+        try self.space.readBytes(at, &b);
+        return std.mem.readInt(u64, &b, .little);
+    }
+};
+
+test "far JMP and CALL to 32-bit code check the offset against CS's limit as QEMU does" {
+    const t = std.testing;
+    // The far pointer 0x50:0x101060 at 0x2000; ljmpl *[0x2000], then
+    // lcalll *[0x2000] in a second run.
+    const ptr = [_]u8{ 0x60, 0x10, 0x10, 0x00, 0x50, 0x00 };
+    const cases = [_]struct { op: [7]u8, err: u64 }{
+        .{ .op = .{ 0xff, 0x2c, 0x25, 0x00, 0x20, 0x00, 0x00 }, .err = 0 },
+        .{ .op = .{ 0xff, 0x1c, 0x25, 0x00, 0x20, 0x00, 0x00 }, .err = 0x50 },
+    };
+    for (cases) |c| {
+        var code: [0x1008]u8 = @splat(0);
+        @memcpy(code[0..7], &c.op);
+        @memcpy(code[0x1000..0x1006], &ptr);
+        const s = try SysTest.run(&code, null);
+        defer s.deinit();
+        try t.expectEqual(Stop{ .wfi = 0x3000 }, s.stop);
+        // #GP's frame: the error code, then the faulting RIP.
+        const sp = s.cpu.state.r[4];
+        try t.expectEqual(c.err, try s.qword(sp));
+        try t.expectEqual(@as(u64, 0x1000), try s.qword(sp + 8));
+    }
 }
