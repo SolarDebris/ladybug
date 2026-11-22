@@ -8,6 +8,7 @@ pub const lift = @import("x86/lift.zig");
 pub const paging = @import("x86/paging.zig");
 pub const xfloat = @import("x86/xfloat.zig");
 pub const simd = @import("x86/simd.zig");
+pub const x87 = @import("x86/x87.zig");
 pub const kvm_state = @import("x86/kvm_state.zig");
 pub const tests = @import("x86/tests.zig");
 
@@ -24,6 +25,7 @@ test {
     _ = paging;
     _ = xfloat;
     _ = simd;
+    _ = x87;
     _ = kvm_state;
     _ = tests;
 }
