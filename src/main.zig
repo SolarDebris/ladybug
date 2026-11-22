@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const ladybug = @import("ladybug");
+const hostprof = @import("hostprof.zig");
 
 const cli = ladybug.cli;
 const loader = ladybug.loader;
@@ -197,6 +198,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const io = init.io;
+    hostprof.start();
 
     var out_buf: [4096]u8 = undefined;
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
@@ -213,6 +215,7 @@ pub fn main(init: std.process.Init) !void {
 
     out.flush() catch {};
     err.flush() catch {};
+    hostprof.finish();
     std.process.exit(code);
 }
 
@@ -939,6 +942,7 @@ fn cmdEmu(
     if (opts.engine_stats) {
         const t = s.traceStats();
         try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s); {d} flush(es), {d} code-page invalidation(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs, t.flushes, t.invalidations });
+        if (t.evictions != 0) try err.print("cache: {d} eviction(s) of the blocks not current\n", .{t.evictions});
         if (t.remaps != 0) try err.print("translation: {d} remap(s), {d} block recheck(s)\n", .{ t.remaps, t.rechecks });
         try err.print("jit: {d} block(s) compiled, {d} byte(s) of machine code in the cache, {d} reset(s), {d} chained block run(s)\n", .{ t.jit_blocks, t.jit_bytes, t.jit_resets, t.chained });
     }

@@ -221,6 +221,9 @@ pub const Cpu = struct {
     unalign_trap: bool = true,
     exit_request: bool = false,
     last_retired: u64 = 0,
+    /// The clock just after the last ERET, which `beforeBlock` tells apart
+    /// from other block boundaries.
+    eret_clock: u64 = std.math.maxInt(u64),
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures.
@@ -308,6 +311,7 @@ pub const Cpu = struct {
         self.monitor.clear();
         self.exit_request = false;
         self.last_retired = 0;
+        self.eret_clock = std.math.maxInt(u64);
         self.space.tlb.flush();
         return null;
     }
@@ -572,12 +576,30 @@ pub const Cpu = struct {
         _ = space;
         self.last_retired = now;
         self.timerUpdate(now);
+        const after_eret = now == self.eret_clock;
+        self.eret_clock = std.math.maxInt(u64);
         if (self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled()) {
+            // QEMU looks the next block up from inside the one that jumps
+            // there (lookup_and_goto_ptr: a jump to a register or to
+            // another page), before its loop checks for an interrupt --
+            // so a fetch that faults there is taken first, and the
+            // interrupt waits for the handler's ERET. After an ERET (which
+            // returns to the loop) or in a delay slot, the interrupt is
+            // first.
+            if (!after_eret and self.sleeping == .awake and self.state.ds == 0 and self.fetchFaults()) return null;
             settle.run();
             self.sleeping = .awake;
             self.takeException(Exc.int, self.state.pc, self.state.ds, null);
         }
         return null;
+    }
+
+    /// Would fetching the instruction at the pc fault (a misaligned
+    /// MIPS32 pc, a segment the mode may not use, a TLB miss)?
+    fn fetchFaults(self: *const Cpu) bool {
+        const at = self.state.pc;
+        if (at & 1 == 0 and at & 2 != 0) return true;
+        return self.mapVa(at & ~@as(u32, 1), false) == .fault;
     }
 
     pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
@@ -964,6 +986,8 @@ pub const Cpu = struct {
             },
             24 => {
                 // ERET: from ErrorEPC if ERL, else EPC; LLbit cleared.
+                self.syncClock();
+                self.eret_clock = self.last_retired + 1;
                 const old_priv = self.priv();
                 if (c.status & ST.erl != 0) {
                     self.state.pc = c.errorepc;

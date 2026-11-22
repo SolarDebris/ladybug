@@ -70,11 +70,12 @@ the gate every commit passes on a Debug build.
 x86 frontend, is designed (X86-1 to X86-7) and under way; M15-M21
 (refactors, a GDB stub, firmware image formats, input record/replay,
 multiple cores, RV64, AArch64 EL2/EL3, Xtensa, ESP32-C3, leftovers)
-are designed and ordered at the end of §4. Open on MIPS: a timer interrupt one
-instruction early around the 600Mth (MIPS-5). Open on RISC-V: what §4's
-"not in scope" lists (F/D, B, V, RV64, vendor interrupt controllers).
-Open on ARM: half-precision arithmetic (ARMv8.2), EL2/EL3, and the speed
-of arm64 code, which runs at about a third of A32's per instruction.
+are designed and ordered at the end of §4. M21 closed the MIPS timer
+interrupt one instruction early (both Malta consoles are QEMU's to the
+prompt) and made the arm64 boot about 9% faster. Open on RISC-V: what
+§4's "not in scope" lists (F/D, B, V, RV64, vendor interrupt
+controllers). Open on ARM: EL2/EL3, and half-precision arithmetic, which
+waits for a modelled core that has it (M21).
 
 ## 2. Why Zig, concretely
 
@@ -2227,7 +2228,9 @@ as the oracle has it).
   faults takes the fault at the block's start, as QEMU's translator does.
   Open: the 30 us -- around instruction 627.5M a timer interrupt lands
   one instruction earlier than QEMU's, with the PC stream, exceptions and
-  stores between the last agreeing tick and it identical.
+  stores between the last agreeing tick and it identical. *Closed in
+  M21:* a fetch fault at a jump's target goes first, as QEMU's
+  lookup_and_goto_ptr has it.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
   *Design (2026-11-19).* (1) OpenWrt 23.05.5's malta-le initramfs ELF
@@ -3273,6 +3276,63 @@ In this order, each a phase list of its own when it starts:
   bench.py's A64 runs, look at the flags lifting and the system
   register helpers first, then the JIT's coverage of what A64 lifts to.
 - ARMv8.2 half-precision arithmetic.
+
+**Done (2026-11-22).** All three, verified against QEMU:
+1. *The Malta timer interrupt.* The cause was not time: Count, read by
+   the kernel ~290k times to that point, agreed with QEMU's at every read
+   (a TCG plugin noting each MFC0 Count's instruction count, and QEMU's
+   `-d cpu -dfilter` of the block after each one for the value -- MIPS
+   plugins get no registers). It was order. At instruction 627.5M the
+   timer falls due exactly at the boundary after a JALR whose target page
+   is not in the TLB. QEMU looks the next block up from inside the one
+   that jumps there (`lookup_and_goto_ptr`, for a jump to a register or
+   to another page), before its loop looks at interrupts or an expired
+   icount budget, so the fetch's TLB refill is taken first and the
+   interrupt waits for the handler's ERET; ladybug took the interrupt
+   first. Now `beforeBlock` leaves a pending interrupt for later when the
+   pc's fetch would fault, except right after an ERET (which returns to
+   QEMU's loop) or in a delay slot. With it the exception and interrupt
+   sequence (tools/qemu_plugins/discon.c) agrees with QEMU's through
+   6.7G instructions, the console with no input through 2095 s of guest
+   time (the first difference used to be at 374 s), and malta.py's
+   transcripts, both byte orders, are QEMU's line for line, timestamps
+   included, up to the shell prompt -- after which they depend on when
+   the Enter was typed (re-recorded in linux/expected/).
+2. *arm64 speed.* There was no perf here (and no ptrace), so
+   `LADYBUG_HOSTPROF=FILE` samples the RIP on SIGPROF (src/hostprof.zig;
+   tools/hostprof.py symbolizes it). Measured first, the premise did not
+   hold: bench.py's new a64-loop/a32-loop and a64-branchy/a32-branchy (the
+   same C, built for each, the data a page away from the code: on the
+   tests' own link script every store retranslated the loop's page) run
+   A64 at A32's speed or better (294 against 327 MIPS on loop, 159
+   against 143 on branchy). The boots differ by workload, not
+   instruction set (armv8 to the prompt in 9.6 s, armv7 in 24 s). What
+   the armv8 boot spends its time on is the engine: block boundaries
+   (5.5 A64 instructions a block), the full cache flushes, the
+   translations after them. Done: `lookup_and_goto_ptr` chains in machine
+   code through the jump cache as `goto_tb` does (61% of the loop's
+   block exits were computed: returns and indirect calls); a direct
+   link carries what `chainStep` checks of its target; a full block
+   cache drops the blocks not current before it drops everything
+   (translations 1.15M -> 0.89M in 3G instructions); and the ops A64
+   lifts to that fell back to the interpreter -- ext32s/ext32u, bswap64,
+   the divisions, LDXR/STXR's exclusive pair -- have compact steps,
+   ext32s/ext32u/bswap64 inline machine code. armsr armv8 to "Please
+   press Enter": 9.62 s -> 8.75 s (three alternating runs each); to
+   `Run /init` 2.31 -> 2.13 s. The tight loops are within 2-3% either
+   way. A run with --max-insns takes `insn_start`'s slow step in machine
+   code (the budget), which skews any bench with a fixed count.
+3. *Half precision.* Not implemented: the modelled cores, and the
+   oracle's, are the Cortex-A53/A57, ARMv8.0, whose ID_AA64PFR0.FP and
+   AdvSIMD (0) say no FEAT_FP16; a core that has it (an A55, an A76)
+   advertises LSE, RDM, dot product and more besides, which would have to
+   come first. arch/a64's new t_fp16 holds the absence to QEMU's
+   cortex-a53 -- every FP16 encoding UNDEFINED, ARMv8.0's FCVT to and
+   from half working -- and found a difference: with CPACR_EL1.FPEN
+   trapping, ladybug trapped (EC 7) encodings the architecture leaves
+   unallocated, which QEMU decodes first and makes UNDEFINED (EC 0). The
+   lifter now asks, by lifting the instruction alone into a scratch
+   block. (unicorn's A53 has no FP16 for the fuzz diff to compare.)
 
 **Order of all of the above (2026-11-22):** M15 R1 while X86-1 runs;
 then X86-2, X86-3 and X86-5 with M15 R3 between them; M16 (the GDB

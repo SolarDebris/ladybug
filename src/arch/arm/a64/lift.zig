@@ -28,6 +28,7 @@ const AddressSpace = emu.space.AddressSpace;
 const TranslateError = emu.engine.TranslateError;
 const emit_mod = @import("../common/emit.zig");
 const fp = @import("fp.zig");
+const advsimd = @import("advsimd.zig");
 const Cond = @import("../common/decode.zig").Cond;
 
 /// The helpers lifted A64 code calls, by index; the CPU supplies a table
@@ -443,12 +444,55 @@ pub const L = struct {
         };
     }
 
-    /// A SIMD&FP instruction while CPACR_EL1.FPEN traps it.
+    /// A SIMD&FP instruction while CPACR_EL1.FPEN traps it -- if it is
+    /// one: an unallocated encoding in that space is UNDEFINED, as QEMU
+    /// decodes before it checks access (M21: the FP16 encodings on a core
+    /// without FEAT_FP16).
     pub fn fpTrap(self: *L) !Flow {
+        if (!self.fpAllocated()) return self.undef();
+        return self.fpTrapAllocated();
+    }
+
+    fn fpTrapAllocated(self: *L) !Flow {
         try self.b.movi(.i64, self.g.pc, self.pc);
         try self.call(.fp_trap, .i64, null, &.{try self.k(.i64, self.pc)}, .{});
         try self.b.exitTb(0);
         return .jumped;
+    }
+
+    /// Would this SIMD&FP instruction be anything but UNDEFINED with
+    /// SIMD&FP enabled? Lifted on its own into a scratch block, which
+    /// either calls the UNDEFINED helper or does not -- or, for the
+    /// Advanced SIMD helper, decided as that helper decides, on a scratch
+    /// register file.
+    /// (A probe that fails to lift is taken as allocated: the trap, as
+    /// before.)
+    fn fpAllocated(self: *L) bool {
+        var b = Block.init(self.b.gpa);
+        defer b.deinit();
+        const g = globals(&b, self.layout) catch return true;
+        var l = L{
+            .b = &b,
+            .g = &g,
+            .e = .{ .b = &b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } },
+            .pc = self.pc,
+            .next = self.next,
+            .w = self.w,
+            .target = self.target,
+            .layout = self.layout,
+            .fp_ok = true,
+        };
+        _ = l.liftOne() catch return true;
+        for (b.insts.items) |inst| {
+            if (inst.op != .call) continue;
+            if (inst.imm == @intFromEnum(HelperId.undefined_insn)) return false;
+            if (inst.imm == @intFromEnum(HelperId.simd)) {
+                var v: [64]u64 = @splat(0);
+                var fpsr: u32 = 0;
+                advsimd.exec(self.w, &v, 0, &fpsr) catch return false;
+            }
+        }
+        return true;
     }
 
     /// Advanced SIMD data processing: a helper on the register file (but

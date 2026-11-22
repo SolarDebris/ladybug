@@ -69,8 +69,9 @@ ARCHES = {
         oracle="oracle_a64.py", omachine=None,
         lmachine="../../../machines/virt-a53.json",
         # Tests of the GICv2 run on virt's default GIC (oracle_a64.py's
-        # board too); the rest keep gic-version=3 for t_gicv3.
-        boards={"t_gic2": "virt", "t_timer": "virt"},
+        # board too); the rest keep gic-version=3 for t_gicv3. t_fp16
+        # reports ID_AA64PFR0, whose GIC field says which.
+        boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt"},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own.
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json"}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
