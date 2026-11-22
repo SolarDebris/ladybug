@@ -2717,8 +2717,73 @@ Phases:
   flags; DAZ/FTZ), FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, and #NM via CR0.TS.
   x87 is done to the extent the kernel census and Buildroot's userland
   need. The 80-bit format is softfloat work; it is scoped at the census,
-  not before. Acceptance: t_sse and t_fp match QEMU; the fuzz diff covers
-  SSE.
+  not before. Acceptance: t_sse, t_sse_int and t_fp match QEMU; the fuzz
+  diff covers SSE.
+  **Done (2026-11-22).** Floating point is src/arch/x86/xfloat.zig, not
+  the IR's ARM-semantics softfloat: binary32/64 and the 80-bit format as
+  QEMU 11's softfloat runs them for target/i386 -- the x87 NaN rule for
+  SSE too (QEMU's float_2nan_prop_x87, not the SDM's first-operand rule),
+  the negative default NaN, tininess and FTZ after rounding, DAZ, DE for a
+  used denormal operand (not for conversions to integers), x87 precision
+  control with the 80-bit exponent range, invalid 80-bit encodings
+  (unnormals, pseudo-NaNs/infinities) as IE. The state is in `State`:
+  XMM0-15, MXCSR, the eight x87 registers by physical number (MMX's
+  aliases), FCW, FSW less TOP, TOP, QEMU's tags (1 empty), FIP/FDP/FCS/
+  FDS, and `xtmp`, a memory operand's 16 bytes on their way to a helper.
+  CR0.EM/TS/MP and CR4.OSFXSR are in the block key. src/arch/x86/
+  vec_lift.zig lifts MMX, SSE to SSE3 and the x87: moves (MOVAPS & co.,
+  MOVSS/SD, MOVL/HPS, MOVD/Q, MASKMOV*) are IR v128/i64 state and guest
+  accesses, the rest goes through three helpers -- `sse` (simd.zig, the
+  register file, MXCSR's flags ORed in), `x87` (x87.zig; x87_trans.zig
+  ports QEMU's F2XM1, FYL2X, FYL2XP1, FPATAN with its polynomials and
+  128-bit arithmetic, FPREM/FPREM1, FSCALE, FXTRACT, FSIN/FCOS/FPTAN/
+  FSINCOS through the host C library as QEMU does) and `fpu` (FXSAVE,
+  FXRSTOR, FNSTENV, FLDENV, FNSAVE, FRSTOR, FWAIT, translating the whole
+  area before touching it). Checks by QEMU's vex classes: SSE #UD without
+  OSFXSR, then #NM with TS, then #UD with EM; MMX skips OSFXSR; CVTPI2PS
+  and its kin, EMMS, MOVNTI have none; x87/FXSAVE #NM with EM or TS; WAIT
+  #NM with MP and TS; a 16-byte operand #GP(0) unless aligned (not
+  MOVUPS/MOVUPD/MOVDQU/LDDQU/CVT(T)PD2PI). QEMU's quirks, matched (the
+  tester's list is oracle_x86.py's docstring): no #XM ever, LDMXCSR and
+  FXRSTOR keep MXCSR's reserved bits, FXSAVE's MXCSR_MASK 0000ffff and
+  FIP/FDP zeros with FOP and the slots' padding unwritten, OSFXSR clear
+  skips MXCSR and XMM in FXSAVE/FXRSTOR, exact RCP/RSQRT without flags,
+  MIN/MAX by a signalling compare, no x87 stack faults, C1 never set for
+  a rounded-up result, FLDCW keeping 16 bits, only FWAIT/FNOP raising #MF
+  (and only helpers that merge flags setting ES again: FLDCW unmasking a
+  set flag does not), FSQRT of -0 setting C2, FPREM1's quotient bits
+  never set, FRNDINT rounding twice under PC 24/53, FSCALE's count
+  saturating, FLDENV preparing its access as a store, MMX writing only
+  the significand, MMX's entry (TOP 0, all tags valid) before its loads
+  but CVTPI2PS's after. The text trace gains the FPU (docs/trace-format
+  .md, flag bit 0: `fcw fsw ftw mxcsr fpr0-7 xmm0-15`) for a machine
+  file with `"fpu": "sse"` (machines/x86-bare-fpu.json), oracle_x86.py
+  --fpu converts QEMU's -d cpu,fpu, and the trace reader check composes
+  the same names from the state; run_arch traces t_sse, t_sse_int and
+  t_fp so and tracecheck has them. All 14 x86 tests match QEMU's UART and
+  trace (300k lines each with the FPU state; t_sse whole), the 11 others
+  still match KVM (kvm_check.py), and tools/x86_fuzz_diff.py --sse
+  (with and without --mem; in the gate as x86-fuzz-sse/-sse-mem) is clean
+  against unicorn on SSE to SSE3 with edge-value registers and random RC
+  (two of 66/F2/F3 left out: QEMU 5 takes them differently; MXCSR's flags
+  are not comparable, unicorn never shows them). KVM snapshots keep the
+  FPU (format version 3; read through KVM_GET_XSAVE, KVM_GET_FPU's MXCSR
+  being stale under XSAVES), --from-kvm loads it and kvmcheck compares
+  the x87/MXCSR/XMM state after an FPU instruction, taking KVM's after
+  RCP/RSQRT and the transcendentals. t_sse, t_sse_int and t_fp are not
+  in kvm_check.py: they exercise QEMU's differences from hardware on
+  purpose (LDMXCSR's #GP for reserved bits, the NaN rule, FLDCW's 16
+  bits, C1 and C2, FXSAVE's contents), so the first difference ends each
+  session -- kvmcheck reports exactly those. GDB sees XMM0-15, MXCSR,
+  FCTRL, FSTAT and FTAG (ST0-7 still zeros). Not done: MMX's exponent
+  bits (QEMU leaves them too), the undocumented 66 0F 12/16 register
+  forms QEMU 11 runs as MOVLPD/MOVHPD (#UD here, as capstone), FBLD/FBSTP
+  checked only by a unit test, AVX/XSAVE (qemu64 has neither). X86-6
+  inherits: musl's long double and the kernel's FXSAVE paths run here
+  but only the tests have checked them; FSIN & co. depend on the host's
+  libm as QEMU's do; kvmcheck needs an adoption list for QEMU's SSE/x87
+  quirks before the FP tests (or Linux userland) can be checked under
+  KVM.
 - **X86-5. KVM to the interpreter.** `ladybug emu --from-kvm snap` builds
   an x86 machine from a KVM snapshot (`kvm_regs`, `kvm_sregs`, the RAM,
   and the MSRs the snapshot gains) and runs it on the IR. The check
