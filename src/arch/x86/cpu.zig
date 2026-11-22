@@ -906,14 +906,35 @@ pub const Cpu = struct {
         pub const fs_base: u32 = 0xc000_0100;
         pub const gs_base: u32 = 0xc000_0101;
         pub const kernel_gs_base: u32 = 0xc000_0102;
+        pub const ucode_rev: u32 = 0x8b;
+        pub const core_thread_count: u32 = 0x35;
+        pub const mtrrcap: u32 = 0xfe;
+        pub const mcg_cap: u32 = 0x179;
+        pub const mcg_ctl: u32 = 0x17b;
+        pub const perf_status: u32 = 0x198;
+        pub const misc_enable: u32 = 0x1a0;
+        pub const mc0_ctl: u32 = 0x400;
     };
 
-    /// MSR `n`; one QEMU does not know reads 0 (its TCG RDMSR does not
-    /// fault).
+    /// MSR `n` as QEMU 11's TCG RDMSR answers for qemu64: the ones it
+    /// keeps, the constants it reports (MTRRCAP, MCG_CAP and MCG_CTL, the
+    /// MCi_CTL of its ten banks, MISC_ENABLE, the microcode revision AMD's
+    /// default, PERF_STATUS, the core/thread count); anything else reads 0
+    /// without a fault -- the TSC among them (QEMU has no case for MSR
+    /// 0x10). The MTRRs and the machine-check banks read their reset
+    /// values: writes to them are dropped (QEMU keeps them; nothing here
+    /// writes them yet).
     fn rdmsr(self: *Cpu, n: u32) u64 {
         const s = &self.sys;
+        if (n >= Msr.mc0_ctl and n < Msr.mc0_ctl + 4 * 10) return if ((n - Msr.mc0_ctl) % 4 == 0) ~@as(u64, 0) else 0;
         return switch (n) {
-            Msr.tsc => self.tsc(),
+            Msr.mtrrcap => 0x508,
+            Msr.mcg_cap => 0x0100_010a,
+            Msr.mcg_ctl => ~@as(u64, 0),
+            Msr.misc_enable => 1,
+            Msr.ucode_rev => 0x0100_0065,
+            Msr.perf_status => 1000 | (4 << 40),
+            Msr.core_thread_count => 0x1_0001,
             Msr.apic_base => s.apic_base,
             Msr.sysenter_cs => s.sysenter_cs,
             Msr.sysenter_esp => s.sysenter_esp,
@@ -931,11 +952,10 @@ pub const Cpu = struct {
         };
     }
 
-    /// Write MSR `n`; one QEMU does not know is ignored.
+    /// Write MSR `n`; one QEMU does not know is ignored -- the TSC's too.
     fn wrmsr(self: *Cpu, n: u32, v: u64) void {
         const s = &self.sys;
         switch (n) {
-            Msr.tsc => s.tsc_adjust = v -% (self.tsc() -% s.tsc_adjust),
             Msr.apic_base => s.apic_base = v,
             Msr.sysenter_cs => s.sysenter_cs = v,
             Msr.sysenter_esp => s.sysenter_esp = v,
@@ -2123,18 +2143,19 @@ test "CPUID answers as QEMU 11's qemu64 less SVM" {
     try t.expectEqual([4]u32{ 0, 0, 0, 0 }, Cpu.cpuid(0x8000_0013, 0));
 }
 
-test "a TSC write moves the clock, not the instruction count" {
+test "the TSC MSR reads 0 and ignores writes, as QEMU's TCG; RDTSC counts on" {
     var space = AddressSpace.init(std.testing.allocator);
     defer space.deinit();
     const c = try Cpu.create(std.testing.allocator, &space, .{ .tsc_boot = 24 });
     defer c.destroy(std.testing.allocator);
     _ = c.reset();
     c.last_retired = 10;
-    try std.testing.expectEqual(@as(u64, 35), c.rdmsr(Cpu.Msr.tsc));
     c.wrmsr(Cpu.Msr.tsc, 1000);
-    try std.testing.expectEqual(@as(u64, 1000), c.rdmsr(Cpu.Msr.tsc));
-    c.last_retired = 20;
-    try std.testing.expectEqual(@as(u64, 1010), c.rdmsr(Cpu.Msr.tsc));
+    try std.testing.expectEqual(@as(u64, 0), c.rdmsr(Cpu.Msr.tsc));
+    try std.testing.expectEqual(@as(u64, 35), c.tsc());
+    try std.testing.expectEqual(@as(u64, 0x508), c.rdmsr(Cpu.Msr.mtrrcap));
+    try std.testing.expectEqual(~@as(u64, 0), c.rdmsr(Cpu.Msr.mc0_ctl + 36));
+    try std.testing.expectEqual(@as(u64, 0), c.rdmsr(Cpu.Msr.mc0_ctl + 40));
 }
 
 test "random code runs to a stop without a panic" {

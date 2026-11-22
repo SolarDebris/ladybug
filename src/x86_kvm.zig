@@ -885,7 +885,9 @@ fn compare(gpa: Allocator, e: *Emu, pre: View, insn_opt: ?decode.Insn, kv: View,
             e.adopted.undefined_flags += 1;
         }
         switch (insn.op) {
-            .rdtsc, .rdtscp, .rdmsr => if (insn.op != .rdmsr or pre.r[1] & 0xffff_ffff == x86.Cpu.Msr.tsc) {
+            // RDMSR whatever the MSR: KVM's (the host's) values are not
+            // QEMU's, which the interpreter gives (the TSC reads 0 there).
+            .rdtsc, .rdtscp, .rdmsr => {
                 st.r[0] = kv.r[0];
                 st.r[2] = kv.r[2];
                 if (insn.op == .rdtscp) st.r[1] = kv.r[1];
