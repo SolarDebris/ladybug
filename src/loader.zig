@@ -16,6 +16,8 @@ const builtin = @import("builtin");
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 const GuestMemory = @import("mem.zig").GuestMemory;
+const formats = @import("image_formats.zig");
+pub const FormatDiagnostic = formats.Diagnostic;
 
 pub const Error = error{
     /// The image will not fit in the RAM the guest has.
@@ -42,13 +44,38 @@ pub const Format = enum {
     flat,
     elf32,
     elf64,
+    /// Intel HEX, Motorola S-records, U-Boot's legacy uImage and FIT, and
+    /// Android boot images: `image_formats.zig`.
+    ihex,
+    srec,
+    uimage,
+    fit,
+    android,
 
     pub fn name(self: Format) []const u8 {
         return switch (self) {
             .flat => "flat",
             .elf32 => "ELF32",
             .elf64 => "ELF64",
+            .ihex => "Intel HEX",
+            .srec => "Motorola S-records",
+            .uimage => "U-Boot legacy uImage",
+            .fit => "U-Boot FIT image",
+            .android => "Android boot image",
         };
+    }
+
+    /// The format a `--format` word names: "elf", "bin" (or "raw",
+    /// "flat"), "ihex" ("hex"), "srec", "uimage", "fit", "android".
+    pub fn parse(word: []const u8) ?Format {
+        const table = .{
+            .{ "flat", Format.flat },     .{ "bin", Format.flat },  .{ "raw", Format.flat },
+            .{ "binary", Format.flat },   .{ "elf", Format.elf32 }, .{ "ihex", Format.ihex },
+            .{ "hex", Format.ihex },      .{ "srec", Format.srec }, .{ "s19", Format.srec },
+            .{ "uimage", Format.uimage }, .{ "fit", Format.fit },   .{ "android", Format.android },
+        };
+        inline for (table) |e| if (std.ascii.eqlIgnoreCase(word, e[0])) return e[1];
+        return null;
     }
 };
 
@@ -259,17 +286,76 @@ pub fn parseOwned(gpa: Allocator, bytes: []u8, flat_addr: u64) !Image {
 }
 
 pub fn parseOwnedFor(gpa: Allocator, bytes: []u8, flat_addr: u64, arch: ElfArch) !Image {
-    if (looksLikeElf(bytes)) return parseElfFor(gpa, bytes, arch);
+    return parseOwnedWith(gpa, bytes, .{ .base = flat_addr, .arch = arch });
+}
+
+/// How to read an image file.
+pub const LoadOptions = struct {
+    /// Where a flat image goes (and a uImage of type kernel_noload).
+    base: u64 = 0,
+    /// The frontend the image must be for. Null: whatever an ELF says
+    /// (`ladybug inspect` without a machine), and containers unchecked.
+    arch: ?ElfArch = null,
+    /// The format, instead of detecting it from the bytes (`--format`).
+    format: ?Format = null,
+    /// Where a container format's error was (a line, an image name).
+    diag: ?*formats.Diagnostic = null,
+};
+
+/// Read a file and interpret it as `opts` says.
+pub fn loadFileWith(gpa: Allocator, io: std.Io, path: []const u8, opts: LoadOptions) !Image {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(MAX_IMAGE_BYTES));
+    errdefer gpa.free(bytes);
+    return parseOwnedWith(gpa, bytes, opts);
+}
+
+/// Take ownership of `bytes` and interpret them: ELF, one of the containers
+/// in `image_formats.zig` (detected by content unless `opts.format` says),
+/// or else a flat image at `opts.base`.
+pub fn parseOwnedWith(gpa: Allocator, bytes: []u8, opts: LoadOptions) !Image {
+    const format = opts.format orelse formats.detect(bytes);
+    switch (format) {
+        .elf32, .elf64 => return parseElfFor(gpa, bytes, opts.arch orelse elfArchOf(bytes) orelse return Error.UnsupportedElf),
+        .flat => {},
+        // A container decodes into a buffer of its own; the file's bytes
+        // are done with once it has.
+        .ihex, .srec, .uimage, .fit, .android => {
+            const img = try switch (format) {
+                .ihex => formats.parseIhex(gpa, bytes, opts.diag),
+                .srec => formats.parseSrec(gpa, bytes, opts.diag),
+                .uimage => formats.parseUimage(gpa, bytes, opts.base, opts.arch, opts.diag),
+                .fit => formats.parseFit(gpa, bytes, opts.arch, opts.diag),
+                .android => formats.parseAndroid(gpa, bytes, opts.diag),
+                .flat, .elf32, .elf64 => unreachable,
+            };
+            gpa.free(bytes);
+            return img;
+        },
+    }
 
     const segments = try gpa.alloc(Segment, 1);
     errdefer gpa.free(segments);
-    segments[0] = .{ .addr = flat_addr, .data = bytes };
+    segments[0] = .{ .addr = opts.base, .data = bytes };
     return .{
-        .entry = flat_addr,
+        .entry = opts.base,
         .segments = segments,
         .format = .flat,
         .bytes = bytes,
         .gpa = gpa,
+    };
+}
+
+/// The frontend an ELF's header names, or null.
+pub fn elfArchOf(bytes: []const u8) ?ElfArch {
+    if (bytes.len < 20 or !looksLikeElf(bytes)) return null;
+    const big = bytes[elf.EI.DATA] == elf.ELFDATA2MSB;
+    return switch (std.mem.readInt(u16, bytes[18..20], if (big) .big else .little)) {
+        3, 62 => .x86,
+        40 => .arm,
+        183 => .aarch64,
+        8 => if (big) .mips else .mipsel,
+        243 => .riscv32,
+        else => null,
     };
 }
 

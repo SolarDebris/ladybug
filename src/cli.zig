@@ -7,6 +7,7 @@
 const std = @import("std");
 const arch = @import("arch/x86_64.zig");
 const HwBreakpoint = arch.HwBreakpoint;
+const loader = @import("loader.zig");
 
 pub const Command = enum {
     run,
@@ -16,6 +17,7 @@ pub const Command = enum {
     disas,
     snapshot,
     trace,
+    inspect,
     help,
     version,
 
@@ -29,6 +31,7 @@ pub const Command = enum {
             .{ "disassemble", Command.disas },
             .{ "snapshot", Command.snapshot },
             .{ "trace", Command.trace },
+            .{ "inspect", Command.inspect },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },
@@ -92,6 +95,8 @@ pub const ParseError = error{
     IncompleteFuzzDirs,
     /// A `-d` item ladybug does not know.
     BadDumpItem,
+    /// `--format` names no image format ladybug reads.
+    BadFormat,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -191,6 +196,9 @@ pub const RunOptions = struct {
         };
     }
 };
+
+/// `emu --base`: an address, or `auto` (the base finder).
+pub const ImageBase = union(enum) { addr: u64, auto };
 
 /// The most `--plugin` options one command line may give.
 pub const MAX_PLUGINS: usize = 16;
@@ -309,6 +317,15 @@ pub const EmuOptions = struct {
     state_dump: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
+    /// `--base ADDR|auto`: where a raw image goes (default: the machine's
+    /// flash), or the base finder's answer.
+    base: ?ImageBase = null,
+    /// `--entry ADDR`: start here instead of the image's entry point (a
+    /// raw image's is its base). Not the M profile, which resets through
+    /// its vector table.
+    entry: ?u64 = null,
+    /// `--format F`: the image's format, instead of detecting it.
+    format: ?loader.Format = null,
 
     /// The analysis scripts (`--script`).
     pub fn scripts(self: *const EmuOptions) []const []const u8 {
@@ -452,6 +469,13 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.state_hash = true;
         } else if (std.mem.eql(u8, a, "--state-dump")) {
             opts.state_dump = true;
+        } else if (std.mem.eql(u8, a, "--base")) {
+            const v = try next(args, &i, diag);
+            opts.base = if (std.mem.eql(u8, v, "auto")) .auto else .{ .addr = try parseAddr(v) };
+        } else if (std.mem.eql(u8, a, "--entry")) {
+            opts.entry = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--format")) {
+            opts.format = loader.Format.parse(try next(args, &i, diag)) orelse return ParseError.BadFormat;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -907,6 +931,7 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.NoFuzzMode => "fuzz needs --afl or --corpus DIR --out DIR",
         ParseError.IncompleteFuzzDirs => "standalone fuzzing needs both --corpus and --out",
         ParseError.BadDumpItem => "-d takes a list of op, op_opt",
+        ParseError.BadFormat => "--format takes elf, bin, ihex, srec, uimage, fit or android",
     };
 }
 
@@ -1196,6 +1221,18 @@ test "emu parses the contract's options" {
     try testing.expectError(ParseError.MissingImage, parseEmu(&.{ "--machine", "m.json" }, &diag));
     try testing.expectError(ParseError.UnknownOption, parseEmu(&.{ "--machine", "m", "--bogus", "x" }, &diag));
     try testing.expectEqualStrings("--bogus", diag.arg);
+}
+
+test "emu takes an image's base, entry and format" {
+    var diag = Diagnostic{};
+    const o = try parseEmu(&.{ "--machine", "m", "--base", "0x8000", "--entry", "0x8040", "--format", "srec", "fw" }, &diag);
+    try testing.expectEqual(ImageBase{ .addr = 0x8000 }, o.base.?);
+    try testing.expectEqual(0x8040, o.entry.?);
+    try testing.expectEqual(loader.Format.srec, o.format.?);
+    const a = try parseEmu(&.{ "--machine", "m", "--base", "auto", "fw" }, &diag);
+    try testing.expectEqual(ImageBase.auto, a.base.?);
+    try testing.expectError(ParseError.BadFormat, parseEmu(&.{ "--machine", "m", "--format", "cpio", "fw" }, &diag));
+    try testing.expectEqual(Command.inspect, Command.parse("inspect").?);
 }
 
 test "disas parses an architecture and a base" {

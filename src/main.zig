@@ -28,6 +28,10 @@ const usage =
     \\                  render a binary trace (emu --trace-out): as the
     \\                  text trace (emu --trace's stderr), or for Tenet
     \\  trace info FILE  what a binary trace holds
+    \\  inspect FILE [--machine M]
+    \\                  what an image is: its format (ELF, Intel HEX,
+    \\                  S-records, uImage, FIT, Android boot, raw), segments,
+    \\                  entry, and for a raw image the base finder's guesses
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -86,6 +90,11 @@ const usage =
     \\      --triage           on a crash, taint-track and report whether the
     \\                         input steered the faulting address or PC
     \\      --vector-table ADDR  override the machine file's vector table
+    \\      --base ADDR|auto   where a raw image goes (default: the machine's
+    \\                         flash); auto: find it from the image's pointers
+    \\      --entry ADDR       start here instead of the image's entry point
+    \\      --format F         elf, bin, ihex, srec, uimage, fit or android
+    \\                         (default: detected from the contents)
     \\
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2, Cortex-M3), armv7em (plus DSP,
@@ -227,6 +236,7 @@ fn dispatch(
         .disas => cmdDisas(gpa, io, rest, out, err),
         .emu => cmdEmu(gpa, io, rest, out, err),
         .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
+        .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
     };
 }
 
@@ -554,10 +564,24 @@ fn cmdEmu(
     }
     const image_path = if (opts.image.len > 0) opts.image else if (restored) |r| r.prov.image_path else opts.image;
 
+    // `--base auto`: the base finder, before the machine is built.
+    var image_base: ?u64 = null;
+    if (opts.base) |b| switch (b) {
+        .addr => |a| image_base = a,
+        .auto => switch (try ladybug.inspect.autoBase(gpa, io, opts.machine, image_path, opts.format, err)) {
+            .base => |a| image_base = a,
+            .not_raw => {},
+            .failed => return EXIT_SETUP,
+        },
+    };
+
     var sdiag = ladybug.session.Diagnostic{};
     const s = ladybug.session.Session.create(gpa, io, .{
         .machine_path = opts.machine,
         .image_path = image_path,
+        .image_base = image_base,
+        .image_entry = opts.entry,
+        .image_format = opts.format,
         .plugins = opts.plugins(),
         .console = console,
         .log_out = err,

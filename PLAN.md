@@ -2760,6 +2760,51 @@ Real dumps rarely arrive as ELF.
   base finder recovers the base of every stripped raw test image and
   of the four Linux kernels, and it says "no clear base" on random data.
 
+**Done (2026-11-22).** src/image_formats.zig reads the five containers
+and `loader.parseOwnedWith` detects them by content, so `emu`, `fuzz`,
+`disas` and the C API all take them. Intel HEX: records 00-05 (03 is
+CS:IP, which GNU objcopy writes for an entry under 1 MiB). S-records:
+S0-S3, S5-S9, the end record required. uImage: header and data CRC32s,
+none or gzip, a multi-file image loads its first file, kernel_noload goes
+to `--base`; lzma, lzo, bzip2, lz4 and zstd are named and refused, and an
+`ih_arch` for another frontend is WrongMachine. FIT, through a new
+src/fdt.zig (the device tree work had none to extend): the default (or
+first) configuration's kernel, firmware, loadables, fdt and ramdisk at
+their `load`s, an image without one left in place, inline or external
+data (`data-offset`, `data-position`), and crc32/md5/sha1/sha256 hash nodes
+checked. Android boot v0-v2: kernel (gunzipped when it is gzip), ramdisk,
+second stage and v2's dtb, entry the kernel's; v3+ refused. std's flate
+reads the gzip trailer but does not check it, so ladybug checks its CRC32
+and size. Errors carry a line (hex, S-records) or a detail (the image,
+the compression), and a fuzz test over all five parsers finds no panic or
+leak. `emu --base ADDR|auto --entry ADDR --format F` (session.zig gained
+three options and nothing else); `ladybug inspect FILE [--machine M]`.
+The base finder (src/basefind.zig) is as designed, with three findings
+from the test images: ARM `movw`/`movt` pairs had to count as pointers
+(v7-M code builds addresses that way, not in literal pools), "the
+instruction after a return and its padding" as a function start (a leaf
+function has no prologue), and in the vector-table case the table's
+constraint alone decides when it leaves one base. A winner needs a score
+of 3, twice the runner-up's and 3 more. The arm64, RISC-V and ARM zImage
+kernels are placed by their headers (as QEMU's `-kernel` does): they are
+position-independent or hold no physical pointers, so pointers cannot
+place them; the Malta vmlinux images stripped to raw are found by pointers
+(0x80100000, score 31117 vs 2329 big-endian, 33174 vs 2716 little).
+tests/firmware/formats_check.py (in percommit as `formats`, ~50 s): all
+105 tracecheck runs (the real firmware at 300k instructions) as HEX,
+S-records, raw at `--base`, raw at `--base auto`, uImage, gzip uImage, FIT
+(gzip, external data, two hashes) and Android image, written by objcopy and
+tests/firmware/mkimage.py: every one matches its ELF's trace, console and
+stop, and `--base auto` finds every raw image's base (Cortex-M scores 5-83,
+A32 4-22, MIPS 8-53, RISC-V 9-47; runner-ups 0-4); the five kernels; random
+data on six machines; and a bad data CRC, a bad hex checksum and a truncated
+S-record file refused with exit 3. A 504-image sweep of random, text-like
+and sparse data on eight machines had no false base. Gaps: MicroPython's
+ELF has no sections (firmware/tools/mkelf.py wrapped it from the release
+.hex), so objcopy cannot convert it and the release .hex is checked against
+it instead; FIT signatures are not verified (hashes are); the pointer
+scorer reads 32-bit words except on A64.
+
 ### M18 — Input record and replay (proposed 2026-11-22)
 
 A run is deterministic except for what comes from outside: console

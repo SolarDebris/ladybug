@@ -167,6 +167,15 @@ a Cortex-M0 would decode (the rest as undefined); `--arch armv8a` is A64 and
 capstone prints. The `--trace` line format
 for every architecture is in [`docs/trace-format.md`](docs/trace-format.md).
 
+Firmware need not be ELF: `ladybug emu` reads Intel HEX, S-records, U-Boot
+uImages (gzip or not) and FIT images, and Android boot images, by their
+contents. A raw dump goes to the machine's flash, or to `--base ADDR`, or to
+`--base auto`, which finds the base from the image's own pointers (to strings
+and function prologues), a Cortex-M vector table, or a Linux kernel header;
+`--entry ADDR` says where a raw image starts. `ladybug inspect FILE
+[--machine M]` shows the format, its header, the segments and the entry, and
+for a raw image the base finder's candidates and scores.
+
 ## Fuzzing firmware
 
 Fuzzing is built in, not bolted on: every guest access goes through one hook,

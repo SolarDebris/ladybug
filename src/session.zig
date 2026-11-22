@@ -65,6 +65,12 @@ pub const Options = struct {
     mmio_models_out: []const u8 = "",
     /// Stop at a SYSRESETREQ instead of performing a warm reset.
     stop_on_reset: bool = false,
+    /// Where a raw image goes, instead of the machine's flash (`--base`).
+    image_base: ?u64 = null,
+    /// The entry point, instead of the image's (`--entry`).
+    image_entry: ?u64 = null,
+    /// The image's format, instead of detecting it (`--format`).
+    image_format: ?loader.Format = null,
 };
 
 /// Why setup failed, as one line for the user.
@@ -365,11 +371,15 @@ pub const Session = struct {
             .riscv => .riscv32,
             else => .arm,
         };
-        self.image = loader.loadFileFor(gpa, io, opts.image_path, flash_base, elf_arch) catch |e| {
-            diag.set("cannot load '{s}': {t}", .{ opts.image_path, e });
+        var fdiag = loader.FormatDiagnostic{};
+        self.image = loader.loadFileWith(gpa, io, opts.image_path, .{ .base = opts.image_base orelse flash_base, .arch = elf_arch, .format = opts.image_format, .diag = &fdiag }) catch |e| {
+            if (fdiag.line > 0) {
+                diag.set("cannot load '{s}': {t} at line {d}", .{ opts.image_path, e, fdiag.line });
+            } else diag.set("cannot load '{s}': {t}{s}{s}", .{ opts.image_path, e, if (fdiag.detail.len > 0) ": " else "", fdiag.detail });
             return Error.SetupFailed;
         };
         errdefer self.image.deinit();
+        if (opts.image_entry) |e| self.image.entry = e;
         for (self.image.segments) |seg| {
             // A MIPS image is linked at KSEG0 or KSEG1 addresses, which
             // are the low 512 MiB of physical memory. (The image keeps its

@@ -47,6 +47,11 @@ tracecheck.json):
   memwatch       memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
+  formats        formats_check.py: every test ELF as Intel HEX, S-records,
+                 raw (at --base and --base auto), uImage, FIT and Android
+                 boot image runs to the ELF's trace; the base finder on
+                 the Linux kernels and on random data; corrupt images
+                 refused (~1 min)
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   arch           arch/run_arch.py --trace: every ARM profile, MIPS32
                  (both byte orders) and RV32IMAC against QEMU
@@ -94,6 +99,7 @@ CHECKS = [
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
+    ("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}"]),
     ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
     ("jit", [f"{TOOLS}/jitcheck.py", "{lb}"]),
     ("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"]),
