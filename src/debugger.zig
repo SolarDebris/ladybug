@@ -55,6 +55,7 @@ pub const EMU_HELP =
     \\  rc                    continue backwards to a breakpoint or watchpoint
     \\  goto <n>              go to instruction count n (forwards or back)
     \\  lw <addr> [len]       when was [addr, addr+len) last written, and by what
+    \\  gdb [host:]port       serve GDB's remote protocol there until gdb detaches
     \\
     \\After the guest stops (a fault, the end of its budget) the debugger stays:
     \\step back from there with rs, rc or goto.
@@ -134,6 +135,8 @@ pub const Command = union(enum) {
     rcont,
     goto: u64,
     last_write: struct { addr: u64, len: u64 },
+    /// `gdb [HOST:]PORT`: the GDB stub, until gdb detaches.
+    gdb: Path,
     /// `addr` null means "wherever RIP is".
     examine: struct { addr: ?u64, len: usize },
     set_break: u64,
@@ -235,6 +238,7 @@ pub fn parseVerb(line: []const u8, verb_out: ?*[]const u8) ParseError!Command {
         const len = if (it.next()) |x| try concreteAddr(x) else 4;
         return .{ .last_write = .{ .addr = addr, .len = @max(len, 1) } };
     }
+    if (is(verb, &.{"gdb"})) return .{ .gdb = try Path.init(it.next() orelse return ParseError.MissingArgument) };
     if (is(verb, &.{"goto"})) return .{ .goto = try concreteAddr(it.next() orelse return ParseError.MissingArgument) };
     if (is(verb, &.{ "x", "dump" })) {
         const addr = if (it.next()) |w| try parseAddr(w) else null;
@@ -383,56 +387,79 @@ pub fn replOn(t: Target, in: *Io.Reader, line_limit: usize, err: *Io.Writer) !bo
         if (cmd == .repeat) cmd = last;
         if (cmd.isRepeatable()) last = cmd;
 
-        switch (cmd) {
-            .cont => {
-                if (!t.vt.resumable(t.ctx)) {
-                    try err.writeAll("the guest cannot go on from here (step back with rs, rc or goto)\n");
-                    continue;
-                }
-                try t.vt.cont(t.ctx, err);
-                try t.vt.report(t.ctx, err);
-                if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true;
-            },
-            .step => |n| {
-                if (!t.vt.resumable(t.ctx)) {
-                    try err.writeAll("the guest cannot go on from here (step back with rs, rc or goto)\n");
-                    continue;
-                }
-                try t.vt.step(t.ctx, n, err);
-                try t.vt.report(t.ctx, err);
-                if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true;
-            },
-            .regs => try t.vt.regs(t.ctx, err),
-            .examine => |e| {
-                const at = e.addr orelse try t.vt.pc(t.ctx);
-                try t.vt.examine(t.ctx, at, e.len, err);
-            },
-            .set_break => |addr| try t.vt.set_break(t.ctx, addr, err),
-            .del_break => |addr| try t.vt.del_break(t.ctx, addr, err),
-            .list_breaks => try t.vt.list_breaks(t.ctx, err),
-            .write_mem => |wm| try t.vt.write(t.ctx, wm.addr, wm.bytes.slice(), err),
-            .trace => |on| try t.vt.trace(t.ctx, on, err),
-            .snapshot => |path| try t.vt.snapshot(t.ctx, path.slice(), err),
-            .restore => |path| try t.vt.restore(t.ctx, path.slice(), err),
+        switch (try execute(t, &cmd, typed, err)) {
+            .more => {},
+            .ended => return true,
             .quit => return false,
-            .help => try err.writeAll(t.vt.help),
-            .repeat => {},
-            else => {
-                const handled = if (t.vt.other) |f| try f(t.ctx, &cmd, err) else false;
-                if (!handled) {
-                    if (typed.len > 0) {
-                        try err.print("`{s}` is not available here (`help` lists what is)\n", .{typed});
-                    } else try err.print("that command is not available here (`help` lists what is)\n", .{});
-                }
-                // A movement command may have ended the run.
-                switch (cmd) {
-                    .rstep, .rcont, .goto => if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return true,
-                    else => {},
-                }
-            },
         }
         try err.flush();
     }
+}
+
+/// What the REPL does after a command.
+pub const Flow = enum {
+    /// Read the next one.
+    more,
+    /// The guest stopped where it cannot go on (and the target cannot go
+    /// back): the REPL is done.
+    ended,
+    /// `q`.
+    quit,
+};
+
+/// Run one command on `t`, its output on `w`. `typed` is the word it was
+/// spelled with, for the message about a command this target lacks. The
+/// REPL's loop, and the GDB stub's `monitor`.
+pub fn execute(t: Target, cmd: *const Command, typed: []const u8, err: *Io.Writer) !Flow {
+    switch (cmd.*) {
+        .cont => {
+            if (!t.vt.resumable(t.ctx)) {
+                try err.writeAll("the guest cannot go on from here (step back with rs, rc or goto)\n");
+                return .more;
+            }
+            try t.vt.cont(t.ctx, err);
+            try t.vt.report(t.ctx, err);
+            if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return .ended;
+        },
+        .step => |n| {
+            if (!t.vt.resumable(t.ctx)) {
+                try err.writeAll("the guest cannot go on from here (step back with rs, rc or goto)\n");
+                return .more;
+            }
+            try t.vt.step(t.ctx, n, err);
+            try t.vt.report(t.ctx, err);
+            if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return .ended;
+        },
+        .regs => try t.vt.regs(t.ctx, err),
+        .examine => |e| {
+            const at = e.addr orelse try t.vt.pc(t.ctx);
+            try t.vt.examine(t.ctx, at, e.len, err);
+        },
+        .set_break => |addr| try t.vt.set_break(t.ctx, addr, err),
+        .del_break => |addr| try t.vt.del_break(t.ctx, addr, err),
+        .list_breaks => try t.vt.list_breaks(t.ctx, err),
+        .write_mem => |wm| try t.vt.write(t.ctx, wm.addr, wm.bytes.slice(), err),
+        .trace => |on| try t.vt.trace(t.ctx, on, err),
+        .snapshot => |path| try t.vt.snapshot(t.ctx, path.slice(), err),
+        .restore => |path| try t.vt.restore(t.ctx, path.slice(), err),
+        .quit => return .quit,
+        .help => try err.writeAll(t.vt.help),
+        .repeat => {},
+        else => {
+            const handled = if (t.vt.other) |f| try f(t.ctx, cmd, err) else false;
+            if (!handled) {
+                if (typed.len > 0) {
+                    try err.print("`{s}` is not available here (`help` lists what is)\n", .{typed});
+                } else try err.print("that command is not available here (`help` lists what is)\n", .{});
+            }
+            // A movement command may have ended the run.
+            switch (cmd.*) {
+                .rstep, .rcont, .goto => if (!t.vt.resumable(t.ctx) and !t.vt.stays_at_stop) return .ended,
+                else => {},
+            }
+        },
+    }
+    return .more;
 }
 
 /// The KVM machine as a `Target`.
@@ -738,7 +765,7 @@ test "the help text mentions every command the parser accepts" {
     for ([_][]const u8{ "c", "s", "r", "x", "b", "db", "bl", "set", "t", "snap", "restore", "q" }) |name| {
         try testing.expect(std.mem.indexOf(u8, HELP, name) != null);
     }
-    for ([_][]const u8{ "c", "s", "r", "reg", "x", "disas", "b", "db", "bl", "w ", "rw", "dw", "wl", "set", "t", "snap", "restore", "snaps", "save", "rs", "rc", "goto", "q" }) |name| {
+    for ([_][]const u8{ "c", "s", "r", "reg", "x", "disas", "b", "db", "bl", "w ", "rw", "dw", "wl", "set", "t", "snap", "restore", "snaps", "save", "rs", "rc", "goto", "gdb", "q" }) |name| {
         try testing.expect(std.mem.indexOf(u8, EMU_HELP, name) != null);
     }
 }
@@ -762,4 +789,5 @@ test "the emulator's commands parse" {
     try testing.expectEqual(Command{ .goto = 1000 }, try parseLine("goto 1000"));
     try testing.expectEqual(Command.list_snaps, try parseLine("snaps"));
     try testing.expectEqualStrings("a.snap", (try parseLine("save a.snap")).save.slice());
+    try testing.expectEqualStrings("127.0.0.1:1234", (try parseLine("gdb 127.0.0.1:1234")).gdb.slice());
 }

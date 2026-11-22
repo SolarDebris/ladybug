@@ -26,6 +26,7 @@ const Stop = session_mod.Stop;
 const emu = @import("emu.zig");
 const snaptree = @import("snaptree.zig");
 const hexdump = @import("dump.zig").hexdump;
+const gdbstub = @import("gdbstub.zig");
 
 pub const Watch = struct { addr: u64, len: u64, write: bool };
 
@@ -218,6 +219,8 @@ pub const EmuDebug = struct {
     log_hook: bool = false,
     keyframes_taken: usize = 0,
     tracing: bool = false,
+    /// A GDB stub is serving this debugger (`gdb`): not another.
+    serving: bool = false,
 
     pub fn init(gpa: Allocator, io: Io, s: *Session, trace_to: *Io.Writer, limit: ?u64) EmuDebug {
         return .{
@@ -276,7 +279,7 @@ pub const EmuDebug = struct {
     /// The state was changed by hand (a register, memory, a restore): what
     /// the timeline says lies ahead no longer does. Keep the past, and
     /// start again from here.
-    fn diverged(self: *EmuDebug) !void {
+    pub fn diverged(self: *EmuDebug) !void {
         const now = self.s.retired();
         // The keyframes at or past here describe a future that is no
         // longer coming: drop them, and the tree nodes they held.
@@ -388,7 +391,7 @@ pub const EmuDebug = struct {
     /// The last breakpoint or watchpoint hit before now, if any: replay the
     /// timeline's segments, newest first, noting every hit. Returns the
     /// instruction count to go to, and the hit.
-    fn lastEvent(self: *EmuDebug) !?Event {
+    pub fn lastEvent(self: *EmuDebug) !?Event {
         const now = self.s.retired();
         var seg_end = now;
         var i = self.timeline.items.len;
@@ -788,6 +791,25 @@ pub const EmuDebug = struct {
                 if (self.watches.items.len == 0) try w.writeAll("no watchpoints\n");
                 for (self.watches.items) |wt| try w.print("  {s} 0x{x}..0x{x}\n", .{ if (wt.write) "write" else "read ", wt.addr, wt.addr + wt.len });
             },
+            .gdb => |where| {
+                if (self.serving) {
+                    try w.writeAll("gdb is attached already\n");
+                    return true;
+                }
+                self.serving = true;
+                defer self.serving = false;
+                try w.flush();
+                const end = gdbstub.serve(self, where.slice(), w) catch |e| {
+                    try w.print("ladybug: gdb: {t}\n", .{e});
+                    return true;
+                };
+                try w.print("ladybug: gdb: {s}\n", .{switch (end) {
+                    .detached => "detached",
+                    .killed => "killed (the debugger stays: `q` to quit)",
+                    .disconnected => "the connection closed",
+                }});
+                try reportFn(self, w);
+            },
             .disas => |d| try self.s.disassemble(d.addr orelse self.s.programCounter(), d.n, w),
             .list_snaps => {
                 if (self.tree.nodes.items.len == 0) try w.writeAll("no snapshots\n");
@@ -838,6 +860,27 @@ pub fn run(gpa: Allocator, io: Io, s: *Session, breaks: []const u64, stop_first:
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
     if (!try debugger.replOn(d.target(), &stdin_reader.interface, stdin_buf.len, err)) return null;
     // Input ended: let the guest finish.
+    while (d.resumable()) try d.go(null);
+    return d.stop;
+}
+
+/// `ladybug emu --gdb [HOST:]PORT`: the debugger, driven by gdb from
+/// before the first instruction. When gdb detaches (or goes) the guest
+/// runs on to its end; null if gdb killed it.
+pub fn runGdb(gpa: Allocator, io: Io, s: *Session, where: []const u8, breaks: []const u64, limit: ?u64, console: ?*Io.Writer, gate: ?*Gate, keyframe_every: ?u64, err: *Io.Writer) !?Stop {
+    var d = EmuDebug.init(gpa, io, s, err, limit);
+    defer d.deinit();
+    d.console = console;
+    d.gate = gate;
+    if (keyframe_every) |k| d.keyframe_every = @max(k, 1);
+    try d.begin();
+    for (breaks) |b| try d.breaks.put(gpa, b, {});
+    d.serving = true;
+    const end = try gdbstub.serve(&d, where, err);
+    if (end == .killed) return null;
+    // gdb's breakpoints went with it.
+    d.breaks.clearRetainingCapacity();
+    d.watches.clearRetainingCapacity();
     while (d.resumable()) try d.go(null);
     return d.stop;
 }

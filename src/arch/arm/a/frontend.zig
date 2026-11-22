@@ -13,6 +13,7 @@ const Stop = emu.engine.Stop;
 const disas = @import("../common/disas.zig");
 const decode_a32 = @import("../common/decode_a32.zig");
 const cpu_mod = @import("cpu.zig");
+const regs = @import("../../../gdbstub/regs.zig");
 
 pub const name = "arm-a";
 pub const arch_names = "armv4t, armv5te, armv7a";
@@ -118,3 +119,60 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
         try w.writeByte('\n');
     }
 }
+
+/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's ARM core
+/// feature (CPSR at 25, after the FPA registers GDB still numbers), the
+/// VFP's D registers over the state's words, and the NEON feature, which
+/// only says the Q registers can be made from them.
+pub const gdb = struct {
+    pub const arch = "arm";
+    /// GDB's ARM takes a watchpoint as stopping before the access, and
+    /// steps over the access itself.
+    pub const watch_before = true;
+
+    const CPSR = 0;
+
+    const core = regs.seq("r", 13, "r", 0, 1, .{ .name = "", .from = .zero }) ++ [_]regs.Reg{
+        .{ .name = "sp", .type = "data_ptr", .from = .{ .state = "r13" } },
+        .{ .name = "lr", .from = .{ .state = "r14" } },
+        .{ .name = "pc", .type = "code_ptr", .from = .{ .state = "r15" } },
+        .{ .name = "cpsr", .regnum = 25, .from = .{ .special = CPSR } },
+    };
+    const d_proto: regs.Reg = .{ .name = "", .bits = 64, .type = "ieee_double", .from = .zero };
+    const fpscr = [_]regs.Reg{.{ .name = "fpscr", .group = "float", .from = .{ .state = "fpscr" } }};
+    const vfp32 = regs.seq("d", 32, "fp", 0, 2, d_proto) ++ fpscr;
+    const vfp16 = regs.seq("d", 16, "fp", 0, 2, d_proto) ++ fpscr;
+    pub const features = [_]regs.Feature{
+        .{ .name = "org.gnu.gdb.arm.core", .regs = &core },
+        .{ .name = "org.gnu.gdb.arm.vfp", .regs = &vfp32, .id = "vfp32" },
+        .{ .name = "org.gnu.gdb.arm.vfp", .regs = &vfp16, .id = "vfp16" },
+        .{ .name = "org.gnu.gdb.arm.neon", .regs = &.{}, .id = "neon" },
+    };
+
+    pub fn has(cpu: *Cpu, id: []const u8) bool {
+        const fpu = cpu.cfg.model.fpu orelse return false;
+        if (std.mem.eql(u8, id, "vfp32")) return fpu.d32;
+        if (std.mem.eql(u8, id, "vfp16")) return !fpu.d32;
+        if (std.mem.eql(u8, id, "neon")) return fpu.neon and fpu.d32;
+        return true;
+    }
+
+    pub fn read(cpu: *Cpu, id: u16) u64 {
+        return if (id == CPSR) cpu.cpsr() else 0;
+    }
+
+    /// CPSR's flags (NZCVQ and GE): a mode or state change is the
+    /// guest's to make, through its banked registers.
+    pub fn write(cpu: *Cpu, id: u16, v: u64) bool {
+        if (id != CPSR) return false;
+        const s = &cpu.state;
+        const x: u32 = @truncate(v);
+        s.nf = (x >> 31) & 1;
+        s.zf = (x >> 30) & 1;
+        s.cf = (x >> 29) & 1;
+        s.vf = (x >> 28) & 1;
+        s.qf = (x >> 27) & 1;
+        s.ge = (x >> 16) & 0xf;
+        return true;
+    }
+};
