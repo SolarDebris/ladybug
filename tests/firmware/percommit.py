@@ -13,10 +13,12 @@ Two tiers. The full run (no --quick) is every check below and belongs at
 each milestone boundary, and before a merge. --quick is the per-commit
 tier: unit, trace, determinism, snapshot, the disassemblers and arch --
 the unit tests, the trace against the reference, and every architecture
-against QEMU -- in a few minutes. --quick also narrows the slow checks
-(the readers, fastmem, jit and tracejoin to a representative subset of
-runs, instr without its bench, python-harness to its API, irqfz to 40
-seeds), which matters only when one of them is named with --only.
+against QEMU -- in about 4 minutes on a Debug build (the full run is
+about 15 on this 24-CPU machine, an hour at -j 1). --quick also narrows
+the slow checks (the readers, fastmem, jit and tracejoin to a
+representative subset of runs, instr without its bench, python-harness
+to its API, irqfz to 40 seeds), which matters only when one of them is
+named with --only.
 
 The checks run side by side as jobs on a pool (-j N, by default half the
 CPUs). Each has its own scratch directory, which is its working directory
@@ -25,11 +27,15 @@ that runs its own threads takes that many of the N slots, and each one
 declares roughly how much memory it needs; a job starts only when its
 slots are free and the memory left (--mem, by default 3/4 of what is
 available when the gate starts) covers it, so the heavy ones do not all
-land at once. The longest start first. The report keeps the order below,
-each line printed as soon as it and every line above it are in, and a
-check's verdict does not depend on -j. Before the pool starts, the
-reference traces are recorded (once per reference build) and the arch
-suites' test programs are built, so no two jobs run one `make` together.
+land at once. The longest start first. A few checks are split into
+jobs (arch, one per architecture; instr, its bench step apart) and still
+report one line. The report keeps the order below, each line printed as
+soon as it and every line above it are in, and a check's verdict does
+not depend on -j. Before the pool starts, the arch suites' test programs
+are built, so no two jobs run one `make` together, and then the
+reference traces are recorded (once per reference build and rebuild of
+the test programs). --out DIR also gets jobs.txt: each job's seconds and
+peak memory, which is where the estimates in CHECKS come from.
 
 The checks, in report order (every one is in-tree; the reference
 binary for the trace comparison is --ref-ladybug, by default the oldest
@@ -51,7 +57,8 @@ tracecheck.json):
   snaptree       tools/snaptree_check.py: the in-memory snapshot tree
   revcheck       tools/revcheck.py: reverse execution against a forward run
   instr          instr_check.py: the Lua hooks, --coverage (through
-                 drcov_check.py) and --profile on GRBL
+                 drcov_check.py) and --profile on GRBL; its bench step
+                 (a hook's cost) is a job of its own
   memwatch       memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -529,7 +536,9 @@ def main(argv=None) -> int:
                 print(l)
             printed += 1
 
-    pending = sorted(jobs, key=lambda c: -c.est)
+    # Longest first; one at a time, in report order, so each line comes as
+    # soon as its check is done.
+    pending = sorted(jobs, key=lambda c: -c.est) if slots > 1 else list(jobs)
     running: dict[str, Check] = {}
     t0 = time.time()
     try:
