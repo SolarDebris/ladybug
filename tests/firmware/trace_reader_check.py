@@ -92,6 +92,18 @@ class Reader:
             r["xpsr"] = ((r["nf"] != 0) << 31 | (r["zf"] != 0) << 30 | (r["cf"] != 0) << 29 |
                          (r["vf"] != 0) << 28 | (r.get("qf", 0) != 0) << 27 | (it & 3) << 25 | 1 << 24 |
                          (r.get("ge", 0) & 0xf) << 16 | ((it & 0xff) >> 2) << 10 | r.get("ipsr", 0) & 0x1ff)
+        if self.arch == "x86" and "fpstt" in r:
+            # The FP suffix's registers (docs/trace-format.md), composed
+            # from the state's halves; the schema's xmm<k> and fpr<n> are
+            # 64-bit pieces whose names the text reuses for the whole.
+            raw = dict(r)
+            for n in range(16):
+                r["xmm%d" % n] = raw["xmm%d" % (2 * n + 1)] << 64 | raw["xmm%d" % (2 * n)]
+            for n in range(8):
+                r["fpr%d" % n] = raw["fpr_se%d" % n] << 64 | raw["fpr%d" % n]
+            r["fcw"] = raw["fpuc"]
+            r["fsw"] = (raw["fpus"] & ~0x3800) | (raw["fpstt"] & 7) << 11
+            r["ftw"] = sum((raw["fptags%d" % i] == 0) << i for i in range(8))
         if self.arch == "arm-a" and "ctl" in r:
             # Likewise CPSR (`ctl`: mode 4:0, T 5, F 6, I 7, A 8, E 9).
             it = r.get("itstate", 0)

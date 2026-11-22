@@ -6,7 +6,7 @@
 trace.
 
     oracle_x86.py [--trace-file F] [--timeout S] [--max-insns N]
-                  [--from-entry | --from-reset | --start-pc ADDR]
+                  [--from-entry | --from-reset | --start-pc ADDR] [--fpu]
                   [--stream] image.elf|image.bin
 
 The image: a ROM whose size is a multiple of 64 KiB, mapped by QEMU at the
@@ -178,6 +178,12 @@ QEMU does not dump are at their reset values there (PAT 0007040600070406,
 APIC base fee00900 -- t_mode reads both -- STAR/LSTAR/CSTAR/FMASK/
 KERNEL_GS_BASE 0); the TSC is QEMU's icount clock (above).
 
+--fpu: each line also has the FPU state QEMU's `-d cpu,fpu` dumps (FCW,
+FSW with TOP, FTW as a bit per physical register in use, MXCSR, FPR0-7 by
+physical number, XMM0-15 -- XMM0-7 outside 64-bit code), in the form
+docs/trace-format.md gives; ladybug prints it for a machine file with
+"fpu": "sse" (machines/x86-bare-fpu.json). t_sse, t_sse_int and t_fp are
+traced so.
 --start-pc ADDR: start at the first execution of ADDR (linear) instead.
 --from-reset: the whole run from 0xfffffff0 (X86-3's tests).
 --stream: for a kernel, stream QEMU's log through a FIFO and write the
@@ -199,6 +205,9 @@ CPU = "qemu64,-svm"
 MACHINE = "microvm,acpi=off,x-option-roms=off,pic=off,pit=off,rtc=off,auto-kernel-cmdline=off"
 ICOUNT = "shift=0,sleep=off"
 DFLAGS = "cpu,exec,nochain"
+# --fpu: QEMU's dump gains the x87, MXCSR and XMM state (-d ...,fpu), and
+# each trace line the FP suffix docs/trace-format.md gives.
+FPU = False
 QEMU_ARGS = ["-M", MACHINE, "-cpu", CPU, "-smp", "1", "-nodefaults", "-no-user-config",
              "-no-reboot", "-display", "none", "-monitor", "none"]
 
@@ -211,6 +220,8 @@ _KV = re.compile(r"([A-Z][A-Z0-9]*)\s*=\s*([0-9a-f]+)")
 _SEG = re.compile(r"^(ES|CS|SS|DS|FS|GS|LDT|TR) ?=([0-9a-f]{4}) ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+)")
 _TAB = re.compile(r"^(GDT|IDT)=\s+([0-9a-f]+) ([0-9a-f]+)")
 _FL = re.compile(r"\b(CPL|II|A20|SMM|HLT)=(\d+)")
+_FPR = re.compile(r"FPR(\d)=([0-9a-f]{16}) ([0-9a-f]{4})")
+_XMM = re.compile(r"XMM(\d\d)=([0-9a-f]{16}) ([0-9a-f]{16})")
 STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
 _QEMU_NAME = {"RAX": "rax", "RBX": "rbx", "RCX": "rcx", "RDX": "rdx", "RSI": "rsi", "RDI": "rdi",
               "RBP": "rbp", "RSP": "rsp", "R8": "r8", "R9": "r9", "R10": "r10", "R11": "r11",
@@ -260,12 +271,28 @@ def parse_block(lines, i):
                 st[k.lower()] = int(v, 16)
         for k, v in _FL.findall(ln):
             st[k.lower()] = int(v)
+        if FPU:
+            for k, v in _KV.findall(ln):
+                if k in ("FCW", "FSW", "FTW", "MXCSR"):
+                    st[k.lower()] = int(v, 16)
+            for r, m, e in _FPR.findall(ln):
+                st.setdefault("fpr", {})[int(r)] = (int(e, 16), int(m, 16))
+            for r, h, l in _XMM.findall(ln):
+                st.setdefault("xmm", {})[int(r)] = (int(h, 16), int(l, 16))
         j += 1
-        if ln.startswith("EFER="):
+        if ln.startswith("EFER=") and not FPU or FPU and _block_end(ln, st["m64"]):
             break
     if "rip" not in st or "cs" not in st["segs"] or "efer" not in st:
         return None, i + 1
     return st, j
+
+
+def _block_end(ln, m64):
+    """Is this a dump's last line? EFER's, or with --fpu the last XMM pair
+    (XMM15 in 64-bit code, else XMM07)."""
+    if not FPU:
+        return ln.startswith("EFER=")
+    return "XMM15=" in ln if m64 else "XMM07=" in ln
 
 
 def iter_states(lines):
@@ -281,7 +308,7 @@ def iter_states(lines):
             continue
         if block is not None:
             block.append(ln.rstrip("\n"))
-            if ln.startswith("EFER=") or ln.startswith("Trace "):
+            if _block_end(ln, block[0].startswith("RAX=")) or ln.startswith("Trace "):
                 st, _ = parse_block(block, 0)
                 block = None
                 if st is not None:
@@ -305,11 +332,21 @@ def fmt(pc, st):
     g = st["gpr"]
     sel = " ".join("%s=%04x" % (s, st["segs"][s][0]) for s in SEGS)
     if st["m64"]:
-        return ("pc=%016x " % pc + " ".join("%s=%016x" % (r, g[r]) for r in GPR64)
+        line = ("pc=%016x " % pc + " ".join("%s=%016x" % (r, g[r]) for r in GPR64)
                 + " rflags=%08x " % st["rflags"] + sel)
-    return ("pc=%08x " % (pc & 0xFFFFFFFF)
-            + " ".join("%s=%08x" % (r32, g[r64] & 0xFFFFFFFF) for r32, r64 in zip(GPR32, GPR64))
-            + " eflags=%08x " % st["rflags"] + sel)
+    else:
+        line = ("pc=%08x " % (pc & 0xFFFFFFFF)
+                + " ".join("%s=%08x" % (r32, g[r64] & 0xFFFFFFFF) for r32, r64 in zip(GPR32, GPR64))
+                + " eflags=%08x " % st["rflags"] + sel)
+    if FPU:
+        line += " fcw=%04x fsw=%04x ftw=%02x mxcsr=%08x" % (st.get("fcw", 0), st.get("fsw", 0),
+                                                           st.get("ftw", 0), st.get("mxcsr", 0))
+        fpr = st.get("fpr", {})
+        line += "".join(" fpr%d=%04x%016x" % ((i,) + fpr.get(i, (0, 0))) for i in range(8))
+        xmm = st.get("xmm", {})
+        line += "".join(" xmm%d=%016x%016x" % ((i,) + xmm.get(i, (0, 0)))
+                        for i in range(16 if st["m64"] else 8))
+    return line
 
 
 def fmt_full(st):
@@ -471,8 +508,14 @@ def main(argv=None):
     ap.add_argument("--qemu-args", default="", help="more QEMU options")
     ap.add_argument("--print-cmd", action="store_true", help="print QEMU's command line")
     ap.add_argument("--workdir")
+    ap.add_argument("--fpu", action="store_true",
+                    help="the x87, MXCSR and XMM state in each line (QEMU's -d fpu)")
     ap.add_argument("image")
     a = ap.parse_args(argv)
+    global FPU, DFLAGS
+    if a.fpu:
+        FPU = True
+        DFLAGS += ",fpu"
     rom = rom_of(a.image)
     start = None
     if not a.from_reset:

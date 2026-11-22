@@ -97,6 +97,11 @@ def runs():
         elf = os.path.join(HERE, "x86", "build", t + ".elf")
         if os.path.exists(elf):
             r.append(dict(name=f"x86/{t}", machine=RM("x86-bare-reset.json"), image=elf, max_insns=300_000))
+    # X86-4's SSE and x87, with the FPU state in each line.
+    for t in ("t_sse", "t_sse_int", "t_fp"):
+        elf = os.path.join(HERE, "x86", "build", t + ".elf")
+        if os.path.exists(elf):
+            r.append(dict(name=f"x86/{t}", machine=RM("x86-bare-fpu.json"), image=elf, max_insns=300_000))
     for b in ("lm3s6965evb", "mps2-an385", "stm32vldiscovery", "netduinoplus2"):
         bm = boards.BOARDS[b].ladybug_machine if b in boards.BOARDS else None
         mach = os.path.join(REPO, bm) if bm and bm.endswith(".json") else RM(b + ".json")

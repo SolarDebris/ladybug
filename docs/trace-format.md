@@ -95,7 +95,7 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
   leaves; a fetch that faults has none (QEMU's trace has none, and the
   trap changes no register the line shows). `res_addr` and `res_val` are LR's reservation (the address, all
   ones for none, and the value read).
-- x86 (proposed, PLAN.md M14). Its text line is the one
+- x86 (PLAN.md M14). Its text line is the one
   tests/firmware/oracle_x86.py pins. In 64-bit mode: `pc` (the linear
   address, CS.base + RIP) and `rax rcx rdx rbx rsp rbp rsi rdi r8..r15`
   (encoding order) in %016x, `rflags` in %08x, then the selectors `es cs
@@ -109,7 +109,15 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
   wakes (the tests' `cli; hlt`) has none. A REP string instruction is one line per
   iteration at the same pc with RF set, plus a last line at RCX = 0 that
   only moves RIP on and clears RF (QEMU under -icount); a REPE/REPNE that
-  stops on its condition leaves on that iteration's line.
+  stops on its condition leaves on that iteration's line. With flag bit 0
+  (a machine file's `"fpu": "sse"`; oracle_x86.py --fpu, from QEMU's `-d
+  cpu,fpu`) the FPU state follows the selectors: `fcw` and `fsw` (FSW with
+  TOP in place) in %04x, `ftw` in %02x (a bit per physical register, 1 if
+  in use), `mxcsr` in %08x, `fpr0..fpr7` (the physical registers, sign and
+  exponent then significand, %04x%016x) and `xmm0..xmm15` (%016x%016x,
+  high half first; xmm0-7 outside 64-bit code). The state's schema names
+  them `fpuc`, `fpus` (less TOP), `fpstt` (TOP), `fptags` (1: empty),
+  `mxcsr`, `fpr<n>` with `fpr_se<n>`, and `xmm<2n>`/`xmm<2n+1>` for XMM<n>.
 
 ### delta
 

@@ -120,11 +120,15 @@ ARCHES = {
         trace="pc rax-r15 rflags es cs ss ds fs gs (%016x, %08x, %04x; "
               "eax-edi and eflags outside 64-bit mode)",
         oracle="oracle_x86.py", omachine=None, unicorn=False, oflags=["--timeout", "120"],
-        otest_flags={t: ["--from-reset"] for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+        otest_flags={**{t: ["--from-reset"] for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+                     # X86-4's: the FPU state in every line too.
+                     **{t: ["--fpu"] for t in ("t_sse", "t_sse_int", "t_fp")}},
         exact_time=True,
         lmachine="../../../machines/x86-bare.json", lmachine_optional=True,
-        lmachines={t: "../../../machines/x86-bare-reset.json"
-                   for t in ("t_mode", "t_trap", "t_pf", "t_user")}),
+        lmachines={**{t: "../../../machines/x86-bare-reset.json"
+                      for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+                   **{t: "../../../machines/x86-bare-fpu.json"
+                      for t in ("t_sse", "t_sse_int", "t_fp")}}),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.
