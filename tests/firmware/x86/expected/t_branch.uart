@@ -1,0 +1,25 @@
+t_branch: j_o ffffffff00000000
+t_branch: j_no aaaaaaaaffffffff
+t_branch: j_b cccccccccccccccc
+t_branch: j_ae bbbbbbbbbbbbbbbb
+t_branch: j_e ffaaffaaffaaffaa
+t_branch: j_ne 00ff00ff00ff00ff
+t_branch: j_be ffeeffeeffeeffee
+t_branch: j_a 0033003300330033
+t_branch: j_s ffff0000ffff0000
+t_branch: j_ns aaaaffffaaaaffff
+t_branch: j_p fafafafafafafafa
+t_branch: j_np 0f0f0f0f0f0f0f0f
+t_branch: j_l 0000ffffffff0000
+t_branch: j_ge ffffaaaaaaaaffff
+t_branch: j_le ffaaffffffffffaa
+t_branch: j_g 00ff0000000000ff
+t_branch: j_back 000000000007a314
+t_branch: loops 89ea3e2b4a787379
+t_branch: indirect ac8d1374470f7a2e
+t_branch: jumps 6d8751c24487a5d7
+t_branch: retimm 4a8ebce9a858f8ee
+t_branch: switches df4070200d1374dd
+t_branch: recursion 004c49000081a00c
+t_branch: dispatch 0000000bc0008002
+DONE e326715013dc9f0a

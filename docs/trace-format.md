@@ -95,6 +95,21 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
   leaves; a fetch that faults has none (QEMU's trace has none, and the
   trap changes no register the line shows). `res_addr` and `res_val` are LR's reservation (the address, all
   ones for none, and the value read).
+- x86 (proposed, PLAN.md M14). Its text line is the one
+  tests/firmware/oracle_x86.py pins. In 64-bit mode: `pc` (the linear
+  address, CS.base + RIP) and `rax rcx rdx rbx rsp rbp rsi rdi r8..r15`
+  (encoding order) in %016x, `rflags` in %08x, then the selectors `es cs
+  ss ds fs gs` in %04x. In every other mode (real, 16/32-bit protected,
+  compatibility): `pc` and `eax ecx edx ebx esp ebp esi edi` in %08x,
+  `eflags` %08x, the same six selectors. The mode after the instruction
+  picks the form. RFLAGS is QEMU's, RF included: a fault's handler IRETs
+  with RF set and the next line clears it. An instruction that raises an
+  exception or executes INT n/INT3/SYSCALL has its line, with the state
+  the delivery leaves; a fetch that faults has none; a HLT that never
+  wakes (the tests' `cli; hlt`) has none. A REP string instruction is one line per
+  iteration at the same pc with RF set, plus a last line at RCX = 0 that
+  only moves RIP on and clears RF (QEMU under -icount); a REPE/REPNE that
+  stops on its condition leaves on that iteration's line.
 
 ### delta
 

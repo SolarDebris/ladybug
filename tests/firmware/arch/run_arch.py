@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|x86|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -25,6 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from oracle_riscv import CPU as RISCV_CPU  # noqa: E402
+import oracle_x86  # noqa: E402
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
 ARCHES = {
@@ -96,6 +97,27 @@ ARCHES = {
         # ladybug keeps: its timer tests are traced too.
         exact_time=True,
         lmachine="../../../machines/riscv-virt-bare.json"),
+    # x86-64 on QEMU's microvm, qemu64 less SVM (PLAN.md M14), as
+    # oracle_x86.py runs it. Each test is a flat ROM (build/t_*.bin) given
+    # as -bios; the ELF beside it has the symbols. X86-2's tests are traced
+    # from _start64 (the ELF's entry, long mode reached), X86-3's from the
+    # reset vector. Inert until machines/x86-bare.json exists: without
+    # --ladybug only QEMU's UART is checked.
+    "x86": dict(
+        dir="../x86", make=["make", "-s"],
+        board=oracle_x86.MACHINE, qemu="qemu-system-x86_64", cpu=oracle_x86.CPU, mem="128M",
+        image="bios",
+        qemu_extra=["-smp", "1", "-nodefaults", "-no-user-config", "-no-reboot",
+                    "-icount", oracle_x86.ICOUNT],
+        elfs="build/*.elf",
+        trace="pc rax-r15 rflags es cs ss ds fs gs (%016x, %08x, %04x; "
+              "eax-edi and eflags outside 64-bit mode)",
+        oracle="oracle_x86.py", omachine=None, unicorn=False,
+        otest_flags={t: ["--from-reset"] for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+        exact_time=True,
+        lmachine="../../../machines/x86-bare.json", lmachine_optional=True,
+        lmachines={t: "../../../machines/x86-bare-reset.json"
+                   for t in ("t_mode", "t_trap", "t_pf", "t_user")}),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
     # -cpu cortex-m23), so the M23 build's goldens and traces come from the
     # M33; the tests use only baseline instructions, so the traces must agree.
@@ -128,16 +150,21 @@ ARCHES = {
 def ladybug_machine(a, t):
     """The machine file ladybug runs test `t` of arch `a` on."""
     m = a.get("lmachines", {}).get(t) or a.get("lmachine")
-    return m and os.path.join(HERE, m)
+    m = m and os.path.join(HERE, m)
+    if m and a.get("lmachine_optional") and not os.path.exists(m):
+        return None         # a frontend still being written: QEMU only
+    return m
 
 
 def run_qemu(a, elf, timeout=25):
     board = a.get("boards", {}).get(os.path.splitext(os.path.basename(elf))[0], a["board"])
     with tempfile.TemporaryDirectory() as d:
         ser = os.path.join(d, "s")
+        # A flat ROM (x86) is the .bin beside the ELF, given as -bios.
+        image = ["-bios", elf[:-4] + ".bin"] if a.get("image") == "bios" else ["-kernel", elf]
         cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
-               "-display", "none", "-monitor", "none", "-serial", f"file:{ser}",
-               "-kernel", elf] + a.get("qemu_extra", [])
+               "-display", "none", "-monitor", "none", "-serial", f"file:{ser}"] + image + \
+            a.get("qemu_extra", [])
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t0 = time.time()
         while time.time() - t0 < timeout:
@@ -181,6 +208,7 @@ def oracle_trace(a, elf, kind, max_insns, out):
     if a["oracle"] == "oracle_qemu.py":
         cmd += ["--timeout", "120"]
     cmd += a.get("oflags", [])
+    cmd += a.get("otest_flags", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
     if a.get("omachine"):
         cmd += ["--machine", a["omachine"]]
     subprocess.run(cmd + [elf], capture_output=True, timeout=900)
