@@ -2545,6 +2545,42 @@ Phases:
   capstone on random words and on real code (the kernel, once built).
   Acceptance: no difference from capstone, coverage over 85% of what
   capstone decodes in 64-bit mode.
+  **Done (2026-11-22).** src/arch/x86/decode.zig is the decoder: a
+  slice in, an `Insn` out (length, prefixes, operand and address size,
+  an `Op` -- jcc/setcc/cmovcc with a condition, the string operations
+  sized by their operands -- and up to four operands: register, memory
+  with segment, base, index, scale and displacement, RIP-relative as a
+  base of `rip`, immediate already extended to the operation, branch
+  displacement, far pointer), or #UD, #GP for a 16th byte, or
+  "truncated", which tells the lifter that the next byte's fetch is the
+  fault. The one-byte, 0F, 0F38 and 0F3A maps are comptime tables by
+  mandatory prefix; it knows MMX, SSE to SSE4.1, x87 and the system
+  instructions, and follows QEMU where the vendors differ: 66 on a near
+  branch in long mode is ignored, the last F2/F3 beats 66 whatever the
+  order, LOCK only on a lockable memory destination, MOV to CS and the
+  missing CRs are #UD. src/arch/x86/disas.zig prints it in capstone 5's
+  Intel syntax, `ladybug disas --arch x86-16|x86-32|x86-64 [--stride
+  N]`. tools/x86_disas_diff.py feeds each random candidate alone in a
+  16-byte slot (`--stride 16`), so a length disagreement is a
+  difference rather than a desync, and compares length and text: 0
+  differ on 300k instructions in each mode, coverage 91.8% (16-bit),
+  97.4% (32) and 95.4% (64) of what capstone decodes; the gate's
+  x86-disas runs 60k a mode in 2s. With `--elf`, real code: bash, gdb,
+  z3, QEMU, the 32-bit libc and SeaBIOS and qboot in 16- and 32-bit
+  sweeps, 1.9M instructions, all match (the gaps are AVX and PKU).
+  Capstone's quirks are matched where they are regular -- `riz` but no
+  `eiz`, `xword ptr` for 80 bits but `tbyte ptr` for BCD, FNSAVE's
+  `dword ptr`, x87's dropped ST(0)s, `fucompi`, `call ptr [m]` at 32
+  bits and `lcall [m]` otherwise, notrack/bnd/xacquire by prefix
+  position, `repne` dropped from MOVSD, CMPccPS names, MOVABS for
+  moffs, 16-bit `cwde` -- and left undecoded where they are not (gaps,
+  not differences): what it does with 66 next to F2/F3, SSE's 66 in
+  16-bit code (which it ignores), the targets of rel16/rel32 branches
+  whose operand or address size is not the mode's, a LOCK a later F2/F3
+  hides, MOVBE/BSF and others with both 66 and REX.W, 0F 1A-1C. Not
+  decoded at all: VEX/EVEX/XOP, 3DNow!, VMX/SVM, XSAVE, SHA, SSE4.2's
+  string ops aside, SSE4a, CET, MPX. UD0 and UD1 take no ModRM, as in
+  capstone; they fault either way.
 - **X86-2. The 64-bit integer ISA.** src/arch/x86/ (lift.zig, cpu.zig);
   flat long mode at CPL 0, as the KVM half starts one: the ALU and
   flags, shifts and rotates, MUL/IMUL/DIV/IDIV (#DE), BT*, BSF/BSR,
