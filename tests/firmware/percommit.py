@@ -1,18 +1,50 @@
 #!/usr/bin/env python3
-"""The standing per-commit gate: every check that must pass on every commit,
-one line of result each.
+"""The standing gate: every check that must pass, one line of result each.
 
   percommit.py --commit HEAD                build it (bench.py's cache) and check it
   percommit.py --ladybug zig-out/bin/ladybug
+  percommit.py --ladybug L --quick          the per-commit tier (below)
   percommit.py --commit HEAD --out DIR      keep each check's full output in DIR
   percommit.py --ladybug L --only snapshot,reader
+  percommit.py --ladybug L -j 1             one check at a time
   percommit.py --list                       what it runs, and what each needs
 
-The checks, in the order they run (every one is in-tree; the reference
+Two tiers. The full run (no --quick) is every check below and belongs at
+each milestone boundary, and before a merge. --quick is the per-commit
+tier: unit, trace, determinism, snapshot, the disassemblers and arch --
+the unit tests, the trace against the reference, and every architecture
+against QEMU -- in about 4 minutes on a Debug build (the full run is
+16-18 at -j 12 on this 24-CPU machine with other builds beside it, 77
+at -j 1). --quick also narrows the slow checks (the readers, fastmem,
+jit and tracejoin to a representative subset of runs, instr without its
+bench, python-harness to its API, irqfz to 40 seeds), which matters only
+when one of them is named with --only.
+
+The checks run side by side as jobs on a pool (-j N, by default half the
+CPUs, or one per GB of MemAvailable if that is fewer). Each has its own
+scratch directory, which is its working directory and its $TMPDIR, so
+no two share a temporary file or an output. A check
+that runs its own threads takes that many of the N slots, and each one
+declares roughly how much memory it needs; a job starts only when its
+slots are free and the memory left (--mem, by default 3/4 of what is
+available when the gate starts) covers it, so the heavy ones do not all
+land at once. The longest start first. A few checks are split into
+jobs (arch, one per architecture; instr, four of its steps) and still
+report one line. The report keeps the order below, each line printed as
+soon as it and every line above it are in, and a check's verdict does
+not depend on -j. Before the pool starts, the arch suites' test programs
+are built, so no two jobs run one `make` together, and then the
+reference traces are recorded (once per reference build and rebuild of
+the test programs). --out DIR also gets jobs.txt: each job's seconds and
+peak memory, which is where the estimates in CHECKS come from.
+
+The checks, in report order (every one is in-tree; the reference
 binary for the trace comparison is --ref-ladybug, by default the oldest
 build in bench.py's cache; its traces are recorded once, next to it, as
 tracecheck.json):
 
+  unit           `zig build test` in the build's source tree (the
+                 repository for --ladybug, bench.py's checkout for --commit)
   trace          tracecheck.py: all 71 runs' traces against a reference
   trace-opt1     ... with --opt-after 1 (optimise every block at once)
   trace-defer    ... with --defer (deferred global writes)
@@ -30,7 +62,21 @@ tracecheck.json):
                  identical, a mid-session snapshot restored under the replay
                  finishes the same, bad logs refused (~5 s)
   instr          instr_check.py: the Lua hooks, --coverage (through
-                 drcov_check.py) and --profile on GRBL
+                 drcov_check.py) and --profile on GRBL, as four jobs
+                 (instr itself is drcov; instr-hooks, instr-observe and
+                 instr-bench the rest)
+  memwatch       memwatch_check.py: a write through a bit-band window is
+                 reported where the byte changed, by the trace, an
+                 on_write hook and the debugger's lw
+  gdbstub        gdbstub_check.py: gdb -nx -batch against emu --gdb on each
+                 arch's t_hello (break, registers, x, stepi, a watchpoint,
+                 finish, reverse-stepi/-continue, monitor), every register
+                 against the trace at the same instruction count (~10 s)
+  formats        formats_check.py: every test ELF as Intel HEX, S-records,
+                 raw (at --base and --base auto), uImage, FIT and Android
+                 boot image runs to the ELF's trace; the base finder on
+                 the Linux kernels and on random data; corrupt images
+                 refused (~1 min)
   tracejoin      tools/tracejoin_check.py: every run with superblock traces
                  on and off -- state hash, stop and console identical
   jit            tools/jitcheck.py: every run with the JIT on and --no-jit,
@@ -45,30 +91,21 @@ tracecheck.json):
                  chain overwrites, a hook's stop inside a chain)
   x86-fuzz       tools/x86_fuzz_diff.py: 100 random register programs
   x86-fuzz-mem   ... and 100 with memory operands, against unicorn
+  *-disas        tools/{a64,mips,riscv,x86}_disas_diff.py: each disassembler
+                 against its reference on 60000 random words
   python         tools/pycheck.py: the Python bindings' pytest suite
+                 (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
                  analysis paths ported to the bindings, against the CLI's
                  own answers for the same runs
-                 (python/tests, docs/python.md) against that build
-  memwatch       memwatch_check.py: a write through a bit-band window is
-                 reported where the byte changed, by the trace, an
-                 on_write hook and the debugger's lw
-  gdbstub        gdbstub_check.py: gdb -nx -batch against emu --gdb on each
-                 arch's t_hello (break, registers, x, stepi, a watchpoint,
-                 finish, reverse-stepi/-continue, monitor), every register
-                 against the trace at the same instruction count (~10 s)
-  formats        formats_check.py: every test ELF as Intel HEX, S-records,
-                 raw (at --base and --base auto), uImage, FIT and Android
-                 boot image runs to the ELF's trace; the base finder on
-                 the Linux kernels and on random data; corrupt images
-                 refused (~1 min)
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
+  *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders)
+                 and the RISC-V32 one against QEMU's trace, by fingerprint;
+                 skipped without the images (firmware/fetch.sh,
+                 firmware/build_riscv32.sh)
   arch           arch/run_arch.py --trace: every ARM profile, MIPS32
-                 (both byte orders), RV32IMAC and x86-64 against QEMU
-
---quick keeps every check but narrows the slow ones (the two readers and
-fastmem to a representative subset of runs, instr without its bench), for
-per-commit use; the full set belongs at a milestone boundary.
+                 (both byte orders), RV32IMAC and x86-64 against QEMU, one job per
+                 architecture
 
 A check whose feature the build does not have (exit 2, or a tool that is
 not in the tree yet) is reported as "skipped", not as a failure. The exit
@@ -77,11 +114,17 @@ code is 1 if any check failed, 0 otherwise.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
 import os
+import queue
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -89,62 +132,114 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 TOOLS = os.path.join(REPO, "tools")
 CACHE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "ladybug-bench")
 
-# name -> (script, args; {lb} is the build, {ref} the reference build), summary
-# line pattern. A check not in the tree yet is skipped.
+
+@dataclasses.dataclass
+class Check:
+    """One job. `cmd` is a script run with this interpreter ({lb} is the
+    build, {ref} the reference build, {json} its recorded traces, {src} the
+    build's source tree), or a program when `script` is False. `cpu` is how
+    many threads it keeps busy, `mem` roughly its peak in GB, `est` its
+    seconds on a Debug build (only the order jobs start in depends on it).
+    A check whose `group` is set reports on its group's line."""
+    name: str
+    cmd: list
+    cpu: int = 1
+    mem: float = 0.25
+    est: float = 60
+    script: bool = True
+    group: str | None = None
+
+
+def C(name, cmd, **kw):
+    return Check(name, cmd, **kw)
+
+
+TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "--ref-ladybug", "{ref}"]
+KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
+# run_arch.py's names, in report order (the arch line).
+ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel", "riscv", "x86")
+# ... and their seconds on a Debug build where it is more than a few.
+ARCH_EST = {"v7a": 360, "riscv": 140, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
+# ... and their peak memory, in GB, where it is more than a little.
+ARCH_MEM = {"v7a": 4.0, "riscv": 5.5}
+
 CHECKS = [
-    ("trace", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}",
-               "--ref-ladybug", "{ref}"]),
-    ("trace-opt1", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}",
-                    "--ref-ladybug", "{ref}", "--flags=--opt-after 1"]),
-    ("trace-defer", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}",
-                     "--ref-ladybug", "{ref}", "--flags=--defer"]),
-    ("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"]),
-    ("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"]),
-    ("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"]),
-    ("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"]),
-    ("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"]),
-    ("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}"]),
-    ("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"]),
-    ("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"]),
-    ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
-    ("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"]),
-    ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
-    ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
-    ("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"]),
-    ("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}"]),
-    ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
-    ("jit", [f"{TOOLS}/jitcheck.py", "{lb}"]),
-    ("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"]),
-    ("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200"]),
-    ("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"]),
-    ("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"]),
-    ("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"]),
-    ("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--endian", "el"]),
-    ("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"]),
-    ("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"]),
-    ("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"]),
-    ("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"]),
-    ("python", [f"{TOOLS}/pycheck.py", "{lb}"]),
-    ("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"]),
-    ("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}"]),
-    ("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua"]),
+    C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
+    C("trace", TRACE, est=130),
+    C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=155),
+    C("trace-defer", TRACE + ["--flags=--defer"], est=130),
+    C("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"],
+      est=10),
+    C("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"], cpu=8, est=90),
+    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=435),
+    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=350),
+    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=400),
+    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, est=310),
+    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=460),
+    C("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"], cpu=6, est=30),
+    C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, mem=5.5, est=150),
+    # instr's steps are four jobs, the longest pole otherwise. A check split
+    # into jobs reports on one line, the first job's (here drcov, which the
+    # whole check ends with), or a failing job's.
+    C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "drcov"],
+      group="instr", est=150),
+    C("instr-hooks", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "count,dump,line"],
+      group="instr", est=250),
+    C("instr-observe", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "early,observe"],
+      group="instr", est=350),
+    C("instr-bench", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "bench"],
+      group="instr", est=420),
+    C("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"], est=10),
+    C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
+    C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
+    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
+    C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=50),
+    C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=160),
+    C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=40),
+    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=440),
+    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=310),
+    C("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
+    C("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
+    C("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
+                       "--endian", "el"], est=2),
+    C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
+    C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
+    C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
+    C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
+      est=30),
+    C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
+    C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
+    C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=85),
+    C("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua", "--work", "{scratch}/work"],
+      est=90),
     # The OpenWrt Malta kernel against QEMU -icount's trace, by fingerprint
     # (PLAN.md M13, MIPS-4); skipped without the image (firmware/fetch.sh).
-    ("malta-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
-                      f"{HERE}/mips/expected/malta-be.kernel.sha1", "--max-insns", "20000000",
-                      f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"]),
+    C("malta-kernel", KERNEL + [f"{HERE}/mips/expected/malta-be.kernel.sha1",
+                                f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"],
+      mem=1, est=280),
     # ... and the little-endian one (MIPS-6).
-    ("malta-le-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
-                         f"{HERE}/mips/expected/malta-le.kernel.sha1", "--max-insns", "20000000",
-                         "--machine", f"{REPO}/machines/malta-el.json",
-                         f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"]),
+    C("malta-le-kernel", KERNEL + [f"{HERE}/mips/expected/malta-le.kernel.sha1",
+                                   "--machine", f"{REPO}/machines/malta-el.json",
+                                   f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"],
+      mem=1, est=280),
     # The RISC-V32 kernel under OpenSBI (PLAN.md M13, RV-4); skipped without
     # the image (firmware/build_riscv32.sh).
-    ("riscv-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--fingerprint",
-                      f"{HERE}/riscv/expected/riscv-virt.kernel.sha1", "--max-insns", "20000000",
-                      "--machine", f"{REPO}/machines/riscv-virt-linux.json",
-                      f"{REPO}/firmware/images/linux/riscv32/Image"]),
-]
+    C("riscv-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv-virt.kernel.sha1",
+                                "--machine", f"{REPO}/machines/riscv-virt-linux.json",
+                                f"{REPO}/firmware/images/linux/riscv32/Image"],
+      mem=1, est=230),
+] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
+                     "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
+                     mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]
+
+# The per-commit tier (--quick).
+# Seconds into the run after which a wide job that does not fit stops the
+# ones behind it from starting: it would otherwise wait on narrow ones.
+STARVE = 60
+
+QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
+              "riscv-disas", "x86-disas", "arch")
+
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in
 # the line), v8m TrustZone, v81m, a32, a board test, MicroPython with C and
@@ -161,7 +256,10 @@ QUICK = {"reader": ["--only", QUICK_ONLY],
          "snapfile": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.
-         "instr": ["--only", "count,dump,early,observe,drcov"],
+         "instr": ["--only", "drcov"],
+         "instr-hooks": ["--only", "count,dump"],
+         "instr-observe": ["--only", "early,observe"],
+         "instr-bench": None,
          # cnc-long and the GRBL analysis dominate; api covers the surface a
          # harness leans on and runs in a couple of seconds.
          "python-harness": ["--only", "api"],
@@ -174,7 +272,6 @@ RUN_OK_STATUSES = {"pass", "exception-unverified", "systick-unverified", "oracle
 # run.py's pass count at the time this gate was written: fewer means a
 # regression, more means the floor should be raised.
 RUN_PASS_FLOOR = 60
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel", "riscv", "x86")
 
 
 def build(commit) -> str:
@@ -194,7 +291,15 @@ def reference_record(ref) -> str | None:
     """The reference build's traces as tracecheck.py --record writes them, kept
     next to that build so it is recorded once per reference, not per commit."""
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), "tracecheck.json")
-    if os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(ref):
+    newest = os.path.getmtime(ref)
+    try:   # ... and once per rebuild of the programs it runs
+        sys.path.insert(0, HERE)
+        import tracecheck
+        newest = max([newest] + [os.path.getmtime(w["image"]) for w in tracecheck.runs()
+                                 if os.path.exists(w["image"])])
+    except Exception:
+        pass
+    if os.path.exists(path) and os.path.getmtime(path) >= newest:
         return path
     r = subprocess.run([sys.executable, os.path.join(HERE, "tracecheck.py"),
                         "--ladybug", ref, "--record", path], capture_output=True, text=True)
@@ -208,6 +313,26 @@ def reference(exclude) -> str | None:
     cands = sorted(glob.glob(os.path.join(CACHE, "*", "zig-out", "bin", "ladybug")),
                    key=os.path.getmtime)
     return next((c for c in cands if os.path.realpath(c) != os.path.realpath(exclude)), None)
+
+
+def prebuild():
+    """Each arch suite's `make`, once, before any job starts: arch-mips and
+    arch-mipsel share a directory (as do the v8m pair, and arch-v7a with
+    a-fastmem), and two makes of one tree at once can each see the other's
+    half-written object. The jobs still run theirs, which are then no-ops."""
+    sys.path.insert(0, os.path.join(HERE, "arch"))
+    try:
+        import run_arch
+    except Exception as e:   # an older tree, or a missing oracle module
+        print(f"percommit: arch suites not prebuilt ({type(e).__name__}: {e})")
+        return
+    seen = set()
+    for a in run_arch.ARCHES.values():
+        d = os.path.normpath(os.path.join(run_arch.HERE, a["dir"]))
+        key = (d, tuple(a["make"]))
+        if key not in seen:
+            seen.add(key)
+            subprocess.run(a["make"], cwd=d, capture_output=True)
 
 
 def summarise(name, out, rc):
@@ -233,16 +358,63 @@ def summarise(name, out, rc):
     if name == "snapshot":
         keep = [l for l in lines if re.match(r"^(runs|refuse|diff):", l)]
         return " ".join(keep), rc == 0
+    if name == "unit" and rc == 0:
+        return "zig build test: every test passed", True
     return (lines[-1] if lines else "(no output)"), rc == 0
 
 
-def run(cmd, out_path):
+@dataclasses.dataclass
+class Result:
+    text: str
+    rc: int
+    secs: float
+    maxrss_gb: float
+
+
+def run_job(argv, scratch, env, cwd, procs, lock) -> Result:
+    """One check in its scratch directory; stdout then stderr, as the serial
+    gate read them. Its own session, so an interrupt takes its children."""
     t = time.time()
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    text = p.stdout + p.stderr
-    if out_path:
-        open(out_path, "w").write(text)
-    return text, p.returncode, time.time() - t
+    with open(os.path.join(scratch, ".stdout"), "w+b") as so, \
+            open(os.path.join(scratch, ".stderr"), "w+b") as se:
+        try:
+            p = subprocess.Popen(argv, stdout=so, stderr=se, stdin=subprocess.DEVNULL, env=env, cwd=cwd,
+                                 start_new_session=True)
+        except OSError as e:
+            return Result(f"{argv[0]}: {e}", 2, 0.0, 0.0)
+        with lock:
+            procs.add(p)
+        _, status, ru = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        with lock:
+            procs.discard(p)
+        so.seek(0)
+        se.seek(0)
+        text = (so.read() + se.read()).decode("utf-8", errors="replace")
+    return Result(text, p.returncode, time.time() - t, ru.ru_maxrss / (1 << 20))
+
+
+# Memory a job slot is budgeted by default: most checks peak well under it,
+# and --mem keeps the few big ones (CHECKS' mem=) from landing together.
+JOB_GB = 1.0
+
+
+def default_jobs(avail) -> int:
+    """Half the CPUs, but no more slots than MemAvailable has JOB_GBs: on a
+    machine whose memory something else holds, the gate runs narrower
+    rather than into swap."""
+    n = max(1, (os.cpu_count() or 2) // 2)
+    return max(1, min(n, int(avail / JOB_GB))) if avail else n
+
+
+def mem_available_gb() -> float | None:
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1 << 20)
+    except OSError:
+        pass
+    return None
 
 
 def main(argv=None) -> int:
@@ -255,8 +427,15 @@ def main(argv=None) -> int:
     ap.add_argument("--out", help="keep each check's full output in this directory")
     ap.add_argument("--only", help="a comma-separated subset of the check names")
     ap.add_argument("--quick", action="store_true",
-                    help="narrow the slow checks (the readers to a representative subset of runs,"
-                         " instr without its bench): the same checks, a few minutes instead of ~15")
+                    help="the per-commit tier (unit, trace, determinism, snapshot, the disassemblers,"
+                         " arch), with the slow checks narrowed if --only names them")
+    ap.add_argument("-j", "--jobs", type=int,
+                    help="checks side by side, in CPU slots (default: half the CPUs, and no more"
+                         f" than one per {JOB_GB:g} GB of MemAvailable)")
+    ap.add_argument("--mem", type=float,
+                    help="GB the jobs together may plan to use (default: 3/4 of MemAvailable)")
+    ap.add_argument("--scratch", help="where the jobs' scratch directories go (default: a new"
+                                      " directory under tests/firmware/.cache, removed afterwards)")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args(argv)
     if a.list:
@@ -264,51 +443,190 @@ def main(argv=None) -> int:
         return 0
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug) if a.ladybug else build(a.commit or "HEAD")
-    ref = a.ref_ladybug or reference(lb)
-    ref_json = reference_record(ref) if ref else None
+    src = REPO if a.ladybug else os.path.dirname(os.path.dirname(os.path.dirname(lb)))
     if a.out:
         os.makedirs(a.out, exist_ok=True)
-    want = a.only.split(",") if a.only else None
+    want = a.only.split(",") if a.only else list(QUICK_TIER) if a.quick else None
+    avail = mem_available_gb()
+    slots = max(1, a.jobs if a.jobs else default_jobs(avail))
+    mem = a.mem if a.mem else max(4.0, 0.75 * avail) if avail else 1e9
+    ref = a.ref_ladybug or reference(lb)
     print(f"percommit: {lb}" + (f"\n  reference: {ref}" if ref else "\n  reference: none (trace checks skipped)"))
+
+    # Report lines in order: a check is one line, a group (arch) one line for
+    # all its jobs. `lines[key]` is filled as results come in.
+    order, jobs, members = [], [], {}
+    lines: dict[str, list] = {}
     bad = skipped = 0
-    for name, cmd in CHECKS:
-        if want and name not in want:
+
+    def selected(c):
+        return not want or c.name in want or (c.group and c.group in want)
+
+    for c in CHECKS:
+        if not selected(c):
             continue
-        if not os.path.exists(cmd[0]):
-            print(f"{name:<12} skipped (no {os.path.relpath(cmd[0], REPO)})")
+        key = c.group or c.name
+        if key not in members:
+            order.append(key)
+            members[key] = []
+        members[key].append(c)
+        if c.script and not os.path.exists(c.cmd[0]):
+            lines[key] = [f"{c.name:<12} skipped (no {os.path.relpath(c.cmd[0], REPO)})"]
             skipped += 1
             continue
-        if "{ref}" in cmd and not (ref and ref_json):
-            print(f"{name:<12} skipped (no reference build)")
+        if not c.script and not shutil.which(c.cmd[0]):
+            lines[key] = [f"{c.name:<12} skipped (no {c.cmd[0]})"]
             skipped += 1
             continue
-        full = [sys.executable] + [x.format(lb=lb, ref=ref or "", json=ref_json or "") for x in cmd]
+        if "{ref}" in c.cmd and not ref:
+            lines[key] = [f"{c.name:<12} skipped (no reference build)"]
+            skipped += 1
+            continue
+        if a.quick and c.name in QUICK and QUICK[c.name] is None:
+            continue
+        jobs.append(c)
+
+    # The arch suites are built before the reference traces are recorded:
+    # tracecheck.py runs their programs too, and a reference recorded on a
+    # program `make` then rebuilds would disagree with every later run.
+    if any(c.group == "arch" or c.name == "a-fastmem" or "{ref}" in c.cmd for c in jobs):
+        prebuild()
+    ref_json = reference_record(ref) if ref and any("{ref}" in c.cmd for c in jobs) else None
+    for c in jobs[:]:
+        if "{ref}" in c.cmd and not ref_json:
+            lines[c.name] = [f"{c.name:<12} skipped (no reference build)"]
+            skipped += 1
+            jobs.remove(c)
+
+    root = os.path.abspath(a.scratch) if a.scratch else None
+    if root:
+        os.makedirs(root, exist_ok=True)
+    else:
+        os.makedirs(os.path.join(HERE, ".cache"), exist_ok=True)
+        root = tempfile.mkdtemp(prefix="percommit-", dir=os.path.join(HERE, ".cache"))
+    results: dict[str, Result] = {}
+    done: queue.Queue = queue.Queue()
+    procs: set = set()
+    lock = threading.Lock()
+    started: dict[str, float] = {}
+
+    def start(c):
+        started[c.name] = time.time()
+        scratch = os.path.join(root, c.name)
+        os.makedirs(os.path.join(scratch, "tmp"), exist_ok=True)
+        fmt = dict(lb=lb, ref=ref or "", json=ref_json or "", scratch=scratch, src=src)
+        full = [x.format(**fmt) for x in c.cmd]
+        full = ([sys.executable] + full) if c.script else full
         if a.quick:
-            full += QUICK.get(name, [])
-        text, rc, secs = run(full, os.path.join(a.out, name + ".txt") if a.out else None)
-        if rc == 2:
-            print(f"{name:<12} skipped ({(text.strip().splitlines() or ['exit 2'])[-1][:90]})")
+            full += QUICK.get(c.name) or []
+        env = dict(os.environ, TMPDIR=os.path.join(scratch, "tmp"), PYTHONDONTWRITEBYTECODE="1")
+        cwd = src if c.name == "unit" else scratch
+
+        def go():
+            try:
+                r = run_job(full, scratch, env, cwd, procs, lock)
+            except Exception as e:   # never leave the pool waiting
+                r = Result(f"percommit: {type(e).__name__}: {e}", 1, 0.0, 0.0)
+            done.put((c, r))
+        threading.Thread(target=go, daemon=True).start()
+
+    def report(key) -> list | None:
+        """The finished line(s) for one report entry, or None while a job of
+        it is still running."""
+        if key in lines:
+            return lines[key]
+        cs = [c for c in members[key] if c in jobs]
+        if any(c.name not in results for c in cs):
+            return None
+        nonlocal bad, skipped
+        if key == "arch":
+            out = []
+            for c in cs:
+                r = results[c.name]
+                m = re.search(r"(\d+)/(\d+) arch tests match", r.text)
+                out.append(f"{c.name[5:]} {m.group(0).split(' ')[0] if m else 'FAIL'}")
+                bad += r.rc != 0 or not m or m.group(1) != m.group(2)
+            return [f"{'arch':<12} " + ", ".join(out)]
+        c = cs[0]
+        r = results[c.name]
+        if len(cs) > 1:
+            # A check split into jobs (instr): the first is the check's own
+            # line; a failing job's last words replace it.
+            failing = [results[x.name] for x in cs if results[x.name].rc not in (0, 2)]
+            r = Result((failing[0] if failing and r.rc in (0, 2) else r).text,
+                       r.rc if r.rc == 2 or not failing else 1,
+                       sum(results[x.name].secs for x in cs), max(results[x.name].maxrss_gb for x in cs))
+        if r.rc == 2:
             skipped += 1
-            continue
-        line, ok = summarise(name, text, rc)
+            return [f"{c.name:<12} skipped ({(r.text.strip().splitlines() or ['exit 2'])[-1][:90]})"]
+        line, ok = summarise(c.name, r.text, r.rc)
         bad += not ok
-        print(f"{name:<12} {'' if ok else 'FAIL '}{line[:140]}  [{secs:.0f}s]")
-    if not want or "arch" in want:
-        out = []
-        for arch in ARCHES:
-            text, rc, _ = run([sys.executable, os.path.join(HERE, "arch", "run_arch.py"), "--arch", arch,
-                               "--trace", "--ladybug", lb, "--max-insns", "300000"],
-                              os.path.join(a.out, f"arch-{arch}.txt") if a.out else None)
-            m = re.search(r"(\d+)/(\d+) arch tests match", text)
-            out.append(f"{arch} {m.group(0).split(' ')[0] if m else 'FAIL'}")
-            bad += rc != 0 or not m or m.group(1) != m.group(2)
-        print(f"{'arch':<12} " + ", ".join(out))
-    for d in (HERE, os.path.join(HERE, "arch"), TOOLS):
-        subprocess.run(["rm", "-rf", os.path.join(d, "__pycache__")])
-    # run.py leaves each case's `ladybug.trace` in .cache/work (about 1.1 GB
-    # for the whole set) and clears each directory before reusing it, so the
-    # files that survive a run are dead weight. The oracle traces beside them
-    # (.cache/<case>-<oracle>-...) are kept: they cost a QEMU run to rebuild.
+        return [f"{c.name:<12} {'' if ok else 'FAIL '}{line[:140]}  [{r.secs:.0f}s]"]
+
+    printed = 0
+
+    def flush():
+        nonlocal printed
+        while printed < len(order):
+            got = report(order[printed])
+            if got is None:
+                return
+            lines[order[printed]] = got
+            for l in got:
+                print(l)
+            printed += 1
+
+    # Longest first; one at a time, in report order, so each line comes as
+    # soon as its check is done.
+    pending = sorted(jobs, key=lambda c: -c.est) if slots > 1 else list(jobs)
+    running: dict[str, Check] = {}
+    t0 = time.time()
+    try:
+        flush()
+        while pending or running:
+            used = sum(min(c.cpu, slots) for c in running.values())
+            planned = sum(c.mem for c in running.values())
+            for c in list(pending):
+                if used + min(c.cpu, slots) <= slots and (planned + c.mem <= mem or not running):
+                    pending.remove(c)
+                    running[c.name] = c
+                    used += min(c.cpu, slots)
+                    planned += c.mem
+                    start(c)
+                elif c.cpu > 1 and used + min(c.cpu, slots) > slots and time.time() - t0 > STARVE:
+                    # A wide job the narrow ones have overtaken for a while
+                    # keeps the slots that come free, or it never runs.
+                    break
+            c, r = done.get()
+            del running[c.name]
+            results[c.name] = r
+            if a.out:
+                open(os.path.join(a.out, c.name + ".txt"), "w").write(r.text)
+            flush()
+    except KeyboardInterrupt:
+        with lock:
+            for p in procs:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        raise
+    finally:
+        if a.out and results:
+            with open(os.path.join(a.out, "jobs.txt"), "w") as f:
+                f.write(f"# -j {slots}, --mem {mem:.0f} GB, wall {time.time() - t0:.0f}s\n")
+                for name, r in sorted(results.items(), key=lambda kv: -kv[1].secs):
+                    f.write(f"{name:<16} {r.secs:7.0f}s  from {started[name] - t0:5.0f}s"
+                            f"  maxrss {r.maxrss_gb:5.2f} GB  rc {r.rc}\n")
+        if not a.scratch:
+            shutil.rmtree(root, ignore_errors=True)
+        for d in (HERE, os.path.join(HERE, "arch"), TOOLS):
+            subprocess.run(["rm", "-rf", os.path.join(d, "__pycache__")])
+    # run.py used to leave each case's `ladybug.trace` in .cache/work (about
+    # 1.1 GB for the whole set); the gate now gives it a scratch directory,
+    # but a work directory from an older run is still dead weight. The oracle
+    # traces beside it (.cache/<case>-<oracle>-...) are kept: they cost a
+    # QEMU run to rebuild.
     work = os.path.join(HERE, ".cache", "work")
     if os.path.isdir(work):
         subprocess.run(["rm", "-rf", work])

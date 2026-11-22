@@ -25,6 +25,7 @@ For every tracecheck run:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import re
 import struct
@@ -314,21 +315,34 @@ def check(lb, w, tmp, unknown_names, notes):
 ALIASED = HOST = 0
 
 
+def check_one(lb, w, tmp):
+    """check() in a directory of its own, for a worker process."""
+    unknown, notes = set(), []
+    with tempfile.TemporaryDirectory(dir=tmp) as d:
+        bad, n, al, ho = check(lb, w, d, unknown, notes)
+    return bad, n, al, ho, unknown, notes
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--only", help="comma-separated substrings of run names")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="runs checked side by side (the report is the same, in run order)")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
     ok = diff = 0
     unknown, notes = set(), []
-    with tempfile.TemporaryDirectory(prefix="lb-trr-") as tmp:
-        for w in tracecheck.runs():
-            if not wanted(a.only, w["name"]) or not os.path.exists(w["image"]):
-                continue
+    runs = [w for w in tracecheck.runs() if wanted(a.only, w["name"]) and os.path.exists(w["image"])]
+    with tempfile.TemporaryDirectory(prefix="lb-trr-") as tmp, \
+            concurrent.futures.ProcessPoolExecutor(max(1, a.jobs)) as pool:
+        futs = [pool.submit(check_one, lb, w, tmp) for w in runs]
+        for w, f in zip(runs, futs):
             global ALIASED, HOST
-            bad, n, al, ho = check(lb, w, tmp, unknown, notes)
+            bad, n, al, ho, u, ns = f.result()
+            unknown |= u
+            notes += ns
             ALIASED += al
             HOST += ho
             if bad:

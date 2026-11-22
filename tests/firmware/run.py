@@ -48,6 +48,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -204,8 +205,12 @@ def gen_machine(name, board, cpu, image=None):
     d = os.path.join(CACHE, "machines")
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, name + ".json")
-    with open(path, "w") as f:
+    # Written by rename: run-c and run-lua generate the same files side by
+    # side under the gate, and a reader must never see one half-written.
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{name}-")
+    with os.fdopen(fd, "w") as f:
         json.dump(m, f, indent=2)
+    os.replace(tmp, path)
     return path
 
 
@@ -269,13 +274,18 @@ def run_oracle(case: Case, kind: str, workdir: str):
     if os.path.exists(meta):
         with open(meta) as f:
             return json.load(f)
-    os.makedirs(cdir, exist_ok=True)
-    trace = os.path.join(cdir, "oracle.trace")
+    # The oracle runs in a private directory that is renamed to `cdir` once
+    # it has succeeded, so two runs filling the same entry at once (run-c and
+    # run-lua under the gate) never write one trace together, and an entry
+    # that exists is complete. A failed run is left in `workdir`.
+    os.makedirs(CACHE, exist_ok=True)
+    tdir = tempfile.mkdtemp(dir=CACHE, prefix=f".{key}-")
+    trace = os.path.join(tdir, "oracle.trace")
     if kind == "qemu":
         b = boards.get(case.board)
         cmd = [sys.executable, os.path.join(HERE, "oracle_qemu.py"), "--machine", b.qemu_machine,
                "--trace-file", trace, "--max-insns", str(case.max_insns),
-               "--workdir", os.path.join(cdir, "qemu"), case.image]
+               "--workdir", os.path.join(tdir, "qemu"), case.image]
     else:
         cmd = [sys.executable, os.path.join(HERE, "oracle_unicorn.py"), "--board", case.board,
                "--trace-file", trace, "--max-insns", str(case.max_insns), case.image]
@@ -286,9 +296,24 @@ def run_oracle(case: Case, kind: str, workdir: str):
     stop = next((l[6:] for l in reversed(err) if l.startswith("stop: ")), "unknown")
     res = dict(trace=trace, uart=p.stdout.decode("latin-1"), stop=stop, rc=p.returncode,
                stderr="\n".join(err[-5:]), cmd=cmd)
-    if p.returncode == 0:
-        with open(meta, "w") as f:
-            json.dump(res, f)
+    if p.returncode != 0:
+        failed = os.path.join(workdir, f"oracle-{kind}")
+        shutil.rmtree(failed, ignore_errors=True)
+        shutil.move(tdir, failed)
+        return json.loads(json.dumps(res).replace(tdir, failed))
+    res = json.loads(json.dumps(res).replace(tdir, cdir))
+    with open(os.path.join(tdir, "meta.json"), "w") as f:
+        json.dump(res, f)
+    if os.path.isdir(cdir) and not os.path.exists(meta):
+        shutil.rmtree(cdir, ignore_errors=True)     # a failed run's, from before this scheme
+    try:
+        os.rename(tdir, cdir)
+    except OSError:                 # filled meanwhile by another run: use that
+        shutil.rmtree(tdir, ignore_errors=True)
+        if not os.path.exists(meta):
+            raise
+        with open(meta) as f:
+            return json.load(f)
     return res
 
 
@@ -605,6 +630,8 @@ def main(argv=None):
     ap.add_argument("--machines-dir", help="where machine JSON files live (default machines/)")
     ap.add_argument("--lua", action="store_true",
                     help="run each machine's Lua-plugin twin (<name>-lua.json) where one exists")
+    ap.add_argument("--work", help="where each case's ladybug trace goes (default .cache/work;"
+                                   " give two runs side by side different ones)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     global LADYBUG, MACHINES, LUA
@@ -627,7 +654,7 @@ def main(argv=None):
     cases = discover(a)
     have_emu, why = ladybug_has_emu()
     results = []
-    work = os.path.join(CACHE, "work")
+    work = os.path.abspath(a.work) if a.work else os.path.join(CACHE, "work")
     os.makedirs(work, exist_ok=True)
     for c in cases:
         wd = os.path.join(work, c.name)

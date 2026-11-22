@@ -69,7 +69,9 @@ def main(argv: list[str]) -> int:
         print("no interpreter with pytest: set LADYBUG_PYTHON, or make a .venv (see tools/pycheck.py)")
         return 2
     env = dict(os.environ, LADYBUG_LIB=lib, LADYBUG_IMAGE=image)
-    r = subprocess.run([python, "-m", "pytest", TESTS, "-q"] + argv[1:], env=env)
+    # No .pytest_cache: it would be written into the tree, by every run at once
+    # when the gate runs checks side by side.
+    r = subprocess.run([python, "-m", "pytest", TESTS, "-q", "-p", "no:cacheprovider"] + argv[1:], env=env)
     return 1 if r.returncode else 0
 
 

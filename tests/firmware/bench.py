@@ -94,21 +94,38 @@ CC = ["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-mf
       "-I", os.path.join(HERE, "src")]
 
 
-def build_loop(iters: int, prog: str = "loop") -> str:
-    os.makedirs(BENCH_BUILD, exist_ok=True)
-    elf = os.path.join(BENCH_BUILD, f"{prog}_{iters}.elf")
+def build_atomic(elf: str, build) -> str:
+    """`elf`, built by `build(tmpdir) -> path` if it is not there yet: the
+    objects and the link go to a private directory and the result is renamed
+    into place. The gate runs its checks side by side and several build the
+    same workload, so a file built in place (or a shared common.o) could be
+    read half-written by another check; `rename` is atomic, and whichever
+    copy lands last is the same bytes."""
     if os.path.exists(elf):
         return elf
-    objs = []
-    for src, name in ((os.path.join(HERE, "bench", prog + ".c"), f"{prog}_{iters}.o"),
-                      (os.path.join(HERE, "src", "common.c"), "common.o")):
-        o = os.path.join(BENCH_BUILD, name)
-        subprocess.run(CC + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
-        objs.append(o)
-    subprocess.run(["ld.lld", "-T", os.path.join(HERE, "src", "link.ld"), "--gc-sections", "-nostdlib",
-                    "--defsym=FLASH_BASE=0x00000000", "--defsym=RAM_SIZE=0x10000", "-o", elf] + objs,
-                   check=True)
+    os.makedirs(os.path.dirname(elf), exist_ok=True)
+    d = tempfile.mkdtemp(dir=os.path.dirname(elf), prefix=".build-")
+    try:
+        os.replace(build(d), elf)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
     return elf
+
+
+def build_loop(iters: int, prog: str = "loop") -> str:
+    def build(d):
+        objs = []
+        for src, name in ((os.path.join(HERE, "bench", prog + ".c"), f"{prog}_{iters}.o"),
+                          (os.path.join(HERE, "src", "common.c"), "common.o")):
+            o = os.path.join(d, name)
+            subprocess.run(CC + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+            objs.append(o)
+        out = os.path.join(d, "out.elf")
+        subprocess.run(["ld.lld", "-T", os.path.join(HERE, "src", "link.ld"), "--gc-sections", "-nostdlib",
+                        "--defsym=FLASH_BASE=0x00000000", "--defsym=RAM_SIZE=0x10000", "-o", out] + objs,
+                       check=True)
+        return out
+    return build_atomic(os.path.join(BENCH_BUILD, f"{prog}_{iters}.elf"), build)
 
 
 # ARMv8-M (Cortex-M33, secure) for the TrustZone workloads: the fast memory
@@ -122,18 +139,17 @@ CC_V8M = ["clang", "--target=thumbv8m.main-none-eabi", "-mcpu=cortex-m33", "-mcm
 
 def build_v8m(iters: int, prog: str = "b_ramloop") -> str:
     """A v8-M bench firmware, linked for mps2-an505's secure world."""
-    os.makedirs(BENCH_BUILD, exist_ok=True)
-    elf = os.path.join(BENCH_BUILD, f"{prog}_m33_{iters}.elf")
-    if os.path.exists(elf):
-        return elf
-    objs = []
-    for src, name in ((os.path.join(V8M, "src", prog + ".c"), f"{prog}_m33_{iters}.o"),
-                      (os.path.join(V8M, "src", "rt.c"), f"rt_m33_{iters}.o")):
-        o = os.path.join(BENCH_BUILD, name)
-        subprocess.run(CC_V8M + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
-        objs.append(o)
-    subprocess.run(["ld.lld", "-T", os.path.join(V8M, "src", "link.ld"), "-o", elf] + objs, check=True)
-    return elf
+    def build(d):
+        objs = []
+        for src, name in ((os.path.join(V8M, "src", prog + ".c"), f"{prog}_m33_{iters}.o"),
+                          (os.path.join(V8M, "src", "rt.c"), f"rt_m33_{iters}.o")):
+            o = os.path.join(d, name)
+            subprocess.run(CC_V8M + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+            objs.append(o)
+        out = os.path.join(d, "out.elf")
+        subprocess.run(["ld.lld", "-T", os.path.join(V8M, "src", "link.ld"), "-o", out] + objs, check=True)
+        return out
+    return build_atomic(os.path.join(BENCH_BUILD, f"{prog}_m33_{iters}.elf"), build)
 
 
 # ARMv7-A (Cortex-A15 on QEMU's virt) for the A-profile MMU workload, built
@@ -146,25 +162,24 @@ CC_V7A = ["clang", "--target=armv7a-none-eabi", "-mcpu=cortex-a15", "-marm", "-O
 
 def build_v7a(iters: int, prog: str = "b_mmuram") -> str:
     """A v7-A bench firmware, linked as arch/v7a's tests are."""
-    os.makedirs(BENCH_BUILD, exist_ok=True)
-    elf = os.path.join(BENCH_BUILD, f"{prog}_v7a_{iters}.elf")
-    if os.path.exists(elf):
-        return elf
-    objs = []
-    for src in (prog + ".c", "start.S", "rt.c", "svc.c"):
-        o = os.path.join(BENCH_BUILD, f"{os.path.splitext(src)[0]}_v7a_{iters}.o")
-        cc = CC_V7A
-        if src == prog + ".c":
-            # The workload itself as ARMv5TE: see the note in b_mmuram.c.
-            cc = [x for x in CC_V7A if not x.startswith(("--target", "-mcpu"))] + \
-                 ["--target=armv5te-none-eabi", "-mcpu=arm926ej-s"]
-        subprocess.run(cc + [f"-DITERS={iters}", "-c", "-o", o, os.path.join(V7A, "src", src)],
-                       check=True)
-        objs.append(o)
-    # start.o first, as arch/v7a's Makefile links it: the vector table leads.
-    objs = [objs[1], objs[0]] + objs[2:]
-    subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", elf] + objs, check=True)
-    return elf
+    def build(d):
+        objs = []
+        for src in (prog + ".c", "start.S", "rt.c", "svc.c"):
+            o = os.path.join(d, f"{os.path.splitext(src)[0]}_v7a_{iters}.o")
+            cc = CC_V7A
+            if src == prog + ".c":
+                # The workload itself as ARMv5TE: see the note in b_mmuram.c.
+                cc = [x for x in CC_V7A if not x.startswith(("--target", "-mcpu"))] + \
+                     ["--target=armv5te-none-eabi", "-mcpu=arm926ej-s"]
+            subprocess.run(cc + [f"-DITERS={iters}", "-c", "-o", o, os.path.join(V7A, "src", src)],
+                           check=True)
+            objs.append(o)
+        # start.o first, as arch/v7a's Makefile links it: the vector table leads.
+        objs = [objs[1], objs[0]] + objs[2:]
+        out = os.path.join(d, "out.elf")
+        subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", out] + objs, check=True)
+        return out
+    return build_atomic(os.path.join(BENCH_BUILD, f"{prog}_v7a_{iters}.elf"), build)
 
 
 def W(name, machine, image, marker, max_insns=None, qemu=None, needs=None):

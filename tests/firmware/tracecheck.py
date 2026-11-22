@@ -49,8 +49,17 @@ def v4t_machine() -> str:
     for p in d.get("peripherals", []):
         if "plugin" in p and not os.path.isabs(p["plugin"]):
             p["plugin"] = os.path.normpath(os.path.join(REPO, "machines", p["plugin"]))
-    path = os.path.join(tempfile.gettempdir(), "tracecheck-versatilepb-v4t.json")
-    json.dump(d, open(path, "w"))
+    # Named by its content and written by rename: every check that lists the
+    # runs writes this file, and the gate runs them side by side, so a fixed
+    # name written in place let one read another's half-written copy.
+    text = json.dumps(d)
+    path = os.path.join(tempfile.gettempdir(),
+                        f"tracecheck-versatilepb-v4t-{hashlib.sha256(text.encode()).hexdigest()[:12]}.json")
+    if not os.path.exists(path):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tracecheck-v4t-")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
     return path
 
 

@@ -648,11 +648,13 @@ def test_machine_json_leaves_no_file_behind(lb, tmp_path):
     exclusively and deleted before lb_open returns."""
     import glob
 
-    before = set(glob.glob("/tmp/ladybug-capi-*.json"))
+    # Where lb_open writes it: $TMPDIR, else /tmp (src/capi.zig, tmpDir).
+    pattern = os.path.join(os.environ.get("TMPDIR") or "/tmp", "ladybug-capi-*.json")
+    before = set(glob.glob(pattern))
     with open(MACHINE) as f:
         text = f.read()
     for _ in range(3):
         with lb.Machine(machine_json=text, image=IMAGE, plugin_dirs=[PLUGINS]) as m:
             m.run(1_000_000)
             assert bytes(m.console_output) == b"hello\n"
-    assert set(glob.glob("/tmp/ladybug-capi-*.json")) == before
+    assert set(glob.glob(pattern)) == before

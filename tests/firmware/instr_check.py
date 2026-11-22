@@ -56,11 +56,13 @@ exits 2, which is how it behaves until I3 lands.
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -112,11 +114,31 @@ def emu(lb, flags, console_in=None, trace=False, image=CNC):
         cmd += ["--console-in", console_in]
     if trace:
         cmd.append("--trace")
-    p = subprocess.run(cmd + [image], capture_output=True)
+    lines = None
+    if trace:
+        # The trace goes to a file, not into memory: two 6M-line traces held
+        # as lists cost the observe step ~10 GB, which the gate's other
+        # checks running beside it need. `trace` is the file of pc= lines,
+        # `err` the rest of stderr.
+        fd, lines = tempfile.mkstemp(prefix="instr-trace-", suffix=".txt")
+        console, rest = [], []
+        with os.fdopen(fd, "wb") as f:
+            q = subprocess.Popen(cmd + [image], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            t = threading.Thread(target=lambda: console.append(q.stdout.read()))
+            t.start()
+            for line in q.stderr:
+                if line.startswith(b"pc="):
+                    f.write(line)
+                else:
+                    rest.append(line)
+            t.join()
+            q.wait()
+        p = subprocess.CompletedProcess(cmd, q.returncode, console[0], b"".join(rest))
+    else:
+        p = subprocess.run(cmd + [image], capture_output=True)
     err = p.stderr.decode("latin-1")
     if "unknown option" in err or "not yet built" in err:
         raise Unknown(next(l for l in err.splitlines() if "unknown option" in l or "not yet built" in l))
-    lines = [l for l in err.splitlines() if l.startswith("pc=")] if trace else []
     return dict(console=p.stdout.decode("latin-1"), err=err, rc=p.returncode, trace=lines,
                 stop=next((l for l in reversed(err.splitlines()) if l.startswith("stop:")), ""),
                 said=[l for l in p.stdout.decode("latin-1").splitlines() if l.startswith("lb: ")])
@@ -287,14 +309,21 @@ def main(argv=None) -> int:
         if not want or "observe" in want:
             n = emu(lb, [], trace=True, console_in=cin)
             o = emu(lb, ["--script", obs], trace=True, console_in=cin)
-            if n["trace"] != o["trace"]:
+            i, first, ln, lo = None, None, 0, 0
+            with open(n["trace"], encoding="latin-1") as fn, open(o["trace"], encoding="latin-1") as fo:
+                for x, y in itertools.zip_longest(fn, fo):
+                    ln, lo = ln + (x is not None), lo + (y is not None)
+                    if i is None and x is not None and y is not None and x != y:
+                        i, first = ln - 1, (x.rstrip("\n"), y.rstrip("\n"))
+            os.unlink(n["trace"])
+            os.unlink(o["trace"])
+            if i is not None or ln != lo:
                 bad += 1
-                i = next((k for k, (x, y) in enumerate(zip(n["trace"], o["trace"])) if x != y), None)
-                print(f"observe: the trace differs ({len(n['trace'])} vs {len(o['trace'])} lines)"
-                      + (f", first at line {i}:\n    none   {n['trace'][i]}\n    script {o['trace'][i]}"
+                print(f"observe: the trace differs ({ln} vs {lo} lines)"
+                      + (f", first at line {i}:\n    none   {first[0]}\n    script {first[1]}"
                          if i is not None else ""))
             else:
-                print(f"observe: ok ({len(n['trace'])} trace lines identical)")
+                print(f"observe: ok ({ln} trace lines identical)")
         if not want or "bench" in want:
             def bench(flags):
                 out = subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), "--ladybug", lb,
