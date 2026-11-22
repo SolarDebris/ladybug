@@ -139,37 +139,39 @@ TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "-
 KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
 # run_arch.py's names, in report order (the arch line).
 ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel", "riscv")
+# ... and their seconds on a Debug build where it is more than a few.
+ARCH_EST = {"v7a": 290, "riscv": 135, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
 
 CHECKS = [
-    C("unit", ["zig", "build", "test"], script=False, cpu=8, mem=6, est=120),
-    C("trace", TRACE, est=300),
-    C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=300),
-    C("trace-defer", TRACE + ["--flags=--defer"], est=300),
+    C("unit", ["zig", "build", "test"], script=False, cpu=8, mem=6, est=30),
+    C("trace", TRACE, est=100),
+    C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=110),
+    C("trace-defer", TRACE + ["--flags=--defer"], est=100),
     C("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"],
-      est=300),
-    C("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"], cpu=8, est=300),
-    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=300),
-    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=300),
-    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=300),
-    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}"], mem=4, est=500),
-    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=300),
-    C("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"], cpu=6, est=300),
-    C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, est=300),
+      est=10),
+    C("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"], cpu=8, est=90),
+    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=250),
+    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=180),
+    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=170),
+    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}"], mem=4, est=380),
+    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=210),
+    C("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"], cpu=6, est=30),
+    C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, est=90),
     C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"], mem=2, est=500),
-    C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=60),
-    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, est=120),
-    C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=300),
-    C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=300),
-    C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=120),
-    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=300),
-    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=60),
-    C("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=60),
-    C("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=60),
+    C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
+    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, est=220),
+    C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=50),
+    C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=150),
+    C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=40),
+    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=370),
+    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=260),
+    C("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
+    C("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
-                       "--endian", "el"], est=60),
-    C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=60),
-    C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=60),
-    C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=120),
+                       "--endian", "el"], est=2),
+    C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
+    C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
+    C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=300),
     C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=300),
     C("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua", "--work", "{scratch}/work"],
@@ -191,7 +193,7 @@ CHECKS = [
                                 f"{REPO}/firmware/images/linux/riscv32/Image"],
       mem=2, est=300),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
-                     "--max-insns", "300000"], group="arch", est=120) for a in ARCHES]
+                     "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20)) for a in ARCHES]
 
 # The per-commit tier (--quick).
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
@@ -245,7 +247,15 @@ def reference_record(ref) -> str | None:
     """The reference build's traces as tracecheck.py --record writes them, kept
     next to that build so it is recorded once per reference, not per commit."""
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), "tracecheck.json")
-    if os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(ref):
+    newest = os.path.getmtime(ref)
+    try:   # ... and once per rebuild of the programs it runs
+        sys.path.insert(0, HERE)
+        import tracecheck
+        newest = max([newest] + [os.path.getmtime(w["image"]) for w in tracecheck.runs()
+                                 if os.path.exists(w["image"])])
+    except Exception:
+        pass
+    if os.path.exists(path) and os.path.getmtime(path) >= newest:
         return path
     r = subprocess.run([sys.executable, os.path.join(HERE, "tracecheck.py"),
                         "--ladybug", ref, "--record", path], capture_output=True, text=True)
@@ -376,14 +386,13 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug) if a.ladybug else build(a.commit or "HEAD")
     src = REPO if a.ladybug else os.path.dirname(os.path.dirname(os.path.dirname(lb)))
-    ref = a.ref_ladybug or reference(lb)
-    ref_json = reference_record(ref) if ref else None
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     want = a.only.split(",") if a.only else list(QUICK_TIER) if a.quick else None
     slots = max(1, a.jobs)
     avail = mem_available_gb()
     mem = a.mem if a.mem else max(4.0, 0.75 * avail) if avail else 1e9
+    ref = a.ref_ladybug or reference(lb)
     print(f"percommit: {lb}" + (f"\n  reference: {ref}" if ref else "\n  reference: none (trace checks skipped)"))
 
     # Report lines in order: a check is one line, a group (arch) one line for
@@ -411,14 +420,23 @@ def main(argv=None) -> int:
             lines[key] = [f"{c.name:<12} skipped (no {c.cmd[0]})"]
             skipped += 1
             continue
-        if "{ref}" in c.cmd and not (ref and ref_json):
+        if "{ref}" in c.cmd and not ref:
             lines[key] = [f"{c.name:<12} skipped (no reference build)"]
             skipped += 1
             continue
         jobs.append(c)
 
-    if any(c.group == "arch" or c.name == "a-fastmem" for c in jobs):
+    # The arch suites are built before the reference traces are recorded:
+    # tracecheck.py runs their programs too, and a reference recorded on a
+    # program `make` then rebuilds would disagree with every later run.
+    if any(c.group == "arch" or c.name == "a-fastmem" or "{ref}" in c.cmd for c in jobs):
         prebuild()
+    ref_json = reference_record(ref) if ref and any("{ref}" in c.cmd for c in jobs) else None
+    for c in jobs[:]:
+        if "{ref}" in c.cmd and not ref_json:
+            lines[c.name] = [f"{c.name:<12} skipped (no reference build)"]
+            skipped += 1
+            jobs.remove(c)
 
     root = os.path.abspath(a.scratch) if a.scratch else None
     if root:

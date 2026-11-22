@@ -49,6 +49,9 @@ ARCHES = {
         elfs="build/v5te/*.elf",
         trace="pc r0-r12 sp lr cpsr  (pc=r15, sp=r13, lr=r14; cpsr full)",
         oracle="oracle_a32.py", omachine="versatilepb",
+        # QEMU's UART run on -icount time: on real time a loaded host
+        # (the gate runs its checks side by side) changed what t_irq saw.
+        qemu_extra=["-icount", "shift=3,sleep=off"],
         lmachine="../../../machines/versatilepb.json"),
     "v7a": dict(
         dir="v7a", make=["make", "-s"],
@@ -56,6 +59,7 @@ ARCHES = {
         elfs="build/*.elf",
         trace="pc r0-r12 sp lr cpsr  (as A32; --trace-sys adds SCTLR/TTBR/DACR)",
         oracle="oracle_a32.py", omachine="virt", oflags=["--mem", "256"],
+        qemu_extra=["-icount", "shift=3,sleep=off"],   # as a32's
         lmachine="../../../machines/virt-a15.json"),
     "a64": dict(
         dir="a64", make=["make", "-s"],
