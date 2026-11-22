@@ -69,7 +69,7 @@ def elf_info(path):
             ptype, _, _, paddr, filesz = struct.unpack_from(e + "IIIII", b, o)
         if ptype == 1 and filesz > 0:
             low = paddr if low is None else min(low, paddr)
-    arch = {40: "arm", 183: "arm64", 8: "mips", 243: "riscv"}[machine]
+    arch = {40: "arm", 183: "arm64", 8: "mips", 243: "riscv", 62: "x86_64"}[machine]
     return low, entry, arch, ("elf64-little" if is64 else "elf32-big" if big else "elf32-little")
 
 

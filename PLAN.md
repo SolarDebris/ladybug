@@ -2595,6 +2595,45 @@ Phases:
   past OpenSBI. tools/x86_fuzz_diff.py runs straight-line programs and
   memory forms against unicorn. Acceptance: t_hello, t_alu, t_branch,
   t_ldst, t_muldiv, t_string and t_atomic match QEMU's UART and trace.
+  **Done (2026-11-22).** src/arch/x86/lift.zig lifts the integer ISA
+  for every mode's code size (only 64-bit code has run): flags as i64
+  globals holding 0 or 1, PF the last result, the rest of RFLAGS one
+  `eflags` global; every guest access before any register or flag write,
+  so a fault leaves the `insn_start` state; REP one pass a line (RF set,
+  the pass that finds RCX zero going on); IN/OUT at `space.io_base`
+  (2^52) + port; the key carries code and stack size, CPL, PE, VM, LMA,
+  flat DS/ES/SS, TF, the shadow, RF, IOPL and CS.base. A store to any
+  code page sets the CPU's exit request (`AddressSpace.smc_exit`), so
+  the block ends after it -- conservative: any code page, not only the
+  running block's. cpu.zig: CPUID (leaves 5 and 0xb as QEMU answers),
+  RDTSC to the instruction, the MSRs (unknown ones read 0, writes
+  ignored, as QEMU's TCG), MOV CR, segment loads from the GDT/LDT,
+  LGDT/LIDT/SGDT/SIDT/LTR/STR, DIV/IDIV with #DE. Machine files: `"io":
+  PORT` for a peripheral, `"entry_state"` (oracle_x86.py's entry comment
+  verbatim); machines/x86-bare.json enters at _start64, `boot_ticks` 24
+  (RDTSC there is 24 + the line number, not 23). QEMU 11 under
+  one-insn-per-tb, where it is not the SDM or QEMU 5: every instruction
+  starts from CC_OP_DYNAMIC, so BT* leave all flags but CF; ROL/ROR set
+  OF to the sign bit's change for any count; CMPXCHG to a register
+  writes nothing when the compare fails; BSF/BSR set the logic flags of
+  the source and keep (zero-extended) a zero source's destination;
+  TZCNT/LZCNT are BSF/BSR (no BMI1/ABM); a 66 BSWAP swaps 32 bits; F6/F7
+  /1 is TEST; C6/C7 ignore REX.R; unassigned memory reads 0. The seven
+  tests match QEMU's UART and trace through `ladybug emu`;
+  tools/x86_fuzz_diff.py is clean against unicorn (registers, arithmetic
+  flags, DF; --mem through [rbx+disp8]) with the forms where QEMU 5 is
+  not QEMU 11 left out (each checked against QEMU 11 with a probe
+  image); the gate has x86 in tracecheck's corpus, run_arch and two fuzz
+  checks, and passes on a Debug build against a ReleaseFast reference
+  (snapfile_reader_check and formats_check learned ELF64, mkimage
+  x86_64, and the base finder places an x86 ROM by its reset vector). X86-3 inherits: exceptions stop the run (`Cpu.raise`: #UD
+  `undefined-instruction`, INT3 `bkpt`, the rest `lockup`); not lifted
+  (a `not_implemented` stop) far JMP/CALL/RET, IRET, SYSCALL/SYSRET,
+  SYSENTER/SYSEXIT, SWAPGS, INTO, MOV DR, PUSHA/POPA, the BCD
+  instructions, LMSW; no MMU and no canonical check (IN/OUT at io_base
+  must bypass translation once there is one); IN/OUT's IOPL check, the
+  MOV SS/STI shadow and TF single-step; unassigned ports should read all
+  ones, as QEMU's do; HLT with IF set sleeps with nothing to wake it.
 - **X86-3. The system.** Real mode, protected mode and long mode, with
   the transitions between them (CR0.PE, EFER.LME, CR0.PG, far jumps);
   descriptor loads; CPL 0 and 3; interrupts and exceptions with error

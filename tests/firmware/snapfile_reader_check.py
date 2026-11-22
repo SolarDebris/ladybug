@@ -138,15 +138,25 @@ def image_hash(elf):
     zero-fill length u64; then the entry point. (Which address -- p_paddr or
     p_vaddr -- and whether the entry is a u64 the doc does not say: try both.)"""
     d = open(elf, "rb").read()
-    assert d[:4] == b"\x7fELF" and d[4] == 1, "32-bit ELF only"
+    assert d[:4] == b"\x7fELF" and d[4] in (1, 2), "not an ELF"
     e = ">" if d[5] == 2 else "<"   # big-endian MIPS
-    entry, phoff = struct.unpack_from(e + "II", d, 24)
-    phentsize, phnum = struct.unpack_from(e + "HH", d, 42)
     segs = []
-    for i in range(phnum):
-        t, off, va, pa, fsz, msz = struct.unpack_from(e + "IIIIII", d, phoff + i * phentsize)
-        if t == 1 and msz:
-            segs.append((va, pa, d[off:off + fsz], msz - fsz))
+    if d[4] == 1:
+        entry, phoff = struct.unpack_from(e + "II", d, 24)
+        phentsize, phnum = struct.unpack_from(e + "HH", d, 42)
+        for i in range(phnum):
+            t, off, va, pa, fsz, msz = struct.unpack_from(e + "IIIIII", d, phoff + i * phentsize)
+            if t == 1 and msz:
+                segs.append((va, pa, d[off:off + fsz], msz - fsz))
+    else:
+        # ELF64 (x86-64): p_type, p_flags, then u64 offset, vaddr, paddr,
+        # filesz, memsz.
+        entry, phoff = struct.unpack_from(e + "QQ", d, 24)
+        phentsize, phnum = struct.unpack_from(e + "HH", d, 54)
+        for i in range(phnum):
+            t, _, off, va, pa, fsz, msz = struct.unpack_from(e + "IIQQQQQ", d, phoff + i * phentsize)
+            if t == 1 and msz:
+                segs.append((va, pa, d[off:off + fsz], msz - fsz))
     out = {}
     for which in ("paddr", "vaddr"):
         h = hashlib.sha256()
@@ -200,12 +210,12 @@ def check(lb, w, at, tmp):
     else:
         sv = {k: int.from_bytes(s["state"][o:o + wd], "little") for k, (o, wd) in s["schema"].items()}
         tv = {k: int.from_bytes(t.state[o:o + wd], "little") for k, (o, wd) in t.schema.items()}
-        # r15 (MIPS: pc and ds) is skipped: in the trace's state it is only
+        # r15 (MIPS: pc and ds; x86: rip) is skipped: in the trace's state it is only
         # current at block ends (the text trace takes each line's pc from
         # the insn record), so it is stale mid-block; the snapshot's is
         # where the next instruction is (and whether it is a pending delay
         # slot), which snapshot_check.py covers by restoring.
-        d = [f"{k} {sv[k]:x} vs trace {tv[k]:x}" for k in sv if sv[k] != tv[k] and k not in ("r15", "pc", "ds")]
+        d = [f"{k} {sv[k]:x} vs trace {tv[k]:x}" for k in sv if sv[k] != tv[k] and k not in ("r15", "pc", "ds", "rip")]
         if d:
             bad.append("registers: " + ", ".join(d[:5]))
     if [(k, b, z, nm) for k, b, z, nm in s["regions"]] != t.regions:

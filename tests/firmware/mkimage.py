@@ -24,7 +24,7 @@ import struct
 import sys
 import zlib
 
-UIMAGE_ARCH = {"arm": 2, "x86": 3, "mips": 5, "arm64": 22, "riscv": 26}
+UIMAGE_ARCH = {"arm": 2, "x86": 3, "mips": 5, "arm64": 22, "x86_64": 24, "riscv": 26}
 UIMAGE_COMP = {"none": 0, "gzip": 1, "lzma": 3, "lzo": 4}
 
 
@@ -154,9 +154,12 @@ def fit(data: bytes, load: int, entry: int, arch: str, comp: str = "none",
 
 def android(data: bytes, kernel_addr: int, version: int = 2, page: int = 2048) -> bytes:
     """An Android boot image, header v0-v2, with `data` as the kernel."""
+    # The ramdisk, second-stage and tags addresses (of nothing here) wrap
+    # at 32 bits: an x86 ROM sits just below 4 GiB.
+    m = 0xffff_ffff
     hdr = struct.pack("<8s10I16s512s32s1024s", b"ANDROID!", len(data), kernel_addr, 0,
-                      kernel_addr + 0x0100_0000, 0, kernel_addr + 0x00f0_0000,
-                      kernel_addr + 0x100, page, version, 0, b"ladybug", b"console=ttyS0",
+                      (kernel_addr + 0x0100_0000) & m, 0, (kernel_addr + 0x00f0_0000) & m,
+                      (kernel_addr + 0x100) & m, page, version, 0, b"ladybug", b"console=ttyS0",
                       bytes(32), b"")
     if version >= 1:
         hdr += struct.pack("<IQI", 0, 0, 1648 if version == 1 else 1660)

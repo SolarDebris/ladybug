@@ -62,12 +62,15 @@ pub const Candidate = struct { base: u64, score: u32 };
 
 pub const Method = enum {
     linux_header,
+    /// An x86 ROM: its reset vector at the top of 4 GiB.
+    reset_vector,
     vector_table,
     pointers,
 
     pub fn name(m: Method) []const u8 {
         return switch (m) {
             .linux_header => "Linux image header",
+            .reset_vector => "x86 reset vector",
             .vector_table => "Cortex-M vector table + pointers",
             .pointers => "pointers to strings and prologues",
         };
@@ -94,7 +97,7 @@ pub const Result = struct {
     /// pointers to strings and prologues)".
     pub fn explain(self: *const Result, w: *std.Io.Writer) !void {
         const t = self.top();
-        if (self.method == .linux_header) return w.print("({s})", .{self.note});
+        if (self.method == .linux_header or self.method == .reset_vector) return w.print("({s})", .{self.note});
         if (t.len == 0) return w.writeAll("(no pointer lands on a string or a function)");
         const second: u32 = if (t.len > 1) t[1].score else 0;
         if (self.method == .vector_table and t.len == 1)
@@ -158,6 +161,15 @@ pub fn find(gpa: Allocator, bytes: []const u8, arch: Arch, machine_regions: []co
         return res;
     }
 
+    if (arch == .any) if (resetVector(bytes, regions)) |b| {
+        res.method = .reset_vector;
+        res.note = "x86 reset vector: the image ends at 4 GiB";
+        res.base = b;
+        res.top_buf[0] = .{ .base = b, .score = 0 };
+        res.ntop = 1;
+        return res;
+    };
+
     var votes = try pointerVotes(gpa, bytes, arch, regions, &res);
     defer votes.deinit();
 
@@ -196,6 +208,20 @@ pub fn find(gpa: Allocator, bytes: []const u8, arch: Arch, machine_regions: []co
         if (clear(res.top_buf[0].score, second) or (res.method == .vector_table and cands.items.len == 1)) res.base = res.top_buf[0].base;
     }
     return res;
+}
+
+/// An x86 BIOS-style ROM: a multiple of 64 KiB whose last 16 bytes, the
+/// reset vector, start with a jump, and a region that reaches 4 GiB to
+/// hold it. Its base is 4 GiB less its size.
+fn resetVector(b: []const u8, regions: []const Region) ?u64 {
+    if (b.len == 0 or b.len % 0x10000 != 0 or b.len > 16 << 20) return null;
+    switch (b[b.len - 16]) {
+        0xe9, 0xeb, 0xea => {},
+        else => return null,
+    }
+    const base = (1 << 32) - @as(u64, b.len);
+    for (regions) |r| if (r.base <= base and r.base +| r.size >= 1 << 32) return base;
+    return null;
 }
 
 /// A Linux kernel image that says where it loads.
@@ -609,6 +635,18 @@ fn synthetic(gpa: Allocator, base: u32) ![]u8 {
         t += 4;
     }
     return img;
+}
+
+test "an x86 ROM is placed by its reset vector" {
+    var rom: [0x20000]u8 = @splat(0xff);
+    rom[rom.len - 16] = 0xeb;
+    const regions = [_]Region{ .{ .base = 0, .size = 128 << 20, .ram = true }, .{ .base = 0xfffe_0000, .size = 0x20000, .ram = false, .load = true } };
+    const r = try find(testing.allocator, &rom, .any, &regions);
+    try testing.expectEqual(Method.reset_vector, r.method);
+    try testing.expectEqual(@as(?u64, 0xfffe_0000), r.base);
+    // Not on a machine with nothing at the top of 4 GiB.
+    const low = try find(testing.allocator, &rom, .any, regions[0..1]);
+    try testing.expect(low.method != .reset_vector);
 }
 
 test "pointers to strings and prologues find the base" {

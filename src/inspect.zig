@@ -28,6 +28,7 @@ pub fn elfArchOf(desc: *const machine_file.Machine) ?loader.ElfArch {
     if (desc.aArch()) |a| return if (a == .v8a) .aarch64 else .arm;
     if (desc.mipsArch()) |m| return if (m == .mips32r2) .mips else .mipsel;
     if (desc.isRiscv()) return .riscv32;
+    if (desc.isX86()) return .x86;
     return null;
 }
 
@@ -189,7 +190,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         r.targets,
         r.pointers,
     });
-    if (r.method != .linux_header) for (r.top()) |c| try out.print("  0x{x:0>8}  score {d}\n", .{ c.base, c.score });
+    if (r.method != .linux_header and r.method != .reset_vector) for (r.top()) |c| try out.print("  0x{x:0>8}  score {d}\n", .{ c.base, c.score });
     if (r.base) |b| {
         try out.print("base: 0x{x:0>8} ", .{b});
     } else {
