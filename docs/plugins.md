@@ -172,7 +172,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:irq(line, level)` | drive one of the device's interrupt lines. `line` is the device's own numbering (0, 1, ...); the machine file maps it (`"irq": 5`, `"irqs": [5, 6]`). `level` is `true`/`false` (or a number, nonzero = high). Level-sensitive: keep it high while the condition holds. Two devices on one machine interrupt are wired-OR. |
 | `dev:console_write(str)` | guest output for a human: ladybug's stdout |
 | `dev:console_read()` | one byte of console input (`--console-in`), or `nil` when there is none -- which does not end the run |
-| `dev:console_pending()` | is console input waiting? Consumes nothing: for a UART that raises its receive interrupt itself. With `--console-in -` input comes live from the terminal |
+| `dev:console_pending()` | is console input waiting? Consumes nothing: for a UART that raises its receive interrupt itself. With `--console-in -` input comes live from the terminal: a device then sees only what had arrived by the clock it asks at, and `--record-input FILE` logs those instants so `--replay-input FILE` gives the same answers to the same questions (src/emu/input_log.zig) |
 | `dev:log(str)` | a diagnostic line on stderr, prefixed with the instance name |
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |

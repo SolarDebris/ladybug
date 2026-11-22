@@ -389,6 +389,7 @@ pub const Instance = struct {
     /// One byte of console receive data, or null when none is available.
     pub fn consoleRead(self: *Instance) ?u8 {
         const stream = self.host.console_in orelse return null;
+        if (stream.timeline) |t| return t.read(stream, self.icount());
         return stream.nextByteSoft();
     }
 
@@ -396,6 +397,7 @@ pub const Instance = struct {
     /// raises its receive interrupt on its own.
     pub fn consolePending(self: *Instance) bool {
         const stream = self.host.console_in orelse return false;
+        if (stream.timeline) |t| return t.pending(stream, self.icount());
         return stream.pending();
     }
 

@@ -13,8 +13,10 @@
 //! a run in pieces is the run in one); `rs n` is `goto` n back; `rc`
 //! replays the segments before now, newest first, for the last breakpoint
 //! or watchpoint hit; `lw` answers from the store log. While replaying,
-//! the guest's console is muted (it said all that already) and the trace
-//! is off.
+//! the guest's console output is muted (it said all that already) and the
+//! trace is off; its console input comes from the input timeline
+//! (src/emu/input_log.zig: live, `--record-input` or `--replay-input`),
+//! each byte at the instant it first arrived, so the replay is the run.
 
 const std = @import("std");
 const Io = std.Io;

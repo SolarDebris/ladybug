@@ -19,7 +19,8 @@
 //!         models, raised IRQ lines
 //!   ENGN  the clock (retired, time slept), where a stopped run resumes,
 //!         the reset count, the fuzz input and console input positions,
-//!         the MMIO models' passthrough values
+//!         the MMIO models' passthrough values, the console input log's
+//!         position (`input_log`)
 //!
 //! Every section is `tag[4] u32-length payload`; a reader skips tags it
 //! does not know. Integers are little-endian. docs/snapshot-format.md has
@@ -78,6 +79,14 @@ pub const Engine = struct {
     fault_pc: u64 = std.math.maxInt(u64),
     faults_here: u32 = 0,
     fault_retired: u64 = 0,
+    /// The console input timeline's position (`input_log.Timeline.Position`),
+    /// when console input was live, recorded or replayed: the bytes that had
+    /// arrived, a hash of them, and the last query's clock and place at it.
+    /// Appended to ENGN after the fault fields; zeros from an older file.
+    console_seen: u64 = 0,
+    console_hash: u64 = 0,
+    console_q_at: u64 = 0,
+    console_q_ord: u32 = 0,
 };
 
 /// A machine's state, in memory: what `Session.capture` makes and
@@ -234,6 +243,10 @@ pub const Snapshot = struct {
         try s.writeInt(u64, e.fault_pc, .little);
         try s.writeInt(u32, e.faults_here, .little);
         try s.writeInt(u64, e.fault_retired, .little);
+        try s.writeInt(u64, e.console_seen, .little);
+        try s.writeInt(u64, e.console_hash, .little);
+        try s.writeInt(u64, e.console_q_at, .little);
+        try s.writeInt(u32, e.console_q_ord, .little);
         try section(w, "ENGN", &sec);
     }
 
@@ -394,6 +407,12 @@ pub const Snapshot = struct {
                     snap.engine.faults_here = try r.int(u32);
                     snap.engine.fault_retired = try r.int(u64);
                 }
+                if (r.b.len - r.at >= 8 + 8 + 8 + 4) {
+                    snap.engine.console_seen = try r.int(u64);
+                    snap.engine.console_hash = try r.int(u64);
+                    snap.engine.console_q_at = try r.int(u64);
+                    snap.engine.console_q_ord = try r.int(u32);
+                }
             }
         }
         if (seen != 63) return error.MissingSection;
@@ -532,7 +551,7 @@ test "a snapshot survives writing and reading" {
     s.devices = &.{ .{ .name = "uart0", .blob = "self", .timers = .{ .plain = 5 } }, .{ .name = "timer", .blob = null, .timers = .{} } };
     s.natives = &.{"n"};
     s.irq_high = &.{.{ .source = 1, .irq = 16 }};
-    s.engine = .{ .retired = 1000, .sleep_offset = 3, .clock = 1002, .resume_at = 2, .resets = 1, .input_pos = 4, .console_pos = 5 };
+    s.engine = .{ .retired = 1000, .sleep_offset = 3, .clock = 1002, .resume_at = 2, .resets = 1, .input_pos = 4, .console_pos = 5, .console_seen = 6, .console_hash = 7, .console_q_at = 8, .console_q_ord = 9 };
     s.models = &.{ 1, 2 };
 
     var out: Io.Writer.Allocating = .init(testing.allocator);
@@ -551,6 +570,8 @@ test "a snapshot survives writing and reading" {
     try testing.expectEqual(1000, r.engine.retired);
     try testing.expectEqual(1002, r.engine.clock);
     try testing.expectEqual(2, r.engine.resume_at);
+    try testing.expectEqual(6, r.engine.console_seen);
+    try testing.expectEqual(9, r.engine.console_q_ord);
     try testing.expectEqualSlices(u64, &.{ 1, 2 }, r.models);
     // Truncated or foreign bytes are refused.
     try testing.expectError(error.Truncated, Snapshot.read(testing.allocator, out.written()[0 .. out.written().len - 3]));
