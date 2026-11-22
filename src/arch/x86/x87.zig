@@ -245,6 +245,26 @@ fn fxam(s: *State) void {
     } else if (m >> 63 != 0) s.fpus |= 0x400;
 }
 
+/// Does QEMU's helper for it merge the softfloat flags into the status
+/// word (save_exception_flags / merge_exception_flags)? Only those set
+/// ES and B again for an exception FLDCW unmasked.
+fn merges(code: Code) bool {
+    const op = code.op;
+    if (code.mem) return switch (op) {
+        0x00...0x08, 0x10...0x17, 0x20...0x28, 0x30...0x37 => true,
+        0x0a, 0x0b, 0x2a, 0x2b, 0x1a, 0x1b, 0x3a, 0x3b, 0x19, 0x29, 0x39, 0x3f => true,
+        else => false,
+    };
+    return switch (op) {
+        0x00...0x07, 0x22, 0x23, 0x32, 0x20, 0x21, 0x24...0x27, 0x30, 0x31, 0x34...0x37 => true,
+        0x15, 0x33, 0x1d, 0x3d, 0x1e, 0x3e, 0x2c, 0x2d => true,
+        0x0c => code.rm == 4,
+        0x0e => code.rm != 2 and code.rm < 6,
+        0x0f => code.rm != 3 and code.rm < 6,
+        else => false,
+    };
+}
+
 /// Run one x87 instruction (or one phase of a store). `a`/`b`: a memory
 /// operand's value (an 80-bit one's low and high parts), FCMOV's
 /// condition. Returns the value to store, FNSTSW AX's word, or FCOMI's
@@ -304,7 +324,7 @@ pub fn exec(s: *State, code: Code, a: u64, b: u64) u64 {
             0x2f => return fsw(s),
             else => {},
         }
-        raise(s, e.flags);
+        if (merges(code)) raise(s, e.flags);
         return ret;
     }
     const rm = code.rm;
@@ -404,7 +424,7 @@ pub fn exec(s: *State, code: Code, a: u64, b: u64) u64 {
         0x10...0x13, 0x18...0x1b => if (a != 0) setSt(s, 0, st(s, rm)),
         else => {},
     }
-    raise(s, e.flags);
+    if (merges(code)) raise(s, e.flags);
     return ret;
 }
 

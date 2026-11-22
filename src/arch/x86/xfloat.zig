@@ -564,8 +564,9 @@ pub fn toInt(comptime F: type, x: F.Bits, bits: u8, rc: RC, env: *Env) ?i64 {
     return @intCast(if (p.sign) -v else v);
 }
 
-/// Round to an integral value in F (FRNDINT): to a quantum of 1, or of
-/// the precision's last place where that is coarser.
+/// Round to an integral value in F (FRNDINT), as QEMU's 128-bit parts
+/// do it: to an integer below 2^64, then packed at the precision -- a
+/// second rounding (and its flags) when PC is 24 or 53 bits.
 pub fn roundInt(comptime F: type, x: F.Bits, env: *Env) F.Bits {
     const p = opnd(F, x, env) orelse return F.default_nan;
     switch (p.cls) {
@@ -575,13 +576,11 @@ pub fn roundInt(comptime F: type, x: F.Bits, env: *Env) F.Bits {
     }
     const P: i32 = if (F.explicit_int) env.prec else F.P;
     const top = p.exp + msb(p.sig);
-    const q: i32 = @max(0, top - (P - 1));
+    const q: i32 = if (top < 64) 0 else @max(0, top - (P - 1));
     const r = rshiftRound(p.sig, q - p.exp, p.sign, env.rc);
     if (r[1]) env.flags |= PE;
     if (r[0] == 0) return zero(F, p.sign);
-    var e2 = env.*;
-    e2.flags = 0;
-    return round(F, p.sign, r[0], q, &e2);
+    return round(F, p.sign, r[0], q, env);
 }
 
 /// x * 2^n (FSCALE's core, QEMU's scalbn).
@@ -592,7 +591,7 @@ pub fn scale(comptime F: type, x: F.Bits, n: i32, env: *Env) F.Bits {
         .zero, .inf => return pack(F, p, env),
         .normal => {},
     }
-    // No DE for a denormal: what QEMU's FSCALE shows.
+    if (p.denormal) env.flags |= DE;
     const e = std.math.clamp(@as(i64, p.exp) + n, -0x10000, 0x10000);
     return round(F, p.sign, p.sig, @intCast(e), env);
 }
@@ -606,6 +605,18 @@ pub fn min(comptime F: type, a: F.Bits, b: F.Bits, env: *Env) F.Bits {
 
 pub fn max(comptime F: type, a: F.Bits, b: F.Bits, env: *Env) F.Bits {
     return if (compare(F, b, a, false, env) == .less) a else b;
+}
+
+/// (-1)^sign * sig * 2^exp (sig non-zero), rounded to F.
+pub fn fromParts(comptime F: type, sign: bool, sig: u128, exp: i32, env: *Env) F.Bits {
+    return round(F, sign, sig, exp, env);
+}
+
+/// `x` taken apart and packed again: rounded to the precision (QEMU's
+/// round-pack of an operand it returns unchanged).
+pub fn repack(comptime F: type, x: F.Bits, env: *Env) F.Bits {
+    const p = opnd(F, x, env) orelse return F.default_nan;
+    return pack(F, p, env);
 }
 
 /// Is `x` an invalid 80-bit encoding?
