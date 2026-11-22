@@ -164,6 +164,11 @@ pub fn listing(w: *Writer, code: []const u8, at: u32) Error!void {
     }
 }
 
+/// RV64's listing.
+pub fn listing64(w: *Writer, code: []const u8, at: u64) Error!void {
+    try listing(w, code, @truncate(at));
+}
+
 // -- 32-bit instructions --------------------------------------------------
 
 fn full(w: *Writer, x: u32) Error!bool {

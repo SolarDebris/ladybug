@@ -211,6 +211,12 @@ pub const Machine = struct {
         return std.mem.eql(u8, self.arch, "rv32imac");
     }
 
+    /// Is the architecture RISC-V64 ("rv64imac": RV64IMAC with Zicsr and
+    /// Zifencei, M/S/U and Sv39/Sv48; PLAN.md M20)?
+    pub fn isRiscv64(self: *const Machine) bool {
+        return std.mem.eql(u8, self.arch, "rv64imac");
+    }
+
     /// Is the architecture x86 ("x86_64": qemu64, from real mode to long
     /// mode; PLAN.md M14)?
     pub fn isX86(self: *const Machine) bool {

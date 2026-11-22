@@ -19,8 +19,8 @@ static volatile u32 taken, claimed_in_handler;
 
 static u32 mip(void) { u32 v; __asm__ volatile("csrr %0, mip" : "=r"(v)); return v; }
 
-u32 trap_c(u32 cause, u32 epc, u32 tval) {
-    if (cause == 0x8000000bu) {
+ureg trap_c(ureg cause, ureg epc, ureg tval) {
+    if (cause == INTR(11)) {
         taken++;
         u32 irq = CLAIM(0);
         claimed_in_handler = irq;
@@ -29,7 +29,7 @@ u32 trap_c(u32 cause, u32 epc, u32 tval) {
         CLAIM(0) = irq;
         return epc;
     }
-    puts_("EXCEPTION cause="); puthex(cause); puts_(" epc="); puthex(epc); puts_(" tval="); puthex(tval); putc_('\n');
+    puts_("EXCEPTION cause="); puthexr(cause); puts_(" epc="); puthexr(epc); puts_(" tval="); puthexr(tval); putc_('\n');
     finish();
 }
 

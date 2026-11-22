@@ -1,4 +1,5 @@
-/* t_csr: every CSR number, as QEMU's virt hart (the pinned rv32) has it.
+/* t_csr: every CSR number, as QEMU's virt hart (the pinned rv32 or rv64)
+ * has it.
  * Each is read with a CSRRS written into RAM and run after a FENCE.I (so
  * self-modifying code is tested too): which exist, and their values -- but
  * for the counters, whose values QEMU takes from real time here. Then every
@@ -8,11 +9,11 @@
 #include "common.h"
 
 static u32 code[8] __attribute__((aligned(16)));
-static volatile u32 illegal, last_tval;
+static volatile ureg illegal, last_tval;
 
-u32 trap_c(u32 cause, u32 epc, u32 tval) {
+ureg trap_c(ureg cause, ureg epc, ureg tval) {
     if (cause != 2) {
-        puts_("EXCEPTION cause="); puthex(cause); puts_(" epc="); puthex(epc); putc_('\n');
+        puts_("EXCEPTION cause="); puthexr(cause); puts_(" epc="); puthexr(epc); putc_('\n');
         finish();
     }
     illegal++;
@@ -33,10 +34,10 @@ static void load(u32 a, u32 b, u32 c, u32 d) {
 }
 
 /* Run code[] with a1 = v; a0 and a2 out. */
-static void run(u32 v, u32 *a0, u32 *a2) {
-    register u32 r0 __asm__("a0") = 0;
-    register u32 r1 __asm__("a1") = v;
-    register u32 r2 __asm__("a2") = 0;
+static void run(ureg v, ureg *a0, ureg *a2) {
+    register ureg r0 __asm__("a0") = 0;
+    register ureg r1 __asm__("a1") = v;
+    register ureg r2 __asm__("a2") = 0;
     __asm__ volatile("jalr ra, 0(%3)" : "+r"(r0), "+r"(r1), "+r"(r2) : "r"(code)
                      : "ra", "t0", "t1", "t2", "a3", "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6", "memory");
     *a0 = r0;
@@ -60,8 +61,8 @@ int main(void) {
     __asm__ volatile("csrw mie, zero\n\tcsrci mstatus, 8");
     u32 n_exist = 0, h_exist = 0, h_val = 0;
     for (u32 n = 0; n < 4096; n++) {
-        u32 v, junk;
-        u32 before = illegal;
+        ureg v, junk;
+        ureg before = illegal;
         load(CSRRS(A0, n, 0), RET, 0, 0);
         run(0, &v, &junk);
         if (illegal != before) {
@@ -72,8 +73,8 @@ int main(void) {
         n_exist++;
         h_exist = (h_exist * 31) ^ n;
         if (!timed(n)) {
-            h_val = (h_val * 33) ^ v ^ n;
-            puts_("t_csr: "); puthex(n); putc_(' '); puthex(v); putc_('\n');
+            h_val = (h_val * 33) ^ fold(v) ^ n;
+            puts_("t_csr: "); puthex(n); putc_(' '); puthexr(v); putc_('\n');
         }
     }
     report("t_csr", "count", n_exist);
@@ -87,8 +88,8 @@ int main(void) {
          * mcycleh/minstreth is the carry of value + elapsed time, not the
          * value -- nothing writes them in practice, so not probed. */
         if (n == 0xb00 || n == 0xb02 || n == 0xb80 || n == 0xb82) continue;
-        u32 res[2], old, before = illegal;
-        static const u32 vals[2] = {0xffffffffu, 0};
+        ureg res[2], old, before = illegal;
+        static const ureg vals[2] = {~0ul, 0};
         for (int k = 0; k < 2; k++) {
             /* csrrw a0, n, a1; csrrs a2, n, x0; csrrw x0, n, a0; ret */
             load(CSRRW(A0, n, A1), CSRRS(A2, n, 0), CSRRW(0, n, A0), RET);
@@ -101,8 +102,8 @@ int main(void) {
             continue;
         }
         if (timed(n)) continue;
-        h_w = (h_w * 33) ^ res[0] ^ (res[1] << 1) ^ n;
-        puts_("t_csr: w "); puthex(n); putc_(' '); puthex(res[0]); putc_(' '); puthex(res[1]); putc_('\n');
+        h_w = (h_w * 33) ^ fold(res[0]) ^ (fold(res[1]) << 1) ^ n;
+        puts_("t_csr: w "); puthex(n); putc_(' '); puthexr(res[0]); putc_(' '); puthexr(res[1]); putc_('\n');
     }
     report("t_csr", "read-only", n_ro);
     report("t_csr", "writes", h_w);

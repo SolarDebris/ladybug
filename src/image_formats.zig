@@ -451,7 +451,7 @@ fn archFits(want: ?loader.ElfArch, ua: ?u8, fa: ?[]const u8) bool {
         .arm => std.mem.eql(u8, name, "arm"),
         .aarch64 => std.mem.eql(u8, name, "arm64"),
         .mips, .mipsel => std.mem.eql(u8, name, "mips"),
-        .riscv32 => std.mem.eql(u8, name, "riscv"),
+        .riscv32, .riscv64 => std.mem.eql(u8, name, "riscv"),
         .x86 => std.mem.eql(u8, name, "x86") or std.mem.eql(u8, name, "x86_64"),
     };
 }
