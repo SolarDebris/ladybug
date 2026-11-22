@@ -634,6 +634,9 @@ pub fn Engine(comptime Arch: type) type {
         /// QEMU's icount does not count either; clock arithmetic wraps.
         clock: u64 = 0,
         sleep_offset: u64 = 0,
+        /// Counts the times blocks were freed (a flush, a stale block
+        /// dropped): a block pointer held across a lookup is checked by it.
+        drops: u64 = 0,
         /// When set, `run` stops with `.requested` at the next block that
         /// starts here, before running it. How a fuzzer reaches a snapshot
         /// point; block-granular, so it must be a block start (an address the
@@ -691,6 +694,7 @@ pub fn Engine(comptime Arch: type) type {
             self.last_exit = .none;
             self.space.clearCodePages();
             self.stats.flushes += 1;
+            self.drops +%= 1;
         }
 
         /// Code was written: drop the blocks (and superblock traces) that
@@ -966,6 +970,7 @@ pub fn Engine(comptime Arch: type) type {
         /// page.
         fn dropStale(self: *Self, key: Key, tb: *Tb) Allocator.Error!void {
             self.settle();
+            self.drops +%= 1;
             self.last_exit = .none;
             self.jump_cache = @splat(null);
             _ = self.cache.remove(key);
@@ -1048,8 +1053,11 @@ pub fn Engine(comptime Arch: type) type {
             switch (last) {
                 .direct => |d| {
                     if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t;
+                    const drops = self.drops;
                     const t = try self.lookup(pc, mode);
-                    d.tb.next[d.slot] = t;
+                    // The lookup may have freed the block that exited (a
+                    // flush, or a stale block dropped -- the one itself).
+                    if (self.drops == drops) d.tb.next[d.slot] = t;
                     return t;
                 },
                 .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t,

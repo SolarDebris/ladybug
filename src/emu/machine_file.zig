@@ -166,7 +166,11 @@ pub const Machine = struct {
     pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
     pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null };
-    pub const IcKind = enum { pl190, gicv2, gicv3, clint, plic };
+    /// `microvm`: x86, QEMU's microvm board's interrupt controllers in
+    /// the core -- the i8259 pair, the IOAPIC (0xfec00000) and the local
+    /// APIC at `base` (0xfee00000) -- with a peripheral's `"irq": n` its
+    /// ISA line n.
+    pub const IcKind = enum { pl190, gicv2, gicv3, clint, plic, microvm };
     pub const Boot = enum { bare, linux };
 
     pub const Idau = enum { none, armsse };

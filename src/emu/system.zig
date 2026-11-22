@@ -123,6 +123,11 @@ pub const System = struct {
     irq: IrqSink = .{},
     /// The interrupt controller the wired-OR forwards to (the NVIC).
     downstream: IrqSink = .{},
+    /// Forward a source's raise even when the line is high already: an x86
+    /// board's IOAPIC takes each qemu_irq_raise of an edge-triggered pin
+    /// as a new interrupt, as QEMU's does (serial.c raises again on most
+    /// register accesses).
+    repeat_raises: bool = false,
     /// (source, irq) pairs currently driven high, for the wired-OR.
     irq_high: std.ArrayList(IrqHigh) = .empty,
     clock: Clock = .{},
@@ -304,7 +309,7 @@ pub const System = struct {
             }
         }
         const after = self.orLevel(irq);
-        if (after != before) {
+        if (after != before or (level and self.repeat_raises)) {
             if (self.downstream.func) |f| f(self.downstream.ctx, source, irq, after);
         }
     }

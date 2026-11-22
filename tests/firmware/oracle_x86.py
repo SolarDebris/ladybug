@@ -184,6 +184,12 @@ physical number, XMM0-15 -- XMM0-7 outside 64-bit code), in the form
 docs/trace-format.md gives; ladybug prints it for a machine file with
 "fpu": "sse" (machines/x86-bare-fpu.json). t_sse, t_sse_int and t_fp are
 traced so.
+--linux KERNEL: QEMU's microvm as machines/x86-microvm-linux.json has it
+(LINUX_MACHINE, LINUX_ICOUNT, LINUX_ARGS below: the PIC, PIT and RTC on,
+-icount shift=3, -rtc clock=vm, the 16550 its console) booting KERNEL, a
+bzImage, through the firmware given as the image (qboot.rom): the X86-6
+kernel's trace (tests/firmware/linux/x86_microvm.py) -- from reset, with
+--from-reset.
 --start-pc ADDR: start at the first execution of ADDR (linear) instead.
 --from-reset: the whole run from 0xfffffff0 (X86-3's tests).
 --stream: for a kernel, stream QEMU's log through a FIFO and write the
@@ -210,6 +216,10 @@ DFLAGS = "cpu,exec,nochain"
 FPU = False
 QEMU_ARGS = ["-M", MACHINE, "-cpu", CPU, "-smp", "1", "-nodefaults", "-no-user-config",
              "-no-reboot", "-display", "none", "-monitor", "none"]
+# --linux: the Linux boot's board (X86-6).
+LINUX_MACHINE = "microvm,acpi=off,x-option-roms=off,pic=on,pit=on,rtc=on,auto-kernel-cmdline=off"
+LINUX_ICOUNT = "shift=3,sleep=off"
+LINUX_ARGS = ["-rtc", "clock=vm,base=2026-10-01T00:00:00"]
 
 GPR64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
@@ -510,12 +520,18 @@ def main(argv=None):
     ap.add_argument("--workdir")
     ap.add_argument("--fpu", action="store_true",
                     help="the x87, MXCSR and XMM state in each line (QEMU's -d fpu)")
+    ap.add_argument("--linux", metavar="KERNEL",
+                    help="microvm with its PIC, PIT and RTC, -icount shift=3, booting this bzImage")
     ap.add_argument("image")
     a = ap.parse_args(argv)
-    global FPU, DFLAGS
+    global FPU, DFLAGS, ICOUNT
     if a.fpu:
         FPU = True
         DFLAGS += ",fpu"
+    if a.linux:
+        QEMU_ARGS[1] = LINUX_MACHINE
+        ICOUNT = LINUX_ICOUNT
+        a.qemu_args = " ".join(shlex.quote(x) for x in LINUX_ARGS + ["-kernel", a.linux]) + " " + a.qemu_args
     rom = rom_of(a.image)
     start = None
     if not a.from_reset:
