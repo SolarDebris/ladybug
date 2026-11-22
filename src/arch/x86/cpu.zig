@@ -294,6 +294,9 @@ pub const Cpu = struct {
     sys: Sys = .{},
     stop: ?Stop = null,
     redirect: bool = false,
+    /// Where exception entry and return are reported (X86-3 delivers
+    /// them).
+    trace_events: ?emu.trace.EventSink = null,
     deferred_stop: ?Stop = null,
     sleeping: bool = false,
     sleep_pc: u64 = 0,
@@ -572,6 +575,19 @@ pub const Cpu = struct {
     fn regSet(ctx: *anyopaque, reg: u8, value: u64) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         if (reg < 16) self.state.r[reg] = value;
+    }
+
+    /// Devices' interrupt lines: nothing in X86-2 takes them (the PIC,
+    /// IOAPIC and LAPIC are X86-6's).
+    pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
+        return .{ .ctx = self, .func = irqLine };
+    }
+
+    fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
+        _ = ctx;
+        _ = source;
+        _ = irq;
+        _ = level;
     }
 
     // -- CPUID -----------------------------------------------------------------

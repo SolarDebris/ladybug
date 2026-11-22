@@ -16,6 +16,7 @@ const emu = @import("emu.zig");
 const arm = @import("arch/arm.zig");
 const mips = @import("arch/mips.zig");
 const riscv = @import("arch/riscv.zig");
+const x86 = @import("arch/x86.zig");
 const loader = @import("loader.zig");
 
 /// Every architecture a session runs, as its frontend: the one place the
@@ -50,6 +51,7 @@ pub const frontends = [_]type{
     arm.a64.Frontend,
     mips.Frontend,
     riscv.Frontend,
+    x86.Frontend,
 };
 
 /// A core of frontend `F`: its CPU and the engine running it.
