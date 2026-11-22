@@ -24,24 +24,36 @@ OF after ROL/ROR by more than one (QEMU 11 takes the sign bit's change,
 QEMU 5 the count-of-one formula); the forms where they differ otherwise
 are left out (`unicorn_differs`). A divide that faults (#DE), and a BT*
 whose register offset reaches unmapped memory, must stop ladybug at the
-same instruction; the program ends there (also where ladybug stops on a
-non-canonical address, which QEMU 5 wraps and X86-3 makes #GP).
+same instruction (ladybug runs with --stop-on-fault); the program ends
+there (also where ladybug stops on a non-canonical address, which QEMU 5
+wraps and X86-3 makes #GP).
 
-Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem]
+--mode 32 / --mode 16: the same in 32-bit protected mode (flat, no
+paging) against unicorn's UC_MODE_32, or in real mode against UC_MODE_16
+(the eight 32-bit registers compared; the memory form is [ebx + disp8] or
+[bx + disp8]). 64-bit runs on identity-mapped 4-level page tables in the
+image, as long mode needs paging.
+
+Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem] [--mode 64|32|16]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, subprocess, sys, tempfile
-from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+from capstone import Cs, CS_ARCH_X86, CS_MODE_16, CS_MODE_32, CS_MODE_64
 from capstone import x86_const as CX
-from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_64
+from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_16, UC_MODE_32, UC_MODE_64
 import unicorn.x86_const as X
 
 REGS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
 UREG = [getattr(X, "UC_X86_REG_" + r.upper()) for r in REGS]
+REGS32 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
+# The layout, by mode (set in main): the code region, the scratch buffer
+# in it, the stack below it in RAM; 64-bit's page tables in the image.
+MODE = 64
 CODE = 0x10000
 SCRATCH = CODE + 0x4000
 STACK = 0x8000
+TABLES = CODE + 0x8000
 # Arithmetic flags and DF.
 FLAGS = 0xcd5
 
@@ -60,7 +72,7 @@ GPR = re.compile(r"^(r[a-d]x|e[a-d]x|[a-d][xlh]|r[sd]i|e[sd]i|[sd]il?|r[sb]p|e[s
 
 class Target:
     def __init__(self):
-        self.md = Cs(CS_ARCH_X86, CS_MODE_64)
+        self.md = Cs(CS_ARCH_X86, {64: CS_MODE_64, 32: CS_MODE_32, 16: CS_MODE_16}[MODE])
         self.md.detail = True
 
     def insn(self, b):
@@ -93,7 +105,7 @@ def accepts(t, b, mem):
         return None
     for o in mems:
         m = o.mem
-        if i.reg_name(m.base) != "rbx" or m.index != 0 or m.segment != 0 or not 0 <= m.disp < 0x80:
+        if i.reg_name(m.base) not in ("rbx", "ebx", "bx") or m.index != 0 or m.segment != 0 or not 0 <= m.disp < 0x80:
             return None
     if not mem and i.mnemonic == "lea":
         # LEA reads no memory: its address is just arithmetic.
@@ -113,8 +125,8 @@ CPU has ABM and BMI1, qemu64 runs them as BSR and BSF), LAHF
     the R bit into the group's /n)."""
     m = i.mnemonic
     pre = bytes(x for x in i.prefix if x)
-    if m == "bswap" and 0x66 in pre:
-        return True
+    if m == "bswap" and (0x66 in pre or len(i.op_str) == 2):
+        return True  # a 16-bit BSWAP (by 66, or in 16-bit code)
     if m == "test" and i.opcode[0] in (0xf6, 0xf7) and (i.modrm >> 3) & 7 == 1:
         return True
     if m in ("lahf", "sahf") and i.rex:
@@ -136,14 +148,15 @@ def random_insn(t, rng, mem):
         pre = b""
         if rng.random() < 0.3:
             pre += bytes([rng.choice([0x66, 0x67, 0xf2, 0xf3])])
-        if rng.random() < 0.6:
+        if MODE == 64 and rng.random() < 0.6:
             pre += bytes([0x40 | rng.randrange(16)])
         op = bytes([0x0f, rng.randrange(256)]) if rng.random() < 0.35 else bytes([rng.randrange(256)])
         if op[0] in PREFIXES:
             continue
         if mem:
             # [rbx + disp8]: mod 01, rm 011, reg random.
-            modrm = bytes([0x43 | (rng.randrange(8) << 3), rng.randrange(0x80)])
+            rm = 0x47 if MODE == 16 else 0x43    # [bx + disp8] in 16-bit addressing
+            modrm = bytes([rm | (rng.randrange(8) << 3), rng.randrange(0x80)])
             if pre and pre[-1] & 0xf0 == 0x40:
                 pre = pre[:-1] + bytes([pre[-1] & ~0x3])  # no REX.B/X: rbx stays rbx
         else:
@@ -163,6 +176,10 @@ def canonical(a):
 
 
 def mov_rbx():
+    if MODE == 16:
+        return b"\xbb" + SCRATCH.to_bytes(2, "little")
+    if MODE == 32:
+        return b"\xbb" + SCRATCH.to_bytes(4, "little")
     return b"\x48\xbb" + SCRATCH.to_bytes(8, "little")
 
 
@@ -170,6 +187,8 @@ def program(t, rng, a):
     edge = [0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000,
             0xffffffff, 0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff]
     regs = [rng.randrange(1 << 64) if rng.random() < 0.5 else rng.choice(edge) for _ in range(16)]
+    if MODE != 64:
+        regs = [r & 0xffffffff for r in regs[:8]] + [0] * 8
     regs[4] = STACK
     flags = 2 | (rng.randrange(1 << 12) & FLAGS & ~0x400)
     body, notes = [], []
@@ -183,20 +202,43 @@ def program(t, rng, a):
     if a.mem:
         body.append(mov_rbx())
         notes.append("mov rbx, scratch")
-        for k in range(0, 0x88, 8):
-            body.append(bytes([0x48, 0x8b, 0x83]) + k.to_bytes(4, "little"))
+        step = {64: 8, 32: 4, 16: 2}[MODE]
+        for k in range(0, 0x80 + step, step):
+            if MODE == 64:
+                body.append(bytes([0x48, 0x8b, 0x83]) + k.to_bytes(4, "little"))
+            elif MODE == 32:
+                body.append(bytes([0x8b, 0x83]) + k.to_bytes(4, "little"))
+            else:
+                body.append(bytes([0x8b, 0x87]) + k.to_bytes(2, "little"))
             notes.append(f"mov rax, [rbx + {k:#x}]")
     return regs, flags, body, notes
 
 
 def entry_state(regs, flags):
-    seg = "0010:0000000000000000:ffffffff:00cf9300"
     words = [f"{r}={v:016x}" for r, v in zip(REGS, regs)]
-    words += [f"rip={CODE:016x}", f"rflags={flags:08x}", "cpl=0",
-              f"es={seg}", "cs=0018:0000000000000000:ffffffff:00af9b00", f"ss={seg}",
-              f"ds={seg}", f"fs={seg}", f"gs={seg}", "cr0=0000000080000011",
-              "cr4=0000000000000020", "efer=0000000000000d00"]
+    words += [f"rip={CODE:016x}", f"rflags={flags:08x}", "cpl=0"]
+    if MODE == 16:
+        seg = "0000:0000000000000000:0000ffff:00009300"
+        cs, crs = "0000:0000000000000000:0000ffff:00009b00", ["cr0=0000000060000010"]
+    elif MODE == 32:
+        seg = "0010:0000000000000000:ffffffff:00cf9300"
+        cs, crs = "0008:0000000000000000:ffffffff:00cf9b00", ["cr0=0000000000000011"]
+    else:
+        seg = "0010:0000000000000000:ffffffff:00cf9300"
+        cs = "0018:0000000000000000:ffffffff:00af9b00"
+        crs = ["cr0=0000000080000011", f"cr3={TABLES:016x}", "cr4=0000000000000020", "efer=0000000000000d00"]
+    words += [f"es={seg}", f"cs={cs}", f"ss={seg}", f"ds={seg}", f"fs={seg}", f"gs={seg}"] + crs
     return " ".join(words)
+
+
+def page_tables():
+    """4-level tables at TABLES: the first GiB, identity, 2 MiB pages, A
+    and D preset."""
+    q = lambda v: v.to_bytes(8, "little")
+    t = q((TABLES + 0x1000) | 0x27) + bytes(0xff8)
+    t += q((TABLES + 0x2000) | 0x27) + bytes(0xff8)
+    t += b"".join(q((i << 21) | 0xe7) for i in range(512))
+    return t
 
 
 def scratch_pattern():
@@ -208,14 +250,29 @@ def parse(line):
 
 
 def uc_state(u):
+    if MODE != 64:
+        s = {r: u.reg_read(getattr(X, "UC_X86_REG_" + r32.upper())) for r, r32 in zip(REGS[:8], REGS32)}
+        s["rflags"] = u.reg_read(X.UC_X86_REG_EFLAGS)
+        return s
     s = {r: u.reg_read(ur) for r, ur in zip(REGS, UREG)}
     s["rflags"] = u.reg_read(X.UC_X86_REG_RFLAGS)
     return s
 
 
+def lb_state(line):
+    """A ladybug trace line as uc_state's dict (32-bit lines by the 64-bit
+    names)."""
+    p = parse(line)
+    if MODE != 64:
+        for r, r32 in zip(REGS[:8], REGS32):
+            p[r] = p[r32]
+        p["rflags"] = p["eflags"]
+    return p
+
+
 def compare(got, want, mnemonic, skip_rbx):
     diff = []
-    for r in REGS:
+    for r in (REGS if MODE == 64 else REGS[:8]):
         if skip_rbx and r == "rbx":
             continue
         if got[r] != want[r]:
@@ -235,7 +292,13 @@ def main():
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mem", action="store_true")
+    ap.add_argument("--mode", type=int, choices=(64, 32, 16), default=64)
     a = ap.parse_args()
+    global MODE, CODE, SCRATCH, STACK
+    MODE = a.mode
+    if MODE != 64:
+        # Everything below 64 KiB, which real mode reaches with no base.
+        CODE, SCRATCH, STACK = 0x8000, 0xc000, 0x7000
     rng = random.Random(a.seed)
     t = Target()
     failures = checked = 0
@@ -247,24 +310,37 @@ def main():
             code = b"".join(body) + b"\xf4"
             assert len(code) <= SCRATCH - CODE, "program too long for the scratch layout"
             image = code + b"\xf4" * (SCRATCH - CODE - len(code)) + scratch_pattern()
+            if MODE == 64:
+                image += bytes(TABLES - CODE - len(image)) + page_tables()
+            size = 0x10000 if MODE == 64 else 0x8000
             json.dump({"name": "x86-fuzz", "arch": "x86_64", "cpu": "qemu64",
-                       "memory": [{"name": "ram", "kind": "ram", "base": "0x0", "size": "64K"},
-                                  {"name": "code", "kind": "ram", "base": hex(CODE), "size": "64K"}],
+                       "memory": [{"name": "ram", "kind": "ram", "base": "0x0", "size": hex(size)},
+                                  {"name": "code", "kind": "ram", "base": hex(CODE), "size": hex(size)}],
                        "flash": "code", "unmapped": "fault",
                        "entry_state": entry_state(regs, flags)}, open(mpath, "w"))
             open(path, "wb").write(image)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--max-insns", "100000", path],
+            # A fault stops the run where unicorn stops (not delivered).
+            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
+                                 "--max-insns", "100000", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
-            after = {parse(l)["pc"]: parse(l) for l in lines}
-            u = Uc(UC_ARCH_X86, UC_MODE_64)
-            u.mem_map(0, 0x10000)
-            u.mem_map(CODE, 0x10000)
+            after = {}
+            for l in lines:
+                st = lb_state(l)
+                after[st["pc"]] = st
+            u = Uc(UC_ARCH_X86, {64: UC_MODE_64, 32: UC_MODE_32, 16: UC_MODE_16}[MODE])
+            u.mem_map(0, size)
+            u.mem_map(CODE, size)
             u.mem_write(CODE, image)
-            for r, v in zip(UREG, regs):
-                u.reg_write(r, v)
-            u.reg_write(X.UC_X86_REG_RFLAGS, flags)
+            if MODE == 64:
+                for r, v in zip(UREG, regs):
+                    u.reg_write(r, v)
+                u.reg_write(X.UC_X86_REG_RFLAGS, flags)
+            else:
+                for r32, v in zip(REGS32, regs):
+                    u.reg_write(getattr(X, "UC_X86_REG_" + r32.upper()), v)
+                u.reg_write(X.UC_X86_REG_EFLAGS, flags)
             pc = CODE
             for b, note in zip(body, notes):
                 try:
@@ -289,8 +365,9 @@ def main():
                 if mnemonic in ROTATES:
                     # OF was not compared: carry ladybug's on, so the next
                     # comparison is not of QEMU 5's.
-                    fl = u.reg_read(X.UC_X86_REG_RFLAGS)
-                    u.reg_write(X.UC_X86_REG_RFLAGS, (fl & ~0x800) | (got["rflags"] & 0x800))
+                    fr = X.UC_X86_REG_RFLAGS if MODE == 64 else X.UC_X86_REG_EFLAGS
+                    fl = u.reg_read(fr)
+                    u.reg_write(fr, (fl & ~0x800) | (got["rflags"] & 0x800))
                 if diff:
                     failures += 1
                     if failures <= 10:

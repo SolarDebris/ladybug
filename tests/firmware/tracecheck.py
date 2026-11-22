@@ -87,12 +87,16 @@ def runs():
     for elf in sorted(glob.glob(os.path.join(HERE, "riscv", "build", "*.elf"))):
         r.append(dict(name=f"riscv/{os.path.basename(elf)[:-4]}", machine=RM("riscv-virt-bare.json"),
                       image=elf, max_insns=300_000))
-    # x86-64 from the 64-bit entry (PLAN.md M14, X86-2); X86-3's tests start
-    # from reset, on a machine still to come.
+    # x86-64 from the 64-bit entry (PLAN.md M14, X86-2), and X86-3's tests
+    # (the modes, exceptions, paging, CPL 3) from the reset vector.
     for t in ("t_hello", "t_alu", "t_branch", "t_ldst", "t_muldiv", "t_string", "t_atomic"):
         elf = os.path.join(HERE, "x86", "build", t + ".elf")
         if os.path.exists(elf):
             r.append(dict(name=f"x86/{t}", machine=RM("x86-bare.json"), image=elf, max_insns=300_000))
+    for t in ("t_mode", "t_trap", "t_pf", "t_user"):
+        elf = os.path.join(HERE, "x86", "build", t + ".elf")
+        if os.path.exists(elf):
+            r.append(dict(name=f"x86/{t}", machine=RM("x86-bare-reset.json"), image=elf, max_insns=300_000))
     for b in ("lm3s6965evb", "mps2-an385", "stm32vldiscovery", "netduinoplus2"):
         bm = boards.BOARDS[b].ladybug_machine if b in boards.BOARDS else None
         mach = os.path.join(REPO, bm) if bm and bm.endswith(".json") else RM(b + ".json")

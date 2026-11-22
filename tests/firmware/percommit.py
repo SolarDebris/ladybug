@@ -91,6 +91,8 @@ tracecheck.json):
                  chain overwrites, a hook's stop inside a chain)
   x86-fuzz       tools/x86_fuzz_diff.py: 100 random register programs
   x86-fuzz-mem   ... and 100 with memory operands, against unicorn
+  x86-fuzz-32/16 ... 50 each in 32-bit protected and in real mode (memory
+                 operands), against unicorn's UC_MODE_32 and UC_MODE_16
   *-disas        tools/{a64,mips,riscv,x86}_disas_diff.py: each disassembler
                  against its reference on 60000 random words
   python         tools/pycheck.py: the Python bindings' pytest suite
@@ -207,6 +209,10 @@ CHECKS = [
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
       est=30),
+    C("x86-fuzz-32", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
+                      "--mode", "32"], est=15),
+    C("x86-fuzz-16", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
+                      "--mode", "16"], est=15),
     C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
     C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=85),
