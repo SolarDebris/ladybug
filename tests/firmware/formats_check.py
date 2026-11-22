@@ -275,7 +275,7 @@ def main(argv=None) -> int:
                     print(l)
                 bad += b
         runs = len(ws)
-    print(f"formats: {runs} ELFs x 9 formats, kernels, random, refusals: {bad} failed")
+    print(f"formats: {runs} ELFs, each as 8 formats; kernels, random data, refusals: {bad} failed")
     return 1 if bad else 0
 
 
