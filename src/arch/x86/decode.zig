@@ -153,7 +153,7 @@ pub const Op = enum {
     invd, wbinvd, ud2, prefetch, prefetchw, prefetchwt1, prefetchnta, prefetcht0, prefetcht1, prefetcht2,
     endbr64, endbr32, wrmsr, rdtsc, rdmsr, rdpmc, sysenter, sysexit, cmovcc, setcc,
     cpuid, bt, shld, rsm, bts, shrd, btr, lss, lfs, lgs, movzx, movsx, btc, bsf, bsr,
-    popcnt, tzcnt, lzcnt, ud1, ud0, xadd, cmpxchg, cmpxchg8b, cmpxchg16b, rdrand, rdseed,
+    popcnt, tzcnt, lzcnt, ud1, ud0, femms, getsec, xadd, cmpxchg, cmpxchg8b, cmpxchg16b, rdrand, rdseed,
     bswap, movnti, fxsave, fxrstor, fxsave64, fxrstor64, ldmxcsr, stmxcsr, clflush,
     lfence, mfence, sfence, movbe, crc32,
     // x87.
@@ -163,7 +163,7 @@ pub const Op = enum {
     fincstp, fprem, fyl2xp1, fsqrt, fsincos, frndint, fscale, fsin, fcos, fiadd, fimul,
     ficom, ficomp, fisub, fisubr, fidiv, fidivr, fcmovcc, fucompp, fild, fisttp, fist,
     fistp, fnclex, fninit, fucomi, fcomi, ffree, frstor, fnsave, fnstsw, fucom, fucomp,
-    faddp, fmulp, fcompp, fsubrp, fsubp, fdivrp, fdivp, fbld, fbstp, fucomip, fcomip, ffreep,
+    faddp, fmulp, fcompp, fsubrp, fsubp, fdivrp, fdivp, fbld, fbstp, fucomip, fcomip, ffreep, feni, fdisi, fsetpm,
     // MMX and SSE to SSE3.
     movups, movupd, movss, movsd, movlps, movlpd, movhlps, movsldup, movddup,
     unpcklps, unpcklpd, unpckhps, unpckhpd, movhps, movhpd, movlhps, movshdup,
@@ -559,6 +559,7 @@ fn twoByte(b: u8, p: Pfx) Entry {
         0x08 => e(.invd, .{}, no),
         0x09 => e(.wbinvd, .{}, no),
         0x0b => e(.ud2, .{}, no),
+        0x0e => e(.femms, .{}, no),
         0x0d => grp(13, .{}, .{ .modrm = true }),
         0x10 => switch (p) {
             .none => e(.movups, .{ .Vx, .Wx }, no),
@@ -629,6 +630,7 @@ fn twoByte(b: u8, p: Pfx) Entry {
         0x33 => e(.rdpmc, .{}, no),
         0x34 => e(.sysenter, .{}, no),
         0x35 => e(.sysexit, .{}, no),
+        0x37 => e(.getsec, .{}, no),
         0x40...0x4f => .{ .op = .cmovcc, .a = .{ .Gv, .Ev, .none }, .x = b & 15 },
         0x50 => sse(p, .{ .movmskps, .movmskpd, .invalid, .invalid }, .{ .Gd, .Ux }),
         0x51 => ps_pd_ss_sd(p, .sqrtps, .sqrtpd, .sqrtss, .sqrtsd),
@@ -740,7 +742,9 @@ fn twoByte(b: u8, p: Pfx) Entry {
         0xb6 => e(.movzx, .{ .Gv, .Eb }, no),
         0xb7 => e(.movzx, .{ .Gv, .Ew }, no),
         0xb8 => if (p == .f3) e(.popcnt, .{ .Gv, .Ev }, no) else .{},
-        0xb9 => e(.ud1, .{ .Gv, .Ev }, no),
+        // UD1 and UD0 as capstone (and LLVM) have them, without the ModRM
+        // the SDM gives them: they fault either way.
+        0xb9 => e(.ud1, .{}, no),
         0xba => grp(8, .{ .Ev, .Ib }, no),
         0xbb => e(.btc, .{ .Ev, .Gv }, lk),
         0xbc => e(if (p == .f3) .tzcnt else .bsf, .{ .Gv, .Ev }, no),
@@ -838,7 +842,7 @@ fn twoByte(b: u8, p: Pfx) Entry {
         0xfc => mmx(p, .paddb),
         0xfd => mmx(p, .paddw),
         0xfe => mmx(p, .paddd),
-        0xff => e(.ud0, .{ .Gv, .Ev }, no),
+        0xff => e(.ud0, .{}, no),
         else => .{},
     };
 }
@@ -1262,7 +1266,7 @@ const Decoder = struct {
                 7 => e(.sfence, .{}, no),
                 else => .{},
             },
-            16 => if (mod == 3) .{} else if (reg < 4) // 0F 18
+            16 => if (mod == 3) e(.nop, .{.Ev}, no) else if (reg < 4) // 0F 18
                 e(([_]Op{ .prefetchnta, .prefetcht0, .prefetcht1, .prefetcht2 })[reg], .{.Mb}, no)
             else
                 e(.nop, .{.Ev}, no),
@@ -1508,6 +1512,8 @@ fn x87(opcode: u8, modrm: u8) Entry {
             0 => e(.fld, .{.STi}, no),
             1 => e(.fxch, .{.STi}, no),
             2 => if (r == 0) e(.fnop, .{}, no) else .{},
+            // FSTP1, the undocumented alias, as capstone and QEMU have it.
+            3 => e(.fstp, .{ .STi, .ST0 }, no),
             4 => switch (r) {
                 0 => e(.fchs, .{}, no),
                 1 => e(.fabs, .{}, no),
@@ -1518,7 +1524,6 @@ fn x87(opcode: u8, modrm: u8) Entry {
             5 => e(([8]Op{ .fld1, .fldl2t, .fldl2e, .fldpi, .fldlg2, .fldln2, .fldz, .invalid })[r], .{}, no),
             6 => e(([8]Op{ .f2xm1, .fyl2x, .fptan, .fpatan, .fxtract, .fprem1, .fdecstp, .fincstp })[r], .{}, no),
             7 => e(([8]Op{ .fprem, .fyl2xp1, .fsqrt, .fsincos, .frndint, .fscale, .fsin, .fcos })[r], .{}, no),
-            else => .{},
         },
         2 => switch (reg) {
             0...3 => .{ .op = .fcmovcc, .a = .{ .ST0, .STi, .none }, .x = reg },
@@ -1528,8 +1533,12 @@ fn x87(opcode: u8, modrm: u8) Entry {
         3 => switch (reg) {
             0...3 => .{ .op = .fcmovcc, .a = .{ .ST0, .STi, .none }, .x = @as(u8, reg) + 4 },
             4 => switch (r) {
+                // The 8087's and 287's controls, NOPs since.
+                0 => e(.feni, .{}, no),
+                1 => e(.fdisi, .{}, no),
                 2 => e(.fnclex, .{}, no),
                 3 => e(.fninit, .{}, no),
+                4 => e(.fsetpm, .{}, no),
                 else => .{},
             },
             5 => e(.fucomi, .{ .ST0, .STi }, no),

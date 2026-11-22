@@ -195,18 +195,14 @@ fn isBranch(op: Op) bool {
 fn printable(i: *const Insn) bool {
     const m = i.modrm orelse 0;
     // Capstone takes 66 on a near branch in long mode as rel16 (as AMD
-    // does; Intel and QEMU ignore it), and gets the target of one whose
-    // operand size is not the mode's wrong.
+    // does; Intel and QEMU ignore it), and gets the target of a rel16/32
+    // JMP or Jcc whose operand or address size is not the mode's wrong.
     switch (i.op) {
-        .jcc, .jmp, .call, .ret, .loop, .loope, .loopne, .jcxz => if (i.opsize) return false,
-        // ... and with a 67 outside long mode, keeps 16 bits of a rel32.
-        .jmp_far, .call_far => {},
+        .jcc, .jmp, .call, .ret, .loop, .loope, .loopne, .jcxz => if (i.opsize and i.mode == .m64) return false,
         else => {},
     }
-    switch (i.op) {
-        .jcc, .jmp, .call => if (i.adsize and i.mode != .m64) return false,
-        else => {},
-    }
+    if ((i.op == .jcc or i.op == .jmp) and (i.opsize or i.adsize) and i.mode != .m64 and i.ops[0] == .rel and
+        (i.map != .one or i.opcode == 0xe9)) return false;
     switch (i.map) {
         .one => switch (i.op) {
             // Where REX.W and 66 meet, capstone lets 66 win in these.
@@ -232,8 +228,6 @@ fn printable(i: *const Insn) bool {
             if (i.mode != .m64 and i.rep != .none and i.adsize) return false;
             if (i.mode == .m16 and i.rep != .none and !mandatory(i.op)) return false;
             switch (i.op) {
-                // Capstone gives UD0 and UD1 no ModRM.
-                .ud0, .ud1 => return false,
                 .lfence, .mfence, .sfence => if (m & 7 != 0) return false,
                 // F3 0F 09 is WBNOINVD to capstone.
                 .wbinvd => if (i.rep == .rep) return false,
@@ -242,7 +236,7 @@ fn printable(i: *const Insn) bool {
                 .bsf, .bsr => if (i.rep == .repne or (i.opsize and i.rexW())) return false,
                 // 0F 0D's and 0F 1A-1E's hint NOPs, which capstone makes
                 // MPX's, CET's and CLDEMOTE or rejects.
-                .nop => if ((i.opcode == 0x18 and i.mode == .m16 and i.opsize) or i.opcode == 0x0d or (i.opcode >= 0x1a and i.opcode <= 0x1c) or
+                .nop => if ((i.opcode == 0x18 and ((i.mode == .m16 and i.opsize) or (m >= 0xc0 and m & 0x20 == 0))) or i.opcode == 0x0d or (i.opcode >= 0x1a and i.opcode <= 0x1c) or
                     ((i.opcode == 0x1d or i.opcode == 0x1e) and m >= 0xc0)) return false,
                 else => {},
             }
@@ -323,6 +317,9 @@ fn mnemonic(w: *Writer, i: *const Insn) Error!void {
         }),
         .xlat => return w.writeAll("xlatb"),
         .fucomip => return w.writeAll("fucompi"),
+        .feni => return w.writeAll("feni8087_nop"),
+        .fdisi => return w.writeAll("fdisi8087_nop"),
+        .fstp => return w.writeAll(if (i.opcode == 0xd9 and ops[0] == .reg) "fstpnce" else "fstp"),
         .fcomip => return w.writeAll("fcompi"),
         .mov => {
             // A 64-bit immediate or moffs is movabs.

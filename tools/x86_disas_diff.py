@@ -17,10 +17,17 @@ the same text. One ladybug prints that capstone rejects is as much a
 failure. One capstone knows and ladybug leaves as data is a coverage gap,
 counted by capstone's mnemonic but not a failure.
 
+With --elf FILE, the candidates are instead the instructions of FILE's .text
+(or of all of a FILE that is not an ELF)
+as capstone sweeps it, each in its slot with the bytes that follow it in
+the file: real compiled code rather than random bytes (a check to run by
+hand on whatever binaries are at hand; the gate's corpus is the random one).
+
 Usage: tools/x86_disas_diff.py [--ladybug BIN] [--mode 16|32|64|all] [--count N] [--seed S] [--show K]
+       tools/x86_disas_diff.py --elf /usr/bin/ls [--mode 64] [--count N]
 Exit status 1 if any instruction differs.
 """
-import argparse, collections, os, random, re, subprocess, sys, tempfile
+import argparse, collections, os, random, re, struct, subprocess, sys, tempfile
 import capstone
 
 STRIDE = 16
@@ -101,6 +108,51 @@ def candidate(rng, bits):
     return slot[:STRIDE]
 
 
+def elf_text(path):
+    """The address and bytes of an ELF's .text."""
+    data = open(path, "rb").read()
+    if data[:4] != b"\x7fELF":
+        return 0, data  # a flat image (a BIOS, say), all of it
+
+    is64 = data[4] == 2
+    if is64:
+        shoff, = struct.unpack_from("<Q", data, 0x28)
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3a)
+    else:
+        shoff, = struct.unpack_from("<I", data, 0x20)
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x2e)
+
+    def section(n):
+        o = shoff + n * shentsize
+        if is64:
+            name, _, _, addr, off, size = struct.unpack_from("<IIQQQQ", data, o)
+        else:
+            name, _, _, addr, off, size = struct.unpack_from("<IIIIII", data, o)
+        return name, addr, off, size
+
+    _, _, stroff, _ = section(shstrndx)
+    for n in range(shnum):
+        name, addr, off, size = section(n)
+        if data[stroff + name:stroff + name + 6] == b".text\0":
+            return addr, data[off:off + size]
+    sys.exit(f"{path}: no .text")
+
+
+def elf_slots(a, md):
+    """Capstone's sweep of the .text, each instruction with what follows."""
+    addr, text = elf_text(a.elf)
+    starts, off = [], 0
+    while off < len(text):
+        ins = list(md.disasm(text[off:off + 16], addr + off, count=1))
+        if ins:
+            starts.append(off)
+            off += ins[0].size
+        else:
+            off += 1
+    step = max(1, len(starts) // a.count) if a.count else 1
+    return [text[o:o + STRIDE].ljust(STRIDE, b"\0") for o in starts[::step]]
+
+
 def capstone_insn(md, b, pc):
     ins = list(md.disasm(b, pc, count=1))
     if not ins:
@@ -113,9 +165,12 @@ LINE = re.compile(r"^([0-9a-f]+):\s+([0-9a-f]+)\s+(.*)$")
 
 def run(a, bits):
     md = capstone.Cs(capstone.CS_ARCH_X86, CS_MODE[bits])
-    rng = random.Random(a.seed * 1000 + bits)
-    slots = [candidate(rng, bits) for _ in range(a.count)]
     base = BASE[bits]
+    if a.elf:
+        slots = elf_slots(a, md)
+    else:
+        rng = random.Random(a.seed * 1000 + bits)
+        slots = [candidate(rng, bits) for _ in range(a.count)]
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "code.bin")
         open(path, "wb").write(b"".join(slots))
@@ -176,6 +231,7 @@ def main():
     ap.add_argument("--show", type=int, default=15)
     ap.add_argument("--gaps", type=int, default=25, help="gap mnemonics to list")
     ap.add_argument("--gap-examples", type=int, default=0, help="gaps to show")
+    ap.add_argument("--elf", help="take the instructions of this ELF's .text instead")
     a = ap.parse_args()
     modes = [16, 32, 64] if a.mode == "all" else [int(a.mode)]
     total = collections.Counter()
@@ -183,12 +239,12 @@ def main():
     for bits in modes:
         stats = run(a, bits)
         total += stats
-        lines.append(verdict(f"x86-{bits}: ", a.count, stats))
+        lines.append(verdict(f"x86-{bits}: ", sum(stats.values()), stats))
     for l in lines:
         print(l)
     # The verdict last (tests/firmware/percommit.py reads the last line).
     if len(modes) > 1:
-        print(verdict("all modes: ", a.count * len(modes), total))
+        print(verdict("all modes: ", sum(total.values()), total))
     sys.exit(1 if total["MISMATCH"] else 0)
 
 
