@@ -107,10 +107,14 @@ if ! command -v bc >/dev/null; then
     fi
 fi
 
-# The kernel: defconfig as is (the FPU code is there but finds no F;
-# the C code is built without F/D either way), the console on the 16550.
+# The kernel: defconfig (the FPU code is there but finds no F; the C code
+# is built without F/D either way), the console on the 16550, and no
+# loadable modules: what defconfig makes modules virt has none of, and
+# leaving them out halves the build (on a disk short of space, that
+# matters) and the initramfs.
 cat > "$OUT/linux.fragment" <<'EOF'
 CONFIG_CMDLINE=""
+# CONFIG_MODULES is not set
 EOF
 
 cat > "$OUT/ladybug_riscv64_defconfig" <<EOF
@@ -149,7 +153,17 @@ EOF
 say "configure"
 make -C "$BR" O="$OUT" BR2_DEFCONFIG="$OUT/ladybug_riscv64_defconfig" defconfig >/dev/null
 say "build (log: $OUT/build.log)"
-make -C "$BR" O="$OUT" -j"$(nproc)" > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
+# The toolchain first; then its packages' build trees go, all but the
+# stamps that say they are done (the GCC trees alone are 5 GiB and some
+# 300k files, and the outputs do not depend on them being there).
+make -C "$BR" O="$OUT" -j"$(nproc)" toolchain > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
+for d in "$OUT"/build/*/; do
+    [[ -e "$d/.stamp_installed" || -e "$d/.stamp_host_installed" ]] || continue
+    find "$d" -mindepth 1 -maxdepth 1 ! -name '.stamp_*' ! -name '.files-list*' -exec rm -rf {} +
+done
+make -C "$BR" O="$OUT" -j"$(nproc)" >> "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
+# What the build leaves besides the images: some 700k files, not kept.
+rm -rf "$OUT/build"
 cp "$OUT/images/fw_dynamic.bin" "$OUT/images/Image" "$DEST/"
 check "$FW_SHA" "$DEST/fw_dynamic.bin"
 check "$IMAGE_SHA" "$DEST/Image"

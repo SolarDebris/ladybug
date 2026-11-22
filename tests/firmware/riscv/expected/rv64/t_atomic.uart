@@ -1,0 +1,19 @@
+t_atomic: lr/sc 00000110
+t_atomic: words 00100009
+t_atomic: sc after store 00000010
+t_atomic: amoswap 0b7a5490
+t_atomic: amoadd 449931e3
+t_atomic: amoxor 7a8d5b0a
+t_atomic: amoand 6715bbfa
+t_atomic: amoor 4b3bcc05
+t_atomic: amomin 879ea8f8
+t_atomic: amomax 55399777
+t_atomic: amominu 4cd5d046
+t_atomic: amomaxu dec0a826
+t_atomic: amo x0 0000002a
+t_atomic: trap cause 00000006
+t_atomic: trap tval 00000002
+t_atomic: trap cause 00000004
+t_atomic: trap tval 00000001
+t_atomic: trapped 00000002
+DONE 5cb78e67

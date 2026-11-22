@@ -30,6 +30,10 @@ the entry (--from-entry, the default) and lists that state as a comment.
 trace as it comes, stopping after --max-insns (or at --stop-pc); --bios
 then names the firmware QEMU runs first (OpenSBI), and the trace starts at
 the image's entry as usual -- or at --start-pc.
+
+--xlen 64 (PLAN.md M20, RV64): qemu-system-riscv64 with the same hart at
+RV64 (`CPU64`: rv64, the same extensions off, and Sv57 -- so the MMU is
+Sv39/Sv48), every value %016x.
 """
 from __future__ import annotations
 
@@ -49,6 +53,24 @@ MACHINE = "virt"
 # regardless), so its two triggers' CSRs are part of the hart.
 CPU = ("rv32,f=off,d=off,h=off,zfa=off,zba=off,zbb=off,zbc=off,zbs=off,"
        "zicbom=off,zicbop=off,zicboz=off,zawrs=off,sstc=off,svadu=off")
+# RV64: the same, less Sv57 (QEMU's rv64 defaults to it), which leaves
+# Sv39 and Sv48; misa reads 0x8000000000141105.
+CPU64 = "rv64" + CPU[len("rv32"):] + ",sv57=off"
+
+# The width the trace is in (--xlen): 32 or 64.
+XLEN = 32
+
+
+def qemu():
+    return "qemu-system-riscv64" if XLEN == 64 else "qemu-system-riscv32"
+
+
+def cpu():
+    return CPU64 if XLEN == 64 else CPU
+
+
+def mask():
+    return (1 << XLEN) - 1
 
 _X = r"\s+x\d+/\w+\s+([0-9a-f]+)"
 STATE_RE = re.compile(
@@ -65,7 +87,7 @@ def parse_states(text):
     out = []
     for _, k, m in ev:
         if k == "x":
-            if out and out[-1][0] == int(m.group(1), 16) & 0xFFFFFFFF:
+            if out and out[-1][0] == int(m.group(1), 16) & mask():
                 out.pop()
             continue
         pc = int(m.group(2), 16)
@@ -75,12 +97,14 @@ def parse_states(text):
 
 
 def fmt(pc, gpr):
+    if XLEN == 64:
+        return "pc=%016x " % pc + " ".join("x%d=%016x" % (i, gpr[i]) for i in range(1, 32))
     return "pc=%08x " % pc + " ".join("x%d=%08x" % (i, gpr[i]) for i in range(1, 32))
 
 
 def entry_of(image):
     from elftools.elf.elffile import ELFFile
-    return ELFFile(open(image, "rb"))["e_entry"] & 0xFFFFFFFF
+    return ELFFile(open(image, "rb"))["e_entry"] & mask()
 
 
 def run_qemu(image, timeout, done_regex, dflags, workdir, mem="128", extra=()):
@@ -89,7 +113,7 @@ def run_qemu(image, timeout, done_regex, dflags, workdir, mem="128", extra=()):
     for p in (serial, log):
         if os.path.exists(p):
             os.unlink(p)
-    cmd = ["qemu-system-riscv32", "-M", MACHINE, "-cpu", CPU, "-m", mem, "-bios", "none",
+    cmd = [qemu(), "-M", MACHINE, "-cpu", cpu(), "-m", mem, "-bios", "none",
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image] + list(extra)
     if dflags:
@@ -125,7 +149,7 @@ def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, o
         if os.path.exists(f):
             os.unlink(f)
     os.mkfifo(fifo)
-    cmd = ["qemu-system-riscv32", "-M", MACHINE, "-cpu", CPU, "-m", mem, "-bios", bios,
+    cmd = [qemu(), "-M", MACHINE, "-cpu", cpu(), "-m", mem, "-bios", bios,
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}", "-nic", "none",
            "-kernel", os.path.basename(image), "-accel", "tcg,one-insn-per-tb=on",
            "-d", "cpu,exec,nochain,int", "-D", fifo]
@@ -168,7 +192,7 @@ def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, o
             cut = ev[-1][0] if ev else 0
             for start, _, k, m in ev[:-1] if ev else []:
                 if k == "x":
-                    if prev and prev[0] == int(m.group(1), 16) & 0xFFFFFFFF:
+                    if prev and prev[0] == int(m.group(1), 16) & mask():
                         prev = None
                     continue
                 st = parse_states(m.group(0))
@@ -214,8 +238,11 @@ def main(argv=None):
     ap.add_argument("--append")
     ap.add_argument("--qemu-args", default="", help="more QEMU options, e.g. \"-icount shift=9,sleep=off\"")
     ap.add_argument("--workdir")
+    ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     ap.add_argument("image")
     a = ap.parse_args(argv)
+    global XLEN
+    XLEN = a.xlen
     wd = a.workdir or tempfile.mkdtemp(prefix="lb-riscv-")
     if not a.workdir:   # a scratch dir of ours: remove it on exit
         import atexit, shutil

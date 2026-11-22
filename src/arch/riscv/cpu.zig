@@ -1078,10 +1078,12 @@ pub fn Hart(comptime xlen: u8) type {
             }
 
             /// The CSRs only RV32 has: the high halves (mstatush, medelegh,
-            /// menvcfgh, the counters') and the odd pmpcfg registers.
+            /// menvcfgh, the counters') and the odd pmpcfg registers (all of
+            /// them, past the 16 entries too).
             fn rv32Only(n: u32) bool {
                 return switch (n) {
-                    0x310, 0x312, 0x31a, 0xc80...0xc9f, 0xb80...0xb9f, 0x3a1, 0x3a3 => true,
+                    0x310, 0x312, 0x31a, 0xc80...0xc9f, 0xb80...0xb9f => true,
+                    0x3a0...0x3af => n & 1 != 0,
                     else => false,
                 };
             }
@@ -1161,12 +1163,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const c = &self.csr;
                 if ((n >> 10) & 3 == 3) return false;
                 switch (n) {
-                    0x100 => {
-                        var view = MS.sview;
-                        // RV64: UXL only when the value has one (QEMU's write_sstatus).
-                        if (xlen == 64 and v & MS.uxl == 0) view &= ~MS.uxl;
-                        self.writeMstatus((c.mstatus & ~view) | (v & view));
-                    },
+                    0x100 => self.writeMstatus((c.mstatus & ~MS.sview) | (v & MS.sview)),
                     0x104 => c.mie = (c.mie & ~@as(W, c.mideleg)) | (v & c.mideleg & ip_enable),
                     0x105 => if (v & 3 < 2) {
                         c.stvec = v;
@@ -1240,7 +1237,7 @@ pub fn Hart(comptime xlen: u8) type {
                     },
                     0xb03...0xb12 => c.hpm[n - 0xb03] = v,
                     0xb83...0xb92 => c.hpmh[n - 0xb83] = @truncate(v),
-                    0x323...0x33f => c.hpmevent[n - 0x323] = v,
+                    0x323...0x33f => c.hpmevent[n - 0x323] = v & hpmevent_mask,
                     0x7a0 => if (v < 2) {
                         c.tselect = @truncate(v);
                     },
@@ -1251,7 +1248,7 @@ pub fn Hart(comptime xlen: u8) type {
                     0x7a2 => c.tdata2[c.tselect] = v,
                     0x7a3 => c.tdata3[c.tselect] = v & tdata3_mask,
                     0x7a4 => {},
-                    0x7a8 => c.mcontext = v & 0x3f,
+                    0x7a8 => c.mcontext = v & (if (xlen == 64) 0x1fff else 0x3f),
                     0xb00, 0xb80, 0xb02, 0xb82 => self.setCounterHalf(n & 0x1f, @intFromBool(n >= 0xb80), v),
                     else => {},
                 }
@@ -1264,15 +1261,16 @@ pub fn Hart(comptime xlen: u8) type {
             const pmpaddr_mask: W = if (xlen == 64) 0x003f_ffff_ffff_ffff else 0xffff_ffff;
             /// tdata3's writable bits (mhvalue/mhselect and the textra fields QEMU
             /// keeps).
-            const tdata3_mask: W = if (xlen == 64) 0xfe00_0000_0000_0000 else 0xfe00_0000;
+            const tdata3_mask: W = if (xlen == 64) 0xfffc_0000_0000_0000 else 0xfe00_0000;
+            /// mhpmevent's: RV64's VSINH and VUINH are not there without H.
+            const hpmevent_mask: W = if (xlen == 64) 0xf3ff_ffff_ffff_ffff else 0xffff_ffff;
 
             /// mstatus written with `v`: the writable bits, MPP = 2 (reserved)
-            /// keeping the old value, and on RV64 UXL only from a value that has
-            /// one (QEMU's write_mstatus).
+            /// keeping the old value. RV64's UXL stays 2: QEMU's hart takes
+            /// only its own XLEN.
             fn writeMstatus(self: *Cpu, v: W) void {
                 const c = &self.csr;
-                var mask = MS.writable;
-                if (xlen == 64 and v & MS.uxl != 0) mask |= MS.uxl;
+                const mask = MS.writable;
                 var nv = (c.mstatus & ~mask) | (v & mask);
                 if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
                 c.mstatus = nv;
