@@ -36,6 +36,8 @@ pub const emu = @import("emu.zig");
 pub const session = @import("session.zig");
 pub const snaptree = @import("snaptree.zig");
 pub const emu_debug = @import("emu_debug.zig");
+/// The GDB stub over the emu debugger (`emu --gdb`).
+pub const gdbstub = @import("gdbstub.zig");
 pub const instrument = @import("instrument.zig");
 pub const lua_instr = @import("lua_instr.zig");
 pub const capi = @import("capi.zig");
@@ -71,6 +73,7 @@ test {
     _ = session;
     _ = snaptree;
     _ = emu_debug;
+    _ = gdbstub;
     _ = instrument;
     _ = lua_instr;
     _ = capi;

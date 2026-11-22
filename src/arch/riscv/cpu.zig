@@ -705,6 +705,24 @@ pub const Cpu = struct {
         return self.csr.mstatus;
     }
 
+    /// CSR `n` as a debugger sees it: from M-mode, whatever mode the hart
+    /// is in (null: no such CSR).
+    pub fn debugCsr(self: *Cpu, n: u32) ?u32 {
+        const saved = self.csr.priv;
+        self.csr.priv = .machine;
+        defer self.csr.priv = saved;
+        return self.csrRead(n);
+    }
+
+    /// ... and written so (false: it may not be).
+    pub fn debugCsrWrite(self: *Cpu, n: u32, v: u32) bool {
+        const saved = self.csr.priv;
+        self.csr.priv = .machine;
+        defer self.csr.priv = saved;
+        if (self.csrRead(n) == null) return false;
+        return self.csrWrite(n, v);
+    }
+
     pub fn regSink(self: *Cpu) emu.inject.RegSink {
         return .{ .ctx = self, .set = regSet };
     }

@@ -12,6 +12,7 @@ const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const cpu_mod = @import("cpu.zig");
+const regs = @import("../../gdbstub/regs.zig");
 
 pub const name = "riscv32";
 pub const arch_names = "rv32imac";
@@ -134,3 +135,52 @@ pub fn saveCore(cpu: *const Cpu) Cpu.Core {
 pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
     try disas.listing(w, bytes, @truncate(addr));
 }
+
+/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's RISC-V cpu
+/// feature in the ABI names, the machine- and supervisor-mode CSRs that
+/// hold state (GDB numbers CSR n as 65 + n), and the privilege level
+/// (the virtual feature's `priv`).
+pub const gdb = struct {
+    pub const arch = "riscv:rv32";
+    /// GDB's RISC-V takes a watchpoint as stopping before the access, and
+    /// steps over the access itself.
+    pub const watch_before = true;
+
+    /// Specials are CSR numbers; this one is the privilege level.
+    const PRIV = 0x1000;
+
+    const abi = [_][]const u8{
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "fp", "s1", "a0",  "a1",  "a2", "a3", "a4", "a5",
+        "a6",   "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+    };
+    const cpu_regs = regs.named(&abi, "x", 0, .{ .name = "", .from = .zero }) ++
+        [_]regs.Reg{.{ .name = "pc", .type = "code_ptr", .from = .{ .state = "pc" } }};
+    const csr_list = [_]struct { []const u8, u16 }{
+        .{ "sstatus", 0x100 }, .{ "sie", 0x104 },     .{ "stvec", 0x105 }, .{ "sscratch", 0x140 },
+        .{ "sepc", 0x141 },    .{ "scause", 0x142 },  .{ "stval", 0x143 }, .{ "sip", 0x144 },
+        .{ "satp", 0x180 },    .{ "mstatus", 0x300 }, .{ "misa", 0x301 },  .{ "medeleg", 0x302 },
+        .{ "mideleg", 0x303 }, .{ "mie", 0x304 },     .{ "mtvec", 0x305 }, .{ "mscratch", 0x340 },
+        .{ "mepc", 0x341 },    .{ "mcause", 0x342 },  .{ "mtval", 0x343 }, .{ "mip", 0x344 },
+    };
+    const csrs = csrs: {
+        var out: [csr_list.len]regs.Reg = undefined;
+        for (&out, csr_list) |*r, c| r.* = .{ .name = c[0], .regnum = 65 + c[1], .group = "csr", .from = .{ .special = c[1] } };
+        break :csrs out;
+    };
+    const virtual = [_]regs.Reg{.{ .name = "priv", .regnum = 4161, .group = "system", .from = .{ .special = PRIV } }};
+    pub const features = [_]regs.Feature{
+        .{ .name = "org.gnu.gdb.riscv.cpu", .regs = &cpu_regs },
+        .{ .name = "org.gnu.gdb.riscv.csr", .regs = &csrs },
+        .{ .name = "org.gnu.gdb.riscv.virtual", .regs = &virtual },
+    };
+
+    pub fn read(cpu: *Cpu, id: u16) u64 {
+        if (id == PRIV) return @intFromEnum(cpu.csr.priv);
+        return cpu.debugCsr(id) orelse 0;
+    }
+
+    pub fn write(cpu: *Cpu, id: u16, v: u64) bool {
+        if (id == PRIV) return false;
+        return cpu.debugCsrWrite(id, @truncate(v));
+    }
+};

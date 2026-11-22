@@ -11,6 +11,7 @@ const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const cpu_mod = @import("cpu.zig");
+const regs = @import("../../gdbstub/regs.zig");
 
 pub const name = "mips32";
 pub const arch_names = "mips32r2, mips32r2el";
@@ -138,3 +139,62 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
         try w.print("{x:0>8}:  {x:0>8}\n", .{ addr + off, word });
     }
 }
+
+/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's MIPS numbering
+/// (status 32, lo 33, hi 34, badvaddr 35, cause 36, pc 37, the FPU from
+/// 38). GDB refuses a MIPS description without an FPU, so the 24Kc's
+/// absent one reads as zeros.
+pub const gdb = struct {
+    pub const arch = "mips";
+    /// GDB's MIPS takes a watchpoint as stopping before the access, and
+    /// steps over the access itself.
+    pub const watch_before = true;
+
+    const STATUS = 0;
+    const BADVADDR = 1;
+    const CAUSE = 2;
+
+    const cpu_regs = regs.seq("r", 32, "r", 0, 1, .{ .name = "", .from = .zero }) ++ [_]regs.Reg{
+        .{ .name = "lo", .regnum = 33, .from = .{ .state = "lo" } },
+        .{ .name = "hi", .regnum = 34, .from = .{ .state = "hi" } },
+        .{ .name = "pc", .regnum = 37, .type = "code_ptr", .from = .{ .state = "pc" } },
+    };
+    const cp0 = [_]regs.Reg{
+        .{ .name = "status", .regnum = 32, .from = .{ .special = STATUS } },
+        .{ .name = "badvaddr", .regnum = 35, .from = .{ .special = BADVADDR } },
+        .{ .name = "cause", .regnum = 36, .from = .{ .special = CAUSE } },
+    };
+    const fpu = fpu: {
+        @setEvalBranchQuota(100_000);
+        var f: [34]regs.Reg = undefined;
+        for (f[0..32], 0..) |*r, i| r.* = .{ .name = std.fmt.comptimePrint("f{d}", .{i}), .type = "ieee_single", .group = "float", .from = .zero };
+        f[0].regnum = 38;
+        f[32] = .{ .name = "fcsr", .group = "float", .from = .zero };
+        f[33] = .{ .name = "fir", .group = "float", .from = .zero };
+        break :fpu f;
+    };
+    pub const features = [_]regs.Feature{
+        .{ .name = "org.gnu.gdb.mips.cpu", .regs = &cpu_regs },
+        .{ .name = "org.gnu.gdb.mips.cp0", .regs = &cp0 },
+        .{ .name = "org.gnu.gdb.mips.fpu", .regs = &fpu },
+    };
+
+    pub fn bigEndian(cpu: *Cpu) bool {
+        return cpu.cfg.endian == .big;
+    }
+
+    pub fn read(cpu: *Cpu, id: u16) u64 {
+        return switch (id) {
+            STATUS => cpu.cp0.status,
+            BADVADDR => cpu.cp0.badvaddr,
+            CAUSE => cpu.cp0.cause,
+            else => 0,
+        };
+    }
+
+    /// Read-only: Status and Cause change what the core does, and are the
+    /// guest's to write.
+    pub fn write(_: *Cpu, _: u16, _: u64) bool {
+        return false;
+    }
+};

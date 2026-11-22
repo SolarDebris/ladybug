@@ -223,6 +223,8 @@ pub const EmuOptions = struct {
     /// `--break ADDR` (repeatable): the debugger at that pc.
     break_buf: [16]u64 = undefined,
     break_len: usize = 0,
+    /// `--gdb [HOST:]PORT`: the debugger, driven by gdb over TCP.
+    gdb: []const u8 = "",
     /// `--keyframe-every N`: instructions between the debugger's
     /// reverse-execution keyframes.
     keyframe_every: ?u64 = null,
@@ -377,6 +379,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             if (opts.script_len == opts.script_buf.len) return ParseError.TooManyPlugins;
             opts.script_buf[opts.script_len] = p;
             opts.script_len += 1;
+        } else if (std.mem.eql(u8, a, "--gdb")) {
+            opts.gdb = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--keyframe-every")) {
             opts.keyframe_every = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--break") or std.mem.eql(u8, a, "-b")) {

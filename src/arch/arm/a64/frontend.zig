@@ -13,6 +13,7 @@ const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const cpu_mod = @import("cpu.zig");
+const regs = @import("../../../gdbstub/regs.zig");
 
 pub const name = "arm-a64";
 pub const arch_names = "armv8a";
@@ -113,3 +114,44 @@ pub fn saveCore(cpu: *const Cpu) Cpu.Core {
 pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
     try disas.listing(w, bytes, addr);
 }
+
+/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's AArch64 core
+/// (CPSR as SPSR holds PSTATE) and FPU features, V<n> over the state's
+/// two words of Q<n>.
+pub const gdb = struct {
+    pub const arch = "aarch64";
+    /// GDB's AArch64 takes a watchpoint as stopping before the access, and
+    /// steps over the access itself.
+    pub const watch_before = true;
+
+    const CPSR = 0;
+
+    const core = regs.seq("x", 31, "x", 0, 1, .{ .name = "", .bits = 64, .from = .zero }) ++ [_]regs.Reg{
+        .{ .name = "sp", .bits = 64, .type = "data_ptr", .from = .{ .state = "sp" } },
+        .{ .name = "pc", .bits = 64, .type = "code_ptr", .from = .{ .state = "pc" } },
+        .{ .name = "cpsr", .from = .{ .special = CPSR } },
+    };
+    const fpu = regs.seq("v", 32, "v", 0, 2, .{ .name = "", .bits = 128, .type = "uint128", .from = .zero }) ++ [_]regs.Reg{
+        .{ .name = "fpsr", .group = "float", .from = .{ .state = "fpsr" } },
+        .{ .name = "fpcr", .group = "float", .from = .{ .state = "fpcr" } },
+    };
+    pub const features = [_]regs.Feature{
+        .{ .name = "org.gnu.gdb.aarch64.core", .regs = &core },
+        .{ .name = "org.gnu.gdb.aarch64.fpu", .regs = &fpu },
+    };
+
+    pub fn read(cpu: *Cpu, id: u16) u64 {
+        return if (id == CPSR) cpu.pstate() else 0;
+    }
+
+    /// NZCV: EL, SPSel and DAIF are the guest's to change.
+    pub fn write(cpu: *Cpu, id: u16, v: u64) bool {
+        if (id != CPSR) return false;
+        const s = &cpu.state;
+        s.nf = @truncate((v >> 31) & 1);
+        s.zf = @truncate((v >> 30) & 1);
+        s.cf = @truncate((v >> 29) & 1);
+        s.vf = @truncate((v >> 28) & 1);
+        return true;
+    }
+};

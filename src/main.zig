@@ -49,6 +49,9 @@ const usage =
     \\      --force            ...even on a machine, image or plugin that differs
     \\  -i, --debug            the debugger, before the first instruction
     \\  -b, --break ADDR       the debugger at ADDR (repeatable)
+    \\      --gdb [HOST:]PORT  serve GDB's remote protocol (gdb, IDA, Ghidra) there,
+    \\                         stopped before the first instruction; HOST defaults
+    \\                         to 127.0.0.1, and port 0 lets the system pick one
     \\      --keyframe-every N instructions between the debugger's reverse-execution
     \\                         keyframes (default 100000)
     \\      --script FILE.lua  run an analysis script (docs/instrumentation.md);
@@ -532,7 +535,7 @@ fn cmdEmu(
 
     // Debugging: the guest console goes through a gate, so a replay (`rs`,
     // `rc`, `goto`) can mute what the guest has already said.
-    const debugging = opts.debug or opts.break_len > 0;
+    const debugging = opts.debug or opts.break_len > 0 or opts.gdb.len > 0;
     var console = out;
     var gate_buf: [1024]u8 = undefined;
     var gate: ladybug.emu_debug.Gate = undefined;
@@ -789,7 +792,17 @@ fn cmdEmu(
         },
         .stop => {},
     };
-    const stop = if (debugging) blk: {
+    const stop = if (opts.gdb.len > 0) blk: {
+        const r = ladybug.emu_debug.runGdb(gpa, io, s, opts.gdb, opts.break_buf[0..opts.break_len], opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
+            out.flush() catch {};
+            try err.print("ladybug: gdb stub: {t}\n", .{e});
+            return EXIT_SETUP;
+        };
+        break :blk r orelse {
+            out.flush() catch {};
+            return 0; // gdb killed it
+        };
+    } else if (debugging) blk: {
         const r = ladybug.emu_debug.run(gpa, io, s, opts.break_buf[0..opts.break_len], opts.debug, opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
             out.flush() catch {};
             try err.print("ladybug: internal error while debugging: {t}\n", .{e});

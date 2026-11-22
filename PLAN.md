@@ -2790,6 +2790,53 @@ execution are the debugger's.
   `reverse-continue`, a `monitor` command. Every value is checked
   against the trace at the same instruction. It is a gate check.
 
+**Done (2026-11-22).** src/gdbstub.zig is the server, over
+src/gdbstub/packet.zig (framing, checksums, `}` escapes, run-length
+decoding, hex; unit-tested) and src/gdbstub/regs.zig (the table types and
+target.xml). Each frontend declares `gdb`: `arch`, `features` (registers
+in GDB's names, each a state-schema register by name, resolved at compile
+time, or a `special` the frontend reads and writes), optional `has`,
+`bigEndian` and `watch_before`. The tables: M profile (m-profile, vfp on
+an FPU, m-system, secext with the Security Extension), A32 (core, vfp
+D16 or D32, neon), A64 (core, fpu), MIPS (cpu, cp0, and an FPU of zeros,
+since GDB refuses a MIPS description without one), RISC-V (cpu, 20
+M/S-mode CSRs at 65 + n, virtual `priv`), and x86-64 (core with the x87
+registers as zeros, sse as zeros, segments), merged from emu/multiarch.
+Packets: `qSupported` (PacketSize, qXfer:features:read+, swbreak+,
+hwbreak+, ReverseStep+, ReverseContinue+, vContSupported+,
+QStartNoAckMode+), `QStartNoAckMode`, `?`, `g/G/p/P`, `m/M/X`, `c/C/s/S`,
+`vCont?`, `vCont` (c, C, s, S, `r` ranges), `vKill`, `Z0-Z4/z0-z4`,
+`bc/bs`, `qRcmd`, `qXfer:features:read:target.xml`, `qfThreadInfo` (m1),
+`qsThreadInfo`, `qC`, `qAttached`, `qSymbol`, `H`, `T`, `D`, `k`, Ctrl-C;
+anything else gets the empty reply. Stop replies carry `swbreak`,
+`watch`/`rwatch`/`awatch`, `replaylog:begin` at the start of the
+timeline, T02 for Ctrl-C, W00 for a guest that halted. GDB's ARM,
+AArch64, MIPS and RISC-V take a watchpoint as stopping before the access
+and single-step over it themselves (`have_nonsteppable_watchpoint`: seen
+in the packet log, gdb steps again after the report), so for those the
+stub goes back the one instruction (the debugger's `seek`); going
+backwards it stops after the access, which gdb steps back over. `c` runs
+in 200,000-instruction slices with the socket polled between them; a
+slice that ends on a breakpoint is that breakpoint. `monitor` lines go
+through `debugger.execute`, which `replOn` now calls too; `monitor phys
+on|off` and `monitor icount` are the stub's. `emu --gdb` waits for one
+connection before the first instruction (127.0.0.1 without a host; port
+0 is printed), and when gdb detaches the guest runs to its stop; `gdb
+[HOST:]PORT` in the REPL serves from where the guest is and returns to
+the REPL. tests/firmware/gdbstub_check.py (in percommit.py as `gdbstub`,
+~10 s): gdb -nx -batch on M3, M4F (D registers checked), M33, A32 v5TE,
+v7-A, A64, MIPS both endians, RISC-V and x86, each passing every step,
+with every register gdb shows equal to the trace at `monitor icount`
+(the next line's pc), and a raw-protocol client for Ctrl-C, X/m,
+`monitor phys`, P/p and qXfer in pieces. Gaps: no `qXfer:memory-map`
+(gdb's `load` to flash and IDA's segment list), `vFile`, non-stop mode,
+`qXfer:threads`, conditional breakpoints evaluated in the stub, or
+`qOffsets`; MMIO is not readable (`m` errs); x86 in 16/32-bit modes is
+still described as 64-bit; A32/A64 CPSR writes change only the flags,
+MIPS CP0 is read-only; a `monitor` command that moves the guest needs
+`maint flush register-cache`; gdb's breakpoints outlive a dropped
+connection in the REPL's debugger.
+
 ### M17 — Firmware images (proposed 2026-11-22)
 
 Real dumps rarely arrive as ELF.

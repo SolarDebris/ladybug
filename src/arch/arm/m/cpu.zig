@@ -539,7 +539,7 @@ pub const Cpu = struct {
 
     // -- ARMv8-M: Security states and stack limits ------------------------------
 
-    fn isSecure(self: *const Cpu) bool {
+    pub fn isSecure(self: *const Cpu) bool {
         return self.state.secure != 0;
     }
 
@@ -1198,7 +1198,7 @@ pub const Cpu = struct {
         return apsrOf(s) | ((it & 3) << 25) | (1 << 24) | ((it >> 2) << 10) | (s.ipsr & 0x1ff);
     }
 
-    fn setXpsr(self: *Cpu, v: u32) void {
+    pub fn setXpsr(self: *Cpu, v: u32) void {
         const s = &self.state;
         s.nf = (v >> 31) & 1;
         s.zf = (v >> 30) & 1;
@@ -1214,19 +1214,19 @@ pub const Cpu = struct {
         return self.state.ipsr == 0 and self.state.control & 2 != 0;
     }
 
-    fn msp(self: *Cpu) u32 {
+    pub fn msp(self: *Cpu) u32 {
         return if (self.usingPsp()) self.state.other_sp else self.state.r[13];
     }
 
-    fn psp(self: *Cpu) u32 {
+    pub fn psp(self: *Cpu) u32 {
         return if (self.usingPsp()) self.state.r[13] else self.state.other_sp;
     }
 
-    fn setMsp(self: *Cpu, v: u32) void {
+    pub fn setMsp(self: *Cpu, v: u32) void {
         if (self.usingPsp()) self.state.other_sp = v else self.state.r[13] = v;
     }
 
-    fn setPsp(self: *Cpu, v: u32) void {
+    pub fn setPsp(self: *Cpu, v: u32) void {
         if (self.usingPsp()) self.state.r[13] = v else self.state.other_sp = v;
     }
 

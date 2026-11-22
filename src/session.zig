@@ -43,8 +43,11 @@ const loader = @import("loader.zig");
 ///   listing(cpu, w, bytes, addr) the disassembly, in the core's current
 ///                instruction set
 ///
-/// Adding an architecture is one entry here and one module. (The GDB
-/// stub's register table, PLAN.md M16, is to be a frontend's too.)
+///   gdb          (optional) the GDB stub's register table and target
+///                description (src/gdbstub/regs.zig); without one, `emu
+///                --gdb` says so
+///
+/// Adding an architecture is one entry here and one module.
 pub const frontends = [_]type{
     arm.m.Frontend,
     arm.a.Frontend,

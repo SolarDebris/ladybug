@@ -125,3 +125,29 @@ script; at the end of input the guest runs to its stop.
 
     printf 'b scribble\nc\nr\nx 0x20000120 64\nq\n' |
         ladybug emu -M board.json --debug fw.elf
+
+## gdb, IDA, Ghidra
+
+`ladybug emu --gdb [HOST:]PORT` serves GDB's remote serial protocol, with
+the guest stopped before its first instruction (HOST defaults to
+127.0.0.1; port 0 lets the system choose, and ladybug prints which).
+`gdb PORT` in the REPL does the same from wherever the guest is, and comes
+back to the REPL when gdb detaches.
+
+    ladybug emu -M machines/virt-a53.json --gdb 1234 t_hello.elf &
+    gdb -ex 'target remote :1234' t_hello.elf
+
+The stub is this debugger under another front end: gdb's breakpoints are
+its pc breakpoints (guest memory is never written), its hardware
+watchpoints are watchpoints here, and `reverse-stepi`, `reverse-next`
+and `reverse-continue` are `rs` and `rc` over the keyframes. The
+registers are GDB's standard features for each core (`org.gnu.gdb.arm.m-profile`
+with `.m-system` and `.secext`, `.arm.core` with `.vfp`/`.neon`,
+`.aarch64.core`/`.fpu`, `.mips.cpu`/`.cp0`, `.riscv.cpu`/`.csr`,
+`.i386.core`/`.sse`), so gdb's own names apply. Memory is read through
+the MMU as the core would read it now; `monitor phys on` makes addresses
+physical. Any other `monitor` line is a command for this REPL (`monitor
+goto 1234`, `monitor snap here`, `monitor lw 0x20000100`), and `monitor
+icount` says how many instructions have retired. A `monitor` command
+that moves the guest moves it under gdb's register cache: `maint flush
+register-cache` after it. Ctrl-C stops a `continue`.
