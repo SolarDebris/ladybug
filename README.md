@@ -162,8 +162,9 @@ in `include/ladybug_plugin.h` (`plugins/uart.c` is the same UART natively).
 `ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2;
 `--arch armv7em` adds the DSP and FP instructions, `--arch armv6m` shows what
 a Cortex-M0 would decode (the rest as undefined); `--arch armv8a` is A64 and
-`--arch mips32r2` (or `mips32r2el`) MIPS32 and `--arch rv32imac` RISC-V32,
-each printing what capstone prints. The `--trace` line format
+`--arch mips32r2` (or `mips32r2el`) MIPS32, `--arch rv32imac` RISC-V32 and
+`--arch x86-16`, `x86-32` or `x86-64` x86 in each mode, each printing what
+capstone prints. The `--trace` line format
 for every architecture is in [`docs/trace-format.md`](docs/trace-format.md).
 
 ## Fuzzing firmware

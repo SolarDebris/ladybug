@@ -2578,8 +2578,8 @@ Phases:
   16-bit code (which it ignores), the targets of rel16/rel32 branches
   whose operand or address size is not the mode's, a LOCK a later F2/F3
   hides, MOVBE/BSF and others with both 66 and REX.W, 0F 1A-1C. Not
-  decoded at all: VEX/EVEX/XOP, 3DNow!, VMX/SVM, XSAVE, SHA, SSE4.2's
-  string ops aside, SSE4a, CET, MPX. UD0 and UD1 take no ModRM, as in
+  decoded at all: VEX/EVEX/XOP, 3DNow!, VMX/SVM, XSAVE, SHA, AES,
+  SSE4a, CET, MPX. UD0 and UD1 take no ModRM, as in
   capstone; they fault either way.
 - **X86-2. The 64-bit integer ISA.** src/arch/x86/ (lift.zig, cpu.zig);
   flat long mode at CPL 0, as the KVM half starts one: the ALU and
