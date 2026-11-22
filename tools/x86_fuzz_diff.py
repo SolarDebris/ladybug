@@ -21,8 +21,11 @@ the comparison covers what the instructions stored.
 What QEMU 5 (unicorn) and QEMU 11 with one instruction per TB (the
 oracle, which ladybug follows) leave different is masked, not skipped:
 OF after ROL/ROR by more than one (QEMU 11 takes the sign bit's change,
-QEMU 5 the count-of-one formula). A divide that faults (#DE) must stop
-ladybug at the same instruction; the program ends there.
+QEMU 5 the count-of-one formula); the forms where they differ otherwise
+are left out (`unicorn_differs`). A divide that faults (#DE), and a BT*
+whose register offset reaches unmapped memory, must stop ladybug at the
+same instruction; the program ends there (also where ladybug stops on a
+non-canonical address, which QEMU 5 wraps and X86-3 makes #GP).
 
 Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem]
 Exit status is nonzero on any difference.
@@ -30,7 +33,7 @@ Exit status is nonzero on any difference.
 import argparse, json, os, random, re, subprocess, sys, tempfile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone import x86_const as CX
-from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_64, UC_ERR_EXCEPTION
+from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_64
 import unicorn.x86_const as X
 
 REGS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -51,6 +54,7 @@ cmovo cmovno cmovb cmovae cmove cmovne cmovbe cmova cmovs cmovns cmovp cmovnp cm
 cmovge cmovle cmovg movabs
 """.split())
 ROTATES = {"rol", "ror"}
+PREFIXES = {0xf0, 0xf2, 0xf3, 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67} | set(range(0x40, 0x50))
 GPR = re.compile(r"^(r[a-d]x|e[a-d]x|[a-d][xlh]|r[sd]i|e[sd]i|[sd]il?|r[sb]p|e[sb]p|[sb]pl?|r\d+[dwb]?)$")
 
 
@@ -71,6 +75,10 @@ def accepts(t, b, mem):
     if i is None or i.size != len(b) or i.mnemonic.split()[-1] not in ALU:
         return None
     if any(p in i.mnemonic for p in ("lock", "rep", "bnd", "notrack", "xacquire", "xrelease")):
+        return None
+    if 0xf0 in i.prefix:
+        return None  # a LOCK capstone does not print: #UD here, QEMU 5 runs it
+    if unicorn_differs(i, b):
         return None
     _, written = i.regs_access()
     names = {i.reg_name(r) for r in written}
@@ -94,6 +102,33 @@ def accepts(t, b, mem):
     return i
 
 
+def unicorn_differs(i, b):
+    """Forms where unicorn (QEMU 5) is not QEMU 11, which a probe image under
+    oracle_x86.py confirmed ladybug matches: BSWAP with 66 (QEMU 11 swaps
+    32 bits, QEMU 5 64), TEST's F6/F7 /1 alias (QEMU 5 rejects it), LZCNT and TZCNT (QEMU 5's
+CPU has ABM and BMI1, qemu64 runs them as BSR and BSF), LAHF
+    and SAHF with a REX prefix (QEMU 5 takes SPL for AH), and CMPXCHG to a
+    register (QEMU 11 leaves it alone when the compare fails, so a 32-bit
+    one keeps its high half), and MOV C6/C7 /0 with REX.R (QEMU 5 takes
+    the R bit into the group's /n)."""
+    m = i.mnemonic
+    pre = bytes(x for x in i.prefix if x)
+    if m == "bswap" and 0x66 in pre:
+        return True
+    if m == "test" and i.opcode[0] in (0xf6, 0xf7) and (i.modrm >> 3) & 7 == 1:
+        return True
+    if m in ("lahf", "sahf") and i.rex:
+        return True
+    # QEMU 5's CPU has ABM and BMI1; qemu64 does not (BSR and BSF).
+    if m in ("lzcnt", "tzcnt"):
+        return True
+    if i.opcode[0] in (0xc6, 0xc7) and i.rex & 4:
+        return True
+    if m == "cmpxchg" and i.operands[0].type == CX.X86_OP_REG:
+        return True
+    return False
+
+
 def random_insn(t, rng, mem):
     """Random bytes until one is an instruction the fuzz covers: prefixes,
     REX, an opcode (one-byte or 0F), and ModRM onwards."""
@@ -104,6 +139,8 @@ def random_insn(t, rng, mem):
         if rng.random() < 0.6:
             pre += bytes([0x40 | rng.randrange(16)])
         op = bytes([0x0f, rng.randrange(256)]) if rng.random() < 0.35 else bytes([rng.randrange(256)])
+        if op[0] in PREFIXES:
+            continue
         if mem:
             # [rbx + disp8]: mod 01, rm 011, reg random.
             modrm = bytes([0x43 | (rng.randrange(8) << 3), rng.randrange(0x80)])
@@ -119,6 +156,10 @@ def random_insn(t, rng, mem):
                 return cand[:n], f"{i.mnemonic} {i.op_str}"
             if t.insn(cand[:n]) is not None:
                 break
+
+
+def canonical(a):
+    return a < (1 << 47) or a >= (0xffff << 48)
 
 
 def mov_rbx():
@@ -229,18 +270,27 @@ def main():
                 try:
                     u.emu_start(pc, pc + len(b), count=1)
                 except UcError as err:
-                    if err.errno == UC_ERR_EXCEPTION and f"at pc=0x{pc:08x}" in stop:
-                        break  # a #DE both stopped at
+                    if f"at pc=0x{pc:08x}" in stop:
+                        break  # a #DE, or a BT* offset into unmapped memory, both stopped at
                     failures += 1
-                    print(f"program {prog}: unicorn failed at {note!r} (0x{pc:x}): {err}; ladybug {stop}")
+                    print(f"program {prog}: unicorn failed at {note!r} ({b.hex()}, 0x{pc:x}): {err}; ladybug {stop}")
                     break
                 got = after.get(pc)
+                m = re.search(r"mem-fault \w+ 0x([0-9a-f]+) .* at pc=0x%08x" % pc, stop)
+                if got is None and m and not canonical(int(m.group(1), 16)):
+                    break  # a non-canonical address: #GP to QEMU 11, X86-3's
                 if got is None:
                     failures += 1
                     print(f"program {prog}: unicorn ran {note!r} at 0x{pc:x}, ladybug never did ({stop})")
                     break
                 checked += 1
-                diff = compare(got, uc_state(u), note.split()[0], a.mem)
+                mnemonic = note.split()[0]
+                diff = compare(got, uc_state(u), mnemonic, a.mem)
+                if mnemonic in ROTATES:
+                    # OF was not compared: carry ladybug's on, so the next
+                    # comparison is not of QEMU 5's.
+                    fl = u.reg_read(X.UC_X86_REG_RFLAGS)
+                    u.reg_write(X.UC_X86_REG_RFLAGS, (fl & ~0x800) | (got["rflags"] & 0x800))
                 if diff:
                     failures += 1
                     if failures <= 10:
