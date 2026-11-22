@@ -28,7 +28,7 @@ declares roughly how much memory it needs; a job starts only when its
 slots are free and the memory left (--mem, by default 3/4 of what is
 available when the gate starts) covers it, so the heavy ones do not all
 land at once. The longest start first. A few checks are split into
-jobs (arch, one per architecture; instr, its bench step apart) and still
+jobs (arch, one per architecture; instr, four of its steps) and still
 report one line. The report keeps the order below, each line printed as
 soon as it and every line above it are in, and a check's verdict does
 not depend on -j. Before the pool starts, the arch suites' test programs
@@ -57,8 +57,9 @@ tracecheck.json):
   snaptree       tools/snaptree_check.py: the in-memory snapshot tree
   revcheck       tools/revcheck.py: reverse execution against a forward run
   instr          instr_check.py: the Lua hooks, --coverage (through
-                 drcov_check.py) and --profile on GRBL; its bench step
-                 (a hook's cost) is a job of its own
+                 drcov_check.py) and --profile on GRBL, as four jobs
+                 (instr itself is drcov; instr-hooks, instr-observe and
+                 instr-bench the rest)
   memwatch       memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -147,7 +148,7 @@ KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "2
 # run_arch.py's names, in report order (the arch line).
 ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel", "riscv")
 # ... and their seconds on a Debug build where it is more than a few.
-ARCH_EST = {"v7a": 300, "riscv": 140, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
+ARCH_EST = {"v7a": 360, "riscv": 140, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
 # ... and their peak memory, in GB, where it is more than a little.
 ARCH_MEM = {"v7a": 3.5, "riscv": 4.0}
 
@@ -159,26 +160,31 @@ CHECKS = [
     C("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"],
       est=10),
     C("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"], cpu=8, est=90),
-    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=365),
-    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=295),
-    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=340),
-    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, est=270),
-    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=390),
+    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=435),
+    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=350),
+    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=400),
+    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, est=310),
+    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=460),
     C("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"], cpu=6, est=30),
     C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, mem=5.5, est=150),
-    # instr's bench step is its own job: it is half the time, and a check
-    # reports on one line whatever the jobs it is split into.
-    C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only",
-                "count,dump,line,early,observe,drcov"], group="instr", est=350),
-    C("instr-bench", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "bench"],
+    # instr's steps are four jobs, the longest pole otherwise. A check split
+    # into jobs reports on one line, the first job's (here drcov, which the
+    # whole check ends with), or a failing job's.
+    C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "drcov"],
+      group="instr", est=150),
+    C("instr-hooks", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "count,dump,line"],
+      group="instr", est=250),
+    C("instr-observe", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "early,observe"],
       group="instr", est=350),
+    C("instr-bench", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "bench"],
+      group="instr", est=420),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
-    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=230),
+    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
     C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=50),
     C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=160),
     C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=40),
-    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=385),
-    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=270),
+    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=440),
+    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=310),
     C("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
@@ -194,18 +200,18 @@ CHECKS = [
     # (PLAN.md M13, MIPS-4); skipped without the image (firmware/fetch.sh).
     C("malta-kernel", KERNEL + [f"{HERE}/mips/expected/malta-be.kernel.sha1",
                                 f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"],
-      mem=1, est=210),
+      mem=1, est=280),
     # ... and the little-endian one (MIPS-6).
     C("malta-le-kernel", KERNEL + [f"{HERE}/mips/expected/malta-le.kernel.sha1",
                                    "--machine", f"{REPO}/machines/malta-el.json",
                                    f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"],
-      mem=1, est=210),
+      mem=1, est=280),
     # The RISC-V32 kernel under OpenSBI (PLAN.md M13, RV-4); skipped without
     # the image (firmware/build_riscv32.sh).
     C("riscv-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv-virt.kernel.sha1",
                                 "--machine", f"{REPO}/machines/riscv-virt-linux.json",
                                 f"{REPO}/firmware/images/linux/riscv32/Image"],
-      mem=1, est=210),
+      mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
                      mem=ARCH_MEM.get(a, 0.5)) for a in ARCHES]
@@ -234,7 +240,9 @@ QUICK = {"reader": ["--only", QUICK_ONLY],
          "snapfile": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.
-         "instr": ["--only", "count,dump,early,observe,drcov"],
+         "instr": ["--only", "drcov"],
+         "instr-hooks": ["--only", "count,dump"],
+         "instr-observe": ["--only", "early,observe"],
          "instr-bench": None,
          # cnc-long and the GRBL analysis dominate; api covers the surface a
          # harness leans on and runs in a couple of seconds.
@@ -511,7 +519,7 @@ def main(argv=None) -> int:
         r = results[c.name]
         if len(cs) > 1:
             # A check split into jobs (instr): the first is the check's own
-            # line; a failing part's last words replace it.
+            # line; a failing job's last words replace it.
             failing = [results[x.name] for x in cs if results[x.name].rc not in (0, 2)]
             r = Result((failing[0] if failing and r.rc in (0, 2) else r).text,
                        r.rc if r.rc == 2 or not failing else 1,
