@@ -1045,7 +1045,9 @@ pub const Cpu = struct {
         }
         const c = self.cpl();
         if (sel & ~@as(u16, 3) == 0) {
-            if (n == ss and !(st.code64() and c != 3 and sel & 3 == c)) return self.fail(Vec.gp, 0);
+            // QEMU's helper_load_seg: SS may be null in 64-bit code below
+            // CPL 3, whatever the RPL.
+            if (n == ss and !(st.code64() and c != 3)) return self.fail(Vec.gp, 0);
             self.setSeg(n, sel, 0, 0, if (n == ss) @as(u32, c) << A.dpl_shift else 0);
             return;
         }
@@ -2372,4 +2374,13 @@ test "a 64-bit IRET at CPL 3 nulls a DPL 0 DS, as QEMU's validate_seg does" {
     try t.expectEqual(Stop{ .wfi = 0x3000 }, s.stop);
     try t.expectEqual(@as(u64, 0x1010), try s.qword(s.cpu.state.r[4] + 8));
     try t.expectEqual(@as(u16, 0), s.cpu.state.seg_sel[ds]);
+}
+
+test "a null SS with RPL 3 loads at CPL 0 in 64-bit code, as QEMU's helper_load_seg" {
+    const t = std.testing;
+    // mov eax, 3; mov ss, eax; hlt
+    const s = try SysTest.run(&.{ 0xb8, 3, 0, 0, 0, 0x8e, 0xd0, 0xf4 }, null);
+    defer s.deinit();
+    try t.expectEqual(Stop{ .wfi = 0x1007 }, s.stop);
+    try t.expectEqual(@as(u16, 3), s.cpu.state.seg_sel[ss]);
 }
