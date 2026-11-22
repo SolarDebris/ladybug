@@ -125,7 +125,10 @@ pub const Guest = struct {
             const mem = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             const fill = r.fill orelse @as(u8, if (r.kind == .rom) 0xff else 0);
             if (fill != 0) @memset(mem, fill);
-            try self.regions.append(gpa, .{ .base = r.base, .mem = mem, .rom = r.kind == .rom });
+            self.regions.append(gpa, .{ .base = r.base, .mem = mem, .rom = r.kind == .rom }) catch |e| {
+                posix.munmap(mem);
+                return e;
+            };
             // ROM is writable here. Read-only, the page walk's locked
             // update of an entry in ROM (tests/firmware/x86's tables are
             // there, A and D preset) is a fault KVM answers by emulating

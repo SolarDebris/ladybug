@@ -1604,7 +1604,7 @@ pub const Cpu = struct {
     fn sysenter(self: *Cpu) Fault!void {
         const st = &self.state;
         const s = &self.sys;
-        if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs & 0xfffc == 0) return self.fail(Vec.gp, 0);
+        if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs == 0) return self.fail(Vec.gp, 0);
         st.flags_rest &= ~(F.vm | F.if_ | F.rf);
         const sel: u16 = @truncate(s.sysenter_cs);
         self.setSeg(cs, sel & 0xfffc, 0, 0xffff_ffff, flatCode(st.efer & EFER.lma != 0, 0));
@@ -1617,7 +1617,7 @@ pub const Cpu = struct {
     fn sysexit(self: *Cpu, osz: u8) Fault!void {
         const st = &self.state;
         const s = &self.sys;
-        if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs & 0xfffc == 0 or self.cpl() != 0) return self.fail(Vec.gp, 0);
+        if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs == 0 or self.cpl() != 0) return self.fail(Vec.gp, 0);
         const sel: u16 = @truncate(s.sysenter_cs);
         if (osz == 8) {
             self.setSeg(cs, ((sel +% 32) & 0xfffc) | 3, 0, 0xffff_ffff, flatCode(true, 3));
@@ -2064,7 +2064,8 @@ pub const Cpu = struct {
         const s = &self.sys;
         if (sel & ~@as(u16, 3) == 0) {
             if (ltr) return self.fail(Vec.gp, 0);
-            s.ldtr = .{ .sel = sel, .limit = 0, .attr = 0 };
+            // QEMU's helper_lldt: base and limit 0, the attributes kept.
+            s.ldtr = .{ .sel = sel, .limit = 0, .attr = s.ldtr.attr };
             return;
         }
         if (sel & 4 != 0) return self.fail(Vec.gp, sel & 0xfffc);
