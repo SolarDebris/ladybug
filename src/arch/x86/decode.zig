@@ -53,19 +53,24 @@ pub const Reg = enum(u8) {
         };
     }
 
-    /// The register's number within its row (rax=0 ... r15=15, ah=4).
+    /// The register's number within its row, as an encoding names it
+    /// (rax=0 ... r15=15, ah=4, es=0, cr8=8, st3=3, xmm9=9; RIP 0).
     pub fn num(r: Reg) u4 {
         const i = @intFromEnum(r);
-        return switch (r) {
-            .ah, .ch, .dh, .bh => @intCast(i - @intFromEnum(Reg.ah) + 4),
-            .es, .cs, .ss, .ds, .fs, .gs => @intCast(i - @intFromEnum(Reg.es)),
-            else => if (i < @intFromEnum(Reg.ah)) @truncate(i) else if (i >= @intFromEnum(Reg.xmm0))
-                @intCast(i - @intFromEnum(Reg.xmm0))
-            else if (i >= @intFromEnum(Reg.cr0) and i < @intFromEnum(Reg.st0))
-                @truncate(i - @intFromEnum(Reg.cr0))
-            else
-                @truncate((i - @intFromEnum(Reg.st0)) & 7),
-        };
+        const from = struct {
+            fn f(x: usize, first: Reg) u4 {
+                return @truncate(x - @intFromEnum(first));
+            }
+        }.f;
+        if (i < @intFromEnum(Reg.ah)) return @truncate(i);
+        if (i < @intFromEnum(Reg.es)) return from(i, .ah) + 4;
+        if (i < @intFromEnum(Reg.cr0)) return from(i, .es);
+        if (i < @intFromEnum(Reg.dr0)) return from(i, .cr0);
+        if (i < @intFromEnum(Reg.st0)) return from(i, .dr0);
+        if (i < @intFromEnum(Reg.mm0)) return from(i, .st0);
+        if (i < @intFromEnum(Reg.xmm0)) return from(i, .mm0);
+        if (i < @intFromEnum(Reg.rip)) return from(i, .xmm0);
+        return 0;
     }
 
     /// The size in bits of a general register (0 for the others).
@@ -1581,4 +1586,188 @@ fn x87(opcode: u8, modrm: u8) Entry {
         },
         else => unreachable,
     };
+}
+
+// -- Tests ----------------------------------------------------------------
+
+const testing = std.testing;
+
+fn d64(code: []const u8) !Insn {
+    return decode(.m64, code);
+}
+
+test "lengths across the maps" {
+    const cases = [_]struct { m: Mode, code: []const u8, len: u8 }{
+        .{ .m = .m64, .code = &.{0x90}, .len = 1 },
+        .{ .m = .m64, .code = &.{ 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8 }, .len = 10 }, // movabs rax, imm64
+        .{ .m = .m64, .code = &.{ 0xa1, 1, 2, 3, 4, 5, 6, 7, 8 }, .len = 9 }, // moffs64
+        .{ .m = .m64, .code = &.{ 0x67, 0xa1, 1, 2, 3, 4 }, .len = 6 }, // moffs32
+        .{ .m = .m32, .code = &.{ 0x66, 0x05, 1, 2 }, .len = 4 }, // add ax, imm16
+        .{ .m = .m16, .code = &.{ 0x66, 0x05, 1, 2, 3, 4 }, .len = 6 }, // add eax, imm32
+        .{ .m = .m64, .code = &.{ 0x48, 0x05, 1, 2, 3, 4 }, .len = 6 }, // add rax, imm32
+        .{ .m = .m64, .code = &.{ 0x81, 0x84, 0x88, 1, 2, 3, 4, 5, 6, 7, 8 }, .len = 11 }, // SIB, disp32, imm32
+        .{ .m = .m64, .code = &.{ 0x0f, 0x84, 0, 0, 0, 0 }, .len = 6 },
+        .{ .m = .m64, .code = &.{ 0x66, 0x0f, 0x84, 0, 0, 0, 0 }, .len = 7 }, // 66 ignored: rel32
+        .{ .m = .m32, .code = &.{ 0x66, 0x0f, 0x84, 0, 0 }, .len = 5 }, // rel16
+        .{ .m = .m64, .code = &.{ 0xc8, 1, 2, 3 }, .len = 4 }, // enter
+        .{ .m = .m64, .code = &.{ 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 8 }, .len = 6 }, // palignr
+        .{ .m = .m64, .code = &.{ 0xdd, 0x04, 0x24 }, .len = 3 }, // fld qword [rsp]
+        .{ .m = .m64, .code = &.{ 0xf3, 0x0f, 0x10, 0x05, 0, 0, 0, 0 }, .len = 8 }, // movss, RIP
+        .{ .m = .m16, .code = &.{ 0x8b, 0x86, 1, 2 }, .len = 4 }, // [bp + disp16]
+        .{ .m = .m16, .code = &.{ 0x67, 0x8b, 0x04, 0x24 }, .len = 4 }, // 32-bit addressing, SIB
+        .{ .m = .m32, .code = &.{ 0x9a, 1, 2, 3, 4, 5, 6 }, .len = 7 }, // call ptr16:32
+    };
+    for (cases) |c| {
+        const i = try decode(c.m, c.code);
+        try testing.expectEqual(c.len, i.len);
+    }
+}
+
+test "prefixes: the last segment and F2/F3 win, REX only before the opcode" {
+    // 2E 3E: DS.
+    var i = try d64(&.{ 0x2e, 0x3e, 0x8b, 0x00 });
+    try testing.expectEqual(Reg.ds, i.seg.?);
+    try testing.expectEqual(Reg.ds, i.ops[1].mem.seg);
+    // F2 F3 A4: rep movsb.
+    i = try d64(&.{ 0xf2, 0xf3, 0xa4 });
+    try testing.expectEqual(Op.movs, i.op);
+    try testing.expectEqual(Rep.rep, i.rep);
+    // REX then 66: the REX is ignored, so ax not r8w.
+    i = try d64(&.{ 0x41, 0x66, 0x01, 0xc0 });
+    try testing.expectEqual(@as(u8, 0), i.rex);
+    try testing.expectEqual(Reg.ax, i.ops[0].reg);
+    // Two REX: the last.
+    i = try d64(&.{ 0x48, 0x41, 0x01, 0xc0 });
+    try testing.expectEqual(Reg.r8d, i.ops[0].reg);
+    // REX.W beats 66.
+    i = try d64(&.{ 0x66, 0x48, 0x01, 0xc0 });
+    try testing.expectEqual(@as(u8, 64), i.osize);
+    // A REX makes 4-7 spl-dil; without one they are ah-bh.
+    i = try d64(&.{ 0x40, 0x88, 0xe0 });
+    try testing.expectEqual(Reg.spl, i.ops[1].reg);
+    i = try d64(&.{ 0x88, 0xe0 });
+    try testing.expectEqual(Reg.ah, i.ops[1].reg);
+    // A mandatory 66 sizes nothing; F3 beats 66.
+    i = try d64(&.{ 0x66, 0x0f, 0x6e, 0xc0 });
+    try testing.expectEqual(Op.movd, i.op);
+    try testing.expectEqual(Reg.xmm0, i.ops[0].reg);
+    try testing.expectEqual(Reg.eax, i.ops[1].reg);
+    i = try d64(&.{ 0x66, 0xf3, 0x0f, 0x58, 0xc0 });
+    try testing.expectEqual(Op.addss, i.op);
+    // Near branches are 64-bit in long mode; push defaults to 64, 66 makes 16.
+    i = try d64(&.{ 0xe8, 0, 0, 0, 0 });
+    try testing.expectEqual(@as(u8, 64), i.osize);
+    i = try d64(&.{ 0x66, 0x50 });
+    try testing.expectEqual(Reg.ax, i.ops[0].reg);
+    i = try d64(&.{0x50});
+    try testing.expectEqual(Reg.rax, i.ops[0].reg);
+    // The conditions.
+    i = try d64(&.{ 0x0f, 0x4f, 0xc1 });
+    try testing.expectEqual(Op.cmovcc, i.op);
+    try testing.expectEqual(@as(u4, 15), i.cond);
+}
+
+test "ModRM, SIB and RIP-relative addresses" {
+    // [rax + rcx*4 + 0x10]
+    var m = (try d64(&.{ 0x8b, 0x4c, 0x88, 0x10 })).ops[1].mem;
+    try testing.expectEqual(Reg.rax, m.base.?);
+    try testing.expectEqual(Reg.rcx, m.index.?);
+    try testing.expectEqual(@as(u8, 4), m.scale);
+    try testing.expectEqual(@as(i64, 0x10), m.disp);
+    // [rip - 1]
+    m = (try d64(&.{ 0x8b, 0x05, 0xff, 0xff, 0xff, 0xff })).ops[1].mem;
+    try testing.expectEqual(Reg.rip, m.base.?);
+    try testing.expectEqual(@as(i64, -1), m.disp);
+    // With 67, [eip + d].
+    m = (try d64(&.{ 0x67, 0x8b, 0x05, 0, 0, 0, 0 })).ops[1].mem;
+    try testing.expectEqual(Reg.eip, m.base.?);
+    // In 32-bit code the same ModRM is an absolute disp32.
+    m = (try decode(.m32, &.{ 0x8b, 0x05, 0x78, 0x56, 0x34, 0x12 })).ops[1].mem;
+    try testing.expect(m.base == null);
+    try testing.expectEqual(@as(i64, 0x12345678), m.disp);
+    // SIB with no base: [disp32 + index*8]; with no index: riz.
+    m = (try d64(&.{ 0x8b, 0x04, 0xcd, 0, 1, 0, 0 })).ops[1].mem;
+    try testing.expect(m.base == null);
+    try testing.expectEqual(Reg.rcx, m.index.?);
+    try testing.expectEqual(@as(i64, 0x100), m.disp);
+    m = (try d64(&.{ 0x8b, 0x04, 0x60 })).ops[1].mem;
+    try testing.expect(m.index == null and m.sib_no_index);
+    // REX.X makes index 4 r12; REX.B makes base 5 with mod 0 r13 + disp8? No:
+    // mod 0 base 5 is still disp32 (REX.B does not change it).
+    m = (try d64(&.{ 0x4a, 0x8b, 0x04, 0x20 })).ops[1].mem;
+    try testing.expectEqual(Reg.r12, m.index.?);
+    m = (try d64(&.{ 0x41, 0x8b, 0x04, 0x25, 0, 0, 0, 0 })).ops[1].mem;
+    try testing.expect(m.base == null);
+    m = (try d64(&.{ 0x41, 0x8b, 0x45, 0x08 })).ops[1].mem;
+    try testing.expectEqual(Reg.r13, m.base.?);
+    // A BP or SP base defaults to SS.
+    m = (try decode(.m32, &.{ 0x8b, 0x45, 0x08 })).ops[1].mem;
+    try testing.expectEqual(Reg.ss, m.seg);
+    // String operands: DS:rSI (overridable) and ES:rDI.
+    const s = try d64(&.{ 0x64, 0xa5 });
+    try testing.expectEqual(Reg.es, s.ops[0].mem.seg);
+    try testing.expectEqual(Reg.fs, s.ops[1].mem.seg);
+    try testing.expectEqual(Reg.rsi, s.ops[1].mem.base.?);
+}
+
+test "16-bit addressing" {
+    const bases = [8]?Reg{ .bx, .bx, .bp, .bp, .si, .di, .bp, .bx };
+    const indexes = [8]?Reg{ .si, .di, .si, .di, null, null, null, null };
+    for (0..8) |rm| {
+        const i = try decode(.m16, &.{ 0x8b, @intCast(0x40 | rm), 0x80 });
+        const m = i.ops[1].mem;
+        try testing.expectEqual(bases[rm], m.base);
+        try testing.expectEqual(indexes[rm], m.index);
+        try testing.expectEqual(@as(i64, -0x80), m.disp);
+        try testing.expectEqual(@as(Reg, if (bases[rm] == .bp) .ss else .ds), m.seg);
+        try testing.expectEqual(Reg.ax, i.ops[0].reg);
+    }
+    // mod 0 rm 6: an absolute disp16.
+    const m = (try decode(.m16, &.{ 0x8b, 0x06, 0x34, 0x12 })).ops[1].mem;
+    try testing.expect(m.base == null and m.index == null);
+    try testing.expectEqual(@as(i64, 0x1234), m.disp);
+}
+
+test "immediates are extended to the operation" {
+    var x = (try d64(&.{ 0x48, 0x83, 0xc0, 0xff })).ops[1].imm;
+    try testing.expectEqual(@as(u64, 0xffff_ffff_ffff_ffff), x.value);
+    try testing.expectEqual(@as(u8, 1), x.enc);
+    x = (try d64(&.{ 0x83, 0xc0, 0x80 })).ops[1].imm;
+    try testing.expectEqual(@as(u64, 0xffff_ff80), x.value);
+    x = (try d64(&.{ 0x6a, 0xfe })).ops[0].imm;
+    try testing.expectEqual(@as(u64, 0xffff_ffff_ffff_fffe), x.value);
+    x = (try decode(.m32, &.{ 0x66, 0x68, 0x34, 0x12 })).ops[0].imm;
+    try testing.expectEqual(@as(u64, 0x1234), x.value);
+    try testing.expectEqual(@as(i64, -2), (try d64(&.{ 0xeb, 0xfe })).ops[0].rel);
+}
+
+test "what is not an instruction" {
+    const bad = [_]struct { m: Mode, code: []const u8 }{
+        .{ .m = .m64, .code = &.{0x06} }, // push es
+        .{ .m = .m64, .code = &.{ 0xc4, 0xe2, 0x79, 0x18, 0x00 } }, // VEX
+        .{ .m = .m32, .code = &.{ 0xc5, 0xf8, 0x77 } }, // VEX (mod 3)
+        .{ .m = .m64, .code = &.{ 0xf0, 0x01, 0xc0 } }, // lock on a register
+        .{ .m = .m64, .code = &.{ 0xf0, 0x8b, 0x00 } }, // lock mov
+        .{ .m = .m64, .code = &.{ 0x8d, 0xc0 } }, // lea of a register
+        .{ .m = .m64, .code = &.{ 0x8e, 0xc8 } }, // mov cs
+        .{ .m = .m64, .code = &.{ 0x0f, 0x20, 0xc8 } }, // mov from cr1
+        .{ .m = .m64, .code = &.{ 0x8f, 0x08 } }, // 8F /1 (XOP)
+        .{ .m = .m64, .code = &.{ 0xfe, 0x10 } }, // FE /2
+        .{ .m = .m64, .code = &.{ 0x0f, 0x0f, 0xc0, 0x00 } }, // 3DNow!
+        .{ .m = .m64, .code = &.{ 0xf3, 0x0f, 0x28, 0xc0 } }, // movaps has no F3 form
+        .{ .m = .m64, .code = &.{ 0x0f, 0xc7, 0xc8 } }, // cmpxchg8b of a register
+        .{ .m = .m64, .code = &.{ 0x0f, 0x01, 0xf8 + 7 } }, // 0F 01 FF
+    };
+    for (bad) |c| try testing.expectError(error.Invalid, decode(c.m, c.code));
+    try testing.expect((try decode(.m32, &.{ 0xc4, 0x00 })).op == .les);
+
+    // Fifteen bytes are allowed, sixteen are not.
+    const ok15 = [_]u8{0x66} ** 5 ++ [_]u8{ 0x2e, 0x81, 0x84, 0x88 } ++ [_]u8{0} ** 6;
+    try testing.expectEqual(@as(u8, 15), (try decode(.m32, &ok15)).len);
+    const long = [_]u8{0x66} ** 15 ++ [_]u8{0x90};
+    try testing.expectError(error.TooLong, decode(.m32, &long));
+    // Running out of bytes is not #UD.
+    try testing.expectError(error.Truncated, d64(&.{ 0x48, 0xb8, 1, 2 }));
+    try testing.expectError(error.Truncated, d64(&.{ 0x66, 0x66 }));
+    try testing.expectError(error.Truncated, d64(&.{}));
 }

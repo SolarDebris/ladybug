@@ -490,6 +490,21 @@ test "a few lines as capstone prints them" {
         .{ .m = .m32, .code = &.{0xa4}, .s = "movsb byte ptr es:[edi], byte ptr [esi]" },
         .{ .m = .m16, .code = &.{ 0x8b, 0x42, 0x80 }, .s = "mov ax, word ptr [bp + si - 0x80]" },
         .{ .m = .m64, .code = &.{ 0x8b, 0x0c, 0x64 }, .s = "mov ecx, dword ptr [rsp + riz*2]" },
+        .{ .m = .m64, .code = &.{ 0x8b, 0x44, 0x25, 0x00 }, .s = "mov eax, dword ptr [rbp + riz]" },
+        .{ .m = .m64, .code = &.{ 0xf2, 0xf0, 0x01, 0x00 }, .s = "xacquire lock add dword ptr [rax], eax" },
+        .{ .m = .m64, .code = &.{ 0x3e, 0xff, 0xe0 }, .s = "notrack jmp rax" },
+        .{ .m = .m64, .code = &.{ 0xf2, 0xc3 }, .s = "bnd ret" },
+        .{ .m = .m64, .code = &.{ 0xd8, 0xc1 }, .s = "fadd st(1)" },
+        .{ .m = .m64, .code = &.{ 0xdc, 0xc1 }, .s = "fadd st(1), st(0)" },
+        .{ .m = .m64, .code = &.{ 0xdb, 0x28 }, .s = "fld xword ptr [rax]" },
+        .{ .m = .m64, .code = &.{ 0x0f, 0xc2, 0xc1, 0x01 }, .s = "cmpltps xmm0, xmm1" },
+        .{ .m = .m64, .code = &.{ 0x48, 0x0f, 0x7e, 0xc0 }, .s = "movq rax, mm0" },
+        .{ .m = .m64, .code = &.{ 0xc8, 0x05, 0x27, 0xc0 }, .s = "enter 0x2705, -0x40" },
+        .{ .m = .m32, .code = &.{ 0xff, 0x18 }, .s = "call ptr [eax]" },
+        .{ .m = .m32, .code = &.{ 0x66, 0xff, 0x18 }, .s = "lcall [eax]" },
+        .{ .m = .m32, .code = &.{ 0xea, 0, 0, 0, 0, 0x10, 0 }, .s = "ljmp 0x10:0" },
+        .{ .m = .m16, .code = &.{ 0xe9, 0x00, 0x80 }, .s = "jmp 0xffff9003" },
+        .{ .m = .m16, .code = &.{ 0x98 }, .s = "cwde" },
     };
     for (cases) |c| {
         var w: Writer = .fixed(&buf);
