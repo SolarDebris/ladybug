@@ -265,6 +265,38 @@ fn merges(code: Code) bool {
     };
 }
 
+/// FBSTP's packed decimal (QEMU's helper_fbst_ST0): ST0 to an integer by
+/// RC; 10^18 or more is the indefinite (IE alone). The low 8 bytes; the
+/// flags merged here.
+fn fbstLow(s: *State, e: *xf.Env) u64 {
+    const bcd = fbst(s, e);
+    raise(s, e.flags);
+    return @truncate(bcd);
+}
+
+fn fbstHigh(s: *State) u64 {
+    var e = env(s);
+    return @truncate(fbst(s, &e) >> 64);
+}
+
+fn fbst(s: *State, e: *xf.Env) u80 {
+    const x = st(s, 0);
+    const v = xf.toInt(F80, x, 64, e.rc, e) orelse std.math.minInt(i64);
+    if (v >= 1_000_000_000_000_000_000 or v <= -1_000_000_000_000_000_000) {
+        e.flags = xf.IE;
+        return @as(u80, 0xffff_c0) << 56;
+    }
+    var mag: u64 = @abs(v);
+    var r: u80 = if (x >> 79 != 0) @as(u80, 0x80) << 72 else 0;
+    var k: u7 = 0;
+    while (k < 9 and mag != 0) : (k += 1) {
+        const d = mag % 100;
+        mag /= 100;
+        r |= @as(u80, ((d / 10) << 4) | (d % 10)) << (8 * k);
+    }
+    return r;
+}
+
 /// Run one x87 instruction (or one phase of a store). `a`/`b`: a memory
 /// operand's value (an 80-bit one's low and high parts), FCMOV's
 /// condition. Returns the value to store, FNSTSW AX's word, or FCOMI's
@@ -277,12 +309,12 @@ pub fn exec(s: *State, code: Code, a: u64, b: u64) u64 {
         if (code.phase == 1) {
             // After the store: FSTP & co. pop.
             switch (op) {
-                0x0b, 0x1b, 0x2b, 0x3b, 0x19, 0x29, 0x39, 0x1f, 0x3f => pop(s),
+                0x0b, 0x1b, 0x2b, 0x3b, 0x19, 0x29, 0x39, 0x1f, 0x3f, 0x3e => pop(s),
                 else => {},
             }
             return 0;
         }
-        if (code.phase == 2) return @truncate(st(s, 0) >> 64);
+        if (code.phase == 2) return if (op == 0x3e) fbstHigh(s) else @truncate(st(s, 0) >> 64);
         switch (op) {
             0x00...0x07 => arithSt0(s, @truncate(op), xf.convert(F80, F32, @truncate(a), &e), &e),
             0x10...0x17 => arithSt0(s, @truncate(op), fromInt(@as(i32, @bitCast(@as(u32, @truncate(a))))), &e),
@@ -319,6 +351,24 @@ pub fn exec(s: *State, code: Code, a: u64, b: u64) u64 {
             0x3a, 0x3b => ret = toInt(s, 16, false, &e),
             0x3f => ret = toInt(s, 64, false, &e),
             0x1f => ret = @truncate(st(s, 0)),
+            0x3c => {
+                // FBLD: 18 digits, rounded at the precision (QEMU's
+                // int64_to_floatx80, flags dropped), the sign from byte 9.
+                var v: i64 = 0;
+                var k: usize = 9;
+                while (k > 0) {
+                    k -= 1;
+                    const byte: u8 = if (k == 8) @truncate(b) else @truncate(a >> @intCast(8 * k));
+                    v = v * 100 + @as(i64, byte >> 4) * 10 + (byte & 0xf);
+                }
+                var te = e;
+                var r = xf.fromInt(F80, v, &te);
+                if ((b >> 8) & 0x80 != 0) r ^= @as(u80, 1) << 79;
+                push(s);
+                setSt(s, 0, r);
+                return 0;
+            },
+            0x3e => return fbstLow(s, &e),
             0x0d => s.fpuc = @truncate(a),
             0x0f => return s.fpuc,
             0x2f => return fsw(s),
@@ -456,4 +506,15 @@ test "x87 loads, arithmetic, stores and the stack" {
     _ = exec(&s, .{ .op = 0x0d, .rm = 6 }, 0, 0);
     _ = exec(&s, .{ .op = 0x37, .rm = 1 }, 0, 0);
     try t.expectEqual(@as(u16, 0x8084), s.fpus & 0x80ff);
+}
+
+test "FBLD and FBSTP: packed decimal in and out" {
+    const t = std.testing;
+    var s: State = .{};
+    fninit(&s);
+    // -1234567890123 in BCD.
+    _ = exec(&s, .{ .op = 0x3c, .mem = true }, 0x0000_0123_4567_8901_23, 0x8000);
+    try t.expectEqual(@as(u80, 0xc027_8fb8_fd82_6580_0000), st(&s, 0));
+    try t.expectEqual(@as(u64, 0x0000_0123_4567_8901_23), exec(&s, .{ .op = 0x3e, .mem = true }, 0, 0));
+    try t.expectEqual(@as(u64, 0x8000), exec(&s, .{ .op = 0x3e, .mem = true, .phase = 2 }, 0, 0));
 }

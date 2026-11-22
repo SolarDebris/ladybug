@@ -558,10 +558,24 @@ fn x87Insn(l: *L) !Flow {
                 };
                 try x87Call(l, code, try l.load(a, sz), zero, null);
             },
-            0x1d => {
+            0x1d, 0x3c => {
                 const lo = try l.load(a, 8);
                 const hi = try l.load(try l.linAdd(a, 8), 2);
                 try x87Call(l, code, lo, hi, null);
+            },
+            0x3e => {
+                // FBSTP: the 10 bytes, then the pop.
+                const lo = try l.tmp();
+                const hi = try l.tmp();
+                try x87Call(l, code, zero, zero, lo);
+                var c2 = code;
+                c2.phase = 2;
+                try x87Call(l, c2, zero, zero, hi);
+                try l.store(a, lo, 8);
+                try l.store(try l.linAdd(a, 8), hi, 2);
+                var c1 = code;
+                c1.phase = 1;
+                try x87Call(l, c1, zero, zero, null);
             },
             0x19, 0x29, 0x39, 0x0a, 0x0b, 0x1a, 0x1b, 0x2a, 0x2b, 0x3a, 0x3b, 0x3f, 0x1f, 0x0f, 0x2f => {
                 const sz: u8 = switch (op) {
@@ -607,8 +621,6 @@ fn x87Insn(l: *L) !Flow {
                 fdp = false;
                 fip = false;
             },
-            // FBLD and FBSTP: not in the census.
-            0x3c, 0x3e => return l.notImplemented(),
             else => return l.ud(),
         }
         if (fdp) {

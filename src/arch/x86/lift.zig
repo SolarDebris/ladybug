@@ -36,7 +36,7 @@
 //! exceptions, and so do the far transfers, IRET, the fast system calls and
 //! TF's single step (`control`), which set CS and RIP themselves and end
 //! the block. MMX, SSE and the x87 are vec_lift.zig's. What ladybug does
-//! not lift (ARPL, BOUND, LAR, LSL, VERR, VERW, FBLD, FBSTP) raises the
+//! not lift (ARPL, BOUND, LAR, LSL, VERR, VERW) raises the
 //! `not_implemented` pseudo vector, which the CPU turns into a stop.
 
 const std = @import("std");
