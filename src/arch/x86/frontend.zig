@@ -13,6 +13,7 @@ const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const lift = @import("lift.zig");
 const cpu_mod = @import("cpu.zig");
+const regs = @import("../../gdbstub/regs.zig");
 
 pub const name = "x86";
 pub const arch_names = "x86_64";
@@ -82,3 +83,74 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
     const m = lift.decodeMode(@constCast(cpu).mode());
     try disas.listing(w, bytes, addr, m);
 }
+
+/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's x86-64 core
+/// (64bit-core.xml: the GPRs in GDB's order, RIP, EFLAGS, the selectors,
+/// then the x87 registers, which ladybug does not model and reads as
+/// zeros), SSE (likewise zeros: no SSE state yet) and the segment bases.
+/// 64-bit only: in a 16- or 32-bit mode GDB still sees the 64-bit
+/// registers.
+pub const gdb = struct {
+    pub const arch = "i386:x86-64";
+    // x86 watchpoints trap after the access, as GDB expects.
+
+    const EFLAGS = 0;
+    /// The selectors are `SEL + es..gs`.
+    const SEL = 1;
+
+    const q: regs.Reg = .{ .name = "", .bits = 64, .from = .zero };
+    const gprs = regs.named(&.{ "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp" }, "r", 0, q);
+    const core = core: {
+        @setEvalBranchQuota(100_000);
+        var r: [40]regs.Reg = undefined;
+        // GDB's order is rax rbx rcx rdx rsi rdi rbp rsp; the encoding's,
+        // which the state keeps, rax rcx rdx rbx rsp rbp rsi rdi.
+        const enc = [_]u8{ 0, 3, 1, 2, 6, 7, 5, 4 };
+        for (gprs, enc, 0..) |g, e, i| {
+            r[i] = g;
+            r[i].from = .{ .state = std.fmt.comptimePrint("r{d}", .{e}) };
+        }
+        r[6].type = "data_ptr";
+        r[7].type = "data_ptr";
+        for (8..16) |i| r[i] = .{ .name = std.fmt.comptimePrint("r{d}", .{i}), .bits = 64, .from = .{ .state = std.fmt.comptimePrint("r{d}", .{i}) } };
+        r[16] = .{ .name = "rip", .bits = 64, .type = "code_ptr", .from = .{ .state = "rip" } };
+        r[17] = .{ .name = "eflags", .from = .{ .special = EFLAGS } };
+        for ([_][]const u8{ "cs", "ss", "ds", "es", "fs", "gs" }, [_]u16{ 1, 2, 3, 0, 4, 5 }, 18..) |n, s, i| {
+            r[i] = .{ .name = n, .from = .{ .special = SEL + s } };
+        }
+        for (0..8) |i| r[24 + i] = .{ .name = std.fmt.comptimePrint("st{d}", .{i}), .bits = 80, .type = "i387_ext", .from = .zero };
+        for ([_][]const u8{ "fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop" }, 32..) |n, i| {
+            r[i] = .{ .name = n, .group = "float", .from = .zero };
+        }
+        break :core r;
+    };
+    const sse = sse: {
+        @setEvalBranchQuota(100_000);
+        var r: [17]regs.Reg = undefined;
+        for (0..16) |i| r[i] = .{ .name = std.fmt.comptimePrint("xmm{d}", .{i}), .bits = 128, .type = "uint128", .from = .zero };
+        r[16] = .{ .name = "mxcsr", .group = "vector", .from = .zero };
+        break :sse r;
+    };
+    const segments = [_]regs.Reg{
+        .{ .name = "fs_base", .bits = 64, .from = .{ .state = "seg_base4" } },
+        .{ .name = "gs_base", .bits = 64, .from = .{ .state = "seg_base5" } },
+    };
+    pub const features = [_]regs.Feature{
+        .{ .name = "org.gnu.gdb.i386.core", .regs = &core },
+        .{ .name = "org.gnu.gdb.i386.sse", .regs = &sse },
+        .{ .name = "org.gnu.gdb.i386.segments", .regs = &segments },
+    };
+
+    pub fn read(cpu: *Cpu, id: u16) u64 {
+        if (id == EFLAGS) return cpu.status() & 0xffff_ffff;
+        if (id >= SEL and id < SEL + 6) return cpu.state.seg_sel[id - SEL];
+        return 0;
+    }
+
+    /// EFLAGS; a selector is a descriptor load, the guest's to make.
+    pub fn write(cpu: *Cpu, id: u16, v: u64) bool {
+        if (id != EFLAGS) return false;
+        cpu.state.setRflags(v);
+        return true;
+    }
+};

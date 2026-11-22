@@ -49,6 +49,10 @@ tracecheck.json):
   memwatch       memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
+  gdbstub        gdbstub_check.py: gdb -nx -batch against emu --gdb on each
+                 arch's t_hello (break, registers, x, stepi, a watchpoint,
+                 finish, reverse-stepi/-continue, monitor), every register
+                 against the trace at the same instruction count (~10 s)
   formats        formats_check.py: every test ELF as Intel HEX, S-records,
                  raw (at --base and --base auto), uImage, FIT and Android
                  boot image runs to the ELF's trace; the base finder on
@@ -101,6 +105,7 @@ CHECKS = [
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
+    ("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"]),
     ("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}"]),
     ("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"]),
     ("jit", [f"{TOOLS}/jitcheck.py", "{lb}"]),
