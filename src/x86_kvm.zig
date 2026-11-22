@@ -227,6 +227,7 @@ pub const Guest = struct {
             .sregs = sregs,
             .msrs = msrs,
             .debugregs = try machine.captureDebugRegs(self.vcpu),
+            .fpu = try self.vcpu.getFpu(),
             .regions = regions,
             .gpa = gpa,
         };
@@ -421,6 +422,7 @@ pub fn applyKvmSnapshot(s: *Session, snap: *const Snapshot) ApplyError!void {
     }
     cpu.cfg.pdpe1gb = hostPdpe1gb();
     ks.loadCpu(cpu, snap.regs, snap.sregs, snap.msrs, snap.debugregs);
+    if (snap.fpu) |f| ks.loadFpu(&cpu.state, f);
 }
 
 // -- the lockstep check ----------------------------------------------------------
@@ -453,6 +455,9 @@ pub const Emu = struct {
         sysret_ss: u64 = 0,
         ist_ss: u64 = 0,
         shift_result: u64 = 0,
+        /// The FPU state after an instruction QEMU computes otherwise
+        /// (RCP/RSQRT, the x87's transcendentals; `fpuAdopt`).
+        fpu: u64 = 0,
     };
 
     pub fn create(gpa: Allocator, io: Io, machine_path: []const u8, image_path: []const u8, snap: *const Snapshot, start: u64, label: u32) !*Emu {
@@ -806,12 +811,15 @@ const Run = struct {
             const hlt = insn != null and insn.?.op == .hlt and pre.rflags & F.if_ == 0;
             if (hlt and o == .stepped and post.rip == pre.rip + insn.?.len) o = .halted;
 
+            // The FPU's state, after an instruction that can change it.
+            const kfpu: ?abi.kvm_fpu = if (insn != null and touchesFpu(insn.?)) try g.vcpu.getFpu() else null;
             for (emus.items) |e| {
                 if (e.failed or e.done) continue;
                 var why: std.ArrayList(u8) = .empty;
                 defer why.deinit(gpa);
                 if (o == .halted and e.stop != null and e.cpu.state.rip == pre.rip) e.cpu.state.rip = post.rip;
-                const w_ok = try compare(gpa, e, pre, insn, post, &why);
+                var w_ok = try compare(gpa, e, pre, insn, post, &why);
+                if (kfpu) |kf| w_ok = try compareFpu(gpa, e, insn.?, kf, &why) and w_ok;
                 if (o == .port_mismatch and e == lead) {
                     try why.print(gpa, " port {s} {x}:{d} {x} under KVM, not the interpreter's", .{ if (o.port_mismatch.write) "write" else "read", o.port_mismatch.port, o.port_mismatch.size, o.port_mismatch.value });
                 } else if (o == .exit or o == .triple_fault) {
@@ -945,6 +953,63 @@ fn compare(gpa: Allocator, e: *Emu, pre: View, insn_opt: ?decode.Insn, kv: View,
     }
     ignore = 0;
     return why.items.len == start;
+}
+
+/// Can `insn` change the FPU's state (x87, MMX, SSE and their state
+/// instructions)? What the check reads KVM's FPU for.
+fn touchesFpu(insn: decode.Insn) bool {
+    if (insn.map == .one) return (insn.opcode >= 0xd8 and insn.opcode <= 0xdf) or insn.op == .wait;
+    return insn.map == .x0f and switch (insn.op) {
+        .fxrstor, .fxrstor64, .ldmxcsr, .emms => true,
+        else => for (insn.operands()) |o| {
+            if (o == .reg and @intFromEnum(o.reg) >= @intFromEnum(decode.Reg.mm0) and
+                @intFromEnum(o.reg) <= @intFromEnum(decode.Reg.xmm15)) break true;
+        } else false,
+    };
+}
+
+/// Where QEMU computes what hardware does not (oracle_x86.py): RCP and
+/// RSQRT (exact there, approximations here), and the x87's
+/// transcendentals (QEMU's own polynomials and the host's libm) -- KVM's
+/// FPU state is taken.
+fn fpuAdopt(insn: decode.Insn) bool {
+    return switch (insn.op) {
+        .rcpps, .rcpss, .rsqrtps, .rsqrtss, .f2xm1, .fyl2x, .fyl2xp1, .fptan, .fpatan, .fsin, .fcos, .fsincos => true,
+        else => false,
+    };
+}
+
+/// Compare the FPU with KVM's `kf`: FCW, FSW (less C1, which QEMU never
+/// sets for a rounded-up result), the abridged tags, MXCSR, ST(0)-ST(7)
+/// and the XMM registers. FIP, FDP and the opcode are not compared.
+fn compareFpu(gpa: Allocator, e: *Emu, insn: decode.Insn, kf: abi.kvm_fpu, why: *std.ArrayList(u8)) !bool {
+    const st = &e.cpu.state;
+    var ef = ks.fpuFromState(st);
+    const c1: u16 = 0x200;
+    const same = ef.fcw == kf.fcw and (ef.fsw ^ kf.fsw) & ~c1 == 0 and ef.ftwx == kf.ftwx and ef.mxcsr == kf.mxcsr and
+        std.mem.eql(u8, std.mem.sliceAsBytes(&ef.xmm), std.mem.sliceAsBytes(&kf.xmm)) and
+        for (0..8) |i| {
+            if (!std.mem.eql(u8, ef.fpr[i][0..10], kf.fpr[i][0..10])) break false;
+        } else true;
+    if (same) return true;
+    if (fpuAdopt(insn)) {
+        var k = kf;
+        k.last_ip = st.fpip;
+        k.last_dp = st.fpdp;
+        const keep = .{ st.fpcs, st.fpds };
+        ks.loadFpu(st, k);
+        st.fpcs = keep[0];
+        st.fpds = keep[1];
+        e.adopted.fpu += 1;
+        ef = ks.fpuFromState(st);
+        return true;
+    }
+    try why.print(gpa, " fpu: fcw kvm={x} emu={x} fsw kvm={x} emu={x} ftw kvm={x} emu={x} mxcsr kvm={x} emu={x}", .{ kf.fcw, ef.fcw, kf.fsw, ef.fsw, kf.ftwx, ef.ftwx, kf.mxcsr, ef.mxcsr });
+    for (0..8) |i| if (!std.mem.eql(u8, ef.fpr[i][0..10], kf.fpr[i][0..10]))
+        try why.print(gpa, " st{d} kvm={x} emu={x}", .{ i, std.mem.readInt(u80, kf.fpr[i][0..10], .little), std.mem.readInt(u80, ef.fpr[i][0..10], .little) });
+    for (0..16) |i| if (!std.mem.eql(u8, &ef.xmm[i], &kf.xmm[i]))
+        try why.print(gpa, " xmm{d} kvm={x} emu={x}", .{ i, std.mem.readInt(u128, &kf.xmm[i], .little), std.mem.readInt(u128, &ef.xmm[i], .little) });
+    return false;
 }
 
 fn segDiff(gpa: Allocator, why: *std.ArrayList(u8), name: []const u8, has_base: bool, e: ks.Seg, k: ks.Seg) !void {

@@ -18,8 +18,9 @@ const GuestMemory = @import("mem.zig").GuestMemory;
 
 pub const MAGIC = "LDYBSNP\x00";
 /// 2 added the MSRs and the guest's debug registers (PLAN.md M14, X86-5);
-/// a version-1 file still reads, with none of either.
-pub const VERSION: u32 = 2;
+/// 3 the FPU state (`kvm_fpu`, X86-4). Versions 1 and 2 still read, with
+/// none of what came later (an FPU as reset leaves it).
+pub const VERSION: u32 = 3;
 
 pub const Error = error{
     /// The file does not start with the ladybug snapshot magic.
@@ -46,6 +47,8 @@ pub const Snapshot = struct {
     msrs: []abi.kvm_msr_entry = &.{},
     /// DR0-DR3, DR6, DR7.
     debugregs: [6]u64 = .{ 0, 0, 0, 0, 0xffff_0ff0, 0x400 },
+    /// The x87, MXCSR and XMM registers; null in a file older than 3.
+    fpu: ?abi.kvm_fpu = null,
     /// `(guest physical address, contents)` for every RAM region.
     regions: []Region,
     gpa: Allocator,
@@ -113,6 +116,20 @@ pub const Snapshot = struct {
         }
         for (self.debugregs) |v| try w.int(u64, v);
 
+        // The FPU: a presence byte, then kvm_fpu field by field.
+        try w.int(u8, @intFromBool(self.fpu != null));
+        if (self.fpu) |f| {
+            for (f.fpr) |x| try w.bytes(&x);
+            try w.int(u16, f.fcw);
+            try w.int(u16, f.fsw);
+            try w.int(u8, f.ftwx);
+            try w.int(u16, f.last_opcode);
+            try w.int(u64, f.last_ip);
+            try w.int(u64, f.last_dp);
+            for (f.xmm) |x| try w.bytes(&x);
+            try w.int(u32, f.mxcsr);
+        }
+
         try w.int(u32, @intCast(self.regions.len));
         for (self.regions) |region| {
             try w.int(u64, region.addr);
@@ -128,7 +145,7 @@ pub const Snapshot = struct {
 
         if (!std.mem.eql(u8, try r.take(MAGIC.len), MAGIC)) return Error.BadMagic;
         const version = try r.int(u32);
-        if (version != VERSION and version != 1) return Error.VersionMismatch;
+        if (version < 1 or version > VERSION) return Error.VersionMismatch;
         const cpu_bits = try r.int(u32);
         if (cpu_bits != 16 and cpu_bits != 32 and cpu_bits != 64) return Error.BadField;
 
@@ -187,6 +204,20 @@ pub const Snapshot = struct {
             }
             for (&debugregs) |*d| d.* = try r.int(u64);
         }
+        var fpu: ?abi.kvm_fpu = null;
+        if (version >= 3 and try r.int(u8) != 0) {
+            var f = std.mem.zeroes(abi.kvm_fpu);
+            for (&f.fpr) |*x| x.* = (try r.take(16))[0..16].*;
+            f.fcw = try r.int(u16);
+            f.fsw = try r.int(u16);
+            f.ftwx = try r.int(u8);
+            f.last_opcode = try r.int(u16);
+            f.last_ip = try r.int(u64);
+            f.last_dp = try r.int(u64);
+            for (&f.xmm) |*x| x.* = (try r.take(16))[0..16].*;
+            f.mxcsr = try r.int(u32);
+            fpu = f;
+        }
 
         const count = try r.int(u32);
         // Do not reserve for the claimed count: a corrupt file must fail on
@@ -215,6 +246,7 @@ pub const Snapshot = struct {
             .sregs = sregs,
             .msrs = try msrs.toOwnedSlice(gpa),
             .debugregs = debugregs,
+            .fpu = fpu,
             .regions = owned_regions,
             .gpa = gpa,
         };
@@ -377,10 +409,11 @@ test "MSRs and debug registers survive the round trip, and version 1 still reads
     try testing.expectEqualSlices(abi.kvm_msr_entry, snap.msrs, back.msrs);
     try testing.expectEqual(snap.debugregs, back.debugregs);
 
-    // Version 1: the same file less the MSR count, the MSRs and the debug
-    // registers, which sit just before the region count.
+    // Version 1: the same file less the MSR count, the MSRs, the debug
+    // registers and the FPU's presence byte, which sit just before the
+    // region count.
     const tail = 4 + (8 + 8 + 4096) + (8 + 8 + 16);
-    const cut = 4 + 2 * 12 + 6 * 8;
+    const cut = 4 + 2 * 12 + 6 * 8 + 1;
     const v1 = try testing.allocator.alloc(u8, bytes.len - cut);
     defer testing.allocator.free(v1);
     const head = bytes.len - tail - cut;
@@ -419,6 +452,25 @@ test "bad magic is rejected" {
 
     bytes[0] = 'X';
     try testing.expectError(Error.BadMagic, Snapshot.fromBytes(testing.allocator, bytes));
+}
+
+test "the FPU state survives the round trip" {
+    var snap = try sample(testing.allocator);
+    defer snap.deinit();
+    var f = std.mem.zeroes(abi.kvm_fpu);
+    f.fcw = 0x37f;
+    f.fsw = 0x3800;
+    f.ftwx = 0x80;
+    f.fpr[0][9] = 0x3f;
+    f.xmm[15][15] = 0xaa;
+    f.mxcsr = 0x1f80;
+    f.last_ip = 0x1234;
+    snap.fpu = f;
+    const bytes = try snap.toBytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var back = try Snapshot.fromBytes(testing.allocator, bytes);
+    defer back.deinit();
+    try testing.expectEqual(f, back.fpu.?);
 }
 
 test "a version mismatch is rejected" {

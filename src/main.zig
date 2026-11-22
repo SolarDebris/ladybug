@@ -1374,8 +1374,8 @@ fn cmdKvmcheck(
         return EXIT_GUEST_FAULT;
     }
     const a = res.adopted;
-    try out.print("{s}: {d} steps, {d} sessions, {d} differ; taken from KVM: {d} undefined flags, {d} timestamps, {d} CPUID, {d} BSF/BSR of zero, {d} SYSCALL flags, {d} SYSRET SS, {d} IST SS, {d} double-shift results\n", .{
-        opts.image_path, res.steps, res.sessions, res.failures, a.undefined_flags, a.timestamp, a.cpuid, a.bsf_zero, a.syscall_flags, a.sysret_ss, a.ist_ss, a.shift_result,
+    try out.print("{s}: {d} steps, {d} sessions, {d} differ; taken from KVM: {d} undefined flags, {d} timestamps, {d} CPUID, {d} BSF/BSR of zero, {d} SYSCALL flags, {d} SYSRET SS, {d} IST SS, {d} double-shift results, {d} FPU states\n", .{
+        opts.image_path, res.steps, res.sessions, res.failures, a.undefined_flags, a.timestamp, a.cpuid, a.bsf_zero, a.syscall_flags, a.sysret_ss, a.ist_ss, a.shift_result, a.fpu,
     });
     return if (res.failures == 0) 0 else EXIT_GUEST_FAULT;
 }

@@ -745,6 +745,7 @@ pub const Machine = struct {
             .sregs = try self.vcpu.getSregs(),
             .msrs = msrs,
             .debugregs = try captureDebugRegs(self.vcpu),
+            .fpu = try self.vcpu.getFpu(),
             .regions = regions,
             .gpa = gpa,
         };
@@ -934,6 +935,7 @@ pub fn restoreMsrsAndDebug(vcpu: kvm.VCpu, gpa: Allocator, snap: Snapshot) !void
     d.dr6 = snap.debugregs[4];
     d.dr7 = snap.debugregs[5];
     try vcpu.setDebugRegs(d);
+    if (snap.fpu) |f| try vcpu.setFpu(f);
 }
 
 /// Write the registers that changed between two snapshots as `name=value`.

@@ -167,6 +167,33 @@ pub const VCpu = struct {
         return n;
     }
 
+    /// The x87, MXCSR and XMM state. Read through KVM_GET_XSAVE, not
+    /// KVM_GET_FPU: on a host with XSAVES the latter copies the saved
+    /// legacy area as it lies, and a component in its init state was never
+    /// written there (MXCSR read 0 after reset on a Zen 3); XSAVE's copy
+    /// fills those in.
+    pub fn getFpu(self: VCpu) ioctl.Error!abi.kvm_fpu {
+        var x = std.mem.zeroes(abi.kvm_xsave);
+        _ = try ioctl.callRef(self.fd, abi.GET_XSAVE, &x);
+        const b = std.mem.asBytes(&x.region);
+        var f = std.mem.zeroes(abi.kvm_fpu);
+        f.fcw = std.mem.readInt(u16, b[0..2], .little);
+        f.fsw = std.mem.readInt(u16, b[2..4], .little);
+        f.ftwx = b[4];
+        f.last_opcode = std.mem.readInt(u16, b[6..8], .little);
+        f.last_ip = std.mem.readInt(u64, b[8..16], .little);
+        f.last_dp = std.mem.readInt(u64, b[16..24], .little);
+        f.mxcsr = std.mem.readInt(u32, b[24..28], .little);
+        for (&f.fpr, 0..) |*r, i| r.* = b[32 + 16 * i ..][0..16].*;
+        for (&f.xmm, 0..) |*r, i| r.* = b[160 + 16 * i ..][0..16].*;
+        return f;
+    }
+
+    pub fn setFpu(self: VCpu, f: abi.kvm_fpu) ioctl.Error!void {
+        var copy = f;
+        _ = try ioctl.callRef(self.fd, abi.SET_FPU, &copy);
+    }
+
     /// The guest's own DR0-3, DR6 and DR7.
     pub fn getDebugRegs(self: VCpu) ioctl.Error!abi.kvm_debugregs {
         var d = std.mem.zeroes(abi.kvm_debugregs);

@@ -17,6 +17,7 @@ const decode = @import("decode.zig");
 const F = @import("lift.zig").F;
 
 const Cpu = cpu_mod.Cpu;
+const State = cpu_mod.State;
 const Entry = cpu_mod.Entry;
 const SegInit = cpu_mod.SegInit;
 const A = cpu_mod.A;
@@ -232,6 +233,47 @@ pub fn loadCpu(c: *Cpu, regs: abi.kvm_regs, sregs: abi.kvm_sregs, msrs: []const 
         // FS and GS bases are in the segments already, EFER in sregs.
         else => {},
     };
+}
+
+/// KVM's FPU state into the CPU's (`kvm_fpu`'s registers are in ST
+/// order, its tag word abridged). FIP, FDP and the opcode are not QEMU's
+/// to keep: FIP and FDP go to fpip/fpdp, FCS and FDS stay 0.
+pub fn loadFpu(st: *State, f: abi.kvm_fpu) void {
+    st.fpuc = f.fcw;
+    st.fpstt = @truncate((f.fsw >> 11) & 7);
+    st.fpus = f.fsw & ~@as(u16, 0x3800);
+    for (&st.fptags, 0..) |*t, i| t.* = @intFromBool((f.ftwx >> @intCast(i)) & 1 == 0);
+    for (0..8) |i| {
+        const p: usize = (st.fpstt + i) & 7;
+        st.fpr[p] = std.mem.readInt(u64, f.fpr[i][0..8], .little);
+        st.fpr_se[p] = std.mem.readInt(u16, f.fpr[i][8..10], .little);
+    }
+    st.fpip = f.last_ip;
+    st.fpdp = f.last_dp;
+    for (0..16) |i| {
+        st.xmm[2 * i] = std.mem.readInt(u64, f.xmm[i][0..8], .little);
+        st.xmm[2 * i + 1] = std.mem.readInt(u64, f.xmm[i][8..16], .little);
+    }
+    st.mxcsr = f.mxcsr;
+}
+
+/// The CPU's FPU state as KVM's (what a step compares).
+pub fn fpuFromState(st: *const State) abi.kvm_fpu {
+    var f = std.mem.zeroes(abi.kvm_fpu);
+    f.fcw = st.fpuc;
+    f.fsw = st.fsw();
+    for (st.fptags, 0..) |t, i| f.ftwx |= @as(u8, @intFromBool(t == 0)) << @intCast(i);
+    for (0..8) |i| {
+        const p: usize = (st.fpstt + i) & 7;
+        std.mem.writeInt(u64, f.fpr[i][0..8], st.fpr[p], .little);
+        std.mem.writeInt(u16, f.fpr[i][8..10], st.fpr_se[p], .little);
+    }
+    for (0..16) |i| {
+        std.mem.writeInt(u64, f.xmm[i][0..8], st.xmm[2 * i], .little);
+        std.mem.writeInt(u64, f.xmm[i][8..16], st.xmm[2 * i + 1], .little);
+    }
+    f.mxcsr = st.mxcsr;
+    return f;
 }
 
 /// `e` as KVM's registers, over `sregs` (whose APIC base, CR8 and
