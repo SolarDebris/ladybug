@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Random differential test of the x86 lifter against unicorn.
+
+Programs of random 64-bit integer instructions -- the ALU, shifts and
+rotates, multiply and divide, the bit instructions, SETcc and CMOVcc,
+XCHG, XADD, CMPXCHG, BSWAP, the flag instructions, with every operand
+size and prefix capstone and unicorn accept -- run under `ladybug emu
+--trace` on the qemu64 CPU (machines like x86-bare.json, entered in flat
+long mode with random registers and flags) and single-stepped in
+unicorn's x86-64 from the same state; the sixteen GPRs and the arithmetic
+flags and DF are compared after every instruction. Encodings come from
+random bytes filtered through capstone and unicorn, so nothing depends on
+a hand-written list of forms.
+
+--mem: the instructions take a memory operand, [rbx + disp8] with RBX
+pointed at a scratch buffer again before each one (and RBX itself left
+out of the comparison, which the reload overwrites); the scratch buffer
+(inside the image) is read back into RAX a qword at a time at the end, so
+the comparison covers what the instructions stored.
+
+What QEMU 5 (unicorn) and QEMU 11 with one instruction per TB (the
+oracle, which ladybug follows) leave different is masked, not skipped:
+OF after ROL/ROR by more than one (QEMU 11 takes the sign bit's change,
+QEMU 5 the count-of-one formula). A divide that faults (#DE) must stop
+ladybug at the same instruction; the program ends there.
+
+Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem]
+Exit status is nonzero on any difference.
+"""
+import argparse, json, os, random, re, subprocess, sys, tempfile
+from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+from capstone import x86_const as CX
+from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_64, UC_ERR_EXCEPTION
+import unicorn.x86_const as X
+
+REGS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+UREG = [getattr(X, "UC_X86_REG_" + r.upper()) for r in REGS]
+CODE = 0x10000
+SCRATCH = CODE + 0x4000
+STACK = 0x8000
+# Arithmetic flags and DF.
+FLAGS = 0xcd5
+
+ALU = set("""
+add adc sub sbb and or xor cmp test inc dec neg not mov movzx movsx movsxd lea xchg bswap
+cbw cwde cdqe cwd cdq cqo shl sal shr sar rol ror rcl rcr shld shrd mul imul div idiv
+bt bts btr btc bsf bsr tzcnt lzcnt xadd cmpxchg clc stc cmc cld std lahf sahf nop
+seto setno setb setae sete setne setbe seta sets setns setp setnp setl setge setle setg
+cmovo cmovno cmovb cmovae cmove cmovne cmovbe cmova cmovs cmovns cmovp cmovnp cmovl
+cmovge cmovle cmovg movabs
+""".split())
+ROTATES = {"rol", "ror"}
+GPR = re.compile(r"^(r[a-d]x|e[a-d]x|[a-d][xlh]|r[sd]i|e[sd]i|[sd]il?|r[sb]p|e[sb]p|[sb]pl?|r\d+[dwb]?)$")
+
+
+class Target:
+    def __init__(self):
+        self.md = Cs(CS_ARCH_X86, CS_MODE_64)
+        self.md.detail = True
+
+    def insn(self, b):
+        for i in self.md.disasm(b, CODE):
+            return i
+        return None
+
+
+def accepts(t, b, mem):
+    """The decoded instruction if `b` is one the fuzz covers."""
+    i = t.insn(b)
+    if i is None or i.size != len(b) or i.mnemonic.split()[-1] not in ALU:
+        return None
+    if any(p in i.mnemonic for p in ("lock", "rep", "bnd", "notrack", "xacquire", "xrelease")):
+        return None
+    _, written = i.regs_access()
+    names = {i.reg_name(r) for r in written}
+    if names & {"rsp", "esp", "sp", "spl", "rip", "eip"}:
+        return None
+    for o in i.operands:
+        # General registers only: no CRn, DRn or segment registers.
+        if o.type == CX.X86_OP_REG and not GPR.match(i.reg_name(o.reg)):
+            return None
+    mems = [o for o in i.operands if o.type == CX.X86_OP_MEM]
+    if mem != bool(mems) and i.mnemonic != "lea":
+        return None
+    for o in mems:
+        m = o.mem
+        if i.reg_name(m.base) != "rbx" or m.index != 0 or m.segment != 0 or not 0 <= m.disp < 0x80:
+            return None
+    if not mem and i.mnemonic == "lea":
+        # LEA reads no memory: its address is just arithmetic.
+        if any(i.reg_name(o.mem.base) in ("rip",) for o in mems):
+            return None
+    return i
+
+
+def random_insn(t, rng, mem):
+    """Random bytes until one is an instruction the fuzz covers: prefixes,
+    REX, an opcode (one-byte or 0F), and ModRM onwards."""
+    while True:
+        pre = b""
+        if rng.random() < 0.3:
+            pre += bytes([rng.choice([0x66, 0x67, 0xf2, 0xf3])])
+        if rng.random() < 0.6:
+            pre += bytes([0x40 | rng.randrange(16)])
+        op = bytes([0x0f, rng.randrange(256)]) if rng.random() < 0.35 else bytes([rng.randrange(256)])
+        if mem:
+            # [rbx + disp8]: mod 01, rm 011, reg random.
+            modrm = bytes([0x43 | (rng.randrange(8) << 3), rng.randrange(0x80)])
+            if pre and pre[-1] & 0xf0 == 0x40:
+                pre = pre[:-1] + bytes([pre[-1] & ~0x3])  # no REX.B/X: rbx stays rbx
+        else:
+            modrm = bytes([0xc0 | rng.randrange(64)])
+        tail = bytes(rng.randrange(256) for _ in range(8))
+        cand = pre + op + modrm + tail
+        for n in range(1, len(cand) + 1):
+            i = accepts(t, cand[:n], mem)
+            if i is not None:
+                return cand[:n], f"{i.mnemonic} {i.op_str}"
+            if t.insn(cand[:n]) is not None:
+                break
+
+
+def mov_rbx():
+    return b"\x48\xbb" + SCRATCH.to_bytes(8, "little")
+
+
+def program(t, rng, a):
+    edge = [0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000,
+            0xffffffff, 0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff]
+    regs = [rng.randrange(1 << 64) if rng.random() < 0.5 else rng.choice(edge) for _ in range(16)]
+    regs[4] = STACK
+    flags = 2 | (rng.randrange(1 << 12) & FLAGS & ~0x400)
+    body, notes = [], []
+    for _ in range(a.length):
+        b, n = random_insn(t, rng, a.mem)
+        if a.mem:
+            body.append(mov_rbx())
+            notes.append("mov rbx, scratch")
+        body.append(b)
+        notes.append(n)
+    if a.mem:
+        body.append(mov_rbx())
+        notes.append("mov rbx, scratch")
+        for k in range(0, 0x88, 8):
+            body.append(bytes([0x48, 0x8b, 0x83]) + k.to_bytes(4, "little"))
+            notes.append(f"mov rax, [rbx + {k:#x}]")
+    return regs, flags, body, notes
+
+
+def entry_state(regs, flags):
+    seg = "0010:0000000000000000:ffffffff:00cf9300"
+    words = [f"{r}={v:016x}" for r, v in zip(REGS, regs)]
+    words += [f"rip={CODE:016x}", f"rflags={flags:08x}", "cpl=0",
+              f"es={seg}", "cs=0018:0000000000000000:ffffffff:00af9b00", f"ss={seg}",
+              f"ds={seg}", f"fs={seg}", f"gs={seg}", "cr0=0000000080000011",
+              "cr4=0000000000000020", "efer=0000000000000d00"]
+    return " ".join(words)
+
+
+def scratch_pattern():
+    return bytes((i * 37 + 11) & 0xff for i in range(0x100))
+
+
+def parse(line):
+    return {k: int(v, 16) for k, v in re.findall(r"(\w+)=([0-9a-f]+)", line)}
+
+
+def uc_state(u):
+    s = {r: u.reg_read(ur) for r, ur in zip(REGS, UREG)}
+    s["rflags"] = u.reg_read(X.UC_X86_REG_RFLAGS)
+    return s
+
+
+def compare(got, want, mnemonic, skip_rbx):
+    diff = []
+    for r in REGS:
+        if skip_rbx and r == "rbx":
+            continue
+        if got[r] != want[r]:
+            diff.append(f"{r} ladybug={got[r]:016x} unicorn={want[r]:016x}")
+    mask = FLAGS
+    if mnemonic in ROTATES:
+        mask &= ~0x800
+    if got["rflags"] & mask != want["rflags"] & mask:
+        diff.append(f"rflags ladybug={got['rflags']:08x} unicorn={want['rflags']:08x}")
+    return diff
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ladybug", default="zig-out/bin/ladybug")
+    ap.add_argument("--programs", type=int, default=200)
+    ap.add_argument("--length", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--mem", action="store_true")
+    a = ap.parse_args()
+    rng = random.Random(a.seed)
+    t = Target()
+    failures = checked = 0
+    with tempfile.TemporaryDirectory() as d:
+        mpath = os.path.join(d, "m.json")
+        path = os.path.join(d, "code.bin")
+        for prog in range(a.programs):
+            regs, flags, body, notes = program(t, rng, a)
+            code = b"".join(body) + b"\xf4"
+            assert len(code) <= SCRATCH - CODE, "program too long for the scratch layout"
+            image = code + b"\xf4" * (SCRATCH - CODE - len(code)) + scratch_pattern()
+            json.dump({"name": "x86-fuzz", "arch": "x86_64", "cpu": "qemu64",
+                       "memory": [{"name": "ram", "kind": "ram", "base": "0x0", "size": "64K"},
+                                  {"name": "code", "kind": "ram", "base": hex(CODE), "size": "64K"}],
+                       "flash": "code", "unmapped": "fault",
+                       "entry_state": entry_state(regs, flags)}, open(mpath, "w"))
+            open(path, "wb").write(image)
+            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--max-insns", "100000", path],
+                                capture_output=True, text=True)
+            lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
+            stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
+            after = {parse(l)["pc"]: parse(l) for l in lines}
+            u = Uc(UC_ARCH_X86, UC_MODE_64)
+            u.mem_map(0, 0x10000)
+            u.mem_map(CODE, 0x10000)
+            u.mem_write(CODE, image)
+            for r, v in zip(UREG, regs):
+                u.reg_write(r, v)
+            u.reg_write(X.UC_X86_REG_RFLAGS, flags)
+            pc = CODE
+            for b, note in zip(body, notes):
+                try:
+                    u.emu_start(pc, pc + len(b), count=1)
+                except UcError as err:
+                    if err.errno == UC_ERR_EXCEPTION and f"at pc=0x{pc:08x}" in stop:
+                        break  # a #DE both stopped at
+                    failures += 1
+                    print(f"program {prog}: unicorn failed at {note!r} (0x{pc:x}): {err}; ladybug {stop}")
+                    break
+                got = after.get(pc)
+                if got is None:
+                    failures += 1
+                    print(f"program {prog}: unicorn ran {note!r} at 0x{pc:x}, ladybug never did ({stop})")
+                    break
+                checked += 1
+                diff = compare(got, uc_state(u), note.split()[0], a.mem)
+                if diff:
+                    failures += 1
+                    if failures <= 10:
+                        print(f"program {prog}, after {note!r} ({b.hex()}) at 0x{pc:x}: " + ", ".join(diff))
+                    break
+                pc += len(b)
+    # The verdict last (tests/firmware/percommit.py reads the last line).
+    print(f"{a.programs} programs, {checked} instructions compared, {failures} programs differing")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
