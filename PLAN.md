@@ -2646,6 +2646,68 @@ Phases:
   t_hello's boot from the reset vector, then t_mode (real -> protected
   -> long and back), t_trap, t_pf and t_user match QEMU's trace from
   reset.
+  **Done (2026-11-22).** src/arch/x86/paging.zig is QEMU's walk for
+  qemu64: 32-bit paging (4 MiB pages under CR4.PSE, PSE-36), PAE and
+  4-level, 2 MiB pages (a PDPTE's PS is a reserved bit: qemu64 has no
+  PDPE1GB, `Regs.pdpe1gb` turns 1 GiB pages on), U/S, R/W with CR0.WP,
+  NX under EFER.NXE, the A bits set level by level on the way down and
+  the leaf's A/D only once the access is allowed, #PF's error code (I/D
+  only with NXE and PAE; a reserved bit is RSVD without P, as QEMU 11),
+  and the canonical check first in long mode (#GP, the stack's too). The
+  CPU installs it as the address space's MMU (the port window at
+  `io_base` is physical: only IN/OUT reach it, as a linear address it is
+  non-canonical) with a probe that never caches a page whose walk would
+  set A or D; CR0/CR3/CR4/EFER writes, INVLPG and CPL changes flush the
+  fast path and remap the blocks. cpu.zig delivers exceptions and
+  interrupts as QEMU's do_interrupt_all: the real-mode IVT, 32-bit
+  (and 16-bit) interrupt and trap gates with the stack from a 32- or
+  16-bit TSS, 64-bit gates with RSP0-2 and IST, every push translated
+  before any state changes, QEMU's check_exception for #DF and the
+  triple fault (a `lockup` stop, as -no-reboot exits); far JMP/CALL/RET
+  and IRET in every mode (QEMU's helper_ret_protected, validate_seg
+  nulling DS/ES on a return to CPL 3), SYSCALL/SYSRET, SYSENTER/SYSEXIT
+  (run in long mode too, as QEMU does), SWAPGS, INT n/INT3/INTO/INT1,
+  descriptor loads with their #GP/#NP/#SS/#TS, LTR/LLDT, MOV CR with
+  the mode transitions (LMA with CR0.PG; #GP for PG without PE, PAE off
+  in long mode, paging off in 64-bit code), MOV DR (read and write;
+  DR4/5 alias, #UD under CR4.DE), LMSW, CR4.TSD, IOPL on IN/OUT/INS/OUTS
+  and CLI/STI, the BCD instructions as QEMU's helpers, PUSHA/POPA, LDS
+  and friends, SALC; TF single-steps (one instruction a block, #DB with
+  DR6.BS at the RIP it left). Unclaimed ports read all ones. A fault
+  pushes RFLAGS with RF set; INT n and INT3 push RF clear at any CPL
+  (QEMU 11 pushed 0x202 for INT3 at CPL 3, not the RF = 1 oracle_x86.py
+  describes). #GP for a gate is vector * 8 + 2 in long mode too (QEMU 5
+  had * 16). machines/x86-bare-reset.json enters at the reset vector,
+  `boot_ticks` 0 (QEMU's TSC at _start64 is 25: 24 instructions before
+  it, so x86-bare.json's 24 holds). All eleven tests match QEMU's UART
+  and full trace from reset (t_mode 16k lines, t_trap 11k, t_pf 50k,
+  t_user 5k, t_alu 402k), and the X86-2 seven still match from
+  _start64 on x86-bare.json; tracecheck has the four new runs;
+  tools/x86_fuzz_diff.py --mode 32/16 runs protected and real mode
+  against unicorn's UC_MODE_32/16 (clean; a 16-bit BSWAP is QEMU 5's
+  difference) and the gate runs both with memory operands, 64-bit
+  programs now running on page tables. Engine and loader changes: a
+  fetch fault the arch does not count re-holds the line before (the CALL
+  into an NX page shows the #PF taken, QEMU's line); a page-crossing
+  access to contiguous pages has a physical address for the trace
+  record; a PT_LOAD of zero-fill alone whose p_paddr is not its p_vaddr
+  is not loaded (t_mode's .bss would have zeroed its .low in ROM;
+  docs/snapshot-format.md's image hash says so). Not modelled: task
+  switches, call and task gates and IRET with NT (#GP), virtual-8086
+  entry and exit, the I/O bitmap, the STI/MOV SS shadow (nothing
+  interrupts yet; QEMU's trace showed no effect of it), debug
+  breakpoints, ARPL/BOUND/LAR/LSL/VERR/VERW (`not_implemented`), AC,
+  segment limits on data, and stale TLB entries (the slow path always
+  walks: a PTE changed without INVLPG is seen at once, where QEMU may
+  keep the old one); the SMC stop stays conservative and HLT with IF
+  set still has nothing to wake it (X86-6). The GDB register description
+  stays 64-bit in every mode. X86-5 inherits: an `Entry` (State + Sys)
+  that holds every kvm_sregs field in QEMU's attribute format, CPL in
+  `Sys.cpl` (KVM's is SS.DPL), the MSRs above, and paging that refuses
+  1 GiB pages unless `pdpe1gb` is set -- KVM's CPUID will offer them;
+  hardware's A bits and RF differ from QEMU's (t_pf.c, t_trap.c). X86-4
+  inherits: CR0.TS is kept but #NM is not raised, CR4.OSFXSR is not
+  checked, and the x87/SSE state is not in `State` yet.
 - **X86-4. SSE, SSE2 and SSE3, and x87.** Integer and floating-point
   SSE on the v128 IR and softfloat (MXCSR's rounding and exception
   flags; DAZ/FTZ), FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, and #NM via CR0.TS.

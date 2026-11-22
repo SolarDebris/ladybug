@@ -2106,3 +2106,79 @@ test "random code runs to a stop without a panic" {
         _ = try eng.run(2000);
     }
 }
+
+test "real mode: INT through the IVT and IRET back" {
+    const t = std.testing;
+    var space = AddressSpace.init(t.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x10000);
+    // mov ax, 1; int 0x21; hlt -- the handler: inc ax; iret.
+    try space.writeBytes(0x1000, &.{ 0xb8, 0x01, 0x00, 0xcd, 0x21, 0xf4 });
+    try space.writeBytes(0x2000, &.{ 0x40, 0xcf });
+    try space.writeBytes(0x21 * 4, &.{ 0x00, 0x20, 0x00, 0x00 });
+    var e = Entry.reset;
+    e.segs[cs] = .{ .attr = 0x9b00 };
+    e.rip = 0x1000;
+    e.r[4] = 0x8000;
+    const c = try Cpu.create(t.allocator, &space, .{ .entry = e });
+    defer c.destroy(t.allocator);
+    _ = c.reset();
+    var eng = emu.engine.Engine(Cpu).init(t.allocator, c, &space);
+    defer eng.deinit();
+    const stop = try eng.run(100);
+    try t.expectEqual(Stop{ .wfi = 0x1005 }, stop);
+    try t.expectEqual(@as(u64, 2), c.state.r[0] & 0xffff);
+    try t.expectEqual(@as(u64, 0x8000), c.state.r[4]);
+}
+
+test "long mode: a #PF is delivered with its error code and CR2" {
+    const t = std.testing;
+    var space = AddressSpace.init(t.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x10000);
+    const tests = @import("tests.zig");
+    try tests.identityMap(&space);
+    // A 4 KiB page table for the first 2 MiB with page 5 not present.
+    var q: [8]u8 = undefined;
+    std.mem.writeInt(u64, &q, 0xb000 | 0x27, .little);
+    try space.writeBytes(tests.TABLES + 0x2000, &q);
+    for (0..16) |i| {
+        std.mem.writeInt(u64, &q, if (i == 5) 0 else (@as(u64, i) << 12) | 0x67, .little);
+        try space.writeBytes(0xb000 + i * 8, &q);
+    }
+    // mov rax, [0x5008]; hlt -- the handler: hlt.
+    try space.writeBytes(0x1000, &.{ 0x48, 0x8b, 0x04, 0x25, 0x08, 0x50, 0x00, 0x00, 0xf4 });
+    try space.writeBytes(0x3000, &.{0xf4});
+    // The IDT at 0x4000, vector 14: an interrupt gate to 0x18:0x3000. The
+    // GDT at 0x4800: 0x18, 64-bit code.
+    std.mem.writeInt(u64, &q, 0x3000 | (0x18 << 16) | (@as(u64, 0x8e) << 40), .little);
+    try space.writeBytes(0x4000 + 14 * 16, &q);
+    std.mem.writeInt(u64, &q, 0x00af_9b00_0000_ffff, .little);
+    try space.writeBytes(0x4800 + 0x18, &q);
+    var e = tests.longMode(0x1000);
+    e.r[4] = 0x8000;
+    e.idtr = .{ .base = 0x4000, .limit = 0xfff };
+    e.gdtr = .{ .base = 0x4800, .limit = 0x1f };
+    const c = try Cpu.create(t.allocator, &space, .{ .entry = e });
+    defer c.destroy(t.allocator);
+    _ = c.reset();
+    var eng = emu.engine.Engine(Cpu).init(t.allocator, c, &space);
+    defer eng.deinit();
+    const stop = try eng.run(100);
+    try t.expectEqual(Stop{ .wfi = 0x3000 }, stop);
+    try t.expectEqual(@as(u64, 0x5008), c.sys.cr2);
+    // Error code 0 (not present, read, supervisor), then RIP, CS, RFLAGS
+    // (RF set: a fault), RSP, SS.
+    var frame: [48]u8 = undefined;
+    try space.readBytes(0x8000 - 48, &frame);
+    const w = struct {
+        fn at(b: []const u8, i: usize) u64 {
+            return std.mem.readInt(u64, b[i * 8 ..][0..8], .little);
+        }
+    };
+    try t.expectEqual(@as(u64, 0), w.at(&frame, 0));
+    try t.expectEqual(@as(u64, 0x1000), w.at(&frame, 1));
+    try t.expectEqual(@as(u64, 0x18), w.at(&frame, 2));
+    try t.expectEqual(@as(u64, 0x10002), w.at(&frame, 3));
+    try t.expectEqual(@as(u64, 0x8000), w.at(&frame, 4));
+}
