@@ -93,6 +93,10 @@ tracecheck.json):
   x86-fuzz-mem   ... and 100 with memory operands, against unicorn
   x86-fuzz-32/16 ... 50 each in 32-bit protected and in real mode (memory
                  operands), against unicorn's UC_MODE_32 and UC_MODE_16
+  x86-kvm        kvm_check.py: each x86 test under KVM, the interpreter
+                 started from a KVM snapshot at the start and every tenth
+                 and compared register for register after every step
+                 (skipped without /dev/kvm)
   *-disas        tools/{a64,mips,riscv,x86}_disas_diff.py: each disassembler
                  against its reference on 60000 random words
   python         tools/pycheck.py: the Python bindings' pytest suite
@@ -213,6 +217,7 @@ CHECKS = [
                       "--mode", "32"], est=15),
     C("x86-fuzz-16", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
                       "--mode", "16"], est=15),
+    C("x86-kvm", [f"{HERE}/kvm_check.py", "--ladybug", "{lb}"], cpu=2, mem=1.5, est=45),
     C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
     C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=85),

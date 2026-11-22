@@ -1193,9 +1193,16 @@ fn cmdSnapshot(
     try out.print("cr0 0x{x}  cr3 0x{x}  cr4 0x{x}  efer 0x{x}\n", .{
         snap.sregs.cr0, snap.sregs.cr3, snap.sregs.cr4, snap.sregs.efer,
     });
+    if (snap.msrs.len > 0) {
+        try out.writeAll("msrs  ");
+        for (snap.msrs) |m| try out.print(" {x}={x}", .{ m.index, m.data });
+        try out.writeByte('\n');
+    }
     try out.print("\nmemory regions ({d} MiB total):\n", .{snap.memorySize() >> 20});
     for (snap.regions) |r| {
-        try out.print("  0x{x:0>12}  {d} MiB\n", .{ r.addr, r.bytes.len >> 20 });
+        if (r.bytes.len >= 1 << 20) {
+            try out.print("  0x{x:0>12}  {d} MiB\n", .{ r.addr, r.bytes.len >> 20 });
+        } else try out.print("  0x{x:0>12}  {d} KiB\n", .{ r.addr, r.bytes.len >> 10 });
     }
     return 0;
 }
@@ -1338,6 +1345,8 @@ fn cmdKvmcheck(
             opts.machine_path = value(args, &i) orelse return kvmcheckUsage(err, a);
         } else if (std.mem.eql(u8, a, "--tenths")) {
             opts.tenths = true;
+        } else if (std.mem.eql(u8, a, "--to-end")) {
+            opts.to_end = true;
         } else if (std.mem.eql(u8, a, "--at") or std.mem.eql(u8, a, "--max-steps")) {
             const v = value(args, &i) orelse return kvmcheckUsage(err, a);
             const n = std.fmt.parseInt(u64, v, 0) catch return kvmcheckUsage(err, v);
@@ -1353,7 +1362,6 @@ fn cmdKvmcheck(
     if (opts.machine_path.len == 0 or opts.image_path.len == 0 or (at.items.len == 0 and !opts.tenths) or
         (opts.snapshot_out.len > 0 and at.items.len == 0)) return kvmcheckUsage(err, "");
     opts.at = at.items;
-    if (std.c.getenv("LB_KVMDBG")) |v| ladybug.x86_kvm.dbg_step = std.fmt.parseInt(u64, std.mem.span(v), 0) catch 0;
     const res = ladybug.x86_kvm.run(gpa, io, opts, out) catch |e| {
         try err.print("ladybug: kvmcheck: {t}\n", .{e});
         return EXIT_SETUP;
@@ -1368,6 +1376,6 @@ fn cmdKvmcheck(
 
 fn kvmcheckUsage(err: *Io.Writer, arg: []const u8) !u8 {
     if (arg.len > 0) try err.print("ladybug: kvmcheck: '{s}'\n", .{arg});
-    try err.writeAll("usage: ladybug kvmcheck -M MACHINE IMAGE (--tenths | --at N [--at N]...) [--snapshot-out FILE] [--max-steps N] [-v]\n");
+    try err.writeAll("usage: ladybug kvmcheck -M MACHINE IMAGE (--tenths [--to-end] | --at N [--at N]...) [--snapshot-out FILE] [--max-steps N] [-v]\n");
     return 2;
 }

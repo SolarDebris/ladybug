@@ -179,20 +179,6 @@ pub const VCpu = struct {
         _ = try ioctl.callRef(self.fd, abi.SET_DEBUGREGS, &copy);
     }
 
-    /// Map `[gpa, gpa + size)` in KVM's page tables now, rather than on
-    /// the guest's first touch of each page.
-    pub fn preFaultMemory(self: VCpu, gpa: u64, size: u64) ioctl.Error!void {
-        var r = std.mem.zeroes(abi.kvm_pre_fault_memory);
-        r.gpa = gpa;
-        r.size = size;
-        while (r.size > 0) {
-            _ = ioctl.callRef(self.fd, abi.PRE_FAULT_MEMORY, &r) catch |e| switch (e) {
-                error.Interrupted => continue,
-                else => return e,
-            };
-        }
-    }
-
     /// Set model-specific registers. Returns how many the kernel accepted.
     pub fn setMsrs(self: VCpu, gpa: Allocator, entries: []const abi.kvm_msr_entry) !usize {
         var buf = try VarBuffer.init(gpa, abi.kvm_msrs, abi.kvm_msr_entry, entries.len);

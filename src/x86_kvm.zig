@@ -42,8 +42,6 @@ const F = x86.lift.F;
 const View = ks.View;
 
 const page = std.heap.page_size_min;
-pub var dbg_step: u64 = std.math.maxInt(u64);
-var dbg_on = false;
 
 /// One port access, as the interpreter made it.
 pub const PortAccess = struct { write: bool, port: u16, size: u8, value: u32 };
@@ -111,7 +109,7 @@ pub const Guest = struct {
         for (desc.memory) |r| {
             if (r.kind == .alias) continue;
             const len = std.mem.alignForward(usize, @intCast(r.size), page);
-            const mem = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .POPULATE = true }, -1, 0);
+            const mem = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             const fill = r.fill orelse @as(u8, if (r.kind == .rom) 0xff else 0);
             if (fill != 0) @memset(mem, fill);
             try self.regions.append(gpa, .{ .base = r.base, .mem = mem, .rom = r.kind == .rom });
@@ -126,7 +124,6 @@ pub const Guest = struct {
         const cpuid = ks.qemu64Cpuid();
         try self.vcpu.setCpuid2(gpa, &cpuid);
         try self.reset();
-        for (self.regions.items) |r| self.vcpu.preFaultMemory(r.base, r.mem.len) catch |e| std.debug.print("prefault {x}: {t}\n", .{ r.base, e });
         return self;
     }
 
@@ -272,7 +269,6 @@ pub const Guest = struct {
                     try self.vcpu.enter();
                 }
             } else try self.vcpu.enter();
-            if (dbg_on) std.debug.print("exit {t} rip {x} dr6 {x} mmio {x} {d} w{d}\n", .{ self.vcpu.exitReason(), (self.vcpu.getRegs() catch unreachable).rip, self.vcpu.debugExit().dr6, self.vcpu.mmioExit().phys_addr, self.vcpu.mmioExit().len, self.vcpu.mmioExit().is_write });
             switch (self.vcpu.exitReason()) {
                 .io => {
                     if (try self.handleIo(ports)) |m| return .{ .port_mismatch = m };
@@ -445,12 +441,18 @@ pub const Emu = struct {
 
     pub fn create(gpa: Allocator, io: Io, machine_path: []const u8, image_path: []const u8, snap: *const Snapshot, start: u64, label: u32) !*Emu {
         var diag: session_mod.Diagnostic = .{};
-        const s = Session.create(gpa, io, .{ .machine_path = machine_path, .image_path = image_path }, &diag) catch |e| {
+        // Not `gpa`: a session stepped one instruction at a time frees and
+        // translates blocks all the time (a store near code drops them),
+        // and a Debug build's allocator never reuses what is freed -- ten
+        // sessions over t_alu would hold 4 GiB. This one does.
+        const s = Session.create(std.heap.smp_allocator, io, .{ .machine_path = machine_path, .image_path = image_path }, &diag) catch |e| {
             std.log.err("kvmcheck: {s}", .{diag.message()});
             return e;
         };
         errdefer s.destroy();
         _ = s.boot();
+        s.setJit(false, null, null);
+        s.setTraceOpt(false);
         try applyKvmSnapshot(s, snap);
         const self = try gpa.create(Emu);
         self.* = .{ .gpa = gpa, .s = s, .cpu = s.cpuOf(x86.Frontend).?, .start = start, .label = label };
@@ -552,6 +554,9 @@ pub const Options = struct {
     max_steps: u64 = 50_000_000,
     /// Write the snapshot taken at `at[0]` here and stop.
     snapshot_out: []const u8 = "",
+    /// With `tenths`: each session to the halt, not only to the next
+    /// tenth (ten sessions at once at the end).
+    to_end: bool = false,
     verbose: bool = false,
 };
 
@@ -616,174 +621,199 @@ pub fn run(gpa: Allocator, io: Io, opts: Options, out: *Io.Writer) !Result {
     defer bus.deinit();
     try bus.register(devices.serial.COM1_BASE, devices.serial.NUM_REGS, .{ .serial = devices.Serial.init(&console.writer) });
 
-    var points: std.ArrayList(u64) = .empty;
-    defer points.deinit(gpa);
-    try points.appendSlice(gpa, opts.at);
-    var total: u64 = 0;
-    if (opts.tenths) {
-        // The pass that counts.
-        const g = try Guest.init(gpa, &desc);
-        defer g.deinit();
-        try g.loadImage(image);
-        while (total < opts.max_steps) {
-            const o = try g.step(.{}, Guest.busPorts(&bus));
-            total += 1;
-            switch (o) {
-                .stepped => {},
-                .halted => break,
-                else => {
-                    try out.print("{s}: KVM stopped at step {d}: {any}\n", .{ opts.image_path, total, o });
-                    return error.KvmStopped;
-                },
-            }
-        }
-        for (0..10) |k| try points.append(gpa, total * k / 10);
-    }
-    std.mem.sort(u64, points.items, {}, std.sort.asc(u64));
-
-    const g = try Guest.init(gpa, &desc);
-    defer g.deinit();
-    try g.loadImage(image);
-
+    const ctx: Run = .{ .gpa = gpa, .io = io, .opts = opts, .desc = &desc, .image = image, .bus = &bus, .out = out };
     var res: Result = .{};
-    var emus: std.ArrayList(*Emu) = .empty;
-    defer {
-        for (emus.items) |e| e.destroy();
-        emus.deinit(gpa);
+    if (opts.tenths) {
+        // From the reset vector to the halt, which counts the steps (as
+        // the check steps: not as KVM alone would, which runs an INT n's
+        // handler in one); then from every other tenth.
+        const total = try ctx.lockstep(&.{0}, false, &res);
+        var points: [9]u64 = undefined;
+        for (&points, 1..) |*p, k| p.* = total * k / 10;
+        if (res.failures == 0) _ = try ctx.lockstep(&points, !opts.to_end, &res);
+    } else {
+        const points = try gpa.dupe(u64, opts.at);
+        defer gpa.free(points);
+        std.mem.sort(u64, points, {}, std.sort.asc(u64));
+        _ = try ctx.lockstep(points, false, &res);
     }
-    var next: usize = 0;
-    var step_no: u64 = 0;
-    var recent: [8]u64 = @splat(0);
-    var prev_shadow = false;
-    while (step_no < opts.max_steps) {
-        while (next < points.items.len and points.items[next] == step_no) : (next += 1) {
-            var snap = try g.capture(gpa);
-            defer snap.deinit();
-            if (opts.snapshot_out.len > 0) {
-                const bytes = try snap.toBytes(gpa);
-                defer gpa.free(bytes);
-                try Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.snapshot_out, .data = bytes });
-                try out.print("{s}: snapshot at step {d} in {s}\n", .{ opts.image_path, step_no, opts.snapshot_out });
-                return res;
-            }
-            const e = try Emu.create(gpa, io, opts.machine_path, opts.image_path, &snap, step_no, @intCast(next));
-            try emus.append(gpa, e);
-            res.sessions += 1;
-        }
-        var live: ?*Emu = null;
-        for (emus.items) |e| if (!e.failed and !e.done) {
-            live = e;
-            break;
-        };
-        const lead = live orelse {
-            if (next >= points.items.len) break; // nothing left to compare
-            // Before the first start point: KVM alone, the bus its ports.
-            const o = try g.step(.{}, Guest.busPorts(&bus));
-            step_no += 1;
-            switch (o) {
-                .stepped => continue,
-                .halted => break,
-                else => {
-                    try out.print("{s}: KVM stopped at step {d}: {any}\n", .{ opts.image_path, step_no, o });
-                    return error.KvmStopped;
-                },
-            }
-        };
-
-        const pre = try g.view();
-        // The guest's TF, which KVM's registers do not show.
-        const guest_tf = lead.cpu.state.rflags() & F.tf != 0;
-        recent[step_no % recent.len] = pre.pc();
-        const insn = decodeAt(lead, pre);
-        const shadow = insn != null and shadows(insn.?);
-        const is_rep = insn != null and repString(insn.?);
-        for (emus.items) |e| if (!e.failed and !e.done) {
-            try e.step(1);
-            if (is_rep) try e.finishRep(pre.rip);
-        };
-
-        // KVM's step, as the leading session's says.
-        var how: How = .{ .rip = pre.rip, .guest_tf = guest_tf };
-        const after = ks.viewFromCpu(lead.cpu);
-        if (lead.events.items.len > 0 or (insn != null and noSingleStep(insn.?))) {
-            how.at[0] = after.pc();
-            // And at the next instruction, should KVM not take the
-            // exception after all (not a branch's, and not the
-            // instruction itself, which would stop it before it ran).
-            if (insn) |i| {
-                const fall = pre.pc() +% i.len;
-                if (fall != after.pc()) how.at[1] = fall;
-            }
-            for (lead.events.items) |ev| if (ev.number == 1) {
-                // The guest's #DB (TF, INT1): delivered by hand. Not with
-                // a breakpoint at the next instruction, which would be
-                // reported with it.
-                how.deliver_db = true;
-                how.inject_first = lead.retired_last == 0;
-                how.at[1] = null;
-            };
-        }
-        dbg_on = step_no == dbg_step;
-        var o = try g.step(how, lead.portsFor());
-        // A REP the hardware stepped a pass at a time after all.
-        while (is_rep and o == .stepped and how.at[0] == null and (try g.view()).rip == pre.rip) o = try g.step(how, lead.portsFor());
-        step_no += 1;
-        res.steps += 1;
-        const post = try g.view();
-        if (shadow or prev_shadow) for (emus.items) |e| {
-            if (!e.failed and !e.done and e.stop == null and e.cpu.state.rip != post.rip) try e.more(1);
-        };
-        prev_shadow = shadow;
-        // HLT with IF clear: KVM's single step reports it past the HLT,
-        // the interpreter stops on it.
-        const hlt = insn != null and insn.?.op == .hlt and pre.rflags & F.if_ == 0;
-        if (hlt and o == .stepped and post.rip == pre.rip + insn.?.len) o = .halted;
-
-        for (emus.items) |e| {
-            if (e.failed or e.done) continue;
-            var why: std.ArrayList(u8) = .empty;
-            defer why.deinit(gpa);
-            if (o == .halted and e.stop != null and e.cpu.state.rip == pre.rip) e.cpu.state.rip = post.rip;
-            const w_ok = try compare(gpa, e, pre, insn, post, &why);
-            if (o == .port_mismatch and e == lead) {
-                try why.print(gpa, " port {s} {x}:{d} {x} under KVM, not the interpreter's", .{ if (o.port_mismatch.write) "write" else "read", o.port_mismatch.port, o.port_mismatch.size, o.port_mismatch.value });
-            } else if (o == .exit or o == .triple_fault) {
-                try why.print(gpa, " KVM stopped: {any}", .{o});
-            } else if (e.port_pos != e.ports.items.len and e == lead) {
-                try why.print(gpa, " the interpreter's port access {any} not made under KVM", .{e.ports.items[e.port_pos]});
-            }
-            if (o == .halted) {
-                e.done = true;
-                if (e.stop == null) try why.appendSlice(gpa, " KVM halted, the interpreter did not");
-            } else if (e.stop) |st| {
-                try why.print(gpa, " the interpreter stopped ({t}), KVM did not", .{st});
-            }
-            if (why.items.len > 0 or !w_ok) {
-                e.failed = true;
-                res.failures += 1;
-                try out.print("{s}: from the snapshot at step {d}: step {d} at pc {x}", .{ opts.image_path, e.start, step_no, pre.pc() });
-                if (insn) |i| try out.print(" ({t}, {d} bytes)", .{ i.op, i.len });
-                try out.print(":{s}\n  before: rflags {x} rax {x} rcx {x} rdx {x} rsp {x}\n  recent pcs:", .{ why.items, pre.rflags, pre.r[0], pre.r[1], pre.r[2], pre.r[4] });
-                for (0..recent.len) |k| try out.print(" {x}", .{recent[(step_no + 1 + k) % recent.len]});
-                try out.writeByte('\n');
-            }
-        }
-        if (o == .halted) break;
-        if (o != .stepped) {
-            try out.print("{s}: KVM stopped at step {d}: {any}\n", .{ opts.image_path, step_no, o });
-            res.failures += 1;
-            break;
-        }
-    }
-    if (step_no >= opts.max_steps) {
-        try out.print("{s}: no halt in {d} steps\n", .{ opts.image_path, opts.max_steps });
-        res.failures += 1;
-    }
-    for (emus.items) |e| inline for (@typeInfo(Emu.Adopted).@"struct".fields) |f| {
-        @field(res.adopted, f.name) += @field(e.adopted, f.name);
-    };
     if (opts.verbose) try out.print("{s}", .{console.written()});
     return res;
+}
+
+/// What a lockstep run needs.
+const Run = struct {
+    gpa: Allocator,
+    io: Io,
+    opts: Options,
+    desc: *const MachineDesc,
+    image: loader.Image,
+    /// The ports before the first session starts.
+    bus: *devices.PioBus,
+    out: *Io.Writer,
+
+    /// KVM from the reset vector, with a session from a snapshot at each
+    /// of `points` (sorted); `window`: each until the next one starts.
+    /// Returns the steps run.
+    fn lockstep(self: Run, points: []const u64, window: bool, res: *Result) !u64 {
+        const gpa = self.gpa;
+        const io = self.io;
+        const opts = self.opts;
+        const out = self.out;
+        const bus = self.bus;
+        const g = try Guest.init(gpa, self.desc);
+        defer g.deinit();
+        try g.loadImage(self.image);
+
+        var emus: std.ArrayList(*Emu) = .empty;
+        defer {
+            for (emus.items) |e| e.destroy();
+            emus.deinit(gpa);
+        }
+        var next: usize = 0;
+        var step_no: u64 = 0;
+        var recent: [8]u64 = @splat(0);
+        var prev_shadow = false;
+        while (step_no < opts.max_steps) {
+            while (next < points.len and points[next] == step_no) : (next += 1) {
+                var snap = try g.capture(gpa);
+                defer snap.deinit();
+                if (opts.snapshot_out.len > 0) {
+                    const bytes = try snap.toBytes(gpa);
+                    defer gpa.free(bytes);
+                    try Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.snapshot_out, .data = bytes });
+                    try out.print("{s}: snapshot at step {d} in {s}\n", .{ opts.image_path, step_no, opts.snapshot_out });
+                    return step_no;
+                }
+                if (window) {
+                    // The one before ends here: its memory goes.
+                    for (emus.items) |old| {
+                        addAdopted(res, old);
+                        old.destroy();
+                    }
+                    emus.clearRetainingCapacity();
+                }
+                const e = try Emu.create(gpa, io, opts.machine_path, opts.image_path, &snap, step_no, @intCast(next));
+                try emus.append(gpa, e);
+                res.sessions += 1;
+            }
+            var live: ?*Emu = null;
+            for (emus.items) |e| if (!e.failed and !e.done) {
+                live = e;
+                break;
+            };
+            const lead = live orelse {
+                if (next >= points.len) break; // nothing left to compare
+                // Before the first start point: KVM alone, the bus its ports.
+                const o = try g.step(.{}, Guest.busPorts(bus));
+                step_no += 1;
+                switch (o) {
+                    .stepped => continue,
+                    .halted => break,
+                    else => {
+                        try out.print("{s}: KVM stopped at step {d}: {any}\n", .{ opts.image_path, step_no, o });
+                        return error.KvmStopped;
+                    },
+                }
+            };
+
+            const pre = try g.view();
+            // The guest's TF, which KVM's registers do not show.
+            const guest_tf = lead.cpu.state.rflags() & F.tf != 0;
+            recent[step_no % recent.len] = pre.pc();
+            const insn = decodeAt(lead, pre);
+            const shadow = insn != null and shadows(insn.?);
+            const is_rep = insn != null and repString(insn.?);
+            for (emus.items) |e| if (!e.failed and !e.done) {
+                try e.step(1);
+                if (is_rep) try e.finishRep(pre.rip);
+            };
+
+            // KVM's step, as the leading session's says.
+            var how: How = .{ .rip = pre.rip, .guest_tf = guest_tf };
+            const after = ks.viewFromCpu(lead.cpu);
+            if (lead.events.items.len > 0 or (insn != null and noSingleStep(insn.?))) {
+                how.at[0] = after.pc();
+                // And at the next instruction, should KVM not take the
+                // exception after all (not a branch's, and not the
+                // instruction itself, which would stop it before it ran).
+                if (insn) |i| {
+                    const fall = pre.pc() +% i.len;
+                    if (fall != after.pc()) how.at[1] = fall;
+                }
+                for (lead.events.items) |ev| if (ev.number == 1) {
+                    // The guest's #DB (TF, INT1): delivered by hand. Not with
+                    // a breakpoint at the next instruction, which would be
+                    // reported with it.
+                    how.deliver_db = true;
+                    how.inject_first = lead.retired_last == 0;
+                    how.at[1] = null;
+                };
+            }
+            var o = try g.step(how, lead.portsFor());
+            // A REP the hardware stepped a pass at a time after all.
+            while (is_rep and o == .stepped and how.at[0] == null and (try g.view()).rip == pre.rip) o = try g.step(how, lead.portsFor());
+            step_no += 1;
+            res.steps += 1;
+            const post = try g.view();
+            if (shadow or prev_shadow) for (emus.items) |e| {
+                if (!e.failed and !e.done and e.stop == null and e.cpu.state.rip != post.rip) try e.more(1);
+            };
+            prev_shadow = shadow;
+            // HLT with IF clear: KVM's single step reports it past the HLT,
+            // the interpreter stops on it.
+            const hlt = insn != null and insn.?.op == .hlt and pre.rflags & F.if_ == 0;
+            if (hlt and o == .stepped and post.rip == pre.rip + insn.?.len) o = .halted;
+
+            for (emus.items) |e| {
+                if (e.failed or e.done) continue;
+                var why: std.ArrayList(u8) = .empty;
+                defer why.deinit(gpa);
+                if (o == .halted and e.stop != null and e.cpu.state.rip == pre.rip) e.cpu.state.rip = post.rip;
+                const w_ok = try compare(gpa, e, pre, insn, post, &why);
+                if (o == .port_mismatch and e == lead) {
+                    try why.print(gpa, " port {s} {x}:{d} {x} under KVM, not the interpreter's", .{ if (o.port_mismatch.write) "write" else "read", o.port_mismatch.port, o.port_mismatch.size, o.port_mismatch.value });
+                } else if (o == .exit or o == .triple_fault) {
+                    try why.print(gpa, " KVM stopped: {any}", .{o});
+                } else if (e.port_pos != e.ports.items.len and e == lead) {
+                    try why.print(gpa, " the interpreter's port access {any} not made under KVM", .{e.ports.items[e.port_pos]});
+                }
+                if (o == .halted) {
+                    e.done = true;
+                    if (e.stop == null) try why.appendSlice(gpa, " KVM halted, the interpreter did not");
+                } else if (e.stop) |st| {
+                    try why.print(gpa, " the interpreter stopped ({t}), KVM did not", .{st});
+                }
+                if (why.items.len > 0 or !w_ok) {
+                    e.failed = true;
+                    res.failures += 1;
+                    try out.print("{s}: from the snapshot at step {d}: step {d} at pc {x}", .{ opts.image_path, e.start, step_no, pre.pc() });
+                    if (insn) |i| try out.print(" ({t}, {d} bytes)", .{ i.op, i.len });
+                    try out.print(":{s}\n  before: rflags {x} rax {x} rcx {x} rdx {x} rsp {x}\n  recent pcs:", .{ why.items, pre.rflags, pre.r[0], pre.r[1], pre.r[2], pre.r[4] });
+                    for (0..recent.len) |k| try out.print(" {x}", .{recent[(step_no + 1 + k) % recent.len]});
+                    try out.writeByte('\n');
+                }
+            }
+            if (o == .halted) break;
+            if (o != .stepped) {
+                try out.print("{s}: KVM stopped at step {d}: {any}\n", .{ opts.image_path, step_no, o });
+                res.failures += 1;
+                break;
+            }
+        }
+        if (step_no >= opts.max_steps) {
+            try out.print("{s}: no halt in {d} steps\n", .{ opts.image_path, opts.max_steps });
+            res.failures += 1;
+        }
+        for (emus.items) |e| addAdopted(res, e);
+        return step_no;
+    }
+};
+
+fn addAdopted(res: *Result, e: *const Emu) void {
+    inline for (@typeInfo(Emu.Adopted).@"struct".fields) |f| {
+        @field(res.adopted, f.name) += @field(e.adopted, f.name);
+    }
 }
 
 /// Compare a session's state after its step with KVM's (`kv`), first
@@ -820,6 +850,8 @@ fn compare(gpa: Allocator, e: *Emu, pre: View, insn_opt: ?decode.Insn, kv: View,
                 e.adopted.timestamp += 1;
             },
             .cpuid => {
+                // KVM answers leaf 0xd's EBX (the XSAVE area's size)
+                // itself, though qemu64 has no XSAVE.
                 if (!std.mem.eql(u64, ev.r[0..4], kv.r[0..4])) e.adopted.cpuid += 1;
                 st.r[0..4].* = kv.r[0..4].*;
             },
