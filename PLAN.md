@@ -67,7 +67,7 @@ every ARM profile, MIPS32 and RISC-V32.
 the gate every commit passes on a Debug build.
 
 **Next** (§4): M13 is done (MIPS-1 to MIPS-6, RV-1 to RV-5); M14, the
-x86 frontend, needs its design. Open on MIPS: a timer interrupt one
+x86 frontend, is designed (X86-1 to X86-6) and under way. Open on MIPS: a timer interrupt one
 instruction early around the 600Mth (MIPS-5). Open on RISC-V: what §4's
 "not in scope" lists (F/D, B, V, RV64, vendor interrupt controllers).
 Open on ARM: half-precision arithmetic (ARMv8.2), EL2/EL3, and the speed
@@ -2462,6 +2462,141 @@ The old M7 and M8: an x86 decoder and lifter, differentially tested against
 capstone, so that a KVM snapshot can be handed to the interpreter; and constant
 folding, dead code elimination and liveness, which matter less for speed than
 for making a dump readable.
+
+The second half is done already: IR 3's optimiser (src/ir/opt.zig) has
+constant folding, copy propagation, dead code and dead global writes,
+and ir/defer.zig carries the liveness across blocks. What is left is
+the frontend.
+
+**x86 design (proposed 2026-11-22).** The target is everything the KVM
+half can snapshot -- real mode, 32-bit protected mode and 64-bit long
+mode (arch/x86_64.zig's `CpuMode`) -- and, as for the other
+architectures, Linux on QEMU's board to a shell. The CPU is QEMU's
+`qemu64` less SVM: x86-64 with SSE, SSE2, SSE3, CX16, LAHF_LM, NX,
+SYSCALL; no SSSE3/SSE4, AVX, XSAVE, SMEP/SMAP, PCID. That is the
+x86-64 baseline a compiler targets by default, and a kernel on it saves
+FP state with FXSAVE. The board is QEMU's **microvm**: no PCI, no ACPI
+needed, an ISA 16550, the i8259 pair, the PIT, the RTC, a LAPIC and an
+IOAPIC, and fw_cfg. Its firmware, qboot (`bios-microvm.bin`, in QEMU's
+share directory), is small: it starts at the reset vector in real mode,
+reads the kernel from fw_cfg and enters it. So the boot covers every
+mode from reset, as RISC-V's covered OpenSBI. QEMU 11.1.1 is the
+oracle as before: `-icount`, one instruction per TB, and `-d cpu`. Its
+undefined flags (MUL's ZF, BSF's on zero, a shift's OF beyond 1) are
+taken as QEMU's, which unicorn shares, so the fuzz diff holds them too.
+
+The engine questions:
+
+- **Flags.** One global for each of CF, ZF, SF and OF, holding 0 or 1.
+  AF is a global too. PF is kept lazily as the result's low byte, and
+  `parity` reads it. The optimiser already drops a flag write that the
+  next instruction overwrites, and defer.zig drops one the successor
+  block overwrites. So the exact interpreter pays for eager flags but
+  the fast path mostly doesn't. QEMU's lazy `cc_op` would save the exact
+  interpreter work; it would cost every flag reader a helper or a
+  switch, and the optimiser could no longer see through it. If the
+  speed numbers say otherwise, revisit.
+- **The pc.** The trace's and the block key's pc is the linear address,
+  CS.base + RIP; RIP is a register like the others. The block key
+  carries what QEMU's hflags do: the mode (real, virtual-8086,
+  protected, long, compatibility); CS.D and SS.B; CPL; whether DS, ES
+  and SS are flat (when they are, an access adds no base); TF; and the
+  interrupt shadow after STI or MOV SS. Segment limits are not checked
+  on data accesses, as QEMU doesn't check them.
+- **Variable length.** An instruction is 1 to 15 bytes. The decoder
+  reads through `mmuProbe` as Thumb-2's second halfword does. A block
+  may span pages (it is keyed on every page it touches). The 16th
+  byte is #GP, as is a fetch beyond 15 bytes.
+- **Self-modifying code.** x86 has no flush instruction, so code
+  written is code run: a store that hits a page of the running block
+  stops it after that instruction. This is the stop point the optimiser
+  already keeps for a device's interrupt request. The block is dropped
+  and the next instruction is lifted afresh. QEMU does the same.
+- **Port I/O.** Ports are a 64 KiB window of the physical space above
+  anything the CPU addresses (`io_base`, 2^52). A machine file maps a
+  device there with `"io": 0x3f8` in place of `"base"`. IN/OUT and the
+  string forms become accesses at `io_base + port`, unprivileged-checked
+  by IOPL in the lifter. Plugins, MMIO models, tracing and taint then
+  need nothing new. The ns16550 plugin works as it is.
+- **Segments and descriptors** are CPU state: selector, base, limit and
+  attributes for each, plus GDTR, IDTR, LDTR and TR. They are loaded by
+  helpers that read the tables through the MMU (a fault there is the
+  instruction's). Exceptions and interrupts are delivered by a helper,
+  as in QEMU's `do_interrupt`: real-mode IVT, protected-mode gates and
+  task-state stacks, long-mode IST. A task switch through a gate is
+  #GP (Linux doesn't use one).
+- **The trace line**: `pc=` (linear), then rax-r15, rflags (with the
+  lazy PF and the flags folded in), and in protected or long mode the
+  six selectors. 32-bit and real mode print the low halves (`eax`).
+  The oracle's line is QEMU's `-d cpu` dump converted, as for the
+  others.
+
+Phases:
+
+- **X86-1. Decoder and disassembler.** One table-driven decoder for all
+  three modes: legacy prefixes, REX, ModRM/SIB/displacements, the
+  one-byte, 0F, 0F38 and 0F3A maps, x87 escapes, and SSE's mandatory
+  prefixes. It is shared by the lifter and a disassembler in capstone
+  5's Intel syntax, both `ladybug disas --arch x86-16/x86-32/x86-64` and
+  in traces. tools/x86_disas_diff.py and a gate check hold it to
+  capstone on random words and on real code (the kernel, once built).
+  Acceptance: no difference from capstone, coverage over 85% of what
+  capstone decodes in 64-bit mode.
+- **X86-2. The 64-bit integer ISA.** src/arch/x86/ (lift.zig, cpu.zig);
+  flat long mode at CPL 0, as the KVM half starts one: the ALU and
+  flags, shifts and rotates, MUL/IMUL/DIV/IDIV (#DE), BT*, BSF/BSR,
+  CMOVcc/SETcc/Jcc, the string instructions with REP, XCHG, CMPXCHG
+  (and 8B/16B), XADD, LOCK, BSWAP, MOVSX/MOVZX, LEA, PUSH/POP,
+  CALL/RET, ENTER/LEAVE, CPUID (qemu64's leaves), RDTSC, and 16/32-bit
+  operand and address sizes. tests/firmware/x86/ is built with gcc
+  -m64 -ffreestanding. A start.S runs from the reset vector to long
+  mode under qboot's role, and ladybug's machine file can enter at the
+  64-bit entry directly with the register state oracle_x86.py records.
+  The oracle's trace starts there (`--start-pc`), as RISC-V's started
+  past OpenSBI. tools/x86_fuzz_diff.py runs straight-line programs and
+  memory forms against unicorn. Acceptance: t_hello, t_alu, t_branch,
+  t_ldst, t_muldiv, t_string and t_atomic match QEMU's UART and trace.
+- **X86-3. The system.** Real mode, protected mode and long mode, with
+  the transitions between them (CR0.PE, EFER.LME, CR0.PG, far jumps);
+  descriptor loads; CPL 0 and 3; interrupts and exceptions with error
+  codes through the IVT/IDT; IRET, SYSCALL/SYSRET, SYSENTER/SYSEXIT,
+  SWAPGS, INT n/INT3/INTO, HLT, CLI/STI, IOPL; the CRs, DRs (read and
+  write, no breakpoints), MSRs (EFER, STAR/LSTAR/FMASK, FS/GS bases, PAT,
+  TSC, APIC base, the SYSENTER three); paging (32-bit, PAE, 4-level;
+  4K, 2M/4M and 1G pages; A/D, NX, WP, U/S, global pages, INVLPG, CR3
+  flushes) with #PF's error code and CR2. The ports window. Acceptance:
+  t_hello's boot from the reset vector, then t_mode (real -> protected
+  -> long and back), t_trap, t_pf and t_user match QEMU's trace from
+  reset.
+- **X86-4. SSE, SSE2 and SSE3, and x87.** Integer and floating-point
+  SSE on the v128 IR and softfloat (MXCSR's rounding and exception
+  flags; DAZ/FTZ), FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, and #NM via CR0.TS.
+  x87 is done to the extent the kernel census and Buildroot's userland
+  need. The 80-bit format is softfloat work; it is scoped at the census,
+  not before. Acceptance: t_sse and t_fp match QEMU; the fuzz diff covers
+  SSE.
+- **X86-5. KVM to the interpreter.** `ladybug emu --from-kvm snap` builds
+  an x86 machine from a KVM snapshot (`kvm_regs`, `kvm_sregs`, the RAM,
+  and the MSRs the snapshot gains) and runs it on the IR. The check
+  runs a test image under KVM to an instruction count, snapshots it,
+  then continues under both KVM single-stepping and the interpreter,
+  and compares every step's registers. Flags that are architecturally
+  undefined are masked there, since hardware's are not QEMU's.
+  Acceptance: the x86 suite agrees with KVM from a snapshot at every
+  tenth of its run.
+- **X86-6. microvm and Linux.** The board as plugins (i8259, PIT, RTC,
+  16550 on the ports, fw_cfg) and in the core (the LAPIC and its timer,
+  the IOAPIC, as RISC-V's ACLINT and PLIC went); qboot from reset;
+  machines/x86-microvm-linux.json; firmware/build_x86_64.sh (Buildroot,
+  as for riscv32: Linux 6.12, musl, an initramfs). The TSC and the
+  LAPIC timer run on QEMU's icount clock. Acceptance: the kernel's first
+  20M instructions match QEMU's fingerprint, and it boots to a shell
+  whose console is QEMU's word for word.
+
+Not in scope: SSSE3 and later, AVX, XSAVE, AES-NI, SMM, VMX/SVM,
+task switches, the I/O permission bitmap (IOPL alone decides),
+segment-limit checks on data, and multiple CPUs. The KVM half stays as
+it is.
 
 ---
 
