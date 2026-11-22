@@ -828,6 +828,9 @@ pub const AddressSpace = struct {
                 return e;
             };
         }
+        // Pages that are physically contiguous: the access has one physical
+        // address after all, for the hooks (a trace records the bytes there).
+        if (pas[1] == pas[0] + first) self.last_phys = pas[0];
         var bytes: [8]u8 = undefined;
         if (kind == .write) writeValue(bytes[0..size], value, endian);
         for (0..size) |i| {

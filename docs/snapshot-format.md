@@ -55,7 +55,9 @@ six below are required. The tags are four bytes, space-padded: `"MEM "`.
 The image hash covers, per loaded segment in order, its address (u64),
 length (u64), bytes and zero-fill length (u64), then the entry point. The
 address is the one the segment was loaded at -- an ELF's `p_paddr`, which
-is where flash is for firmware linked to run from it.
+is where flash is for firmware linked to run from it. A segment of
+zero-fill alone whose `p_paddr` is not its `p_vaddr` (a `.bss` with a load
+address of its own) is not loaded, and not in the hash.
 
 ### CPUS -- the CPU state, described
 

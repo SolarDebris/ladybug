@@ -135,7 +135,8 @@ def read_snapshot(data):
 
 def image_hash(elf):
     """The doc: per loaded segment in order, address u64, length u64, bytes,
-    zero-fill length u64; then the entry point. (Which address -- p_paddr or
+    zero-fill length u64; then the entry point; a zero-fill-only segment
+    whose p_paddr is not its p_vaddr is not loaded. (Which address -- p_paddr or
     p_vaddr -- and whether the entry is a u64 the doc does not say: try both.)"""
     d = open(elf, "rb").read()
     assert d[:4] == b"\x7fELF" and d[4] in (1, 2), "not an ELF"
@@ -146,7 +147,7 @@ def image_hash(elf):
         phentsize, phnum = struct.unpack_from(e + "HH", d, 42)
         for i in range(phnum):
             t, off, va, pa, fsz, msz = struct.unpack_from(e + "IIIIII", d, phoff + i * phentsize)
-            if t == 1 and msz:
+            if t == 1 and msz and not (fsz == 0 and pa != va):
                 segs.append((va, pa, d[off:off + fsz], msz - fsz))
     else:
         # ELF64 (x86-64): p_type, p_flags, then u64 offset, vaddr, paddr,
@@ -155,7 +156,7 @@ def image_hash(elf):
         phentsize, phnum = struct.unpack_from(e + "HH", d, 54)
         for i in range(phnum):
             t, _, off, va, pa, fsz, msz = struct.unpack_from(e + "IIQQQQQ", d, phoff + i * phentsize)
-            if t == 1 and msz:
+            if t == 1 and msz and not (fsz == 0 and pa != va):
                 segs.append((va, pa, d[off:off + fsz], msz - fsz))
     out = {}
     for which in ("paddr", "vaddr"):

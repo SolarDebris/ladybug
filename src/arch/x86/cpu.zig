@@ -77,8 +77,9 @@ pub const State = extern struct {
     sf: u64 = 0,
     of: u64 = 0,
     df: u64 = 0,
-    /// RFLAGS less the bits above (bit 1 always set).
-    eflags: u64 = 2,
+    /// RFLAGS less the bits above (bit 1 always set). Not named `eflags`:
+    /// the trace schema would answer the 32-bit line's `eflags` with it.
+    flags_rest: u64 = 2,
     seg_base: [6]u64 = @splat(0),
     seg_limit: [6]u32 = @splat(0xffff),
     seg_attr: [6]u32 = @splat(0),
@@ -90,7 +91,7 @@ pub const State = extern struct {
     /// RFLAGS with the flags folded in.
     pub fn rflags(self: *const State) u64 {
         const p: u64 = @intFromBool(@popCount(@as(u8, @truncate(self.pf))) & 1 == 0);
-        return self.eflags | (self.cf & 1) | p << 2 | (self.af & 1) << 4 | (self.zf & 1) << 6 |
+        return self.flags_rest | (self.cf & 1) | p << 2 | (self.af & 1) << 4 | (self.zf & 1) << 6 |
             (self.sf & 1) << 7 | (self.df & 1) << 10 | (self.of & 1) << 11;
     }
 
@@ -103,7 +104,7 @@ pub const State = extern struct {
         self.sf = (v >> 7) & 1;
         self.df = (v >> 10) & 1;
         self.of = (v >> 11) & 1;
-        self.eflags = (v & ~(F.arith | F.df)) | 2;
+        self.flags_rest = (v & ~(F.arith | F.df)) | 2;
     }
 
     /// 64-bit code: EFER.LMA and CS.L.
@@ -122,7 +123,7 @@ const layout = lift.Layout{
     .sf = @offsetOf(State, "sf"),
     .of = @offsetOf(State, "of"),
     .df = @offsetOf(State, "df"),
-    .eflags = @offsetOf(State, "eflags"),
+    .eflags = @offsetOf(State, "flags_rest"),
     .seg_base = @offsetOf(State, "seg_base"),
 };
 
@@ -620,7 +621,7 @@ pub const Cpu = struct {
     /// What `pc` and `mode` read between blocks that the IR writes.
     pub const engine_state: []const [2]u32 = &.{
         .{ @offsetOf(State, "rip"), 8 },
-        .{ @offsetOf(State, "eflags"), 8 },
+        .{ @offsetOf(State, "flags_rest"), 8 },
     };
 
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
@@ -639,13 +640,13 @@ pub const Cpu = struct {
         if (st.seg_attr[ss] & A.db != 0) m |= M.ss32;
         m |= @as(u64, self.cpl()) << M.cpl_shift;
         if (st.cr0 & 1 != 0) m |= M.pe;
-        if (st.eflags & F.vm != 0) m |= M.vm86;
+        if (st.flags_rest & F.vm != 0) m |= M.vm86;
         if (st.efer & EFER.lma != 0) m |= M.lma;
         if (st.seg_base[ds] | st.seg_base[es] | st.seg_base[ss] == 0) m |= M.flat;
-        if (st.eflags & F.tf != 0) m |= M.tf;
+        if (st.flags_rest & F.tf != 0) m |= M.tf;
         if (self.sys.shadow != 0) m |= M.shadow;
-        if (st.eflags & F.rf != 0) m |= M.rf;
-        m |= ((st.eflags >> 12) & 3) << M.iopl_shift;
+        if (st.flags_rest & F.rf != 0) m |= M.rf;
+        m |= ((st.flags_rest >> 12) & 3) << M.iopl_shift;
         if (!code64) m |= (st.seg_base[cs] & 0xffff_ffff) << M.cs_base_shift;
         return m;
     }
@@ -985,10 +986,10 @@ pub const Cpu = struct {
     /// raise #GP, #SS or #NP with the selector.
     fn loadSeg(self: *Cpu, n: usize, sel: u16) Fault!void {
         const st = &self.state;
-        if (st.cr0 & 1 == 0 or st.eflags & F.vm != 0) {
+        if (st.cr0 & 1 == 0 or st.flags_rest & F.vm != 0) {
             st.seg_sel[n] = sel;
             st.seg_base[n] = @as(u64, sel) << 4;
-            if (st.eflags & F.vm != 0) {
+            if (st.flags_rest & F.vm != 0) {
                 st.seg_limit[n] = 0xffff;
                 st.seg_attr[n] = A.p | A.s | (3 << A.dpl_shift) | 0x200 | A.accessed;
             }
@@ -1130,7 +1131,7 @@ pub const Cpu = struct {
         st.seg_sel[cs] = sel;
         st.seg_base[cs] = @as(u64, sel) << 4;
         st.rip = ent & 0xffff;
-        st.eflags &= ~(F.if_ | F.tf | F.ac | F.rf);
+        st.flags_rest &= ~(F.if_ | F.tf | F.ac | F.rf);
     }
 
     /// A gate's checks common to both protected-mode IDTs: its type, its
@@ -1179,7 +1180,7 @@ pub const Cpu = struct {
             const index = 8 * level + 4;
             if (index + 7 > s.tr.limit) return self.fail(Vec.ts, s.tr.sel & 0xfffc);
             rsp = try self.readLin(s.tr.base + index, 8);
-        } else if (st.eflags & F.vm != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
+        } else if (st.flags_rest & F.vm != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
         rsp &= ~@as(u64, 0xf);
         var w: Writes = .{};
         for ([_]u64{ st.seg_sel[ss], st.r[4], fl, st.seg_sel[cs], ret }) |v| {
@@ -1191,8 +1192,8 @@ pub const Cpu = struct {
             w.add(rsp, 8, err);
         }
         try self.commit(&w);
-        if ((gate >> 40) & 1 == 0) st.eflags &= ~F.if_;
-        st.eflags &= ~(F.tf | F.vm | F.rf | F.nt);
+        if ((gate >> 40) & 1 == 0) st.flags_rest &= ~F.if_;
+        st.flags_rest &= ~(F.tf | F.vm | F.rf | F.nt);
         if (new_stack) self.setSeg(ss, t.dpl, 0, 0, @as(u32, t.dpl) << A.dpl_shift);
         st.r[4] = rsp;
         const sel: u16 = @truncate(gate >> 16);
@@ -1222,7 +1223,7 @@ pub const Cpu = struct {
             new_ss = .{ .sel = tss.ss, .d = tss.d };
             ssp = descBase(tss.d);
             mask = spMask(descAttr(tss.d));
-        } else if (st.eflags & F.vm != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
+        } else if (st.flags_rest & F.vm != 0) return self.fail(Vec.gp, @as(u32, @truncate(gate >> 16)) & 0xfffc);
         const size: u8 = if ((gate >> 43) & 1 != 0) 4 else 2;
         var w: Writes = .{};
         var vals: [6]u64 = undefined;
@@ -1245,8 +1246,8 @@ pub const Cpu = struct {
             w.add((ssp + (esp & mask)) & 0xffff_ffff, size, v & sizeMask(size));
         }
         try self.commit(&w);
-        if ((gate >> 40) & 1 == 0) st.eflags &= ~F.if_;
-        st.eflags &= ~(F.tf | F.vm | F.rf | F.nt);
+        if ((gate >> 40) & 1 == 0) st.flags_rest &= ~F.if_;
+        st.flags_rest &= ~(F.tf | F.vm | F.rf | F.nt);
         if (new_ss) |n_ss| self.setSegFromDesc(ss, (n_ss.sel & 0xfffc) | t.dpl, n_ss.d);
         self.setSp(esp, mask);
         const sel: u16 = @truncate(gate >> 16);
@@ -1285,7 +1286,7 @@ pub const Cpu = struct {
     /// code segment (call and task gates are not modelled: #GP).
     fn farJump(self: *Cpu, sel: u16, off: u64) Fault!void {
         const st = &self.state;
-        if (st.cr0 & Cr0.pe == 0 or st.eflags & F.vm != 0) {
+        if (st.cr0 & Cr0.pe == 0 or st.flags_rest & F.vm != 0) {
             st.seg_sel[cs] = sel;
             st.seg_base[cs] = @as(u64, sel) << 4;
             st.rip = off;
@@ -1312,7 +1313,7 @@ pub const Cpu = struct {
     /// bytes), then jump.
     fn farCall(self: *Cpu, sel: u16, off: u64, osz: u8, next: u64) Fault!void {
         const st = &self.state;
-        const real = st.cr0 & Cr0.pe == 0 or st.eflags & F.vm != 0;
+        const real = st.cr0 & Cr0.pe == 0 or st.flags_rest & F.vm != 0;
         var d: u64 = 0;
         if (!real) {
             d = try self.codeDesc(sel);
@@ -1360,7 +1361,7 @@ pub const Cpu = struct {
     /// real mode).
     fn farReturn(self: *Cpu, osz: u8, iret: bool, addend: u64) Fault!void {
         const st = &self.state;
-        const real = st.cr0 & Cr0.pe == 0 or st.eflags & F.vm != 0;
+        const real = st.cr0 & Cr0.pe == 0 or st.flags_rest & F.vm != 0;
         const mask: u64 = if (osz == 8) std.math.maxInt(u64) else if (real) 0xffff else spMask(st.seg_attr[ss]);
         var sp = st.r[4];
         const new_rip = try self.popFar(&sp, mask, osz);
@@ -1379,7 +1380,7 @@ pub const Cpu = struct {
             }
             return;
         }
-        if (iret and st.eflags & F.nt != 0) return self.fail(Vec.gp, 0); // task return: not modelled
+        if (iret and st.flags_rest & F.nt != 0) return self.fail(Vec.gp, 0); // task return: not modelled
         const c = self.cpl();
         const d = try self.codeDesc(new_cs);
         const rpl: u2 = @truncate(new_cs);
@@ -1428,7 +1429,7 @@ pub const Cpu = struct {
             // What IRET may change: by the *old* CPL.
             var m: u64 = F.tf | F.ac | F.id | F.rf | F.nt;
             if (c == 0) m |= F.iopl;
-            if (c <= (st.eflags >> 12) & 3) m |= F.if_;
+            if (c <= (st.flags_rest >> 12) & 3) m |= F.if_;
             if (osz == 2) m &= 0xffff;
             self.loadFlags(new_fl, m);
         }
@@ -1487,7 +1488,7 @@ pub const Cpu = struct {
             st.rip = if (code64) s.lstar else s.cstar;
         } else {
             st.r[1] = next & 0xffff_ffff;
-            st.eflags &= ~(F.if_ | F.rf | F.vm);
+            st.flags_rest &= ~(F.if_ | F.rf | F.vm);
             self.setSeg(cs, sel & 0xfffc, 0, 0xffff_ffff, flatCode(false, 0));
             self.setSeg(ss, (sel +% 8) & 0xfffc, 0, 0xffff_ffff, flatData(0));
             st.rip = s.star & 0xffff_ffff;
@@ -1513,7 +1514,7 @@ pub const Cpu = struct {
                 st.rip = st.r[1] & 0xffff_ffff;
             }
         } else {
-            st.eflags |= F.if_;
+            st.flags_rest |= F.if_;
             self.setSeg(cs, sel | 3, 0, 0xffff_ffff, flatCode(false, 3));
             st.rip = st.r[1] & 0xffff_ffff;
         }
@@ -1527,7 +1528,7 @@ pub const Cpu = struct {
         const st = &self.state;
         const s = &self.sys;
         if (st.cr0 & Cr0.pe == 0 or s.sysenter_cs & 0xfffc == 0) return self.fail(Vec.gp, 0);
-        st.eflags &= ~(F.vm | F.if_ | F.rf);
+        st.flags_rest &= ~(F.vm | F.if_ | F.rf);
         const sel: u16 = @truncate(s.sysenter_cs);
         self.setSeg(cs, sel & 0xfffc, 0, 0xffff_ffff, flatCode(st.efer & EFER.lma != 0, 0));
         self.setSeg(ss, (sel +% 8) & 0xfffc, 0, 0xffff_ffff, flatData(0));
@@ -1785,7 +1786,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         // With interrupts off nothing can wake it: the run ends at the HLT,
         // which does not retire (QEMU logs no line for it).
-        if (self.state.eflags & F.if_ == 0) return self.stopWith(.{ .wfi = args[0] });
+        if (self.state.flags_rest & F.if_ == 0) return self.stopWith(.{ .wfi = args[0] });
         self.syncClock();
         self.sleeping = true;
         self.sleep_pc = args[0];
