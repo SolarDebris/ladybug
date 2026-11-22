@@ -87,8 +87,9 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
 
 /// The GDB stub's registers (src/gdbstub/regs.zig): GDB's x86-64 core
 /// (64bit-core.xml: the GPRs in GDB's order, RIP, EFLAGS, the selectors,
-/// then the x87 registers, which ladybug does not model and reads as
-/// zeros), SSE (likewise zeros: no SSE state yet) and the segment bases.
+/// then the x87's: ST0-7 read as zeros, FCTRL, FSTAT and FTAG as they are,
+/// the instruction and operand pointers as zeros), SSE (XMM0-15, MXCSR)
+/// and the segment bases.
 /// 64-bit only: in a 16- or 32-bit mode GDB still sees the 64-bit
 /// registers.
 pub const gdb = struct {
@@ -98,6 +99,8 @@ pub const gdb = struct {
     const EFLAGS = 0;
     /// The selectors are `SEL + es..gs`.
     const SEL = 1;
+    /// FCW, FSW (TOP in place) and the full tag word.
+    const FPU = 8;
 
     const q: regs.Reg = .{ .name = "", .bits = 64, .from = .zero };
     const gprs = regs.named(&.{ "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp" }, "r", 0, q);
@@ -121,15 +124,15 @@ pub const gdb = struct {
         }
         for (0..8) |i| r[24 + i] = .{ .name = std.fmt.comptimePrint("st{d}", .{i}), .bits = 80, .type = "i387_ext", .from = .zero };
         for ([_][]const u8{ "fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop" }, 32..) |n, i| {
-            r[i] = .{ .name = n, .group = "float", .from = .zero };
+            r[i] = .{ .name = n, .group = "float", .from = if (i < 35) .{ .special = FPU + @as(u16, @intCast(i - 32)) } else .zero };
         }
         break :core r;
     };
     const sse = sse: {
         @setEvalBranchQuota(100_000);
         var r: [17]regs.Reg = undefined;
-        for (0..16) |i| r[i] = .{ .name = std.fmt.comptimePrint("xmm{d}", .{i}), .bits = 128, .type = "uint128", .from = .zero };
-        r[16] = .{ .name = "mxcsr", .group = "vector", .from = .zero };
+        for (0..16) |i| r[i] = .{ .name = std.fmt.comptimePrint("xmm{d}", .{i}), .bits = 128, .type = "uint128", .from = .{ .state = std.fmt.comptimePrint("xmm{d}", .{2 * i}) } };
+        r[16] = .{ .name = "mxcsr", .group = "vector", .from = .{ .state = "mxcsr" } };
         break :sse r;
     };
     const segments = [_]regs.Reg{
@@ -145,7 +148,12 @@ pub const gdb = struct {
     pub fn read(cpu: *Cpu, id: u16) u64 {
         if (id == EFLAGS) return cpu.status() & 0xffff_ffff;
         if (id >= SEL and id < SEL + 6) return cpu.state.seg_sel[id - SEL];
-        return 0;
+        return switch (id) {
+            FPU => cpu.state.fpuc,
+            FPU + 1 => cpu.state.fsw(),
+            FPU + 2 => @import("x87.zig").fullTags(&cpu.state),
+            else => 0,
+        };
     }
 
     /// EFLAGS; a selector is a descriptor load, the guest's to make.
