@@ -21,8 +21,9 @@ to its API, irqfz to 40 seeds), which matters only when one of them is
 named with --only.
 
 The checks run side by side as jobs on a pool (-j N, by default half the
-CPUs). Each has its own scratch directory, which is its working directory
-and its $TMPDIR, so no two share a temporary file or an output. A check
+CPUs, or one per GB of MemAvailable if that is fewer). Each has its own
+scratch directory, which is its working directory and its $TMPDIR, so
+no two share a temporary file or an output. A check
 that runs its own threads takes that many of the N slots, and each one
 declares roughly how much memory it needs; a job starts only when its
 slots are free and the memory left (--mem, by default 3/4 of what is
@@ -133,7 +134,7 @@ class Check:
     name: str
     cmd: list
     cpu: int = 1
-    mem: float = 0.5
+    mem: float = 0.25
     est: float = 60
     script: bool = True
     group: str | None = None
@@ -214,11 +215,11 @@ CHECKS = [
       mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
-                     mem=ARCH_MEM.get(a, 0.5)) for a in ARCHES]
+                     mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]
 
 # The per-commit tier (--quick).
-# Seconds into the run after which the first job that does not fit stops the
-# ones behind it from starting: a wide job otherwise waits on narrow ones.
+# Seconds into the run after which a wide job that does not fit stops the
+# ones behind it from starting: it would otherwise wait on narrow ones.
 STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
@@ -378,6 +379,19 @@ def run_job(argv, scratch, env, cwd, procs, lock) -> Result:
     return Result(text, p.returncode, time.time() - t, ru.ru_maxrss / (1 << 20))
 
 
+# Memory a job slot is budgeted by default: most checks peak well under it,
+# and --mem keeps the few big ones (CHECKS' mem=) from landing together.
+JOB_GB = 1.0
+
+
+def default_jobs(avail) -> int:
+    """Half the CPUs, but no more slots than MemAvailable has JOB_GBs: on a
+    machine whose memory something else holds, the gate runs narrower
+    rather than into swap."""
+    n = max(1, (os.cpu_count() or 2) // 2)
+    return max(1, min(n, int(avail / JOB_GB))) if avail else n
+
+
 def mem_available_gb() -> float | None:
     try:
         for line in open("/proc/meminfo"):
@@ -400,8 +414,9 @@ def main(argv=None) -> int:
     ap.add_argument("--quick", action="store_true",
                     help="the per-commit tier (unit, trace, determinism, snapshot, the disassemblers,"
                          " arch), with the slow checks narrowed if --only names them")
-    ap.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2),
-                    help="checks side by side, in CPU slots (default: half the CPUs)")
+    ap.add_argument("-j", "--jobs", type=int,
+                    help="checks side by side, in CPU slots (default: half the CPUs, and no more"
+                         f" than one per {JOB_GB:g} GB of MemAvailable)")
     ap.add_argument("--mem", type=float,
                     help="GB the jobs together may plan to use (default: 3/4 of MemAvailable)")
     ap.add_argument("--scratch", help="where the jobs' scratch directories go (default: a new"
@@ -417,8 +432,8 @@ def main(argv=None) -> int:
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     want = a.only.split(",") if a.only else list(QUICK_TIER) if a.quick else None
-    slots = max(1, a.jobs)
     avail = mem_available_gb()
+    slots = max(1, a.jobs if a.jobs else default_jobs(avail))
     mem = a.mem if a.mem else max(4.0, 0.75 * avail) if avail else 1e9
     ref = a.ref_ladybug or reference(lb)
     print(f"percommit: {lb}" + (f"\n  reference: {ref}" if ref else "\n  reference: none (trace checks skipped)"))
@@ -478,8 +493,10 @@ def main(argv=None) -> int:
     done: queue.Queue = queue.Queue()
     procs: set = set()
     lock = threading.Lock()
+    started: dict[str, float] = {}
 
     def start(c):
+        started[c.name] = time.time()
         scratch = os.path.join(root, c.name)
         os.makedirs(os.path.join(scratch, "tmp"), exist_ok=True)
         fmt = dict(lb=lb, ref=ref or "", json=ref_json or "", scratch=scratch, src=src)
@@ -561,7 +578,7 @@ def main(argv=None) -> int:
                     used += min(c.cpu, slots)
                     planned += c.mem
                     start(c)
-                elif time.time() - t0 > STARVE:
+                elif c.cpu > 1 and used + min(c.cpu, slots) > slots and time.time() - t0 > STARVE:
                     # A wide job the narrow ones have overtaken for a while
                     # keeps the slots that come free, or it never runs.
                     break
@@ -584,7 +601,8 @@ def main(argv=None) -> int:
             with open(os.path.join(a.out, "jobs.txt"), "w") as f:
                 f.write(f"# -j {slots}, --mem {mem:.0f} GB, wall {time.time() - t0:.0f}s\n")
                 for name, r in sorted(results.items(), key=lambda kv: -kv[1].secs):
-                    f.write(f"{name:<16} {r.secs:7.0f}s  maxrss {r.maxrss_gb:5.2f} GB  rc {r.rc}\n")
+                    f.write(f"{name:<16} {r.secs:7.0f}s  from {started[name] - t0:5.0f}s"
+                            f"  maxrss {r.maxrss_gb:5.2f} GB  rc {r.rc}\n")
         if not a.scratch:
             shutil.rmtree(root, ignore_errors=True)
         for d in (HERE, os.path.join(HERE, "arch"), TOOLS):
