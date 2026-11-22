@@ -622,15 +622,18 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
     return opts;
 }
 
-pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el, rv32imac };
+pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el, rv32imac, x86_16, x86_32, x86_64 };
 
 pub const DisasOptions = struct {
     image: []const u8 = "",
     arch: DisasArch = .armv7m,
     base: u64 = 0,
+    /// Decode one instruction at the start of each `stride`-byte slot
+    /// rather than a stream (x86 only; 0 for a stream).
+    stride: u32 = 0,
 };
 
-/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac [--base ADDR] FILE`.
+/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac|x86-16|x86-32|x86-64 [--base ADDR] [--stride N] FILE`.
 pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasOptions {
     var opts = DisasOptions{};
     var have_image = false;
@@ -663,9 +666,19 @@ pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasO
                 opts.arch = .mips32r2el;
             } else if (std.mem.eql(u8, v, "rv32imac") or std.mem.eql(u8, v, "riscv32") or std.mem.eql(u8, v, "rv32")) {
                 opts.arch = .rv32imac;
+            } else if (std.mem.eql(u8, v, "x86-16") or std.mem.eql(u8, v, "i8086")) {
+                opts.arch = .x86_16;
+            } else if (std.mem.eql(u8, v, "x86-32") or std.mem.eql(u8, v, "i386") or std.mem.eql(u8, v, "x86")) {
+                opts.arch = .x86_32;
+            } else if (std.mem.eql(u8, v, "x86-64") or std.mem.eql(u8, v, "x86_64") or std.mem.eql(u8, v, "amd64")) {
+                opts.arch = .x86_64;
             } else return ParseError.UnknownArch;
         } else if (std.mem.eql(u8, a, "--base")) {
             opts.base = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--stride")) {
+            const v = try next(args, &i, diag);
+            opts.stride = std.fmt.parseInt(u32, v, 0) catch return ParseError.BadNumber;
+            if (opts.stride == 0) return ParseError.BadNumber;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -1191,6 +1204,9 @@ test "disas parses an architecture and a base" {
     try testing.expectEqual(0x8000, o.base);
     try testing.expectEqualStrings("fw.bin", o.image);
     try testing.expectError(ParseError.UnknownArch, parseDisas(&.{ "--arch", "sparc", "x" }, &diag));
+    const x = try parseDisas(&.{ "--arch", "x86-64", "--stride", "16", "c.bin" }, &diag);
+    try testing.expectEqual(DisasArch.x86_64, x.arch);
+    try testing.expectEqual(16, x.stride);
 }
 
 test "fuzz parses its modes and start points" {
