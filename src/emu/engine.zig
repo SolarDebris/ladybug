@@ -1435,10 +1435,11 @@ pub fn Engine(comptime Arch: type) type {
             const r: *ir.fast.Run = @ptrCast(@alignCast(rp));
             const self: *Self = @ptrCast(@alignCast(r.env.chain_ctx.?));
             const from = self.chain_tb orelse return 0;
-            const l: Link = if (n < 2) direct: {
+            var found: Link = undefined;
+            const l: *const Link = if (n < 2) direct: {
                 const l = &from.links[n & 1];
                 if (l.to == null or l.gen != self.link_gen) return 0;
-                break :direct l.*;
+                break :direct l;
             } else computed: {
                 // A computed exit (`lookup_and_goto_ptr`, n = 2): the
                 // block the jump cache holds for the pc, if a direct exit
@@ -1447,7 +1448,8 @@ pub fn Engine(comptime Arch: type) type {
                 const to = self.jump_cache[jumpSlot(pc)] orelse return 0;
                 if (to.opt == null or to.fast == null or to.trace_blocks != 0 or to.hot_written) return 0;
                 if (self.optimize and to.runs < self.defer_after) return 0;
-                break :computed self.linkTo(to) orelse return 0;
+                found = self.linkTo(to) orelse return 0;
+                break :computed &found;
             };
             const to = l.to.?;
             // Still its translation (as `current`), at the pc and in the

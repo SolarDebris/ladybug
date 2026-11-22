@@ -54,7 +54,9 @@ Workloads:
   a64-loop, a32-loop, a64-branchy, a32-branchy
               loop.c and branchy.c built for AArch64 (virt-a53, arch/a64's
               runtime) and for A32 (virt-a15, arch/v7a's): what an A64
-              instruction costs against an A32 one, on the same C (M21)
+              instruction costs against an A32 one, on the same C (M21).
+              Their runtimes spin after DONE, so each runs to a count just
+              past it (83.9M, 96.4M, 18.0M, 18.4M)
   mmio-poll   bench/mmio_poll.c: MMIO polling (UART STATE, SysTick CVR) next to
               RAM loads/stores, mps2-an385 with the C plugin (~ 25M insns)
   mmio-lua    the same with the Lua CMSDK UART (mps2-an385-lua)
@@ -243,15 +245,19 @@ def workloads():
           max_insns=250_000, qemu=["-M", "versatilepb", "-cpu", "arm926"], needs="armv5te"),
         W("a64-loop", os.path.join(REPO, "machines", "virt-a53.json"),
           lambda: build_aprof("a64", "loop", LOOP_ITERS), r"DONE [0-9a-f]+",
+          max_insns=84_000_000,
           qemu=["-M", "virt", "-cpu", "cortex-a53"]),
         W("a32-loop", os.path.join(REPO, "machines", "virt-a15.json"),
           lambda: build_aprof("a32", "loop", LOOP_ITERS), r"DONE [0-9a-f]+",
+          max_insns=96_500_000,
           qemu=["-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256"]),
         W("a64-branchy", os.path.join(REPO, "machines", "virt-a53.json"),
           lambda: build_aprof("a64", "branchy", BRANCHY_ITERS), r"DONE [0-9a-f]+",
+          max_insns=18_100_000,
           qemu=["-M", "virt", "-cpu", "cortex-a53"]),
         W("a32-branchy", os.path.join(REPO, "machines", "virt-a15.json"),
           lambda: build_aprof("a32", "branchy", BRANCHY_ITERS), r"DONE [0-9a-f]+",
+          max_insns=18_500_000,
           qemu=["-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256"]),
     ]
 
