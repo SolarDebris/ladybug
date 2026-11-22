@@ -67,7 +67,10 @@ every ARM profile, MIPS32 and RISC-V32.
 the gate every commit passes on a Debug build.
 
 **Next** (§4): M13 is done (MIPS-1 to MIPS-6, RV-1 to RV-5); M14, the
-x86 frontend, is designed (X86-1 to X86-6) and under way. Open on MIPS: a timer interrupt one
+x86 frontend, is designed (X86-1 to X86-7) and under way; M15-M21
+(refactors, a GDB stub, firmware image formats, input record/replay,
+multiple cores, RV64, AArch64 EL2/EL3, Xtensa, ESP32-C3, leftovers)
+are designed and ordered at the end of §4. Open on MIPS: a timer interrupt one
 instruction early around the 600Mth (MIPS-5). Open on RISC-V: what §4's
 "not in scope" lists (F/D, B, V, RV64, vendor interrupt controllers).
 Open on ARM: half-precision arithmetic (ARMv8.2), EL2/EL3, and the speed
@@ -2593,10 +2596,234 @@ Phases:
   20M instructions match QEMU's fingerprint, and it boots to a shell
   whose console is QEMU's word for word.
 
+- **X86-7. SeaBIOS on the PC.** QEMU's `pc` board as far as SeaBIOS
+  (`bios-256k.bin`, QEMU's own) needs to reach its boot prompt: the
+  i440FX and PIIX3 PCI config space, the i8042, the CMOS, the DMA and
+  ISA bridges as plugins, and the VGA text buffer as RAM. x86 firmware
+  is mostly BIOS and UEFI; this is the one that can be checked against
+  QEMU instruction for instruction. Acceptance: SeaBIOS's serial log
+  and trace match QEMU's from reset to the boot prompt. OVMF (UEFI on
+  q35) comes later, if this one goes well.
+
+**Order (revised 2026-11-22):** X86-1, X86-2, X86-3, then X86-5, then
+X86-4, X86-6, X86-7. Handing a KVM snapshot to the interpreter was
+the reason x86 is on the roadmap, and it needs only the integer ISA
+and the system.
+
 Not in scope: SSSE3 and later, AVX, XSAVE, AES-NI, SMM, VMX/SVM,
 task switches, the I/O permission bitmap (IOPL alone decides),
 segment-limit checks on data, and multiple CPUs. The KVM half stays as
 it is.
+
+### M15 — Structure (proposed 2026-11-22)
+
+Refactors that the next architectures would otherwise pay for, one at
+a time, between the milestones' phases. None of them changes behaviour:
+the gate is the acceptance for each.
+
+- **R1. One frontend interface.** src/session.zig switches over the
+  core 69 times, and 31 of those name architectures one by one. Each
+  arch module (src/arch/{arm/m,arm/a,arm/a64,mips,riscv}.zig) exports
+  one `Frontend` declaration: its name, ELF machine and trace schema;
+  `create(session, machine, image)`; its disassembler; its named status
+  register; the snapfile layout; and its reset. `Core` becomes a union
+  generated at comptime from a list of frontends. Every switch that
+  only forwarded to the engine becomes `inline else`, and the rest call
+  the frontend's declaration. Adding x86 is then one entry in the list
+  and one module. Acceptance: no `.riscv =>`-style arm left in
+  session.zig outside the frontend list, and the gate.
+- **R2. One QEMU oracle.** The seven tests/firmware/oracle_*.py
+  scripts each launch QEMU, stream its log through a FIFO, parse `-d
+  cpu`, and handle --start-pc, --stream and --max-insns.
+  tests/firmware/qemu_oracle.py takes all of that; each arch keeps a
+  short module with its machine, CPU pin, state regex and line format.
+  Acceptance: every oracle's output on the suites is unchanged, byte
+  for byte.
+- **R3. A faster gate.** percommit.py runs about 25 checks one after
+  another, for about an hour, with `reader` and `instr` taking ~500 s
+  each. The checks become jobs on a pool (`-j`, default nproc/2), each
+  writing to its own scratch directory, and the report keeps the
+  current order. A `--quick` tier (trace, determinism, snapshot, the
+  arch suites, the disassemblers, the unit tests) covers each commit,
+  and the full run covers each milestone. Acceptance: the same verdicts
+  as the serial run, with the full gate under 15 minutes on this
+  machine.
+- **R4. engine.zig, split.** It is 2,641 lines. The block cache with
+  its invalidation and SMC accounting (emu/tbcache.zig), and trace
+  forming and chaining (emu/chain.zig), move out. The run loop stays.
+
+Order: R1 now, before X86-2 wires x86 in; R3 next; R2 and R4 between
+later phases.
+
+### M16 — A GDB stub (proposed 2026-11-22)
+
+`ladybug emu --gdb [HOST:]PORT` (and `gdb PORT` in the emu debugger)
+serves GDB's remote serial protocol over TCP. With it, gdb, IDA,
+Ghidra and Binary Ninja can attach to any architecture ladybug runs.
+It is a front end to src/emu_debug.zig and has no execution model of
+its own: breakpoints, watchpoints, stepping, snapshots and reverse
+execution are the debugger's.
+
+- Packets: `qSupported` (PacketSize, `qXfer:features:read+`,
+  `ReverseStep+`, `ReverseContinue+`, `swbreak+`, `hwbreak+`,
+  `vContSupported+`), `?`, `g/G/p/P`, `m/M/X`, `c/s`, `vCont` (`c`,
+  `s`, `r` ranges), `Z0-Z4/z0-z4`, `bc/bs`, `qRcmd` (passed through to
+  the emu REPL, so `monitor goto 1234` and `monitor snap save` work),
+  `D`, `k`, and Ctrl-C (0x03) to stop a run. One thread, `qfThreadInfo`
+  answers `m1`.
+- **target.xml** for each frontend, using GDB's standard features so
+  gdb's own register names and pretty-printers apply:
+  `org.gnu.gdb.arm.m-profile` (and `.m-system`/`.secext` where the core
+  has them), `org.gnu.gdb.arm.core` + `.vfp`/`.neon`,
+  `org.gnu.gdb.aarch64.core` + `.fpu`, `org.gnu.gdb.mips.cpu` + `.cp0`,
+  `org.gnu.gdb.riscv.cpu` + `.csr`, and `org.gnu.gdb.i386.core` and
+  `.sse` (with `.64bit`). The register numbering maps to the state
+  schema (emu/trace.zig's `schemaOf`) through one table per frontend,
+  so it does not depend on the state's layout. That table is R1's
+  frontend's.
+- A software breakpoint never writes guest memory; it is the debugger's
+  pc breakpoint, so code hashes, traces and snapshots don't see it.
+  Hardware watchpoints are its watchpoints. A memory read goes through
+  the MMU as the CPU's current privilege would (`m` on a virtual
+  address), with a `monitor phys` switch.
+- Acceptance: tests/firmware/gdbstub_check.py drives `gdb -nx -batch`
+  against each arch's t_hello (Cortex-M, A32, A64, MIPS both endians,
+  RISC-V, x86 once it runs): break at `main`, `info registers`, `x/4x`,
+  `stepi`, `finish`, a watchpoint hit, `reverse-stepi` and
+  `reverse-continue`, a `monitor` command. Every value is checked
+  against the trace at the same instruction. It is a gate check.
+
+### M17 — Firmware images (proposed 2026-11-22)
+
+Real dumps rarely arrive as ELF.
+
+- **Formats**, detected by content (`--format` overrides): Intel HEX
+  (with extended segment and linear addresses), Motorola S-records
+  (S1/S2/S3, the S7-S9 entry), U-Boot legacy uImage (header CRCs
+  checked, load and entry addresses taken, gzip and none compressions;
+  lzma/lzo named and refused), FIT images (the FDT parser that
+  RISC-V's device tree needed, extended to read `/images` and the
+  default `/configurations` entry: kernel, fdt, ramdisk and their load
+  addresses), and Android boot images (v0-v2 headers: kernel, ramdisk
+  and second stage at their addresses). A raw binary keeps `--base`.
+- **`--base auto`** for raw images: a base finder.
+  - For Cortex-M, the vector table: the initial SP lands in a RAM
+    region of the machine, and the reset and fault handlers are odd
+    addresses in the image at a common base.
+  - For everything else, pointers: every aligned word that, taken as
+    an address under a candidate base, lands on a string start or on a
+    function prologue the frontend's disassembler recognises. Bases are
+    tried on 4 KiB steps across the machine's ROM and RAM, and the
+    highest-scoring one wins, if it clearly beats the runner-up.
+  - `ladybug inspect FILE [--machine M]` prints the detected format,
+    the segments, the entry, and the base finder's top candidates with
+    their scores.
+- Acceptance: every test ELF in tests/firmware, converted by `objcopy -O
+  ihex/srec/binary` (and a uImage/FIT written by a test helper, since
+  mkimage is not installed), runs to the same trace as its ELF. The
+  base finder recovers the base of every stripped raw test image and
+  of the four Linux kernels, and it says "no clear base" on random data.
+
+### M18 — Input record and replay (proposed 2026-11-22)
+
+A run is deterministic except for what comes from outside: console
+input (the UART's receive side) and nothing else today. Fuzz input is
+already its own file, and plugins have no host clock. Record and replay
+make an interactive session reproducible: a shell session typed into
+Linux can be replayed, traced, reverse-executed and diffed later.
+
+- `--record-input FILE` logs each byte the guest consumes, and each
+  `pending` answer that changed, with the instruction count at which
+  it happened. `--replay-input FILE` answers the same questions from the
+  log at the same counts, and the live console is not read. The log is a
+  small binary file with a header naming the image and machine hashes,
+  so a replay against the wrong run is refused.
+- Snapshots (snapfile, the snap tree) record the log position, so a
+  restore mid-replay resumes the input there. The debugger's reverse
+  execution, which already replays from keyframes, uses the log instead
+  of muting the console.
+- Acceptance: a scripted session (`ls`, `cat /proc/cpuinfo`, `echo`)
+  typed into the RISC-V and armv8 Linux boots through a pty, recorded,
+  and replayed twice, gives identical console output and binary trace
+  hashes all three times, and a snapshot taken mid-session and restored
+  under replay finishes the same.
+
+### M19 — Multiple cores (proposed 2026-11-22)
+
+The threading decision (§6): **one thread, cores in turn**, because
+determinism and every gate check depend on it. Each core is its own CPU
+and engine over the shared address space. They take turns as QEMU's
+round-robin TCG does under -icount: a core runs until its quantum of
+instructions is spent or it sleeps (WFI/WFE/WAIT/HLT), then the next
+one runs. The quantum is the machine file's, and it defaults to QEMU's
+so that the oracle's interleaving can be matched.
+
+- The address space notes which core made an access. A store
+  invalidates the other cores' exclusive monitors and LR reservations
+  on that granule, and code invalidation reaches every engine's cache.
+- Per-core state goes into traces (a `cpu=` field when there are
+  several) and into snapfiles and snapshot trees. The debugger and the
+  GDB stub (M16) get threads, one per core.
+- Interrupt controllers grow their per-core parts: GICv2/v3
+  redistributors and SGIs, the CLINT's per-hart MSIP and mtimecmp, the
+  PLIC's per-hart contexts, the MIPS GIC is out of scope. PSCI CPU_ON
+  (ARM) and SBI HSM (RISC-V, through OpenSBI) start cores.
+- Acceptance: the armsr armv8 kernel and the RISC-V Buildroot kernel
+  boot to a shell with two CPUs, and `/proc/cpuinfo` lists both. Runs
+  are deterministic, and snapshot, revcheck and the trace checks pass
+  across cores. The console matches QEMU's (with `-smp 2` and the same
+  quantum) as far as the interleaving allows. Where it doesn't, the
+  first difference is explained in this section.
+
+### M20 — More architectures (proposed 2026-11-22)
+
+In this order, each a phase list of its own when it starts:
+
+- **RV64.** RV64IMAC with Sv39/Sv48, on the same lifter made
+  generic over XLEN (the `W` instructions, 64-bit CSRs; RV32's halves
+  stay RV32's). The material is ready as RISC-V's was: QEMU's virt with
+  an rv64 CPU pinned the same way, OpenSBI, and a Buildroot rv64 Linux
+  from firmware/build_riscv64.sh. Acceptance: the RISC-V suite in
+  RV64, then a boot to a shell whose console is QEMU's word for word.
+- **AArch64 EL2 and EL3.** SCR_EL3, SMC, the EL3 and EL2 system
+  registers, HCR_EL2 with stage-2 translation, the EL2 timers and
+  virtual GIC interface as far as Linux at EL2 (KVM off) needs. The
+  target is the secure boot chain QEMU's `virt,secure=on` runs:
+  TF-A BL1, BL2 and BL31, OP-TEE at S-EL1, and Linux, all built by
+  Buildroot (firmware/build_tfa.sh). That is firmware people actually
+  reverse-engineer. Acceptance: the chain boots to a shell, with
+  OP-TEE's `xtest` smoke group passing; the A64 suites gain EL2/EL3
+  tests that match QEMU.
+- **Xtensa.** A core lifter parameterised by an Xtensa core
+  configuration, as QEMU's are: windowed registers (ENTRY, RETW, the
+  window overflow and underflow exceptions), loops (LBEG/LEND), the
+  special registers, interrupts by level, the MMU of dc233c. The
+  configurations are dc233c (MMU; QEMU's lx60 board runs Linux on it,
+  and Buildroot's qemu_xtensa_lx60_defconfig builds that Linux and
+  the toolchain, since clang has no Xtensa backend) and lx106 (the
+  ESP8266's core: no windows, no MMU), both in QEMU as the oracle.
+  Acceptance: an Xtensa suite in both configurations matching QEMU,
+  then lx60 Linux to a shell. The ESP32's LX6 and its SoC need
+  Espressif's QEMU fork as the oracle. That is a decision for then,
+  not now.
+- **ESP32-C3.** RV32IMC with Espressif's interrupt matrix, SYSTIMER,
+  UART and the boot ROM's calls, enough for ESP-IDF's `hello_world`,
+  with Espressif's QEMU fork as the oracle (the same decision as the
+  ESP32's).
+
+### M21 — Leftovers (proposed 2026-11-22)
+
+- The MIPS Malta timer interrupt taken one instruction early around the
+  600Mth instruction (MIPS-5).
+- arm64 runs at about a third of A32's speed per instruction. Profile
+  bench.py's A64 runs, look at the flags lifting and the system
+  register helpers first, then the JIT's coverage of what A64 lifts to.
+- ARMv8.2 half-precision arithmetic.
+
+**Order of all of the above (2026-11-22):** M15 R1 while X86-1 runs;
+then X86-2, X86-3 and X86-5 with M15 R3 between them; M16 (the GDB
+stub, with x86 targets once X86-3 is in); M17; M18; the rest of M14;
+M15 R2 and R4; M21; M20's RV64; M19; M20's EL2/EL3, Xtensa and ESP32-C3.
 
 ---
 
@@ -2729,7 +2956,8 @@ if that is easier than a system package.
 
 **Multi-vCPU threading model.** Not needed yet, but it shapes whether
 device state goes behind a mutex now or later. Current assumption: single vCPU,
-single thread, no locking.
+single thread, no locking. M19 settles it that way for multiple cores
+too: one thread, cores in turn, as QEMU's round-robin TCG.
 
 ## 7. Risks
 
