@@ -1,0 +1,115 @@
+//! AArch64 (ARMv8-A) as a session runs it (`session.frontends`): a
+//! bare-metal boot at EL1, or an arm64 Linux Image where QEMU's `-kernel`
+//! puts it, and the A64 listing.
+
+const std = @import("std");
+const Io = std.Io;
+
+const emu = @import("../../../emu.zig");
+const loader = @import("../../../loader.zig");
+const session = @import("../../../session.zig");
+const Setup = session.Setup;
+const Machine = emu.machine_file.Machine;
+const Stop = emu.engine.Stop;
+const disas = @import("disas.zig");
+const cpu_mod = @import("cpu.zig");
+
+pub const name = "arm-a64";
+pub const arch_names = "armv8a";
+pub const Cpu = cpu_mod.Cpu;
+pub const State = cpu_mod.State;
+pub const status_reg = "pstate";
+
+pub fn claims(desc: *const Machine) bool {
+    return desc.aArch() == .v8a;
+}
+
+pub fn create(b: *Setup) session.Error!*Cpu {
+    const desc = &b.s.desc;
+    const opts = b.opts;
+    const cpu_name = if (desc.cpu.len == 0) "cortex-a53" else desc.cpu;
+    const model = cpu_mod.Model.named(cpu_name) orelse {
+        return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, cpu_mod.Model.known });
+    };
+    // A Linux boot puts the Image and the device tree where QEMU's
+    // `-kernel` does: the Image at RAM + its text_offset, moved past
+    // QEMU's 2 MiB boot stub when that is smaller; the tree at RAM +
+    // min(RAM/2, 128 MiB), as on 32-bit ARM; x0 = the tree.
+    var load_at = b.flash_base;
+    var dtb_at: ?u64 = null;
+    if (desc.boot == .linux) {
+        const ram = desc.flashRegion().?;
+        if (desc.dtb == null) {
+            return b.fail("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
+        }
+        const text_offset = textOffset(b.io, opts.image_path) orelse {
+            return b.fail("{s}: not an arm64 Linux Image (no \"ARM\\x64\" magic)", .{opts.image_path});
+        };
+        load_at = ram.base + (if (text_offset < 2 << 20) text_offset + (2 << 20) else text_offset);
+        dtb_at = ram.base + @min(ram.size / 2, 128 << 20);
+    }
+    const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+        .model = model,
+        .fault_log = opts.fault_log,
+        .stop_on_fault = opts.stop_on_fault,
+        .console = opts.console,
+        .psci = desc.psci,
+        .gic = if (desc.interrupt_controller) |ic| switch (ic.kind) {
+            .gicv2 => .{ .dist = @truncate(ic.base), .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000) },
+            .gicv3 => .{ .v3 = true, .dist = @truncate(ic.base), .cpu = @truncate(ic.redist_base orelse ic.base + 0xa0000) },
+            .pl190, .clint, .plic => null,
+        } else null,
+        .trace_fp = desc.fpu != null,
+        .linux_dtb = dtb_at,
+    }) catch |e| {
+        return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
+    };
+    errdefer cpu.destroy(b.gpa);
+    b.adopt(@This(), cpu);
+    try b.loadImage(@This(), cpu, load_at);
+    errdefer b.s.image.deinit();
+    if (dtb_at) |at| try b.loadDtb(@intCast(at));
+    return cpu;
+}
+
+/// An arm64 Linux Image's text_offset (header bytes 8-15), if the file
+/// is one: "ARM\x64" at offset 0x38.
+fn textOffset(io: Io, path: []const u8) ?u64 {
+    var file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var hdr: [64]u8 = undefined;
+    var buf: [64]u8 = undefined;
+    var r = file.reader(io, &buf);
+    r.interface.readSliceAll(&hdr) catch return null;
+    if (!std.mem.eql(u8, hdr[0x38..0x3c], "ARM\x64")) return null;
+    return std.mem.readInt(u64, hdr[8..16], .little);
+}
+
+pub fn elfArch(_: *const Cpu) loader.ElfArch {
+    return .aarch64;
+}
+
+pub fn loadAddr(addr: u64) u64 {
+    return addr;
+}
+
+/// At the image's entry point.
+pub fn reset(cpu: *Cpu, entry: u64) ?Stop {
+    return cpu.resetAt(entry);
+}
+
+pub fn status(cpu: *Cpu) u64 {
+    return cpu.pstate();
+}
+
+pub fn traceFlags(cpu: *const Cpu) u32 {
+    return cpu.traceFlags();
+}
+
+pub fn saveCore(cpu: *const Cpu) Cpu.Core {
+    return cpu.saveCore();
+}
+
+pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
+    try disas.listing(w, bytes, addr);
+}
