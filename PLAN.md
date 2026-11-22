@@ -2684,6 +2684,35 @@ the gate is the acceptance for each.
   and the full run covers each milestone. Acceptance: the same verdicts
   as the serial run, with the full gate under 15 minutes on this
   machine.
+
+  **Done (2026-11-22).** percommit.py runs its checks as jobs on a
+  pool: `-j` (default nproc/2, capped at one per GB of MemAvailable),
+  each job in its own scratch directory as cwd and `$TMPDIR`, a CPU
+  weight for the checks that run their own threads, and a memory
+  budget (`--mem`) that the few big ones (revcheck, arch-v7a,
+  arch-riscv) count against. arch is one job per architecture, instr
+  four, reader checks its runs three at a time; each still reports one
+  line, in the old order. Before the pool, the arch suites are built
+  and then the reference traces recorded. `--quick` is the per-commit
+  tier (unit -- a new `zig build test` check -- trace, determinism,
+  snapshot, the disassemblers, arch): 4 minutes. Verdicts: the full
+  gate at `-j 1` (77 min) and three runs at `-j 12` agree line for
+  line, all passing. The full run took 16-18 min at `-j 12` with
+  other agents' builds holding the load at 18-24 on the 24 CPUs; its
+  jobs add up to 4,630 s serially, so an idle machine is under 10.
+  Races the pool exposed, fixed: tracecheck.py's v4t machine file at a
+  fixed temp path (every check that lists the runs rewrote it);
+  bench.py's workload builds, a_fastmem's demand pager and the hazard
+  programs built in place with a shared common.o; run.py's work
+  directory shared by run-c and run-lua, and its oracle cache and
+  generated machine files written in place; pytest's cache in the
+  tree; the capi test looking in /tmp, not `$TMPDIR`. And two QEMU
+  oracles that a loaded host changes: a32/v7a's UART runs now use
+  `-icount` (t_irq differed), and Malta's PIT, which runs from reset
+  on host time whatever `-icount` says, can raise IP2 before
+  t_except reads Cause -- run_arch.py reruns QEMU twice before a
+  trace difference from ladybug counts. instr_check.py's observe
+  step held two 6M-line traces in memory (9.6 GB); it streams them.
 - **R4. engine.zig, split.** It is 2,641 lines. The block cache with
   its invalidation and SMC accounting (emu/tbcache.zig), and trace
   forming and chaining (emu/chain.zig), move out. The run loop stays.

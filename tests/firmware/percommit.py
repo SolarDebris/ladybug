@@ -14,11 +14,11 @@ each milestone boundary, and before a merge. --quick is the per-commit
 tier: unit, trace, determinism, snapshot, the disassemblers and arch --
 the unit tests, the trace against the reference, and every architecture
 against QEMU -- in about 4 minutes on a Debug build (the full run is
-about 15 on this 24-CPU machine, an hour at -j 1). --quick also narrows
-the slow checks (the readers, fastmem, jit and tracejoin to a
-representative subset of runs, instr without its bench, python-harness
-to its API, irqfz to 40 seeds), which matters only when one of them is
-named with --only.
+16-18 at -j 12 on this 24-CPU machine with other builds beside it, 77
+at -j 1). --quick also narrows the slow checks (the readers, fastmem,
+jit and tracejoin to a representative subset of runs, instr without its
+bench, python-harness to its API, irqfz to 40 seeds), which matters only
+when one of them is named with --only.
 
 The checks run side by side as jobs on a pool (-j N, by default half the
 CPUs, or one per GB of MemAvailable if that is fewer). Each has its own
@@ -151,7 +151,7 @@ ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel
 # ... and their seconds on a Debug build where it is more than a few.
 ARCH_EST = {"v7a": 360, "riscv": 140, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
 # ... and their peak memory, in GB, where it is more than a little.
-ARCH_MEM = {"v7a": 3.5, "riscv": 4.0}
+ARCH_MEM = {"v7a": 4.0, "riscv": 5.5}
 
 CHECKS = [
     C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
