@@ -105,8 +105,11 @@ ARCHES = {
     # oracle_x86.py runs it. Each test is a flat ROM (build/t_*.bin) given
     # as -bios; the ELF beside it has the symbols. X86-2's tests are traced
     # from _start64 (the ELF's entry, long mode reached), X86-3's from the
-    # reset vector. Inert until machines/x86-bare.json exists: without
-    # --ladybug only QEMU's UART is checked.
+    # reset vector, X86-4's (t_sse, t_sse_int, t_fp) from _start64 again.
+    # Their QEMU logs are 300-340k instructions, ~20 s and ~400 MB of
+    # `-d cpu` under /tmp each: the oracle gets more than its default 30 s.
+    # Inert until machines/x86-bare.json exists: without --ladybug only
+    # QEMU's UART is checked.
     "x86": dict(
         dir="../x86", make=["make", "-s"],
         board=oracle_x86.MACHINE, qemu="qemu-system-x86_64", cpu=oracle_x86.CPU, mem="128M",
@@ -116,7 +119,7 @@ ARCHES = {
         elfs="build/*.elf",
         trace="pc rax-r15 rflags es cs ss ds fs gs (%016x, %08x, %04x; "
               "eax-edi and eflags outside 64-bit mode)",
-        oracle="oracle_x86.py", omachine=None, unicorn=False,
+        oracle="oracle_x86.py", omachine=None, unicorn=False, oflags=["--timeout", "120"],
         otest_flags={t: ["--from-reset"] for t in ("t_mode", "t_trap", "t_pf", "t_user")},
         exact_time=True,
         lmachine="../../../machines/x86-bare.json", lmachine_optional=True,

@@ -17,10 +17,11 @@
  * handler's own RSP, and resumes past the instruction.
  *
  * The pushed RFLAGS is hashed without the arithmetic flags (what the code
- * before left, some undefined) and without RF: QEMU pushes RF = 1 for INT3
- * and INT n from CPL 3, where an AMD Zen 3 (KVM) pushes 0 (both push 1 for
- * a fault, and 0 for INT n at CPL 0). The trace shows QEMU's RF after each
- * IRETQ, and that is what ladybug matches; the UART agrees with KVM.
+ * before left, some undefined) and without RF. QEMU 11 pushes RF = 0 for
+ * INT3 and INT n at every CPL (0x202 from CPL 3), as an AMD Zen 3 (KVM)
+ * does, and RF = 1 for a fault (0x10202 for #UD at CPL 3). The trace shows
+ * QEMU's RF after each IRETQ, and that is what ladybug matches; the UART
+ * agrees with KVM.
  * Left out because QEMU's TCG differs from hardware: WRMSR to an MSR that
  * does not exist (QEMU ignores it; hardware raises #GP), a reserved CR4
  * bit (QEMU 11.1 retries the MOV to CR4 forever), and a non-canonical

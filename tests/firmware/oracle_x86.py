@@ -87,8 +87,8 @@ and in every other mode (real, 16/32-bit protected, compatibility):
     `cli; hlt` has no line; the trace ends with the CLI.
   - RF is QEMU's. A fault pushes RFLAGS with RF set; the handler's IRETQ
     restores it, the IRETQ's line shows RF = 1 and the next instruction's
-    line clears it. INT n/INT3 at CPL 0 push RF = 0; at CPL 3 QEMU pushes
-    RF = 1 (an AMD Zen 3 pushes 0).
+    line clears it. INT n/INT3 push RF = 0 at every CPL (0x202 from CPL
+    3), as an AMD Zen 3 does.
   - A REP string instruction is a line per iteration (under -icount;
     without it QEMU runs the whole REP as one logged instruction). Each
     iteration's line has RIP unchanged and RF set. When RCX reaches 0 the
@@ -111,6 +111,59 @@ re-executes forever; a non-canonical stack access raises #GP, not #SS; a
 reserved bit in a PTE gives #PF error code 8, without P; SYSRET takes
 SS's RPL as Intel does (3 ORed in; AMD leaves STAR's). And KVM's A bits
 differ in places from QEMU's (see t_pf.c).
+
+SSE and x87 (X86-4: t_sse, t_sse_int, t_fp; each line below was seen as a
+difference between QEMU's UART and KVM's on the same image). qemu64 has
+SSE SSE2 SSE3 (and FXSR, MMX, CMOV) and QEMU raises #UD for every later
+extension -- SSSE3, SSE4.1/4.2, POPCNT, AVX, SSE4a, MOVBE, MONITOR,
+XGETBV -- where KVM's CPU runs them whatever its CPUID says. SSE:
+  - two NaN operands give the x87's choice (both quiet or both signalling:
+    the larger significand; one of each: the quiet one), not the first
+    operand's, as hardware does; a NaN and a number give the NaN, quieted
+  - RCPPS/RCPSS/RSQRTPS/RSQRTSS are exact (a division and a square root,
+    flags left alone); RSQRT of a negative denormal is the default NaN
+    (hardware: -inf)
+  - MINPS/MAXPS (ps ss) under DAZ return a denormal source unflushed
+  - LDMXCSR and FXRSTOR never raise #GP for MXCSR's reserved bits, and
+    keep them (STMXCSR reads back 00011f80)
+  - an unmasked SSE exception never traps (no #XM, no #UD without
+    OSXMMEXCPT), and the result is written as if masked
+  - CR0.EM with CR0.TS: SSE raises #NM (QEMU checks TS first); EM alone
+    is #UD as it should be
+  - FXSAVE writes FCW FSW, the abridged FTW, FIP/FDP as zeros, MXCSR,
+    MXCSR_MASK 0000ffff (hardware 0002ffff), 10 bytes per x87 register
+    and the XMM registers: FOP (bytes 6-7), bytes 10-15 of each x87 slot
+    and 416-511 are left as they were (hardware zeroes all but 464-511)
+  - with CR4.OSFXSR clear FXSAVE/FXRSTOR neither store nor load MXCSR
+    (AMD stores it), nor the XMM registers (AMD neither)
+x87:
+  - C1 is never set for a result rounded up (hardware: set)
+  - no stack faults: a push onto a full stack, or an operand from an
+    empty register, uses the stale value with no IE/SF/C1 (FCOMPP then
+    FSTP of the emptied ST0 stores what was there; hardware stores the
+    indefinite)
+  - FSQRT of any negative operand, -0 included, sets C2 (and clears C0,
+    C1, C3)
+  - FST m32/m64 of an extended denormal sets DE; FSCALE, FXTRACT and
+    FRNDINT of one do not (hardware: the opposite)
+  - FPREM1 leaves the quotient bits (C0 C3 C1) clear in some cases
+    where hardware sets them
+  - precision control applies to FRNDINT
+  - F2XM1 outside [-1, 1] and FYL2XP1 outside its domain are invalid
+    (indefinite, IE); hardware computes something
+  - FSIN FCOS FPTAN FSINCOS go through the host's double sin/cos/tan:
+    an infinity sets C2 and is left (hardware: IE, indefinite), a NaN
+    loses the low bits of its payload, the range check is |x| > 2^63
+    (2^63 itself is computed, and by the host's libm: t_fp keeps away)
+  - FLDCW keeps all 16 bits (FNSTCW of ffff reads ffff; hardware 1f7f)
+  - FOP is never saved (FNSTENV/FNSAVE: 0; FXSAVE: unwritten), FDS is
+    0, and FLDENV/FRSTOR do not load FIP/FDP: an FNSTENV after them
+    differs from the area they loaded
+  - only FWAIT raises #MF for a pending unmasked exception (not the next
+    waiting x87 instruction), and FLDCW unmasking a flag already set
+    does not make it pending
+  - with CR0.NE clear FWAIT goes on (hardware stops at it for FERR#'s
+    interrupt; t_fp leaves this out so KVM can run it)
 
 A run's first line is a comment with the full state at the start pc --
 every GPR in 64 bits, RIP, RFLAGS, CPL, each segment as

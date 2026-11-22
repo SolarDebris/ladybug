@@ -1,0 +1,241 @@
+t_sse: mxcsr_reset 0000000000001f80
+t_sse: mxcsr_ffff 000000000000ffff
+t_sse: mxcsr_flags 0000000000001fbf
+t_sse: ldmxcsr_rsvd 0000000000000000
+t_sse: mxcsr_after_gp 0000000000011f80
+t_sse: ldmxcsr_rsvd31 0000000000000000
+t_sse: sticky 0000000000001fa4
+t_sse: flags_de 0000000000001f82
+t_sse: flags_ue 0000000000001fb0
+t_sse: exact_denorm 00001f8000400000
+t_sse: exact_denorm_um 0000178000000000
+t_sse: addps 711ba3b8c3f36620
+t_sse: addpd c4eb295a781a5409
+t_sse: addss a570fb4baf07bc14
+t_sse: addsd 1a985c65a4d3b547
+t_sse: subps 9cf2ddad0d91288d
+t_sse: subpd 04bcae7d62ee7d11
+t_sse: subss 9150e23e5d0f433e
+t_sse: subsd b4727c564f5f86ce
+t_sse: mulps dca071f546c12ff7
+t_sse: mulpd ac8c43e9362be5b1
+t_sse: mulss 5a466e2146a59eca
+t_sse: mulsd c6cebff1d07fe844
+t_sse: divps 958b4994606bd16d
+t_sse: divpd 8c3fa315bd97d592
+t_sse: divss 362c728974fd02c9
+t_sse: divsd 71cd4412c17c702c
+t_sse: minps 76226438c13c1d9a
+t_sse: minpd 92b8422c2d75a1d5
+t_sse: minss fc2c7c0404345b12
+t_sse: minsd 8dc7ea4462d9a231
+t_sse: maxps 74241bb0f37d8057
+t_sse: maxpd 64cd8906c81d8114
+t_sse: maxss c242b68d6f86fe1f
+t_sse: maxsd d5acface323827f1
+t_sse: sqrtps 4f21c4b5441fbb5e
+t_sse: sqrtpd 23ba108b864e5e41
+t_sse: sqrtss fd754d23dd4074b0
+t_sse: sqrtsd dc18dad7a48336e0
+t_sse: rcpps 090ae3aabcd3d9b6
+t_sse: rsqrtps 7054e4d83110e0c7
+t_sse: rcpss ed96452099549696
+t_sse: rsqrtss 623054e6a31d9a5e
+t_sse: addps_m 711ba3b8c3f36620
+t_sse: sqrtss_m fd754d23dd4074b0
+t_sse: cmpps0 c404d475c813a643
+t_sse: cmpps1 e4d7958e3f2f3ba6
+t_sse: cmpps2 e4d7958e3f2f3ba6
+t_sse: cmpps3 284b8b7501ddd612
+t_sse: cmpps4 d91f3ce34017b588
+t_sse: cmpps5 c01a5cfdba6bf718
+t_sse: cmpps6 c01a5cfdba6bf718
+t_sse: cmpps7 7411d17942fce3fc
+t_sse: cmpss0 0f71820d51bf7563
+t_sse: cmpss1 82a7347aa9747186
+t_sse: cmpss2 82a7347aa9747186
+t_sse: cmpss3 ba706bca9d3bd620
+t_sse: cmpss4 022e310d8e095d4f
+t_sse: cmpss5 628edaa053668ac1
+t_sse: cmpss6 628edaa053668ac1
+t_sse: cmpss7 65c1a6a93361acfe
+t_sse: comiss 9d357765ef31fe40
+t_sse: ucomiss dbed4b90e8283478
+t_sse: addsubps 1318a090caf21423
+t_sse: haddps b204b14e96a8c4b8
+t_sse: hsubps 739bae0db47f27e8
+t_sse: movsldup 27d23d57e89455fa
+t_sse: movshdup cd776437249fbf02
+t_sse: haddps_m b204b14e96a8c4b8
+t_sse: cvtps2pd 7a44aa3b29f734b8
+t_sse: cvtss2sd d1e48cafc9810a44
+t_sse: cvtps2dq fc650ad3828c0c1b
+t_sse: cvttps2dq 565e1104083f4a37
+t_sse: cvtss2si32 561ea7da67b59c2d
+t_sse: cvtss2si64 f0acd29ae377a604
+t_sse: cvttss2si32 0ebd9a4a3fb63c38
+t_sse: cvttss2si64 08aa779b6e81dc64
+t_sse: mulsd_m c6a24fb76f98f237
+t_sse: divpd_m bc0107ae120b8179
+t_sse: cmppd0 910fd03458bbe25a
+t_sse: cmppd1 9a6a638fd8364e98
+t_sse: cmppd2 c1d73edf60870c46
+t_sse: cmppd3 e701393c674c3159
+t_sse: cmppd4 9eebefaa21426490
+t_sse: cmppd5 f3de9de4e1c7b568
+t_sse: cmppd6 cef51f2d3bdb5206
+t_sse: cmppd7 65c57b26815599ed
+t_sse: cmpsd0 2b2f29b3d57dff1e
+t_sse: cmpsd1 d12973bf73d80442
+t_sse: cmpsd2 92457898f8cdf0ec
+t_sse: cmpsd3 6510170886489820
+t_sse: cmpsd4 302b9a95c3e425f6
+t_sse: cmpsd5 49efb97dff3822c0
+t_sse: cmpsd6 d403798a2cde5a1b
+t_sse: cmpsd7 26cb4e7447612ad9
+t_sse: comisd ce6d3334d5b10873
+t_sse: ucomisd ebb805ce041f9bd8
+t_sse: comisd_hi 0d2c648cbffbe228
+t_sse: addsubpd a698c6501ede273a
+t_sse: haddpd 5cf7ab71043a4d32
+t_sse: hsubpd e46b31b99378f963
+t_sse: movddup 99144ad1ae23ceb3
+t_sse: movddup_m 54574a1a49a2b0bd
+t_sse: cvtpd2ps c7753d534969785f
+t_sse: cvtsd2ss 8f75296cd239702f
+t_sse: cvtpd2dq 1a945fbf61039b0c
+t_sse: cvttpd2dq 1a945fbf61039b0c
+t_sse: cvtsd2si32 982863c220965b88
+t_sse: cvtsd2si64 c1106ee07749b165
+t_sse: cvttsd2si32 982863c220965b88
+t_sse: cvttsd2si64 c1106ee07749b165
+t_sse: cvttsd2si64_hi 47e540ba4bfc80e5
+t_sse: cvtdq2ps 1b879c4240d6980e
+t_sse: cvtdq2pd 11db3a7a7025b1d1
+t_sse: cvtsi2ss32 3f9963060a90a964
+t_sse: cvtsi2ss64 ef7108ad946a93b1
+t_sse: cvtsi2sd32 6e0bd9aa7fd2ea39
+t_sse: cvtsi2sd64 899ce606a12fd070
+t_sse: cvtsi2sd64_m c027abffc2f00e0d
+t_sse rd: addps ab9a0ab2bfd81393
+t_sse rd: mulsd ffc57c0b4840e528
+t_sse rd: divps a8934cd3623bbac6
+t_sse rd: sqrtsd 59425da5bf1c5c56
+t_sse rd: cvtps2dq 4c4c61a093a3ac78
+t_sse rd: cvtpd2dq 430060f6a35a6a85
+t_sse rd: cvtpd2ps 45087ae6cf42a1d0
+t_sse rd: cvtsd2si64 83bac757ad3fa8f0
+t_sse rd: cvtsi2ss64 802bbf13f5172e11
+t_sse rd: minps 5b4acbb9c0b1d1e6
+t_sse rd: cmpsd1 f24f9ce704f81d8f
+t_sse ru: addps 42ce63db48355c25
+t_sse ru: mulsd 3d72de02c0e7a121
+t_sse ru: divps c4a90b2db374728d
+t_sse ru: sqrtsd aab413bccf19a2a7
+t_sse ru: cvtps2dq 18dd74417d3f67b4
+t_sse ru: cvtpd2dq 0ca9bca138056315
+t_sse ru: cvtpd2ps 883210482254ef51
+t_sse ru: cvtsd2si64 0606137714772c00
+t_sse ru: cvtsi2ss64 efd9211f3122063d
+t_sse ru: minps 75ea77c5ee3a0ba6
+t_sse ru: cmpsd1 e05b681fc94ef6d2
+t_sse rz: addps 1b514346dd70dcb6
+t_sse rz: mulsd 25657d45469b454a
+t_sse rz: divps 244e5701cf7a22d5
+t_sse rz: sqrtsd 57b743746d86f1b5
+t_sse rz: cvtps2dq a0dff864029d840e
+t_sse rz: cvtpd2dq 66f1887c56a8b0ed
+t_sse rz: cvtpd2ps bef931d610e5e3b6
+t_sse rz: cvtsd2si64 43ad41b566d3735c
+t_sse rz: cvtsi2ss64 0a5c41b47e9e49f7
+t_sse rz: minps 84b1979053c5518a
+t_sse rz: cmpsd1 67775736618ce8f8
+t_sse daz: addps 7d24b1b1e62f939b
+t_sse daz: mulsd 420abb3e60375cad
+t_sse daz: divps 0ac82826911e3363
+t_sse daz: sqrtsd 18667ecdf161cdf6
+t_sse daz: cvtps2dq 8c8048d3483bca2e
+t_sse daz: cvtpd2dq fd4cb7d6ad5d14b5
+t_sse daz: cvtpd2ps 7321fafd2fa5ce9d
+t_sse daz: cvtsd2si64 17eb0ca863d5dac1
+t_sse daz: cvtsi2ss64 8aaf8e893908674f
+t_sse daz: minps 21b7f21245527cd0
+t_sse daz: cmpsd1 3d497e13547acbdf
+t_sse ftz: addps 8431fd15acb8dda5
+t_sse ftz: mulsd b6bf3bc2708c1773
+t_sse ftz: divps d0e41fa0276862fb
+t_sse ftz: sqrtsd edac7da52f4276b5
+t_sse ftz: cvtps2dq 0f9ce5d78cd70918
+t_sse ftz: cvtpd2dq 1d94abd43c5935b8
+t_sse ftz: cvtpd2ps 7a29cf55dbb0763d
+t_sse ftz: cvtsd2si64 8894bae52157bc12
+t_sse ftz: cvtsi2ss64 9c212f815b8d3b36
+t_sse ftz: minps 718af95eba4d9c44
+t_sse ftz: cmpsd1 efd6640956576118
+t_sse dazftzrz: addps 3bad4713a0adbd33
+t_sse dazftzrz: mulsd bdfe43f7439ea293
+t_sse dazftzrz: divps 282a092543491c15
+t_sse dazftzrz: sqrtsd 09f6a7faa4faee63
+t_sse dazftzrz: cvtps2dq fd831dd85045a494
+t_sse dazftzrz: cvtpd2dq da053aaad5c0c780
+t_sse dazftzrz: cvtpd2ps 852a1d2f4821e650
+t_sse dazftzrz: cvtsd2si64 9dbc592dcaa37c68
+t_sse dazftzrz: cvtsi2ss64 32c1b8b561cf716f
+t_sse dazftzrz: minps 9a0dd9cb0653732f
+t_sse dazftzrz: cmpsd1 d8ce676324c0f0b9
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps 7fe000017fe00001
+t_sse nan: addps 7fe000017fe00001
+t_sse nan: addps 7fe000017fe00001
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps 7fe000017fe00001
+t_sse nan: addps ffc00abcffc00abc
+t_sse nan: addps ffc00abcffc00abc
+t_sse nan: addps 7fc000007fc00000
+t_sse nan: addps ffc00123ffc00123
+t_sse nan: addps 7fe000017fe00001
+t_sse nan: addps ffc00abcffc00abc
+t_sse nan: addps 4000000040000000
+t_sse nan: addsd/mulsd 208fc7bc9b2879c6
+t_sse nan: cvtps2pd 7ff8000000000000
+t_sse nan: cvtsd2ss 000000007fc00000
+t_sse nan: sqrtss 00001f807fc00000
+t_sse nan: cvtps2pd fff8002460000000
+t_sse nan: cvtsd2ss 00000000ffc00000
+t_sse nan: sqrtss 00001f81ffc00123
+t_sse nan: cvtps2pd 7ffc000020000000
+t_sse nan: cvtsd2ss 000000007fe00000
+t_sse nan: sqrtss 00001f817fe00001
+t_sse nan: cvtps2pd fff8015780000000
+t_sse nan: cvtsd2ss 00000000ffc00000
+t_sse nan: sqrtss 00001f81ffc00abc
+t_sse nan: cvtps2pd 3ff0000000000000
+t_sse nan: cvtsd2ss 000000003f800000
+t_sse nan: sqrtss 00001f803f800000
+t_sse: addps_unaligned 010000000000000d
+t_sse: movaps_unaligned 010000000000000d
+t_sse: movdqa_st_unaligned 010000000000000d
+t_sse: movntps_unaligned 010000000000000d
+t_sse: scalar_unaligned_ok 0000000000000000
+t_sse: xm_zero 0000000000000000
+t_sse: xm_zero_mxcsr 0000000000001d84
+t_sse: xm_zero_dst 7f8000007f800000
+t_sse: xm_noosxmm 0000000000000000
+t_sse: xm_noosxmm_mxcsr 0000000000001d84
+t_sse: xm_pending 0000000000000000
+t_sse: xm_snan 0000000000000000
+t_sse: xm_pe 0000000000000000
+t_sse: xm_cvt_pe 0000000000000000
+DONE 62e5a6c9f4766de2

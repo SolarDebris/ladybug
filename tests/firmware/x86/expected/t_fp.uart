@@ -1,0 +1,153 @@
+t_fp: fninit_sw_cw 000000000000037f
+t_fp: fldcw 0000000000000e72
+t_fp: fldcw_ffff 000000000000ffff
+t_fp: fnstsw_ax 0000000000003100
+t_fp: overflow d616e8afd7d36c5c
+t_fp: underflow 0040105f286cdb31
+t_fp: fxam_empty 0000000000004100
+t_fp: tags_env a3f2ea6d6c4c5168
+t_fp: tags_cw_sw 000037ff2000037f
+t_fp: tags_fip 00000018001011a4
+t_fp: tags_fdp 0000000000000000
+t_fp: fnclex 0000000000003000
+t_fp: fldenv 7ae793071e8611c5
+t_fp: fnsave 6e9e76608e3b4fc3
+t_fp: fnsave.cw_sw_tw 000013ff2820037f
+t_fp: fnsave.fip_fop 00000018001012ed
+t_fp: fnsave.fdp 0000001000102360
+t_fp: fnsave.st0 8eb39714297eff60
+t_fp: frstor_fnsave a12b29653ccd6d77
+t_fp: fxsave.hdr 070600c03021037f
+t_fp: fxsave.fip 0000000000000000
+t_fp: fxsave.fdp 0000000000000000
+t_fp: fxsave.st 988e99daf0e23f27
+t_fp: fadd 296d6a37d90a6831
+t_fp: fsub 48f7dd7b2e0dc5c3
+t_fp: fsubr e609d47a60ec3de4
+t_fp: fmul 711ddd4cf3b51773
+t_fp: fdiv 3c14f81d8b670611
+t_fp: fdivr 61b4646a0efc3e42
+t_fp: fdiv_to d8899e163d1d33f8
+t_fp: faddp f96c9d8ea93bbddc
+t_fp: fsubrp bf31b49a3eddc253
+t_fp: fdivp d13bb5836b5562a7
+t_fp: fdivrp 450125836ff2ed2a
+t_fp: fadds 60b82453ac1085f2
+t_fp: faddl b6e4892eb998b90f
+t_fp: fmull 46c20206abcbef80
+t_fp: fdivrs 339847e221bb7194
+t_fp: fiadds fce4de91f878a2dd
+t_fp: fidivrl a069a30bf4fe620a
+t_fp: fprem 61d9741ad09476cd
+t_fp: fprem1 2ac02bb3483525a6
+t_fp: fscale c4c79f62cd165dfa
+t_fp: fxtract 32d8fa9e535672ae
+t_fp: fxtract_exp c0ce176dd79105f6
+t_fp: fsqrt f9b07de40f9648a1
+t_fp: frndint 5676e79a72f2a73f
+t_fp: fabs 27f8a2fccedc1a63
+t_fp: fchs 9ecd10b92a61098b
+t_fp: fcom bba2a9e7e0129870
+t_fp: fcompp 1a55316bec5ea4ef
+t_fp: fucom a808cb2437af9964
+t_fp: fucompp 3b2a94bc2228ada4
+t_fp: fcoms 883994367a36495a
+t_fp: fcoml 40f48785e67064db
+t_fp: ficoms 1eb3c5e5795cb17c
+t_fp: ficoml fd5ede57b85db317
+t_fp: ftst c233a5bd2dc0ec2c
+t_fp: fxam 6c700b04fe2cd0cd
+t_fp: fcomi 6dcb84a770c3d259
+t_fp: fcomip a5918599991d3446
+t_fp: fucomi fe1bd7428c95eaab
+t_fp: fucomip 37c8fec6ca136297
+t_fp: fcmovb a9668aec3027c463
+t_fp: fcmove e075581fceeed9c3
+t_fp: fcmovbe a9668aec3027c463
+t_fp: fcmovu e075581fceeed9c3
+t_fp: flds 87a8bf0396b76432
+t_fp: fldl e1acad069b1d97f9
+t_fp: fldt_st bbace3a380cef827
+t_fp: filds 7fa448df35a48580
+t_fp: fildl 0d4baec94f6f3b0b
+t_fp: fildq ad27605d3e636648
+t_fp: fsts 4c859b63ffcbfb68
+t_fp: fstl 5b7fb98569ea3acb
+t_fp: fstpt_m d15a9d9fcb9978d3
+t_fp: fists 6add9e65ff258eb1
+t_fp: fistl a2438f84716da6cb
+t_fp: fistpq 96d5fbc98f770998
+t_fp: fisttps c3d5301d8c0a1e74
+t_fp: fisttpl cc7d6442d6baacc0
+t_fp: fisttpq f8dfb32e486c3439
+t_fp: fxch 48f7dd7b2e0dc5c3
+t_fp: f2xm1 509e77d37af7d6fa
+t_fp: fyl2x 205f0a9db4fbc9df
+t_fp: fyl2xp1 e22e71b3b6542128
+t_fp: fpatan 5d58419ed34c2255
+t_fp rd: constants 6a3906c4375070f9
+t_fp rd: fadd d4d5c3820e9451be
+t_fp rd: fdiv b43507fa05f95528
+t_fp rd: fsqrt 8685dd46587de42d
+t_fp rd: frndint 297a57ae12d54f91
+t_fp rd: fsts 213dce751dd31d34
+t_fp rd: fistpq dc6731a781b4536c
+t_fp rd: faddl fc4fed7ea01e64da
+t_fp ru: constants 61076e274a472909
+t_fp ru: fadd 73b4374db85c720a
+t_fp ru: fdiv 5ed33040be229b27
+t_fp ru: fsqrt 387967c619a2c88c
+t_fp ru: frndint 4b88b0219813df9b
+t_fp ru: fsts ef4e09d2fb0664a5
+t_fp ru: fistpq 3e7314db7c56955e
+t_fp ru: faddl 3a45c558e6be4284
+t_fp rz: constants 6a3906c4375070f9
+t_fp rz: fadd 67cbf3fc13579d1a
+t_fp rz: fdiv ca8247bf93b6e2de
+t_fp rz: fsqrt 8685dd46587de42d
+t_fp rz: frndint 297a57ae12d54f91
+t_fp rz: fsts 213dce751dd31d34
+t_fp rz: fistpq dc6731a781b4536c
+t_fp rz: faddl fc4fed7ea01e64da
+t_fp pc24: constants 3ec8cab1e48ddd56
+t_fp pc24: fadd b09538e56c13c738
+t_fp pc24: fdiv dd92a42ff2f6351b
+t_fp pc24: fsqrt 8aad8879967a553d
+t_fp pc24: frndint c2a66c80daeb4efa
+t_fp pc24: fsts d2faad80697233b3
+t_fp pc24: fistpq 862221ad763c6f1f
+t_fp pc24: faddl cf226752a9dd39dd
+t_fp pc53: constants 3ec8cab1e48ddd56
+t_fp pc53: fadd 4e5a9d4f0f30021f
+t_fp pc53: fdiv b3c7a33d0da6c5f1
+t_fp pc53: fsqrt bbef1e09f5bde954
+t_fp pc53: frndint bae413a43d281d53
+t_fp pc53: fsts d2faad80697233b3
+t_fp pc53: fistpq 862221ad763c6f1f
+t_fp pc53: faddl 013cde515306fb13
+t_fp trig: fsin 0000005190000001
+t_fp trig: fcos 003fef51906ca31e
+t_fp trig: fptan 003fef43f86ca31e
+t_fp trig: fptan_y 0000005190000001
+t_fp trig: fsincos 003fef43f86ca31e
+t_fp trig: fsincos_s 0000005190000001
+t_fp trig: all 3325b81e5954b24b
+t_fp: pending_sw 000000000000bc81
+t_fp: mf_fwait 0100000000000010
+t_fp: mf_fsw 000000000000bc81
+t_fp: mf_fld1 0000000000000000
+t_fp: mf_fnop 0100000000000010
+t_fp: mf_nowait 0000000000000000
+t_fp: mf_fninit 0000000000000000
+t_fp: mf_fnclex 0000000000000000
+t_fp: mf_fldcw 0000000000000000
+t_fp: mf_sse 0000000000000000
+t_fp: nm_fld1 0100000000000007
+t_fp: nm_cr0 0000000080000033
+t_fp: nm_fnstsw 0100000000000007
+t_fp: nm_fninit 0100000000000007
+t_fp: nm_fwait_mp 0100000000000007
+t_fp: nm_fwait_nomp 0000000000000000
+t_fp: em_fld1 0100000000000007
+t_fp: em_fwait 0000000000000000
+DONE 4d2d39f715d370cc
