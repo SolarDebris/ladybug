@@ -69,20 +69,24 @@ ARCHES = {
         boards={"t_gic2": "virt", "t_timer": "virt"},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own.
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json"}),
-    # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
+    # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13). The
+    # oracle runs under -icount: on real time, a loaded host let QEMU's
+    # board raise IP2 before t_except's address error, and Cause differed.
     "mips": dict(
         dir="../mips", make=["make", "-s"],
         board="malta", qemu="qemu-system-mips", cpu="24Kc", mem="128",
         elfs="build/eb/*.elf",
         trace="pc r1-r31 hi lo (%08x; a branch and its delay slot two lines)",
         oracle="oracle_mips.py", omachine=None, unicorn=False,
+        oflags=["--qemu-args", "-icount shift=3,sleep=off"],
         lmachine="../../../machines/malta-bare.json"),
     "mipsel": dict(
         dir="../mips", make=["make", "-s", "ENDIAN=el"],
         board="malta", qemu="qemu-system-mipsel", cpu="24Kc", mem="128",
         elfs="build/el/*.elf",
         trace="pc r1-r31 hi lo (as mips)",
-        oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el"],
+        oracle="oracle_mips.py", omachine=None, unicorn=False,
+        oflags=["--el", "--qemu-args", "-icount shift=3,sleep=off"],
         lmachine="../../../machines/malta-bare-el.json"),
     # RV32IMAC on QEMU's virt, the hart pinned as oracle_riscv.py has it.
     "riscv": dict(

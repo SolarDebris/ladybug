@@ -23,8 +23,10 @@ from __future__ import annotations
 import argparse
 import glob
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -38,14 +40,23 @@ V5 = ["--target=armv5te-none-eabi", "-mcpu=arm926ej-s", "-marm"]
 
 
 def build_dpage5() -> str:
+    """Built afresh each time, in a private directory and renamed into
+    place, so a run beside it (the gate runs checks side by side) never sees
+    it half-linked."""
     os.makedirs(OUT, exist_ok=True)
     elf = os.path.join(OUT, "t_dpage_v5te.elf")
-    objs = []
-    for src, isa in (("start.S", A15), ("t_dpage.c", V5), ("rt.c", A15), ("svc.c", A15)):
-        o = os.path.join(OUT, f"dp5_{os.path.splitext(src)[0]}.o")
-        subprocess.run(["clang"] + isa + CF + ["-c", "-o", o, os.path.join(V7A, "src", src)], check=True)
-        objs.append(o)
-    subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", elf] + objs, check=True)
+    d = tempfile.mkdtemp(dir=OUT, prefix=".build-")
+    try:
+        objs = []
+        for src, isa in (("start.S", A15), ("t_dpage.c", V5), ("rt.c", A15), ("svc.c", A15)):
+            o = os.path.join(d, f"dp5_{os.path.splitext(src)[0]}.o")
+            subprocess.run(["clang"] + isa + CF + ["-c", "-o", o, os.path.join(V7A, "src", src)], check=True)
+            objs.append(o)
+        out = os.path.join(d, "out.elf")
+        subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", out] + objs, check=True)
+        os.replace(out, elf)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
     return elf
 
 

@@ -27,8 +27,10 @@ fixed set, each a known shape. On a build without traces it compares the
 optimiser alone. Exits 1 if any case differs.
 """
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -46,14 +48,20 @@ BUILD = os.path.join(FW, "bench", "build")
 
 
 def asm(name):
-    """Assemble a hazard program to run from RAM."""
+    """Assemble a hazard program to run from RAM (in a private directory,
+    renamed into place: the gate runs checks side by side)."""
     os.makedirs(BUILD, exist_ok=True)
-    s, o, elf = (os.path.join(H, name + ".s"), os.path.join(BUILD, f"hz_{name}.o"),
-                 os.path.join(BUILD, f"hz_{name}.elf"))
-    subprocess.run(["llvm-mc", "-triple", "thumbv7m-none-eabi", "-mattr=+thumb2", "-filetype=obj", s, "-o", o],
-                   check=True)
-    subprocess.run(["ld.lld", "-T", os.path.join(H, "ram.ld"), o, "-o", elf], check=True,
-                   stderr=subprocess.DEVNULL)
+    s, elf = os.path.join(H, name + ".s"), os.path.join(BUILD, f"hz_{name}.elf")
+    d = tempfile.mkdtemp(dir=BUILD, prefix=".build-")
+    try:
+        o, out = os.path.join(d, f"hz_{name}.o"), os.path.join(d, "out.elf")
+        subprocess.run(["llvm-mc", "-triple", "thumbv7m-none-eabi", "-mattr=+thumb2", "-filetype=obj", s,
+                        "-o", o], check=True)
+        subprocess.run(["ld.lld", "-T", os.path.join(H, "ram.ld"), o, "-o", out], check=True,
+                       stderr=subprocess.DEVNULL)
+        os.replace(out, elf)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
     return elf
 
 
