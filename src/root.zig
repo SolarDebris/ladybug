@@ -18,6 +18,13 @@ pub const mips = @import("arch/mips.zig");
 /// The RISC-V32 frontend.
 pub const riscv = @import("arch/riscv.zig");
 pub const loader = @import("loader.zig");
+/// Firmware containers: Intel HEX, S-records, uImage, FIT, Android boot.
+pub const image_formats = @import("image_formats.zig");
+pub const fdt = @import("fdt.zig");
+/// Finding a raw image's load address (`--base auto`).
+pub const basefind = @import("basefind.zig");
+/// `ladybug inspect`.
+pub const inspect = @import("inspect.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
 pub const snapshot = @import("snapshot.zig");
@@ -48,6 +55,10 @@ test {
     _ = mips;
     _ = riscv;
     _ = loader;
+    _ = image_formats;
+    _ = fdt;
+    _ = basefind;
+    _ = inspect;
     _ = devices;
     _ = machine;
     _ = snapshot;
