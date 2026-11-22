@@ -318,6 +318,116 @@ def check_arch(lb, tests, name, machine, elf, arg, want, extra, verbose):
     return True, "ok (" + ", ".join(f"{s}@{counts[s]}" for s in STEPS if s in counts) + ")"
 
 
+class Remote:
+    """A bare remote-protocol client, for what gdb's commands do not reach
+    (Ctrl-C at a chosen moment, a binary X packet, `monitor phys`)."""
+
+    def __init__(self, port):
+        import socket
+        self.s = socket.create_connection(("127.0.0.1", int(port)), timeout=20)
+        self.buf = b""
+
+    def raw(self, b):
+        self.s.sendall(b)
+
+    def send(self, payload: bytes):
+        esc = b""
+        for c in payload:
+            esc += bytes([0x7D, c ^ 0x20]) if c in b"#$}*" else bytes([c])
+        self.raw(b"$" + esc + b"#%02x" % (sum(esc) & 0xff))
+
+    def recv(self) -> bytes:
+        while True:
+            m = re.search(rb"\$([^#]*)#([0-9a-f]{2})", self.buf)
+            if m:
+                self.buf = self.buf[m.end():]
+                if int(m.group(2), 16) != sum(m.group(1)) & 0xff:
+                    raise ValueError("bad checksum from the stub")
+                self.raw(b"+")
+                return m.group(1)
+            chunk = self.s.recv(4096)
+            if not chunk:
+                raise EOFError
+            self.buf += chunk
+
+    def ask(self, payload: bytes) -> bytes:
+        self.send(payload)
+        return self.recv()
+
+
+def raw_check(lb, tests):
+    """Ctrl-C stops a `c`; X writes binary data (escaped bytes and all) that
+    m reads back; `monitor phys` reads physical memory; a register written
+    with P reads back; qXfer serves the description in pieces."""
+    import time
+    machine = os.path.join(REPO, "machines/virt-a53.json")
+    elf = os.path.join(tests, "arch/a64/build/t_hello.elf")
+    if not os.path.exists(elf):
+        return None, "skipped (no a64 t_hello)"
+    # No --max-insns: the test spins at its end, so only Ctrl-C stops it.
+    lbp = subprocess.Popen([lb, "emu", "--machine", machine, "--gdb", "127.0.0.1:0", elf],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    bad = []
+    try:
+        port = None
+        for line in lbp.stderr:
+            m = re.search(r"waiting for a connection on [\d.]+:(\d+)", line)
+            if m:
+                port = m.group(1)
+                break
+        r = Remote(port)
+        sup = r.ask(b"qSupported:multiprocess+;swbreak+;hwbreak+;xmlRegisters=aarch64")
+        for want in (b"qXfer:features:read+", b"ReverseStep+", b"ReverseContinue+", b"swbreak+"):
+            if want not in sup:
+                bad.append(f"qSupported lacks {want.decode()}")
+        xml = b""
+        while True:
+            part = r.ask(b"qXfer:features:read:target.xml:%x,40" % len(xml))
+            xml += part[1:]
+            if part[:1] == b"l":
+                break
+        if b"org.gnu.gdb.aarch64.core" not in xml or b"org.gnu.gdb.aarch64.fpu" not in xml:
+            bad.append("target.xml lacks the aarch64 features")
+        # X: bytes that need escaping, into RAM below the stack.
+        data = bytes([0x23, 0x24, 0x7D, 0x2A, 0x00, 0xFF, 0x03, 0x41])
+        addr = 0x40090000
+        if r.ask(b"X%x,%x:" % (addr, len(data)) + data) != b"OK":
+            bad.append("X refused")
+        if r.ask(b"m%x,%x" % (addr, len(data))) != data.hex().encode():
+            bad.append("m does not read back what X wrote")
+        # The MMU is off here: physical reads the same.
+        r.ask(b"qRcmd," + b"phys on".hex().encode())
+        while r.recv() != b"OK":
+            pass
+        if r.ask(b"m%x,4" % addr) != data[:4].hex().encode():
+            bad.append("monitor phys: a physical read differs")
+        r.ask(b"qRcmd," + b"phys off".hex().encode())
+        while r.recv() != b"OK":
+            pass
+        # P then p: x5 (register 5) is 8 bytes, little-endian.
+        if r.ask(b"P5=efbeadde00000000") != b"OK" or r.ask(b"p5") != b"efbeadde00000000":
+            bad.append("P/p x5 does not round-trip")
+        # Run free, then Ctrl-C.
+        r.send(b"vCont;c")
+        time.sleep(0.3)
+        r.raw(b"\x03")
+        stop = r.recv()
+        if not stop.startswith(b"T02"):
+            bad.append(f"Ctrl-C: {stop[:40]!r}, not T02")
+        r.send(b"k")
+    except (OSError, EOFError, ValueError) as e:
+        bad.append(f"protocol: {e}")
+    finally:
+        try:
+            lbp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            lbp.kill()
+            lbp.wait()
+            bad.append("ladybug did not exit after k")
+        lbp.stderr.close()
+    return (False, "; ".join(bad)) if bad else (True, "ok (qXfer, X/m, monitor phys, P/p, Ctrl-C)")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
@@ -336,6 +446,15 @@ def main(argv=None) -> int:
             continue
         ok, msg = check_arch(lb, a.tests, name, machine, elf, arg, regs, extra, a.verbose)
         print(f"{name:<8} {msg}", flush=True)
+        if ok is None:
+            skipped += 1
+        elif ok:
+            passed += 1
+        else:
+            failed += 1
+    if not want or "raw" in want:
+        ok, msg = raw_check(lb, a.tests)
+        print(f"{'raw':<8} {msg}", flush=True)
         if ok is None:
             skipped += 1
         elif ok:

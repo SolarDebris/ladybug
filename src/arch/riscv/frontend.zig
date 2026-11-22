@@ -150,17 +150,17 @@ pub const gdb = struct {
     const PRIV = 0x1000;
 
     const abi = [_][]const u8{
-        "zero", "ra", "sp", "gp", "tp",  "t0",  "t1", "t2", "fp", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
-        "a6",   "a7", "s2", "s3", "s4",  "s5",  "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "fp", "s1", "a0",  "a1",  "a2", "a3", "a4", "a5",
+        "a6",   "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
     };
     const cpu_regs = regs.named(&abi, "x", 0, .{ .name = "", .from = .zero }) ++
         [_]regs.Reg{.{ .name = "pc", .type = "code_ptr", .from = .{ .state = "pc" } }};
     const csr_list = [_]struct { []const u8, u16 }{
-        .{ "sstatus", 0x100 },  .{ "sie", 0x104 },     .{ "stvec", 0x105 },   .{ "sscratch", 0x140 },
-        .{ "sepc", 0x141 },     .{ "scause", 0x142 },  .{ "stval", 0x143 },   .{ "sip", 0x144 },
-        .{ "satp", 0x180 },     .{ "mstatus", 0x300 }, .{ "misa", 0x301 },    .{ "medeleg", 0x302 },
-        .{ "mideleg", 0x303 },  .{ "mie", 0x304 },     .{ "mtvec", 0x305 },   .{ "mscratch", 0x340 },
-        .{ "mepc", 0x341 },     .{ "mcause", 0x342 },  .{ "mtval", 0x343 },   .{ "mip", 0x344 },
+        .{ "sstatus", 0x100 }, .{ "sie", 0x104 },     .{ "stvec", 0x105 }, .{ "sscratch", 0x140 },
+        .{ "sepc", 0x141 },    .{ "scause", 0x142 },  .{ "stval", 0x143 }, .{ "sip", 0x144 },
+        .{ "satp", 0x180 },    .{ "mstatus", 0x300 }, .{ "misa", 0x301 },  .{ "medeleg", 0x302 },
+        .{ "mideleg", 0x303 }, .{ "mie", 0x304 },     .{ "mtvec", 0x305 }, .{ "mscratch", 0x340 },
+        .{ "mepc", 0x341 },    .{ "mcause", 0x342 },  .{ "mtval", 0x343 }, .{ "mip", 0x344 },
     };
     const csrs = csrs: {
         var out: [csr_list.len]regs.Reg = undefined;
