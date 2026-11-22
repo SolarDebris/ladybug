@@ -43,6 +43,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .tsc_boot = if (desc.timebase) |t| t.boot_ticks else 0,
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
+        .trace_fp = if (desc.fpu) |f| !std.mem.eql(u8, f, "none") else false,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };

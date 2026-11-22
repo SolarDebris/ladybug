@@ -208,6 +208,11 @@ pub const M = struct {
     pub const shadow: u64 = 1 << 10;
     pub const rf: u64 = 1 << 11;
     pub const iopl_shift = 12;
+    /// CR0.EM, CR0.TS and CR0.MP, CR4.OSFXSR: the FPU and SSE checks.
+    pub const em: u64 = 1 << 14;
+    pub const ts: u64 = 1 << 15;
+    pub const mp: u64 = 1 << 16;
+    pub const osfxsr: u64 = 1 << 17;
     pub const cs_base_shift = 32;
 };
 

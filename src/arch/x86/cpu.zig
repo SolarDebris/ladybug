@@ -87,6 +87,29 @@ pub const State = extern struct {
     _pad: [2]u16 = @splat(0),
     efer: u64 = 0,
     cr0: u64 = 0x6000_0010,
+    /// SSE: XMM<n> is xmm[2n] (bits 0-63) and xmm[2n+1].
+    xmm: [32]u64 = @splat(0),
+    /// A memory operand's bytes on their way to the SSE helper
+    /// (`lift.xtmp`): not architectural.
+    xtmp: [2]u64 = @splat(0),
+    /// The x87 registers by physical number, as QEMU keeps them: each
+    /// one's significand (MMX's MM<n>) and its sign and exponent.
+    fpr: [8]u64 = @splat(0),
+    /// The last x87 instruction's RIP and memory operand's offset (QEMU's
+    /// fpip and fpdp: what FNSTENV stores; FXSAVE stores zeros).
+    fpip: u64 = 0,
+    fpdp: u64 = 0,
+    mxcsr: u32 = 0x1f80,
+    fpr_se: [8]u16 = @splat(0),
+    /// The control word, the status word less TOP, TOP (`fpstt`), and the
+    /// tags (1: empty), as QEMU keeps them.
+    fpuc: u16 = 0x37f,
+    fpus: u16 = 0,
+    fpcs: u16 = 0,
+    fpds: u16 = 0,
+    fpstt: u8 = 0,
+    fptags: [8]u8 = @splat(1),
+    _fpad: [7]u8 = @splat(0),
 
     /// RFLAGS with the flags folded in.
     pub fn rflags(self: *const State) u64 {
@@ -105,6 +128,11 @@ pub const State = extern struct {
         self.df = (v >> 10) & 1;
         self.of = (v >> 11) & 1;
         self.flags_rest = (v & ~(F.arith | F.df)) | 2;
+    }
+
+    /// The x87 status word, TOP in place.
+    pub fn fsw(self: *const State) u16 {
+        return (self.fpus & ~@as(u16, 0x3800)) | (@as(u16, self.fpstt & 7) << 11);
     }
 
     /// 64-bit code: EFER.LMA and CS.L.
@@ -266,6 +294,8 @@ pub const Config = struct {
     /// 1 GiB pages (CPUID's PDPE1GB): qemu64 has none; a machine built
     /// from a KVM snapshot walks as the host does (`emu --from-kvm`).
     pdpe1gb: bool = false,
+    /// The FPU state in each trace line (a machine file's `"fpu"`).
+    trace_fp: bool = false,
 };
 
 /// System state the IR does not see.
@@ -650,6 +680,10 @@ pub const Cpu = struct {
         if (self.sys.shadow != 0) m |= M.shadow;
         if (st.flags_rest & F.rf != 0) m |= M.rf;
         m |= ((st.flags_rest >> 12) & 3) << M.iopl_shift;
+        if (st.cr0 & Cr0.em != 0) m |= M.em;
+        if (st.cr0 & Cr0.ts != 0) m |= M.ts;
+        if (st.cr0 & Cr0.mp != 0) m |= M.mp;
+        if (self.sys.cr4 & Cr4.osfxsr != 0) m |= M.osfxsr;
         if (!code64) m |= (st.seg_base[cs] & 0xffff_ffff) << M.cs_base_shift;
         return m;
     }
@@ -749,20 +783,23 @@ pub const Cpu = struct {
     }
 
     pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
+        return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
     }
 
     pub fn traceFlags(self: *const Cpu) u32 {
-        _ = self;
-        return 0;
+        return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
     }
 
     /// The pinned x86 trace line (tests/firmware/oracle_x86.py). In 64-bit
     /// code: `pc rax rcx rdx rbx rsp rbp rsi rdi r8-r15` (%016x), `rflags`
     /// (%08x), the six selectors (%04x); in every other mode the same with
-    /// the eight 32-bit registers, `eflags` and %08x.
+    /// the eight 32-bit registers, `eflags` and %08x. With FLAG_FP, the
+    /// FPU state QEMU's `-d cpu,fpu` dumps follows: `fcw fsw` (%04x, FSW
+    /// with TOP), `ftw` (%02x, a bit per physical register, 1 if in use),
+    /// `mxcsr` (%08x), `fpr0..fpr7` (physical, sign and exponent then
+    /// significand: %04x%016x), and `xmm0..xmm15` (%016x%016x, high
+    /// half first; xmm0-7 outside 64-bit code).
     pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
-        _ = flags;
         var st: State = .{};
         const n = @min(bytes.len, @sizeOf(State));
         @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
@@ -779,6 +816,14 @@ pub const Cpu = struct {
         }
         const segs = [6][]const u8{ "es", "cs", "ss", "ds", "fs", "gs" };
         for (segs, 0..) |name, i| try w.print(" {s}={x:0>4}", .{ name, st.seg_sel[i] });
+        if (flags & emu.trace.FLAG_FP != 0) {
+            var ftw: u8 = 0;
+            for (st.fptags, 0..) |t, i| ftw |= @as(u8, @intFromBool(t == 0)) << @intCast(i);
+            try w.print(" fcw={x:0>4} fsw={x:0>4} ftw={x:0>2} mxcsr={x:0>8}", .{ st.fpuc, st.fsw(), ftw, st.mxcsr });
+            for (0..8) |i| try w.print(" fpr{d}={x:0>4}{x:0>16}", .{ i, st.fpr_se[i], st.fpr[i] });
+            const nx: usize = if (st.code64()) 16 else 8;
+            for (0..nx) |i| try w.print(" xmm{d}={x:0>16}{x:0>16}", .{ i, st.xmm[2 * i + 1], st.xmm[2 * i] });
+        }
         try w.writeByte('\n');
     }
 

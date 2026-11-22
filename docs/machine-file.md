@@ -26,7 +26,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M, false for ARMv6-M and ARMv8-M (which have none). |
 | `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64 (ARMv7-M), 32 (ARMv6-M, also the maximum there). |
 | `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8 (ARMv7-M), 2 (ARMv6-M). |
-| `fpu` | The FPU, overriding the core's: `"none"`, `"fpv4-sp"` (Cortex-M4's default), `"fpv5-sp"`, `"fpv5-dp"` (Cortex-M7's default). Naming one also adds `s0..s31 fpscr` to `--trace` lines. |
+| `fpu` | The FPU, overriding the core's: `"none"`, `"fpv4-sp"` (Cortex-M4's default), `"fpv5-sp"`, `"fpv5-dp"` (Cortex-M7's default). Naming one also adds `s0..s31 fpscr` to `--trace` lines. On x86 (`"sse"`) the FPU is always there and naming it adds the x87, MXCSR and XMM state to `--trace` lines (docs/trace-format.md). |
 | `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
 | `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
 | `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |

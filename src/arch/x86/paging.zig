@@ -52,7 +52,10 @@ pub const Regs = struct {
 
 pub const CR0 = struct {
     pub const pe: u64 = 1;
+    pub const mp: u64 = 2;
+    pub const em: u64 = 4;
     pub const ts: u64 = 8;
+    pub const ne: u64 = 1 << 5;
     pub const wp: u64 = 1 << 16;
     pub const pg: u64 = 1 << 31;
 };
@@ -63,6 +66,7 @@ pub const CR4 = struct {
     pub const pse: u64 = 1 << 4;
     pub const pae: u64 = 1 << 5;
     pub const pge: u64 = 1 << 7;
+    pub const osfxsr: u64 = 1 << 9;
 };
 
 const lma: u64 = 1 << 10;
