@@ -1911,3 +1911,30 @@ const L = struct {
         }
     }
 };
+
+const testing = std.testing;
+
+test "every x86 encoding lifts to IR that verifies, or to an exception, without a panic" {
+    // Guest-controlled input: random bytes in each mode, with random key
+    // bits. A Debug build checks every cast; `verify` checks the IR.
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x2000);
+    const layout = Layout{ .r = 0, .rip = 128, .cf = 136, .pf = 144, .af = 152, .zf = 160, .sf = 168, .of = 176, .df = 184, .eflags = 192, .seg_base = 200 };
+    var prng = std.Random.DefaultPrng.init(0x86_2);
+    const rnd = prng.random();
+    var i: u32 = 0;
+    while (i < 60_000) : (i += 1) {
+        var w: [16]u8 = undefined;
+        rnd.bytes(&w);
+        // Bias towards the interesting maps: often a 0F escape.
+        if (rnd.boolean()) w[rnd.uintLessThan(usize, 3)] = 0x0f;
+        try space.writeBytes(0x100, &w);
+        var b = Block.init(testing.allocator);
+        defer b.deinit();
+        var mode: u64 = rnd.uintLessThan(u64, 3) | (rnd.int(u64) & 0xfffc & ~M.code);
+        if (mode & M.code != 2) mode |= @as(u64, rnd.int(u16)) << M.cs_base_shift;
+        try translate(&space, layout, 0x100, mode, 1, &b);
+        try b.verify();
+    }
+}

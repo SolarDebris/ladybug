@@ -933,7 +933,8 @@ pub const Cpu = struct {
             const sn: i128 = @as(i128, @bitCast(n << @intCast(sh))) >> @intCast(sh);
             const dsh: u8 = 128 - bits;
             const sd: i128 = @as(i128, @bitCast(d << @intCast(dsh))) >> @intCast(dsh);
-            // The one quotient i128 cannot hold is no concern: |n| < 2^127.
+            // The one quotient i128 cannot hold overflows any size too.
+            if (sd == -1 and sn == std.math.minInt(i128)) return self.raise(Vec.de, at, 0, false);
             const sq = @divTrunc(sn, sd);
             const sr = @rem(sn, sd);
             const lim: i128 = @as(i128, 1) << @intCast(bits - 1);
@@ -1110,4 +1111,32 @@ test "a TSC write moves the clock, not the instruction count" {
     try std.testing.expectEqual(@as(u64, 1000), c.rdmsr(Cpu.Msr.tsc));
     c.last_retired = 20;
     try std.testing.expectEqual(@as(u64, 1010), c.rdmsr(Cpu.Msr.tsc));
+}
+
+test "random code runs to a stop without a panic" {
+    // Guest-controlled input end to end: random bytes in flat long mode,
+    // lifted, optimised (blocks run often enough) and run by the engine,
+    // helpers included. A Debug build checks every cast.
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x86_3);
+    const rnd = prng.random();
+    var n: u32 = 0;
+    while (n < 300) : (n += 1) {
+        var space = AddressSpace.init(t.allocator);
+        defer space.deinit();
+        try space.addRam("ram", 0, 0x10000);
+        var code: [4096]u8 = undefined;
+        rnd.bytes(&code);
+        try space.writeBytes(0x1000, &code);
+        var e = @import("tests.zig").longMode(0x1000);
+        for (&e.r) |*r| r.* = if (rnd.boolean()) rnd.int(u64) else rnd.uintLessThan(u64, 0x10000);
+        e.r[4] = 0x8000;
+        e.rflags = 2 | (rnd.int(u64) & 0x8d5);
+        const c = try Cpu.create(t.allocator, &space, .{ .entry = e });
+        defer c.destroy(t.allocator);
+        _ = c.reset();
+        var eng = emu.engine.Engine(Cpu).init(t.allocator, c, &space);
+        defer eng.deinit();
+        _ = try eng.run(2000);
+    }
 }
