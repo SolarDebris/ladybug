@@ -578,6 +578,8 @@ pub const Result = struct {
     failures: u32 = 0,
     sessions: u32 = 0,
     adopted: Emu.Adopted = .{},
+    /// `--snapshot-out` was written (the run reached the step).
+    snapshot_written: bool = false,
 };
 
 /// MOV SS and POP SS: the shadow after them holds a single step back for
@@ -718,6 +720,7 @@ const Run = struct {
                     defer gpa.free(bytes);
                     try Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.snapshot_out, .data = bytes });
                     try out.print("{s}: snapshot at step {d} in {s}\n", .{ opts.image_path, step_no, opts.snapshot_out });
+                    res.snapshot_written = true;
                     return step_no;
                 }
                 if (window) {

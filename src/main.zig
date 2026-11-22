@@ -1366,7 +1366,13 @@ fn cmdKvmcheck(
         try err.print("ladybug: kvmcheck: {t}\n", .{e});
         return EXIT_SETUP;
     };
-    if (opts.snapshot_out.len > 0) return 0;
+    if (opts.snapshot_out.len > 0) {
+        if (res.snapshot_written) return 0;
+        // The guest halted (or ran out of --max-steps) before the step,
+        // which the run has said.
+        try err.print("ladybug: kvmcheck: '{s}' not written\n", .{opts.snapshot_out});
+        return EXIT_GUEST_FAULT;
+    }
     const a = res.adopted;
     try out.print("{s}: {d} steps, {d} sessions, {d} differ; taken from KVM: {d} undefined flags, {d} timestamps, {d} CPUID, {d} BSF/BSR of zero, {d} SYSCALL flags, {d} SYSRET SS, {d} IST SS, {d} double-shift results\n", .{
         opts.image_path, res.steps, res.sessions, res.failures, a.undefined_flags, a.timestamp, a.cpuid, a.bsf_zero, a.syscall_flags, a.sysret_ss, a.ist_ss, a.shift_result,
