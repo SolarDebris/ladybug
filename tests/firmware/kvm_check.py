@@ -2,11 +2,11 @@
 """KVM to the interpreter (PLAN.md M14, X86-5): every x86 test image
 (tests/firmware/x86) under `ladybug kvmcheck --tenths` -- KVM runs it from
 the reset vector, single-stepping; a session of the interpreter starts from
-a KVM snapshot at the start and at every tenth of the run, and every
-register is compared after every step (the first session to the halt,
-the others to the next tenth; --to-end runs each to the halt, ten sessions
-at once by the end). What hardware and QEMU may differ on is taken from KVM
-and counted (src/x86_kvm.zig says what).
+a KVM snapshot at the start and at every tenth of the run, each running
+to the next, and every register is compared after every step (--to-end
+runs each to the halt, ten sessions at once by the end). What hardware
+and QEMU may differ on is taken from KVM and counted (src/x86_kvm.zig
+says what).
 
 Skipped (exit 2) where /dev/kvm cannot be opened.
 

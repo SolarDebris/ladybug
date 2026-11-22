@@ -2724,6 +2724,78 @@ Phases:
   undefined are masked there, since hardware's are not QEMU's.
   Acceptance: the x86 suite agrees with KVM from a snapshot at every
   tenth of its run.
+  **Design (2026-11-22).** The KVM half's `Machine` builds its own boot
+  state and devices; the check needs a machine file's memory map, the
+  qemu64 CPUID and control over every step, so it has its own small
+  harness over the same `kvm.zig` handles and snapshot format (src/
+  x86_kvm.zig). The image runs under KVM from the reset vector; KVM is
+  the reference throughout, the sessions are compared with it. The
+  interpreter leads each step (it says where an exception goes, which KVM
+  is then run to with an instruction breakpoint, since TF would show in
+  the frame) and its devices answer KVM's port reads. What the SDM leaves
+  undefined, and the QEMU-vs-hardware differences oracle_x86.py lists,
+  are taken from KVM into the session (counted), so the run goes on. The
+  snapshot format gains the MSRs the CPU models and DR0-3/6/7 (version 2;
+  version 1 still reads).
+  **Done (2026-11-22).** `ladybug kvmcheck -M MACHINE IMAGE --tenths`
+  (src/x86_kvm.zig) and `ladybug emu --from-kvm SNAP` (image optional).
+  The harness maps the machine file's RAM and ROM into a VM, sets
+  `kvm_state.qemu64Cpuid()` and the reset state (`Entry.reset` through
+  `kvm_state.kvmFromEntry`), loads the image and single-steps from the
+  reset vector. At a start point it captures `kvm_regs`, `kvm_sregs`,
+  the twelve MSRs of `x86_64.SNAPSHOT_MSRS`, the debug registers and the
+  memory (src/snapshot.zig, version 2; `ladybug run --snapshot`/restore
+  keep them too), and builds an emu session from it (`applyKvmSnapshot`:
+  memory page by page, `kvm_state.loadCpu`, the TSC continuing from
+  KVM's, paging with the host's 1 GiB pages). Each step: every session
+  runs one instruction (run(1); a REP to its end), KVM one step, and the
+  GPRs, RIP, RFLAGS less TF and RF, the six segments, LDTR, TR, GDTR,
+  IDTR, CR0/2/3/4, EFER and CPL are compared (attributes without the
+  limit's bits 19:16, which QEMU keeps for a loaded descriptor and not
+  for SYSCALL's; a null segment by selector, and FS/GS base). Taken from
+  KVM and counted: undefined flags (`kvm_state.undefinedFlags`: the
+  logic ops' AF, MUL's SZAP, DIV's all, BT's OSAP, BSF/BSR's all but ZF,
+  a shift's AF and OF past 1, a double shift past the size, the BCD
+  ones), RDTSC/RDTSCP/RDMSR TSC, CPUID (KVM answers leaf 0xd's EBX, the
+  XSAVE size, itself), BSF/BSR of zero (QEMU zero-extends a 32-bit
+  destination), SYSCALL's arithmetic flags, SYSRET's SS, and the SS of an
+  interrupt through an IST at the same CPL (QEMU nulls it; hardware
+  only on a CPL change -- a difference oracle_x86.py did not list). The
+  check: the interpreter alone counts the steps (a REP one, as KVM steps
+  it; KVM alone would not do, its TF lands in exception frames and the
+  guest takes another path), then one lockstep run from the reset vector
+  with a session from a snapshot at 0 and each tenth, each to the next
+  (`--to-end`: each to the halt), so every step is compared once, from
+  a snapshot at most a tenth back. All eleven tests agree, both ways (on
+  a Debug build, 32 s two at a time and 0.67 GB; `--to-end` 122 s one at
+  a time and 2.5 GB); tests/firmware/kvm_check.py runs them, `x86-kvm`
+  in the gate (skipped without /dev/kvm). The sessions allocate from
+  `smp_allocator`: stepped an instruction at a time a session frees and
+  retranslates blocks all the time, which a Debug build's allocator never
+  reuses (t_alu's ten to the end held 4.2 GB that way). What single-stepping a Zen 3 under
+  KVM 6.18 needed: REP strings are one step; MOV SS/POP SS hold a step
+  back by one instruction at that step or the next (the session catches
+  up); KVM moves past an OUT before its exit and finishes an emulated
+  MMIO access without a step (exits are completed with immediate_exit,
+  and a finished instruction is the step); a read-only memslot turns the
+  walk's locked write of a PTE in ROM into an emulated instruction (ROM
+  is writable under KVM); KVM re-arms its TF only at the pc it last saw
+  (KVM_SET_GUEST_DEBUG every step) and drops the guest's TF with its own
+  (put back from the session's); PUSHF, INT n/INT3/INTO/INT1, SYSCALL,
+  SYSENTER, SYSRET and SYSEXIT run to a breakpoint; a guest #DB (t_trap's
+  TF) is intercepted and injected with KVM_GUESTDBG_INJECT_DB, DR6 as
+  hardware reported it. Not covered: memory is not compared (registers
+  only; a store's difference shows when it is read), MSRs are compared
+  only through RDMSR, a snapshot taken while the guest's TF is set
+  loses it (KVM hides it), and the sessions drive one vCPU with no
+  interrupts. X86-4 inherits: the snapshot has no x87/SSE/XSAVE state
+  (KVM_GET_FPU/XSAVE then), and the qemu64 CPUID given to KVM must grow
+  with the features X86-4 models; SSE's undefined results (none in SSE2
+  integer ops) need no mask, but x87's do. X86-6 inherits: the harness
+  has no interrupt delivery (a LAPIC timer under KVM needs the in-kernel
+  irqchip, which changes HLT's exit) and answers MMIO with zeros, so a
+  device check needs the interpreter's device answers routed to KVM as
+  the ports are.
 - **X86-6. microvm and Linux.** The board as plugins (i8259, PIT, RTC,
   16550 on the ports, fw_cfg) and in the core (the LAPIC and its timer,
   the IOAPIC, as RISC-V's ACLINT and PLIC went); qboot from reset;

@@ -217,7 +217,7 @@ CHECKS = [
                       "--mode", "32"], est=15),
     C("x86-fuzz-16", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
                       "--mode", "16"], est=15),
-    C("x86-kvm", [f"{HERE}/kvm_check.py", "--ladybug", "{lb}"], cpu=2, mem=1.5, est=45),
+    C("x86-kvm", [f"{HERE}/kvm_check.py", "--ladybug", "{lb}"], cpu=2, mem=1.5, est=40),
     C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
     C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=85),

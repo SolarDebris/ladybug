@@ -69,9 +69,9 @@ pub const MSR_IA32_CR_PAT: u32 = 0x0000_0277;
 /// APIC base already): the ones the interpreter models (src/arch/x86/cpu.zig),
 /// so `emu --from-kvm` starts with what the guest set.
 pub const SNAPSHOT_MSRS = [_]u32{
-    MSR_IA32_TSC,          MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_ESP, MSR_IA32_SYSENTER_EIP,
-    MSR_IA32_CR_PAT,       MSR_STAR,             MSR_LSTAR,             MSR_CSTAR,
-    MSR_SYSCALL_MASK,      MSR_FS_BASE,          MSR_GS_BASE,           MSR_KERNEL_GS_BASE,
+    MSR_IA32_TSC,     MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_ESP, MSR_IA32_SYSENTER_EIP,
+    MSR_IA32_CR_PAT,  MSR_STAR,             MSR_LSTAR,             MSR_CSTAR,
+    MSR_SYSCALL_MASK, MSR_FS_BASE,          MSR_GS_BASE,           MSR_KERNEL_GS_BASE,
 };
 
 /// RFLAGS bit 1 is reserved and must be set, or VM-entry fails outright.

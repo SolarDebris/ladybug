@@ -3,21 +3,34 @@
 //! and debug registers) put into an emu session (`emu --from-kvm`), and
 //! the check that runs both in lockstep (`ladybug kvmcheck`).
 //!
-//! The check: KVM runs the image from the reset vector, single-stepping
-//! (one pass counts the instructions); at each start point it takes a
-//! snapshot and builds a session from it; from there every KVM step is
-//! one interpreter step of each session, and every register is compared
-//! after it. The sessions lead: a step whose interpreter delivered an
-//! exception, or one that would leave KVM's own TF where the guest sees
-//! it (PUSHF, INT n, SYSCALL, ...), runs KVM to the interpreter's next pc
-//! with an instruction breakpoint rather than TF; port reads under KVM are
-//! answered with what the interpreter read (its devices are the machine's)
-//! and port writes must be the interpreter's. What hardware and QEMU (which
-//! the interpreter follows) may differ on is taken from KVM and counted:
-//! the flags the SDM leaves undefined, RDTSC and CPUID, BSF/BSR of zero,
-//! SYSCALL's flags and SYSRET's SS (oracle_x86.py lists them); TF and RF
-//! are not compared (KVM hides its TF and the guest's with it, and RF is
-//! one of the documented differences).
+//! The check: KVM runs the image from the reset vector, single-stepping;
+//! at each start point it takes a snapshot and builds a session from it;
+//! from there every KVM step is one interpreter step of each session, and
+//! every register is compared after it (`--tenths`: the interpreter
+//! alone counts the steps, then sessions start at 0 and every tenth, each
+//! running to the next). The sessions lead: a step whose interpreter
+//! delivered an exception, or that KVM's TF cannot step (PUSHF, INT n,
+//! SYSCALL, SYSRET...), runs KVM to the interpreter's next pc with an
+//! instruction breakpoint instead; port reads under KVM are answered with
+//! what the interpreter read (its devices are the machine's) and port
+//! writes must be the interpreter's. What hardware and QEMU (which the
+//! interpreter follows) may differ on is taken from KVM and counted: the
+//! flags the SDM leaves undefined, RDTSC and CPUID, BSF/BSR of zero,
+//! SYSCALL's flags, SYSRET's SS and the SS of an interrupt through an IST
+//! (oracle_x86.py lists the rest); TF and RF are not compared (KVM hides
+//! its TF and the guest's with it, and RF is one of the differences).
+//!
+//! What single-stepping a Zen 3 under KVM does that this works around: a
+//! REP string instruction is one step (QEMU's is a pass a step); MOV SS
+//! and POP SS hold the next step back by an instruction, at that step or
+//! the next; KVM moves past an OUT before it exits and completes an
+//! emulated MMIO access with no single step to report (so a port or MMIO
+//! exit is completed with `immediate_exit` and a finished instruction is
+//! the step); a read-only memory slot makes the page walk's write of an
+//! entry there an emulated instruction (so ROM is writable); KVM sets its
+//! TF again only at the pc it was last told (so it is told every step),
+//! and drops the guest's own TF when single-stepping stops (so it is put
+//! back).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -624,13 +637,13 @@ pub fn run(gpa: Allocator, io: Io, opts: Options, out: *Io.Writer) !Result {
     const ctx: Run = .{ .gpa = gpa, .io = io, .opts = opts, .desc = &desc, .image = image, .bus = &bus, .out = out };
     var res: Result = .{};
     if (opts.tenths) {
-        // From the reset vector to the halt, which counts the steps (as
-        // the check steps: not as KVM alone would, which runs an INT n's
-        // handler in one); then from every other tenth.
-        const total = try ctx.lockstep(&.{0}, false, &res);
-        var points: [9]u64 = undefined;
-        for (&points, 1..) |*p, k| p.* = total * k / 10;
-        if (res.failures == 0) _ = try ctx.lockstep(&points, !opts.to_end, &res);
+        // The interpreter alone counts the steps. Not KVM alone: its TF
+        // would show in exception frames (which is why the check steps
+        // those to a breakpoint), and the guest would take another path.
+        const total = try ctx.count();
+        var points: [10]u64 = undefined;
+        for (&points, 0..) |*p, k| p.* = total * k / 10;
+        _ = try ctx.lockstep(&points, !opts.to_end, &res);
     } else {
         const points = try gpa.dupe(u64, opts.at);
         defer gpa.free(points);
@@ -651,6 +664,28 @@ const Run = struct {
     /// The ports before the first session starts.
     bus: *devices.PioBus,
     out: *Io.Writer,
+
+    /// The interpreter alone from the reset vector to the halt: the
+    /// steps the check will make (a REP string instruction one step, as
+    /// KVM single-steps it).
+    fn count(self: Run) !u64 {
+        var diag: session_mod.Diagnostic = .{};
+        const s = Session.create(std.heap.smp_allocator, self.io, .{ .machine_path = self.opts.machine_path, .image_path = self.opts.image_path }, &diag) catch |e| {
+            try self.out.print("kvmcheck: {s}\n", .{diag.message()});
+            return e;
+        };
+        defer s.destroy();
+        if (s.boot()) |_| return error.NoBoot;
+        const cpu = s.cpuOf(x86.Frontend) orelse return error.NotX86;
+        var n: u64 = 0;
+        while (n < self.opts.max_steps) {
+            const rip = cpu.state.rip;
+            const st = try s.run(1);
+            if (st != .max_insns) return n + 1;
+            if (cpu.state.rip != rip) n += 1;
+        }
+        return n;
+    }
 
     /// KVM from the reset vector, with a session from a snapshot at each
     /// of `points` (sorted); `window`: each until the next one starts.
@@ -803,6 +838,10 @@ const Run = struct {
         }
         if (step_no >= opts.max_steps) {
             try out.print("{s}: no halt in {d} steps\n", .{ opts.image_path, opts.max_steps });
+            res.failures += 1;
+        }
+        if (next < points.len) {
+            try out.print("{s}: the run ended at step {d}, before the start point {d}\n", .{ opts.image_path, step_no, points[next] });
             res.failures += 1;
         }
         for (emus.items) |e| addAdopted(res, e);

@@ -1247,6 +1247,10 @@ test "emu parses the contract's options" {
 
     try testing.expectError(ParseError.MissingMachine, parseEmu(&.{"fw.elf"}, &diag));
     try testing.expectError(ParseError.MissingImage, parseEmu(&.{ "--machine", "m.json" }, &diag));
+    // A KVM snapshot is the machine's memory: the image is optional.
+    const k = try parseEmu(&.{ "--machine", "m", "--from-kvm", "k.snap" }, &diag);
+    try testing.expectEqualStrings("k.snap", k.from_kvm);
+    try testing.expectError(ParseError.UnknownOption, parseEmu(&.{ "--machine", "m", "--from-kvm", "k", "--restore", "r" }, &diag));
     try testing.expectError(ParseError.UnknownOption, parseEmu(&.{ "--machine", "m", "--bogus", "x" }, &diag));
     try testing.expectEqualStrings("--bogus", diag.arg);
 }

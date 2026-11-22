@@ -397,6 +397,15 @@ for (inputs) |input| {
 Breakpoints are lifted for the capture and re-planted afterwards, so a snapshot
 file holds the guest's own code rather than ladybug's `int3` bytes.
 
+A KVM snapshot also keeps the MSRs the interpreter models and the debug
+registers, and the interpreter can carry on from one: `ladybug emu -M
+machines/x86-bare-reset.json --from-kvm after.snap` puts its memory and
+registers into the machine file's x86 machine (the image is optional). `ladybug
+kvmcheck -M MACHINE IMAGE --tenths` checks the two agree: KVM runs the image
+from the reset vector, single-stepping, and the interpreter, started from a KVM
+snapshot at every tenth of the run, is compared with it register for register
+after every step (tests/firmware/kvm_check.py runs it on tests/firmware/x86).
+
 ## Examples
 
 `examples/` holds three freestanding guests, kept from the Rust tree because
