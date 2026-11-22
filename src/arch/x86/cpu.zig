@@ -263,6 +263,9 @@ pub const Config = struct {
     exact_time: bool = true,
     fault_log: ?*std.Io.Writer = null,
     stop_on_fault: bool = false,
+    /// 1 GiB pages (CPUID's PDPE1GB): qemu64 has none; a machine built
+    /// from a KVM snapshot walks as the host does (`emu --from-kvm`).
+    pdpe1gb: bool = false,
 };
 
 /// System state the IR does not see.
@@ -485,7 +488,7 @@ pub const Cpu = struct {
     }
 
     fn pagingRegs(self: *const Cpu) paging.Regs {
-        return .{ .cr0 = self.state.cr0, .cr3 = self.sys.cr3, .cr4 = self.sys.cr4, .efer = self.state.efer };
+        return .{ .cr0 = self.state.cr0, .cr3 = self.sys.cr3, .cr4 = self.sys.cr4, .efer = self.state.efer, .pdpe1gb = self.cfg.pdpe1gb };
     }
 
     fn physRead(ctx: *anyopaque, pa: u64, size: u8) u64 {

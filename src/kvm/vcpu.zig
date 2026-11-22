@@ -154,6 +154,45 @@ pub const VCpu = struct {
         _ = try ioctl.call(self.fd, abi.SET_CPUID2, @intFromPtr(buf.bytes.ptr));
     }
 
+    /// Read model-specific registers: each entry's `index` in, its `data`
+    /// out. Returns how many the kernel read -- it stops at the first one
+    /// it does not know, so the rest keep the data they came with.
+    pub fn getMsrs(self: VCpu, gpa: Allocator, entries: []abi.kvm_msr_entry) !usize {
+        var buf = try VarBuffer.init(gpa, abi.kvm_msrs, abi.kvm_msr_entry, entries.len);
+        defer buf.deinit(gpa);
+        buf.setCount(@intCast(entries.len));
+        @memcpy(buf.entries(abi.kvm_msrs, abi.kvm_msr_entry), entries);
+        const n = try ioctl.call(self.fd, abi.GET_MSRS, @intFromPtr(buf.bytes.ptr));
+        @memcpy(entries, buf.entries(abi.kvm_msrs, abi.kvm_msr_entry));
+        return n;
+    }
+
+    /// The guest's own DR0-3, DR6 and DR7.
+    pub fn getDebugRegs(self: VCpu) ioctl.Error!abi.kvm_debugregs {
+        var d = std.mem.zeroes(abi.kvm_debugregs);
+        _ = try ioctl.callRef(self.fd, abi.GET_DEBUGREGS, &d);
+        return d;
+    }
+
+    pub fn setDebugRegs(self: VCpu, d: abi.kvm_debugregs) ioctl.Error!void {
+        var copy = d;
+        _ = try ioctl.callRef(self.fd, abi.SET_DEBUGREGS, &copy);
+    }
+
+    /// Map `[gpa, gpa + size)` in KVM's page tables now, rather than on
+    /// the guest's first touch of each page.
+    pub fn preFaultMemory(self: VCpu, gpa: u64, size: u64) ioctl.Error!void {
+        var r = std.mem.zeroes(abi.kvm_pre_fault_memory);
+        r.gpa = gpa;
+        r.size = size;
+        while (r.size > 0) {
+            _ = ioctl.callRef(self.fd, abi.PRE_FAULT_MEMORY, &r) catch |e| switch (e) {
+                error.Interrupted => continue,
+                else => return e,
+            };
+        }
+    }
+
     /// Set model-specific registers. Returns how many the kernel accepted.
     pub fn setMsrs(self: VCpu, gpa: Allocator, entries: []const abi.kvm_msr_entry) !usize {
         var buf = try VarBuffer.init(gpa, abi.kvm_msrs, abi.kvm_msr_entry, entries.len);

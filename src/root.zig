@@ -30,6 +30,8 @@ pub const inspect = @import("inspect.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
 pub const snapshot = @import("snapshot.zig");
+/// KVM to the interpreter: `emu --from-kvm` and `kvmcheck` (x86).
+pub const x86_kvm = @import("x86_kvm.zig");
 pub const dump = @import("dump.zig");
 pub const ir = @import("ir.zig");
 pub const emu = @import("emu.zig");

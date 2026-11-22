@@ -17,7 +17,9 @@ const abi = @import("kvm.zig").abi;
 const GuestMemory = @import("mem.zig").GuestMemory;
 
 pub const MAGIC = "LDYBSNP\x00";
-pub const VERSION: u32 = 1;
+/// 2 added the MSRs and the guest's debug registers (PLAN.md M14, X86-5);
+/// a version-1 file still reads, with none of either.
+pub const VERSION: u32 = 2;
 
 pub const Error = error{
     /// The file does not start with the ladybug snapshot magic.
@@ -40,6 +42,10 @@ pub const Snapshot = struct {
     cpu_bits: u32,
     regs: abi.kvm_regs,
     sregs: abi.kvm_sregs,
+    /// The MSRs `kvm_sregs` does not hold (`msr_list`), owned.
+    msrs: []abi.kvm_msr_entry = &.{},
+    /// DR0-DR3, DR6, DR7.
+    debugregs: [6]u64 = .{ 0, 0, 0, 0, 0xffff_0ff0, 0x400 },
     /// `(guest physical address, contents)` for every RAM region.
     regions: []Region,
     gpa: Allocator,
@@ -52,6 +58,7 @@ pub const Snapshot = struct {
     pub fn deinit(self: *Snapshot) void {
         for (self.regions) |r| self.gpa.free(r.bytes);
         self.gpa.free(self.regions);
+        self.gpa.free(self.msrs);
         self.* = undefined;
     }
 
@@ -99,6 +106,13 @@ pub const Snapshot = struct {
         }
         for (s.interrupt_bitmap) |v| try w.int(u64, v);
 
+        try w.int(u32, @intCast(self.msrs.len));
+        for (self.msrs) |m| {
+            try w.int(u32, m.index);
+            try w.int(u64, m.data);
+        }
+        for (self.debugregs) |v| try w.int(u64, v);
+
         try w.int(u32, @intCast(self.regions.len));
         for (self.regions) |region| {
             try w.int(u64, region.addr);
@@ -114,7 +128,7 @@ pub const Snapshot = struct {
 
         if (!std.mem.eql(u8, try r.take(MAGIC.len), MAGIC)) return Error.BadMagic;
         const version = try r.int(u32);
-        if (version != VERSION) return Error.VersionMismatch;
+        if (version != VERSION and version != 1) return Error.VersionMismatch;
         const cpu_bits = try r.int(u32);
         if (cpu_bits != 16 and cpu_bits != 32 and cpu_bits != 64) return Error.BadField;
 
@@ -161,6 +175,19 @@ pub const Snapshot = struct {
         sregs.apic_base = try r.int(u64);
         for (&sregs.interrupt_bitmap) |*slot| slot.* = try r.int(u64);
 
+        var msrs: std.ArrayList(abi.kvm_msr_entry) = .empty;
+        errdefer msrs.deinit(gpa);
+        var debugregs: [6]u64 = .{ 0, 0, 0, 0, 0xffff_0ff0, 0x400 };
+        if (version >= 2) {
+            const n = try r.int(u32);
+            // As for the regions: fail on the data, not on the count.
+            for (0..n) |_| {
+                const index = try r.int(u32);
+                try msrs.append(gpa, .{ .index = index, .reserved = 0, .data = try r.int(u64) });
+            }
+            for (&debugregs) |*d| d.* = try r.int(u64);
+        }
+
         const count = try r.int(u32);
         // Do not reserve for the claimed count: a corrupt file must fail on
         // the data it does not have, not by asking for four billion regions.
@@ -177,11 +204,18 @@ pub const Snapshot = struct {
             try regions.append(gpa, .{ .addr = addr, .bytes = bytes });
         }
 
+        const owned_regions = try regions.toOwnedSlice(gpa);
+        errdefer {
+            for (owned_regions) |region| gpa.free(region.bytes);
+            gpa.free(owned_regions);
+        }
         return .{
             .cpu_bits = cpu_bits,
             .regs = regs,
             .sregs = sregs,
-            .regions = try regions.toOwnedSlice(gpa),
+            .msrs = try msrs.toOwnedSlice(gpa),
+            .debugregs = debugregs,
+            .regions = owned_regions,
             .gpa = gpa,
         };
     }
@@ -326,6 +360,38 @@ test "a snapshot round-trips through bytes" {
     try testing.expectEqual(0x1_0000_0000, back.regions[1].addr);
     try testing.expectEqualSlices(u8, snap.regions[0].bytes, back.regions[0].bytes);
     try testing.expectEqual(4096 + 16, back.memorySize());
+}
+
+test "MSRs and debug registers survive the round trip, and version 1 still reads" {
+    var snap = try sample(testing.allocator);
+    defer snap.deinit();
+    snap.msrs = try testing.allocator.dupe(abi.kvm_msr_entry, &.{
+        .{ .index = 0xc000_0082, .reserved = 0, .data = 0xffff_8000_0010_0000 },
+        .{ .index = 0x10, .reserved = 0, .data = 12345 },
+    });
+    snap.debugregs[4] = 0xffff_4ff0;
+    const bytes = try snap.toBytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var back = try Snapshot.fromBytes(testing.allocator, bytes);
+    defer back.deinit();
+    try testing.expectEqualSlices(abi.kvm_msr_entry, snap.msrs, back.msrs);
+    try testing.expectEqual(snap.debugregs, back.debugregs);
+
+    // Version 1: the same file less the MSR count, the MSRs and the debug
+    // registers, which sit just before the region count.
+    const tail = 4 + (8 + 8 + 4096) + (8 + 8 + 16);
+    const cut = 4 + 2 * 12 + 6 * 8;
+    const v1 = try testing.allocator.alloc(u8, bytes.len - cut);
+    defer testing.allocator.free(v1);
+    const head = bytes.len - tail - cut;
+    @memcpy(v1[0..head], bytes[0..head]);
+    @memcpy(v1[head..], bytes[bytes.len - tail ..]);
+    std.mem.writeInt(u32, v1[8..12], 1, .little);
+    var old = try Snapshot.fromBytes(testing.allocator, v1);
+    defer old.deinit();
+    try testing.expectEqual(0, old.msrs.len);
+    try testing.expectEqual(snap.regs, old.regs);
+    try testing.expectEqual(2, old.regions.len);
 }
 
 test "segment details survive the round trip" {

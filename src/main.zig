@@ -28,6 +28,12 @@ const usage =
     \\                  render a binary trace (emu --trace-out): as the
     \\                  text trace (emu --trace's stderr), or for Tenet
     \\  trace info FILE  what a binary trace holds
+    \\  kvmcheck -M MACHINE IMAGE [--tenths] [--at N]... [--snapshot-out FILE]
+    \\                  x86: run IMAGE under KVM from the reset vector; at each
+    \\                  start point (--tenths: every tenth of the run) take a
+    \\                  snapshot, start the interpreter from it, and compare
+    \\                  every register after every step to the halt
+    \\                  (--snapshot-out: write the first one and stop)
     \\  inspect FILE [--machine M]
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
@@ -47,6 +53,8 @@ const usage =
     \\                         insn=N, pc=ADDR or stop (docs/snapshot-format.md)
     \\      --restore FILE     continue from a snapshot (the image is optional)
     \\      --force            ...even on a machine, image or plugin that differs
+    \\      --from-kvm FILE    x86: start from a KVM snapshot (run --snapshot,
+    \\                         kvmcheck --snapshot-out); the image is optional
     \\  -i, --debug            the debugger, before the first instruction
     \\  -b, --break ADDR       the debugger at ADDR (repeatable)
     \\      --gdb [HOST:]PORT  serve GDB's remote protocol (gdb, IDA, Ghidra) there,
@@ -247,6 +255,7 @@ fn dispatch(
         .emu => cmdEmu(gpa, io, rest, out, err),
         .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
+        .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
     };
 }
 
@@ -710,7 +719,28 @@ fn cmdEmu(
     s.setJit(opts.jit, opts.jit_after, opts.jit_cache_mib);
     if (opts.no_jit_chain) s.setJitChain(false);
 
-    if (restored) |*snap| {
+    if (opts.from_kvm.len > 0) {
+        // A KVM snapshot: the machine as a boot builds it, then the
+        // snapshot's memory and registers over it.
+        const bytes = Io.Dir.cwd().readFileAlloc(io, opts.from_kvm, gpa, .unlimited) catch |e| {
+            try err.print("ladybug: cannot read '{s}': {t}\n", .{ opts.from_kvm, e });
+            return EXIT_SETUP;
+        };
+        defer gpa.free(bytes);
+        var ksnap = ladybug.snapshot.Snapshot.fromBytes(gpa, bytes) catch |e| {
+            try err.print("ladybug: '{s}' is not a KVM snapshot: {t}\n", .{ opts.from_kvm, e });
+            return EXIT_SETUP;
+        };
+        defer ksnap.deinit();
+        _ = s.boot();
+        ladybug.x86_kvm.applyKvmSnapshot(s, &ksnap) catch |e| {
+            try err.print("ladybug: cannot start from '{s}': {s}\n", .{ opts.from_kvm, switch (e) {
+                error.NotX86 => "a KVM snapshot is an x86 machine's, and this machine file is not x86",
+                error.DoesNotFit => "its memory is not where this machine has RAM or ROM",
+            } });
+            return EXIT_SETUP;
+        };
+    } else if (restored) |*snap| {
         // Build the machine as a boot does, then put the snapshot's state
         // over it: memory, core, devices, clock and input positions.
         _ = s.boot();
@@ -1282,4 +1312,62 @@ test "the usage text documents the run options the parser accepts" {
     }) |opt| {
         try testing.expect(std.mem.indexOf(u8, usage, opt) != null);
     }
+}
+
+fn cmdKvmcheck(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    var opts: ladybug.x86_kvm.Options = .{ .machine_path = "", .image_path = "" };
+    var at: std.ArrayList(u64) = .empty;
+    defer at.deinit(gpa);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const value = struct {
+            fn f(xs: []const []const u8, j: *usize) ?[]const u8 {
+                if (j.* + 1 >= xs.len) return null;
+                j.* += 1;
+                return xs[j.*];
+            }
+        }.f;
+        if (std.mem.eql(u8, a, "-M") or std.mem.eql(u8, a, "--machine")) {
+            opts.machine_path = value(args, &i) orelse return kvmcheckUsage(err, a);
+        } else if (std.mem.eql(u8, a, "--tenths")) {
+            opts.tenths = true;
+        } else if (std.mem.eql(u8, a, "--at") or std.mem.eql(u8, a, "--max-steps")) {
+            const v = value(args, &i) orelse return kvmcheckUsage(err, a);
+            const n = std.fmt.parseInt(u64, v, 0) catch return kvmcheckUsage(err, v);
+            if (a[2] == 'a') try at.append(gpa, n) else opts.max_steps = n;
+        } else if (std.mem.eql(u8, a, "--snapshot-out")) {
+            opts.snapshot_out = value(args, &i) orelse return kvmcheckUsage(err, a);
+        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
+            opts.verbose = true;
+        } else if ((a.len > 1 and a[0] == '-') or opts.image_path.len > 0) {
+            return kvmcheckUsage(err, a);
+        } else opts.image_path = a;
+    }
+    if (opts.machine_path.len == 0 or opts.image_path.len == 0 or (at.items.len == 0 and !opts.tenths) or
+        (opts.snapshot_out.len > 0 and at.items.len == 0)) return kvmcheckUsage(err, "");
+    opts.at = at.items;
+    if (std.c.getenv("LB_KVMDBG")) |v| ladybug.x86_kvm.dbg_step = std.fmt.parseInt(u64, std.mem.span(v), 0) catch 0;
+    const res = ladybug.x86_kvm.run(gpa, io, opts, out) catch |e| {
+        try err.print("ladybug: kvmcheck: {t}\n", .{e});
+        return EXIT_SETUP;
+    };
+    if (opts.snapshot_out.len > 0) return 0;
+    const a = res.adopted;
+    try out.print("{s}: {d} steps, {d} sessions, {d} differ; taken from KVM: {d} undefined flags, {d} timestamps, {d} CPUID, {d} BSF/BSR of zero, {d} SYSCALL flags, {d} SYSRET SS, {d} IST SS, {d} double-shift results\n", .{
+        opts.image_path, res.steps, res.sessions, res.failures, a.undefined_flags, a.timestamp, a.cpuid, a.bsf_zero, a.syscall_flags, a.sysret_ss, a.ist_ss, a.shift_result,
+    });
+    return if (res.failures == 0) 0 else EXIT_GUEST_FAULT;
+}
+
+fn kvmcheckUsage(err: *Io.Writer, arg: []const u8) !u8 {
+    if (arg.len > 0) try err.print("ladybug: kvmcheck: '{s}'\n", .{arg});
+    try err.writeAll("usage: ladybug kvmcheck -M MACHINE IMAGE (--tenths | --at N [--at N]...) [--snapshot-out FILE] [--max-steps N] [-v]\n");
+    return 2;
 }

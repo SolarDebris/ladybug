@@ -6,6 +6,7 @@ pub const decode = @import("x86/decode.zig");
 pub const disas = @import("x86/disas.zig");
 pub const lift = @import("x86/lift.zig");
 pub const paging = @import("x86/paging.zig");
+pub const kvm_state = @import("x86/kvm_state.zig");
 pub const tests = @import("x86/tests.zig");
 
 pub const Cpu = cpu.Cpu;
@@ -19,5 +20,6 @@ test {
     _ = disas;
     _ = lift;
     _ = paging;
+    _ = kvm_state;
     _ = tests;
 }

@@ -18,6 +18,7 @@ pub const Command = enum {
     snapshot,
     trace,
     inspect,
+    kvmcheck,
     help,
     version,
 
@@ -32,6 +33,7 @@ pub const Command = enum {
             .{ "snapshot", Command.snapshot },
             .{ "trace", Command.trace },
             .{ "inspect", Command.inspect },
+            .{ "kvmcheck", Command.kvmcheck },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },
@@ -218,6 +220,10 @@ pub const EmuOptions = struct {
     /// file, image or plugin that differs from the snapshot's.
     restore: []const u8 = "",
     force: bool = false,
+    /// `--from-kvm FILE`: start from a KVM snapshot (`ladybug run
+    /// --snapshot`, `ladybug kvmcheck --snapshot-out`); the image is then
+    /// optional, the snapshot's memory being the machine's.
+    from_kvm: []const u8 = "",
     /// `--debug` (`-i`): the debugger, before the first instruction.
     debug: bool = false,
     /// `--break ADDR` (repeatable): the debugger at that pc.
@@ -373,6 +379,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.restore = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--force")) {
             opts.force = true;
+        } else if (std.mem.eql(u8, a, "--from-kvm")) {
+            opts.from_kvm = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-i")) {
             opts.debug = true;
         } else if (std.mem.eql(u8, a, "--coverage")) {
@@ -499,7 +507,11 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
     }
     diag.* = .{};
     if (opts.machine.len == 0) return ParseError.MissingMachine;
-    if (!have_image and opts.restore.len == 0) return ParseError.MissingImage;
+    if (!have_image and opts.restore.len == 0 and opts.from_kvm.len == 0) return ParseError.MissingImage;
+    if (opts.restore.len > 0 and opts.from_kvm.len > 0) {
+        diag.* = .{ .arg = "--from-kvm" };
+        return ParseError.UnknownOption;
+    }
     if ((opts.snapshot_at != null) != (opts.snapshot_out.len > 0)) {
         diag.* = .{ .arg = if (opts.snapshot_at != null) "--snapshot-at" else "--snapshot-out" };
         return ParseError.MissingValue;

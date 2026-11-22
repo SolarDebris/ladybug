@@ -155,6 +155,24 @@ pub const kvm_msrs = extern struct {
     pad: u32,
 };
 
+/// `KVM_PRE_FAULT_MEMORY`: map a guest-physical range in KVM's page tables
+/// before the guest touches it. `gpa` and `size` advance as it goes.
+pub const kvm_pre_fault_memory = extern struct {
+    gpa: u64,
+    size: u64,
+    flags: u64,
+    padding: [5]u64,
+};
+
+/// The guest's own debug registers (not the ones `kvm_guest_debug` plants).
+pub const kvm_debugregs = extern struct {
+    db: [4]u64,
+    dr6: u64,
+    dr7: u64,
+    flags: u64,
+    reserved: [9]u64,
+};
+
 // ---------------------------------------------------------------------------
 // ioctls
 //
@@ -190,6 +208,9 @@ pub const GET_MSRS = IOCTL.IOWR(KVMIO, 0x88, kvm_msrs);
 pub const SET_MSRS = IOCTL.IOW(KVMIO, 0x89, kvm_msrs);
 pub const SET_CPUID2 = IOCTL.IOW(KVMIO, 0x90, kvm_cpuid2);
 pub const SET_GUEST_DEBUG = IOCTL.IOW(KVMIO, 0x9b, kvm_guest_debug);
+pub const GET_DEBUGREGS = IOCTL.IOR(KVMIO, 0xa1, kvm_debugregs);
+pub const SET_DEBUGREGS = IOCTL.IOW(KVMIO, 0xa2, kvm_debugregs);
+pub const PRE_FAULT_MEMORY = IOCTL.IOWR(KVMIO, 0xd5, kvm_pre_fault_memory);
 
 // ---------------------------------------------------------------------------
 // Capabilities (CHECK_EXTENSION)

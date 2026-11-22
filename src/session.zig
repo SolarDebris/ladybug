@@ -172,6 +172,11 @@ pub const Setup = struct {
     pub fn loadImage(self: *Setup, comptime F: type, cpu: *const F.Cpu, at: u64) Error!void {
         const s = self.s;
         const path = self.opts.image_path;
+        // No image: the memory is filled some other way (`emu --from-kvm`).
+        if (path.len == 0) {
+            s.image = .{ .entry = 0, .segments = &.{}, .format = .flat, .bytes = &.{}, .gpa = self.gpa };
+            return;
+        }
         var fdiag = loader.FormatDiagnostic{};
         s.image = loader.loadFileWith(self.gpa, self.io, path, .{ .base = self.opts.image_base orelse at, .arch = F.elfArch(cpu), .format = self.opts.image_format, .diag = &fdiag }) catch |e| {
             if (fdiag.line > 0) return self.fail("cannot load '{s}': {t} at line {d}", .{ path, e, fdiag.line });
