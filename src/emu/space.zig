@@ -185,6 +185,14 @@ pub const InputStream = struct {
         return self.data[self.pos];
     }
 
+    /// Can more input still come: a live source that is open, or a
+    /// replayed log with input or its end still ahead?
+    pub fn awaiting(self: *const InputStream) bool {
+        if (self.timeline) |t| return t.awaiting(self);
+        const l = self.live orelse return false;
+        return !l.eof;
+    }
+
     /// Is a byte waiting? Reads what a live source has, without blocking.
     pub fn pending(self: *InputStream) bool {
         if (self.pos >= self.data.len) self.poll();

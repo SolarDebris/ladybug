@@ -25,6 +25,10 @@ tracecheck.json):
   render         trace_render_check.py: trace render == emu --trace
   snaptree       tools/snaptree_check.py: the in-memory snapshot tree
   revcheck       tools/revcheck.py: reverse execution against a forward run
+  replay         replay_check.py (echo): console input typed through a pty,
+                 recorded, and replayed twice -- console, trace and state
+                 identical, a mid-session snapshot restored under the replay
+                 finishes the same, bad logs refused (~5 s)
   instr          instr_check.py: the Lua hooks, --coverage (through
                  drcov_check.py) and --profile on GRBL
   tracejoin      tools/tracejoin_check.py: every run with superblock traces
@@ -97,6 +101,7 @@ CHECKS = [
     ("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"]),
     ("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"]),
     ("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"]),
+    ("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"]),
     ("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"]),
     ("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"]),
     ("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}"]),

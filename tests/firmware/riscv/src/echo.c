@@ -10,6 +10,7 @@
 #define PRIO(n) REG32(PLIC + 4 * (n))
 #define ENABLE(ctx) REG32(PLIC + 0x2000 + 0x80 * (ctx))
 #define THRESHOLD(ctx) REG32(PLIC + 0x200000 + 0x1000 * (ctx))
+#define CLAIM(ctx) REG32(PLIC + 0x200004 + 0x1000 * (ctx))
 #define UART_RBR REG8(0x10000000u)
 #define UART_IER REG8(0x10000001u)
 #define UART_IRQ 10
@@ -29,7 +30,15 @@ int main(void) {
     puts_("echo ready\n");
     u32 n = 0, h = 0;
     for (;;) {
-        while (!(UART_LSR & 1)) __asm__ volatile("wfi");
+        while (!(UART_LSR & 1)) {
+            /* Claim and complete the wakeup already served, or the PLIC
+             * keeps MEIP up and WFI never sleeps again. A byte that comes
+             * in between pends it afresh. */
+            u32 id = CLAIM(0);
+            if (id) CLAIM(0) = id;
+            if (UART_LSR & 1) break;
+            __asm__ volatile("wfi");
+        }
         char c = (char)UART_RBR;
         /* When it was read, as well as what: the replay must match both. */
         h = (h * 31) ^ (u8)c ^ (rdtime() >> 4);

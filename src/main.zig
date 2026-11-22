@@ -78,9 +78,10 @@ const usage =
     \\      --console-in FILE  UART receive data (separate from --input); `-`:
     \\                         the terminal, live (not reproducible
     \\                         unless recorded)
-    \\      --record-input FILE  log when each byte of console input reached
-    \\                         the guest; the run stops when the input
-    \\                         closes and the guest has read it all
+    \\      --record-input FILE  log when each byte of console input (default:
+    \\                         the terminal) reached the guest; the run
+    \\                         stops when the input closes and the guest
+    \\                         has read it all
     \\      --replay-input FILE  console input from such a log, at the same
     \\                         instants (instead of --console-in)
     \\      --mmio-models FILE per-site MMIO models (read-only input)
@@ -631,7 +632,8 @@ fn cmdEmu(
     defer console_live.buf.deinit(gpa);
     var console_data: []const u8 = "";
     defer if (console_data.len > 0) gpa.free(console_data);
-    if (std.mem.eql(u8, opts.console_in, "-")) {
+    // Recording with no --console-in records the terminal.
+    if (std.mem.eql(u8, opts.console_in, "-") or (opts.console_in.len == 0 and opts.record_input.len > 0)) {
         s.sys.space.console_in.live = &console_live;
     } else if (opts.console_in.len > 0) {
         console_data = Io.Dir.cwd().readFileAlloc(io, opts.console_in, gpa, .limited(1 << 30)) catch |e| {

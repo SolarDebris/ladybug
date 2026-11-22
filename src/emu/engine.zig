@@ -1789,12 +1789,25 @@ pub fn Engine(comptime Arch: type) type {
                         // first -- then loop: the next beforeBlock ages SysTick by
                         // the skip and services timers at the new clock. If
                         // nothing can wake it, the run stops here.
+                        // A stop asked for by a device while the core
+                        // sleeps (the end of a console input log) is taken
+                        // here, or it would wait for a wakeup.
+                        if (self.stop_requested) {
+                            self.stop_requested = false;
+                            return .{ .requested = self.arch.pc() };
+                        }
                         var wake: ?u64 = self.arch.wakeDeadline(self.clock);
                         if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {
                             wake = if (wake) |w| @min(w, d) else d;
                         };
                         const w = wake orelse return self.arch.sleepStop();
-                        if (idle_wakes >= (1 << 20)) return self.arch.sleepStop();
+                        // A guest waiting for console input that may yet
+                        // come (live, or later in a replayed log) is not a
+                        // timer spinning: it may sleep as long as it likes.
+                        if (idle_wakes >= (1 << 20)) {
+                            if (!self.space.console_in.awaiting()) return self.arch.sleepStop();
+                            idle_wakes = 0;
+                        }
                         if (w > self.clock) self.sleep_offset +%= w - self.clock;
                         idle_wakes += 1;
                         continue;

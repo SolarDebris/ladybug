@@ -298,6 +298,16 @@ pub const Timeline = struct {
         return self.visible(key, .lte);
     }
 
+    /// Can more input still come (`InputStream.awaiting`)? From a log: its
+    /// end, or bytes not yet arrived, are ahead; from a live source: it is
+    /// open.
+    pub fn awaiting(self: *const Timeline, s: *const InputStream) bool {
+        if (self.ended) return false;
+        if (self.replaying) return self.end != null or self.seen() < s.data.len;
+        const l = s.live orelse return false;
+        return !l.eof;
+    }
+
     fn finish(self: *Timeline) void {
         self.ended = true;
         if (self.stop) |p| p.* = true;
