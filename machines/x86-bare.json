@@ -1,6 +1,6 @@
 {
   "name": "x86-bare",
-  "description": "QEMU's microvm (qemu-system-x86_64 -M microvm,acpi=off,x-option-roms=off,pic=off,pit=off,rtc=off -cpu qemu64,-svm -icount shift=0,sleep=off) as tests/firmware/x86's images use it: 128 MiB of RAM at 0, the 128 KiB ROM (-bios) at the top of 4 GiB, and the ISA 16550 on port 0x3f8. The CPU enters at _start64 with the state tests/firmware/oracle_x86.py records there: flat long mode at CPL 0, paging on (identity-mapped). The TSC is QEMU's icount clock, one tick an instruction, 24 of them before the entry.",
+  "description": "QEMU's microvm (qemu-system-x86_64 -M microvm,acpi=off,x-option-roms=off,pic=off,pit=off,rtc=off -cpu qemu64,-svm -icount shift=0,sleep=off) as tests/firmware/x86's images use it: 128 MiB of RAM at 0, the 128 KiB ROM (-bios) at the top of 4 GiB, and the ISA 16550 on port 0x3f8. The CPU enters at _start64 with the state tests/firmware/oracle_x86.py records there: flat long mode at CPL 0, paging on (identity-mapped). Memory nothing claims reads 0 and drops writes, as QEMU's unassigned memory does. The TSC is QEMU's icount clock, one tick an instruction, 24 of them before the entry.",
   "arch": "x86_64",
   "cpu": "qemu64",
   "memory": [
@@ -18,7 +18,7 @@
       "args": {}
     }
   ],
-  "unmapped": "fault",
+  "unmapped": "log",
   "timebase": { "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": 24 },
   "entry_state": "rax=0000000080000011 rcx=00000000c0000080 rip=00000000ffffe056 rflags=00000046 cpl=0 es=0010:0000000000000000:ffffffff:00cf9300 cs=0018:0000000000000000:ffffffff:00af9b00 ss=0010:0000000000000000:ffffffff:00cf9300 ds=0010:0000000000000000:ffffffff:00cf9300 fs=0010:0000000000000000:ffffffff:00cf9300 gs=0010:0000000000000000:ffffffff:00cf9300 ldtr=0000:0000000000000000:0000ffff:00008200 tr=0000:0000000000000000:0000ffff:00008b00 gdtr=00000000ffffe090:001f idtr=0000000000000000:ffff cr0=0000000080000011 cr2=0000000000000000 cr3=00000000fffe0000 cr4=0000000000000020 dr6=00000000ffff0ff0 dr7=0000000000000400 efer=0000000000000d00"
 }

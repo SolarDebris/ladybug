@@ -100,7 +100,8 @@ zig build test --summary all          # look for "skip" in the output
 For firmware KVM cannot run -- ARM Cortex-M (ARMv6-M: M0/M0+/M1; ARMv7-M:
 M3; ARMv7E-M with the DSP extension and FPv4-SP/FPv5 floating point: M4/M7;
 ARMv8-M and v8.1-M), A32/T32 to ARMv7-A, AArch64, MIPS32r2 in either byte
-order, and RV32IMAC with M/S/U and Sv32 --
+order, RV32IMAC with M/S/U and Sv32, and x86-64's integer ISA (qemu64, so
+far from the long-mode entry `machines/x86-bare.json` describes) --
 ladybug lifts each block to its IR and interprets it, against a machine you
 describe in JSON with peripherals loaded from plugins at run time:
 
@@ -116,7 +117,10 @@ ladybug emu --machine M.json [--plugin P.lua|P.so]... [--trace] [--max-insns N] 
 ```
 
 - An ELF loads at its physical addresses; a flat `.bin` at the machine's
-  flash. Boot is the Cortex-M way: SP and PC from the vector table.
+  flash. Boot is the Cortex-M way: SP and PC from the vector table. x86
+  starts from the register state the machine file's `"entry_state"` gives
+  (the reset vector without one), and a peripheral with `"io": PORT` sits
+  on that port.
 - `--trace` prints one line per retired instruction on stderr, registers as
   they are after it:
   `pc=00000084 r0=00000004 ... r12=00000000 sp=20010000 lr=ffffffff xpsr=01000000`.
