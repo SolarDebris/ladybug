@@ -1473,10 +1473,9 @@ pub const Cpu = struct {
             }
             self.setSegFromDesc(cs, new_cs, d);
             const nmask: u64 = if (st.code64()) std.math.maxInt(u64) else spMask(ss_attr);
-            if (rpl != c) {
-                // Data segments the new privilege may not use become null.
-                for ([_]usize{ es, ds, fs, gs }) |n| self.validateSeg(n, rpl);
-            }
+            // Data segments the new privilege may not use become null --
+            // at the same CPL too (a 64-bit IRET), as QEMU does.
+            for ([_]usize{ es, ds, fs, gs }) |n| self.validateSeg(n, rpl);
             self.setSp(new_sp +% addend, nmask);
         }
         self.setCpl(rpl);
@@ -2243,8 +2242,9 @@ test "long mode: a #PF is delivered with its error code and CR2" {
 
 /// A long-mode machine for the system tests: RAM at 0, identity paging,
 /// code at 0x1000, RSP 0x8000, an IDT at 0x4000 whose 32 exception gates
-/// go to a HLT at 0x3000, and a GDT at 0x4800: 0x10 flat data, 0x18
-/// 64-bit code, 0x50 32-bit code with a 4 KiB limit.
+/// go to a HLT at 0x3000, a GDT at 0x4800: 0x10 flat data, 0x18 64-bit
+/// code, 0x20 and 0x28 their DPL 3 twins, 0x50 32-bit code with a 4 KiB
+/// limit; and a TSS at 0x5000 whose RSP0 is 0x9000.
 const SysTest = struct {
     space: AddressSpace,
     cpu: *Cpu,
@@ -2260,6 +2260,8 @@ const SysTest = struct {
         try self.space.writeBytes(0x1000, code);
         try self.space.writeBytes(0x3000, &.{0xf4});
         var q: [8]u8 = undefined;
+        std.mem.writeInt(u64, &q, 0x9000, .little);
+        try self.space.writeBytes(0x5004, &q);
         for (0..32) |v| {
             std.mem.writeInt(u64, &q, 0x3000 | (0x18 << 16) | (@as(u64, 0x8e) << 40), .little);
             try self.space.writeBytes(0x4000 + v * 16, &q);
@@ -2268,6 +2270,8 @@ const SysTest = struct {
             .{ .sel = 0x10, .d = 0x00cf_9300_0000_ffff },
             .{ .sel = 0x18, .d = 0x00af_9b00_0000_ffff },
             .{ .sel = 0x50, .d = 0x0040_9b00_0000_0fff },
+            .{ .sel = 0x20, .d = 0x00cf_f300_0000_ffff },
+            .{ .sel = 0x28, .d = 0x00af_fb00_0000_ffff },
         };
         for (gdt) |g| {
             std.mem.writeInt(u64, &q, g.d, .little);
@@ -2277,6 +2281,7 @@ const SysTest = struct {
         e.r[4] = 0x8000;
         e.idtr = .{ .base = 0x4000, .limit = 0xfff };
         e.gdtr = .{ .base = 0x4800, .limit = 0xff };
+        e.tr = .{ .sel = 0x40, .base = 0x5000, .limit = 0x67, .attr = 0x8b00 };
         if (setup) |f| f(&e);
         self.cpu = try Cpu.create(t.allocator, &self.space, .{ .entry = e });
         _ = self.cpu.reset();
@@ -2341,4 +2346,30 @@ test "MOV to DR7 with a bit of 63:32 set is #GP(0)" {
     try t.expectEqual(@as(u64, 0), try s.qword(s.cpu.state.r[4]));
     try t.expectEqual(@as(u64, 0x100a), try s.qword(s.cpu.state.r[4] + 8));
     try t.expectEqual(@as(u64, 0x400), s.cpu.sys.dr7);
+}
+
+test "a 64-bit IRET at CPL 3 nulls a DPL 0 DS, as QEMU's validate_seg does" {
+    const t = std.testing;
+    const code = [_]u8{
+        0x48, 0x89, 0xe0, // mov rax, rsp
+        0x6a, 0x23, // push 0x23
+        0x50, // push rax
+        0x9c, // pushfq
+        0x6a, 0x2b, // push 0x2b
+        0x68, 0x10, 0x10, 0x00, 0x00, // push 0x1010
+        0x48, 0xcf, // iretq
+        0xf4, // hlt (#GP at CPL 3)
+    };
+    const s = try SysTest.run(&code, struct {
+        fn f(e: *Entry) void {
+            e.cpl = 3;
+            e.segs[cs] = .{ .sel = 0x2b, .limit = 0xffff_ffff, .attr = 0x00af_fb00 };
+            e.segs[ss] = .{ .sel = 0x23, .limit = 0xffff_ffff, .attr = 0x00cf_f300 };
+            e.segs[ds] = .{ .sel = 0x10, .limit = 0xffff_ffff, .attr = 0x00cf_9300 };
+        }
+    }.f);
+    defer s.deinit();
+    try t.expectEqual(Stop{ .wfi = 0x3000 }, s.stop);
+    try t.expectEqual(@as(u64, 0x1010), try s.qword(s.cpu.state.r[4] + 8));
+    try t.expectEqual(@as(u16, 0), s.cpu.state.seg_sel[ds]);
 }
