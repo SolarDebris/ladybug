@@ -34,7 +34,22 @@ paging) against unicorn's UC_MODE_32, or in real mode against UC_MODE_16
 [bx + disp8]). 64-bit runs on identity-mapped 4-level page tables in the
 image, as long mode needs paging.
 
-Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem] [--mode 64|32|16]
+--sse (64-bit): SSE, SSE2 and SSE3 instead -- the FP and integer
+operations, moves, conversions to and from GPRs, COMISS & co. -- on
+XMM registers loaded from a table of edge values (zeros, ones,
+denormals, infinities, NaNs, extremes, random) by a prologue that also
+sets MXCSR's rounding control at random (all exceptions masked, no
+FTZ/DAZ); the trace carries the XMM registers and MXCSR ("fpu": "sse"),
+and both are compared after every instruction along with the GPRs and
+flags -- MXCSR's controls only: unicorn's register never shows the flags
+(QEMU 5 keeps them in its float status until STMXCSR). Left out: two of
+66/F2/F3 (the last F2/F3 wins in QEMU 11, not in QEMU 5), and 66 0F 12/16 on
+registers (QEMU 11's undocumented MOVLPD/MOVHPD forms, #UD here). With --mem the
+memory operand is [rbx + disp8], disp8 a multiple of 16 (QEMU 5 does not
+check SSE alignment). MMX is left out (unicorn's MM registers are not
+compared).
+
+Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem] [--mode 64|32|16] [--sse]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, subprocess, sys, tempfile
@@ -65,6 +80,29 @@ seto setno setb setae sete setne setbe seta sets setns setp setnp setl setge set
 cmovo cmovno cmovb cmovae cmove cmovne cmovbe cmova cmovs cmovns cmovp cmovnp cmovl
 cmovge cmovle cmovg movabs
 """.split())
+SSE = set("""
+movaps movups movapd movupd movdqa movdqu movss movsd movlps movhps movlpd movhpd movhlps movlhps
+movd movq movsldup movshdup movddup lddqu
+addps addpd addss addsd subps subpd subss subsd mulps mulpd mulss mulsd divps divpd divss divsd
+minps minpd minss minsd maxps maxpd maxss maxsd sqrtps sqrtpd sqrtss sqrtsd rcpps rcpss rsqrtps rsqrtss
+andps andpd andnps andnpd orps orpd xorps xorpd haddps haddpd hsubps hsubpd addsubps addsubpd
+cmpeqps cmpltps cmpleps cmpunordps cmpneqps cmpnltps cmpnleps cmpordps
+cmpeqpd cmpltpd cmplepd cmpunordpd cmpneqpd cmpnltpd cmpnlepd cmpordpd
+cmpeqss cmpltss cmpless cmpunordss cmpneqss cmpnltss cmpnless cmpordss
+cmpeqsd cmpltsd cmplesd cmpunordsd cmpneqsd cmpnltsd cmpnlesd cmpordsd
+comiss comisd ucomiss ucomisd
+cvtps2pd cvtpd2ps cvtss2sd cvtsd2ss cvtdq2ps cvtps2dq cvttps2dq cvtdq2pd cvtpd2dq cvttpd2dq
+cvtsi2ss cvtsi2sd cvtss2si cvttss2si cvtsd2si cvttsd2si
+unpcklps unpcklpd unpckhps unpckhpd shufps shufpd movmskps movmskpd
+paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw
+psubusb psubusw pmullw pmulhw pmulhuw pmuludq pmaddwd psadbw pavgb pavgw pminub pmaxub pminsw pmaxsw
+pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pand pandn por pxor packsswb packssdw packuswb
+punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq
+psrlw psrld psrlq psraw psrad psllw pslld psllq psrldq pslldq pshufd pshufhw pshuflw
+pmovmskb pextrw pinsrw
+""".split())
+SSE_MODE = False
+XDATA = CODE + 0x3000   # set again in main
 ROTATES = {"rol", "ror"}
 PREFIXES = {0xf0, 0xf2, 0xf3, 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67} | set(range(0x40, 0x50))
 GPR = re.compile(r"^(r[a-d]x|e[a-d]x|[a-d][xlh]|r[sd]i|e[sd]i|[sd]il?|r[sb]p|e[sb]p|[sb]pl?|r\d+[dwb]?)$")
@@ -84,7 +122,7 @@ class Target:
 def accepts(t, b, mem):
     """The decoded instruction if `b` is one the fuzz covers."""
     i = t.insn(b)
-    if i is None or i.size != len(b) or i.mnemonic.split()[-1] not in ALU:
+    if i is None or i.size != len(b) or i.mnemonic.split()[-1] not in (SSE if SSE_MODE else ALU):
         return None
     if any(p in i.mnemonic for p in ("lock", "rep", "bnd", "notrack", "xacquire", "xrelease")):
         return None
@@ -98,7 +136,8 @@ def accepts(t, b, mem):
         return None
     for o in i.operands:
         # General registers only: no CRn, DRn or segment registers.
-        if o.type == CX.X86_OP_REG and not GPR.match(i.reg_name(o.reg)):
+        if o.type == CX.X86_OP_REG and not GPR.match(i.reg_name(o.reg)) and not (
+                SSE_MODE and re.match(r"^xmm\d+$", i.reg_name(o.reg))):
             return None
     mems = [o for o in i.operands if o.type == CX.X86_OP_MEM]
     if mem != bool(mems) and i.mnemonic != "lea":
@@ -106,6 +145,8 @@ def accepts(t, b, mem):
     for o in mems:
         m = o.mem
         if i.reg_name(m.base) not in ("rbx", "ebx", "bx") or m.index != 0 or m.segment != 0 or not 0 <= m.disp < 0x80:
+            return None
+        if SSE_MODE and m.disp % 16:
             return None
     if not mem and i.mnemonic == "lea":
         # LEA reads no memory: its address is just arithmetic.
@@ -125,6 +166,10 @@ CPU has ABM and BMI1, qemu64 runs them as BSR and BSF), LAHF
     the R bit into the group's /n)."""
     m = i.mnemonic
     pre = bytes(x for x in i.prefix if x)
+    if SSE_MODE and sum(x in b[:4] for x in (0x66, 0xf2, 0xf3)) > 1:
+        return True  # two of 66/F2/F3: the last F2/F3 wins in QEMU 11, not in QEMU 5
+    if SSE_MODE and m in ("movhlps", "movlhps") and 0x66 in b[:4]:
+        return True  # 66 0F 12/16 on registers: QEMU 11's undocumented MOVLPD/MOVHPD forms, #UD here
     if m == "bswap" and (0x66 in pre or len(i.op_str) == 2):
         return True  # a 16-bit BSWAP (by 66, or in 16-bit code)
     if m == "test" and i.opcode[0] in (0xf6, 0xf7) and (i.modrm >> 3) & 7 == 1:
@@ -150,13 +195,17 @@ def random_insn(t, rng, mem):
             pre += bytes([rng.choice([0x66, 0x67, 0xf2, 0xf3])])
         if MODE == 64 and rng.random() < 0.6:
             pre += bytes([0x40 | rng.randrange(16)])
-        op = bytes([0x0f, rng.randrange(256)]) if rng.random() < 0.35 else bytes([rng.randrange(256)])
+        if SSE_MODE:
+            pre = bytes([rng.choice([0x66, 0xf2, 0xf3])]) + pre if rng.random() < 0.7 else pre
+            op = bytes([0x0f, rng.choice(list(range(0x10, 0x80)) + [0xc2, 0xc4, 0xc5, 0xc6] + list(range(0xd0, 0x100)))])
+        else:
+            op = bytes([0x0f, rng.randrange(256)]) if rng.random() < 0.35 else bytes([rng.randrange(256)])
         if op[0] in PREFIXES:
             continue
         if mem:
             # [rbx + disp8]: mod 01, rm 011, reg random.
             rm = 0x47 if MODE == 16 else 0x43    # [bx + disp8] in 16-bit addressing
-            modrm = bytes([rm | (rng.randrange(8) << 3), rng.randrange(0x80)])
+            modrm = bytes([rm | (rng.randrange(8) << 3), rng.randrange(0x80) & (0x70 if SSE_MODE else 0x7f)])
             if pre and pre[-1] & 0xf0 == 0x40:
                 pre = pre[:-1] + bytes([pre[-1] & ~0x3])  # no REX.B/X: rbx stays rbx
         else:
@@ -192,6 +241,19 @@ def program(t, rng, a):
     regs[4] = STACK
     flags = 2 | (rng.randrange(1 << 12) & FLAGS & ~0x400)
     body, notes = [], []
+    if SSE_MODE:
+        # XMM0-15 from the edge table, then MXCSR (a random RC).
+        body.append(b"\x48\xbb" + XDATA.to_bytes(8, "little"))
+        notes.append("mov rbx, xdata")
+        for n in range(16):
+            rex = b"\x44" if n >= 8 else b""
+            body.append(b"\xf3" + rex + b"\x0f\x6f" + bytes([0x83 | (n & 7) << 3]) + (16 * n).to_bytes(4, "little"))
+            notes.append(f"movdqu xmm{n}, [rbx + {16 * n:#x}]")
+        body.append(b"\x0f\xae\x93" + (256).to_bytes(4, "little"))
+        notes.append("ldmxcsr [rbx + 0x100]")
+        if a.mem:
+            body.append(mov_rbx())
+            notes.append("mov rbx, scratch")
     for _ in range(a.length):
         b, n = random_insn(t, rng, a.mem)
         if a.mem:
@@ -214,6 +276,25 @@ def program(t, rng, a):
     return regs, flags, body, notes
 
 
+def xdata(rng):
+    """XMM0-15's starting values, lanes of edge cases, and MXCSR."""
+    f32 = [0, 0x80000000, 0x3f800000, 0xbf800000, 0x3fc00000, 1, 0x807fffff, 0x7f800000, 0xff800000,
+           0x7fc00000, 0xffc00123, 0x7f800001, 0x7f7fffff, 0x00800000, 0x4f000000, 0xcf000000, 0x5f000000]
+    f64 = [0, 1 << 63, 0x3ff0000000000000, 0xbff0000000000000, 0x3ff8000000000000, 1,
+           0x800fffffffffffff, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000,
+           0xfff8000000000123, 0x7ff0000000000001, 0x7fefffffffffffff, 0x0010000000000000,
+           0x41e0000000000000, 0xc1e0000000000000, 0x43e0000000000000]
+    out = b""
+    for _ in range(16):
+        if rng.random() < 0.5:
+            lanes = [rng.choice(f32) if rng.random() < 0.6 else rng.randrange(1 << 32) for _ in range(4)]
+            out += b"".join(v.to_bytes(4, "little") for v in lanes)
+        else:
+            lanes = [rng.choice(f64) if rng.random() < 0.6 else rng.randrange(1 << 64) for _ in range(2)]
+            out += b"".join(v.to_bytes(8, "little") for v in lanes)
+    return out + (0x1f80 | rng.randrange(4) << 13).to_bytes(4, "little")
+
+
 def entry_state(regs, flags):
     words = [f"{r}={v:016x}" for r, v in zip(REGS, regs)]
     words += [f"rip={CODE:016x}", f"rflags={flags:08x}", "cpl=0"]
@@ -226,7 +307,8 @@ def entry_state(regs, flags):
     else:
         seg = "0010:0000000000000000:ffffffff:00cf9300"
         cs = "0018:0000000000000000:ffffffff:00af9b00"
-        crs = ["cr0=0000000080000011", f"cr3={TABLES:016x}", "cr4=0000000000000020", "efer=0000000000000d00"]
+        crs = ["cr0=0000000080000011", f"cr3={TABLES:016x}", "cr4=0000000000000220" if SSE_MODE else "cr4=0000000000000020",
+               "efer=0000000000000d00"]
     words += [f"es={seg}", f"cs={cs}", f"ss={seg}", f"ds={seg}", f"fs={seg}", f"gs={seg}"] + crs
     return " ".join(words)
 
@@ -256,6 +338,10 @@ def uc_state(u):
         return s
     s = {r: u.reg_read(ur) for r, ur in zip(REGS, UREG)}
     s["rflags"] = u.reg_read(X.UC_X86_REG_RFLAGS)
+    if SSE_MODE:
+        for n in range(16):
+            s[f"xmm{n}"] = u.reg_read(getattr(X, f"UC_X86_REG_XMM{n}"))
+        s["mxcsr"] = u.reg_read(X.UC_X86_REG_MXCSR)
     return s
 
 
@@ -282,6 +368,14 @@ def compare(got, want, mnemonic, skip_rbx):
         mask &= ~0x800
     if got["rflags"] & mask != want["rflags"] & mask:
         diff.append(f"rflags ladybug={got['rflags']:08x} unicorn={want['rflags']:08x}")
+    if SSE_MODE:
+        for n in range(16):
+            if got[f"xmm{n}"] != want[f"xmm{n}"]:
+                diff.append(f"xmm{n} ladybug={got[f'xmm{n}']:032x} unicorn={want[f'xmm{n}']:032x}")
+        # The flags: unicorn's MXCSR never shows them (QEMU 5 keeps them
+        # in its float status until STMXCSR), so only the controls.
+        if (got["mxcsr"] ^ want["mxcsr"]) & ~0x3f:
+            diff.append(f"mxcsr ladybug={got['mxcsr']:08x} unicorn={want['mxcsr']:08x}")
     return diff
 
 
@@ -293,9 +387,13 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mem", action="store_true")
     ap.add_argument("--mode", type=int, choices=(64, 32, 16), default=64)
+    ap.add_argument("--sse", action="store_true", help="SSE to SSE3 on the XMM registers (64-bit)")
     a = ap.parse_args()
-    global MODE, CODE, SCRATCH, STACK
+    global MODE, CODE, SCRATCH, STACK, SSE_MODE, XDATA
     MODE = a.mode
+    SSE_MODE = a.sse
+    if SSE_MODE and MODE != 64:
+        ap.error("--sse is 64-bit only")
     if MODE != 64:
         # Everything below 64 KiB, which real mode reaches with no base.
         CODE, SCRATCH, STACK = 0x8000, 0xc000, 0x7000
@@ -309,11 +407,14 @@ def main():
             regs, flags, body, notes = program(t, rng, a)
             code = b"".join(body) + b"\xf4"
             assert len(code) <= SCRATCH - CODE, "program too long for the scratch layout"
+            if SSE_MODE:
+                assert len(code) <= XDATA - CODE, "program too long for the xdata layout"
+                code += b"\xf4" * (XDATA - CODE - len(code)) + xdata(rng)
             image = code + b"\xf4" * (SCRATCH - CODE - len(code)) + scratch_pattern()
             if MODE == 64:
                 image += bytes(TABLES - CODE - len(image)) + page_tables()
             size = 0x10000 if MODE == 64 else 0x8000
-            json.dump({"name": "x86-fuzz", "arch": "x86_64", "cpu": "qemu64",
+            json.dump({"name": "x86-fuzz", "arch": "x86_64", "cpu": "qemu64", **({"fpu": "sse"} if SSE_MODE else {}),
                        "memory": [{"name": "ram", "kind": "ram", "base": "0x0", "size": hex(size)},
                                   {"name": "code", "kind": "ram", "base": hex(CODE), "size": hex(size)}],
                        "flash": "code", "unmapped": "fault",
@@ -337,6 +438,8 @@ def main():
                 for r, v in zip(UREG, regs):
                     u.reg_write(r, v)
                 u.reg_write(X.UC_X86_REG_RFLAGS, flags)
+                if SSE_MODE:
+                    u.reg_write(X.UC_X86_REG_MXCSR, 0x1f80)     # unicorn's reset leaves 0
             else:
                 for r32, v in zip(REGS32, regs):
                     u.reg_write(getattr(X, "UC_X86_REG_" + r32.upper()), v)

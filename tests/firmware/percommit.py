@@ -93,6 +93,8 @@ tracecheck.json):
   x86-fuzz-mem   ... and 100 with memory operands, against unicorn
   x86-fuzz-32/16 ... 50 each in 32-bit protected and in real mode (memory
                  operands), against unicorn's UC_MODE_32 and UC_MODE_16
+  x86-fuzz-sse   ... 50 + 50 (-mem) of SSE to SSE3 on edge-value XMM registers, half
+                 with memory operands (XMM, MXCSR's controls, GPRs, flags)
   x86-kvm        kvm_check.py: each x86 test under KVM, the interpreter
                  started from a KVM snapshot at the start and every tenth
                  and compared register for register after every step
@@ -217,6 +219,9 @@ CHECKS = [
                       "--mode", "32"], est=15),
     C("x86-fuzz-16", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
                       "--mode", "16"], est=15),
+    C("x86-fuzz-sse", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--sse"], est=15),
+    C("x86-fuzz-sse-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--sse",
+                           "--mem"], est=15),
     C("x86-kvm", [f"{HERE}/kvm_check.py", "--ladybug", "{lb}"], cpu=2, mem=1.5, est=40),
     C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
