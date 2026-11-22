@@ -2851,6 +2851,39 @@ Linux can be replayed, traced, reverse-executed and diffed later.
   hashes all three times, and a snapshot taken mid-session and restored
   under replay finishes the same.
 
+**Done (2026-11-22).** src/emu/input_log.zig. Console input that is
+live, recorded or replayed gets a timeline: each query (`console_read`,
+`console_pending`) is keyed by the clock the device sees (`icount`) and
+its place among the queries at that clock, and the guest sees only the
+bytes that had arrived by then. The log holds the arrivals rather than
+every read and pending answer -- both follow from the arrivals and the
+guest's own reads: header (magic `LBINPUT\0`, version, SHA-256 of the
+machine file and image, the retired count the recording started at),
+then `'A'` (clock, ord, bytes) and `'E'` (clock, ord) records, each with
+a CRC-32. A truncated, corrupt or foreign log is refused saying why.
+`--record-input` records the terminal by default. When the input closes
+and the guest has read it all, it writes `'E'` and stops the run; a
+replay stops at the same query, so both end on the same instruction.
+Snapshots (snapfile ENGN, and so snap-tree nodes) record the log
+position (bytes seen, their hash, the last query key). A restore under
+replay is refused if the log does not match. A recording may start from
+a snapshot taken before any input. Only a query at the latest key reads
+the terminal, so the debugger's reverse execution replays input from
+the timeline at the times it first came. The engine now takes a stop
+that arrives while the core sleeps. A guest in WFI waiting for input
+that may still come is exempt from the idle-wake limit. Before, a
+firmware idling on a UART poll timer stopped with `wfi` after 2^20
+wakes. tests/firmware/replay_check.py: `echo` (riscv/src/echo.c, WFI on
+the 16550's receive interrupt, ~5 s, in percommit as `replay`), and
+`riscv`/`armv8` Linux from a boot snapshot at the login prompt with
+`ls /`, `cat /proc/cpuinfo` and `echo`, traced through a FIFO (0.55 GB
+and 2 GB). Console, trace hash and state are identical over the
+recording and two replays, and a mid-session snapshot finishes the
+same. Nondeterminism the log does not cover: native plugins can read
+host time themselves, and a Lua script can see table addresses
+(`tostring`, `pairs` over table keys). The Lua stall watchdog's wall
+clock only ends a runaway callback.
+
 ### M19 — Multiple cores (proposed 2026-11-22)
 
 The threading decision (§6): **one thread, cores in turn**, because
