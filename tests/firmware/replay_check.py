@@ -216,7 +216,8 @@ def session(t):
                     return False
             return False
 
-        if not pump(t["ready"], 0, t["timeout"]):
+        # A run from the boot snapshot starts at the prompt the boot printed.
+        if not t["boot"] and not pump(t["ready"], 0, t["timeout"]):
             raise Fail(f"never ready ({t['ready']!r}); console tail: {buf[-300:]!r}")
         steps = list(t["login"]) + [(c.encode(), t["reply"]) for c in t["commands"]]
         pauses = t.get("pauses", [])

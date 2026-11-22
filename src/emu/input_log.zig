@@ -231,6 +231,11 @@ pub const Timeline = struct {
     /// The last query's clock, and how many queries there have been at it.
     q_at: u64 = 0,
     q_ord: u32 = 0,
+    /// The latest query there has been: the frontier. Only a query there
+    /// reads the source; one behind it (the debugger went back) is
+    /// answered from the arrivals alone, or input typed now would land in
+    /// the past.
+    high: ?Key = null,
     /// Replay: where the recording ended. The query there stops the run.
     end: ?Key = null,
     /// The end was reached (recorded or replayed), and a stop asked for.
@@ -279,8 +284,8 @@ pub const Timeline = struct {
         }
         const key: Key = .{ .at = now, .ord = self.q_ord };
         self.q_ord +|= 1;
-        const frontier = self.arrivals.items.len == 0 or
-            self.arrivals.items[self.arrivals.items.len - 1].key.order(key) != .gt;
+        const frontier = if (self.high) |h| h.order(key) == .lt else true;
+        if (frontier) self.high = key;
         if (frontier and !self.ended) {
             const had = if (self.arrivals.items.len == 0) 0 else self.arrivals.items[self.arrivals.items.len - 1].end;
             if (s.data.len <= had) s.poll();
@@ -540,4 +545,30 @@ test "a replay answers each query as the recording did" {
     // A position that saw bytes the log does not hold is refused.
     try testing.expect(rep.checkRestore(&s, .{ .seen = 1, .q_at = 10, .q_ord = 2, .hash = 0 }, &d) != null);
     try testing.expect(rep.checkRestore(&s, .{ .seen = 0, .q_at = 10, .q_ord = 2, .hash = std.hash.Wyhash.hash(0, "") }, &d) != null);
+}
+
+test "behind the frontier, live input is answered from the timeline" {
+    // The debugger went back: input typed since must not land in the past.
+    const gpa = testing.allocator;
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(0, linux.pipe2(&fds, .{}));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    var live: InputStream.Live = .{ .fd = fds[0], .gpa = gpa };
+    defer live.buf.deinit(gpa);
+    var s: InputStream = .{ .live = &live };
+    var t: Timeline = .{ .gpa = gpa };
+    defer t.deinit();
+    try testing.expect(!t.pending(&s, 10));
+    const back = t.position(&s);
+    try testing.expectEqual(1, linux.write(fds[1], "x", 1));
+    try testing.expectEqual(@as(?u8, 'x'), t.read(&s, 20));
+    t.restore(back);
+    s.pos = 0;
+    try testing.expectEqual(1, linux.write(fds[1], "y", 1));
+    try testing.expect(!t.pending(&s, 15)); // "x" came at 20, "y" not yet
+    try testing.expectEqual(@as(?u8, 'x'), t.read(&s, 20));
+    try testing.expectEqual(@as(?u8, 'y'), t.read(&s, 25));
+    try testing.expectEqual(2, t.arrivals.items.len);
 }
