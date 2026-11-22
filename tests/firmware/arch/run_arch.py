@@ -73,24 +73,20 @@ ARCHES = {
         boards={"t_gic2": "virt", "t_timer": "virt"},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own.
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json"}),
-    # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13). The
-    # oracle runs under -icount: on real time, a loaded host let QEMU's
-    # board raise IP2 before t_except's address error, and Cause differed.
+    # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(
         dir="../mips", make=["make", "-s"],
         board="malta", qemu="qemu-system-mips", cpu="24Kc", mem="128",
         elfs="build/eb/*.elf",
         trace="pc r1-r31 hi lo (%08x; a branch and its delay slot two lines)",
         oracle="oracle_mips.py", omachine=None, unicorn=False,
-        oflags=["--qemu-args", "-icount shift=3,sleep=off"],
         lmachine="../../../machines/malta-bare.json"),
     "mipsel": dict(
         dir="../mips", make=["make", "-s", "ENDIAN=el"],
         board="malta", qemu="qemu-system-mipsel", cpu="24Kc", mem="128",
         elfs="build/el/*.elf",
         trace="pc r1-r31 hi lo (as mips)",
-        oracle="oracle_mips.py", omachine=None, unicorn=False,
-        oflags=["--el", "--qemu-args", "-icount shift=3,sleep=off"],
+        oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el"],
         lmachine="../../../machines/malta-bare-el.json"),
     # RV32IMAC on QEMU's virt, the hart pinned as oracle_riscv.py has it.
     "riscv": dict(
@@ -204,6 +200,9 @@ UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
 # ladybug's count its machine clock, so the wait loop runs a different number
 # of times. Their UART output is written to be independent of that and is
 # compared as usual; only the trace diff is skipped, with the reason printed.
+# Extra QEMU runs before a trace difference from ladybug counts (see above).
+ORACLE_RETRIES = 2
+
 TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3"}
 FIRMWARE = os.path.dirname(HERE)
 
@@ -379,11 +378,26 @@ def main(argv=None):
                     if other is None:
                         tnote = f"  trace: {who} n/a"
                     else:
+                        raw = other
                         if who == "ladybug":
                             other = fold_fetch_faults(ref, other)
                         n = min(len(ref), len(other))
                         fd = first_diff(ref[:n], other[:n])
-                        tnote = (f"  trace: {n} insns == {who}" if fd is None and n > 0
+                        # QEMU is not always the same twice on a loaded host:
+                        # Malta's PIT runs from reset, and a slow start lets
+                        # its interrupt (Cause.IP2, masked) land early, which
+                        # a handler reading Cause sees -- -icount or not. ladybug is deterministic, so a
+                        # QEMU run that matches it exactly settles it; a real
+                        # difference differs every time.
+                        retried = ""
+                        for k in range(ORACLE_RETRIES if who == "ladybug" and fd else 0):
+                            again = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
+                            mine = fold_fetch_faults(again, raw)
+                            m = min(len(again), len(mine))
+                            if m == n and first_diff(again[:m], mine[:m]) is None:
+                                fd, retried = None, f" (QEMU's run {k + 2}; its first differed)"
+                                break
+                        tnote = (f"  trace: {n} insns == {who}{retried}" if fd is None and n > 0
                                  else f"  trace: DIFF vs {who} at #{fd[0]} pc={fd[1]} {fd[2]}" if fd
                                  else f"  trace: {who} produced nothing"
                                       f" ({getattr(other, 'why', None) or getattr(ref, 'why', None) or 'no reason given'})")

@@ -125,7 +125,7 @@ class Check:
     name: str
     cmd: list
     cpu: int = 1
-    mem: float = 1.0
+    mem: float = 0.5
     est: float = 60
     script: bool = True
     group: str | None = None
@@ -140,31 +140,38 @@ KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "2
 # run_arch.py's names, in report order (the arch line).
 ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "mips", "mipsel", "riscv")
 # ... and their seconds on a Debug build where it is more than a few.
-ARCH_EST = {"v7a": 290, "riscv": 135, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
+ARCH_EST = {"v7a": 300, "riscv": 140, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
+# ... and their peak memory, in GB, where it is more than a little.
+ARCH_MEM = {"v7a": 3.5, "riscv": 4.0}
 
 CHECKS = [
-    C("unit", ["zig", "build", "test"], script=False, cpu=8, mem=6, est=30),
-    C("trace", TRACE, est=100),
-    C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=110),
-    C("trace-defer", TRACE + ["--flags=--defer"], est=100),
+    C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
+    C("trace", TRACE, est=130),
+    C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=155),
+    C("trace-defer", TRACE + ["--flags=--defer"], est=130),
     C("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"],
       est=10),
     C("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"], cpu=8, est=90),
-    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=250),
-    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=180),
-    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=170),
-    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}"], mem=4, est=380),
-    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=210),
+    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=365),
+    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=295),
+    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=340),
+    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, est=270),
+    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=390),
     C("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"], cpu=6, est=30),
-    C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, est=90),
-    C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}"], mem=2, est=500),
+    C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, mem=5.5, est=150),
+    # instr's bench step is its own job: it is half the time, and a check
+    # reports on one line whatever the jobs it is split into.
+    C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only",
+                "count,dump,line,early,observe,drcov"], group="instr", est=350),
+    C("instr-bench", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "bench"],
+      group="instr", est=350),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
-    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, est=220),
+    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=230),
     C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=50),
-    C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=150),
+    C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=160),
     C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=40),
-    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=370),
-    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=260),
+    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=385),
+    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=270),
     C("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
@@ -172,30 +179,35 @@ CHECKS = [
     C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
-    C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=300),
-    C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=300),
+    C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
+    C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=85),
     C("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua", "--work", "{scratch}/work"],
-      est=300),
+      est=90),
     # The OpenWrt Malta kernel against QEMU -icount's trace, by fingerprint
     # (PLAN.md M13, MIPS-4); skipped without the image (firmware/fetch.sh).
     C("malta-kernel", KERNEL + [f"{HERE}/mips/expected/malta-be.kernel.sha1",
                                 f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"],
-      mem=2, est=300),
+      mem=1, est=210),
     # ... and the little-endian one (MIPS-6).
     C("malta-le-kernel", KERNEL + [f"{HERE}/mips/expected/malta-le.kernel.sha1",
                                    "--machine", f"{REPO}/machines/malta-el.json",
                                    f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"],
-      mem=2, est=300),
+      mem=1, est=210),
     # The RISC-V32 kernel under OpenSBI (PLAN.md M13, RV-4); skipped without
     # the image (firmware/build_riscv32.sh).
     C("riscv-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv-virt.kernel.sha1",
                                 "--machine", f"{REPO}/machines/riscv-virt-linux.json",
                                 f"{REPO}/firmware/images/linux/riscv32/Image"],
-      mem=2, est=300),
+      mem=1, est=210),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
-                     "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20)) for a in ARCHES]
+                     "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
+                     mem=ARCH_MEM.get(a, 0.5)) for a in ARCHES]
 
 # The per-commit tier (--quick).
+# Seconds into the run after which the first job that does not fit stops the
+# ones behind it from starting: a wide job otherwise waits on narrow ones.
+STARVE = 60
+
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
               "riscv-disas", "x86-disas", "arch")
 
@@ -216,6 +228,7 @@ QUICK = {"reader": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.
          "instr": ["--only", "count,dump,early,observe,drcov"],
+         "instr-bench": None,
          # cnc-long and the GRBL analysis dominate; api covers the surface a
          # harness leans on and runs in a couple of seconds.
          "python-harness": ["--only", "api"],
@@ -424,6 +437,8 @@ def main(argv=None) -> int:
             lines[key] = [f"{c.name:<12} skipped (no reference build)"]
             skipped += 1
             continue
+        if a.quick and c.name in QUICK and QUICK[c.name] is None:
+            continue
         jobs.append(c)
 
     # The arch suites are built before the reference traces are recorded:
@@ -456,7 +471,7 @@ def main(argv=None) -> int:
         full = [x.format(**fmt) for x in c.cmd]
         full = ([sys.executable] + full) if c.script else full
         if a.quick:
-            full += QUICK.get(c.name, [])
+            full += QUICK.get(c.name) or []
         env = dict(os.environ, TMPDIR=os.path.join(scratch, "tmp"), PYTHONDONTWRITEBYTECODE="1")
         cwd = src if c.name == "unit" else scratch
 
@@ -487,6 +502,13 @@ def main(argv=None) -> int:
             return [f"{'arch':<12} " + ", ".join(out)]
         c = cs[0]
         r = results[c.name]
+        if len(cs) > 1:
+            # A check split into jobs (instr): the first is the check's own
+            # line; a failing part's last words replace it.
+            failing = [results[x.name] for x in cs if results[x.name].rc not in (0, 2)]
+            r = Result((failing[0] if failing and r.rc in (0, 2) else r).text,
+                       r.rc if r.rc == 2 or not failing else 1,
+                       sum(results[x.name].secs for x in cs), max(results[x.name].maxrss_gb for x in cs))
         if r.rc == 2:
             skipped += 1
             return [f"{c.name:<12} skipped ({(r.text.strip().splitlines() or ['exit 2'])[-1][:90]})"]
@@ -522,6 +544,10 @@ def main(argv=None) -> int:
                     used += min(c.cpu, slots)
                     planned += c.mem
                     start(c)
+                elif time.time() - t0 > STARVE:
+                    # A wide job the narrow ones have overtaken for a while
+                    # keeps the slots that come free, or it never runs.
+                    break
             c, r = done.get()
             del running[c.name]
             results[c.name] = r
