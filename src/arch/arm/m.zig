@@ -10,6 +10,8 @@ pub const cpu = @import("m/cpu.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
+/// The session's view of this architecture (`session.frontends`).
+pub const Frontend = @import("m/frontend.zig");
 
 test {
     _ = nvic;

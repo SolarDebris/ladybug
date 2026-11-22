@@ -2668,6 +2668,28 @@ the gate is the acceptance for each.
   the frontend's declaration. Adding x86 is then one entry in the list
   and one module. Acceptance: no `.riscv =>`-style arm left in
   session.zig outside the frontend list, and the gate.
+
+  **Done (2026-11-22).** Each frontend is a frontend.zig beside its
+  cpu.zig, exported as the module's `Frontend`: `name`, `arch_names`,
+  `Cpu`, `State`, `status_reg`/`status`, `claims(desc)`,
+  `create(*Setup)`, `elfArch`, `loadAddr` (MIPS's KSEG mapping),
+  `reset`, `traceFlags`, `saveCore` (the M profile's drops a
+  plugin-error stop) and `listing`. `session.frontends` lists them,
+  `Core` is a union generated from it with `@Union`, and all 38
+  switches on it are `inline else`; the snapshot layout hash and schema
+  come from `F.Cpu.Core` and `F.State`. `Setup` gives a frontend's
+  create the image and device-tree loading (`loadImage`, `loadDtb`,
+  `readBeside`, `dtbSize`) and `adopt`; the Malta PROM environment, the
+  RISC-V reset ROM and the arm64 Image header moved into their
+  frontends. `mCpu`/`aCpu` became `cpuOf(F)`; the fuzzer stays the M
+  profile's (`emu.fuzz.Cpu`, compared at comptime). Left alone:
+  `ladybug disas` in main.zig/cli.zig, whose `--arch` names are its own
+  and which the x86 disassembler is changing, could later map to a
+  frontend's listing. The gate on a Debug build against the previous
+  commit's ReleaseFast reference: every check identical; arch's MIPS
+  t_except differed from QEMU once and matched on the rerun with both
+  builds (a QEMU-side flake under load); python (55 passed) ran on
+  the rerun with LADYBUG_PYTHON set.
 - **R2. One QEMU oracle.** The seven tests/firmware/oracle_*.py
   scripts each launch QEMU, stream its log through a FIFO, parse `-d
   cpu`, and handle --start-pc, --stream and --max-insns.

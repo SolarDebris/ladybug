@@ -1,0 +1,136 @@
+//! RISC-V32 as a session runs it (`session.frontends`): a core entered in
+//! M-mode as QEMU's virt enters a `-kernel` after its reset ROM, and a
+//! Linux boot's firmware, device tree and that ROM.
+
+const std = @import("std");
+
+const emu = @import("../../emu.zig");
+const loader = @import("../../loader.zig");
+const session = @import("../../session.zig");
+const Setup = session.Setup;
+const Machine = emu.machine_file.Machine;
+const Stop = emu.engine.Stop;
+const disas = @import("disas.zig");
+const cpu_mod = @import("cpu.zig");
+
+pub const name = "riscv32";
+pub const arch_names = "rv32imac";
+pub const Cpu = cpu_mod.Cpu;
+pub const State = cpu_mod.State;
+pub const status_reg = "mstatus";
+
+pub fn claims(desc: *const Machine) bool {
+    return desc.isRiscv();
+}
+
+/// a1 is the device tree's address (the top of RAM less 2 MiB, aligned
+/// down to 2 MiB), a2 the fw_dynamic_info's.
+pub fn create(b: *Setup) session.Error!*Cpu {
+    const desc = &b.s.desc;
+    const opts = b.opts;
+    const gpa = b.gpa;
+    const cpu_name = if (desc.cpu.len == 0) "rv32" else desc.cpu;
+    const model = cpu_mod.Model.named(cpu_name) orelse {
+        return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, cpu_mod.Model.known });
+    };
+    const ram = desc.flashRegion().?;
+    const ram_end = @min(ram.base + ram.size, 0x1_0000_0000);
+    const tb = desc.timebase;
+    // A Linux boot, as QEMU's virt lays out -bios, -kernel and its device
+    // tree: the firmware at the start of RAM, the kernel at the next 4 MiB
+    // after it, the device tree as high as RAM goes, on 2 MiB.
+    const linux = desc.boot == .linux;
+    var bios: []u8 = &.{};
+    defer gpa.free(bios);
+    var dtb_size: u64 = 2 << 20;
+    var kernel_at = b.flash_base;
+    if (linux) {
+        if (desc.bios == null or desc.dtb == null) {
+            return b.fail("{s}: a RISC-V \"boot\": \"linux\" needs a \"bios\" and a \"dtb\"", .{opts.machine_path});
+        }
+        bios = try b.readBeside(desc.bios.?, 4 << 20, "firmware");
+        kernel_at = std.mem.alignForward(u64, ram.base + bios.len, 4 << 20);
+        dtb_size = try b.dtbSize();
+    }
+    const fdt_at = (ram_end - dtb_size) & ~@as(u64, (2 << 20) - 1);
+    const cpu = Cpu.create(gpa, &b.s.sys.space, .{
+        .model = model,
+        .fdt_addr = @truncate(fdt_at),
+        .fault_log = opts.fault_log,
+        .stop_on_fault = opts.stop_on_fault,
+        .console = opts.console,
+        .tick_ns = if (tb) |t| t.tick_ns else 1,
+        .boot_ticks = if (tb) |t| t.boot_ticks else 0,
+        .time_hz = if (tb) |t| t.count_hz else 10_000_000,
+        .exact_time = tb != null,
+        .aclint_base = if (desc.interrupt_controller) |ic| switch (ic.kind) {
+            .clint => @truncate(ic.base),
+            .plic => @truncate(ic.clint_base orelse 0x0200_0000),
+            else => null,
+        } else null,
+        .plic_base = if (desc.interrupt_controller) |ic| (if (ic.kind == .plic) @as(u32, @truncate(ic.base)) else null) else null,
+        .test_base = if (desc.test_device) |t| @truncate(t) else null,
+        .boot_entry = if (linux) @truncate(ram.base) else null,
+    }) catch |e| {
+        return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
+    };
+    errdefer cpu.destroy(gpa);
+    b.adopt(@This(), cpu);
+    try b.loadImage(@This(), cpu, kernel_at);
+    errdefer b.s.image.deinit();
+    if (linux) {
+        b.s.sys.space.writeBytes(ram.base, bios) catch |e| {
+            return b.fail("the firmware does not fit at 0x{x:0>8}: {t}", .{ ram.base, e });
+        };
+        try b.loadDtb(@truncate(fdt_at));
+        try resetRom(b, @truncate(ram.base), @truncate(fdt_at), @truncate(kernel_at));
+    }
+    return cpu;
+}
+
+/// QEMU's virt reset ROM at 0x1000 for -bios with -kernel
+/// (riscv_setup_rom_reset_vec): the six instructions, the firmware's
+/// address and the device tree's (64-bit), and the fw_dynamic_info
+/// OpenSBI reads through a2 -- magic "OSBI", version 2, the kernel's
+/// address, S-mode next, no options, boot hart 0.
+fn resetRom(b: *Setup, start: u32, fdt: u32, kernel: u32) session.Error!void {
+    const words = [_]u32{
+        0x00000297, 0x02828613, 0xf1402573, 0x0202a583, 0x0182a283, 0x00028067, // the code
+        start, 0, fdt, 0, // the firmware, the device tree
+        0x4942534f, 2, kernel, 1, 0, 0, // fw_dynamic_info
+    };
+    var bytes: [words.len * 4]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
+    b.s.sys.space.writeBytes(0x1000, &bytes) catch |e| {
+        return b.fail("{s}: a RISC-V Linux boot wants the reset ROM at 0x1000: {t}", .{ b.opts.machine_path, e });
+    };
+}
+
+pub fn elfArch(_: *const Cpu) loader.ElfArch {
+    return .riscv32;
+}
+
+pub fn loadAddr(addr: u64) u64 {
+    return addr;
+}
+
+/// At the image's entry point.
+pub fn reset(cpu: *Cpu, entry: u64) ?Stop {
+    return cpu.resetAt(entry);
+}
+
+pub fn status(cpu: *Cpu) u64 {
+    return cpu.status();
+}
+
+pub fn traceFlags(cpu: *const Cpu) u32 {
+    return cpu.traceFlags();
+}
+
+pub fn saveCore(cpu: *const Cpu) Cpu.Core {
+    return cpu.saveCore();
+}
+
+pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
+    try disas.listing(w, bytes, @truncate(addr));
+}

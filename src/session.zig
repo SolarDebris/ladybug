@@ -13,29 +13,67 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const emu = @import("emu.zig");
-const arm_m = @import("arch/arm.zig").m;
-const arm_a = @import("arch/arm.zig").a;
-const arm_common = @import("arch/arm.zig").common;
-const arm_a64 = @import("arch/arm.zig").a64;
+const arm = @import("arch/arm.zig");
 const mips = @import("arch/mips.zig");
 const riscv = @import("arch/riscv.zig");
 const loader = @import("loader.zig");
 
-pub const Engine = emu.engine.Engine(arm_m.Cpu);
-pub const AEngine = emu.engine.Engine(arm_a.Cpu);
-pub const A64Engine = emu.engine.Engine(arm_a64.Cpu);
-pub const MipsEngine = emu.engine.Engine(mips.Cpu);
-pub const RiscvEngine = emu.engine.Engine(riscv.Cpu);
-pub const RunError = Engine.RunError;
-
-/// The CPU and engine, per architecture family.
-pub const Core = union(enum) {
-    m: struct { cpu: *arm_m.Cpu, engine: Engine },
-    a: struct { cpu: *arm_a.Cpu, engine: AEngine },
-    a64: struct { cpu: *arm_a64.Cpu, engine: A64Engine },
-    mips: struct { cpu: *mips.Cpu, engine: MipsEngine },
-    riscv: struct { cpu: *riscv.Cpu, engine: RiscvEngine },
+/// Every architecture a session runs, as its frontend: the one place the
+/// session names them. A frontend is its arch module's `Frontend`, a
+/// namespace that declares
+///
+///   name         the architecture's name in traces and snapshots
+///                ("arm-m"), and the core's tag here
+///   arch_names   the machine file "arch" values it takes, for the message
+///                that refuses any other
+///   Cpu, State   the CPU and the state the IR works on (whose schema,
+///                `emu.trace.schemaOf(State)`, names the registers)
+///   status_reg   the register the core composes rather than stores
+///                (`Session.derivedReg`), and `status(cpu)` reads it
+///   claims(desc) whether a machine file is this frontend's
+///   create(setup) the CPU for the machine file, with the image (and what a
+///                Linux boot needs beside it) loaded: see `Setup`
+///   elfArch(cpu) the ELF machine its images are
+///   loadAddr(a)  where an image segment linked at `a` is written
+///   reset(cpu, entry) the core's reset, `entry` the image's
+///   traceFlags(cpu) the trace formatter's flags
+///   saveCore(cpu) the core's part of a snapshot (`Cpu.Core`, whose layout
+///                hash a snapshot carries)
+///   listing(cpu, w, bytes, addr) the disassembly, in the core's current
+///                instruction set
+///
+/// Adding an architecture is one entry here and one module. (The GDB
+/// stub's register table, PLAN.md M16, is to be a frontend's too.)
+pub const frontends = [_]type{
+    arm.m.Frontend,
+    arm.a.Frontend,
+    arm.a64.Frontend,
+    mips.Frontend,
+    riscv.Frontend,
 };
+
+/// A core of frontend `F`: its CPU and the engine running it.
+pub fn Slot(comptime F: type) type {
+    return struct {
+        pub const Frontend = F;
+        cpu: *F.Cpu,
+        engine: emu.engine.Engine(F.Cpu),
+    };
+}
+
+/// The CPU and engine, one field per frontend, named by its `name`.
+pub const Core = Core: {
+    var names: [frontends.len][]const u8 = undefined;
+    var types: [frontends.len]type = undefined;
+    for (frontends, &names, &types) |F, *n, *t| {
+        n.* = F.name;
+        t.* = Slot(F);
+    }
+    const Tag = @Enum(u8, .exhaustive, &names, &std.simd.iota(u8, frontends.len));
+    break :Core @Union(.auto, Tag, &names, &types, &@splat(.{}));
+};
+
+pub const RunError = emu.engine.Engine(frontends[0].Cpu).RunError;
 pub const Stop = emu.engine.Stop;
 
 pub const Options = struct {
@@ -82,7 +120,7 @@ pub const Diagnostic = struct {
         return self.buf[0..self.len];
     }
 
-    fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+    pub fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
         var w = Io.Writer.fixed(&self.buf);
         w.print(fmt, args) catch {};
         self.len = w.buffered().len;
@@ -97,6 +135,93 @@ pub const Error = error{
     /// diagnostic. Distinct from anything the guest does.
     SetupFailed,
 } || Allocator.Error;
+
+/// What a frontend's `create` builds its core from: the session as far as
+/// it is built (the machine file in `s.desc`, the system and its memory in
+/// `s.sys`), the options, and where a refusal goes. `create` makes the CPU,
+/// `adopt`s it, loads the image (`loadImage`) and whatever a Linux boot
+/// puts beside it; the session does the rest.
+pub const Setup = struct {
+    s: *Session,
+    gpa: Allocator,
+    io: Io,
+    opts: Options,
+    diag: *Diagnostic,
+    /// The machine's flash region's base: where a flat image goes.
+    flash_base: u64,
+
+    /// Refuse the machine, saying why: `return setup.fail(...)`.
+    pub fn fail(self: *Setup, comptime fmt: []const u8, args: anytype) Error {
+        self.diag.set(fmt, args);
+        return Error.SetupFailed;
+    }
+
+    /// Make `cpu` the session's core, the machine's interrupts its.
+    pub fn adopt(self: *Setup, comptime F: type, cpu: *F.Cpu) void {
+        self.s.sys.setIrqSink(cpu.irqSink());
+        self.s.core = @unionInit(Core, F.name, .{ .cpu = cpu, .engine = undefined });
+    }
+
+    /// Load the firmware image into the machine's memory, a flat one at
+    /// `at`.
+    pub fn loadImage(self: *Setup, comptime F: type, cpu: *const F.Cpu, at: u64) Error!void {
+        const s = self.s;
+        const path = self.opts.image_path;
+        var fdiag = loader.FormatDiagnostic{};
+        s.image = loader.loadFileWith(self.gpa, self.io, path, .{ .base = self.opts.image_base orelse at, .arch = F.elfArch(cpu), .format = self.opts.image_format, .diag = &fdiag }) catch |e| {
+            if (fdiag.line > 0) return self.fail("cannot load '{s}': {t} at line {d}", .{ path, e, fdiag.line });
+            return self.fail("cannot load '{s}': {t}{s}{s}", .{ path, e, if (fdiag.detail.len > 0) ": " else "", fdiag.detail });
+        };
+        errdefer s.image.deinit();
+        if (self.opts.image_entry) |e| s.image.entry = e;
+        for (s.image.segments) |seg| {
+            const to = F.loadAddr(seg.addr);
+            s.sys.space.writeBytes(to, seg.data) catch |e| {
+                return self.fail("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ path, seg.addr, seg.data.len, e });
+            };
+            // .bss: zeroed in place, never a buffer the size of the segment
+            // (a hostile memsz of 0xdfffffff must not allocate 3.5 GiB).
+            s.sys.space.zeroBytes(to +% seg.data.len, seg.zero_len) catch |e| {
+                return self.fail("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ path, seg.addr +% seg.data.len, e });
+            };
+        }
+    }
+
+    /// A file named by the machine file, relative to it, up to `limit` bytes.
+    pub fn readBeside(self: *Setup, name: []const u8, limit: usize, what: []const u8) Error![]u8 {
+        const gpa = self.gpa;
+        const machine_dir = std.fs.path.dirname(self.opts.machine_path) orelse ".";
+        const path = if (std.fs.path.isAbsolute(name)) name else std.fs.path.join(gpa, &.{ machine_dir, name }) catch return Error.OutOfMemory;
+        defer if (path.ptr != name.ptr) gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, gpa, .limited(limit)) catch |e| {
+            return self.fail("cannot read the {s} '{s}': {t}", .{ what, path, e });
+        };
+    }
+
+    /// The machine file's device tree's size (its header's totalsize).
+    pub fn dtbSize(self: *Setup) Error!u64 {
+        const bytes = try self.readBeside(self.s.desc.dtb.?, 2 << 20, "device tree");
+        defer self.gpa.free(bytes);
+        if (bytes.len < 8) return self.fail("the device tree is too short", .{});
+        return std.mem.readInt(u32, bytes[4..8], .big);
+    }
+
+    /// The machine file's device tree, into RAM at `at` -- after the
+    /// kernel, which must not run into it.
+    pub fn loadDtb(self: *Setup, at: u32) Error!void {
+        const s = self.s;
+        const bytes = try self.readBeside(s.desc.dtb.?, 2 << 20, "device tree");
+        defer self.gpa.free(bytes);
+        for (s.image.segments) |seg| {
+            if (seg.addr + seg.data.len + seg.zero_len > at and seg.addr < at + bytes.len) {
+                return self.fail("'{s}' (0x{x:0>8}, {d} bytes) runs into the device tree at 0x{x:0>8}", .{ self.opts.image_path, seg.addr, seg.data.len, at });
+            }
+        }
+        s.sys.space.writeBytes(at, bytes) catch |e| {
+            return self.fail("the device tree at 0x{x:0>8} is not in the machine's memory: {t}", .{ at, e });
+        };
+    }
+};
 
 /// Heap-allocated and never moved: the engine and the plugins hold pointers
 /// into it.
@@ -199,8 +324,8 @@ pub const Session = struct {
         };
         errdefer self.desc.deinit();
 
-        if (!self.desc.isMProfile() and self.desc.aArch() == null and self.desc.mipsArch() == null and !self.desc.isRiscv()) {
-            diag.set("{s}: architecture '{s}' is not supported yet (armv6m, armv7m, armv8m.base, armv8m.main, armv8.1m.main, armv4t, armv5te, armv7a, armv8a, mips32r2, mips32r2el, rv32imac are)", .{ opts.machine_path, self.desc.arch });
+        if (!claimed(&self.desc)) {
+            diag.set("{s}: architecture '{s}' is not supported yet ({s} are)", .{ opts.machine_path, self.desc.arch, supported });
             return Error.SetupFailed;
         }
         const flash = self.desc.flashRegion() orelse {
@@ -280,465 +405,30 @@ pub const Session = struct {
         };
         errdefer self.sys.destroy();
 
-        if (self.desc.aArch()) |aarch| {
-            if (aarch == .v8a) {
-                try self.createA64(gpa, io, opts, flash.base, diag);
-            } else try self.createA(gpa, io, opts, aarch, flash.base, diag);
-            return self;
-        }
-        if (self.desc.mipsArch()) |march| {
-            try self.createMips(gpa, io, opts, march, flash.base, diag);
-            return self;
-        }
-        if (self.desc.isRiscv()) {
-            try self.createRiscv(gpa, io, opts, flash.base, diag);
-            return self;
-        }
-        // No "cpu": the arch's representative core ("armv6m" is a Cortex-M0,
-        // "armv8m.main" a Cortex-M33).
-        const march = self.desc.mArch().?;
-        const cpu_name = if (self.desc.cpu.len == 0) march.defaultCpu() else self.desc.cpu;
-        var model = arm_m.cpu.Model.named(cpu_name) orelse {
-            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, self.desc.cpu, arm_m.cpu.Model.known });
-            return Error.SetupFailed;
-        };
-        // "fpu" overrides the core's FPU, and puts the FP registers in traces.
-        var trace_fp = false;
-        if (self.desc.fpu) |name| {
-            model.fpu = arm_m.cpu.Model.fpuNamed(name) orelse {
-                diag.set("{s}: unknown fpu '{s}' (none, fpv4-sp, fpv5-sp, fpv5-dp)", .{ opts.machine_path, name });
-                return Error.SetupFailed;
-            };
-            if (model.fpu != null and model.profile == .v6m) {
-                diag.set("{s}: an ARMv6-M core has no FPU", .{opts.machine_path});
-                return Error.SetupFailed;
-            }
-            trace_fp = model.fpu != null;
-        }
-        const is_v6m = model.profile == .v6m;
-        const arch_ok = switch (march) {
-            .v6m => is_v6m,
-            // "armv7m" is also where a v6-M cpu name used to go.
-            .v7m => model.profile == .v7m or model.profile == .v7em or is_v6m,
-            .v8m_base => model.profile == .v8m_base,
-            .v8m_main => model.profile == .v8m_main,
-            .v81m_main => model.profile == .v81m_main,
-        };
-        if (self.desc.isV6m() != is_v6m or !arch_ok) {
-            diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
-            return Error.SetupFailed;
-        }
-        const mcpu = arm_m.Cpu.create(gpa, &self.sys.space, .{
-            .model = model,
-            .systick = self.desc.systick,
-            .vector_table = @truncate(opts.vector_table orelse self.desc.vector_table),
-            // ARMv6-M cores implement 32 IRQs and 2 priority bits.
-            .num_irq = self.desc.nvic_irqs orelse if (is_v6m) 32 else 64,
-            .prio_bits = @intCast(self.desc.nvic_prio_bits orelse if (is_v6m) @as(u32, 2) else 8),
-            .console = opts.console,
-            .semihosting = opts.semihosting orelse self.desc.semihosting,
-            .stop_on_fault = opts.stop_on_fault,
-            .fault_log = opts.fault_log,
-            .trace_fp = trace_fp,
-            .idau = switch (self.desc.idau) {
-                .none => .none,
-                .armsse => .{ .armsse = .{ .nsc = self.desc.idau_nsc } },
-            },
-            .vector_table_ns = @truncate(self.desc.vector_table_ns),
-            .irq_trigger = if (self.desc.interrupts) |it| .{
-                .mode = if (it.round_robin) .round_robin else .fuzzed,
-                .every = it.every,
-                .irqs = it.irqs,
-            } else null,
-        }) catch |e| {
-            diag.set("cannot map the Cortex-M system control space: {t}", .{e});
-            return Error.SetupFailed;
-        };
-        errdefer mcpu.destroy(gpa);
-        self.sys.setIrqSink(mcpu.irqSink());
-        self.core = .{ .m = .{ .cpu = mcpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, flash.base, diag);
-        errdefer self.image.deinit();
-        try self.finish(gpa, io, opts, diag);
-        return self;
-    }
-
-    /// Load the firmware image into the machine's memory.
-    fn loadImage(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
-        const elf_arch: loader.ElfArch = switch (self.core) {
-            .a64 => .aarch64,
-            .mips => |c| if (c.cpu.cfg.endian == .big) .mips else .mipsel,
-            .riscv => .riscv32,
-            else => .arm,
-        };
-        var fdiag = loader.FormatDiagnostic{};
-        self.image = loader.loadFileWith(gpa, io, opts.image_path, .{ .base = opts.image_base orelse flash_base, .arch = elf_arch, .format = opts.image_format, .diag = &fdiag }) catch |e| {
-            if (fdiag.line > 0) {
-                diag.set("cannot load '{s}': {t} at line {d}", .{ opts.image_path, e, fdiag.line });
-            } else diag.set("cannot load '{s}': {t}{s}{s}", .{ opts.image_path, e, if (fdiag.detail.len > 0) ": " else "", fdiag.detail });
-            return Error.SetupFailed;
-        };
-        errdefer self.image.deinit();
-        if (opts.image_entry) |e| self.image.entry = e;
-        for (self.image.segments) |seg| {
-            // A MIPS image is linked at KSEG0 or KSEG1 addresses, which
-            // are the low 512 MiB of physical memory. (The image keeps its
-            // own addresses: they are what its hash covers.)
-            const at = if (self.core == .mips and seg.addr >= 0x8000_0000 and seg.addr < 0xc000_0000) seg.addr & 0x1fff_ffff else seg.addr;
-            self.sys.space.writeBytes(at, seg.data) catch |e| {
-                diag.set("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ opts.image_path, seg.addr, seg.data.len, e });
-                return Error.SetupFailed;
-            };
-            // .bss: zeroed in place, never a buffer the size of the segment
-            // (a hostile memsz of 0xdfffffff must not allocate 3.5 GiB).
-            self.sys.space.zeroBytes(at +% seg.data.len, seg.zero_len) catch |e| {
-                diag.set("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ opts.image_path, seg.addr +% seg.data.len, e });
-                return Error.SetupFailed;
-            };
-        }
-    }
-
-    /// The A-profile CPU (ARMv4T/v5TE): its model, the core interrupt
-    /// controller, the image, the engine.
-    fn createA(self: *Session, gpa: Allocator, io: Io, opts: Options, aarch: emu.machine_file.Machine.AArch, flash_base: u64, diag: *Diagnostic) Error!void {
-        const cpu_name = if (self.desc.cpu.len == 0) aarch.defaultCpu() else self.desc.cpu;
-        const model = arm_a.cpu.Model.named(cpu_name) orelse {
-            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, arm_a.cpu.Model.known });
-            return Error.SetupFailed;
-        };
-        const want: @TypeOf(model.arch) = switch (aarch) {
-            .v4t => .v4t,
-            .v5te => .v5te,
-            .v7a => .v7a,
-            .v8a => unreachable, // createA64
-        };
-        if (model.arch != want) {
-            diag.set("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, self.desc.arch });
-            return Error.SetupFailed;
-        }
-        // A Linux boot puts the kernel and the device tree where QEMU's
-        // `-kernel` does on the same board.
-        var load_at = flash_base;
-        var dtb_at: ?u32 = null;
-        if (self.desc.boot == .linux) {
-            const ram = self.desc.flashRegion().?;
-            if (self.desc.dtb == null) {
-                diag.set("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
-                return Error.SetupFailed;
-            }
-            load_at = ram.base + 0x10000;
-            dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
-        }
-        if (self.desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
-            diag.set("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
-            return Error.SetupFailed;
-        };
-        const acpu = arm_a.Cpu.create(gpa, &self.sys.space, .{
-            .model = model,
-            .high_vectors = self.desc.high_vectors,
-            .vic_base = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .pl190) @as(u32, @truncate(ic.base)) else null) else null,
-            .gic = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .gicv2) .{
-                .dist = @truncate(ic.base),
-                .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
-            } else null) else null,
-            .fault_log = opts.fault_log,
-            .stop_on_fault = opts.stop_on_fault,
-            .console = opts.console,
-            .psci = self.desc.psci,
-            .linux_dtb = dtb_at,
-        }) catch |e| {
-            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
-            return Error.SetupFailed;
-        };
-        errdefer acpu.destroy(gpa);
-        self.sys.setIrqSink(acpu.irqSink());
-        self.core = .{ .a = .{ .cpu = acpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, load_at, diag);
-        errdefer self.image.deinit();
-        if (dtb_at) |at| try self.loadDtb(gpa, io, opts, at, diag);
-        try self.finish(gpa, io, opts, diag);
-    }
-
-    /// An AArch64 core (ARMv8-A). A64-1: a bare-metal boot at EL1.
-    fn createA64(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
-        const cpu_name = if (self.desc.cpu.len == 0) "cortex-a53" else self.desc.cpu;
-        const model = arm_a64.cpu.Model.named(cpu_name) orelse {
-            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, arm_a64.cpu.Model.known });
-            return Error.SetupFailed;
-        };
-        // A Linux boot puts the Image and the device tree where QEMU's
-        // `-kernel` does: the Image at RAM + its text_offset, moved past
-        // QEMU's 2 MiB boot stub when that is smaller; the tree at RAM +
-        // min(RAM/2, 128 MiB), as on 32-bit ARM; x0 = the tree.
-        var load_at = flash_base;
-        var dtb_at: ?u64 = null;
-        if (self.desc.boot == .linux) {
-            const ram = self.desc.flashRegion().?;
-            if (self.desc.dtb == null) {
-                diag.set("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
-                return Error.SetupFailed;
-            }
-            const text_offset = arm64TextOffset(io, opts.image_path) orelse {
-                diag.set("{s}: not an arm64 Linux Image (no \"ARM\\x64\" magic)", .{opts.image_path});
-                return Error.SetupFailed;
-            };
-            load_at = ram.base + (if (text_offset < 2 << 20) text_offset + (2 << 20) else text_offset);
-            dtb_at = ram.base + @min(ram.size / 2, 128 << 20);
-        }
-        const cpu = arm_a64.Cpu.create(gpa, &self.sys.space, .{
-            .model = model,
-            .fault_log = opts.fault_log,
-            .stop_on_fault = opts.stop_on_fault,
-            .console = opts.console,
-            .psci = self.desc.psci,
-            .gic = if (self.desc.interrupt_controller) |ic| switch (ic.kind) {
-                .gicv2 => .{ .dist = @truncate(ic.base), .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000) },
-                .gicv3 => .{ .v3 = true, .dist = @truncate(ic.base), .cpu = @truncate(ic.redist_base orelse ic.base + 0xa0000) },
-                .pl190, .clint, .plic => null,
-            } else null,
-            .trace_fp = self.desc.fpu != null,
-            .linux_dtb = dtb_at,
-        }) catch |e| {
-            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
-            return Error.SetupFailed;
-        };
-        errdefer cpu.destroy(gpa);
-        self.sys.setIrqSink(cpu.irqSink());
-        self.core = .{ .a64 = .{ .cpu = cpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, load_at, diag);
-        errdefer self.image.deinit();
-        if (dtb_at) |at| try self.loadDtb(gpa, io, opts, @intCast(at), diag);
-        try self.finish(gpa, io, opts, diag);
-    }
-
-    /// An arm64 Linux Image's text_offset (header bytes 8-15), if the file
-    /// is one: "ARM\x64" at offset 0x38.
-    fn arm64TextOffset(io: Io, path: []const u8) ?u64 {
-        var file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
-        defer file.close(io);
-        var hdr: [64]u8 = undefined;
-        var buf: [64]u8 = undefined;
-        var r = file.reader(io, &buf);
-        r.interface.readSliceAll(&hdr) catch return null;
-        if (!std.mem.eql(u8, hdr[0x38..0x3c], "ARM\x64")) return null;
-        return std.mem.readInt(u64, hdr[8..16], .little);
-    }
-
-    /// A MIPS32 core. MIPS-1: a bare-metal boot in kernel mode, entered
-    /// as QEMU's Malta boot stub enters a `-kernel` ELF.
-    fn createMips(self: *Session, gpa: Allocator, io: Io, opts: Options, march: emu.machine_file.Machine.MipsArch, flash_base: u64, diag: *Diagnostic) Error!void {
-        const cpu_name = if (self.desc.cpu.len == 0) "24kc" else self.desc.cpu;
-        const model = mips.cpu.Model.named(cpu_name) orelse {
-            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, mips.cpu.Model.known });
-            return Error.SetupFailed;
-        };
-        const ram = self.desc.flashRegion().?;
-        const tb = self.desc.timebase;
-        const cpu = mips.Cpu.create(gpa, &self.sys.space, .{
-            .model = model,
-            .endian = march.endian(),
-            // The low RAM: what the Malta decodes below its I/O at 256 MiB.
-            .ram_size = @truncate(@min(ram.size, 256 << 20)),
-            .fault_log = opts.fault_log,
-            .stop_on_fault = opts.stop_on_fault,
-            .console = opts.console,
-            .tick_ns = if (tb) |t| t.tick_ns else 1,
-            .count_hz = if (tb) |t| t.count_hz else 500_000_000,
-            .boot_ticks = if (tb) |t| t.boot_ticks else 0,
-            .exact_time = tb != null,
-        }) catch |e| {
-            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
-            return Error.SetupFailed;
-        };
-        errdefer cpu.destroy(gpa);
-        self.sys.setIrqSink(cpu.irqSink());
-        self.core = .{ .mips = .{ .cpu = cpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, flash_base, diag);
-        errdefer self.image.deinit();
-        if (self.desc.boot == .linux) try self.mipsPromEnv(gpa, opts, ram.size, march.endian(), diag);
-        try self.finish(gpa, io, opts, diag);
-    }
-
-    /// A RISC-V32 core, entered in M-mode as QEMU's virt enters a
-    /// `-kernel` after its reset ROM: a1 the device tree's address (the
-    /// top of RAM less 2 MiB, aligned down to 2 MiB), a2 the
-    /// fw_dynamic_info's.
-    fn createRiscv(self: *Session, gpa: Allocator, io: Io, opts: Options, flash_base: u64, diag: *Diagnostic) Error!void {
-        const cpu_name = if (self.desc.cpu.len == 0) "rv32" else self.desc.cpu;
-        const model = riscv.cpu.Model.named(cpu_name) orelse {
-            diag.set("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, riscv.cpu.Model.known });
-            return Error.SetupFailed;
-        };
-        const ram = self.desc.flashRegion().?;
-        const ram_end = @min(ram.base + ram.size, 0x1_0000_0000);
-        const tb = self.desc.timebase;
-        // A Linux boot, as QEMU's virt lays out -bios, -kernel and its device
-        // tree: the firmware at the start of RAM, the kernel at the next 4 MiB
-        // after it, the device tree as high as RAM goes, on 2 MiB.
-        const linux = self.desc.boot == .linux;
-        var bios: []u8 = &.{};
-        defer gpa.free(bios);
-        var dtb_size: u64 = 2 << 20;
-        var kernel_at = flash_base;
-        if (linux) {
-            if (self.desc.bios == null or self.desc.dtb == null) {
-                diag.set("{s}: a RISC-V \"boot\": \"linux\" needs a \"bios\" and a \"dtb\"", .{opts.machine_path});
-                return Error.SetupFailed;
-            }
-            bios = try self.readBeside(gpa, io, opts, self.desc.bios.?, 4 << 20, "firmware", diag);
-            kernel_at = std.mem.alignForward(u64, ram.base + bios.len, 4 << 20);
-            dtb_size = try self.dtbSize(gpa, io, opts, diag);
-        }
-        const fdt_at = (ram_end - dtb_size) & ~@as(u64, (2 << 20) - 1);
-        const cpu = riscv.Cpu.create(gpa, &self.sys.space, .{
-            .model = model,
-            .fdt_addr = @truncate(fdt_at),
-            .fault_log = opts.fault_log,
-            .stop_on_fault = opts.stop_on_fault,
-            .console = opts.console,
-            .tick_ns = if (tb) |t| t.tick_ns else 1,
-            .boot_ticks = if (tb) |t| t.boot_ticks else 0,
-            .time_hz = if (tb) |t| t.count_hz else 10_000_000,
-            .exact_time = tb != null,
-            .aclint_base = if (self.desc.interrupt_controller) |ic| switch (ic.kind) {
-                .clint => @truncate(ic.base),
-                .plic => @truncate(ic.clint_base orelse 0x0200_0000),
-                else => null,
-            } else null,
-            .plic_base = if (self.desc.interrupt_controller) |ic| (if (ic.kind == .plic) @as(u32, @truncate(ic.base)) else null) else null,
-            .test_base = if (self.desc.test_device) |t| @truncate(t) else null,
-            .boot_entry = if (linux) @truncate(ram.base) else null,
-        }) catch |e| {
-            diag.set("cannot create the {s} core: {t}", .{ cpu_name, e });
-            return Error.SetupFailed;
-        };
-        errdefer cpu.destroy(gpa);
-        self.sys.setIrqSink(cpu.irqSink());
-        self.core = .{ .riscv = .{ .cpu = cpu, .engine = undefined } };
-        try self.loadImage(gpa, io, opts, kernel_at, diag);
-        errdefer self.image.deinit();
-        if (linux) {
-            self.sys.space.writeBytes(ram.base, bios) catch |e| {
-                diag.set("the firmware does not fit at 0x{x:0>8}: {t}", .{ ram.base, e });
-                return Error.SetupFailed;
-            };
-            try self.loadDtb(gpa, io, opts, @truncate(fdt_at), diag);
-            try self.riscvResetRom(@truncate(ram.base), @truncate(fdt_at), @truncate(kernel_at), diag, opts);
-        }
-        try self.finish(gpa, io, opts, diag);
-    }
-
-    /// A file named by the machine file, relative to it, up to `limit` bytes.
-    fn readBeside(self: *Session, gpa: Allocator, io: Io, opts: Options, name: []const u8, limit: usize, what: []const u8, diag: *Diagnostic) Error![]u8 {
-        _ = self;
-        const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
-        const path = if (std.fs.path.isAbsolute(name)) name else std.fs.path.join(gpa, &.{ machine_dir, name }) catch return Error.OutOfMemory;
-        defer if (path.ptr != name.ptr) gpa.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit)) catch |e| {
-            diag.set("cannot read the {s} '{s}': {t}", .{ what, path, e });
-            return Error.SetupFailed;
-        };
-    }
-
-    /// The machine file's device tree's size (its header's totalsize).
-    fn dtbSize(self: *Session, gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!u64 {
-        const bytes = try self.readBeside(gpa, io, opts, self.desc.dtb.?, 2 << 20, "device tree", diag);
-        defer gpa.free(bytes);
-        if (bytes.len < 8) {
-            diag.set("the device tree is too short", .{});
-            return Error.SetupFailed;
-        }
-        return std.mem.readInt(u32, bytes[4..8], .big);
-    }
-
-    /// QEMU's virt reset ROM at 0x1000 for -bios with -kernel
-    /// (riscv_setup_rom_reset_vec): the six instructions, the firmware's
-    /// address and the device tree's (64-bit), and the fw_dynamic_info
-    /// OpenSBI reads through a2 -- magic "OSBI", version 2, the kernel's
-    /// address, S-mode next, no options, boot hart 0.
-    fn riscvResetRom(self: *Session, start: u32, fdt: u32, kernel: u32, diag: *Diagnostic, opts: Options) Error!void {
-        const words = [_]u32{
-            0x00000297, 0x02828613, 0xf1402573, 0x0202a583, 0x0182a283, 0x00028067,
-            start,      0,          fdt,        0,
-            0x4942534f, 2,          kernel,     1,          0,          0,
-        };
-        var bytes: [words.len * 4]u8 = undefined;
-        for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
-        self.sys.space.writeBytes(0x1000, &bytes) catch |e| {
-            diag.set("{s}: a RISC-V Linux boot wants the reset ROM at 0x1000: {t}", .{ opts.machine_path, e });
-            return Error.SetupFailed;
-        };
-    }
-
-    /// What QEMU's Malta leaves for a `-kernel` beside the register state
-    /// (hw/mips/malta.c): the PROM environment at physical 0x2000 -- a
-    /// table of KSEG0 pointers, argv[0], argv[1] (the command line), then
-    /// the variables, each string in its own 256 bytes from 0x2040, the
-    /// table ended by a null -- and the board ID in the boot ROM's
-    /// revision word (0x420: a Malta with a CoreLV).
-    fn mipsPromEnv(self: *Session, gpa: Allocator, opts: Options, ram_size: u64, endian: std.builtin.Endian, diag: *Diagnostic) Error!void {
-        var low_buf: [24]u8 = undefined;
-        var all_buf: [24]u8 = undefined;
-        const low = std.fmt.bufPrint(&low_buf, "{d}", .{@min(ram_size, 256 << 20)}) catch unreachable;
-        const all = std.fmt.bufPrint(&all_buf, "{d}", .{ram_size}) catch unreachable;
-        var strings: [12][]const u8 = undefined;
-        var n: usize = 0;
-        for ([_][]const u8{ std.fs.path.basename(opts.image_path), self.desc.cmdline, "memsize", low, "ememsize", all, "modetty0", "38400n8r" }) |s| {
-            strings[n] = s;
-            n += 1;
-        }
-        if (self.desc.rngseed) |seed| {
-            strings[n] = "rngseed";
-            strings[n + 1] = seed;
-            n += 2;
-        }
-        const area = gpa.alloc(u8, 0x40 + (n + 1) * 0x100) catch return Error.OutOfMemory;
-        defer gpa.free(area);
-        @memset(area, 0);
-        for (strings[0..n], 0..) |s, i| {
-            if (s.len >= 0x100) {
-                diag.set("{s}: a PROM environment string is longer than 255 bytes", .{opts.machine_path});
-                return Error.SetupFailed;
-            }
-            const at = 0x40 + i * 0x100;
-            std.mem.writeInt(u32, area[i * 4 ..][0..4], 0x8000_2000 + @as(u32, @intCast(at)), endian);
-            @memcpy(area[at..][0..s.len], s);
-        }
-        self.sys.space.writeBytes(0x2000, area) catch |e| {
-            diag.set("{s}: the PROM environment at 0x2000 is not in RAM: {t}", .{ opts.machine_path, e });
-            return Error.SetupFailed;
-        };
-        var id: [4]u8 = undefined;
-        std.mem.writeInt(u32, &id, 0x420, endian);
-        self.sys.space.writeBytes(0x1fc0_0010, &id) catch |e| {
-            diag.set("{s}: a MIPS Linux boot wants the boot ROM at 0x1fc00000: {t}", .{ opts.machine_path, e });
-            return Error.SetupFailed;
-        };
-    }
-
-    /// The machine file's device tree, into RAM at `at` -- after the
-    /// kernel, which must not run into it.
-    fn loadDtb(self: *Session, gpa: Allocator, io: Io, opts: Options, at: u32, diag: *Diagnostic) Error!void {
-        const name = self.desc.dtb.?;
-        const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
-        const path = if (std.fs.path.isAbsolute(name)) name else std.fs.path.join(gpa, &.{ machine_dir, name }) catch return Error.OutOfMemory;
-        defer if (path.ptr != name.ptr) gpa.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(2 << 20)) catch |e| {
-            diag.set("cannot read the device tree '{s}': {t}", .{ path, e });
-            return Error.SetupFailed;
-        };
-        defer gpa.free(bytes);
-        for (self.image.segments) |seg| {
-            if (seg.addr + seg.data.len + seg.zero_len > at and seg.addr < at + bytes.len) {
-                diag.set("'{s}' (0x{x:0>8}, {d} bytes) runs into the device tree at 0x{x:0>8}", .{ opts.image_path, seg.addr, seg.data.len, at });
-                return Error.SetupFailed;
+        inline for (frontends) |F| {
+            if (F.claims(&self.desc)) {
+                var setup = Setup{ .s = self, .gpa = gpa, .io = io, .opts = opts, .diag = diag, .flash_base = flash.base };
+                const cpu = try F.create(&setup);
+                errdefer cpu.destroy(gpa);
+                errdefer self.image.deinit();
+                try self.finish(gpa, io, opts, diag);
+                return self;
             }
         }
-        self.sys.space.writeBytes(at, bytes) catch |e| {
-            diag.set("the device tree at 0x{x:0>8} is not in the machine's memory: {t}", .{ at, e });
-            return Error.SetupFailed;
-        };
+        unreachable; // `claimed` said one would
     }
+
+    fn claimed(desc: *const emu.machine_file.Machine) bool {
+        inline for (frontends) |F| if (F.claims(desc)) return true;
+        return false;
+    }
+
+    /// Every frontend's machine file "arch" values, for the refusal.
+    const supported = supported: {
+        var list: []const u8 = "";
+        for (frontends, 0..) |F, i| list = list ++ (if (i == 0) "" else ", ") ++ F.arch_names;
+        break :supported list;
+    };
 
     /// Everything after the CPU and the image: MMIO models, the engine and
     /// its hooks, injections.
@@ -886,19 +576,11 @@ pub const Session = struct {
         };
     }
 
-    /// The M-profile CPU, for callers that know the machine is one.
-    pub fn mCpu(self: *Session) ?*arm_m.Cpu {
+    /// The CPU, for callers that know which frontend the machine is
+    /// (null if it is another's).
+    pub fn cpuOf(self: *Session, comptime F: type) ?*F.Cpu {
         return switch (self.core) {
-            .m => |c| c.cpu,
-            else => null,
-        };
-    }
-
-    /// The A-profile CPU, likewise.
-    pub fn aCpu(self: *Session) ?*arm_a.Cpu {
-        return switch (self.core) {
-            .a => |c| c.cpu,
-            else => null,
+            inline else => |c| if (@TypeOf(c.cpu) == *F.Cpu) c.cpu else null,
         };
     }
 
@@ -909,15 +591,11 @@ pub const Session = struct {
         };
     }
 
-    /// Reset the core: the M profile through its vector table, the A
-    /// profile at the image's entry point (a bare-metal boot).
+    /// Reset the core: the M profile through its vector table, the others
+    /// at the image's entry point (a bare-metal boot).
     fn resetCpu(self: *Session) ?Stop {
         const s = switch (self.core) {
-            .m => |c| c.cpu.reset(),
-            .a => |c| c.cpu.resetAt(@truncate(self.image.entry)),
-            .a64 => |c| c.cpu.resetAt(self.image.entry),
-            .mips => |c| c.cpu.resetAt(self.image.entry),
-            .riscv => |c| c.cpu.resetAt(self.image.entry),
+            inline else => |c| @TypeOf(c).Frontend.reset(c.cpu, self.image.entry),
         };
         if (self.trace_rec) |r| r.event(.{ .kind = .reset, .to = self.programCounter() });
         return s;
@@ -939,29 +617,7 @@ pub const Session = struct {
         var text: Io.Writer.Allocating = .init(self.gpa);
         defer text.deinit();
         switch (self.core) {
-            .m => |c| try arm_common.disas.listingFor(&text.writer, c.cpu.cfg.model.profile, buf[0..len], @truncate(addr)),
-            .a => |c| if (c.cpu.state.ctl & (1 << 5) != 0) {
-                try arm_common.disas.listingFor(&text.writer, .v7em, buf[0..len], @truncate(addr));
-            } else {
-                var off: usize = 0;
-                while (off + 4 <= len) : (off += 4) {
-                    const word = std.mem.readInt(u32, buf[off..][0..4], .little);
-                    const pc: u32 = @truncate(addr + off);
-                    try text.writer.print("{x:0>8}:  {x:0>8}   ", .{ pc, word });
-                    try arm_common.disas.format(&text.writer, arm_common.decode_a32.decodeA32(c.cpu.cfg.model.arch, word), pc);
-                    try text.writer.writeByte('\n');
-                }
-            },
-            .a64 => try arm_a64.disas.listing(&text.writer, buf[0..len], addr),
-            // No MIPS disassembler yet (MIPS-6): the words.
-            .mips => |c| {
-                var off: usize = 0;
-                while (off + 4 <= len) : (off += 4) {
-                    const word = std.mem.readInt(u32, buf[off..][0..4], c.cpu.cfg.endian);
-                    try text.writer.print("{x:0>8}:  {x:0>8}\n", .{ addr + off, word });
-                }
-            },
-            .riscv => try riscv.disas.listing(&text.writer, buf[0..len], @truncate(addr)),
+            inline else => |c| try @TypeOf(c).Frontend.listing(c.cpu, &text.writer, buf[0..len], addr),
         }
         var lines = std.mem.splitScalar(u8, text.written(), '\n');
         var k: u32 = 0;
@@ -1063,11 +719,7 @@ pub const Session = struct {
     /// script or a debugger means by "the flags".
     pub fn derivedReg(self: *Session, name: []const u8) ?u64 {
         return switch (self.core) {
-            .m => |c| if (std.mem.eql(u8, name, "xpsr")) c.cpu.xpsr() else null,
-            .a => |c| if (std.mem.eql(u8, name, "cpsr")) c.cpu.cpsr() else null,
-            .a64 => |c| if (std.mem.eql(u8, name, "pstate")) c.cpu.pstate() else null,
-            .mips => |c| if (std.mem.eql(u8, name, "status")) c.cpu.status() else null,
-            .riscv => |c| if (std.mem.eql(u8, name, "mstatus")) c.cpu.status() else null,
+            inline else => |c| if (std.mem.eql(u8, name, @TypeOf(c).Frontend.status_reg)) @TypeOf(c).Frontend.status(c.cpu) else null,
         };
     }
 
@@ -1083,11 +735,7 @@ pub const Session = struct {
     /// The name of the composed register this architecture has.
     pub fn derivedRegName(self: *Session) [:0]const u8 {
         return switch (self.core) {
-            .m => "xpsr",
-            .a => "cpsr",
-            .a64 => "pstate",
-            .mips => "status",
-            .riscv => "mstatus",
+            inline else => |c| @TypeOf(c).Frontend.status_reg,
         };
     }
 
@@ -1113,23 +761,21 @@ pub const Session = struct {
 
     /// The architecture's name in a binary trace, and its text formatter.
     pub fn traceArch(self: *Session) emu.trace.ArchInfo {
-        const cpu_name = self.desc.cpu;
         return switch (self.core) {
-            .m => |c| .{ .arch = "arm-m", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_m.cpu.State) },
-            .a => .{ .arch = "arm-a", .cpu = cpu_name, .flags = 0, .schema = comptime emu.trace.schemaOf(arm_a.cpu.State) },
-            .a64 => |c| .{ .arch = "arm-a64", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(arm_a64.cpu.State) },
-            .mips => |c| .{ .arch = "mips32", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(mips.cpu.State) },
-            .riscv => |c| .{ .arch = "riscv32", .cpu = cpu_name, .flags = c.cpu.traceFlags(), .schema = comptime emu.trace.schemaOf(riscv.cpu.State) },
+            inline else => |c| .{
+                .arch = @TypeOf(c).Frontend.name,
+                .cpu = self.desc.cpu,
+                .flags = @TypeOf(c).Frontend.traceFlags(c.cpu),
+                .schema = comptime emu.trace.schemaOf(@TypeOf(c).Frontend.State),
+            },
         };
     }
 
     /// The text-trace formatter for a binary trace's architecture name.
     pub fn traceFormatter(arch: []const u8) ?emu.trace.Formatter {
-        if (std.mem.eql(u8, arch, "arm-m")) return .{ .func = arm_m.Cpu.formatTrace, .state_size = @sizeOf(arm_m.cpu.State) };
-        if (std.mem.eql(u8, arch, "arm-a")) return .{ .func = arm_a.Cpu.formatTrace, .state_size = @sizeOf(arm_a.cpu.State) };
-        if (std.mem.eql(u8, arch, "arm-a64")) return .{ .func = arm_a64.Cpu.formatTrace, .state_size = @sizeOf(arm_a64.cpu.State) };
-        if (std.mem.eql(u8, arch, "mips32")) return .{ .func = mips.Cpu.formatTrace, .state_size = @sizeOf(mips.cpu.State) };
-        if (std.mem.eql(u8, arch, "riscv32")) return .{ .func = riscv.Cpu.formatTrace, .state_size = @sizeOf(riscv.cpu.State) };
+        inline for (frontends) |F| {
+            if (std.mem.eql(u8, arch, F.name)) return .{ .func = F.Cpu.formatTrace, .state_size = @sizeOf(F.State) };
+        }
         return null;
     }
 
@@ -1204,41 +850,11 @@ pub const Session = struct {
         if (full) snap.prov = try self.provenance(a);
         snap.state = try a.dupe(u8, self.stateBytes());
         switch (self.core) {
-            .m => |c| {
-                var core = c.cpu.saveCore();
-                // A stop naming a plugin's message is not a state to carry.
-                if (core.stop) |s| if (s == .plugin_error) {
-                    core.stop = null;
-                };
-                if (core.deferred_stop) |s| if (s == .plugin_error) {
-                    core.deferred_stop = null;
-                };
-                snap.schema = comptime emu.trace.schemaOf(arm_m.cpu.State);
-                snap.core_layout = comptime emu.snapfile.layoutHash(arm_m.Cpu.Core);
-                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
-            },
-            .a => |c| {
-                const core = c.cpu.saveCore();
-                snap.schema = comptime emu.trace.schemaOf(arm_a.cpu.State);
-                snap.core_layout = comptime emu.snapfile.layoutHash(arm_a.Cpu.Core);
-                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
-            },
-            .a64 => |c| {
-                const core = c.cpu.saveCore();
-                snap.schema = comptime emu.trace.schemaOf(arm_a64.cpu.State);
-                snap.core_layout = comptime emu.snapfile.layoutHash(arm_a64.Cpu.Core);
-                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
-            },
-            .mips => |c| {
-                const core = c.cpu.saveCore();
-                snap.schema = comptime emu.trace.schemaOf(mips.cpu.State);
-                snap.core_layout = comptime emu.snapfile.layoutHash(mips.Cpu.Core);
-                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
-            },
-            .riscv => |c| {
-                const core = c.cpu.saveCore();
-                snap.schema = comptime emu.trace.schemaOf(riscv.cpu.State);
-                snap.core_layout = comptime emu.snapfile.layoutHash(riscv.Cpu.Core);
+            inline else => |c| {
+                const F = @TypeOf(c).Frontend;
+                const core = F.saveCore(c.cpu);
+                snap.schema = comptime emu.trace.schemaOf(F.State);
+                snap.core_layout = comptime emu.snapfile.layoutHash(F.Cpu.Core);
                 snap.core = try a.dupe(u8, std.mem.asBytes(&core));
             },
         }
@@ -1343,19 +959,11 @@ pub const Session = struct {
                 return d.message();
             }
         }
-        const schema = switch (self.core) {
-            .m => comptime emu.trace.schemaOf(arm_m.cpu.State),
-            .a => comptime emu.trace.schemaOf(arm_a.cpu.State),
-            .a64 => comptime emu.trace.schemaOf(arm_a64.cpu.State),
-            .mips => comptime emu.trace.schemaOf(mips.cpu.State),
-            .riscv => comptime emu.trace.schemaOf(riscv.cpu.State),
-        };
-        const layout = switch (self.core) {
-            .m => comptime emu.snapfile.layoutHash(arm_m.Cpu.Core),
-            .a => comptime emu.snapfile.layoutHash(arm_a.Cpu.Core),
-            .a64 => comptime emu.snapfile.layoutHash(arm_a64.Cpu.Core),
-            .mips => comptime emu.snapfile.layoutHash(mips.Cpu.Core),
-            .riscv => comptime emu.snapfile.layoutHash(riscv.Cpu.Core),
+        const schema, const layout = switch (self.core) {
+            inline else => |c| comptime .{
+                emu.trace.schemaOf(@TypeOf(c).Frontend.State),
+                emu.snapfile.layoutHash(@TypeOf(c).Frontend.Cpu.Core),
+            },
         };
         var same = schema.len == snap.schema.len;
         if (same) for (schema, snap.schema) |x, y| {
@@ -1454,25 +1062,10 @@ pub const Session = struct {
     pub fn applyState(self: *Session, snap: *const Snapshot) ApplyError!void {
         const sp = &self.sys.space;
         switch (self.core) {
-            .m => |c| {
-                if (snap.core.len != @sizeOf(arm_m.Cpu.Core)) return error.Refused;
-                c.cpu.restoreCore(std.mem.bytesToValue(arm_m.Cpu.Core, snap.core));
-            },
-            .a => |c| {
-                if (snap.core.len != @sizeOf(arm_a.Cpu.Core)) return error.Refused;
-                c.cpu.restoreCore(std.mem.bytesToValue(arm_a.Cpu.Core, snap.core));
-            },
-            .a64 => |c| {
-                if (snap.core.len != @sizeOf(arm_a64.Cpu.Core)) return error.Refused;
-                c.cpu.restoreCore(std.mem.bytesToValue(arm_a64.Cpu.Core, snap.core));
-            },
-            .mips => |c| {
-                if (snap.core.len != @sizeOf(mips.Cpu.Core)) return error.Refused;
-                c.cpu.restoreCore(std.mem.bytesToValue(mips.Cpu.Core, snap.core));
-            },
-            .riscv => |c| {
-                if (snap.core.len != @sizeOf(riscv.Cpu.Core)) return error.Refused;
-                c.cpu.restoreCore(std.mem.bytesToValue(riscv.Cpu.Core, snap.core));
+            inline else => |c| {
+                const CoreState = @TypeOf(c).Frontend.Cpu.Core;
+                if (snap.core.len != @sizeOf(CoreState)) return error.Refused;
+                c.cpu.restoreCore(std.mem.bytesToValue(CoreState, snap.core));
             },
         }
         // The devices, through the system's own restore.
@@ -1600,13 +1193,13 @@ pub const Session = struct {
         try self.sys.restoreDevices(&st);
     }
 
-    pub fn run(self: *Session, max_insns: ?u64) Engine.RunError!Stop {
+    pub fn run(self: *Session, max_insns: ?u64) RunError!Stop {
         return switch (self.core) {
             inline else => |*c| c.engine.run(max_insns),
         };
     }
 
-    pub const StartError = error{StartUnreached} || Engine.RunError;
+    pub const StartError = error{StartUnreached} || RunError;
 
     /// Run from the current state until a start point is reached, without
     /// consuming the fuzz input -- so `emu` can replay a fuzz crash: reach the
@@ -1647,8 +1240,11 @@ pub const Session = struct {
         // The boot-loop budget is per input, not per campaign.
         if (o.reset_counter == null) o.reset_counter = &self.resets;
         return switch (self.core) {
-            .m => |*c| emu.fuzz.Fuzzer.create(self.gpa, self.sys, c.cpu, &c.engine, o),
-            .a, .a64, .mips, .riscv => error.UnsupportedArch, // the fuzzer drives M-profile cores only, so far
+            // The fuzzer drives M-profile cores only, so far.
+            inline else => |*c| if (@TypeOf(c.cpu) == *emu.fuzz.Cpu)
+                emu.fuzz.Fuzzer.create(self.gpa, self.sys, c.cpu, &c.engine, o)
+            else
+                error.UnsupportedArch,
         };
     }
 

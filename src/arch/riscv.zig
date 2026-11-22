@@ -8,6 +8,8 @@ pub const plic = @import("riscv/plic.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
+/// The session's view of this architecture (`session.frontends`).
+pub const Frontend = @import("riscv/frontend.zig");
 
 test {
     _ = cpu;

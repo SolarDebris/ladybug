@@ -11,6 +11,8 @@ pub const timer = @import("a/timer.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;
+/// The session's view of this architecture (`session.frontends`).
+pub const Frontend = @import("a/frontend.zig");
 
 test {
     _ = cpu;

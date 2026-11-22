@@ -18,7 +18,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const arm_m = @import("../arch/arm.zig").m;
-const Cpu = arm_m.Cpu;
+/// The core the fuzzer drives: the M profile's, so far.
+pub const Cpu = arm_m.Cpu;
 const engine_mod = @import("engine.zig");
 const Engine = engine_mod.Engine(Cpu);
 const Stop = engine_mod.Stop;
