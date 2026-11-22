@@ -720,7 +720,12 @@ pub const Cpu = struct {
         const rip = self.state.rip;
         switch (mf) {
             .pf => |e| {
+                // An access that straddles into a page that faults: CR2
+                // is that page's first byte (the address space's record).
                 self.sys.cr2 = f.va;
+                if (self.space.last_fault) |lf| if (lf.err == error.Translation and lf.kind == f.kind) {
+                    self.sys.cr2 = lf.va;
+                };
                 if (!self.raiseEvent(Vec.pf, e, .fault, rip, rip, f.pc)) return .{ .lockup = f.pc };
             },
             else => if (!self.raiseEvent(Vec.gp, 0, .fault, rip, rip, f.pc)) return .{ .lockup = f.pc },
@@ -1098,10 +1103,9 @@ pub const Cpu = struct {
     fn deliver(self: *Cpu, vec: u8, err: u32, kind: Kind, ret: u64) Fault!void {
         const st = &self.state;
         const has_err = kind == .fault and hasErrorCode(vec);
-        // The RFLAGS pushed: QEMU 11 sets RF in it for a fault, and for a
-        // software interrupt from CPL 3 (not CPL 0).
+        // The RFLAGS pushed: QEMU 11 sets RF in it for a fault.
         var fl = st.rflags();
-        if (kind == .fault or (kind == .soft and self.cpl() == 3)) fl |= F.rf;
+        if (kind == .fault) fl |= F.rf;
         if (st.cr0 & Cr0.pe == 0) return self.deliverReal(vec, ret, fl);
         if (st.efer & EFER.lma != 0) return self.deliver64(vec, err, has_err, kind, ret, fl);
         return self.deliverProt(vec, err, has_err, kind, ret, fl);

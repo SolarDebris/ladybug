@@ -448,6 +448,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
         var p_type: u32 = undefined;
         var p_offset: usize = undefined;
         var p_paddr: u64 = undefined;
+        var p_vaddr: u64 = undefined;
         var p_filesz: u64 = undefined;
         var p_memsz: u64 = undefined;
         var p_flags: u32 = undefined;
@@ -457,6 +458,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
             p_type = ph.p_type;
             p_offset = @intCast(ph.p_offset);
             p_paddr = ph.p_paddr;
+            p_vaddr = ph.p_vaddr;
             p_filesz = ph.p_filesz;
             p_memsz = ph.p_memsz;
             p_flags = ph.p_flags;
@@ -465,6 +467,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
             p_type = ph.p_type;
             p_offset = ph.p_offset;
             p_paddr = ph.p_paddr;
+            p_vaddr = ph.p_vaddr;
             p_filesz = ph.p_filesz;
             p_memsz = ph.p_memsz;
             p_flags = ph.p_flags;
@@ -472,6 +475,12 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
 
         if (p_type != elf.PT_LOAD or p_memsz == 0) continue;
         if (p_filesz > p_memsz) return Error.InconsistentSegment;
+        // Only zeros (a .bss) with a load address of its own: nothing of
+        // it is in the image (objcopy's flat binary has none of it), and
+        // zeroing it there would wipe what the image does hold at that
+        // address (tests/firmware/x86's .low follows its payload in ROM).
+        // The program clears it where it runs.
+        if (p_filesz == 0 and p_paddr != p_vaddr) continue;
         const seg_end = std.math.add(u64, p_paddr, p_memsz) catch return Error.SegmentOutOfRange;
         if (!is64 and seg_end > (1 << 32)) return Error.SegmentOutOfRange;
 

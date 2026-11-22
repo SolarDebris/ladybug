@@ -1878,6 +1878,14 @@ pub fn Engine(comptime Arch: type) type {
                             // (RISC-V: the trap changes no register a line
                             // shows, and icount leaves it out).
                             const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
+                            // Uncounted, the fault's state belongs to the
+                            // line of the instruction before (QEMU's: x86's
+                            // CALL into an NX page shows the #PF taken), as
+                            // an exception taken between blocks does.
+                            if (!counted) if (self.trace_held) |held| {
+                                if (self.trace_rec) |r| r.rehold(self.env.state);
+                                self.traceHold(held);
+                            };
                             if (self.retireFault(pc, true, false, counted)) |stop| return stop;
                             continue;
                         },
