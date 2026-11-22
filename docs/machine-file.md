@@ -89,6 +89,21 @@ trace prints the PC without the bit, as QEMU's does). plugins/malta.lua's
 | `cmdline` | The kernel command line (QEMU's `-append`). Default empty. |
 | `rngseed` | The PROM environment's `rngseed`: 64 hex digits, what QEMU's `-seed` makes. The kernel parses it, so a fixed one keeps a run reproducible. |
 
+## x86
+
+`"arch": "x86_64"`, `"cpu": "qemu64"`: QEMU's qemu64 less SVM (PLAN.md M14;
+X86-2 so far runs its integer ISA in long mode at CPL 0, with
+`machines/x86-bare.json` the board tests/firmware/x86 runs on). The CPU
+starts in the state the machine file gives, the reset vector's in real
+mode without one. Ports are a window at 2^52 in the physical space: a
+peripheral with `"io": PORT` in place of `"base"` sits on that port, and
+IN and OUT reach it.
+
+| Field | Meaning |
+|---|---|
+| `entry_state` | The register state to start from, as `tests/firmware/oracle_x86.py`'s `# entry state:` comment writes it: `key=value` words in hex -- the GPRs by name, `rip`, `rflags`, `cpl`, each segment (and `ldtr`, `tr`) as `selector:base:limit:attributes` (QEMU's descriptor flags), `gdtr` and `idtr` as `base:limit`, `cr0` `cr2` `cr3` `cr4`, `dr6`, `dr7`, `efer`. Other words are ignored. |
+| `timebase` | `{ "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": N }`: the TSC is QEMU's `-icount shift=0` clock, one tick an instruction, with `N` instructions before the entry. |
+
 ## Memory regions
 
 Each entry in `memory`:
@@ -126,7 +141,7 @@ Each entry in `peripherals` maps a device into the address space:
 | `name` | A label (used in logs and `--mmio-stats`). |
 | `plugin` | The plugin to load (a name, a path, or `"builtin"`). See resolution rules in [`docs/plugins.md`](plugins.md). |
 | `model` | Which peripheral model within that plugin. |
-| `base`, `size` | Where the device is mapped. |
+| `base`, `size` | Where the device is mapped. On x86, `"io": PORT` in place of `base` maps it on the port. |
 | `irq` / `irqs` | The machine interrupt(s) the device's lines 0, 1, ... map to. |
 | `args` | An object passed to the plugin's `create`. |
 
