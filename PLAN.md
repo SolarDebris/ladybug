@@ -2665,7 +2665,11 @@ Phases:
   before any state changes, QEMU's check_exception for #DF and the
   triple fault (a `lockup` stop, as -no-reboot exits); far JMP/CALL/RET
   and IRET in every mode (QEMU's helper_ret_protected, validate_seg
-  nulling DS/ES on a return to CPL 3), SYSCALL/SYSRET, SYSENTER/SYSEXIT
+  nulling DS/ES on a return to CPL 3; as first done, far JMP/CALL did not
+  check the new RIP against CS's limit, a 64-bit IRET at the same CPL did
+  not validate the data segments, INT1 set DR6.BS and MOV to DR6/DR7
+  took bits 63:32 -- all fixed during X86-4, with RDMSR's qemu64
+  constants), SYSCALL/SYSRET, SYSENTER/SYSEXIT
   (run in long mode too, as QEMU does), SWAPGS, INT n/INT3/INTO/INT1,
   descriptor loads with their #GP/#NP/#SS/#TS, LTR/LLDT, MOV CR with
   the mode transitions (LMA with CR0.PG; #GP for PG without PE, PAE off
