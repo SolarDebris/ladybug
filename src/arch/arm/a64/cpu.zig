@@ -420,7 +420,9 @@ pub const Cpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
         if (cfg.gic) |g| {
-            const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify };
+            // A GICv2 on a core with EL3 has the Security Extensions, as
+            // QEMU's virt,secure=on: it asks whether an access is Secure.
+            const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify, .secure = if (cfg.el_max == 3 and !g.v3) gicSecure else null };
             self.gic = if (g.v3)
                 try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n)
             else
@@ -432,6 +434,11 @@ pub const Cpu = struct {
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
         if (self.gic) |g| g.destroy(gpa);
         gpa.destroy(self);
+    }
+
+    fn gicSecure(ctx: ?*anyopaque) bool {
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        return self.isSecure();
     }
 
     fn gicNotify(ctx: ?*anyopaque) void {

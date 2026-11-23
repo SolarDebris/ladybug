@@ -21,6 +21,17 @@
 //! one; GICC_EOIR drops the priority and -- unless GICC_CTLR.EOImode is set,
 //! when GICC_DIR does that -- deactivates it.
 //!
+//! With `Notify.secure` (a GICv2 on a core with EL3: QEMU's
+//! `virt,secure=on`) it has the Security Extensions as QEMU's arm_gic.c
+//! has them: GICD_IGROUPR is the Secure world's; a Non-secure access sees
+//! and changes only group 1 interrupts (enables, pending, active,
+//! configuration; priorities in the Non-secure view, the upper half of
+//! the range, shifted), the Non-secure GICD_CTLR, GICC_CTLR, PMR, BPR and
+//! RPR are banked views of the Secure ones, a Non-secure acknowledge
+//! never takes a group 0 interrupt, and a Secure one takes group 1 only
+//! with AckCtl (1022 otherwise); AIAR, AEOIR and AHPPIR are the Non-secure
+//! ones' aliases for the Secure world.
+//!
 //! The same model is a GICv3 (`createV3`) as QEMU's `virt,gic-version=3`
 //! has it for one AArch64 core with no EL3: a single Security state
 //! (GICD_CTLR.DS reads as one, group 0 is signalled as FIQ and group 1 as
@@ -61,6 +72,9 @@ pub const PPI_PHYS_TIMER: u32 = 30;
 pub const Notify = struct {
     ctx: ?*anyopaque,
     func: *const fn (ctx: ?*anyopaque) void,
+    /// The Security Extensions (a GICv2): is the access being made now a
+    /// Secure one? Null: no Security Extensions.
+    secure: ?*const fn (ctx: ?*anyopaque) bool = null,
 };
 
 pub const Version = enum(u8) { v2, v3 };
@@ -166,6 +180,8 @@ pub const Gic = struct {
     fn groupPrio(self: *const Gic, p: u32, g1: bool) u32 {
         const shift: u5 = if (self.version == .v3 and g1 and self.icc_ctlr & 1 == 0)
             @intCast(@min(self.abpr, 7))
+        else if (self.hasSecurity() and g1 and self.cpu_ctlr & (1 << 4) == 0)
+            @intCast(@min(self.abpr, 7))
         else
             @intCast(@min(self.bpr, 7) + 1);
         return p & (@as(u32, 0xff) << shift) & 0xff;
@@ -201,6 +217,18 @@ pub const Gic = struct {
         return id_best;
     }
 
+    /// GICC_HPPIR: the highest pending interrupt -- with the Security
+    /// Extensions, for a Non-secure read 1023 if it is group 0, for a Secure
+    /// one 1022 if it is group 1 and AckCtl is clear.
+    fn hppir(self: *const Gic, ns: bool) u32 {
+        const id = self.best();
+        if (id == SPURIOUS or !self.hasSecurity()) return id;
+        const g1 = get(&self.group, id);
+        if (ns and !g1) return SPURIOUS;
+        if (!ns and g1 and self.cpu_ctlr & (1 << 2) == 0) return 1022;
+        return id;
+    }
+
     /// The interrupt GICC_IAR would return now, or SPURIOUS.
     fn signalled(self: *const Gic) u32 {
         const id = self.best();
@@ -219,7 +247,21 @@ pub const Gic = struct {
     }
 
     fn eoiMode(self: *const Gic) bool {
-        return if (self.version == .v3) self.icc_ctlr & 2 != 0 else self.cpu_ctlr & (1 << 9) != 0;
+        if (self.version == .v3) return self.icc_ctlr & 2 != 0;
+        if (self.nsAccess()) return self.cpu_ctlr & (1 << 10) != 0;
+        return self.cpu_ctlr & (1 << 9) != 0;
+    }
+
+    /// The Security Extensions are there.
+    fn hasSecurity(self: *const Gic) bool {
+        return self.version == .v2 and self.notify.secure != null;
+    }
+
+    /// The access being made is a Non-secure one, to a GIC with the
+    /// Security Extensions.
+    fn nsAccess(self: *const Gic) bool {
+        if (!self.hasSecurity()) return false;
+        return !self.notify.secure.?(self.notify.ctx);
     }
 
     pub fn irqOut(self: *const Gic) bool {
@@ -258,8 +300,17 @@ pub const Gic = struct {
 
     /// GICC_IAR (and AIAR): acknowledge the signalled interrupt.
     fn acknowledge(self: *Gic) u32 {
+        return self.acknowledgeAs(self.nsAccess());
+    }
+
+    fn acknowledgeAs(self: *Gic, ns: bool) u32 {
         const id = self.signalled();
         if (id == SPURIOUS) return id;
+        if (self.hasSecurity()) {
+            const g1 = get(&self.group, id);
+            if (ns and !g1) return SPURIOUS;
+            if (!ns and g1 and self.cpu_ctlr & (1 << 2) == 0) return 1022;
+        }
         put(&self.active, id, true);
         put(&self.latch, id, false);
         if (self.depth < self.stack.len) {
@@ -292,20 +343,46 @@ pub const Gic = struct {
         const self: *Gic = @ptrCast(@alignCast(ctx));
         const off: u32 = @truncate(offset);
         if (self.version == .v3) return self.v3DistRead(off, size);
+        const ns = self.nsAccess();
         if (off >= 0x400 and off < 0xc00) {
             // The byte-wide registers: priorities, then the targets
             // (RAZ on a uniprocessor GIC).
             var v: u64 = 0;
             for (0..size) |k| {
                 const o = off + @as(u32, @intCast(k));
-                const b: u64 = if (o < 0x800 and o - 0x400 < N) self.prio[o - 0x400] else 0;
+                var b: u64 = if (o < 0x800 and o - 0x400 < N) self.prio[o - 0x400] else 0;
+                if (ns and o < 0x800 and o - 0x400 < N) {
+                    b = if (get(&self.group, o - 0x400)) (b << 1) & 0xff else 0;
+                }
                 v |= b << @intCast(8 * k);
             }
             return v;
         }
         const a = off & ~@as(u32, 3);
-        const word: u32 = self.distReadWord(a);
+        var word: u32 = self.distReadWord(a);
+        if (ns) word = self.nsDistView(a, word);
         return (word >> @intCast(8 * (off & 3))) & sizeMask(size);
+    }
+
+    /// What a Non-secure read of a distributor word sees: GICD_CTLR's
+    /// group 1 enable as bit 0, no groups, only group 1's bits elsewhere.
+    fn nsDistView(self: *const Gic, a: u32, word: u32) u32 {
+        const idx = (a & 0x7f) / 4;
+        return switch (a) {
+            0x000 => (self.dist_ctlr >> 1) & 1,
+            0x080...0x0fc => 0,
+            0x100...0x3fc => if (idx < W) word & self.group[idx] else 0,
+            0xc00...0xcfc => blk: {
+                const first = ((a - 0xc00) / 4) * 16;
+                var m: u32 = 0;
+                for (0..16) |k| {
+                    const id = first + @as(u32, @intCast(k));
+                    if (id < N and get(&self.group, id)) m |= @as(u32, 3) << @intCast(2 * k);
+                }
+                break :blk word & m;
+            },
+            else => word,
+        };
     }
 
     fn sizeMask(size: u8) u32 {
@@ -316,7 +393,8 @@ pub const Gic = struct {
         const idx = (a & 0x7f) / 4;
         return switch (a) {
             0x000 => self.dist_ctlr,
-            0x004 => (N / 32) - 1, // ITLinesNumber; one CPU; no Security Extensions
+            // ITLinesNumber; one CPU; SecurityExtn as the GIC has them.
+            0x004 => (N / 32) - 1 | (if (self.hasSecurity()) @as(u32, 1 << 10) else 0),
             0x008 => 0x0200_043b, // GICD_IIDR, as QEMU's
             0x080...0x0fc => if (idx < W) self.group[idx] else 0,
             0x100...0x17c, 0x180...0x1fc => if (idx < W) self.enabled[idx] else 0,
@@ -359,21 +437,31 @@ pub const Gic = struct {
         const off: u32 = @truncate(offset);
         defer self.notify.func(self.notify.ctx);
         if (self.version == .v3) return self.v3DistWrite(off, size, value);
+        const ns = self.nsAccess();
         if (off >= 0x400 and off < 0xc00) {
             for (0..size) |k| {
                 const o = off + @as(u32, @intCast(k));
-                if (o < 0x800 and o - 0x400 < N) self.prio[o - 0x400] = @truncate(value >> @intCast(8 * k));
+                if (o < 0x800 and o - 0x400 < N) {
+                    const b: u8 = @truncate(value >> @intCast(8 * k));
+                    if (!ns) {
+                        self.prio[o - 0x400] = b;
+                    } else if (get(&self.group, o - 0x400)) {
+                        self.prio[o - 0x400] = (b >> 1) | 0x80;
+                    }
+                }
             }
             return;
         }
         // Everything else is word-wide; a narrower write lands in place.
         const a = off & ~@as(u32, 3);
         const sh: u5 = @intCast(8 * (off & 3));
-        const v: u32 = @truncate(value << sh);
+        var v: u32 = @truncate(value << sh);
         const idx = (a & 0x7f) / 4;
+        // A Non-secure write reaches group 1's bits only.
+        if (ns and a >= 0x100 and a < 0x400) v &= if (idx < W) self.group[idx] else 0;
         switch (a) {
-            0x000 => self.dist_ctlr = v & 3,
-            0x080...0x0fc => if (idx < W) {
+            0x000 => self.dist_ctlr = if (ns) (self.dist_ctlr & ~@as(u32, 2)) | ((v & 1) << 1) else v & 3,
+            0x080...0x0fc => if (idx < W and !ns) {
                 self.group[idx] = v;
             },
             0x100...0x17c => if (idx < W) {
@@ -401,6 +489,7 @@ pub const Gic = struct {
                 if (first < 16) return; // the SGIs' configuration is fixed
                 for (0..16) |k| {
                     const id = first + @as(u32, @intCast(k));
+                    if (ns and id < N and !get(&self.group, id)) continue;
                     if (id < N) put(&self.edge, id, v >> @intCast(2 * k + 1) & 1 != 0);
                 }
             },
@@ -413,7 +502,8 @@ pub const Gic = struct {
                     2 => true,
                     else => false,
                 };
-                if (to_me) put(&self.latch, v & 0xf, true);
+                // A Non-secure write raises group 1 SGIs only.
+                if (to_me and !(ns and !get(&self.group, v & 0xf))) put(&self.latch, v & 0xf, true);
             },
             0xf10...0xf1c, 0xf20...0xf2c => {
                 const first = (a & 0xf) / 4 * 4;
@@ -691,18 +781,23 @@ pub const Gic = struct {
         _ = size;
         const self: *Gic = @ptrCast(@alignCast(ctx));
         const a: u32 = @truncate(offset & ~@as(u64, 3));
+        const ns = self.nsAccess();
         return switch (a) {
-            0x00 => self.cpu_ctlr,
-            0x04 => self.pmr,
-            0x08 => self.bpr,
+            0x00 => if (ns) (self.cpu_ctlr & ((1 << 1) | (1 << 10))) >> 1 else self.cpu_ctlr,
+            0x04 => if (!ns) self.pmr else if (self.pmr & 0x80 != 0) (self.pmr << 1) & 0xff else 0,
+            0x08 => if (ns) self.abpr else self.bpr,
             0x0c, 0x20 => blk: {
-                const id = self.acknowledge();
+                // AIAR (0x20) is the Non-secure IAR, for the Secure world.
+                const id = self.acknowledgeAs(ns or (a == 0x20 and self.hasSecurity()));
                 self.notify.func(self.notify.ctx);
                 break :blk id;
             },
-            0x14 => @min(self.running(), 0xff), // idle reads as 0xff
-            0x18, 0x28 => self.best(),
-            0x1c => self.abpr,
+            0x14 => blk: {
+                const r = @min(self.running(), 0xff); // idle reads as 0xff
+                break :blk if (!ns) r else if (r & 0x80 != 0) (r << 1) & 0xff else 0;
+            },
+            0x18, 0x28 => self.hppir(ns or (a == 0x28 and self.hasSecurity())),
+            0x1c => if (ns) 0 else self.abpr,
             // GICC_APR0: one bit per active group priority (with eight
             // priority bits and BPR 0, 128 of them; APR0 holds the first 32).
             0xd0 => blk: {
@@ -723,14 +818,39 @@ pub const Gic = struct {
         const self: *Gic = @ptrCast(@alignCast(ctx));
         const a: u32 = @truncate(offset & ~@as(u64, 3));
         const v: u32 = @truncate(value);
+        const ns = self.nsAccess();
+        const sec = self.hasSecurity();
         switch (a) {
-            // EnableGrp0/1, AckCtl, FIQEn, CBPR, the bypass disables, EOImode.
-            0x00 => self.cpu_ctlr = v & 0x3ff,
-            0x04 => self.pmr = v & 0xff,
-            0x08 => self.bpr = v & 7,
-            0x10, 0x24 => self.endOfInterrupt(v & 0x3ff),
-            0x1c => self.abpr = @max(v & 7, 1),
-            0x1000 => if (v & 0x3ff < N) put(&self.active, v & 0x3ff, false), // GICC_DIR
+            // EnableGrp0/1, AckCtl, FIQEn, CBPR, the bypass disables, EOImode
+            // -- with the Security Extensions, the Secure view's EnableGrp0/1,
+            // AckCtl, FIQEn, CBPR, EOImodeS and EOImodeNS, and the
+            // Non-secure one's EnableGrp1 and EOImodeNS (bits 0 and 9).
+            0x00 => {
+                if (ns) {
+                    const m: u32 = (1 << 1) | (1 << 10);
+                    self.cpu_ctlr = (self.cpu_ctlr & ~m) | ((v << 1) & m);
+                } else self.cpu_ctlr = v & (if (sec) @as(u32, 0x61f) else 0x3ff);
+            },
+            0x04 => {
+                if (!ns) {
+                    self.pmr = v & 0xff;
+                } else if (self.pmr & 0x80 != 0) self.pmr = 0x80 | ((v & 0xff) >> 1);
+            },
+            0x08 => if (ns) {
+                self.abpr = @max(v & 7, 1);
+            } else {
+                self.bpr = v & 7;
+            },
+            0x10, 0x24 => {
+                const id = v & 0x3ff;
+                // A Non-secure EOI (or AEOIR) of a group 0 interrupt is ignored.
+                const as_ns = ns or (a == 0x24 and sec);
+                if (!(sec and as_ns and id < N and !get(&self.group, id))) self.endOfInterrupt(id);
+            },
+            0x1c => if (!ns) {
+                self.abpr = @max(v & 7, 1);
+            },
+            0x1000 => if (v & 0x3ff < N and !(ns and !get(&self.group, v & 0x3ff))) put(&self.active, v & 0x3ff, false), // GICC_DIR
             else => {},
         }
         self.notify.func(self.notify.ctx);
