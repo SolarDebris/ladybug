@@ -71,7 +71,11 @@ pub const Layout = struct {
 /// helpers check; the CPU may add bits above.
 pub const MODE_PRIV: u64 = 3;
 
-pub const Options = struct {};
+pub const Options = struct {
+    /// The ESP32-C3 (cpu.zig's `esp32c3` model): RV32IMC in M-mode only --
+    /// no A extension, no SRET or SFENCE.VMA.
+    m_only_imc: bool = false,
+};
 
 const G = struct {
     x: [32]TempRef,
@@ -354,7 +358,6 @@ pub fn Lifter(comptime xlen: u8) type {
         /// jump or branch, after `max_insns`, and before an instruction that
         /// starts on the next page (as QEMU's TBs do).
         pub fn translate(space: *AddressSpace, layout: Layout, opts: Options, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
-            _ = opts;
             const g = try globals(b, layout);
             const first: W = @truncate(start);
             var pc: W = first;
@@ -370,7 +373,7 @@ pub fn Lifter(comptime xlen: u8) type {
                 };
                 try b.insnStart(pc, 0);
                 n += 1;
-                var l = L{ .b = b, .g = &g, .pc = pc, .raw = in.raw, .size = in.size, .priv = @truncate(mode & MODE_PRIV) };
+                var l = L{ .b = b, .g = &g, .pc = pc, .raw = in.raw, .size = in.size, .priv = @truncate(mode & MODE_PRIV), .imc = opts.m_only_imc };
                 const f = if (in.w) |w| blk: {
                     l.w = w;
                     break :blk try l.liftOne();
@@ -406,6 +409,8 @@ pub fn Lifter(comptime xlen: u8) type {
             /// 2 or 4.
             size: u32,
             priv: u2,
+            /// Options.m_only_imc.
+            imc: bool = false,
 
             // -- temps and constants ---------------------------------------------
 
@@ -547,7 +552,7 @@ pub fn Lifter(comptime xlen: u8) type {
                     0x3b => if (rv64) self.op32() else self.illegal(),
                     0x0f => self.miscMem(),
                     0x73 => self.system(),
-                    0x2f => self.amo(),
+                    0x2f => if (self.imc) self.illegal() else self.amo(),
                     else => self.illegal(),
                 };
             }
@@ -812,12 +817,12 @@ pub fn Lifter(comptime xlen: u8) type {
                         0x0000_0073 => return self.exception(Cause.ecall_u, 0),
                         0x0010_0073 => return self.exception(Cause.breakpoint, self.pc),
                         0x3020_0073 => return self.sys(Sys.mret),
-                        0x1020_0073 => return self.sys(Sys.sret),
+                        0x1020_0073 => return if (self.imc) self.illegal() else self.sys(Sys.sret),
                         0x1050_0073 => return self.sys(Sys.wfi),
                         else => {},
                     }
                     // SFENCE.VMA rs1, rs2.
-                    if (w >> 25 == 0x09 and bits(w, 11, 7) == 0) return self.sys(Sys.sfence_vma);
+                    if (w >> 25 == 0x09 and bits(w, 11, 7) == 0 and !self.imc) return self.sys(Sys.sfence_vma);
                     return self.illegal();
                 }
                 if (f3 == 4) return self.illegal();
