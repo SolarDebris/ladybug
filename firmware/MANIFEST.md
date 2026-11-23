@@ -411,7 +411,7 @@ Espressif's esp-rom-elfs (Apache-2.0).
 | Image | Arch | Format | Facts | Expected behaviour (the fork) |
 |---|---|---|---|---|
 | `esp32c3/esp32c3-rom.bin` (sha256 `0de1e65020e803bea0d7443dca149d61895e01fca3bb9c82d073234eebd73f99`) | RV32IMC | raw binary, 384 KiB at 0x40000000 (its last 128 KiB also at 0x3ff00000) | the ESP32-C3 rev 3 mask ROM, "esp32c3-api1-20210207" | the reset vector |
-| `esp32c3/hello_world/flash.bin` (sha256 below) | RV32IMC | 4 MiB SPI flash: the bootloader at 0, the partition table at 0x8000, the app at 0x10000 (esptool merge_bin) | ESP-IDF v5.5.6 hello_world, a reproducible build; `efuse.bin` beside it is idf.py qemu's eFuse image (chip revision 0.3) | `tests/firmware/oracle_esp32c3.py flash.bin`: the ROM banner, the bootloader, "Hello world!", a ten-second countdown and a software reset, forever |
+| `esp32c3/hello_world/flash.bin` (sha256 `1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61`) | RV32IMC | 4 MiB SPI flash: the bootloader at 0, the partition table at 0x8000, the app at 0x10000 (esptool merge_bin) | ESP-IDF v5.5.6 hello_world, a reproducible build; `efuse.bin` beside it is idf.py qemu's eFuse image (chip revision 0.3) | `tests/firmware/oracle_esp32c3.py flash.bin`: the ROM banner, the bootloader, "Hello world!", a ten-second countdown and a software reset, forever |
 
 ## Per-architecture acceptance material (all-ARM roadmap)
 

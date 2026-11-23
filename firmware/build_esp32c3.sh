@@ -52,8 +52,8 @@ IDF_COMMIT=880a203ae603d08a94d06aa01e0d6761958e5e9e
 IDF_DIR="$TOOLS/esp-idf-$IDF_TAG"
 export IDF_TOOLS_PATH="$TOOLS/espressif"
 
-# What the app build gives (empty: not pinned yet).
-FLASH_SHA=
+# What the app build gives (two builds, the same bytes).
+FLASH_SHA=1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61
 
 say() { printf '==> %s\n' "$*"; }
 
@@ -168,8 +168,10 @@ EOF
         || { tail -40 "$proj/build.log" >&2; exit 1; }
     local out="$DEST/hello_world"
     mkdir -p "$out"
-    (cd "$proj/build" && python3 -m esptool --chip esp32c3 merge_bin --output "$out/flash.bin" \
+    # Written aside and moved in: a QEMU running the old image reads it as it goes.
+    (cd "$proj/build" && python3 -m esptool --chip esp32c3 merge_bin --output "$out/flash.bin.new" \
         --fill-flash-size 4MB @flash_args) >> "$proj/build.log" 2>&1
+    mv "$out/flash.bin.new" "$out/flash.bin"
     cp "$proj/build/hello_world.elf" "$out/hello_world.elf"
     cp "$proj/build/bootloader/bootloader.elf" "$out/bootloader.elf"
     cp "$proj/build/partition_table/partition-table.bin" "$out/partition-table.bin"
