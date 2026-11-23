@@ -48,7 +48,7 @@ QEMU_PREFIX="$TOOLS/qemu-esp"
 
 # ESP-IDF: a release tag, and the commit it names.
 IDF_TAG=v5.5.6
-IDF_COMMIT=
+IDF_COMMIT=880a203ae603d08a94d06aa01e0d6761958e5e9e
 IDF_DIR="$TOOLS/esp-idf-$IDF_TAG"
 export IDF_TOOLS_PATH="$TOOLS/espressif"
 

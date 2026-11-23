@@ -9,11 +9,23 @@
 -- Models:
 --   io        the fork's catch-all I/O region (0x60000000-0x600d0fff where
 --             no device is): reads 0, but SYSCON's "QEMU" word and the RTC
---             I2C block's 0xffffff; writes ignored. `offset` is the piece's
+--             I2C block's 0xffffff, and SYSCON's random number; writes
+--             ignored. `offset` is the piece's
 --             distance from 0x60000000.
 --   uart      hw/char/esp32_uart.c with esp32c3_uart.c's changes: the TX
 --             FIFO drains at once to the console (UART0; UART1 has no
 --             backend and drops what it is sent), no receive.
+--   system    SYSTEM's clock registers and the CPU-to-CPU interrupts.
+--   gpio      the boot strap.
+--   spi       SPI1, the flash controller and the gd25q32 flash chip on it.
+--   extmem    the cache's MMU: flash pages copied into the cache window.
+--   sha       SHA-1/224/256 by the CPU.
+--   efuse     the eFuse controller and its blocks.
+--   systimer  the system timer: two counters, three comparators.
+--   timg      a timer group: T0, the (disabled) watchdog, RTC calibration.
+--
+-- Time is the fork's under -icount: each model's `tick_ns` is the machine's
+-- (8 ns an instruction for shift=3).
 
 local M = {}
 
