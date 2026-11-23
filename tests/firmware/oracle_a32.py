@@ -29,10 +29,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
-import time
-import tempfile
+
+import qemu_oracle as Q
 
 BOARD_UART = {
     "versatilepb": 0x101F1000,
@@ -49,7 +48,6 @@ STATE_RE = re.compile(
     r"R08=(\w+) R09=(\w+) R10=(\w+) R11=(\w+)\s+"
     r"R12=(\w+) R13=(\w+) R14=(\w+) R15=(\w+)\s+"
     r"PSR=(\w+)")
-STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
 NAMES = [f"r{i}" for i in range(13)] + ["sp", "lr", "cpsr"]
 
 
@@ -59,52 +57,21 @@ def fmt(pc, vals):
 
 
 def parse_states(text):
-    ev = [(m.start(), "s", m) for m in STATE_RE.finditer(text)]
-    ev += [(m.start(), "x", m) for m in STOPPED_RE.finditer(text)]
-    ev.sort(key=lambda e: e[0])
-    out = []
-    for _, k, m in ev:
-        if k == "x":
-            if out and out[-1][0] == int(m.group(1), 16) & 0xFFFFFFFF:
-                out.pop()
-            continue
+    def state(m):
         g = [int(x, 16) & 0xFFFFFFFF for x in m.groups()]
-        pc = g[15]
-        vals = g[0:13] + [g[13], g[14], g[16]]
-        out.append((pc, vals))
-    return out
+        return (g[15], g[0:13] + [g[13], g[14], g[16]])   # pc; r0..r12, sp, lr, cpsr
+    return Q.states_of(text, STATE_RE, state, mask=0xFFFFFFFF)
 
 
 def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128"):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
-    for p in (serial, log):
-        if os.path.exists(p):
-            os.unlink(p)
+    Q.unlink(serial, log)
     cmd = ["qemu-system-arm", "-M", machine, "-m", mem, "-display", "none",
            "-monitor", "none", "-serial", f"file:{serial}", "-kernel", image]
     if trace:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", "cpu,exec,nochain", "-D", log]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    reason = "timeout"
-    while time.time() - t0 < timeout:
-        if p.poll() is not None:
-            reason = f"qemu-exited {p.returncode}"
-            break
-        if done and os.path.exists(serial) and done.search(open(serial, "rb").read().decode("latin-1")):
-            reason = "done-marker"
-            time.sleep(0.2)
-            break
-        time.sleep(0.05)
-    if p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(5)
-        except subprocess.TimeoutExpired:
-            p.kill()
-    uart = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+        cmd += Q.trace_args("cpu,exec,nochain", log)
+    uart, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
     return uart, log, reason
 
 
@@ -202,23 +169,15 @@ def main(argv=None):
     if a.oracle == "unicorn":
         unicorn_trace(a.image, uart, a.max_insns, a.trace_file, a.boot, a.machine_id, a.dtb, a.machine)
         return 0
-    wd = a.workdir or tempfile.mkdtemp(prefix="lb-a32-")
-    if not a.workdir:   # a scratch dir of ours: the QEMU log there can be GBs, remove it on exit
-        import atexit, shutil
-        atexit.register(shutil.rmtree, wd, True)
-    os.makedirs(wd, exist_ok=True)
+    wd = Q.workdir(a.workdir, "lb-a32-")
     text, log, reason = run_qemu(a.machine, a.image, a.timeout, a.done_regex,
                                  bool(a.trace_file), wd, a.mem)
     sys.stdout.write(text)
     if a.trace_file:
-        st = parse_states(open(log, errors="replace").read())
-        lines = []
-        for i in range(len(st) - 1):
-            lines.append(fmt(st[i][0], st[i + 1][1]))
-            if len(lines) >= a.max_insns:
-                break
-        open(a.trace_file, "w").write("\n".join(lines) + ("\n" if lines else ""))
-        print(f"oracle: {len(lines)} instructions traced", file=sys.stderr)
+        with open(log, errors="replace") as f:
+            st = parse_states(f.read())
+        n = Q.write_trace(a.trace_file, st, lambda pc, s: fmt(pc, s[1]), a.max_insns)
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
     print(f"stop: {reason}", file=sys.stderr)
     return 0
 
