@@ -29,7 +29,6 @@ const paging = @import("paging.zig");
 const simd = @import("simd.zig");
 const x87 = @import("x87.zig");
 const vec_lift = @import("vec_lift.zig");
-const debug_wake = false;
 const board_mod = @import("board.zig");
 const fw_cfg_mod = @import("fw_cfg.zig");
 const F = lift.F;
@@ -407,6 +406,9 @@ pub const Cpu = struct {
     sleep_at: u64 = 0,
     /// The APIC timer's deadline as a clock (maxInt: none).
     timer_due: u64 = std.math.maxInt(u64),
+    /// The exception just raised takes its instruction's time
+    /// (`exceptionTimed`).
+    exc_timed: bool = false,
     /// The PIT channel 0's next transition as a clock (maxInt: none).
     pit_due: u64 = std.math.maxInt(u64),
 
@@ -776,6 +778,16 @@ pub const Cpu = struct {
         return self.stop;
     }
 
+    /// Does the exception a helper just raised take its instruction's
+    /// time? QEMU raises what its translator finds -- INT n, INT3, INTO,
+    /// INT1, a decoded #UD, a privilege or IOPL #GP, #NM -- without
+    /// rewinding icount, so the clock counts the instruction; what a
+    /// helper raises at run time (a descriptor's #GP, #DE, #PF) rewinds.
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
+    }
+
     pub fn redirected(self: *Cpu) bool {
         defer self.redirect = false;
         return self.redirect;
@@ -870,10 +882,8 @@ pub const Cpu = struct {
             const deadline: u64 = @intCast(@min(ta, tp));
             if (self.sleeping and now > self.sleep_at and now == (if (ta <= tp) self.timer_due else self.pit_due)) {
                 self.skew = (now + self.cfg.tsc_boot) * self.cfg.tick_ns - deadline;
-                if (debug_wake) std.debug.print("wake-event now={d} deadline={d} skew={d} {s}\n", .{ now, deadline, self.skew, if (ta <= tp) "apic" else "pit" });
             }
             if (ta <= tp) self.board.timerFire() else self.board.pitFire();
-            if (debug_wake and now > 44883300 and now < 44883500) std.debug.print("fire now={d} ta={d} tp={d} hard={} irr={x} isr={x} ioirr={x} red2={x}\n", .{ now, ta, tp, self.board.hard, self.board.lapic.irr[1], self.board.lapic.isr[1], self.board.ioapic.irr, self.board.ioapic.ioredtbl[2] });
             self.armTimer();
             self.armPit();
             // Woken by it, the CPU runs before a later deadline in the
@@ -884,7 +894,6 @@ pub const Cpu = struct {
         if (self.state.flags_rest & F.if_ == 0 or self.sys.shadow != 0) return null;
         self.board.hard = false;
         const vec = self.board.getInterrupt() orelse return null;
-        if (debug_wake) std.debug.print("irq now={d} vec={x} pc={x} pit_next={d} pit_count={d} load={d} mode={d} apic_exp={d}\n", .{ now, vec, self.pc(), self.board.pit[0].next_transition_time, self.board.pit[0].count, self.board.pit[0].count_load_time, self.board.pit[0].mode, self.board.lapic.timer_expiry });
         self.sleeping = false;
         settle.run();
         const rip = self.state.rip;
@@ -1920,6 +1929,7 @@ pub const Cpu = struct {
     /// What a helper's work raised (`pending`), as a fault of the
     /// instruction at `at`.
     fn raisePending(self: *Cpu, at: u64) interp.HelperError {
+        self.exc_timed = false;
         return self.raise(self.pending.vec, self.pending.err, .fault, at, at);
     }
 
@@ -1942,6 +1952,9 @@ pub const Cpu = struct {
             return self.stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = @truncate(args[2]) } });
         }
         const kind: Kind = if (code & Vec.soft != 0) .soft else if (code & Vec.trap != 0) .trap else .fault;
+        // What the lifter raises QEMU raises at translation, without
+        // rewinding icount: the instruction takes its time.
+        self.exc_timed = true;
         // INT1 leaves DR6 alone, as QEMU does (TF's #DB sets BS itself).
         const err: u32 = if (vec == Vec.ud and kind == .fault) 0 else @truncate(args[2]);
         return self.raise(vec, err, kind, args[0], args[3]);
@@ -2146,6 +2159,7 @@ pub const Cpu = struct {
                 // TF was set when the instruction began: #DB after it, at
                 // the RIP it left.
                 self.sys.dr6 |= 0x4000;
+                self.exc_timed = true; // the instruction completed
                 return self.raise(Vec.db, 0, .trap, at, (st.seg_base[cs] +% st.rip) & self.linMask());
             },
             else => unreachable,
