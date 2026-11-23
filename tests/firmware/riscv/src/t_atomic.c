@@ -6,9 +6,9 @@
 static volatile u32 word[4] __attribute__((aligned(16)));
 static volatile u32 trapped;
 
-u32 trap_c(u32 cause, u32 epc, u32 tval) {
+ureg trap_c(ureg cause, ureg epc, ureg tval) {
     report("t_atomic", "trap cause", cause);
-    report("t_atomic", "trap tval", tval - (u32)word);
+    report("t_atomic", "trap tval", tval - (ureg)word);
     trapped++;
     return epc + 4;
 }
@@ -83,10 +83,10 @@ int main(void) {
     u32 junk;
     __asm__ volatile(".option push\n\t.option norvc\n\t"
                      "amoadd.w %0, %1, (%2)\n\t.option pop"
-                     : "=&r"(junk) : "r"(1), "r"((u32)word + 2) : "memory");
+                     : "=&r"(junk) : "r"(1), "r"((ureg)word + 2) : "memory");
     __asm__ volatile(".option push\n\t.option norvc\n\t"
                      "lr.w %0, (%1)\n\t.option pop"
-                     : "=&r"(junk) : "r"((u32)word + 1) : "memory");
+                     : "=&r"(junk) : "r"((ureg)word + 1) : "memory");
     report("t_atomic", "trapped", trapped);
     return 0;
 }

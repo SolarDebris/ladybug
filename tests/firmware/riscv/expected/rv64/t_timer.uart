@@ -1,0 +1,49 @@
+t_timer: time 00000004
+t_timer: mcycle 000001b8
+t_timer: minstret 00000038
+t_timer: dcycle 00000030
+t_timer: dinstret 00000006
+t_timer: dtime 00000000
+t_timer: mtime-time 00000000
+t_timer: mtime hi 00000000
+t_timer: mip at start 00000080
+t_timer: mip off 00000000
+t_timer: tick at 000000f6
+t_timer: spun 0000009a
+t_timer: woke at 00000312
+t_timer: mip woken 00000080
+t_timer: tick at 0000033f
+t_timer: ticks 00000002
+t_timer: tick at 0000083f
+t_timer: ticks 00000003
+t_timer: mip far 00000000
+t_timer: mip past 00000080
+t_timer: tick at 000009c1
+t_timer: spins 000002e8
+t_timer: ticks 00000001
+t_timer: stip scause 8000000000000005
+t_timer: nop cycles 00000018
+t_timer: nop instret 00000003
+t_timer: ebreak cycles 000002c0
+t_timer: ebreak instret 00000057
+t_timer: ecall cycles 000002c0
+t_timer: ecall instret 00000057
+t_timer: illegal cycles 000002c0
+t_timer: illegal instret 00000057
+t_timer: csr illegal cycles 000002b8
+t_timer: csr illegal instret 00000057
+t_timer: load fault cycles 000002b8
+t_timer: load fault instret 00000057
+t_timer: tick at 00000b7b
+t_timer: woke mcycle 000484dc
+t_timer: woke time 00000ba7
+t_timer: tick at 00000bc8
+t_timer: woke mcycle 0004a2e8
+t_timer: woke time 00000bf4
+t_timer: tick at 00000c18
+t_timer: woke mcycle 0004c220
+t_timer: woke time 00000c44
+t_timer: tick at 00000c6b
+t_timer: woke mcycle 0004e284
+t_timer: woke time 00000c97
+DONE d3a64ccd

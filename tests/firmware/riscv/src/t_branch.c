@@ -48,7 +48,13 @@ static u32 jumps(void) {
     return link ^ (same << 8);
 }
 
-/* Compressed: c.beqz, c.bnez, c.j, c.jal, c.jr, c.jalr. */
+/* Compressed: c.beqz, c.bnez, c.j, c.jal (RV32; RV64 has none, a JAL
+ * instead), c.jr, c.jalr. */
+#if __riscv_xlen == 64
+#define CJAL "jal"
+#else
+#define CJAL "c.jal"
+#endif
 static u32 compressed(void) {
     u32 h = 0;
     for (u32 i = 0; i < n_edge_vals; i++) {
@@ -63,7 +69,7 @@ static u32 compressed(void) {
             "addi %0, %0, 2\n"
             "2: c.j 3f\n\t"
             "addi %0, %0, 4\n"
-            "3: c.jal 4f\n\t"
+            "3: " CJAL " 4f\n\t"
             "addi %0, %0, 8\n\t"
             "c.j 5f\n"
             "4: addi %0, %0, 16\n\t"

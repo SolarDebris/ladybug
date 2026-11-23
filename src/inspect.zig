@@ -18,7 +18,7 @@ pub fn archOf(desc: *const machine_file.Machine) basefind.Arch {
     if (desc.isMProfile()) return .thumb;
     if (desc.aArch()) |a| return if (a == .v8a) .a64 else .arm;
     if (desc.mipsArch()) |m| return if (m == .mips32r2) .mips_be else .mips_le;
-    if (desc.isRiscv()) return .riscv32;
+    if (desc.isRiscv() or desc.isRiscv64()) return .riscv32;
     return .any;
 }
 
@@ -28,6 +28,7 @@ pub fn elfArchOf(desc: *const machine_file.Machine) ?loader.ElfArch {
     if (desc.aArch()) |a| return if (a == .v8a) .aarch64 else .arm;
     if (desc.mipsArch()) |m| return if (m == .mips32r2) .mips else .mipsel;
     if (desc.isRiscv()) return .riscv32;
+    if (desc.isRiscv64()) return .riscv64;
     if (desc.isX86()) return .x86;
     return null;
 }

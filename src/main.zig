@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const ladybug = @import("ladybug");
+const hostprof = @import("hostprof.zig");
 
 const cli = ladybug.cli;
 const loader = ladybug.loader;
@@ -121,7 +122,7 @@ const usage =
     \\                         (Cortex-M33), armv8.1m.main (Cortex-M55, no
     \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57),
     \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16)
-    \\                         rv32imac (RV32IMAC, Zicsr, Zifencei) or
+    \\                         rv32imac/rv64imac (RV32IMAC, RV64IMAC) or
     \\                         x86-16/x86-32/x86-64 (real, protected and
     \\                         long mode code); what the profile lacks
     \\                         shows as undefined [default: armv7m]
@@ -197,6 +198,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const io = init.io;
+    hostprof.start();
 
     var out_buf: [4096]u8 = undefined;
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
@@ -213,6 +215,7 @@ pub fn main(init: std.process.Init) !void {
 
     out.flush() catch {};
     err.flush() catch {};
+    hostprof.finish();
     std.process.exit(code);
 }
 
@@ -461,6 +464,7 @@ fn cmdDisas(
         .mips32r2 => .mips,
         .mips32r2el => .mipsel,
         .rv32imac => .riscv32,
+        .rv64imac => .riscv64,
         .x86_16, .x86_32, .x86_64 => .x86,
         else => .arm,
     };
@@ -486,6 +490,10 @@ fn cmdDisas(
             try ladybug.riscv.disas.listing(out, seg.data, @truncate(seg.addr));
             continue;
         }
+        if (opts.arch == .rv64imac) {
+            try ladybug.riscv.disas.listing64(out, seg.data, seg.addr);
+            continue;
+        }
         if (opts.arch == .x86_16 or opts.arch == .x86_32 or opts.arch == .x86_64) {
             const x86 = ladybug.x86;
             const mode: x86.decode.Mode = switch (opts.arch) {
@@ -505,7 +513,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .x86_16, .x86_32, .x86_64 => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .x86_16, .x86_32, .x86_64 => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }
@@ -939,6 +947,7 @@ fn cmdEmu(
     if (opts.engine_stats) {
         const t = s.traceStats();
         try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s); {d} flush(es), {d} code-page invalidation(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs, t.flushes, t.invalidations });
+        if (t.evictions != 0) try err.print("cache: {d} eviction(s) of the blocks not current\n", .{t.evictions});
         if (t.remaps != 0) try err.print("translation: {d} remap(s), {d} block recheck(s)\n", .{ t.remaps, t.rechecks });
         try err.print("jit: {d} block(s) compiled, {d} byte(s) of machine code in the cache, {d} reset(s), {d} chained block run(s)\n", .{ t.jit_blocks, t.jit_bytes, t.jit_resets, t.chained });
     }

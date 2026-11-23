@@ -35,8 +35,8 @@ volatile u32 fetch_ret;
 static volatile u32 target, n_faults;
 volatile u32 got;
 
-u32 trap_c(u32 cause, u32 epc, u32 tval) {
-    u32 resume;
+ureg trap_c(ureg cause, ureg epc, ureg tval) {
+    ureg resume;
     if (lower_return(cause, epc, &resume)) return resume;
     n_faults++;
     report("t_sv32", "mcause", cause);

@@ -160,7 +160,8 @@ pub const Env = struct {
     /// The fast memory path, if any (`Tlb`): used by the compact form only.
     tlb: ?*Tlb = null,
     /// Machine code's direct chaining (`ir.jit`): at a `goto_tb`, called
-    /// with the `fast.Run` and the exit's number; returns where to jump --
+    /// with the `fast.Run` and the exit's number (2 for a
+    /// `lookup_and_goto_ptr`); returns where to jump --
     /// the next block's machine code, the run already moved over to it --
     /// or 0 to return to the engine. Null: always return. `chain_ctx` is
     /// the engine's.

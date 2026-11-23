@@ -317,6 +317,13 @@ fn Bin(comptime T: type, comptime o: Opcode) type {
                 .sar => @bitCast(@as(Signed(T), @bitCast(a)) >> @as(Sh, @truncate(b % bits))),
                 .rotl => std.math.rotl(T, a, b % bits),
                 .rotr => std.math.rotr(T, a, b % bits),
+                // As `interp.compute`'s: dividing by zero gives zero (the
+                // remainder, the dividend), and the signed overflow case
+                // the negated dividend.
+                .divu => if (b == 0) 0 else a / b,
+                .remu => if (b == 0) a else a % b,
+                .divs => if (b == 0) 0 else if (b == std.math.maxInt(T)) 0 -% a else @bitCast(@divTrunc(@as(Signed(T), @bitCast(a)), @as(Signed(T), @bitCast(b)))),
+                .rems => if (b == 0) a else if (b == std.math.maxInt(T)) 0 else @bitCast(@rem(@as(Signed(T), @bitCast(a)), @as(Signed(T), @bitCast(b)))),
                 else => @compileError("not a fast binary op"),
             };
             wr(T, x.d, v);
@@ -341,6 +348,12 @@ fn Un(comptime T: type, comptime o: Opcode) type {
                 .clz => @clz(a),
                 .rbit => @bitReverse(a),
                 .bswap32 => if (T == u32) @byteSwap(a) else @byteSwap(@as(u32, @truncate(a))),
+                .ext32s => @bitCast(@as(Signed(T), @as(i32, @bitCast(@as(u32, @truncate(a)))))),
+                .ext32u => a & 0xffff_ffff,
+                .bswap16 => @byteSwap(@as(u16, @truncate(a))),
+                .bswap64 => @truncate(@byteSwap(@as(u64, a))),
+                .ctz => @ctz(a),
+                .ctpop => @popCount(a),
                 else => @compileError("not a fast unary op"),
             };
             wr(T, x.d, v);
@@ -527,6 +540,86 @@ fn GuestSt(comptime T: type, comptime AT: type) type {
     };
 }
 
+/// `guest_ld_excl`: a guest load that also arms the local exclusive
+/// monitor, as `interp.exec`'s.
+fn GuestLdExcl(comptime T: type, comptime AT: type) type {
+    return struct {
+        fn s(ip: *const Op, r: *Run) callconv(.c) u32 {
+            const x = ip;
+            const env = r.env;
+            const addr: u64 = rd(AT, x.a);
+            const size = x.mem.size.bytes();
+            const raw: u64 = if (tlbBytes(env, x.mem, addr, size, false)) |p| switch (x.mem.size) {
+                .b => p[0],
+                .w => std.mem.readInt(u16, p[0..2], x.mem.endian),
+                .l => std.mem.readInt(u32, p[0..4], x.mem.endian),
+                else => std.mem.readInt(u64, p[0..8], x.mem.endian),
+            } else slow: {
+                const v = (access: {
+                    if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
+                    break :access env.memory.load(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem });
+                }) catch |e| {
+                    var at = r.cur;
+                    at.op = x.x;
+                    r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .read, .err = e } };
+                    return go_stop;
+                };
+                tlbMiss(env, addr);
+                break :slow v;
+            };
+            if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr };
+            wr(T, x.d, @truncate(if (x.mem.signed) signExtend(raw, size) else raw));
+            return go_next;
+        }
+    };
+}
+
+/// `guest_st_cond`: the store if the monitor holds the address, which it
+/// clears either way; the result is 1 if it stored. As `interp.exec`'s.
+fn GuestStCond(comptime T: type, comptime AT: type) type {
+    return struct {
+        fn s(ip: *const Op, r: *Run) callconv(.c) u32 {
+            const x = ip;
+            const env = r.env;
+            const addr: u64 = rd(AT, x.a);
+            const size = x.mem.size.bytes();
+            const ok = if (env.monitor) |mon| blk: {
+                const hit = mon.valid and mon.addr == addr;
+                mon.clear();
+                break :blk hit;
+            } else false;
+            if (ok) {
+                const v = rd(T, x.b);
+                if (tlbBytes(env, x.mem, addr, size, true)) |p| {
+                    switch (x.mem.size) {
+                        .b => p[0] = @truncate(v),
+                        .w => std.mem.writeInt(u16, p[0..2], @truncate(v), x.mem.endian),
+                        .l => std.mem.writeInt(u32, p[0..4], @truncate(v), x.mem.endian),
+                        else => std.mem.writeInt(u64, p[0..8], v, x.mem.endian),
+                    }
+                } else {
+                    (access: {
+                        if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
+                        break :access env.memory.store(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem }, v);
+                    }) catch |e| {
+                        var at = r.cur;
+                        at.op = x.x;
+                        r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .write, .err = e } };
+                        return go_stop;
+                    };
+                    if (env.tlb) |t| {
+                        const e = t.slot(addr);
+                        if (e.tag != addr >> interp.Tlb.page_shift) t.miss(addr);
+                        if (e.tag == addr >> interp.Tlb.page_shift) e.first_write = false;
+                    }
+                }
+            }
+            wr(T, x.d, @intFromBool(ok));
+            return go_next;
+        }
+    };
+}
+
 fn signExtend(v: u64, size: u8) u64 {
     if (size >= 8) return v;
     const sh: u6 = @intCast(64 - @as(u32, size) * 8);
@@ -601,8 +694,8 @@ fn pickOp(comptime Gen: fn (comptime type, comptime Opcode) type, comptime ops: 
     return null;
 }
 
-const bin_ops = [_]Opcode{ .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .bit_andc, .bit_orc, .shl, .shr, .sar, .rotl, .rotr };
-const un_ops = [_]Opcode{ .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .clz, .rbit, .bswap32 };
+const bin_ops = [_]Opcode{ .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .bit_andc, .bit_orc, .shl, .shr, .sar, .rotl, .rotr, .divu, .remu, .divs, .rems };
+const un_ops = [_]Opcode{ .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .ext32s, .ext32u, .clz, .rbit, .bswap16, .bswap32, .bswap64, .ctz, .ctpop };
 const field_ops = [_]Opcode{ .extract, .sextract, .deposit };
 
 fn pickLd(ty: op.Type, mem: op.MemOp) Impl {
@@ -767,6 +860,21 @@ fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, stat
             o.extra = if (inst.dst.isNone()) 0 else 1 | (if (inst.ty == .i64) @as(u32, 2) else 0);
             return impl(sCall, .may_stop);
         },
+        .guest_ld_excl, .guest_st_cond => {
+            if (inst.mem.size == .o) return fallback;
+            o.mem = inst.mem;
+            const wide = b.temps.items[inst.args[0].index()].ty != .i32;
+            const st_ = inst.op == .guest_st_cond;
+            return switch (inst.ty) {
+                inline .i32, .i64 => |t| blk: {
+                    const T = if (t == .i32) u32 else u64;
+                    break :blk if (st_)
+                        (if (wide) impl(GuestStCond(T, u64).s, .may_stop) else impl(GuestStCond(T, u32).s, .may_stop))
+                    else if (wide) impl(GuestLdExcl(T, u64).s, .may_stop) else impl(GuestLdExcl(T, u32).s, .may_stop);
+                },
+                .v128 => unreachable,
+            };
+        },
         .guest_ld, .guest_st => {
             if (inst.mem.size == .o) return fallback;
             o.mem = inst.mem;
@@ -816,6 +924,7 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         const pages = 6;
         ram: [pages * 4096]u8,
         tlb: interp.Tlb,
+        monitor: interp.Monitor = .{},
 
         fn in(addr: u64, n: u8) ?usize {
             if (addr < base or addr + n > base + pages * 4096) return null;
@@ -859,6 +968,7 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         fn init(m: *@This(), bytes: [*]const u8) void {
             @memcpy(&m.ram, bytes[0..m.ram.len]);
             m.tlb = .{ .fill = fill, .ctx = m };
+            m.monitor = .{};
             // Most pages already in the TLB (stores still take the slow
             // path first), so the fast paths run from a block's start.
             for (0..pages) |pg| if (bytes[pg] % 4 != 0) m.tlb.miss(base + pg * 4096);
@@ -876,7 +986,7 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         }
         const helpers = [_]interp.Helper{ mix, stopper };
         fn env(m: *@This(), state: []u8, budget: ?u64) interp.Env {
-            return .{ .state = state, .memory = .{ .ctx = m, .load = load, .store = store }, .budget = budget, .tlb = &m.tlb, .helpers = &helpers };
+            return .{ .state = state, .memory = .{ .ctx = m, .load = load, .store = store }, .budget = budget, .tlb = &m.tlb, .helpers = &helpers, .monitor = &m.monitor };
         }
     };
     const conds = [_]Cond{ .eq, .ne, .lt, .ge, .le, .gt, .ltu, .geu, .leu, .gtu };
@@ -907,6 +1017,9 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         const n32 = v32.items.len;
         const n64 = v64.items.len;
         var open: ?struct { label: op.LabelRef, left: u8 } = null;
+        // The last exclusive load's address (a constant): a conditional
+        // store there may succeed.
+        var excl_addr: ?TempRef = null;
         for (0..30) |_| {
             if (open) |*o| {
                 if (o.left == 0) {
@@ -942,7 +1055,9 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
             ops: switch (rnd.uintLessThan(u8, 9)) {
                 0, 1 => try b.binop(bin_ops[rnd.uintLessThan(usize, bin_ops.len)], ty, dst, src(rnd, pool), src(rnd, pool)),
                 2 => {
-                    const o = un_ops[rnd.uintLessThan(usize, un_ops.len)];
+                    var o = un_ops[rnd.uintLessThan(usize, un_ops.len)];
+                    // The 64-bit-only ones.
+                    if (!wide and (o == .ext32s or o == .ext32u or o == .bswap64)) o = .bswap16;
                     try b.unop(o, ty, dst, src(rnd, pool));
                 },
                 3 => try b.setcond(ty, conds[rnd.uintLessThan(usize, conds.len)], dst, src(rnd, pool), src(rnd, pool)),
@@ -986,11 +1101,22 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
                         .unaligned_traps = rnd.uintLessThan(u8, 8) == 0,
                         .unpriv = rnd.uintLessThan(u8, 8) == 0,
                     };
-                    if (rnd.boolean()) {
-                        try b.guestLoad(ty, dst, addr, mem);
-                    } else {
-                        try b.guestStore(ty, addr, src(rnd, pool), mem);
-                        wrote = false;
+                    switch (rnd.uintLessThan(u8, 8)) {
+                        // The exclusive pair: a load that arms the
+                        // monitor, a store that needs it (and its result).
+                        0 => {
+                            try b.emit(.{ .op = .guest_ld_excl, .ty = ty, .dst = dst, .args = .{ addr, .none, .none, .none }, .mem = mem });
+                            if (b.temps.items[addr.index()].kind == .constant) excl_addr = addr;
+                        },
+                        1 => {
+                            const a = if (excl_addr != null and rnd.boolean()) excl_addr.? else addr;
+                            try b.emit(.{ .op = .guest_st_cond, .ty = ty, .dst = dst, .args = .{ a, src(rnd, pool), .none, .none }, .mem = mem });
+                        },
+                        2, 3, 4 => try b.guestLoad(ty, dst, addr, mem),
+                        else => {
+                            try b.guestStore(ty, addr, src(rnd, pool), mem);
+                            wrote = false;
+                        },
                     }
                 },
                 else => if (rnd.uintLessThan(u8, 3) == 0) {
@@ -1038,6 +1164,7 @@ pub fn checkAgainst(gpa: Allocator, iterations: usize, seed: u64, runner: anytyp
         try testing.expectEqualSlices(u8, &m1.ram, &m2.ram);
         try testing.expectEqual(e1.retired, e2.retired);
         try testing.expectEqual(e1.budget, e2.budget);
+        try testing.expectEqual(m1.monitor, m2.monitor);
     }
 }
 

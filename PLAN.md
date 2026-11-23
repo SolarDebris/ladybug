@@ -70,11 +70,12 @@ the gate every commit passes on a Debug build.
 x86 frontend, is designed (X86-1 to X86-7) and under way; M15-M21
 (refactors, a GDB stub, firmware image formats, input record/replay,
 multiple cores, RV64, AArch64 EL2/EL3, Xtensa, ESP32-C3, leftovers)
-are designed and ordered at the end of §4. Open on MIPS: a timer interrupt one
-instruction early around the 600Mth (MIPS-5). Open on RISC-V: what §4's
-"not in scope" lists (F/D, B, V, RV64, vendor interrupt controllers).
-Open on ARM: half-precision arithmetic (ARMv8.2), EL2/EL3, and the speed
-of arm64 code, which runs at about a third of A32's per instruction.
+are designed and ordered at the end of §4. M21 closed the MIPS timer
+interrupt one instruction early (both Malta consoles are QEMU's to the
+prompt) and made the arm64 boot about 9% faster. Open on RISC-V: what
+§4's "not in scope" lists (F/D, B, V, RV64, vendor interrupt
+controllers). Open on ARM: EL2/EL3, and half-precision arithmetic, which
+waits for a modelled core that has it (M21).
 
 ## 2. Why Zig, concretely
 
@@ -2227,7 +2228,9 @@ as the oracle has it).
   faults takes the fault at the block's start, as QEMU's translator does.
   Open: the 30 us -- around instruction 627.5M a timer interrupt lands
   one instruction earlier than QEMU's, with the PC stream, exceptions and
-  stores between the last agreeing tick and it identical.
+  stores between the last agreeing tick and it identical. *Closed in
+  M21:* a fetch fault at a jump's target goes first, as QEMU's
+  lookup_and_goto_ptr has it.
 - **MIPS-6. Little-endian and a disassembler.** mipsel through the same
   tests; a MIPS disassembler held to capstone's output as A64's is.
   *Design (2026-11-19).* (1) OpenWrt 23.05.5's malta-le initramfs ELF
@@ -3305,6 +3308,97 @@ In this order, each a phase list of its own when it starts:
   an rv64 CPU pinned the same way, OpenSBI, and a Buildroot rv64 Linux
   from firmware/build_riscv64.sh. Acceptance: the RISC-V suite in
   RV64, then a boot to a shell whose console is QEMU's word for word.
+
+  **RV64 phases (2026-11-22).** The hart is RV32's pin made 64-bit:
+  `rv64,` and the same `...=off` list, plus `sv57=off`, so QEMU 11's
+  virt has RV64IMAC, Zicsr, Zifencei, M/S/U, Sdtrig, and Sv39/Sv48
+  (`mmu-type = "riscv,sv48"`); no F/D, so the Linux userland is
+  soft-float lp64, as RV32's is ilp32. RV32 stays what it is: the core
+  and the lifter become generic over XLEN at compile time (two
+  instantiations, two frontends: `rv32imac` and `rv64imac`), so an RV32
+  block, trace, state layout and snapshot are the bytes they were.
+  - **RV64-1. The ISA in 64 bits.** lift.zig and cpu.zig generic over
+    XLEN: i64 GPRs and pc; LD, SD, LWU; ADDIW/SLLIW/SRLIW/SRAIW and
+    the OP-32 group (ADDW ... SRAW, MULW, DIVW, DIVUW, REMW, REMUW);
+    six-bit shift amounts; 64-bit MULH/MULHSU/MULHU and division's
+    special cases; LR.D, SC.D and the AMO .D forms; RV64's compressed
+    set (C.LD, C.SD, C.LDSP, C.SDSP, C.ADDIW in place of C.JAL,
+    C.ADDW/C.SUBW, six-bit C.SLLI/SRLI/SRAI). oracle_riscv.py `--xlen
+    64` (qemu-system-riscv64, %016x lines); machines/riscv64-virt-bare.json;
+    tests/firmware/riscv built a second time for rv64 (`make XLEN=64`,
+    build/rv64/, expected/rv64/) with what is XLEN-wide in the sources
+    made so, and a t_rv64 of the 64-bit-only instructions; run_arch.py
+    `riscv64`; tools/riscv_fuzz_diff.py `--xlen 64` against unicorn's
+    RISCV64. Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv,
+    t_atomic, t_rvc and t_rv64 match QEMU's UART and full trace; RV32's
+    suite unchanged; the fuzz differ agrees in every mode.
+  - **RV64-2. The privileged architecture in 64 bits.** The CSRs at
+    XLEN: misa's MXL 2, mstatus's UXL/SXL (and SD), sstatus's view, no
+    `h` CSRs (mstatush, medelegh, menvcfgh, cycleh..., the counters'
+    halves: illegal), pmpcfg0/2 only, mcause's interrupt bit 63, the
+    64-bit tdata registers; the reset ROM's RV64 form (LD, and a 64-bit
+    fw_dynamic_info). Acceptance: t_csr, t_trap, t_timer, t_pmp and
+    t_plic in RV64 match QEMU's UART and full trace.
+  - **RV64-3. Sv39 and Sv48.** satp's MODE 8 and 9 (others WARL-ignored
+    as QEMU has them), the 3- and 4-level walk with 8-byte PTEs,
+    gigapages and terapages, the canonical-address check, the reserved
+    PTE bits (no Svnapot/Svpbmt: a fault), A/D as Sv32's, 16-bit ASIDs.
+    Acceptance: t_sv39 (t_sv32's cases at Sv39, plus a gigapage, a
+    non-canonical address and the reserved bits) and t_sv48 match QEMU.
+  - **RV64-4. The disassembler.** disas.zig at XLEN 64 as capstone 5's
+    riscv64 prints it, `ladybug disas --arch rv64imac`,
+    tools/riscv_disas_diff.py `--xlen 64` on random words (and the
+    RV64 kernel's vmlinux once RV64-5 has one). Acceptance: no line
+    ladybug prints differs from capstone's.
+  - **RV64-5. Linux.** firmware/build_riscv64.sh: Buildroot 2025.11.3
+    (the RV32 build's release and download cache), its own GCC for an
+    RV64IMAC lp64 musl/BusyBox userland, Linux 6.12.47 defconfig with
+    the initramfs, OpenSBI 1.6 fw_dynamic, reproducible and pinned by
+    SHA-256; machines/riscv64-virt-linux.json (+ .dts/.dtb: QEMU's own,
+    less what RV32's drops), the kernel at the 2 MiB after OpenSBI as
+    QEMU loads an RV64 one; tests/firmware/linux/riscv_virt.py `--xlen
+    64`; a kernel_check fingerprint (riscv64-kernel in the gate,
+    skipped without the image). Acceptance: the boot reaches the shell
+    with its console QEMU's word for word under -icount, and the
+    fingerprint of the first 20M instructions matches QEMU's trace.
+
+  **Done (2026-11-22).**
+  cpu.zig is `Hart(xlen)`, lift.zig `Lifter(xlen)`, frontend.zig
+  `For(xlen)`: RV32 is the 32-bit instantiation, its suite still 13/13
+  on QEMU's traces and its test binaries byte-for-byte what they were
+  (the sources now build at either width: `ureg`, `reportr`, `INTR`,
+  start.S's SR/LR). The RV64 suite -- the twelve shared tests, t_rv64,
+  t_sv39, t_sv48 -- matches QEMU's UART and full trace (run_arch.py
+  `riscv64`, in the gate as arch-riscv64); riscv_fuzz_diff.py `--xlen
+  64` agrees with unicorn's RISCV64 in every mode; the disassembler
+  matches capstone's RISCV64 on 400k random words (riscv64-disas in the
+  gate). What QEMU showed: an RV64 hart's UXL takes 1 or 2 from a
+  write to mstatus or sstatus and keeps its value for 0 or 3 (Linux's
+  compat_mode_detect writes 1 -- "ELF compat mode supported" -- and
+  ladybug keeps it, though its U-mode still runs RV64); every odd pmpcfg number is RV32's, not
+  just 1 and 3; mhpmevent lacks VSINH/VUINH (bits 59-58), tdata3 keeps
+  bits 63-50 and mcontext 13 bits; satp ignores a write whose MODE is
+  not 0, 8 or 9 and keeps all 16 ASID bits; A, D or U in a pointer PTE
+  is a page fault (checked for RV64 only -- RV32's t_sv32 has no such
+  case, so whether QEMU's Sv32 does the same is open); a PPN past the
+  physical address space is an access fault, not a page fault. capstone
+  keeps RV32's rdcycleh/rdtimeh/rdinstreth names at XLEN 64. Linux:
+  firmware/build_riscv64.sh (Buildroot 2025.11.3, its own GCC 15.2,
+  musl/BusyBox lp64, Linux 6.12.47 defconfig without modules -- by
+  BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG -- OpenSBI 1.6), its two
+  outputs pinned (one build: the disk had no room for a second); the
+  btrfs root's metadata filled with small files on the first try, so
+  the script prunes the toolchain's trees once it is built and removes
+  build/ at the end. machines/riscv64-virt-linux.json (+ .dts/.dtb: QEMU's
+  rv64 tree less what RV32's drops), the kernel at the 2 MiB after
+  OpenSBI, the RV64 reset ROM (LD, a 64-bit fw_dynamic_info), 64-bit
+  ACLINT accesses. The boot (riscv_virt.py --xlen 64) reaches the shell
+  in about 12 s, and its console -- OpenSBI's banner, the kernel's log
+  with timestamps, the login, `uname -a`, the shell's arithmetic -- is
+  QEMU's byte for byte (linux/expected/riscv64-virt.{qemu,ladybug}.console),
+  once UXL took 1 as above. The kernel agrees with QEMU's trace for the
+  20M instructions riscv64-kernel fingerprints; kernel_check now skips
+  (2) when the fingerprint file is missing.
 - **AArch64 EL2 and EL3.** SCR_EL3, SMC, the EL3 and EL2 system
   registers, HCR_EL2 with stage-2 translation, the EL2 timers and
   virtual GIC interface as far as Linux at EL2 (KVM off) needs. The
@@ -3339,6 +3433,63 @@ In this order, each a phase list of its own when it starts:
   bench.py's A64 runs, look at the flags lifting and the system
   register helpers first, then the JIT's coverage of what A64 lifts to.
 - ARMv8.2 half-precision arithmetic.
+
+**Done (2026-11-22).** All three, verified against QEMU:
+1. *The Malta timer interrupt.* The cause was not time: Count, read by
+   the kernel ~290k times to that point, agreed with QEMU's at every read
+   (a TCG plugin noting each MFC0 Count's instruction count, and QEMU's
+   `-d cpu -dfilter` of the block after each one for the value -- MIPS
+   plugins get no registers). It was order. At instruction 627.5M the
+   timer falls due exactly at the boundary after a JALR whose target page
+   is not in the TLB. QEMU looks the next block up from inside the one
+   that jumps there (`lookup_and_goto_ptr`, for a jump to a register or
+   to another page), before its loop looks at interrupts or an expired
+   icount budget, so the fetch's TLB refill is taken first and the
+   interrupt waits for the handler's ERET; ladybug took the interrupt
+   first. Now `beforeBlock` leaves a pending interrupt for later when the
+   pc's fetch would fault, except right after an ERET (which returns to
+   QEMU's loop) or in a delay slot. With it the exception and interrupt
+   sequence (tools/qemu_plugins/discon.c) agrees with QEMU's through
+   6.7G instructions, the console with no input through 2095 s of guest
+   time (the first difference used to be at 374 s), and malta.py's
+   transcripts, both byte orders, are QEMU's line for line, timestamps
+   included, up to the shell prompt -- after which they depend on when
+   the Enter was typed (re-recorded in linux/expected/).
+2. *arm64 speed.* There was no perf here (and no ptrace), so
+   `LADYBUG_HOSTPROF=FILE` samples the RIP on SIGPROF (src/hostprof.zig;
+   tools/hostprof.py symbolizes it). Measured first, the premise did not
+   hold: bench.py's new a64-loop/a32-loop and a64-branchy/a32-branchy (the
+   same C, built for each, the data a page away from the code: on the
+   tests' own link script every store retranslated the loop's page) run
+   A64 at A32's speed or better (294 against 327 MIPS on loop, 159
+   against 143 on branchy). The boots differ by workload, not
+   instruction set (armv8 to the prompt in 9.6 s, armv7 in 24 s). What
+   the armv8 boot spends its time on is the engine: block boundaries
+   (5.5 A64 instructions a block), the full cache flushes, the
+   translations after them. Done: `lookup_and_goto_ptr` chains in machine
+   code through the jump cache as `goto_tb` does (61% of the loop's
+   block exits were computed: returns and indirect calls); a direct
+   link carries what `chainStep` checks of its target; a full block
+   cache drops the blocks not current before it drops everything
+   (translations 1.15M -> 0.89M in 3G instructions); and the ops A64
+   lifts to that fell back to the interpreter -- ext32s/ext32u, bswap64,
+   the divisions, LDXR/STXR's exclusive pair -- have compact steps,
+   ext32s/ext32u/bswap64 inline machine code. armsr armv8 to "Please
+   press Enter": 9.62 s -> 8.75 s (three alternating runs each); to
+   `Run /init` 2.31 -> 2.13 s. The tight loops are within 2-3% either
+   way. A run with --max-insns takes `insn_start`'s slow step in machine
+   code (the budget), which skews any bench with a fixed count.
+3. *Half precision.* Not implemented: the modelled cores, and the
+   oracle's, are the Cortex-A53/A57, ARMv8.0, whose ID_AA64PFR0.FP and
+   AdvSIMD (0) say no FEAT_FP16; a core that has it (an A55, an A76)
+   advertises LSE, RDM, dot product and more besides, which would have to
+   come first. arch/a64's new t_fp16 holds the absence to QEMU's
+   cortex-a53 -- every FP16 encoding UNDEFINED, ARMv8.0's FCVT to and
+   from half working -- and found a difference: with CPACR_EL1.FPEN
+   trapping, ladybug trapped (EC 7) encodings the architecture leaves
+   unallocated, which QEMU decodes first and makes UNDEFINED (EC 0). The
+   lifter now asks, by lifting the instruction alone into a scratch
+   block. (unicorn's A53 has no FP16 for the fuzz diff to compare.)
 
 **Order of all of the above (2026-11-22):** M15 R1 while X86-1 runs;
 then X86-2, X86-3 and X86-5 with M15 R3 between them; M16 (the GDB

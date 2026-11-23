@@ -1,11 +1,12 @@
-//! The RISC-V lifter (RV32IMAC with Zicsr and Zifencei; PLAN.md M13,
-//! RV-1): one instruction at a time into the IR, decoding as it goes.
+//! The RISC-V lifter (RV32IMAC and RV64IMAC with Zicsr and Zifencei;
+//! PLAN.md M13 RV-1, M20 RV64-1): one instruction at a time into the IR,
+//! decoding as it goes; `Lifter(xlen)` is the one for each width.
 //!
-//! GPRs are i32 globals, x0 the constant zero. A compressed instruction is
+//! GPRs are i32 (i64) globals, x0 the constant zero. A compressed instruction is
 //! expanded to the 32-bit instruction it stands for (`expand`) and lifted
 //! as that, with its own length for the next pc and a link register.
 //! Encodings the pinned core does not have -- F/D and their compressed
-//! loads and stores, the B extensions, RV64's forms, reserved fields --
+//! loads and stores, the B extensions, the other width's forms, reserved fields --
 //! are illegal instructions, as QEMU's decoder has them.
 //!
 //! What touches the privileged state goes through helpers, and the CPU
@@ -86,16 +87,6 @@ pub const reg_names = [32][]const u8{
     "s8",   "s9", "s10", "s11", "t3", "t4", "t5", "t6",
 };
 
-fn globals(b: *Block, l: Layout) !G {
-    var g: G = undefined;
-    g.x[0] = .none;
-    for (1..32) |i| g.x[i] = try b.addGlobal(reg_names[i], .i32, l.x + @as(u32, @intCast(i)) * 4);
-    g.pc = try b.addGlobal("pc", .i32, l.pc);
-    g.res_addr = try b.addGlobal("res_addr", .i32, l.res_addr);
-    g.res_val = try b.addGlobal("res_val", .i32, l.res_val);
-    return g;
-}
-
 fn bits(x: u32, comptime hi: u5, comptime lo: u5) u32 {
     return (x >> lo) & ((@as(u32, 1) << (hi - lo + 1)) - 1);
 }
@@ -146,15 +137,25 @@ fn cbImm(h: u32) u32 {
     return sext(v, 9);
 }
 
-/// The 32-bit instruction compressed instruction `h` stands for, or null
-/// if `h` is illegal on this core (RV32, Zca only: no F/D forms, no Zcb).
+/// The 32-bit instruction compressed instruction `h` stands for on RV32,
+/// or null if `h` is illegal there.
 pub fn expand(h: u32) ?u32 {
+    return expandX(32, h);
+}
+
+/// ... on an `xlen`-bit core (Zca only: no F/D forms, no Zcb). RV64 has
+/// C.LD/C.SD/C.LDSP/C.SDSP where RV32 has the F forms, C.ADDIW where
+/// RV32 has C.JAL, C.ADDW/C.SUBW, and six-bit shift amounts.
+pub fn expandX(comptime xlen: u8, h: u32) ?u32 {
+    const rv64 = xlen == 64;
     const f3 = bits(h, 15, 13);
     const rdp = bits(h, 4, 2) + 8; // rd' / rs2'
     const rs1p = bits(h, 9, 7) + 8; // rs1' / rd'
     const rd = bits(h, 11, 7);
     const rs2 = bits(h, 6, 2);
     const imm6 = sext(bit(h, 12) << 5 | bits(h, 6, 2), 6);
+    // A shift amount: shamt[5] is RV64's (RV32 reserves it).
+    const shamt = bit(h, 12) << 5 | rs2;
     switch (h & 3) {
         0 => switch (f3) {
             0 => {
@@ -168,11 +169,22 @@ pub fn expand(h: u32) ?u32 {
                 const u = bits(h, 12, 10) << 3 | bit(h, 6) << 2 | bit(h, 5) << 6;
                 return if (f3 == 2) encI(0x03, rdp, 2, rs1p, u) else encS(2, rs1p, rdp, u);
             },
+            3, 7 => {
+                // C.LD, C.SD (RV32's C.FLW, C.FSW: no F).
+                if (!rv64) return null;
+                const u = bits(h, 12, 10) << 3 | bits(h, 6, 5) << 6;
+                return if (f3 == 3) encI(0x03, rdp, 3, rs1p, u) else encS(3, rs1p, rdp, u);
+            },
             else => return null,
         },
         1 => switch (f3) {
             0 => return encI(0x13, rd, 0, rd, imm6), // C.ADDI (C.NOP)
-            1 => return encJ(1, cjImm(h)), // C.JAL
+            1 => {
+                if (!rv64) return encJ(1, cjImm(h)); // C.JAL
+                // C.ADDIW; rd 0 is reserved.
+                if (rd == 0) return null;
+                return encI(0x1b, rd, 0, rd, imm6);
+            },
             2 => return encI(0x13, rd, 0, 0, imm6), // C.LI
             3 => {
                 if (rd == 2) {
@@ -188,13 +200,21 @@ pub fn expand(h: u32) ?u32 {
             4 => switch (bits(h, 11, 10)) {
                 0, 1 => {
                     // C.SRLI, C.SRAI: shamt[5] must be clear on RV32.
-                    if (bit(h, 12) != 0) return null;
+                    if (!rv64 and bit(h, 12) != 0) return null;
                     const f7: u32 = if (bits(h, 11, 10) == 1) 0x20 else 0;
-                    return encI(0x13, rs1p, 5, rs1p, f7 << 5 | rs2);
+                    return encI(0x13, rs1p, 5, rs1p, f7 << 5 | shamt);
                 },
                 2 => return encI(0x13, rs1p, 7, rs1p, imm6), // C.ANDI
                 else => {
-                    if (bit(h, 12) != 0) return null; // RV64's SUBW/ADDW
+                    if (bit(h, 12) != 0) {
+                        // RV64's C.SUBW and C.ADDW.
+                        if (!rv64) return null;
+                        return switch (bits(h, 6, 5)) {
+                            0 => encR(0x3b, rs1p, 0, rs1p, rdp, 0x20),
+                            1 => encR(0x3b, rs1p, 0, rs1p, rdp, 0),
+                            else => null,
+                        };
+                    }
                     return switch (bits(h, 6, 5)) {
                         0 => encR(0x33, rs1p, 0, rs1p, rdp, 0x20), // C.SUB
                         1 => encR(0x33, rs1p, 4, rs1p, rdp, 0), // C.XOR
@@ -210,14 +230,20 @@ pub fn expand(h: u32) ?u32 {
         2 => switch (f3) {
             0 => {
                 // C.SLLI.
-                if (bit(h, 12) != 0) return null;
-                return encI(0x13, rd, 1, rd, rs2);
+                if (!rv64 and bit(h, 12) != 0) return null;
+                return encI(0x13, rd, 1, rd, shamt);
             },
             2 => {
                 // C.LWSP; rd 0 is reserved.
                 if (rd == 0) return null;
                 const u = bit(h, 12) << 5 | bits(h, 6, 4) << 2 | bits(h, 3, 2) << 6;
                 return encI(0x03, rd, 2, 2, u);
+            },
+            3 => {
+                // C.LDSP (RV32's C.FLWSP); rd 0 is reserved.
+                if (!rv64 or rd == 0) return null;
+                const u = bit(h, 12) << 5 | bits(h, 6, 5) << 3 | bits(h, 4, 2) << 6;
+                return encI(0x03, rd, 3, 2, u);
             },
             4 => {
                 if (bit(h, 12) == 0) {
@@ -239,6 +265,12 @@ pub fn expand(h: u32) ?u32 {
                 const u = bits(h, 12, 9) << 2 | bits(h, 8, 7) << 6;
                 return encS(2, 2, rs2, u);
             },
+            7 => {
+                // C.SDSP (RV32's C.FSWSP).
+                if (!rv64) return null;
+                const u = bits(h, 12, 10) << 3 | bits(h, 9, 7) << 6;
+                return encS(3, 2, rs2, u);
+            },
             else => return null,
         },
         else => unreachable,
@@ -250,18 +282,6 @@ pub fn expand(h: u32) ?u32 {
 /// An instruction as fetched: the 32-bit word (a compressed one expanded,
 /// or null if it has no expansion), its bits as fetched, and its length.
 const Insn = struct { w: ?u32, raw: u32, size: u32 };
-
-/// Fetch the instruction at `pc`; on a fault `space.last_fault` says
-/// where (for a 32-bit instruction whose second half faults, the second
-/// half's address), and `SecondHalf` that only that half did.
-fn fetchInsn(space: *AddressSpace, pc: u32) error{ Fault, SecondHalf }!Insn {
-    const lo: u32 = @truncate(space.fetch(pc, 2, .little) catch return error.Fault);
-    if (lo & 3 != 3) return .{ .w = expand(lo), .raw = lo, .size = 2 };
-    const hi: u32 = @truncate(space.fetch(pc +% 2, 2, .little) catch return error.SecondHalf);
-    const w = hi << 16 | lo;
-    // 48-bit and longer encodings: none on this core.
-    return .{ .w = if (lo & 0x1c == 0x1c) null else w, .raw = w, .size = 4 };
-}
 
 /// A direct exit: PC already holds a constant. The first two in a block
 /// are its linkable exits (`goto_tb` 0 and 1); any further one leaves
@@ -285,480 +305,625 @@ const Flow = enum {
     end,
 };
 
-/// Lift a block of instructions starting at `start`. A block ends at a
-/// jump or branch, after `max_insns`, and before an instruction that
-/// starts on the next page (as QEMU's TBs do).
+/// Lift an RV32 block (`Lifter(32).translate`).
 pub fn translate(space: *AddressSpace, layout: Layout, opts: Options, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
-    _ = opts;
-    const g = try globals(b, layout);
-    var pc: u32 = @truncate(start);
-    var n: u32 = 0;
-    while (n < max_insns) {
-        if (n > 0 and (pc ^ @as(u32, @truncate(start))) & ~@as(u32, 0xfff) != 0) break;
-        const in = fetchInsn(space, pc) catch |e| {
-            // A 32-bit instruction whose second half is on a page that
-            // faults: QEMU takes the fault translating the block, before
-            // any of it runs -- here too, at the block's start.
-            if (n == 0 or e == error.SecondHalf) return TranslateError.FetchFault;
-            break;
-        };
-        try b.insnStart(pc, 0);
-        n += 1;
-        var l = L{ .b = b, .g = &g, .pc = pc, .raw = in.raw, .size = in.size, .priv = @truncate(mode & MODE_PRIV) };
-        const f = if (in.w) |w| blk: {
-            l.w = w;
-            break :blk try l.liftOne();
-        } else try l.illegal();
-        switch (f) {
-            .next => {},
-            .jumped => {
-                b.pc_end = pc +% in.size;
-                return;
-            },
-            .end => {
-                try b.movi(.i32, g.pc, pc +% in.size);
-                try b.exitTb(0);
-                b.pc_end = pc +% in.size;
-                return;
-            },
-        }
-        pc +%= in.size;
-    }
-    try b.movi(.i32, g.pc, pc);
-    try gotoTb(b);
-    b.pc_end = pc;
+    return Lifter(32).translate(space, layout, opts, start, mode, max_insns, b);
 }
 
-const L = struct {
-    b: *Block,
-    g: *const G,
-    pc: u32,
-    /// The instruction as a 32-bit one (a compressed one expanded).
-    w: u32 = 0,
-    /// Its bits as fetched, for an illegal instruction's mtval.
-    raw: u32,
-    /// 2 or 4.
-    size: u32,
-    priv: u2,
+/// The lifter for an `xlen`-bit hart (32 or 64): GPRs and the pc are
+/// i32 or i64 globals; RV64's W instructions compute in 64 bits and
+/// sign-extend the low word.
+pub fn Lifter(comptime xlen: u8) type {
+    comptime std.debug.assert(xlen == 32 or xlen == 64);
+    return struct {
+        const rv64 = xlen == 64;
+        /// A register's value.
+        pub const W = if (rv64) u64 else u32;
+        const SW = if (rv64) i64 else i32;
+        /// The IR type of a register.
+        const T: ir.Type = if (rv64) .i64 else .i32;
 
-    // -- temps and constants ---------------------------------------------
-
-    fn k(self: *L, v: u32) !TempRef {
-        return self.b.constant(.i32, v);
-    }
-
-    fn tmp(self: *L) !TempRef {
-        return self.b.newTemp(.i32);
-    }
-
-    fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.binop(o, .i32, d, a, x);
-        return d;
-    }
-
-    /// `v` in a local: a value that must outlive a label (a temp dies at
-    /// one).
-    fn local(self: *L, v: TempRef) !TempRef {
-        const d = try self.b.newLocal(.i32);
-        try self.b.mov(.i32, d, v);
-        return d;
-    }
-
-    fn setcond(self: *L, cc: ir.Cond, a: TempRef, x: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.setcond(.i32, cc, d, a, x);
-        return d;
-    }
-
-    fn movcond(self: *L, cc: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
-        const d = try self.tmp();
-        try self.b.movcond(.i32, cc, d, a, x, yes, no);
-        return d;
-    }
-
-    fn call(self: *L, id: HelperId, dst: ?TempRef, args: []const TempRef) !void {
-        try self.b.callHelper(@intFromEnum(id), .i32, dst, args, .{});
-    }
-
-    // -- registers and fields -------------------------------------------------
-
-    fn reg(self: *L, n: u32) !TempRef {
-        if (n == 0) return self.k(0);
-        return self.g.x[n];
-    }
-
-    fn setReg(self: *L, n: u32, v: TempRef) !void {
-        if (n == 0) return;
-        try self.b.mov(.i32, self.g.x[n], v);
-    }
-
-    fn rd(self: *L) u32 {
-        return bits(self.w, 11, 7);
-    }
-    fn rs1(self: *L) u32 {
-        return bits(self.w, 19, 15);
-    }
-    fn rs2(self: *L) u32 {
-        return bits(self.w, 24, 20);
-    }
-    fn funct3(self: *L) u32 {
-        return bits(self.w, 14, 12);
-    }
-    fn funct7(self: *L) u32 {
-        return self.w >> 25;
-    }
-    fn immI(self: *L) u32 {
-        return sext(self.w >> 20, 12);
-    }
-    fn immS(self: *L) u32 {
-        return sext(bits(self.w, 31, 25) << 5 | bits(self.w, 11, 7), 12);
-    }
-    fn immB(self: *L) u32 {
-        const w = self.w;
-        return sext(bit(w, 31) << 12 | bit(w, 7) << 11 | bits(w, 30, 25) << 5 | bits(w, 11, 8) << 1, 13);
-    }
-    fn immJ(self: *L) u32 {
-        const w = self.w;
-        return sext(bit(w, 31) << 20 | bits(w, 19, 12) << 12 | bit(w, 20) << 11 | bits(w, 30, 21) << 1, 21);
-    }
-
-    // -- exits ------------------------------------------------------------
-
-    /// Raise exception `cause` at this instruction.
-    fn exception(self: *L, cause: u32, tval: u32) !Flow {
-        try self.b.movi(.i32, self.g.pc, self.pc);
-        try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(cause), try self.k(tval) });
-        try self.b.exitTb(0);
-        return .jumped;
-    }
-
-    fn illegal(self: *L) !Flow {
-        return self.exception(Cause.illegal, self.raw);
-    }
-
-    fn exitTo(self: *L, target: u32) !void {
-        try self.b.movi(.i32, self.g.pc, target);
-        try gotoTb(self.b);
-    }
-
-    // -- dispatch -----------------------------------------------------------
-
-    pub fn liftOne(self: *L) !Flow {
-        return switch (self.w & 0x7f) {
-            0x37 => {
-                // LUI.
-                try self.setReg(self.rd(), try self.k(self.w & 0xffff_f000));
-                return .next;
-            },
-            0x17 => {
-                // AUIPC.
-                try self.setReg(self.rd(), try self.k(self.pc +% (self.w & 0xffff_f000)));
-                return .next;
-            },
-            0x6f => {
-                // JAL.
-                try self.setReg(self.rd(), try self.k(self.pc +% self.size));
-                try self.exitTo(self.pc +% self.immJ());
-                return .jumped;
-            },
-            0x67 => self.jalr(),
-            0x63 => self.branch(),
-            0x03 => self.load(),
-            0x23 => self.store(),
-            0x13 => self.opImm(),
-            0x33 => self.op(),
-            0x0f => self.miscMem(),
-            0x73 => self.system(),
-            0x2f => self.amo(),
-            else => self.illegal(),
-        };
-    }
-
-    fn jalr(self: *L) !Flow {
-        if (self.funct3() != 0) return self.illegal();
-        // The target before the link: rd may be rs1.
-        const t = try self.bin(.bit_and, try self.bin(.add, try self.reg(self.rs1()), try self.k(self.immI())), try self.k(0xffff_fffe));
-        try self.b.mov(.i32, self.g.pc, t);
-        try self.setReg(self.rd(), try self.k(self.pc +% self.size));
-        try self.b.emit(.{ .op = .lookup_and_goto_ptr });
-        return .jumped;
-    }
-
-    fn branch(self: *L) !Flow {
-        const cc: ir.Cond = switch (self.funct3()) {
-            0 => .eq,
-            1 => .ne,
-            4 => .lt,
-            5 => .ge,
-            6 => .ltu,
-            7 => .geu,
-            else => return self.illegal(),
-        };
-        const taken = try self.b.newLabel();
-        try self.b.brcond(.i32, cc, try self.reg(self.rs1()), try self.reg(self.rs2()), taken);
-        try self.exitTo(self.pc +% self.size);
-        try self.b.setLabel(taken);
-        try self.exitTo(self.pc +% self.immB());
-        return .jumped;
-    }
-
-    // -- loads and stores ---------------------------------------------------
-
-    fn memop(size: MemOp.Size, signed: bool) MemOp {
-        return .{ .size = size, .signed = signed, .endian = .little };
-    }
-
-    fn addr(self: *L, off: u32) !TempRef {
-        if (self.rs1() == 0) return self.k(off);
-        return self.bin(.add, try self.reg(self.rs1()), try self.k(off));
-    }
-
-    fn load(self: *L) !Flow {
-        const mo: MemOp = switch (self.funct3()) {
-            0 => memop(.b, true),
-            1 => memop(.w, true),
-            2 => memop(.l, false),
-            4 => memop(.b, false),
-            5 => memop(.w, false),
-            else => return self.illegal(),
-        };
-        const d = try self.tmp();
-        try self.b.guestLoad(.i32, d, try self.addr(self.immI()), mo);
-        try self.setReg(self.rd(), d);
-        return .next;
-    }
-
-    fn store(self: *L) !Flow {
-        const mo: MemOp = switch (self.funct3()) {
-            0 => memop(.b, false),
-            1 => memop(.w, false),
-            2 => memop(.l, false),
-            else => return self.illegal(),
-        };
-        try self.b.guestStore(.i32, try self.addr(self.immS()), try self.reg(self.rs2()), mo);
-        return .next;
-    }
-
-    // -- arithmetic -----------------------------------------------------------
-
-    fn opImm(self: *L) !Flow {
-        const a = try self.reg(self.rs1());
-        const imm = self.immI();
-        const f3 = self.funct3();
-        // The shifts: funct7 0 (SRAI 0x20), shamt[5] clear on RV32.
-        const shamt = try self.k(imm & 0x1f);
-        const r = switch (f3) {
-            0 => try self.bin(.add, a, try self.k(imm)),
-            2 => try self.setcond(.lt, a, try self.k(imm)),
-            3 => try self.setcond(.ltu, a, try self.k(imm)),
-            4 => try self.bin(.bit_xor, a, try self.k(imm)),
-            6 => try self.bin(.bit_or, a, try self.k(imm)),
-            7 => try self.bin(.bit_and, a, try self.k(imm)),
-            1 => if (self.funct7() == 0) try self.bin(.shl, a, shamt) else return self.illegal(),
-            else => switch (self.funct7()) {
-                0 => try self.bin(.shr, a, shamt),
-                0x20 => try self.bin(.sar, a, shamt),
-                else => return self.illegal(),
-            },
-        };
-        try self.setReg(self.rd(), r);
-        return .next;
-    }
-
-    fn op(self: *L) !Flow {
-        const a = try self.reg(self.rs1());
-        const c = try self.reg(self.rs2());
-        const f3 = self.funct3();
-        const r = switch (self.funct7()) {
-            0 => switch (f3) {
-                0 => try self.bin(.add, a, c),
-                1 => try self.bin(.shl, a, try self.bin(.bit_and, c, try self.k(31))),
-                2 => try self.setcond(.lt, a, c),
-                3 => try self.setcond(.ltu, a, c),
-                4 => try self.bin(.bit_xor, a, c),
-                5 => try self.bin(.shr, a, try self.bin(.bit_and, c, try self.k(31))),
-                6 => try self.bin(.bit_or, a, c),
-                else => try self.bin(.bit_and, a, c),
-            },
-            0x20 => switch (f3) {
-                0 => try self.bin(.sub, a, c),
-                5 => try self.bin(.sar, a, try self.bin(.bit_and, c, try self.k(31))),
-                else => return self.illegal(),
-            },
-            1 => try self.mulDiv(f3, a, c),
-            else => return self.illegal(),
-        };
-        try self.setReg(self.rd(), r);
-        return .next;
-    }
-
-    /// The M extension. Division by zero gives all ones (DIV, DIVU) and
-    /// the dividend (REM, REMU); the one signed overflow, 0x80000000 / -1,
-    /// gives the dividend and a remainder of 0 -- no traps.
-    fn mulDiv(self: *L, f3: u32, a: TempRef, c: TempRef) !TempRef {
-        if (f3 < 4) {
-            const lo = try self.tmp();
-            const hi = try self.tmp();
-            switch (f3) {
-                0 => {
-                    try self.b.binop(.mul, .i32, lo, a, c);
-                    return lo;
-                },
-                1 => try self.b.op2(.muls2, .i32, lo, hi, &.{ a, c }),
-                3 => try self.b.op2(.mulu2, .i32, lo, hi, &.{ a, c }),
-                else => {
-                    // MULHSU: the unsigned high half, less rs2 if rs1 is
-                    // negative.
-                    try self.b.op2(.mulu2, .i32, lo, hi, &.{ a, c });
-                    const neg = try self.bin(.sar, a, try self.k(31));
-                    return self.bin(.sub, hi, try self.bin(.bit_and, neg, c));
-                },
-            }
-            return hi;
+        /// `v`, a 32-bit value, sign-extended to a register's width.
+        fn sx(v: u32) W {
+            return @bitCast(@as(SW, @as(i32, @bitCast(v))));
         }
-        const signed = f3 == 4 or f3 == 6;
-        const zero = try self.k(0);
-        const by_zero = try self.setcond(.eq, c, zero);
-        var bad = by_zero;
-        if (signed) {
-            const ov = try self.bin(.bit_and, try self.setcond(.eq, a, try self.k(0x8000_0000)), try self.setcond(.eq, c, try self.k(0xffff_ffff)));
-            bad = try self.bin(.bit_or, bad, ov);
+
+        fn globals(b: *Block, l: Layout) !G {
+            var g: G = undefined;
+            g.x[0] = .none;
+            for (1..32) |i| g.x[i] = try b.addGlobal(reg_names[i], T, l.x + @as(u32, @intCast(i)) * (xlen / 8));
+            g.pc = try b.addGlobal("pc", T, l.pc);
+            g.res_addr = try b.addGlobal("res_addr", T, l.res_addr);
+            g.res_val = try b.addGlobal("res_val", T, l.res_val);
+            return g;
         }
-        // A safe divisor; the results for the special cases are chosen after.
-        const div = try self.movcond(.ne, bad, zero, try self.k(1), c);
-        if (f3 == 4 or f3 == 5) {
-            // DIV, DIVU: by zero, all ones; the overflow divides by 1.
-            const q = try self.bin(if (signed) .divs else .divu, a, div);
-            return self.movcond(.ne, by_zero, zero, try self.k(0xffff_ffff), q);
+
+        /// Fetch the instruction at `pc`; on a fault `space.last_fault` says
+        /// where (for a 32-bit instruction whose second half faults, the second
+        /// half's address), and `SecondHalf` that only that half did.
+        fn fetchInsn(space: *AddressSpace, pc: W) error{ Fault, SecondHalf }!Insn {
+            const lo: u32 = @truncate(space.fetch(pc, 2, .little) catch return error.Fault);
+            if (lo & 3 != 3) return .{ .w = expandX(xlen, lo), .raw = lo, .size = 2 };
+            const hi: u32 = @truncate(space.fetch(pc +% 2, 2, .little) catch return error.SecondHalf);
+            const w = hi << 16 | lo;
+            // 48-bit and longer encodings: none on this core.
+            return .{ .w = if (lo & 0x1c == 0x1c) null else w, .raw = w, .size = 4 };
         }
-        // REM, REMU: by zero, the dividend; the overflow, 0 (a % 1).
-        const r = try self.bin(if (signed) .rems else .remu, a, div);
-        return self.movcond(.ne, by_zero, zero, a, r);
-    }
 
-    // -- FENCE, FENCE.I -----------------------------------------------------
-
-    fn miscMem(self: *L) !Flow {
-        return switch (self.funct3()) {
-            0 => .next, // FENCE (and PAUSE): nothing to order on one hart
-            // FENCE.I: the next instruction is fetched again, after any
-            // store that changed it.
-            1 => .end,
-            else => self.illegal(),
-        };
-    }
-
-    // -- SYSTEM -------------------------------------------------------------
-
-    fn system(self: *L) !Flow {
-        const w = self.w;
-        const f3 = self.funct3();
-        if (f3 == 0) {
-            switch (w) {
-                0x0000_0073 => return self.exception(Cause.ecall_u, 0),
-                0x0010_0073 => return self.exception(Cause.breakpoint, self.pc),
-                0x3020_0073 => return self.sys(Sys.mret),
-                0x1020_0073 => return self.sys(Sys.sret),
-                0x1050_0073 => return self.sys(Sys.wfi),
-                else => {},
-            }
-            // SFENCE.VMA rs1, rs2.
-            if (w >> 25 == 0x09 and bits(w, 11, 7) == 0) return self.sys(Sys.sfence_vma);
-            return self.illegal();
-        }
-        if (f3 == 4) return self.illegal();
-        // CSRRW, CSRRS, CSRRC and their immediate forms.
-        const v = if (f3 >= 5) try self.k(self.rs1()) else try self.reg(self.rs1());
-        const d = try self.tmp();
-        try self.b.movi(.i32, self.g.pc, self.pc);
-        try self.call(.csr, d, &.{ try self.k(self.pc), try self.k(w), v });
-        try self.setReg(self.rd(), d);
-        return .end;
-    }
-
-    /// MRET, SRET, WFI, SFENCE.VMA: the helper decides (it may raise an
-    /// illegal instruction); the trap returns set the pc themselves.
-    fn sys(self: *L, what: u32) !Flow {
-        try self.b.movi(.i32, self.g.pc, self.pc);
-        try self.call(.system, null, &.{ try self.k(what), try self.k(self.pc), try self.k(self.raw) });
-        if (what == Sys.mret or what == Sys.sret) {
-            try self.b.emit(.{ .op = .lookup_and_goto_ptr });
-            return .jumped;
-        }
-        if (what == Sys.wfi) {
-            try self.b.movi(.i32, self.g.pc, self.pc +% self.size);
-            try self.b.exitTb(0);
-            return .jumped;
-        }
-        return .end;
-    }
-
-    // -- the A extension ------------------------------------------------------
-
-    fn amo(self: *L) !Flow {
-        if (self.funct3() != 2) return self.illegal();
-        const f5 = self.w >> 27;
-        var mo = memop(.l, false);
-        mo.align_required = true;
-        const a = try self.reg(self.rs1());
-        switch (f5) {
-            2 => {
-                // LR.W: the reservation is the address and the value read.
-                if (self.rs2() != 0) return self.illegal();
-                const d = try self.tmp();
-                const ea = try self.local(a);
-                try self.b.guestLoad(.i32, d, ea, mo);
-                try self.b.mov(.i32, self.g.res_addr, ea);
-                try self.b.mov(.i32, self.g.res_val, d);
-                try self.setReg(self.rd(), d);
-            },
-            3 => {
-                // SC.W, as QEMU does it: at the reserved address, a
-                // compare-and-swap against the value LR read (so a store
-                // that changed the word in between fails it); elsewhere a
-                // failure with no access. rd is 0 on success; the
-                // reservation goes either way.
-                const ea = try self.local(a);
-                const v = try self.local(try self.reg(self.rs2()));
-                const res = try self.local(self.g.res_addr);
-                const done = try self.b.newLabel();
-                try self.b.movi(.i32, self.g.res_addr, 0xffff_ffff);
-                const r = try self.b.newLocal(.i32);
-                try self.b.movi(.i32, r, 1);
-                try self.b.brcond(.i32, .ne, ea, res, done);
-                const old = try self.tmp();
-                try self.b.emit(.{ .op = .cmpxchg, .ty = .i32, .dst = old, .args = .{ ea, self.g.res_val, v, .none }, .mem = mo });
-                try self.b.mov(.i32, r, try self.setcond(.ne, old, self.g.res_val));
-                try self.b.setLabel(done);
-                try self.setReg(self.rd(), r);
-            },
-            0, 1, 4, 8, 12, 16, 20, 24, 28 => {
-                // The AMOs: one read-modify-write (a single hart: nothing
-                // comes between). A fault in either half is the store's
-                // (the CPU knows an AMO by its opcode).
-                const old = try self.tmp();
-                try self.b.guestLoad(.i32, old, a, mo);
-                const c = try self.reg(self.rs2());
-                const new = switch (f5) {
-                    1 => c,
-                    0 => try self.bin(.add, old, c),
-                    4 => try self.bin(.bit_xor, old, c),
-                    12 => try self.bin(.bit_and, old, c),
-                    8 => try self.bin(.bit_or, old, c),
-                    16 => try self.movcond(.lt, old, c, old, c),
-                    20 => try self.movcond(.gt, old, c, old, c),
-                    24 => try self.movcond(.ltu, old, c, old, c),
-                    else => try self.movcond(.gtu, old, c, old, c),
+        /// Lift a block of instructions starting at `start`. A block ends at a
+        /// jump or branch, after `max_insns`, and before an instruction that
+        /// starts on the next page (as QEMU's TBs do).
+        pub fn translate(space: *AddressSpace, layout: Layout, opts: Options, start: u64, mode: u64, max_insns: u32, b: *Block) TranslateError!void {
+            _ = opts;
+            const g = try globals(b, layout);
+            const first: W = @truncate(start);
+            var pc: W = first;
+            var n: u32 = 0;
+            while (n < max_insns) {
+                if (n > 0 and (pc ^ first) & ~@as(W, 0xfff) != 0) break;
+                const in = fetchInsn(space, pc) catch |e| {
+                    // A 32-bit instruction whose second half is on a page that
+                    // faults: QEMU takes the fault translating the block, before
+                    // any of it runs -- here too, at the block's start.
+                    if (n == 0 or e == error.SecondHalf) return TranslateError.FetchFault;
+                    break;
                 };
-                try self.b.guestStore(.i32, a, new, mo);
-                try self.setReg(self.rd(), old);
-            },
-            else => return self.illegal(),
+                try b.insnStart(pc, 0);
+                n += 1;
+                var l = L{ .b = b, .g = &g, .pc = pc, .raw = in.raw, .size = in.size, .priv = @truncate(mode & MODE_PRIV) };
+                const f = if (in.w) |w| blk: {
+                    l.w = w;
+                    break :blk try l.liftOne();
+                } else try l.illegal();
+                switch (f) {
+                    .next => {},
+                    .jumped => {
+                        b.pc_end = pc +% in.size;
+                        return;
+                    },
+                    .end => {
+                        try b.movi(T, g.pc, pc +% in.size);
+                        try b.exitTb(0);
+                        b.pc_end = pc +% in.size;
+                        return;
+                    },
+                }
+                pc +%= in.size;
+            }
+            try b.movi(T, g.pc, pc);
+            try gotoTb(b);
+            b.pc_end = pc;
         }
-        return .next;
-    }
-};
+
+        const L = struct {
+            b: *Block,
+            g: *const G,
+            pc: W,
+            /// The instruction as a 32-bit one (a compressed one expanded).
+            w: u32 = 0,
+            /// Its bits as fetched, for an illegal instruction's mtval.
+            raw: u32,
+            /// 2 or 4.
+            size: u32,
+            priv: u2,
+
+            // -- temps and constants ---------------------------------------------
+
+            fn k(self: *L, v: W) !TempRef {
+                return self.b.constant(T, v);
+            }
+
+            fn tmp(self: *L) !TempRef {
+                return self.b.newTemp(T);
+            }
+
+            fn bin(self: *L, o: Opcode, a: TempRef, x: TempRef) !TempRef {
+                const d = try self.tmp();
+                try self.b.binop(o, T, d, a, x);
+                return d;
+            }
+
+            fn un(self: *L, o: Opcode, a: TempRef) !TempRef {
+                const d = try self.tmp();
+                try self.b.unop(o, T, d, a);
+                return d;
+            }
+
+            /// `v` in a local: a value that must outlive a label (a temp dies at
+            /// one).
+            fn local(self: *L, v: TempRef) !TempRef {
+                const d = try self.b.newLocal(T);
+                try self.b.mov(T, d, v);
+                return d;
+            }
+
+            fn setcond(self: *L, cc: ir.Cond, a: TempRef, x: TempRef) !TempRef {
+                const d = try self.tmp();
+                try self.b.setcond(T, cc, d, a, x);
+                return d;
+            }
+
+            fn movcond(self: *L, cc: ir.Cond, a: TempRef, x: TempRef, yes: TempRef, no: TempRef) !TempRef {
+                const d = try self.tmp();
+                try self.b.movcond(T, cc, d, a, x, yes, no);
+                return d;
+            }
+
+            fn call(self: *L, id: HelperId, dst: ?TempRef, args: []const TempRef) !void {
+                try self.b.callHelper(@intFromEnum(id), T, dst, args, .{});
+            }
+
+            // -- registers and fields -------------------------------------------------
+
+            fn reg(self: *L, n: u32) !TempRef {
+                if (n == 0) return self.k(0);
+                return self.g.x[n];
+            }
+
+            fn setReg(self: *L, n: u32, v: TempRef) !void {
+                if (n == 0) return;
+                try self.b.mov(T, self.g.x[n], v);
+            }
+
+            fn rd(self: *L) u32 {
+                return bits(self.w, 11, 7);
+            }
+            fn rs1(self: *L) u32 {
+                return bits(self.w, 19, 15);
+            }
+            fn rs2(self: *L) u32 {
+                return bits(self.w, 24, 20);
+            }
+            fn funct3(self: *L) u32 {
+                return bits(self.w, 14, 12);
+            }
+            fn funct7(self: *L) u32 {
+                return self.w >> 25;
+            }
+            fn immI(self: *L) W {
+                return sx(sext(self.w >> 20, 12));
+            }
+            fn immS(self: *L) W {
+                return sx(sext(bits(self.w, 31, 25) << 5 | bits(self.w, 11, 7), 12));
+            }
+            fn immB(self: *L) W {
+                const w = self.w;
+                return sx(sext(bit(w, 31) << 12 | bit(w, 7) << 11 | bits(w, 30, 25) << 5 | bits(w, 11, 8) << 1, 13));
+            }
+            fn immJ(self: *L) W {
+                const w = self.w;
+                return sx(sext(bit(w, 31) << 20 | bits(w, 19, 12) << 12 | bit(w, 20) << 11 | bits(w, 30, 21) << 1, 21));
+            }
+            fn immU(self: *L) W {
+                return sx(self.w & 0xffff_f000);
+            }
+
+            // -- exits ------------------------------------------------------------
+
+            /// Raise exception `cause` at this instruction.
+            fn exception(self: *L, cause: u32, tval: W) !Flow {
+                try self.b.movi(T, self.g.pc, self.pc);
+                try self.call(.exception, null, &.{ try self.k(self.pc), try self.k(cause), try self.k(tval) });
+                try self.b.exitTb(0);
+                return .jumped;
+            }
+
+            fn illegal(self: *L) !Flow {
+                return self.exception(Cause.illegal, self.raw);
+            }
+
+            fn exitTo(self: *L, target: W) !void {
+                try self.b.movi(T, self.g.pc, target);
+                try gotoTb(self.b);
+            }
+
+            // -- dispatch -----------------------------------------------------------
+
+            pub fn liftOne(self: *L) !Flow {
+                return switch (self.w & 0x7f) {
+                    0x37 => {
+                        // LUI.
+                        try self.setReg(self.rd(), try self.k(self.immU()));
+                        return .next;
+                    },
+                    0x17 => {
+                        // AUIPC.
+                        try self.setReg(self.rd(), try self.k(self.pc +% self.immU()));
+                        return .next;
+                    },
+                    0x6f => {
+                        // JAL.
+                        try self.setReg(self.rd(), try self.k(self.pc +% self.size));
+                        try self.exitTo(self.pc +% self.immJ());
+                        return .jumped;
+                    },
+                    0x67 => self.jalr(),
+                    0x63 => self.branch(),
+                    0x03 => self.load(),
+                    0x23 => self.store(),
+                    0x13 => self.opImm(),
+                    0x33 => self.op(),
+                    0x1b => if (rv64) self.opImm32() else self.illegal(),
+                    0x3b => if (rv64) self.op32() else self.illegal(),
+                    0x0f => self.miscMem(),
+                    0x73 => self.system(),
+                    0x2f => self.amo(),
+                    else => self.illegal(),
+                };
+            }
+
+            fn jalr(self: *L) !Flow {
+                if (self.funct3() != 0) return self.illegal();
+                // The target before the link: rd may be rs1.
+                const t = try self.bin(.bit_and, try self.bin(.add, try self.reg(self.rs1()), try self.k(self.immI())), try self.k(~@as(W, 1)));
+                try self.b.mov(T, self.g.pc, t);
+                try self.setReg(self.rd(), try self.k(self.pc +% self.size));
+                try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+                return .jumped;
+            }
+
+            fn branch(self: *L) !Flow {
+                const cc: ir.Cond = switch (self.funct3()) {
+                    0 => .eq,
+                    1 => .ne,
+                    4 => .lt,
+                    5 => .ge,
+                    6 => .ltu,
+                    7 => .geu,
+                    else => return self.illegal(),
+                };
+                const taken = try self.b.newLabel();
+                try self.b.brcond(T, cc, try self.reg(self.rs1()), try self.reg(self.rs2()), taken);
+                try self.exitTo(self.pc +% self.size);
+                try self.b.setLabel(taken);
+                try self.exitTo(self.pc +% self.immB());
+                return .jumped;
+            }
+
+            // -- loads and stores ---------------------------------------------------
+
+            fn memop(size: MemOp.Size, signed: bool) MemOp {
+                return .{ .size = size, .signed = signed, .endian = .little };
+            }
+
+            fn addr(self: *L, off: W) !TempRef {
+                if (self.rs1() == 0) return self.k(off);
+                return self.bin(.add, try self.reg(self.rs1()), try self.k(off));
+            }
+
+            fn load(self: *L) !Flow {
+                const mo: MemOp = switch (self.funct3()) {
+                    0 => memop(.b, true),
+                    1 => memop(.w, true),
+                    2 => memop(.l, rv64), // LW sign-extends on RV64
+                    3 => if (rv64) memop(.q, false) else return self.illegal(), // LD
+                    4 => memop(.b, false),
+                    5 => memop(.w, false),
+                    6 => if (rv64) memop(.l, false) else return self.illegal(), // LWU
+                    else => return self.illegal(),
+                };
+                const d = try self.tmp();
+                try self.b.guestLoad(T, d, try self.addr(self.immI()), mo);
+                try self.setReg(self.rd(), d);
+                return .next;
+            }
+
+            fn store(self: *L) !Flow {
+                const mo: MemOp = switch (self.funct3()) {
+                    0 => memop(.b, false),
+                    1 => memop(.w, false),
+                    2 => memop(.l, false),
+                    3 => if (rv64) memop(.q, false) else return self.illegal(), // SD
+                    else => return self.illegal(),
+                };
+                try self.b.guestStore(T, try self.addr(self.immS()), try self.reg(self.rs2()), mo);
+                return .next;
+            }
+
+            // -- arithmetic -----------------------------------------------------------
+
+            fn opImm(self: *L) !Flow {
+                const a = try self.reg(self.rs1());
+                const imm = self.immI();
+                const f3 = self.funct3();
+                // The shifts: funct7 0 (SRAI 0x20) with shamt[5] clear on
+                // RV32; on RV64 funct6 0 (SRAI 0x10) and a six-bit shamt.
+                const shamt = try self.k(imm & (xlen - 1));
+                const f = if (rv64) self.w >> 26 else self.funct7();
+                const sra: u32 = if (rv64) 0x10 else 0x20;
+                const r = switch (f3) {
+                    0 => try self.bin(.add, a, try self.k(imm)),
+                    2 => try self.setcond(.lt, a, try self.k(imm)),
+                    3 => try self.setcond(.ltu, a, try self.k(imm)),
+                    4 => try self.bin(.bit_xor, a, try self.k(imm)),
+                    6 => try self.bin(.bit_or, a, try self.k(imm)),
+                    7 => try self.bin(.bit_and, a, try self.k(imm)),
+                    1 => if (f == 0) try self.bin(.shl, a, shamt) else return self.illegal(),
+                    else => if (f == 0)
+                        try self.bin(.shr, a, shamt)
+                    else if (f == sra)
+                        try self.bin(.sar, a, shamt)
+                    else
+                        return self.illegal(),
+                };
+                try self.setReg(self.rd(), r);
+                return .next;
+            }
+
+            fn op(self: *L) !Flow {
+                const a = try self.reg(self.rs1());
+                const c = try self.reg(self.rs2());
+                const f3 = self.funct3();
+                const r = switch (self.funct7()) {
+                    0 => switch (f3) {
+                        0 => try self.bin(.add, a, c),
+                        1 => try self.bin(.shl, a, try self.bin(.bit_and, c, try self.k(xlen - 1))),
+                        2 => try self.setcond(.lt, a, c),
+                        3 => try self.setcond(.ltu, a, c),
+                        4 => try self.bin(.bit_xor, a, c),
+                        5 => try self.bin(.shr, a, try self.bin(.bit_and, c, try self.k(xlen - 1))),
+                        6 => try self.bin(.bit_or, a, c),
+                        else => try self.bin(.bit_and, a, c),
+                    },
+                    0x20 => switch (f3) {
+                        0 => try self.bin(.sub, a, c),
+                        5 => try self.bin(.sar, a, try self.bin(.bit_and, c, try self.k(xlen - 1))),
+                        else => return self.illegal(),
+                    },
+                    1 => try self.mulDiv(f3, a, c),
+                    else => return self.illegal(),
+                };
+                try self.setReg(self.rd(), r);
+                return .next;
+            }
+
+            /// RV64's word result: the low 32 bits of `v`, sign-extended.
+            fn word(self: *L, v: TempRef) !TempRef {
+                return self.un(.ext32s, v);
+            }
+
+            /// RV64's ADDIW, SLLIW, SRLIW, SRAIW (shamt[5] reserved).
+            fn opImm32(self: *L) !Flow {
+                const a = try self.reg(self.rs1());
+                const imm = self.immI();
+                const shamt = try self.k(imm & 31);
+                const f7 = self.funct7();
+                const r = switch (self.funct3()) {
+                    0 => try self.word(try self.bin(.add, a, try self.k(imm))),
+                    1 => if (f7 == 0) try self.word(try self.bin(.shl, a, shamt)) else return self.illegal(),
+                    5 => switch (f7) {
+                        0 => try self.word(try self.bin(.shr, try self.un(.ext32u, a), shamt)),
+                        0x20 => try self.bin(.sar, try self.word(a), shamt),
+                        else => return self.illegal(),
+                    },
+                    else => return self.illegal(),
+                };
+                try self.setReg(self.rd(), r);
+                return .next;
+            }
+
+            /// RV64's OP-32: ADDW, SUBW, SLLW, SRLW, SRAW, and M's W forms.
+            fn op32(self: *L) !Flow {
+                const a = try self.reg(self.rs1());
+                const c = try self.reg(self.rs2());
+                const f3 = self.funct3();
+                const r = switch (self.funct7()) {
+                    0 => switch (f3) {
+                        0 => try self.word(try self.bin(.add, a, c)),
+                        1 => try self.word(try self.bin(.shl, a, try self.bin(.bit_and, c, try self.k(31)))),
+                        5 => try self.word(try self.bin(.shr, try self.un(.ext32u, a), try self.bin(.bit_and, c, try self.k(31)))),
+                        else => return self.illegal(),
+                    },
+                    0x20 => switch (f3) {
+                        0 => try self.word(try self.bin(.sub, a, c)),
+                        5 => try self.bin(.sar, try self.word(a), try self.bin(.bit_and, c, try self.k(31))),
+                        else => return self.illegal(),
+                    },
+                    1 => switch (f3) {
+                        0 => try self.word(try self.bin(.mul, a, c)),
+                        4, 5, 6, 7 => blk: {
+                            // In 64 bits on the words extended as the
+                            // operation reads them, which cannot overflow:
+                            // -2^31 / -1 is 2^31, whose low word is the
+                            // dividend RV64 wants.
+                            const signed = f3 == 4 or f3 == 6;
+                            const ext: Opcode = if (signed) .ext32s else .ext32u;
+                            break :blk try self.word(try self.divRem(f3, try self.un(ext, a), try self.un(ext, c), false));
+                        },
+                        else => return self.illegal(),
+                    },
+                    else => return self.illegal(),
+                };
+                try self.setReg(self.rd(), r);
+                return .next;
+            }
+
+            /// The M extension. Division by zero gives all ones (DIV, DIVU) and
+            /// the dividend (REM, REMU); the one signed overflow, the most
+            /// negative value / -1, gives the dividend and a remainder of 0 --
+            /// no traps.
+            fn mulDiv(self: *L, f3: u32, a: TempRef, c: TempRef) !TempRef {
+                if (f3 < 4) {
+                    const lo = try self.tmp();
+                    const hi = try self.tmp();
+                    switch (f3) {
+                        0 => {
+                            try self.b.binop(.mul, T, lo, a, c);
+                            return lo;
+                        },
+                        1 => try self.b.op2(.muls2, T, lo, hi, &.{ a, c }),
+                        3 => try self.b.op2(.mulu2, T, lo, hi, &.{ a, c }),
+                        else => {
+                            // MULHSU: the unsigned high half, less rs2 if rs1 is
+                            // negative.
+                            try self.b.op2(.mulu2, T, lo, hi, &.{ a, c });
+                            const neg = try self.bin(.sar, a, try self.k(xlen - 1));
+                            return self.bin(.sub, hi, try self.bin(.bit_and, neg, c));
+                        },
+                    }
+                    return hi;
+                }
+                return self.divRem(f3, a, c, true);
+            }
+
+            /// DIV(U)/REM(U) (`f3` 4-7); `overflow`: the signed overflow can
+            /// happen (it cannot for RV64's W forms, done in 64 bits).
+            fn divRem(self: *L, f3: u32, a: TempRef, c: TempRef, overflow: bool) !TempRef {
+                const signed = f3 == 4 or f3 == 6;
+                const zero = try self.k(0);
+                const by_zero = try self.setcond(.eq, c, zero);
+                var bad = by_zero;
+                if (signed and overflow) {
+                    const min: W = @as(W, 1) << (xlen - 1);
+                    const ov = try self.bin(.bit_and, try self.setcond(.eq, a, try self.k(min)), try self.setcond(.eq, c, try self.k(~@as(W, 0))));
+                    bad = try self.bin(.bit_or, bad, ov);
+                }
+                // A safe divisor; the results for the special cases are chosen after.
+                const div = try self.movcond(.ne, bad, zero, try self.k(1), c);
+                if (f3 == 4 or f3 == 5) {
+                    // DIV, DIVU: by zero, all ones; the overflow divides by 1.
+                    const q = try self.bin(if (signed) .divs else .divu, a, div);
+                    return self.movcond(.ne, by_zero, zero, try self.k(~@as(W, 0)), q);
+                }
+                // REM, REMU: by zero, the dividend; the overflow, 0 (a % 1).
+                const r = try self.bin(if (signed) .rems else .remu, a, div);
+                return self.movcond(.ne, by_zero, zero, a, r);
+            }
+
+            // -- FENCE, FENCE.I -----------------------------------------------------
+
+            fn miscMem(self: *L) !Flow {
+                return switch (self.funct3()) {
+                    0 => .next, // FENCE (and PAUSE): nothing to order on one hart
+                    // FENCE.I: the next instruction is fetched again, after any
+                    // store that changed it.
+                    1 => .end,
+                    else => self.illegal(),
+                };
+            }
+
+            // -- SYSTEM -------------------------------------------------------------
+
+            fn system(self: *L) !Flow {
+                const w = self.w;
+                const f3 = self.funct3();
+                if (f3 == 0) {
+                    switch (w) {
+                        0x0000_0073 => return self.exception(Cause.ecall_u, 0),
+                        0x0010_0073 => return self.exception(Cause.breakpoint, self.pc),
+                        0x3020_0073 => return self.sys(Sys.mret),
+                        0x1020_0073 => return self.sys(Sys.sret),
+                        0x1050_0073 => return self.sys(Sys.wfi),
+                        else => {},
+                    }
+                    // SFENCE.VMA rs1, rs2.
+                    if (w >> 25 == 0x09 and bits(w, 11, 7) == 0) return self.sys(Sys.sfence_vma);
+                    return self.illegal();
+                }
+                if (f3 == 4) return self.illegal();
+                // CSRRW, CSRRS, CSRRC and their immediate forms.
+                const v = if (f3 >= 5) try self.k(self.rs1()) else try self.reg(self.rs1());
+                const d = try self.tmp();
+                try self.b.movi(T, self.g.pc, self.pc);
+                try self.call(.csr, d, &.{ try self.k(self.pc), try self.k(w), v });
+                try self.setReg(self.rd(), d);
+                return .end;
+            }
+
+            /// MRET, SRET, WFI, SFENCE.VMA: the helper decides (it may raise an
+            /// illegal instruction); the trap returns set the pc themselves.
+            fn sys(self: *L, what: u32) !Flow {
+                try self.b.movi(T, self.g.pc, self.pc);
+                try self.call(.system, null, &.{ try self.k(what), try self.k(self.pc), try self.k(self.raw) });
+                if (what == Sys.mret or what == Sys.sret) {
+                    try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+                    return .jumped;
+                }
+                if (what == Sys.wfi) {
+                    try self.b.movi(T, self.g.pc, self.pc +% self.size);
+                    try self.b.exitTb(0);
+                    return .jumped;
+                }
+                return .end;
+            }
+
+            // -- the A extension ------------------------------------------------------
+
+            fn amo(self: *L) !Flow {
+                // .W, and RV64's .D.
+                const size: MemOp.Size = switch (self.funct3()) {
+                    2 => .l,
+                    3 => if (rv64) .q else return self.illegal(),
+                    else => return self.illegal(),
+                };
+                const f5 = self.w >> 27;
+                // A word is sign-extended into an RV64 register.
+                var mo = memop(size, rv64 and size == .l);
+                mo.align_required = true;
+                const a = try self.reg(self.rs1());
+                switch (f5) {
+                    2 => {
+                        // LR: the reservation is the address and the value read.
+                        if (self.rs2() != 0) return self.illegal();
+                        const d = try self.tmp();
+                        const ea = try self.local(a);
+                        try self.b.guestLoad(T, d, ea, mo);
+                        try self.b.mov(T, self.g.res_addr, ea);
+                        try self.b.mov(T, self.g.res_val, d);
+                        try self.setReg(self.rd(), d);
+                    },
+                    3 => {
+                        // SC, as QEMU does it: at the reserved address, a
+                        // compare-and-swap against the value LR read (so a store
+                        // that changed the word in between fails it); elsewhere a
+                        // failure with no access. rd is 0 on success; the
+                        // reservation goes either way.
+                        const ea = try self.local(a);
+                        const v = try self.local(try self.reg(self.rs2()));
+                        const res = try self.local(self.g.res_addr);
+                        const done = try self.b.newLabel();
+                        try self.b.movi(T, self.g.res_addr, ~@as(W, 0));
+                        const r = try self.b.newLocal(T);
+                        try self.b.movi(T, r, 1);
+                        try self.b.brcond(T, .ne, ea, res, done);
+                        const old = try self.tmp();
+                        try self.b.emit(.{ .op = .cmpxchg, .ty = T, .dst = old, .args = .{ ea, self.g.res_val, v, .none }, .mem = mo });
+                        // (The word read comes back zero-extended.)
+                        const got = if (rv64 and size == .l) try self.word(old) else old;
+                        try self.b.mov(T, r, try self.setcond(.ne, got, self.g.res_val));
+                        try self.b.setLabel(done);
+                        try self.setReg(self.rd(), r);
+                    },
+                    0, 1, 4, 8, 12, 16, 20, 24, 28 => {
+                        // The AMOs: one read-modify-write (a single hart: nothing
+                        // comes between). A fault in either half is the store's
+                        // (the CPU knows an AMO by its opcode). An RV64 .W
+                        // compares and adds the sign-extended words.
+                        const old = try self.tmp();
+                        try self.b.guestLoad(T, old, a, mo);
+                        var c = try self.reg(self.rs2());
+                        if (rv64 and size == .l and (f5 >= 16)) c = try self.word(c);
+                        const new = switch (f5) {
+                            1 => c,
+                            0 => try self.bin(.add, old, c),
+                            4 => try self.bin(.bit_xor, old, c),
+                            12 => try self.bin(.bit_and, old, c),
+                            8 => try self.bin(.bit_or, old, c),
+                            16 => try self.movcond(.lt, old, c, old, c),
+                            20 => try self.movcond(.gt, old, c, old, c),
+                            24 => try self.movcond(.ltu, old, c, old, c),
+                            else => try self.movcond(.gtu, old, c, old, c),
+                        };
+                        try self.b.guestStore(T, a, new, mo);
+                        try self.setReg(self.rd(), old);
+                    },
+                    else => return self.illegal(),
+                }
+                return .next;
+            }
+        };
+    };
+}
 
 test "compressed instructions expand to their 32-bit forms" {
     const t = std.testing;
@@ -787,4 +952,21 @@ test "compressed instructions expand to their 32-bit forms" {
     try t.expectEqual(@as(?u32, 0x00100073), expand(0x9002)); // c.ebreak
     try t.expectEqual(@as(?u32, null), expand(0x1006)); // c.slli with shamt[5]
     try t.expectEqual(@as(?u32, null), expand(0x2502)); // c.fldsp
+}
+
+test "RV64's compressed instructions expand to their 32-bit forms" {
+    const t = std.testing;
+    // Encodings from llvm-mc -triple riscv64 -mattr=+c --show-encoding.
+    try t.expectEqual(@as(?u32, 0x00853403), expandX(64, 0x6500)); // c.ld s0, 8(a0)
+    try t.expectEqual(@as(?u32, 0x00853423), expandX(64, 0xe500)); // c.sd s0, 8(a0)
+    try t.expectEqual(@as(?u32, 0x00813503), expandX(64, 0x6522)); // c.ldsp a0, 8(sp)
+    try t.expectEqual(@as(?u32, 0x00a13423), expandX(64, 0xe42a)); // c.sdsp a0, 8(sp)
+    try t.expectEqual(@as(?u32, 0xfff5051b), expandX(64, 0x357d)); // c.addiw a0, -1
+    try t.expectEqual(@as(?u32, 0x00b4043b), expandX(64, 0x9c2d)); // c.addw s0, a1
+    try t.expectEqual(@as(?u32, 0x40b4043b), expandX(64, 0x9c0d)); // c.subw s0, a1
+    try t.expectEqual(@as(?u32, 0x03f51513), expandX(64, 0x157e)); // c.slli a0, 63
+    try t.expectEqual(@as(?u32, 0x42145413), expandX(64, 0x9405)); // c.srai s0, 33
+    try t.expectEqual(@as(?u32, null), expandX(64, 0x2001)); // c.addiw to x0
+    try t.expectEqual(@as(?u32, null), expandX(64, 0x2502)); // c.fldsp
+    try t.expectEqual(@as(?u32, null), expand(0x6500)); // RV32's c.flw
 }
