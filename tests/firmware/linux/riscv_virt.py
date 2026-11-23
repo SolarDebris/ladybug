@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Linux on QEMU's RISC-V virt to a shell prompt: the RV-4 acceptance boot.
 
-    riscv_virt.py --record OUT [--ladybug BIN] | --check FILE
+    riscv_virt.py [--xlen 64] --record OUT [--ladybug BIN] | --check FILE
+
+--xlen 64 is RV64's boot (PLAN.md M20, RV64-5): firmware/build_riscv64.sh's
+images (an RV64IMAC lp64 userland, Linux 6.12.47's defconfig without
+modules), qemu-system-riscv64 with oracle_riscv.CPU64, and
+machines/riscv64-virt-linux.json / .dtb; its transcript is
+linux/expected/riscv64-virt.qemu.console.
 
 The images come from firmware/build_riscv32.sh (Buildroot 2025.11.3: an
 RV32IMAC soft-float musl userland as the initramfs of Linux 6.12.47's
@@ -48,7 +54,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tests", "firmware"))
-from oracle_riscv import CPU  # noqa: E402
+from oracle_riscv import CPU, CPU64  # noqa: E402
 
 IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv32")
 MACHINE = os.path.join(REPO, "machines", "riscv-virt-linux.json")
@@ -57,6 +63,26 @@ QEMU_ARGS = ["-M", "virt", "-cpu", CPU, "-m", "256",
              "-bios", os.path.join(IMAGES, "fw_dynamic.bin"), "-dtb", DTB,
              "-icount", "shift=3,sleep=off", "-rtc", "clock=vm,base=2026-10-01T00:00:00",
              "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot"]
+
+
+QEMU = "qemu-system-riscv32"
+XLEN = 32
+
+
+def configure(xlen):
+    """Point the module at RV64's images, machine and QEMU."""
+    global IMAGES, MACHINE, DTB, QEMU_ARGS, QEMU, XLEN, MILESTONES
+    if xlen != 64:
+        return
+    XLEN = 64
+    IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv64")
+    MACHINE = os.path.join(REPO, "machines", "riscv64-virt-linux.json")
+    DTB = os.path.join(REPO, "machines", "riscv64-virt-linux.dtb")
+    QEMU = "qemu-system-riscv64"
+    QEMU_ARGS = [CPU64 if a == CPU else DTB if a.endswith("riscv-virt-linux.dtb") else
+                 os.path.join(IMAGES, "fw_dynamic.bin") if a.endswith("fw_dynamic.bin") else a
+                 for a in QEMU_ARGS]
+    MILESTONES = [m.replace("rv32imac", "rv64imac").replace("riscv32", "riscv64") for m in MILESTONES]
 
 
 def image():
@@ -117,7 +143,7 @@ def record(out: str, timeout: float, ladybug: str | None = None, machine: str | 
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         step = 300
     else:
-        p = subprocess.Popen(["qemu-system-riscv32"] + QEMU_ARGS + ["-kernel", image()],
+        p = subprocess.Popen([QEMU] + QEMU_ARGS + ["-kernel", image()],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         step = 60
     buf = b""
@@ -165,10 +191,12 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
     ap.add_argument("--machine", help="with --ladybug: the machine file")
+    ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     a = ap.parse_args(argv)
+    configure(a.xlen)
     if a.record:
         if not os.path.exists(image()):
-            print(f"riscv_virt: no {image()} (firmware/build_riscv32.sh)")
+            print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}.sh)")
             return 2
         return record(a.record, a.timeout, a.ladybug, a.machine)
     if a.check:
