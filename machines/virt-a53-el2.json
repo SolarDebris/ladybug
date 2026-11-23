@@ -1,0 +1,36 @@
+{
+  "name": "virt-a53-el2",
+  "description": "QEMU's `virt,virtualization=on` with a Cortex-A53, as qemu-system-aarch64 -M virt,virtualization=on -cpu cortex-a53 lays it out: virt-a53.json's DRAM, GICv2, PL011 and timer, and a core with EL2 (no EL3) that a bare -kernel ELF enters at EL2h with every exception masked; ID_AA64PFR0 says EL2. PSCI is QEMU's on the SMC conduit, as virt has it for a guest with EL2: an SMC with a PSCI function ID is answered, any other is UNDEFINED (or HCR_EL2.TSC's trap).",
+  "arch": "armv8a",
+  "cpu": "cortex-a53",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm"
+      }
+    }
+  ],
+  "unmapped": "log",
+  "psci": true,
+  "exception_levels": 2
+}

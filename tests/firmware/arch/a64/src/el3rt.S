@@ -106,6 +106,20 @@ take_el\el:
     cmp x0, #0x17
     b.hi 1f
     and x3, x2, #0xffff
+.if \el == 2
+    /* An SMC at EL2 is HCR_EL2.TSC's trap, which returns to the SMC: skip. */
+    cmp x0, #0x17
+    b.eq 1f
+    /* HVC #0x60 at EL2: clear HCR_EL2.VI and VF (the virtual interrupts
+     * EL1's handler has taken). */
+    cmp x3, #0x60
+    b.ne 4f
+    mrs x0, HCR_EL2
+    bic x0, x0, #0xc0
+    msr HCR_EL2, x0
+    b 2f
+4:
+.endif
     cmp x3, #0xff
     b.ne 2f
     /* A return to run_at() at this EL. */

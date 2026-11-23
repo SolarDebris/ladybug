@@ -614,6 +614,7 @@ pub const Cpu = struct {
     /// Is stage 1 translation on in the current regime? SCTLR_ELx.M, and
     /// for EL1&0 not HCR_EL2.TGE or DC, which turn it off.
     fn mmuOn(self: *const Cpu) bool {
+        if (self.state.el <= 1 and self.hcrEff() & HCR.VM != 0) return true;
         if (self.curSctlr() & 1 == 0) return false;
         if (self.state.el <= 1 and self.hcrEff() & (HCR.TGE | HCR.DC) != 0) return false;
         return true;
@@ -781,7 +782,8 @@ pub const Cpu = struct {
     }
 
     fn syncUnalign(self: *Cpu) void {
-        self.unalign_trap = self.curSctlr() & 2 != 0 or !self.mmuOn();
+        const s1_off = self.curSctlr() & 1 == 0 or (self.state.el <= 1 and self.hcrEff() & (HCR.TGE | HCR.DC) != 0);
+        self.unalign_trap = self.curSctlr() & 2 != 0 or s1_off;
     }
 
     // -- translation --------------------------------------------------------------
@@ -832,7 +834,18 @@ pub const Cpu = struct {
     }
 
     fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
-        return self.regimeRegs(@intCast(self.state.el));
+        var r = self.regimeRegs(@intCast(self.state.el));
+        if (self.state.el <= 1) self.withStage2(&r);
+        return r;
+    }
+
+    /// EL1&0 under HCR_EL2.VM: stage 2 after stage 1 (or alone, with stage
+    /// 1 off).
+    fn withStage2(self: *const Cpu, r: *mmu_mod.Regs) void {
+        const hcr = self.hcrEff();
+        if (hcr & HCR.VM == 0) return;
+        r.s2 = .{ .vtcr = self.sys.vtcr, .vttbr = self.sys.vttbr };
+        r.s1_off = self.sys.sctlr & 1 == 0 or hcr & (HCR.TGE | HCR.DC) != 0;
     }
 
     /// Accesses at EL1 and above are privileged, but for EL1's
@@ -860,6 +873,7 @@ pub const Cpu = struct {
         if (self.cfg.stop_on_fault) {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
+        if (f.err == error.Translation and self.mmu_fault.stage2) return self.stage2Abort(f);
         const lower = self.syncTarget() > self.state.el;
         const fsc: u64 = switch (f.err) {
             error.Unaligned => 0x21,
@@ -877,6 +891,65 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// A stage 2 fault: to EL2, as an abort from a lower EL, with the IPA's
+    /// page in HPFAR_EL2, S1PTW on a fault reading stage 1's tables, and --
+    /// for a data abort by a single load or store that does not write its
+    /// base back -- the instruction syndrome QEMU gives (ISV, SAS, SSE, SRT,
+    /// SF, AR).
+    fn stage2Abort(self: *Cpu, f: emu.engine.MemFault) ?Stop {
+        const mf = self.mmu_fault;
+        var iss: u64 = mf.fsc;
+        if (mf.s1ptw) iss |= 1 << 7;
+        self.sys.hpfar = (mf.ipa >> 12) << 4;
+        if (f.kind == .fetch) {
+            self.logFault("iabt (stage 2)", f.pc);
+            self.takeExceptionTo(2, .sync, f.pc, esrOf(EC.iabt_lower, iss), f.va);
+            return null;
+        }
+        self.logFault("dabt (stage 2)", f.pc);
+        if (f.kind == .write and !mf.s1ptw) iss |= 1 << 6;
+        if (!mf.s1ptw) {
+            const raw = self.space.fetch(f.pc, 4, .little) catch null;
+            if (raw) |w| iss |= dataAbortSyndrome(@truncate(w));
+        }
+        self.takeExceptionTo(2, .sync, f.pc, esrOf(EC.dabt_lower, iss), f.va);
+        return null;
+    }
+
+    /// The instruction syndrome of a data abort (ISS[24:14]) for the loads
+    /// and stores QEMU gives one: single general-register loads and stores
+    /// with an unsigned offset, a register offset, unscaled, unprivileged or
+    /// literal (not pre- or post-indexed), and LDAR/STLR; zero otherwise.
+    fn dataAbortSyndrome(x: u32) u64 {
+        const rt: u64 = x & 0x1f;
+        var size: u64 = x >> 30;
+        var opc: u64 = (x >> 22) & 3;
+        var ar: u64 = 0;
+        if (x & 0x3b00_0000 == 0x3900_0000) {
+            // Unsigned offset.
+        } else if (x & 0x3b20_0c00 == 0x3820_0800) {
+            // Register offset.
+        } else if (x & 0x3b20_0000 == 0x3800_0000) {
+            const idx = (x >> 10) & 3;
+            if (idx == 1 or idx == 3) return 0; // post-, pre-index
+        } else if (x & 0x3b00_0000 == 0x1800_0000) {
+            // Literal: opc 00 W, 01 X, 10 LDRSW, 11 PRFM.
+            const lopc = x >> 30;
+            if (lopc == 3) return 0;
+            size = if (lopc == 0) 2 else if (lopc == 1) 3 else 2;
+            opc = if (lopc == 2) 2 else 1;
+        } else if ((x >> 24) & 0x3f == 0b001000 and (x >> 23) & 1 == 1 and (x >> 21) & 1 == 0 and (x >> 15) & 1 == 1) {
+            // LDAR/STLR (and the byte and halfword forms).
+            ar = 1;
+            opc = if ((x >> 22) & 1 == 1) 1 else 0;
+        } else return 0;
+        if (x & (1 << 26) != 0 and ar == 0) return 0; // SIMD&FP
+        if (opc >= 2 and size == 3) return 0; // PRFM
+        const sign: u64 = @intFromBool(opc >= 2);
+        const sf: u64 = if (sign == 1) @intFromBool(opc == 2) else @intFromBool(size == 3);
+        return (1 << 24) | (size << 22) | (sign << 21) | (rt << 16) | (sf << 15) | (ar << 14);
+    }
+
     /// Between blocks: the timer's outputs, then an IRQ or FIQ the GIC
     /// signals and PSTATE does not mask (D A I F in bits 3:0) -- taken
     /// with the next instruction as the return address. A pending one wakes
@@ -885,9 +958,9 @@ pub const Cpu = struct {
         _ = space;
         self.last_retired = now;
         self.updateTimer(now);
-        const g = self.gic orelse return null;
-        const irq = g.irqOut();
-        const fiq = g.fiqOut();
+        const g = self.gic;
+        const irq = if (g) |x| x.irqOut() else false;
+        const fiq = if (g) |x| x.fiqOut() else false;
         const s = &self.state;
         if (fiq) if (self.physTarget(true)) |t| {
             settle.run();
@@ -899,7 +972,24 @@ pub const Cpu = struct {
             self.takeExceptionTo(t, .irq, s.pc, null, null);
             return null;
         };
-        if (self.sleeping != .awake and (irq or fiq)) self.sleeping = .awake;
+        // The virtual interrupts HCR_EL2.VI/VF hold pending, at EL1 and EL0
+        // while IMO/FMO route the physical ones to EL2 (and not TGE): to
+        // EL1, masked by PSTATE.I/F (QEMU's order: VIRQ before VFIQ).
+        const hcr = self.hcrEff();
+        const virt_ok = s.el <= 1 and hcr & HCR.TGE == 0;
+        const virq = virt_ok and hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI;
+        const vfiq = virt_ok and hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF;
+        if (virq and s.daif & 2 == 0) {
+            settle.run();
+            self.takeExceptionTo(1, .irq, s.pc, null, null);
+            return null;
+        }
+        if (vfiq and s.daif & 1 == 0) {
+            settle.run();
+            self.takeExceptionTo(1, .fiq, s.pc, null, null);
+            return null;
+        }
+        if (self.sleeping != .awake and (irq or fiq or virq or vfiq)) self.sleeping = .awake;
         return null;
     }
 
@@ -1237,8 +1327,19 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// WFI, unless trapped (QEMU's check_wfx_trap): at EL0 by
+    /// SCTLR_EL1.nTWI clear (to EL1, or EL2 under TGE), below EL2 by
+    /// HCR_EL2.TWI, below EL3 by SCR_EL3.TWI -- EC 0x01, returning to the
+    /// WFI itself.
     fn hWfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        const at = args[0];
+        const el = self.state.el;
+        const esr = esrOf(EC.wfx, (1 << 24) | (0xe << 20));
+        const why: Stop = .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+        if (el == 0 and self.sys.sctlr & (1 << 16) == 0) return self.raise(at, at, esr, null, why);
+        if (el < 2 and self.hcrEff() & HCR.TWI != 0) return self.raiseTo(2, at, at, esr, null, why);
+        if (el < 3 and self.hasEl3() and self.sys.scr & SCR.TWI != 0) return self.raiseTo(3, at, at, esr, null, why);
         self.sleeping = .wfi;
         self.sleep_pc = args[0];
         return 0;
@@ -1371,7 +1472,7 @@ pub const Cpu = struct {
                 else => 3,
             };
             const el0 = (op1 == 0 and op2 >= 2) or (op1 == 4 and op2 >= 6);
-            self.addressTranslate(el, args[1], op2 & 1 == 1, el0);
+            self.addressTranslate(el, args[1], op2 & 1 == 1, el0, op1 == 4 and op2 >= 4);
             return 0;
         }
         if (crn == 7) {
@@ -1420,10 +1521,11 @@ pub const Cpu = struct {
     /// fault's status code (6:1); bit 11 reads as one either way, as QEMU
     /// has it. The walk is a fresh one (the TLB keeps no attributes). With
     /// the MMU off the address is its own translation.
-    fn addressTranslate(self: *Cpu, el: u2, va: u64, write: bool, el0: bool) void {
+    fn addressTranslate(self: *Cpu, el: u2, va: u64, write: bool, el0: bool, two_stage: bool) void {
         const kind: emu.space.AccessKind = if (write) .write else .read;
-        const regs = self.regimeRegs(el);
-        if (regs.sctlr & 1 == 0) {
+        var regs = self.regimeRegs(el);
+        if (two_stage) self.withStage2(&regs);
+        if (regs.sctlr & 1 == 0 and regs.s2 == null) {
             self.sys.par = (va & 0x0000_ffff_ffff_f000) | (1 << 11);
             return;
         }

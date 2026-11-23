@@ -34,13 +34,26 @@ pub const Regs = struct {
     gran16: bool = false,
     /// The EL2 or EL3 regime: one range, one privilege, no ASIDs.
     single: bool = false,
+    /// EL1&0 under HCR_EL2.VM: the IPA stage 1 gives (and every address
+    /// its walk reads) goes through stage 2.
+    s2: ?Stage2 = null,
+    /// Stage 1 off (SCTLR_EL1.M clear) with stage 2 on: the VA is the IPA.
+    s1_off: bool = false,
 };
+
+/// Stage 2's registers.
+pub const Stage2 = struct { vtcr: u64, vttbr: u64 };
 
 /// The status code of the last failed translation: ESR's DFSC/IFSC. On
 /// a walk that succeeds, the leaf descriptor (for AT's PAR_EL1).
 pub const Fault = struct {
     fsc: u6 = 0,
     leaf: u64 = 0,
+    /// The fault is stage 2's: taken to EL2, with the IPA for HPFAR_EL2 --
+    /// on a read of stage 1's tables (S1PTW) or of the access itself.
+    stage2: bool = false,
+    s1ptw: bool = false,
+    ipa: u64 = 0,
 
     pub fn translation(level: u2) u6 {
         return 0x04 | @as(u6, level);
@@ -85,7 +98,14 @@ pub const Tlb = struct {
         perms: Perms = .{},
         /// The level of the leaf descriptor, for a permission fault.
         level: u2 = 3,
+        /// Under stage 2: what it allows (read, write, execute, for any
+        /// EL), its leaf's level, and the IPA's page.
+        s2: S2Perms = .{},
+        s2level: u2 = 3,
+        ipa_pn: u64 = 0,
     };
+
+    pub const S2Perms = packed struct(u3) { r: bool = true, w: bool = true, x: bool = true };
 
     pub fn flush(self: *Tlb) void {
         for (&self.entries) |*e| e.valid = false;
@@ -142,9 +162,134 @@ fn readDesc(space: *AddressSpace, pa: u64) ?u64 {
     return std.mem.readInt(u64, &buf, .little);
 }
 
+fn s2Allowed(p: Tlb.S2Perms, kind: AccessKind) bool {
+    return switch (kind) {
+        .read => p.r,
+        .write => p.w,
+        .fetch => p.x,
+    };
+}
+
+const S2Out = struct { pa: u64, perms: Tlb.S2Perms, level: u2 };
+
+/// Stage 2's walk of `ipa` (VTCR_EL2: T0SZ, SL0, TG0; VTTBR_EL2), with
+/// the starting level's tables concatenated as wide as T0SZ needs. On a
+/// fault, `fault` has its status code, the IPA and `stage2`.
+fn stage2Walk(space: *AddressSpace, s2: Stage2, ipa: u64, gran16: bool, fault: *Fault) AccessError!S2Out {
+    const vtcr = s2.vtcr;
+    const tsz: u6 = std.math.clamp(@as(u6, @truncate(vtcr & 0x3f)), 16, 39);
+    const inputsize: u7 = 64 - @as(u7, tsz);
+    const g = granuleShift(0, (vtcr >> 14) & 3, gran16);
+    const sl0: u2 = @truncate(vtcr >> 6);
+    fault.stage2 = true;
+    fault.ipa = ipa;
+    if (ipa >> @intCast(inputsize) != 0) {
+        fault.fsc = Fault.translation(0);
+        return AccessError.Translation;
+    }
+    const stride: u6 = g - 3;
+    var level: u3 = switch (g) {
+        16 => 3 - @as(u3, sl0),
+        else => 2 -% @as(u3, sl0),
+    };
+    if (level > 3) level = 0;
+    var table: u64 = s2.vttbr & 0x0000_ffff_ffff_fffe;
+    var first = true;
+    while (true) {
+        const shift: u7 = @as(u7, g) + @as(u7, stride) * (3 - @as(u7, level));
+        const width: u7 = if (first) inputsize - shift else @min(@as(u7, stride), inputsize - shift);
+        first = false;
+        const idx = (ipa >> @intCast(shift)) & ((@as(u64, 1) << @intCast(width)) - 1);
+        const base = table & ~((@as(u64, 1) << @intCast(width + 3)) - 1);
+        const lvl: u2 = @intCast(level);
+        const desc = readDesc(space, base + idx * 8) orelse {
+            fault.fsc = Fault.walkAbort(lvl);
+            return AccessError.Translation;
+        };
+        if (desc & 1 == 0) {
+            fault.fsc = Fault.translation(lvl);
+            return AccessError.Translation;
+        }
+        const is_table = desc & 2 != 0;
+        if (level < 3 and is_table) {
+            table = desc & 0x0000_ffff_ffff_f000 & ~((@as(u64, 1) << g) - 1);
+            level += 1;
+            continue;
+        }
+        const block_ok = level == 2 or (level == 1 and g == 12);
+        if ((level == 3 and !is_table) or (level < 3 and !block_ok)) {
+            fault.fsc = Fault.translation(lvl);
+            return AccessError.Translation;
+        }
+        if ((desc >> 10) & 1 == 0) {
+            fault.fsc = Fault.accessFlag(lvl);
+            return AccessError.Translation;
+        }
+        const pa = (desc & 0x0000_ffff_ffff_ffff & ~((@as(u64, 1) << @intCast(shift)) - 1)) | (ipa & ((@as(u64, 1) << @intCast(shift)) - 1));
+        return .{
+            .pa = pa,
+            .perms = .{ .r = (desc >> 6) & 1 != 0, .w = (desc >> 7) & 1 != 0, .x = (desc >> 54) & 1 == 0 },
+            .level = lvl,
+        };
+    }
+}
+
+/// A read of stage 1's tables: through stage 2 when there is one, where a
+/// fault is a stage 2 fault on the walk (S1PTW).
+fn readTable(space: *AddressSpace, regs: Regs, addr: u64, fault: *Fault, lvl: u2) AccessError!u64 {
+    var pa = addr;
+    if (regs.s2) |s2| {
+        const o = stage2Walk(space, s2, addr, regs.gran16, fault) catch |e| {
+            fault.s1ptw = true;
+            return e;
+        };
+        if (!o.perms.r) {
+            fault.fsc = Fault.permission(o.level);
+            fault.s1ptw = true;
+            return AccessError.Translation;
+        }
+        pa = o.pa;
+        fault.stage2 = false;
+    }
+    return readDesc(space, pa) orelse {
+        fault.fsc = Fault.walkAbort(lvl);
+        return AccessError.Translation;
+    };
+}
+
+/// Stage 2 for the IPA stage 1 gave (or the VA, stage 1 off): the PA, the
+/// TLB entry finished with what stage 2 allows, a stage 2 fault if it
+/// does not allow `kind`.
+fn finishStage2(space: *AddressSpace, tlb: *Tlb, regs: Regs, e: *Tlb.Entry, ipa: u64, va: u64, kind: AccessKind, fault: *Fault) AccessError!u64 {
+    const s2 = regs.s2 orelse return ipa;
+    const o = try stage2Walk(space, s2, ipa, regs.gran16, fault);
+    fault.stage2 = false;
+    e.ipa_pn = ipa >> 12;
+    e.ppn = o.pa >> 12;
+    e.s2 = o.perms;
+    e.s2level = o.level;
+    tlb.put(e.*);
+    if (!s2Allowed(o.perms, kind)) {
+        fault.stage2 = true;
+        fault.ipa = ipa;
+        fault.fsc = Fault.permission(o.level);
+        return AccessError.Translation;
+    }
+    return (o.pa & ~@as(u64, 0xfff)) | (va & 0xfff);
+}
+
 /// Translate `va` for an access of `kind`, at EL1 (`priv`) or EL0. The
 /// physical address, or `error.Translation` with `fault.fsc` saying why.
 pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: AccessKind, priv: bool, fault: *Fault) AccessError!u64 {
+    fault.stage2 = false;
+    fault.s1ptw = false;
+    if (regs.s1_off) {
+        // Stage 2 alone: the VA is the IPA, and stage 1 allows anything.
+        const vpn0 = va >> 12;
+        if (tlb.find(vpn0, 0)) |e| return hit(e, va, kind, priv, fault);
+        var e: Tlb.Entry = .{ .valid = true, .global = true, .vpn = vpn0, .perms = .{ .r1 = true, .w1 = true, .x1 = true, .r0 = true, .w0 = true, .x0 = true } };
+        return finishStage2(space, tlb, regs, &e, va, va, kind, fault);
+    }
     const tcr = regs.tcr;
     const half: u1 = if (regs.single) 0 else @truncate(va >> 55);
     const tbi = if (regs.single) (tcr >> 20) & 1 == 1 else (tcr >> (37 + @as(u6, half))) & 1 == 1;
@@ -165,13 +310,7 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
     const asid_ttbr = if ((tcr >> 22) & 1 == 1) regs.ttbr1 else regs.ttbr0;
     const asid: u16 = if (regs.single) 0 else if ((tcr >> 36) & 1 == 1) @truncate(asid_ttbr >> 48) else @as(u16, @truncate(asid_ttbr >> 48)) & 0xff;
     const vpn = clean >> 12;
-    if (tlb.find(vpn, asid)) |e| {
-        if (!allowed(e.perms, kind, priv)) {
-            fault.fsc = Fault.permission(e.level);
-            return AccessError.Translation;
-        }
-        return (e.ppn << 12) | (va & 0xfff);
-    }
+    if (tlb.find(vpn, asid)) |e| return hit(e, va, kind, priv, fault);
 
     const g = granuleShift(half, (tcr >> (if (half == 0) @as(u6, 14) else 30)) & 3, regs.gran16);
     const stride: u6 = g - 3;
@@ -188,10 +327,7 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
         // The table is aligned to its own size.
         const base = table & ~((@as(u64, 1) << @intCast(width + 3)) - 1);
         const lvl: u2 = @intCast(level);
-        const desc = readDesc(space, base + idx * 8) orelse {
-            fault.fsc = Fault.walkAbort(lvl);
-            return AccessError.Translation;
-        };
+        const desc = try readTable(space, regs, base + idx * 8, fault, lvl);
         if (desc & 1 == 0) {
             fault.fsc = Fault.translation(lvl);
             return AccessError.Translation;
@@ -239,7 +375,7 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
         const out = (desc & 0x0000_ffff_ffff_ffff & ~((@as(u64, 1) << @intCast(shift)) - 1)) | (clean & ((@as(u64, 1) << @intCast(shift)) - 1));
         fault.leaf = desc;
         if (!regs.single and (desc >> 11) & 1 != 0 and half == 1) tlb.upper_ng = true;
-        tlb.put(.{
+        var e: Tlb.Entry = .{
             .valid = true,
             .global = regs.single or (desc >> 11) & 1 == 0,
             .vpn = vpn,
@@ -247,13 +383,32 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
             .ppn = out >> 12,
             .perms = p,
             .level = lvl,
-        });
+        };
         if (!allowed(p, kind, priv)) {
+            // Under stage 2 the entry would want its IPA's translation too.
+            if (regs.s2 == null) tlb.put(e);
             fault.fsc = Fault.permission(lvl);
             return AccessError.Translation;
         }
+        if (regs.s2 != null) return finishStage2(space, tlb, regs, &e, out, va, kind, fault);
+        tlb.put(e);
         return out;
     }
+}
+
+/// A TLB hit: stage 1's permission, then stage 2's.
+fn hit(e: *const Tlb.Entry, va: u64, kind: AccessKind, priv: bool, fault: *Fault) AccessError!u64 {
+    if (!allowed(e.perms, kind, priv)) {
+        fault.fsc = Fault.permission(e.level);
+        return AccessError.Translation;
+    }
+    if (!s2Allowed(e.s2, kind)) {
+        fault.stage2 = true;
+        fault.ipa = (e.ipa_pn << 12) | (va & 0xfff);
+        fault.fsc = Fault.permission(e.s2level);
+        return AccessError.Translation;
+    }
+    return (e.ppn << 12) | (va & 0xfff);
 }
 
 fn allowed(p: Perms, kind: AccessKind, priv: bool) bool {
