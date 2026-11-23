@@ -2951,6 +2951,22 @@ Phases:
   QEMU instruction for instruction. Acceptance: SeaBIOS's serial log
   and trace match QEMU's from reset to the boot prompt. OVMF (UEFI on
   q35) comes later, if this one goes well.
+  **Design change (2026-11-23).** The board is pinned minimal:
+  `-M pc-i440fx-11.1,acpi=off,hpet=off,smbus=off,smm=off,vmport=off,
+  graphics=off -global apic-common.vapic=off -nodefaults -boot menu=on`
+  -- no PIIX4 PM (so no ACPI tables to build: fw_cfg's are the e820,
+  SMBIOS, boot-fail-wait, bootorder, bios-geometry and the fixed items),
+  no kvmvapic option ROM, no VGA (with no graphics SeaBIOS's console is
+  COM1, its sercon; the debug port is compiled out of the bios-256k.bin
+  QEMU ships here, Arch's seabios 1.17.0-2, so the serial port is the
+  log). Without a VGA, 0xa0000-0xbffff is QEMU's unassigned PCI space,
+  not a text buffer. The chipset goes in the core (src/arch/x86/pc.zig,
+  `"interrupt_controller": {"kind": "pc"}`) with the PIC/PIT/APICs: PCI
+  configuration and PAM remap memory, port 0x61 reads the PIT's channel
+  2, and the i8042 owns ports 0x60 and 0x64 around the speaker's 0x61 --
+  none of which a plugin can (a peripheral is one port range). The DMA
+  controllers are a plugin (plugins/i8257.lua); the CMOS is
+  plugins/mc146818.lua with the pc's bytes.
 
 **Order (revised 2026-11-22):** X86-1, X86-2, X86-3, then X86-5, then
 X86-4, X86-6, X86-7. Handing a KVM snapshot to the interpreter was
