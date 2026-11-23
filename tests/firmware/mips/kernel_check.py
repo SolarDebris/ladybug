@@ -94,6 +94,10 @@ def main(argv=None):
             ap.error("--fingerprint-out needs --reference")
         return write_fingerprint(a.reference, a.fingerprint_out)
     if a.fingerprint:
+        if not os.path.exists(a.fingerprint):
+            # An image built before its fingerprint was recorded: skip.
+            print(f"kernel_check: no fingerprint {a.fingerprint} (record one with --fingerprint-out)")
+            return 2
         return check_fingerprint(a)
     if not a.reference:
         ap.error("give --reference or --fingerprint")

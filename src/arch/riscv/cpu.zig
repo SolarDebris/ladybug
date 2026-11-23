@@ -1266,13 +1266,20 @@ pub fn Hart(comptime xlen: u8) type {
             const hpmevent_mask: W = if (xlen == 64) 0xf3ff_ffff_ffff_ffff else 0xffff_ffff;
 
             /// mstatus written with `v`: the writable bits, MPP = 2 (reserved)
-            /// keeping the old value. RV64's UXL stays 2: QEMU's hart takes
-            /// only its own XLEN.
+            /// keeping the old value. RV64's UXL takes 1 (32-bit) or 2 from
+            /// a value, as QEMU's does -- Linux's compat_mode_detect writes 1
+            /// and reads it back -- and keeps what it had for 0 or 3. (U-mode
+            /// with UXL 1 still runs as RV64: nothing in the corpus runs
+            /// 32-bit user code.)
             fn writeMstatus(self: *Cpu, v: W) void {
                 const c = &self.csr;
                 const mask = MS.writable;
                 var nv = (c.mstatus & ~mask) | (v & mask);
                 if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
+                if (xlen == 64) {
+                    const uxl = (v & MS.uxl) >> 32;
+                    if (uxl == 1 or uxl == 2) nv = (nv & ~MS.uxl) | (v & MS.uxl);
+                }
                 c.mstatus = nv;
                 self.space.tlb.flush();
             }
