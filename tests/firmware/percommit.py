@@ -109,9 +109,10 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders)
-                 and the RISC-V32 and RISC-V64 ones against QEMU's trace, by
-                 fingerprint; skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh)
+                 the RISC-V32 and RISC-V64 ones and the x86-64 one (from
+                 reset, through qboot) against QEMU's trace, by fingerprint;
+                 skipped without the images (firmware/fetch.sh,
+                 firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh)
   arch           arch/run_arch.py --trace: every ARM profile, MIPS32
                  (both byte orders), RV32IMAC, RV64IMAC and x86-64 against QEMU, one job per
                  architecture
@@ -254,6 +255,12 @@ CHECKS = [
     C("riscv64-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt.kernel.sha1",
                                   "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
+      mem=1, est=230),
+    # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
+    # X86-6); skipped without the image (firmware/build_x86_64.sh).
+    C("x86-kernel", KERNEL + [f"{HERE}/x86/expected/x86-microvm.kernel.sha1",
+                              "--machine", f"{REPO}/machines/x86-microvm-linux.json",
+                              f"{REPO}/firmware/images/linux/x86_64/bzImage"],
       mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),

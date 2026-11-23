@@ -138,6 +138,10 @@ pub const Ctl = struct {
     pub const swapgs: u8 = 8;
     /// #DB after an instruction that began with TF set, at the RIP it left.
     pub const single_step: u8 = 9;
+    /// The interrupt shadow after STI, MOV SS and POP SS: `value` 1 to
+    /// set it, 0 to clear it (QEMU's gen_eob_inhibit_irq: one already in
+    /// a shadow clears it).
+    pub const inhibit: u8 = 10;
 };
 
 /// What `HelperId.bcd` does.
@@ -380,8 +384,9 @@ pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, ma
     var pc = start;
     var n: u32 = 0;
     const cs_base = mode >> M.cs_base_shift;
-    // TF: one instruction, then #DB (QEMU's single step).
-    const limit: u32 = if (mode & M.tf != 0) 1 else max_insns;
+    // TF: one instruction, then #DB (QEMU's single step). In an
+    // interrupt shadow, one instruction: the shadow ends after it.
+    const limit: u32 = if (mode & (M.tf | M.shadow) != 0) 1 else max_insns;
     while (n < limit) {
         if (n > 0 and (pc ^ start) >> 12 != 0) break;
         const f = fetchInsn(space, pc, mode);
@@ -928,6 +933,13 @@ pub const L = struct {
 
     /// The far transfers and fast system calls (`Ctl`): `sel` the target
     /// selector (a constant or a temp), `v` the offset or immediate.
+    /// The interrupt shadow after this instruction (QEMU's
+    /// gen_eob_inhibit_irq).
+    fn inhibit(self: *L) !void {
+        const on: u64 = @intFromBool(self.mode & M.shadow == 0);
+        try self.call(.control, null, &.{ try self.k(self.pc), try self.k(Ctl.inhibit), try self.k(on), try self.k(self.next) });
+    }
+
     pub fn control(self: *L, op: u8, sel: ?TempRef, v: TempRef) !Flow {
         var packed_op = try self.k(op | @as(u64, self.i.osize / 8) << 8);
         if (sel) |s| packed_op = try self.bin(.bit_or, packed_op, try self.bini(.shl, try self.trunc(s, 2), 16));
@@ -1133,8 +1145,8 @@ pub const L = struct {
             .sti => {
                 if (!self.ioplOk()) return self.raise(Vec.gp, 0);
                 try self.b.binop(.bit_or, .i64, self.g.eflags, self.g.eflags, try self.k(F.if_));
-                // An interrupt may now be taken (after the next instruction,
-                // with X86-3's shadow).
+                // An interrupt may now be taken, after the next instruction.
+                try self.inhibit();
                 return .end;
             },
             .hlt => {
@@ -1389,6 +1401,7 @@ pub const L = struct {
         if (d == .reg and isSeg(d.reg)) {
             const v = try self.read(s, 2);
             try self.call(.load_seg, null, &.{ try self.k(self.pc), try self.k(d.reg.num()), v });
+            if (d.reg == .ss) try self.inhibit();
             return .end;
         }
         if (d == .reg and isIn(d.reg, .cr0, .cr15)) {
@@ -1574,6 +1587,7 @@ pub const L = struct {
         if (o == .reg and isSeg(o.reg)) {
             try self.call(.load_seg, null, &.{ try self.k(self.pc), try self.k(o.reg.num()), p.v });
             try self.setSp(p.sp);
+            if (o.reg == .ss) try self.inhibit();
             return .end;
         }
         switch (o) {

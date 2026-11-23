@@ -13,6 +13,7 @@ const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const lift = @import("lift.zig");
 const cpu_mod = @import("cpu.zig");
+const fw_cfg_mod = @import("fw_cfg.zig");
 const regs = @import("../../gdbstub/regs.zig");
 
 pub const name = "x86";
@@ -27,9 +28,35 @@ pub fn claims(desc: *const Machine) bool {
 
 /// The TSC counts from reset: a machine file that enters later says how
 /// many instructions came first (`timebase.boot_ticks`).
+///
+/// A Linux boot (`"boot": "linux"`, QEMU's microvm with -kernel): the
+/// firmware (`"bios"`, QEMU's qboot.rom) goes in the ROM region the
+/// machine file's `"flash"` names, and the image -- a bzImage -- is not
+/// loaded at all but handed to fw_cfg, from which the firmware loads it.
 pub fn create(b: *Setup) session.Error!*Cpu {
     const desc = &b.s.desc;
     const opts = b.opts;
+    const gpa = b.gpa;
+    const linux = desc.boot == .linux;
+    var fw: ?*fw_cfg_mod.FwCfg = null;
+    errdefer if (fw) |f| f.destroy();
+    var bios: []u8 = &.{};
+    defer gpa.free(bios);
+    if (linux) {
+        if (desc.bios == null) return b.fail("{s}: an x86 \"boot\": \"linux\" needs a \"bios\"", .{opts.machine_path});
+        bios = try b.readBeside(desc.bios.?, 16 << 20, "firmware");
+        var ram_size: u64 = 0;
+        for (desc.memory) |r| if (std.mem.eql(u8, r.name, "ram")) {
+            ram_size = r.base + r.size; // the top of RAM: below it, "ram" and what else the file maps
+        };
+        const kernel = std.Io.Dir.cwd().readFileAlloc(b.io, opts.image_path, gpa, .limited(256 << 20)) catch |e| {
+            return b.fail("cannot read the kernel '{s}': {t}", .{ opts.image_path, e });
+        };
+        fw = fw_cfg_mod.FwCfg.create(gpa, &b.s.sys.space, .{ .kernel = kernel, .cmdline = desc.cmdline, .ram_size = ram_size }) catch |e| {
+            return b.fail("'{s}': {t} (a Linux boot wants a bzImage)", .{ opts.image_path, e });
+        };
+    }
+    const board = if (desc.interrupt_controller) |ic| ic.kind == .microvm else false;
     const cpu_name = if (desc.cpu.len == 0) "qemu64" else desc.cpu;
     const model = cpu_mod.Model.named(cpu_name) orelse {
         return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, cpu_mod.Model.known });
@@ -41,15 +68,30 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .model = model,
         .entry = entry,
         .tsc_boot = if (desc.timebase) |t| t.boot_ticks else 0,
+        .tick_ns = if (desc.timebase) |t| t.tick_ns else 1,
+        .board = board,
+        .fw_cfg = fw,
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
         .trace_fp = if (desc.fpu) |f| !std.mem.eql(u8, f, "none") else false,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
+    fw = null; // the CPU's now
+    b.s.sys.repeat_raises = board;
     errdefer cpu.destroy(b.gpa);
     b.adopt(@This(), cpu);
-    try b.loadImage(@This(), cpu, b.flash_base);
+    if (!linux) {
+        try b.loadImage(@This(), cpu, b.flash_base);
+        return cpu;
+    }
+    // The image is fw_cfg's; the session keeps its bytes (for its hash).
+    const f = cpu.cfg.fw_cfg.?;
+    b.s.image = .{ .entry = 0, .segments = &.{}, .format = .flat, .bytes = gpa.dupe(u8, f.kernel) catch return error.OutOfMemory, .gpa = gpa };
+    const top = b.flash_base;
+    b.s.sys.space.writeBytes(top, bios) catch |e| {
+        return b.fail("the firmware ({d} bytes) does not fit at 0x{x:0>8}: {t}", .{ bios.len, top, e });
+    };
     return cpu;
 }
 
