@@ -1,0 +1,77 @@
+Linux version 6.12.47 (buildroot@buildroot) (xtensa-buildroot-linux-uclibc-gcc.br_real (Buildroot 2025.11.3) 14.3.0, GNU ld (GNU Binutils) 2.43.1) #1 Tue Mar 17 20:06:40 UTC 2026
+config ID: c56707fe:14404b21
+Zone ranges:
+  Normal   [mem 0x0000000000000000-0x0000000003ffffff]
+Movable zone start for each node
+Early memory node ranges
+  node   0: [mem 0x0000000000000000-0x0000000003ffffff]
+Initmem setup node 0 [mem 0x0000000000000000-0x0000000003ffffff]
+Kernel command line: console=ttyS0,38400 memmap=0x04000000@0
+Dentry cache hash table entries: 8192 (order: 3, 32768 bytes, linear)
+Inode-cache hash table entries: 4096 (order: 2, 16384 bytes, linear)
+Built 1 zonelists, mobility grouping on.  Total pages: 16384
+mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+virtual kernel memory layout:
+    vmalloc : 0xc0000000 - 0xc7feffff  (  127 MB)
+    lowmem  : 0xd0000000 - 0xd4000000  (   64 MB)
+    .text   : 0xd0003000 - 0xd02936e8  ( 2625 kB)
+    .rodata : 0xd0294000 - 0xd032a000  (  600 kB)
+    .data   : 0xd032a000 - 0xd03a6780  (  497 kB)
+    .init   : 0xd03a7000 - 0xd04b8000  ( 1092 kB)
+    .bss    : 0xd04b8000 - 0xd04f0fc8  (  227 kB)
+SLUB: HWalign=32, Order=0-3, MinObjects=0, CPUs=1, Nodes=1
+NR_IRQS: 23
+Calibrating CPU frequency 10.00 MHz
+clocksource: ccount: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 191126044627 ns
+sched_clock: 32 bits at 10MHz, resolution 100ns, wraps every 214748364750ns
+Console: colour dummy device 80x25
+Calibrating delay loop (skipped)... 10.00 BogoMIPS preset
+pid_max: default: 32768 minimum: 301
+Mount-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+Mountpoint-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+Memory: 59576K/65536K available (2625K kernel code, 497K rwdata, 600K rodata, 1092K init, 227K bss, 5648K reserved, 0K cma-reserved)
+devtmpfs: initialized
+clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+futex hash table entries: 256 (order: -1, 3072 bytes, linear)
+NET: Registered PF_NETLINK/PF_ROUTE protocol family
+XTFPGA: Ethernet MAC 00:50:c2:13:6f:00
+pps_core: LinuxPPS API ver. 1 registered
+pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+PTP clock support registered
+clocksource: Switched to clocksource ccount
+NET: Registered PF_INET protocol family
+IP idents hash table entries: 2048 (order: 2, 16384 bytes, linear)
+tcp_listen_portaddr_hash hash table entries: 1024 (order: 0, 4096 bytes, linear)
+Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+TCP established hash table entries: 1024 (order: 0, 4096 bytes, linear)
+TCP bind hash table entries: 1024 (order: 1, 8192 bytes, linear)
+TCP: Hash tables configured (established 1024 bind 1024)
+UDP hash table entries: 256 (order: 0, 4096 bytes, linear)
+UDP-Lite hash table entries: 256 (order: 0, 4096 bytes, linear)
+NET: Registered PF_UNIX/PF_LOCAL protocol family
+workingset: timestamp_bits=30 max_order=14 bucket_order=0
+io scheduler mq-deadline registered
+io scheduler kyber registered
+Serial: 8250/16550 driver, 4 ports, IRQ sharing disabled
+printk: legacy console [ttyS0] disabled
+serial8250.0: ttyS0 at MMIO 0xfd050020 (irq = 1, base_baud = 625000) is a 16550A
+printk: legacy console [ttyS0] enabled
+NET: Registered PF_PACKET protocol family
+clk: Disabling unused clocks
+Freeing unused kernel image (initmem) memory: 1092K
+This architecture does not have kernel memory protection.
+Run /init as init process
+Saving 256 bits of non-creditable seed for next boot
+Starting syslogd: OK
+Starting klogd: OK
+Running sysctl: OK
+Starting network: OK
+Starting crond: OK
+
+ladybug xtensa
+ladybug login: root
+# uname -a
+Linux ladybug 6.12.47 #1 Tue Mar 17 20:06:40 UTC 2026 xtensa GNU/Linux
+# echo SHELL-OK $((2*3))
+SHELL-OK 6
+# 
