@@ -1,6 +1,6 @@
 t_ldst: loads 6bdf7520
 t_ldst: stores a3e0891f
 t_ldst: literal cd9bb32c
-t_ldst: misaligned 67000622
+t_ldst: misaligned 67000902
 t_ldst: nothing 0002005a
-DONE a343ca4d
+DONE 69d3ae56

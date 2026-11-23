@@ -40,6 +40,9 @@ extern const u32 n_edge_vals;
  * prints them and finishes. */
 u32 exc_c(u32 cause, u32 epc, u32 vaddr, u32 *regs);
 int main(void);
+/* start.S's counts: BREAKs taken (and the last DEBUGCAUSE), and the
+ * level-n interrupts (with INTERRUPT as each saw it). */
+extern volatile u32 n_debug, debug_cause, level_count[8], level_intset[8];
 #define RSR(sr) ({ u32 _v; __asm__ volatile("rsr %0, " #sr : "=a"(_v)); _v; })
 #define WSR(sr, v) __asm__ volatile("wsr %0, " #sr "\n\trsync" :: "a"((u32)(v)) : "memory")
 #endif

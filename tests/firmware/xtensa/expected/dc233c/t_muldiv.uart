@@ -22,5 +22,5 @@ t_muldiv: mul.dd 4dae9346
 t_muldiv: mula.dd 216ddf02
 t_muldiv: muls.dd 3728e559
 t_muldiv: acc40 fde29758
-t_muldiv: mac-ld ce950748
-DONE d582c401
+t_muldiv: mac-ld ce5a54d8
+DONE d5bb9391

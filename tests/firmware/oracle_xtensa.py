@@ -51,8 +51,14 @@ CORE = "dc233c"
 # QEMU's time: the tests' timers read CCOUNT, so every run is on -icount.
 ICOUNT = "shift=7,sleep=off"
 
+# A TB's log: its header (the flags are the third field), then the dump.
 STATE_RE = re.compile(
-    r"^PC=([0-9a-f]{8})\n\n((?:.*\n)*?)\n" + r"((?: A\d\d=[0-9a-f]{8}\s+){16})", re.M)
+    r"^Trace \d+: \S+ \[[0-9a-f]+/[0-9a-f]+/([0-9a-f]+)/[0-9a-f]+\][^\n]*\n"
+    r"PC=([0-9a-f]{8})\n\n((?:.*\n)*?)\n" + r"((?: A\d\d=[0-9a-f]{8}\s+){16})", re.M)
+# QEMU's XTENSA_TBFLAG_YIELD: under -icount a TB with it raises EXCP_YIELD
+# before its instruction runs (after a CCOMPARE or CCOUNT write), so the
+# instruction is logged again when it does run. Its first log is dropped.
+TBFLAG_YIELD = 0x20000
 SR_RE = re.compile(r"(\w+)=([0-9a-f]{8})")
 
 
@@ -60,9 +66,11 @@ def parse_states(text):
     srs = CORES[CORE][1]
 
     def state(m):
-        pc = int(m.group(1), 16)
-        sr = dict(SR_RE.findall(m.group(2)))
-        a = [int(x, 16) for x in re.findall(r"A\d\d=([0-9a-f]{8})", m.group(3))]
+        if int(m.group(1), 16) & TBFLAG_YIELD:
+            return None
+        pc = int(m.group(2), 16)
+        sr = dict(SR_RE.findall(m.group(3)))
+        a = [int(x, 16) for x in re.findall(r"A\d\d=([0-9a-f]{8})", m.group(4))]
         return (pc, a, tuple(int(sr.get(q, "0"), 16) for _, q in srs))
     return Q.states_of(text, STATE_RE, state)
 

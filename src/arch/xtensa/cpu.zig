@@ -65,9 +65,12 @@ pub fn Core(comptime cfg: Config) type {
             deadline: [3]u64 = @splat(std.math.maxInt(u64)),
             /// The clock at which the earliest deadline falls.
             timer_due: u64 = std.math.maxInt(u64),
-            /// Virtual time behind the machine clock (a wake from WAITI lands
-            /// on the deadline itself).
-            skew: u64 = 0,
+            /// Virtual time less the machine clock's (ns): a wake from WAITI
+            /// lands on the deadline itself, and QEMU's yield after a CCOMPARE
+            /// or CCOUNT write takes an instruction's time with none run.
+            adj: i64 = 0,
+            /// That yield is due before the next instruction.
+            yield_due: bool = false,
             sleep_at: u64 = 0,
         };
 
@@ -346,7 +349,7 @@ pub fn Core(comptime cfg: Config) type {
 
             /// Virtual time (ns) as the instruction after `t` retired ones sees it.
             fn nsAt(self: *const Cpu, t: u64) u64 {
-                return (t + 1) * self.opts.tick_ns - self.regs.skew;
+                return @intCast(@as(i64, @intCast((t + 1) * self.opts.tick_ns)) + self.regs.adj);
             }
 
             fn now(self: *const Cpu) u64 {
@@ -362,7 +365,9 @@ pub fn Core(comptime cfg: Config) type {
             /// The first machine clock at or past virtual time `ns`.
             fn clockFor(self: *const Cpu, ns: u64) u64 {
                 const tick = self.opts.tick_ns;
-                return (ns + self.regs.skew + tick - 1) / tick;
+                const rel = @as(i64, @intCast(ns)) - self.regs.adj;
+                if (rel <= 0) return 0;
+                return (@as(u64, @intCast(rel)) + tick - 1) / tick;
             }
 
             fn syncClock(self: *Cpu) void {
@@ -387,6 +392,7 @@ pub fn Core(comptime cfg: Config) type {
                 const ns = self.updateCcount();
                 const dcc: u64 = @as(u64, sr[SR.CCOMPARE0 + i] -% sr[SR.CCOUNT] -% 1) + 1;
                 self.regs.deadline[i] = ns + dcc * period_ns;
+                if (self.opts.exact_time) self.regs.yield_due = true;
                 self.recomputeDue();
                 self.exit_request = true;
             }
@@ -544,12 +550,19 @@ pub fn Core(comptime cfg: Config) type {
                     return s;
                 }
                 self.last_retired = t;
+                if (self.regs.yield_due) {
+                    // QEMU's XTENSA_TBFLAG_YIELD under -icount: the next TB raises
+                    // EXCP_YIELD having counted its instruction, which never runs.
+                    self.regs.yield_due = false;
+                    self.regs.adj += self.opts.tick_ns;
+                    self.recomputeDue();
+                }
                 if (t >= self.regs.timer_due) {
                     for (0..cfg.timerint.len) |i| {
                         const d = self.regs.deadline[i];
                         if (d == std.math.maxInt(u64) or self.clockFor(d) > t) continue;
                         if (self.sleeping and t > self.regs.sleep_at and t == self.clockFor(d)) {
-                            self.regs.skew = (t + 1) * self.opts.tick_ns - d;
+                            self.regs.adj = @as(i64, @intCast(d)) - @as(i64, @intCast(t * self.opts.tick_ns));
                         }
                         self.regs.deadline[i] = std.math.maxInt(u64);
                         self.state.sr[SR.INTSET] |= @as(u32, 1) << @intCast(cfg.timerint[i]);
@@ -642,9 +655,13 @@ pub fn Core(comptime cfg: Config) type {
                 return interp.HelperError.Stop;
             }
 
-            /// Leave the block for the vector an exception set.
+            /// Leave the block for the vector an exception set. QEMU raises
+            /// every exception a helper finds by cpu_loop_exit, without
+            /// rewinding icount: the instruction takes its time (only the
+            /// memory faults rewind).
             fn leave(self: *Cpu) interp.HelperError {
                 self.redirect = true;
+                self.exc_timed = true;
                 return interp.HelperError.Stop;
             }
 

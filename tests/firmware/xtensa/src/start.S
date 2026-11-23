@@ -20,6 +20,11 @@
 #define VEC_KERNEL  0x300
 #define VEC_USER    0x340
 #define VEC_DOUBLE  0x3c0
+#define DEBUG_LEVEL 6
+#define DEBUG_EXCSAVE excsave6
+#define DEBUG_EPC   epc6
+#define NMI_LEVEL   7
+#define NMI_EXCSAVE excsave7
 #else
 #define WINDOWED 0
 #define PS_RUN 0x2f             /* UM, INTLEVEL 15 */
@@ -28,6 +33,11 @@
 #define VEC_KERNEL  0x30
 #define VEC_USER    0x50
 #define VEC_DOUBLE  0x70
+#define DEBUG_LEVEL 2
+#define DEBUG_EXCSAVE excsave2
+#define DEBUG_EPC   epc2
+#define NMI_LEVEL   3
+#define NMI_EXCSAVE excsave3
 #endif
 
 /* The reset vector: on to _start. */
@@ -116,18 +126,24 @@ _WindowUnderflow12:
     l32e    a11, a11, -20
     rfwu
     .org _vectors + VEC_L2
-    j       fatal_vector
+    wsr     a0, excsave2
+    j       level2_handler
     .org _vectors + VEC_L3
-    j       fatal_vector
+    wsr     a0, excsave3
+    j       level3_handler
     .org _vectors + VEC_L4
-    j       fatal_vector
+    wsr     a0, excsave4
+    j       level4_handler
     .org _vectors + VEC_L5
-    j       fatal_vector
+    wsr     a0, excsave5
+    j       level5_handler
 #endif
     .org _vectors + VEC_DEBUG
-    j       fatal_vector
+    wsr     a0, DEBUG_EXCSAVE
+    j       debug_handler
     .org _vectors + VEC_NMI
-    j       fatal_vector
+    wsr     a0, NMI_EXCSAVE
+    j       nmi_handler
     .org _vectors + VEC_KERNEL
     j       fatal_vector
     .org _vectors + VEC_USER
@@ -269,7 +285,86 @@ fatal_vector:
 #endif
 4:  j       4b
 
+/* The debug vector's (BREAK, BREAK.N): count it in n_debug, note
+ * DEBUGCAUSE, and return past the instruction. */
+    .literal_position
+    .balign 4
+debug_handler:
+    movi    a0, dbg_save
+    s32i    a2, a0, 0
+    s32i    a3, a0, 4
+    l32i    a2, a0, 8
+    addi    a2, a2, 1
+    s32i    a2, a0, 8
+    rsr     a2, debugcause
+    s32i    a2, a0, 12
+    rsr     a2, DEBUG_EPC
+    l8ui    a3, a2, 0
+    extui   a3, a3, 0, 4
+    bgeui   a3, 8, 1f
+    addi    a2, a2, 1
+1:  addi    a2, a2, 2
+    wsr     a2, DEBUG_EPC
+    l32i    a3, a0, 4
+    l32i    a2, a0, 0
+    rsr     a0, DEBUG_EXCSAVE
+    rfi     DEBUG_LEVEL
+
+/* A level-n interrupt (n > 1, and the NMI): count it in level_count[n],
+ * note INTERRUPT in level_intset[n], disable the level's interrupts and
+ * clear its software and edge ones, return. The level's mask is in
+ * level_mask[n]. */
+    .macro  LEVEL_HANDLER n, excsave
+    .literal_position
+    .balign 4
+level\n\()_handler:
+    movi    a0, lvl_save
+    s32i    a2, a0, 0
+    s32i    a3, a0, 4
+    movi    a0, level_count + 4 * \n
+    l32i    a2, a0, 0
+    addi    a2, a2, 1
+    s32i    a2, a0, 0
+    rsr     a2, interrupt
+    s32i    a2, a0, 32
+    l32i    a3, a0, 64
+    wsr     a3, intclear
+    rsr     a2, intenable
+    xor     a3, a3, a2
+    and     a2, a2, a3
+    wsr     a2, intenable
+    movi    a0, lvl_save
+    l32i    a3, a0, 4
+    l32i    a2, a0, 0
+    rsr     a0, \excsave
+    rfi     \n
+    .endm
+#if WINDOWED
+    LEVEL_HANDLER 2, excsave2
+    LEVEL_HANDLER 3, excsave3
+    LEVEL_HANDLER 4, excsave4
+    LEVEL_HANDLER 5, excsave5
+    LEVEL_HANDLER 7, excsave7
+    .set nmi_handler, level7_handler
+#else
+    LEVEL_HANDLER 3, excsave3
+    .set nmi_handler, level3_handler
+#endif
+
     .data
     .balign 4
+dbg_save:   .space 8
+    .globl n_debug, debug_cause, level_count, level_intset, level_mask
+n_debug:    .space 4
+debug_cause: .space 4
+lvl_save:   .space 8
+level_count: .space 32
+level_intset: .space 32
+level_mask:
+#if WINDOWED
+    .word 0, 0x001f80ff, 0x00000100, 0x00200e00, 0x00001000, 0x00002000, 0, 0x00004000
+#else
+    .word 0, 0x00003fff, 0, 0x00004000, 0, 0, 0, 0
+#endif
     .globl exc_regs
 exc_regs: .space 64

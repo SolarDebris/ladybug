@@ -362,9 +362,9 @@ pub fn Mmu(comptime cfg: Config) type {
                     return 0;
                 },
                 4 => {
-                    // WxTLB: b is the entry spec, a the PTE.
-                    const sp = self.spec(sr, b, dtlb) orelse return 0;
-                    self.setEntry(sr, dtlb, sp.wi, sp.ei, sp.vpn, a);
+                    // WxTLB at, as: a is the entry spec (as), b the PTE (at).
+                    const sp = self.spec(sr, a, dtlb) orelse return 0;
+                    self.setEntry(sr, dtlb, sp.wi, sp.ei, sp.vpn, b);
                     return 0;
                 },
                 else => return 0,
