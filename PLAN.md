@@ -3650,7 +3650,9 @@ In this order, each a phase list of its own when it starts:
   with the toolchain's objdump on random words for both cores and on all
   880,859 instructions of the kernel's vmlinux. The lx60 Linux
   (firmware/build_xtensa.sh) boots to the shell in about 150 s, its
-  console QEMU's byte for byte (linux/expected/xtensa-lx60.*.console).
+  console QEMU's byte for byte (linux/expected/xtensa-lx60.*.console),
+  and its first 20M instructions agree with QEMU's trace (xtensa-kernel,
+  by fingerprint, in the gate).
   What QEMU showed, and ladybug now does: QEMU 11's lx60 writes its
   -kernel boot stub at physical 0 (the core's pc before reset), not at
   the reset vector, so the tests' and the kernel's entry is their own
