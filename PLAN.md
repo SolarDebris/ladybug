@@ -3104,6 +3104,38 @@ the gate is the acceptance for each.
   its invalidation and SMC accounting (emu/tbcache.zig), and trace
   forming and chaining (emu/chain.zig), move out. The run loop stays.
 
+  **Done (2026-11-23).** engine.zig is 2,042 lines (the toy-arch tests,
+  ~520 of them, stay with it), tbcache.zig 501, chain.zig 317. The
+  block types -- `Key`, `Tb`, `Opt`, `Epi`, `Deferred` -- never
+  depended on the arch and are now plain types in tbcache.zig, with the
+  jump cache's size and `jumpSlot`; `Link` is chain.zig's. The
+  functions stay `Engine`'s methods, unchanged: each file has an
+  `Ops(Self, Arch)` whose functions engine.zig aliases (`pub const
+  flush = cache_ops.flush`), so every call site, `self.find(...)` and
+  `self.freeTb(...)` alike, and the API other modules use are as they
+  were; pub, so the three files can call one another's (`optimizeTb`
+  and `needsExact`, which stay with the run loop, became pub for
+  chain.zig). tbcache.zig: lookup and find (the direct-exit chain, the
+  jump cache, the hash table), flush, eviction, the invalidation of
+  written code with its per-page counts, remaps, rechecks and stale
+  blocks, freeing. chain.zig: traceUsable, noteChain, joinTrace,
+  chainStep, linkTo, and linkExit -- the run loop's linking of the exit
+  it came through, moved as an inline fn. The epilogues (`settle`,
+  `discharge`, `stopped`) and the optimisation tiers stay in engine.zig
+  with the loop that drives them. The gate on a Debug build against
+  a89366f's ReleaseFast reference: `--quick` and trace, trace-opt1,
+  trace-defer, optcheck, jit, tracejoin, hazard, irqfz, snapshot,
+  revcheck, fastmem, a-fastmem, riscv-kernel and x86-kernel all agree,
+  but for MIPS t_except, which differed from QEMU at a different
+  instruction on each loaded run (Cause.IP2, the Malta PIT on host time,
+  as in R1) and matched four times out of four for both builds when the
+  machine was idle. bench.py, base against split (ReleaseFast, 5-15
+  interleaved runs; MIPS): loop 342/335 and 342/340 swapped, branchy
+  198/200, irq-loop 86/90, smc 9.6/9.7, a-mmu 307/306, a64-loop
+  273/282, a32-loop 309/310, a64-branchy 151/151, a32-branchy 134/132;
+  400M instructions of the riscv32 Linux boot 6.13-6.38 s against
+  6.13-6.22, of the x86 microvm one 17.9-18.3 s against 17.7-18.5.
+
 Order: R1 now, before X86-2 wires x86 in; R3 next; R2 and R4 between
 later phases.
 
