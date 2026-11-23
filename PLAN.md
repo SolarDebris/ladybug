@@ -67,7 +67,8 @@ every ARM profile, MIPS32 and RISC-V32.
 the gate every commit passes on a Debug build.
 
 **Next** (§4): M13 is done (MIPS-1 to MIPS-6, RV-1 to RV-5); M14, the
-x86 frontend, is designed (X86-1 to X86-7) and under way; M15-M21
+x86 frontend, is designed (X86-1 to X86-7) and under way (SeaBIOS boots
+on the pc in step with QEMU, X86-7); M15-M21
 (refactors, a GDB stub, firmware image formats, input record/replay,
 multiple cores, RV64, AArch64 EL2/EL3, Xtensa, ESP32-C3, leftovers)
 are designed and ordered at the end of §4. M21 closed the MIPS timer
@@ -2967,6 +2968,43 @@ Phases:
   none of which a plugin can (a peripheral is one port range). The DMA
   controllers are a plugin (plugins/i8257.lua); the CMOS is
   plugins/mc146818.lua with the pc's bytes.
+  **Done (2026-11-23).** machines/x86-pc-seabios.json runs QEMU's
+  bios-256k.bin (the image, a 256 KiB ROM at the top of 4 GiB) from the
+  reset vector; oracle_x86.py --pc traces QEMU's board. pc.zig ports
+  QEMU 11's pci_host.c (0xcf8/0xcfc, PIIX3's RCR at 0xcf9), pci.c's
+  write and write-1-to-clear masks and BAR sizing for 00.0 i440FX, 01.0
+  PIIX3 and 01.1 its IDE (reset values as QEMU's config space holds
+  them, subsystem 1af4:1100), pam.c (thirteen segments plus SMRAM's
+  D_OPEN window: each a RAM region whose bytes swap with a shadow
+  region at 2^44 when a mode shows the PCI side -- the isa-bios, the
+  ROM's top 128 KiB -- or RAM, read-only with writes dropped for mode 1
+  and the PCI side), pcspk.c (port 0x61: channel 2's gate, which
+  board.zig's PIT now takes, its output, the refresh toggle), port92.c,
+  pckbd.c with extended state and ps2.c's keyboard and mouse, and IDE
+  with no drives (every register 0). fw_cfg gains the pc's items (the
+  e820 with AMD's HyperTransport hole for 40 physical bits, SMBIOS's
+  anchor and tables as a dump of QEMU's fw_cfg shows them -- for 128
+  MiB, the only size the pc takes --, numa, hpet, nographic and
+  boot_menu). CPUID answers QEMU's TCG hypervisor leaves
+  (0x40000000: "TCGTCGTCGTCG", max 0x40000001), which SeaBIOS reads 63
+  instructions in; nothing else needed changing in the CPU. SeaBIOS
+  prints its banner and "Press ESC for boot menu." (1.58M instructions),
+  waits out the menu on the PIT's interrupt with HLT, tries the floppy
+  and the disk (none) and prints "No bootable device." (5.84M): the
+  console is QEMU's byte for byte (tests/firmware/x86/expected/
+  x86-pc-seabios.console) and the first 10M instructions from reset
+  match QEMU's trace (x86-pc-seabios.sha1; tests/firmware/x86/
+  seabios_check.py, `x86-seabios` in the gate, about 70 s; skipped
+  without QEMU's bios-256k.bin of the pinned SHA-256). A snapshot taken
+  in the menu wait and restored runs on as the straight run does. Not
+  done: the IDE's bus-master DMA (BAR4 is sized and programmed but maps
+  nothing), PCI INTx routing (PIIX3's PIRQ registers are kept, nothing
+  raises an INTx), the floppy controller (QEMU's is there but SeaBIOS
+  leaves it alone with no drive in the CMOS; its ports read as nothing
+  here), A20 off and a guest reset through ports 0x92/0xcf9 or the i8042
+  (logged, not done), keyboard input from the host (ESC reaches SeaBIOS
+  through the serial console), and option ROMs. OVMF on q35 next, if
+  wanted.
 
 **Order (revised 2026-11-22):** X86-1, X86-2, X86-3, then X86-5, then
 X86-4, X86-6, X86-7. Handing a KVM snapshot to the interpreter was
