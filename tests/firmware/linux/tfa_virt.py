@@ -112,14 +112,15 @@ def check(text: str, secure: str = "") -> list[str]:
     return missing
 
 
-def record(out: str, timeout: float, ladybug: str | None, commands: list[str], step: float = 7200) -> int:
+def record(out: str, timeout: float, ladybug: str | None, commands: list[str], step: float = 7200,
+           qemu_extra: list[str] = ()) -> int:
     if ladybug:
         err = open(out + ".stderr", "wb")
         p = subprocess.Popen([ladybug, "emu", "-M", MACHINE, "--console-in", "-",
                               os.path.join(IMG, "Image")],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
     else:
-        p = subprocess.Popen(qemu_cmd(out + ".secure"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        p = subprocess.Popen(qemu_cmd(out + ".secure") + list(qemu_extra), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     buf = b""
     t0 = time.time()
@@ -182,6 +183,8 @@ def main(argv=None) -> int:
     ap.add_argument("--step", type=float, default=7200,
                     help="seconds each command may take (xtest: ~10 min under QEMU, over an hour under ladybug)")
     ap.add_argument("--no-xtest", action="store_true", help="only boot and log in")
+    ap.add_argument("--qemu-extra", default="",
+                    help="more QEMU options (\"-accel tcg,one-insn-per-tb=on\": as the traced runs)")
     a = ap.parse_args(argv)
     global XTEST
     cmds = ["uname -a", "echo SHELL-OK $((2*3))"]
@@ -190,7 +193,7 @@ def main(argv=None) -> int:
     else:
         cmds.append(XTEST)
     if a.record:
-        return record(a.record, a.timeout, a.ladybug, cmds, a.step)
+        return record(a.record, a.timeout, a.ladybug, cmds, a.step, a.qemu_extra.split())
     if a.check:
         sec = a.check + ".secure"
         missing = check(open(a.check, encoding="latin-1").read(),
