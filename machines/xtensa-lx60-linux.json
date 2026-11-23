@@ -1,0 +1,40 @@
+{
+  "name": "xtensa-lx60-linux",
+  "description": "QEMU's lx60 board with the dc233c core set up to boot Linux, in step with qemu-system-xtensa -M lx60 -cpu dc233c -nic none -icount shift=7,sleep=off -kernel Image.elf (firmware/build_xtensa.sh: Buildroot's qemu_xtensa_lx60_defconfig): 64 MiB of system RAM at 0, the system ROM at 0xfe000000 with the image's reset code and the board's boot parameter tags, the system I/O region (reads 0, the FPGA registers) and the 16550 console on external interrupt 0 with console input; no ethernet. Time is QEMU's under that -icount: 128 ns an instruction, CCOUNT at 10 MHz.",
+  "arch": "xtensa",
+  "cpu": "dc233c",
+  "memory": [
+    { "name": "sysram", "kind": "ram", "base": "0x00000000", "size": "64M" },
+    { "name": "sysrom", "kind": "ram", "base": "0xfe000000", "size": "32M" }
+  ],
+  "flash": "sysram",
+  "peripherals": [
+    {
+      "name": "io0",
+      "plugin": "../plugins/xtfpga_io.lua",
+      "model": "xtfpga_io",
+      "base": "0xf0000000",
+      "size": "0xd050020",
+      "args": { "offset": 0, "freq": 10000000 }
+    },
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0xfd050020",
+      "size": "0x20",
+      "irq": 0,
+      "args": { "rx": "console", "regshift": 2, "baudbase": 115200, "tick_ns": 128 }
+    },
+    {
+      "name": "io1",
+      "plugin": "../plugins/xtfpga_io.lua",
+      "model": "xtfpga_io",
+      "base": "0xfd050040",
+      "size": "0xfaffc0",
+      "args": { "offset": 218431552, "freq": 10000000 }
+    }
+  ],
+  "unmapped": "fault",
+  "timebase": { "tick_ns": 128, "count_hz": 10000000, "boot_ticks": 0 }
+}

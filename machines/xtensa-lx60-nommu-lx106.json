@@ -1,0 +1,24 @@
+{
+  "name": "xtensa-lx60-nommu-lx106",
+  "description": "QEMU's lx60-nommu board with the lx106 core (qemu-system-xtensa -M lx60-nommu -cpu lx106 -nic none -icount shift=7,sleep=off), as much of it as bare-metal test firmware uses: 64 MiB of system RAM at 0x60000000, the system ROM at 0x50000000 (the reset vector, and the boot parameter tags the board writes for a -kernel), and the 16550 UART at 0x9d050020, registers 4 bytes apart, on external interrupt 0. The core starts at the ELF's entry with a2 at the tags. Time is QEMU's under that -icount: 128 ns an instruction, CCOUNT at the core's 40 MHz.",
+  "arch": "xtensa",
+  "cpu": "lx106",
+  "memory": [
+    { "name": "sysram", "kind": "ram", "base": "0x60000000", "size": "64M" },
+    { "name": "sysrom", "kind": "ram", "base": "0x50000000", "size": "64M" }
+  ],
+  "flash": "sysram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x9d050020",
+      "size": "0x20",
+      "irq": 0,
+      "args": { "regshift": 2, "baudbase": 115200, "tick_ns": 128 }
+    }
+  ],
+  "unmapped": "fault",
+  "timebase": { "tick_ns": 128, "count_hz": 40000000, "boot_ticks": 0 }
+}

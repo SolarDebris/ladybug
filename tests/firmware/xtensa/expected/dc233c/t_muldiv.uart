@@ -1,0 +1,26 @@
+t_muldiv: mul16u d3e3cf6d
+t_muldiv: mul16s 2627378b
+t_muldiv: mull bfd112f1
+t_muldiv: quou e706a4ec
+t_muldiv: quos cf66384b
+t_muldiv: remu f7b337f9
+t_muldiv: rems fe9ce522
+t_muldiv: divzero 00000403
+t_muldiv: umul.ll 8f16313b
+t_muldiv: umul.hh b01fcd6f
+t_muldiv: mul.aa.hl 859c1508
+t_muldiv: mul.aa.lh fd695e7c
+t_muldiv: mula.aa 001cb80b
+t_muldiv: muls.aa 174e0201
+t_muldiv: mul.ad 859c1508
+t_muldiv: mula.ad 808334a8
+t_muldiv: muls.ad 51a2b710
+t_muldiv: mul.da 0044ceee
+t_muldiv: mula.da d2b22ce9
+t_muldiv: muls.da 3728e559
+t_muldiv: mul.dd 4dae9346
+t_muldiv: mula.dd 216ddf02
+t_muldiv: muls.dd 3728e559
+t_muldiv: acc40 fde29758
+t_muldiv: mac-ld ce5a54d8
+DONE d5bb9391
