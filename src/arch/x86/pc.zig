@@ -908,14 +908,14 @@ test "pc: PCI configuration reads, BAR sizing and PAM" {
     try space.readBytes(0xf0010, &b);
     try std.testing.expectEqual(rom[0x1_0010], b[0]);
     pc.confWrite(0, 4, 0x8000_0058);
-    pc.confWrite(4, 4, 0x3000_0000);
+    pc.confWrite(4, 4, 0x0000_3000);
     try space.readBytes(0xf0010, &b);
     try std.testing.expectEqual(@as(u8, 0), b[0]);
     try space.store(0xf0010, 1, .little, 0x5a);
     pc.confWrite(4, 4, 0);
     try space.readBytes(0xf0010, &b);
     try std.testing.expectEqual(rom[0x1_0010], b[0]);
-    pc.confWrite(4, 4, 0x1000_0000);
+    pc.confWrite(4, 4, 0x0000_1000);
     try space.readBytes(0xf0010, &b);
     try std.testing.expectEqual(@as(u8, 0x5a), b[0]);
     // Mode 1 is RAM read-only: the store is dropped.

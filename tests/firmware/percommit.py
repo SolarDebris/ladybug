@@ -113,7 +113,11 @@ tracecheck.json):
                  reset, through qboot) against QEMU's trace, by fingerprint;
                  skipped without the images (firmware/fetch.sh,
                  firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh)
-  arch           arch/run_arch.py --trace: every ARM profile, MIPS32
+  x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
+                 pc from reset past its boot prompt, its console QEMU's byte
+                 for byte and 10M instructions by fingerprint; skipped
+                 without that file or with another build of it
+  arch         arch/run_arch.py --trace: every ARM profile, MIPS32
                  (both byte orders), RV32IMAC, RV64IMAC and x86-64 against QEMU, one job per
                  architecture
 
@@ -262,6 +266,10 @@ CHECKS = [
                               "--machine", f"{REPO}/machines/x86-microvm-linux.json",
                               f"{REPO}/firmware/images/linux/x86_64/bzImage"],
       mem=1, est=230),
+    # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
+    # X86-7): the console and a 10M-instruction fingerprint; skipped
+    # without QEMU's bios-256k.bin of the pinned build.
+    C("x86-seabios", [f"{HERE}/x86/seabios_check.py", "--ladybug", "{lb}"], mem=1, est=60),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
                      mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]
