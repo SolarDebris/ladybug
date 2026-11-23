@@ -100,7 +100,8 @@ tracecheck.json):
                  and compared register for register after every step
                  (skipped without /dev/kvm)
   *-disas        tools/{a64,mips,riscv,x86}_disas_diff.py: each disassembler
-                 against its reference on 60000 random words
+                 against its reference on 60000 random words (RISC-V's at
+                 both XLENs)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -108,11 +109,11 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders)
-                 and the RISC-V32 one against QEMU's trace, by fingerprint;
-                 skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh)
+                 and the RISC-V32 and RISC-V64 ones against QEMU's trace, by
+                 fingerprint; skipped without the images (firmware/fetch.sh,
+                 firmware/build_riscv32.sh, build_riscv64.sh)
   arch           arch/run_arch.py --trace: every ARM profile, MIPS32
-                 (both byte orders), RV32IMAC and x86-64 against QEMU, one job per
+                 (both byte orders), RV32IMAC, RV64IMAC and x86-64 against QEMU, one job per
                  architecture
 
 A check whose feature the build does not have (exit 2, or a tool that is
@@ -165,11 +166,13 @@ def C(name, cmd, **kw):
 TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "--ref-ladybug", "{ref}"]
 KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
 # run_arch.py's names, in report order (the arch line).
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "a64", "mips", "mipsel", "riscv", "x86")
+ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "a64", "mips", "mipsel", "riscv", "riscv64",
+          "x86")
 # ... and their seconds on a Debug build where it is more than a few.
-ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "a32": 50, "dspvfp": 25, "mips": 20, "mipsel": 20}
+ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "riscv64": 200, "a32": 50, "dspvfp": 25, "mips": 20,
+            "mipsel": 20}
 # ... and their peak memory, in GB, where it is more than a little.
-ARCH_MEM = {"v7a": 4.0, "riscv": 5.5}
+ARCH_MEM = {"v7a": 4.0, "riscv": 5.5, "riscv64": 5.5}
 
 CHECKS = [
     C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
@@ -211,6 +214,8 @@ CHECKS = [
     C("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
                        "--endian", "el"], est=2),
     C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
+    C("riscv64-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
+                        "--xlen", "64"], est=2),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
@@ -244,6 +249,12 @@ CHECKS = [
                                 "--machine", f"{REPO}/machines/riscv-virt-linux.json",
                                 f"{REPO}/firmware/images/linux/riscv32/Image"],
       mem=1, est=230),
+    # ... and the RISC-V64 one (M20, RV64-5); skipped without the image
+    # (firmware/build_riscv64.sh).
+    C("riscv64-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt.kernel.sha1",
+                                  "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
+                                  f"{REPO}/firmware/images/linux/riscv64/Image"],
+      mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
                      mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]
@@ -254,7 +265,7 @@ CHECKS = [
 STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
-              "riscv-disas", "x86-disas", "arch")
+              "riscv-disas", "riscv64-disas", "x86-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

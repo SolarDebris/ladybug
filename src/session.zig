@@ -54,6 +54,7 @@ pub const frontends = [_]type{
     arm.a64.Frontend,
     mips.Frontend,
     riscv.Frontend,
+    riscv.Frontend64,
     x86.Frontend,
 };
 

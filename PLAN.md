@@ -3242,6 +3242,92 @@ In this order, each a phase list of its own when it starts:
   an rv64 CPU pinned the same way, OpenSBI, and a Buildroot rv64 Linux
   from firmware/build_riscv64.sh. Acceptance: the RISC-V suite in
   RV64, then a boot to a shell whose console is QEMU's word for word.
+
+  **RV64 phases (2026-11-22).** The hart is RV32's pin made 64-bit:
+  `rv64,` and the same `...=off` list, plus `sv57=off`, so QEMU 11's
+  virt has RV64IMAC, Zicsr, Zifencei, M/S/U, Sdtrig, and Sv39/Sv48
+  (`mmu-type = "riscv,sv48"`); no F/D, so the Linux userland is
+  soft-float lp64, as RV32's is ilp32. RV32 stays what it is: the core
+  and the lifter become generic over XLEN at compile time (two
+  instantiations, two frontends: `rv32imac` and `rv64imac`), so an RV32
+  block, trace, state layout and snapshot are the bytes they were.
+  - **RV64-1. The ISA in 64 bits.** lift.zig and cpu.zig generic over
+    XLEN: i64 GPRs and pc; LD, SD, LWU; ADDIW/SLLIW/SRLIW/SRAIW and
+    the OP-32 group (ADDW ... SRAW, MULW, DIVW, DIVUW, REMW, REMUW);
+    six-bit shift amounts; 64-bit MULH/MULHSU/MULHU and division's
+    special cases; LR.D, SC.D and the AMO .D forms; RV64's compressed
+    set (C.LD, C.SD, C.LDSP, C.SDSP, C.ADDIW in place of C.JAL,
+    C.ADDW/C.SUBW, six-bit C.SLLI/SRLI/SRAI). oracle_riscv.py `--xlen
+    64` (qemu-system-riscv64, %016x lines); machines/riscv64-virt-bare.json;
+    tests/firmware/riscv built a second time for rv64 (`make XLEN=64`,
+    build/rv64/, expected/rv64/) with what is XLEN-wide in the sources
+    made so, and a t_rv64 of the 64-bit-only instructions; run_arch.py
+    `riscv64`; tools/riscv_fuzz_diff.py `--xlen 64` against unicorn's
+    RISCV64. Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv,
+    t_atomic, t_rvc and t_rv64 match QEMU's UART and full trace; RV32's
+    suite unchanged; the fuzz differ agrees in every mode.
+  - **RV64-2. The privileged architecture in 64 bits.** The CSRs at
+    XLEN: misa's MXL 2, mstatus's UXL/SXL (and SD), sstatus's view, no
+    `h` CSRs (mstatush, medelegh, menvcfgh, cycleh..., the counters'
+    halves: illegal), pmpcfg0/2 only, mcause's interrupt bit 63, the
+    64-bit tdata registers; the reset ROM's RV64 form (LD, and a 64-bit
+    fw_dynamic_info). Acceptance: t_csr, t_trap, t_timer, t_pmp and
+    t_plic in RV64 match QEMU's UART and full trace.
+  - **RV64-3. Sv39 and Sv48.** satp's MODE 8 and 9 (others WARL-ignored
+    as QEMU has them), the 3- and 4-level walk with 8-byte PTEs,
+    gigapages and terapages, the canonical-address check, the reserved
+    PTE bits (no Svnapot/Svpbmt: a fault), A/D as Sv32's, 16-bit ASIDs.
+    Acceptance: t_sv39 (t_sv32's cases at Sv39, plus a gigapage, a
+    non-canonical address and the reserved bits) and t_sv48 match QEMU.
+  - **RV64-4. The disassembler.** disas.zig at XLEN 64 as capstone 5's
+    riscv64 prints it, `ladybug disas --arch rv64imac`,
+    tools/riscv_disas_diff.py `--xlen 64` on random words (and the
+    RV64 kernel's vmlinux once RV64-5 has one). Acceptance: no line
+    ladybug prints differs from capstone's.
+  - **RV64-5. Linux.** firmware/build_riscv64.sh: Buildroot 2025.11.3
+    (the RV32 build's release and download cache), its own GCC for an
+    RV64IMAC lp64 musl/BusyBox userland, Linux 6.12.47 defconfig with
+    the initramfs, OpenSBI 1.6 fw_dynamic, reproducible and pinned by
+    SHA-256; machines/riscv64-virt-linux.json (+ .dts/.dtb: QEMU's own,
+    less what RV32's drops), the kernel at the 2 MiB after OpenSBI as
+    QEMU loads an RV64 one; tests/firmware/linux/riscv_virt.py `--xlen
+    64`; a kernel_check fingerprint (riscv64-kernel in the gate,
+    skipped without the image). Acceptance: the boot reaches the shell
+    with its console QEMU's word for word under -icount, and the
+    fingerprint of the first 20M instructions matches QEMU's trace.
+
+  **Done, RV64-1 to RV64-4 (2026-11-22); RV64-5 waiting on disk.**
+  cpu.zig is `Hart(xlen)`, lift.zig `Lifter(xlen)`, frontend.zig
+  `For(xlen)`: RV32 is the 32-bit instantiation, its suite still 13/13
+  on QEMU's traces and its test binaries byte-for-byte what they were
+  (the sources now build at either width: `ureg`, `reportr`, `INTR`,
+  start.S's SR/LR). The RV64 suite -- the twelve shared tests, t_rv64,
+  t_sv39, t_sv48 -- matches QEMU's UART and full trace (run_arch.py
+  `riscv64`, in the gate as arch-riscv64); riscv_fuzz_diff.py `--xlen
+  64` agrees with unicorn's RISCV64 in every mode; the disassembler
+  matches capstone's RISCV64 on 400k random words (riscv64-disas in the
+  gate). What QEMU showed: an RV64 hart's UXL stays 2 whatever is
+  written to mstatus or sstatus; every odd pmpcfg number is RV32's, not
+  just 1 and 3; mhpmevent lacks VSINH/VUINH (bits 59-58), tdata3 keeps
+  bits 63-50 and mcontext 13 bits; satp ignores a write whose MODE is
+  not 0, 8 or 9 and keeps all 16 ASID bits; A, D or U in a pointer PTE
+  is a page fault (checked for RV64 only -- RV32's t_sv32 has no such
+  case, so whether QEMU's Sv32 does the same is open); a PPN past the
+  physical address space is an access fault, not a page fault. capstone
+  keeps RV32's rdcycleh/rdtimeh/rdinstreth names at XLEN 64. The Linux
+  side is ready but for the image: machines/riscv64-virt-linux.json
+  (+ .dts/.dtb, QEMU's rv64 tree less what RV32's drops), the kernel at
+  the 2 MiB after the firmware, the RV64 reset ROM (LD, a 64-bit
+  fw_dynamic_info) and 64-bit ACLINT accesses -- QEMU's own
+  opensbi-riscv64-generic-fw_dynamic.bin boots to its S-mode hand-off
+  with a console identical to QEMU's -- riscv_virt.py `--xlen 64`, and
+  riscv64-kernel in the gate (skipped without the image).
+  firmware/build_riscv64.sh built its toolchain, then the kernel's
+  extraction hit ENOSPC: the btrfs root has no unallocated space and
+  its metadata fills with small files, so the build now prunes the
+  toolchain's trees, builds no modules and removes build/ at the end.
+  Left: run it, pin its hashes, record riscv64-virt.qemu.console and the
+  riscv64-virt.kernel.sha1 fingerprint, and boot ladybug to the shell.
 - **AArch64 EL2 and EL3.** SCR_EL3, SMC, the EL3 and EL2 system
   registers, HCR_EL2 with stage-2 translation, the EL2 timers and
   virtual GIC interface as far as Linux at EL2 (KVM off) needs. The

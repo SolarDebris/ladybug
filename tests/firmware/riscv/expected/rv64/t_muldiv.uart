@@ -1,0 +1,15 @@
+t_muldiv: mul bfd112f1
+t_muldiv: mulh ffda21f3
+t_muldiv: mulhsu f06edbac
+t_muldiv: mulhu f068c6c8
+t_muldiv: div cadb30b4
+t_muldiv: divu 1ef587e1
+t_muldiv: rem 766faada
+t_muldiv: remu 6e9170f6
+t_muldiv: div_ov 80000000
+t_muldiv: rem_ov 00000000
+t_muldiv: div_0 ffffffff
+t_muldiv: divu_0 ffffffff
+t_muldiv: rem_0 80000000
+t_muldiv: remu_0 80000000
+DONE 87327d47

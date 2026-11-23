@@ -65,7 +65,7 @@ pub const Reg = struct { name: []const u8, offset: u32, size: u8 };
 /// layout change is detected rather than misread.
 pub fn schemaOf(comptime T: type) []const Reg {
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(400_000);
         var regs: []const Reg = &.{};
         for (@typeInfo(T).@"struct".fields) |f| {
             const off = @offsetOf(T, f.name);

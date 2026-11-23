@@ -10,7 +10,11 @@ capstone rejects is as much a failure. One capstone knows and ladybug
 leaves as data is a coverage gap, counted by capstone's mnemonic but not a
 failure: F/D and their compressed forms, RV64's, RV32 shifts by 32-63.
 
-Usage: tools/riscv_disas_diff.py [--ladybug BIN] [--count N] [--seed S] [--show K]
+--xlen 64 (PLAN.md M20, RV64-4): `--arch rv64imac` against capstone's
+RISCV64, with OP-IMM-32, OP-32, the six-bit shifts and the .D atomics in
+the mix.
+
+Usage: tools/riscv_disas_diff.py [--ladybug BIN] [--count N] [--seed S] [--show K] [--xlen 32|64]
 Exit status 1 if any line differs.
 """
 import argparse, collections, os, random, re, struct, subprocess, sys, tempfile
@@ -24,8 +28,9 @@ CSRS = [0x001, 0x002, 0x003, 0x100, 0x104, 0x105, 0x106, 0x10a, 0x140, 0x141, 0x
         0xb80, 0xc00, 0xc01, 0xc02, 0xc03, 0xc80, 0xc81, 0xc82, 0xf11, 0xf14]
 
 
-def insns(rng, n):
+def insns(rng, n, xlen=32):
     out = []
+    opcodes = OPCODES + ([0x1b, 0x1b, 0x3b, 0x3b] if xlen == 64 else [])
     for _ in range(n):
         if rng.random() < 0.35:
             h = rng.randrange(1 << 16)
@@ -34,12 +39,14 @@ def insns(rng, n):
             out.append(struct.pack("<H", h))
             continue
         w = rng.randrange(1 << 32)
-        op = rng.choice(OPCODES)
+        op = rng.choice(opcodes)
         w = (w & ~0x7f) | op
         r = rng.random()
-        if op == 0x33:
+        if op in (0x33, 0x3b):
             w = (w & 0x01ffffff) | (rng.choice([0, 0, 0x20, 1, rng.randrange(128)]) << 25)
-        elif op == 0x13 and (w >> 12) & 7 in (1, 5) and r < 0.8:
+        elif op == 0x13 and xlen == 64 and (w >> 12) & 7 in (1, 5) and r < 0.8:
+            w = (w & 0x03ffffff) | (rng.choice([0, 0x10]) << 26)
+        elif op in (0x13, 0x1b) and (w >> 12) & 7 in (1, 5) and r < 0.8:
             w = (w & 0x01ffffff) | (rng.choice([0, 0x20]) << 25)
         elif op == 0x0f and r < 0.8:
             w &= ~((0x1f << 15) | (0x1f << 7))
@@ -56,13 +63,13 @@ def insns(rng, n):
                 if rng.random() < 0.3:
                     w &= ~(0x1f << 7)
         elif op == 0x2f and r < 0.8:
-            w = (w & ~(7 << 12)) | (2 << 12)
+            w = (w & ~(7 << 12)) | (rng.choice([2, 3] if xlen == 64 else [2]) << 12)
             if r < 0.3:
                 w = (w & 0x07ffffff) | (rng.choice([0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28]) << 27)
-        elif op in (0x13, 0x33, 0x63) and r < 0.2:
+        elif op in (0x13, 0x33, 0x63, 0x1b, 0x3b) and r < 0.2:
             # The aliases want zero registers and special immediates.
             w &= ~(0x1f << rng.choice([7, 15, 20]))
-            if op == 0x13 and rng.random() < 0.5:
+            if op in (0x13, 0x1b) and rng.random() < 0.5:
                 w = (w & 0x000fffff) | (rng.choice([0, 1, 0xfff]) << 20)
         out.append(struct.pack("<I", w))
     return out
@@ -81,10 +88,12 @@ def main():
     ap.add_argument("--count", type=int, default=50000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--show", type=int, default=15)
+    ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     a = ap.parse_args()
-    md = capstone.Cs(capstone.CS_ARCH_RISCV, capstone.CS_MODE_RISCV32 | capstone.CS_MODE_RISCVC)
+    mode = capstone.CS_MODE_RISCV64 if a.xlen == 64 else capstone.CS_MODE_RISCV32
+    md = capstone.Cs(capstone.CS_ARCH_RISCV, mode | capstone.CS_MODE_RISCVC)
     rng = random.Random(a.seed)
-    items = insns(rng, a.count)
+    items = insns(rng, a.count, a.xlen)
     pcs, pc = [], BASE
     for b in items:
         pcs.append(pc)
@@ -92,11 +101,11 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "code.bin")
         open(path, "wb").write(b"".join(items))
-        r = subprocess.run([a.ladybug, "disas", "--arch", "rv32imac", "--base", hex(BASE), path],
+        r = subprocess.run([a.ladybug, "disas", "--arch", f"rv{a.xlen}imac", "--base", hex(BASE), path],
                            capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"ladybug disas failed: {r.stderr}")
-    line_re = re.compile(r"^([0-9a-f]{8}):\s+([0-9a-f]{4}|[0-9a-f]{8})\s+(.*)$")
+    line_re = re.compile(r"^([0-9a-f]{8}|[0-9a-f]{16}):\s+([0-9a-f]{4}|[0-9a-f]{8})\s+(.*)$")
     lb = {}
     for line in r.stdout.splitlines():
         m = line_re.match(line)

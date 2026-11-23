@@ -1,5 +1,6 @@
-//! A RISC-V disassembler (RV32IMAC, Zicsr, Zifencei and the privileged
-//! instructions; PLAN.md M13, RV-5) whose output is capstone 5's, word for
+//! A RISC-V disassembler (RV32IMAC and RV64IMAC, Zicsr, Zifencei and the
+//! privileged instructions; PLAN.md M13 RV-5, M20 RV64-4) whose output is
+//! capstone 5's (its RISCV32 or RISCV64), word for
 //! word: its aliases (nop, mv, not, neg, seqz/snez/sltz/sgtz, the
 //! zero-operand branches, j/jal/jr/jalr/ret, the csrr/csrw/csrs/csrc
 //! family, rdcycle/rdtime/rdinstret, the FP CSR aliases, unimp), CSR names
@@ -7,8 +8,8 @@
 //! decimal), compressed instructions as `c.` forms, branch and jump
 //! targets as offsets, and immediates in decimal to 9 and hex beyond.
 //! tools/riscv_disas_diff.py holds it to capstone. What the hart treats
-//! as illegal -- F/D, RV64's forms, RV32 shifts by 32-63 -- it leaves as
-//! data, as capstone sometimes does not.
+//! as illegal -- F/D, the other width's forms, RV32 shifts by 32-63 -- it
+//! leaves as data, as capstone sometimes does not.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -133,32 +134,48 @@ fn fenceSet(w: *Writer, s: u32) Error!void {
 /// Disassemble the instruction `x` (a compressed one in its low 16 bits
 /// when `x & 3 != 3`) at `pc`. False if it is not one the hart runs.
 pub fn format(w: *Writer, x: u32, pc: u32) Error!bool {
+    return formatX(32, w, x, pc);
+}
+
+/// ... on an `xlen`-bit hart.
+pub fn formatX(comptime xlen: u8, w: *Writer, x: u32, pc: u64) Error!bool {
     _ = pc;
-    if (x & 3 != 3) return compressed(w, x & 0xffff);
-    return full(w, x);
+    if (x & 3 != 3) return compressed(xlen, w, x & 0xffff);
+    return full(xlen, w, x);
 }
 
 /// A listing of `code` at `at`: a line per instruction, 2 or 4 bytes; what
 /// is not one as `.2byte`/`.word`.
 pub fn listing(w: *Writer, code: []const u8, at: u32) Error!void {
+    return listingX(32, w, code, at);
+}
+
+/// RV64's listing (addresses in 16 digits).
+pub fn listing64(w: *Writer, code: []const u8, at: u64) Error!void {
+    return listingX(64, w, code, at);
+}
+
+fn listingX(comptime xlen: u8, w: *Writer, code: []const u8, at: if (xlen == 64) u64 else u32) Error!void {
+    const A = @TypeOf(at);
+    const digits = if (xlen == 64) "16" else "8";
     var off: usize = 0;
     while (off + 2 <= code.len) {
-        const pc = at +% @as(u32, @intCast(off));
+        const pc = at +% @as(A, @intCast(off));
         const lo: u32 = std.mem.readInt(u16, code[off..][0..2], .little);
         if (lo & 3 != 3) {
-            try w.print("{x:0>8}:  {x:0>4}       ", .{ pc, lo });
-            if (!try format(w, lo, pc)) try w.print(".2byte 0x{x:0>4}", .{lo});
+            try w.print("{x:0>" ++ digits ++ "}:  {x:0>4}       ", .{ pc, lo });
+            if (!try formatX(xlen, w, lo, pc)) try w.print(".2byte 0x{x:0>4}", .{lo});
             try w.writeByte('\n');
             off += 2;
             continue;
         }
         if (off + 4 > code.len) {
-            try w.print("{x:0>8}:  {x:0>4}       .2byte 0x{x:0>4}\n", .{ pc, lo, lo });
+            try w.print("{x:0>" ++ digits ++ "}:  {x:0>4}       .2byte 0x{x:0>4}\n", .{ pc, lo, lo });
             break;
         }
         const x = std.mem.readInt(u32, code[off..][0..4], .little);
-        try w.print("{x:0>8}:  {x:0>8}   ", .{ pc, x });
-        if (!try format(w, x, pc)) try w.print(".word 0x{x:0>8}", .{x});
+        try w.print("{x:0>" ++ digits ++ "}:  {x:0>8}   ", .{ pc, x });
+        if (!try formatX(xlen, w, x, pc)) try w.print(".word 0x{x:0>8}", .{x});
         try w.writeByte('\n');
         off += 4;
     }
@@ -166,7 +183,8 @@ pub fn listing(w: *Writer, code: []const u8, at: u32) Error!void {
 
 // -- 32-bit instructions --------------------------------------------------
 
-fn full(w: *Writer, x: u32) Error!bool {
+fn full(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
+    const rv64 = xlen == 64;
     const rd = bits(x, 11, 7);
     const rs1 = bits(x, 19, 15);
     const rs2 = bits(x, 24, 20);
@@ -228,8 +246,10 @@ fn full(w: *Writer, x: u32) Error!bool {
                 0 => "lb",
                 1 => "lh",
                 2 => "lw",
+                3 => if (rv64) "ld" else return false,
                 4 => "lbu",
                 5 => "lhu",
+                6 => if (rv64) "lwu" else return false,
                 else => return false,
             };
             try w.print("{s} {s}, ", .{ mn, reg_names[rd] });
@@ -241,6 +261,7 @@ fn full(w: *Writer, x: u32) Error!bool {
                 0 => "sb",
                 1 => "sh",
                 2 => "sw",
+                3 => if (rv64) "sd" else return false,
                 else => return false,
             };
             try w.print("{s} {s}, ", .{ mn, reg_names[rs2] });
@@ -250,10 +271,12 @@ fn full(w: *Writer, x: u32) Error!bool {
         0x13 => {
             if (f3 == 1 or f3 == 5) {
                 // The shifts: shamt[5] set is RV64's.
-                if (f7 != 0 and !(f3 == 5 and f7 == 0x20)) return false;
-                const mn = if (f3 == 1) "slli" else if (f7 == 0) "srli" else "srai";
+                const f6 = if (rv64) x >> 26 else f7;
+                const sra: u32 = if (rv64) 0x10 else 0x20;
+                if (f6 != 0 and !(f3 == 5 and f6 == sra)) return false;
+                const mn = if (f3 == 1) "slli" else if (f6 == 0) "srli" else "srai";
                 try w.print("{s} {s}, {s}, ", .{ mn, reg_names[rd], reg_names[rs1] });
-                try imm(w, rs2);
+                try imm(w, if (rv64) bits(x, 25, 20) else rs2);
                 return true;
             }
             if (f3 == 0 and immi == 0) {
@@ -318,6 +341,54 @@ fn full(w: *Writer, x: u32) Error!bool {
                 try w.print("sgtz {s}, {s}", .{ reg_names[rd], reg_names[rs2] });
             } else try w.print("{s} {s}, {s}, {s}", .{ mn, reg_names[rd], reg_names[rs1], reg_names[rs2] });
         },
+        0x1b => {
+            // RV64's OP-IMM-32.
+            if (!rv64) return false;
+            switch (f3) {
+                0 => if (immi == 0) {
+                    try w.print("sext.w {s}, {s}", .{ reg_names[rd], reg_names[rs1] });
+                } else {
+                    try w.print("addiw {s}, {s}, ", .{ reg_names[rd], reg_names[rs1] });
+                    try imm(w, immi);
+                },
+                1, 5 => {
+                    if (f7 != 0 and !(f3 == 5 and f7 == 0x20)) return false;
+                    const mn = if (f3 == 1) "slliw" else if (f7 == 0) "srliw" else "sraiw";
+                    try w.print("{s} {s}, {s}, ", .{ mn, reg_names[rd], reg_names[rs1] });
+                    try imm(w, rs2);
+                },
+                else => return false,
+            }
+        },
+        0x3b => {
+            // RV64's OP-32.
+            if (!rv64) return false;
+            const mn = switch (f7) {
+                0 => switch (f3) {
+                    0 => "addw",
+                    1 => "sllw",
+                    5 => "srlw",
+                    else => return false,
+                },
+                0x20 => switch (f3) {
+                    0 => "subw",
+                    5 => "sraw",
+                    else => return false,
+                },
+                1 => switch (f3) {
+                    0 => "mulw",
+                    4 => "divw",
+                    5 => "divuw",
+                    6 => "remw",
+                    7 => "remuw",
+                    else => return false,
+                },
+                else => return false,
+            };
+            if (f7 == 0x20 and f3 == 0 and rs1 == 0) {
+                try w.print("negw {s}, {s}", .{ reg_names[rd], reg_names[rs2] });
+            } else try w.print("{s} {s}, {s}, {s}", .{ mn, reg_names[rd], reg_names[rs1], reg_names[rs2] });
+        },
         0x0f => {
             if (rd != 0 or rs1 != 0) return false;
             if (f3 == 1) {
@@ -342,24 +413,26 @@ fn full(w: *Writer, x: u32) Error!bool {
                 try fenceSet(w, succ);
             }
         },
-        0x73 => return system(w, x),
+        0x73 => return system(xlen, w, x),
         0x2f => {
-            if (f3 != 2) return false;
+            if (f3 != 2 and !(rv64 and f3 == 3)) return false;
             const f5 = x >> 27;
-            const mn = switch (f5) {
-                2 => "lr.w",
-                3 => "sc.w",
-                1 => "amoswap.w",
-                0 => "amoadd.w",
-                4 => "amoxor.w",
-                12 => "amoand.w",
-                8 => "amoor.w",
-                16 => "amomin.w",
-                20 => "amomax.w",
-                24 => "amominu.w",
-                28 => "amomaxu.w",
+            const mn0 = switch (f5) {
+                2 => "lr",
+                3 => "sc",
+                1 => "amoswap",
+                0 => "amoadd",
+                4 => "amoxor",
+                12 => "amoand",
+                8 => "amoor",
+                16 => "amomin",
+                20 => "amomax",
+                24 => "amominu",
+                28 => "amomaxu",
                 else => return false,
             };
+            var mbuf: [16]u8 = undefined;
+            const mn = std.fmt.bufPrint(&mbuf, "{s}.{s}", .{ mn0, if (f3 == 3) "d" else "w" }) catch unreachable;
             if (f5 == 2 and rs2 != 0) return false;
             const order = switch (bits(x, 26, 25)) {
                 0 => "",
@@ -376,7 +449,7 @@ fn full(w: *Writer, x: u32) Error!bool {
     return true;
 }
 
-fn system(w: *Writer, x: u32) Error!bool {
+fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
     const rd = bits(x, 11, 7);
     const rs1 = bits(x, 19, 15);
     const f3 = bits(x, 14, 12);
@@ -401,6 +474,7 @@ fn system(w: *Writer, x: u32) Error!bool {
     if (f3 == 4) return false;
     const fp: ?u2 = if (n >= 1 and n <= 3) @intCast(n) else null;
     const counter = (n >= 0xc00 and n <= 0xc02) or (n >= 0xc80 and n <= 0xc82);
+    _ = xlen; // capstone names RV32's rd*h on RV64 too
     switch (f3) {
         1 => {
             if (fp) |f| {
@@ -468,7 +542,8 @@ fn system(w: *Writer, x: u32) Error!bool {
 
 // -- compressed instructions ------------------------------------------------
 
-fn compressed(w: *Writer, h: u32) Error!bool {
+fn compressed(comptime xlen: u8, w: *Writer, h: u32) Error!bool {
+    const rv64 = xlen == 64;
     const f3 = bits(h, 15, 13);
     const rdp = reg_names[bits(h, 4, 2) + 8];
     const rs1p = reg_names[bits(h, 9, 7) + 8];
@@ -489,6 +564,13 @@ fn compressed(w: *Writer, h: u32) Error!bool {
                 try imm(w, u);
                 try w.print("({s})", .{rs1p});
             },
+            3, 7 => {
+                if (!rv64) return false;
+                const u = bits(h, 12, 10) << 3 | bits(h, 6, 5) << 6;
+                try w.print("{s} {s}, ", .{ if (f3 == 3) "c.ld" else "c.sd", rdp });
+                try imm(w, u);
+                try w.print("({s})", .{rs1p});
+            },
             else => return false,
         },
         1 => switch (f3) {
@@ -503,12 +585,12 @@ fn compressed(w: *Writer, h: u32) Error!bool {
                     try imm(w, imm6);
                 }
             },
-            1, 5 => {
-                const v = bit(h, 12) << 11 | bit(h, 11) << 4 | bits(h, 10, 9) << 8 | bit(h, 8) << 10 |
-                    bit(h, 7) << 6 | bit(h, 6) << 7 | bits(h, 5, 3) << 1 | bit(h, 2) << 5;
-                try w.writeAll(if (f3 == 1) "c.jal " else "c.j ");
-                try imm(w, sext(v, 12));
-            },
+            1 => if (rv64) {
+                if (rd == 0) return false;
+                try w.print("c.addiw {s}, ", .{reg_names[rd]});
+                try imm(w, imm6);
+            } else return cj(w, h, "c.jal "),
+            5 => return cj(w, h, "c.j "),
             2 => {
                 // The hints that write x0 are not capstone's.
                 if (rd == 0) return false;
@@ -529,16 +611,20 @@ fn compressed(w: *Writer, h: u32) Error!bool {
             },
             4 => switch (bits(h, 11, 10)) {
                 0, 1 => {
-                    if (bit(h, 12) != 0) return false;
+                    if (!rv64 and bit(h, 12) != 0) return false;
                     try w.print("{s} {s}, ", .{ if (bits(h, 11, 10) == 0) "c.srli" else "c.srai", rs1p });
-                    try imm(w, rs2);
+                    try imm(w, bit(h, 12) << 5 | rs2);
                 },
                 2 => {
                     try w.print("c.andi {s}, ", .{rs1p});
                     try imm(w, imm6);
                 },
                 else => {
-                    if (bit(h, 12) != 0) return false;
+                    if (bit(h, 12) != 0) {
+                        if (!rv64 or bits(h, 6, 5) >= 2) return false;
+                        try w.print("{s} {s}, {s}", .{ if (bits(h, 6, 5) == 0) "c.subw" else "c.addw", rs1p, rdp });
+                        return true;
+                    }
                     const mn = ([_][]const u8{ "c.sub", "c.xor", "c.or", "c.and" })[bits(h, 6, 5)];
                     try w.print("{s} {s}, {s}", .{ mn, rs1p, rdp });
                 },
@@ -552,9 +638,23 @@ fn compressed(w: *Writer, h: u32) Error!bool {
         },
         2 => switch (f3) {
             0 => {
-                if (bit(h, 12) != 0 or rd == 0) return false;
+                if ((!rv64 and bit(h, 12) != 0) or rd == 0) return false;
                 try w.print("c.slli {s}, ", .{reg_names[rd]});
-                try imm(w, rs2);
+                try imm(w, bit(h, 12) << 5 | rs2);
+            },
+            3 => {
+                if (!rv64 or rd == 0) return false;
+                const u = bit(h, 12) << 5 | bits(h, 6, 5) << 3 | bits(h, 4, 2) << 6;
+                try w.print("c.ldsp {s}, ", .{reg_names[rd]});
+                try imm(w, u);
+                try w.writeAll("(sp)");
+            },
+            7 => {
+                if (!rv64) return false;
+                const u = bits(h, 12, 10) << 3 | bits(h, 9, 7) << 6;
+                try w.print("c.sdsp {s}, ", .{reg_names[rs2]});
+                try imm(w, u);
+                try w.writeAll("(sp)");
             },
             2 => {
                 if (rd == 0) return false;
@@ -589,6 +689,15 @@ fn compressed(w: *Writer, h: u32) Error!bool {
     return true;
 }
 
+/// C.J and RV32's C.JAL.
+fn cj(w: *Writer, h: u32, mn: []const u8) Error!bool {
+    const v = bit(h, 12) << 11 | bit(h, 11) << 4 | bits(h, 10, 9) << 8 | bit(h, 8) << 10 |
+        bit(h, 7) << 6 | bit(h, 6) << 7 | bits(h, 5, 3) << 1 | bit(h, 2) << 5;
+    try w.writeAll(mn);
+    try imm(w, sext(v, 12));
+    return true;
+}
+
 test "a few lines as capstone prints them" {
     var buf: [64]u8 = undefined;
     const cases = [_]struct { x: u32, s: []const u8 }{
@@ -611,6 +720,27 @@ test "a few lines as capstone prints them" {
     for (cases) |c| {
         var w: Writer = .fixed(&buf);
         try std.testing.expect(try format(&w, c.x, 0x1000));
+        try std.testing.expectEqualStrings(c.s, w.buffered());
+    }
+}
+
+test "RV64 lines as capstone's RISCV64 prints them" {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { x: u32, s: []const u8 }{
+        .{ .x = 0x6500, .s = "c.ld s0, 8(a0)" },
+        .{ .x = 0x357d, .s = "c.addiw a0, -1" },
+        .{ .x = 0x9c0d, .s = "c.subw s0, a1" },
+        .{ .x = 0x0085e503, .s = "lwu a0, 8(a1)" },
+        .{ .x = 0xfff5851b, .s = "addiw a0, a1, -1" },
+        .{ .x = 0x4035d51b, .s = "sraiw a0, a1, 3" },
+        .{ .x = 0x40c5853b, .s = "subw a0, a1, a2" },
+        .{ .x = 0x02c5f53b, .s = "remuw a0, a1, a2" },
+        .{ .x = 0x43f5d513, .s = "srai a0, a1, 0x3f" },
+        .{ .x = 0xe6c5b52f, .s = "amomaxu.d.aqrl a0, a2, (a1)" },
+    };
+    for (cases) |c| {
+        var w: Writer = .fixed(&buf);
+        try std.testing.expect(try formatX(64, &w, c.x, 0x1000));
         try std.testing.expectEqualStrings(c.s, w.buffered());
     }
 }

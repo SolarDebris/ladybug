@@ -1,5 +1,6 @@
-/* t_rvc: every RV32 compressed form (Zca) as its own mnemonic, over edge
- * values, and a 32-bit instruction that straddles a page boundary. */
+/* t_rvc: every compressed form RV32 and RV64 share (Zca) as its own
+ * mnemonic, over edge values, and a 32-bit instruction that straddles a page
+ * boundary (t_rv64 has RV64's own). */
 #include "common.h"
 
 static u32 mem[8] __attribute__((aligned(16)));
@@ -70,6 +71,6 @@ int main(void) {
     report("t_rvc", "alu", c_alu());
     report("t_rvc", "li/lui", c_li());
     report("t_rvc", "mem", c_mem());
-    report("t_rvc", "straddle", straddle(0x1000) ^ ((u32)straddle & 0xfff));
+    report("t_rvc", "straddle", straddle(0x1000) ^ (u32)((ureg)straddle & 0xfff));
     return 0;
 }

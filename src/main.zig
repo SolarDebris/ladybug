@@ -122,7 +122,7 @@ const usage =
     \\                         (Cortex-M33), armv8.1m.main (Cortex-M55, no
     \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57),
     \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16)
-    \\                         rv32imac (RV32IMAC, Zicsr, Zifencei) or
+    \\                         rv32imac/rv64imac (RV32IMAC, RV64IMAC) or
     \\                         x86-16/x86-32/x86-64 (real, protected and
     \\                         long mode code); what the profile lacks
     \\                         shows as undefined [default: armv7m]
@@ -464,6 +464,7 @@ fn cmdDisas(
         .mips32r2 => .mips,
         .mips32r2el => .mipsel,
         .rv32imac => .riscv32,
+        .rv64imac => .riscv64,
         .x86_16, .x86_32, .x86_64 => .x86,
         else => .arm,
     };
@@ -489,6 +490,10 @@ fn cmdDisas(
             try ladybug.riscv.disas.listing(out, seg.data, @truncate(seg.addr));
             continue;
         }
+        if (opts.arch == .rv64imac) {
+            try ladybug.riscv.disas.listing64(out, seg.data, seg.addr);
+            continue;
+        }
         if (opts.arch == .x86_16 or opts.arch == .x86_32 or opts.arch == .x86_64) {
             const x86 = ladybug.x86;
             const mode: x86.decode.Mode = switch (opts.arch) {
@@ -508,7 +513,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .x86_16, .x86_32, .x86_64 => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .x86_16, .x86_32, .x86_64 => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }

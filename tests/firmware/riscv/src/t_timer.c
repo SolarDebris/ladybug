@@ -20,17 +20,17 @@ static u32 rd_time(void) { u32 v; __asm__ volatile("csrr %0, time" : "=r"(v)); r
 static void set_cmp(u32 v) { MTIMECMP_HI = 0xffffffffu; MTIMECMP_LO = v; MTIMECMP_HI = 0; }
 static void cmp_off(void) { MTIMECMP_HI = 0xffffffffu; MTIMECMP_LO = 0xffffffffu; }
 
-u32 trap_c(u32 cause, u32 epc, u32 tval) {
-    u32 resume;
+ureg trap_c(ureg cause, ureg epc, ureg tval) {
+    ureg resume;
     if (lower_return(cause, epc, &resume)) return resume;
-    if (cause == 0x80000007u) {
+    if (cause == INTR(7)) {
         ticks++;
         report("t_timer", "tick at", rd_time());
         cmp_off();
         return epc;
     }
     if (cause == 2 || cause == 3 || cause == 5 || cause == 11) return epc + insn_len(epc);
-    puts_("EXCEPTION cause="); puthex(cause); puts_(" epc="); puthex(epc); puts_(" tval="); puthex(tval); putc_('\n');
+    puts_("EXCEPTION cause="); puthexr(cause); puts_(" epc="); puthexr(epc); puts_(" tval="); puthexr(tval); putc_('\n');
     finish();
 }
 
@@ -112,7 +112,7 @@ int main(void) {
     __asm__ volatile("csrw mideleg, %0\n\tcsrw sie, %0\n\tcsrs mip, %0" :: "r"(1 << 5));
     s_rec[0] = 0;
     run_in(0, spin_u);
-    report("t_timer", "stip scause", s_rec[0]);
+    reportr("t_timer", "stip scause", s_rec[0]);
     __asm__ volatile("csrc mip, %0" :: "r"(1 << 5));
     /* What an exception costs (the handler is the same each time). */
     __asm__ volatile("csrw mideleg, zero\n\tcsrw mie, zero");

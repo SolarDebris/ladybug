@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|x86|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|riscv64|x86|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -24,7 +24,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from oracle_riscv import CPU as RISCV_CPU  # noqa: E402
+from oracle_riscv import CPU as RISCV_CPU, CPU64 as RISCV_CPU64  # noqa: E402
 import oracle_x86  # noqa: E402
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
@@ -102,6 +102,18 @@ ARCHES = {
         # ladybug keeps: its timer tests are traced too.
         exact_time=True,
         lmachine="../../../machines/riscv-virt-bare.json"),
+    # The same sources as RV64IMAC (PLAN.md M20, RV64-1): `make XLEN=64`,
+    # their own expectations (XLEN-wide values print in 16 digits).
+    "riscv64": dict(
+        dir="../riscv", make=["make", "-s", "XLEN=64"],
+        board="virt", qemu="qemu-system-riscv64", cpu=RISCV_CPU64, mem="128",
+        qemu_extra=["-bios", "none", "-icount", "shift=3,sleep=off"],
+        elfs="build/rv64/*.elf", expected="expected/rv64",
+        trace="pc x1-x31 (%016x)",
+        oracle="oracle_riscv.py", omachine=None, unicorn=False,
+        oflags=["--xlen", "64", "--qemu-args", "-icount shift=3,sleep=off"],
+        exact_time=True,
+        lmachine="../../../machines/riscv64-virt-bare.json"),
     # x86-64 on QEMU's microvm, qemu64 less SVM (PLAN.md M14), as
     # oracle_x86.py runs it. Each test is a flat ROM (build/t_*.bin) given
     # as -bios; the ELF beside it has the symbols. X86-2's tests are traced
@@ -345,8 +357,8 @@ def main(argv=None):
             if args.only and t not in args.only.split(","):
                 continue
             # expected dir may be per-variant (a32/expected/v5te) or flat
-            exp = os.path.join(d, "expected", t + ".uart")
-            if not os.path.exists(exp):
+            exp = os.path.join(d, a.get("expected", "expected"), t + ".uart")
+            if not os.path.exists(exp) and not a.get("expected"):
                 exp = os.path.join(os.path.dirname(elf).replace("build", "expected"), t + ".uart")
             got = run_qemu(a, elf)
             total += 1
