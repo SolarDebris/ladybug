@@ -393,6 +393,19 @@ pub const System = struct {
         if (deadline < self.next_due) self.next_due = deadline;
     }
 
+    /// The soonest deadline of the machine's own timers, the host polls
+    /// left out (`Instance.nextMachineDeadline`): what QEMU's icount limit
+    /// would see.
+    pub fn nextMachineDeadline(self: *System) ?u64 {
+        var soonest: ?u64 = null;
+        for (self.peripherals.items) |p| {
+            if (p.instance.nextMachineDeadline()) |d| {
+                if (soonest == null or d < soonest.?) soonest = d;
+            }
+        }
+        return soonest;
+    }
+
     /// The soonest pending timer deadline across all peripherals, or null.
     pub fn nextDeadline(self: *System) ?u64 {
         var soonest: ?u64 = null;

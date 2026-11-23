@@ -177,6 +177,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
 | `dev:cancel(key)` | drop a pending deadline |
+| `dev:host_poll(key)` | timer `key` polls the host (console input): with several cores it bounds no core's turn, as QEMU has no such timer |
 | `dev:mem_read(addr, len)` | DMA: `len` (up to 1 MiB) bytes of guest RAM/ROM as a byte string, or `nil` if any of the range is not memory. `string.unpack("<I4", s)` decodes it. |
 | `dev:mem_write(addr, bytes)` | DMA write of a **byte string** (build one with `string.pack` or `string.char`; a number is an error, not converted) to RAM or ROM; returns `true`, or `false` if the range is not memory |
 | `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value 0-255 (a flash erase); `true`, or `false` if the range is not memory |

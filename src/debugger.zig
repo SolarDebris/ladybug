@@ -56,6 +56,7 @@ pub const EMU_HELP =
     \\  goto <n>              go to instruction count n (forwards or back)
     \\  lw <addr> [len]       when was [addr, addr+len) last written, and by what
     \\  gdb [host:]port       serve GDB's remote protocol there until gdb detaches
+    \\  cpu [n]               the cores, or core n in focus (several cores)
     \\
     \\After the guest stops (a fault, the end of its budget) the debugger stays:
     \\step back from there with rs, rc or goto.
@@ -134,6 +135,8 @@ pub const Command = union(enum) {
     rstep: u64,
     rcont,
     goto: u64,
+    /// `cpu [n]`: the cores (several, PLAN.md M19), or put core n in focus.
+    cpu: ?u64,
     last_write: struct { addr: u64, len: u64 },
     /// `gdb [HOST:]PORT`: the GDB stub, until gdb detaches.
     gdb: Path,
@@ -240,6 +243,7 @@ pub fn parseVerb(line: []const u8, verb_out: ?*[]const u8) ParseError!Command {
     }
     if (is(verb, &.{"gdb"})) return .{ .gdb = try Path.init(it.next() orelse return ParseError.MissingArgument) };
     if (is(verb, &.{"goto"})) return .{ .goto = try concreteAddr(it.next() orelse return ParseError.MissingArgument) };
+    if (is(verb, &.{"cpu"})) return .{ .cpu = if (it.next()) |w| try concreteAddr(w) else null };
     if (is(verb, &.{ "x", "dump" })) {
         const addr = if (it.next()) |w| try parseAddr(w) else null;
         const len = if (it.next()) |w| try concreteAddr(w) else 64;

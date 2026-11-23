@@ -17,7 +17,9 @@
 //! is read and written through the MMU as the core would now (`m` on a
 //! virtual address), or physically after `monitor phys on`.
 //!
-//! One connection, one thread (`qfThreadInfo` answers `m1`), all-stop.
+//! One connection, all-stop, a thread per core (PLAN.md M19: thread n is
+//! core n - 1; `Hg` picks the one whose registers and memory are read, a
+//! stop reports the core that stopped).
 //! While the guest runs (`c`), the stub runs it in slices and polls the
 //! socket between them, so Ctrl-C stops it.
 
@@ -157,7 +159,7 @@ const Stub = struct {
     /// The registers and the target description, from the frontend's table
     /// and what this core has.
     fn describe(self: *Stub) !void {
-        switch (self.d.s.core) {
+        switch (self.d.s.cur().*) {
             inline else => |c| {
                 const F = @TypeOf(c).Frontend;
                 if (comptime !@hasDecl(F, "gdb")) {
@@ -221,13 +223,13 @@ const Stub = struct {
     }
 
     fn special(self: *Stub, id: u16) u64 {
-        return switch (self.d.s.core) {
+        return switch (self.d.s.cur().*) {
             inline else => |c| if (comptime @hasDecl(@TypeOf(c).Frontend, "gdb")) @TypeOf(c).Frontend.gdb.read(c.cpu, id) else 0,
         };
     }
 
     fn setSpecial(self: *Stub, id: u16, v: u64) bool {
-        return switch (self.d.s.core) {
+        return switch (self.d.s.cur().*) {
             inline else => |c| if (comptime @hasDecl(@TypeOf(c).Frontend, "gdb")) @TypeOf(c).Frontend.gdb.write(c.cpu, id, v) else false,
         };
     }
@@ -447,7 +449,21 @@ const Stub = struct {
                 }
                 try self.stopReply();
             },
-            'H', 'T' => try self.sendText("OK"),
+            'H' => {
+                // Hg/Hc <thread>: 0 and -1 mean any, which keeps the one
+                // in focus.
+                if (p.len >= 2 and p[1] == 'g' and p.len > 2 and p[2] != '-') {
+                    const t = packet.parseHex(p[2..]) orelse return self.err(1);
+                    if (t > self.d.s.coreCount()) return self.err(1);
+                    if (t != 0) self.d.s.setFocus(@intCast(t - 1));
+                }
+                try self.sendText("OK");
+            },
+            'T' => {
+                const t = packet.parseHex(p[1..]) orelse return self.err(1);
+                if (t == 0 or t > self.d.s.coreCount()) return self.err(1);
+                try self.sendText("OK");
+            },
             'D' => {
                 try self.sendText("OK");
                 return .detached;
@@ -480,10 +496,11 @@ const Stub = struct {
             try w.writeAll(xml[from..to]);
         } else if (std.mem.eql(u8, p, "qfThreadInfo")) {
             try w.writeAll("m1");
+            for (2..self.d.s.coreCount() + 1) |t| try w.print(",{x}", .{t});
         } else if (std.mem.eql(u8, p, "qsThreadInfo")) {
             try w.writeAll("l");
         } else if (std.mem.eql(u8, p, "qC")) {
-            try w.writeAll("QC1");
+            try w.print("QC{x}", .{self.thread()});
         } else if (std.mem.eql(u8, p, "qAttached")) {
             try w.writeAll("1");
         } else if (std.mem.startsWith(u8, p, "qSymbol")) {
@@ -690,16 +707,22 @@ const Stub = struct {
         }
     }
 
+    /// The thread in focus: its core's number plus one.
+    fn thread(self: *Stub) usize {
+        return @as(usize, self.d.s.focus) + 1;
+    }
+
     /// Why the guest stopped, as gdb wants it.
     fn stopReply(self: *Stub) !void {
+        const tid = self.thread();
         const w = &self.reply.writer;
         const d = self.d;
         if (self.history_end) {
-            try w.writeAll("T05replaylog:begin;thread:1;");
+            try w.print("T05replaylog:begin;thread:{x};", .{tid});
         } else if (self.interrupted) {
-            try w.writeAll("T02thread:1;");
+            try w.print("T02thread:{x};", .{tid});
         } else switch (d.why) {
-            .breakpoint => try w.writeAll("T05swbreak:;thread:1;"),
+            .breakpoint => try w.print("T05swbreak:;thread:{x};", .{tid}),
             .watchpoint => {
                 const h = d.hit orelse emu_debug.Hit{ .addr = 0, .size = 1, .value = 0, .write = true, .pc = 0 };
                 // The watchpoint it matched, as gdb set it: its kind, and
@@ -716,16 +739,16 @@ const Stub = struct {
                         break;
                     }
                 }
-                try w.print("T05{s}:{x};thread:1;", .{ kind, addr });
+                try w.print("T05{s}:{x};thread:{x};", .{ kind, addr, tid });
             },
             .stop => switch (d.stop) {
                 // The guest finished: a semihosting exit, a halt.
                 .halt => try w.writeAll("W00"),
-                .mem_fault, .unmapped_fetch => try w.writeAll("T0bthread:1;"),
-                .undefined_instruction => try w.writeAll("T04thread:1;"),
-                else => try w.writeAll("T05thread:1;"),
+                .mem_fault, .unmapped_fetch => try w.print("T0bthread:{x};", .{tid}),
+                .undefined_instruction => try w.print("T04thread:{x};", .{tid}),
+                else => try w.print("T05thread:{x};", .{tid}),
             },
-            .start, .step, .budget, .restored => try w.writeAll("T05thread:1;"),
+            .start, .step, .budget, .restored => try w.print("T05thread:{x};", .{tid}),
         }
         try self.send();
     }

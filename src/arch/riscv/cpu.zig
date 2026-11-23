@@ -1160,6 +1160,7 @@ pub fn Hart(comptime xlen: u8) type {
             fn aclintWrite(ctx: *anyopaque, off_in: u64, size: u8, value: u64) void {
                 const hart0: *Cpu = @ptrCast(@alignCast(ctx));
                 const self, const off = hart0.aclintTarget(off_in) orelse return;
+                if (@import("../../session.zig").Session.smp_debug and off_in < 0x4000) std.debug.print("MSIP hart{d} <- {x} by hart{d} at pc={x}\n", .{ off_in / 4, value, hart0.space.core, hart0.running().state.pc });
                 const r = hart0.running();
                 // Another hart's register: at the time of the hart writing it,
                 // and the writer's block ends too (an MMIO access ends the TB

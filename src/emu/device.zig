@@ -183,6 +183,11 @@ pub const Instance = struct {
     gpa: Allocator,
     host: Host,
     timers: Timers = .{},
+    /// Keyed timers that poll the host (console input) rather than stand
+    /// for a timer of the machine's: QEMU has no such deadline, so the
+    /// scheduler of several cores leaves them out of its budgets
+    /// (`nextMachineDeadline`). Set by the model (`dev:host_poll(key)`).
+    poll_keys: u32 = 0,
     /// Told of every deadline set (`System.wake`): the system keeps the
     /// soonest deadline over all devices, so the engine's check before
     /// each block is one compare.
@@ -227,6 +232,19 @@ pub const Instance = struct {
     /// The soonest pending deadline across this device's timers.
     pub fn nextDeadline(self: *const Instance) ?u64 {
         return self.timers.soonest();
+    }
+
+    /// The soonest deadline of the machine's own timers: `nextDeadline`
+    /// less the host polls (`poll_keys`).
+    pub fn nextMachineDeadline(self: *const Instance) ?u64 {
+        if (self.poll_keys == 0) return self.timers.soonest();
+        var best = self.timers.plain;
+        for (self.timers.keyed, 0..) |k, i| {
+            const d = k orelse continue;
+            if (self.poll_keys >> @intCast(i) & 1 != 0) continue;
+            if (best == null or d < best.?) best = d;
+        }
+        return best;
     }
 
     /// Deliver every timer due at `now`, clearing each before its callback so

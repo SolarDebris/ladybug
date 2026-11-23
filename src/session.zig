@@ -286,6 +286,23 @@ pub const Session = struct {
         return self.coreAt(self.focus);
     }
 
+    /// Put core `i` in focus: what the registers, the pc and memory read
+    /// through the MMU are (its translation installed in the address
+    /// space until the next run puts the running core's back).
+    pub fn setFocus(self: *Session, i: u8) void {
+        if (i >= self.coreCount()) return;
+        self.focus = i;
+        const sm = self.smp orelse return;
+        switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "bindSpace")) c.cpu.bindSpace(),
+        }
+        self.sys.space.tlb.flush();
+        if (sm.bound) |b| if (b != i) {
+            self.saveMonitor(b);
+            sm.bound = null;
+        };
+    }
+
     /// The directory ladybug's own code lives in: beside the `ladybug`
     /// binary when this is the CLI, and beside `libladybug.so` when
     /// another program (a Python script, say) drove it through the C API.
@@ -1030,6 +1047,30 @@ pub const Session = struct {
             defer self.gpa.free(st);
             snap.models = try a.dupe(u64, st);
         }
+        // Several cores: the scheduler, and cores 1.. as core 0 is above.
+        if (self.smp) |sm| {
+            snap.smp = try sm.encode(a);
+            const cores = try a.alloc(emu.snapfile.ExtraCore, self.extra.len);
+            for (cores, self.extra) |*xc, *slot| switch (slot.*) {
+                inline else => |*c| {
+                    const core = @TypeOf(c.*).Frontend.saveCore(c.cpu);
+                    xc.* = .{
+                        .state = try a.dupe(u8, c.cpu.stateBytes()),
+                        .core = try a.dupe(u8, std.mem.asBytes(&core)),
+                        .engine = .{
+                            .retired = c.engine.retired(),
+                            .sleep_offset = c.engine.sleep_offset,
+                            .clock = c.engine.clock,
+                            .resume_at = @intFromEnum(c.engine.resume_at),
+                            .fault_pc = c.engine.last_fault_pc,
+                            .faults_here = c.engine.faults_here,
+                            .fault_retired = c.engine.last_fault_retired,
+                        },
+                    };
+                },
+            };
+            snap.cores = cores;
+        }
         return snap;
     }
 
@@ -1201,6 +1242,11 @@ pub const Session = struct {
     /// very session (a snapshot tree).
     pub fn applyState(self: *Session, snap: *const Snapshot) ApplyError!void {
         const sp = &self.sys.space;
+        // As many cores as the machine has.
+        if (snap.cores.len != self.extra.len or (self.smp != null and !Smp.decodable(snap.smp))) {
+            self.snap_diag.set("the snapshot has {d} core(s), the machine {d}", .{ snap.cores.len + 1, self.coreCount() });
+            return error.Refused;
+        }
         switch (self.core) {
             inline else => |c| {
                 const CoreState = @TypeOf(c).Frontend.Cpu.Core;
@@ -1246,6 +1292,32 @@ pub const Session = struct {
                 // TTBRs, ASID, SCTLR): every block is checked again.
                 c.engine.remap(3);
             },
+        }
+        // Cores 1.., and where the scheduler was.
+        for (snap.cores, self.extra) |x, *slot| switch (slot.*) {
+            inline else => |*c| {
+                const CoreState = @TypeOf(c.*).Frontend.Cpu.Core;
+                if (x.core.len != @sizeOf(CoreState) or x.state.len != c.cpu.stateBytes().len) return error.Refused;
+                @memcpy(c.cpu.stateBytes(), x.state);
+                c.cpu.restoreCore(std.mem.bytesToValue(CoreState, x.core));
+                c.engine.env.retired = x.engine.retired;
+                c.engine.sleep_offset = x.engine.sleep_offset;
+                c.engine.resume_at = std.enums.fromInt(@TypeOf(c.engine.resume_at), x.engine.resume_at) orelse .fresh;
+                c.engine.clock = if (c.engine.resume_at == .after_hooks and x.engine.clock != 0) x.engine.clock else x.engine.retired +% x.engine.sleep_offset;
+                c.engine.last_fault_pc = x.engine.fault_pc;
+                c.engine.faults_here = x.engine.faults_here;
+                c.engine.last_fault_retired = x.engine.fault_retired;
+                if (sp.code_written) c.engine.flush();
+                c.engine.remap(3);
+            },
+        };
+        if (self.smp) |sm| {
+            sm.decode(snap.smp);
+            // The space, the clock and the devices' view follow the core
+            // whose turn it was.
+            const b = sm.bound orelse 0;
+            sm.bound = null;
+            self.bindCore(b);
         }
         self.resets = e.resets;
         sp.input.pos = @min(e.input_pos, sp.input.data.len);
@@ -1403,6 +1475,55 @@ pub const Session = struct {
             return (std.math.maxInt(i32) + @as(u64, self.tick_ns) - 1) / self.tick_ns;
         }
 
+        const enc_len = 8 * 7 + 4 + max_cores * 2 + max_cores * 16;
+
+        /// The scheduler's state as bytes (a snapshot's SMP section).
+        fn encode(self: *const Smp, a: Allocator) Allocator.Error![]u8 {
+            const out = try a.alloc(u8, enc_len);
+            var w = Io.Writer.fixed(out);
+            const none = std.math.maxInt(u64);
+            w.writeInt(u64, self.clock, .little) catch unreachable;
+            w.writeInt(u64, self.warped, .little) catch unreachable;
+            w.writeInt(u64, if (self.next) |x| x else none, .little) catch unreachable;
+            w.writeInt(u64, self.budget, .little) catch unreachable;
+            w.writeInt(u64, self.slice_left orelse none, .little) catch unreachable;
+            w.writeInt(u64, self.kick_at orelse none, .little) catch unreachable;
+            w.writeInt(u64, self.turns, .little) catch unreachable;
+            w.writeByte(@intFromBool(self.in_round)) catch unreachable;
+            w.writeByte(self.bound orelse 0xff) catch unreachable;
+            w.writeInt(u16, 0, .little) catch unreachable;
+            for (self.exit_req) |x| w.writeByte(@intFromBool(x)) catch unreachable;
+            for (self.mon_ok) |x| w.writeByte(@intFromBool(x)) catch unreachable;
+            for (self.mon_bytes) |m| w.writeAll(&m) catch unreachable;
+            return out;
+        }
+
+        fn decodable(bytes: []const u8) bool {
+            return bytes.len == enc_len;
+        }
+
+        fn decode(self: *Smp, bytes: []const u8) void {
+            var r = Io.Reader.fixed(bytes);
+            const none = std.math.maxInt(u64);
+            self.clock = r.takeInt(u64, .little) catch unreachable;
+            self.warped = r.takeInt(u64, .little) catch unreachable;
+            const next = r.takeInt(u64, .little) catch unreachable;
+            self.next = if (next == none) null else @intCast(next);
+            self.budget = r.takeInt(u64, .little) catch unreachable;
+            const sl = r.takeInt(u64, .little) catch unreachable;
+            self.slice_left = if (sl == none) null else sl;
+            const k = r.takeInt(u64, .little) catch unreachable;
+            self.kick_at = if (k == none) null else k;
+            self.turns = r.takeInt(u64, .little) catch unreachable;
+            self.in_round = (r.takeByte() catch unreachable) != 0;
+            const b = r.takeByte() catch unreachable;
+            self.bound = if (b == 0xff) null else b;
+            _ = r.takeInt(u16, .little) catch unreachable;
+            for (&self.exit_req) |*x| x.* = (r.takeByte() catch unreachable) != 0;
+            for (&self.mon_ok) |*x| x.* = (r.takeByte() catch unreachable) != 0;
+            for (&self.mon_bytes) |*m| r.readSliceAll(m) catch unreachable;
+        }
+
         fn resetSchedule(self: *Smp) void {
             const n = self.n;
             const tick = self.tick_ns;
@@ -1478,7 +1599,9 @@ pub const Session = struct {
     /// timer's, and (unless left out) rr's kick timer.
     fn soonest(self: *Session, kick: bool) ?u64 {
         const sm = self.smp.?;
-        var d: ?u64 = self.sys.nextDeadline();
+        // The warp (no kick) goes to the host polls too, or console input
+        // would never be looked at while every core sleeps.
+        var d: ?u64 = if (kick) self.sys.nextMachineDeadline() else self.sys.nextDeadline();
         for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
             inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
                 const due = c.cpu.nextDue();
@@ -1587,10 +1710,23 @@ pub const Session = struct {
         };
     }
 
+    pub const smp_debug = false;
+
     fn endTurn(self: *Session, i: u8) void {
         const sm = self.smp.?;
         sm.slice_left = null;
         sm.turns += 1;
+        if (smp_debug) switch (self.coreAt(i).*) {
+            inline else => |c| {
+                const csr = struct {
+                    fn get(cpu: anytype, n: u32) u64 {
+                        if (comptime @hasDecl(@TypeOf(cpu.*), "debugCsr")) return cpu.debugCsr(n) orelse 0;
+                        return 0;
+                    }
+                };
+                std.debug.print("TURN {d} pc={x} clock={d} budget={d} mip={x} mie={x} mstatus={x} sip={x} sie={x} sleep={}\n", .{ i, c.cpu.pc(), sm.clock, sm.budget, csr.get(c.cpu, 0x344), csr.get(c.cpu, 0x304), csr.get(c.cpu, 0x300), csr.get(c.cpu, 0x144), csr.get(c.cpu, 0x104), c.cpu.isSleeping() });
+            },
+        };
         if (i + 1 < sm.n) {
             sm.next = i + 1;
         } else {
@@ -1639,6 +1775,7 @@ pub const Session = struct {
             }
             const i = sm.next.?;
             if (sm.bound != i) self.bindCore(i);
+            self.focus = i;
             const want = if (left) |l| @min(l, sm.slice_left.?) else sm.slice_left.?;
             var stop: Stop = undefined;
             var ran: u64 = 0;
@@ -1673,7 +1810,10 @@ pub const Session = struct {
                     if (left) |l| if (l == 0) return .max_insns;
                     continue;
                 },
-                else => return stop,
+                else => {
+                    self.focus = i;
+                    return stop;
+                },
             }
         }
     }
