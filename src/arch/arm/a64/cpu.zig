@@ -1718,6 +1718,15 @@ pub const Cpu = struct {
     /// forms an EL1 core never needs) all of it. Inner-shareable and not
     /// are the same here (one core).
     fn tlbi(self: *Cpu, op1: u32, crm: u32, op2: u32, xt: u64) void {
+        // Several cores: an Inner Shareable form (CRm 3: VMALLE1IS,
+        // VAE1IS, ...) reaches every core's TLB, as QEMU's *_all_cpus does.
+        if (self.peers) |p| if (crm == 3) {
+            for (p.cpus[0..p.n]) |c| if (c != self) c.tlbiLocal(op1, crm, op2, xt);
+        };
+        self.tlbiLocal(op1, crm, op2, xt);
+    }
+
+    fn tlbiLocal(self: *Cpu, op1: u32, crm: u32, op2: u32, xt: u64) void {
         self.space.tlb.flush();
         if (op1 == 0 and (crm == 3 or crm == 7)) switch (op2) {
             // VAE1, VALE1, VAAE1, VAALE1: Xt[43:0] is VA[55:12].
@@ -2062,6 +2071,9 @@ pub const Cpu = struct {
                 .v_cval => t.virt.cval = v,
             }
             self.updateTimer(self.last_retired);
+            // Several cores: the scheduler hears of the timer armed (QEMU's
+            // gt_recalc_timer, timer_mod).
+            if (self.peers != null) if (self.timerDue(self.last_retired)) |due| self.space.deadlineArmed(due, self.cfg.index);
             return true;
         }
         if (el0) return false;

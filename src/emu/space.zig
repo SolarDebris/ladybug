@@ -427,6 +427,11 @@ pub const AddressSpace = struct {
     /// engine has yet to drop -- every engine has its own block cache.
     core: u8 = 0,
     cores: u8 = 1,
+    /// Several cores: told when a timer of the machine's is armed (a core's
+    /// own, `core` its number, or a device's, null), so the scheduler can
+    /// do what QEMU's qemu_timer_notify_cb does when a new deadline comes
+    /// first (`Session.Smp`).
+    deadline_hook: ?DeadlineHook = null,
     peer_written: [max_cores]PeerWritten = @splat(.{}),
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush
@@ -985,6 +990,17 @@ pub const AddressSpace = struct {
     pub const fetch_rec_max = 4;
 
     pub const max_cores = 8;
+
+    pub const DeadlineHook = struct {
+        ctx: *anyopaque,
+        func: *const fn (ctx: *anyopaque, at: u64, core: ?u8) void,
+    };
+
+    /// A timer of the machine's was armed for clock `at` (see
+    /// `deadline_hook`).
+    pub fn deadlineArmed(self: *AddressSpace, at: u64, core: ?u8) void {
+        if (self.deadline_hook) |h| h.func(h.ctx, at, core);
+    }
 
     /// Code pages written that one core's engine still has to drop.
     pub const PeerWritten = struct {

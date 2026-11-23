@@ -531,6 +531,10 @@ pub fn Engine(comptime Arch: type) type {
         /// Which core this engine runs (several cores: its trace lines'
         /// `cpu=`).
         core_index: u8 = 0,
+        /// Several cores: a timer armed in this turn came first, and the
+        /// turn ends at the next boundary (QEMU's qemu_timer_notify_cb
+        /// kicking the running vCPU).
+        kicked: bool = false,
         /// The instruction whose fault was last delivered, and how many
         /// times in a row: see `retireFault`.
         last_fault_pc: u64 = std.math.maxInt(u64),
@@ -1002,9 +1006,24 @@ pub fn Engine(comptime Arch: type) type {
             } else |_| {
                 // Longer than the buffer: write it now, unheld.
                 if (self.trace_sync) |t| t.flush() catch {};
-                if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+                if (self.trace_out) |w| self.traceLine(w, pc);
                 self.trace_held = null;
             }
+        }
+
+        /// Write `pc`'s line straight out (with ` cpu=N` on one of several
+        /// cores).
+        fn traceLine(self: *Self, w: *std.Io.Writer, pc: u64) void {
+            if (!self.smp) {
+                self.arch.writeTrace(w, pc) catch {};
+                return;
+            }
+            var a: std.Io.Writer.Allocating = .init(self.gpa);
+            defer a.deinit();
+            self.arch.writeTrace(&a.writer, pc) catch return;
+            const t = a.written();
+            const body = if (t.len > 0 and t[t.len - 1] == '\n') t[0 .. t.len - 1] else t;
+            w.print("{s} cpu={d}\n", .{ body, self.core_index }) catch {};
         }
 
         /// Write the held line out.
@@ -1068,7 +1087,7 @@ pub fn Engine(comptime Arch: type) type {
             if (counted) {
                 if (self.trace_rec) |r| r.faultInsn(pc, self.env.state);
                 if (self.trace_sync) |t| t.flush() catch {};
-                if (self.trace_out) |w| self.arch.writeTrace(w, pc) catch {};
+                if (self.trace_out) |w| self.traceLine(w, pc);
             }
             // "In a row" means nothing retired in between: the previous
             // fault was at this pc, and the instruction count has not
@@ -1152,6 +1171,11 @@ pub fn Engine(comptime Arch: type) type {
                         self.turn_over = true;
                         return .max_insns;
                     }
+                }
+                if (self.kicked) {
+                    self.kicked = false;
+                    self.turn_over = true;
+                    return .max_insns;
                 }
                 // One machine clock: instructions retired plus time skipped
                 // while asleep. Everything -- SysTick, plugin icount, plugin

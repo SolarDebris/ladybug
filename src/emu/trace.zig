@@ -53,6 +53,9 @@ pub const Tag = enum(u8) {
     stop = 0x09,
     /// State changed outside an instruction (a debugger, a restore): a delta.
     state = 0x0a,
+    /// Several cores (PLAN.md M19): what follows is core n's (u8); each
+    /// core's deltas are against its own state, all zeros before its first.
+    core = 0x0b,
     end = 0xff,
     _,
 };
@@ -142,6 +145,8 @@ pub const ArchInfo = struct {
 };
 
 pub const FLAG_FP: u32 = 1;
+/// The machine has several cores: text lines end in ` cpu=N` (`Tag.core`).
+pub const FLAG_SMP: u32 = 2;
 
 // -- recording ------------------------------------------------------------------
 
@@ -164,6 +169,12 @@ pub const Recorder = struct {
     /// out, with its length, when the next one starts.
     open_tag: ?Tag = null,
     rb: std.ArrayList(u8) = .empty,
+    /// Several cores: the one whose state `shadow` is, and the others'
+    /// shadows (null: none recorded yet, all zeros).
+    core: u8 = 0,
+    shadows: [max_cores]?[]u8 = @splat(null),
+
+    pub const max_cores = 8;
 
     pub fn init(gpa: Allocator, w: *Io.Writer) Recorder {
         var r = Recorder{ .gpa = gpa, .w = w };
@@ -180,6 +191,7 @@ pub const Recorder = struct {
     }
 
     pub fn deinit(self: *Recorder) void {
+        for (self.shadows) |s| if (s) |b| self.gpa.free(b);
         self.gpa.free(self.shadow);
         self.gpa.free(self.cur);
         self.rb.deinit(self.gpa);
@@ -310,6 +322,26 @@ pub const Recorder = struct {
         self.put(u64, pc);
         self.put(u32, extra);
         self.delta(state);
+    }
+
+    /// What follows is core `i`'s (several cores).
+    pub fn switchCore(self: *Recorder, i: u8) void {
+        if (!self.started or i == self.core or i >= max_cores) return;
+        const fresh = self.shadows[i] orelse blk: {
+            const b = self.gpa.alloc(u8, self.shadow.len) catch {
+                self.failed = true;
+                return;
+            };
+            @memset(b, 0);
+            break :blk b;
+        };
+        self.shadows[self.core] = self.shadow;
+        self.shadows[i] = null;
+        self.shadow = fresh;
+        self.core = i;
+        self.sync();
+        self.tag(.core);
+        self.put(u8, i);
     }
 
     pub fn rehold(self: *Recorder, state: []const u8) void {
@@ -547,6 +579,7 @@ pub const Record = union(enum) {
     event: Event,
     stop: struct { retired: u64, text: []const u8 },
     state,
+    core: u8,
     end,
 };
 
@@ -563,6 +596,9 @@ pub const Reader = struct {
     regions: []Region = &.{},
     /// The end of the record being read.
     end: usize = 0,
+    /// Several cores: whose state `state` is, and the others'.
+    core: u8 = 0,
+    states: [Recorder.max_cores]?[]u8 = @splat(null),
 
     pub fn init(gpa: Allocator, b: []const u8) ReadError!Reader {
         if (b.len < 12 or !std.mem.eql(u8, b[0..8], magic)) return error.NotATrace;
@@ -571,6 +607,7 @@ pub const Reader = struct {
     }
 
     pub fn deinit(self: *Reader) void {
+        for (self.states) |s| if (s) |b| self.gpa.free(b);
         self.gpa.free(self.state);
         self.gpa.free(self.schema);
         self.gpa.free(self.regions);
@@ -679,6 +716,23 @@ pub const Reader = struct {
                 return .state;
             },
             .release => return .release,
+            .core => {
+                const i = try self.int(u8);
+                if (i >= Recorder.max_cores) return error.BadRecord;
+                if (self.state.len == 0) return error.NoArch;
+                if (i != self.core) {
+                    const fresh = self.states[i] orelse blk: {
+                        const b = try self.gpa.alloc(u8, self.state.len);
+                        @memset(b, 0);
+                        break :blk b;
+                    };
+                    self.states[self.core] = self.state;
+                    self.states[i] = null;
+                    self.state = fresh;
+                    self.core = i;
+                }
+                return .{ .core = i };
+            },
             .log => return .{ .log = try self.take(try self.int(u32)) },
             .mem => {
                 const flags: MemFlags = @bitCast(try self.int(u8));
@@ -750,18 +804,26 @@ pub fn renderText(gpa: Allocator, trace: []const u8, out: *Io.Writer, formatter:
             const f = fmt orelse return error.NoArch;
             if (held_pc != null) try out.writeAll(held.written());
             held.clearRetainingCapacity();
-            try f.func(r.stateBytes(), flags, &held.writer, i.pc);
+            try f.func(r.stateBytes(), flags & ~FLAG_SMP, &held.writer, i.pc);
+            if (flags & FLAG_SMP != 0) try tagCore(&held, r.core);
             held_pc = i.pc;
         },
         .rehold => if (held_pc) |pc| {
             held.clearRetainingCapacity();
-            try fmt.?.func(r.stateBytes(), flags, &held.writer, pc);
+            try fmt.?.func(r.stateBytes(), flags & ~FLAG_SMP, &held.writer, pc);
+            if (flags & FLAG_SMP != 0) try tagCore(&held, r.core);
         },
         .fault_insn => |fi| {
             const f = fmt orelse return error.NoArch;
             if (held_pc != null) try out.writeAll(held.written());
             held_pc = null;
-            try f.func(r.stateBytes(), flags, out, fi.pc);
+            if (flags & FLAG_SMP != 0) {
+                held.clearRetainingCapacity();
+                try f.func(r.stateBytes(), flags & ~FLAG_SMP, &held.writer, fi.pc);
+                try tagCore(&held, r.core);
+                try out.writeAll(held.written());
+                held.clearRetainingCapacity();
+            } else try f.func(r.stateBytes(), flags, out, fi.pc);
         },
         .release => if (held_pc != null) {
             try out.writeAll(held.written());
@@ -771,6 +833,14 @@ pub fn renderText(gpa: Allocator, trace: []const u8, out: *Io.Writer, formatter:
         else => {},
     };
     if (held_pc != null) try out.writeAll(held.written());
+}
+
+/// A rendered line of one of several cores: ` cpu=N` before its newline,
+/// as the engine writes it.
+fn tagCore(line: *std.Io.Writer.Allocating, core: u8) !void {
+    const w = line.written();
+    if (w.len > 0 and w[w.len - 1] == '\n') line.shrinkRetainingCapacity(w.len - 1);
+    try line.writer.print(" cpu={d}\n", .{core});
 }
 
 /// The address Tenet shows for an access: where a RAM alias or a bit-band

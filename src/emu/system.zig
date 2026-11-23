@@ -236,6 +236,7 @@ pub const System = struct {
             diag.set(p.name);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
             inst.wake = .{ .ctx = self, .func = wake };
+            inst.armed = .{ .ctx = self, .func = armed };
             self.next_due = 0;
             self.peripherals.appendAssumeCapacity(.{ .name = p.name, .base = p.base, .instance = inst });
         }
@@ -386,6 +387,13 @@ pub const System = struct {
         var soonest: u64 = std.math.maxInt(u64);
         for (self.peripherals.items) |p| soonest = @min(soonest, p.instance.timers.due);
         self.next_due = soonest;
+    }
+
+    /// A device armed a timer of the machine's: the address space's
+    /// deadline hook hears of it (several cores).
+    fn armed(ctx: *anyopaque, deadline: u64) void {
+        const self: *System = @ptrCast(@alignCast(ctx));
+        self.space.deadlineArmed(deadline, null);
     }
 
     fn wake(ctx: *anyopaque, deadline: u64) void {

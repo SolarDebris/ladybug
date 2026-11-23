@@ -1107,6 +1107,8 @@ pub fn Hart(comptime xlen: u8) type {
                 const diff = v - r;
                 if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
                 c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz));
+                // Several harts: the scheduler hears first (QEMU's timer_mod).
+                if (self.peers != null) self.space.deadlineArmed(self.clockFor(c.timer_deadline), self.cfg.hart);
                 c.timer_due = self.clockFor(c.timer_deadline);
             }
 

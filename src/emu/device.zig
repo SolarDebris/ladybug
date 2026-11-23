@@ -188,6 +188,8 @@ pub const Instance = struct {
     /// scheduler of several cores leaves them out of its budgets
     /// (`nextMachineDeadline`). Set by the model (`dev:host_poll(key)`).
     poll_keys: u32 = 0,
+    /// Told of every deadline of the machine's set (`System.armed`).
+    armed: ?Wake = null,
     /// Told of every deadline set (`System.wake`): the system keeps the
     /// soonest deadline over all devices, so the engine's check before
     /// each block is one compare.
@@ -269,6 +271,7 @@ pub const Instance = struct {
     pub fn schedule(self: *Instance, deadline: u64) void {
         self.timers.set(null, if (deadline == 0) null else deadline);
         if (deadline != 0) if (self.wake) |w| w.func(w.ctx, deadline);
+        if (deadline != 0) if (self.armed) |w| w.func(w.ctx, deadline);
     }
 
     /// Schedule keyed timer `key` (0 cancels). An out-of-range key is logged
@@ -280,6 +283,9 @@ pub const Instance = struct {
         }
         self.timers.set(@intCast(key), if (deadline == 0) null else deadline);
         if (deadline != 0) if (self.wake) |w| w.func(w.ctx, deadline);
+        // A deadline of the machine's (not a host poll), for a scheduler of
+        // several cores.
+        if (deadline != 0 and self.poll_keys >> @intCast(key) & 1 == 0) if (self.armed) |w| w.func(w.ctx, deadline);
     }
 
     // -- snapshots ------------------------------------------------------------

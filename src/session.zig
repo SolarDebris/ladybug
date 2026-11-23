@@ -578,7 +578,10 @@ pub const Session = struct {
                 }
             },
         };
-        if (self.smp != null) self.bindCore(0);
+        if (self.smp != null) {
+            self.sys.space.deadline_hook = .{ .ctx = self, .func = deadlineArmed };
+            self.bindCore(0);
+        }
         // The machine is built and the image loaded: a snapshot holds what
         // is written from here on.
         self.markLoaded();
@@ -881,7 +884,7 @@ pub const Session = struct {
             inline else => |c| .{
                 .arch = @TypeOf(c).Frontend.name,
                 .cpu = self.desc.cpu,
-                .flags = @TypeOf(c).Frontend.traceFlags(c.cpu),
+                .flags = @TypeOf(c).Frontend.traceFlags(c.cpu) | (if (self.smp != null) emu.trace.FLAG_SMP else 0),
                 .schema = comptime emu.trace.schemaOf(@TypeOf(c).Frontend.State),
             },
         };
@@ -1333,7 +1336,12 @@ pub const Session = struct {
     /// `Engine.trace_sync`).
     pub fn setTraceRecorder(self: *Session, rec: ?*emu.trace.Recorder, sync: ?*Io.Writer) Allocator.Error!void {
         if (rec) |r| {
-            try r.begin(self.traceArch(), self.stateBytes(), &self.sys.space);
+            // Core 0's state first; several cores' turns then say whose.
+            const st = switch (self.core) {
+                inline else => |c| c.cpu.stateBytes(),
+            };
+            try r.begin(self.traceArch(), st, &self.sys.space);
+            if (self.smp) |sm| if (sm.bound) |b| r.switchCore(b);
             try self.sys.space.addHook(r.memHook());
         }
         self.trace_rec = rec;
@@ -1462,6 +1470,8 @@ pub const Session = struct {
         mon_ok: [max_cores]bool = @splat(false),
         /// Turns taken (for --engine-stats).
         turns: u64 = 0,
+        /// The running core was kicked (`deadlineArmed`).
+        kicked: bool = false,
 
         pub const max_cores = emu.machine_file.max_cpus;
 
@@ -1539,6 +1549,7 @@ pub const Session = struct {
         const sm = self.smp.?;
         if (sm.bound) |b| if (b != i) self.saveMonitor(b);
         self.sys.space.switchCore(i);
+        if (self.trace_rec) |r| r.switchCore(i);
         switch (self.coreAt(i).*) {
             inline else => |*c| {
                 if (comptime @hasDecl(@TypeOf(c.cpu.*), "bindSpace")) c.cpu.bindSpace();
@@ -1556,6 +1567,42 @@ pub const Session = struct {
         }
         if (sm.bound) |b| if (b != i) self.checkMonitor(i);
         sm.bound = i;
+    }
+
+    /// A timer of the machine's was armed for `at` (by core `core`'s own
+    /// timer, or a device's): if it now comes before every other deadline,
+    /// the running core is kicked -- its turn ends after the instruction,
+    /// and its next is skipped for a new round -- as QEMU's timer_mod,
+    /// finding a new head, has qemu_timer_notify_cb kick the vCPU so its
+    /// budget is worked out again.
+    fn deadlineArmed(ctx: *anyopaque, at: u64, core: ?u8) void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const sm = self.smp orelse return;
+        if (sm.slice_left == null) return; // between turns: no core runs
+        var head: ?u64 = self.sys.nextMachineDeadline();
+        for (0..self.coreCount()) |i| {
+            if (core) |k| if (k == i) continue;
+            switch (self.coreAt(i).*) {
+                inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
+                    const due = c.cpu.nextDue();
+                    if (due != std.math.maxInt(u64)) head = if (head) |x| @min(x, due) else due;
+                },
+            }
+        }
+        if (sm.kick_at) |k| head = if (head) |x| @min(x, k) else k;
+        if (core == null) {
+            // A device's: the earliest pending of its own is `at` now; the
+            // others must be later.
+            if (head) |h| if (h < at) return;
+        } else if (head) |h| if (h <= at) return;
+        const i = sm.next orelse return;
+        sm.kicked = true;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                c.engine.kicked = true;
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
+            },
+        }
     }
 
     /// The granule core `i`'s exclusive monitor holds, as the core leaves
@@ -1724,7 +1771,7 @@ pub const Session = struct {
                         return 0;
                     }
                 };
-                std.debug.print("TURN {d} pc={x} clock={d} budget={d} mip={x} mie={x} mstatus={x} sip={x} sie={x} sleep={}\n", .{ i, c.cpu.pc(), sm.clock, sm.budget, csr.get(c.cpu, 0x344), csr.get(c.cpu, 0x304), csr.get(c.cpu, 0x300), csr.get(c.cpu, 0x144), csr.get(c.cpu, 0x104), c.cpu.isSleeping() });
+                std.debug.print("TURN {d} pc={x} clock={d} budget={d} mip={x} mie={x} mstatus={x} sip={x} sie={x} sleep={} due0={d} due1={d} dev={?d} kick={?d}\n", .{ i, c.cpu.pc(), sm.clock, sm.budget, csr.get(c.cpu, 0x344), csr.get(c.cpu, 0x304), csr.get(c.cpu, 0x300), csr.get(c.cpu, 0x144), csr.get(c.cpu, 0x104), c.cpu.isSleeping(), switch (self.coreAt(0).*) { inline else => |x| x.cpu.nextDue() }, switch (self.coreAt(1).*) { inline else => |x| x.cpu.nextDue() }, self.sys.nextMachineDeadline(), sm.kick_at });
             },
         };
         if (i + 1 < sm.n) {
@@ -1796,8 +1843,20 @@ pub const Session = struct {
             if (left) |*l| l.* -|= ran;
             sm.slice_left = sm.slice_left.? -| used;
             if (over) {
+                // A kick is cpu_exit: the exit request stays until the
+                // round reaches the core again.
+                if (sm.kicked) sm.exit_req[i] = true;
+                sm.kicked = false;
                 self.endTurn(i);
                 continue;
+            }
+            // A kick as the slice ran out: the exit request all the same.
+            if (sm.kicked and stop == .max_insns and sm.slice_left.? == 0) {
+                sm.exit_req[i] = true;
+                sm.kicked = false;
+                switch (self.coreAt(i).*) {
+                    inline else => |*c| c.engine.kicked = false,
+                }
             }
             switch (stop) {
                 .max_insns => {
