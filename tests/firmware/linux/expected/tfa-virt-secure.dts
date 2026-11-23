@@ -254,21 +254,21 @@
 	gpio-restart {
 		secure-status = "okay";
 		status = "disabled";
-		gpios = <0x8005 0x01 0x00>;
+		gpios = <0x8004 0x01 0x00>;
 		compatible = "gpio-restart";
 	};
 
 	gpio-poweroff {
 		secure-status = "okay";
 		status = "disabled";
-		gpios = <0x8005 0x00 0x00>;
+		gpios = <0x8004 0x00 0x00>;
 		compatible = "gpio-poweroff";
 	};
 
 	pl061@90b0000 {
 		secure-status = "okay";
 		status = "disabled";
-		phandle = <0x8005>;
+		phandle = <0x8004>;
 		clock-names = "apb_pclk";
 		clocks = <0x8000>;
 		interrupts = <0x00 0x00 0x04>;
@@ -276,27 +276,6 @@
 		#gpio-cells = <0x02>;
 		compatible = "arm,pl061", "arm,primecell";
 		reg = <0x00 0x90b0000 0x00 0x1000>;
-	};
-
-	gpio-keys {
-		compatible = "gpio-keys";
-
-		poweroff {
-			gpios = <0x8004 0x03 0x00>;
-			linux,code = <0x74>;
-			label = "GPIO Key Poweroff";
-		};
-	};
-
-	pl061@9030000 {
-		phandle = <0x8004>;
-		clock-names = "apb_pclk";
-		clocks = <0x8000>;
-		interrupts = <0x00 0x07 0x04>;
-		gpio-controller;
-		#gpio-cells = <0x02>;
-		compatible = "arm,pl061", "arm,primecell";
-		reg = <0x00 0x9030000 0x00 0x1000>;
 	};
 
 	pcie@10000000 {
@@ -439,13 +418,13 @@
 
 	secure-chosen {
 		stdout-path = "/pl011@9040000";
-		rng-seed = <0x2132e493 0x24cfaf38 0x618753e2 0x18405eb0 0xb0fcf216 0xc7a5cc4a 0xbda94a16 0xbd38368e>;
-		kaslr-seed = <0xf740889 0x6b93ab4f>;
+		rng-seed = <0x86d2c96e 0x760e819b 0x85c924c3 0x597164c4 0xa6058a00 0x581a22b2 0x2de50472 0x433d2e44>;
+		kaslr-seed = <0x78e51061 0x7311d8a3>;
 	};
 
 	chosen {
 		stdout-path = "/pl011@9000000";
-		rng-seed = <0xe87fe4d1 0x9ba7bcf6 0xe647a27b 0x67f5edc9 0xbb2f3ff5 0x2dc7e5ea 0x4746bbaa 0x8e29fa16>;
-		kaslr-seed = <0x288a89d5 0x83de2ab1>;
+		rng-seed = <0xfed8b6b8 0x357e44cd 0x3129903a 0xc1d45597 0xa242fdf1 0x1f8f2b1a 0x39f3c3e6 0x93114351>;
+		kaslr-seed = <0x91b7584a 0x2265b1f5>;
 	};
 };

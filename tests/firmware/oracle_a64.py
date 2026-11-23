@@ -175,6 +175,65 @@ def unicorn_trace(image, uart_base, max_insns, trace_path, boot, dtb):
     print(f"oracle: {n[0]} instructions", file=sys.stderr)
 
 
+def stream_trace(qemu_args, max_insns, timeout, out, workdir):
+    """A long trace (a firmware chain's) through a FIFO: QEMU's -d log is
+    never on disk. `qemu_args` is QEMU's command line after the binary,
+    less the logging; the trace starts at reset. Each state block (from
+    one " PC=" to the next) stands alone: a "Stopped execution of TB chain
+    before" its own pc inside it means it did not run."""
+    import select
+    fifo = os.path.join(workdir, "trace.fifo")
+    if os.path.exists(fifo):
+        os.unlink(fifo)
+    os.mkfifo(fifo)
+    cmd = ["qemu-system-aarch64"] + qemu_args + ["-accel", "tcg,one-insn-per-tb=on",
+                                                 "-d", "cpu,exec,nochain", "-D", fifo]
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    t0 = time.time()
+    n = 0
+    prev = None
+    buf = ""
+    with open(out, "w") as o:
+        while n < max_insns and time.time() - t0 < timeout:
+            if not select.select([fd], [], [], 0.5)[0]:
+                if p.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 1 << 20)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if p.poll() is not None:
+                    break
+                time.sleep(0.05)
+                continue
+            buf += chunk.decode("latin-1")
+            starts = [m.start() for m in re.finditer(r" PC=[0-9a-f]{16}", buf)]
+            if len(starts) < 2:
+                continue
+            for i in range(len(starts) - 1):
+                block = buf[starts[i]:starts[i + 1]]
+                st = parse_states(block)
+                if not st:
+                    continue
+                cur = st[0]
+                if prev is not None:
+                    _, xs, sp, ps, el, spsel = cur
+                    o.write(fmt(prev[0], xs, sp, ps, el, spsel) + "\n")
+                    n += 1
+                    if n >= max_insns:
+                        break
+                prev = cur
+            buf = buf[starts[-1]:]
+    p.kill()
+    p.wait()
+    os.close(fd)
+    os.unlink(fifo)
+    return n
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--oracle", choices=["qemu", "unicorn"], default="qemu")
@@ -186,10 +245,19 @@ def main(argv=None):
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{16}$|^UNHANDLED|^FAULT")
     ap.add_argument("--max-insns", type=int, default=20_000_000)
     ap.add_argument("--workdir")
+    ap.add_argument("--stream", action="store_true",
+                    help="stream a long trace through a FIFO (with --qemu-args; the image is unused)")
+    ap.add_argument("--qemu-args", help="with --stream: QEMU's whole command line, less the logging")
     ap.add_argument("--board", default="virt",
                     help="QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3 tests)")
     ap.add_argument("image")
     a = ap.parse_args(argv)
+    if a.stream:
+        import shlex
+        wd = a.workdir or tempfile.mkdtemp(prefix="lb-a64-")
+        n = stream_trace(shlex.split(a.qemu_args), a.max_insns, a.timeout, a.trace_file, wd)
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
+        return 0
     if a.oracle == "unicorn":
         unicorn_trace(a.image, a.uart, a.max_insns, a.trace_file, a.boot, a.dtb)
         return 0

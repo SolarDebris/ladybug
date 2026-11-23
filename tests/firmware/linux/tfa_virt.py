@@ -9,15 +9,15 @@ The reference (QEMU 11.1.1):
 
   qemu-system-aarch64 -M virt,secure=on,virtualization=on -cpu cortex-a57 \\
       -m 1024 -nodefaults -display none -monitor none -no-reboot \\
-      -serial stdio -serial file:<secure> -icount shift=4,sleep=off \\
+      -serial stdio -serial file:<secure> -seed 1 -icount shift=4,sleep=off \\
       -rtc base=2026-10-01T00:00:00,clock=vm \\
       -bios flash.bin -device loader,file=Image,addr=0x60000000
 
-QEMU makes its own device tree (with `-dtb` and `-bios` the chain stops
-after BL31 under QEMU 11.1.1, even given QEMU's own dumped tree); ladybug's,
-machines/virt-a57-secure-linux.dtb, is that tree as QEMU dumps it, its
-random seeds fixed -- so the entropy Linux and OP-TEE are seeded with
-differs, and what depends on it can.
+QEMU makes its own device tree, its random seeds fixed by -seed 1;
+ladybug's, machines/virt-a57-secure-linux.dtb, is that tree as it is in
+QEMU's RAM at reset (`pmemsave 0x40000000 1048576` with -S): the same 1 MiB,
+the same seeds. (`-dtb` with `-bios` would not do: under QEMU 11.1.1 the
+chain then stops after BL31, even given QEMU's own dumped tree.)
 
 UART0 is the normal world's console (TF-A's boot banners, Linux, the
 shell); UART1 the secure world's (BL31's runtime and OP-TEE's log). Under
@@ -54,7 +54,7 @@ def qemu_cmd(secure_out: str) -> list[str]:
     return ["qemu-system-aarch64", "-M", "virt,secure=on,virtualization=on", "-cpu", "cortex-a57",
             "-m", "1024", "-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot",
             "-serial", "stdio", "-serial", "file:" + secure_out,
-            "-icount", "shift=4,sleep=off", "-rtc", "base=2026-10-01T00:00:00,clock=vm",
+            "-seed", "1", "-icount", "shift=4,sleep=off", "-rtc", "base=2026-10-01T00:00:00,clock=vm",
             "-bios", os.path.join(IMG, "flash.bin"),
             "-device", "loader,file=%s,addr=0x60000000" % os.path.join(IMG, "Image")]
 

@@ -108,10 +108,11 @@ tracecheck.json):
                  analysis paths ported to the bindings, against the CLI's
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
-  *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders)
-                 and the RISC-V32 and RISC-V64 ones against QEMU's trace, by
-                 fingerprint; skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh)
+  *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
+                 the RISC-V32 and RISC-V64 ones and the AArch64 secure chain
+                 (TF-A, OP-TEE, Linux) against QEMU's trace, by fingerprint;
+                 skipped without the images (firmware/fetch.sh,
+                 firmware/build_riscv32.sh, build_riscv64.sh, build_tfa.sh)
   arch           arch/run_arch.py --trace: every ARM profile, MIPS32
                  (both byte orders), RV32IMAC, RV64IMAC and x86-64 against QEMU, one job per
                  architecture
@@ -254,6 +255,12 @@ CHECKS = [
     C("riscv64-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt.kernel.sha1",
                                   "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
+      mem=1, est=230),
+    # The AArch64 secure boot chain -- TF-A, OP-TEE, Linux at EL2 (M20,
+    # EL3-5); skipped without the images (firmware/build_tfa.sh).
+    C("a64-secure-kernel", KERNEL + [f"{HERE}/linux/expected/tfa-virt.kernel.sha1",
+                                     "--machine", f"{REPO}/machines/virt-a57-secure-linux.json",
+                                     f"{REPO}/firmware/images/linux/tfa/Image"],
       mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),

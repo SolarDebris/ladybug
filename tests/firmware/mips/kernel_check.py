@@ -8,7 +8,9 @@ The reference is a trace from ../oracle_mips.py --stream (plain, or
 zstd-compressed), made with the QEMU options the machine file describes --
 or, for RISC-V (--machine machines/riscv-virt-linux.json), from
 ../oracle_riscv.py --stream with riscv_virt.py's QEMU options, --bios and
---start-pc 80000000. For machines/malta.json:
+--start-pc 80000000; for the AArch64 secure chain
+(machines/virt-a57-secure-linux.json), from ../oracle_a64.py --stream
+--qemu-args with tfa_virt.py's QEMU command line. For machines/malta.json:
 
     oracle_mips.py --stream --trace-file Q.trace --max-insns N --mem 256 --seed 1 \\
         --qemu-args "-nodefaults -icount shift=9,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00" \\

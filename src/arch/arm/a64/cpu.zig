@@ -87,6 +87,8 @@ pub const Model = struct {
     ccsidr: [3]u64,
     /// DCZID_EL0.BS: DC ZVA zeroes 4 << BS bytes.
     dcz_bs: u6 = 4,
+    /// PMCR_EL0 at reset: IMP Arm, the core's IDCODE, 6 counters.
+    pmcr: u64 = 0x4105_3000,
 
     pub fn named(name: []const u8) ?Model {
         const eql = std.mem.eql;
@@ -102,6 +104,7 @@ pub const Model = struct {
             .ctr = 0x8444_c004,
             .sctlr_reset = 0x00c5_0838,
             .aa64mmfr0 = 0x0000_1124,
+            .pmcr = 0x4101_3000,
             .ccsidr = .{ 0x701f_e00a, 0x201f_e012, 0x70ff_e07a },
         };
         return null;
@@ -464,6 +467,7 @@ pub const Cpu = struct {
             .scr = 0x30,
             .vpidr = m.midr,
             .vmpidr = MPIDR,
+            .pmcr = m.pmcr,
         };
         self.sp_el0 = 0;
         self.sp_el1 = 0;
