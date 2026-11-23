@@ -1680,7 +1680,9 @@ pub const Cpu = struct {
             if (el0 and !self.el0Timer(which, false)) return null;
             if (!self.highTimerOk(which)) return null;
             const t = &r.timer;
-            const now = self.last_retired;
+            // The counter as the reading (or TVAL-writing) instruction sees
+            // it: with itself counted, as QEMU's icount has it.
+            const now = self.last_retired + 1;
             return switch (which) {
                 .hp_tval => r.cnthp.readTval(now),
                 .hp_ctl => r.cnthp.readCtl(now),
@@ -1807,7 +1809,9 @@ pub const Cpu = struct {
             if (el0 and !self.el0Timer(which, true)) return false;
             if (!self.highTimerOk(which)) return false;
             const t = &r.timer;
-            const now = self.last_retired;
+            // The counter as the reading (or TVAL-writing) instruction sees
+            // it: with itself counted, as QEMU's icount has it.
+            const now = self.last_retired + 1;
             switch (which) {
                 .hp_tval => r.cnthp.writeTval(now, @truncate(v)),
                 .hp_ctl => r.cnthp.writeCtl(@truncate(v)),
@@ -1827,7 +1831,7 @@ pub const Cpu = struct {
                 .v_ctl => t.virt.writeCtl(@truncate(v)),
                 .v_cval => t.virt.cval = v,
             }
-            self.updateTimer(now);
+            self.updateTimer(self.last_retired);
             return true;
         }
         if (el0) return false;
