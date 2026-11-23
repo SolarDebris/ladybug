@@ -43,13 +43,14 @@ append fields).
 | 0x08 | event       | kind u8, number u32, from u64, to u64 |
 | 0x09 | stop        | retired u64, length u32, description |
 | 0x0a | state       | delta |
+| 0x0b | core        | core u8: several cores (PLAN.md M19) -- what follows is that core's, and its deltas are against its own state (all zeros before its first) |
 | 0xff | end         | (none) |
 
 ### arch
 
     arch     str8    "arm-m", "arm-a", "arm-a64", "mips32" or "riscv32": which text formatter renders lines
     cpu      str8    the machine file's "cpu" (may be empty: the default)
-    flags    u32     formatter flags; bit 0: FP registers in each line
+    flags    u32     formatter flags; bit 0: FP registers in each line; bit 1: several cores, each line ends in ` cpu=N`
     size     u32     bytes of CPU state
     nregs    u16     the state schema:
       name   str8      r0..r15, nf, zf, ... s0..s31 (arrays are expanded)

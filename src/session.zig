@@ -1757,23 +1757,10 @@ pub const Session = struct {
         };
     }
 
-    pub const smp_debug = false;
-
     fn endTurn(self: *Session, i: u8) void {
         const sm = self.smp.?;
         sm.slice_left = null;
         sm.turns += 1;
-        if (smp_debug) switch (self.coreAt(i).*) {
-            inline else => |c| {
-                const csr = struct {
-                    fn get(cpu: anytype, n: u32) u64 {
-                        if (comptime @hasDecl(@TypeOf(cpu.*), "debugCsr")) return cpu.debugCsr(n) orelse 0;
-                        return 0;
-                    }
-                };
-                std.debug.print("TURN {d} pc={x} clock={d} budget={d} mip={x} mie={x} mstatus={x} sip={x} sie={x} sleep={} due0={d} due1={d} dev={?d} kick={?d}\n", .{ i, c.cpu.pc(), sm.clock, sm.budget, csr.get(c.cpu, 0x344), csr.get(c.cpu, 0x304), csr.get(c.cpu, 0x300), csr.get(c.cpu, 0x144), csr.get(c.cpu, 0x104), c.cpu.isSleeping(), switch (self.coreAt(0).*) { inline else => |x| x.cpu.nextDue() }, switch (self.coreAt(1).*) { inline else => |x| x.cpu.nextDue() }, self.sys.nextMachineDeadline(), sm.kick_at });
-            },
-        };
         if (i + 1 < sm.n) {
             sm.next = i + 1;
         } else {

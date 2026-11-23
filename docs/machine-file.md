@@ -30,6 +30,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
 | `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
 | `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |
+| `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI), yields (WFE, YIELD) or arms a timer that becomes the soonest; the clock is all the cores' instructions together. Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
 | `idau_nsc` | With `"armsse"`: the security controller's NSCCFG, 0-3 (bit 0 lets the Secure code region 0x1xxxxxxx be Non-secure callable, bit 1 the Secure RAM region 0x3xxxxxxx). Fixed for the run: ladybug does not model the NSCCFG register itself. |
 
 ## CPU models

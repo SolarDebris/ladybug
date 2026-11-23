@@ -1181,3 +1181,45 @@ test "GICv3: SGIs through ICC_SGI1R_EL1, IROUTER, and the ID registers" {
     try testing.expectEqual(0x3b, rr(&g, 0xffe8));
     try testing.expectEqual(1 << 4, Gic.redistRead(&g, 0x8, 8));
 }
+
+test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITARGETSR says" {
+    const gpa = testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.cores = 2;
+    const n: Notify = .{ .ctx = null, .func = nop };
+    const g0 = try Gic.createFor(gpa, &space, 0x0800_0000, 0x0801_0000, n, 2);
+    defer g0.destroy(gpa);
+    const g1 = try Gic.createBanked(gpa, g0, 1, n);
+    defer g1.destroy(gpa);
+    // Each CPU's interface on, as each CPU's own accesses.
+    for ([_]u8{ 0, 1 }) |c| {
+        space.core = c;
+        dw(g0, 0x000, 1);
+        Gic.cpuWrite(g0, 0x00, 4, 1);
+        Gic.cpuWrite(g0, 0x04, 4, 0xff);
+    }
+    // CPU 0 sends SGI 3 to CPU 1 (target list bit 1).
+    space.core = 0;
+    dw(g0, 0xf00, (2 << 16) | 3);
+    try testing.expect(g1.irqOut());
+    try testing.expect(!g0.irqOut());
+    space.core = 1;
+    try testing.expectEqual(@as(u32, 3 | (0 << 10)), cr(g0, 0x0c));
+    Gic.cpuWrite(g0, 0x10, 4, 3); // EOI
+    // CPU 1 to CPU 0: the IAR names CPU 1.
+    dw(g0, 0xf00, (1 << 16) | 5);
+    space.core = 0;
+    try testing.expectEqual(@as(u32, 5 | (1 << 10)), cr(g0, 0x0c));
+    // SPI 40 enabled, targeted at CPU 1 only.
+    dw(g0, 0x104, 1 << 8);
+    Gic.distWrite(g0, 0x800 + 40, 1, 2);
+    g0.setLine(8, true);
+    try testing.expect(g1.irqOut());
+    space.core = 1;
+    // CPU 1's view of ITARGETSR: its own bit for a PPI, the target for the SPI.
+    try testing.expectEqual(@as(u64, 2), Gic.distRead(g0, 0x800 + 27, 1));
+    try testing.expectEqual(@as(u64, 2), Gic.distRead(g0, 0x800 + 40, 1));
+    // TYPER says two CPUs.
+    try testing.expectEqual(@as(u32, 1), (@as(u32, @truncate(Gic.distRead(g0, 0x004, 4))) >> 5) & 7);
+}

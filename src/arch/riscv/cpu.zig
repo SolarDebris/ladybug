@@ -1162,7 +1162,6 @@ pub fn Hart(comptime xlen: u8) type {
             fn aclintWrite(ctx: *anyopaque, off_in: u64, size: u8, value: u64) void {
                 const hart0: *Cpu = @ptrCast(@alignCast(ctx));
                 const self, const off = hart0.aclintTarget(off_in) orelse return;
-                if (@import("../../session.zig").Session.smp_debug and off_in < 0x4000) std.debug.print("MSIP hart{d} <- {x} by hart{d} at pc={x}\n", .{ off_in / 4, value, hart0.space.core, hart0.running().state.pc });
                 const r = hart0.running();
                 // Another hart's register: at the time of the hart writing it,
                 // and the writer's block ends too (an MMIO access ends the TB
@@ -1504,7 +1503,15 @@ pub fn Hart(comptime xlen: u8) type {
                     0x341 => c.mepc = v & ~@as(W, 1),
                     0x342 => c.mcause = v,
                     0x343 => c.mtval = v,
-                    0x344 => c.mip_sw = v & IP.sw,
+                    0x344 => {
+                        // SEIP is the PLIC's line or'ed with the software's bit:
+                        // a CSRRS/CSRRC that leaves SEIP as read (the line's, say)
+                        // does not set the software's bit, as QEMU's write mask
+                        // keeps it out (software_seip changes only when written).
+                        const seip_read = self.mip() & IP.sei;
+                        const seip_sw = if ((v ^ seip_read) & IP.sei != 0) v & IP.sei else c.mip_sw & IP.sei;
+                        c.mip_sw = (v & IP.sw & ~@as(W, IP.sei)) | seip_sw;
+                    },
                     0x3a0...0x3a3 => {
                         // A locked entry's byte stays; bits 5 and 6 are zero. RV64's
                         // pmpcfg0 and pmpcfg2 hold eight entries each.
