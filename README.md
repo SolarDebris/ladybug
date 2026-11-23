@@ -432,7 +432,9 @@ deps/lua/                Lua 5.4.9, vendored (MIT)
 machines/                JSON machine descriptions
 src/emu.zig              the emulator
 src/emu/space.zig        address space: RAM, ROM, MMIO, aliases, one hook
-src/emu/engine.zig       block cache, run loop, the frontend interface
+src/emu/engine.zig       run loop, the frontend interface
+src/emu/tbcache.zig      block cache: lookup, invalidation, code-write counts
+src/emu/chain.zig        superblock traces, direct chaining
 src/emu/coverage.zig     AFL-style edge coverage
 src/emu/device.zig       a peripheral instance: timers, IRQs, snapshots, ...
 src/emu/lua_plugin.zig   Lua plugins: the script API and sandbox
