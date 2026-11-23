@@ -1073,6 +1073,18 @@ function systimer.create(dev, args)
 end
 
 function systimer.reset(self, dev, kind)
+  -- QEMU resets the machine with the CPU stopped, which under -icount with
+  -- sleep=off moves the clock to the next timer's deadline -- but the reset
+  -- deletes that timer before it can fire. Here the core sleeps to that
+  -- deadline (cpu.zig's rtcWrite), so the comparator that fell due then has
+  -- just run: what it did to its counter is undone.
+  local p = self.pre_tick
+  if p and p.clock == dev:icount() then
+    for i = 0, 1 do
+      self.counter[i].value, self.counter[i].base = p.value[i], p.base[i]
+    end
+  end
+  self.pre_tick = nil
   for i = 0, 2 do
     dev:cancel(i)
     dev:irq(i, false)
@@ -1084,6 +1096,9 @@ end
 -- esp_systimer_notify: a comparator's timer fired at `now` (ns).
 function systimer.tick(self, dev, key, clock)
   local now = clock * self.tick
+  self.pre_tick = { clock = clock,
+    value = { [0] = self.counter[0].value, self.counter[1].value },
+    base = { [0] = self.counter[0].base, self.counter[1].base } }
   local cmp = self.cmp[key]
   local c = self.counter[cmp.counter]
   if c.enabled then st_update(self, dev, c, now) end

@@ -764,6 +764,14 @@ pub fn Hart(comptime xlen: u8) type {
                     return s;
                 }
                 self.last_retired = now;
+                // The ESP32-C3's software reset, once the clock has moved on
+                // (rtcWrite).
+                if (self.esp.reset_pending != 0) {
+                    if (now <= self.csr.sleep_at) return null;
+                    self.esp.reset_pending = 0;
+                    self.sleeping = .awake;
+                    return .{ .reset_request = self.state.pc };
+                }
                 const c = &self.csr;
                 if (now >= c.timer_due) {
                     // Woken from WFI by it, the time is the deadline itself.
@@ -1125,12 +1133,20 @@ pub fn Hart(comptime xlen: u8) type {
                 return self.esp.rtc.read(off);
             }
 
-            /// A software reset takes effect after the instruction that asked.
+            /// A software reset takes effect after the instruction that asked --
+            /// but not at once: QEMU stops the CPU for the reset, and under
+            /// -icount with sleep=off a stopped CPU's clock jumps to the next
+            /// timer's deadline, whose callback runs before the reset. So the
+            /// core sleeps (to the soonest device deadline) and then resets.
             fn rtcWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
                 _ = size;
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
                 if (self.esp.rtc.write(off, @truncate(value))) {
-                    self.deferred_stop = .{ .reset_request = self.state.pc };
+                    self.syncClock();
+                    self.esp.reset_pending = 1;
+                    self.sleeping = .wfi;
+                    self.sleep_pc = self.state.pc;
+                    self.csr.sleep_at = self.last_retired + 1;
                     self.exit_request = true;
                 }
             }

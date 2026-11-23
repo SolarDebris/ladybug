@@ -190,6 +190,8 @@ pub const State = extern struct {
     pie_state: u32 = 0,
     dsp: [5]u32 = @splat(0),
     ext_ill: u32 = 0,
+    /// A software reset waits for the clock (cpu.zig's rtcWrite).
+    reset_pending: u32 = 0,
 };
 
 /// The CSRs esp_cpu.c's csr ops answer on the ESP32-C3 (it registers its
