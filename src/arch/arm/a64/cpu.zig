@@ -269,6 +269,12 @@ const SCR = struct {
     const TWE: u64 = 1 << 13;
 };
 
+/// SCTLR_ELx's MTE bits (ITFSB, TCF0, TCF, ATA0, ATA), RES0 on a core
+/// without MTE, as QEMU's sctlr_write clears them; SCTLR_EL3 has no TCF0
+/// or ATA0.
+const SCTLR_MTE: u64 = (1 << 37) | (3 << 38) | (3 << 40) | (1 << 42) | (1 << 43);
+const SCTLR_MTE3: u64 = (1 << 37) | (3 << 40) | (1 << 43);
+
 /// MPIDR_EL1: one CPU, affinity 0 (and VMPIDR_EL2's reset).
 const MPIDR: u64 = 0x8000_0000;
 
@@ -1891,7 +1897,7 @@ pub const Cpu = struct {
             sysreg(3, 0, 4, 0, 0) => r.spsr = v,
             sysreg(3, 0, 4, 0, 1) => r.elr = v,
             sysreg(3, 0, 1, 0, 0) => {
-                r.sctlr = v;
+                r.sctlr = v & ~SCTLR_MTE;
                 self.translationRegsWritten();
             },
             sysreg(3, 0, 1, 0, 1) => r.actlr = v,
@@ -2045,7 +2051,7 @@ pub const Cpu = struct {
             sysreg(3, 4, 0, 0, 0) => r.vpidr = v,
             sysreg(3, 4, 0, 0, 5) => r.vmpidr = v,
             sysreg(3, 4, 1, 0, 0) => {
-                r.sctlr2 = v;
+                r.sctlr2 = v & ~SCTLR_MTE;
                 self.translationRegsWritten();
             },
             sysreg(3, 4, 1, 0, 1) => r.actlr2 = v,
@@ -2102,7 +2108,7 @@ pub const Cpu = struct {
             },
             sysreg(3, 4, 14, 1, 0) => r.cnthctl = v,
             sysreg(3, 6, 1, 0, 0) => {
-                r.sctlr3 = v;
+                r.sctlr3 = v & ~SCTLR_MTE3;
                 self.translationRegsWritten();
             },
             sysreg(3, 6, 1, 0, 1) => r.actlr3 = v,
