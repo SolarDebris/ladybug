@@ -1,0 +1,6 @@
+t_loop: counts d880c753
+t_loop: branch 00090011
+t_loop: exception 00000101
+t_loop: regs 001e4e62
+t_loop: page 00000019
+DONE 289cd223

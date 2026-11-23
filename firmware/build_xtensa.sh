@@ -4,8 +4,9 @@
 # qemu_xtensa_lx60_defconfig -- QEMU's lx60 board with the dc233c core, its
 # GCC from the dc233c overlay (clang has no Xtensa backend), a uClibc-ng
 # BusyBox userland as the kernel's initramfs, Linux 6.12.47 with the board's
-# own config -- made reproducible, with no network setup and none of the
-# host QEMU or U-Boot tools the defconfig adds. The Buildroot release and its
+# own config -- made reproducible, with no network setup and without the
+# host QEMU and U-Boot tools the defconfig adds (a stand-in mkimage, below).
+# The Buildroot release and its
 # download cache are the RISC-V builds'.
 #
 #   firmware/build_xtensa.sh           build (an hour or so, the first time)
@@ -109,6 +110,19 @@ BR2_TARGET_ROOTFS_CPIO=y
 BR2_TARGET_ROOTFS_INITRAMFS=y
 # BR2_TARGET_ROOTFS_TAR is not set
 EOF
+
+# The kernel's `all` makes a uImage too, which wants a mkimage; Buildroot's
+# host-uboot-tools would bring GnuTLS, whose libunistring does not build
+# against a current glibc. Nothing here uses the uImage: a stand-in.
+if ! command -v mkimage >/dev/null; then
+    cat > "$TOOLS/bin/mkimage" <<'EOF2'
+#!/bin/sh
+# A stand-in for U-Boot's mkimage (build_xtensa.sh): an empty image.
+for out; do :; done
+: > "$out"
+EOF2
+    chmod +x "$TOOLS/bin/mkimage"
+fi
 
 say "configure"
 make -C "$BR" O="$OUT" BR2_DEFCONFIG="$OUT/ladybug_xtensa_defconfig" defconfig >/dev/null
