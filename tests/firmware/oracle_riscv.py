@@ -41,10 +41,9 @@ import argparse
 import os
 import re
 import shlex
-import subprocess
 import sys
-import tempfile
-import time
+
+import qemu_oracle as Q
 
 MACHINE = "virt"
 # QEMU 11's rv32 less everything ladybug does not model; misa reads
@@ -77,23 +76,14 @@ STATE_RE = re.compile(
     r"^ priv\s+(\w)\s*\n pc\s+([0-9a-f]+)\s*\n(?:.*\n)*?"
     r" x0/zero\s+[0-9a-f]+" + _X * 3 + r"\s*\n" + (r"" + _X * 4 + r"\s*\n") * 7,
     re.M)
-STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
 
 
 def parse_states(text):
-    ev = [(m.start(), "s", m) for m in STATE_RE.finditer(text)]
-    ev += [(m.start(), "x", m) for m in STOPPED_RE.finditer(text)]
-    ev.sort(key=lambda e: e[0])
-    out = []
-    for _, k, m in ev:
-        if k == "x":
-            if out and out[-1][0] == int(m.group(1), 16) & mask():
-                out.pop()
-            continue
+    def state(m):
         pc = int(m.group(2), 16)
         gpr = [0] + [int(x, 16) for x in m.groups()[2:]]
-        out.append((pc, gpr, m.group(1)))
-    return out
+        return (pc, gpr, m.group(1))
+    return Q.states_of(text, STATE_RE, state, mask=mask())
 
 
 def fmt(pc, gpr):
@@ -103,123 +93,45 @@ def fmt(pc, gpr):
 
 
 def entry_of(image):
-    from elftools.elf.elffile import ELFFile
-    return ELFFile(open(image, "rb"))["e_entry"] & mask()
+    return Q.entry_of(image, mask())
+
+
+def _line(pc, st):
+    return fmt(pc, st[1])
+
+
+def _head(st):
+    return "# boot state at entry: " + fmt(st[0], st[1])
 
 
 def run_qemu(image, timeout, done_regex, dflags, workdir, mem="128", extra=()):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
-    for p in (serial, log):
-        if os.path.exists(p):
-            os.unlink(p)
+    Q.unlink(serial, log)
     cmd = [qemu(), "-M", MACHINE, "-cpu", cpu(), "-m", mem, "-bios", "none",
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image] + list(extra)
     if dflags:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", dflags, "-D", log]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    reason = "timeout"
-    while time.time() - t0 < timeout:
-        if p.poll() is not None:
-            reason = f"qemu-exited {p.returncode}"
-            break
-        if done and os.path.exists(serial) and done.search(open(serial, "rb").read().decode("latin-1")):
-            reason = "done-marker"
-            time.sleep(0.2)
-            break
-        time.sleep(0.05)
-    if p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(5)
-        except subprocess.TimeoutExpired:
-            p.kill()
-    uart = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+        cmd += Q.trace_args(dflags, log)
+    uart, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
     return uart, log, reason
 
 
 def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, out, workdir, done_regex=None,
                  start_pc=None):
-    fifo = os.path.join(workdir, "trace.fifo")
     serial = os.path.join(workdir, "serial.txt")
-    for f in (fifo, serial):
-        if os.path.exists(f):
-            os.unlink(f)
-    os.mkfifo(fifo)
-    cmd = [qemu(), "-M", MACHINE, "-cpu", cpu(), "-m", mem, "-bios", bios,
-           "-display", "none", "-monitor", "none", "-serial", f"file:{serial}", "-nic", "none",
-           "-kernel", os.path.basename(image), "-accel", "tcg,one-insn-per-tb=on",
-           "-d", "cpu,exec,nochain,int", "-D", fifo]
-    if append is not None:
-        cmd += ["-append", append]
-    cmd += extra
-    p = subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(image)),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    entry = start_pc if start_pc is not None else entry_of(image)
-    t0 = time.time()
-    n = 0
-    prev = None      # the last state: final once the next one comes
-    started = False
-    buf = ""
-    import select
-    done = re.compile(done_regex, re.M) if done_regex else None
-    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-    stop = False
-    with open(out, "w") as o:
-        while not stop and n < max_insns and time.time() - t0 < timeout:
-            if not select.select([fd], [], [], 0.5)[0]:
-                # Quiet: a program idle after its last line is done.
-                if done and os.path.exists(serial) and done.search(open(serial, "rb").read().decode("latin-1")):
-                    break
-                continue
-            try:
-                chunk = os.read(fd, 1 << 20)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                if p.poll() is not None:
-                    break
-                time.sleep(0.05)
-                continue
-            buf += chunk.decode("latin-1")
-            ev = [(m.start(), m.end(), "s", m) for m in STATE_RE.finditer(buf)]
-            ev += [(m.start(), m.end(), "x", m) for m in STOPPED_RE.finditer(buf)]
-            ev.sort(key=lambda e: e[0])
-            # The last state may be cut short at the chunk's end: keep it.
-            cut = ev[-1][0] if ev else 0
-            for start, _, k, m in ev[:-1] if ev else []:
-                if k == "x":
-                    if prev and prev[0] == int(m.group(1), 16) & mask():
-                        prev = None
-                    continue
-                st = parse_states(m.group(0))
-                if not st:
-                    continue
-                cur = st[0]
-                if not started:
-                    if cur[0] != entry:
-                        continue
-                    started = True
-                    o.write("# boot state at entry: " + fmt(cur[0], cur[1]) + "\n")
-                    prev = cur
-                    continue
-                if prev is not None:
-                    o.write(fmt(prev[0], cur[1]) + "\n")
-                    n += 1
-                    if n >= max_insns or (stop_pc is not None and prev[0] == stop_pc):
-                        stop = True
-                        break
-                prev = cur
-            buf = buf[cut:]
-    p.kill()
-    p.wait()
-    os.close(fd)
-    os.unlink(fifo)
-    uart = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
-    return uart, n
+    with Q.Stream(workdir, serial, timeout, done_regex) as s, open(out, "w") as o:
+        cmd = [qemu(), "-M", MACHINE, "-cpu", cpu(), "-m", mem, "-bios", bios,
+               "-display", "none", "-monitor", "none", "-serial", f"file:{serial}", "-nic", "none",
+               "-kernel", os.path.basename(image)] + Q.trace_args("cpu,exec,nochain,int", s.fifo)
+        if append is not None:
+            cmd += ["-append", append]
+        cmd += extra
+        s.start(cmd, cwd=os.path.dirname(os.path.abspath(image)))
+        entry = start_pc if start_pc is not None else entry_of(image)
+        t = Q.Tracer(lambda l: o.write(l + "\n"), _line, _head, entry, max_insns, stop_pc)
+        n = Q.stream_regex_trace(s, STATE_RE, parse_states, t, mask())
+    return s.uart, n
 
 
 def main(argv=None):
@@ -243,11 +155,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     global XLEN
     XLEN = a.xlen
-    wd = a.workdir or tempfile.mkdtemp(prefix="lb-riscv-")
-    if not a.workdir:   # a scratch dir of ours: remove it on exit
-        import atexit, shutil
-        atexit.register(shutil.rmtree, wd, True)
-    os.makedirs(wd, exist_ok=True)
+    wd = Q.workdir(a.workdir, "lb-riscv-")
     if a.stream:
         if not a.trace_file:
             ap.error("--stream needs --trace-file")
@@ -264,23 +172,12 @@ def main(argv=None):
     if a.trace_file:
         with open(log, errors="replace") as f:
             st = parse_states(f.read())
-        if not a.from_reset:
-            e = entry_of(a.image)
-            k = next((i for i, s in enumerate(st) if s[0] == e), None)
-            if k is None:
-                print("oracle: entry point never reached", file=sys.stderr)
-                return 1
-            st = st[k:]
-        lines = []
-        for i in range(len(st) - 1):
-            lines.append(fmt(st[i][0], st[i + 1][1]))
-            if len(lines) >= a.max_insns:
-                break
-        with open(a.trace_file, "w") as f:
-            if st:
-                f.write("# boot state at entry: " + fmt(st[0][0], st[0][1]) + "\n")
-            f.write("\n".join(lines) + "\n")
-        print(f"oracle: {len(lines)} instructions traced", file=sys.stderr)
+        n = Q.write_entry_trace(a.trace_file, st, _line, _head,
+                                None if a.from_reset else entry_of(a.image), a.max_insns)
+        if n is None:
+            print("oracle: entry point never reached", file=sys.stderr)
+            return 1
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
     print(f"stop: {reason}", file=sys.stderr)
     return 0
 

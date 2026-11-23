@@ -205,12 +205,10 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import select
 import shlex
-import subprocess
 import sys
-import tempfile
-import time
+
+import qemu_oracle as Q
 
 CPU = "qemu64,-svm"
 MACHINE = "microvm,acpi=off,x-option-roms=off,pic=off,pit=off,rtc=off,auto-kernel-cmdline=off"
@@ -245,7 +243,7 @@ _TAB = re.compile(r"^(GDT|IDT)=\s+([0-9a-f]+) ([0-9a-f]+)")
 _FL = re.compile(r"\b(CPL|II|A20|SMM|HLT)=(\d+)")
 _FPR = re.compile(r"FPR(\d)=([0-9a-f]{16}) ([0-9a-f]{4})")
 _XMM = re.compile(r"XMM(\d\d)=([0-9a-f]{16}) ([0-9a-f]{16})")
-STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
+STOPPED_RE = Q.STOPPED_RE
 _QEMU_NAME = {"RAX": "rax", "RBX": "rbx", "RCX": "rcx", "RDX": "rdx", "RSI": "rsi", "RDI": "rdi",
               "RBP": "rbp", "RSP": "rsp", "R8": "r8", "R9": "r9", "R10": "r10", "R11": "r11",
               "R12": "r12", "R13": "r13", "R14": "r14", "R15": "r15",
@@ -399,9 +397,7 @@ def mode_of(st):
 
 
 def entry_of(image):
-    from elftools.elf.elffile import ELFFile
-    with open(image, "rb") as f:
-        return ELFFile(f)["e_entry"]
+    return Q.entry_of(image)
 
 
 def rom_of(image):
@@ -412,106 +408,54 @@ def qemu_cmd(rom, serial, mem, log=None, extra=()):
     cmd = ["qemu-system-x86_64"] + QEMU_ARGS + ["-m", mem, "-serial", f"file:{serial}",
                                                 "-bios", rom, "-icount", ICOUNT]
     if log:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", DFLAGS, "-D", log]
+        cmd += Q.trace_args(DFLAGS, log)
     return cmd + list(extra)
 
 
 def _uart(serial):
-    return open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+    return Q.read_uart(serial)
+
+
+def _line(pc, st):
+    return fmt(pc, st)
+
+
+def _head(st):
+    return "# entry state: " + fmt_full(st)
 
 
 def run_qemu(rom, timeout, done_regex, trace, workdir, mem="128M", extra=()):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
-    for p in (serial, log):
-        if os.path.exists(p):
-            os.unlink(p)
-    p = subprocess.Popen(qemu_cmd(rom, serial, mem, log if trace else None, extra),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    reason = "timeout"
-    while time.time() - t0 < timeout:
-        if p.poll() is not None:
-            reason = f"qemu-exited {p.returncode}"
-            break
-        if done and done.search(_uart(serial)):
-            reason = "done-marker"
-            time.sleep(0.3)     # the last instructions' log (the HLT's CLI)
-            break
-        time.sleep(0.05)
-    if p.poll() is None:
-        p.kill()            # QEMU may ignore SIGTERM while the CPU spins
-        p.wait()
-    return _uart(serial), log, reason
+    Q.unlink(serial, log)
+    # settle: the last instructions' log (the HLT's CLI); QEMU may ignore
+    # SIGTERM while the CPU spins, so it is killed.
+    uart, reason = Q.run_until_done(qemu_cmd(rom, serial, mem, log if trace else None, extra),
+                                    serial, timeout, done_regex, settle=0.3, stop="kill")
+    return uart, log, reason
 
 
 def stream_trace(rom, start_pc, max_insns, stop_pc, timeout, mem, extra, out, workdir,
                  done_regex=None, from_reset=False):
-    fifo = os.path.join(workdir, "trace.fifo")
     serial = os.path.join(workdir, "serial.txt")
-    for f in (fifo, serial):
-        if os.path.exists(f):
-            os.unlink(f)
-    os.mkfifo(fifo)
-    p = subprocess.Popen(qemu_cmd(rom, serial, mem, fifo, extra),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    n = 0
-    prev = None
-    started = from_reset
-    buf = ""
-    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-    stop = False
-    with open(out, "w") as o:
-        def emit(states):
-            nonlocal prev, started, n, stop
-            for st in states:
-                if not started:
-                    if st.pc != start_pc:
-                        continue
-                    started = True
-                if prev is None:
-                    o.write("# entry state: " + fmt_full(st) + "\n")
-                else:
-                    o.write(fmt(prev.pc, st) + "\n")
-                    n += 1
-                    if n >= max_insns or (stop_pc is not None and prev.pc == stop_pc):
-                        stop = True
-                        return
-                prev = st
-
-        while not stop and n < max_insns and time.time() - t0 < timeout:
-            if not select.select([fd], [], [], 0.5)[0]:
-                if done and done.search(_uart(serial)):
-                    break
-                if p.poll() is not None:
-                    break
-                continue
-            try:
-                chunk = os.read(fd, 1 << 20)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                if p.poll() is not None:
-                    break
-                time.sleep(0.05)
-                continue
-            buf += chunk.decode("latin-1")
+    with Q.Stream(workdir, serial, timeout, done_regex) as s, open(out, "w") as o:
+        s.start(qemu_cmd(rom, serial, mem, s.fifo, extra))
+        t = Q.Tracer(lambda l: o.write(l + "\n"), _line, _head, None if from_reset else start_pc,
+                     max_insns, stop_pc, pc=lambda st: st.pc)
+        buf = ""
+        for chunk in s.chunks(lambda: t.done or t.n >= max_insns):
+            buf += chunk
             # Keep the last dump: it may be cut short at the chunk's end.
             cut = max(buf.rfind("\nRAX="), buf.rfind("\nEAX="))
             if cut < 0:
                 continue
-            emit(parse_states(buf[:cut + 1]))
+            t.feed_all(parse_states(buf[:cut + 1]))
             buf = buf[cut + 1:]
-        if not stop and "\nEFER=" in buf:      # the last dump, if it is whole
-            emit(parse_states(buf))
-    p.kill()
-    p.wait()
-    os.close(fd)
-    os.unlink(fifo)
-    return _uart(serial), n
+            if t.done:
+                break
+        if not t.done and "\nEFER=" in buf:      # the last dump, if it is whole
+            t.feed_all(parse_states(buf))
+    return s.uart, t.n
 
 
 def main(argv=None):
@@ -560,12 +504,7 @@ def main(argv=None):
             start = entry_of(a.image)
         elif a.trace_file:
             ap.error("a .bin image needs --start-pc or --from-reset")
-    wd = a.workdir or tempfile.mkdtemp(prefix="lb-x86-")
-    if not a.workdir:
-        import atexit
-        import shutil
-        atexit.register(shutil.rmtree, wd, True)
-    os.makedirs(wd, exist_ok=True)
+    wd = Q.workdir(a.workdir, "lb-x86-")
     extra = shlex.split(a.qemu_args)
     if a.print_cmd:
         print(shlex.join(qemu_cmd(rom, os.path.join(wd, "serial.txt"), a.mem,
@@ -582,24 +521,13 @@ def main(argv=None):
     uart, log, reason = run_qemu(rom, a.timeout, a.done_regex, bool(a.trace_file), wd, a.mem, extra)
     sys.stdout.write(uart)
     if a.trace_file:
-        n = 0
         with open(log, errors="replace") as f, open(a.trace_file, "w") as o:
-            prev = None
-            for st in iter_states(f):
-                if prev is None:
-                    if start is not None and st.pc != start:
-                        continue
-                    o.write("# entry state: " + fmt_full(st) + "\n")
-                else:
-                    o.write(fmt(prev.pc, st) + "\n")
-                    n += 1
-                    if n >= a.max_insns:
-                        break
-                prev = st
-        if prev is None:
+            t = Q.Tracer(lambda l: o.write(l + "\n"), _line, _head, start, a.max_insns,
+                         pc=lambda st: st.pc).feed_all(iter_states(f))
+        if not t.started:
             print("oracle: the start pc was never reached", file=sys.stderr)
             return 1
-        print(f"oracle: {n} instructions traced", file=sys.stderr)
+        print(f"oracle: {t.n} instructions traced", file=sys.stderr)
     print(f"stop: {reason}", file=sys.stderr)
     return 0
 
