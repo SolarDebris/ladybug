@@ -11,7 +11,7 @@ CC := $(CROSS)gcc
 LD := $(CROSS)ld
 OBJDUMP := $(CROSS)objdump
 CORE ?= dc233c
-COMMON := t_hello
+COMMON := t_hello t_alu t_branch t_ldst t_muldiv
 ifeq ($(CORE),dc233c)
 CFLAGS := -DCORE_DC233C
 RAM := 0x00000000

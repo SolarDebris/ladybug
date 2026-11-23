@@ -1,0 +1,7 @@
+t_ldst: loads 6bdf7520
+t_ldst: stores a3e0891f
+t_ldst: literal cd9bb32c
+t_ldst: misaligned 07000be2
+t_ldst: nothing 0002005a
+t_ldst: sync 975d67d3
+DONE 0af55c60

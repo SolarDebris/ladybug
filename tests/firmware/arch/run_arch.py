@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|riscv64|x86|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from oracle_riscv import CPU as RISCV_CPU, CPU64 as RISCV_CPU64  # noqa: E402
 import oracle_x86  # noqa: E402
+import oracle_xtensa  # noqa: E402
 import qemu_oracle  # noqa: E402
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
@@ -114,6 +115,27 @@ ARCHES = {
         oflags=["--xlen", "64", "--qemu-args", "-icount shift=3,sleep=off"],
         exact_time=True,
         lmachine="../../../machines/riscv64-virt-bare.json"),
+    # Xtensa (PLAN.md M20): dc233c on QEMU's lx60 (windowed ABI) and lx106
+    # on lx60-nommu (CALL0), as oracle_xtensa.py runs them; under -icount,
+    # so the timer tests are traced too.
+    "xtensa": dict(
+        dir="../xtensa", make=["make", "-s"],
+        board="lx60", qemu="qemu-system-xtensa", cpu="dc233c", mem="64",
+        qemu_extra=["-nic", "none", "-icount", oracle_xtensa.ICOUNT],
+        elfs="build/dc233c/*.elf", expected="expected/dc233c",
+        trace="pc a0-a15 sar ps lbeg lend lcount wb ws acclo acchi m0-m3 (%08x)",
+        oracle="oracle_xtensa.py", omachine=None, unicorn=False,
+        exact_time=True,
+        lmachine="../../../machines/xtensa-lx60-bare.json"),
+    "xtensa-lx106": dict(
+        dir="../xtensa", make=["make", "-s", "CORE=lx106"],
+        board="lx60-nommu", qemu="qemu-system-xtensa", cpu="lx106", mem="64",
+        qemu_extra=["-nic", "none", "-icount", oracle_xtensa.ICOUNT],
+        elfs="build/lx106/*.elf", expected="expected/lx106",
+        trace="pc a0-a15 sar ps (%08x)",
+        oracle="oracle_xtensa.py", omachine=None, unicorn=False, oflags=["--core", "lx106"],
+        exact_time=True,
+        lmachine="../../../machines/xtensa-lx60-nommu-lx106.json"),
     # x86-64 on QEMU's microvm, qemu64 less SVM (PLAN.md M14), as
     # oracle_x86.py runs it. Each test is a flat ROM (build/t_*.bin) given
     # as -bios; the ELF beside it has the symbols. X86-2's tests are traced
