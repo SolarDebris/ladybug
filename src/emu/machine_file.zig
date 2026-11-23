@@ -31,6 +31,9 @@ const Allocator = std.mem.Allocator;
 const UnmappedPolicy = @import("space.zig").UnmappedPolicy;
 const inject = @import("inject.zig");
 
+/// The most cores a machine may have (`Machine.cpus`).
+pub const max_cpus = 8;
+
 pub const MemKind = enum { ram, rom, alias };
 
 /// The `"interrupts"` block: a periodic IRQ trigger.
@@ -149,6 +152,9 @@ pub const Machine = struct {
     /// 1, 2 with EL2 as QEMU's `virtualization=on`, 3 with EL3 as its
     /// `secure=on`), where reset starts.
     el_max: u2 = 1,
+    /// How many cores ("cpus", PLAN.md M19): 1 to `max_cpus`, all of the
+    /// frontend's kind, taking turns as QEMU's round-robin TCG does.
+    cpus: u8 = 1,
     /// MIPS: time to the instruction, as QEMU's icount keeps it (`{
     /// "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }`: each
     /// instruction 512 ns, Count at 160 MHz, 61 instructions of boot stub
@@ -411,7 +417,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
         "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
-        "entry_state",          "exception_levels",
+        "entry_state",          "exception_levels", "cpus",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -518,6 +524,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             return Error.BadValue;
         },
     };
+    if (try optNumber(obj, "cpus", diag)) |n| {
+        if (n < 1 or n > max_cpus) {
+            diag.set("cpus", .{});
+            return Error.BadValue;
+        }
+        m.cpus = @intCast(n);
+    }
     if (try optNumber(obj, "exception_levels", diag)) |n| {
         if (n < 1 or n > 3) {
             diag.set("exception_levels", .{});

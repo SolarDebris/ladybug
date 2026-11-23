@@ -76,6 +76,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .linux_dtb = dtb_at,
         .el_max = desc.el_max,
         .exact_time = desc.timebase != null,
+        .cpus = desc.cpus,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
@@ -92,6 +93,15 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         b.s.image.entry = 0;
     }
     return cpu;
+}
+
+/// Core `index` of a machine with several (PLAN.md M19): powered off until
+/// core 0 asks PSCI's CPU_ON for it, with its own banked GICv2.
+pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
+    if (!b.s.desc.psci) return b.fail("{s}: several cores start through PSCI (\"psci\": true)", .{b.opts.machine_path});
+    return Cpu.createSecondary(b.gpa, primary, index) catch |e| {
+        return b.fail("cannot create core {d}: {t}", .{ index, e });
+    };
 }
 
 /// An arm64 Linux Image's text_offset (header bytes 8-15), if the file

@@ -32,6 +32,15 @@
 //! with AckCtl (1022 otherwise); AIAR, AEOIR and AHPPIR are the Non-secure
 //! ones' aliases for the Secure world.
 //!
+//! With several CPUs (PLAN.md M19, a GICv2 as QEMU's arm_gic.c has it for
+//! `-smp N`), each CPU has a `Gic` of its own (`createBanked`): what is
+//! banked -- the SGIs' and PPIs' state and priorities, the CPU interface --
+//! is its own, and the rest, the SPIs and GICD_CTLR, is kept the same in
+//! all of them (`share`). An SPI is signalled to the CPUs GICD_ITARGETSR
+//! names; GICD_SGIR sets an SGI pending on the CPUs it targets, from the
+//! writing CPU, whose number GICC_IAR returns with it. A register access
+//! is the accessing CPU's (the address space's core).
+//!
 //! The same model is a GICv3 (`createV3`) as QEMU's `virt,gic-version=3`
 //! has it for one AArch64 core with no EL3: a single Security state
 //! (GICD_CTLR.DS reads as one, group 0 is signalled as FIQ and group 1 as
@@ -108,11 +117,40 @@ pub const Gic = struct {
     icc_ctlr: u32 = 0,
     irouter: [N]u64 = @splat(0),
     notify: Notify,
+    /// Several CPUs: this one's number, GICD_ITARGETSR (SPIs), the SPIs
+    /// it targets this CPU with as a bitmap, and per SGI the CPUs that
+    /// asked for it. Then (not state) every CPU's `Gic`, and the address
+    /// space whose core says whose access a register access is.
+    cpu_id: u8 = 0,
+    targets: [N]u8 = @splat(0),
+    tmask: [W]u32 = @splat(0),
+    sgi_src: [16]u8 = @splat(0),
+    peers: ?*Peers = null,
+    space: ?*AddressSpace = null,
+
+    pub const Peers = struct {
+        gics: [AddressSpace.max_cores]*Gic = undefined,
+        n: u8 = 1,
+    };
 
     pub fn create(gpa: Allocator, space: *AddressSpace, dist_base: u32, cpu_base: u32, notify: Notify) !*Gic {
+        return createFor(gpa, space, dist_base, cpu_base, notify, 1);
+    }
+
+    /// A GICv2 for `cpus` CPUs: this one is CPU 0's (and owns the rest,
+    /// `createBanked`).
+    pub fn createFor(gpa: Allocator, space: *AddressSpace, dist_base: u32, cpu_base: u32, notify: Notify, cpus: u8) !*Gic {
         const self = try gpa.create(Gic);
         errdefer gpa.destroy(self);
         self.* = .{ .notify = notify };
+        if (cpus > 1) {
+            const p = try gpa.create(Peers);
+            p.* = .{ .n = cpus };
+            p.gics[0] = self;
+            self.peers = p;
+            self.space = space;
+        }
+        errdefer if (self.peers) |p| gpa.destroy(p);
         self.reset();
         try space.addMmio("gic_dist", dist_base, DIST_SIZE, .{ .ctx = self, .read = distRead, .write = distWrite });
         try space.addMmio("gic_cpu", cpu_base, CPU_SIZE, .{ .ctx = self, .read = cpuRead, .write = cpuWrite });
@@ -131,8 +169,61 @@ pub const Gic = struct {
         return self;
     }
 
+    /// CPU `cpu`'s GIC, beside CPU 0's (`createFor`).
+    pub fn createBanked(gpa: Allocator, first: *Gic, cpu: u8, notify: Notify) !*Gic {
+        const self = try gpa.create(Gic);
+        self.* = .{ .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space };
+        first.peers.?.gics[cpu] = self;
+        self.reset();
+        return self;
+    }
+
     pub fn destroy(self: *Gic, gpa: Allocator) void {
+        if (self.cpu_id == 0) if (self.peers) |p| gpa.destroy(p);
         gpa.destroy(self);
+    }
+
+    /// The GIC of the CPU making the access now.
+    fn view(ctx: *anyopaque) *Gic {
+        const g: *Gic = @ptrCast(@alignCast(ctx));
+        const p = g.peers orelse return g;
+        return p.gics[g.space.?.core];
+    }
+
+    /// Several CPUs: what is not banked, from this GIC to every other, and
+    /// each told its outputs may have changed.
+    fn share(self: *Gic) void {
+        const p = self.peers orelse return;
+        self.updateTmask();
+        for (p.gics[0..p.n]) |g| {
+            if (g == self) continue;
+            @memcpy(g.enabled[1..], self.enabled[1..]);
+            @memcpy(g.latch[1..], self.latch[1..]);
+            @memcpy(g.active[1..], self.active[1..]);
+            @memcpy(g.level[1..], self.level[1..]);
+            @memcpy(g.edge[1..], self.edge[1..]);
+            @memcpy(g.group[1..], self.group[1..]);
+            @memcpy(g.prio[32..], self.prio[32..]);
+            g.targets = self.targets;
+            g.dist_ctlr = self.dist_ctlr;
+            g.updateTmask();
+            g.notify.func(g.notify.ctx);
+        }
+    }
+
+    /// The SPIs GICD_ITARGETSR sends this CPU.
+    fn updateTmask(self: *Gic) void {
+        self.tmask = @splat(0);
+        const me = @as(u8, 1) << @intCast(self.cpu_id);
+        for (32..N) |id| {
+            if (self.targets[id] & me != 0) self.tmask[id / 32] |= @as(u32, 1) << @intCast(id % 32);
+        }
+    }
+
+    /// The mask of every CPU.
+    fn allCpus(self: *const Gic) u8 {
+        const n = if (self.peers) |p| p.n else 1;
+        return @truncate((@as(u16, 1) << @intCast(n)) - 1);
     }
 
     /// Everything to its reset value but the input lines, which belong to
@@ -141,7 +232,7 @@ pub const Gic = struct {
         const n = self.notify;
         const lv = self.level;
         const ver = self.version;
-        self.* = .{ .version = ver, .notify = n, .level = lv };
+        self.* = .{ .version = ver, .notify = n, .level = lv, .cpu_id = self.cpu_id, .peers = self.peers, .space = self.space };
         // SGIs are edge-triggered, and on a GICv2 always enabled.
         self.edge[0] = 0xffff;
         if (ver == .v2) {
@@ -201,6 +292,8 @@ pub const Gic = struct {
         var p_best: u32 = 0x100;
         for (0..W) |w| {
             var cand = self.pendingWord(w) & self.enabled[w] & ~self.active[w];
+            // Several CPUs: an SPI goes to the CPUs it targets.
+            if (self.peers != null and w > 0) cand &= self.tmask[w];
             while (cand != 0) {
                 const bitn: u5 = @intCast(@ctz(cand));
                 cand &= cand - 1;
@@ -279,6 +372,7 @@ pub const Gic = struct {
     pub fn setLine(self: *Gic, irq: u32, high: bool) void {
         if (irq >= N - 32) return;
         self.setInput(irq + 32, high);
+        if (self.peers != null) self.share();
     }
 
     /// A PPI or SPI input by INTID. A rising edge sets an edge-triggered
@@ -312,13 +406,21 @@ pub const Gic = struct {
             if (!ns and g1 and self.cpu_ctlr & (1 << 2) == 0) return 1022;
         }
         put(&self.active, id, true);
-        put(&self.latch, id, false);
+        var src: u32 = 0;
+        if (self.peers != null and id < 16) {
+            // The lowest CPU that asked; pending still while others have.
+            const from = self.sgi_src[id];
+            src = if (from == 0) 0 else @ctz(from);
+            self.sgi_src[id] &= ~(@as(u8, 1) << @intCast(src));
+            if (self.sgi_src[id] == 0) put(&self.latch, id, false);
+        } else put(&self.latch, id, false);
         if (self.depth < self.stack.len) {
             self.stack[self.depth] = @intCast(id);
             self.depth += 1;
         }
-        // An SGI's IAR carries the requesting CPU (always 0 here).
-        return id;
+        // An SGI's IAR carries the requesting CPU.
+        self.share();
+        return id | src << 10;
     }
 
     /// GICC_EOIR: drop the running priority of `id`, and deactivate it
@@ -337,10 +439,11 @@ pub const Gic = struct {
             }
         }
         if (!self.eoiMode()) put(&self.active, id, false);
+        self.share();
     }
 
     fn distRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
-        const self: *Gic = @ptrCast(@alignCast(ctx));
+        const self = view(ctx);
         const off: u32 = @truncate(offset);
         if (self.version == .v3) return self.v3DistRead(off, size);
         const ns = self.nsAccess();
@@ -351,6 +454,11 @@ pub const Gic = struct {
             for (0..size) |k| {
                 const o = off + @as(u32, @intCast(k));
                 var b: u64 = if (o < 0x800 and o - 0x400 < N) self.prio[o - 0x400] else 0;
+                // Several CPUs: the targets (an SGI's or PPI's, this CPU).
+                if (self.peers != null and o >= 0x800 and o - 0x800 < N) {
+                    const id = o - 0x800;
+                    b = if (id < 32) @as(u64, 1) << @intCast(self.cpu_id) else self.targets[id];
+                }
                 if (ns and o < 0x800 and o - 0x400 < N) {
                     b = if (get(&self.group, o - 0x400)) (b << 1) & 0xff else 0;
                 }
@@ -394,7 +502,8 @@ pub const Gic = struct {
         return switch (a) {
             0x000 => self.dist_ctlr,
             // ITLinesNumber; one CPU; SecurityExtn as the GIC has them.
-            0x004 => (N / 32) - 1 | (if (self.hasSecurity()) @as(u32, 1 << 10) else 0),
+            0x004 => (N / 32) - 1 | (if (self.hasSecurity()) @as(u32, 1 << 10) else 0) |
+                (if (self.peers) |p| @as(u32, p.n - 1) << 5 else 0),
             0x008 => 0x0000_043b, // GICD_IIDR, as QEMU 11.1.1 reads it
             0x080...0x0fc => if (idx < W) self.group[idx] else 0,
             0x100...0x17c, 0x180...0x1fc => if (idx < W) self.enabled[idx] else 0,
@@ -411,11 +520,15 @@ pub const Gic = struct {
                 break :blk v;
             },
             0xf10...0xf1c, 0xf20...0xf2c => blk: {
-                // CPENDSGIR/SPENDSGIR: a byte per SGI, bit 0 for CPU 0.
+                // CPENDSGIR/SPENDSGIR: a byte per SGI, a bit per CPU
+                // asking.
                 const first = (a & 0xf) / 4 * 4;
                 var v: u32 = 0;
                 for (0..4) |k| {
-                    if (get(&self.latch, first + @as(u32, @intCast(k)))) v |= @as(u32, 1) << @intCast(8 * k);
+                    const id = first + @as(u32, @intCast(k));
+                    if (self.peers != null) {
+                        v |= @as(u32, self.sgi_src[id]) << @intCast(8 * k);
+                    } else if (get(&self.latch, id)) v |= @as(u32, 1) << @intCast(8 * k);
                 }
                 break :blk v;
             },
@@ -433,15 +546,18 @@ pub const Gic = struct {
     }
 
     fn distWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
-        const self: *Gic = @ptrCast(@alignCast(ctx));
+        const self = view(ctx);
         const off: u32 = @truncate(offset);
         defer self.notify.func(self.notify.ctx);
+        defer self.share();
         if (self.version == .v3) return self.v3DistWrite(off, size, value);
         const ns = self.nsAccess();
         if (off >= 0x400 and off < 0xc00) {
             for (0..size) |k| {
                 const o = off + @as(u32, @intCast(k));
-                if (o < 0x800 and o - 0x400 < N) {
+                if (self.peers != null and o >= 0x800 and o - 0x800 < N and o - 0x800 >= 32) {
+                    self.targets[o - 0x800] = @as(u8, @truncate(value >> @intCast(8 * k))) & self.allCpus();
+                } else if (o < 0x800 and o - 0x400 < N) {
                     const b: u8 = @truncate(value >> @intCast(8 * k));
                     if (!ns) {
                         self.prio[o - 0x400] = b;
@@ -493,7 +609,25 @@ pub const Gic = struct {
                     if (id < N) put(&self.edge, id, v >> @intCast(2 * k + 1) & 1 != 0);
                 }
             },
-            0xf00 => {
+            0xf00 => if (self.peers) |p| {
+                // GICD_SGIR with several CPUs: to the listed ones, all but
+                // this one, or this one.
+                const me = @as(u8, 1) << @intCast(self.cpu_id);
+                const list: u8 = switch ((v >> 24) & 3) {
+                    0 => @truncate(v >> 16),
+                    1 => self.allCpus() & ~me,
+                    2 => me,
+                    else => 0,
+                };
+                const id = v & 0xf;
+                for (p.gics[0..p.n], 0..) |g, t| {
+                    if (list >> @intCast(t) & 1 == 0) continue;
+                    if (ns and !get(&g.group, id)) continue;
+                    put(&g.latch, id, true);
+                    g.sgi_src[id] |= me;
+                    g.notify.func(g.notify.ctx);
+                }
+            } else {
                 // GICD_SGIR: TargetListFilter (25:24), CPUTargetList
                 // (23:16), INTID (3:0). CPU 0 is the only one.
                 const filter = (v >> 24) & 3;
@@ -509,7 +643,12 @@ pub const Gic = struct {
                 const first = (a & 0xf) / 4 * 4;
                 const set = a >= 0xf20;
                 for (0..4) |k| {
-                    if (v >> @intCast(8 * k) & 1 != 0) put(&self.latch, first + @as(u32, @intCast(k)), set);
+                    const id = first + @as(u32, @intCast(k));
+                    if (self.peers != null) {
+                        const bits = @as(u8, @truncate(v >> @intCast(8 * k))) & self.allCpus();
+                        if (set) self.sgi_src[id] |= bits else self.sgi_src[id] &= ~bits;
+                        put(&self.latch, id, self.sgi_src[id] != 0);
+                    } else if (v >> @intCast(8 * k) & 1 != 0) put(&self.latch, id, set);
                 }
             },
             else => {},
@@ -779,7 +918,7 @@ pub const Gic = struct {
 
     fn cpuRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
         _ = size;
-        const self: *Gic = @ptrCast(@alignCast(ctx));
+        const self = view(ctx);
         const a: u32 = @truncate(offset & ~@as(u64, 3));
         const ns = self.nsAccess();
         return switch (a) {
@@ -815,7 +954,7 @@ pub const Gic = struct {
 
     fn cpuWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         _ = size;
-        const self: *Gic = @ptrCast(@alignCast(ctx));
+        const self = view(ctx);
         const a: u32 = @truncate(offset & ~@as(u64, 3));
         const v: u32 = @truncate(value);
         const ns = self.nsAccess();
@@ -850,7 +989,10 @@ pub const Gic = struct {
             0x1c => if (!ns) {
                 self.abpr = @max(v & 7, 1);
             },
-            0x1000 => if (v & 0x3ff < N and !(ns and !get(&self.group, v & 0x3ff))) put(&self.active, v & 0x3ff, false), // GICC_DIR
+            0x1000 => if (v & 0x3ff < N and !(ns and !get(&self.group, v & 0x3ff))) {
+                put(&self.active, v & 0x3ff, false); // GICC_DIR
+                self.share();
+            },
             else => {},
         }
         self.notify.func(self.notify.ctx);
@@ -1038,4 +1180,46 @@ test "GICv3: SGIs through ICC_SGI1R_EL1, IROUTER, and the ID registers" {
     try testing.expectEqual(0x3b, Gic.distRead(&g, 0xffe8, 4));
     try testing.expectEqual(0x3b, rr(&g, 0xffe8));
     try testing.expectEqual(1 << 4, Gic.redistRead(&g, 0x8, 8));
+}
+
+test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITARGETSR says" {
+    const gpa = testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.cores = 2;
+    const n: Notify = .{ .ctx = null, .func = nop };
+    const g0 = try Gic.createFor(gpa, &space, 0x0800_0000, 0x0801_0000, n, 2);
+    defer g0.destroy(gpa);
+    const g1 = try Gic.createBanked(gpa, g0, 1, n);
+    defer g1.destroy(gpa);
+    // Each CPU's interface on, as each CPU's own accesses.
+    for ([_]u8{ 0, 1 }) |c| {
+        space.core = c;
+        dw(g0, 0x000, 1);
+        Gic.cpuWrite(g0, 0x00, 4, 1);
+        Gic.cpuWrite(g0, 0x04, 4, 0xff);
+    }
+    // CPU 0 sends SGI 3 to CPU 1 (target list bit 1).
+    space.core = 0;
+    dw(g0, 0xf00, (2 << 16) | 3);
+    try testing.expect(g1.irqOut());
+    try testing.expect(!g0.irqOut());
+    space.core = 1;
+    try testing.expectEqual(@as(u32, 3 | (0 << 10)), cr(g0, 0x0c));
+    Gic.cpuWrite(g0, 0x10, 4, 3); // EOI
+    // CPU 1 to CPU 0: the IAR names CPU 1.
+    dw(g0, 0xf00, (1 << 16) | 5);
+    space.core = 0;
+    try testing.expectEqual(@as(u32, 5 | (1 << 10)), cr(g0, 0x0c));
+    // SPI 40 enabled, targeted at CPU 1 only.
+    dw(g0, 0x104, 1 << 8);
+    Gic.distWrite(g0, 0x800 + 40, 1, 2);
+    g0.setLine(8, true);
+    try testing.expect(g1.irqOut());
+    space.core = 1;
+    // CPU 1's view of ITARGETSR: its own bit for a PPI, the target for the SPI.
+    try testing.expectEqual(@as(u64, 2), Gic.distRead(g0, 0x800 + 27, 1));
+    try testing.expectEqual(@as(u64, 2), Gic.distRead(g0, 0x800 + 40, 1));
+    // TYPER says two CPUs.
+    try testing.expectEqual(@as(u32, 1), (@as(u32, @truncate(Gic.distRead(g0, 0x004, 4))) >> 5) & 7);
 }

@@ -1830,6 +1830,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "icount", devIcount },
     .{ "schedule", devSchedule },
     .{ "cancel", devCancel },
+    .{ "host_poll", devHostPoll },
     .{ "mem_read", devMemRead },
     .{ "mem_write", devMemWrite },
     .{ "mem_fill", devMemFill },
@@ -1936,6 +1937,17 @@ fn devSchedule(L0: ?*State) callconv(.c) c_int {
     const deadline = c.luaL_checkinteger(L, 3);
     if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(L, 2, "timer key must be 0 to 15");
     d.inst.scheduleKeyed(@intCast(key), @bitCast(deadline));
+    return 0;
+}
+
+/// dev:host_poll(key): timer `key` polls the host (console input), and is
+/// no deadline of the machine's (PLAN.md M19).
+fn devHostPoll(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const key = c.luaL_checkinteger(L, 2);
+    if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(L, 2, "timer key must be 0 to 15");
+    d.inst.poll_keys |= @as(u32, 1) << @intCast(key);
     return 0;
 }
 

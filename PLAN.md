@@ -3432,6 +3432,121 @@ so that the oracle's interleaving can be matched.
   quantum) as far as the interleaving allows. Where it doesn't, the
   first difference is explained in this section.
 
+Phases (written 2026-11-23, when the work started):
+
+- **SMP-1. Cores in turn.** A machine file's `"cpus": N` (default 1)
+  gives the session N cores of its frontend -- each its own CPU and
+  engine over the one address space -- and `run` schedules them as
+  QEMU 11's round-robin TCG does under -icount
+  (accel/tcg/tcg-accel-ops-rr.c, -icount.c): a round computes the
+  instructions to the soonest virtual-clock deadline (the devices',
+  the cores' timers, and rr's own 100 ms kick timer) and gives each
+  core that divided by N (`icount_percpu_budget`); a core's turn ends
+  when its budget, or the deadline, is reached or when it sleeps (WFI)
+  or yields (WFE, YIELD: EXCP_YIELD in a non-parallel TB); a deadline
+  ends the round; with every core asleep the clock warps to the next
+  deadline (sleep=off). One machine clock: every core's instructions
+  plus the warps, which is QEMU's icount. Switching cores switches the
+  space's MMU and fast-path TLB to the running core, hands the code
+  writes one engine took to every other engine, and clears an
+  exclusive monitor whose granule another core changed (QEMU's
+  store-exclusive compares the value, so a store of a different value
+  is what fails it). With one core nothing of this runs: single-core
+  behaviour and traces stay byte-identical.
+- **SMP-2. RISC-V harts.** mhartid; the ACLINT's per-hart MSIP and
+  mtimecmp; the PLIC's per-hart M and S contexts; every hart runs
+  QEMU's reset ROM from 0x1000 (OpenSBI's lottery picks the boot hart
+  and HSM starts the other with an IPI). machines/riscv-virt-linux-smp2
+  .json and .dts/.dtb (riscv-virt-linux's with a second hart);
+  tests/firmware/linux/riscv_virt.py --smp 2. Acceptance: the Buildroot
+  kernel boots to a shell, /proc/cpuinfo lists both, the console as
+  QEMU's -smp 2 under the same -icount.
+- **SMP-3. ARM cores.** The GICv2's banked parts per CPU (SGIs and
+  PPIs, their enables/priorities/pending, the CPU interface,
+  GICD_SGIR, ITARGETSR routing of SPIs), MPIDR's affinity, PSCI
+  CPU_ON/CPU_OFF/AFFINITY_INFO as QEMU's built-in PSCI answers them
+  (secondaries start powered off), WFE and YIELD ending the turn.
+  machines/virt-a57-linux-smp2.json with QEMU's -smp 2 tree; the armsr
+  armv8 kernel to a shell with two CPUs.
+- **SMP-4. Seeing several cores.** Text and binary traces get a
+  `cpu=` field (only with several cores), snapfiles and snapshot trees
+  carry every core and the scheduler's position, the debugger and the
+  GDB stub have one thread per core; revcheck and the trace checks
+  across cores.
+- **SMP-5. RV64 and the gate.** The RISC-V work on RV64; gate entries
+  fingerprinting the first instructions of each SMP boot across both
+  cores (skipped without the images).
+
+  **Done (2026-11-23).** SMP-1 to SMP-5, GICv3 redistributors aside.
+  *The scheduler* (src/session.zig `Smp`, `runSmp`): QEMU 11.1.1's
+  rr_cpu_thread_fn and icount_percpu_budget as read from its source --
+  a round's budget is the instructions to the soonest deadline (device
+  timers, the cores' own, rr's 100 ms kick timer; never host polls,
+  which plugins now mark with `dev:host_poll(key)`) divided by the
+  cores; a core with no time left fires the timers due, and the kick
+  timer firing then is an exit request that skips the core's next turn;
+  every core idle warps the clock to the next deadline and restarts the
+  kick timer from there; a PSCI CPU_ON is queued work that ends the
+  round as QEMU's cpu_work_list does. Two QEMU behaviours found by
+  comparing per-core turn lists against `-d exec` traces: a timer armed
+  that becomes the soonest deadline kicks the running core
+  (qemu_timer_notify_cb: its turn ends after that instruction, via
+  `AddressSpace.deadlineArmed`), and a turn starts afresh (interrupts
+  first) even in the middle of a block. One clock: each engine's
+  `sleep_offset` is set so its clock is the machine's for its turn.
+  The address space switches its MMU and flushes the fast path per turn
+  (`switchCore`); code writes one engine took reach the others
+  (`peer_written`); an exclusive monitor whose 16-byte granule changed
+  while its core was out is cleared (QEMU compares the value). With one
+  core none of this runs. *RISC-V*: mhartid, the ACLINT's MSIP and
+  mtimecmp per hart, the PLIC's sources on hart 0 and two contexts per
+  hart (plic.zig `readHarts`), shared minstret/skew bookkeeping across
+  harts (`onWarp`), every hart through QEMU's reset ROM. A bug found on
+  the way, single-core too: a CSRRS/CSRRC of mip copied the PLIC's
+  SEIP into the software bit, leaving SEIP stuck (an interrupt storm
+  once the line dropped); SEIP's software bit now changes only when
+  written. *ARM*: a GICv2 per CPU (`Gic.createBanked`) with the banked
+  SGI/PPI state and CPU interface its own and the SPIs and GICD_CTLR
+  shared (`share`), ITARGETSR routing, GICD_SGIR with the source CPU in
+  GICC_IAR, SPENDSGIR/CPENDSGIR per source, TYPER's CPU count; MPIDR's
+  Aff0; PSCI CPU_ON/AFFINITY_INFO/CPU_OFF as arm-powerctl.c (secondaries
+  start powered off); WFE and YIELD end the turn (EXCP_YIELD, lifted
+  only on a machine with several cores); TLBI's Inner Shareable forms
+  reach every core's TLB (without that, module loading oopsed).
+  *Seeing several cores*: ` cpu=N` on text trace lines and a `core`
+  record in binary traces (`trace render` reproduces the text with
+  them), an SMP section in snapfiles (every core and the scheduler; a
+  snapshot at 40M restored to 60M equals the straight run's, byte for
+  byte, on RV32), the debugger's `cpu [n]`, the GDB stub's threads
+  (qfThreadInfo `m1,2`, Hg, the stopping core in T replies).
+  *Boots*: machines/riscv-virt-linux-smp2.json, riscv64-virt-linux-smp2
+  .json and virt-a57-linux-smp2.json (QEMU's -smp 2 tree; -icount
+  shift=4); riscv_virt.py and armsr_armv8.py take `--smp 2`. All three
+  reach a shell with `grep -c ^processor /proc/cpuinfo` = 2. RV32 and
+  RV64: every console line QEMU's (tests/firmware/linux/expected/
+  riscv*-smp2.*.console), timestamps aside. *First differences*:
+  (1) RV32/RV64 timestamps move by 1 us from "ASID allocator" (RV32
+  line 120; RV64 line 133) -- the start of the run interleaves
+  differently: QEMU ends hart 0's first turn right after OpenSBI's
+  first UART RBR read (instruction 905532) for no virtual-clock
+  deadline ladybug can see, so hart 1 runs its reset ROM and its 416
+  instructions of OpenSBI before Linux starts its clock; ladybug's hart
+  0 runs on to its budget. Core 0's own pc stream is QEMU's over the
+  first 5M instructions. QEMU's own start is not repeatable under
+  `-d exec` (one traced run had hart 1 first). (2) From the per-CPU
+  "Ratio of byte access time" probes on (RV32 0.082 s) the timestamps
+  drift by milliseconds: those probes time each CPU against the other,
+  and the interleaving decides them. (3) ARM: the same machine
+  differences the single-core armsr boot has (no GICv2m frame: "Invalid
+  MSI base SPI"; 28K of reserved memory from the tree's size), so its
+  timestamps differ from the first; the console otherwise follows
+  QEMU's to the shell. *Gate*: rv32-smp-kernel, rv64-smp-kernel and
+  a64-smp-kernel fingerprint the first 20M lines of both cores' trace
+  (ladybug's own, see above; skipped without the images).
+  *Not done*: GICv3 redistributors for several CPUs (a GICv3 machine
+  with "cpus" > 1 is refused), the A32 (ARMv7-A) and MIPS cores (one
+  core each), the GICv2m MSI frame.
+
 ### M20 — More architectures (proposed 2026-11-22)
 
 In this order, each a phase list of its own when it starts:

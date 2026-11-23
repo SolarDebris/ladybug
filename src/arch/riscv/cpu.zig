@@ -100,6 +100,13 @@ pub const Config = struct {
     /// The ESP32-C3's interrupt matrix (esp32c3.zig), with an `esp32c3`
     /// model: a device's interrupt lines are its sources.
     esp_matrix_base: ?u64 = null,
+    /// This hart's ID (mhartid), of `harts` (PLAN.md M19). Hart 0 owns the
+    /// ACLINT, the PLIC's sources and the test device; with several, every
+    /// hart starts in QEMU's reset ROM at 0x1000 (`rom_start`), as virt's
+    /// harts all do, and runs it.
+    hart: u8 = 0,
+    harts: u8 = 1,
+    rom_start: bool = false,
 };
 
 /// The privilege levels.
@@ -296,6 +303,32 @@ pub fn Hart(comptime xlen: u8) type {
             unalign_trap: bool = false,
             exit_request: bool = false,
             last_retired: u64 = 0,
+            /// Every hart of a machine with several, hart 0's to own.
+            peers: ?*Peers = null,
+            /// This hart, as the one-element `harts()` of a machine with one.
+            self_ptr: *Cpu = undefined,
+
+            pub const Peers = struct {
+                harts: [emu.space.AddressSpace.max_cores]*Cpu = undefined,
+                n: u8 = 1,
+
+                fn all(self: *Peers) []*Cpu {
+                    return self.harts[0..self.n];
+                }
+            };
+
+            /// The harts sharing the ACLINT and the PLIC: all of them, or this
+            /// one.
+            fn harts(self: *Cpu) []*Cpu {
+                if (self.peers) |p| return p.all();
+                return @as([*]*Cpu, @ptrCast(&self.self_ptr))[0..1];
+            }
+
+            /// The hart making the access now (the address space's core).
+            fn running(self: *Cpu) *Cpu {
+                const p = self.peers orelse return self;
+                return p.harts[self.space.core];
+            }
 
             /// Everything that changes as the guest runs, with no pointers: what a
             /// snapshot captures.
@@ -347,7 +380,19 @@ pub fn Hart(comptime xlen: u8) type {
             pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
                 const self = try gpa.create(Cpu);
                 self.* = .{ .space = space, .cfg = cfg };
+                self.self_ptr = self;
                 errdefer gpa.destroy(self);
+                if (cfg.hart != 0) {
+                    space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
+                    return self;
+                }
+                if (cfg.harts > 1) {
+                    const p = try gpa.create(Peers);
+                    p.* = .{ .n = cfg.harts };
+                    p.harts[0] = self;
+                    self.peers = p;
+                }
+                errdefer if (self.peers) |p| gpa.destroy(p);
                 if (cfg.aclint_base) |b| try space.addMmio("aclint", b, 0x10000, .{ .ctx = self, .read = aclintRead, .write = aclintWrite });
                 if (cfg.plic_base) |b| try space.addMmio("plic", b, plic_mod.SIZE, .{ .ctx = self, .read = plicRead, .write = plicWrite });
                 if (cfg.test_base) |b| try space.addMmio("test", b, 0x1000, .{ .ctx = self, .read = testRead, .write = testWrite });
@@ -364,7 +409,50 @@ pub fn Hart(comptime xlen: u8) type {
                 if (self.space.mmu) |m| if (m.ctx == @as(*anyopaque, self)) {
                     self.space.mmu = null;
                 };
+                if (self.cfg.hart == 0) if (self.peers) |p| gpa.destroy(p);
                 gpa.destroy(self);
+            }
+
+            /// Hart `index` of the machine hart 0 (`primary`) leads, sharing its
+            /// ACLINT and PLIC.
+            pub fn createSecondary(gpa: Allocator, primary: *Cpu, index: u8) !*Cpu {
+                var cfg = primary.cfg;
+                cfg.hart = index;
+                const self = try create(gpa, primary.space, cfg);
+                const p = primary.peers.?;
+                p.harts[index] = self;
+                self.peers = p;
+                return self;
+            }
+
+            /// Its turn (several harts): the address space translates as this
+            /// hart does.
+            pub fn bindSpace(self: *Cpu) void {
+                self.space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
+            }
+
+            /// Something to do at clock `now`: awake, or a pending interrupt
+            /// enabled in mie (what wakes WFI), the timer's included.
+            pub fn hasWork(self: *Cpu, now: u64) bool {
+                if (self.sleeping == .awake) return true;
+                var ip = self.mip();
+                if (now >= self.csr.timer_due) ip |= IP.mti;
+                return ip & self.csr.mie != 0;
+            }
+
+            /// Every hart was idle and the clock warped `by` to `now`, a
+            /// deadline (several harts; one does this in `beforeBlock`): minstret
+            /// did not count the warp, and a warp to a hart's timer lands on its
+            /// deadline itself, which need not be on a tick.
+            pub fn onWarp(self: *Cpu, now: u64, by: u64) void {
+                const c = &self.csr;
+                c.instret_lost +%= by;
+                for (self.harts()) |h| {
+                    if (h.csr.timer_due == now) {
+                        c.skew = (now + self.cfg.boot_ticks) * self.cfg.tick_ns - h.csr.timer_deadline;
+                        break;
+                    }
+                }
             }
 
             /// Start at `entry` as QEMU's virt does after its reset ROM (at
@@ -374,6 +462,12 @@ pub fn Hart(comptime xlen: u8) type {
                 const entry: u64 = self.cfg.boot_entry orelse image_entry;
                 if (self.cfg.model.esp32c3) {
                     self.espReset(entry);
+                } else if (self.cfg.rom_start) {
+                    // Every hart from the reset ROM (several harts).
+                    self.state = .{};
+                    self.state.pc = 0x1000;
+                    self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
+                    self.plic = .{};
                 } else {
                     self.state = .{};
                     self.state.x[5] = @truncate(entry);
@@ -775,7 +869,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const c = &self.csr;
                 if (now >= c.timer_due) {
                     // Woken from WFI by it, the time is the deadline itself.
-                    if (self.sleeping != .awake and now > c.sleep_at and now == c.timer_due) {
+                    if (self.peers == null and self.sleeping != .awake and now > c.sleep_at and now == c.timer_due) {
                         c.skew = (now + self.cfg.boot_ticks) * self.cfg.tick_ns - c.timer_deadline;
                     }
                     // QEMU's timer callback raises MTIP.
@@ -907,6 +1001,9 @@ pub fn Hart(comptime xlen: u8) type {
             fn wake(self: *Cpu, now: u64) void {
                 if (self.sleeping == .awake) return;
                 self.sleeping = .awake;
+                // Several harts: the others ran meanwhile, and only a warp
+                // (`onWarp`) is time minstret did not count.
+                if (self.peers != null) return;
                 self.csr.instret_lost +%= now -| self.csr.sleep_at;
             }
 
@@ -1010,13 +1107,37 @@ pub fn Hart(comptime xlen: u8) type {
                 const diff = v - r;
                 if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
                 c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz));
+                // Several harts: the scheduler hears first (QEMU's timer_mod).
+                if (self.peers != null) self.space.deadlineArmed(self.clockFor(c.timer_deadline), self.cfg.hart);
                 c.timer_due = self.clockFor(c.timer_deadline);
             }
 
             // -- the ACLINT and the PLIC, as devices ---------------------------------
 
-            fn aclintRead(ctx: *anyopaque, off: u64, size: u8) u64 {
-                const self: *Cpu = @ptrCast(@alignCast(ctx));
+            /// A hart's ACLINT registers (its MSIP at 4h, its mtimecmp at
+            /// 0x4000 + 8h) as hart 0's offsets, on that hart; mtime as the hart
+            /// making the access sees it. Null: no such hart.
+            fn aclintTarget(self: *Cpu, off: u64) ?struct { *Cpu, u64 } {
+                const hs = self.harts();
+                if (off < 0x4000) {
+                    const h = off / 4;
+                    return if (h < hs.len) .{ hs[h], off % 4 } else null;
+                }
+                if (off < 0xbff8) {
+                    const h = (off - 0x4000) / 8;
+                    return if (h < hs.len) .{ hs[h], 0x4000 + (off - 0x4000) % 8 } else null;
+                }
+                return .{ self.running(), off };
+            }
+
+            fn aclintRead(ctx: *anyopaque, off_in: u64, size: u8) u64 {
+                const hart0: *Cpu = @ptrCast(@alignCast(ctx));
+                const self, const off = hart0.aclintTarget(off_in) orelse return 0;
+                if (self != hart0.running()) {
+                    const r = hart0.running();
+                    r.syncClock();
+                    self.last_retired = r.last_retired;
+                }
                 if (size == 8) switch (off) {
                     0x4000 => return self.csr.mtimecmp,
                     0xbff8 => {
@@ -1038,8 +1159,18 @@ pub fn Hart(comptime xlen: u8) type {
                 };
             }
 
-            fn aclintWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
-                const self: *Cpu = @ptrCast(@alignCast(ctx));
+            fn aclintWrite(ctx: *anyopaque, off_in: u64, size: u8, value: u64) void {
+                const hart0: *Cpu = @ptrCast(@alignCast(ctx));
+                const self, const off = hart0.aclintTarget(off_in) orelse return;
+                const r = hart0.running();
+                // Another hart's register: at the time of the hart writing it,
+                // and the writer's block ends too (an MMIO access ends the TB
+                // under icount, and the interrupts are looked at again).
+                if (self != r) {
+                    r.syncClock();
+                    self.last_retired = r.last_retired;
+                    r.exit_request = true;
+                }
                 const v: u64 = value & 0xffff_ffff;
                 const c = &self.csr;
                 if (size == 8 and (off == 0x4000 or off == 0xbff8)) {
@@ -1047,8 +1178,12 @@ pub fn Hart(comptime xlen: u8) type {
                     if (off == 0x4000) {
                         self.writeTimecmp(value);
                     } else {
-                        c.mtime_delta +%= value -% self.mtime();
-                        self.writeTimecmp(c.mtimecmp);
+                        const d = value -% self.mtime();
+                        for (self.harts()) |h| {
+                            h.last_retired = self.last_retired;
+                            h.csr.mtime_delta +%= d;
+                            h.writeTimecmp(h.csr.mtimecmp);
+                        }
                     }
                     self.exit_request = true;
                     return;
@@ -1063,24 +1198,43 @@ pub fn Hart(comptime xlen: u8) type {
                     },
                     0xbff8, 0xbffc => {
                         self.syncClock();
-                        const r = self.mtime();
-                        const new = if (off == 0xbff8) (r & ~@as(u64, 0xffff_ffff)) | v else (r & 0xffff_ffff) | v << 32;
-                        c.mtime_delta +%= new -% r;
-                        self.writeTimecmp(c.mtimecmp);
+                        const now = self.mtime();
+                        const new = if (off == 0xbff8) (now & ~@as(u64, 0xffff_ffff)) | v else (now & 0xffff_ffff) | v << 32;
+                        for (self.harts()) |h| {
+                            h.last_retired = self.last_retired;
+                            h.csr.mtime_delta +%= new -% now;
+                            h.writeTimecmp(h.csr.mtimecmp);
+                        }
                     },
                     else => return,
                 }
                 self.exit_request = true;
             }
 
-            /// MEIP and SEIP as the PLIC's contexts drive them.
+            /// MEIP and SEIP as the PLIC's contexts drive them, on every hart.
             fn plicOutputs(self: *Cpu) void {
+                if (self.peers) |p| {
+                    for (p.all()) |h| h.plicOutputsFrom(&self.plic);
+                    return;
+                }
+                self.plicOutputsFrom(&self.plic);
+            }
+
+            /// This hart's MEIP and SEIP from the sources hart 0 holds.
+            fn plicOutputsFrom(self: *Cpu, src: *const plic_mod.Plic) void {
                 const c = &self.csr;
                 const was = c.ip_hw;
                 c.ip_hw &= ~(IP.mei | IP.sei);
-                if (self.plic.output(0)) c.ip_hw |= IP.mei;
-                if (self.plic.output(1)) c.ip_hw |= IP.sei;
+                if (src.outputFor(&self.plic, 0)) c.ip_hw |= IP.mei;
+                if (src.outputFor(&self.plic, 1)) c.ip_hw |= IP.sei;
                 if (c.ip_hw != was) self.exit_request = true;
+            }
+
+            /// Each hart's contexts, for the PLIC's registers.
+            fn plicHarts(self: *Cpu, buf: *[emu.space.AddressSpace.max_cores]*plic_mod.Plic) []const *plic_mod.Plic {
+                const hs = self.harts();
+                for (hs, 0..) |h, i| buf[i] = &h.plic;
+                return buf[0..hs.len];
             }
 
             fn testRead(ctx: *anyopaque, off: u64, size: u8) u64 {
@@ -1107,7 +1261,8 @@ pub fn Hart(comptime xlen: u8) type {
             fn plicRead(ctx: *anyopaque, off: u64, size: u8) u64 {
                 _ = size;
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
-                const v = self.plic.read(off);
+                var buf: [emu.space.AddressSpace.max_cores]*plic_mod.Plic = undefined;
+                const v = self.plic.readHarts(self.plicHarts(&buf), off);
                 self.plicOutputs();
                 return v;
             }
@@ -1115,7 +1270,8 @@ pub fn Hart(comptime xlen: u8) type {
             fn plicWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
                 _ = size;
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
-                self.plic.write(off, @truncate(value));
+                var buf: [emu.space.AddressSpace.max_cores]*plic_mod.Plic = undefined;
+                self.plic.writeHarts(self.plicHarts(&buf), off, @truncate(value));
                 self.plicOutputs();
             }
 
@@ -1276,7 +1432,7 @@ pub fn Hart(comptime xlen: u8) type {
                     0xf11 => self.cfg.model.mvendorid,
                     0xf12 => self.cfg.model.marchid,
                     0xf13 => self.cfg.model.mimpid,
-                    0xf14 => 0, // mhartid
+                    0xf14 => self.cfg.hart, // mhartid
                     0xf15 => 0, // mconfigptr
                     else => null,
                 };
@@ -1347,7 +1503,15 @@ pub fn Hart(comptime xlen: u8) type {
                     0x341 => c.mepc = v & ~@as(W, 1),
                     0x342 => c.mcause = v,
                     0x343 => c.mtval = v,
-                    0x344 => c.mip_sw = v & IP.sw,
+                    0x344 => {
+                        // SEIP is the PLIC's line or'ed with the software's bit:
+                        // a CSRRS/CSRRC that leaves SEIP as read (the line's, say)
+                        // does not set the software's bit, as QEMU's write mask
+                        // keeps it out (software_seip changes only when written).
+                        const seip_read = self.mip() & IP.sei;
+                        const seip_sw = if ((v ^ seip_read) & IP.sei != 0) v & IP.sei else c.mip_sw & IP.sei;
+                        c.mip_sw = (v & IP.sw & ~@as(W, IP.sei)) | seip_sw;
+                    },
                     0x3a0...0x3a3 => {
                         // A locked entry's byte stays; bits 5 and 6 are zero. RV64's
                         // pmpcfg0 and pmpcfg2 hold eight entries each.
@@ -1471,7 +1635,9 @@ pub fn Hart(comptime xlen: u8) type {
                 self.trap(cause, false, at, tval);
                 self.redirect = true;
                 self.exc_timed = timed;
-                if (timed) self.csr.instret_lost += 1;
+                if (timed) for (self.harts()) |h| {
+                    h.csr.instret_lost += 1;
+                };
                 return interp.HelperError.Stop;
             }
 

@@ -69,11 +69,18 @@ QEMU = "qemu-system-riscv32"
 XLEN = 32
 
 
-def configure(xlen):
-    """Point the module at RV64's images, machine and QEMU."""
+def configure(xlen, smp=1):
+    """Point the module at RV64's images, machine and QEMU, and at the
+    two-hart machine (PLAN.md M19) for --smp 2."""
     global IMAGES, MACHINE, DTB, QEMU_ARGS, QEMU, XLEN, MILESTONES
-    if xlen != 64:
-        return
+    if xlen == 64:
+        configure64()
+    if smp == 2:
+        configure_smp(xlen)
+
+
+def configure64():
+    global IMAGES, MACHINE, DTB, QEMU_ARGS, QEMU, XLEN, MILESTONES
     XLEN = 64
     IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv64")
     MACHINE = os.path.join(REPO, "machines", "riscv64-virt-linux.json")
@@ -83,6 +90,24 @@ def configure(xlen):
                  os.path.join(IMAGES, "fw_dynamic.bin") if a.endswith("fw_dynamic.bin") else a
                  for a in QEMU_ARGS]
     MILESTONES = [m.replace("rv32imac", "rv64imac").replace("riscv32", "riscv64") for m in MILESTONES]
+
+
+SMP = 1
+
+
+def configure_smp(xlen):
+    """Two harts: QEMU's -smp 2 with the two-hart tree, ladybug's
+    machines/riscv*-virt-linux-smp2.json; /proc/cpuinfo must list both."""
+    global MACHINE, DTB, QEMU_ARGS, SMP, COMMANDS, MILESTONES
+    SMP = 2
+    stem = "riscv64-virt-linux-smp2" if xlen == 64 else "riscv-virt-linux-smp2"
+    MACHINE = os.path.join(REPO, "machines", stem + ".json")
+    old_dtb = DTB
+    DTB = os.path.join(REPO, "machines", stem + ".dtb")
+    QEMU_ARGS = [DTB if a == old_dtb else a for a in QEMU_ARGS] + ["-smp", "2"]
+    COMMANDS = ["uname -a", "grep -c ^processor /proc/cpuinfo", "echo SHELL-OK $((2*3))"]
+    MILESTONES = MILESTONES[:-1] + [r"^2$", r"SHELL-OK 6"]
+    MILESTONES.insert(MILESTONES.index(r"Serial: 8250/16550 driver"), r"smp: Brought up 1 node, 2 CPUs")
 
 
 def image():
@@ -192,8 +217,9 @@ def main(argv=None) -> int:
     ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
     ap.add_argument("--machine", help="with --ladybug: the machine file")
     ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
+    ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="harts (2: the M19 machine)")
     a = ap.parse_args(argv)
-    configure(a.xlen)
+    configure(a.xlen, a.smp)
     if a.record:
         if not os.path.exists(image()):
             print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}.sh)")

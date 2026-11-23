@@ -421,6 +421,18 @@ pub const AddressSpace = struct {
     written: [written_max]u64 = undefined,
     written_n: u8 = 0,
     written_all: bool = false,
+    /// With several cores (PLAN.md M19): the core making the accesses now
+    /// (`switchCore`), how many there are, and per core the code pages
+    /// another core's engine took (`takeWrittenCode`) that this core's
+    /// engine has yet to drop -- every engine has its own block cache.
+    core: u8 = 0,
+    cores: u8 = 1,
+    /// Several cores: told when a timer of the machine's is armed (a core's
+    /// own, `core` its number, or a device's, null), so the scheduler can
+    /// do what QEMU's qemu_timer_notify_cb does when a new deadline comes
+    /// first (`Session.Smp`).
+    deadline_hook: ?DeadlineHook = null,
+    peer_written: [max_cores]PeerWritten = @splat(.{}),
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush
     /// instruction) points it at its exit request, so the running block
@@ -977,6 +989,69 @@ pub const AddressSpace = struct {
     pub const written_max = 32;
     pub const fetch_rec_max = 4;
 
+    pub const max_cores = 8;
+
+    pub const DeadlineHook = struct {
+        ctx: *anyopaque,
+        func: *const fn (ctx: *anyopaque, at: u64, core: ?u8) void,
+    };
+
+    /// A timer of the machine's was armed for clock `at` (see
+    /// `deadline_hook`).
+    pub fn deadlineArmed(self: *AddressSpace, at: u64, core: ?u8) void {
+        if (self.deadline_hook) |h| h.func(h.ctx, at, core);
+    }
+
+    /// Code pages written that one core's engine still has to drop.
+    pub const PeerWritten = struct {
+        keys: [written_max]u64 = undefined,
+        n: u8 = 0,
+        all: bool = false,
+
+        fn add(self: *PeerWritten, k: u64) void {
+            if (self.all) return;
+            for (self.keys[0..self.n]) |x| if (x == k) return;
+            if (self.n == written_max) {
+                self.all = true;
+                return;
+            }
+            self.keys[self.n] = k;
+            self.n += 1;
+        }
+    };
+
+    /// Core `i` makes the accesses from now on: it gets the code writes the
+    /// others' engines took since it last ran (as written now, so its engine
+    /// drops those blocks at its next boundary), and the fast path forgets
+    /// what it had mapped for the core before -- the MMU is the new core's
+    /// (its `bindSpace` installs it).
+    pub fn switchCore(self: *AddressSpace, i: u8) void {
+        self.core = i;
+        self.tlb.flush();
+        const p = &self.peer_written[i];
+        defer p.* = .{};
+        if (!p.all and p.n == 0) return;
+        self.code_written = true;
+        if (p.all) {
+            self.written_all = true;
+            return;
+        }
+        for (p.keys[0..p.n]) |k| {
+            if (self.written_all) break;
+            var seen = false;
+            for (self.written[0..self.written_n]) |x| if (x == k) {
+                seen = true;
+            };
+            if (seen) continue;
+            if (self.written_n == written_max) {
+                self.written_all = true;
+                break;
+            }
+            self.written[self.written_n] = k;
+            self.written_n += 1;
+        }
+    }
+
     /// A virtual page fetched from and the physical page it translated to,
     /// both `Tlb.page_size` aligned.
     pub const VPage = struct { va: u64, pa: u64 };
@@ -1017,6 +1092,12 @@ pub const AddressSpace = struct {
             self.written_n = 0;
             self.written_all = false;
         }
+        // Every other core's engine has blocks of its own to drop.
+        if (self.cores > 1) for (0..self.cores) |c| {
+            if (c == self.core) continue;
+            const p = &self.peer_written[c];
+            if (self.written_all) p.all = true else for (self.written[0..self.written_n]) |k| p.add(k);
+        };
         if (self.written_all) return null;
         for (self.written[0..self.written_n]) |k| {
             const ri: usize = @intCast(k >> 32);

@@ -236,6 +236,7 @@ pub const System = struct {
             diag.set(p.name);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
             inst.wake = .{ .ctx = self, .func = wake };
+            inst.armed = .{ .ctx = self, .func = armed };
             self.next_due = 0;
             self.peripherals.appendAssumeCapacity(.{ .name = p.name, .base = p.base, .instance = inst });
         }
@@ -388,9 +389,29 @@ pub const System = struct {
         self.next_due = soonest;
     }
 
+    /// A device armed a timer of the machine's: the address space's
+    /// deadline hook hears of it (several cores).
+    fn armed(ctx: *anyopaque, deadline: u64) void {
+        const self: *System = @ptrCast(@alignCast(ctx));
+        self.space.deadlineArmed(deadline, null);
+    }
+
     fn wake(ctx: *anyopaque, deadline: u64) void {
         const self: *System = @ptrCast(@alignCast(ctx));
         if (deadline < self.next_due) self.next_due = deadline;
+    }
+
+    /// The soonest deadline of the machine's own timers, the host polls
+    /// left out (`Instance.nextMachineDeadline`): what QEMU's icount limit
+    /// would see.
+    pub fn nextMachineDeadline(self: *System) ?u64 {
+        var soonest: ?u64 = null;
+        for (self.peripherals.items) |p| {
+            if (p.instance.nextMachineDeadline()) |d| {
+                if (soonest == null or d < soonest.?) soonest = d;
+            }
+        }
+        return soonest;
     }
 
     /// The soonest pending timer deadline across all peripherals, or null.

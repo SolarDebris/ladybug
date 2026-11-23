@@ -164,6 +164,24 @@ without them reads them as none, so a reader should take ENGN's length
 from its header and not assume the section ends after the models. The
 console fields came after them (M18), and read as zeros when absent.
 
+### SMP -- cores 1.. (several cores only)
+
+A machine with several cores (`"cpus"`, PLAN.md M19) writes this after
+ENGN; CPUS, CORE and ENGN hold core 0. Absent with one core.
+
+    len      u32, bytes  the scheduler's state (src/session.zig `Smp.encode`:
+                         the machine clock, the time warped, the core
+                         whose turn is next, the round's budget, what is
+                         left of the turn under way, rr's kick timer, the
+                         exit requests, each core's exclusive-monitor
+                         granule as it left it)
+    ncores   u32         cores 1..
+      len u32, state     the core's CPU state (CPUS's schema)
+      len u32, core      its `Core` (CORE's layout hash)
+      retired u64, sleep_offset u64, clock u64, resume_at u8,
+      fault_pc u64, faults_here u32, fault_retired u64
+                         its engine, as ENGN's fields of those names
+
 ## Versioning
 
 The version is bumped for a change an older reader would misread. New

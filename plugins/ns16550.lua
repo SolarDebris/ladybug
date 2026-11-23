@@ -136,6 +136,8 @@ function ns16550.create(dev, args)
 end
 
 function ns16550.reset(self, dev, kind)
+  -- The receive poll looks at the host, not at a timer of QEMU's.
+  if self.rx_console then dev:host_poll(K_POLL) end
   power_on(self)
   dev:irq(0, false)
   if self.rx_console then dev:schedule(K_POLL, dev:icount() + self.poll) end

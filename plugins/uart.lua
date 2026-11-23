@@ -62,7 +62,11 @@ end
 
 -- A reset clears a device's timers, so the poll is armed here and in tick.
 local function rx_arm(self, dev)
-  if self.rx == "console" then dev:schedule(0, dev:icount() + RX_POLL) end
+  if self.rx == "console" then
+    -- The receive poll looks at the host, not at a timer of QEMU's.
+    dev:host_poll(0)
+    dev:schedule(0, dev:icount() + RX_POLL)
+  end
 end
 
 -- Console receive: the receive interrupts follow whether input is waiting.

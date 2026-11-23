@@ -21,6 +21,9 @@
 //!         the reset count, the fuzz input and console input positions,
 //!         the MMIO models' passthrough values, the console input log's
 //!         position (`input_log`)
+//!   SMP   only with several cores (PLAN.md M19): the scheduler's
+//!         position, and cores 1.. each as CPUS, CORE and its engine's
+//!         part of ENGN have core 0
 //!
 //! Every section is `tag[4] u32-length payload`; a reader skips tags it
 //! does not know. Integers are little-endian. docs/snapshot-format.md has
@@ -55,6 +58,11 @@ pub const Region = struct { name: []const u8, base: u64, size: u64, kind: u8 };
 pub const PAGE: u64 = 4096;
 pub const Page = struct { region: u32, index: u32, data: []const u8 };
 pub const Device = struct { name: []const u8, blob: ?[]const u8, timers: device.Timers };
+
+/// One of cores 1.. of a machine with several: its CPU state, its `Core`,
+/// and its engine's clock and resume point (`Engine`'s first fields and
+/// fault fields).
+pub const ExtraCore = struct { state: []const u8, core: []const u8, engine: Engine };
 
 pub const Engine = struct {
     retired: u64 = 0,
@@ -105,6 +113,10 @@ pub const Snapshot = struct {
     irq_high: []const system.IrqHigh = &.{},
     engine: Engine = .{},
     models: []const u64 = &.{},
+    /// Several cores: the scheduler's state (the session's encoding) and
+    /// cores 1... Empty with one core, and then no SMP section is written.
+    smp: []const u8 = &.{},
+    cores: []const ExtraCore = &.{},
 
     pub fn init(gpa: Allocator) Snapshot {
         return .{ .arena = .init(gpa) };
@@ -248,6 +260,27 @@ pub const Snapshot = struct {
         try s.writeInt(u64, e.console_q_at, .little);
         try s.writeInt(u32, e.console_q_ord, .little);
         try section(w, "ENGN", &sec);
+
+        // SMP
+        if (self.cores.len > 0) {
+            try s.writeInt(u32, @intCast(self.smp.len), .little);
+            try s.writeAll(self.smp);
+            try s.writeInt(u32, @intCast(self.cores.len), .little);
+            for (self.cores) |c| {
+                try s.writeInt(u32, @intCast(c.state.len), .little);
+                try s.writeAll(c.state);
+                try s.writeInt(u32, @intCast(c.core.len), .little);
+                try s.writeAll(c.core);
+                try s.writeInt(u64, c.engine.retired, .little);
+                try s.writeInt(u64, c.engine.sleep_offset, .little);
+                try s.writeInt(u64, c.engine.clock, .little);
+                try s.writeByte(c.engine.resume_at);
+                try s.writeInt(u64, c.engine.fault_pc, .little);
+                try s.writeInt(u32, c.engine.faults_here, .little);
+                try s.writeInt(u64, c.engine.fault_retired, .little);
+            }
+            try section(w, "SMP ", &sec);
+        }
     }
 
     fn section(w: *Io.Writer, comptime tag: *const [4]u8, sec: *Io.Writer.Allocating) !void {
@@ -387,6 +420,8 @@ pub const Snapshot = struct {
                     e.irq = try r.int(u32);
                 }
                 snap.irq_high = irqs;
+            } else if (std.mem.eql(u8, tag, "SMP ")) {
+                try readSmp(&snap, &r);
             } else if (std.mem.eql(u8, tag, "ENGN")) {
                 seen |= 32;
                 snap.engine.retired = try r.int(u64);
@@ -417,6 +452,28 @@ pub const Snapshot = struct {
         }
         if (seen != 63) return error.MissingSection;
         return snap;
+    }
+
+    /// The SMP section (`read`'s, once the others are in).
+    fn readSmp(snap: *Snapshot, r: *Cursor) ReadError!void {
+        const a = snap.allocator();
+        snap.smp = try a.dupe(u8, try r.take(try r.int(u32)));
+        const n = try r.count(u32, 4 + 4 + 8 + 8 + 8 + 1 + 8 + 4 + 8);
+        const cores = try a.alloc(ExtraCore, n);
+        for (cores) |*c| {
+            c.state = try a.dupe(u8, try r.take(try r.int(u32)));
+            c.core = try a.dupe(u8, try r.take(try r.int(u32)));
+            c.engine = .{
+                .retired = try r.int(u64),
+                .sleep_offset = try r.int(u64),
+                .clock = try r.int(u64),
+                .resume_at = try r.int(u8),
+                .fault_pc = try r.int(u64),
+                .faults_here = try r.int(u32),
+                .fault_retired = try r.int(u64),
+            };
+        }
+        snap.cores = cores;
     }
 
     const Cursor = struct {

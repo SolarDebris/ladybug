@@ -704,6 +704,24 @@ pub const EmuDebug = struct {
         const self = from(ctx);
         switch (cmd.*) {
             .set_reg => |sr| try self.setReg(sr.name.slice(), sr.value, w),
+            .cpu => |n| {
+                const cores = self.s.coreCount();
+                if (n) |i| {
+                    if (i >= cores) {
+                        try w.print("there is no core {d} (the machine has {d})\n", .{ i, cores });
+                        return true;
+                    }
+                    self.s.setFocus(@intCast(i));
+                    try reportFn(self, w);
+                } else {
+                    for (0..cores) |i| {
+                        const pc = switch (self.s.coreAt(i).*) {
+                            inline else => |c| c.cpu.pc(),
+                        };
+                        try w.print("{s}cpu {d}  pc=0x{x:0>8}\n", .{ if (i == self.s.focus) "* " else "  ", i, pc });
+                    }
+                }
+            },
             .rstep => |n| {
                 const now = self.s.retired();
                 if (now == 0) {

@@ -115,7 +115,9 @@ tracecheck.json):
                  secure chain (TF-A, OP-TEE, Linux) against QEMU's trace, by
                  fingerprint; skipped without the images (firmware/fetch.sh,
                  firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh,
-                 build_xtensa.sh, build_tfa.sh)
+                 build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp- and
+                 a64-smp-kernel the two-core boots (PLAN.md M19), both
+                 cores' trace by ladybug's own fingerprint
   esp32c3-hello  linux/esp32c3_hello.py: ESP-IDF's hello_world on the ESP32-C3,
                  two boots' console against Espressif's QEMU fork's
                  (skipped without firmware/build_esp32c3.sh's images); and
@@ -303,6 +305,23 @@ CHECKS = [
     C("a64-secure-kernel", KERNEL + [f"{HERE}/linux/expected/tfa-virt.kernel.sha1",
                                      "--machine", f"{REPO}/machines/virt-a57-secure-linux.json",
                                      f"{REPO}/firmware/images/linux/tfa/Image"],
+      mem=1, est=230),
+    # Two cores (PLAN.md M19): the RISC-V32 and RISC-V64 Buildroot kernels
+    # and the armsr armv8 one, both cores' interleaved trace (cpu=) by
+    # fingerprint -- ladybug's own, its core 0's pc stream checked against
+    # QEMU's -smp 2 when recorded (QEMU's own interleaving is not
+    # repeatable under tracing); skipped without the images.
+    C("rv32-smp-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv-virt-smp2.kernel.sha1",
+                                   "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
+                                   f"{REPO}/firmware/images/linux/riscv32/Image"],
+      mem=1, est=230),
+    C("rv64-smp-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt-smp2.kernel.sha1",
+                                   "--machine", f"{REPO}/machines/riscv64-virt-linux-smp2.json",
+                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
+      mem=1, est=230),
+    C("a64-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-smp2.kernel.sha1",
+                                  "--machine", f"{REPO}/machines/virt-a57-linux-smp2.json",
+                                  f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
