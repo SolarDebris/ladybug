@@ -29,10 +29,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
-import tempfile
-import time
+
+import qemu_oracle as Q
 
 # QEMU aarch64 CPU dump: X00=.. .. X30=.., SP=.., PC=.., PSTATE=.. (flags) EL. .
 XRE = re.compile(r"X(\d\d)=([0-9a-f]{16})")
@@ -51,7 +50,7 @@ def fmt(pc, xs, sp, pstate, el, spsel):
             " sp=%016x nzcv=%x el=%x daif=%x spsel=%x" % (sp, nzcv, el, daif, spsel))
 
 
-STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
+STOPPED_RE = Q.STOPPED_RE
 
 
 def parse_states(text, limit=None):
@@ -94,34 +93,13 @@ def parse_states(text, limit=None):
 def run_qemu(image, timeout, done_regex, trace, workdir, uart):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
-    for p in (serial, log):
-        if os.path.exists(p):
-            os.unlink(p)
+    Q.unlink(serial, log)
     cmd = ["qemu-system-aarch64", "-M", "virt", "-cpu", "cortex-a53", "-m", "512",
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image]
     if trace:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", "cpu,exec,nochain", "-D", log]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    reason = "timeout"
-    while time.time() - t0 < timeout:
-        if p.poll() is not None:
-            reason = f"qemu-exited {p.returncode}"
-            break
-        if done and os.path.exists(serial) and done.search(open(serial, "rb").read().decode("latin-1")):
-            reason = "done-marker"
-            time.sleep(0.2)
-            break
-        time.sleep(0.05)
-    if p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(5)
-        except subprocess.TimeoutExpired:
-            p.kill()
-    uart_txt = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+        cmd += Q.trace_args("cpu,exec,nochain", log)
+    uart_txt, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
     return uart_txt, log, reason
 
 
@@ -191,11 +169,7 @@ def main(argv=None):
     if a.oracle == "unicorn":
         unicorn_trace(a.image, a.uart, a.max_insns, a.trace_file, a.boot, a.dtb)
         return 0
-    wd = a.workdir or tempfile.mkdtemp(prefix="lb-a64-")
-    if not a.workdir:   # a scratch dir of ours: the QEMU log there can be GBs, remove it on exit
-        import atexit, shutil
-        atexit.register(shutil.rmtree, wd, True)
-    os.makedirs(wd, exist_ok=True)
+    wd = Q.workdir(a.workdir, "lb-a64-")
     text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart)
     sys.stdout.write(text)
     if a.trace_file:
@@ -204,15 +178,8 @@ def main(argv=None):
         with open(log, errors="replace") as f:
             txt = f.read(min(os.path.getsize(log), (a.max_insns + 64) * 1600))
         st = parse_states(txt, a.max_insns)
-        lines = []
-        for i in range(len(st) - 1):
-            pc = st[i][0]
-            _, xs, sp, ps, el, spsel = st[i + 1]
-            lines.append(fmt(pc, xs, sp, ps, el, spsel))
-            if len(lines) >= a.max_insns:
-                break
-        open(a.trace_file, "w").write("\n".join(lines) + ("\n" if lines else ""))
-        print(f"oracle: {len(lines)} instructions traced", file=sys.stderr)
+        n = Q.write_trace(a.trace_file, st, lambda pc, s: fmt(pc, *s[1:]), a.max_insns)
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
     print(f"stop: {reason}", file=sys.stderr)
     return 0
 

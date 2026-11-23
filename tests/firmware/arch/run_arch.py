@@ -20,12 +20,12 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from oracle_riscv import CPU as RISCV_CPU, CPU64 as RISCV_CPU64  # noqa: E402
 import oracle_x86  # noqa: E402
+import qemu_oracle  # noqa: E402
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
 ARCHES = {
@@ -189,24 +189,9 @@ def run_qemu(a, elf, timeout=25):
         cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}"] + image + \
             a.get("qemu_extra", [])
-        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if p.poll() is not None:
-                break
-            if os.path.exists(ser):
-                txt = open(ser, "rb").read().decode("latin-1")
-                if "DONE " in txt or "UNHANDLED" in txt or "FAULT" in txt:
-                    time.sleep(0.1)
-                    break
-            time.sleep(0.05)
-        if p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-        return open(ser, "rb").read().decode("latin-1") if os.path.exists(ser) else ""
+        uart, _ = qemu_oracle.run_until_done(cmd, ser, timeout, r"DONE |UNHANDLED|FAULT",
+                                             settle=0.1, grace=3)
+        return uart
 
 
 # Tests Unicorn cannot trace to the end: it has no A-profile exception entry

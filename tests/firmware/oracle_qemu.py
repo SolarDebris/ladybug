@@ -31,10 +31,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
-import tempfile
-import time
+
+import qemu_oracle as Q
 
 STATE_RE = re.compile(
     r"R00=(\w+) R01=(\w+) R02=(\w+) R03=(\w+)\s+"
@@ -46,8 +45,7 @@ STATE_RE = re.compile(
 NAMES = [f"r{i}" for i in range(13)] + ["sp", "lr", "xpsr"]
 FP_NAMES = [f"s{i}" for i in range(32)] + ["fpscr"]
 
-
-STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
+STOPPED_RE = Q.STOPPED_RE
 
 
 SREG_RE = re.compile(r"s(\d\d)=([0-9a-f]{8})")
@@ -60,15 +58,7 @@ def parse_states(log_text: str, fpu: bool = False):
     QEMU logs a TB's CPU state on entry, but may then refuse to run it
     ("Stopped execution of TB chain before ...", when an interrupt or exit
     request is pending); such an entry is dropped."""
-    events = [(m.start(), "state", m) for m in STATE_RE.finditer(log_text)]
-    events += [(m.start(), "stopped", m) for m in STOPPED_RE.finditer(log_text)]
-    events.sort(key=lambda e: e[0])
-    states = []
-    for _, kind, m in events:
-        if kind == "stopped":
-            if states and states[-1][0] == int(m.group(1), 16):
-                states.pop()
-            continue
+    def state(m):
         v = [int(x, 16) for x in m.groups()]
         vals = v[:15] + [v[16]]
         if fpu:
@@ -77,8 +67,8 @@ def parse_states(log_text: str, fpu: bool = False):
             sr = {int(a): int(b, 16) for a, b in SREG_RE.findall(tail)}
             fs = FPSCR_RE.search(tail)
             vals = vals + [sr.get(i, 0) for i in range(32)] + [int(fs.group(1), 16) if fs else 0]
-        states.append((v[15], vals))
-    return states
+        return (v[15], vals)
+    return Q.states_of(log_text, STATE_RE, state)
 
 
 def is_wfi(image: str, pc: int) -> bool:
@@ -95,25 +85,20 @@ def is_wfi(image: str, pc: int) -> bool:
     return False
 
 
+def _line(pc, vals):
+    names = NAMES + (FP_NAMES if len(vals) > len(NAMES) else [])
+    return "pc=%08x " % pc + " ".join("%s=%08x" % (n, x) for n, x in zip(names, vals))
+
+
 def states_to_trace(states, pc_mode: str, max_insns: int, image: str | None = None):
     out = []
-    prev = None
-    for pc, vals in states:
-        if prev is not None:
-            ppc = prev[0]
-            line_pc = ppc if pc_mode == "insn" else pc
-            names = NAMES + (FP_NAMES if len(vals) > len(NAMES) else [])
-            out.append("pc=%08x " % line_pc + " ".join(
-                "%s=%08x" % (n, x) for n, x in zip(names, vals)))
-            if len(out) >= max_insns:
-                break
-        prev = (pc, vals)
+    t = Q.Tracer(out.append, lambda ppc, st: _line(ppc if pc_mode == "insn" else st[0], st[1]),
+                 max_insns=max_insns).feed_all(states)
     # QEMU logs nothing after a WFI that sleeps forever; WFI retires without
     # changing any register, so emit its line from the state before it.
+    prev = t.prev
     if prev is not None and image and len(out) < max_insns and is_wfi(image, prev[0]):
-        names = NAMES + (FP_NAMES if len(prev[1]) > len(NAMES) else [])
-        out.append("pc=%08x " % (prev[0] if pc_mode == "insn" else prev[0] + 2) + " ".join(
-            "%s=%08x" % (n, x) for n, x in zip(names, prev[1])))
+        out.append(_line(prev[0] if pc_mode == "insn" else prev[0] + 2, prev[1]))
     return out
 
 
@@ -121,41 +106,14 @@ def run(machine: str, image: str, *, timeout: float, done_regex: str,
         trace: bool, workdir: str, cpu: str | None = None, fpu: bool = False):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
-    for p in (serial, log):
-        if os.path.exists(p):
-            os.unlink(p)
+    Q.unlink(serial, log)
     cmd = ["qemu-system-arm", "-M", machine, "-display", "none", "-monitor", "none",
            "-serial", f"file:{serial}", "-kernel", image]
     if cpu:
         cmd += ["-cpu", cpu]
     if trace:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d",
-                "cpu,exec,nochain,int" + (",fpu" if fpu else ""), "-D", log]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    reason = "timeout"
-    while True:
-        if proc.poll() is not None:
-            reason = f"qemu-exited {proc.returncode}"
-            break
-        if done and os.path.exists(serial):
-            with open(serial, "rb") as f:
-                if done.search(f.read().decode("latin-1")):
-                    reason = "done-marker"
-                    time.sleep(0.2)  # let the log catch up
-                    break
-        if time.time() - t0 > timeout:
-            break
-        time.sleep(0.05)
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    uart = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+        cmd += Q.trace_args("cpu,exec,nochain,int" + (",fpu" if fpu else ""), log)
+    uart, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
     return uart, (log if trace else None), reason
 
 
@@ -175,11 +133,7 @@ def main(argv=None):
     ap.add_argument("image")
     a = ap.parse_args(argv)
 
-    wd = a.workdir or tempfile.mkdtemp(prefix="lb-qemu-")
-    if not a.workdir:   # a scratch dir of ours: the QEMU log there can be GBs, remove it on exit
-        import atexit, shutil
-        atexit.register(shutil.rmtree, wd, True)
-    os.makedirs(wd, exist_ok=True)
+    wd = Q.workdir(a.workdir, "lb-qemu-")
     uart, log, reason = run(a.machine, a.image, timeout=a.timeout, done_regex=a.done_regex,
                             trace=bool(a.trace_file), workdir=wd, cpu=a.cpu, fpu=a.fpu)
     sys.stdout.write(uart)

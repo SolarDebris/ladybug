@@ -3062,6 +3062,54 @@ the gate is the acceptance for each.
   short module with its machine, CPU pin, state regex and line format.
   Acceptance: every oracle's output on the suites is unchanged, byte
   for byte.
+
+  **Done (2026-11-23).** tests/firmware/qemu_oracle.py has the QEMU
+  side: `run_until_done` (the UART poll, the done marker and its
+  settle time, SIGTERM-then-SIGKILL or straight SIGKILL), `Stream`
+  (QEMU's -D log through a FIFO, read as it comes, ending at the
+  caller's limit, the timeout, QEMU's exit or a quiet log with the done
+  marker seen), `states_of` (a whole log's dumps less the TBs that
+  stopped before running), `regex_events`/`stream_regex_trace` (the
+  same, streamed, for MIPS and RISC-V), `Tracer` (states before each
+  instruction in, lines out: the start pc and its comment line,
+  --max-insns, --stop-pc) and `write_trace`/`write_entry_trace` (the
+  two file forms the oracles had). oracle_qemu.py (M profile),
+  oracle_a32.py, oracle_a64.py, oracle_mips.py, oracle_riscv.py and
+  oracle_x86.py keep their board, CPU pin, state regex, line format
+  and CLI, and every name others import; run_arch.py's UART run uses
+  `run_until_done` too. 1,900 lines of oracle became 1,497 plus 372
+  shared. Cleanup: QEMU runs in its own process group with
+  PR_SET_PDEATHSIG = SIGKILL (an oracle killed outright takes its QEMU
+  along), and is SIGKILLed on every way out of `run_until_done` and
+  `Stream` -- exceptions, KeyboardInterrupt, and SIGTERM/SIGHUP, which
+  become SystemExit -- and the FIFO and the oracle's scratch directory
+  go with it. Before, an oracle that died between starting QEMU and
+  opening the FIFO's read end (oracle_riscv.py --stream on a raw Image
+  without --start-pc: entry_of raised) left QEMU blocked in its open
+  forever. Non-stream runs still log to a file in the scratch
+  directory: QEMU running ahead of the reader is what their traces'
+  ends (the instructions after the done marker) are made of.
+  Verified: each oracle's output -- the trace's SHA-256, the UART's,
+  stderr and the exit status -- for every test of every run_arch.py
+  arch (QEMU, and Unicorn where run_arch uses it), the other modes
+  (--from-reset, --start-pc, --stream, --census, --pc-mode next,
+  UART-only, --print-cmd) and the kernels and BIOS 400k instructions
+  in (Malta BE and LE, RISC-V 32 and 64 under OpenSBI, x86 microvm
+  --linux, x86 --pc SeaBIOS), old scripts against new, 163 runs each,
+  twice before and twice after (the second after merging
+  emu/multiarch). 131-133 are identical byte for byte, every kernel
+  and BIOS trace among them. The other 30-34 are the ones two runs of
+  the old scripts disagree on too: A32/v7-A runs without -icount, whose
+  traces end where QEMU was stopped after the done marker; the timer
+  tests (t_irq, t_gic2, t_timer, Malta's t_timer); RISC-V t_csr and
+  v7-A t_neon, whose UART is how far they got before the timeout; the
+  MIPS census from reset; and Malta t_except's PIT (the same trace in
+  5 of 6 runs old and new, one odd one each). For those, the traces
+  were compared a thousand lines at a time over the length both runs
+  have: old against new agrees exactly where old against old does
+  (everywhere, or diverging at the same early point for the timer
+  tests). run_arch.py --trace --ladybug (ReleaseFast) on all 13 arches:
+  every test passes.
 - **R3. A faster gate.** percommit.py runs about 25 checks one after
   another, for about an hour, with `reader` and `instr` taking ~500 s
   each. The checks become jobs on a pool (`-j`, default nproc/2), each
