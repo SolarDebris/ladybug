@@ -3636,6 +3636,49 @@ In this order, each a phase list of its own when it starts:
     the boot reaches the shell with its console QEMU's word for word,
     and the fingerprint of the first 20M instructions matches QEMU's
     trace.
+
+  **Done (2026-11-23).** XT-1 to XT-7 as listed. src/arch/xtensa/:
+  config.zig (dc233c and lx106 from QEMU's core-isa.h), decode.zig (the
+  decoder the lifter and the disassembler share), lift.zig, cpu.zig,
+  mmu.zig, disas.zig, frontend.zig -- `Core(cfg)`/`Lifter(cfg)`, two
+  frontends (`xtensa_dc233c`, `xtensa_lx106`; machines say `"arch":
+  "xtensa"` and `"cpu"`). The suite (tests/firmware/xtensa: t_hello,
+  t_alu, t_branch, t_ldst, t_muldiv, t_except, t_irq, t_timer in both
+  configurations; t_window, t_loop, t_mmu on dc233c; MAC16 in t_muldiv)
+  matches QEMU's UART and full trace: 11/11 (run_arch.py `xtensa`) and
+  8/8 (`xtensa-lx106`), under -icount shift=7. The disassembler agrees
+  with the toolchain's objdump on random words for both cores and on all
+  880,859 instructions of the kernel's vmlinux. The lx60 Linux
+  (firmware/build_xtensa.sh) boots to the shell in about 150 s, its
+  console QEMU's byte for byte (linux/expected/xtensa-lx60.*.console).
+  What QEMU showed, and ladybug now does: QEMU 11's lx60 writes its
+  -kernel boot stub at physical 0 (the core's pc before reset), not at
+  the reset vector, so the tests' and the kernel's entry is their own
+  reset vector, and the stub sits in low RAM in sight of the guest; the
+  board writes its tags (first, memory, an empty command line, last)
+  and starts the core with a2 at them. Every exception a helper raises
+  (window overflow/underflow, ILL, SYSCALL, alloca, divide by zero, the
+  debug exception) takes its instruction's time -- QEMU's cpu_loop_exit
+  rewinds icount only for memory faults; a CCOMPARE or CCOUNT write sets
+  QEMU's yield flag, and under -icount the next TB raises EXCP_YIELD
+  having counted its instruction, so one instruction's time passes with
+  none run (oracle_xtensa.py drops that TB's log by the flag); RET, RETW
+  and their .N forms ignore the s field; MAC16's unused fields must be
+  zero; the read-only and write-only special registers exist only in the
+  forms the ISA lists (wsr.176, no xsr.interrupt). Engine-facing: what
+  changes the block key (the window, PS, the loop registers, LITBASE,
+  RASID, CPENABLE: QEMU's EXIT_TB_M1) leaves its block unchained, else a
+  joined trace ran on into a block keyed for the old window; any TLB
+  entry change flushes the fast path and rechecks blocks (QEMU flushes
+  the pages). Shared code touched: loader.zig (ElfArch.xtensa, EM 94),
+  image_formats.zig (its switch), session.zig and root.zig (the
+  frontends), cli.zig/main.zig (`ladybug disas --arch xtensa-dc233c|
+  xtensa-lx106`), plugins/ns16550.lua (`regshift`), new
+  plugins/xtfpga_io.lua. Not done: capstone 6 as a second disassembler
+  reference; no unicorn Xtensa for a fuzz differ; lx106's BREAK/debug
+  and the NMI are exercised only through QEMU-equal traces of the
+  tests, not by an external source; the ICOUNT single-step registers
+  are stored, not acted on.
 - **ESP32-C3.** RV32IMC with Espressif's interrupt matrix, SYSTIMER,
   UART and the boot ROM's calls, enough for ESP-IDF's `hello_world`,
   with Espressif's QEMU fork as the oracle (the same decision as the
