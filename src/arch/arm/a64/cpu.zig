@@ -675,6 +675,12 @@ pub const Cpu = struct {
     /// longer what the GIC was last given; an interrupt cannot have become
     /// deliverable otherwise, since a PSTATE.DAIF write ends its block
     /// with `exit_tb`, never a direct exit.
+    /// A fetch that faults (a Prefetch Abort) is no instruction of the
+    /// count and has no trace line, as in QEMU's trace and icount: the
+    /// branch before it shows the abort taken (what run_arch.py's
+    /// fold_fetch_faults made of ladybug's old extra line).
+    pub const fetch_fault_uncounted = {};
+
     pub fn exactTime(self: *const Cpu) bool {
         return self.cfg.exact_time;
     }
