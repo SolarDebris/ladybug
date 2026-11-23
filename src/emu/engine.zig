@@ -522,6 +522,15 @@ pub fn Engine(comptime Arch: type) type {
         stop_requested: bool = false,
         /// The longest block the frontend is asked for.
         max_block_insns: u32 = 64,
+        /// One of several cores taking turns (PLAN.md M19, the session's
+        /// `runSmp`): a core that sleeps or yields ends its turn rather
+        /// than skipping the clock ahead, and `turn_over` says that is why
+        /// the run returned.
+        smp: bool = false,
+        turn_over: bool = false,
+        /// Which core this engine runs (several cores: its trace lines'
+        /// `cpu=`).
+        core_index: u8 = 0,
         /// The instruction whose fault was last delivered, and how many
         /// times in a row: see `retireFault`.
         last_fault_pc: u64 = std.math.maxInt(u64),
@@ -982,6 +991,12 @@ pub fn Engine(comptime Arch: type) type {
             }
             var fw = std.Io.Writer.fixed(&self.trace_buf);
             if (self.arch.writeTrace(&fw, pc)) {
+                // One of several cores: the line says whose it is.
+                if (self.smp) {
+                    const n = fw.buffered().len;
+                    if (n > 0 and self.trace_buf[n - 1] == '\n') fw.end = n - 1;
+                    fw.print(" cpu={d}\n", .{self.core_index}) catch {};
+                }
                 self.trace_len = fw.buffered().len;
                 self.trace_held = pc;
             } else |_| {
@@ -1125,10 +1140,19 @@ pub fn Engine(comptime Arch: type) type {
             // sleep without running a block, so a misbehaving timer cannot
             // spin the loop forever.
             var idle_wakes: u32 = 0;
+            self.turn_over = false;
             while (true) {
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
+                // WFE or YIELD on one of several cores: its turn is over
+                // (QEMU's EXCP_YIELD in a round-robin, non-parallel TB).
+                if (comptime @hasDecl(Arch, "takeYield")) {
+                    if (self.smp and self.arch.takeYield()) {
+                        self.turn_over = true;
+                        return .max_insns;
+                    }
+                }
                 // One machine clock: instructions retired plus time skipped
                 // while asleep. Everything -- SysTick, plugin icount, plugin
                 // deadlines -- is measured against it.
@@ -1189,6 +1213,12 @@ pub fn Engine(comptime Arch: type) type {
                         if (self.stop_requested) {
                             self.stop_requested = false;
                             return .{ .requested = self.arch.pc() };
+                        }
+                        // One of several cores: asleep, its turn is over;
+                        // the scheduler moves the clock.
+                        if (self.smp) {
+                            self.turn_over = true;
+                            return self.arch.sleepStop();
                         }
                         var wake: ?u64 = self.arch.wakeDeadline(self.clock);
                         if (self.timer) |t| if (t.nextDeadline(t.ctx)) |d| {

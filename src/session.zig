@@ -244,7 +244,15 @@ pub const Session = struct {
     text: []u8,
     desc: emu.machine_file.Machine,
     sys: *emu.system.System,
+    /// Core 0 -- the only one, unless the machine has several (`extra`).
     core: Core,
+    /// Cores 1.. of a machine with several ("cpus", PLAN.md M19), and how
+    /// they take turns (`runSmp`).
+    extra: []Core = &.{},
+    smp: ?*Smp = null,
+    /// The core the inspecting calls (the pc, the registers, a
+    /// disassembly) and the debugger mean.
+    focus: u8 = 0,
     image: loader.Image,
     models: ?emu.mmio_model.Registry = null,
     models_path: []const u8 = "",
@@ -262,6 +270,21 @@ pub const Session = struct {
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
+
+    /// How many cores the machine has.
+    pub fn coreCount(self: *const Session) usize {
+        return 1 + self.extra.len;
+    }
+
+    /// Core `i` (0 the first).
+    pub fn coreAt(self: *Session, i: usize) *Core {
+        return if (i == 0) &self.core else &self.extra[i - 1];
+    }
+
+    /// The core in focus (`focus`).
+    pub fn cur(self: *Session) *Core {
+        return self.coreAt(self.focus);
+    }
 
     /// The directory ladybug's own code lives in: beside the `ladybug`
     /// binary when this is the CLI, and beside `libladybug.so` when
@@ -425,11 +448,56 @@ pub const Session = struct {
                 const cpu = try F.create(&setup);
                 errdefer cpu.destroy(gpa);
                 errdefer self.image.deinit();
+                try self.addCores(F, &setup, cpu);
+                errdefer self.destroyCores();
                 try self.finish(gpa, io, opts, diag);
                 return self;
             }
         }
         unreachable; // `claimed` said one would
+    }
+
+    /// Cores 1.. of a machine with several (its "cpus"), made by the
+    /// frontend's `createSecondary` beside `primary`.
+    fn addCores(self: *Session, comptime F: type, setup: *Setup, primary: *F.Cpu) Error!void {
+        const n = self.desc.cpus;
+        if (n <= 1) return;
+        if (comptime !@hasDecl(F, "createSecondary")) {
+            return setup.fail("{s}: \"cpus\": {d}, but ladybug's {s} has one core", .{ setup.opts.machine_path, n, F.name });
+        } else {
+            const gpa = self.gpa;
+            self.smp = try gpa.create(Smp);
+            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1 };
+            self.smp.?.resetSchedule();
+            self.extra = try gpa.alloc(Core, n - 1);
+            var made: usize = 0;
+            errdefer {
+                for (self.extra[0..made]) |*c| switch (c.*) {
+                    inline else => |x| x.cpu.destroy(gpa),
+                };
+                gpa.free(self.extra);
+                self.extra = &.{};
+                gpa.destroy(self.smp.?);
+                self.smp = null;
+            }
+            for (self.extra, 1..) |*slot, i| {
+                const cpu = try F.createSecondary(setup, primary, @intCast(i));
+                slot.* = @unionInit(Core, F.name, .{ .cpu = cpu, .engine = undefined });
+                made += 1;
+            }
+            self.sys.space.cores = n;
+        }
+    }
+
+    /// Undo `addCores` (before the engines exist).
+    fn destroyCores(self: *Session) void {
+        for (self.extra) |*c| switch (c.*) {
+            inline else => |x| x.cpu.destroy(self.gpa),
+        };
+        if (self.extra.len > 0) self.gpa.free(self.extra);
+        self.extra = &.{};
+        if (self.smp) |p| self.gpa.destroy(p);
+        self.smp = null;
     }
 
     fn claimed(desc: *const emu.machine_file.Machine) bool {
@@ -464,12 +532,16 @@ pub const Session = struct {
             self.sys.space.models = &self.models.?;
         }
 
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 c.engine = @TypeOf(c.engine).init(gpa, c.cpu, &self.sys.space);
                 c.engine.timer = self.sys.timerSource();
                 c.engine.health = self.sys.health();
                 self.sys.setClock(&c.engine.clock);
+                // Several cores: a core asleep or yielding ends its turn
+                // (`runSmp`), and the clock is the scheduler's.
+                c.engine.smp = self.extra.len > 0;
+                c.engine.core_index = @intCast(ci);
                 if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
                     if (c.cpu.exactTime()) {
                         const h = c.engine.clockHook();
@@ -478,7 +550,7 @@ pub const Session = struct {
                 }
                 if (self.sys.hasBlockHooks()) c.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
                 if (!opts.stop_on_reset) c.engine.on_reset = .{ .ctx = self, .func = onReset };
-                if (self.desc.injections.len > 0) {
+                if (self.desc.injections.len > 0 and ci == 0) {
                     self.injector = .{
                         .injections = self.desc.injections,
                         .space = &self.sys.space,
@@ -488,7 +560,8 @@ pub const Session = struct {
                     c.engine.on_pc = .{ .ctx = self, .func = onPcInject };
                 }
             },
-        }
+        };
+        if (self.smp != null) self.bindCore(0);
         // The machine is built and the image loaded: a snapshot holds what
         // is written from here on.
         self.markLoaded();
@@ -496,44 +569,44 @@ pub const Session = struct {
 
     /// Trace every retired instruction to `w` (null: off).
     pub fn setTrace(self: *Session, w: ?*Io.Writer) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.trace_out = w,
-        }
+        };
     }
 
     /// The block optimiser on or off, and the IR dumps (`-d op,op_opt`).
     /// Join hot chains into superblock traces (M12.P S1).
     pub fn setTraceOpt(self: *Session, on: bool) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.trace_opt = on,
-        }
+        };
     }
 
     /// Machine code for hot compact blocks (M12.P S4): on or off, after how
     /// many compact runs, and the code cache's size in MiB.
     /// Null `on` keeps the engine's default.
     pub fn setJit(self: *Session, on: ?bool, after: ?u32, cache_mib: ?u32) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 if (on) |o| c.engine.jit_on = o and @import("ir.zig").jit.supported;
                 if (after) |n| c.engine.jit_after = n;
                 if (cache_mib) |m| c.engine.jit_cache_size = @as(usize, m) << 20;
             },
-        }
+        };
     }
 
     /// Direct chaining between machine-code blocks (on by default).
     pub fn setJitChain(self: *Session, on: bool) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.jit_chain = on,
-        }
+        };
     }
 
     /// Block runs before any trace is built.
     pub fn setTraceWarmup(self: *Session, n: u64) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.trace_warmup = n,
-        }
+        };
     }
 
     /// Superblock traces built and how often one ran, for `--engine-stats`.
@@ -559,7 +632,7 @@ pub const Session = struct {
     }
 
     pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, compact: bool, fast_mem: bool, exit_live: bool, deferral: bool, after: ?u8, defer_after: ?u8, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 c.engine.fast_mem = fast_mem;
                 if (after) |n| c.engine.hot = n;
@@ -574,34 +647,36 @@ pub const Session = struct {
                 c.engine.dump_out = dump;
                 c.engine.dump = .{ .op = op, .op_opt = op_opt };
             },
-        }
+        };
     }
 
     /// Attach a taint tracker to the interpreter (null: detach).
     pub fn setTaint(self: *Session, t: ?*@import("ir.zig").taint.Tracker) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.env.taint = t,
-        }
+        };
     }
 
     /// Instructions retired so far.
     pub fn retired(self: *Session) u64 {
-        return switch (self.core) {
+        var n: u64 = 0;
+        for (0..self.coreCount()) |i| n += switch (self.coreAt(i).*) {
             inline else => |*c| c.engine.retired(),
         };
+        return n;
     }
 
     /// The CPU, for callers that know which frontend the machine is
     /// (null if it is another's).
     pub fn cpuOf(self: *Session, comptime F: type) ?*F.Cpu {
-        return switch (self.core) {
+        return switch (self.cur().*) {
             inline else => |c| if (@TypeOf(c.cpu) == *F.Cpu) c.cpu else null,
         };
     }
 
     /// The CPU state the IR works on.
     pub fn stateBytes(self: *Session) []u8 {
-        return switch (self.core) {
+        return switch (self.cur().*) {
             inline else => |c| c.cpu.stateBytes(),
         };
     }
@@ -609,9 +684,18 @@ pub const Session = struct {
     /// Reset the core: the M profile through its vector table, the others
     /// at the image's entry point (a bare-metal boot).
     fn resetCpu(self: *Session) ?Stop {
-        const s = switch (self.core) {
-            inline else => |c| @TypeOf(c).Frontend.reset(c.cpu, self.image.entry),
-        };
+        var s: ?Stop = null;
+        var i = self.coreCount();
+        // The secondaries first, so core 0's reset is the last word on what
+        // they share (an interrupt controller's per-core parts).
+        while (i > 0) {
+            i -= 1;
+            const r = switch (self.coreAt(i).*) {
+                inline else => |c| @TypeOf(c).Frontend.reset(c.cpu, self.image.entry),
+            };
+            if (i == 0) s = r;
+        }
+        if (self.smp) |sm| sm.resetSchedule();
         if (self.trace_rec) |r| r.event(.{ .kind = .reset, .to = self.programCounter() });
         return s;
     }
@@ -631,7 +715,7 @@ pub const Session = struct {
         }
         var text: Io.Writer.Allocating = .init(self.gpa);
         defer text.deinit();
-        switch (self.core) {
+        switch (self.cur().*) {
             inline else => |c| try @TypeOf(c).Frontend.listing(c.cpu, &text.writer, buf[0..len], addr),
         }
         var lines = std.mem.splitScalar(u8, text.written(), '\n');
@@ -645,35 +729,35 @@ pub const Session = struct {
     /// Stop the run in progress after the instruction being executed (a
     /// watchpoint's hook): the budget is spent.
     pub fn stopSoon(self: *Session) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.env.budget = 0,
-        }
+        };
     }
 
     /// Breakpoints (null: none), and every block in the exact form while
     /// debugging.
     pub fn setDebug(self: *Session, breaks: ?*const std.AutoHashMapUnmanaged(u64, void), exact: bool) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 c.engine.env.breaks = breaks;
                 c.engine.debug_exact = exact;
             },
-        }
+        };
     }
 
     // -- instrumentation (M12.SI I1) -------------------------------------------
 
     /// Called for every block translated (null: nobody is listening).
     pub fn setTranslateHook(self: *Session, h: ?emu.engine.TranslateHook) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.on_translate = h,
-        }
+        };
     }
 
     /// Called before the instruction at one of the hook's pcs, which may
     /// then redirect the pc or stop the run.
     pub fn setInsnHook(self: *Session, h: ?@import("ir.zig").interp.InsnHook) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 c.engine.env.on_insn = h;
                 // Every block works out again whether it holds one of the
@@ -681,14 +765,14 @@ pub const Session = struct {
                 c.engine.hook_gen +%= 1;
                 if (c.engine.hook_gen == 0) c.engine.hook_gen = 1;
             },
-        }
+        };
     }
 
     /// Where the cores send exception entry, return and reset.
     pub fn setEventSink(self: *Session, sink: ?emu.trace.EventSink) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.cpu.trace_events = sink,
-        }
+        };
     }
 
     /// Add a block hook, keeping the ones already there (the plugins',
@@ -700,9 +784,9 @@ pub const Session = struct {
                 break;
             }
         }
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.on_block = .{ .ctx = self, .func = fanOutBlock },
-        }
+        };
     }
 
     /// Every block hook, in the order they were added.
@@ -714,17 +798,17 @@ pub const Session = struct {
 
     /// Stop the run at the next block boundary.
     pub fn requestStop(self: *Session) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.requestStop(),
-        }
+        };
     }
 
     /// The next run does the between-blocks work at its start again, as a
     /// fuzzer's restore does.
     pub fn resumeFresh(self: *Session) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.resume_at = .fresh,
-        }
+        };
     }
 
     /// A register the core composes rather than stores: the M profile's
@@ -733,7 +817,7 @@ pub const Session = struct {
     /// offered wherever a register name is taken, since that is what a
     /// script or a debugger means by "the flags".
     pub fn derivedReg(self: *Session, name: []const u8) ?u64 {
-        return switch (self.core) {
+        return switch (self.cur().*) {
             inline else => |c| if (std.mem.eql(u8, name, @TypeOf(c).Frontend.status_reg)) @TypeOf(c).Frontend.status(c.cpu) else null,
         };
     }
@@ -742,9 +826,9 @@ pub const Session = struct {
     /// machine driven through the C API. Memory keeps what the guest
     /// wrote; a snapshot is how an exact starting point is kept.
     pub fn resetCounters(self: *Session) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.resetCounters(),
-        }
+        };
     }
 
     /// The name of the composed register this architecture has.
@@ -762,14 +846,14 @@ pub const Session = struct {
     /// Stop the next run when the pc reaches `pc` at a block start (null:
     /// never).
     pub fn setStopAt(self: *Session, pc: ?u64) void {
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.stop_at = pc,
-        }
+        };
     }
 
     /// The program counter.
     pub fn programCounter(self: *Session) u64 {
-        return switch (self.core) {
+        return switch (self.cur().*) {
             inline else => |c| c.cpu.pc(),
         };
     }
@@ -1181,13 +1265,13 @@ pub const Session = struct {
             try self.sys.space.addHook(r.memHook());
         }
         self.trace_rec = rec;
-        switch (self.core) {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 c.engine.trace_rec = rec;
                 c.engine.trace_sync = sync;
                 c.cpu.trace_events = if (rec) |r| r.eventSink() else null;
             },
-        }
+        };
     }
 
     /// Write discovered/edited models back to the model file, so new sites
@@ -1201,12 +1285,19 @@ pub const Session = struct {
     pub fn destroy(self: *Session) void {
         const gpa = self.gpa;
         if (self.models) |*m| m.deinit();
-        switch (self.core) {
-            inline else => |*c| {
-                c.engine.deinit();
-                c.cpu.destroy(gpa);
-            },
+        // The secondaries first: core 0 owns what they share.
+        var i = self.coreCount();
+        while (i > 0) {
+            i -= 1;
+            switch (self.coreAt(i).*) {
+                inline else => |*c| {
+                    c.engine.deinit();
+                    c.cpu.destroy(gpa);
+                },
+            }
         }
+        if (self.extra.len > 0) gpa.free(self.extra);
+        if (self.smp) |p| gpa.destroy(p);
         self.image.deinit();
         self.sys.destroy();
         self.desc.deinit();
@@ -1251,10 +1342,342 @@ pub const Session = struct {
     }
 
     pub fn run(self: *Session, max_insns: ?u64) RunError!Stop {
+        if (self.smp != null) return self.runSmp(max_insns);
         return switch (self.core) {
             inline else => |*c| c.engine.run(max_insns),
         };
     }
+
+    // -- several cores (PLAN.md M19) ---------------------------------------------
+
+    /// How the cores take turns: QEMU 11's round-robin TCG under -icount
+    /// (accel/tcg/tcg-accel-ops-rr.c's rr_cpu_thread_fn, -icount.c). A
+    /// round starts at the "top of the loop": with every core idle the
+    /// clock warps to the next deadline (sleep=off; rr's kick timer is
+    /// stopped meanwhile and restarted after), timers due fire, and the
+    /// round's per-core budget is the instructions to the soonest deadline
+    /// divided by the cores (`icount_percpu_budget`). Each core then runs
+    /// in order for that budget or to the deadline, whichever is sooner
+    /// (`icount_prepare_for_run`), its turn ending early when it sleeps or
+    /// yields; one with no time left runs nothing, which is where QEMU
+    /// fires the timers due -- and where rr's kick timer, firing, sets that
+    /// core's exit request, which skips its next turn and starts the round
+    /// after at it. The clock is one for all the cores: every core's
+    /// instructions plus the warps, QEMU's icount.
+    pub const Smp = struct {
+        n: u8,
+        /// The machine clock (each engine's `clock` is set to it for its
+        /// turn), and the time warped over while every core was idle.
+        clock: u64 = 0,
+        warped: u64 = 0,
+        /// QEMU's `cpu`: the core whose turn is next, null past the last.
+        next: ?u8 = 0,
+        in_round: bool = false,
+        /// The round's per-core budget.
+        budget: u64 = 0,
+        /// What is left of the turn under way (null: between turns).
+        slice_left: ?u64 = null,
+        /// rr's kick timer: its deadline (null while stopped) and the
+        /// exit requests it left.
+        kick_at: ?u64 = null,
+        exit_req: [max_cores]bool = @splat(false),
+        /// ns per instruction (the machine's timebase; 1 without).
+        tick_ns: u32 = 1,
+        /// Which core the address space is bound to.
+        bound: ?u8 = null,
+        /// Each core's exclusive monitor's granule as it left it.
+        mon_bytes: [max_cores][16]u8 = @splat(@splat(0)),
+        mon_ok: [max_cores]bool = @splat(false),
+        /// Turns taken (for --engine-stats).
+        turns: u64 = 0,
+
+        pub const max_cores = emu.machine_file.max_cpus;
+
+        /// TCG_KICK_PERIOD, NANOSECONDS_PER_SECOND / 10, in instructions.
+        fn kickPeriod(self: *const Smp) u64 {
+            return std.time.ns_per_s / 10 / self.tick_ns;
+        }
+
+        /// The furthest icount_get_limit looks: INT32_MAX ns.
+        fn limitCap(self: *const Smp) u64 {
+            return (std.math.maxInt(i32) + @as(u64, self.tick_ns) - 1) / self.tick_ns;
+        }
+
+        fn resetSchedule(self: *Smp) void {
+            const n = self.n;
+            const tick = self.tick_ns;
+            self.* = .{ .n = n, .tick_ns = tick };
+            // rr_start_kick_timer, as the vCPU thread starts.
+            self.kick_at = self.kickPeriod();
+        }
+    };
+
+    /// Point the address space, the devices' clock and the core's engine
+    /// at core `i`, for its turn.
+    fn bindCore(self: *Session, i: u8) void {
+        const sm = self.smp.?;
+        if (sm.bound) |b| if (b != i) self.saveMonitor(b);
+        self.sys.space.switchCore(i);
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "bindSpace")) c.cpu.bindSpace();
+                // The machine clock, as this core's engine counts it.
+                c.engine.sleep_offset = sm.clock -% c.engine.env.retired;
+                c.engine.clock = sm.clock;
+                self.sys.setClock(&c.engine.clock);
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
+                    if (c.cpu.exactTime()) {
+                        const h = c.engine.clockHook();
+                        self.sys.setClockSync(.{ .ctx = h.ctx, .func = h.func });
+                    }
+                }
+            },
+        }
+        if (sm.bound) |b| if (b != i) self.checkMonitor(i);
+        sm.bound = i;
+    }
+
+    /// The granule core `i`'s exclusive monitor holds, as the core leaves
+    /// it (its own translation still in place).
+    fn saveMonitor(self: *Session, i: u8) void {
+        const sm = self.smp.?;
+        sm.mon_ok[i] = false;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "monitorPtr")) {
+                const m = c.cpu.monitorPtr();
+                if (m.valid) {
+                    const at = m.addr & ~@as(u64, 15);
+                    if (self.sys.space.readVirtual(at, &sm.mon_bytes[i])) |_| {
+                        sm.mon_ok[i] = true;
+                    } else |_| {}
+                }
+            },
+        }
+    }
+
+    /// Core `i` is back: its exclusive monitor goes if another core changed
+    /// the granule meanwhile -- QEMU's store-exclusive compares the value
+    /// the exclusive load saw, so a store of a different value is what
+    /// fails it.
+    fn checkMonitor(self: *Session, i: u8) void {
+        const sm = self.smp.?;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "monitorPtr")) {
+                const m = c.cpu.monitorPtr();
+                if (!m.valid or !sm.mon_ok[i]) return;
+                var now: [16]u8 = undefined;
+                const at = m.addr & ~@as(u64, 15);
+                if (self.sys.space.readVirtual(at, &now)) |_| {
+                    if (!std.mem.eql(u8, &now, &sm.mon_bytes[i])) m.clear();
+                } else |_| m.clear();
+            },
+        }
+    }
+
+    /// The soonest virtual-clock deadline: a device timer's, a core's own
+    /// timer's, and (unless left out) rr's kick timer.
+    fn soonest(self: *Session, kick: bool) ?u64 {
+        const sm = self.smp.?;
+        var d: ?u64 = self.sys.nextDeadline();
+        for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
+                const due = c.cpu.nextDue();
+                if (due != std.math.maxInt(u64)) d = if (d) |x| @min(x, due) else due;
+            },
+        };
+        if (kick) if (sm.kick_at) |k| {
+            d = if (d) |x| @min(x, k) else k;
+        };
+        return d;
+    }
+
+    /// icount_get_limit: instructions to the soonest deadline, at most
+    /// INT32_MAX ns' worth.
+    fn limitNow(self: *Session) u64 {
+        const sm = self.smp.?;
+        const cap = sm.limitCap();
+        const d = self.soonest(true) orelse return cap;
+        return if (d <= sm.clock) 0 else @min(d - sm.clock, cap);
+    }
+
+    /// Does core `i` have something to do at the clock now: awake, or
+    /// asleep with an interrupt that would wake it (QEMU's cpu_has_work)?
+    fn coreHasWork(self: *Session, i: usize) bool {
+        const now = self.smp.?.clock;
+        return switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "hasWork")) c.cpu.hasWork(now) else !c.cpu.isSleeping(),
+        };
+    }
+
+    fn allIdle(self: *Session) bool {
+        for (0..self.coreCount()) |i| if (self.coreHasWork(i)) return false;
+        return true;
+    }
+
+    /// The top of rr's loop: wait out an all-idle machine (the clock
+    /// warping to each deadline, the devices' timers firing there), restart
+    /// the kick timer, fire what is due, and work out the round's budget.
+    /// A stop if nothing can ever wake a core.
+    fn roundTop(self: *Session) ?Stop {
+        const sm = self.smp.?;
+        if (sm.next) |c| sm.exit_req[c] = false;
+        var spins: u32 = 0;
+        while (self.allIdle()) {
+            if (self.stopAsked()) |s| return s;
+            sm.kick_at = null; // rr_stop_kick_timer
+            const d = self.soonest(false) orelse return self.idleStop();
+            if (d > sm.clock) {
+                const by = d - sm.clock;
+                sm.clock = d;
+                sm.warped +%= by;
+                for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "onWarp")) c.cpu.onWarp(d, by),
+                };
+            }
+            self.serviceAt(sm.clock);
+            spins += 1;
+            if (spins >= 1 << 20) {
+                if (!self.sys.space.console_in.awaiting()) return self.idleStop();
+                spins = 0;
+            }
+        }
+        if (sm.kick_at == null) sm.kick_at = sm.clock + sm.kickPeriod(); // rr_start_kick_timer
+        // Each core's queued work (a PSCI CPU_ON), as rr_wait_io_event runs it.
+        for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "runQueuedWork")) c.cpu.runQueuedWork(),
+        };
+        // icount_handle_deadline: what is due now fires (the kick timer
+        // too, with no core running to kick).
+        self.serviceAt(sm.clock);
+        if (sm.kick_at.? <= sm.clock) sm.kick_at = sm.clock + sm.kickPeriod();
+        const limit = self.limitNow();
+        sm.budget = limit / sm.n;
+        if (sm.budget == 0) sm.budget = limit;
+        if (sm.next == null) sm.next = 0;
+        sm.in_round = true;
+        return null;
+    }
+
+    /// The devices' timers due by `now`, with the clock they read at it.
+    fn serviceAt(self: *Session, now: u64) void {
+        const sm = self.smp.?;
+        const b = sm.bound orelse 0;
+        switch (self.coreAt(b).*) {
+            inline else => |*c| c.engine.clock = now,
+        }
+        self.sys.serviceTimers(now);
+    }
+
+    /// A stop asked for while every core sleeps (the end of a console
+    /// input log): core 0's engine holds the request.
+    fn stopAsked(self: *Session) ?Stop {
+        for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+            inline else => |*c| if (c.engine.stop_requested) {
+                c.engine.stop_requested = false;
+                return .{ .requested = c.cpu.pc() };
+            },
+        };
+        return null;
+    }
+
+    /// Nothing can wake any core: core 0's sleep stop.
+    fn idleStop(self: *Session) Stop {
+        return switch (self.core) {
+            inline else => |c| c.cpu.sleepStop(),
+        };
+    }
+
+    fn endTurn(self: *Session, i: u8) void {
+        const sm = self.smp.?;
+        sm.slice_left = null;
+        sm.turns += 1;
+        if (i + 1 < sm.n) {
+            sm.next = i + 1;
+        } else {
+            sm.next = null;
+            sm.in_round = false;
+        }
+    }
+
+    /// `run` on a machine with several cores: the cores in turn (`Smp`)
+    /// until something stops one, `max_insns` bounding the instructions
+    /// all of them retire. A stop in the middle of a turn leaves the turn
+    /// to finish in the next run, so a run in pieces is the run in one.
+    fn runSmp(self: *Session, max_insns: ?u64) RunError!Stop {
+        const sm = self.smp.?;
+        var left = max_insns;
+        while (true) {
+            if (left) |l| if (l == 0) return .max_insns;
+            if (sm.slice_left == null) {
+                if (!sm.in_round) if (self.roundTop()) |s| return s;
+                const i = sm.next.?;
+                // A core with work queued (a PSCI CPU_ON), or one the kick
+                // timer asked to exit, ends the round here; the next starts
+                // with it.
+                const queued = switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "hasQueuedWork")) c.cpu.hasQueuedWork() else false,
+                };
+                if (queued or sm.exit_req[i]) {
+                    sm.in_round = false;
+                    continue;
+                }
+                const slice = @min(self.limitNow(), sm.budget);
+                // With no time left the timers due fire as the core is
+                // prepared, and the kick timer kicks it.
+                if (slice == 0) if (sm.kick_at) |k| if (k <= sm.clock) {
+                    sm.kick_at = sm.clock + sm.kickPeriod();
+                    sm.exit_req[i] = true;
+                };
+                sm.slice_left = slice;
+                self.bindCore(i);
+                // A turn starts as cpu_exec does: a fresh look at the pc,
+                // the interrupts first -- even in the middle of a block,
+                // where the last turn ran out.
+                switch (self.coreAt(i).*) {
+                    inline else => |*c| c.engine.resume_at = .fresh,
+                }
+            }
+            const i = sm.next.?;
+            if (sm.bound != i) self.bindCore(i);
+            const want = if (left) |l| @min(l, sm.slice_left.?) else sm.slice_left.?;
+            var stop: Stop = undefined;
+            var ran: u64 = 0;
+            var used: u64 = 0;
+            var over = false;
+            switch (self.coreAt(i).*) {
+                inline else => |*c| {
+                    const ret0 = c.engine.env.retired;
+                    c.engine.sleep_offset = sm.clock -% ret0;
+                    stop = try c.engine.run(want);
+                    const now = c.engine.env.retired +% c.engine.sleep_offset;
+                    used = now -% sm.clock;
+                    sm.clock = now;
+                    ran = c.engine.env.retired - ret0;
+                    over = c.engine.turn_over;
+                },
+            }
+            if (left) |*l| l.* -|= ran;
+            sm.slice_left = sm.slice_left.? -| used;
+            if (over) {
+                self.endTurn(i);
+                continue;
+            }
+            switch (stop) {
+                .max_insns => {
+                    if (sm.slice_left.? == 0) {
+                        self.endTurn(i);
+                        continue;
+                    }
+                    // The caller's budget, or instructions that faulted
+                    // (retired, but not in the clock): carry on.
+                    if (left) |l| if (l == 0) return .max_insns;
+                    continue;
+                },
+                else => return stop,
+            }
+        }
+    }
+
 
     pub const StartError = error{StartUnreached} || RunError;
 

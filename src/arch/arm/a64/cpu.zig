@@ -140,6 +140,11 @@ pub const Config = struct {
     /// deadline inside a block stops it on its instruction, and a memory
     /// fault takes no time.
     exact_time: bool = false,
+    /// This core's number (MPIDR_EL1's Aff0), of `cpus` (PLAN.md M19).
+    /// Core 0 owns the GIC and starts; the others start powered off, for
+    /// PSCI CPU_ON.
+    index: u8 = 0,
+    cpus: u8 = 1,
 };
 
 /// The EL1 and EL0 system registers the core keeps: core state (in a
@@ -322,9 +327,16 @@ pub const Cpu = struct {
     stop: ?Stop = null,
     redirect: bool = false,
     trace_events: ?emu.trace.EventSink = null,
-    sleeping: enum { awake, wfi } = .awake,
+    /// Awake, in WFI, or (one of several cores) powered off.
+    sleeping: enum { awake, wfi, off } = .awake,
     sleep_pc: u64 = 0,
     monitor: interp.Monitor = .{},
+    /// Several cores: YIELD or WFE ran (`takeYield`), and a PSCI CPU_ON
+    /// waiting to power this core on (QEMU's queued CPU work).
+    yielded: bool = false,
+    pending_on: ?PowerOn = null,
+    /// Every core of a machine with several, core 0's to own.
+    peers: ?*Peers = null,
     /// Unaligned single accesses fault: SCTLR_EL1.A, or the MMU off (every
     /// data access is then to Device memory, where they always fault).
     unalign_trap: bool = true,
@@ -357,9 +369,18 @@ pub const Cpu = struct {
     mmu_fault: mmu_mod.Fault = .{},
     gic: ?*gic_mod.Gic = null,
 
+    pub const PowerOn = struct { entry: u64, context: u64 };
+
+    pub const Peers = struct {
+        cpus: [AddressSpace.max_cores]*Cpu = undefined,
+        n: u8 = 1,
+    };
+
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures.
     pub const Core = struct {
+        pending_on: ?PowerOn,
+        yielded: bool,
         state: State,
         sys: Sys,
         sp_el0: u64,
@@ -382,9 +403,13 @@ pub const Cpu = struct {
         if (self.gic) |g| {
             var copy = g.*;
             copy.notify = undefined;
+            copy.peers = null;
+            copy.space = null;
             gic_bytes = std.mem.toBytes(copy);
         }
         return .{
+            .pending_on = self.pending_on,
+            .yielded = self.yielded,
             .gic = gic_bytes,
             .state = self.state,
             .sys = self.sys,
@@ -418,10 +443,16 @@ pub const Cpu = struct {
         self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
+        self.pending_on = c.pending_on;
+        self.yielded = c.yielded;
         if (self.gic) |g| if (c.gic) |bytes| {
             const notify = g.notify;
+            const peers = g.peers;
+            const space = g.space;
             g.* = std.mem.bytesToValue(gic_mod.Gic, &bytes);
             g.notify = notify;
+            g.peers = peers;
+            g.space = space;
         };
         self.regime = self.regimeKey();
         self.syncUnalign();
@@ -434,6 +465,14 @@ pub const Cpu = struct {
         const self = try gpa.create(Cpu);
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
+        if (cfg.cpus > 1) {
+            if (cfg.gic == null or cfg.gic.?.v3) return error.SmpNeedsGicv2;
+            const p = try gpa.create(Peers);
+            p.* = .{ .n = cfg.cpus };
+            p.cpus[0] = self;
+            self.peers = p;
+        }
+        errdefer if (self.peers) |p| gpa.destroy(p);
         if (cfg.gic) |g| {
             // A GICv2 on a core with EL3 has the Security Extensions, as
             // QEMU's virt,secure=on: it asks whether an access is Secure.
@@ -441,14 +480,88 @@ pub const Cpu = struct {
             self.gic = if (g.v3)
                 try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n)
             else
-                try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, n);
+                try gic_mod.Gic.createFor(gpa, space, g.dist, g.cpu, n, cfg.cpus);
         }
+        return self;
+    }
+
+    /// Core `index` of the machine core 0 (`primary`) leads: its own banked
+    /// GIC (`Gic.createBanked`), the rest shared.
+    pub fn createSecondary(gpa: Allocator, primary: *Cpu, index: u8) !*Cpu {
+        const self = try gpa.create(Cpu);
+        errdefer gpa.destroy(self);
+        var cfg = primary.cfg;
+        cfg.index = index;
+        self.* = .{ .space = primary.space, .cfg = cfg, .peers = primary.peers };
+        const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify };
+        self.gic = try gic_mod.Gic.createBanked(gpa, primary.gic.?, index, n);
+        primary.peers.?.cpus[index] = self;
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
         if (self.gic) |g| g.destroy(gpa);
+        if (self.cfg.index == 0) if (self.peers) |p| gpa.destroy(p);
         gpa.destroy(self);
+    }
+
+    /// MPIDR_EL1: this core's number in Aff0, as QEMU's virt numbers them.
+    fn mpidr(self: *const Cpu) u64 {
+        return MPIDR | self.cfg.index;
+    }
+
+    /// Its turn (several cores): the address space translates as this core
+    /// does.
+    pub fn bindSpace(self: *Cpu) void {
+        self.space.mmu = if (self.mmuOn()) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
+    }
+
+    /// YIELD or WFE ran on one of several cores: its turn is over.
+    pub fn takeYield(self: *Cpu) bool {
+        defer self.yielded = false;
+        return self.yielded;
+    }
+
+    fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        self.yielded = true;
+        return 0;
+    }
+
+    /// Something to do at clock `now` (QEMU's cpu_has_work): awake, a
+    /// CPU_ON to carry out, or in WFI with an interrupt that wakes it.
+    pub fn hasWork(self: *Cpu, now: u64) bool {
+        if (self.pending_on != null) return true;
+        switch (self.sleeping) {
+            .awake => return true,
+            .off => return false,
+            .wfi => {
+                self.updateTimer(now);
+                const g = self.gic orelse return false;
+                const hcr = self.hcrEff();
+                const virt = self.state.el <= 1 and hcr & HCR.TGE == 0 and
+                    (hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI or hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF);
+                return g.irqOut() or g.fiqOut() or virt;
+            },
+        }
+    }
+
+    /// A PSCI CPU_ON waits (QEMU's queued work, which the round-robin loop
+    /// runs at its top).
+    pub fn hasQueuedWork(self: *const Cpu) bool {
+        return self.pending_on != null;
+    }
+
+    /// Carry out the CPU_ON: the core reset (its GIC's banked state is not
+    /// the core's) and entered at EL1 at the entry point, x0 the context ID
+    /// (QEMU's arm_set_cpu_on_async_work).
+    pub fn runQueuedWork(self: *Cpu) void {
+        const on = self.pending_on orelse return;
+        self.pending_on = null;
+        self.resetRegs(on.entry);
+        self.state.x[0] = on.context;
+        self.sleeping = .awake;
     }
 
     fn gicSecure(ctx: ?*anyopaque) bool {
@@ -465,6 +578,23 @@ pub const Cpu = struct {
     /// exception masked, at `entry` -- what QEMU's `-kernel` does for a
     /// bare ELF on `virt`, and its reset for `-bios`.
     pub fn resetAt(self: *Cpu, entry: u64) ?Stop {
+        self.resetRegs(entry);
+        if (self.gic) |g| {
+            g.reset();
+            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
+            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+            g.setInput(gic_mod.PPI_HYP_TIMER, false);
+            g.setInput(gic_mod.PPI_SEC_PHYS_TIMER, false);
+        }
+        // Several cores: all but core 0 start powered off.
+        if (self.cfg.index != 0) self.sleeping = .off;
+        self.pending_on = null;
+        self.yielded = false;
+        return null;
+    }
+
+    /// The core's own reset, at `entry`.
+    fn resetRegs(self: *Cpu, entry: u64) void {
         self.state = .{};
         self.state.pc = entry;
         self.state.el = self.cfg.el_max;
@@ -478,7 +608,7 @@ pub const Cpu = struct {
             // SCR_EL3's RES1 bits 5:4, as QEMU's scr_write leaves them.
             .scr = 0x30,
             .vpidr = m.midr,
-            .vmpidr = MPIDR,
+            .vmpidr = self.mpidr(),
             .pmcr = m.pmcr,
         };
         self.sp_el0 = 0;
@@ -496,14 +626,6 @@ pub const Cpu = struct {
         self.flushTranslation();
         self.tb_flush = true;
         self.syncMmu();
-        if (self.gic) |g| {
-            g.reset();
-            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
-            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
-            g.setInput(gic_mod.PPI_HYP_TIMER, false);
-            g.setInput(gic_mod.PPI_SEC_PHYS_TIMER, false);
-        }
-        return null;
     }
 
     // -- engine interface ----------------------------------------------------
@@ -644,7 +766,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, layout, .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs }, at, m, max_insns, b);
+        return lift.translate(space, layout, .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.cfg.cpus > 1 }, at, m, max_insns, b);
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -1000,6 +1122,8 @@ pub const Cpu = struct {
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
+        // Powered off (one of several cores): nothing to take.
+        if (self.sleeping == .off) return null;
         self.updateTimer(now);
         const g = self.gic;
         const irq = if (g) |x| x.irqOut() else false;
@@ -1347,6 +1471,7 @@ pub const Cpu = struct {
                 return m & 0xff_00ff_ffff == 0; // affinity 0.0.0.0: the only CPU
             }
         }.f;
+        if (self.peers) |p| return self.psciSmp(p, at, fid);
         x[0] = switch (fid) {
             0x8400_0000 => 0x0001_0001, // PSCI_VERSION: 1.1
             0x8400_0006 => 2, // MIGRATE_INFO_TYPE: no Trusted OS to migrate
@@ -1369,6 +1494,58 @@ pub const Cpu = struct {
             else => unreachable,
         };
         return 0;
+    }
+
+    /// PSCI with several cores (target/arm/psci.c, arm-powerctl.c): CPU_ON
+    /// queues the target's power-on (`runQueuedWork`) and answers at once,
+    /// AFFINITY_INFO reports ON, OFF or ON_PENDING, CPU_OFF powers the
+    /// calling core off; the rest as with one core.
+    fn psciSmp(self: *Cpu, p: *Peers, at: u64, fid: u32) interp.HelperError!u64 {
+        const x = &self.state.x;
+        const INVALID: u64 = @bitCast(@as(i64, -2));
+        const ALREADY_ON: u64 = @bitCast(@as(i64, -4));
+        const ON_PENDING: u64 = @bitCast(@as(i64, -5));
+        // The core an MPIDR names: Aff0 its number, the rest zero.
+        const target: ?*Cpu = if (x[1] & 0xff_00ff_ff00 == 0 and x[1] & 0xff < p.n) p.cpus[@intCast(x[1] & 0xff)] else null;
+        switch (fid) {
+            0x8400_0003, 0xc400_0003 => { // CPU_ON
+                const t = target orelse {
+                    x[0] = INVALID;
+                    return 0;
+                };
+                if (t.pending_on != null) {
+                    x[0] = ON_PENDING;
+                } else if (t.sleeping != .off) {
+                    x[0] = ALREADY_ON;
+                } else {
+                    const entry = if (fid == 0x8400_0003) x[2] & 0xffff_ffff else x[2];
+                    const context = if (fid == 0x8400_0003) x[3] & 0xffff_ffff else x[3];
+                    t.pending_on = .{ .entry = entry, .context = context };
+                    x[0] = 0;
+                }
+                return 0;
+            },
+            0x8400_0004, 0xc400_0004 => { // AFFINITY_INFO
+                const t = target orelse {
+                    x[0] = INVALID;
+                    return 0;
+                };
+                x[0] = if (x[2] != 0) INVALID else if (t.pending_on != null) 2 else if (t.sleeping == .off) 1 else 0;
+                return 0;
+            },
+            0x8400_0002 => { // CPU_OFF
+                self.sleeping = .off;
+                self.sleep_pc = at;
+                x[0] = 0;
+                return 0;
+            },
+            else => {
+                // The rest as with one core: no peers while it answers.
+                self.peers = null;
+                defer self.peers = p;
+                return self.psciCall(at);
+            },
+        }
     }
 
     /// WFI, unless trapped (QEMU's check_wfx_trap): at EL0 by
@@ -1770,7 +1947,7 @@ pub const Cpu = struct {
             },
             // Identification.
             sysreg(3, 0, 0, 0, 0) => if (virt_id) r.vpidr else m.midr,
-            sysreg(3, 0, 0, 0, 5) => if (virt_id) r.vmpidr else MPIDR,
+            sysreg(3, 0, 0, 0, 5) => if (virt_id) r.vmpidr else self.mpidr(),
             sysreg(3, 0, 0, 0, 6) => 0, // REVIDR
             sysreg(3, 0, 0, 4, 0) => self.pfr0(),
             sysreg(3, 0, 0, 5, 0) => m.aa64dfr0,
@@ -2243,6 +2420,7 @@ pub const Cpu = struct {
             .simd = hSimd,
             .crc32 = hCrc32,
             .illegal_state = hIllegalState,
+            .yield = hYield,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

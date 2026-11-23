@@ -72,6 +72,9 @@ pub const HelperId = enum(u32) {
     /// (pc): the instruction after an illegal exception return, with
     /// PSTATE.IL set: the Illegal State exception (EC 0x0e).
     illegal_state,
+    /// (pc): YIELD or WFE on one of several cores. PC is the next
+    /// instruction.
+    yield,
 };
 
 /// Where the lifter's globals live in the CPU state.
@@ -93,6 +96,9 @@ pub const Layout = struct {
 pub const Target = struct {
     /// DC ZVA zeroes this many bytes (DCZID_EL0: 4 << BS).
     dcz_bytes: u64 = 64,
+    /// One of several cores (PLAN.md M19): YIELD and WFE end the core's
+    /// turn, as they do in QEMU's round-robin (non-parallel) TCG.
+    smp: bool = false,
 };
 
 /// The block key's mode word: the exception level (0 or 1). EL0 fetches
@@ -735,6 +741,12 @@ pub const L = struct {
                 // Hints. WFI waits; the rest (NOP, YIELD, WFE, SEV, SEVL,
                 // and those this core does not have) do nothing here.
                 const hint = (crm << 3) | op2;
+                if ((hint == 1 or hint == 2) and self.target.smp) {
+                    try self.b.movi(.i64, self.g.pc, self.next);
+                    try self.call(.yield, .i64, null, &.{try self.k(.i64, self.pc)}, .{});
+                    try self.b.exitTb(0);
+                    return .jumped;
+                }
                 if (hint == 3) {
                     try self.b.movi(.i64, self.g.pc, self.next);
                     try self.call(.wfi, .i64, null, &.{try self.k(.i64, self.pc)}, .{});

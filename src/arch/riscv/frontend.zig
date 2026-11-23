@@ -89,6 +89,8 @@ pub fn For(comptime XLEN: u8) type {
                 .plic_base = if (desc.interrupt_controller) |ic| (if (ic.kind == .plic) ic.base else null) else null,
                 .test_base = desc.test_device,
                 .boot_entry = if (linux) ram.base else if (model.esp32c3) esp_reset else null,
+                .harts = desc.cpus,
+                .rom_start = desc.cpus > 1 and linux,
             }) catch |e| {
                 return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
             };
@@ -109,6 +111,16 @@ pub fn For(comptime XLEN: u8) type {
                 try resetRom(b, ram.base, fdt_at, kernel_at);
             }
             return cpu;
+        }
+
+        /// Hart `index` of a machine with several (PLAN.md M19): it shares hart
+        /// 0's ACLINT and PLIC, and starts in the reset ROM as hart 0 does.
+        pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
+            if (primary.cfg.model.esp32c3) return b.fail("{s}: the ESP32-C3 has one core", .{b.opts.machine_path});
+            if (b.s.desc.boot != .linux) return b.fail("{s}: several harts boot Linux only (\"boot\": \"linux\")", .{b.opts.machine_path});
+            return Cpu.createSecondary(b.gpa, primary, index) catch |e| {
+                return b.fail("cannot create hart {d}: {t}", .{ index, e });
+            };
         }
 
         /// The ESP32-C3's reset vector, its ROM's start.
