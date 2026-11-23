@@ -3,7 +3,14 @@
 pinned ladybug A64 trace format.
 
     oracle_a64.py [--oracle qemu|unicorn] [--boot bare|linux] [--trace-file F]
-                  [--uart 0x09000000] [--timeout S] image.elf
+                  [--uart 0x09000000] [--timeout S] [--board virt,...] image.elf
+    oracle_a64.py --stream --qemu-args "..." --trace-file F --max-insns N image
+
+--board is QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3
+tests). --stream traces a long run -- the secure boot chain's, from reset
+(tests/firmware/linux/tfa_virt.py has its QEMU command line) -- through a
+FIFO, QEMU's whole command line given with --qemu-args less the logging;
+the image is then unused.
 
 Pinned A64 trace line (one per retired instruction, values *after* it retires,
 lowercase %016x):
@@ -90,11 +97,11 @@ def parse_states(text, limit=None):
     return out
 
 
-def run_qemu(image, timeout, done_regex, trace, workdir, uart):
+def run_qemu(image, timeout, done_regex, trace, workdir, uart, board="virt"):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     Q.unlink(serial, log)
-    cmd = ["qemu-system-aarch64", "-M", "virt", "-cpu", "cortex-a53", "-m", "512",
+    cmd = ["qemu-system-aarch64", "-M", board, "-cpu", "cortex-a53", "-m", "512",
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image]
     if trace:
@@ -153,6 +160,19 @@ def unicorn_trace(image, uart_base, max_insns, trace_path, boot, dtb):
     print(f"oracle: {n[0]} instructions", file=sys.stderr)
 
 
+# One state dump: from its " PC=" to the next one's.
+DUMP_RE = re.compile(r" PC=[0-9a-f]{16}(?:(?! PC=)[\s\S])*")
+
+
+def stream_trace(qemu_args, max_insns, timeout, out, workdir):
+    """A long trace from reset through a FIFO (qemu_oracle.Stream): QEMU's
+    log is never on disk. Returns the lines written."""
+    with open(out, "w") as o, Q.Stream(workdir, None, timeout) as s:
+        s.start(["qemu-system-aarch64"] + qemu_args + Q.trace_args("cpu,exec,nochain", s.fifo))
+        tracer = Q.Tracer(lambda l: o.write(l + "\n"), lambda pc, st: fmt(pc, *st[1:]), max_insns=max_insns)
+        return Q.stream_regex_trace(s, DUMP_RE, parse_states, tracer, ~0)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--oracle", choices=["qemu", "unicorn"], default="qemu")
@@ -164,13 +184,24 @@ def main(argv=None):
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{16}$|^UNHANDLED|^FAULT")
     ap.add_argument("--max-insns", type=int, default=20_000_000)
     ap.add_argument("--workdir")
+    ap.add_argument("--board", default="virt",
+                    help="QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3 tests)")
+    ap.add_argument("--stream", action="store_true",
+                    help="stream a long trace through a FIFO (with --qemu-args; the image is unused)")
+    ap.add_argument("--qemu-args", help="with --stream: QEMU's whole command line, less the logging")
     ap.add_argument("image")
     a = ap.parse_args(argv)
+    if a.stream:
+        import shlex
+        n = stream_trace(shlex.split(a.qemu_args), a.max_insns, a.timeout, a.trace_file,
+                         Q.workdir(a.workdir, "lb-a64-"))
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
+        return 0
     if a.oracle == "unicorn":
         unicorn_trace(a.image, a.uart, a.max_insns, a.trace_file, a.boot, a.dtb)
         return 0
     wd = Q.workdir(a.workdir, "lb-a64-")
-    text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart)
+    text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart, a.board)
     sys.stdout.write(text)
     if a.trace_file:
         # read at most ~ (max_insns+64) states' worth of log: a WFI loop under

@@ -265,6 +265,14 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             if (self.timer) |t| if (t.dueBy(t.ctx) <= now) return 0;
             if (self.health) |h| if (h.func(h.ctx) != null) return 0;
             if (!self.arch.quietBoundary(now)) return 0;
+            // With exact time, a deadline inside the block wants the exact
+            // form, which stops on its instruction (`deadlineInside`).
+            if (comptime @hasDecl(Arch, "exactTime")) if (self.arch.exactTime()) {
+                var d: u64 = std.math.maxInt(u64);
+                if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
+                if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
+                if (d > now and d - now < l.insns) return 0;
+            };
             self.clock = now;
             self.chain_tb = to;
             r.block = l.block.?;

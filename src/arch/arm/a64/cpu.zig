@@ -2,13 +2,16 @@
 //! exception model, the system registers, and the engine interface; the
 //! MMU, timer and GIC as the steps land.
 //!
-//! EL1 and EL0 only, as QEMU's `virt` gives a guest without
+//! By default EL1 and EL0 only, as QEMU's `virt` gives a guest without
 //! `virtualization=on` or `secure=on`: HVC is PSCI (when the machine says
-//! so) and otherwise UNDEFINED, SMC is UNDEFINED. Exceptions are taken to
-//! EL1 at VBAR_EL1, with ESR_EL1, FAR_EL1, ELR_EL1 and SPSR_EL1 as the
-//! architecture defines them (DDI 0487, D1). The stack pointer the guest
-//! sees is `State.sp`; SP_EL0 and SP_EL1 are banked here and swapped as
-//! the EL and SPSel change.
+//! so) and otherwise UNDEFINED, SMC is UNDEFINED. With `el_max` 2 or 3
+//! (PLAN.md M20, EL3-1) the core has EL2, and EL3 with the two Security
+//! states (SCR_EL3.NS): SMC goes to EL3, HVC to EL2, and exceptions are
+//! routed as the architecture says (SCR_EL3, HCR_EL2) to the EL they
+//! target, at its VBAR_ELx, with its ESR, FAR, ELR and SPSR (DDI 0487, D1).
+//! The stack pointer the guest sees is `State.sp`; SP_EL0 to SP_EL3 are
+//! banked here and swapped as the EL and SPSel change. The physical
+//! address space is one: QEMU's secure-only regions are ordinary memory.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -84,6 +87,8 @@ pub const Model = struct {
     ccsidr: [3]u64,
     /// DCZID_EL0.BS: DC ZVA zeroes 4 << BS bytes.
     dcz_bs: u6 = 4,
+    /// PMCR_EL0 at reset: IMP Arm, the core's IDCODE, 6 counters.
+    pmcr: u64 = 0x4105_3000,
 
     pub fn named(name: []const u8) ?Model {
         const eql = std.mem.eql;
@@ -99,6 +104,7 @@ pub const Model = struct {
             .ctr = 0x8444_c004,
             .sctlr_reset = 0x00c5_0838,
             .aa64mmfr0 = 0x0000_1124,
+            .pmcr = 0x4101_3000,
             .ccsidr = .{ 0x701f_e00a, 0x201f_e012, 0x70ff_e07a },
         };
         return null;
@@ -126,6 +132,14 @@ pub const Config = struct {
     trace_fp: bool = false,
     /// A Linux boot: at reset x0 = the device tree's address (x1-x3 zero).
     linux_dtb: ?u64 = null,
+    /// The highest exception level, which reset enters: 1 (QEMU's plain
+    /// virt), 2 (`virtualization=on`) or 3 (`secure=on`, Secure). With 2 or
+    /// 3 and `psci`, PSCI is QEMU's SMC conduit, as virt has it then.
+    el_max: u2 = 1,
+    /// Time as QEMU's icount keeps it (the machine's "timebase"): a timer
+    /// deadline inside a block stops it on its instruction, and a memory
+    /// fault takes no time.
+    exact_time: bool = false,
 };
 
 /// The EL1 and EL0 system registers the core keeps: core state (in a
@@ -155,6 +169,7 @@ pub const Sys = extern struct {
     /// The generic timer, CNTKCTL_EL1 included (as `kctl`).
     timer: timer_mod.Timer = .{},
     mdscr: u64 = 0,
+    mdccint: u64 = 0,
     oslsr: u64 = 0xa, // OSLK set out of reset (OSLM 0b10)
     pmuserenr: u64 = 0,
     pmcr: u64 = 0x4105_3000, // IMP Arm, 6 counters, as QEMU's A53
@@ -165,18 +180,114 @@ pub const Sys = extern struct {
     pmccfiltr: u64 = 0,
     pmccntr: u64 = 0,
     disr: u64 = 0,
+    // EL2 (`el_max` 2 or 3).
+    sctlr2: u64 = 0,
+    actlr2: u64 = 0,
+    hcr: u64 = 0,
+    mdcr2: u64 = 0,
+    cptr2: u64 = 0,
+    hstr: u64 = 0,
+    hacr: u64 = 0,
+    ttbr0_2: u64 = 0,
+    tcr2: u64 = 0,
+    vttbr: u64 = 0,
+    vtcr: u64 = 0,
+    esr2: u64 = 0,
+    far2: u64 = 0,
+    hpfar: u64 = 0,
+    elr2: u64 = 0,
+    spsr2: u64 = 0,
+    afsr0_2: u64 = 0,
+    afsr1_2: u64 = 0,
+    mair2: u64 = 0,
+    amair2: u64 = 0,
+    vbar2: u64 = 0,
+    tpidr2: u64 = 0,
+    vpidr: u64 = 0,
+    vmpidr: u64 = 0,
+    /// The AArch32 registers EL2 keeps for an AArch32 EL1 (which this core
+    /// has not): DACR32, IFSR32, FPEXC32, and SPSR_irq/abt/und/fiq. Kept.
+    dacr32: u64 = 0,
+    ifsr32: u64 = 0,
+    fpexc32: u64 = 0,
+    spsr_aa32: [4]u64 = @splat(0),
+    cnthctl: u64 = 0,
+    /// The EL2 physical timer (CNTHP_*).
+    cnthp: timer_mod.Channel = .{},
+    // EL3 (`el_max` 3).
+    sctlr3: u64 = 0,
+    actlr3: u64 = 0,
+    scr: u64 = 0,
+    sder32: u64 = 0,
+    cptr3: u64 = 0,
+    mdcr3: u64 = 0,
+    ttbr0_3: u64 = 0,
+    tcr3: u64 = 0,
+    esr3: u64 = 0,
+    far3: u64 = 0,
+    elr3: u64 = 0,
+    spsr3: u64 = 0,
+    afsr0_3: u64 = 0,
+    afsr1_3: u64 = 0,
+    mair3: u64 = 0,
+    amair3: u64 = 0,
+    vbar3: u64 = 0,
+    tpidr3: u64 = 0,
+    /// The secure physical timer (CNTPS_*).
+    cntps: timer_mod.Channel = .{},
 };
+
+/// HCR_EL2's bits the core acts on.
+const HCR = struct {
+    const VM: u64 = 1 << 0;
+    const FMO: u64 = 1 << 3;
+    const IMO: u64 = 1 << 4;
+    const AMO: u64 = 1 << 5;
+    const VF: u64 = 1 << 6;
+    const VI: u64 = 1 << 7;
+    const VSE: u64 = 1 << 8;
+    const DC: u64 = 1 << 12;
+    const TWI: u64 = 1 << 13;
+    const TWE: u64 = 1 << 14;
+    const TSC: u64 = 1 << 19;
+    const TGE: u64 = 1 << 27;
+    const RW: u64 = 1 << 31;
+    const HCD: u64 = 1 << 29;
+};
+
+/// SCR_EL3's.
+const SCR = struct {
+    const NS: u64 = 1 << 0;
+    const IRQ: u64 = 1 << 1;
+    const FIQ: u64 = 1 << 2;
+    const EA: u64 = 1 << 3;
+    const SMD: u64 = 1 << 7;
+    const HCE: u64 = 1 << 8;
+    const RW: u64 = 1 << 10;
+    const ST: u64 = 1 << 11;
+    const TWI: u64 = 1 << 12;
+    const TWE: u64 = 1 << 13;
+};
+
+/// SCTLR_ELx's MTE bits (ITFSB, TCF0, TCF, ATA0, ATA), RES0 on a core
+/// without MTE, as QEMU's sctlr_write clears them; SCTLR_EL3 has no TCF0
+/// or ATA0.
+const SCTLR_MTE: u64 = (1 << 37) | (3 << 38) | (3 << 40) | (1 << 42) | (1 << 43);
+const SCTLR_MTE3: u64 = (1 << 37) | (3 << 40) | (1 << 43);
+
+/// MPIDR_EL1: one CPU, affinity 0 (and VMPIDR_EL2's reset).
+const MPIDR: u64 = 0x8000_0000;
 
 /// The exception classes ladybug raises (ESR_ELx.EC).
 const EC = struct {
     const unknown: u6 = 0x00;
     const wfx: u6 = 0x01;
     const fp: u6 = 0x07;
-    const illegal: u6 = 0x0e;
     const svc64: u6 = 0x15;
     const hvc64: u6 = 0x16;
     const smc64: u6 = 0x17;
     const sysreg_trap: u6 = 0x18;
+    const illegal_state: u6 = 0x0e;
     const iabt_lower: u6 = 0x20;
     const iabt_same: u6 = 0x21;
     const pc_align: u6 = 0x22;
@@ -197,6 +308,16 @@ pub const Cpu = struct {
     /// The stack pointers not currently in `state.sp`.
     sp_el0: u64 = 0,
     sp_el1: u64 = 0,
+    sp_el2: u64 = 0,
+    sp_el3: u64 = 0,
+    /// The last helper-raised exception takes its time (`exceptionTimed`).
+    exc_timed: bool = false,
+    /// PSTATE.IL: an illegal exception return happened, and the next
+    /// instruction is an Illegal State exception (`lift.MODE_IL`).
+    il: bool = false,
+    /// The translation regime and Security state translation was last set
+    /// up for (`regimeKey`): when it changes, what translation caches goes.
+    regime: u8 = 0,
     clock_hook: ?emu.engine.ClockHook = null,
     stop: ?Stop = null,
     redirect: bool = false,
@@ -243,6 +364,9 @@ pub const Cpu = struct {
         sys: Sys,
         sp_el0: u64,
         sp_el1: u64,
+        sp_el2: u64,
+        sp_el3: u64,
+        il: bool,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u64,
         monitor: interp.Monitor,
@@ -266,6 +390,9 @@ pub const Cpu = struct {
             .sys = self.sys,
             .sp_el0 = self.sp_el0,
             .sp_el1 = self.sp_el1,
+            .sp_el2 = self.sp_el2,
+            .sp_el3 = self.sp_el3,
+            .il = self.il,
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
             .monitor = self.monitor,
@@ -280,6 +407,9 @@ pub const Cpu = struct {
         self.sys = c.sys;
         self.sp_el0 = c.sp_el0;
         self.sp_el1 = c.sp_el1;
+        self.sp_el2 = c.sp_el2;
+        self.sp_el3 = c.sp_el3;
+        self.il = c.il;
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
         self.monitor = c.monitor;
@@ -293,6 +423,8 @@ pub const Cpu = struct {
             g.* = std.mem.bytesToValue(gic_mod.Gic, &bytes);
             g.notify = notify;
         };
+        self.regime = self.regimeKey();
+        self.syncUnalign();
         self.flushTranslation();
         self.tb_flush = true;
         self.syncMmu();
@@ -303,7 +435,9 @@ pub const Cpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
         if (cfg.gic) |g| {
-            const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify };
+            // A GICv2 on a core with EL3 has the Security Extensions, as
+            // QEMU's virt,secure=on: it asks whether an access is Secure.
+            const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify, .secure = if (cfg.el_max == 3 and !g.v3) gicSecure else null };
             self.gic = if (g.v3)
                 try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n)
             else
@@ -317,27 +451,47 @@ pub const Cpu = struct {
         gpa.destroy(self);
     }
 
+    fn gicSecure(ctx: ?*anyopaque) bool {
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        return self.isSecure();
+    }
+
     fn gicNotify(ctx: ?*anyopaque) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         self.exit_request = true;
     }
 
-    /// Reset at EL1h with every exception masked, at `entry` -- what QEMU's
-    /// `-kernel` does for a bare ELF on `virt`.
+    /// Reset at the highest EL (EL1h, or EL2h, or EL3h Secure) with every
+    /// exception masked, at `entry` -- what QEMU's `-kernel` does for a
+    /// bare ELF on `virt`, and its reset for `-bios`.
     pub fn resetAt(self: *Cpu, entry: u64) ?Stop {
         self.state = .{};
         self.state.pc = entry;
+        self.state.el = self.cfg.el_max;
         // QEMU's reset leaves Z set (its internal ZF is zero), as on A32.
         self.state.zf = 1;
         if (self.cfg.linux_dtb) |dtb| self.state.x[0] = dtb;
-        self.sys = .{ .sctlr = self.cfg.model.sctlr_reset };
+        const m = &self.cfg.model;
+        self.sys = .{
+            .sctlr = m.sctlr_reset,
+            .sctlr3 = m.sctlr_reset,
+            // SCR_EL3's RES1 bits 5:4, as QEMU's scr_write leaves them.
+            .scr = 0x30,
+            .vpidr = m.midr,
+            .vmpidr = MPIDR,
+            .pmcr = m.pmcr,
+        };
         self.sp_el0 = 0;
         self.sp_el1 = 0;
+        self.sp_el2 = 0;
+        self.sp_el3 = 0;
+        self.il = false;
         self.stop = null;
         self.sleeping = .awake;
         self.monitor.clear();
         self.exit_request = false;
         self.last_retired = 0;
+        self.regime = self.regimeKey();
         self.syncUnalign();
         self.flushTranslation();
         self.tb_flush = true;
@@ -346,6 +500,8 @@ pub const Cpu = struct {
             g.reset();
             g.setInput(gic_mod.PPI_PHYS_TIMER, false);
             g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+            g.setInput(gic_mod.PPI_HYP_TIMER, false);
+            g.setInput(gic_mod.PPI_SEC_PHYS_TIMER, false);
         }
         return null;
     }
@@ -373,15 +529,118 @@ pub const Cpu = struct {
 
     pub fn mode(self: *Cpu) u64 {
         var m: u64 = self.state.el & lift.MODE_EL_MASK;
-        if (self.fpEnabled()) m |= lift.MODE_FP;
+        if (self.fpTrapEl() == null) m |= lift.MODE_FP;
+        if (self.il) m |= lift.MODE_IL;
         return m;
     }
 
-    /// May SIMD&FP instructions run at this EL? CPACR_EL1.FPEN: 0b11 at
-    /// EL0 and EL1, 0b01 at EL1 only, otherwise neither (QEMU's reset).
-    fn fpEnabled(self: *const Cpu) bool {
-        const fpen = (self.sys.cpacr >> 20) & 3;
-        return fpen == 3 or (fpen == 1 and self.state.el == 1);
+    /// The EL an access to SIMD&FP at this EL traps to, or null when they
+    /// may run (QEMU's fp_exception_el): CPACR_EL1.FPEN at EL0 and EL1
+    /// (0b11 both, 0b01 EL1 only), then CPTR_EL2.TFP below EL3 while EL2
+    /// is enabled, then CPTR_EL3.TFP.
+    fn fpTrapEl(self: *const Cpu) ?u2 {
+        const el = self.state.el;
+        if (el <= 1) {
+            const fpen = (self.sys.cpacr >> 20) & 3;
+            if (!(fpen == 3 or (fpen == 1 and el == 1))) return 1;
+        }
+        if (el <= 2 and self.el2Enabled() and self.sys.cptr2 & (1 << 10) != 0) return 2;
+        if (self.hasEl3() and self.sys.cptr3 & (1 << 10) != 0) return 3;
+        return null;
+    }
+
+    // -- exception levels and Security states --------------------------------
+
+    fn hasEl2(self: *const Cpu) bool {
+        return self.cfg.el_max >= 2;
+    }
+
+    fn hasEl3(self: *const Cpu) bool {
+        return self.cfg.el_max == 3;
+    }
+
+    /// The Security state below EL3 is Secure (SCR_EL3.NS clear); with no
+    /// EL3 there is only the one state, and it is Non-secure.
+    fn secureBelowEl3(self: *const Cpu) bool {
+        return self.hasEl3() and self.sys.scr & SCR.NS == 0;
+    }
+
+    fn isSecure(self: *const Cpu) bool {
+        return self.state.el == 3 or self.secureBelowEl3();
+    }
+
+    /// EL2 is enabled in the current Security state (no Secure EL2 here).
+    fn el2Enabled(self: *const Cpu) bool {
+        return self.hasEl2() and !self.secureBelowEl3();
+    }
+
+    /// HCR_EL2 as it acts (QEMU's arm_hcr_el2_eff): nothing while EL2 is
+    /// not enabled; with TGE, FMO, IMO and AMO as set and the EL1 traps off.
+    fn hcrEff(self: *const Cpu) u64 {
+        if (!self.el2Enabled()) return 0;
+        var v = self.sys.hcr;
+        if (v & HCR.TGE != 0) {
+            v |= HCR.FMO | HCR.IMO | HCR.AMO;
+            // SWIO, PTW, VF, VI, VSE, FB, TID1, TID3, TSC, TACR, TSW,
+            // TTLB, TVM, HCD, TRVM, TLOR.
+            const off: u64 = (1 << 1) | (1 << 2) | HCR.VF | HCR.VI | HCR.VSE | (1 << 9) | (1 << 16) | (1 << 18) | HCR.TSC |
+                (1 << 21) | (1 << 22) | (1 << 25) | (1 << 26) | HCR.HCD | (1 << 30) | (1 << 35);
+            v &= ~off;
+        }
+        return v;
+    }
+
+    /// Is ELn AArch64? EL3 always; EL2 by SCR_EL3.RW; EL1 by that and, with
+    /// EL2 enabled, HCR_EL2.RW. (An AArch32 EL1 or EL2 is a state this
+    /// core does not have: returning to one is illegal.)
+    fn isAa64(self: *const Cpu, el: u2) bool {
+        if (el == 3) return true;
+        var aa64 = true;
+        if (self.hasEl3()) aa64 = self.sys.scr & SCR.RW != 0;
+        if (el == 2) return aa64;
+        if (self.el2Enabled()) aa64 = aa64 and self.sys.hcr & HCR.RW != 0;
+        return aa64;
+    }
+
+    /// The translation regime of the current EL (EL3, EL2, EL1&0) and the
+    /// Security state, as one key.
+    fn regimeKey(self: *const Cpu) u8 {
+        const r: u8 = switch (self.state.el) {
+            3 => 3,
+            2 => 2,
+            else => 1,
+        };
+        return r | (if (self.isSecure()) @as(u8, 4) else 0);
+    }
+
+    /// The EL or Security state changed: when that is another regime, what
+    /// caches translation goes, and the MMU and alignment checking are the
+    /// new regime's.
+    fn regimeChanged(self: *Cpu) void {
+        const k = self.regimeKey();
+        if (k == self.regime) return;
+        self.regime = k;
+        self.flushTranslation();
+        self.syncMmu();
+        self.syncUnalign();
+    }
+
+    /// The SCTLR of the current regime.
+    fn curSctlr(self: *const Cpu) u64 {
+        return switch (self.state.el) {
+            3 => self.sys.sctlr3,
+            2 => self.sys.sctlr2,
+            else => self.sys.sctlr,
+        };
+    }
+
+    /// Is stage 1 translation on in the current regime? SCTLR_ELx.M, and
+    /// for EL1&0 not HCR_EL2.TGE or DC, which turn it off.
+    fn mmuOn(self: *const Cpu) bool {
+        if (self.state.el <= 1 and self.hcrEff() & HCR.VM != 0) return true;
+        if (self.curSctlr() & 1 == 0) return false;
+        if (self.state.el <= 1 and self.hcrEff() & (HCR.TGE | HCR.DC) != 0) return false;
+        return true;
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
@@ -416,6 +675,26 @@ pub const Cpu = struct {
     /// longer what the GIC was last given; an interrupt cannot have become
     /// deliverable otherwise, since a PSTATE.DAIF write ends its block
     /// with `exit_tb`, never a direct exit.
+    /// A fetch that faults (a Prefetch Abort) is no instruction of the
+    /// count and has no trace line, as in QEMU's trace and icount: the
+    /// branch before it shows the abort taken (what run_arch.py's
+    /// fold_fetch_faults made of ladybug's old extra line).
+    pub const fetch_fault_uncounted = {};
+
+    pub fn exactTime(self: *const Cpu) bool {
+        return self.cfg.exact_time;
+    }
+
+    /// The exception a helper raised takes its instruction's time, as
+    /// QEMU's does for one it raises without rewinding: what A64 raises
+    /// from a helper (UNDEFINED, traps, illegal state) QEMU decides at
+    /// translation or in a helper that does not unwind; only memory faults
+    /// (`onMemFault`) take none.
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
+    }
+
     pub fn quietBoundary(self: *Cpu, now: u64) bool {
         if (self.exit_request or self.tb_flush or self.sleeping != .awake) return false;
         if (self.epochs[0] != self.epochs_polled[0] or self.epochs[1] != self.epochs_polled[1]) return false;
@@ -423,6 +702,8 @@ pub const Cpu = struct {
             const t = &self.sys.timer;
             if (g.inputLevel(gic_mod.PPI_PHYS_TIMER) != t.phys.output(now)) return false;
             if (g.inputLevel(gic_mod.PPI_VIRT_TIMER) != t.virt.output(t.virtCount(now))) return false;
+            if (g.inputLevel(gic_mod.PPI_HYP_TIMER) != self.sys.cnthp.output(now)) return false;
+            if (g.inputLevel(gic_mod.PPI_SEC_PHYS_TIMER) != self.sys.cntps.output(now)) return false;
         }
         self.last_retired = now;
         return true;
@@ -505,14 +786,24 @@ pub const Cpu = struct {
     /// wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         if (self.gic == null) return null;
-        return self.sys.timer.nextDue(now);
+        return self.timerDue(now);
+    }
+
+    /// The soonest a timer output rises: EL1's physical and virtual
+    /// timers, EL2's and the secure physical one.
+    fn timerDue(self: *const Cpu, now: u64) ?u64 {
+        var d = self.sys.timer.nextDue(now);
+        for ([_]timer_mod.Channel{ self.sys.cnthp, self.sys.cntps }) |c| {
+            if (c.due(now)) |at| d = if (d) |x| @min(x, at) else at;
+        }
+        return d;
     }
 
     /// The soonest clock at which the core has something to do by itself,
     /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        return self.sys.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+        return self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
     }
 
     /// Drive the timer PPIs from the counter at `now`.
@@ -521,6 +812,8 @@ pub const Cpu = struct {
         const t = &self.sys.timer;
         g.setInput(gic_mod.PPI_PHYS_TIMER, t.phys.output(now));
         g.setInput(gic_mod.PPI_VIRT_TIMER, t.virt.output(t.virtCount(now)));
+        g.setInput(gic_mod.PPI_HYP_TIMER, self.sys.cnthp.output(now));
+        g.setInput(gic_mod.PPI_SEC_PHYS_TIMER, self.sys.cntps.output(now));
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -532,7 +825,8 @@ pub const Cpu = struct {
     }
 
     fn syncUnalign(self: *Cpu) void {
-        self.unalign_trap = self.sys.sctlr & 2 != 0 or self.sys.sctlr & 1 == 0;
+        const s1_off = self.curSctlr() & 1 == 0 or (self.state.el <= 1 and self.hcrEff() & (HCR.TGE | HCR.DC) != 0);
+        self.unalign_trap = self.curSctlr() & 2 != 0 or s1_off;
     }
 
     // -- translation --------------------------------------------------------------
@@ -563,21 +857,46 @@ pub const Cpu = struct {
         return if (self.mmu_tlb.upper_ng) 3 else 1;
     }
 
-    /// The MMU is in the address space while SCTLR_EL1.M is set.
+    /// The MMU is in the address space while the current regime has it on.
     fn syncMmu(self: *Cpu) void {
-        const want = self.sys.sctlr & 1 != 0;
+        const want = self.mmuOn();
         if (want == (self.space.mmu != null)) return;
         self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
         self.space.tlb.flush();
     }
 
-    fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
-        return .{ .sctlr = self.sys.sctlr, .tcr = self.sys.tcr, .ttbr0 = self.sys.ttbr0, .ttbr1 = self.sys.ttbr1 };
+    /// The registers of a regime's stage 1: EL1&0's (two ranges), EL2's or
+    /// EL3's (one).
+    fn regimeRegs(self: *const Cpu, el: u2) mmu_mod.Regs {
+        const r = &self.sys;
+        return switch (el) {
+            3 => .{ .sctlr = r.sctlr3, .tcr = r.tcr3, .ttbr0 = r.ttbr0_3, .ttbr1 = 0, .single = true },
+            2 => .{ .sctlr = r.sctlr2, .tcr = r.tcr2, .ttbr0 = r.ttbr0_2, .ttbr1 = 0, .single = true },
+            else => .{ .sctlr = r.sctlr, .tcr = r.tcr, .ttbr0 = r.ttbr0, .ttbr1 = r.ttbr1 },
+        };
     }
 
+    fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
+        var r = self.regimeRegs(@intCast(self.state.el));
+        if (self.state.el <= 1) self.withStage2(&r);
+        return r;
+    }
+
+    /// EL1&0 under HCR_EL2.VM: stage 2 after stage 1 (or alone, with stage
+    /// 1 off).
+    fn withStage2(self: *const Cpu, r: *mmu_mod.Regs) void {
+        const hcr = self.hcrEff();
+        if (hcr & HCR.VM == 0) return;
+        r.s2 = .{ .vtcr = self.sys.vtcr, .vttbr = self.sys.vttbr };
+        r.s1_off = self.sys.sctlr & 1 == 0 or hcr & (HCR.TGE | HCR.DC) != 0;
+    }
+
+    /// Accesses at EL1 and above are privileged, but for EL1's
+    /// unprivileged loads and stores (LDTR/STTR), which are EL0's.
     fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        const priv = self.state.el == 1 and !unpriv;
+        const el = self.state.el;
+        const priv = el >= 2 or (el == 1 and !unpriv);
         return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), va, kind, priv, &self.mmu_fault);
     }
 
@@ -588,7 +907,7 @@ pub const Cpu = struct {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         if (kind == .fetch) return null;
         var scratch: mmu_mod.Fault = .{};
-        return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), page, kind, self.state.el == 1, &scratch) catch null;
+        return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), page, kind, self.state.el != 0, &scratch) catch null;
     }
 
     /// A fetch, load or store failed: an Instruction or Data Abort (or a
@@ -597,7 +916,8 @@ pub const Cpu = struct {
         if (self.cfg.stop_on_fault) {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
-        const lower = self.state.el == 0;
+        if (f.err == error.Translation and self.mmu_fault.stage2) return self.stage2Abort(f);
+        const lower = self.syncTarget() > self.state.el;
         const fsc: u64 = switch (f.err) {
             error.Unaligned => 0x21,
             error.Translation => self.mmu_fault.fsc,
@@ -614,6 +934,65 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// A stage 2 fault: to EL2, as an abort from a lower EL, with the IPA's
+    /// page in HPFAR_EL2, S1PTW on a fault reading stage 1's tables, and --
+    /// for a data abort by a single load or store that does not write its
+    /// base back -- the instruction syndrome QEMU gives (ISV, SAS, SSE, SRT,
+    /// SF, AR).
+    fn stage2Abort(self: *Cpu, f: emu.engine.MemFault) ?Stop {
+        const mf = self.mmu_fault;
+        var iss: u64 = mf.fsc;
+        if (mf.s1ptw) iss |= 1 << 7;
+        self.sys.hpfar = (mf.ipa >> 12) << 4;
+        if (f.kind == .fetch) {
+            self.logFault("iabt (stage 2)", f.pc);
+            self.takeExceptionTo(2, .sync, f.pc, esrOf(EC.iabt_lower, iss), f.va);
+            return null;
+        }
+        self.logFault("dabt (stage 2)", f.pc);
+        if (f.kind == .write and !mf.s1ptw) iss |= 1 << 6;
+        if (!mf.s1ptw) {
+            const raw = self.space.fetch(f.pc, 4, .little) catch null;
+            if (raw) |w| iss |= dataAbortSyndrome(@truncate(w));
+        }
+        self.takeExceptionTo(2, .sync, f.pc, esrOf(EC.dabt_lower, iss), f.va);
+        return null;
+    }
+
+    /// The instruction syndrome of a data abort (ISS[24:14]) for the loads
+    /// and stores QEMU gives one: single general-register loads and stores
+    /// with an unsigned offset, a register offset, unscaled, unprivileged or
+    /// literal (not pre- or post-indexed), and LDAR/STLR; zero otherwise.
+    fn dataAbortSyndrome(x: u32) u64 {
+        const rt: u64 = x & 0x1f;
+        var size: u64 = x >> 30;
+        var opc: u64 = (x >> 22) & 3;
+        var ar: u64 = 0;
+        if (x & 0x3b00_0000 == 0x3900_0000) {
+            // Unsigned offset.
+        } else if (x & 0x3b20_0c00 == 0x3820_0800) {
+            // Register offset.
+        } else if (x & 0x3b20_0000 == 0x3800_0000) {
+            const idx = (x >> 10) & 3;
+            if (idx == 1 or idx == 3) return 0; // post-, pre-index
+        } else if (x & 0x3b00_0000 == 0x1800_0000) {
+            // Literal: opc 00 W, 01 X, 10 LDRSW, 11 PRFM.
+            const lopc = x >> 30;
+            if (lopc == 3) return 0;
+            size = if (lopc == 0) 2 else if (lopc == 1) 3 else 2;
+            opc = if (lopc == 2) 2 else 1;
+        } else if ((x >> 24) & 0x3f == 0b001000 and (x >> 23) & 1 == 1 and (x >> 21) & 1 == 0 and (x >> 15) & 1 == 1) {
+            // LDAR/STLR (and the byte and halfword forms).
+            ar = 1;
+            opc = if ((x >> 22) & 1 == 1) 1 else 0;
+        } else return 0;
+        if (x & (1 << 26) != 0 and ar == 0) return 0; // SIMD&FP
+        if (opc >= 2 and size == 3) return 0; // PRFM
+        const sign: u64 = @intFromBool(opc >= 2);
+        const sf: u64 = if (sign == 1) @intFromBool(opc == 2) else @intFromBool(size == 3);
+        return (1 << 24) | (size << 22) | (sign << 21) | (rt << 16) | (sf << 15) | (ar << 14);
+    }
+
     /// Between blocks: the timer's outputs, then an IRQ or FIQ the GIC
     /// signals and PSTATE does not mask (D A I F in bits 3:0) -- taken
     /// with the next instruction as the return address. A pending one wakes
@@ -622,20 +1001,55 @@ pub const Cpu = struct {
         _ = space;
         self.last_retired = now;
         self.updateTimer(now);
-        const g = self.gic orelse return null;
-        const irq = g.irqOut();
-        const fiq = g.fiqOut();
+        const g = self.gic;
+        const irq = if (g) |x| x.irqOut() else false;
+        const fiq = if (g) |x| x.fiqOut() else false;
         const s = &self.state;
-        if (fiq and s.daif & 1 == 0) {
+        if (fiq) if (self.physTarget(true)) |t| {
             settle.run();
-            self.takeException(.fiq, s.pc, null, null);
-        } else if (irq and s.daif & 2 == 0) {
+            self.takeExceptionTo(t, .fiq, s.pc, null, null);
+            return null;
+        };
+        if (irq) if (self.physTarget(false)) |t| {
             settle.run();
-            self.takeException(.irq, s.pc, null, null);
-        } else if (self.sleeping != .awake and (irq or fiq)) {
-            self.sleeping = .awake;
+            self.takeExceptionTo(t, .irq, s.pc, null, null);
+            return null;
+        };
+        // The virtual interrupts HCR_EL2.VI/VF hold pending, at EL1 and EL0
+        // while IMO/FMO route the physical ones to EL2 (and not TGE): to
+        // EL1, masked by PSTATE.I/F (QEMU's order: VIRQ before VFIQ).
+        const hcr = self.hcrEff();
+        const virt_ok = s.el <= 1 and hcr & HCR.TGE == 0;
+        const virq = virt_ok and hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI;
+        const vfiq = virt_ok and hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF;
+        if (virq and s.daif & 2 == 0) {
+            settle.run();
+            self.takeExceptionTo(1, .irq, s.pc, null, null);
+            return null;
         }
+        if (vfiq and s.daif & 1 == 0) {
+            settle.run();
+            self.takeExceptionTo(1, .fiq, s.pc, null, null);
+            return null;
+        }
+        if (self.sleeping != .awake and (irq or fiq or virq or vfiq)) self.sleeping = .awake;
         return null;
+    }
+
+    /// The EL a physical FIQ or IRQ is taken to now, or null if it is not
+    /// taken (QEMU's arm_phys_excp_target_el and arm_excp_unmasked): EL3
+    /// when SCR_EL3 routes it there, EL2 when HCR_EL2 does (FMO/IMO, or
+    /// TGE), EL1 otherwise; never to an EL below the current one; masked
+    /// by PSTATE.F or I unless it goes up to EL2 or EL3, where it cannot be.
+    fn physTarget(self: *const Cpu, fiq: bool) ?u2 {
+        const el = self.state.el;
+        const to_el3 = self.hasEl3() and self.sys.scr & (if (fiq) SCR.FIQ else SCR.IRQ) != 0;
+        const to_el2 = self.hcrEff() & (if (fiq) HCR.FMO else HCR.IMO) != 0;
+        const target: u2 = if (to_el3) 3 else if (to_el2) 2 else 1;
+        if (el > target) return null;
+        if (target > el and target >= 2) return target;
+        const masked = self.state.daif & (if (fiq) @as(u32, 1) else 2) != 0;
+        return if (masked) null else target;
     }
 
     pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
@@ -672,11 +1086,11 @@ pub const Cpu = struct {
         try w.writeByte('\n');
     }
 
-    /// PSTATE as SPSR holds it: NZCV, DAIF, and M[3:0] = EL << 2 | SP.
+    /// PSTATE as SPSR holds it: NZCV, IL, DAIF, and M[3:0] = EL << 2 | SP.
     pub fn pstate(self: *const Cpu) u64 {
         const s = &self.state;
         return (@as(u64, s.nf) << 31) | (@as(u64, s.zf) << 30) | (@as(u64, s.cf) << 29) | (@as(u64, s.vf) << 28) |
-            (@as(u64, s.daif & 0xf) << 6) | (@as(u64, s.el) << 2) | s.spsel;
+            (@as(u64, @intFromBool(self.il)) << 20) | (@as(u64, s.daif & 0xf) << 6) | (@as(u64, s.el) << 2) | s.spsel;
     }
 
     pub fn regSink(self: *Cpu) emu.inject.RegSink {
@@ -704,50 +1118,108 @@ pub const Cpu = struct {
         return (@as(u64, ec) << 26) | (1 << 25) | (iss & 0x1ff_ffff);
     }
 
+    /// The stack pointer SP_ELn's bank.
+    fn spBank(self: *Cpu, el: u32) *u64 {
+        return switch (el) {
+            0 => &self.sp_el0,
+            1 => &self.sp_el1,
+            2 => &self.sp_el2,
+            else => &self.sp_el3,
+        };
+    }
+
+    /// The EL whose stack pointer SP names now: EL0's at EL0 or with SPSel 0.
+    fn spEl(self: *const Cpu) u32 {
+        return if (self.state.spsel == 0) 0 else self.state.el;
+    }
+
     /// Put `state.sp` back where it belongs before EL or SPSel changes.
     fn spStash(self: *Cpu) void {
-        if (self.state.el == 0 or self.state.spsel == 0) self.sp_el0 = self.state.sp else self.sp_el1 = self.state.sp;
+        self.spBank(self.spEl()).* = self.state.sp;
     }
 
     /// And load the stack pointer the new EL and SPSel select.
     fn spLoad(self: *Cpu) void {
-        self.state.sp = if (self.state.el == 0 or self.state.spsel == 0) self.sp_el0 else self.sp_el1;
+        self.state.sp = self.spBank(self.spEl()).*;
     }
 
-    /// Take an exception to EL1: SPSR and ELR, ESR (and FAR when the
-    /// syndrome has an address), then EL1h with D, A, I and F masked, at
-    /// VBAR_EL1 plus the offset of the group it came from.
+    /// SP_ELn as MRS/MSR name it: the live one if it is current.
+    fn spRead(self: *Cpu, el: u32) u64 {
+        return if (self.spEl() == el) self.state.sp else self.spBank(el).*;
+    }
+
+    fn spWrite(self: *Cpu, el: u32, v: u64) void {
+        if (self.spEl() == el) self.state.sp = v else self.spBank(el).* = v;
+    }
+
+    /// The exception registers of ELn (1-3).
+    const ExcRegs = struct { elr: *u64, spsr: *u64, esr: *u64, far: *u64, vbar: u64 };
+
+    fn excRegs(self: *Cpu, el: u2) ExcRegs {
+        const r = &self.sys;
+        return switch (el) {
+            3 => .{ .elr = &r.elr3, .spsr = &r.spsr3, .esr = &r.esr3, .far = &r.far3, .vbar = r.vbar3 },
+            2 => .{ .elr = &r.elr2, .spsr = &r.spsr2, .esr = &r.esr2, .far = &r.far2, .vbar = r.vbar2 },
+            else => .{ .elr = &r.elr, .spsr = &r.spsr, .esr = &r.esr, .far = &r.far, .vbar = r.vbar },
+        };
+    }
+
+    /// Where a synchronous exception from the current EL goes: the EL
+    /// itself, EL1 from EL0 -- EL2 from EL0 with HCR_EL2.TGE.
+    fn syncTarget(self: *const Cpu) u2 {
+        const el: u2 = @intCast(self.state.el);
+        if (el == 0) return if (self.hcrEff() & HCR.TGE != 0) 2 else 1;
+        return el;
+    }
+
+    /// Take a synchronous exception where it goes from here.
     fn takeException(self: *Cpu, v: Vector, ret: u64, esr: ?u64, far: ?u64) void {
+        self.takeExceptionTo(self.syncTarget(), v, ret, esr, far);
+    }
+
+    /// Take an exception to ELn: its SPSR and ELR, ESR (and FAR when the
+    /// syndrome has an address), then ELnh with D, A, I and F masked and
+    /// PSTATE.IL clear, at its VBAR plus the offset of the group it came
+    /// from (the current EL with SP_EL0 or SP_ELn, or a lower one).
+    fn takeExceptionTo(self: *Cpu, target: u2, v: Vector, ret: u64, esr: ?u64, far: ?u64) void {
         const s = &self.state;
         const from_el = s.el;
-        const group: u64 = if (from_el == 0) 0x400 else if (s.spsel == 0) 0x000 else 0x200;
-        self.sys.spsr = self.pstate();
-        self.sys.elr = ret;
-        if (esr) |e| self.sys.esr = e;
-        if (far) |a| self.sys.far = a;
+        const group: u64 = if (target > from_el) 0x400 else if (s.spsel == 0) 0x000 else 0x200;
+        const x = self.excRegs(target);
+        x.spsr.* = self.pstate();
+        x.elr.* = ret;
+        if (esr) |e| x.esr.* = e;
+        if (far) |a| x.far.* = a;
         self.spStash();
-        s.el = 1;
+        s.el = target;
         s.spsel = 1;
         self.spLoad();
         s.daif = 0xf;
+        self.il = false;
         // NZCV start clear, as QEMU writes the whole of PSTATE on entry
         // (the guest's flags are in SPSR).
         s.nf = 0;
         s.zf = 0;
         s.cf = 0;
         s.vf = 0;
-        s.pc = (self.sys.vbar & ~@as(u64, 0x7ff)) + group + @as(u64, @intFromEnum(v)) * 0x80;
+        s.pc = x.vbar +% group + @as(u64, @intFromEnum(v)) * 0x80;
         self.monitor.clear();
         self.sleeping = .awake;
+        self.regimeChanged();
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = @intFromEnum(v), .from = ret, .to = s.pc });
     }
 
     /// An exception a helper raises at the instruction `at`: taken, or a
     /// stop with --stop-on-fault.
     fn raise(self: *Cpu, at: u64, ret: u64, esr: u64, far: ?u64, why: Stop) interp.HelperError!u64 {
+        return self.raiseTo(self.syncTarget(), at, ret, esr, far, why);
+    }
+
+    fn raiseTo(self: *Cpu, target: u2, at: u64, ret: u64, esr: u64, far: ?u64, why: Stop) interp.HelperError!u64 {
         if (self.cfg.stop_on_fault) return self.stopWith(why);
-        self.takeException(.sync, ret, esr, far);
+        self.takeExceptionTo(target, .sync, ret, esr, far);
         self.redirect = true;
+        self.exc_timed = true;
         _ = at;
         return interp.HelperError.Stop;
     }
@@ -792,10 +1264,33 @@ pub const Cpu = struct {
         return 0;
     }
 
-    /// SMC: no EL3 here, so UNDEFINED, as on QEMU's virt.
+    /// SMC, as QEMU's pre_smc orders it: UNDEFINED with no EL3 (unless
+    /// PSCI's SMC conduit stands in for one); trapped to EL2 from EL1 by
+    /// HCR_EL2.TSC (returning to the SMC itself); UNDEFINED with
+    /// SCR_EL3.SMD, at any EL; a PSCI call on the SMC conduit; otherwise
+    /// to EL3, returning past it.
     fn hSmc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
-        return self.undefAt(args[0]);
+        const at = args[0];
+        const s = &self.state;
+        if (s.el == 0) return self.undefAt(at);
+        const conduit = self.cfg.psci and self.hasEl2();
+        const is_psci = conduit and psciKnown(@truncate(s.x[0]));
+        if (!self.hasEl3() and !conduit) return self.undefAt(at);
+        if (s.el == 1 and self.hcrEff() & HCR.TSC != 0) {
+            return self.raiseTo(2, at, at, esrOf(EC.smc64, args[1]), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        if (!is_psci and (self.sys.scr & SCR.SMD != 0 or !self.hasEl3())) return self.undefAt(at);
+        if (is_psci) return self.psciCall(at);
+        self.takeExceptionTo(3, .sync, s.pc, esrOf(EC.smc64, args[1]), null);
+        return 0;
+    }
+
+    /// The PSCI functions QEMU answers (arm_is_psci_call): any other ID
+    /// on its conduit is an ordinary HVC or SMC.
+    fn psciKnown(fid: u32) bool {
+        const known = [_]u32{ 0x8400_0000, 0x8400_0006, 0x8400_0004, 0xc400_0004, 0x8400_0009, 0x8400_0008, 0x8400_0003, 0xc400_0003, 0x8400_0002, 0x8400_0001, 0xc400_0001, 0x8400_0005, 0xc400_0005, 0x8400_000a, 0x8400_000e, 0xc400_000e };
+        return std.mem.indexOfScalar(u32, &known, fid) != null;
     }
 
     /// BRK: a Breakpoint Instruction exception (EC 0x3c, the immediate in
@@ -809,26 +1304,44 @@ pub const Cpu = struct {
         return 0;
     }
 
-    /// HVC: PSCI, as QEMU implements it for a guest without EL2/EL3
-    /// (target/arm/psci.c), one CPU. With PSCI on the HVC conduit every HVC
-    /// is a PSCI call, and a function it does not know answers
+    /// HVC. With EL2: UNDEFINED unless SCR_EL3.HCE (or, with no EL3,
+    /// unless HCR_EL2.HCD), else to EL2 -- to EL3 from EL3 -- returning past
+    /// it. Without EL2: PSCI, as QEMU implements it for a guest without
+    /// EL2/EL3 (target/arm/psci.c), one CPU. With PSCI on the HVC conduit
+    /// every HVC is a PSCI call, and a function it does not know answers
     /// NOT_SUPPORTED; with no PSCI on the machine HVC is UNDEFINED, as it is
     /// with no EL2.
     fn hHvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at = args[0];
+        if (self.hasEl2()) {
+            const s = &self.state;
+            if (s.el == 0) return self.undefAt(at);
+            const undef = if (self.hasEl3()) self.sys.scr & SCR.HCE == 0 else self.sys.hcr & HCR.HCD != 0;
+            if (undef) return self.undefAt(at);
+            self.takeExceptionTo(if (s.el == 3) 3 else 2, .sync, s.pc, esrOf(EC.hvc64, args[1]), null);
+            return 0;
+        }
         const x = &self.state.x;
         const fid: u32 = @truncate(x[0]);
         const NOT_SUPPORTED: u64 = @bitCast(@as(i64, -1));
-        const INVALID: u64 = @bitCast(@as(i64, -2));
-        const DENIED: u64 = @bitCast(@as(i64, -3));
-        const ALREADY_ON: u64 = @bitCast(@as(i64, -4));
         const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
         if (!self.cfg.psci) return self.undefAt(at);
         if (std.mem.indexOfScalar(u32, &known, fid) == null) {
             x[0] = NOT_SUPPORTED;
             return 0;
         }
+        return self.psciCall(at);
+    }
+
+    /// A PSCI call, answered as the firmware QEMU stands in for answers it.
+    fn psciCall(self: *Cpu, at: u64) interp.HelperError!u64 {
+        const x = &self.state.x;
+        const fid: u32 = @truncate(x[0]);
+        const NOT_SUPPORTED: u64 = @bitCast(@as(i64, -1));
+        const INVALID: u64 = @bitCast(@as(i64, -2));
+        const DENIED: u64 = @bitCast(@as(i64, -3));
+        const ALREADY_ON: u64 = @bitCast(@as(i64, -4));
         const mpidr_ok = struct {
             fn f(m: u64) bool {
                 return m & 0xff_00ff_ffff == 0; // affinity 0.0.0.0: the only CPU
@@ -858,37 +1371,72 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// WFI, unless trapped (QEMU's check_wfx_trap): at EL0 by
+    /// SCTLR_EL1.nTWI clear (to EL1, or EL2 under TGE), below EL2 by
+    /// HCR_EL2.TWI, below EL3 by SCR_EL3.TWI -- EC 0x01, returning to the
+    /// WFI itself.
     fn hWfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        const at = args[0];
+        const el = self.state.el;
+        const esr = esrOf(EC.wfx, (1 << 24) | (0xe << 20));
+        const why: Stop = .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+        if (el == 0 and self.sys.sctlr & (1 << 16) == 0) return self.raise(at, at, esr, null, why);
+        if (el < 2 and self.hcrEff() & HCR.TWI != 0) return self.raiseTo(2, at, at, esr, null, why);
+        if (el < 3 and self.hasEl3() and self.sys.scr & SCR.TWI != 0) return self.raiseTo(3, at, at, esr, null, why);
         self.sleeping = .wfi;
         self.sleep_pc = args[0];
         return 0;
     }
 
-    /// ERET: PSTATE from SPSR_EL1, PC from ELR_EL1. UNDEFINED at EL0; a
-    /// return to an EL or state this core does not have is an illegal
-    /// exception return, which here is UNDEFINED too.
+    /// ERET: PSTATE from the current EL's SPSR, PC from its ELR.
+    /// UNDEFINED at EL0. A return the architecture calls illegal (QEMU's
+    /// exception_return) -- to AArch32, which this core does not have, or
+    /// with a reserved M, to a higher EL, to EL2 where it is not enabled
+    /// (Secure, or absent), to an EL whose SCR_EL3.RW or HCR_EL2.RW say
+    /// AArch32, to EL1 under HCR_EL2.TGE -- keeps the EL and stack pointer,
+    /// takes NZCV and DAIF from SPSR and PC from ELR, and sets PSTATE.IL:
+    /// the next instruction is then an Illegal State exception.
     fn hEret(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at = args[0];
         const s = &self.state;
         if (s.el == 0) return self.undefAt(at);
-        const spsr = self.sys.spsr;
+        const cur: u2 = @intCast(s.el);
+        const x = self.excRegs(cur);
+        const spsr = x.spsr.*;
         const m = spsr & 0x1f;
-        if (m != 0b00000 and m != 0b00100 and m != 0b00101) return self.undefAt(at);
-        self.spStash();
+        const new: u2 = @truncate(m >> 2);
+        const illegal = m & 0x10 != 0 or m & 2 != 0 or m == 1 or new > cur or
+            (new == 2 and !self.el2Enabled()) or (new != 0 and !self.isAa64(new)) or
+            (new == 1 and self.hcrEff() & HCR.TGE != 0);
         s.nf = @truncate((spsr >> 31) & 1);
         s.zf = @truncate((spsr >> 30) & 1);
         s.cf = @truncate((spsr >> 29) & 1);
         s.vf = @truncate((spsr >> 28) & 1);
         s.daif = @truncate((spsr >> 6) & 0xf);
-        s.el = @truncate((m >> 2) & 3);
-        s.spsel = @truncate(m & 1);
-        self.spLoad();
-        s.pc = self.sys.elr;
+        if (illegal) {
+            self.il = true;
+        } else {
+            self.spStash();
+            s.el = new;
+            s.spsel = @truncate(m & 1);
+            self.spLoad();
+            self.il = (spsr >> 20) & 1 != 0;
+        }
+        s.pc = x.elr.*;
         self.monitor.clear();
+        self.regimeChanged();
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = 0, .from = at, .to = s.pc });
         return 0;
+    }
+
+    /// The instruction after an illegal exception return (PSTATE.IL): the
+    /// Illegal State exception, at the instruction.
+    fn hIllegalState(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        return self.raise(at, at, esrOf(EC.illegal_state, 0), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     /// MSR (immediate) to a PSTATE field: SPSel, DAIFSet, DAIFClr. The
@@ -948,10 +1496,27 @@ pub const Cpu = struct {
         const crn = (x >> 12) & 0xf;
         const crm = (x >> 8) & 0xf;
         const op2 = (x >> 5) & 7;
-        if (crn == 7 and crm == 8 and op1 == 0 and op2 < 4) {
-            // AT S1E1R/W, S1E0R/W: translate, and say how in PAR_EL1.
-            if (self.state.el == 0) return self.undefAt(at);
-            self.addressTranslate(args[1], op2 & 1 == 1, op2 >= 2);
+        if (crn == 7 and crm == 8 and (op1 == 0 or op1 == 4 or op1 == 6)) {
+            // AT: translate, and say how in PAR_EL1. S1E1R/W and S1E0R/W
+            // (op1 0) from EL1; S1E2R/W and S12E1R/W/S12E0R/W (op1 4) from
+            // EL2; S1E3R/W (op1 6) from EL3.
+            const need: u32 = switch (op1) {
+                0 => 1,
+                4 => 2,
+                else => 3,
+            };
+            if (self.state.el < need) return self.undefAt(at);
+            if (op1 == 0 and op2 >= 4) return self.undefAt(at);
+            if (op1 == 6 and op2 >= 2) return self.undefAt(at);
+            if (op1 == 4 and (op2 == 2 or op2 == 3)) return self.undefAt(at);
+            if (op1 == 4 and !self.hasEl2()) return self.undefAt(at);
+            const el: u2 = switch (op1) {
+                0 => 1,
+                4 => if (op2 < 2) 2 else 1,
+                else => 3,
+            };
+            const el0 = (op1 == 0 and op2 >= 2) or (op1 == 4 and op2 >= 6);
+            self.addressTranslate(el, args[1], op2 & 1 == 1, el0, op1 == 4 and op2 >= 4);
             return 0;
         }
         if (crn == 7) {
@@ -961,6 +1526,9 @@ pub const Cpu = struct {
         }
         if (crn == 8) {
             if (self.state.el == 0) return self.undefAt(at);
+            // The EL2 forms (op1 4) from EL2, the EL3 ones (op1 6) from EL3.
+            if (op1 == 4 and (self.state.el < 2 or !self.hasEl2())) return self.undefAt(at);
+            if (op1 == 6 and self.state.el < 3) return self.undefAt(at);
             self.tlbi(op1, crm, op2, args[1]);
             return 0;
         }
@@ -997,30 +1565,52 @@ pub const Cpu = struct {
     /// fault's status code (6:1); bit 11 reads as one either way, as QEMU
     /// has it. The walk is a fresh one (the TLB keeps no attributes). With
     /// the MMU off the address is its own translation.
-    fn addressTranslate(self: *Cpu, va: u64, write: bool, el0: bool) void {
+    fn addressTranslate(self: *Cpu, el: u2, va: u64, write: bool, el0: bool, two_stage: bool) void {
         const kind: emu.space.AccessKind = if (write) .write else .read;
-        if (self.sys.sctlr & 1 == 0) {
-            self.sys.par = (va & 0x0000_ffff_ffff_f000) | (1 << 11);
+        var regs = self.regimeRegs(el);
+        if (two_stage) self.withStage2(&regs);
+        // PAR_EL1.NS: a Non-secure regime's always; a Secure one's from the
+        // descriptor (QEMU's do_ats_write).
+        const secure = el == 3 or (el <= 1 and self.secureBelowEl3());
+        if (regs.sctlr & 1 == 0 and regs.s2 == null) {
+            // Translation off: Device-nGnRnE, reported outer shareable.
+            self.sys.par = (va & 0x0000_ffff_ffff_f000) | (1 << 11) | (2 << 7) | (if (secure) 0 else @as(u64, 1 << 9));
             return;
         }
         var tlb: mmu_mod.Tlb = .{};
         var f: mmu_mod.Fault = .{};
-        const pa = mmu_mod.translate(self.space, &tlb, self.mmuRegs(), va, kind, !el0, &f) catch {
+        const pa = mmu_mod.translate(self.space, &tlb, regs, va, kind, !el0, &f) catch {
             self.sys.par = (1 << 11) | (@as(u64, f.fsc) << 1) | 1;
             return;
         };
         const attr_idx: u6 = @truncate((f.leaf >> 2) & 7);
-        const attr = (self.sys.mair >> (attr_idx * 8)) & 0xff;
-        const sh = (f.leaf >> 8) & 3;
-        self.sys.par = (pa & 0x0000_ffff_ffff_f000) | (attr << 56) | (1 << 11) | (1 << 9) | (sh << 7);
+        const mair = switch (el) {
+            3 => self.sys.mair3,
+            2 => self.sys.mair2,
+            else => self.sys.mair,
+        };
+        const attr = (mair >> (attr_idx * 8)) & 0xff;
+        // Device and Normal Non-cacheable memory read as outer shareable
+        // (QEMU's par_el1_shareability).
+        const sh = if (attr & 0xf0 == 0 or attr == 0x44) 2 else (f.leaf >> 8) & 3;
+        const ns: u64 = if (!secure) 1 else (f.leaf >> 5) & 1;
+        self.sys.par = (pa & 0x0000_ffff_ffff_f000) | (attr << 56) | (1 << 11) | (ns << 9) | (sh << 7);
     }
 
-    /// Access to SIMD&FP trapped by CPACR_EL1.FPEN: EC 0x07, with the
-    /// condition-valid "always" syndrome QEMU gives an AArch64 trap.
+    /// Access to SIMD&FP trapped by CPACR_EL1.FPEN, CPTR_EL2.TFP or
+    /// CPTR_EL3.TFP (`fpTrapEl`): EC 0x07, with the condition-valid
+    /// "always" syndrome QEMU gives an AArch64 trap -- uncategorized when
+    /// HCR_EL2.TGE sends EL1's trap from EL0 to EL2 instead.
     fn hFpTrap(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at = args[0];
-        return self.raise(at, at, esrOf(EC.fp, (1 << 24) | (0xe << 20)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        var target = self.fpTrapEl() orelse 1;
+        var esr = esrOf(EC.fp, (1 << 24) | (0xe << 20));
+        if (target == 1 and self.hcrEff() & HCR.TGE != 0) {
+            target = 2;
+            esr = esrOf(EC.unknown, 0);
+        }
+        return self.raiseTo(target, at, at, esr, null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     /// Advanced SIMD data processing, on the register file; an encoding it
@@ -1121,9 +1711,18 @@ pub const Cpu = struct {
         }
         if (self.timerReg(enc)) |which| {
             if (el0 and !self.el0Timer(which, false)) return null;
+            if (!self.highTimerOk(which)) return null;
             const t = &r.timer;
-            const now = self.last_retired;
+            // The counter as the reading (or TVAL-writing) instruction sees
+            // it: with itself counted, as QEMU's icount has it.
+            const now = self.last_retired + 1;
             return switch (which) {
+                .hp_tval => r.cnthp.readTval(now),
+                .hp_ctl => r.cnthp.readCtl(now),
+                .hp_cval => r.cnthp.cval,
+                .ps_tval => r.cntps.readTval(now),
+                .ps_ctl => r.cntps.readCtl(now),
+                .ps_cval => r.cntps.cval,
                 .frq => t.frq,
                 .pct => now,
                 .vct => t.virtCount(now),
@@ -1136,6 +1735,11 @@ pub const Cpu = struct {
             };
         }
         if (el0) return null;
+        if (self.state.el < minEl(enc)) return null;
+        if (minEl(enc) >= 2) return self.readSysHigh(enc);
+        // EL1 under an enabled EL2 sees VPIDR_EL2 and VMPIDR_EL2 as its MIDR
+        // and MPIDR.
+        const virt_id = self.state.el == 1 and self.el2Enabled();
         return switch (enc) {
             sysreg(3, 0, 4, 2, 2) => @as(u64, self.state.el) << 2, // CurrentEL
             sysreg(3, 0, 4, 2, 0) => self.state.spsel, // SPSel
@@ -1165,10 +1769,10 @@ pub const Cpu = struct {
                 break :blk (@as(u64, @intFromBool(g.irqOut())) << 7) | (@as(u64, @intFromBool(g.fiqOut())) << 6);
             },
             // Identification.
-            sysreg(3, 0, 0, 0, 0) => m.midr,
-            sysreg(3, 0, 0, 0, 5) => 0x8000_0000, // MPIDR: one CPU, affinity 0
+            sysreg(3, 0, 0, 0, 0) => if (virt_id) r.vpidr else m.midr,
+            sysreg(3, 0, 0, 0, 5) => if (virt_id) r.vmpidr else MPIDR,
             sysreg(3, 0, 0, 0, 6) => 0, // REVIDR
-            sysreg(3, 0, 0, 4, 0) => m.aa64pfr0,
+            sysreg(3, 0, 0, 4, 0) => self.pfr0(),
             sysreg(3, 0, 0, 5, 0) => m.aa64dfr0,
             sysreg(3, 0, 0, 6, 0) => m.aa64isar0,
             sysreg(3, 0, 0, 7, 0) => m.aa64mmfr0,
@@ -1178,6 +1782,7 @@ pub const Cpu = struct {
             sysreg(3, 2, 0, 0, 0) => r.csselr,
             // Debug and the performance monitors: kept, not acted on.
             sysreg(2, 0, 0, 2, 2) => r.mdscr,
+            sysreg(2, 0, 0, 2, 0) => r.mdccint,
             sysreg(2, 0, 1, 1, 4) => r.oslsr, // OSLSR_EL1
             sysreg(3, 3, 9, 12, 0) => r.pmcr,
             sysreg(3, 3, 9, 12, 1) => r.pmcntenset,
@@ -1186,6 +1791,32 @@ pub const Cpu = struct {
             sysreg(3, 3, 9, 13, 0) => r.pmccntr,
             sysreg(3, 3, 14, 15, 7) => r.pmccfiltr,
             sysreg(3, 0, 9, 14, 1) => r.pmintenset,
+            // The Cortex-A53/A57's IMPLEMENTATION DEFINED registers QEMU
+            // has (cortexa72_a57_a53_cp_reginfo), constant: L2CTLR (one
+            // core), L2ECTLR, L2ACTLR, CPUACTLR, CPUECTLR, CPUMERRSR,
+            // L2MERRSR read as zero; CBAR as virt's peripheral base.
+            sysreg(3, 1, 11, 0, 2), sysreg(3, 1, 11, 0, 3), sysreg(3, 1, 15, 0, 0), sysreg(3, 1, 15, 2, 0), sysreg(3, 1, 15, 2, 1), sysreg(3, 1, 15, 2, 2), sysreg(3, 1, 15, 2, 3) => 0,
+            sysreg(3, 1, 15, 3, 0) => 0x0800_0000,
+            // The AArch32 ID registers, as QEMU's A53 and A57 have them
+            // (the same values; read from QEMU 11.1.1): ID_PFR1 says the
+            // Security and Virtualization Extensions with EL3 and EL2,
+            // ID_DFR0 the secure debug with EL3.
+            sysreg(3, 0, 0, 1, 0) => 0x0000_0131, // ID_PFR0
+            sysreg(3, 0, 0, 1, 1) => 0x0001_0001 | (if (self.hasEl3()) @as(u64, 0x10) else 0) | (if (self.hasEl2()) @as(u64, 0x1000) else 0),
+            sysreg(3, 0, 0, 1, 2) => 0x0300_0006 | (if (self.hasEl3()) @as(u64, 0x60) else 0), // ID_DFR0
+            sysreg(3, 0, 0, 1, 4) => 0x1010_1105, // ID_MMFR0
+            sysreg(3, 0, 0, 1, 5) => 0x4000_0000,
+            sysreg(3, 0, 0, 1, 6) => 0x0126_0000,
+            sysreg(3, 0, 0, 1, 7) => 0x0210_2211,
+            sysreg(3, 0, 0, 2, 0) => 0x0210_1110, // ID_ISAR0
+            sysreg(3, 0, 0, 2, 1) => 0x1311_2111,
+            sysreg(3, 0, 0, 2, 2) => 0x2123_2042,
+            sysreg(3, 0, 0, 2, 3) => 0x0111_2131,
+            sysreg(3, 0, 0, 2, 4) => 0x0001_1142,
+            sysreg(3, 0, 0, 2, 5) => 0x0001_1121,
+            sysreg(3, 0, 0, 3, 0) => 0x1011_0222, // MVFR0
+            sysreg(3, 0, 0, 3, 1) => 0x1211_1111,
+            sysreg(3, 0, 0, 3, 2) => 0x0000_0043,
             else => blk: {
                 // The rest of the ID space (op0 3, op1 0, CRn 0, CRm 1-7):
                 // reads as zero, which says "not implemented" field by
@@ -1229,9 +1860,18 @@ pub const Cpu = struct {
         }
         if (self.timerReg(enc)) |which| {
             if (el0 and !self.el0Timer(which, true)) return false;
+            if (!self.highTimerOk(which)) return false;
             const t = &r.timer;
-            const now = self.last_retired;
+            // The counter as the reading (or TVAL-writing) instruction sees
+            // it: with itself counted, as QEMU's icount has it.
+            const now = self.last_retired + 1;
             switch (which) {
+                .hp_tval => r.cnthp.writeTval(now, @truncate(v)),
+                .hp_ctl => r.cnthp.writeCtl(@truncate(v)),
+                .hp_cval => r.cnthp.cval = v,
+                .ps_tval => r.cntps.writeTval(now, @truncate(v)),
+                .ps_ctl => r.cntps.writeCtl(@truncate(v)),
+                .ps_cval => r.cntps.cval = v,
                 .frq => {
                     if (el0) return false;
                     t.frq = @truncate(v);
@@ -1244,10 +1884,12 @@ pub const Cpu = struct {
                 .v_ctl => t.virt.writeCtl(@truncate(v)),
                 .v_cval => t.virt.cval = v,
             }
-            self.updateTimer(now);
+            self.updateTimer(self.last_retired);
             return true;
         }
         if (el0) return false;
+        if (self.state.el < minEl(enc)) return false;
+        if (minEl(enc) >= 2) return self.writeSysHigh(enc, v);
         switch (enc) {
             sysreg(3, 0, 4, 2, 0) => {
                 self.spStash();
@@ -1261,10 +1903,8 @@ pub const Cpu = struct {
             sysreg(3, 0, 4, 0, 0) => r.spsr = v,
             sysreg(3, 0, 4, 0, 1) => r.elr = v,
             sysreg(3, 0, 1, 0, 0) => {
-                r.sctlr = v;
-                self.syncUnalign();
-                self.flushTranslation();
-                self.syncMmu();
+                r.sctlr = v & ~SCTLR_MTE;
+                self.translationRegsWritten();
             },
             sysreg(3, 0, 1, 0, 1) => r.actlr = v,
             sysreg(3, 0, 1, 0, 2) => {
@@ -1297,7 +1937,7 @@ pub const Cpu = struct {
             sysreg(3, 0, 7, 4, 0) => r.par = v,
             sysreg(3, 0, 10, 2, 0) => r.mair = v,
             sysreg(3, 0, 10, 3, 0) => r.amair = v,
-            sysreg(3, 0, 12, 0, 0) => r.vbar = v,
+            sysreg(3, 0, 12, 0, 0) => r.vbar = v & ~@as(u64, 0x1f),
             sysreg(3, 0, 12, 1, 1) => r.disr = v,
             sysreg(3, 0, 13, 0, 1) => r.contextidr = v,
             sysreg(3, 0, 13, 0, 4) => r.tpidr_el1 = v,
@@ -1305,6 +1945,7 @@ pub const Cpu = struct {
             sysreg(3, 3, 13, 0, 3) => r.tpidrro_el0 = v,
             sysreg(3, 2, 0, 0, 0) => r.csselr = v & 0xf,
             sysreg(2, 0, 0, 2, 2) => r.mdscr = v,
+            sysreg(2, 0, 0, 2, 0) => r.mdccint = v,
             sysreg(2, 0, 1, 0, 4) => r.oslsr = (r.oslsr & ~@as(u64, 2)) | ((v & 1) << 1), // OSLAR_EL1
             sysreg(2, 0, 1, 3, 4) => {}, // OSDLR_EL1
             sysreg(2, 0, 0, 0, 2), sysreg(2, 0, 0, 0, 5), sysreg(2, 0, 0, 0, 4), sysreg(2, 0, 0, 0, 6), sysreg(2, 0, 0, 0, 7) => {}, // the debug watch/breakpoint registers: no debug here
@@ -1318,12 +1959,227 @@ pub const Cpu = struct {
             sysreg(3, 3, 14, 15, 7) => r.pmccfiltr = v,
             sysreg(3, 0, 9, 14, 1) => r.pmintenset |= v,
             sysreg(3, 0, 9, 14, 2) => r.pmintenset &= ~v,
+            // The IMPLEMENTATION DEFINED registers above: writes ignored.
+            sysreg(3, 1, 11, 0, 2), sysreg(3, 1, 11, 0, 3), sysreg(3, 1, 15, 0, 0), sysreg(3, 1, 15, 2, 0), sysreg(3, 1, 15, 2, 1), sysreg(3, 1, 15, 2, 2), sysreg(3, 1, 15, 2, 3) => {},
             else => return false,
         }
         return true;
     }
 
-    const TimerReg = enum { frq, pct, vct, p_tval, p_ctl, p_cval, v_tval, v_ctl, v_cval };
+    /// The lowest EL a system register is reached from, by its op1 (the
+    /// EL0 ones, op1 3, are sorted out before): EL2's at op1 4 (and 5, the
+    /// EL12/EL02 aliases this core has not), EL3's at 6; the rest EL1.
+    fn minEl(enc: u32) u2 {
+        return switch ((enc >> 11) & 7) {
+            4, 5 => 2,
+            6 => 3,
+            else => 1,
+        };
+    }
+
+    /// ID_AA64PFR0_EL1: the model's EL0/EL1 fields, and EL2's and EL3's
+    /// (AArch64 and AArch32, as QEMU's A53/A57) where the core has them.
+    fn pfr0(self: *const Cpu) u64 {
+        var v = self.cfg.model.aa64pfr0;
+        if (self.hasEl2()) v |= 0x200;
+        if (self.hasEl3()) v |= 0x2000;
+        return v;
+    }
+
+    /// MRS of an EL2 or EL3 register (op1 4-6), at an EL allowed it.
+    fn readSysHigh(self: *Cpu, enc: u32) ?u64 {
+        const r = &self.sys;
+        if (!self.hasEl2()) return null;
+        if (enc >> 11 & 7 == 6 and !self.hasEl3()) return null;
+        return switch (enc) {
+            sysreg(3, 4, 0, 0, 0) => r.vpidr,
+            sysreg(3, 4, 0, 0, 5) => r.vmpidr,
+            sysreg(3, 4, 1, 0, 0) => r.sctlr2,
+            sysreg(3, 4, 1, 0, 1) => r.actlr2,
+            sysreg(3, 4, 1, 1, 0) => r.hcr,
+            sysreg(3, 4, 1, 1, 1) => r.mdcr2,
+            sysreg(3, 4, 1, 1, 2) => r.cptr2,
+            sysreg(3, 4, 1, 1, 3) => r.hstr,
+            sysreg(3, 4, 1, 1, 7) => r.hacr,
+            sysreg(3, 4, 2, 0, 0) => r.ttbr0_2,
+            sysreg(3, 4, 2, 0, 2) => r.tcr2,
+            sysreg(3, 4, 2, 1, 0) => r.vttbr,
+            sysreg(3, 4, 2, 1, 2) => r.vtcr,
+            sysreg(3, 4, 3, 0, 0) => r.dacr32,
+            sysreg(3, 4, 4, 0, 0) => r.spsr2,
+            sysreg(3, 4, 4, 0, 1) => r.elr2,
+            sysreg(3, 4, 4, 1, 0) => self.spRead(1), // SP_EL1
+            sysreg(3, 4, 4, 3, 0), sysreg(3, 4, 4, 3, 1), sysreg(3, 4, 4, 3, 2), sysreg(3, 4, 4, 3, 3) => r.spsr_aa32[enc & 3],
+            sysreg(3, 4, 5, 0, 1) => r.ifsr32,
+            sysreg(3, 4, 5, 1, 0) => r.afsr0_2,
+            sysreg(3, 4, 5, 1, 1) => r.afsr1_2,
+            sysreg(3, 4, 5, 2, 0) => r.esr2,
+            sysreg(3, 4, 5, 3, 0) => r.fpexc32,
+            sysreg(3, 4, 6, 0, 0) => r.far2,
+            sysreg(3, 4, 6, 0, 4) => r.hpfar,
+            sysreg(3, 4, 10, 2, 0) => r.mair2,
+            sysreg(3, 4, 10, 3, 0) => r.amair2,
+            sysreg(3, 4, 12, 0, 0) => r.vbar2,
+            sysreg(3, 4, 12, 0, 1) => if (self.hasEl3()) null else 0, // RVBAR_EL2
+            sysreg(3, 4, 13, 0, 2) => r.tpidr2,
+            sysreg(3, 4, 14, 0, 3) => r.timer.voff,
+            sysreg(3, 4, 14, 1, 0) => r.cnthctl,
+            sysreg(3, 6, 1, 0, 0) => r.sctlr3,
+            sysreg(3, 6, 1, 0, 1) => r.actlr3,
+            sysreg(3, 6, 1, 1, 0) => r.scr,
+            sysreg(3, 6, 1, 1, 1) => r.sder32,
+            sysreg(3, 6, 1, 1, 2) => r.cptr3,
+            sysreg(3, 6, 1, 3, 1) => r.mdcr3,
+            sysreg(3, 6, 2, 0, 0) => r.ttbr0_3,
+            sysreg(3, 6, 2, 0, 2) => r.tcr3,
+            sysreg(3, 6, 4, 0, 0) => r.spsr3,
+            sysreg(3, 6, 4, 0, 1) => r.elr3,
+            sysreg(3, 6, 4, 1, 0) => self.spRead(2), // SP_EL2
+            sysreg(3, 6, 5, 1, 0) => r.afsr0_3,
+            sysreg(3, 6, 5, 1, 1) => r.afsr1_3,
+            sysreg(3, 6, 5, 2, 0) => r.esr3,
+            sysreg(3, 6, 6, 0, 0) => r.far3,
+            sysreg(3, 6, 10, 2, 0) => r.mair3,
+            sysreg(3, 6, 10, 3, 0) => r.amair3,
+            sysreg(3, 6, 12, 0, 0) => r.vbar3,
+            sysreg(3, 6, 12, 0, 1) => 0, // RVBAR_EL3
+            sysreg(3, 6, 13, 0, 2) => r.tpidr3,
+            else => null,
+        };
+    }
+
+    /// MSR of an EL2 or EL3 register.
+    fn writeSysHigh(self: *Cpu, enc: u32, v: u64) bool {
+        const r = &self.sys;
+        if (!self.hasEl2()) return false;
+        if (enc >> 11 & 7 == 6 and !self.hasEl3()) return false;
+        switch (enc) {
+            sysreg(3, 4, 0, 0, 0) => r.vpidr = v,
+            sysreg(3, 4, 0, 0, 5) => r.vmpidr = v,
+            sysreg(3, 4, 1, 0, 0) => {
+                r.sctlr2 = v & ~SCTLR_MTE;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 4, 1, 0, 1) => r.actlr2 = v,
+            sysreg(3, 4, 1, 1, 0) => {
+                // ARMv8.0's bits 33:0, HCD RES0 with EL3 present.
+                var mask: u64 = (1 << 34) - 1;
+                if (self.hasEl3()) mask &= ~HCR.HCD;
+                r.hcr = v & mask;
+                self.translationRegsWritten();
+                self.exit_request = true;
+            },
+            sysreg(3, 4, 1, 1, 1) => r.mdcr2 = v,
+            sysreg(3, 4, 1, 1, 2) => {
+                r.cptr2 = v;
+                self.tb_flush = true;
+            },
+            sysreg(3, 4, 1, 1, 3) => r.hstr = v,
+            sysreg(3, 4, 1, 1, 7) => r.hacr = v,
+            sysreg(3, 4, 2, 0, 0) => {
+                r.ttbr0_2 = v;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 4, 2, 0, 2) => {
+                r.tcr2 = v;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 4, 2, 1, 0) => {
+                r.vttbr = v;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 4, 2, 1, 2) => {
+                r.vtcr = v;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 4, 3, 0, 0) => r.dacr32 = v,
+            sysreg(3, 4, 4, 0, 0) => r.spsr2 = v,
+            sysreg(3, 4, 4, 0, 1) => r.elr2 = v,
+            sysreg(3, 4, 4, 1, 0) => self.spWrite(1, v),
+            sysreg(3, 4, 4, 3, 0), sysreg(3, 4, 4, 3, 1), sysreg(3, 4, 4, 3, 2), sysreg(3, 4, 4, 3, 3) => r.spsr_aa32[enc & 3] = v,
+            sysreg(3, 4, 5, 0, 1) => r.ifsr32 = v,
+            sysreg(3, 4, 5, 1, 0) => r.afsr0_2 = v,
+            sysreg(3, 4, 5, 1, 1) => r.afsr1_2 = v,
+            sysreg(3, 4, 5, 2, 0) => r.esr2 = v,
+            sysreg(3, 4, 5, 3, 0) => r.fpexc32 = v,
+            sysreg(3, 4, 6, 0, 0) => r.far2 = v,
+            sysreg(3, 4, 6, 0, 4) => r.hpfar = v,
+            sysreg(3, 4, 10, 2, 0) => r.mair2 = v,
+            sysreg(3, 4, 10, 3, 0) => r.amair2 = v,
+            sysreg(3, 4, 12, 0, 0) => r.vbar2 = v & ~@as(u64, 0x1f),
+            sysreg(3, 4, 13, 0, 2) => r.tpidr2 = v,
+            sysreg(3, 4, 14, 0, 3) => {
+                r.timer.voff = v;
+                self.updateTimer(self.last_retired);
+            },
+            sysreg(3, 4, 14, 1, 0) => r.cnthctl = v,
+            sysreg(3, 6, 1, 0, 0) => {
+                r.sctlr3 = v & ~SCTLR_MTE3;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 6, 1, 0, 1) => r.actlr3 = v,
+            sysreg(3, 6, 1, 1, 0) => {
+                // ARMv8.0's bits 13:0 less NET (6); FW and AW (5:4) RES1;
+                // HCE RES0 with no EL2. A change of NS changes the Security
+                // state below EL3 (the regime is checked on the way down).
+                var mask: u64 = 0x3fff & ~@as(u64, 0x40);
+                if (!self.hasEl2()) mask &= ~SCR.HCE;
+                r.scr = (v | 0x30) & mask;
+                self.exit_request = true;
+            },
+            sysreg(3, 6, 1, 1, 1) => r.sder32 = v,
+            sysreg(3, 6, 1, 1, 2) => {
+                r.cptr3 = v;
+                self.tb_flush = true;
+            },
+            sysreg(3, 6, 1, 3, 1) => r.mdcr3 = v,
+            sysreg(3, 6, 2, 0, 0) => {
+                r.ttbr0_3 = v;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 6, 2, 0, 2) => {
+                r.tcr3 = v;
+                self.translationRegsWritten();
+            },
+            sysreg(3, 6, 4, 0, 0) => r.spsr3 = v,
+            sysreg(3, 6, 4, 0, 1) => r.elr3 = v,
+            sysreg(3, 6, 4, 1, 0) => self.spWrite(2, v),
+            sysreg(3, 6, 5, 1, 0) => r.afsr0_3 = v,
+            sysreg(3, 6, 5, 1, 1) => r.afsr1_3 = v,
+            sysreg(3, 6, 5, 2, 0) => r.esr3 = v,
+            sysreg(3, 6, 6, 0, 0) => r.far3 = v,
+            sysreg(3, 6, 10, 2, 0) => r.mair3 = v,
+            sysreg(3, 6, 10, 3, 0) => r.amair3 = v,
+            sysreg(3, 6, 12, 0, 0) => r.vbar3 = v & ~@as(u64, 0x1f),
+            sysreg(3, 6, 12, 0, 2) => {}, // RMR_EL3: no warm reset asked for
+            sysreg(3, 6, 13, 0, 2) => r.tpidr3 = v,
+            else => return false,
+        }
+        return true;
+    }
+
+    /// A register translation reads changed (an SCTLR, TCR, TTBR, HCR):
+    /// whatever caches it goes, and the MMU and alignment checks follow
+    /// the current regime.
+    fn translationRegsWritten(self: *Cpu) void {
+        self.syncUnalign();
+        self.flushTranslation();
+        self.syncMmu();
+    }
+
+    const TimerReg = enum { frq, pct, vct, p_tval, p_ctl, p_cval, v_tval, v_ctl, v_cval, hp_tval, hp_ctl, hp_cval, ps_tval, ps_ctl, ps_cval };
+
+    /// EL2's timer (CNTHP_*) from EL2 and EL3; the secure physical timer
+    /// (CNTPS_*) from EL3, or Secure EL1 with SCR_EL3.ST (QEMU's
+    /// gt_stimer_access, whose trap to EL3 without ST is UNDEFINED here).
+    fn highTimerOk(self: *const Cpu, which: TimerReg) bool {
+        const el = self.state.el;
+        return switch (which) {
+            .hp_tval, .hp_ctl, .hp_cval => self.hasEl2() and el >= 2,
+            .ps_tval, .ps_ctl, .ps_cval => self.hasEl3() and (el == 3 or (el == 1 and self.secureBelowEl3() and self.sys.scr & SCR.ST != 0)),
+            else => true,
+        };
+    }
 
     /// Which generic-timer register an encoding is (op0 3, op1 3, CRn 14),
     /// if the core has the timer (a GIC to deliver it); CNTFRQ and the
@@ -1344,6 +2200,12 @@ pub const Cpu = struct {
             sysreg(3, 3, 14, 3, 0) => .v_tval,
             sysreg(3, 3, 14, 3, 1) => .v_ctl,
             sysreg(3, 3, 14, 3, 2) => .v_cval,
+            sysreg(3, 4, 14, 2, 0) => .hp_tval,
+            sysreg(3, 4, 14, 2, 1) => .hp_ctl,
+            sysreg(3, 4, 14, 2, 2) => .hp_cval,
+            sysreg(3, 7, 14, 2, 0) => .ps_tval,
+            sysreg(3, 7, 14, 2, 1) => .ps_ctl,
+            sysreg(3, 7, 14, 2, 2) => .ps_cval,
             else => null,
         };
     }
@@ -1359,6 +2221,7 @@ pub const Cpu = struct {
             .vct => !write and k & 2 != 0,
             .p_tval, .p_ctl, .p_cval => k & (1 << 9) != 0,
             .v_tval, .v_ctl, .v_cval => k & (1 << 8) != 0,
+            else => false,
         };
     }
 
@@ -1379,6 +2242,7 @@ pub const Cpu = struct {
             .fp_trap = hFpTrap,
             .simd = hSimd,
             .crc32 = hCrc32,
+            .illegal_state = hIllegalState,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

@@ -3542,6 +3542,128 @@ In this order, each a phase list of its own when it starts:
   reverse-engineer. Acceptance: the chain boots to a shell, with
   OP-TEE's `xtest` smoke group passing; the A64 suites gain EL2/EL3
   tests that match QEMU.
+
+  **EL2/EL3 phases (2026-11-22).** QEMU's oracle is `virt,secure=on,
+  virtualization=on` with a Cortex-A57 (A53 for the suite, as the rest of
+  it): a bare -kernel ELF there starts at EL3, secure; with only
+  `virtualization=on` at EL2. ID_AA64PFR0 then says EL2 and EL3 (0x2222
+  and 0x222). One physical address space: QEMU's secure-only regions
+  (the secure flash, SRAM and UART) are ordinary memory here, which the
+  normal world never touches in this chain. A machine without EL2/EL3
+  is the core it was, byte for byte (PSCI over HVC, SMC UNDEFINED).
+  - **EL3-1. EL3 and EL2 in the core.** PSTATE.EL 0-3 with SP_EL2 and
+    SP_EL3; SCR_EL3.NS as the Security state; the EL2 and EL3 system
+    registers (SCTLR, ACTLR, VBAR, ESR, FAR, ELR, SPSR, AFSR0/1, MAIR,
+    AMAIR, TCR, TTBR0, TPIDR of each; SCR_EL3, CPTR_EL2/EL3, MDCR_EL2/
+    EL3, HCR_EL2, HSTR_EL2, VPIDR/VMPIDR_EL2, RVBAR_EL3, the SPSR/ELR
+    access rules at each EL); exceptions routed as the architecture
+    says (the target EL from SCR_EL3.IRQ/FIQ/EA and RW, HCR_EL2.TGE/
+    IMO/FMO/AMO, never below the current EL), SMC to EL3 (SCR.SMD), HVC
+    to EL2 (SCR.HCE), ERET from any EL to any lower one with the illegal
+    returns QEMU makes (PSTATE.IL); the MMU's EL2 and EL3 regimes
+    (TTBR0_ELx, TCR_ELx's one range, no ASID) with the TLB and blocks
+    flushed when the regime changes. Machine files: `"el3": true`,
+    `"el2": true` (reset at the highest). Acceptance: new t_el3 (from
+    reset at EL3: SMC and ERET round trips through S-EL1, NS EL1, EL2
+    and EL0; routing of SVC/HVC/SMC/aborts; ESR/ELR/SPSR/FAR at each EL;
+    the EL3 and EL2 MMUs) matches QEMU's trace; the a64 suite unchanged.
+  - **EL3-2. HCR_EL2 and stage 2.** VTTBR_EL2/VTCR_EL2, the two-stage
+    walk of the EL1&0 regime under HCR_EL2.VM (stage-2 faults to EL2 with
+    HPFAR_EL2, IPA in the TLB key), the HCR_EL2 traps a hypervisor sets
+    (TSC, TWI/TWE, TVM/TRVM, TID*, TACR...) with their EC 0x01/0x17/0x18
+    syndromes, AT S12E1R/W and S1E2, TLBI ALLE2/VAE2/IPAS2E1/VMALLS12E1,
+    virtual IRQ/FIQ/SError (HCR_EL2.VI/VF/VSE with IMO/FMO/AMO), VPIDR/
+    VMPIDR as EL1 sees MIDR/MPIDR. Acceptance: new t_el2 (from reset at
+    EL2 on `virt,virtualization=on`: stage-2 identity and remapped, its
+    faults, the traps, virtual interrupts) matches QEMU's trace.
+  - **EL3-3. Timers and the GIC for EL2/EL3.** CNTHCTL_EL2 (EL1's
+    access to the physical counter and timer), CNTVOFF_EL2, the EL2
+    physical timer (CNTHP_*, PPI 26) and the secure physical timer
+    (CNTPS_*, PPI 29, EL3 or S-EL1 with SCR_EL3.ST); the GICv2's Security
+    Extensions as QEMU has them for `secure=on` (IGROUPR secure-only,
+    group 0 secure and signalled as FIQ by FIQEn, banked GICD_CTLR/
+    GICC_CTLR, the non-secure view of priorities, AckCtl), and the
+    virtualization extension's GICH/GICV frames as far as Linux at EL2
+    with KVM off reads them. Acceptance: a t_el3 timer and GIC part (the
+    secure timer as FIQ to EL3, the hyp timer at EL2, a non-secure IRQ
+    at NS EL1 while group 0 stays secure) matches QEMU's UART, and its
+    trace where the timer does not decide it.
+  - **EL3-4. The chain's machine.** firmware/build_tfa.sh (Buildroot
+    2025.11.3: TF-A v2.12 for `qemu`, OP-TEE 4.6.0 `vexpress-qemu_armv8a`,
+    Linux 6.12.47 with optee-client and optee-test in its initramfs, the
+    Bootlin aarch64 glibc toolchain); flash.bin (BL1 + the FIP at 0x40000)
+    and the Image, preloaded at 0x60000000 (TF-A's PRELOADED_BL33_BASE,
+    ARM_LINUX_KERNEL_AS_BL33: no U-Boot, no semihosting).
+    machines/virt-a57-secure-linux.json: the secure flash, the secure
+    SRAM, 1 GiB of DRAM, QEMU's device tree for that command line (seeds
+    fixed) at 0x40000000, the Image as a preloaded blob, UART0 (normal
+    world) and UART1 (the secure world's), the GICv2 with both
+    extensions. Acceptance: BL1, BL2, BL31, OP-TEE and Linux boot to a
+    shell, with both UARTs' output QEMU's.
+  - **EL3-5. xtest and the gate.** tests/firmware/linux/tfa_virt.py
+    drives the boot to the shell, starts tee-supplicant and runs xtest's
+    smoke level, and compares the consoles with QEMU's (`-icount`); a
+    kernel_check fingerprint of the chain's first instructions
+    (`a64-secure` in the gate, skipped without the image). Acceptance:
+    xtest's smoke group passes; the consoles match QEMU's where
+    deterministic; the fingerprint matches QEMU's trace.
+
+  **Done (2026-11-23).** EL3-1..EL3-5 as planned, every acceptance met.
+  *Core* (a64/cpu.zig, mmu.zig; machine files' `"exception_levels"`):
+  EL0-EL3 with SP_EL0..SP_EL3, SCR_EL3.NS, the EL2/EL3 system registers,
+  routing by SCR_EL3/HCR_EL2 (QEMU's target table and its unmaskable
+  "higher EL" rule), SMC/HVC/SVC targets and their UNDEFINED cases in
+  QEMU's order (PSCI's SMC conduit for an EL2 machine), ERET's illegal
+  returns with PSTATE.IL and the Illegal State exception (MODE_IL), CPTR
+  FP traps, WFI traps, VPIDR/VMPIDR, the EL2 and EL3 stage 1 regimes (one
+  range, one privilege) with translation flushed on a regime change,
+  stage 2 (VTCR/VTTBR, concatenated start tables, S1PTW, HPFAR_EL2 and
+  QEMU's data abort instruction syndrome), AT S1E2/S1E3/S12E1x, HCR_EL2
+  VI/VF, CNTHP_* and CNTPS_* (PPIs 26, 29), the A53/A57 IMPLEMENTATION
+  DEFINED and AArch32 ID registers QEMU has, SCTLR's MTE bits RES0,
+  PAR_EL1's NS/SH as QEMU reports them, the A57's PMCR. The GICv2 has
+  the Security Extensions on a core with EL3 (a/gic.zig: the GIC asks the
+  core whether an access is Secure; IIDRs now QEMU 11.1.1's). A64 has
+  exact time with a machine "timebase" (deadlines on their instruction,
+  memory faults untimed), a counter read counts its own instruction as
+  QEMU's icount does, and a faulting fetch has no trace line (as RISC-V
+  and x86). *Tests*: new t_el3 (from reset at EL3 on
+  virt,secure=on,virtualization=on: 55,662 instructions) and t_el2 (from
+  EL2 on virt,virtualization=on, stage 2, traps, virtual interrupts:
+  35,199) match QEMU's traces (run_arch.py, oracle_a64.py `--board`); the
+  a64 suite is 15/15, the fuzz differs clean, both OpenWrt armv8 boots
+  unchanged. *The chain*: firmware/build_tfa.sh (Buildroot 2025.11.3,
+  Bootlin's aarch64 glibc toolchain -- five minutes, no GCC built -- TF-A
+  v2.12 qemu, OP-TEE 4.6.0 vexpress-qemu_armv8a, Linux 6.12.47 small
+  config without modules or KVM, optee-client/optee-test; the host's
+  python3 signs the TAs and the host's CMake builds the client)
+  gives flash.bin (BL1 + FIP at 0x40000) and the Image, preloaded at
+  0x60000000 (PRELOADED_BL33_BASE, ARM_LINUX_KERNEL_AS_BL33: no U-Boot,
+  no semihosting). machines/virt-a57-secure-linux.json (the a64
+  frontend's `"bios"` boot: firmware at 0, Image at RAM + 512 MiB, the tree
+  at RAM) with QEMU's device tree as it is in RAM at reset under -seed 1
+  (`-dtb` with `-bios` stops QEMU 11.1.1 after BL31), uart.lua `"out":
+  "log"` for the secure UART. tests/firmware/linux/tfa_virt.py boots
+  QEMU or ladybug to the login and runs `xtest -l 0`: **142 cases, 39,195
+  subtests, 0 failed on ladybug** (59 min; QEMU 9 min), BL1 -> BL2 -> BL31
+  -> OP-TEE at S-EL1 -> Linux entered at EL2 ("CPU: All CPU(s) started at
+  EL2"). The normal world's console, timestamps included, is QEMU's
+  (-icount shift=4) byte for byte but for xtest's "read concurrency"
+  statistics (linux/expected/tfa-virt.{qemu,ladybug}.console); the
+  secure world's matches until xtest's timing-dependent lines. The whole
+  boot to the login prompt, 121.5M instructions, agrees with QEMU's trace
+  instruction for instruction (oracle_a64.py `--stream`, on
+  qemu_oracle.Stream/Tracer after R2), and the gate's
+  `a64-secure-kernel` checks the first 20M by fingerprint. What the trace
+  found, beyond the above: QEMU's PMCR IDCODE, ID_DFR0, GICC_IIDR, the
+  counter's +1, an IRQ three instructions late (exact time), the user
+  page fault on ERET (the fetch-fault line), and an engine bug -- a
+  machine-code direct link ran past a deadline inside the next block
+  (chain.zig now refuses the link with exact time). Not done: Secure
+  EL2, AArch32 at any EL, GICv3 with two Security states, the GICv2's
+  virtual interface (GICH/GICV: Linux without KVM does not touch it),
+  HCR_EL2's TVM/TRVM/TID traps (EC 0x18 needs the register number the
+  helpers are not given), separate Secure/Non-secure physical spaces.
 - **Xtensa.** A core lifter parameterised by an Xtensa core
   configuration, as QEMU's are: windowed registers (ENTRY, RETW, the
   window overflow and underflow exceptions), loops (LBEG/LEND), the

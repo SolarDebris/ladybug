@@ -38,7 +38,19 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     // min(RAM/2, 128 MiB), as on 32-bit ARM; x0 = the tree.
     var load_at = b.flash_base;
     var dtb_at: ?u64 = null;
-    if (desc.boot == .linux) {
+    // Firmware ("bios"): QEMU's -bios on virt, with the kernel preloaded
+    // (`-device loader`) where TF-A's PRELOADED_BL33_BASE says, RAM +
+    // 512 MiB: the firmware at 0 (the secure flash), the device tree at the
+    // bottom of RAM as QEMU puts it for firmware, entry at 0 from reset.
+    var firmware: ?[]u8 = null;
+    defer if (firmware) |f| b.gpa.free(f);
+    var fw_dtb_at: ?u32 = null;
+    if (desc.bios) |bios| {
+        const ram = desc.flashRegion().?;
+        firmware = try b.readBeside(bios, 64 << 20, "firmware");
+        load_at = ram.base + (512 << 20);
+        if (desc.dtb != null) fw_dtb_at = @intCast(ram.base);
+    } else if (desc.boot == .linux) {
         const ram = desc.flashRegion().?;
         if (desc.dtb == null) {
             return b.fail("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
@@ -62,6 +74,8 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         } else null,
         .trace_fp = desc.fpu != null,
         .linux_dtb = dtb_at,
+        .el_max = desc.el_max,
+        .exact_time = desc.timebase != null,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
@@ -70,6 +84,13 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(@intCast(at));
+    if (firmware) |f| {
+        b.s.sys.space.writeBytes(0, f) catch |e| {
+            return b.fail("the firmware does not fit at 0: {t}", .{e});
+        };
+        if (fw_dtb_at) |at| try b.loadDtb(at);
+        b.s.image.entry = 0;
+    }
     return cpu;
 }
 

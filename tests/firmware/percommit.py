@@ -109,12 +109,13 @@ tracecheck.json):
                  analysis paths ported to the bindings, against the CLI's
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
-  *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders)
+  *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
                  the RISC-V32 and RISC-V64 ones, the x86-64 one (from
-                 reset, through qboot) and the Xtensa lx60 one against
-                 QEMU's trace, by fingerprint; skipped without the images
-                 (firmware/fetch.sh, firmware/build_riscv32.sh,
-                 build_riscv64.sh, build_x86_64.sh, build_xtensa.sh)
+                 reset, through qboot), the Xtensa lx60 one and the AArch64
+                 secure chain (TF-A, OP-TEE, Linux) against QEMU's trace, by
+                 fingerprint; skipped without the images (firmware/fetch.sh,
+                 firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh,
+                 build_xtensa.sh, build_tfa.sh)
   esp32c3-hello  linux/esp32c3_hello.py: ESP-IDF's hello_world on the ESP32-C3,
                  two boots' console against Espressif's QEMU fork's
                  (skipped without firmware/build_esp32c3.sh's images); and
@@ -297,6 +298,12 @@ CHECKS = [
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
     C("x86-seabios", [f"{HERE}/x86/seabios_check.py", "--ladybug", "{lb}"], mem=1, est=60),
+    # The AArch64 secure boot chain -- TF-A, OP-TEE, Linux at EL2 (M20,
+    # EL3-5); skipped without the images (firmware/build_tfa.sh).
+    C("a64-secure-kernel", KERNEL + [f"{HERE}/linux/expected/tfa-virt.kernel.sha1",
+                                     "--machine", f"{REPO}/machines/virt-a57-secure-linux.json",
+                                     f"{REPO}/firmware/images/linux/tfa/Image"],
+      mem=1, est=230),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
                      mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]
