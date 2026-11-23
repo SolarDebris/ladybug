@@ -427,8 +427,11 @@ pub fn Core(comptime cfg: Config) type {
 
             pub const fetch_fault_uncounted = {};
 
+            /// What `pc`, `mode` and `beforeBlock` read between blocks (the
+            /// interrupt check: INTSET, INTENABLE, PS).
             pub const engine_state: []const [2]u32 = &.{
                 .{ lift.off_pc, 4 },
+                .{ lift.offSr(SR.INTSET), 12 },
                 .{ lift.offSr(SR.LBEG), 12 },
                 .{ lift.offSr(SR.LITBASE), 4 },
                 .{ lift.offSr(SR.WINDOWBASE), 8 },

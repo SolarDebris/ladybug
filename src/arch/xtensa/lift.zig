@@ -237,6 +237,10 @@ pub fn Lifter(comptime cfg: Config) type {
                         return;
                     },
                     .end, .end_slot0 => {
+                        // QEMU's EXIT_TB_M1 (what changes the block key: the
+                        // window, PS, the loop registers...) leaves unchained,
+                        // so no joined trace runs past it on a stale key.
+                        l.unchained = flow == .end;
                         try l.jumpNextCheckLoopEnd();
                         b.pc_end = l.next;
                         return;
@@ -289,6 +293,8 @@ pub fn Lifter(comptime cfg: Config) type {
             pc: u32,
             next: u32,
             in: Insn,
+            /// Exits are not linkable (QEMU's slot -1).
+            unchained: bool = false,
 
             fn k(self: *L, v: u32) !TempRef {
                 return self.b.constant(T, v);
@@ -340,6 +346,7 @@ pub fn Lifter(comptime cfg: Config) type {
 
             fn jumpTo(self: *L, target: u32) !void {
                 try self.b.movi(T, self.g.pc, target);
+                if (self.unchained) return self.b.emit(.{ .op = .lookup_and_goto_ptr });
                 try gotoTb(self.b);
             }
 

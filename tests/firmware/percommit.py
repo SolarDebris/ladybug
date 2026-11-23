@@ -99,9 +99,10 @@ tracecheck.json):
                  started from a KVM snapshot at the start and every tenth
                  and compared register for register after every step
                  (skipped without /dev/kvm)
-  *-disas        tools/{a64,mips,riscv,x86}_disas_diff.py: each disassembler
-                 against its reference on 60000 random words (RISC-V's at
-                 both XLENs)
+  *-disas        tools/{a64,mips,riscv,x86,xtensa}_disas_diff.py: each
+                 disassembler against its reference on 60000 random words
+                 (RISC-V's at both XLENs; Xtensa's, objdump, for dc233c and
+                 lx106, skipped without firmware/build_xtensa.sh's toolchain)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -109,16 +110,18 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders)
-                 the RISC-V32 and RISC-V64 ones and the x86-64 one (from
-                 reset, through qboot) against QEMU's trace, by fingerprint;
-                 skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh)
+                 the RISC-V32 and RISC-V64 ones, the x86-64 one (from
+                 reset, through qboot) and the Xtensa lx60 one against
+                 QEMU's trace, by fingerprint; skipped without the images
+                 (firmware/fetch.sh, firmware/build_riscv32.sh,
+                 build_riscv64.sh, build_x86_64.sh, build_xtensa.sh)
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
                  without that file or with another build of it
   arch         arch/run_arch.py --trace: every ARM profile, MIPS32
-                 (both byte orders), RV32IMAC, RV64IMAC and x86-64 against QEMU, one job per
+                 (both byte orders), RV32IMAC, RV64IMAC, Xtensa (dc233c and lx106)
+                 and x86-64 against QEMU, one job per
                  architecture
 
 A check whose feature the build does not have (exit 2, or a tool that is
@@ -173,10 +176,10 @@ TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "-
 KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
 # run_arch.py's names, in report order (the arch line).
 ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "a64", "mips", "mipsel", "riscv", "riscv64",
-          "x86")
+          "xtensa", "xtensa-lx106", "x86")
 # ... and their seconds on a Debug build where it is more than a few.
 ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "riscv64": 200, "a32": 50, "dspvfp": 25, "mips": 20,
-            "mipsel": 20}
+            "mipsel": 20, "xtensa": 60, "xtensa-lx106": 40}
 # ... and their peak memory, in GB, where it is more than a little.
 ARCH_MEM = {"v7a": 4.0, "riscv": 5.5, "riscv64": 5.5}
 
@@ -223,6 +226,11 @@ CHECKS = [
     C("riscv64-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
                         "--xlen", "64"], est=2),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
+    # Xtensa's reference is binutils' objdump (capstone 5 has none), from
+    # firmware/build_xtensa.sh's toolchain: skipped without it.
+    C("xtensa-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000"], est=5),
+    C("xtensa-lx106-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
+                             "--core", "lx106"], est=5),
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
       est=30),
@@ -267,6 +275,12 @@ CHECKS = [
                               "--machine", f"{REPO}/machines/x86-microvm-linux.json",
                               f"{REPO}/firmware/images/linux/x86_64/bzImage"],
       mem=1, est=230),
+    # The Xtensa lx60 kernel (dc233c; PLAN.md M20, XT-7); skipped without
+    # the image (firmware/build_xtensa.sh).
+    C("xtensa-kernel", KERNEL + [f"{HERE}/xtensa/expected/xtensa-lx60.kernel.sha1",
+                                 "--machine", f"{REPO}/machines/xtensa-lx60-linux.json",
+                                 f"{REPO}/firmware/images/linux/xtensa/Image.elf"],
+      mem=1, est=230),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
@@ -281,7 +295,7 @@ CHECKS = [
 STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
-              "riscv-disas", "riscv64-disas", "x86-disas", "arch")
+              "riscv-disas", "riscv64-disas", "x86-disas", "xtensa-disas", "xtensa-lx106-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in
