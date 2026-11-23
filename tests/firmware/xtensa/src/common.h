@@ -43,6 +43,8 @@ int main(void);
 /* start.S's counts: BREAKs taken (and the last DEBUGCAUSE), and the
  * level-n interrupts (with INTERRUPT as each saw it). */
 extern volatile u32 n_debug, debug_cause, level_count[8], level_intset[8];
+void *memcpy(void *d, const void *s, unsigned n);
+void *memset(void *d, int c, unsigned n);
 #define RSR(sr) ({ u32 _v; __asm__ volatile("rsr %0, " #sr : "=a"(_v)); _v; })
 #define WSR(sr, v) __asm__ volatile("wsr %0, " #sr "\n\trsync" :: "a"((u32)(v)) : "memory")
 #endif

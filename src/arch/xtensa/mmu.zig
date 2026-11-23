@@ -56,6 +56,9 @@ pub fn Mmu(comptime cfg: Config) type {
         autorefill_idx: u32 = 0,
         /// The cause of the last translation that failed.
         cause: u32 = 0,
+        /// An entry changed since the CPU last looked (QEMU flushes the
+        /// pages concerned): what was cached of the translation goes.
+        dirty: bool = false,
 
         pub fn reset(self: *Self, sr: *[256]u32) void {
             self.* = .{};
@@ -180,6 +183,7 @@ pub fn Mmu(comptime cfg: Config) type {
             } else {
                 e.attr = @truncate(pte & 0xf);
             }
+            self.dirty = true;
         }
 
         fn mmuAccess(attr: u8) Access {
@@ -347,7 +351,10 @@ pub fn Mmu(comptime cfg: Config) type {
                     if (!ptp) return 0;
                     const sp = self.spec(sr, a, dtlb) orelse return 0;
                     const e = &self.tlb(dtlb)[sp.wi][sp.ei];
-                    if (e.variable and e.asid != 0) e.asid = 0;
+                    if (e.variable and e.asid != 0) {
+                        e.asid = 0;
+                        self.dirty = true;
+                    }
                     return 0;
                 },
                 3 => {

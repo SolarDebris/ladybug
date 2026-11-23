@@ -62,6 +62,24 @@ pub fn For(comptime cfg: Config) type {
             b.s.sys.space.writeBytes(tagptr, tags[0 .. words.len * 4]) catch |e| {
                 return b.fail("{s}: the boot parameter tags at 0x{x:0>8} are not in the system ROM: {t}", .{ opts.machine_path, tagptr, e });
             };
+            // QEMU 11's xtfpga writes its -kernel boot stub (j; the entry and
+            // the tags' address as literals; l32r a0; l32r a2; jx a0) at the
+            // core's pc as board init sees it -- 0, before the reset -- so at
+            // physical 0, where the system RAM of dc233c's board has it in
+            // sight of the guest (lx106's board has nothing there).
+            const entry: u32 = @truncate(b.s.image.entry);
+            var stub = [_]u8{
+                0x06, 0x02, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x01, 0xfe, 0xff, 0x21, 0xfe, 0xff, 0xa0, 0x00, 0x00,
+            };
+            std.mem.writeInt(u32, stub[4..8], entry, .little);
+            std.mem.writeInt(u32, stub[8..12], tagptr, .little);
+            // (The image's own bytes there would win: QEMU copies them in at
+            // reset, after the board's init.)
+            const covered = for (b.s.image.segments) |seg| {
+                if (seg.addr < stub.len) break true;
+            } else false;
+            if (!covered) b.s.sys.space.writeBytes(0, &stub) catch {};
             return cpu;
         }
 

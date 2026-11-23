@@ -194,6 +194,7 @@ pub fn Core(comptime cfg: Config) type {
             fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
                 const ring = if (unpriv) self.ringOf() else self.cringOf();
+                defer self.takeDirty();
                 return self.mmu.translate(&self.state.sr, @truncate(va), kind, ring, self.space) catch {
                     return error.Translation;
                 };
@@ -202,6 +203,15 @@ pub fn Core(comptime cfg: Config) type {
             fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
                 return self.mmu.probe(&self.state.sr, @truncate(page), kind, self.cringOf());
+            }
+
+            /// A TLB entry changed (an autorefill, a WxTLB, an IxTLB): QEMU
+            /// flushes the pages; ladybug forgets the fast path's translations
+            /// and checks blocks again.
+            fn takeDirty(self: *Cpu) void {
+                if (!self.mmu.dirty) return;
+                self.mmu.dirty = false;
+                self.mappingChanged();
             }
 
             fn ringOf(self: *const Cpu) u2 {
@@ -877,6 +887,7 @@ pub fn Core(comptime cfg: Config) type {
                 const at: u32 = @truncate(args[0]);
                 const va: u32 = @truncate(args[1]);
                 const res = self.mmu.lookup(&self.state.sr, va, .write, self.cringOf(), self.space);
+                self.takeDirty();
                 const attr = res catch {
                     self.state.sr[SR.EXCVADDR] = va;
                     self.excCause(at, self.mmu.cause);
@@ -909,7 +920,7 @@ pub fn Core(comptime cfg: Config) type {
                     self.excCause(self.state.pc, self.mmu.cause);
                     return self.leave();
                 };
-                if (o & 0xf == lift.Tlb.witlb or o & 0xf == lift.Tlb.iitlb) self.mappingChanged();
+                self.takeDirty();
                 return r;
             }
 
