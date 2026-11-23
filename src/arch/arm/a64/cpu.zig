@@ -1764,6 +1764,26 @@ pub const Cpu = struct {
             // L2MERRSR read as zero; CBAR as virt's peripheral base.
             sysreg(3, 1, 11, 0, 2), sysreg(3, 1, 11, 0, 3), sysreg(3, 1, 15, 0, 0), sysreg(3, 1, 15, 2, 0), sysreg(3, 1, 15, 2, 1), sysreg(3, 1, 15, 2, 2), sysreg(3, 1, 15, 2, 3) => 0,
             sysreg(3, 1, 15, 3, 0) => 0x0800_0000,
+            // The AArch32 ID registers, as QEMU's A53 and A57 have them
+            // (the same values; read from QEMU 11.1.1): ID_PFR1 says the
+            // Security and Virtualization Extensions with EL3 and EL2,
+            // ID_DFR0 the secure debug with EL3.
+            sysreg(3, 0, 0, 1, 0) => 0x0000_0131, // ID_PFR0
+            sysreg(3, 0, 0, 1, 1) => 0x0001_0001 | (if (self.hasEl3()) @as(u64, 0x10) else 0) | (if (self.hasEl2()) @as(u64, 0x1000) else 0),
+            sysreg(3, 0, 0, 1, 2) => 0x0300_0006 | (if (self.hasEl3()) @as(u64, 0x60) else 0), // ID_DFR0
+            sysreg(3, 0, 0, 1, 4) => 0x1010_1105, // ID_MMFR0
+            sysreg(3, 0, 0, 1, 5) => 0x4000_0000,
+            sysreg(3, 0, 0, 1, 6) => 0x0126_0000,
+            sysreg(3, 0, 0, 1, 7) => 0x0210_2211,
+            sysreg(3, 0, 0, 2, 0) => 0x0210_1110, // ID_ISAR0
+            sysreg(3, 0, 0, 2, 1) => 0x1311_2111,
+            sysreg(3, 0, 0, 2, 2) => 0x2123_2042,
+            sysreg(3, 0, 0, 2, 3) => 0x0111_2131,
+            sysreg(3, 0, 0, 2, 4) => 0x0001_1142,
+            sysreg(3, 0, 0, 2, 5) => 0x0001_1121,
+            sysreg(3, 0, 0, 3, 0) => 0x1011_0222, // MVFR0
+            sysreg(3, 0, 0, 3, 1) => 0x1211_1111,
+            sysreg(3, 0, 0, 3, 2) => 0x0000_0043,
             else => blk: {
                 // The rest of the ID space (op0 3, op1 0, CRn 0, CRm 1-7):
                 // reads as zero, which says "not implemented" field by
