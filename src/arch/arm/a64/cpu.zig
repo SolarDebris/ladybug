@@ -402,7 +402,7 @@ pub const Cpu = struct {
         var gic_bytes: ?[@sizeOf(gic_mod.Gic)]u8 = null;
         if (self.gic) |g| {
             var copy = g.*;
-            copy.notify = undefined;
+            @memset(std.mem.asBytes(&copy.notify), 0); // a pointer: not state, and not the same twice
             copy.peers = null;
             copy.space = null;
             gic_bytes = std.mem.toBytes(copy);
