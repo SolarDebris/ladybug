@@ -130,6 +130,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import glob
+import hashlib
 import os
 import queue
 import re
@@ -331,8 +332,12 @@ def build(commit) -> str:
 
 def reference_record(ref) -> str | None:
     """The reference build's traces as tracecheck.py --record writes them, kept
-    next to that build so it is recorded once per reference, not per commit."""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), "tracecheck.json")
+    next to that build so it is recorded once per reference, not per commit.
+    Named by the build and the tree that runs it: builds installed side by
+    side (--prefix DIR/bin) share that directory, and a gate run from
+    another worktree records paths into its own tree."""
+    key = hashlib.sha256(f"{os.path.realpath(ref)}\0{REPO}".encode()).hexdigest()[:12]
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), f"tracecheck-{key}.json")
     newest = os.path.getmtime(ref)
     try:   # ... and once per rebuild of the programs it runs
         sys.path.insert(0, HERE)
