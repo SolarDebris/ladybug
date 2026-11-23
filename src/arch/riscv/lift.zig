@@ -953,3 +953,20 @@ test "compressed instructions expand to their 32-bit forms" {
     try t.expectEqual(@as(?u32, null), expand(0x1006)); // c.slli with shamt[5]
     try t.expectEqual(@as(?u32, null), expand(0x2502)); // c.fldsp
 }
+
+test "RV64's compressed instructions expand to their 32-bit forms" {
+    const t = std.testing;
+    // Encodings from llvm-mc -triple riscv64 -mattr=+c --show-encoding.
+    try t.expectEqual(@as(?u32, 0x00853403), expandX(64, 0x6500)); // c.ld s0, 8(a0)
+    try t.expectEqual(@as(?u32, 0x00853423), expandX(64, 0xe500)); // c.sd s0, 8(a0)
+    try t.expectEqual(@as(?u32, 0x00813503), expandX(64, 0x6522)); // c.ldsp a0, 8(sp)
+    try t.expectEqual(@as(?u32, 0x00a13423), expandX(64, 0xe42a)); // c.sdsp a0, 8(sp)
+    try t.expectEqual(@as(?u32, 0xfff5051b), expandX(64, 0x357d)); // c.addiw a0, -1
+    try t.expectEqual(@as(?u32, 0x00b4043b), expandX(64, 0x9c2d)); // c.addw s0, a1
+    try t.expectEqual(@as(?u32, 0x40b4043b), expandX(64, 0x9c0d)); // c.subw s0, a1
+    try t.expectEqual(@as(?u32, 0x03f51513), expandX(64, 0x157e)); // c.slli a0, 63
+    try t.expectEqual(@as(?u32, 0x42145413), expandX(64, 0x9405)); // c.srai s0, 33
+    try t.expectEqual(@as(?u32, null), expandX(64, 0x2001)); // c.addiw to x0
+    try t.expectEqual(@as(?u32, null), expandX(64, 0x2502)); // c.fldsp
+    try t.expectEqual(@as(?u32, null), expand(0x6500)); // RV32's c.flw
+}
