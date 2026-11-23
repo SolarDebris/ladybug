@@ -385,6 +385,18 @@ Buildroot's userland licences (busybox GPL-2.0, musl MIT).
 | `riscv32/fw_dynamic.bin` (sha256 `46ab8b9a00fe82e7c5c89c86ce2037ccef96e7140a1b4916287b2a0b079c618d`) | RV32IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic (reads QEMU's fw_dynamic_info through a2) | `-bios` for the kernel below |
 | `riscv32/Image` (sha256 `2c34280e5804f183adfbefd1ec50656a41d8da3816fb7686b47e2ef57d336f98`) | RV32IMAC, ilp32 (soft-float) | raw Linux Image (34 MB with its initramfs), loaded at 0x80400000 | Linux 6.12.47 rv32_defconfig, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv32 -M virt -cpu <oracle_riscv.CPU> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py's -icount options): `ladybug login:`, and `root` gives the shell |
 
+## RISC-V64 Linux (built, not downloaded)
+
+`firmware/build_riscv64.sh` does the same for RV64 (PLAN.md M20, RV64-5):
+the same Buildroot release and download cache, an RV64IMAC lp64 soft-float
+userland (the hart has no F/D, so no distribution's lp64d one runs), into
+`images/linux/riscv64/`. Licences as RISC-V32's.
+
+| Image | Arch | Format | Facts | Expected behaviour (QEMU) |
+|---|---|---|---|---|
+| `riscv64/fw_dynamic.bin` (sha256 `214706904d648b3ef895ad9f17d894aed5d2a7baa4967eb656e8ae4c330bc02d`) | RV64IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic | `-bios` for the kernel below |
+| `riscv64/Image` (sha256 `81c86c168dd23e951ab7192996dcbf34e9ff6fdefcbcd6e5b9f7e089882b5cb2`) | RV64IMAC, lp64 (soft-float) | raw Linux Image (31 MB with its initramfs), loaded at 0x80200000 | Linux 6.12.47 defconfig without modules, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv64 -M virt -cpu <oracle_riscv.CPU64> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv64-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py --xlen 64's -icount options): `ladybug login:`, and `root` gives the shell |
+
 ## Per-architecture acceptance material (all-ARM roadmap)
 
 Ground-truth test programs, QEMU + Unicorn oracles, and real images for each
