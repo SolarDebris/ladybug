@@ -1536,8 +1536,12 @@ pub const Cpu = struct {
         const kind: emu.space.AccessKind = if (write) .write else .read;
         var regs = self.regimeRegs(el);
         if (two_stage) self.withStage2(&regs);
+        // PAR_EL1.NS: a Non-secure regime's always; a Secure one's from the
+        // descriptor (QEMU's do_ats_write).
+        const secure = el == 3 or (el <= 1 and self.secureBelowEl3());
         if (regs.sctlr & 1 == 0 and regs.s2 == null) {
-            self.sys.par = (va & 0x0000_ffff_ffff_f000) | (1 << 11);
+            // Translation off: Device-nGnRnE, reported outer shareable.
+            self.sys.par = (va & 0x0000_ffff_ffff_f000) | (1 << 11) | (2 << 7) | (if (secure) 0 else @as(u64, 1 << 9));
             return;
         }
         var tlb: mmu_mod.Tlb = .{};
@@ -1553,8 +1557,11 @@ pub const Cpu = struct {
             else => self.sys.mair,
         };
         const attr = (mair >> (attr_idx * 8)) & 0xff;
-        const sh = (f.leaf >> 8) & 3;
-        self.sys.par = (pa & 0x0000_ffff_ffff_f000) | (attr << 56) | (1 << 11) | (1 << 9) | (sh << 7);
+        // Device and Normal Non-cacheable memory read as outer shareable
+        // (QEMU's par_el1_shareability).
+        const sh = if (attr & 0xf0 == 0 or attr == 0x44) 2 else (f.leaf >> 8) & 3;
+        const ns: u64 = if (!secure) 1 else (f.leaf >> 5) & 1;
+        self.sys.par = (pa & 0x0000_ffff_ffff_f000) | (attr << 56) | (1 << 11) | (ns << 9) | (sh << 7);
     }
 
     /// Access to SIMD&FP trapped by CPACR_EL1.FPEN, CPTR_EL2.TFP or
