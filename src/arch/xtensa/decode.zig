@@ -297,8 +297,10 @@ pub fn decode(comptime cfg: Config, w: u32, pc: u32) Insn {
                     i.op = .mov_n;
                 } else if (r == 15) {
                     i.op = switch (t) {
-                        0 => if (s == 0) .ret_n else .invalid,
-                        1 => if (s == 0 and cfg.windowed) .retw_n else .invalid,
+                        // RET.N and RETW.N do not look at s (binutils' and
+                        // QEMU's libisa decode them whatever it holds).
+                        0 => .ret_n,
+                        1 => if (cfg.windowed) .retw_n else .invalid,
                         2 => .break_n,
                         3 => if (s == 0) .nop_n else .invalid,
                         6 => if (s == 0) .ill_n else .invalid,
@@ -371,8 +373,9 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
                     i.op = switch (m) {
                         0 => if (n == 0 and s == 0) .ill else .invalid,
                         2 => switch (n) {
-                            0 => if (s == 0) .ret else .invalid,
-                            1 => if (s == 0 and cfg.windowed) .retw else .invalid,
+                            // As RET.N: s is not looked at.
+                            0 => .ret,
+                            1 => if (cfg.windowed) .retw else .invalid,
                             2 => .jx,
                             else => .invalid,
                         },
@@ -768,46 +771,55 @@ fn decodeMac16(i: *Insn, w: u32, op1: u8, op2: u8) void {
     i.mx = (i.r >> 2) & 1;
     i.my = ((i.t >> 2) & 1) + 2;
     i.mw = i.r & 3;
+    const r = i.r;
+    const s = i.s;
+    const t = i.t;
+    // The MR operands' fields hold nothing but the register bit: r's bits
+    // 1-0 (mx) and t's bits 3, 1-0 (my) are zero, and so is a field an
+    // operand does not use.
+    const mx_ok = r & 0xb == 0;
+    const my_ok = t & 0xb == 0;
     switch (op2) {
         // MACAA: as, at.
         7 => {
+            if (r != 0) return;
+            if (kind == .umul and op1 >= 4) return;
             i.op = .mac16;
             i.mac = .{ .kind = kind, .src = .aa, .half = half, .ld = 0 };
-            if (kind == .umul and op1 >= 4) i.op = .invalid;
         },
         // MACAD: as, my.
         3 => {
-            if (kind == .umul) return;
+            if (kind == .umul or r != 0 or !my_ok) return;
             i.op = .mac16;
             i.mac = .{ .kind = kind, .src = .ad, .half = half, .ld = 0 };
         },
         // MACDA: mx, at.
         6 => {
-            if (kind == .umul) return;
+            if (kind == .umul or s != 0 or !mx_ok) return;
             i.op = .mac16;
             i.mac = .{ .kind = kind, .src = .da, .half = half, .ld = 0 };
         },
         // MACDD: mx, my.
         2 => {
-            if (kind == .umul) return;
+            if (kind == .umul or s != 0 or !mx_ok or !my_ok) return;
             i.op = .mac16;
             i.mac = .{ .kind = kind, .src = .dd, .half = half, .ld = 0 };
         },
         // MACDA with a load: .ldinc (4), .lddec (5).
         4, 5 => {
-            if (kind != .mula) return;
+            if (kind != .mula or r & 8 != 0) return;
             i.op = .mac16;
             i.mac = .{ .kind = .mula, .src = .da, .half = half, .ld = if (op2 == 4) 4 else -4 };
         },
         // MACDD with a load: .ldinc (0), .lddec (1).
         0, 1 => {
-            if (kind != .mula) return;
+            if (kind != .mula or !my_ok or r & 8 != 0) return;
             i.op = .mac16;
             i.mac = .{ .kind = .mula, .src = .dd, .half = half, .ld = if (op2 == 0) 4 else -4 };
         },
-        // LDINC (8), LDDEC (9): op1 0, t 0.
+        // LDINC (8), LDDEC (9): op1 0, t 0, r's top bits 0.
         8, 9 => {
-            if (op1 != 0 or i.t != 0) return;
+            if (op1 != 0 or t != 0 or r & 0xc != 0) return;
             i.op = .mac16;
             i.mac = .{ .kind = .none, .src = .aa, .half = 0, .ld = if (op2 == 8) 4 else -4 };
         },

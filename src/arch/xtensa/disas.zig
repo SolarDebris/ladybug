@@ -45,7 +45,7 @@ pub fn srName(n: u32) ?[]const u8 {
         SR.DBREAKA0 + 1 => "dbreaka1",
         SR.DBREAKC0 => "dbreakc0",
         SR.DBREAKC0 + 1 => "dbreakc1",
-        SR.CONFIGID0 => "configid0",
+        SR.CONFIGID0 => "176",
         SR.EPC1 => "epc1",
         SR.EPC1 + 1 => "epc2",
         SR.EPC1 + 2 => "epc3",
@@ -60,7 +60,7 @@ pub fn srName(n: u32) ?[]const u8 {
         SR.EPS2 + 3 => "eps5",
         SR.EPS2 + 4 => "eps6",
         SR.EPS2 + 5 => "eps7",
-        SR.CONFIGID1 => "configid1",
+        SR.CONFIGID1 => "208",
         SR.EXCSAVE1 => "excsave1",
         SR.EXCSAVE1 + 1 => "excsave2",
         SR.EXCSAVE1 + 2 => "excsave3",
@@ -115,10 +115,10 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
     switch (i.op) {
         .invalid => return false,
         .ill, .ret, .retw, .isync, .rsync, .esync, .dsync, .excw, .memw, .extw, .nop, .rfe, .rfde, .rfwo, .rfwu,
-        .syscall, .simcall, .ret_n, .retw_n, .nop_n, .ill_n,
+        .syscall, .simcall, .ret_n, .retw_n, .nop_n, .ill_n, .rer, .wer,
         => try w.writeAll(mnemonic(i.op)),
         .jx, .callx0, .callx4, .callx8, .callx12, .ssr, .ssl, .ssa8l, .ssa8b, .iitlb, .idtlb => try w.print("{s}\ta{d}", .{ mnemonic(i.op), s }),
-        .movsp, .nsa, .nsau, .ritlb0, .ritlb1, .rdtlb0, .rdtlb1, .pitlb, .pdtlb, .witlb, .wdtlb, .rer, .wer, .lict, .licw, .sict, .sicw, .ldct, .sdct, .mov_n => try w.print("{s}\ta{d}, a{d}", .{ mnemonic(i.op), t, s }),
+        .movsp, .nsa, .nsau, .ritlb0, .ritlb1, .rdtlb0, .rdtlb1, .pitlb, .pdtlb, .witlb, .wdtlb, .lict, .licw, .sict, .sicw, .ldct, .sdct, .mov_n => try w.print("{s}\ta{d}, a{d}", .{ mnemonic(i.op), t, s }),
         .rfi, .waiti, .ssai, .break_n => {
             try w.print("{s}\t", .{mnemonic(i.op)});
             try imm(w, i.imm);
@@ -137,8 +137,18 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
         .sext, .clamps => try w.print("{s}\ta{d}, a{d}, {d}", .{ mnemonic(i.op), r, s, i.imm }),
         .extui => try w.print("extui\ta{d}, a{d}, {d}, {d}", .{ r, t, i.imm, i.imm2 }),
         .rsr, .wsr, .xsr => {
-            const n = srName(i.imm) orelse return false;
+            var n = srName(i.imm) orelse return false;
             if (!cfg.hasSr(@intCast(i.imm))) return false;
+            // Which of the three the ISA has for the read-only and write-only
+            // registers (binutils' decode: wsr.176 is there, xsr.176 not).
+            const ok = switch (i.imm) {
+                SR.MMID, SR.INTCLEAR => i.op == .wsr,
+                SR.CONFIGID0, SR.INTSET => i.op != .xsr,
+                SR.CONFIGID1, SR.PRID => i.op == .rsr,
+                else => true,
+            };
+            if (!ok) return false;
+            if (i.imm == SR.INTSET and i.op == .wsr) n = "intset";
             try w.print("{s}.{s}\ta{d}", .{ mnemonic(i.op), n, t });
         },
         .rur => {
@@ -183,7 +193,10 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
         },
         .bbci, .bbsi => try w.print("{s}\ta{d}, {d}, 0x{x}", .{ mnemonic(i.op), s, i.imm2, i.imm }),
         .bnone, .beq, .blt, .bltu, .ball, .bbc, .bany, .bne, .bge, .bgeu, .bnall, .bbs => try w.print("{s}\ta{d}, a{d}, 0x{x}", .{ mnemonic(i.op), s, t, i.imm }),
-        .entry => try w.print("entry\ta{d}, {d}", .{ s, i.imm }),
+        .entry => {
+            try w.print("entry\ta{d}, ", .{s});
+            try imm(w, i.imm);
+        },
         .mac16 => try formatMac(w, i),
     }
     return true;
