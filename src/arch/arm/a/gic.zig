@@ -395,7 +395,7 @@ pub const Gic = struct {
             0x000 => self.dist_ctlr,
             // ITLinesNumber; one CPU; SecurityExtn as the GIC has them.
             0x004 => (N / 32) - 1 | (if (self.hasSecurity()) @as(u32, 1 << 10) else 0),
-            0x008 => 0x0200_043b, // GICD_IIDR, as QEMU's
+            0x008 => 0x0000_043b, // GICD_IIDR, as QEMU 11.1.1 reads it
             0x080...0x0fc => if (idx < W) self.group[idx] else 0,
             0x100...0x17c, 0x180...0x1fc => if (idx < W) self.enabled[idx] else 0,
             0x200...0x27c, 0x280...0x2fc => if (idx < W) self.pendingWord(idx) else 0,
@@ -808,7 +808,7 @@ pub const Gic = struct {
                 }
                 break :blk v;
             },
-            0xfc => 0x0202_043b, // GICC_IIDR: GICv2, as QEMU's
+            0xfc => 0x0002_043b, // GICC_IIDR: GICv2, as QEMU 11.1.1 reads it
             else => 0,
         };
     }
