@@ -71,9 +71,13 @@ ARCHES = {
         # Tests of the GICv2 run on virt's default GIC (oracle_a64.py's
         # board too); the rest keep gic-version=3 for t_gicv3. t_fp16
         # reports ID_AA64PFR0, whose GIC field says which.
-        boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt"},
-        # ... and ladybug runs t_gicv3 on a GICv3 machine of its own.
-        lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json"}),
+        boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt",
+                "t_el3": "virt,secure=on,virtualization=on"},
+        # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
+        # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
+        lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
+                   "t_el3": "../../../machines/virt-a53-secure.json"},
+        otest_flags={"t_el3": ["--board", "virt,secure=on,virtualization=on"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(
         dir="../mips", make=["make", "-s"],

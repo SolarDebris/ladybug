@@ -95,6 +95,13 @@ export GIT_CEILING_DIRECTORIES="$IMG"
 # on the host's python, as optee-os's below.
 export PYTHON3="$PY"
 
+# The host's CMake, whatever its version: Buildroot's own (3.31, built when
+# the host's is 4.0 or later) does not bootstrap under the C++17 g++ wrapper
+# the RISC-V builds left in hosttools/ -- and optee-client and optee-test,
+# the only CMake packages here, build with 4.x given the policy floor.
+CMAKE="$(command -v cmake)"
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
 TOOLS="$IMG/_build/hosttools"
 [[ -d "$TOOLS/bin" ]] && export PATH="$TOOLS/bin:$PATH"   # the RISC-V builds' bc
 
@@ -197,7 +204,7 @@ make -C "$BR" O="$OUT" BR2_DEFCONFIG="$OUT/ladybug_tfa_defconfig" defconfig >/de
 say "build (log: $OUT/build.log)"
 # No GCC to build (the toolchain is prebuilt), so the tree stays near 150k
 # files: one pass, and build/ goes at the end.
-make -C "$BR" O="$OUT" -j"$(nproc)" > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
+make -C "$BR" O="$OUT" BR2_CMAKE="$CMAKE" -j"$(nproc)" > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
 
 I="$OUT/images"
 # The secure flash: BL1 at 0, the FIP at 0x40000 (PLAT_QEMU_FIP_BASE).

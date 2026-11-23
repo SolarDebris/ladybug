@@ -143,8 +143,12 @@ pub const Machine = struct {
     /// RISC-V: virt's sifive_test device (poweroff, reboot), or null.
     test_device: ?u64 = null,
     /// HVC is answered by PSCI firmware (QEMU's virt board, `method =
-    /// "hvc"` in its device tree).
+    /// "hvc"` in its device tree) -- SMC, on a core with EL2 or EL3.
     psci: bool = false,
+    /// AArch64: the highest exception level the core has ("exception_levels":
+    /// 1, 2 with EL2 as QEMU's `virtualization=on`, 3 with EL3 as its
+    /// `secure=on`), where reset starts.
+    el_max: u2 = 1,
     /// MIPS: time to the instruction, as QEMU's icount keeps it (`{
     /// "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }`: each
     /// instruction 512 ns, Count at 160 MHz, 61 instructions of boot stub
@@ -400,7 +404,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
         "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
-        "entry_state",
+        "entry_state",          "exception_levels",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -507,6 +511,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             return Error.BadValue;
         },
     };
+    if (try optNumber(obj, "exception_levels", diag)) |n| {
+        if (n < 1 or n > 3) {
+            diag.set("exception_levels", .{});
+            return Error.BadValue;
+        }
+        m.el_max = @intCast(n);
+    }
     if (obj.get("timebase")) |v| {
         const o = switch (v) {
             .object => |o| o,

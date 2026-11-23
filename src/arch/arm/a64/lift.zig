@@ -69,6 +69,9 @@ pub const HelperId = enum(u32) {
     /// (accumulator, data, bytes | castagnoli << 8) -> value: CRC32 and
     /// CRC32C (`crypto.crc32`). Pure.
     crc32,
+    /// (pc): the instruction after an illegal exception return, with
+    /// PSTATE.IL set: the Illegal State exception (EC 0x0e).
+    illegal_state,
 };
 
 /// Where the lifter's globals live in the CPU state.
@@ -99,6 +102,10 @@ pub const MODE_EL_MASK: u64 = 3;
 /// SIMD&FP instructions may run (CPACR_EL1.FPEN allows them at this EL);
 /// otherwise each traps.
 pub const MODE_FP: u64 = 1 << 2;
+
+/// PSTATE.IL: an illegal exception return left it set, and the block's
+/// first instruction is an Illegal State exception instead.
+pub const MODE_IL: u64 = 1 << 3;
 
 const G = struct {
     x: [31]TempRef,
@@ -141,6 +148,14 @@ pub fn translate(space: *AddressSpace, layout: Layout, target: Target, start: u6
         const next = pc +% 4;
         try b.insnStart(pc, 0);
         n += 1;
+        if (mode & MODE_IL != 0) {
+            try b.movi(.i64, g.pc, pc);
+            const at = try b.constant(.i64, pc);
+            try b.callHelper(@intFromEnum(HelperId.illegal_state), .i64, null, &.{at}, .{});
+            try b.exitTb(0);
+            b.pc_end = next;
+            return;
+        }
         var l = L{
             .b = b,
             .g = &g,

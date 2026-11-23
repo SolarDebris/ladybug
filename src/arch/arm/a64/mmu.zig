@@ -1,5 +1,8 @@
 //! VMSAv8-64 stage 1 translation for the EL1&0 regime (DDI 0487, D8): what
-//! an AArch64 core at EL1 with no EL2 has.
+//! an AArch64 core at EL1 with no EL2 has -- and the EL2 and EL3 regimes'
+//! (`Regs.single`): one range (TTBR0_ELx, T0SZ, TG0, TCR_ELx.TBI at bit
+//! 20), no ASID, one privilege: AP[2] says read-only, XN (bit 54, and
+//! XNTable) execute-never, AP[1], PXN and APTable[0] mean nothing.
 //!
 //! The VA picks TTBR0_EL1 or TTBR1_EL1 by its top bits (bit 55 when
 //! TCR_EL1.TBIx ignores the top byte), each half with its own size
@@ -29,6 +32,8 @@ pub const Regs = struct {
     ttbr0: u64,
     ttbr1: u64,
     gran16: bool = false,
+    /// The EL2 or EL3 regime: one range, one privilege, no ASIDs.
+    single: bool = false,
 };
 
 /// The status code of the last failed translation: ESR's DFSC/IFSC. On
@@ -141,23 +146,24 @@ fn readDesc(space: *AddressSpace, pa: u64) ?u64 {
 /// physical address, or `error.Translation` with `fault.fsc` saying why.
 pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: AccessKind, priv: bool, fault: *Fault) AccessError!u64 {
     const tcr = regs.tcr;
-    const half: u1 = @truncate(va >> 55);
-    const tbi = (tcr >> (37 + @as(u6, half))) & 1 == 1;
-    // With TBI the top byte is a tag: what counts is bit 55, extended.
-    const clean: u64 = if (tbi) @bitCast(@as(i64, @bitCast(va << 8)) >> 8) else va;
+    const half: u1 = if (regs.single) 0 else @truncate(va >> 55);
+    const tbi = if (regs.single) (tcr >> 20) & 1 == 1 else (tcr >> (37 + @as(u6, half))) & 1 == 1;
+    // With TBI the top byte is a tag: what counts is bit 55, extended --
+    // or, with one range, nothing (the top byte reads as zero).
+    const clean: u64 = if (!tbi) va else if (regs.single) va & 0x00ff_ffff_ffff_ffff else @bitCast(@as(i64, @bitCast(va << 8)) >> 8);
     const tsz_raw: u6 = @truncate(if (half == 0) tcr & 0x3f else (tcr >> 16) & 0x3f);
     const tsz: u6 = std.math.clamp(tsz_raw, 16, 39);
     const inputsize: u7 = 64 - @as(u7, tsz);
     const top = clean >> @intCast(inputsize);
     const fits = if (half == 0) top == 0 else top == (~@as(u64, 0) >> @intCast(inputsize));
-    const epd = (tcr >> (if (half == 0) @as(u6, 7) else 23)) & 1 == 1;
+    const epd = !regs.single and (tcr >> (if (half == 0) @as(u6, 7) else 23)) & 1 == 1;
     if (!fits or epd) {
         fault.fsc = Fault.translation(0);
         return AccessError.Translation;
     }
     const ttbr = if (half == 0) regs.ttbr0 else regs.ttbr1;
     const asid_ttbr = if ((tcr >> 22) & 1 == 1) regs.ttbr1 else regs.ttbr0;
-    const asid: u16 = if ((tcr >> 36) & 1 == 1) @truncate(asid_ttbr >> 48) else @as(u16, @truncate(asid_ttbr >> 48)) & 0xff;
+    const asid: u16 = if (regs.single) 0 else if ((tcr >> 36) & 1 == 1) @truncate(asid_ttbr >> 48) else @as(u16, @truncate(asid_ttbr >> 48)) & 0xff;
     const vpn = clean >> 12;
     if (tlb.find(vpn, asid)) |e| {
         if (!allowed(e.perms, kind, priv)) {
@@ -211,7 +217,7 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
             return AccessError.Translation;
         }
         var ap: u2 = @truncate(desc >> 6); // AP[2:1]
-        if (ap_table & 1 != 0) ap &= 0b10; // no EL0 access below
+        if (ap_table & 1 != 0 and !regs.single) ap &= 0b10; // no EL0 access below
         if (ap_table & 2 != 0) ap |= 0b10; // read-only below
         const el0_rw = ap == 0b01;
         const wxn = (regs.sctlr >> 19) & 1 == 1;
@@ -223,14 +229,19 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
             .r0 = ap & 1 != 0,
             .w0 = writable0,
         };
-        p.x1 = (desc >> 53) & 1 == 0 and !pxn_table and !el0_rw and !(wxn and writable1);
-        p.x0 = (desc >> 54) & 1 == 0 and !uxn_table and !(wxn and writable0);
+        if (regs.single) {
+            p = .{ .r1 = true, .w1 = writable1 };
+            p.x1 = (desc >> 54) & 1 == 0 and !uxn_table and !(wxn and writable1);
+        } else {
+            p.x1 = (desc >> 53) & 1 == 0 and !pxn_table and !el0_rw and !(wxn and writable1);
+            p.x0 = (desc >> 54) & 1 == 0 and !uxn_table and !(wxn and writable0);
+        }
         const out = (desc & 0x0000_ffff_ffff_ffff & ~((@as(u64, 1) << @intCast(shift)) - 1)) | (clean & ((@as(u64, 1) << @intCast(shift)) - 1));
         fault.leaf = desc;
-        if ((desc >> 11) & 1 != 0 and half == 1) tlb.upper_ng = true;
+        if (!regs.single and (desc >> 11) & 1 != 0 and half == 1) tlb.upper_ng = true;
         tlb.put(.{
             .valid = true,
-            .global = (desc >> 11) & 1 == 0,
+            .global = regs.single or (desc >> 11) & 1 == 0,
             .vpn = vpn,
             .asid = asid,
             .ppn = out >> 12,

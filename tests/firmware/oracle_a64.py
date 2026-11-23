@@ -91,13 +91,13 @@ def parse_states(text, limit=None):
     return out
 
 
-def run_qemu(image, timeout, done_regex, trace, workdir, uart):
+def run_qemu(image, timeout, done_regex, trace, workdir, uart, board="virt"):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     for p in (serial, log):
         if os.path.exists(p):
             os.unlink(p)
-    cmd = ["qemu-system-aarch64", "-M", "virt", "-cpu", "cortex-a53", "-m", "512",
+    cmd = ["qemu-system-aarch64", "-M", board, "-cpu", "cortex-a53", "-m", "512",
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image]
     if trace:
@@ -186,6 +186,8 @@ def main(argv=None):
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{16}$|^UNHANDLED|^FAULT")
     ap.add_argument("--max-insns", type=int, default=20_000_000)
     ap.add_argument("--workdir")
+    ap.add_argument("--board", default="virt",
+                    help="QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3 tests)")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     if a.oracle == "unicorn":
@@ -196,7 +198,7 @@ def main(argv=None):
         import atexit, shutil
         atexit.register(shutil.rmtree, wd, True)
     os.makedirs(wd, exist_ok=True)
-    text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart)
+    text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart, a.board)
     sys.stdout.write(text)
     if a.trace_file:
         # read at most ~ (max_insns+64) states' worth of log: a WFI loop under
