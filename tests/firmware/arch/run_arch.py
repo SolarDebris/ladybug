@@ -405,7 +405,7 @@ def main(argv=None):
                         tnote = (f"  trace: {n} insns == {who}{retried}" if fd is None and n > 0
                                  else f"  trace: DIFF vs {who} at #{fd[0]} pc={fd[1]} {fd[2]}" if fd
                                  else f"  trace: {who} produced nothing"
-                                      f" ({getattr(other, 'why', None) or getattr(ref, 'why', None) or 'no reason given'})")
+                                      f" ({getattr(raw, 'why', None) or getattr(ref, 'why', None) or 'no reason given'})")
                         if fd is not None or n == 0:
                             ok = False
             # Counted after the trace diff, so a trace regression fails the
