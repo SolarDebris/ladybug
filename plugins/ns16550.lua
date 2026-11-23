@@ -20,6 +20,7 @@
 --   { "name": "uart0", "plugin": "ns16550.lua", "model": "ns16550",
 --     "base": "0x10000000", "size": "0x100", "irq": 10,
 --     "args": { "rx": "console", "baudbase": 399193, "tick_ns": 8, "boot_ticks": 6 } }
+-- ("regshift": 2 spaces the registers 4 bytes apart.)
 
 local NS = 1000000000
 local K_POLL, K_TIMEOUT = 0, 1
@@ -126,6 +127,9 @@ function ns16550.create(dev, args)
     tick = math.tointeger(args.tick_ns) or 1,
     boot = math.tointeger(args.boot_ticks) or 0,
     poll = math.tointeger(args.poll) or 100000,
+    -- Registers 1 << regshift bytes apart (QEMU's serial_mm: the xtfpga
+    -- boards' is 2).
+    regshift = math.tointeger(args.regshift) or 0,
   }
   power_on(u)
   return u
@@ -155,6 +159,7 @@ end
 
 function ns16550.read(self, dev, offset, size)
   local u = self
+  offset = offset >> u.regshift
   if offset == 0 then
     if u.lcr & LCR_DLAB ~= 0 then return u.divider & 0xff end
     local ret
@@ -205,6 +210,7 @@ end
 
 function ns16550.write(self, dev, offset, size, val)
   local u = self
+  offset = offset >> u.regshift
   val = val & 0xff
   if offset == 0 or (offset == 1 and u.lcr & LCR_DLAB ~= 0) then
     if u.lcr & LCR_DLAB ~= 0 then

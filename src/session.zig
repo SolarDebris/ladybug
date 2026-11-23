@@ -16,6 +16,7 @@ const emu = @import("emu.zig");
 const arm = @import("arch/arm.zig");
 const mips = @import("arch/mips.zig");
 const riscv = @import("arch/riscv.zig");
+const xtensa = @import("arch/xtensa.zig");
 const x86 = @import("arch/x86.zig");
 const loader = @import("loader.zig");
 
@@ -55,6 +56,8 @@ pub const frontends = [_]type{
     mips.Frontend,
     riscv.Frontend,
     riscv.Frontend64,
+    xtensa.FrontendDc233c,
+    xtensa.FrontendLx106,
     x86.Frontend,
 };
 

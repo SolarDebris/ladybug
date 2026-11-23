@@ -271,7 +271,7 @@ pub fn loadFile(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64) !I
 
 /// The architectures an ELF image may be for. The KVM half runs x86; the
 /// emulator starts with 32-bit ARM.
-pub const ElfArch = enum { x86, arm, aarch64, mips, mipsel, riscv32, riscv64 };
+pub const ElfArch = enum { x86, arm, aarch64, mips, mipsel, riscv32, riscv64, xtensa };
 
 /// As `loadFile`, for an image of the given architecture.
 pub fn loadFileFor(gpa: Allocator, io: std.Io, path: []const u8, flat_addr: u64, arch: ElfArch) !Image {
@@ -355,6 +355,7 @@ pub fn elfArchOf(bytes: []const u8) ?ElfArch {
         183 => .aarch64,
         8 => if (big) .mips else .mipsel,
         243 => if (bytes[elf.EI.CLASS] == elf.ELFCLASS64) .riscv64 else .riscv32,
+        94 => .xtensa,
         else => null,
     };
 }
@@ -416,7 +417,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
             .x86 => if (eh.e_machine != .X86_64) return Error.NotX86,
             .aarch64 => if (eh.e_machine != .AARCH64) return Error.WrongMachine,
             .riscv64 => if (eh.e_machine != .RISCV) return Error.WrongMachine,
-            .arm, .mips, .mipsel, .riscv32 => return Error.WrongMachine,
+            .arm, .mips, .mipsel, .riscv32, .xtensa => return Error.WrongMachine,
         }
         entry = eh.e_entry;
         phoff = @intCast(eh.e_phoff);
@@ -429,6 +430,7 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
             .arm => if (eh.e_machine != .ARM) return Error.WrongMachine,
             .mips, .mipsel => if (eh.e_machine != .MIPS) return Error.WrongMachine,
             .riscv32 => if (eh.e_machine != .RISCV) return Error.WrongMachine,
+            .xtensa => if (eh.e_machine != .XTENSA) return Error.WrongMachine,
             .aarch64, .riscv64 => return Error.WrongMachine,
         }
         entry = eh.e_entry;

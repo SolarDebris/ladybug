@@ -17,6 +17,7 @@ pub const arm_m = arm.m;
 pub const mips = @import("arch/mips.zig");
 /// The RISC-V32 frontend.
 pub const riscv = @import("arch/riscv.zig");
+pub const xtensa = @import("arch/xtensa.zig");
 /// The x86 frontend's decoder and disassembler (16-, 32- and 64-bit).
 pub const x86 = @import("arch/x86.zig");
 pub const loader = @import("loader.zig");
@@ -60,6 +61,7 @@ test {
     _ = arm;
     _ = mips;
     _ = riscv;
+    _ = xtensa;
     _ = x86;
     _ = loader;
     _ = image_formats;
