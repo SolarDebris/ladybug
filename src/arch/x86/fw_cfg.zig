@@ -353,7 +353,8 @@ test "fw_cfg: the data port reads an item a byte at a time" {
     f.portWrite(0, 2, K.file_dir);
     for ([_]u8{ 0, 0, 0, 6 }) |b| try std.testing.expectEqual(@as(u64, b), f.portRead(1, 1));
     f.portWrite(0, 2, K.kernel_size);
-    try std.testing.expectEqual(@as(u64, 0x400), f.portRead(1, 1) << 8 | 0);
+    // 0x1400 bytes less two setup sectors, little-endian.
+    for ([_]u8{ 0x00, 0x10, 0, 0 }) |b| try std.testing.expectEqual(@as(u64, b), f.portRead(1, 1));
     // The DMA register's signature, as a 32-bit IN of each half sees it.
     try std.testing.expectEqual(@as(u64, 0x554d_4551), f.dmaRead(0, 4));
 }

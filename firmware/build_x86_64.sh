@@ -43,8 +43,8 @@ BR_SHA=de145eae6b7757504ce39f3e3d3626a2e7379a8acbf1077f1d5a911a56831860
 BC_VER=7.0.3
 BC_SHA=91eb74caed0ee6655b669711a4f350c25579778694df248e28363318e03c7fc4
 
-# What the build gives, every time.
-IMAGE_SHA=
+# What the build gives (one build, 2026-11-22: BR2_REPRODUCIBLE, as for riscv32).
+IMAGE_SHA=e563450f025029a0ca56e1732343f46f2916586efccb075526f6f4b6c5b3dfbc
 # QEMU 11.1.1's qboot.rom.
 QBOOT_SHA=9b9dfc6c25740d6225625570d71cab6805cc9216e68c8932e343266daaeb8c4b
 
@@ -214,4 +214,7 @@ say "build (log: $OUT/build.log)"
 make -C "$BR" O="$OUT" -j"$(nproc)" > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
 cp "$OUT/images/bzImage" "$OUT/build/linux-6.12.47/vmlinux" "$DEST/"
 check "$IMAGE_SHA" "$DEST/bzImage"
+# The build tree is some 700k files (8 GB): gone once the image is out
+# (KEEP_BUILD=1 keeps it, for rebuilding a package).
+[[ -n "${KEEP_BUILD:-}" ]] || rm -rf "$OUT/build"
 say "done: $DEST"

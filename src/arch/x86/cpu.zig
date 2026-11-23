@@ -29,6 +29,7 @@ const paging = @import("paging.zig");
 const simd = @import("simd.zig");
 const x87 = @import("x87.zig");
 const vec_lift = @import("vec_lift.zig");
+const debug_wake = false;
 const board_mod = @import("board.zig");
 const fw_cfg_mod = @import("fw_cfg.zig");
 const F = lift.F;
@@ -869,19 +870,21 @@ pub const Cpu = struct {
             const deadline: u64 = @intCast(@min(ta, tp));
             if (self.sleeping and now > self.sleep_at and now == (if (ta <= tp) self.timer_due else self.pit_due)) {
                 self.skew = (now + self.cfg.tsc_boot) * self.cfg.tick_ns - deadline;
+                if (debug_wake) std.debug.print("wake-event now={d} deadline={d} skew={d} {s}\n", .{ now, deadline, self.skew, if (ta <= tp) "apic" else "pit" });
             }
-            if (ta <= tp) {
-                self.board.timerFire();
-                self.armTimer();
-            } else {
-                self.board.pitFire();
-                self.armPit();
-            }
+            if (ta <= tp) self.board.timerFire() else self.board.pitFire();
+            if (debug_wake and now > 44883300 and now < 44883500) std.debug.print("fire now={d} ta={d} tp={d} hard={} irr={x} isr={x} ioirr={x} red2={x}\n", .{ now, ta, tp, self.board.hard, self.board.lapic.irr[1], self.board.lapic.isr[1], self.board.ioapic.irr, self.board.ioapic.ioredtbl[2] });
+            self.armTimer();
+            self.armPit();
+            // Woken by it, the CPU runs before a later deadline in the
+            // same tick fires (QEMU's next budget is at least one).
+            if (self.sleeping and self.board.hard and self.state.flags_rest & F.if_ != 0) break;
         }
         if (!self.board.hard) return null;
         if (self.state.flags_rest & F.if_ == 0 or self.sys.shadow != 0) return null;
         self.board.hard = false;
         const vec = self.board.getInterrupt() orelse return null;
+        if (debug_wake) std.debug.print("irq now={d} vec={x} pc={x} pit_next={d} pit_count={d} load={d} mode={d} apic_exp={d}\n", .{ now, vec, self.pc(), self.board.pit[0].next_transition_time, self.board.pit[0].count, self.board.pit[0].count_load_time, self.board.pit[0].mode, self.board.lapic.timer_expiry });
         self.sleeping = false;
         settle.run();
         const rip = self.state.rip;

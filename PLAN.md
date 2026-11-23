@@ -2480,9 +2480,10 @@ SYSCALL; no SSSE3/SSE4, AVX, XSAVE, SMEP/SMAP, PCID. That is the
 x86-64 baseline a compiler targets by default, and a kernel on it saves
 FP state with FXSAVE. The board is QEMU's **microvm**: no PCI, no ACPI
 needed, an ISA 16550, the i8259 pair, the PIT, the RTC, a LAPIC and an
-IOAPIC, and fw_cfg. Its firmware, qboot (`bios-microvm.bin`, in QEMU's
-share directory), is small: it starts at the reset vector in real mode,
-reads the kernel from fw_cfg and enters it. So the boot covers every
+IOAPIC, and fw_cfg. Its firmware with ACPI off, qboot (`qboot.rom`, in
+QEMU's share directory; `bios-microvm.bin` is SeaBIOS, microvm's with
+ACPI on), is small: it starts at the reset vector in real mode,
+reads the kernel from fw_cfg and enters it at its 32-bit entry. So the boot covers every
 mode from reset, as RISC-V's covered OpenSBI. QEMU 11.1.1 is the
 oracle as before: `-icount`, one instruction per TB, and `-d cpu`. Its
 undefined flags (MUL's ZF, BSF's on zero, a shift's OF beyond 1) are
