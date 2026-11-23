@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# The ESP32-C3 material (PLAN.md M20, ESP32-C3): Espressif's QEMU fork, the
+# oracle, built from its release source; ESP-IDF and its RISC-V toolchain;
+# and ESP-IDF's hello_world for the esp32c3, as the flash image both run.
+#
+#   firmware/build_esp32c3.sh            all three (the first time: ~30 min)
+#   firmware/build_esp32c3.sh qemu       only the QEMU fork
+#   firmware/build_esp32c3.sh idf        only ESP-IDF and its tools
+#   firmware/build_esp32c3.sh app        only hello_world (needs idf)
+#   firmware/build_esp32c3.sh --verify   check what is present
+#
+# Results (git-ignored):
+#   firmware/images/_tools/qemu-esp/bin/qemu-system-riscv32   the fork
+#   firmware/images/_tools/qemu-esp/share/qemu/esp32c3-rom.bin its ROM image
+#   firmware/images/esp32c3/hello_world/flash.bin   the 4 MiB flash image
+#       (bootloader at 0, partition table at 0x8000, the app at 0x10000)
+#   firmware/images/esp32c3/hello_world/{bootloader,hello_world}.elf  symbols
+#   firmware/images/esp32c3/esp32c3-rom.bin         the ROM (a copy of QEMU's)
+#
+# Needs: a C compiler, meson, ninja, glib, pixman, libgcrypt and libslirp for
+# QEMU; git, cmake, ninja and python3 (with venv) for ESP-IDF. Everything is
+# downloaded from Espressif's GitHub repositories and the tool mirror ESP-IDF's
+# own idf_tools.py uses, pinned by SHA-256 (or by git tag and commit).
+#
+# The disk's btrfs metadata is the constraint (see build_riscv64.sh): only
+# what hello_world on the esp32c3 needs is installed -- QEMU's source without
+# its roms/ tree, its build tree deleted once installed; ESP-IDF shallow, with
+# only the submodules the build asks for, and its build/ deleted once the
+# images are copied out.
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+IMG="$HERE/images"
+DL="$IMG/dl/esp32c3"
+SRC="$IMG/_src"
+TOOLS="$IMG/_tools"
+DEST="$IMG/esp32c3"
+mkdir -p "$DL" "$SRC" "$TOOLS" "$DEST"
+
+# Espressif's QEMU fork: the esp-develop branch's release of 2026-11-09.
+QEMU_TAG=esp-develop-9.2.2-20261109
+QEMU_VER=esp_develop_9.2.2_20261109
+QEMU_SRC_SHA=8de22e32eccaccfdc4c3429abf9a3a546c76120fcf129ee8d66a75383e33bdc4
+# Its ESP32-C3 ROM image (pc-bios/esp32c3-rom.bin in that release).
+ROM_SHA=0de1e65020e803bea0d7443dca149d61895e01fca3bb9c82d073234eebd73f99
+QEMU_PREFIX="$TOOLS/qemu-esp"
+
+# ESP-IDF: a release tag, and the commit it names.
+IDF_TAG=v5.5.6
+IDF_COMMIT=
+IDF_DIR="$TOOLS/esp-idf-$IDF_TAG"
+export IDF_TOOLS_PATH="$TOOLS/espressif"
+
+# What the app build gives (empty: not pinned yet).
+FLASH_SHA=
+
+say() { printf '==> %s\n' "$*"; }
+
+fetch() {
+    local url="$1" sum="$2" dest="$3"
+    if [[ -f "$dest" ]] && echo "$sum  $dest" | sha256sum -c --status; then return 0; fi
+    say "download $(basename "$dest")"
+    curl -fL --retry 3 -o "$dest.part" "$url"
+    if ! echo "$sum  $dest.part" | sha256sum -c --status; then
+        echo "SHA-256 mismatch for $url" >&2
+        sha256sum "$dest.part" >&2
+        rm -f "$dest.part"
+        return 1
+    fi
+    mv "$dest.part" "$dest"
+}
+
+check() {
+    local sum="$1" f="$2"
+    [[ -f "$f" ]] || { echo "missing: $f" >&2; return 1; }
+    [[ -n "$sum" ]] || { say "$(basename "$f"): $(sha256sum "$f" | cut -d' ' -f1) (no pinned hash yet)"; return 0; }
+    echo "$sum  $f" | sha256sum -c --status || { echo "$(basename "$f") is not the pinned build:" >&2; sha256sum "$f" >&2; return 1; }
+}
+
+build_qemu() {
+    if [[ -x "$QEMU_PREFIX/bin/qemu-system-riscv32" ]] && check "$ROM_SHA" "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin" 2>/dev/null; then
+        say "QEMU fork already installed"
+    else
+        fetch "https://github.com/espressif/qemu/releases/download/$QEMU_TAG/qemu-$QEMU_VER-src.tar.xz" \
+            "$QEMU_SRC_SHA" "$DL/qemu-$QEMU_VER-src.tar.xz"
+        local src="$SRC/qemu-$QEMU_VER-src"
+        # roms/ is 112k files of firmware sources QEMU's build does not need.
+        [[ -d "$src" ]] || tar -xJf "$DL/qemu-$QEMU_VER-src.tar.xz" -C "$SRC" --exclude='*/roms/*'
+        local build="$IMG/_build/qemu-esp"
+        rm -rf "$build"; mkdir -p "$build"
+        say "configure QEMU (log: $build/build.log)"
+        (cd "$build" && "$src/configure" --prefix="$QEMU_PREFIX" --target-list=riscv32-softmmu \
+            --enable-gcrypt --enable-slirp --disable-docs --disable-sdl --disable-gtk --disable-vnc \
+            --disable-opengl --disable-virglrenderer --disable-spice --disable-curses --disable-tools \
+            --disable-guest-agent --disable-werror --disable-capstone --disable-xen --disable-kvm \
+            --disable-pa --disable-alsa --disable-jack --disable-oss --disable-pipewire --disable-sndio \
+            --disable-libusb --disable-usb-redir --disable-smartcard --disable-rbd --disable-glusterfs \
+            --disable-libiscsi --disable-libnfs --disable-libssh --disable-bpf --disable-vde \
+            --disable-rust --disable-plugins) > "$build/build.log" 2>&1 \
+            || { tail -40 "$build/build.log" >&2; exit 1; }
+        say "build QEMU"
+        make -C "$build" -j"$(nproc)" >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
+        make -C "$build" install >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
+        # The build tree is ~10k files: not kept.
+        rm -rf "$build"
+    fi
+    check "$ROM_SHA" "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin"
+    cp "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin" "$DEST/esp32c3-rom.bin"
+}
+
+# The submodules a minimal hello_world build for the esp32c3 reads; ESP-IDF's
+# own check would clone all 23 (Bluetooth and Wi-Fi blobs, OpenThread, ...).
+IDF_SUBMODULES=(components/heap/tlsf components/mqtt/esp-mqtt components/cmock/CMock components/mbedtls/mbedtls components/bootloader/subproject/components/micro-ecc/micro-ecc)
+
+build_idf() {
+    if [[ ! -d "$IDF_DIR/.git" ]]; then
+        say "clone ESP-IDF $IDF_TAG"
+        git clone --quiet --depth 1 --branch "$IDF_TAG" --single-branch \
+            https://github.com/espressif/esp-idf.git "$IDF_DIR"
+    fi
+    local head; head="$(git -C "$IDF_DIR" rev-parse HEAD)"
+    [[ -z "$IDF_COMMIT" || "$head" == "$IDF_COMMIT" ]] || { echo "ESP-IDF $IDF_TAG is $head, not $IDF_COMMIT" >&2; exit 1; }
+    git -C "$IDF_DIR" submodule update --quiet --init --depth 1 "${IDF_SUBMODULES[@]}"
+    # The toolchain and the ROM ELFs only (no GDB, no OpenOCD), from the URLs
+    # and SHA-256s of ESP-IDF's tools/tools.json; then its Python environment.
+    python3 "$IDF_DIR/tools/idf_tools.py" --non-interactive install riscv32-esp-elf esp-rom-elfs
+    python3 "$IDF_DIR/tools/idf_tools.py" --non-interactive install-python-env
+    # pip's caches are thousands of small files.
+    rm -rf "$IDF_TOOLS_PATH/dist"
+}
+
+# The eFuse block image `idf.py qemu` gives the fork: the esp32c3 entry's
+# default_efuse in ESP-IDF's tools/idf_py_actions/qemu_ext.py (all zero but
+# chip revision 0.3).
+write_efuse() {
+    python3 -I -c '
+import re, sys
+src = open(sys.argv[1]).read()
+blk = src[src.index("\x27esp32c3\x27: QemuTarget("):]
+blk = blk[:blk.index("strap_mode")]
+hexs = "".join(re.findall(r"\x27([0-9a-f]{8,})\x27", blk))
+open(sys.argv[2], "wb").write(bytes.fromhex(hexs))' "$IDF_DIR/tools/idf_py_actions/qemu_ext.py" "$1"
+}
+
+build_app() {
+    [[ -d "$IDF_DIR/.git" ]] || { echo "no ESP-IDF: run $0 idf first" >&2; exit 1; }
+    # ESP-IDF's export.sh, for the two tools installed (its own `export` wants
+    # every tool of every target).
+    local tc py
+    tc="$(echo "$IDF_TOOLS_PATH"/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin)"
+    py="$(echo "$IDF_TOOLS_PATH"/python_env/idf5.5_py*_env)"
+    export PATH="$py/bin:$tc:$PATH" IDF_PYTHON_ENV_PATH="$py"
+    export ESP_ROM_ELF_DIR="$(echo "$IDF_TOOLS_PATH"/tools/esp-rom-elfs/*)/"
+    export IDF_PATH="$IDF_DIR" IDF_SKIP_CHECK_SUBMODULES=1
+    # Reproducible: no build paths or git describe in the images.
+    export GIT_CEILING_DIRECTORIES="$IMG"
+    local proj="$IMG/_build/esp32c3-hello_world"
+    rm -rf "$proj"; mkdir -p "$IMG/_build"
+    cp -r "$IDF_DIR/examples/get-started/hello_world" "$proj"
+    cat > "$proj/sdkconfig.defaults" <<'EOF'
+CONFIG_IDF_TARGET="esp32c3"
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_COMPILE_TIME_DATE=n
+EOF
+    say "build hello_world (log: $proj/build.log)"
+    (cd "$proj" && python3 "$IDF_PATH/tools/idf.py" -B build set-target esp32c3 build) > "$proj/build.log" 2>&1 \
+        || { tail -40 "$proj/build.log" >&2; exit 1; }
+    local out="$DEST/hello_world"
+    mkdir -p "$out"
+    (cd "$proj/build" && python3 -m esptool --chip esp32c3 merge_bin --output "$out/flash.bin" \
+        --fill-flash-size 4MB @flash_args) >> "$proj/build.log" 2>&1
+    cp "$proj/build/hello_world.elf" "$out/hello_world.elf"
+    cp "$proj/build/bootloader/bootloader.elf" "$out/bootloader.elf"
+    cp "$proj/build/partition_table/partition-table.bin" "$out/partition-table.bin"
+    cp "$proj/sdkconfig" "$out/sdkconfig"
+    write_efuse "$out/efuse.bin"
+    # The build tree is thousands of objects: not kept.
+    rm -rf "$proj"
+    check "$FLASH_SHA" "$out/flash.bin"
+}
+
+case "${1:-all}" in
+    --verify)
+        check "$ROM_SHA" "$DEST/esp32c3-rom.bin"
+        check "$FLASH_SHA" "$DEST/hello_world/flash.bin"
+        ;;
+    qemu) build_qemu ;;
+    idf) build_idf ;;
+    app) build_app ;;
+    all) build_qemu; build_idf; build_app ;;
+    *) echo "usage: $0 [qemu|idf|app|--verify]" >&2; exit 2 ;;
+esac
+say "done"
