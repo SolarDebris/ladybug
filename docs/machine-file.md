@@ -103,6 +103,7 @@ IN and OUT reach it.
 |---|---|
 | `entry_state` | The register state to start from, as `tests/firmware/oracle_x86.py`'s `# entry state:` comment writes it: `key=value` words in hex -- the GPRs by name, `rip`, `rflags`, `cpl`, each segment (and `ldtr`, `tr`) as `selector:base:limit:attributes` (QEMU's descriptor flags), `gdtr` and `idtr` as `base:limit`, `cr0` `cr2` `cr3` `cr4`, `dr6`, `dr7`, `efer`. Other words are ignored. |
 | `timebase` | `{ "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": N }`: the TSC is QEMU's `-icount shift=0` clock, one tick an instruction, with `N` instructions before the entry. |
+| `interrupt_controller` | `{ "kind": "microvm", "base": "0xfee00000" }`: QEMU's i8259 pair, PIT, IOAPIC and local APIC in the core, a peripheral's `"irq": n` its ISA line n (`machines/x86-microvm-linux.json`). `"kind": "pc"`: the same, plus QEMU's pc chipset in the core -- the PCI configuration of the i440FX, the PIIX3 and its IDE (no drives), PAM over 0xc0000-0xfffff with the `flash` ROM's top 128 KiB behind it, the i8042 with a PS/2 keyboard and mouse, ports 0x61 and 0x92 -- and fw_cfg with the pc's items; the image is the BIOS, in a `flash` ROM ending at 4 GiB, and RAM must be 128 MiB (`machines/x86-pc-seabios.json`, SeaBIOS). |
 
 ## Memory regions
 

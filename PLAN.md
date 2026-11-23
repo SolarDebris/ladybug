@@ -67,7 +67,8 @@ every ARM profile, MIPS32 and RISC-V32.
 the gate every commit passes on a Debug build.
 
 **Next** (§4): M13 is done (MIPS-1 to MIPS-6, RV-1 to RV-5); M14, the
-x86 frontend, is designed (X86-1 to X86-7) and under way; M15-M21
+x86 frontend, is designed (X86-1 to X86-7) and under way (SeaBIOS boots
+on the pc in step with QEMU, X86-7); M15-M21
 (refactors, a GDB stub, firmware image formats, input record/replay,
 multiple cores, RV64, AArch64 EL2/EL3, Xtensa, ESP32-C3, leftovers)
 are designed and ordered at the end of §4. M21 closed the MIPS timer
@@ -2483,9 +2484,10 @@ SYSCALL; no SSSE3/SSE4, AVX, XSAVE, SMEP/SMAP, PCID. That is the
 x86-64 baseline a compiler targets by default, and a kernel on it saves
 FP state with FXSAVE. The board is QEMU's **microvm**: no PCI, no ACPI
 needed, an ISA 16550, the i8259 pair, the PIT, the RTC, a LAPIC and an
-IOAPIC, and fw_cfg. Its firmware, qboot (`bios-microvm.bin`, in QEMU's
-share directory), is small: it starts at the reset vector in real mode,
-reads the kernel from fw_cfg and enters it. So the boot covers every
+IOAPIC, and fw_cfg. Its firmware with ACPI off, qboot (`qboot.rom`, in
+QEMU's share directory; `bios-microvm.bin` is SeaBIOS, microvm's with
+ACPI on), is small: it starts at the reset vector in real mode,
+reads the kernel from fw_cfg and enters it at its 32-bit entry. So the boot covers every
 mode from reset, as RISC-V's covered OpenSBI. QEMU 11.1.1 is the
 oracle as before: `-icount`, one instruction per TB, and `-d cpu`. Its
 undefined flags (MUL's ZF, BSF's on zero, a shift's OF beyond 1) are
@@ -2876,6 +2878,71 @@ Phases:
   LAPIC timer run on QEMU's icount clock. Acceptance: the kernel's first
   20M instructions match QEMU's fingerprint, and it boots to a shell
   whose console is QEMU's word for word.
+  **Design change (2026-11-22).** The i8259 pair, the PIT and fw_cfg go
+  in the core with the LAPIC and IOAPIC (src/arch/x86/board.zig,
+  fw_cfg.zig; `"interrupt_controller": {"kind": "microvm"}`); only the
+  RTC (plugins/mc146818.lua) and the 16550 stay plugins. The PIC's
+  vector comes from an interrupt-acknowledge the CPU makes at delivery,
+  ISA lines feed the PIC and the IOAPIC both, the PIT drives line 0 on
+  every update as qemu_set_irq does (QEMU re-raises a high line, and an
+  edge-triggered IOAPIC pin takes each raise as an interrupt), and fw_cfg
+  is x86_load_linux's work on the -kernel file -- none of which the
+  plugin ABI says. The firmware is `qboot.rom` (microvm's with ACPI
+  off), not `bios-microvm.bin`.
+  **Done (2026-11-22).** firmware/build_x86_64.sh is Buildroot 2025.11.3
+  as for riscv32 (its own GCC 15.2, x86-64 baseline, musl, BusyBox) and
+  Linux 6.12.47 from a defconfig of its own for microvm: one CPU, no PCI,
+  ACPI, KASLR or CPU-bug mitigations, an LZ4 bzImage holding an
+  uncompressed initramfs, the command line built in (console=ttyS0); it
+  pins the bzImage (one build) and QEMU's qboot.rom by SHA-256 and drops
+  its 8 GB build tree when done. machines/x86-microvm-linux.json is
+  `qemu-system-x86_64 -M microvm,acpi=off,x-option-roms=off,pic=on,pit=on,
+  rtc=on,auto-kernel-cmdline=off -m 128M -icount shift=3,sleep=off -rtc
+  clock=vm,base=...`: qboot in 64 KiB of RAM at the top of 4 GiB, aliased
+  at 0xf0000 (x86_bios_rom_init's writable isa-bios), from the reset
+  vector; fw_cfg on ports 0x510/0x514 with DMA (QEMU's items, the setup
+  sectors with x86_load_linux's header patches, the files in QEMU's
+  sorted order); qboot builds the e820 map and MP table and enters the
+  kernel's 32-bit entry. board.zig ports QEMU 11's i8259.c (ELCR, poll,
+  rotation, the cascade), i8254.c (its transition arithmetic, truncation
+  and the +1 ns included: a mode-2 rising edge is often seen only a tick
+  late, as in QEMU), ioapic.c (version 0x20, remote IRR, EOI broadcast,
+  an MSI to the LAPIC) and apic.c (TPR/PPR, ISR/IRR/TMR, LINT0 ExtINT,
+  the timer from initial_count_load_time, spurious, a disabled APIC);
+  the CPU takes CPU_INTERRUPT_HARD between instructions with IF set and
+  no STI/MOV SS/POP SS shadow (now modelled: one instruction, the block
+  under it is one instruction long), through cpu_get_pic_interrupt,
+  pushing RFLAGS with RF set (QEMU's exception_is_fault calls an external
+  interrupt a fault). Time is the icount clock in ns: the TSC, the PIT and
+  the APIC timer read it at the instruction (counting itself); their
+  deadlines become clocks, fired earliest first; HLT sleeps until one, a
+  wake landing on the deadline itself (the skew, as RISC-V's), and a
+  wake stops at the event that woke it. What the lifter raises (INT n,
+  INT3, a decoded #UD, a translate-time #GP) takes its instruction's
+  time (`exceptionTimed`), as QEMU raises it without rewinding icount --
+  qboot's real-mode INT 10h/15h calls had put the kernel's first RDTSC
+  22 instructions behind. tests/firmware/linux/x86_microvm.py boots it
+  (75 s on a Debug build) and the console -- timestamps, the login,
+  `uname -a`, the arithmetic -- is QEMU's word for word
+  (linux/expected/x86-microvm.{qemu,ladybug}.console); the first 20M
+  instructions from reset match QEMU's trace (50M checked once; tests/firmware/x86/
+  expected/x86-microvm.kernel.sha1, `x86-kernel` in the gate, 2 min);
+  oracle_x86.py --linux traces it. Elsewhere: the engine no longer writes
+  a chain link into a block its lookup freed (a flush or a dropped stale
+  block: alternatives patching hit it); kernel_check.py takes x86's
+  lines of varying width; the System can forward a raise of a line
+  already high (`repeat_raises`, x86 only). Not done: the snapshot of a
+  microvm session keeps the board's state in the core but fw_cfg's
+  contents come from the image again; plugins' time ignores the core's
+  wake skew (the RTC and the 16550 read time a few ns off after a wake --
+  nothing at boot looks); the PIC's special mask and poll mode are
+  ported but unexercised; NMI, SMI, INIT/SIPI are dropped; kvmcheck
+  still delivers no interrupts. X86-7 inherits: the board's devices
+  (PIC, PIT, IOAPIC, LAPIC) for the pc machine as they are; fw_cfg for
+  SeaBIOS needs pc's items (etc/e820 with the BIOS ranges, the ACPI
+  tables QEMU builds, bootorder, etc/smbios); the mc146818 plugin with
+  pc's CMOS bytes; no port 0x61 (pc has the speaker and its PIT gate,
+  microvm does not), no i8042, no PCI config space yet.
 
 - **X86-7. SeaBIOS on the PC.** QEMU's `pc` board as far as SeaBIOS
   (`bios-256k.bin`, QEMU's own) needs to reach its boot prompt: the
@@ -2885,6 +2952,59 @@ Phases:
   QEMU instruction for instruction. Acceptance: SeaBIOS's serial log
   and trace match QEMU's from reset to the boot prompt. OVMF (UEFI on
   q35) comes later, if this one goes well.
+  **Design change (2026-11-23).** The board is pinned minimal:
+  `-M pc-i440fx-11.1,acpi=off,hpet=off,smbus=off,smm=off,vmport=off,
+  graphics=off -global apic-common.vapic=off -nodefaults -boot menu=on`
+  -- no PIIX4 PM (so no ACPI tables to build: fw_cfg's are the e820,
+  SMBIOS, boot-fail-wait, bootorder, bios-geometry and the fixed items),
+  no kvmvapic option ROM, no VGA (with no graphics SeaBIOS's console is
+  COM1, its sercon; the debug port is compiled out of the bios-256k.bin
+  QEMU ships here, Arch's seabios 1.17.0-2, so the serial port is the
+  log). Without a VGA, 0xa0000-0xbffff is QEMU's unassigned PCI space,
+  not a text buffer. The chipset goes in the core (src/arch/x86/pc.zig,
+  `"interrupt_controller": {"kind": "pc"}`) with the PIC/PIT/APICs: PCI
+  configuration and PAM remap memory, port 0x61 reads the PIT's channel
+  2, and the i8042 owns ports 0x60 and 0x64 around the speaker's 0x61 --
+  none of which a plugin can (a peripheral is one port range). The DMA
+  controllers are a plugin (plugins/i8257.lua); the CMOS is
+  plugins/mc146818.lua with the pc's bytes.
+  **Done (2026-11-23).** machines/x86-pc-seabios.json runs QEMU's
+  bios-256k.bin (the image, a 256 KiB ROM at the top of 4 GiB) from the
+  reset vector; oracle_x86.py --pc traces QEMU's board. pc.zig ports
+  QEMU 11's pci_host.c (0xcf8/0xcfc, PIIX3's RCR at 0xcf9), pci.c's
+  write and write-1-to-clear masks and BAR sizing for 00.0 i440FX, 01.0
+  PIIX3 and 01.1 its IDE (reset values as QEMU's config space holds
+  them, subsystem 1af4:1100), pam.c (thirteen segments plus SMRAM's
+  D_OPEN window: each a RAM region whose bytes swap with a shadow
+  region at 2^44 when a mode shows the PCI side -- the isa-bios, the
+  ROM's top 128 KiB -- or RAM, read-only with writes dropped for mode 1
+  and the PCI side), pcspk.c (port 0x61: channel 2's gate, which
+  board.zig's PIT now takes, its output, the refresh toggle), port92.c,
+  pckbd.c with extended state and ps2.c's keyboard and mouse, and IDE
+  with no drives (every register 0). fw_cfg gains the pc's items (the
+  e820 with AMD's HyperTransport hole for 40 physical bits, SMBIOS's
+  anchor and tables as a dump of QEMU's fw_cfg shows them -- for 128
+  MiB, the only size the pc takes --, numa, hpet, nographic and
+  boot_menu). CPUID answers QEMU's TCG hypervisor leaves
+  (0x40000000: "TCGTCGTCGTCG", max 0x40000001), which SeaBIOS reads 63
+  instructions in; nothing else needed changing in the CPU. SeaBIOS
+  prints its banner and "Press ESC for boot menu." (1.58M instructions),
+  waits out the menu on the PIT's interrupt with HLT, tries the floppy
+  and the disk (none) and prints "No bootable device." (5.84M): the
+  console is QEMU's byte for byte (tests/firmware/x86/expected/
+  x86-pc-seabios.console) and the first 10M instructions from reset
+  match QEMU's trace (x86-pc-seabios.sha1; tests/firmware/x86/
+  seabios_check.py, `x86-seabios` in the gate, about 70 s; skipped
+  without QEMU's bios-256k.bin of the pinned SHA-256). A snapshot taken
+  in the menu wait and restored runs on as the straight run does. Not
+  done: the IDE's bus-master DMA (BAR4 is sized and programmed but maps
+  nothing), PCI INTx routing (PIIX3's PIRQ registers are kept, nothing
+  raises an INTx), the floppy controller (QEMU's is there but SeaBIOS
+  leaves it alone with no drive in the CMOS; its ports read as nothing
+  here), A20 off and a guest reset through ports 0x92/0xcf9 or the i8042
+  (logged, not done), keyboard input from the host (ESC reaches SeaBIOS
+  through the serial console), and option ROMs. OVMF on q35 next, if
+  wanted.
 
 **Order (revised 2026-11-22):** X86-1, X86-2, X86-3, then X86-5, then
 X86-4, X86-6, X86-7. Handing a KVM snapshot to the interpreter was
@@ -2942,6 +3062,54 @@ the gate is the acceptance for each.
   short module with its machine, CPU pin, state regex and line format.
   Acceptance: every oracle's output on the suites is unchanged, byte
   for byte.
+
+  **Done (2026-11-23).** tests/firmware/qemu_oracle.py has the QEMU
+  side: `run_until_done` (the UART poll, the done marker and its
+  settle time, SIGTERM-then-SIGKILL or straight SIGKILL), `Stream`
+  (QEMU's -D log through a FIFO, read as it comes, ending at the
+  caller's limit, the timeout, QEMU's exit or a quiet log with the done
+  marker seen), `states_of` (a whole log's dumps less the TBs that
+  stopped before running), `regex_events`/`stream_regex_trace` (the
+  same, streamed, for MIPS and RISC-V), `Tracer` (states before each
+  instruction in, lines out: the start pc and its comment line,
+  --max-insns, --stop-pc) and `write_trace`/`write_entry_trace` (the
+  two file forms the oracles had). oracle_qemu.py (M profile),
+  oracle_a32.py, oracle_a64.py, oracle_mips.py, oracle_riscv.py and
+  oracle_x86.py keep their board, CPU pin, state regex, line format
+  and CLI, and every name others import; run_arch.py's UART run uses
+  `run_until_done` too. 1,900 lines of oracle became 1,497 plus 372
+  shared. Cleanup: QEMU runs in its own process group with
+  PR_SET_PDEATHSIG = SIGKILL (an oracle killed outright takes its QEMU
+  along), and is SIGKILLed on every way out of `run_until_done` and
+  `Stream` -- exceptions, KeyboardInterrupt, and SIGTERM/SIGHUP, which
+  become SystemExit -- and the FIFO and the oracle's scratch directory
+  go with it. Before, an oracle that died between starting QEMU and
+  opening the FIFO's read end (oracle_riscv.py --stream on a raw Image
+  without --start-pc: entry_of raised) left QEMU blocked in its open
+  forever. Non-stream runs still log to a file in the scratch
+  directory: QEMU running ahead of the reader is what their traces'
+  ends (the instructions after the done marker) are made of.
+  Verified: each oracle's output -- the trace's SHA-256, the UART's,
+  stderr and the exit status -- for every test of every run_arch.py
+  arch (QEMU, and Unicorn where run_arch uses it), the other modes
+  (--from-reset, --start-pc, --stream, --census, --pc-mode next,
+  UART-only, --print-cmd) and the kernels and BIOS 400k instructions
+  in (Malta BE and LE, RISC-V 32 and 64 under OpenSBI, x86 microvm
+  --linux, x86 --pc SeaBIOS), old scripts against new, 163 runs each,
+  twice before and twice after (the second after merging
+  emu/multiarch). 131-133 are identical byte for byte, every kernel
+  and BIOS trace among them. The other 30-34 are the ones two runs of
+  the old scripts disagree on too: A32/v7-A runs without -icount, whose
+  traces end where QEMU was stopped after the done marker; the timer
+  tests (t_irq, t_gic2, t_timer, Malta's t_timer); RISC-V t_csr and
+  v7-A t_neon, whose UART is how far they got before the timeout; the
+  MIPS census from reset; and Malta t_except's PIT (the same trace in
+  5 of 6 runs old and new, one odd one each). For those, the traces
+  were compared a thousand lines at a time over the length both runs
+  have: old against new agrees exactly where old against old does
+  (everywhere, or diverging at the same early point for the timer
+  tests). run_arch.py --trace --ladybug (ReleaseFast) on all 13 arches:
+  every test passes.
 - **R3. A faster gate.** percommit.py runs about 25 checks one after
   another, for about an hour, with `reader` and `instr` taking ~500 s
   each. The checks become jobs on a pool (`-j`, default nproc/2), each

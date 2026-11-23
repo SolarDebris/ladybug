@@ -170,7 +170,14 @@ pub const Machine = struct {
     pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
     pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null };
-    pub const IcKind = enum { pl190, gicv2, gicv3, clint, plic };
+    /// `microvm`: x86, QEMU's microvm board's interrupt controllers in
+    /// the core -- the i8259 pair, the IOAPIC (0xfec00000) and the local
+    /// APIC at `base` (0xfee00000) -- with a peripheral's `"irq": n` its
+    /// ISA line n. `pc`: the same, plus QEMU's pc chipset in the core
+    /// (arch/x86/pc.zig: the i440FX's and PIIX3's PCI configuration, PAM,
+    /// the i8042, ports 0x61 and 0x92, IDE without drives) and fw_cfg with
+    /// the pc's items, for SeaBIOS.
+    pub const IcKind = enum { pl190, gicv2, gicv3, clint, plic, microvm, pc };
     pub const Boot = enum { bare, linux };
 
     pub const Idau = enum { none, armsse };

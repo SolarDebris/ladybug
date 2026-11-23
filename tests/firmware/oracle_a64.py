@@ -3,7 +3,14 @@
 pinned ladybug A64 trace format.
 
     oracle_a64.py [--oracle qemu|unicorn] [--boot bare|linux] [--trace-file F]
-                  [--uart 0x09000000] [--timeout S] image.elf
+                  [--uart 0x09000000] [--timeout S] [--board virt,...] image.elf
+    oracle_a64.py --stream --qemu-args "..." --trace-file F --max-insns N image
+
+--board is QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3
+tests). --stream traces a long run -- the secure boot chain's, from reset
+(tests/firmware/linux/tfa_virt.py has its QEMU command line) -- through a
+FIFO, QEMU's whole command line given with --qemu-args less the logging;
+the image is then unused.
 
 Pinned A64 trace line (one per retired instruction, values *after* it retires,
 lowercase %016x):
@@ -29,10 +36,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
-import tempfile
-import time
+
+import qemu_oracle as Q
 
 # QEMU aarch64 CPU dump: X00=.. .. X30=.., SP=.., PC=.., PSTATE=.. (flags) EL. .
 XRE = re.compile(r"X(\d\d)=([0-9a-f]{16})")
@@ -51,7 +57,7 @@ def fmt(pc, xs, sp, pstate, el, spsel):
             " sp=%016x nzcv=%x el=%x daif=%x spsel=%x" % (sp, nzcv, el, daif, spsel))
 
 
-STOPPED_RE = re.compile(r"Stopped execution of TB chain before \S+ \[([0-9a-f]+)\]")
+STOPPED_RE = Q.STOPPED_RE
 
 
 def parse_states(text, limit=None):
@@ -94,34 +100,13 @@ def parse_states(text, limit=None):
 def run_qemu(image, timeout, done_regex, trace, workdir, uart, board="virt"):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
-    for p in (serial, log):
-        if os.path.exists(p):
-            os.unlink(p)
+    Q.unlink(serial, log)
     cmd = ["qemu-system-aarch64", "-M", board, "-cpu", "cortex-a53", "-m", "512",
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
            "-kernel", image]
     if trace:
-        cmd += ["-accel", "tcg,one-insn-per-tb=on", "-d", "cpu,exec,nochain", "-D", log]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    done = re.compile(done_regex, re.M) if done_regex else None
-    t0 = time.time()
-    reason = "timeout"
-    while time.time() - t0 < timeout:
-        if p.poll() is not None:
-            reason = f"qemu-exited {p.returncode}"
-            break
-        if done and os.path.exists(serial) and done.search(open(serial, "rb").read().decode("latin-1")):
-            reason = "done-marker"
-            time.sleep(0.2)
-            break
-        time.sleep(0.05)
-    if p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(5)
-        except subprocess.TimeoutExpired:
-            p.kill()
-    uart_txt = open(serial, "rb").read().decode("latin-1") if os.path.exists(serial) else ""
+        cmd += Q.trace_args("cpu,exec,nochain", log)
+    uart_txt, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
     return uart_txt, log, reason
 
 
@@ -175,63 +160,17 @@ def unicorn_trace(image, uart_base, max_insns, trace_path, boot, dtb):
     print(f"oracle: {n[0]} instructions", file=sys.stderr)
 
 
+# One state dump: from its " PC=" to the next one's.
+DUMP_RE = re.compile(r" PC=[0-9a-f]{16}(?:(?! PC=)[\s\S])*")
+
+
 def stream_trace(qemu_args, max_insns, timeout, out, workdir):
-    """A long trace (a firmware chain's) through a FIFO: QEMU's -d log is
-    never on disk. `qemu_args` is QEMU's command line after the binary,
-    less the logging; the trace starts at reset. Each state block (from
-    one " PC=" to the next) stands alone: a "Stopped execution of TB chain
-    before" its own pc inside it means it did not run."""
-    import select
-    fifo = os.path.join(workdir, "trace.fifo")
-    if os.path.exists(fifo):
-        os.unlink(fifo)
-    os.mkfifo(fifo)
-    cmd = ["qemu-system-aarch64"] + qemu_args + ["-accel", "tcg,one-insn-per-tb=on",
-                                                 "-d", "cpu,exec,nochain", "-D", fifo]
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-    t0 = time.time()
-    n = 0
-    prev = None
-    buf = ""
-    with open(out, "w") as o:
-        while n < max_insns and time.time() - t0 < timeout:
-            if not select.select([fd], [], [], 0.5)[0]:
-                if p.poll() is not None:
-                    break
-                continue
-            try:
-                chunk = os.read(fd, 1 << 20)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                if p.poll() is not None:
-                    break
-                time.sleep(0.05)
-                continue
-            buf += chunk.decode("latin-1")
-            starts = [m.start() for m in re.finditer(r" PC=[0-9a-f]{16}", buf)]
-            if len(starts) < 2:
-                continue
-            for i in range(len(starts) - 1):
-                block = buf[starts[i]:starts[i + 1]]
-                st = parse_states(block)
-                if not st:
-                    continue
-                cur = st[0]
-                if prev is not None:
-                    _, xs, sp, ps, el, spsel = cur
-                    o.write(fmt(prev[0], xs, sp, ps, el, spsel) + "\n")
-                    n += 1
-                    if n >= max_insns:
-                        break
-                prev = cur
-            buf = buf[starts[-1]:]
-    p.kill()
-    p.wait()
-    os.close(fd)
-    os.unlink(fifo)
-    return n
+    """A long trace from reset through a FIFO (qemu_oracle.Stream): QEMU's
+    log is never on disk. Returns the lines written."""
+    with open(out, "w") as o, Q.Stream(workdir, None, timeout) as s:
+        s.start(["qemu-system-aarch64"] + qemu_args + Q.trace_args("cpu,exec,nochain", s.fifo))
+        tracer = Q.Tracer(lambda l: o.write(l + "\n"), lambda pc, st: fmt(pc, *st[1:]), max_insns=max_insns)
+        return Q.stream_regex_trace(s, DUMP_RE, parse_states, tracer, ~0)
 
 
 def main(argv=None):
@@ -245,27 +184,23 @@ def main(argv=None):
     ap.add_argument("--done-regex", default=r"^DONE [0-9a-f]{16}$|^UNHANDLED|^FAULT")
     ap.add_argument("--max-insns", type=int, default=20_000_000)
     ap.add_argument("--workdir")
+    ap.add_argument("--board", default="virt",
+                    help="QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3 tests)")
     ap.add_argument("--stream", action="store_true",
                     help="stream a long trace through a FIFO (with --qemu-args; the image is unused)")
     ap.add_argument("--qemu-args", help="with --stream: QEMU's whole command line, less the logging")
-    ap.add_argument("--board", default="virt",
-                    help="QEMU's -M (virt,secure=on,virtualization=on for the EL2/EL3 tests)")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     if a.stream:
         import shlex
-        wd = a.workdir or tempfile.mkdtemp(prefix="lb-a64-")
-        n = stream_trace(shlex.split(a.qemu_args), a.max_insns, a.timeout, a.trace_file, wd)
+        n = stream_trace(shlex.split(a.qemu_args), a.max_insns, a.timeout, a.trace_file,
+                         Q.workdir(a.workdir, "lb-a64-"))
         print(f"oracle: {n} instructions traced", file=sys.stderr)
         return 0
     if a.oracle == "unicorn":
         unicorn_trace(a.image, a.uart, a.max_insns, a.trace_file, a.boot, a.dtb)
         return 0
-    wd = a.workdir or tempfile.mkdtemp(prefix="lb-a64-")
-    if not a.workdir:   # a scratch dir of ours: the QEMU log there can be GBs, remove it on exit
-        import atexit, shutil
-        atexit.register(shutil.rmtree, wd, True)
-    os.makedirs(wd, exist_ok=True)
+    wd = Q.workdir(a.workdir, "lb-a64-")
     text, log, reason = run_qemu(a.image, a.timeout, a.done_regex, bool(a.trace_file), wd, a.uart, a.board)
     sys.stdout.write(text)
     if a.trace_file:
@@ -274,15 +209,8 @@ def main(argv=None):
         with open(log, errors="replace") as f:
             txt = f.read(min(os.path.getsize(log), (a.max_insns + 64) * 1600))
         st = parse_states(txt, a.max_insns)
-        lines = []
-        for i in range(len(st) - 1):
-            pc = st[i][0]
-            _, xs, sp, ps, el, spsel = st[i + 1]
-            lines.append(fmt(pc, xs, sp, ps, el, spsel))
-            if len(lines) >= a.max_insns:
-                break
-        open(a.trace_file, "w").write("\n".join(lines) + ("\n" if lines else ""))
-        print(f"oracle: {len(lines)} instructions traced", file=sys.stderr)
+        n = Q.write_trace(a.trace_file, st, lambda pc, s: fmt(pc, *s[1:]), a.max_insns)
+        print(f"oracle: {n} instructions traced", file=sys.stderr)
     print(f"stop: {reason}", file=sys.stderr)
     return 0
 

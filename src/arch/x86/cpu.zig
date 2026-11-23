@@ -29,6 +29,9 @@ const paging = @import("paging.zig");
 const simd = @import("simd.zig");
 const x87 = @import("x87.zig");
 const vec_lift = @import("vec_lift.zig");
+const board_mod = @import("board.zig");
+const fw_cfg_mod = @import("fw_cfg.zig");
+const pc_mod = @import("pc.zig");
 const F = lift.F;
 const M = lift.M;
 const Vec = lift.Vec;
@@ -288,8 +291,20 @@ pub const Config = struct {
     /// enters later (its `"entry"`).
     entry: Entry = Entry.reset,
     /// Instructions QEMU retired before the entry: the TSC counts from
-    /// reset (QEMU's -icount shift=0 clock, one tick an instruction).
+    /// reset.
     tsc_boot: u64 = 0,
+    /// QEMU's -icount: nanoseconds an instruction (1 << shift). The TSC
+    /// and the APIC timer run on that clock.
+    tick_ns: u64 = 1,
+    /// microvm's interrupt controllers in the core (board.zig): the
+    /// i8259s, the IOAPIC and the local APIC.
+    board: bool = false,
+    /// QEMU's fw_cfg on its ports (0x510), for a Linux boot or the pc.
+    fw_cfg: ?*fw_cfg_mod.FwCfg = null,
+    /// The pc's chipset in the core (pc.zig), with `board`: the BIOS ROM's
+    /// size (its top 128 KiB is the isa-bios under the PAM segments) and
+    /// the RAM's.
+    pc: ?struct { bios_size: u64, ram_size: u64 } = null,
     /// Time to the instruction: RDTSC sees the instruction doing it.
     exact_time: bool = true,
     fault_log: ?*std.Io.Writer = null,
@@ -328,8 +343,8 @@ pub const Sys = extern struct {
     /// What a TSC write added.
     tsc_adjust: u64 = 0,
     cpl: u8 = 0,
-    /// The interrupt shadow (STI, MOV SS): not modelled -- nothing
-    /// interrupts the CPU yet (the LAPIC is X86-6's).
+    /// The interrupt shadow (STI, MOV SS: QEMU's HF_INHIBIT_IRQ): it
+    /// holds an interrupt back at one boundary, clock `Cpu.shadow_at`.
     shadow: u8 = 0,
     _pad: [6]u8 = @splat(0),
 };
@@ -341,7 +356,7 @@ pub const Pending = struct { vec: u8 = 0, err: u32 = 0 };
 /// How an event returns: a fault to the instruction (pushing its RIP),
 /// a trap or a software interrupt past it; a software interrupt (INT n,
 /// INT3, INTO) also checks the gate's DPL and pushes no error code.
-pub const Kind = enum { fault, trap, soft };
+pub const Kind = enum { fault, trap, soft, hw };
 
 /// Raised inside the CPU's own work; `Cpu.pending` says what.
 const Fault = error{Fault};
@@ -385,6 +400,24 @@ pub const Cpu = struct {
     /// The exception being delivered, for the double-fault rules (QEMU's
     /// `old_exception`); -1 between deliveries.
     old_exception: i16 = -1,
+    /// microvm's interrupt controllers (`cfg.board`).
+    board: board_mod.Board = .{},
+    /// The pc's chipset (`cfg.pc`).
+    chipset: pc_mod.Pc = .{},
+    /// What the virtual clock (ns) is behind the instruction count: a wake
+    /// from HLT lands on the timer's deadline, off the tick grid.
+    skew: u64 = 0,
+    /// The clock at which the interrupt shadow holds (`Sys.shadow`).
+    shadow_at: u64 = 0,
+    /// The clock HLT began sleeping at.
+    sleep_at: u64 = 0,
+    /// The APIC timer's deadline as a clock (maxInt: none).
+    timer_due: u64 = std.math.maxInt(u64),
+    /// The exception just raised takes its instruction's time
+    /// (`exceptionTimed`).
+    exc_timed: bool = false,
+    /// The PIT channel 0's next transition as a clock (maxInt: none).
+    pit_due: u64 = std.math.maxInt(u64),
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures.
@@ -396,6 +429,14 @@ pub const Cpu = struct {
         sleep_pc: u64,
         exit_request: bool,
         last_retired: u64,
+        board: board_mod.Board,
+        skew: u64,
+        shadow_at: u64,
+        sleep_at: u64,
+        timer_due: u64,
+        pit_due: u64,
+        fw_cfg: fw_cfg_mod.State,
+        pc: pc_mod.State,
     };
 
     pub fn saveCore(self: *const Cpu) Core {
@@ -407,6 +448,14 @@ pub const Cpu = struct {
             .sleep_pc = self.sleep_pc,
             .exit_request = self.exit_request,
             .last_retired = self.last_retired,
+            .board = self.board,
+            .skew = self.skew,
+            .shadow_at = self.shadow_at,
+            .sleep_at = self.sleep_at,
+            .timer_due = self.timer_due,
+            .pit_due = self.pit_due,
+            .fw_cfg = if (self.cfg.fw_cfg) |f| f.st else .{},
+            .pc = self.chipset.st,
         };
     }
 
@@ -418,6 +467,17 @@ pub const Cpu = struct {
         self.sleep_pc = c.sleep_pc;
         self.exit_request = c.exit_request;
         self.last_retired = c.last_retired;
+        self.board = c.board;
+        self.skew = c.skew;
+        self.shadow_at = c.shadow_at;
+        self.sleep_at = c.sleep_at;
+        self.timer_due = c.timer_due;
+        self.pit_due = c.pit_due;
+        if (self.cfg.fw_cfg) |f| f.st = c.fw_cfg;
+        if (self.cfg.pc != null) {
+            self.chipset.st = c.pc;
+            self.chipset.remapAll();
+        }
         self.stop = null;
         self.redirect = false;
         self.old_exception = -1;
@@ -432,10 +492,38 @@ pub const Cpu = struct {
         space.smc_exit = &self.exit_request;
         space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe };
         space.tlb.flush();
+        errdefer gpa.destroy(self);
+        const io = emu.space.io_base;
+        if (cfg.board) {
+            try space.addMmio("pic-master", io + board_mod.PIC_MASTER, 2, .{ .ctx = self, .read = picMasterRead, .write = picMasterWrite });
+            try space.addMmio("pic-slave", io + board_mod.PIC_SLAVE, 2, .{ .ctx = self, .read = picSlaveRead, .write = picSlaveWrite });
+            try space.addMmio("elcr", io + board_mod.ELCR, 2, .{ .ctx = self, .read = elcrRead, .write = elcrWrite });
+            try space.addMmio("pit", io + board_mod.PIT_PORT, 4, .{ .ctx = self, .read = pitRead, .write = pitWrite });
+            try space.addMmio("ioapic", board_mod.IOAPIC_BASE, board_mod.IOAPIC_SIZE, .{ .ctx = self, .read = ioapicRead, .write = ioapicWrite });
+            try space.addMmio("apic", board_mod.APIC_BASE, board_mod.APIC_SIZE, .{ .ctx = self, .read = apicRead, .write = apicWrite });
+        }
+        if (cfg.pc) |p| {
+            self.chipset.log = cfg.fault_log;
+            try self.chipset.map(space, p.bios_size, p.ram_size);
+            try space.addMmio("pci-conf", io + pc_mod.PCI_CONF, 8, .{ .ctx = self, .read = pciConfRead, .write = pciConfWrite });
+            try space.addMmio("pcspk", io + pc_mod.PORT61, 1, .{ .ctx = self, .read = port61Read, .write = port61Write });
+            try space.addMmio("port92", io + pc_mod.PORT92, 1, .{ .ctx = self, .read = port92Read, .write = port92Write });
+            try space.addMmio("i8042-data", io + pc_mod.KBD_DATA, 1, .{ .ctx = self, .read = kbdDataRead, .write = kbdDataWrite });
+            try space.addMmio("i8042-cmd", io + pc_mod.KBD_CMD, 1, .{ .ctx = self, .read = kbdCmdRead, .write = kbdCmdWrite });
+            try space.addMmio("ide0", io + pc_mod.IDE0, 8, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+            try space.addMmio("ide1", io + pc_mod.IDE1, 8, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+            try space.addMmio("ide0-ctl", io + pc_mod.IDE0_CTL, 1, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+            try space.addMmio("ide1-ctl", io + pc_mod.IDE1_CTL, 1, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+        }
+        if (cfg.fw_cfg) |f| {
+            try space.addMmio("fw_cfg", io + fw_cfg_mod.PORT, 2, .{ .ctx = f, .read = fwPortRead, .write = fwPortWrite });
+            try space.addMmio("fw_cfg-dma", io + fw_cfg_mod.DMA_PORT, 8, .{ .ctx = f, .read = fwDmaRead, .write = fwDmaWrite });
+        }
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
+        if (self.cfg.fw_cfg) |f| f.destroy();
         if (self.space.smc_exit == &self.exit_request) self.space.smc_exit = null;
         if (self.space.mmu) |m| if (m.ctx == @as(*anyopaque, self)) {
             self.space.mmu = null;
@@ -454,6 +542,14 @@ pub const Cpu = struct {
         self.exit_request = false;
         self.last_retired = 0;
         self.old_exception = -1;
+        self.board.reset();
+        if (self.cfg.pc != null) self.chipset.reset(&self.board);
+        self.skew = 0;
+        self.shadow_at = 0;
+        self.sleep_at = 0;
+        self.timer_due = std.math.maxInt(u64);
+        self.armPit();
+        if (self.cfg.fw_cfg) |f| f.reset();
         return null;
     }
 
@@ -709,6 +805,16 @@ pub const Cpu = struct {
         return self.stop;
     }
 
+    /// Does the exception a helper just raised take its instruction's
+    /// time? QEMU raises what its translator finds -- INT n, INT3, INTO,
+    /// INT1, a decoded #UD, a privilege or IOPL #GP, #NM -- without
+    /// rewinding icount, so the clock counts the instruction; what a
+    /// helper raises at run time (a descriptor's #GP, #DE, #PF) rewinds.
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
+    }
+
     pub fn redirected(self: *Cpu) bool {
         defer self.redirect = false;
         return self.redirect;
@@ -718,12 +824,17 @@ pub const Cpu = struct {
         return self.sleeping;
     }
 
-    /// Nothing in the core wakes HLT by itself yet (the LAPIC timer is
-    /// X86-6's).
+    /// While halted: the APIC timer's or the PIT's next event, if any.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
-        _ = self;
         _ = now;
-        return null;
+        const d = self.nextDue();
+        if (d == std.math.maxInt(u64)) return null;
+        return d;
+    }
+
+    /// The soonest clock at which the core has something to do by itself.
+    pub fn nextDue(self: *const Cpu) u64 {
+        return @min(self.timer_due, self.pit_due);
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -774,14 +885,47 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Between instructions: the APIC timer, the end of an interrupt
+    /// shadow, and an external interrupt the CPU takes (QEMU's
+    /// x86_cpu_exec_interrupt for CPU_INTERRUPT_HARD), which also ends
+    /// HLT -- only with IF set, as QEMU's cpu_has_work.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
-        _ = settle;
         if (self.deferred_stop) |s| {
             self.deferred_stop = null;
             return s;
         }
         self.last_retired = now;
+        if (self.sys.shadow != 0 and now != self.shadow_at) self.sys.shadow = 0;
+        if (!self.cfg.board) return null;
+        // The core's timers, earliest deadline first; asleep, QEMU's
+        // clock jumps to each deadline exactly (off the tick grid).
+        while (true) {
+            const apic = now >= self.timer_due;
+            const pit = now >= self.pit_due;
+            if (!apic and !pit) break;
+            const ta: i64 = if (apic) self.board.lapic.timer_expiry else std.math.maxInt(i64);
+            const tp: i64 = if (pit) self.board.pit[0].next_transition_time else std.math.maxInt(i64);
+            const deadline: u64 = @intCast(@min(ta, tp));
+            if (self.sleeping and now > self.sleep_at and now == (if (ta <= tp) self.timer_due else self.pit_due)) {
+                self.skew = (now + self.cfg.tsc_boot) * self.cfg.tick_ns - deadline;
+            }
+            if (ta <= tp) self.board.timerFire() else self.board.pitFire();
+            self.armTimer();
+            self.armPit();
+            // Woken by it, the CPU runs before a later deadline in the
+            // same tick fires (QEMU's next budget is at least one).
+            if (self.sleeping and self.board.hard and self.state.flags_rest & F.if_ != 0) break;
+        }
+        if (!self.board.hard) return null;
+        if (self.state.flags_rest & F.if_ == 0 or self.sys.shadow != 0) return null;
+        self.board.hard = false;
+        const vec = self.board.getInterrupt() orelse return null;
+        self.sleeping = false;
+        settle.run();
+        const rip = self.state.rip;
+        const at = self.pc();
+        if (!self.raiseEvent(vec, 0, .hw, rip, rip, at)) return .{ .lockup = at };
         return null;
     }
 
@@ -844,17 +988,191 @@ pub const Cpu = struct {
         if (reg < 16) self.state.r[reg] = value;
     }
 
-    /// Devices' interrupt lines: nothing in X86-3 takes them (the PIC,
-    /// IOAPIC and LAPIC are X86-6's).
+    /// Devices' interrupt lines: an ISA IRQ, into the PICs and the
+    /// IOAPIC (with the board; without it, nothing takes them).
     pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
         return .{ .ctx = self, .func = irqLine };
     }
 
     fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
-        _ = ctx;
         _ = source;
-        _ = irq;
-        _ = level;
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        if (!self.cfg.board) return;
+        self.board.setIsaIrq(irq, level);
+        self.exit_request = true;
+    }
+
+    // -- the board's devices ---------------------------------------------------------
+
+    fn cpuOf(ctx: *anyopaque) *Cpu {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn picMasterRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = size;
+        return cpuOf(ctx).board.picRead(0, off);
+    }
+    fn picSlaveRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = size;
+        return cpuOf(ctx).board.picRead(1, off);
+    }
+    fn picMasterWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = size;
+        const self = cpuOf(ctx);
+        self.board.picWrite(0, off, @truncate(v));
+        self.exit_request = true;
+    }
+    fn picSlaveWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = size;
+        const self = cpuOf(ctx);
+        self.board.picWrite(1, off, @truncate(v));
+        self.exit_request = true;
+    }
+    fn elcrRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = size;
+        return cpuOf(ctx).board.elcrRead(@intCast(off & 1));
+    }
+    fn elcrWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = size;
+        cpuOf(ctx).board.elcrWrite(@intCast(off & 1), @truncate(v));
+    }
+    fn pitRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = size;
+        const self = cpuOf(ctx);
+        self.syncClock();
+        return self.board.pitRead(off, @intCast(self.nsAt(self.last_retired)));
+    }
+    fn pitWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = size;
+        const self = cpuOf(ctx);
+        self.syncClock();
+        self.board.pitWrite(off, @truncate(v), @intCast(self.nsAt(self.last_retired)));
+        self.armPit();
+        self.exit_request = true;
+    }
+    fn ioapicRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        return cpuOf(ctx).board.ioapicRead(off, size);
+    }
+    fn ioapicWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        const self = cpuOf(ctx);
+        self.board.ioapicWrite(off, size, @truncate(v));
+        self.exit_request = true;
+    }
+    fn apicRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        const self = cpuOf(ctx);
+        self.syncClock();
+        return self.board.apicRead(off, size, @intCast(self.nsAt(self.last_retired)));
+    }
+    fn apicWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        const self = cpuOf(ctx);
+        self.syncClock();
+        self.board.apicWrite(off, size, @truncate(v), @intCast(self.nsAt(self.last_retired)));
+        self.armTimer();
+        self.exit_request = true;
+    }
+    fn fwPortRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        const f: *fw_cfg_mod.FwCfg = @ptrCast(@alignCast(ctx));
+        return f.portRead(off, size);
+    }
+    fn fwPortWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        const f: *fw_cfg_mod.FwCfg = @ptrCast(@alignCast(ctx));
+        f.portWrite(off, size, v);
+    }
+    fn fwDmaRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        const f: *fw_cfg_mod.FwCfg = @ptrCast(@alignCast(ctx));
+        return f.dmaRead(off, size);
+    }
+    fn fwDmaWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        const f: *fw_cfg_mod.FwCfg = @ptrCast(@alignCast(ctx));
+        f.dmaWrite(off, size, v);
+    }
+
+    // -- the pc's chipset (pc.zig) ------------------------------------------------------
+
+    fn pciConfRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        return cpuOf(ctx).chipset.confRead(off, size);
+    }
+    fn pciConfWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        const self = cpuOf(ctx);
+        self.chipset.confWrite(off, size, v);
+        // A PAM change remaps memory: what follows is fetched afresh.
+        self.exit_request = true;
+    }
+    fn port61Read(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.syncClock();
+        return self.chipset.port61Read(&self.board, @intCast(self.nsAt(self.last_retired)));
+    }
+    fn port61Write(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.syncClock();
+        self.chipset.port61Write(&self.board, @truncate(v), @intCast(self.nsAt(self.last_retired)));
+        self.armPit();
+    }
+    fn port92Read(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        return cpuOf(ctx).chipset.st.port92;
+    }
+    fn port92Write(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        cpuOf(ctx).chipset.port92Write(@truncate(v));
+    }
+    fn kbdDataRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        defer self.exit_request = true;
+        return self.chipset.kbdDataRead(&self.board);
+    }
+    fn kbdDataWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.chipset.kbdDataWrite(&self.board, @truncate(v));
+        self.exit_request = true;
+    }
+    fn kbdCmdRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        return cpuOf(ctx).chipset.kbdStatusRead();
+    }
+    fn kbdCmdWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.chipset.kbdCommand(&self.board, @truncate(v));
+        self.exit_request = true;
+    }
+    /// The IDE channels with no drives: every register reads 0.
+    fn ideRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = ctx;
+        _ = off;
+        _ = size;
+        return 0;
+    }
+    fn ideWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = ctx;
+        _ = off;
+        _ = size;
+        _ = v;
+    }
+
+    /// The APIC timer's deadline as the clock it falls on.
+    fn armTimer(self: *Cpu) void {
+        const e = self.board.lapic.timer_expiry;
+        self.timer_due = if (e < 0) std.math.maxInt(u64) else self.clockFor(@intCast(e));
+    }
+
+    /// ... and the PIT channel 0's (the board's only with `cfg.board`).
+    fn armPit(self: *Cpu) void {
+        const e = self.board.pit[0].next_transition_time;
+        self.pit_due = if (!self.cfg.board or e < 0) std.math.maxInt(u64) else self.clockFor(@intCast(e));
     }
 
     // -- CPUID -----------------------------------------------------------------
@@ -866,6 +1184,8 @@ pub const Cpu = struct {
         var leaf = leaf_in;
         if (leaf >= 0x8000_0000) {
             if (leaf > 0x8000_000a) leaf = 0xd;
+        } else if (leaf >= 0x4000_0000) {
+            if (leaf > 0x4000_0001) leaf = 0xd;
         } else if (leaf > 0xd) leaf = 0xd;
         const vendor = [3]u32{ 0x6874_7541, 0x444d_4163, 0x6974_6e65 };
         return switch (leaf) {
@@ -880,6 +1200,9 @@ pub const Cpu = struct {
                 1 => .{ 0, 1, 0x201, 0 },
                 else => .{ 0, 0, sub & 0xff, 0 },
             },
+            // The hypervisor leaves under TCG: "TCGTCGTCGTCG", 0x40000001
+            // the highest (zero); past it, the highest basic leaf.
+            0x4000_0000 => .{ 0x4000_0001, 0x5447_4354, 0x4354_4743, 0x4743_5447 },
             0x8000_0000 => .{ 0x8000_000a, vendor[0], vendor[1], vendor[2] },
             0x8000_0001 => .{ 0x0006_0fb1, 0, 0x0000_0001, 0x2193_fbfd },
             // "QEMU Virtual CPU version 2.5+".
@@ -938,7 +1261,7 @@ pub const Cpu = struct {
             Msr.ucode_rev => 0x0100_0065,
             Msr.perf_status => 1000 | (4 << 40),
             Msr.core_thread_count => 0x1_0001,
-            Msr.apic_base => s.apic_base,
+            Msr.apic_base => if (self.cfg.board) self.board.lapic.apicbase else s.apic_base,
             Msr.sysenter_cs => s.sysenter_cs,
             Msr.sysenter_esp => s.sysenter_esp,
             Msr.sysenter_eip => s.sysenter_eip,
@@ -959,7 +1282,11 @@ pub const Cpu = struct {
     fn wrmsr(self: *Cpu, n: u32, v: u64) void {
         const s = &self.sys;
         switch (n) {
-            Msr.apic_base => s.apic_base = v,
+            Msr.apic_base => if (self.cfg.board) {
+                _ = self.board.setApicBase(v);
+            } else {
+                s.apic_base = v;
+            },
             Msr.sysenter_cs => s.sysenter_cs = v,
             Msr.sysenter_esp => s.sysenter_esp = v,
             Msr.sysenter_eip => s.sysenter_eip = v,
@@ -990,10 +1317,22 @@ pub const Cpu = struct {
         }
     }
 
-    /// The TSC: QEMU's icount clock, the instructions retired since reset
-    /// counting the one reading it.
+    /// Virtual time (ns) as the instruction after `t` retired ones sees
+    /// it: QEMU's icount clock counts the instruction reading it.
+    fn nsAt(self: *const Cpu, t: u64) u64 {
+        return (t + 1 + self.cfg.tsc_boot) * self.cfg.tick_ns - self.skew;
+    }
+
+    /// The first clock at or past virtual time `ns`.
+    fn clockFor(self: *const Cpu, ns: u64) u64 {
+        const tick = self.cfg.tick_ns;
+        return ((ns + self.skew + tick - 1) / tick) -| self.cfg.tsc_boot;
+    }
+
+    /// The TSC: QEMU's icount clock in nanoseconds (cpu_get_ticks), the
+    /// instructions retired since reset counting the one reading it.
     fn tsc(self: *const Cpu) u64 {
-        return self.last_retired + 1 + self.cfg.tsc_boot +% self.sys.tsc_adjust;
+        return self.nsAt(self.last_retired) +% self.sys.tsc_adjust;
     }
 
     // -- segments ------------------------------------------------------------------
@@ -1177,9 +1516,14 @@ pub const Cpu = struct {
     fn deliver(self: *Cpu, vec: u8, err: u32, kind: Kind, ret: u64) Fault!void {
         const st = &self.state;
         const has_err = kind == .fault and hasErrorCode(vec);
-        // The RFLAGS pushed: QEMU 11 sets RF in it for a fault.
+        // The RFLAGS pushed: QEMU 11 sets RF in it for a fault -- and for
+        // an external interrupt, which exception_is_fault calls one.
         var fl = st.rflags();
         if (kind == .fault) fl |= F.rf;
+        if (kind == .hw) switch (vec) {
+            1, 3, 4, 8, 18 => {},
+            else => fl |= F.rf,
+        };
         if (st.cr0 & Cr0.pe == 0) return self.deliverReal(vec, ret, fl);
         if (st.efer & EFER.lma != 0) return self.deliver64(vec, err, has_err, kind, ret, fl);
         return self.deliverProt(vec, err, has_err, kind, ret, fl);
@@ -1693,6 +2037,7 @@ pub const Cpu = struct {
     /// What a helper's work raised (`pending`), as a fault of the
     /// instruction at `at`.
     fn raisePending(self: *Cpu, at: u64) interp.HelperError {
+        self.exc_timed = false;
         return self.raise(self.pending.vec, self.pending.err, .fault, at, at);
     }
 
@@ -1715,6 +2060,9 @@ pub const Cpu = struct {
             return self.stopWith(.{ .undefined_instruction = .{ .pc = args[0], .insn = @truncate(args[2]) } });
         }
         const kind: Kind = if (code & Vec.soft != 0) .soft else if (code & Vec.trap != 0) .trap else .fault;
+        // What the lifter raises QEMU raises at translation, without
+        // rewinding icount: the instruction takes its time.
+        self.exc_timed = true;
         // INT1 leaves DR6 alone, as QEMU does (TF's #DB sets BS itself).
         const err: u32 = if (vec == Vec.ud and kind == .fault) 0 else @truncate(args[2]);
         return self.raise(vec, err, kind, args[0], args[3]);
@@ -1870,6 +2218,8 @@ pub const Cpu = struct {
         self.syncClock();
         self.sleeping = true;
         self.sleep_pc = args[0];
+        self.sleep_at = self.last_retired + 1;
+        self.sys.shadow = 0;
         return 0;
     }
 
@@ -1907,10 +2257,17 @@ pub const Cpu = struct {
                 self.sys.kernel_gs_base = t;
                 break :blk {};
             },
+            lift.Ctl.inhibit => {
+                self.syncClock();
+                self.sys.shadow = @intFromBool(v != 0);
+                self.shadow_at = self.last_retired + 1;
+                return 0;
+            },
             lift.Ctl.single_step => {
                 // TF was set when the instruction began: #DB after it, at
                 // the RIP it left.
                 self.sys.dr6 |= 0x4000;
+                self.exc_timed = true; // the instruction completed
                 return self.raise(Vec.db, 0, .trap, at, (st.seg_base[cs] +% st.rip) & self.linMask());
             },
             else => unreachable,

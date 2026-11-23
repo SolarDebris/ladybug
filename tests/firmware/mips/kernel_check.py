@@ -57,7 +57,9 @@ def describe(prev, line):
 
 def reference_lines(path):
     """The reference's trace lines, up to a last one cut short (a trace
-    still being written)."""
+    still being written: no newline, or -- a fixed-width trace -- not the
+    width of the others; an x86 trace's lines are as wide as the mode
+    makes them, so there a line only has to end in a whole `key=value`)."""
     if path.endswith(".zst"):
         p = subprocess.Popen(["zstd", "-dcq", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              text=True, bufsize=1 << 20)
@@ -65,6 +67,7 @@ def reference_lines(path):
     else:
         src = open(path, buffering=1 << 20)
     width = None
+    varying = False
     for line in src:
         if line.startswith("#"):
             continue
@@ -72,7 +75,11 @@ def reference_lines(path):
             return
         line = line.rstrip("\n")
         width = width or len(line)
-        if len(line) != width:
+        varying = varying or " gs=" in line
+        if varying:
+            if not line.split()[-1].startswith("gs="):
+                return
+        elif len(line) != width:
             return
         yield line
 

@@ -109,11 +109,16 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
-                 the RISC-V32 and RISC-V64 ones and the AArch64 secure chain
-                 (TF-A, OP-TEE, Linux) against QEMU's trace, by fingerprint;
-                 skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh, build_tfa.sh)
-  arch           arch/run_arch.py --trace: every ARM profile, MIPS32
+                 the RISC-V32 and RISC-V64 ones, the x86-64 one (from reset,
+                 through qboot) and the AArch64 secure chain (TF-A, OP-TEE,
+                 Linux) against QEMU's trace, by fingerprint; skipped
+                 without the images (firmware/fetch.sh, firmware/build_riscv32.sh,
+                 build_riscv64.sh, build_x86_64.sh, build_tfa.sh)
+  x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
+                 pc from reset past its boot prompt, its console QEMU's byte
+                 for byte and 10M instructions by fingerprint; skipped
+                 without that file or with another build of it
+  arch         arch/run_arch.py --trace: every ARM profile, MIPS32
                  (both byte orders), RV32IMAC, RV64IMAC and x86-64 against QEMU, one job per
                  architecture
 
@@ -126,6 +131,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import glob
+import hashlib
 import os
 import queue
 import re
@@ -256,6 +262,16 @@ CHECKS = [
                                   "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
       mem=1, est=230),
+    # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
+    # X86-6); skipped without the image (firmware/build_x86_64.sh).
+    C("x86-kernel", KERNEL + [f"{HERE}/x86/expected/x86-microvm.kernel.sha1",
+                              "--machine", f"{REPO}/machines/x86-microvm-linux.json",
+                              f"{REPO}/firmware/images/linux/x86_64/bzImage"],
+      mem=1, est=230),
+    # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
+    # X86-7): the console and a 10M-instruction fingerprint; skipped
+    # without QEMU's bios-256k.bin of the pinned build.
+    C("x86-seabios", [f"{HERE}/x86/seabios_check.py", "--ladybug", "{lb}"], mem=1, est=60),
     # The AArch64 secure boot chain -- TF-A, OP-TEE, Linux at EL2 (M20,
     # EL3-5); skipped without the images (firmware/build_tfa.sh).
     C("a64-secure-kernel", KERNEL + [f"{HERE}/linux/expected/tfa-virt.kernel.sha1",
@@ -323,8 +339,12 @@ def build(commit) -> str:
 
 def reference_record(ref) -> str | None:
     """The reference build's traces as tracecheck.py --record writes them, kept
-    next to that build so it is recorded once per reference, not per commit."""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), "tracecheck.json")
+    next to that build so it is recorded once per reference, not per commit.
+    Named by the build and the tree that runs it: builds installed side by
+    side (--prefix DIR/bin) share that directory, and a gate run from
+    another worktree records paths into its own tree."""
+    key = hashlib.sha256(f"{os.path.realpath(ref)}\0{REPO}".encode()).hexdigest()[:12]
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), f"tracecheck-{key}.json")
     newest = os.path.getmtime(ref)
     try:   # ... and once per rebuild of the programs it runs
         sys.path.insert(0, HERE)
