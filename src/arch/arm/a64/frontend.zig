@@ -75,6 +75,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .trace_fp = desc.fpu != null,
         .linux_dtb = dtb_at,
         .el_max = desc.el_max,
+        .exact_time = desc.timebase != null,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };

@@ -136,6 +136,10 @@ pub const Config = struct {
     /// virt), 2 (`virtualization=on`) or 3 (`secure=on`, Secure). With 2 or
     /// 3 and `psci`, PSCI is QEMU's SMC conduit, as virt has it then.
     el_max: u2 = 1,
+    /// Time as QEMU's icount keeps it (the machine's "timebase"): a timer
+    /// deadline inside a block stops it on its instruction, and a memory
+    /// fault takes no time.
+    exact_time: bool = false,
 };
 
 /// The EL1 and EL0 system registers the core keeps: core state (in a
@@ -300,6 +304,8 @@ pub const Cpu = struct {
     sp_el1: u64 = 0,
     sp_el2: u64 = 0,
     sp_el3: u64 = 0,
+    /// The last helper-raised exception takes its time (`exceptionTimed`).
+    exc_timed: bool = false,
     /// PSTATE.IL: an illegal exception return happened, and the next
     /// instruction is an Illegal State exception (`lift.MODE_IL`).
     il: bool = false,
@@ -663,6 +669,20 @@ pub const Cpu = struct {
     /// longer what the GIC was last given; an interrupt cannot have become
     /// deliverable otherwise, since a PSTATE.DAIF write ends its block
     /// with `exit_tb`, never a direct exit.
+    pub fn exactTime(self: *const Cpu) bool {
+        return self.cfg.exact_time;
+    }
+
+    /// The exception a helper raised takes its instruction's time, as
+    /// QEMU's does for one it raises without rewinding: what A64 raises
+    /// from a helper (UNDEFINED, traps, illegal state) QEMU decides at
+    /// translation or in a helper that does not unwind; only memory faults
+    /// (`onMemFault`) take none.
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
+    }
+
     pub fn quietBoundary(self: *Cpu, now: u64) bool {
         if (self.exit_request or self.tb_flush or self.sleeping != .awake) return false;
         if (self.epochs[0] != self.epochs_polled[0] or self.epochs[1] != self.epochs_polled[1]) return false;
@@ -1187,6 +1207,7 @@ pub const Cpu = struct {
         if (self.cfg.stop_on_fault) return self.stopWith(why);
         self.takeExceptionTo(target, .sync, ret, esr, far);
         self.redirect = true;
+        self.exc_timed = true;
         _ = at;
         return interp.HelperError.Stop;
     }
