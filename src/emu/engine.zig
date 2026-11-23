@@ -302,7 +302,6 @@ pub fn Engine(comptime Arch: type) type {
         pub const Epi = tbcache.Epi;
         pub const WordBits = tbcache.WordBits;
         pub const Deferred = tbcache.Deferred;
-        const Link = chain_mod.Link;
         const jump_cache_size = tbcache.jump_cache_size;
 
         const cache_ops = tbcache.Ops(Self, Arch);
@@ -326,6 +325,7 @@ pub fn Engine(comptime Arch: type) type {
         pub const joinTrace = chain_ops.joinTrace;
         pub const chainStep = chain_ops.chainStep;
         pub const linkTo = chain_ops.linkTo;
+        pub const linkExit = chain_ops.linkExit;
 
         pub const Resume = enum(u8) {
             fresh,
@@ -1369,22 +1369,8 @@ pub fn Engine(comptime Arch: type) type {
                     if (!use_opt or p.tb.opt.?.exit_succ[p.n] != tb) self.settle();
                 }
                 // The exit that led here may now jump straight into this
-                // block's machine code next time (M12.P S4 step 5): if it
-                // owes no deferred writes, and this block is in its last
-                // optimised form, compiled, and not a trace (which has its
-                // own test of how far it may run).
-                link: {
-                    if (comptime !@hasDecl(Arch, "quietBoundary")) break :link;
-                    if (!self.chain_quiet or came_from != .direct) break :link;
-                    const d = came_from.direct;
-                    if (!use_opt or tb.trace_blocks != 0 or tb.hot_written) break :link;
-                    if (self.optimize and tb.runs < self.defer_after) break :link;
-                    if (tb.fast == null or self.jit == null) break :link;
-                    if (self.jit.?.entry(&tb.fast.?) == null) break :link;
-                    const from = d.tb.opt orelse break :link;
-                    if (from.deferred.exit_epi[d.slot] != null) break :link;
-                    d.tb.links[d.slot] = self.linkTo(tb) orelse break :link;
-                }
+                // block's machine code next time (M12.P S4 step 5).
+                self.linkExit(came_from, tb, use_opt);
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
                 self.chain_tb = null;
                 self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;

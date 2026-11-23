@@ -276,6 +276,24 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             return @intFromPtr(e) + ir.jit.chain_entry;
         }
 
+        /// `tb` is about to run, reached from `came_from`: link that direct
+        /// exit to it, so its machine code may jump straight in next time,
+        /// if the exit owes no deferred writes, and `tb` is in its last
+        /// optimised form, compiled, and not a trace (which has its own
+        /// test of how far it may run). Inline: it is on every dispatch.
+        pub inline fn linkExit(self: *Self, came_from: Exited, tb: *Tb, use_opt: bool) void {
+            if (comptime !@hasDecl(Arch, "quietBoundary")) return;
+            if (!self.chain_quiet or came_from != .direct) return;
+            const d = came_from.direct;
+            if (!use_opt or tb.trace_blocks != 0 or tb.hot_written) return;
+            if (self.optimize and tb.runs < self.defer_after) return;
+            if (tb.fast == null or self.jit == null) return;
+            if (self.jit.?.entry(&tb.fast.?) == null) return;
+            const from = d.tb.opt orelse return;
+            if (from.deferred.exit_epi[d.slot] != null) return;
+            d.tb.links[d.slot] = self.linkTo(tb) orelse return;
+        }
+
         /// The link a direct exit keeps to `tb`, current and compiled
         /// (null if it has no machine code now).
         pub fn linkTo(self: *Self, tb: *Tb) ?Link {
