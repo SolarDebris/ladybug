@@ -105,6 +105,24 @@ IN and OUT reach it.
 | `timebase` | `{ "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": N }`: the TSC is QEMU's `-icount shift=0` clock, one tick an instruction, with `N` instructions before the entry. |
 | `interrupt_controller` | `{ "kind": "microvm", "base": "0xfee00000" }`: QEMU's i8259 pair, PIT, IOAPIC and local APIC in the core, a peripheral's `"irq": n` its ISA line n (`machines/x86-microvm-linux.json`). `"kind": "pc"`: the same, plus QEMU's pc chipset in the core -- the PCI configuration of the i440FX, the PIIX3 and its IDE (no drives), PAM over 0xc0000-0xfffff with the `flash` ROM's top 128 KiB behind it, the i8042 with a PS/2 keyboard and mouse, ports 0x61 and 0x92 -- and fw_cfg with the pc's items; the image is the BIOS, in a `flash` ROM ending at 4 GiB, and RAM must be 128 MiB (`machines/x86-pc-seabios.json`, SeaBIOS). |
 
+## ESP32-C3
+
+`"arch": "rv32imac"`, `"cpu": "esp32c3"`: Espressif's ESP32-C3 as its QEMU
+fork models it (PLAN.md M20; `machines/esp32c3.json`). The core is the
+RV32 hart with what the fork's CPU adds -- Espressif's CSRs, the cycle
+counter at 0x7e2 (and mcycle) counting virtual time at 160 MHz, the mstatus
+mask, and 31 interrupt lines fed by the interrupt matrix, which the core
+maps at 0x600c2000 (a peripheral's `"irq": n` is matrix source n) together
+with RTC_CNTL at 0x60008000 (reset reasons, software reset). The image is
+the SPI flash, held in a region of its own that the flash controller and
+the cache models of `plugins/esp32c3.lua` read; the mask ROM is `"bios"`,
+loaded at 0x40000000, where the core starts.
+
+| Field | Meaning |
+|---|---|
+| `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |
+| `timebase` | `{ "tick_ns": 8, "count_hz": 10000000 }`: the fork's `-icount shift=3`. The plugins' `tick_ns` must agree. |
+
 ## Memory regions
 
 Each entry in `memory`:

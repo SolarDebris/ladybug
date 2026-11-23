@@ -115,6 +115,10 @@ tracecheck.json):
                  QEMU's trace, by fingerprint; skipped without the images
                  (firmware/fetch.sh, firmware/build_riscv32.sh,
                  build_riscv64.sh, build_x86_64.sh, build_xtensa.sh)
+  esp32c3-hello  linux/esp32c3_hello.py: ESP-IDF's hello_world on the ESP32-C3,
+                 two boots' console against Espressif's QEMU fork's
+                 (skipped without firmware/build_esp32c3.sh's images); and
+                 esp32c3-kernel, its trace from reset by fingerprint
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -281,6 +285,14 @@ CHECKS = [
                                  "--machine", f"{REPO}/machines/xtensa-lx60-linux.json",
                                  f"{REPO}/firmware/images/linux/xtensa/Image.elf"],
       mem=1, est=230),
+    # ESP-IDF's hello_world on the ESP32-C3 against Espressif's QEMU fork
+    # (PLAN.md M20, ESP32-C3): two boots' console, and the trace from reset by
+    # fingerprint; skipped without the images (firmware/build_esp32c3.sh).
+    C("esp32c3-hello", [f"{HERE}/linux/esp32c3_hello.py", "--ladybug", "{lb}"], mem=1, est=40),
+    C("esp32c3-kernel", KERNEL + [f"{HERE}/riscv/expected/esp32c3-hello.kernel.sha1",
+                                  "--machine", f"{REPO}/machines/esp32c3.json",
+                                  f"{REPO}/firmware/images/esp32c3/hello_world/flash.bin"],
+      mem=1, est=200),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.

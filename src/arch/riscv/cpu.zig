@@ -17,6 +17,7 @@ const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
 const plic_mod = @import("plic.zig");
+const esp = @import("esp32c3.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -28,6 +29,9 @@ pub const Model = struct {
     mvendorid: u32,
     marchid: u32,
     mimpid: u32,
+    /// Espressif's ESP32-C3 core as its QEMU fork has it (esp32c3.zig): its
+    /// CSRs, cycle counter, mstatus mask and interrupt lines.
+    esp32c3: bool = false,
 
     /// The model `name` names on an `xlen`-bit hart.
     pub fn named(comptime xlen: u8, name: []const u8) ?Model {
@@ -44,11 +48,21 @@ pub const Model = struct {
             .marchid = 0x2a,
             .mimpid = 0,
         };
+        // The fork's EspRISCVCPU. It sets misa to I M C, but QEMU 9.2's
+        // defaults win: misa reads A C D F H I M S U, and the hart has S and U
+        // (A, F and D are there, but mstatus's WARL mask keeps FS off).
+        if (xlen == 32 and std.mem.eql(u8, name, "esp32c3")) return .{
+            .misa = 0x4014_11ad,
+            .mvendorid = 0,
+            .marchid = 0,
+            .mimpid = 0,
+            .esp32c3 = true,
+        };
         return null;
     }
 
     pub fn known(comptime xlen: u8) []const u8 {
-        return if (xlen == 64) "rv64" else "rv32";
+        return if (xlen == 64) "rv64" else "rv32, esp32c3";
     }
 };
 
@@ -83,6 +97,9 @@ pub const Config = struct {
     /// Where a Linux boot enters (OpenSBI, at the start of RAM) instead of
     /// the image's entry; t0 holds it, as QEMU's reset ROM leaves it.
     boot_entry: ?u64 = null,
+    /// The ESP32-C3's interrupt matrix (esp32c3.zig), with an `esp32c3`
+    /// model: a device's interrupt lines are its sources.
+    esp_matrix_base: ?u64 = null,
 };
 
 /// The privilege levels.
@@ -263,6 +280,8 @@ pub fn Hart(comptime xlen: u8) type {
             redirect: bool = false,
             trace_events: ?emu.trace.EventSink = null,
             plic: plic_mod.Plic = .{},
+            /// The ESP32-C3's additions (an `esp32c3` model only).
+            esp: esp.State = .{},
             /// Halves of the address space whose translations may have changed
             /// since the engine last asked (bit 0 below 0x80000000, bit 1 above).
             remap: u2 = 0,
@@ -284,6 +303,7 @@ pub fn Hart(comptime xlen: u8) type {
                 state: State,
                 csr: Csr,
                 plic: plic_mod.Plic,
+                esp: esp.State,
                 deferred_stop: ?Stop,
                 sleeping: @FieldType(Cpu, "sleeping"),
                 sleep_pc: u64,
@@ -297,6 +317,7 @@ pub fn Hart(comptime xlen: u8) type {
                     .state = self.state,
                     .csr = self.csr,
                     .plic = self.plic,
+                    .esp = self.esp,
                     .deferred_stop = self.deferred_stop,
                     .sleeping = self.sleeping,
                     .sleep_pc = self.sleep_pc,
@@ -310,6 +331,7 @@ pub fn Hart(comptime xlen: u8) type {
                 self.state = c.state;
                 self.csr = c.csr;
                 self.plic = c.plic;
+                self.esp = c.esp;
                 self.deferred_stop = c.deferred_stop;
                 self.sleeping = c.sleeping;
                 self.sleep_pc = c.sleep_pc;
@@ -329,6 +351,10 @@ pub fn Hart(comptime xlen: u8) type {
                 if (cfg.aclint_base) |b| try space.addMmio("aclint", b, 0x10000, .{ .ctx = self, .read = aclintRead, .write = aclintWrite });
                 if (cfg.plic_base) |b| try space.addMmio("plic", b, plic_mod.SIZE, .{ .ctx = self, .read = plicRead, .write = plicWrite });
                 if (cfg.test_base) |b| try space.addMmio("test", b, 0x1000, .{ .ctx = self, .read = testRead, .write = testWrite });
+                if (cfg.esp_matrix_base) |b| {
+                    try space.addMmio("intmatrix", b, esp.SIZE, .{ .ctx = self, .read = matrixRead, .write = matrixWrite });
+                    try space.addMmio("rtc_cntl", esp.RTC_BASE, esp.RTC_SIZE, .{ .ctx = self, .read = rtcRead, .write = rtcWrite });
+                }
                 space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
                 space.tlb.flush();
                 return self;
@@ -346,15 +372,19 @@ pub fn Hart(comptime xlen: u8) type {
             /// = the device tree, a2 = the fw_dynamic_info, t0 = the entry.
             pub fn resetAt(self: *Cpu, image_entry: u64) ?Stop {
                 const entry: u64 = self.cfg.boot_entry orelse image_entry;
-                self.state = .{};
-                self.state.x[5] = @truncate(entry);
-                self.state.x[11] = @truncate(self.cfg.fdt_addr);
-                self.state.x[12] = @truncate(self.cfg.dynamic_info);
-                self.state.pc = @truncate(entry);
-                // The lines of devices outside the core are theirs (reset first);
-                // the ACLINT's and the PLIC's start over.
-                self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
-                self.plic = .{};
+                if (self.cfg.model.esp32c3) {
+                    self.espReset(entry);
+                } else {
+                    self.state = .{};
+                    self.state.x[5] = @truncate(entry);
+                    self.state.x[11] = @truncate(self.cfg.fdt_addr);
+                    self.state.x[12] = @truncate(self.cfg.dynamic_info);
+                    self.state.pc = @truncate(entry);
+                    // The lines of devices outside the core are theirs (reset first);
+                    // the ACLINT's and the PLIC's start over.
+                    self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
+                    self.plic = .{};
+                }
                 self.stop = null;
                 self.deferred_stop = null;
                 self.sleeping = .awake;
@@ -365,6 +395,32 @@ pub fn Hart(comptime xlen: u8) type {
                 if (self.cfg.aclint_base != null) self.writeTimecmp(0);
                 self.mappingChanged();
                 return null;
+            }
+
+            /// The ESP32-C3's reset, the fork's QEMU 9.2 riscv_cpu_reset_hold: the
+            /// registers keep their values (power-on is all zeros), M-mode, MIE and
+            /// MPRV clear, mcause and menvcfg 0, no reservation, and PMP's first
+            /// n entries -- n the number that were on -- unlocked and off; then the
+            /// matrix's reset, which writes mie all ones. RTC_CNTL keeps its
+            /// reason and scratch registers.
+            fn espReset(self: *Cpu, entry: u64) void {
+                self.state.pc = @truncate(entry);
+                self.state.res_addr = ~@as(W, 0);
+                const c = &self.csr;
+                c.priv = .machine;
+                c.mstatus &= ~(MS.mie | MS.mprv);
+                c.mcause = 0;
+                c.menvcfg = 0;
+                var on: usize = 0;
+                for (0..16) |i| {
+                    if (self.pmpCfg(i) & 0x18 != 0) on += 1;
+                }
+                for (0..on) |i| c.pmpcfg[i / 4] &= ~(@as(u32, 0x98) << @intCast(8 * (i % 4)));
+                c.ip_hw &= ~IP.mei;
+                const kept = self.esp.rtc;
+                self.esp = .{ .rtc = kept };
+                self.esp.rtc.options0 = 0;
+                c.mie = 0xfff & esp_ip_enable;
             }
 
             // -- address translation and PMP -------------------------------------------
@@ -708,6 +764,14 @@ pub fn Hart(comptime xlen: u8) type {
                     return s;
                 }
                 self.last_retired = now;
+                // The ESP32-C3's software reset, once the clock has moved on
+                // (rtcWrite).
+                if (self.esp.reset_pending != 0) {
+                    if (now <= self.csr.sleep_at) return null;
+                    self.esp.reset_pending = 0;
+                    self.sleeping = .awake;
+                    return .{ .reset_request = self.state.pc };
+                }
                 const c = &self.csr;
                 if (now >= c.timer_due) {
                     // Woken from WFI by it, the time is the deadline itself.
@@ -799,6 +863,11 @@ pub fn Hart(comptime xlen: u8) type {
                     self.plicOutputs();
                     return;
                 }
+                if (self.cfg.esp_matrix_base != null) {
+                    self.esp.matrix.setSource(irq, level);
+                    self.matrixOutputs();
+                    return;
+                }
                 if (irq > 11) return;
                 const b = @as(u32, 1) << @intCast(irq);
                 if (b & (IP.msi | IP.mti | IP.sei | IP.mei) == 0) return;
@@ -869,6 +938,13 @@ pub fn Hart(comptime xlen: u8) type {
                     c.mstatus = st;
                     c.priv = .machine;
                     self.state.pc = vector(c.mtvec, cause, int);
+                    // esp_cpu_exec_interrupt: the cause is the lowest asserted
+                    // line, and so is the vector.
+                    if (int and cause == 11 and self.cfg.model.esp32c3 and self.esp.matrix.lines != 0) {
+                        const line: u32 = @ctz(self.esp.matrix.lines);
+                        c.mcause = @as(W, line) | @as(W, 1) << (xlen - 1);
+                        self.state.pc = vector(c.mtvec, line, true);
+                    }
                 }
                 if (was != c.priv) self.space.tlb.flush();
                 self.wake(self.last_retired);
@@ -1043,6 +1119,51 @@ pub fn Hart(comptime xlen: u8) type {
                 self.plicOutputs();
             }
 
+            /// MEIP while the ESP32-C3's matrix asserts any line.
+            fn matrixOutputs(self: *Cpu) void {
+                const c = &self.csr;
+                const was = c.ip_hw;
+                if (self.esp.matrix.lines != 0) c.ip_hw |= IP.mei else c.ip_hw &= ~IP.mei;
+                if (c.ip_hw != was) self.exit_request = true;
+            }
+
+            fn rtcRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+                _ = size;
+                const self: *Cpu = @ptrCast(@alignCast(ctx));
+                return self.esp.rtc.read(off);
+            }
+
+            /// A software reset takes effect after the instruction that asked --
+            /// but not at once: QEMU stops the CPU for the reset, and under
+            /// -icount with sleep=off a stopped CPU's clock jumps to the next
+            /// timer's deadline, whose callback runs before the reset. So the
+            /// core sleeps (to the soonest device deadline) and then resets.
+            fn rtcWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
+                _ = size;
+                const self: *Cpu = @ptrCast(@alignCast(ctx));
+                if (self.esp.rtc.write(off, @truncate(value))) {
+                    self.syncClock();
+                    self.esp.reset_pending = 1;
+                    self.sleeping = .wfi;
+                    self.sleep_pc = self.state.pc;
+                    self.csr.sleep_at = self.last_retired + 1;
+                    self.exit_request = true;
+                }
+            }
+
+            fn matrixRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+                _ = size;
+                const self: *Cpu = @ptrCast(@alignCast(ctx));
+                return self.esp.matrix.read(off);
+            }
+
+            fn matrixWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
+                _ = size;
+                const self: *Cpu = @ptrCast(@alignCast(ctx));
+                self.esp.matrix.write(off, @truncate(value));
+                self.matrixOutputs();
+            }
+
             /// The uncorrected half `h` of counter `i` (0 cycle, 2 instret); on
             /// RV64 (h 0) the whole counter.
             fn rawHalf(self: *const Cpu, i: u32, h: u1) W {
@@ -1092,6 +1213,10 @@ pub fn Hart(comptime xlen: u8) type {
             /// read it.
             fn csrRead(self: *Cpu, n: u32) ?W {
                 const c = &self.csr;
+                if (self.cfg.model.esp32c3) {
+                    if (esp.isCsr(n)) return esp.readCsr(&self.esp, n, self.cycles());
+                    if (!espHas(n)) return null;
+                }
                 if (@intFromEnum(c.priv) < (n >> 8) & 3) return null;
                 if (xlen == 64 and rv32Only(n)) return null;
                 return switch (n) {
@@ -1161,6 +1286,16 @@ pub fn Hart(comptime xlen: u8) type {
             /// be written.
             fn csrWrite(self: *Cpu, n: u32, v: W) bool {
                 const c = &self.csr;
+                if (self.cfg.model.esp32c3) {
+                    if (esp.isCsr(n)) {
+                        esp.writeCsr(&self.esp, n, @truncate(v), self.cycles());
+                        return true;
+                    }
+                    if (n == 0x304) {
+                        c.mie = v & esp_ip_enable;
+                        return true;
+                    }
+                }
                 if ((n >> 10) & 3 == 3) return false;
                 switch (n) {
                     0x100 => self.writeMstatus((c.mstatus & ~MS.sview) | (v & MS.sview)),
@@ -1257,6 +1392,24 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// What mie holds: the six, and the local interrupts 16 and up.
             const ip_enable: W = if (xlen == 64) 0xffff_ffff_ffff_0aaa else IP.enable;
+            /// ... on the ESP32-C3, whose QEMU keeps the S, VS and SGEI bits
+            /// too (its mie reads 0xeee after the matrix's reset).
+            const esp_ip_enable: W = @truncate(0xffff_eeee);
+
+            /// The CSRs an ESP32-C3 has besides esp32c3.zig's: rv32's, but no
+            /// `time` (no ACLINT).
+            fn espHas(n: u32) bool {
+                return switch (n) {
+                    0xc01, 0xc81 => false,
+                    else => true,
+                };
+            }
+
+            /// Does any PMP entry have an address-matching mode?
+            fn pmpAnySet(self: *const Cpu) bool {
+                for (0..16) |i| if (self.pmpCfg(i) & 0x18 != 0) return true;
+                return false;
+            }
             /// What a pmpaddr holds: RV32's 32 bits, RV64's 54.
             const pmpaddr_mask: W = if (xlen == 64) 0x003f_ffff_ffff_ffff else 0xffff_ffff;
             /// tdata3's writable bits (mhvalue/mhselect and the textra fields QEMU
@@ -1273,7 +1426,8 @@ pub fn Hart(comptime xlen: u8) type {
             /// 32-bit user code.)
             fn writeMstatus(self: *Cpu, v: W) void {
                 const c = &self.csr;
-                const mask = MS.writable;
+                // The ESP32-C3's WARL mask (MIE, MPIE, MPP, TW).
+                const mask = if (self.cfg.model.esp32c3) MS.mie | MS.mpie | MS.mpp | MS.tw else MS.writable;
                 var nv = (c.mstatus & ~mask) | (v & mask);
                 if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
                 if (xlen == 64) {
@@ -1346,9 +1500,14 @@ pub fn Hart(comptime xlen: u8) type {
                 switch (n) {
                     // The clock counters read (and write) the instruction's time.
                     0xb00, 0xb02, 0xb80, 0xb82, 0xc00...0xc02, 0xc80...0xc82 => self.syncClock(),
+                    // The ESP32-C3's cycle counters (esp32c3.zig).
+                    0x7e2, 0x802 => if (self.cfg.model.esp32c3) self.syncClock(),
                     else => {},
                 }
-                const old = self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w, false);
+                // QEMU's CSRRW to x0 does not read the CSR: an ESP32-C3 cycle
+                // counter's read has a side effect (esp32c3.zig).
+                const no_read = self.cfg.model.esp32c3 and f3 == 1 and (w >> 7) & 0x1f == 0 and esp.isCsr(n);
+                const old = if (no_read) 0 else self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w, false);
                 if (writes) {
                     const nv = switch (f3) {
                         1 => v,
@@ -1371,6 +1530,10 @@ pub fn Hart(comptime xlen: u8) type {
                     lift.Sys.mret => {
                         if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
                         const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
+                        // The fork's QEMU 9.2 (helper_mret): leaving M-mode with PMP
+                        // and no PMP entry set is an instruction access fault.
+                        if (self.cfg.model.esp32c3 and to != .machine and !self.pmpAnySet())
+                            return self.raise(Exc.fetch_access, at, 0, word, false);
                         var st = c.mstatus & ~(MS.mie | MS.mpp);
                         if (c.mstatus & MS.mpie != 0) st |= MS.mie;
                         st |= MS.mpie;

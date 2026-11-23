@@ -3686,6 +3686,136 @@ In this order, each a phase list of its own when it starts:
   with Espressif's QEMU fork as the oracle (the same decision as the
   ESP32's).
 
+  **ESP32-C3 phases (2026-11-23).** The oracle is Espressif's QEMU fork
+  (github.com/espressif/qemu, release esp-develop-9.2.2-20261109, built
+  from its source tarball for riscv32-softmmu only) running `-M esp32c3`
+  as ESP-IDF's `idf.py qemu` does -- the 4 MiB flash image on the SPI
+  flash, the eFuse image with chip revision 0.3, the timer groups'
+  watchdogs off -- with `-nic none` and `-icount shift=3,sleep=off`. The
+  fork boots its own image of the chip's mask ROM (pc-bios/esp32c3-rom.bin,
+  which is the code of esp32c3_rev3_rom.elf from Espressif's esp-rom-elfs,
+  Apache-2.0, so redistributable; the script takes it from the fork's
+  install and the ELF from ESP-IDF's tool download, for symbols). The
+  image is ESP-IDF v5.5.6's hello_world for the esp32c3, built with its
+  riscv32-esp-elf GCC 14.2 (esp-14.2.0_20260121). The core is the RV32
+  hart with a third model, `esp32c3`, as the fork's `EspRISCVCPU` makes
+  QEMU's rv32: RV32IMC (no A, no S or U), M-mode only, the mstatus WARL
+  mask, Espressif's CSRs, mcycle as its cycle counter, and 31 interrupt
+  lines fed by the interrupt matrix in place of MEIP. The SoC around it
+  follows the fork's hw/riscv/esp32c3.c: the matrix in the core (as the
+  PLIC is), the rest as Lua plugins (plugins/esp32c3_*.lua), each the
+  fork's model of that block reduced to what its read and write callbacks
+  do.
+  - **C3-1. Material and oracle.** firmware/build_esp32c3.sh (QEMU fork,
+    ESP-IDF v5.5.6 with only the submodules hello_world needs, its
+    toolchain and ROM ELFs from tools.json, hello_world's flash image
+    and the eFuse image; pinned by tag, commit and SHA-256);
+    tests/firmware/oracle_esp32c3.py on qemu_oracle.py (the fork's
+    command line, `pc x1-x31` lines from reset, streamed). Acceptance:
+    two runs of the fork give the same console and the same trace.
+  - **C3-2. The core.** cpu.zig's `esp32c3` model: misa I M C, no A
+    (an AMO is illegal), no S or U (their CSRs illegal, MRET to M), the
+    fork's mstatus WARL mask (MIE, MPIE, MPP, TW), the CSRs esp_cpu.c
+    adds (user trap CSRs reading 0, 0x7a0-0x7a5, mtvt, the performance
+    counters 0x7e0-0x7e2 and 0x800-0x802, the GPIO CSRs 0x803-0x805, ...),
+    mcycle/cycle as esp_cpu_get_cycles counts virtual time at the CPU
+    clock, and interrupts as esp_cpu_exec_interrupt takes them (the
+    lowest asserted of lines 1-31 while MEIE and MIE allow; mcause the
+    line; vectored by it). Acceptance: the RV32 and RV64 suites unchanged;
+    the ROM's first instructions match the fork's trace.
+  - **C3-3. The SoC.** machines/esp32c3.json: IROM and its DROM alias,
+    SRAM1 as IRAM with DRAM aliasing it, RTC fast memory, the cache
+    windows (dcache at 0x3c000000, icache aliasing it, read-only), the
+    flash image itself in a region of its own the flash and the cache
+    models read; the interrupt matrix in the core
+    (`"interrupt_controller": {"kind": "esp32c3"}`); the I/O space's
+    catch-all reading 0 but for SYSCON's "QEMU" word; the ROM loaded from
+    the machine's `"bios"` and entered at 0x40000000. Acceptance: the ROM
+    prints its banner as the fork's does.
+  - **C3-4. The boot's peripherals.** As Lua plugins: UART0/1, the eFuse
+    controller (the image's blocks), RTC_CNTL (reset reasons, software
+    reset), SYSTEM and the clock (the CPU frequency the cycle counter
+    follows), GPIO (the strap), SPI1 and the flash chip (the fork's
+    m25p80 gd25q32: JEDEC ID, reads, status), EXTMEM (the cache MMU:
+    a page mapped is copied in, an invalid one is 0xdeadbeef), SHA (the
+    bootloader's image hash), the timer groups (watchdogs off), SYSTIMER
+    (counters, alarms: FreeRTOS's tick), USB-serial-JTAG, and the other
+    blocks hello_world touches as far as the fork answers them.
+    Acceptance: hello_world's console is the fork's byte for byte, from
+    the ROM banner through the countdown, "Restarting now." and the
+    second boot's ROM banner.
+  - **C3-5. Trace and gate.** tests/firmware/linux/esp32c3_hello.py (the
+    console check, skipped without the images) and a kernel_check
+    fingerprint of the trace from reset (esp32c3-hello in the gate,
+    skipped without the images); docs/machine-file.md's ESP32-C3
+    section. Acceptance: the fingerprinted prefix matches the fork's
+    trace; where the fork cannot be followed exactly under -icount, the
+    first difference documented and what was matched instead.
+
+  **Done (2026-11-23).** C3-1 to C3-5 as listed. firmware/build_esp32c3.sh
+  builds the fork (esp-develop-9.2.2-20261109, its source tarball less
+  roms/, riscv32-softmmu only; the build tree deleted once installed),
+  clones ESP-IDF v5.5.6 (880a203a) shallow with five submodules (tlsf,
+  esp-mqtt, CMock, mbedtls, micro-ecc: what a minimal hello_world's CMake
+  reads), installs only riscv32-esp-elf and esp-rom-elfs from its
+  tools.json and its Python environment, and builds hello_world into a
+  4 MiB flash image (CONFIG_APP_REPRODUCIBLE_BUILD: two builds give the same
+  bytes, pinned by SHA-256; its build tree deleted)
+  with idf.py qemu's eFuse image beside it. ladybug: src/arch/riscv/
+  esp32c3.zig (the interrupt matrix, RTC_CNTL, the CSRs and the cycle
+  counter) under cpu.zig's `esp32c3` model, machines/esp32c3.json, and
+  plugins/esp32c3.lua (UART, SYSTEM, GPIO, SPI1 with m25p80's gd25q32,
+  EXTMEM's MMU, SHA, eFuse, SYSTIMER, TIMG, and the I/O catch-all).
+  hello_world's console is the fork's byte for byte for two whole boots --
+  ROM banner, bootloader, app log with its timestamps, the countdown, the
+  software reset and the second boot (linux/esp32c3_hello.py,
+  esp32c3-hello in the gate, 4 s) -- and the trace from the reset vector
+  agrees with the fork's for 60M instructions, about seventeen boots
+  (esp32c3-kernel: the fingerprint's first 20M in the gate, 3 min on a
+  Debug build). Two runs of the fork give the same trace (20M compared by
+  fingerprint) once its random number is fixed (below).
+  What the fork showed, and ladybug now does: its EspRISCVCPU sets misa to
+  I M C, but QEMU 9.2's property defaults win -- misa reads 0x401411ad
+  (A C D F H I M S U), so the hart has S and U (MRET leaves MPP U), A, and
+  the H CSRs, while the mstatus WARL mask (MIE, MPIE, MPP, TW) keeps FS
+  off; mie takes 0xfffffeee and the matrix's reset writes it 0xeee; `time`
+  is illegal (no ACLINT); MRET out of M-mode with PMP on and no entry set
+  is an instruction access fault (helper_mret). The cycle counter
+  (0x7e2, mcycle, cycle; 0x802 its own) converts virtual time at 6.25 ns a
+  cycle between reads, carrying the remainder, and its first read only notes
+  the time -- so a CSRRW to x0, which QEMU does not read, must not read it
+  here either. A system reset keeps the GPRs, mtvec, mepc and the rest (QEMU's
+  riscv_cpu_reset_hold clears little), unlocks and turns off PMP's first n
+  entries, n the number that were on, and RTC_CNTL keeps its reason and
+  scratch registers. Under -icount with sleep=off the reset stops the CPU,
+  and a stopped CPU's clock jumps to the next timer's deadline; the reset
+  then deletes that timer before it fires. The core sleeps to the soonest
+  device deadline before resetting, and SYSTIMER undoes the comparator tick
+  that sleep ran (it matters: a disabled counter's base moves only on such
+  updates, and the app's first reprogramming adds the time since). Device
+  quirks kept: SPI's txrx stores a received byte by the value of the byte
+  sent, not its index; the UART reads MEM_CONF at the ESP32's offset (the
+  C3's reads RX status); the systimer brings a counter up to date even when
+  it is disabled; an eFuse command takes 100 us of virtual time.
+  The first difference that needed the oracle changed: SYSCON_RND_DATA_REG
+  is the host's rand() seeded with the time of day (621k instructions in,
+  the bootloader's bootloader_fill_random), so no two runs agree; the
+  oracle preloads tests/firmware/esp32c3_rand.c, a rand() of a fixed
+  sequence, which the `io` model computes too -- the console is the same
+  either way. Shared code touched: cpu.zig (the model flag and its branches:
+  CSRs, mstatus mask, mie, MRET's PMP rule, the reset, the matrix and
+  RTC_CNTL as core MMIO, the reset-waits-for-a-deadline in beforeBlock; the
+  Core snapshot gains the ESP state, so RV32/RV64 snapshot layouts change),
+  frontend.zig (the ROM as "bios" at the reset vector), riscv.zig; the RV32
+  and RV64 suites are unchanged (13/13, 15/15 on QEMU's traces). Not
+  modelled: the watchdogs' timers (the fork's wdt_disable leaves them
+  firing to no effect, so a reset's clock jump in QEMU could land on one
+  first), UART receive, GDMA and the AES/RSA/HMAC/DS/XTS-AES/TWAI/USB-JTAG
+  blocks (they read 0, as the catch-all does -- right for USB-JTAG,
+  whose model is empty, not for the rest), SHA's DMA and SHA-512 family,
+  BLOCK0's per-bit eFuse write protection, and the cycle counter's
+  run-the-timers yield (it changes nothing under -icount).
+
 ### M21 — Leftovers (proposed 2026-11-22)
 
 - The MIPS Malta timer interrupt taken one instruction early around the

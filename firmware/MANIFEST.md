@@ -397,6 +397,22 @@ userland (the hart has no F/D, so no distribution's lp64d one runs), into
 | `riscv64/fw_dynamic.bin` (sha256 `214706904d648b3ef895ad9f17d894aed5d2a7baa4967eb656e8ae4c330bc02d`) | RV64IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic | `-bios` for the kernel below |
 | `riscv64/Image` (sha256 `81c86c168dd23e951ab7192996dcbf34e9ff6fdefcbcd6e5b9f7e089882b5cb2`) | RV64IMAC, lp64 (soft-float) | raw Linux Image (31 MB with its initramfs), loaded at 0x80200000 | Linux 6.12.47 defconfig without modules, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv64 -M virt -cpu <oracle_riscv.CPU64> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv64-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py --xlen 64's -icount options): `ladybug login:`, and `root` gives the shell |
 
+## ESP32-C3 (built, not downloaded)
+
+`firmware/build_esp32c3.sh` (PLAN.md M20, ESP32-C3) builds Espressif's QEMU
+fork from its release source (esp-develop-9.2.2-20261109, GPL-2.0) into
+`images/_tools/qemu-esp/`, installs ESP-IDF v5.5.6 (Apache-2.0; shallow,
+with the five submodules hello_world needs) with its riscv32-esp-elf GCC
+14.2 and the ROM ELFs from its tools.json, and builds the hello_world
+example into `images/esp32c3/hello_world/`. The ROM image is the fork's
+`pc-bios/esp32c3-rom.bin`, the code of `esp32c3_rev3_rom.elf` from
+Espressif's esp-rom-elfs (Apache-2.0).
+
+| Image | Arch | Format | Facts | Expected behaviour (the fork) |
+|---|---|---|---|---|
+| `esp32c3/esp32c3-rom.bin` (sha256 `0de1e65020e803bea0d7443dca149d61895e01fca3bb9c82d073234eebd73f99`) | RV32IMC | raw binary, 384 KiB at 0x40000000 (its last 128 KiB also at 0x3ff00000) | the ESP32-C3 rev 3 mask ROM, "esp32c3-api1-20210207" | the reset vector |
+| `esp32c3/hello_world/flash.bin` (sha256 `1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61`) | RV32IMC | 4 MiB SPI flash: the bootloader at 0, the partition table at 0x8000, the app at 0x10000 (esptool merge_bin) | ESP-IDF v5.5.6 hello_world, a reproducible build; `efuse.bin` beside it is idf.py qemu's eFuse image (chip revision 0.3) | `tests/firmware/oracle_esp32c3.py flash.bin`: the ROM banner, the bootloader, "Hello world!", a ten-second countdown and a software reset, forever |
+
 ## Per-architecture acceptance material (all-ARM roadmap)
 
 Ground-truth test programs, QEMU + Unicorn oracles, and real images for each

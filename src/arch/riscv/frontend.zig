@@ -13,6 +13,7 @@ const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const cpu_mod = @import("cpu.zig");
+const esp32c3 = @import("esp32c3.zig");
 const regs = @import("../../gdbstub/regs.zig");
 
 /// The frontend of an `XLEN`-bit hart.
@@ -63,6 +64,12 @@ pub fn For(comptime XLEN: u8) type {
                 dtb_size = try b.dtbSize();
             }
             const fdt_at = (ram_end - dtb_size) & ~@as(u64, (2 << 20) - 1);
+            // The ESP32-C3 (PLAN.md M20): its mask ROM, the machine's "bios", at
+            // the reset vector, where the core starts; the image is the flash.
+            if (model.esp32c3) {
+                if (desc.bios == null) return b.fail("{s}: an esp32c3 machine needs its ROM as \"bios\"", .{opts.machine_path});
+                bios = try b.readBeside(desc.bios.?, 0x60000 + 1, "ROM");
+            }
             const cpu = Cpu.create(gpa, &b.s.sys.space, .{
                 .model = model,
                 .fdt_addr = fdt_at,
@@ -78,9 +85,10 @@ pub fn For(comptime XLEN: u8) type {
                     .plic => ic.clint_base orelse 0x0200_0000,
                     else => null,
                 } else null,
+                .esp_matrix_base = if (model.esp32c3) esp32c3.BASE else null,
                 .plic_base = if (desc.interrupt_controller) |ic| (if (ic.kind == .plic) ic.base else null) else null,
                 .test_base = desc.test_device,
-                .boot_entry = if (linux) ram.base else null,
+                .boot_entry = if (linux) ram.base else if (model.esp32c3) esp_reset else null,
             }) catch |e| {
                 return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
             };
@@ -88,6 +96,11 @@ pub fn For(comptime XLEN: u8) type {
             b.adopt(@This(), cpu);
             try b.loadImage(@This(), cpu, kernel_at);
             errdefer b.s.image.deinit();
+            if (model.esp32c3) {
+                b.s.sys.space.writeBytes(esp_reset, bios) catch |e| {
+                    return b.fail("the ROM does not fit at 0x{x:0>8}: {t}", .{ esp_reset, e });
+                };
+            }
             if (linux) {
                 b.s.sys.space.writeBytes(ram.base, bios) catch |e| {
                     return b.fail("the firmware does not fit at 0x{x:0>8}: {t}", .{ ram.base, e });
@@ -97,6 +110,9 @@ pub fn For(comptime XLEN: u8) type {
             }
             return cpu;
         }
+
+        /// The ESP32-C3's reset vector, its ROM's start.
+        const esp_reset: u64 = 0x4000_0000;
 
         /// QEMU's virt reset ROM at 0x1000 for -bios with -kernel
         /// (riscv_setup_rom_reset_vec): the six instructions (RV64's with LD),
