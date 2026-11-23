@@ -51,8 +51,8 @@ BR_VER=2025.11.3
 BR_SHA=de145eae6b7757504ce39f3e3d3626a2e7379a8acbf1077f1d5a911a56831860
 
 # What the build gave (one build, 2026-11-22).
-FLASH_SHA=
-IMAGE_SHA=
+FLASH_SHA=a1d84322399ddf3bfffda4ecabf8f4a1f4483e6316eed8c689429edae6beeb3f
+IMAGE_SHA=10cec6b6e1ef58952505119b3069edf593a2f5ccf303d6664f9da81ee904f227
 
 say() { printf '==> %s\n' "$*"; }
 
