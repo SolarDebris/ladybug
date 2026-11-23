@@ -102,8 +102,8 @@ build_qemu() {
         say "build QEMU"
         make -C "$build" -j"$(nproc)" >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
         make -C "$build" install >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
-        # The build tree is ~10k files: not kept.
-        rm -rf "$build"
+        # The build tree and the source are ~25k files: not kept (the tarball is).
+        rm -rf "$build" "$src"
     fi
     check "$ROM_SHA" "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin"
     cp "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin" "$DEST/esp32c3-rom.bin"
