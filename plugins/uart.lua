@@ -14,7 +14,11 @@
 --   { "name": "uart0", "plugin": "uart.lua", "model": "pl011",
 --     "base": "0x4000c000", "size": "0x1000", "irq": 5,
 --     "args": { "rx": "none" | "fuzz" | "console", "id": "luminary" | "arm",
---               "verbose": true } }
+--               "out": "console" | "log", "verbose": true } }
+--
+-- "out": "log" sends what is written to the log (stderr), a line at a time
+-- after the instance's name, instead of the console: a second UART whose
+-- output must not mix with the first's (virt's secure UART).
 --
 -- "id" picks the peripheral ID the part reports: the Luminary variant's
 -- (the default, as on QEMU's lm3s boards) or Arm's own PL011 (QEMU's virt
@@ -95,7 +99,9 @@ local function shadow(self, dev)
 end
 
 function pl011.create(dev, args)
-  local self = { rx = args.rx or "none", id = args.id or "luminary" }
+  local self = { rx = args.rx or "none", id = args.id or "luminary", out = args.out or "console" }
+  if self.out ~= "console" and self.out ~= "log" then error("uart: out must be \"console\" or \"log\"") end
+  if self.out == "log" then self.line = "" end
   if not ids[self.id] then error("uart: id must be \"luminary\" or \"arm\", not " .. tostring(self.id)) end
   power_on(self)
   rx_update(self, dev)
@@ -159,7 +165,17 @@ end
 
 function pl011.write(self, dev, offset, size, value)
   if offset == DR then
-    dev:console_write(string.char(value & 0xff))
+    local ch = value & 0xff
+    if self.out == "log" then
+      if ch == 10 then
+        dev:log(self.line)
+        self.line = ""
+      elseif ch ~= 13 then
+        self.line = self.line .. string.char(ch)
+      end
+    else
+      dev:console_write(string.char(ch))
+    end
     return -- no register changed
   end
   if offset == IBRD then self.ibrd = value & 0xffffffff

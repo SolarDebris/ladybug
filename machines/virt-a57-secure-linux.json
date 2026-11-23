@@ -1,0 +1,50 @@
+{
+  "name": "virt-a57-secure-linux",
+  "description": "QEMU's virt with the secure boot chain (PLAN.md M20, EL3-4), in step with qemu-system-aarch64 -M virt,secure=on,virtualization=on -cpu cortex-a57 -m 1024 -nodefaults -serial <normal world> -serial <secure world> -bios flash.bin -device loader,file=Image,addr=0x60000000 -dtb machines/virt-a57-secure-linux.dtb: a Cortex-A57 with EL2 and EL3, reset at EL3 at 0 in the secure flash, where firmware/build_tfa.sh's flash.bin (TF-A's BL1, and the FIP with BL2, BL31 and OP-TEE) goes; the secure SRAM at 0x0e000000 (OP-TEE runs there); 1 GiB of DRAM, the device tree at its bottom (QEMU's for that command line, its seeds removed: tests/firmware/linux/expected/tfa-virt-secure.dts) and the Linux Image (the image ladybug is given) at 0x60000000, TF-A's PRELOADED_BL33_BASE. The GICv2, UART0 (the normal world's console, receive too), UART1 at 0x09040000 (the secure world's: OP-TEE's log, to ladybug's log), the PL031. QEMU's secure-only regions are ordinary memory here.",
+  "arch": "armv8a",
+  "cpu": "cortex-a57",
+  "exception_levels": 3,
+  "memory": [
+    { "name": "flash0", "kind": "rom", "base": "0x0", "size": "64M", "fill": "0xff" },
+    { "name": "sram", "kind": "ram", "base": "0x0e000000", "size": "16M" },
+    { "name": "dram", "kind": "ram", "base": "0x40000000", "size": "1024M" }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": { "id": "arm", "rx": "console" }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/pl031.lua",
+      "model": "pl031",
+      "base": "0x09010000",
+      "size": "0x1000",
+      "irq": 2,
+      "args": { "epoch": 1790812800 }
+    },
+    {
+      "name": "uart1",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09040000",
+      "size": "0x1000",
+      "irq": 8,
+      "args": { "id": "arm", "out": "log" }
+    }
+  ],
+  "unmapped": "log",
+  "bios": "../firmware/images/linux/tfa/flash.bin",
+  "dtb": "virt-a57-secure-linux.dtb"
+}

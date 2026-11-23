@@ -162,6 +162,7 @@ pub const Sys = extern struct {
     /// The generic timer, CNTKCTL_EL1 included (as `kctl`).
     timer: timer_mod.Timer = .{},
     mdscr: u64 = 0,
+    mdccint: u64 = 0,
     oslsr: u64 = 0xa, // OSLK set out of reset (OSLM 0b10)
     pmuserenr: u64 = 0,
     pmcr: u64 = 0x4105_3000, // IMP Arm, 6 counters, as QEMU's A53
@@ -476,6 +477,8 @@ pub const Cpu = struct {
             g.reset();
             g.setInput(gic_mod.PPI_PHYS_TIMER, false);
             g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+            g.setInput(gic_mod.PPI_HYP_TIMER, false);
+            g.setInput(gic_mod.PPI_SEC_PHYS_TIMER, false);
         }
         return null;
     }
@@ -655,6 +658,8 @@ pub const Cpu = struct {
             const t = &self.sys.timer;
             if (g.inputLevel(gic_mod.PPI_PHYS_TIMER) != t.phys.output(now)) return false;
             if (g.inputLevel(gic_mod.PPI_VIRT_TIMER) != t.virt.output(t.virtCount(now))) return false;
+            if (g.inputLevel(gic_mod.PPI_HYP_TIMER) != self.sys.cnthp.output(now)) return false;
+            if (g.inputLevel(gic_mod.PPI_SEC_PHYS_TIMER) != self.sys.cntps.output(now)) return false;
         }
         self.last_retired = now;
         return true;
@@ -737,14 +742,24 @@ pub const Cpu = struct {
     /// wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         if (self.gic == null) return null;
-        return self.sys.timer.nextDue(now);
+        return self.timerDue(now);
+    }
+
+    /// The soonest a timer output rises: EL1's physical and virtual
+    /// timers, EL2's and the secure physical one.
+    fn timerDue(self: *const Cpu, now: u64) ?u64 {
+        var d = self.sys.timer.nextDue(now);
+        for ([_]timer_mod.Channel{ self.sys.cnthp, self.sys.cntps }) |c| {
+            if (c.due(now)) |at| d = if (d) |x| @min(x, at) else at;
+        }
+        return d;
     }
 
     /// The soonest clock at which the core has something to do by itself,
     /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        return self.sys.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+        return self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
     }
 
     /// Drive the timer PPIs from the counter at `now`.
@@ -753,6 +768,8 @@ pub const Cpu = struct {
         const t = &self.sys.timer;
         g.setInput(gic_mod.PPI_PHYS_TIMER, t.phys.output(now));
         g.setInput(gic_mod.PPI_VIRT_TIMER, t.virt.output(t.virtCount(now)));
+        g.setInput(gic_mod.PPI_HYP_TIMER, self.sys.cnthp.output(now));
+        g.setInput(gic_mod.PPI_SEC_PHYS_TIMER, self.sys.cntps.output(now));
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -1541,9 +1558,16 @@ pub const Cpu = struct {
         }
         if (self.timerReg(enc)) |which| {
             if (el0 and !self.el0Timer(which, false)) return null;
+            if (!self.highTimerOk(which)) return null;
             const t = &r.timer;
             const now = self.last_retired;
             return switch (which) {
+                .hp_tval => r.cnthp.readTval(now),
+                .hp_ctl => r.cnthp.readCtl(now),
+                .hp_cval => r.cnthp.cval,
+                .ps_tval => r.cntps.readTval(now),
+                .ps_ctl => r.cntps.readCtl(now),
+                .ps_cval => r.cntps.cval,
                 .frq => t.frq,
                 .pct => now,
                 .vct => t.virtCount(now),
@@ -1603,6 +1627,7 @@ pub const Cpu = struct {
             sysreg(3, 2, 0, 0, 0) => r.csselr,
             // Debug and the performance monitors: kept, not acted on.
             sysreg(2, 0, 0, 2, 2) => r.mdscr,
+            sysreg(2, 0, 0, 2, 0) => r.mdccint,
             sysreg(2, 0, 1, 1, 4) => r.oslsr, // OSLSR_EL1
             sysreg(3, 3, 9, 12, 0) => r.pmcr,
             sysreg(3, 3, 9, 12, 1) => r.pmcntenset,
@@ -1611,6 +1636,12 @@ pub const Cpu = struct {
             sysreg(3, 3, 9, 13, 0) => r.pmccntr,
             sysreg(3, 3, 14, 15, 7) => r.pmccfiltr,
             sysreg(3, 0, 9, 14, 1) => r.pmintenset,
+            // The Cortex-A53/A57's IMPLEMENTATION DEFINED registers QEMU
+            // has (cortexa72_a57_a53_cp_reginfo), constant: L2CTLR (one
+            // core), L2ECTLR, L2ACTLR, CPUACTLR, CPUECTLR, CPUMERRSR,
+            // L2MERRSR read as zero; CBAR as virt's peripheral base.
+            sysreg(3, 1, 11, 0, 2), sysreg(3, 1, 11, 0, 3), sysreg(3, 1, 15, 0, 0), sysreg(3, 1, 15, 2, 0), sysreg(3, 1, 15, 2, 1), sysreg(3, 1, 15, 2, 2), sysreg(3, 1, 15, 2, 3) => 0,
+            sysreg(3, 1, 15, 3, 0) => 0x0800_0000,
             else => blk: {
                 // The rest of the ID space (op0 3, op1 0, CRn 0, CRm 1-7):
                 // reads as zero, which says "not implemented" field by
@@ -1654,9 +1685,16 @@ pub const Cpu = struct {
         }
         if (self.timerReg(enc)) |which| {
             if (el0 and !self.el0Timer(which, true)) return false;
+            if (!self.highTimerOk(which)) return false;
             const t = &r.timer;
             const now = self.last_retired;
             switch (which) {
+                .hp_tval => r.cnthp.writeTval(now, @truncate(v)),
+                .hp_ctl => r.cnthp.writeCtl(@truncate(v)),
+                .hp_cval => r.cnthp.cval = v,
+                .ps_tval => r.cntps.writeTval(now, @truncate(v)),
+                .ps_ctl => r.cntps.writeCtl(@truncate(v)),
+                .ps_cval => r.cntps.cval = v,
                 .frq => {
                     if (el0) return false;
                     t.frq = @truncate(v);
@@ -1730,6 +1768,7 @@ pub const Cpu = struct {
             sysreg(3, 3, 13, 0, 3) => r.tpidrro_el0 = v,
             sysreg(3, 2, 0, 0, 0) => r.csselr = v & 0xf,
             sysreg(2, 0, 0, 2, 2) => r.mdscr = v,
+            sysreg(2, 0, 0, 2, 0) => r.mdccint = v,
             sysreg(2, 0, 1, 0, 4) => r.oslsr = (r.oslsr & ~@as(u64, 2)) | ((v & 1) << 1), // OSLAR_EL1
             sysreg(2, 0, 1, 3, 4) => {}, // OSDLR_EL1
             sysreg(2, 0, 0, 0, 2), sysreg(2, 0, 0, 0, 5), sysreg(2, 0, 0, 0, 4), sysreg(2, 0, 0, 0, 6), sysreg(2, 0, 0, 0, 7) => {}, // the debug watch/breakpoint registers: no debug here
@@ -1743,6 +1782,8 @@ pub const Cpu = struct {
             sysreg(3, 3, 14, 15, 7) => r.pmccfiltr = v,
             sysreg(3, 0, 9, 14, 1) => r.pmintenset |= v,
             sysreg(3, 0, 9, 14, 2) => r.pmintenset &= ~v,
+            // The IMPLEMENTATION DEFINED registers above: writes ignored.
+            sysreg(3, 1, 11, 0, 2), sysreg(3, 1, 11, 0, 3), sysreg(3, 1, 15, 0, 0), sysreg(3, 1, 15, 2, 0), sysreg(3, 1, 15, 2, 1), sysreg(3, 1, 15, 2, 2), sysreg(3, 1, 15, 2, 3) => {},
             else => return false,
         }
         return true;
@@ -1949,7 +1990,19 @@ pub const Cpu = struct {
         self.syncMmu();
     }
 
-    const TimerReg = enum { frq, pct, vct, p_tval, p_ctl, p_cval, v_tval, v_ctl, v_cval };
+    const TimerReg = enum { frq, pct, vct, p_tval, p_ctl, p_cval, v_tval, v_ctl, v_cval, hp_tval, hp_ctl, hp_cval, ps_tval, ps_ctl, ps_cval };
+
+    /// EL2's timer (CNTHP_*) from EL2 and EL3; the secure physical timer
+    /// (CNTPS_*) from EL3, or Secure EL1 with SCR_EL3.ST (QEMU's
+    /// gt_stimer_access, whose trap to EL3 without ST is UNDEFINED here).
+    fn highTimerOk(self: *const Cpu, which: TimerReg) bool {
+        const el = self.state.el;
+        return switch (which) {
+            .hp_tval, .hp_ctl, .hp_cval => self.hasEl2() and el >= 2,
+            .ps_tval, .ps_ctl, .ps_cval => self.hasEl3() and (el == 3 or (el == 1 and self.secureBelowEl3() and self.sys.scr & SCR.ST != 0)),
+            else => true,
+        };
+    }
 
     /// Which generic-timer register an encoding is (op0 3, op1 3, CRn 14),
     /// if the core has the timer (a GIC to deliver it); CNTFRQ and the
@@ -1970,6 +2023,12 @@ pub const Cpu = struct {
             sysreg(3, 3, 14, 3, 0) => .v_tval,
             sysreg(3, 3, 14, 3, 1) => .v_ctl,
             sysreg(3, 3, 14, 3, 2) => .v_cval,
+            sysreg(3, 4, 14, 2, 0) => .hp_tval,
+            sysreg(3, 4, 14, 2, 1) => .hp_ctl,
+            sysreg(3, 4, 14, 2, 2) => .hp_cval,
+            sysreg(3, 7, 14, 2, 0) => .ps_tval,
+            sysreg(3, 7, 14, 2, 1) => .ps_ctl,
+            sysreg(3, 7, 14, 2, 2) => .ps_cval,
             else => null,
         };
     }
@@ -1985,6 +2044,7 @@ pub const Cpu = struct {
             .vct => !write and k & 2 != 0,
             .p_tval, .p_ctl, .p_cval => k & (1 << 9) != 0,
             .v_tval, .v_ctl, .v_cval => k & (1 << 8) != 0,
+            else => false,
         };
     }
 
