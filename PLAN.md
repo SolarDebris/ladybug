@@ -3607,6 +3607,63 @@ In this order, each a phase list of its own when it starts:
     (`a64-secure` in the gate, skipped without the image). Acceptance:
     xtest's smoke group passes; the consoles match QEMU's where
     deterministic; the fingerprint matches QEMU's trace.
+
+  **Done (2026-11-23).** EL3-1..EL3-5 as planned, every acceptance met.
+  *Core* (a64/cpu.zig, mmu.zig; machine files' `"exception_levels"`):
+  EL0-EL3 with SP_EL0..SP_EL3, SCR_EL3.NS, the EL2/EL3 system registers,
+  routing by SCR_EL3/HCR_EL2 (QEMU's target table and its unmaskable
+  "higher EL" rule), SMC/HVC/SVC targets and their UNDEFINED cases in
+  QEMU's order (PSCI's SMC conduit for an EL2 machine), ERET's illegal
+  returns with PSTATE.IL and the Illegal State exception (MODE_IL), CPTR
+  FP traps, WFI traps, VPIDR/VMPIDR, the EL2 and EL3 stage 1 regimes (one
+  range, one privilege) with translation flushed on a regime change,
+  stage 2 (VTCR/VTTBR, concatenated start tables, S1PTW, HPFAR_EL2 and
+  QEMU's data abort instruction syndrome), AT S1E2/S1E3/S12E1x, HCR_EL2
+  VI/VF, CNTHP_* and CNTPS_* (PPIs 26, 29), the A53/A57 IMPLEMENTATION
+  DEFINED and AArch32 ID registers QEMU has, SCTLR's MTE bits RES0,
+  PAR_EL1's NS/SH as QEMU reports them, the A57's PMCR. The GICv2 has
+  the Security Extensions on a core with EL3 (a/gic.zig: the GIC asks the
+  core whether an access is Secure; IIDRs now QEMU 11.1.1's). A64 has
+  exact time with a machine "timebase" (deadlines on their instruction,
+  memory faults untimed), a counter read counts its own instruction as
+  QEMU's icount does, and a faulting fetch has no trace line (as RISC-V
+  and x86). *Tests*: new t_el3 (from reset at EL3 on
+  virt,secure=on,virtualization=on: 55,662 instructions) and t_el2 (from
+  EL2 on virt,virtualization=on, stage 2, traps, virtual interrupts:
+  35,199) match QEMU's traces (run_arch.py, oracle_a64.py `--board`); the
+  a64 suite is 15/15, the fuzz differs clean, both OpenWrt armv8 boots
+  unchanged. *The chain*: firmware/build_tfa.sh (Buildroot 2025.11.3,
+  Bootlin's aarch64 glibc toolchain -- five minutes, no GCC built -- TF-A
+  v2.12 qemu, OP-TEE 4.6.0 vexpress-qemu_armv8a, Linux 6.12.47 small
+  config without modules or KVM, optee-client/optee-test; the host's
+  python3 signs the TAs and the host's CMake builds the client)
+  gives flash.bin (BL1 + FIP at 0x40000) and the Image, preloaded at
+  0x60000000 (PRELOADED_BL33_BASE, ARM_LINUX_KERNEL_AS_BL33: no U-Boot,
+  no semihosting). machines/virt-a57-secure-linux.json (the a64
+  frontend's `"bios"` boot: firmware at 0, Image at RAM + 512 MiB, the tree
+  at RAM) with QEMU's device tree as it is in RAM at reset under -seed 1
+  (`-dtb` with `-bios` stops QEMU 11.1.1 after BL31), uart.lua `"out":
+  "log"` for the secure UART. tests/firmware/linux/tfa_virt.py boots
+  QEMU or ladybug to the login and runs `xtest -l 0`: **142 cases, 39,195
+  subtests, 0 failed on ladybug** (59 min; QEMU 9 min), BL1 -> BL2 -> BL31
+  -> OP-TEE at S-EL1 -> Linux entered at EL2 ("CPU: All CPU(s) started at
+  EL2"). The normal world's console, timestamps included, is QEMU's
+  (-icount shift=4) byte for byte but for xtest's "read concurrency"
+  statistics (linux/expected/tfa-virt.{qemu,ladybug}.console); the
+  secure world's matches until xtest's timing-dependent lines. The whole
+  boot to the login prompt, 121.5M instructions, agrees with QEMU's trace
+  instruction for instruction (oracle_a64.py `--stream`, on
+  qemu_oracle.Stream/Tracer after R2), and the gate's
+  `a64-secure-kernel` checks the first 20M by fingerprint. What the trace
+  found, beyond the above: QEMU's PMCR IDCODE, ID_DFR0, GICC_IIDR, the
+  counter's +1, an IRQ three instructions late (exact time), the user
+  page fault on ERET (the fetch-fault line), and an engine bug -- a
+  machine-code direct link ran past a deadline inside the next block
+  (chain.zig now refuses the link with exact time). Not done: Secure
+  EL2, AArch32 at any EL, GICv3 with two Security states, the GICv2's
+  virtual interface (GICH/GICV: Linux without KVM does not touch it),
+  HCR_EL2's TVM/TRVM/TID traps (EC 0x18 needs the register number the
+  helpers are not given), separate Secure/Non-secure physical spaces.
 - **Xtensa.** A core lifter parameterised by an Xtensa core
   configuration, as QEMU's are: windowed registers (ENTRY, RETW, the
   window overflow and underflow exceptions), loops (LBEG/LEND), the

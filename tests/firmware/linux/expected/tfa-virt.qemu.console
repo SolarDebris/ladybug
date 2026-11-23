@@ -106,9 +106,9 @@ NOTICE:  BL31: Built : 20:06:40, Mar 17 2026
 [    0.255218] optee: dynamic shared memory is enabled
 [    0.258832] optee: initialized driver
 [    0.260947] NET: Registered PF_PACKET protocol family
-[    0.433700] clk: Disabling unused clocks
+[    0.433701] clk: Disabling unused clocks
 [    0.594599] Freeing unused kernel memory: 13056K
-[    0.595084] Run /init as init process
+[    0.595085] Run /init as init process
 Saving 256 bits of creditable seed for next boot
 Starting syslogd: OK
 Starting klogd: OK

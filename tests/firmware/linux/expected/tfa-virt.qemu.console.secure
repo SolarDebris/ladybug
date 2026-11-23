@@ -16,11 +16,11 @@ M/TA: enter
 M/TA: Getting properties for current TA
 M/TA: Getting properties for current client
 M/TA: Getting properties for implementation
-M/TA: system time 8.3c6
-M/TA: REE time 1790812808.579
+M/TA: system time 8.3c4
+M/TA: REE time 1790812808.576
 E/TA:  test_time:575 TA time not stored
 M/TA: TA time 0.000
-M/TA: TA time 1.030
+M/TA: TA time 1.001
 Create pool: 0 gets, 0 releases.  0 in use, 49984 free, largest = 49984
 
 After allocation: 16260 gets, 16235 releases.  39392 in use, 10592 free, largest = 5008
@@ -65,7 +65,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008019b58c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008019b58c
 E/TC:? 0  x18 0000000000000000 x19 000000008011a910
 E/TC:? 0  x20 00000000801b4000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -104,7 +104,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008015f58c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008015f58c
 E/TC:? 0  x18 0000000000000000 x19 000000008011c910
 E/TC:? 0  x20 0000000080178000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -143,7 +143,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008015758c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008015758c
 E/TC:? 0  x18 0000000000000000 x19 0000000080111910
 E/TC:? 0  x20 0000000080170000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -182,7 +182,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 00000000801fa58c
+E/TC:? 0  x16 000000006f2383c4 x17 00000000801fa58c
 E/TC:? 0  x18 0000000000000000 x19 0000000080179910
 E/TC:? 0  x20 0000000080213000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -221,7 +221,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008002358c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008002358c
 E/TC:? 0  x18 0000000000000000 x19 000000008016c910
 E/TC:? 0  x20 000000008003c000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -338,7 +338,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 00000000801af58c
+E/TC:? 0  x16 000000006f2383c4 x17 00000000801af58c
 E/TC:? 0  x18 0000000000000000 x19 000000008012b910
 E/TC:? 0  x20 00000000801c8000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -355,7 +355,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x001000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x001000 flags rw-- (param)
 E/LD:  region  7: va 0x80043000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x8004a000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x801a6000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -378,7 +378,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 00000000801d058c
+E/TC:? 0  x16 000000006f2383c4 x17 00000000801d058c
 E/TC:? 0  x18 0000000000000000 x19 0000000080168910
 E/TC:? 0  x20 00000000801e9000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -395,7 +395,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x001000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x001000 flags rw-- (param)
 E/LD:  region  7: va 0x80080000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x80087000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x801c7000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -418,7 +418,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008018158c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008018158c
 E/TC:? 0  x18 0000000000000000 x19 000000008012a910
 E/TC:? 0  x20 000000008019a000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -435,7 +435,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x001000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x001000 flags rw-- (param)
 E/LD:  region  7: va 0x80042000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x80049000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x80178000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -458,7 +458,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008014d58c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008014d58c
 E/TC:? 0  x18 0000000000000000 x19 0000000080110910
 E/TC:? 0  x20 0000000080166000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -475,7 +475,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x001000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x001000 flags rw-- (param)
 E/LD:  region  7: va 0x80028000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x8002f000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x80144000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -498,7 +498,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 00000000801f158c
+E/TC:? 0  x16 000000006f2383c4 x17 00000000801f158c
 E/TC:? 0  x18 0000000000000000 x19 000000008017a910
 E/TC:? 0  x20 000000008020a000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -515,7 +515,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x001000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x001000 flags rw-- (param)
 E/LD:  region  7: va 0x80092000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x80099000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x801e8000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -538,7 +538,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008016f58c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008016f58c
 E/TC:? 0  x18 0000000000000000 x19 000000008010b910
 E/TC:? 0  x20 0000000080188000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -557,7 +557,7 @@ E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
 E/LD:  region  6: va 0x80023000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  7: va 0x8002a000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
-E/LD:  region  8: va 0x8010c000 pa 0x610e2000 size 0x010000 flags rw-- (param)
+E/LD:  region  8: va 0x8010c000 pa 0x610db000 size 0x010000 flags rw-- (param)
 E/LD:  region  9: va 0x80166000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
 E/LD:  region 10: va 0x80188000 pa 0x0e2f6000 size 0x006000 flags rw-s [1]
 E/LD:   [0] 5b9e0e40-2636-11e1-ad9e-0002a5d5c51b @ 0x80023000
@@ -578,7 +578,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008014c58c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008014c58c
 E/TC:? 0  x18 0000000000000000 x19 000000008011d910
 E/TC:? 0  x20 0000000080165000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -595,7 +595,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x010000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x010000 flags rw-- (param)
 E/LD:  region  7: va 0x80035000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x8003c000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x80143000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -618,7 +618,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 00000000801b958c
+E/TC:? 0  x16 000000006f2383c4 x17 00000000801b958c
 E/TC:? 0  x18 0000000000000000 x19 000000008013d910
 E/TC:? 0  x20 00000000801d2000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -635,7 +635,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x010000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x010000 flags rw-- (param)
 E/LD:  region  7: va 0x80055000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x8005c000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x801b0000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -658,7 +658,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 00000000801aa58c
+E/TC:? 0  x16 000000006f2383c4 x17 00000000801aa58c
 E/TC:? 0  x18 0000000000000000 x19 0000000080140910
 E/TC:? 0  x20 00000000801c3000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -675,7 +675,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x010000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x010000 flags rw-- (param)
 E/LD:  region  7: va 0x80058000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x8005f000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x801a1000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -698,7 +698,7 @@ E/TC:? 0  x8  000000000000000a x9  00000000800186e8
 E/TC:? 0  x10 0000000000000000 x11 0000000000000000
 E/TC:? 0  x12 0000000000000000 x13 0000000080018780
 E/TC:? 0  x14 0000000000000000 x15 0000000000000000
-E/TC:? 0  x16 0000000043d813c4 x17 000000008016558c
+E/TC:? 0  x16 000000006f2383c4 x17 000000008016558c
 E/TC:? 0  x18 0000000000000000 x19 000000008012f910
 E/TC:? 0  x20 000000008017e000 x21 00000000800186a8
 E/TC:? 0  x22 0000000080018780 x23 000000000000000a
@@ -715,7 +715,7 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80019000 pa 0x610e2000 size 0x010000 flags rw-- (param)
+E/LD:  region  6: va 0x80019000 pa 0x610db000 size 0x010000 flags rw-- (param)
 E/LD:  region  7: va 0x80047000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
 E/LD:  region  8: va 0x8004e000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
 E/LD:  region  9: va 0x8015c000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
@@ -786,16 +786,16 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x8004f000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
-E/LD:  region  7: va 0x80071000 pa 0x0e2f6000 size 0x006000 flags rw-s [1]
-E/LD:  region  8: va 0x8008a000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
-E/LD:  region  9: va 0x80091000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
-E/LD:   [0] 5b9e0e40-2636-11e1-ad9e-0002a5d5c51b @ 0x8008a000
-E/LD:   [1] ffd2bded-ab7d-4988-95ee-e4962fff7154 @ 0x8004f000
+E/LD:  region  6: va 0x80049000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
+E/LD:  region  7: va 0x80050000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
+E/LD:  region  8: va 0x8014f000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
+E/LD:  region  9: va 0x80171000 pa 0x0e2f6000 size 0x006000 flags rw-s [1]
+E/LD:   [0] 5b9e0e40-2636-11e1-ad9e-0002a5d5c51b @ 0x80049000
+E/LD:   [1] ffd2bded-ab7d-4988-95ee-e4962fff7154 @ 0x8014f000
 E/LD:  Call stack:
-E/LD:   0x8008cae8
-E/LD:   0x8005a2b0
-E/LD:   0x8008d2c8
+E/LD:   0x8004bae8
+E/LD:   0x8015a2b0
+E/LD:   0x8004c2c8
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA 528938ce-fc59-11e8-8eb2-f2801f1b9fd1
@@ -806,13 +806,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e222000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e223000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e233000 size 0x009000 flags rw-s (stack)
-E/LD:  region  6: va 0x80063000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8007c000 pa 0x0e227000 size 0x00c000 flags rw-s [0]
-E/LD:   [0] 528938ce-fc59-11e8-8eb2-f2801f1b9fd1 @ 0x80063000
+E/LD:  region  6: va 0x80048000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80061000 pa 0x0e227000 size 0x00c000 flags rw-s [0]
+E/LD:   [0] 528938ce-fc59-11e8-8eb2-f2801f1b9fd1 @ 0x80048000
 E/LD:  Call stack:
-E/LD:   0x80063514
-E/LD:   0x80066630
-E/LD:   0x800635b0
+E/LD:   0x80048514
+E/LD:   0x8004b630
+E/LD:   0x800485b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -823,13 +823,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80039000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80052000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80039000
+E/LD:  region  6: va 0x80030000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80049000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80030000
 E/LD:  Call stack:
-E/LD:   0x80039514
-E/LD:   0x8003c630
-E/LD:   0x800395b0
+E/LD:   0x80030514
+E/LD:   0x80033630
+E/LD:   0x800305b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA a4c04d50-f180-11e8-8eb2-f2801f1b9fd1
@@ -840,13 +840,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8003b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80054000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] a4c04d50-f180-11e8-8eb2-f2801f1b9fd1 @ 0x8003b000
+E/LD:  region  6: va 0x80095000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x800ae000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] a4c04d50-f180-11e8-8eb2-f2801f1b9fd1 @ 0x80095000
 E/LD:  Call stack:
-E/LD:   0x8003b514
-E/LD:   0x8003e630
-E/LD:   0x8003b5b0
+E/LD:   0x80095514
+E/LD:   0x80098630
+E/LD:   0x800955b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA a4c04d50-f180-11e8-8eb2-f2801f1b9fd1
@@ -857,13 +857,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80065000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8007e000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] a4c04d50-f180-11e8-8eb2-f2801f1b9fd1 @ 0x80065000
+E/LD:  region  6: va 0x80076000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8008f000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] a4c04d50-f180-11e8-8eb2-f2801f1b9fd1 @ 0x80076000
 E/LD:  Call stack:
-E/LD:   0x80065514
-E/LD:   0x80068630
-E/LD:   0x800655b0
+E/LD:   0x80076514
+E/LD:   0x80079630
+E/LD:   0x800765b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA a4c04d50-f180-11e8-8eb2-f2801f1b9fd1
@@ -874,13 +874,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e223000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e224000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e228000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e256000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80069000 pa 0x0e229000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80082000 pa 0x0e242000 size 0x014000 flags rw-s [0]
-E/LD:   [0] a4c04d50-f180-11e8-8eb2-f2801f1b9fd1 @ 0x80069000
+E/LD:  region  6: va 0x80030000 pa 0x0e229000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80049000 pa 0x0e242000 size 0x014000 flags rw-s [0]
+E/LD:   [0] a4c04d50-f180-11e8-8eb2-f2801f1b9fd1 @ 0x80030000
 E/LD:  Call stack:
-E/LD:   0x80069514
-E/LD:   0x8006c630
-E/LD:   0x800695b0
+E/LD:   0x80030514
+E/LD:   0x80033630
+E/LD:   0x800305b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0x0
 E/LD:  Status of TA 5b9e0e40-2636-11e1-ad9e-0002a5d5c51b
@@ -891,19 +891,19 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e2d1000 size 0x003000 flags rw-s (stack)
-E/LD:  region  6: va 0x80025000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
-E/LD:  region  7: va 0x8002c000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
-E/LD:  region  8: va 0x80171000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
-E/LD:  region  9: va 0x80193000 pa 0x0e2f6000 size 0x006000 flags rw-s [1]
-E/LD:  region 10: va 0x801ff000 pa 0x0e300000 size 0x022000 flags r-xs [2]
-E/LD:  region 11: va 0x80221000 pa 0x0e322000 size 0x006000 flags rw-s [2]
-E/LD:   [0] 5b9e0e40-2636-11e1-ad9e-0002a5d5c51b @ 0x80025000
-E/LD:   [1] ffd2bded-ab7d-4988-95ee-e4962fff7154 @ 0x80171000
-E/LD:   [2] b3091a65-9751-4784-abf7-0298a7cc35ba @ 0x801ff000
+E/LD:  region  6: va 0x8003e000 pa 0x0e1e8000 size 0x007000 flags r-xs [0]
+E/LD:  region  7: va 0x80045000 pa 0x0e1ef000 size 0x0e2000 flags rw-s [0]
+E/LD:  region  8: va 0x8015b000 pa 0x0e2d4000 size 0x022000 flags r-xs [1]
+E/LD:  region  9: va 0x8017d000 pa 0x0e2f6000 size 0x006000 flags rw-s [1]
+E/LD:  region 10: va 0x801d7000 pa 0x0e300000 size 0x022000 flags r-xs [2]
+E/LD:  region 11: va 0x801f9000 pa 0x0e322000 size 0x006000 flags rw-s [2]
+E/LD:   [0] 5b9e0e40-2636-11e1-ad9e-0002a5d5c51b @ 0x8003e000
+E/LD:   [1] ffd2bded-ab7d-4988-95ee-e4962fff7154 @ 0x8015b000
+E/LD:   [2] b3091a65-9751-4784-abf7-0298a7cc35ba @ 0x801d7000
 E/LD:  Call stack:
-E/LD:   0x80027c20
-E/LD:   0x8017c2b0
-E/LD:   0x800282c8
+E/LD:   0x80040c20
+E/LD:   0x801662b0
+E/LD:   0x800412c8
 E/TA:  tee_invoke_supp_plugin:105 Invoke tee-supplicant's plugin failed: 0xffff0008
 E/LD:  init_elf:493 sys_open_ta_bin(39800861-182a-4720-9b67-2bcd622bc0b5)
 E/TC:? 0 ldelf_init_with_ldelf:152 ldelf failed with res: 0xffff0008
@@ -934,13 +934,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8002a000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80043000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002a000
+E/LD:  region  6: va 0x80040000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80059000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80040000
 E/LD:  Call stack:
-E/LD:   0x8002a514
-E/LD:   0x8002d630
-E/LD:   0x8002a5b0
+E/LD:   0x80040514
+E/LD:   0x80043630
+E/LD:   0x800405b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -951,13 +951,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80074000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8008d000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80074000
+E/LD:  region  6: va 0x8003d000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80056000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8003d000
 E/LD:  Call stack:
-E/LD:   0x80074514
-E/LD:   0x80077630
-E/LD:   0x800745b0
+E/LD:   0x8003d514
+E/LD:   0x80040630
+E/LD:   0x8003d5b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -968,13 +968,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80049000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80062000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80049000
+E/LD:  region  6: va 0x80059000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80072000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80059000
 E/LD:  Call stack:
-E/LD:   0x80049514
-E/LD:   0x8004c630
-E/LD:   0x800495b0
+E/LD:   0x80059514
+E/LD:   0x8005c630
+E/LD:   0x800595b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -985,13 +985,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8008b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800a4000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8008b000
+E/LD:  region  6: va 0x80018000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80031000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80018000
 E/LD:  Call stack:
-E/LD:   0x8008b514
-E/LD:   0x8008e630
-E/LD:   0x8008b5b0
+E/LD:   0x80018514
+E/LD:   0x8001b630
+E/LD:   0x800185b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1002,287 +1002,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8004a000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80063000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8004a000
+E/LD:  region  6: va 0x8004b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80064000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8004b000
 E/LD:  Call stack:
-E/LD:   0x8004a514
-E/LD:   0x8004d630
-E/LD:   0x8004a5b0
+E/LD:   0x8004b514
+E/LD:   0x8004e630
+E/LD:   0x8004b5b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80029000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80042000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80029000
-E/LD:  Call stack:
-E/LD:   0x80029514
-E/LD:   0x8002c630
-E/LD:   0x800295b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80081000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8009a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80081000
-E/LD:  Call stack:
-E/LD:   0x80081514
-E/LD:   0x80084630
-E/LD:   0x800815b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80080000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80099000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80080000
-E/LD:  Call stack:
-E/LD:   0x80080514
-E/LD:   0x80083630
-E/LD:   0x800805b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80088000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800a1000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80088000
-E/LD:  Call stack:
-E/LD:   0x80088514
-E/LD:   0x8008b630
-E/LD:   0x800885b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8006b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80084000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006b000
-E/LD:  Call stack:
-E/LD:   0x8006b514
-E/LD:   0x8006e630
-E/LD:   0x8006b5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80051000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8006a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80051000
-E/LD:  Call stack:
-E/LD:   0x80051514
-E/LD:   0x80054630
-E/LD:   0x800515b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80026000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8003f000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80026000
-E/LD:  Call stack:
-E/LD:   0x80026514
-E/LD:   0x80029630
-E/LD:   0x800265b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8008f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800a8000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8008f000
-E/LD:  Call stack:
-E/LD:   0x8008f514
-E/LD:   0x80092630
-E/LD:   0x8008f5b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8004f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80068000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8004f000
-E/LD:  Call stack:
-E/LD:   0x8004f514
-E/LD:   0x80052630
-E/LD:   0x8004f5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80026000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8003f000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80026000
-E/LD:  Call stack:
-E/LD:   0x80026514
-E/LD:   0x80029630
-E/LD:   0x800265b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8006b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80084000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006b000
-E/LD:  Call stack:
-E/LD:   0x8006b514
-E/LD:   0x8006e630
-E/LD:   0x8006b5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80078000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80091000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80078000
-E/LD:  Call stack:
-E/LD:   0x80078514
-E/LD:   0x8007b630
-E/LD:   0x800785b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80094000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800ad000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80094000
-E/LD:  Call stack:
-E/LD:   0x80094514
-E/LD:   0x80097630
-E/LD:   0x800945b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80073000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8008c000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80073000
-E/LD:  Call stack:
-E/LD:   0x80073514
-E/LD:   0x80076630
-E/LD:   0x800735b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8008f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800a8000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8008f000
-E/LD:  Call stack:
-E/LD:   0x8008f514
-E/LD:   0x80092630
-E/LD:   0x8008f5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80051000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8006a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80051000
-E/LD:  Call stack:
-E/LD:   0x80051514
-E/LD:   0x80054630
-E/LD:   0x800515b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
 E/LD:   arch: aarch64
 E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
@@ -1298,23 +1026,6 @@ E/LD:  Call stack:
 E/LD:   0x80077514
 E/LD:   0x8007a630
 E/LD:   0x800775b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80066000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8007f000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80066000
-E/LD:  Call stack:
-E/LD:   0x80066514
-E/LD:   0x80069630
-E/LD:   0x800665b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1325,13 +1036,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80031000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8004a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80031000
+E/LD:  region  6: va 0x80042000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8005b000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80042000
 E/LD:  Call stack:
-E/LD:   0x80031514
-E/LD:   0x80034630
-E/LD:   0x800315b0
+E/LD:   0x80042514
+E/LD:   0x80045630
+E/LD:   0x800425b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1342,13 +1053,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80089000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800a2000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80089000
+E/LD:  region  6: va 0x8002e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80047000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002e000
 E/LD:  Call stack:
-E/LD:   0x80089514
-E/LD:   0x8008c630
-E/LD:   0x800895b0
+E/LD:   0x8002e514
+E/LD:   0x80031630
+E/LD:   0x8002e5b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1359,13 +1070,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8002c000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80045000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002c000
+E/LD:  region  6: va 0x8005d000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80076000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005d000
 E/LD:  Call stack:
-E/LD:   0x8002c514
-E/LD:   0x8002f630
-E/LD:   0x8002c5b0
+E/LD:   0x8005d514
+E/LD:   0x80060630
+E/LD:   0x8005d5b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1376,13 +1087,149 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8004c000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80065000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8004c000
+E/LD:  region  6: va 0x8005f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80078000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005f000
 E/LD:  Call stack:
-E/LD:   0x8004c514
-E/LD:   0x8004f630
-E/LD:   0x8004c5b0
+E/LD:   0x8005f514
+E/LD:   0x80062630
+E/LD:   0x8005f5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80033000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8004c000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80033000
+E/LD:  Call stack:
+E/LD:   0x80033514
+E/LD:   0x80036630
+E/LD:   0x800335b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8007f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80098000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8007f000
+E/LD:  Call stack:
+E/LD:   0x8007f514
+E/LD:   0x80082630
+E/LD:   0x8007f5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80079000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80092000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80079000
+E/LD:  Call stack:
+E/LD:   0x80079514
+E/LD:   0x8007c630
+E/LD:   0x800795b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8006a000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80083000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006a000
+E/LD:  Call stack:
+E/LD:   0x8006a514
+E/LD:   0x8006d630
+E/LD:   0x8006a5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80068000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80081000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80068000
+E/LD:  Call stack:
+E/LD:   0x80068514
+E/LD:   0x8006b630
+E/LD:   0x800685b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8008c000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x800a5000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8008c000
+E/LD:  Call stack:
+E/LD:   0x8008c514
+E/LD:   0x8008f630
+E/LD:   0x8008c5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8007a000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80093000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8007a000
+E/LD:  Call stack:
+E/LD:   0x8007a514
+E/LD:   0x8007d630
+E/LD:   0x8007a5b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80088000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x800a1000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80088000
+E/LD:  Call stack:
+E/LD:   0x80088514
+E/LD:   0x8008b630
+E/LD:   0x800885b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1410,98 +1257,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8001b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80034000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8001b000
+E/LD:  region  6: va 0x8005f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80078000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005f000
 E/LD:  Call stack:
-E/LD:   0x8001b514
-E/LD:   0x8001e630
-E/LD:   0x8001b5b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80085000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8009e000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80085000
-E/LD:  Call stack:
-E/LD:   0x80085514
-E/LD:   0x80088630
-E/LD:   0x800855b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80071000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8008a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80071000
-E/LD:  Call stack:
-E/LD:   0x80071514
-E/LD:   0x80074630
-E/LD:   0x800715b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8007e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80097000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8007e000
-E/LD:  Call stack:
-E/LD:   0x8007e514
-E/LD:   0x80081630
-E/LD:   0x8007e5b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8002c000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80045000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002c000
-E/LD:  Call stack:
-E/LD:   0x8002c514
-E/LD:   0x8002f630
-E/LD:   0x8002c5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8002d000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80046000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002d000
-E/LD:  Call stack:
-E/LD:   0x8002d514
-E/LD:   0x80030630
-E/LD:   0x8002d5b0
+E/LD:   0x8005f514
+E/LD:   0x80062630
+E/LD:   0x8005f5b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1529,13 +1291,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80081000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8009a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80081000
+E/LD:  region  6: va 0x80095000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x800ae000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80095000
 E/LD:  Call stack:
-E/LD:   0x80081514
-E/LD:   0x80084630
-E/LD:   0x800815b0
+E/LD:   0x80095514
+E/LD:   0x80098630
+E/LD:   0x800955b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1546,13 +1308,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80092000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x800ab000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80092000
+E/LD:  region  6: va 0x8003d000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80056000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8003d000
 E/LD:  Call stack:
-E/LD:   0x80092514
-E/LD:   0x80095630
-E/LD:   0x800925b0
+E/LD:   0x8003d514
+E/LD:   0x80040630
+E/LD:   0x8003d5b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1563,13 +1325,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8001b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80034000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8001b000
+E/LD:  region  6: va 0x80089000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x800a2000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80089000
 E/LD:  Call stack:
-E/LD:   0x8001b514
-E/LD:   0x8001e630
-E/LD:   0x8001b5b0
+E/LD:   0x80089514
+E/LD:   0x8008c630
+E/LD:   0x800895b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1580,134 +1342,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80076000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8008f000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80076000
+E/LD:  region  6: va 0x80035000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8004e000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80035000
 E/LD:  Call stack:
-E/LD:   0x80076514
-E/LD:   0x80079630
-E/LD:   0x800765b0
+E/LD:   0x80035514
+E/LD:   0x80038630
+E/LD:   0x800355b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8002e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80047000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002e000
-E/LD:  Call stack:
-E/LD:   0x8002e514
-E/LD:   0x80031630
-E/LD:   0x8002e5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80037000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80050000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80037000
-E/LD:  Call stack:
-E/LD:   0x80037514
-E/LD:   0x8003a630
-E/LD:   0x800375b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8005e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80077000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005e000
-E/LD:  Call stack:
-E/LD:   0x8005e514
-E/LD:   0x80061630
-E/LD:   0x8005e5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8006f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80088000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006f000
-E/LD:  Call stack:
-E/LD:   0x8006f514
-E/LD:   0x80072630
-E/LD:   0x8006f5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80053000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8006c000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80053000
-E/LD:  Call stack:
-E/LD:   0x80053514
-E/LD:   0x80056630
-E/LD:   0x800535b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8006b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80084000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006b000
-E/LD:  Call stack:
-E/LD:   0x8006b514
-E/LD:   0x8006e630
-E/LD:   0x8006b5b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80085000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8009e000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80085000
-E/LD:  Call stack:
-E/LD:   0x80085514
-E/LD:   0x80088630
-E/LD:   0x800855b0
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
 E/LD:   arch: aarch64
 E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
@@ -1723,23 +1366,6 @@ E/LD:  Call stack:
 E/LD:   0x80051514
 E/LD:   0x80054630
 E/LD:   0x800515b0
-E/TC:? 1 
-E/TC:? 1 TA panicked with code 0xbeef
-E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x8002e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80047000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002e000
-E/LD:  Call stack:
-E/LD:   0x8002e514
-E/LD:   0x80031630
-E/LD:   0x8002e5b0
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1750,13 +1376,13 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80026000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x8003f000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80026000
+E/LD:  region  6: va 0x8005f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80078000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005f000
 E/LD:  Call stack:
-E/LD:   0x80026514
-E/LD:   0x80029630
-E/LD:   0x800265b0
+E/LD:   0x8005f514
+E/LD:   0x80062630
+E/LD:   0x8005f5b0
 E/TC:? 1 
 E/TC:? 1 TA panicked with code 0xbeef
 E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
@@ -1767,13 +1393,387 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
-E/LD:  region  6: va 0x80079000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
-E/LD:  region  7: va 0x80092000 pa 0x0e201000 size 0x014000 flags rw-s [0]
-E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80079000
+E/LD:  region  6: va 0x8005e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80077000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005e000
 E/LD:  Call stack:
-E/LD:   0x80079514
-E/LD:   0x8007c630
-E/LD:   0x800795b0
+E/LD:   0x8005e514
+E/LD:   0x80061630
+E/LD:   0x8005e5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80084000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8009d000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80084000
+E/LD:  Call stack:
+E/LD:   0x80084514
+E/LD:   0x80087630
+E/LD:   0x800845b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80021000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8003a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80021000
+E/LD:  Call stack:
+E/LD:   0x80021514
+E/LD:   0x80024630
+E/LD:   0x800215b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80025000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8003e000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80025000
+E/LD:  Call stack:
+E/LD:   0x80025514
+E/LD:   0x80028630
+E/LD:   0x800255b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8004e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80067000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8004e000
+E/LD:  Call stack:
+E/LD:   0x8004e514
+E/LD:   0x80051630
+E/LD:   0x8004e5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8006d000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80086000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006d000
+E/LD:  Call stack:
+E/LD:   0x8006d514
+E/LD:   0x80070630
+E/LD:   0x8006d5b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8002d000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80046000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002d000
+E/LD:  Call stack:
+E/LD:   0x8002d514
+E/LD:   0x80030630
+E/LD:   0x8002d5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80031000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8004a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80031000
+E/LD:  Call stack:
+E/LD:   0x80031514
+E/LD:   0x80034630
+E/LD:   0x800315b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8006a000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80083000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006a000
+E/LD:  Call stack:
+E/LD:   0x8006a514
+E/LD:   0x8006d630
+E/LD:   0x8006a5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8003b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80054000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8003b000
+E/LD:  Call stack:
+E/LD:   0x8003b514
+E/LD:   0x8003e630
+E/LD:   0x8003b5b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8006b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80084000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006b000
+E/LD:  Call stack:
+E/LD:   0x8006b514
+E/LD:   0x8006e630
+E/LD:   0x8006b5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8007f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80098000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8007f000
+E/LD:  Call stack:
+E/LD:   0x8007f514
+E/LD:   0x80082630
+E/LD:   0x8007f5b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8007f000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80098000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8007f000
+E/LD:  Call stack:
+E/LD:   0x8007f514
+E/LD:   0x80082630
+E/LD:   0x8007f5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80073000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8008c000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80073000
+E/LD:  Call stack:
+E/LD:   0x80073514
+E/LD:   0x80076630
+E/LD:   0x800735b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80033000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8004c000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80033000
+E/LD:  Call stack:
+E/LD:   0x80033514
+E/LD:   0x80036630
+E/LD:   0x800335b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8001e000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80037000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8001e000
+E/LD:  Call stack:
+E/LD:   0x8001e514
+E/LD:   0x80021630
+E/LD:   0x8001e5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8002b000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80044000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002b000
+E/LD:  Call stack:
+E/LD:   0x8002b514
+E/LD:   0x8002e630
+E/LD:   0x8002b5b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8005c000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80075000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8005c000
+E/LD:  Call stack:
+E/LD:   0x8005c514
+E/LD:   0x8005f630
+E/LD:   0x8005c5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80071000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x8008a000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80071000
+E/LD:  Call stack:
+E/LD:   0x80071514
+E/LD:   0x80074630
+E/LD:   0x800715b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8002c000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80045000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8002c000
+E/LD:  Call stack:
+E/LD:   0x8002c514
+E/LD:   0x8002f630
+E/LD:   0x8002c5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80057000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80070000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80057000
+E/LD:  Call stack:
+E/LD:   0x80057514
+E/LD:   0x8005a630
+E/LD:   0x800575b0
+E/TC:? 1 
+E/TC:? 1 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x8006a000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x80083000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x8006a000
+E/LD:  Call stack:
+E/LD:   0x8006a514
+E/LD:   0x8006d630
+E/LD:   0x8006a5b0
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xbeef
+E/LD:  Status of TA e6a33ed4-562b-463a-bb7e-ff5e15a493c8
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e215000 size 0x002000 flags rw-s (stack)
+E/LD:  region  6: va 0x80090000 pa 0x0e1e8000 size 0x019000 flags r-xs [0]
+E/LD:  region  7: va 0x800a9000 pa 0x0e201000 size 0x014000 flags rw-s [0]
+E/LD:   [0] e6a33ed4-562b-463a-bb7e-ff5e15a493c8 @ 0x80090000
+E/LD:  Call stack:
+E/LD:   0x80090514
+E/LD:   0x80093630
+E/LD:   0x800905b0
 E/LD:  init_elf:493 sys_open_ta_bin(bc50d971-d4c9-42c4-82cb-343fb7f37896)
 E/TC:? 0 ldelf_init_with_ldelf:152 ldelf failed with res: 0xffff0008
 E/TC:? 0 
@@ -1786,16 +1786,16 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e20e000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61179628 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80018000 pa 0x61179540 size 0x001000 flags rw-- (param)
-E/LD:  region  8: va 0x80081000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
-E/LD:  region  9: va 0x8009b000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
-E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x80081000
+E/LD:  region  6: va 0x80017000 pa 0x6118aad8 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80018000 pa 0x6118a9f0 size 0x001000 flags rw-- (param)
+E/LD:  region  8: va 0x80022000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
+E/LD:  region  9: va 0x8003c000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
+E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x80022000
 E/LD:  Call stack:
-E/LD:   0x800888f8
-E/LD:   0x80081544
-E/LD:   0x800890e4
-E/LD:   0x800815c4
+E/LD:   0x800298f8
+E/LD:   0x80022544
+E/LD:   0x8002a0e4
+E/LD:   0x800225c4
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0x0
 E/LD:  Status of TA 873bcd08-c2c3-11e6-a937-d0bf9c45c61c
@@ -1806,16 +1806,16 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e20e000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61179628 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80018000 pa 0x61179540 size 0x001000 flags rw-- (param)
-E/LD:  region  8: va 0x8004e000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
-E/LD:  region  9: va 0x80068000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
-E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x8004e000
+E/LD:  region  6: va 0x80017000 pa 0x6118aad8 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80018000 pa 0x6118a9f0 size 0x001000 flags rw-- (param)
+E/LD:  region  8: va 0x80060000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
+E/LD:  region  9: va 0x8007a000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
+E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x80060000
 E/LD:  Call stack:
-E/LD:   0x800558f8
-E/LD:   0x8004e544
-E/LD:   0x800560e4
-E/LD:   0x8004e5c4
+E/LD:   0x800678f8
+E/LD:   0x80060544
+E/LD:   0x800680e4
+E/LD:   0x800605c4
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0x0
 E/LD:  Status of TA 873bcd08-c2c3-11e6-a937-d0bf9c45c61c
@@ -1826,8 +1826,8 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e20e000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61179668 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80018000 pa 0x611794c0 size 0x001000 flags rw-- (param)
+E/LD:  region  6: va 0x80017000 pa 0x6118ab18 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80018000 pa 0x6118a970 size 0x001000 flags rw-- (param)
 E/LD:  region  8: va 0x80041000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
 E/LD:  region  9: va 0x8005b000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
 E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x80041000
@@ -1846,16 +1846,16 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e20e000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61179668 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80018000 pa 0x611794c0 size 0x001000 flags rw-- (param)
-E/LD:  region  8: va 0x80091000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
-E/LD:  region  9: va 0x800ab000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
-E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x80091000
+E/LD:  region  6: va 0x80017000 pa 0x6118ab18 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80018000 pa 0x6118a970 size 0x001000 flags rw-- (param)
+E/LD:  region  8: va 0x80057000 pa 0x0e1e8000 size 0x01a000 flags r-xs [0]
+E/LD:  region  9: va 0x80071000 pa 0x0e202000 size 0x00c000 flags rw-s [0]
+E/LD:   [0] 873bcd08-c2c3-11e6-a937-d0bf9c45c61c @ 0x80057000
 E/LD:  Call stack:
-E/LD:   0x80098988
-E/LD:   0x80091544
-E/LD:   0x800990e4
-E/LD:   0x800915c4
+E/LD:   0x8005e988
+E/LD:   0x80057544
+E/LD:   0x8005f0e4
+E/LD:   0x800575c4
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff000f
 E/LD:  Status of TA cb3e5ba0-adf1-11e0-998b-0002a5d5c51b
@@ -1865,16 +1865,16 @@ E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
 E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e24f000 size 0x009000 flags rw-s (stack)
-E/LD:  region  6: va 0x8001f000 pa 0x60fb8060 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80052000 pa 0x0e1e8000 size 0x054000 flags r-xs [0]
-E/LD:  region  8: va 0x800a6000 pa 0x0e23c000 size 0x013000 flags rw-s [0]
-E/LD:   [0] cb3e5ba0-adf1-11e0-998b-0002a5d5c51b @ 0x80052000
+E/LD:  region  5: va 0x80018000 pa 0x0e1e8000 size 0x054000 flags r-xs [0]
+E/LD:  region  6: va 0x8006c000 pa 0x0e23c000 size 0x013000 flags rw-s [0]
+E/LD:  region  7: va 0x8007f000 pa 0x0e24f000 size 0x009000 flags rw-s (stack)
+E/LD:  region  8: va 0x80088000 pa 0x60faf060 size 0x001000 flags rw-- (param)
+E/LD:   [0] cb3e5ba0-adf1-11e0-998b-0002a5d5c51b @ 0x80018000
 E/LD:  Call stack:
-E/LD:   0x8005c328
-E/LD:   0x80053960
-E/LD:   0x800624e0
-E/LD:   0x800570ec
+E/LD:   0x80022328
+E/LD:   0x80019960
+E/LD:   0x800284e0
+E/LD:   0x8001d0ec
 E/TA:  derive_unique_key:44 Failure when calling PTA_SYSTEM_DERIVE_TA_UNIQUE_KEY
 E/TA:  derive_unique_key:44 Failure when calling PTA_SYSTEM_DERIVE_TA_UNIQUE_KEY
 E/TA:  derive_unique_key:44 Failure when calling PTA_SYSTEM_DERIVE_TA_UNIQUE_KEY
@@ -1937,14 +1937,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80067000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x80082000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80067000
+E/LD:  region  6: va 0x8004d000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  7: va 0x80068000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8004d000
 E/LD:  Call stack:
-E/LD:   0x8006ab3c
-E/LD:   0x80067e58
-E/LD:   0x80071398
-E/LD:   0x80068304
+E/LD:   0x80050b3c
+E/LD:   0x8004de58
+E/LD:   0x80057398
+E/LD:   0x8004e304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0007
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -1955,14 +1955,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80084000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x8009f000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80084000
+E/LD:  region  6: va 0x8003c000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  7: va 0x80057000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8003c000
 E/LD:  Call stack:
-E/LD:   0x800891ac
-E/LD:   0x800845c0
-E/LD:   0x8008e398
-E/LD:   0x80085304
+E/LD:   0x800411ac
+E/LD:   0x8003c5c0
+E/LD:   0x80046398
+E/LD:   0x8003d304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0007
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -1973,14 +1973,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80046000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x80061000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80046000
+E/LD:  region  6: va 0x8007e000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  7: va 0x80099000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8007e000
 E/LD:  Call stack:
-E/LD:   0x8004b1ac
-E/LD:   0x800465c0
-E/LD:   0x80050398
-E/LD:   0x80047304
+E/LD:   0x800831ac
+E/LD:   0x8007e5c0
+E/LD:   0x80088398
+E/LD:   0x8007f304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0007
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -1991,14 +1991,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x8001e000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x80039000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8001e000
+E/LD:  region  6: va 0x80086000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  7: va 0x800a1000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80086000
 E/LD:  Call stack:
-E/LD:   0x80021b3c
-E/LD:   0x8001ee58
-E/LD:   0x80028398
-E/LD:   0x8001f304
+E/LD:   0x80089b3c
+E/LD:   0x80086e58
+E/LD:   0x80090398
+E/LD:   0x80087304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0007
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2009,14 +2009,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80061000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x8007c000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80061000
+E/LD:  region  6: va 0x80055000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  7: va 0x80070000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80055000
 E/LD:  Call stack:
-E/LD:   0x800661ac
-E/LD:   0x800615c0
-E/LD:   0x8006b398
-E/LD:   0x80062304
+E/LD:   0x8005a1ac
+E/LD:   0x800555c0
+E/LD:   0x8005f398
+E/LD:   0x80056304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0007
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2027,14 +2027,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x8005b000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x80076000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8005b000
+E/LD:  region  6: va 0x80094000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  7: va 0x800af000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80094000
 E/LD:  Call stack:
-E/LD:   0x800601ac
-E/LD:   0x8005b5c0
-E/LD:   0x80065398
-E/LD:   0x8005c304
+E/LD:   0x800991ac
+E/LD:   0x800945c0
+E/LD:   0x8009e398
+E/LD:   0x80095304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0001
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2045,15 +2045,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x8002e000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  8: va 0x80049000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8002e000
+E/LD:  region  6: va 0x80017000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x8002a000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  8: va 0x80045000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8002a000
 E/LD:  Call stack:
-E/LD:   0x8003285c
-E/LD:   0x8002e1ac
-E/LD:   0x80038398
-E/LD:   0x8002f304
+E/LD:   0x8002e85c
+E/LD:   0x8002a1ac
+E/LD:   0x80034398
+E/LD:   0x8002b304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0001
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2064,15 +2064,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80018000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  7: va 0x80033000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:  region  8: va 0x80047000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80018000
+E/LD:  region  6: va 0x80017000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80038000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  8: va 0x80053000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80038000
 E/LD:  Call stack:
-E/LD:   0x8001c9a0
-E/LD:   0x800183ac
-E/LD:   0x80022398
-E/LD:   0x80019304
+E/LD:   0x8003c9a0
+E/LD:   0x800383ac
+E/LD:   0x80042398
+E/LD:   0x80039304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0001
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2083,15 +2083,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x8004b000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  8: va 0x80066000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8004b000
+E/LD:  region  6: va 0x80017000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80069000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  8: va 0x80084000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80069000
 E/LD:  Call stack:
-E/LD:   0x8004fb2c
-E/LD:   0x8004b6b0
-E/LD:   0x80055398
-E/LD:   0x8004c304
+E/LD:   0x8006db2c
+E/LD:   0x800696b0
+E/LD:   0x80073398
+E/LD:   0x8006a304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0001
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2102,33 +2102,14 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190580 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80018000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  8: va 0x8006b000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  9: va 0x80086000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8006b000
-E/LD:  Call stack:
-E/LD:   0x8006f9a0
-E/LD:   0x8006b2ac
-E/LD:   0x80075398
-E/LD:   0x8006c304
-E/TC:? 0 
-E/TC:? 0 TA panicked with code 0xffff0001
-E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
-E/LD:   arch: aarch64
-E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
-E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
-E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
-E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
-E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
-E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80048000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  8: va 0x80063000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:  region  6: va 0x80017000 pa 0x6113c580 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80018000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  8: va 0x80048000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  9: va 0x80063000 pa 0x0e203000 size 0x014000 flags rw-s [0]
 E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80048000
 E/LD:  Call stack:
-E/LD:   0x8004c85c
-E/LD:   0x800481ac
+E/LD:   0x8004c9a0
+E/LD:   0x800482ac
 E/LD:   0x80052398
 E/LD:   0x80049304
 E/TC:? 0 
@@ -2141,15 +2122,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x8007d000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  8: va 0x80098000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8007d000
+E/LD:  region  6: va 0x80017000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x8006d000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  8: va 0x80088000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x8006d000
 E/LD:  Call stack:
-E/LD:   0x800819a0
-E/LD:   0x8007d3ac
-E/LD:   0x80087398
-E/LD:   0x8007e304
+E/LD:   0x8007185c
+E/LD:   0x8006d1ac
+E/LD:   0x80077398
+E/LD:   0x8006e304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0001
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2160,15 +2141,15 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80080000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  8: va 0x8009b000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80080000
+E/LD:  region  6: va 0x80017000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80029000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  8: va 0x80044000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80029000
 E/LD:  Call stack:
-E/LD:   0x80084b2c
-E/LD:   0x800806b0
-E/LD:   0x8008a398
-E/LD:   0x80081304
+E/LD:   0x8002d9a0
+E/LD:   0x800293ac
+E/LD:   0x80033398
+E/LD:   0x8002a304
 E/TC:? 0 
 E/TC:? 0 TA panicked with code 0xffff0001
 E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
@@ -2179,16 +2160,35 @@ E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
 E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
 E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
 E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
-E/LD:  region  6: va 0x80017000 pa 0x61190580 size 0x001000 flags rw-- (param)
-E/LD:  region  7: va 0x80018000 pa 0x61190578 size 0x001000 flags rw-- (param)
-E/LD:  region  8: va 0x80083000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
-E/LD:  region  9: va 0x8009e000 pa 0x0e203000 size 0x014000 flags rw-s [0]
-E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80083000
+E/LD:  region  6: va 0x80017000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80021000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  8: va 0x8003c000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80021000
 E/LD:  Call stack:
-E/LD:   0x800879a0
-E/LD:   0x800832ac
-E/LD:   0x8008d398
-E/LD:   0x80084304
+E/LD:   0x80025b2c
+E/LD:   0x800216b0
+E/LD:   0x8002b398
+E/LD:   0x80022304
+E/TC:? 0 
+E/TC:? 0 TA panicked with code 0xffff0001
+E/LD:  Status of TA b689f2a7-8adf-477a-9f99-32e90c0ad0a2
+E/LD:   arch: aarch64
+E/LD:  region  0: va 0x80005000 pa 0x0e1d7000 size 0x002000 flags rw-s (ldelf)
+E/LD:  region  1: va 0x80007000 pa 0x0e1d9000 size 0x009000 flags r-xs (ldelf)
+E/LD:  region  2: va 0x80010000 pa 0x0e1e2000 size 0x001000 flags rw-s (ldelf)
+E/LD:  region  3: va 0x80011000 pa 0x0e1e3000 size 0x004000 flags rw-s (ldelf)
+E/LD:  region  4: va 0x80015000 pa 0x0e1e7000 size 0x001000 flags r--s
+E/LD:  region  5: va 0x80016000 pa 0x0e217000 size 0x001000 flags rw-s (stack)
+E/LD:  region  6: va 0x80017000 pa 0x6113c580 size 0x001000 flags rw-- (param)
+E/LD:  region  7: va 0x80018000 pa 0x6113c578 size 0x001000 flags rw-- (param)
+E/LD:  region  8: va 0x80075000 pa 0x0e1e8000 size 0x01b000 flags r-xs [0]
+E/LD:  region  9: va 0x80090000 pa 0x0e203000 size 0x014000 flags rw-s [0]
+E/LD:   [0] b689f2a7-8adf-477a-9f99-32e90c0ad0a2 @ 0x80075000
+E/LD:  Call stack:
+E/LD:   0x800799a0
+E/LD:   0x800752ac
+E/LD:   0x8007f398
+E/LD:   0x80076304
 E/LD:  init_elf:493 sys_open_ta_bin(17e5e280-d12e-11e4-a41a-0002a5d5c51b)
 E/TC:? 0 ldelf_init_with_ldelf:152 ldelf failed with res: 0xffff0008
   AES note: built-in implementation.
