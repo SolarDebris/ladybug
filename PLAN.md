@@ -3095,7 +3095,21 @@ the gate is the acceptance for each.
   (--from-reset, --start-pc, --stream, --census, --pc-mode next,
   UART-only, --print-cmd) and the kernels and BIOS 400k instructions
   in (Malta BE and LE, RISC-V 32 and 64 under OpenSBI, x86 microvm
-  --linux, x86 --pc SeaBIOS), old scripts against new: RESULTS.
+  --linux, x86 --pc SeaBIOS), old scripts against new, 163 runs each,
+  twice before and twice after (the second after merging
+  emu/multiarch). 131-133 are identical byte for byte, every kernel
+  and BIOS trace among them. The other 30-34 are the ones two runs of
+  the old scripts disagree on too: A32/v7-A runs without -icount, whose
+  traces end where QEMU was stopped after the done marker; the timer
+  tests (t_irq, t_gic2, t_timer, Malta's t_timer); RISC-V t_csr and
+  v7-A t_neon, whose UART is how far they got before the timeout; the
+  MIPS census from reset; and Malta t_except's PIT (the same trace in
+  5 of 6 runs old and new, one odd one each). For those, the traces
+  were compared a thousand lines at a time over the length both runs
+  have: old against new agrees exactly where old against old does
+  (everywhere, or diverging at the same early point for the timer
+  tests). run_arch.py --trace --ladybug (ReleaseFast) on all 13 arches:
+  every test passes.
 - **R3. A faster gate.** percommit.py runs about 25 checks one after
   another, for about an hour, with `reader` and `instr` taking ~500 s
   each. The checks become jobs on a pool (`-j`, default nproc/2), each
