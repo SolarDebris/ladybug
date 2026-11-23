@@ -190,6 +190,11 @@ traced so.
 bzImage, through the firmware given as the image (qboot.rom): the X86-6
 kernel's trace (tests/firmware/linux/x86_microvm.py) -- from reset, with
 --from-reset.
+--pc: QEMU's pc board (PC_MACHINE, PC_ICOUNT, PC_ARGS below) booting the
+image, SeaBIOS's bios-256k.bin, to its boot menu prompt; its console is the
+16550 (SeaBIOS's sercon, on because the board has no graphics). The X86-7
+trace (machines/x86-pc-seabios.json), with --from-reset and
+--done-regex 'Press ESC for boot menu'.
 --start-pc ADDR: start at the first execution of ADDR (linear) instead.
 --from-reset: the whole run from 0xfffffff0 (X86-3's tests).
 --stream: for a kernel, stream QEMU's log through a FIFO and write the
@@ -220,6 +225,14 @@ QEMU_ARGS = ["-M", MACHINE, "-cpu", CPU, "-smp", "1", "-nodefaults", "-no-user-c
 LINUX_MACHINE = "microvm,acpi=off,x-option-roms=off,pic=on,pit=on,rtc=on,auto-kernel-cmdline=off"
 LINUX_ICOUNT = "shift=3,sleep=off"
 LINUX_ARGS = ["-rtc", "clock=vm,base=2026-10-01T00:00:00"]
+# --pc: QEMU's pc board as SeaBIOS boots it to its prompt (X86-7,
+# machines/x86-pc-seabios.json): no ACPI, HPET, SMBus, SMM, vmport or
+# graphics (SeaBIOS's console is then the serial port), no kvmvapic option
+# ROM, the boot menu on.
+PC_MACHINE = "pc-i440fx-11.1,acpi=off,hpet=off,smbus=off,smm=off,vmport=off,graphics=off"
+PC_ICOUNT = "shift=3,sleep=off"
+PC_ARGS = ["-global", "apic-common.vapic=off", "-rtc", "clock=vm,base=2026-10-01T00:00:00",
+           "-boot", "menu=on"]
 
 GPR64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
@@ -522,6 +535,8 @@ def main(argv=None):
                     help="the x87, MXCSR and XMM state in each line (QEMU's -d fpu)")
     ap.add_argument("--linux", metavar="KERNEL",
                     help="microvm with its PIC, PIT and RTC, -icount shift=3, booting this bzImage")
+    ap.add_argument("--pc", action="store_true",
+                    help="the pc board (i440FX, PIIX3) as SeaBIOS boots on it, -icount shift=3")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     global FPU, DFLAGS, ICOUNT
@@ -532,6 +547,10 @@ def main(argv=None):
         QEMU_ARGS[1] = LINUX_MACHINE
         ICOUNT = LINUX_ICOUNT
         a.qemu_args = " ".join(shlex.quote(x) for x in LINUX_ARGS + ["-kernel", a.linux]) + " " + a.qemu_args
+    if a.pc:
+        QEMU_ARGS[1] = PC_MACHINE
+        ICOUNT = PC_ICOUNT
+        a.qemu_args = " ".join(shlex.quote(x) for x in PC_ARGS) + " " + a.qemu_args
     rom = rom_of(a.image)
     start = None
     if not a.from_reset:
