@@ -159,9 +159,72 @@
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
       "base": "0x60011000",
-      "size": "0x2a000",
+      "size": "0xe000",
       "args": {
         "offset": "0x11000"
+      }
+    },
+    {
+      "name": "timg0",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "timg",
+      "base": "0x6001f000",
+      "size": "0x1000",
+      "irqs": [
+        32,
+        33
+      ],
+      "args": {
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "timg1",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "timg",
+      "base": "0x60020000",
+      "size": "0x1000",
+      "irqs": [
+        34,
+        35
+      ],
+      "args": {
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "io5",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60021000",
+      "size": "0x2000",
+      "args": {
+        "offset": "0x21000"
+      }
+    },
+    {
+      "name": "systimer",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "systimer",
+      "base": "0x60023000",
+      "size": "0x1000",
+      "irqs": [
+        37,
+        38,
+        39
+      ],
+      "args": {
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "io6",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60024000",
+      "size": "0x17000",
+      "args": {
+        "offset": "0x24000"
       }
     },
     {
@@ -174,7 +237,7 @@
       "args": {}
     },
     {
-      "name": "io5",
+      "name": "io7",
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
       "base": "0x6003c000",
@@ -198,7 +261,7 @@
       "args": {}
     },
     {
-      "name": "io6",
+      "name": "io8",
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
       "base": "0x600c1000",
@@ -208,7 +271,7 @@
       }
     },
     {
-      "name": "io7",
+      "name": "io9",
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
       "base": "0x600c2800",
@@ -229,7 +292,7 @@
       }
     },
     {
-      "name": "io8",
+      "name": "io10",
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
       "base": "0x600c6000",

@@ -995,4 +995,447 @@ end
 
 M.efuse = efuse
 
+---------------------------------------------------------------------------
+-- systimer: hw/timer/esp_systimer.c with esp32c3_systimer.c. Two 52-bit
+-- counters at 16 MHz, brought up to date (and their fraction of a tick
+-- dropped) whenever the fork does it; three comparators, each a QEMU timer
+-- (keys 0-2 here) raising its interrupt line (sources 37-39). The counters
+-- outlive a reset; the comparators do not.
+
+local systimer = {}
+local MASK52 = (1 << 52) - 1
+
+local function st_ticks_to_ns(t) return (t * 1000 + 15) // 16 end
+
+local function st_update(self, dev, c, now)
+  local ticks = ((now - c.base) * 16) // 1000
+  c.value = (c.value + ticks) & MASK52
+  c.base = now
+end
+
+local function st_set_irqs(self, dev)
+  for i = 0, 2 do
+    local cmp = self.cmp[i]
+    local lvl = (cmp.raw_st == 1 and cmp.int_enabled == 1) and 1 or 0
+    if lvl ~= cmp.cur then
+      cmp.cur = lvl
+      dev:irq(i, lvl == 1)
+    end
+  end
+end
+
+local function st_timer(self, dev, i, ns)
+  self.cmp[i].expire = ns
+  dev:schedule(i, clock_for(self, ns))
+end
+
+local function st_reprogram(self, dev, i, now)
+  local cmp = self.cmp[i]
+  local c = self.counter[cmp.counter]
+  st_update(self, dev, c, now)
+  if not c.enabled then
+    dev:cancel(i)
+    return
+  end
+  local count, alarm = c.value, cmp.value
+  local overflow = alarm < count and count - alarm >= (1 << 51) - 1
+  if cmp.period_mode == 0 and not overflow and alarm <= count then
+    st_timer(self, dev, i, now + 10000)
+    return
+  end
+  local diff
+  if cmp.period_mode == 1 then diff = cmp.period
+  elseif overflow then diff = (MASK52 + 1 - count) + alarm
+  else diff = alarm - count end
+  st_timer(self, dev, i, now + st_ticks_to_ns(diff))
+end
+
+local function st_default_conf(self)
+  self.counter[1].core0_stall, self.counter[1].core1_stall = true, true
+  self.counter[0].enabled = true
+  self.conf = (1 << 30) | (1 << 26) | (1 << 25)
+end
+
+local function st_new_cmp()
+  return { enabled = false, counter = 0, period_mode = 0, period = 0, period_toload = 0,
+           value = 0, value_toload = 0, raw_st = 0, int_enabled = 0, cur = 0, expire = 0 }
+end
+
+function systimer.create(dev, args)
+  local self = { tick = math.tointeger(args.tick_ns) or 8, counter = {}, cmp = {} }
+  for i = 0, 1 do
+    self.counter[i] = { value = 0, base = 0, flushed = 0, toload = 0, enabled = false,
+                        core0_stall = false, core1_stall = false }
+  end
+  for i = 0, 2 do self.cmp[i] = st_new_cmp() end
+  st_default_conf(self)
+  return self
+end
+
+function systimer.reset(self, dev, kind)
+  for i = 0, 2 do
+    dev:cancel(i)
+    dev:irq(i, false)
+    self.cmp[i] = st_new_cmp()
+  end
+  st_default_conf(self)
+end
+
+-- esp_systimer_notify: a comparator's timer fired at `now` (ns).
+function systimer.tick(self, dev, key, clock)
+  local now = clock * self.tick
+  local cmp = self.cmp[key]
+  local c = self.counter[cmp.counter]
+  if c.enabled then st_update(self, dev, c, now) end
+  cmp.raw_st = 1
+  st_set_irqs(self, dev)
+  if c.enabled and cmp.period_mode == 1 then
+    local diff = now - cmp.expire
+    local target = now + st_ticks_to_ns(cmp.period)
+    local adjusted = target
+    if diff < target then adjusted = target - diff end
+    st_timer(self, dev, key, adjusted)
+  end
+end
+
+local function lo32(v) return v & 0xffffffff end
+local function hi20(v) return (v >> 32) & 0xfffff end
+
+function systimer.read(self, dev, offset, size)
+  local c0, c1, k = self.counter[0], self.counter[1], self.cmp
+  if offset == 0x00 then return (self.conf & ~(1 << 27)) | (1 << 25)
+  elseif offset == 0x04 or offset == 0x08 then return 1 << 29
+  elseif offset == 0x40 then return hi20(c0.flushed)
+  elseif offset == 0x44 then return lo32(c0.flushed)
+  elseif offset == 0x0c then return hi20(c0.toload)
+  elseif offset == 0x10 then return lo32(c0.toload)
+  elseif offset == 0x48 then return hi20(c1.flushed)
+  elseif offset == 0x4c then return lo32(c1.flushed)
+  elseif offset == 0x14 then return hi20(c1.toload)
+  elseif offset == 0x18 then return lo32(c1.toload)
+  elseif offset == 0x1c then return hi20(k[0].value_toload)
+  elseif offset == 0x20 then return lo32(k[0].value_toload)
+  elseif offset == 0x24 then return hi20(k[1].value_toload)
+  elseif offset == 0x28 then return lo32(k[1].value_toload)
+  elseif offset == 0x2c then return hi20(k[2].value_toload)
+  elseif offset == 0x30 then return lo32(k[2].value_toload)
+  elseif offset == 0x34 or offset == 0x38 or offset == 0x3c then
+    local m = k[(offset - 0x34) // 4]
+    return (m.period & 0x3ffffff) | (m.period_mode << 30) | (m.counter << 31)
+  elseif offset == 0x68 then return k[0].raw_st | (k[1].raw_st << 1) | (k[2].raw_st << 2)
+  elseif offset == 0x64 then return k[0].int_enabled | (k[1].int_enabled << 1) | (k[2].int_enabled << 2)
+  elseif offset == 0x70 then
+    return (k[0].raw_st & k[0].int_enabled) | ((k[1].raw_st & k[1].int_enabled) << 1) |
+           ((k[2].raw_st & k[2].int_enabled) << 2)
+  end
+  return 0 -- the REAL_TARGET registers too: the C3 has none
+end
+
+local function set_lo(v, x) return (v & ~0xffffffff) | (x & 0xffffffff) end
+local function set_hi(v, x) return (v & ~(0xfffff << 32)) | ((x & 0xfffff) << 32) end
+
+function systimer.write(self, dev, offset, size, value)
+  value = u32(value)
+  local now = ns_now(self, dev)
+  local c0, c1, k = self.counter[0], self.counter[1], self.cmp
+  if offset == 0x00 then
+    local was = { c0.enabled, c1.enabled }
+    c0.enabled = value & (1 << 30) ~= 0
+    c1.enabled = value & (1 << 29) ~= 0
+    c0.core0_stall = value & (1 << 28) ~= 0
+    c1.core0_stall = value & (1 << 26) ~= 0
+    c0.core1_stall = value & (1 << 27) ~= 0
+    c1.core1_stall = value & (1 << 25) ~= 0
+    for i = 0, 2 do
+      local ci = k[i].counter
+      if k[i].enabled and was[ci + 1] ~= self.counter[ci].enabled then st_reprogram(self, dev, i, now) end
+    end
+    local st = { k[0].enabled, k[1].enabled, k[2].enabled }
+    k[0].enabled = value & (1 << 24) ~= 0
+    k[1].enabled = value & (1 << 23) ~= 0
+    k[2].enabled = value & (1 << 22) ~= 0
+    for i = 0, 2 do
+      if st[i + 1] ~= k[i].enabled then
+        if k[i].enabled then st_reprogram(self, dev, i, now) else dev:cancel(i) end
+      end
+    end
+    self.conf = value
+  elseif offset == 0x04 or offset == 0x08 then
+    if value & (1 << 30) ~= 0 then
+      local c = self.counter[offset // 8]
+      if c.enabled then st_update(self, dev, c, now) end
+      c.flushed = c.value
+    end
+  elseif offset == 0x0c then c0.toload = set_hi(c0.toload, value)
+  elseif offset == 0x10 then c0.toload = set_lo(c0.toload, value)
+  elseif offset == 0x14 then c1.toload = set_hi(c1.toload, value)
+  elseif offset == 0x18 then c1.toload = set_lo(c1.toload, value)
+  elseif offset == 0x5c or offset == 0x60 then
+    local idx = (offset == 0x5c) and 0 or 1
+    local c = self.counter[idx]
+    if c.enabled then st_update(self, dev, c, now) end
+    c.value = c.toload
+    for i = 0, 2 do
+      if k[i].enabled and k[i].counter == idx then st_reprogram(self, dev, i, now) end
+    end
+  elseif offset >= 0x1c and offset <= 0x30 then
+    local i = (offset - 0x1c) // 8
+    if (offset - 0x1c) % 8 == 0 then k[i].value_toload = set_hi(k[i].value_toload, value)
+    else k[i].value_toload = set_lo(k[i].value_toload, value) end
+  elseif offset == 0x34 or offset == 0x38 or offset == 0x3c then
+    local m = k[(offset - 0x34) // 4]
+    local old_counter, old_pm = m.counter, m.period_mode
+    m.period_mode = (value & (1 << 30) ~= 0) and 1 or 0
+    m.counter = (value & (1 << 31) ~= 0) and 1 or 0
+    m.period_toload = value & 0x3ffffff
+    if m.enabled and (old_counter ~= m.counter or (old_pm == 0 and m.period_mode == 1)) then
+      st_reprogram(self, dev, (offset - 0x34) // 4, now)
+    end
+  elseif offset == 0x50 or offset == 0x54 or offset == 0x58 then
+    if value & 1 ~= 0 then
+      local i = (offset - 0x50) // 4
+      k[i].period = k[i].period_toload
+      k[i].value = k[i].value_toload
+      if k[i].enabled then st_reprogram(self, dev, i, now) end
+    end
+  elseif offset == 0x64 then
+    for i = 0, 2 do k[i].int_enabled = (value >> i) & 1 end
+    st_set_irqs(self, dev)
+  elseif offset == 0x6c then
+    for i = 0, 2 do
+      if (value >> i) & 1 ~= 0 then k[i].raw_st = 0 end
+    end
+    st_set_irqs(self, dev)
+  end
+end
+
+M.systimer = systimer
+
+---------------------------------------------------------------------------
+-- timg: hw/timer/esp_timg.c as the ESP32-C3's (one general timer, T0, and
+-- the watchdog; lines 0 and 1: T0 and WDT, sources 32/33 and 34/35). The
+-- RTC calibration answers at once, from the oscillator's nominal
+-- frequency. The watchdog runs with the fork's wdt_disable (idf.py qemu
+-- sets it, and so does the oracle): its timer fires to no effect, so only
+-- its registers are kept. T0 is the fork's virtual counter (key 0).
+
+local timg = {}
+local APB, XTAL = 80000000, 40000000
+local T0_MAX, T0_LIMIT = (1 << 54) - 1, 1 << 53
+local WKEY = 0x50d83aa1
+
+local function muldiv(a, b, c)
+  -- muldiv64 for the magnitudes here (a < 2^40, b <= 2^30): exact in 64 bits.
+  return (a * b) // c
+end
+
+local function vc_update(self, c, now)
+  local ticks = muldiv(now - c.base, c.freq, 1000000000)
+  c.value = c.value + ticks
+  c.base = c.base + muldiv(ticks, 1000000000, c.freq)
+  return c.value
+end
+
+local function vc_alarm_in(self, dev, c, ticks, now)
+  if ticks < 0 then ticks = 0 end
+  local delay = muldiv(ticks, 1000000000, c.freq)
+  c.base = now
+  c.value = 0
+  dev:schedule(0, clock_for(self, now + delay))
+end
+
+local function t0_freq(config)
+  local div = (config >> 13) & 0xffff
+  if div == 0 then div = 65536 elseif div == 1 then div = 2 end
+  local clk = ((config >> 9) & 1 ~= 0) and XTAL or APB
+  return clk // div
+end
+
+local function t0_update_counter(self, t, now)
+  local prev = t.counter.value
+  local cur = vc_update(self, t.counter, now)
+  local delta = cur - prev
+  if (t.config >> 30) & 1 ~= 0 then
+    t.value_rel = (t.value_rel + delta) & T0_MAX
+  else
+    t.value_rel = (t.value_rel - delta) & T0_MAX
+  end
+end
+
+local function t0_fire(self, dev, t, now)
+  dev:cancel(0)
+  t.counter.base = now
+  t.value_rel = t.alarm
+  if (t.config >> 29) & 1 ~= 0 then t.value_rel = t.value_toload end
+  t.config = t.config & ~(1 << 10)
+  t.raw_st = 1
+  if t.int_enabled then dev:irq(0, true) end
+end
+
+local function t0_alarm_update(self, dev, t, now)
+  if (t.config >> 31) & 1 == 0 or (t.config >> 10) & 1 == 0 then return end
+  local increase = (t.config >> 30) & 1 ~= 0
+  local alarm = t.alarm
+  t0_update_counter(self, t, now)
+  local value = t.value_rel
+  local diff = (alarm > value) and (alarm - value) or (value - alarm)
+  local s1 = alarm > value and diff > T0_LIMIT
+  local s2 = alarm > value and diff <= T0_LIMIT
+  local s3 = value >= alarm and diff < T0_LIMIT
+  local s5 = alarm < value and diff > T0_LIMIT
+  local s6 = alarm < value and diff <= T0_LIMIT
+  local s7 = value <= alarm and diff < T0_LIMIT
+  if (increase and (s1 or s3)) or (not increase and (s5 or s7)) then
+    t0_fire(self, dev, t, now)
+  elseif (increase and s2) or (not increase and s6) then
+    vc_alarm_in(self, dev, t.counter, diff, now)
+  else
+    local high, low = math.max(alarm, value), math.min(alarm, value)
+    vc_alarm_in(self, dev, t.counter, (T0_MAX + 1 - high) + low, now)
+  end
+end
+
+local function timg_reset(self)
+  local w = self.wdt
+  w.config0, w.wkey, w.current_stage = 0, WKEY, 0
+  w.raw_st, w.int_enabled = 0, false
+  local t = self.t0
+  t.counter = { base = 0, value = 0, freq = APB }
+  t.raw_st, t.int_enabled, t.value_rel = 0, false, 0
+  t.config = (1 << 30) | (1 << 29) | (1 << 13)
+  t.counter.freq = t0_freq(t.config)
+end
+
+function timg.create(dev, args)
+  local self = {
+    tick = math.tointeger(args.tick_ns) or 8,
+    cali_cfg = (1 << 16) | (1 << 13) | (1 << 12), cali_result = 0, cali_timeout = 0,
+    wdt = { prescaler_mirror = 0, stage_mirror = { [0] = 0, 0, 0, 0 } },
+    t0 = { alarm = 0, value_toload = 0, value_flushed = 0 },
+  }
+  timg_reset(self)
+  return self
+end
+
+function timg.reset(self, dev, kind)
+  dev:cancel(0)
+  timg_reset(self)
+end
+
+function timg.tick(self, dev, key, clock)
+  t0_fire(self, dev, self.t0, clock * self.tick)
+end
+
+local CALI_FREQ = { [0] = 136000, [1] = 17500000 // 256, [2] = 32768 }
+
+function timg.read(self, dev, offset, size)
+  local t, w = self.t0, self.wdt
+  if offset == 0x68 then return self.cali_cfg
+  elseif offset == 0x6c then return self.cali_result
+  elseif offset == 0x80 then return self.cali_timeout
+  elseif offset == 0x00 then return t.config
+  elseif offset == 0x04 then return t.value_flushed & 0xffffffff
+  elseif offset == 0x08 then return t.value_flushed >> 32
+  elseif offset == 0x10 then return t.alarm & 0xffffffff
+  elseif offset == 0x14 then return t.alarm >> 32
+  elseif offset == 0x18 then return t.value_toload & 0xffffffff
+  elseif offset == 0x1c then return t.value_toload >> 32
+  elseif offset == 0x48 then return w.config0
+  elseif offset == 0x4c then return w.prescaler_mirror & ~1
+  elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then return w.stage_mirror[(offset - 0x50) // 4]
+  elseif offset == 0x64 then return w.wkey
+  elseif offset == 0x70 then
+    return ((w.int_enabled and 1 or 0) << 1) | (t.int_enabled and 1 or 0)
+  elseif offset == 0x74 then return (w.raw_st << 1) | t.raw_st
+  elseif offset == 0x78 then
+    return (((w.int_enabled and w.raw_st == 1) and 1 or 0) << 1) | ((t.int_enabled and t.raw_st == 1) and 1 or 0)
+  end
+  return 0
+end
+
+local function load_low(reg, v) return (reg & ~0xffffffff) | (v & 0xffffffff) end
+local function load_high(reg, v) return (reg & 0xffffffff) | ((v & 0x3fffff) << 32) end
+
+function timg.write(self, dev, offset, size, value)
+  value = u32(value)
+  local now = ns_now(self, dev)
+  local t, w = self.t0, self.wdt
+  if offset == 0x68 then
+    value = value & ~(1 << 15)
+    if value & ((1 << 31) | (1 << 12)) ~= 0 then
+      local clk = (value >> 13) & 3
+      local freq = CALI_FREQ[clk] or 0
+      local max = (value >> 16) & 0x7fff
+      local count = (XTAL * max) // freq
+      self.cali_result = (count << 7) & 0xffffffff
+      value = value | (1 << 15)
+      self.cali_timeout = self.cali_timeout & ~1
+    end
+    self.cali_cfg = value
+  elseif offset == 0x80 then
+    local count = (self.cali_cfg >> 16) & 0x7fff
+    local rst = (value >> 3) & 0xf
+    self.cali_timeout = value & ~1
+    if rst == 0 or rst < count // 10 then self.cali_timeout = self.cali_timeout | 1 end
+  elseif offset == 0x00 then
+    local former = t.config
+    t.config = value & ~(1 << 12)
+    if former & (1 << 31) ~= 0 then t0_update_counter(self, t, now) end
+    t.counter.freq = t0_freq(value)
+    if value & (1 << 12) ~= 0 then
+      t.counter.base = now
+      t0_alarm_update(self, dev, t, now)
+    end
+    local changed = former ~ value
+    if changed & (1 << 10) ~= 0 then
+      if value & (1 << 10) ~= 0 then t0_alarm_update(self, dev, t, now) else dev:cancel(0) end
+    end
+    if changed & (1 << 30) ~= 0 then t0_alarm_update(self, dev, t, now) end
+    if changed & (1 << 31) ~= 0 then
+      if value & (1 << 31) ~= 0 then
+        t.counter.base = now
+        t0_alarm_update(self, dev, t, now)
+      else
+        dev:cancel(0)
+      end
+    end
+  elseif offset == 0x0c then
+    if t.config & (1 << 31) ~= 0 then t0_update_counter(self, t, now) end
+    t.value_flushed = t.value_rel
+  elseif offset == 0x10 then t.alarm = load_low(t.alarm, value); t0_alarm_update(self, dev, t, now)
+  elseif offset == 0x14 then t.alarm = load_high(t.alarm, value); t0_alarm_update(self, dev, t, now)
+  elseif offset == 0x18 then t.value_toload = load_low(t.value_toload, value)
+  elseif offset == 0x1c then t.value_toload = load_high(t.value_toload, value)
+  elseif offset == 0x20 then
+    t0_update_counter(self, t, now)
+    t.value_rel = t.value_toload
+    t0_alarm_update(self, dev, t, now)
+  elseif offset == 0x48 then
+    -- esp_wdt_update_config: only what the registers show.
+    if w.wkey == WKEY then
+      local former = w.config0
+      w.config0 = value & ~((1 << 22) | 0x7ff)
+      local en = (value >> 31) & 1
+      if ((former >> 31) & 1) ~= en then
+        if en == 1 then w.config0 = w.config0 | (1 << 31) else w.config0 = w.config0 & ~(1 << 31) end
+      end
+    end
+  elseif offset == 0x4c then w.prescaler_mirror = value
+  elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then w.stage_mirror[(offset - 0x50) // 4] = value
+  elseif offset == 0x64 then w.wkey = value
+  elseif offset == 0x70 then
+    local former = t.int_enabled
+    t.int_enabled = value & 1 ~= 0
+    if t.int_enabled ~= former then dev:irq(0, t.raw_st == 1 and t.int_enabled) end
+    former = w.int_enabled
+    w.int_enabled = value & 2 ~= 0
+    if w.int_enabled ~= former then dev:irq(1, w.raw_st == 1 and w.int_enabled) end
+  elseif offset == 0x7c then
+    if value & 1 ~= 0 then t.raw_st = 0; dev:irq(0, false) end
+    if value & 2 ~= 0 then w.raw_st = 0; dev:irq(1, false) end
+  end
+end
+
+M.timg = timg
+
 return { name = "esp32c3", models = M }

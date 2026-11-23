@@ -29,8 +29,8 @@ pub const Model = struct {
     mvendorid: u32,
     marchid: u32,
     mimpid: u32,
-    /// Espressif's ESP32-C3 core as its QEMU fork has it (esp32c3.zig):
-    /// RV32IMC in M-mode only, its CSRs, cycle counter and interrupt lines.
+    /// Espressif's ESP32-C3 core as its QEMU fork has it (esp32c3.zig): its
+    /// CSRs, cycle counter, mstatus mask and interrupt lines.
     esp32c3: bool = false,
 
     /// The model `name` names on an `xlen`-bit hart.
@@ -48,9 +48,11 @@ pub const Model = struct {
             .marchid = 0x2a,
             .mimpid = 0,
         };
-        // The fork's EspRISCVCPU: misa I M C.
+        // The fork's EspRISCVCPU. It sets misa to I M C, but QEMU 9.2's
+        // defaults win: misa reads A C D F H I M S U, and the hart has S and U
+        // (A, F and D are there, but mstatus's WARL mask keeps FS off).
         if (xlen == 32 and std.mem.eql(u8, name, "esp32c3")) return .{
-            .misa = 0x4000_1104,
+            .misa = 0x4014_11ad,
             .mvendorid = 0,
             .marchid = 0,
             .mimpid = 0,
@@ -370,25 +372,18 @@ pub fn Hart(comptime xlen: u8) type {
             /// = the device tree, a2 = the fw_dynamic_info, t0 = the entry.
             pub fn resetAt(self: *Cpu, image_entry: u64) ?Stop {
                 const entry: u64 = self.cfg.boot_entry orelse image_entry;
-                self.state = .{};
-                // The ESP32-C3 starts in its ROM with every register zero.
-                if (!self.cfg.model.esp32c3) {
+                if (self.cfg.model.esp32c3) {
+                    self.espReset(entry);
+                } else {
+                    self.state = .{};
                     self.state.x[5] = @truncate(entry);
                     self.state.x[11] = @truncate(self.cfg.fdt_addr);
                     self.state.x[12] = @truncate(self.cfg.dynamic_info);
-                }
-                self.state.pc = @truncate(entry);
-                // The lines of devices outside the core are theirs (reset first);
-                // the ACLINT's and the PLIC's start over.
-                self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
-                self.plic = .{};
-                if (self.cfg.model.esp32c3) {
-                    // The matrix's reset, which also writes mie all ones; RTC_CNTL
-                    // keeps its reason and scratch registers.
-                    const kept = self.esp.rtc;
-                    self.esp = .{ .rtc = kept };
-                    self.esp.rtc.options0 = 0;
-                    self.csr.mie = 0xfff & esp_ip_enable;
+                    self.state.pc = @truncate(entry);
+                    // The lines of devices outside the core are theirs (reset first);
+                    // the ACLINT's and the PLIC's start over.
+                    self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
+                    self.plic = .{};
                 }
                 self.stop = null;
                 self.deferred_stop = null;
@@ -400,6 +395,32 @@ pub fn Hart(comptime xlen: u8) type {
                 if (self.cfg.aclint_base != null) self.writeTimecmp(0);
                 self.mappingChanged();
                 return null;
+            }
+
+            /// The ESP32-C3's reset, the fork's QEMU 9.2 riscv_cpu_reset_hold: the
+            /// registers keep their values (power-on is all zeros), M-mode, MIE and
+            /// MPRV clear, mcause and menvcfg 0, no reservation, and PMP's first
+            /// n entries -- n the number that were on -- unlocked and off; then the
+            /// matrix's reset, which writes mie all ones. RTC_CNTL keeps its
+            /// reason and scratch registers.
+            fn espReset(self: *Cpu, entry: u64) void {
+                self.state.pc = @truncate(entry);
+                self.state.res_addr = ~@as(W, 0);
+                const c = &self.csr;
+                c.priv = .machine;
+                c.mstatus &= ~(MS.mie | MS.mprv);
+                c.mcause = 0;
+                c.menvcfg = 0;
+                var on: usize = 0;
+                for (0..16) |i| {
+                    if (self.pmpCfg(i) & 0x18 != 0) on += 1;
+                }
+                for (0..on) |i| c.pmpcfg[i / 4] &= ~(@as(u32, 0x98) << @intCast(8 * (i % 4)));
+                c.ip_hw &= ~IP.mei;
+                const kept = self.esp.rtc;
+                self.esp = .{ .rtc = kept };
+                self.esp.rtc.options0 = 0;
+                c.mie = 0xfff & esp_ip_enable;
             }
 
             // -- address translation and PMP -------------------------------------------
@@ -625,7 +646,8 @@ pub fn Hart(comptime xlen: u8) type {
             }
 
             pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-                return lift.Lifter(xlen).translate(space, layout, .{ .m_only_imc = self.cfg.model.esp32c3 }, at, m, max_insns, b);
+                _ = self;
+                return lift.Lifter(xlen).translate(space, layout, .{}, at, m, max_insns, b);
             }
 
             pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -1358,14 +1380,19 @@ pub fn Hart(comptime xlen: u8) type {
             /// too (its mie reads 0xeee after the matrix's reset).
             const esp_ip_enable: W = @truncate(0xffff_eeee);
 
-            /// The CSRs an ESP32-C3 has besides esp32c3.zig's: the machine
-            /// ones and the counters, no S-mode ones (no S, no U) and no `time`
-            /// (no ACLINT).
+            /// The CSRs an ESP32-C3 has besides esp32c3.zig's: rv32's, but no
+            /// `time` (no ACLINT).
             fn espHas(n: u32) bool {
                 return switch (n) {
-                    0x100...0x1ff, 0xc01, 0xc81 => false,
+                    0xc01, 0xc81 => false,
                     else => true,
                 };
+            }
+
+            /// Does any PMP entry have an address-matching mode?
+            fn pmpAnySet(self: *const Cpu) bool {
+                for (0..16) |i| if (self.pmpCfg(i) & 0x18 != 0) return true;
+                return false;
             }
             /// What a pmpaddr holds: RV32's 32 bits, RV64's 54.
             const pmpaddr_mask: W = if (xlen == 64) 0x003f_ffff_ffff_ffff else 0xffff_ffff;
@@ -1383,12 +1410,10 @@ pub fn Hart(comptime xlen: u8) type {
             /// 32-bit user code.)
             fn writeMstatus(self: *Cpu, v: W) void {
                 const c = &self.csr;
-                // The ESP32-C3's WARL mask (MIE, MPIE, MPP, TW), and with neither S
-                // nor U, MPP keeps its value for anything but M.
+                // The ESP32-C3's WARL mask (MIE, MPIE, MPP, TW).
                 const mask = if (self.cfg.model.esp32c3) MS.mie | MS.mpie | MS.mpp | MS.tw else MS.writable;
                 var nv = (c.mstatus & ~mask) | (v & mask);
-                const mpp = (nv & MS.mpp) >> 11;
-                if (mpp == 2 or (self.cfg.model.esp32c3 and mpp != 3)) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
+                if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
                 if (xlen == 64) {
                     const uxl = (v & MS.uxl) >> 32;
                     if (uxl == 1 or uxl == 2) nv = (nv & ~MS.uxl) | (v & MS.uxl);
@@ -1489,11 +1514,13 @@ pub fn Hart(comptime xlen: u8) type {
                     lift.Sys.mret => {
                         if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
                         const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
+                        // The fork's QEMU 9.2 (helper_mret): leaving M-mode with PMP
+                        // and no PMP entry set is an instruction access fault.
+                        if (self.cfg.model.esp32c3 and to != .machine and !self.pmpAnySet())
+                            return self.raise(Exc.fetch_access, at, 0, word, false);
                         var st = c.mstatus & ~(MS.mie | MS.mpp);
                         if (c.mstatus & MS.mpie != 0) st |= MS.mie;
                         st |= MS.mpie;
-                        // Without U, MPP becomes M.
-                        if (self.cfg.model.esp32c3) st |= MS.mpp;
                         if (to != .machine) st &= ~MS.mprv;
                         c.mstatus = st;
                         c.priv = to;
