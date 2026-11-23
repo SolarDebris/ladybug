@@ -74,10 +74,10 @@
 //! Adding an architecture means writing that type. If one ever needs a change
 //! here, the interface is wrong and gets fixed for everyone.
 //!
-//! Blocks are cached by `(pc, mode)`. A store to a page some block was
-//! translated from throws the whole cache away: coarse, but firmware that
-//! copies code to RAM does it once at boot, and a finer scheme is not worth
-//! its bugs until something needs it.
+//! The block cache, with its invalidation and the accounting of code the
+//! guest writes, is tbcache.zig; joining hot chains of blocks into
+//! superblock traces, and machine code going straight on from one block
+//! into the next, chain.zig. Both are written as `Engine`'s methods.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -91,6 +91,8 @@ const AccessKind = space_mod.AccessKind;
 const AccessError = space_mod.AccessError;
 const Coverage = @import("coverage.zig").Coverage;
 const mmio_infer = @import("mmio_infer.zig");
+const tbcache = @import("tbcache.zig");
+const chain_mod = @import("chain.zig");
 
 /// Why the guest stopped. Shared by every architecture, so a harness can
 /// branch on it without knowing which one it is running.
@@ -290,186 +292,40 @@ pub fn Engine(comptime Arch: type) type {
     return struct {
         const Self = @This();
 
-        /// A block is the code at a virtual pc, in a mode, from a physical
-        /// address: two processes' code at one VA are two blocks, and both
-        /// stay cached across the switches between them.
-        const Key = struct { pc: u64, mode: u64, pa: u64 };
+        // The block cache (tbcache.zig) and superblock traces and chaining
+        // (chain.zig): their types, and functions that are this type's
+        // methods, written there. Pub, so that the three files can call
+        // one another's.
+        const Key = tbcache.Key;
+        pub const Tb = tbcache.Tb;
+        pub const Opt = tbcache.Opt;
+        pub const Epi = tbcache.Epi;
+        pub const WordBits = tbcache.WordBits;
+        pub const Deferred = tbcache.Deferred;
+        const jump_cache_size = tbcache.jump_cache_size;
 
-        /// A translated block: the lifter's IR, and the optimiser's.
-        pub const Tb = struct {
-            /// As lifted and verified. Run when every instruction boundary
-            /// must be exact: tracing, taint, a budget that ends inside it.
-            raw: ir.Block,
-            /// The optimised form (`ir.opt`), once the block is hot; boxed,
-            /// so the Tb itself -- read on every block -- stays small.
-            opt: ?*Opt = null,
-            /// `opt` in the compact execution form (`ir.fast`).
-            fast: ?ir.fast.Code = null,
-            /// The state bytes the block reads before writing (`ir.opt.liveIn`
-            /// of `raw`), computed when a predecessor is optimised against
-            /// it. Boxed, as `opt`.
-            live_in: ?*ir.opt.StateBits = null,
-            /// Guest instructions in it (its `insn_start`s).
-            insns: u64 = 0,
-            /// Does the block hold an instruction an `on_insn` hook wants?
-            /// Computed against the hook set of generation `hook_gen`,
-            /// from the block's own guest pcs: a hook forces the exact
-            /// form only in the blocks it watches.
-            has_hook: bool = false,
-            hook_gen: u32 = 0,
-            /// Times it has run, up to `hot`: a block is optimised (and
-            /// compiled to the compact form) once it has run `hot` times,
-            /// so code that runs a few times does not pay for it.
-            runs: u8 = 0,
-            key: Key = .{ .pc = 0, .mode = 0, .pa = 0 },
-            /// Chaining: the block each direct exit (`goto_tb n`) last led
-            /// to. Used only if its key matches the PC and mode at the next
-            /// block, so a changed mode (Thumb/ARM, IT, Security state, an
-            /// exception) simply misses. Never outlives a flush: every Tb
-            /// goes at once.
-            next: [2]?*Tb = .{ null, null },
-            /// A superblock trace starting here (M12.P S1): this block's
-            /// lifted IR joined with what it runs into, optimised as one
-            /// unit, so the engine's per-block work happens once for the
-            /// chain. A `Tb` itself, with the same key, but not in the
-            /// cache: `trace_of` is where it came from. Null until the
-            /// chain proves itself; freed with this block.
-            trace: ?*Tb = null,
-            /// How many times the chain from `trace_exit` has repeated,
-            /// before it is worth joining.
-            chain_runs: u8 = 0,
-            /// Which exit that chain leaves through, and where it went.
-            /// A chain is only counted when it keeps arriving at the same
-            /// pc through the same exit: an exception handler reached from
-            /// this boundary once is not a chain.
-            chain_exit: u8 = 0,
-            chain_pc: u64 = 0,
-            /// This block *is* a trace: how many blocks it joined. Zero
-            /// for an ordinary block.
-            trace_blocks: u8 = 0,
-            /// A trace's own head, the cached block it hangs off, so a
-            /// chain that keeps going can replace it with a longer one.
-            trace_owner: ?*Tb = null,
-            /// The code pages this block was fetched from (`codeKey`s): a
-            /// write to one of them drops this block and nothing else.
-            /// `npages == pages_unknown`: more than fit, so any code write
-            /// drops it.
-            pages: [4]u64 = undefined,
-            npages: u8 = 0,
-            /// One of its pages has been rewritten often enough that the
-            /// guest is evidently generating code there: never joined into
-            /// a trace (and, with a JIT, never compiled), because whatever
-            /// is built for it is about to be thrown away.
-            hot_written: bool = false,
-            /// Direct chaining (M12.P S4 step 5): per direct exit, the
-            /// block its machine code may jump straight into, while the
-            /// engine's `link_gen` is still `gen`.
-            links: [2]Link = .{ .{}, .{} },
+        const cache_ops = tbcache.Ops(Self, Arch);
+        pub const flush = cache_ops.flush;
+        pub const evict = cache_ops.evict;
+        pub const invalidateWritten = cache_ops.invalidateWritten;
+        pub const unlinkFrom = cache_ops.unlinkFrom;
+        pub const freeTb = cache_ops.freeTb;
+        pub const freeDeferred = cache_ops.freeDeferred;
+        pub const codeHalf = cache_ops.codeHalf;
+        pub const current = cache_ops.current;
+        pub const recheck = cache_ops.recheck;
+        pub const remap = cache_ops.remap;
+        pub const dropStale = cache_ops.dropStale;
+        pub const lookup = cache_ops.lookup;
+        pub const find = cache_ops.find;
 
-            /// Which virtual pages it was fetched through, to which
-            /// physical ones; `nvmap == pages_unknown`: more than fit, so
-            /// the block cannot be checked and goes when its half remaps.
-            vmap: [4]VPage = undefined,
-            nvmap: u8 = 0,
-            /// The halves of the address space (`codeHalf`) its pages are
-            /// in, and each half's epoch when it was last checked against
-            /// the current translation. A block whose halves' epochs have
-            /// not moved since is known good without looking.
-            halves: u2 = 0,
-            seen: [2]u32 = .{ 0, 0 },
-
-            pub const pages_unknown: u8 = 0xff;
-
-            fn onPage(self: *const Tb, key: u64) bool {
-                if (self.npages == pages_unknown) return true;
-                for (self.pages[0..self.npages]) |k| if (k == key) return true;
-                return false;
-            }
-        };
-
-        /// The optimised form of a block, everything the engine needs
-        /// beyond `Tb.fast` to run it.
-        pub const Opt = struct {
-            /// Optimised (`ir.opt`), verified.
-            block: ir.Block,
-            /// The block's own temps when it runs in the interpreter (no
-            /// compact form): an exit epilogue reads them after the
-            /// successor has run, so they cannot be the engine's shared
-            /// scratch. (The compact form has its frame.)
-            scratch: []u64 = &.{},
-            /// Per direct exit optimised against a successor: that
-            /// successor (the exit's epilogue is applied, masked, when
-            /// anything else sees the state). Null: the exit was optimised
-            /// for everything live.
-            exit_succ: [2]?*Tb = .{ null, null },
-            /// The epilogues and stop masks (`ir.defer`).
-            deferred: Deferred,
-        };
-
-        /// An epilogue as the engine runs it: the block over the optimised
-        /// block's temps (`fast` shares its frame), and the writes to
-        /// store afterwards.
-        pub const Epi = struct {
-            key: ir.@"defer".Key,
-            block: ir.Block,
-            fast: ?ir.fast.Code = null,
-            writes: []const ir.@"defer".Write,
-            wbits: ir.@"defer".StateBits,
-            /// `wbits` as its nonzero words: what `covered` checks.
-            wwords: []const WordBits = &.{},
-        };
-
-        pub const WordBits = struct { index: usize, bits: usize };
-
-        /// The deferred-write side of an optimised block: its epilogues
-        /// and, per stop point, the mask (`must`) and the epilogue index.
-        pub const Deferred = struct {
-            epis: []Epi,
-            stops: []ir.@"defer".Stop,
-            /// Per stop, the index into `epis`, or none.
-            stop_epi: []?u32,
-            /// Per instruction index of the block, the stop index, or none.
-            stop_of: []?u32,
-            /// `stops`, `stop_of`, `stop_epi` and the exit masks are filled
-            /// in (`ensureStops`); until then the block has no epilogues of
-            /// its own, and nothing has needed its masks.
-            ready: bool = false,
-            /// Exit n's epilogue index and its mask; the other exits' mask
-            /// (the intersection over them).
-            exit_epi: [2]?u32 = .{ null, null },
-            exit_must: [2]?*const ir.@"defer".StateBits = .{ null, null },
-            other_must: ?ir.@"defer".StateBits = null,
-
-            fn stopAt(self: *const Deferred, index: u32) ?usize {
-                if (index >= self.stop_of.len) return null;
-                return if (self.stop_of[index]) |i| i else null;
-            }
-        };
-
-        /// The jump cache for computed branches (`lookup_and_goto_ptr`):
-        /// direct-mapped by PC, checked by key, cleared on a flush.
-        const jump_cache_size = 1024;
-        const VPage = AddressSpace.VPage;
-        /// A direct exit linked to the block it last led to, with what
-        /// `chainStep` checks and needs of that block copied in, so going
-        /// on reads this line of the block it leaves rather than the
-        /// scattered fields of the one it enters. Valid while `gen` is
-        /// `link_gen` (every block freed or reoptimised bumps it); `seen`
-        /// is the target's at the time, which matches the epochs only
-        /// while the target is still current.
-        const Link = struct {
-            to: ?*Tb = null,
-            gen: u32 = 0,
-            halves: u2 = 0,
-            seen: [2]u32 = .{ 0, 0 },
-            jit_gen: u32 = 0,
-            pc: u64 = 0,
-            mode: u64 = 0,
-            insns: u64 = 0,
-            block: ?*const ir.Block = null,
-            code: ?*const ir.fast.Code = null,
-            entry: ?*const ir.fast.Entry = null,
-        };
+        const chain_ops = chain_mod.Ops(Self, Arch);
+        pub const traceUsable = chain_ops.traceUsable;
+        pub const noteChain = chain_ops.noteChain;
+        pub const joinTrace = chain_ops.joinTrace;
+        pub const chainStep = chain_ops.chainStep;
+        pub const linkTo = chain_ops.linkTo;
+        pub const linkExit = chain_ops.linkExit;
 
         pub const Resume = enum(u8) {
             fresh,
@@ -701,173 +557,6 @@ pub fn Engine(comptime Arch: type) type {
             self.* = undefined;
         }
 
-        /// Forget every translated block.
-        pub fn flush(self: *Self) void {
-            self.settle();
-            var it = self.cache.valueIterator();
-            while (it.next()) |tb| {
-                self.freeTb(tb.*);
-            }
-            self.cache.clearRetainingCapacity();
-            self.jump_cache = @splat(null);
-            self.last_exit = .none;
-            self.space.clearCodePages();
-            self.stats.flushes += 1;
-            self.drops +%= 1;
-        }
-
-        /// The cache is full: drop the blocks not current in the address
-        /// space as it is now -- another process's, mostly, or one long
-        /// gone -- and only if that leaves it more than three quarters
-        /// full, everything (M21). A boot that runs one short-lived process
-        /// after another fills the cache with the dead; dropping the whole
-        /// of it threw the kernel's and the running process's blocks away
-        /// with them, to be translated again at once.
-        fn evict(self: *Self) Allocator.Error!void {
-            self.settle();
-            self.last_exit = .none;
-            self.jump_cache = @splat(null);
-            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
-            defer dead.deinit(self.gpa);
-            var dead_keys: std.ArrayList(Key) = .empty;
-            defer dead_keys.deinit(self.gpa);
-            var it = self.cache.iterator();
-            while (it.next()) |e| {
-                const tb = e.value_ptr.*;
-                if (self.current(tb)) continue;
-                try dead.put(self.gpa, tb, {});
-                try dead_keys.append(self.gpa, e.key_ptr.*);
-            }
-            if (self.cache.count() - dead.count() > self.max_blocks / 4 * 3) {
-                self.flush();
-                return;
-            }
-            for (dead_keys.items) |k| _ = self.cache.remove(k);
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                const tb = p.*;
-                self.unlinkFrom(tb, &dead);
-                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
-            }
-            var di = dead.keyIterator();
-            while (di.next()) |p| self.freeTb(p.*);
-            self.stats.evictions += 1;
-        }
-
-        /// Code was written: drop the blocks (and superblock traces) that
-        /// were fetched from the written pages, and keep everything else
-        /// (M12.P S4 step 0). The whole cache used to go on any code write,
-        /// so firmware that writes one page of code -- a trampoline, a
-        /// patched jump table, a JIT of its own -- retranslated all of its
-        /// code each time.
-        ///
-        /// What a dropped block leaves behind has to go too: chains into
-        /// it (`next`), the exit successors other blocks were optimised
-        /// against (`exit_succ`, which would otherwise let an epilogue be
-        /// skipped for a different block at the same address), the jump
-        /// cache, the last exit, and any pending epilogue (settled first).
-        fn invalidateWritten(self: *Self) Allocator.Error!void {
-            const written = self.space.takeWrittenCode() orelse {
-                self.flush();
-                return;
-            };
-            self.settle();
-            self.last_exit = .none;
-            self.jump_cache = @splat(null);
-            if (written.len == 0) return;
-            for (written) |k| {
-                const gop = try self.smc_counts.getOrPut(self.gpa, k);
-                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
-            }
-
-            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
-            defer dead.deinit(self.gpa);
-            var dead_keys: std.ArrayList(Key) = .empty;
-            defer dead_keys.deinit(self.gpa);
-            var it = self.cache.iterator();
-            while (it.next()) |e| {
-                const tb = e.value_ptr.*;
-                const hit = for (written) |k| {
-                    if (tb.onPage(k)) break true;
-                } else false;
-                if (hit) {
-                    try dead.put(self.gpa, tb, {});
-                    try dead_keys.append(self.gpa, e.key_ptr.*);
-                    continue;
-                }
-                // The block survives, but a trace through it may not.
-                if (tb.trace) |tr| {
-                    const thit = for (written) |k| {
-                        if (tr.onPage(k)) break true;
-                    } else false;
-                    if (thit) {
-                        self.freeTb(tr);
-                        tb.trace = null;
-                        tb.chain_runs = 0;
-                    }
-                }
-            }
-            if (dead.count() == 0) return;
-            for (dead_keys.items) |k| _ = self.cache.remove(k);
-
-            // Unlink the survivors from the dead, then free the dead.
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                const tb = p.*;
-                self.unlinkFrom(tb, &dead);
-                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
-            }
-            var di = dead.keyIterator();
-            while (di.next()) |p| self.freeTb(p.*);
-            self.stats.invalidations += 1;
-        }
-
-        fn unlinkFrom(self: *Self, tb: *Tb, dead: *const std.AutoHashMapUnmanaged(*Tb, void)) void {
-            _ = self;
-            for (&tb.next) |*n| if (n.*) |t| if (dead.contains(t)) {
-                n.* = null;
-            };
-            if (tb.opt) |o| for (&o.exit_succ) |*n| if (n.*) |t| if (dead.contains(t)) {
-                n.* = null;
-            };
-        }
-
-        fn freeTb(self: *Self, tb: *Tb) void {
-            tb.raw.deinit();
-            if (tb.opt) |o| {
-                // The epilogues' code borrows the block's frame: first.
-                self.freeDeferred(&o.deferred);
-                o.block.deinit();
-                self.gpa.free(o.scratch);
-                self.gpa.destroy(o);
-            }
-            if (tb.fast) |*f| f.deinit(self.gpa);
-            if (tb.live_in) |l| {
-                l.deinit(self.gpa);
-                self.gpa.destroy(l);
-            }
-            // The trace hanging off it is a Tb of its own.
-            if (tb.trace) |tr| self.freeTb(tr);
-            self.gpa.destroy(tb);
-            self.link_gen +%= 1;
-        }
-
-        fn freeDeferred(self: *Self, d: *Deferred) void {
-            for (d.epis) |*e| {
-                if (e.fast) |*f| f.deinit(self.gpa);
-                e.block.deinit();
-                self.gpa.free(e.writes);
-                e.wbits.deinit(self.gpa);
-                self.gpa.free(e.wwords);
-            }
-            self.gpa.free(d.epis);
-            for (d.stops) |*st| st.must.deinit(self.gpa);
-            self.gpa.free(d.stops);
-            self.gpa.free(d.stop_epi);
-            self.gpa.free(d.stop_of);
-            if (d.other_must) |*m| m.deinit(self.gpa);
-        }
-
         /// Run epilogue `e` of `tb` (on the block's own temps, which must
         /// still hold what the block left) and store its writes, except the
         /// bytes `mask` covers: those the block that ran since wrote
@@ -978,157 +667,6 @@ pub fn Engine(comptime Arch: type) type {
             self.sleep_offset = 0;
         }
 
-        fn codeHalf(va: u64) u1 {
-            return if (comptime @hasDecl(Arch, "codeHalf")) Arch.codeHalf(va) else 0;
-        }
-
-        /// Is `tb` known to mean what it did when translated: have none of
-        /// its halves remapped since it was last checked?
-        fn current(self: *const Self, tb: *const Tb) bool {
-            inline for (0..2) |h| {
-                if (tb.halves >> h & 1 != 0 and tb.seen[h] != self.epochs[h]) return false;
-            }
-            return true;
-        }
-
-        /// Check `tb`'s pages against the translation as it is now, and
-        /// mark it current if each still goes where it went.
-        fn recheck(self: *Self, tb: *Tb) bool {
-            self.stats.rechecks += 1;
-            if (tb.nvmap == Tb.pages_unknown) return false;
-            for (tb.vmap[0..tb.nvmap]) |m| {
-                const pa = self.space.translate(.fetch, m.va, false) catch return false;
-                if (pa != m.pa) return false;
-            }
-            tb.seen = self.epochs;
-            return true;
-        }
-
-        /// The translation of some halves of the address space may have
-        /// changed. Blocks stay; the ones there are checked again before
-        /// they next run, through the hash table (the chains and the jump
-        /// cache only lead to current blocks, so they stay too: Linux
-        /// remaps the user half on every kernel entry and exit, and the
-        /// kernel's own blocks should not notice).
-        pub fn remap(self: *Self, halves: u2) void {
-            // An arch that owns its epochs remaps itself (its restore
-            // does); bumping ours could meet one of its values later.
-            if (comptime @hasDecl(Arch, "codeEpochs")) return;
-            self.settle();
-            inline for (0..2) |h| {
-                if (halves >> h & 1 != 0) self.epochs[h] +%= 1;
-            }
-            self.last_exit = .none;
-            self.stats.remaps += 1;
-        }
-
-        /// Drop one block that no longer means what it did (`recheck`
-        /// failed), as `invalidateWritten` drops the blocks on a written
-        /// page.
-        fn dropStale(self: *Self, key: Key, tb: *Tb) Allocator.Error!void {
-            self.settle();
-            self.drops +%= 1;
-            self.last_exit = .none;
-            self.jump_cache = @splat(null);
-            _ = self.cache.remove(key);
-            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
-            defer dead.deinit(self.gpa);
-            try dead.put(self.gpa, tb, {});
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                self.unlinkFrom(p.*, &dead);
-                if (p.*.trace) |tr| self.unlinkFrom(tr, &dead);
-            }
-            self.freeTb(tb);
-        }
-
-        fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
-            // A pc that does not translate is left to the arch's own
-            // translate below, which takes the fault properly.
-            const pa = self.space.translate(.fetch, pc, false) catch pc;
-            const key = Key{ .pc = pc, .mode = mode, .pa = pa };
-            if (self.cache.get(key)) |tb| {
-                if (self.current(tb) or self.recheck(tb)) return tb;
-                try self.dropStale(key, tb);
-            }
-            if (self.cache.count() >= self.max_blocks) try self.evict();
-
-            const tb = try self.gpa.create(Tb);
-            errdefer self.gpa.destroy(tb);
-            tb.* = .{ .raw = ir.Block.init(self.gpa), .key = key };
-            errdefer tb.raw.deinit();
-            const b = &tb.raw;
-            b.pc = pc;
-            self.space.beginFetchPages();
-            const translated = self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
-            const pages = self.space.endFetchPages();
-            try translated;
-            if (pages) |ps| {
-                @memcpy(tb.pages[0..ps.len], ps);
-                tb.npages = @intCast(ps.len);
-                for (ps) |k| if ((self.smc_counts.get(k) orelse 0) >= self.smc_limit) {
-                    tb.hot_written = true;
-                };
-            } else tb.npages = Tb.pages_unknown;
-            if (self.space.fetchMap()) |ms| {
-                @memcpy(tb.vmap[0..ms.len], ms);
-                tb.nvmap = @intCast(ms.len);
-                for (ms) |m| tb.halves |= @as(u2, 1) << codeHalf(m.va);
-            } else {
-                tb.nvmap = Tb.pages_unknown;
-                tb.halves = 3;
-            }
-            tb.seen = self.epochs;
-            // Always verify a freshly translated block: a lifter bug or a
-            // hostile encoding must be a stop, not a panic or unchecked IR.
-            b.verify() catch return error.LifterError;
-            for (b.insts.items) |inst| {
-                if (inst.op == .insn_start) tb.insns += 1;
-            }
-            if (self.dump.op) if (self.dump_out) |w| {
-                ir.writeBlock(w, b.*) catch {};
-            };
-            if (self.on_translate) |h| h.func(h.ctx, pc, b.pc_end, tb.insns);
-            try self.cache.put(self.gpa, key, tb);
-            if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
-            self.stats.translations += 1;
-            return tb;
-        }
-
-        /// Thumb pcs are 2-aligned, A32 ones 4-aligned: fold a higher part
-        /// in so both spread over the whole jump cache.
-        fn jumpSlot(pc: u64) usize {
-            return @as(usize, @truncate((pc >> 1) ^ (pc >> 11))) % jump_cache_size;
-        }
-
-        /// The block for `pc` in `mode`: through the last block's direct
-        /// exit or the jump cache when they hold it, else the hash table.
-        /// Only the lookup is skipped; everything the loop checks between
-        /// blocks (interrupts, budget, stop points, code writes and
-        /// flushes) is checked before this, chained or not.
-        fn find(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
-            const last = self.last_exit;
-            self.last_exit = .none;
-            if (!self.chain) return self.lookup(pc, mode);
-            const slot = &self.jump_cache[jumpSlot(pc)];
-            switch (last) {
-                .direct => |d| {
-                    if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t;
-                    const drops = self.drops;
-                    const t = try self.lookup(pc, mode);
-                    // The lookup may have freed the block that exited (a
-                    // flush, or a stale block dropped -- the one itself).
-                    if (self.drops == drops) d.tb.next[d.slot] = t;
-                    return t;
-                },
-                .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t,
-                .none => {},
-            }
-            const t = try self.lookup(pc, mode);
-            slot.* = t;
-            return t;
-        }
-
         /// Optimise `tb` (see `Tb.runs`).
         /// Would optimising `tb` again, with deferred writes, change
         /// anything? (Its plain optimised form exists.)
@@ -1161,40 +699,6 @@ pub fn Engine(comptime Arch: type) type {
             return tb.live_in.?;
         }
 
-        /// May this trace run in place of its head? Everything the engine
-        /// would otherwise do at the block boundaries inside it has to be
-        /// something the trace does not swallow.
-        ///
-        /// A trace covers several blocks, so between its first and last
-        /// instruction there is no block boundary: whatever the loop does
-        /// there would happen late. Rather than reproduce each of those
-        /// things inside the IR, the trace simply is not used when one of
-        /// them is live -- which is also what keeps the observable
-        /// behaviour identical to running the blocks one at a time, as
-        /// `tools/tracejoin_check.py` checks across the whole corpus.
-        fn traceUsable(self: *Self, tr: *Tb) bool {
-            // Everything that wants an exact instruction boundary.
-            if (self.needsExact(tr)) return false;
-            // Coverage counts blocks, and a block hook runs per block:
-            // inside a trace only the head would be seen.
-            if (self.coverage != null or self.on_block != null) return false;
-            // `stop_at` is tested between blocks, so a pc inside the trace
-            // would be run past.
-            if (self.stop_at != null) return false;
-            // A device deadline, or something the core itself does on the
-            // clock (SysTick, the interrupt trigger), must be serviced at
-            // the boundary it falls on. The trace advances the clock by at
-            // most its instruction count.
-            const until = self.clock + tr.insns;
-            if (self.timer) |t| {
-                if (t.dueBy(t.ctx) <= until) return false;
-            }
-            if (comptime @hasDecl(Arch, "nextDue")) {
-                if (self.arch.nextDue() <= until) return false;
-            }
-            return true;
-        }
-
         /// The hook that brings the machine clock up to the instruction
         /// now running: for the core (`setClockHook`), and for devices on
         /// a machine with exact time (`System.setClockSync`).
@@ -1224,7 +728,7 @@ pub fn Engine(comptime Arch: type) type {
         /// Does anything need every instruction boundary of this block
         /// exact? Tracing, taint, a breakpoint, the debugger, an
         /// instruction hook inside it, or a budget that ends inside it.
-        fn needsExact(self: *Self, tb: *Tb) bool {
+        pub fn needsExact(self: *Self, tb: *Tb) bool {
             return self.env.taint != null or self.env.on_retire != null or
                 self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
                 (if (self.env.budget) |left| left < tb.insns else false) or
@@ -1245,145 +749,6 @@ pub fn Engine(comptime Arch: type) type {
             if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
             if (d <= now or d - now >= tb.insns) return null;
             return self.env.retired + (d - now);
-        }
-
-        /// Count a repeated chain, and join it once it has proved itself.
-        /// `from` is where the block now running was reached from.
-        fn noteChain(self: *Self, from: Exited, tb: *Tb) Allocator.Error!void {
-            const d = switch (from) {
-                .direct => |x| x,
-                else => return,
-            };
-            const head = d.tb;
-            if (head == tb) {
-                // A block that branches to itself: joining it to itself is
-                // exactly what unrolls the loop once, which is wanted --
-                // but only after it has proved hot like any other chain.
-            }
-            // A trace whose chain keeps going is extended rather than
-            // left at two blocks: the loop body of three or four blocks
-            // is the case worth having.
-            if (head.trace_blocks == 0 and head.trace != null) return;
-            if (head.key.mode != tb.key.mode) return; // a mode change is a different block
-            // Code the guest keeps rewriting: a trace of it would be
-            // thrown away almost as soon as it was built.
-            if (head.hot_written or tb.hot_written) return;
-            if (head.insns + tb.insns > self.trace_max_insns) return;
-            if (head.trace_blocks >= self.trace_max_blocks) return;
-            if (self.traces_built >= self.trace_max) return;
-            if (self.stats.blocks_run < self.trace_warmup) return;
-            // Only when both ends are hot: a chain that has run a handful
-            // of times does not pay for the join.
-            if (head.runs < self.hot or tb.runs < self.hot) return;
-            if (head.chain_exit != @as(u8, d.slot) or head.chain_pc != tb.key.pc or head.chain_runs == 0) {
-                head.chain_exit = d.slot;
-                head.chain_pc = tb.key.pc;
-                head.chain_runs = 1;
-                return;
-            }
-            if (head.chain_runs < self.trace_after) {
-                head.chain_runs += 1;
-                return;
-            }
-            const extending = head.trace_blocks != 0;
-            self.joinTrace(head, tb, d.slot) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                // A chain the trace builder cannot join -- an exit it does
-                // not understand, IR it cannot verify: stop trying, and
-                // run the blocks as they are.
-                head.chain_runs = 255;
-                return;
-            };
-            // Joined: stop counting. Extending a trace replaced it, and
-            // `head` went with it; the longer trace counts afresh.
-            if (!extending) head.chain_runs = 255;
-        }
-
-        /// Build the joined block for `head` -> `tail` at `slot`. `head`
-        /// is either a cached block or a trace that is being extended, in
-        /// which case the longer trace replaces it on the block it hangs
-        /// off.
-        fn joinTrace(self: *Self, head: *Tb, tail: *Tb, slot: u8) !void {
-            const owner = if (head.trace_blocks == 0) head else (head.trace_owner orelse return);
-            const clock_helper: ?u64 = if (comptime @hasDecl(Arch, "clockSyncHelper")) Arch.clockSyncHelper() else null;
-            var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot, clock_helper);
-            errdefer joined.deinit();
-            try joined.verify();
-            const tr = try self.gpa.create(Tb);
-            errdefer self.gpa.destroy(tr);
-            var pages: [4]u64 = undefined;
-            var np: u8 = 0;
-            if (head.npages == Tb.pages_unknown or tail.npages == Tb.pages_unknown) {
-                np = Tb.pages_unknown;
-            } else {
-                for ([_]*const Tb{ head, tail }) |src| for (src.pages[0..src.npages]) |k| {
-                    if (np == Tb.pages_unknown) break;
-                    var have = false;
-                    for (pages[0..np]) |q| if (q == k) {
-                        have = true;
-                    };
-                    if (have) continue;
-                    if (np == pages.len) {
-                        np = Tb.pages_unknown;
-                    } else {
-                        pages[np] = k;
-                        np += 1;
-                    }
-                };
-            }
-            var vmap: [4]VPage = undefined;
-            var nv: u8 = 0;
-            if (head.nvmap == Tb.pages_unknown or tail.nvmap == Tb.pages_unknown) {
-                nv = Tb.pages_unknown;
-            } else {
-                for ([_]*const Tb{ head, tail }) |src| for (src.vmap[0..src.nvmap]) |m| {
-                    if (nv == Tb.pages_unknown) break;
-                    var have = false;
-                    for (vmap[0..nv]) |q| if (q.va == m.va) {
-                        have = true;
-                    };
-                    if (have) continue;
-                    if (nv == vmap.len) {
-                        nv = Tb.pages_unknown;
-                    } else {
-                        vmap[nv] = m;
-                        nv += 1;
-                    }
-                };
-            }
-            tr.* = .{
-                .raw = joined,
-                .pages = pages,
-                .npages = np,
-                .vmap = vmap,
-                .nvmap = nv,
-                // Both ends were current when the chain ran (a remap
-                // breaks a chain), so the trace is current too.
-                .halves = head.halves | tail.halves,
-                .seen = self.epochs,
-                .key = owner.key,
-                .insns = head.insns + tail.insns,
-                .trace_blocks = if (head.trace_blocks == 0) 2 else head.trace_blocks + 1,
-                // Hot from the start: it exists because the chain is hot.
-                .runs = self.hot,
-                .trace_owner = owner,
-            };
-            if (self.optimize) try self.optimizeTb(tr, false);
-            // Replacing a trace: nothing may still owe it an epilogue, and
-            // nothing else can be holding a pointer -- a trace is never in
-            // the cache, never a chain target, and never a recorded
-            // successor. (The caller's `head` can be it: `noteChain` must
-            // not touch `head` after extending.)
-            if (owner.trace) |old| {
-                self.settle();
-                self.freeTb(old);
-            }
-            owner.trace = tr;
-            self.traces_built += 1;
-            self.stats.traces += 1;
-            if (self.dump.op) if (self.dump_out) |w| {
-                w.print("TRACE 0x{x} + 0x{x}: {d} block(s), {d} instructions\n", .{ owner.key.pc, tail.key.pc, tr.trace_blocks, tr.insns }) catch {};
-            };
         }
 
         /// Does `tb` hold an instruction an `on_insn` hook asked for? Only
@@ -1431,85 +796,6 @@ pub fn Engine(comptime Arch: type) type {
             return ir.fast.run(f, block, &self.env);
         }
 
-        /// A machine-code block's `goto_tb n` (M12.P S4 step 5): go straight
-        /// on into the block that exit last led to, if it is still that
-        /// block's machine code, and if the loop would do nothing at this
-        /// boundary but find it. The same test a superblock trace passes
-        /// for the boundaries it swallows, made at the boundary itself.
-        /// `lookup_and_goto_ptr` (n = 2, M21) goes on the same way into the
-        /// block the jump cache holds for the pc: a function return or an
-        /// indirect call need not come back to the loop either.
-        fn chainStep(rp: *anyopaque, n: u32) callconv(.c) usize {
-            const r: *ir.fast.Run = @ptrCast(@alignCast(rp));
-            const self: *Self = @ptrCast(@alignCast(r.env.chain_ctx.?));
-            const from = self.chain_tb orelse return 0;
-            var found: Link = undefined;
-            const l: *const Link = if (n < 2) direct: {
-                const l = &from.links[n & 1];
-                if (l.to == null or l.gen != self.link_gen) return 0;
-                break :direct l;
-            } else computed: {
-                // A computed exit (`lookup_and_goto_ptr`, n = 2): the
-                // block the jump cache holds for the pc, if a direct exit
-                // could have been linked to it.
-                const pc = self.arch.pc();
-                const to = self.jump_cache[jumpSlot(pc)] orelse return 0;
-                if (to.opt == null or to.fast == null or to.trace_blocks != 0 or to.hot_written) return 0;
-                if (self.optimize and to.runs < self.defer_after) return 0;
-                found = self.linkTo(to) orelse return 0;
-                break :computed &found;
-            };
-            const to = l.to.?;
-            // Still its translation (as `current`), at the pc and in the
-            // mode the guest is now in, with its machine code.
-            inline for (0..2) |h| {
-                if (l.halves >> h & 1 != 0 and l.seen[h] != self.epochs[h]) return 0;
-            }
-            if (self.arch.pc() != l.pc or self.arch.mode() != l.mode) return 0;
-            if (l.jit_gen != self.jit.?.gen) return 0;
-            const e = l.entry.?;
-            // What the loop looks at between blocks, besides the arch's
-            // own (`quietBoundary`): code written, a stop asked for, the
-            // fuzz input gone, a device deadline, a failed plugin.
-            if (self.space.code_written or self.stop_requested or self.space.input.exhausted) return 0;
-            // A budget that would end inside it wants the exact form (and
-            // one already spent, the loop's stop at the boundary).
-            if (self.env.budget) |left| if (left < l.insns or left == 0) return 0;
-            const now = self.env.retired +% self.sleep_offset;
-            if (self.timer) |t| if (t.dueBy(t.ctx) <= now) return 0;
-            if (self.health) |h| if (h.func(h.ctx) != null) return 0;
-            if (!self.arch.quietBoundary(now)) return 0;
-            self.clock = now;
-            self.chain_tb = to;
-            r.block = l.block.?;
-            r.code = l.code.?;
-            r.cur = .{ .pc = l.pc };
-            r.in_insn = false;
-            self.stats.blocks_run += 1;
-            self.stats.chained += 1;
-            return @intFromPtr(e) + ir.jit.chain_entry;
-        }
-
-        /// The link a direct exit keeps to `tb`, current and compiled
-        /// (null if it has no machine code now).
-        fn linkTo(self: *Self, tb: *Tb) ?Link {
-            const f = &tb.fast.?;
-            const e = self.jit.?.entry(f) orelse return null;
-            return .{
-                .to = tb,
-                .gen = self.link_gen,
-                .halves = tb.halves,
-                .seen = tb.seen,
-                .jit_gen = self.jit.?.gen,
-                .pc = tb.key.pc,
-                .mode = tb.key.mode,
-                .insns = tb.insns,
-                .block = &tb.opt.?.block,
-                .code = f,
-                .entry = e,
-            };
-        }
-
         fn jitCache(self: *Self) ?*ir.jit.Cache {
             if (self.jit == null) self.jit = ir.jit.Cache.init(self.jit_cache_size) catch {
                 self.jit_on = false;
@@ -1535,7 +821,7 @@ pub fn Engine(comptime Arch: type) type {
             self.link_gen +%= 1;
         }
 
-        fn optimizeTb(self: *Self, tb: *Tb, deferral: bool) Allocator.Error!void {
+        pub fn optimizeTb(self: *Self, tb: *Tb, deferral: bool) Allocator.Error!void {
             var opts = self.opt_options;
             opts.deferral = deferral;
             // The successors the direct exits have led to so far (the
@@ -2083,22 +1369,8 @@ pub fn Engine(comptime Arch: type) type {
                     if (!use_opt or p.tb.opt.?.exit_succ[p.n] != tb) self.settle();
                 }
                 // The exit that led here may now jump straight into this
-                // block's machine code next time (M12.P S4 step 5): if it
-                // owes no deferred writes, and this block is in its last
-                // optimised form, compiled, and not a trace (which has its
-                // own test of how far it may run).
-                link: {
-                    if (comptime !@hasDecl(Arch, "quietBoundary")) break :link;
-                    if (!self.chain_quiet or came_from != .direct) break :link;
-                    const d = came_from.direct;
-                    if (!use_opt or tb.trace_blocks != 0 or tb.hot_written) break :link;
-                    if (self.optimize and tb.runs < self.defer_after) break :link;
-                    if (tb.fast == null or self.jit == null) break :link;
-                    if (self.jit.?.entry(&tb.fast.?) == null) break :link;
-                    const from = d.tb.opt orelse break :link;
-                    if (from.deferred.exit_epi[d.slot] != null) break :link;
-                    d.tb.links[d.slot] = self.linkTo(tb) orelse break :link;
-                }
+                // block's machine code next time (M12.P S4 step 5).
+                self.linkExit(came_from, tb, use_opt);
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
                 self.chain_tb = null;
                 self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;
