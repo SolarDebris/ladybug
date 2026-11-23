@@ -332,6 +332,11 @@ pub const PitChannel = extern struct {
         };
     }
 
+    /// pit_get_out, for a reader outside (port 0x61 reads channel 2's).
+    pub fn outAt(s: *const PitChannel, now: i64) bool {
+        return s.out(now);
+    }
+
     /// pit_get_next_transition_time: -1 for none.
     fn nextTransition(s: *const PitChannel, now: i64) i64 {
         const d = s.ticks(now);
@@ -418,6 +423,21 @@ pub const Board = extern struct {
         s.count_load_time = now;
         s.count = val;
         if (n == 0) self.pitUpdate(now);
+    }
+
+    /// pit_set_channel_gate (pc's port 0x61 drives channel 2's): a rising
+    /// edge restarts the count in modes 1, 2, 3 and 5; channel 0's timer
+    /// follows.
+    pub fn pitSetGate(self: *Board, n: usize, val: u8, now: i64) void {
+        const s = &self.pit[n];
+        switch (s.mode) {
+            1, 2, 3, 5 => if (s.gate < val) {
+                s.count_load_time = now;
+                if (n == 0) self.pitUpdate(now);
+            },
+            else => {},
+        }
+        s.gate = val;
     }
 
     fn pitLatch(self: *Board, n: usize, now: i64) void {

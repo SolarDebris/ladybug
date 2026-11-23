@@ -56,7 +56,27 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             return b.fail("'{s}': {t} (a Linux boot wants a bzImage)", .{ opts.image_path, e });
         };
     }
-    const board = if (desc.interrupt_controller) |ic| ic.kind == .microvm else false;
+    const ic_kind = if (desc.interrupt_controller) |ic| ic.kind else null;
+    const board = ic_kind == .microvm or ic_kind == .pc;
+    // The pc (`"kind": "pc"`): its chipset in the core and fw_cfg with the
+    // pc's items; the image, SeaBIOS, is the ROM in `"flash"`.
+    var pc_cfg: @FieldType(cpu_mod.Config, "pc") = null;
+    if (ic_kind == .pc) {
+        if (linux) return b.fail("{s}: the pc boots its BIOS (the image), not \"boot\": \"linux\"", .{opts.machine_path});
+        var ram_top: u64 = 0;
+        var bios_size: u64 = 0;
+        for (desc.memory) |r| {
+            if (std.mem.eql(u8, r.name, "ram")) ram_top = r.base + r.size;
+            if (r.base == b.flash_base) bios_size = r.size;
+        }
+        if (bios_size == 0 or b.flash_base + bios_size != 1 << 32) {
+            return b.fail("{s}: the pc's \"flash\" (the BIOS) must end at 4 GiB", .{opts.machine_path});
+        }
+        pc_cfg = .{ .bios_size = bios_size, .ram_size = ram_top };
+        fw = fw_cfg_mod.FwCfg.create(gpa, &b.s.sys.space, .{ .flavor = .pc, .ram_size = ram_top }) catch |e| {
+            return b.fail("{s}: the pc's fw_cfg: {t} (the pc wants 128 MiB of RAM)", .{ opts.machine_path, e });
+        };
+    }
     const cpu_name = if (desc.cpu.len == 0) "qemu64" else desc.cpu;
     const model = cpu_mod.Model.named(cpu_name) orelse {
         return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, cpu_mod.Model.known });
@@ -71,6 +91,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .tick_ns = if (desc.timebase) |t| t.tick_ns else 1,
         .board = board,
         .fw_cfg = fw,
+        .pc = pc_cfg,
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
         .trace_fp = if (desc.fpu) |f| !std.mem.eql(u8, f, "none") else false,

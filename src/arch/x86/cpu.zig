@@ -31,6 +31,7 @@ const x87 = @import("x87.zig");
 const vec_lift = @import("vec_lift.zig");
 const board_mod = @import("board.zig");
 const fw_cfg_mod = @import("fw_cfg.zig");
+const pc_mod = @import("pc.zig");
 const F = lift.F;
 const M = lift.M;
 const Vec = lift.Vec;
@@ -298,8 +299,12 @@ pub const Config = struct {
     /// microvm's interrupt controllers in the core (board.zig): the
     /// i8259s, the IOAPIC and the local APIC.
     board: bool = false,
-    /// QEMU's fw_cfg on its ports (0x510), for a Linux boot.
+    /// QEMU's fw_cfg on its ports (0x510), for a Linux boot or the pc.
     fw_cfg: ?*fw_cfg_mod.FwCfg = null,
+    /// The pc's chipset in the core (pc.zig), with `board`: the BIOS ROM's
+    /// size (its top 128 KiB is the isa-bios under the PAM segments) and
+    /// the RAM's.
+    pc: ?struct { bios_size: u64, ram_size: u64 } = null,
     /// Time to the instruction: RDTSC sees the instruction doing it.
     exact_time: bool = true,
     fault_log: ?*std.Io.Writer = null,
@@ -397,6 +402,8 @@ pub const Cpu = struct {
     old_exception: i16 = -1,
     /// microvm's interrupt controllers (`cfg.board`).
     board: board_mod.Board = .{},
+    /// The pc's chipset (`cfg.pc`).
+    chipset: pc_mod.Pc = .{},
     /// What the virtual clock (ns) is behind the instruction count: a wake
     /// from HLT lands on the timer's deadline, off the tick grid.
     skew: u64 = 0,
@@ -429,6 +436,7 @@ pub const Cpu = struct {
         timer_due: u64,
         pit_due: u64,
         fw_cfg: fw_cfg_mod.State,
+        pc: pc_mod.State,
     };
 
     pub fn saveCore(self: *const Cpu) Core {
@@ -447,6 +455,7 @@ pub const Cpu = struct {
             .timer_due = self.timer_due,
             .pit_due = self.pit_due,
             .fw_cfg = if (self.cfg.fw_cfg) |f| f.st else .{},
+            .pc = self.chipset.st,
         };
     }
 
@@ -465,6 +474,10 @@ pub const Cpu = struct {
         self.timer_due = c.timer_due;
         self.pit_due = c.pit_due;
         if (self.cfg.fw_cfg) |f| f.st = c.fw_cfg;
+        if (self.cfg.pc != null) {
+            self.chipset.st = c.pc;
+            self.chipset.remapAll();
+        }
         self.stop = null;
         self.redirect = false;
         self.old_exception = -1;
@@ -488,6 +501,19 @@ pub const Cpu = struct {
             try space.addMmio("pit", io + board_mod.PIT_PORT, 4, .{ .ctx = self, .read = pitRead, .write = pitWrite });
             try space.addMmio("ioapic", board_mod.IOAPIC_BASE, board_mod.IOAPIC_SIZE, .{ .ctx = self, .read = ioapicRead, .write = ioapicWrite });
             try space.addMmio("apic", board_mod.APIC_BASE, board_mod.APIC_SIZE, .{ .ctx = self, .read = apicRead, .write = apicWrite });
+        }
+        if (cfg.pc) |p| {
+            self.chipset.log = cfg.fault_log;
+            try self.chipset.map(space, p.bios_size, p.ram_size);
+            try space.addMmio("pci-conf", io + pc_mod.PCI_CONF, 8, .{ .ctx = self, .read = pciConfRead, .write = pciConfWrite });
+            try space.addMmio("pcspk", io + pc_mod.PORT61, 1, .{ .ctx = self, .read = port61Read, .write = port61Write });
+            try space.addMmio("port92", io + pc_mod.PORT92, 1, .{ .ctx = self, .read = port92Read, .write = port92Write });
+            try space.addMmio("i8042-data", io + pc_mod.KBD_DATA, 1, .{ .ctx = self, .read = kbdDataRead, .write = kbdDataWrite });
+            try space.addMmio("i8042-cmd", io + pc_mod.KBD_CMD, 1, .{ .ctx = self, .read = kbdCmdRead, .write = kbdCmdWrite });
+            try space.addMmio("ide0", io + pc_mod.IDE0, 8, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+            try space.addMmio("ide1", io + pc_mod.IDE1, 8, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+            try space.addMmio("ide0-ctl", io + pc_mod.IDE0_CTL, 1, .{ .ctx = self, .read = ideRead, .write = ideWrite });
+            try space.addMmio("ide1-ctl", io + pc_mod.IDE1_CTL, 1, .{ .ctx = self, .read = ideRead, .write = ideWrite });
         }
         if (cfg.fw_cfg) |f| {
             try space.addMmio("fw_cfg", io + fw_cfg_mod.PORT, 2, .{ .ctx = f, .read = fwPortRead, .write = fwPortWrite });
@@ -517,6 +543,7 @@ pub const Cpu = struct {
         self.last_retired = 0;
         self.old_exception = -1;
         self.board.reset();
+        if (self.cfg.pc != null) self.chipset.reset(&self.board);
         self.skew = 0;
         self.shadow_at = 0;
         self.sleep_at = 0;
@@ -1060,6 +1087,82 @@ pub const Cpu = struct {
         f.dmaWrite(off, size, v);
     }
 
+    // -- the pc's chipset (pc.zig) ------------------------------------------------------
+
+    fn pciConfRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        return cpuOf(ctx).chipset.confRead(off, size);
+    }
+    fn pciConfWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        const self = cpuOf(ctx);
+        self.chipset.confWrite(off, size, v);
+        // A PAM change remaps memory: what follows is fetched afresh.
+        self.exit_request = true;
+    }
+    fn port61Read(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.syncClock();
+        return self.chipset.port61Read(&self.board, @intCast(self.nsAt(self.last_retired)));
+    }
+    fn port61Write(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.syncClock();
+        self.chipset.port61Write(&self.board, @truncate(v), @intCast(self.nsAt(self.last_retired)));
+        self.armPit();
+    }
+    fn port92Read(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        return cpuOf(ctx).chipset.st.port92;
+    }
+    fn port92Write(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        cpuOf(ctx).chipset.port92Write(@truncate(v));
+    }
+    fn kbdDataRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        defer self.exit_request = true;
+        return self.chipset.kbdDataRead(&self.board);
+    }
+    fn kbdDataWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.chipset.kbdDataWrite(&self.board, @truncate(v));
+        self.exit_request = true;
+    }
+    fn kbdCmdRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = off;
+        _ = size;
+        return cpuOf(ctx).chipset.kbdStatusRead();
+    }
+    fn kbdCmdWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = off;
+        _ = size;
+        const self = cpuOf(ctx);
+        self.chipset.kbdCommand(&self.board, @truncate(v));
+        self.exit_request = true;
+    }
+    /// The IDE channels with no drives: every register reads 0.
+    fn ideRead(ctx: *anyopaque, off: u64, size: u8) u64 {
+        _ = ctx;
+        _ = off;
+        _ = size;
+        return 0;
+    }
+    fn ideWrite(ctx: *anyopaque, off: u64, size: u8, v: u64) void {
+        _ = ctx;
+        _ = off;
+        _ = size;
+        _ = v;
+    }
+
     /// The APIC timer's deadline as the clock it falls on.
     fn armTimer(self: *Cpu) void {
         const e = self.board.lapic.timer_expiry;
@@ -1081,6 +1184,8 @@ pub const Cpu = struct {
         var leaf = leaf_in;
         if (leaf >= 0x8000_0000) {
             if (leaf > 0x8000_000a) leaf = 0xd;
+        } else if (leaf >= 0x4000_0000) {
+            if (leaf > 0x4000_0001) leaf = 0xd;
         } else if (leaf > 0xd) leaf = 0xd;
         const vendor = [3]u32{ 0x6874_7541, 0x444d_4163, 0x6974_6e65 };
         return switch (leaf) {
@@ -1095,6 +1200,9 @@ pub const Cpu = struct {
                 1 => .{ 0, 1, 0x201, 0 },
                 else => .{ 0, 0, sub & 0xff, 0 },
             },
+            // The hypervisor leaves under TCG: "TCGTCGTCGTCG", 0x40000001
+            // the highest (zero); past it, the highest basic leaf.
+            0x4000_0000 => .{ 0x4000_0001, 0x5447_4354, 0x4354_4743, 0x4743_5447 },
             0x8000_0000 => .{ 0x8000_000a, vendor[0], vendor[1], vendor[2] },
             0x8000_0001 => .{ 0x0006_0fb1, 0, 0x0000_0001, 0x2193_fbfd },
             // "QEMU Virtual CPU version 2.5+".

@@ -36,8 +36,35 @@ const K = struct {
     const setup_data = 0x18;
     const file_dir = 0x19;
     const file_first = 0x20;
+    const numa = 0x0d;
+    const acpi_tables = 0x8000;
     const irq0_override = 0x8002;
+    const hpet = 0x8004;
 };
+
+fn unhex(comptime s: []const u8) [s.len / 2]u8 {
+    @setEvalBranchQuota(100_000);
+    var out: [s.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
+    return out;
+}
+
+/// QEMU 11.1's etc/smbios/smbios-anchor for the pinned pc (an SMBIOS 2.8
+/// entry point; SeaBIOS fills in the table's address and checksums).
+const pc_smbios_anchor = unhex("5f534d5f001f020852000000000000005f444d495f00440100000000080028");
+/// ... and etc/smbios/smbios-tables (type 0 is left to the BIOS): types 1
+/// and 3 ("QEMU", "Standard PC (i440FX + PIIX, 1996)",
+/// "pc-i440fx-11.1"), 4 (CPU 0, qemu64's CPUID), 16, 17 and 19 (128 MiB),
+/// 32 and 127.
+const pc_smbios_tables = unhex(
+    "011b0001010203000000000000000000000000000000000006000051454d55005374616e64617264205043202869343430" ++
+        "4658202b20504949582c2031393936290070632d6934343066782d31312e3100000316000301010200000303030200000000" ++
+        "000000000051454d550070632d6934343066782d31312e310000042a00040103fe02b10f0600fdfb8b0703000000d007d007" ++
+        "4101ffffffffffff0000000101010200010043505520300051454d550070632d6934343066782d31312e3100001017001001" ++
+        "030600000200feff010000000000000000000000112800110010feffffffffff800009000100070200000002000000000000" ++
+        "0000000000000000000044494d4d20300051454d550000131f001300000000ffff0100001001000000000000000000000000" ++
+        "000000000000200b00200000000000000000007f04007f0000",
+);
 const ARCH_LOCAL: u16 = 0x8000;
 const ENTRY_MASK: u16 = 0x3fff;
 const INVALID: u16 = 0xffff;
@@ -71,12 +98,18 @@ pub const FwCfg = struct {
     /// The -kernel file, as given.
     kernel: []const u8 = "",
 
-    pub const Error = error{ OutOfMemory, NotBzImage };
+    pub const Error = error{ OutOfMemory, NotBzImage, UnsupportedRamSize };
+
+    /// Whose items: microvm's for a Linux boot through qboot, or the pc's
+    /// as SeaBIOS boots on it (X86-7).
+    pub const Flavor = enum { microvm, pc };
 
     pub const Input = struct {
-        /// The -kernel file, a bzImage, allocated with the allocator
-        /// `create` is given: it becomes the FwCfg's, whatever happens.
-        kernel: []u8,
+        flavor: Flavor = .microvm,
+        /// microvm: the -kernel file, a bzImage, allocated with the
+        /// allocator `create` is given: it becomes the FwCfg's, whatever
+        /// happens. The pc has none.
+        kernel: []u8 = &.{},
         cmdline: []const u8 = "",
         ram_size: u64,
     };
@@ -121,6 +154,74 @@ pub const FwCfg = struct {
     }
 
     fn fill(self: *FwCfg, in: Input) Error!void {
+        switch (in.flavor) {
+            .microvm => try self.fillMicrovm(in),
+            .pc => try self.fillPc(in),
+        }
+    }
+
+    /// The pc as machines/x86-pc-seabios.json pins it (QEMU 11.1's
+    /// pc-i440fx-11.1 with acpi=off, hpet=off, graphics=off, the kvmvapic
+    /// ROM off, -boot menu=on, one CPU): fw_cfg_arch_create, pc_memory_init's
+    /// e820 (the RAM and, for a 40-bit physical address, the AMD
+    /// HyperTransport hole), fw_cfg_build_smbios's tables. The SMBIOS
+    /// tables are QEMU's bytes for this machine with 128 MiB, as a
+    /// fw_cfg dump of QEMU shows them; another size is refused.
+    fn fillPc(self: *FwCfg, in: Input) Error!void {
+        if (in.ram_size != 128 << 20) return Error.UnsupportedRamSize;
+        self.put(K.signature, "QEMU");
+        self.put(K.uuid, &([_]u8{0} ** 16));
+        try self.putInt(K.nographic, u16, 1);
+        try self.putInt(K.boot_menu, u16, 1);
+        try self.putInt(K.id, u32, 3); // traditional and DMA
+        try self.putInt(K.nb_cpus, u16, 1);
+        try self.putInt(K.max_cpus, u16, 1);
+        try self.putInt(K.ram_size, u64, in.ram_size);
+        self.put(K.numa, &([_]u8{0} ** 16));
+        self.put(K.acpi_tables, "");
+        try self.putInt(K.irq0_override, u32, 1);
+        // struct hpet_fw_config with count = UINT8_MAX: no HPET.
+        const hpet = try self.own(121);
+        @memset(hpet, 0);
+        hpet[0] = 0xff;
+        self.put(K.hpet, hpet);
+
+        const e820 = try self.own(40);
+        std.mem.writeInt(u64, e820[0..8], 0xfd_0000_0000, .little); // AMD_HT_START
+        std.mem.writeInt(u64, e820[8..16], 0x3_0000_0000, .little);
+        std.mem.writeInt(u32, e820[16..20], 2, .little); // E820_RESERVED
+        std.mem.writeInt(u64, e820[20..28], 0, .little);
+        std.mem.writeInt(u64, e820[28..36], in.ram_size, .little);
+        std.mem.writeInt(u32, e820[36..40], 1, .little); // E820_RAM
+        try self.putFiles(&.{
+            .{ .name = "bios-geometry", .data = "" },
+            .{ .name = "bootorder", .data = "" },
+            .{ .name = "etc/boot-fail-wait", .data = "\xff\xff\xff\xff" },
+            .{ .name = "etc/e820", .data = e820 },
+            .{ .name = "etc/smbios/smbios-anchor", .data = &pc_smbios_anchor },
+            .{ .name = "etc/smbios/smbios-tables", .data = &pc_smbios_tables },
+        });
+    }
+
+    const File = struct { name: []const u8, data: []const u8 };
+
+    /// The files, in the order given (QEMU's sorted order), and the
+    /// directory.
+    fn putFiles(self: *FwCfg, files: []const File) Error!void {
+        const dir = try self.own(4 + 64 * files.len);
+        @memset(dir, 0);
+        std.mem.writeInt(u32, dir[0..4], @intCast(files.len), .big);
+        for (files, 0..) |f, i| {
+            const e = dir[4 + 64 * i ..][0..64];
+            std.mem.writeInt(u32, e[0..4], @intCast(f.data.len), .big);
+            std.mem.writeInt(u16, e[4..6], @intCast(K.file_first + i), .big);
+            @memcpy(e[8..][0..f.name.len], f.name);
+            self.put(@intCast(K.file_first + i), f.data);
+        }
+        self.put(K.file_dir, dir);
+    }
+
+    fn fillMicrovm(self: *FwCfg, in: Input) Error!void {
         // fw_cfg_common_realize and microvm_memory_init.
         self.put(K.signature, "QEMU");
         self.put(K.uuid, &([_]u8{0} ** 16));
@@ -181,25 +282,14 @@ pub const FwCfg = struct {
         std.mem.writeInt(u32, e820[16..20], 1, .little);
         const fdt = try self.own(1 << 20);
         @memset(fdt, 0);
-        const files = [_]struct { name: []const u8, data: []const u8 }{
+        try self.putFiles(&.{
             .{ .name = "bios-geometry", .data = "" },
             .{ .name = "bootorder", .data = "" },
             .{ .name = "etc/boot-fail-wait", .data = "\xff\xff\xff\xff" },
             .{ .name = "etc/boot/kernel", .data = k },
             .{ .name = "etc/e820", .data = e820 },
             .{ .name = "etc/fdt", .data = fdt },
-        };
-        const dir = try self.own(4 + 64 * files.len);
-        @memset(dir, 0);
-        std.mem.writeInt(u32, dir[0..4], files.len, .big);
-        for (files, 0..) |f, i| {
-            const e = dir[4 + 64 * i ..][0..64];
-            std.mem.writeInt(u32, e[0..4], @intCast(f.data.len), .big);
-            std.mem.writeInt(u16, e[4..6], @intCast(K.file_first + i), .big);
-            @memcpy(e[8..][0..f.name.len], f.name);
-            self.put(@intCast(K.file_first + i), f.data);
-        }
-        self.put(K.file_dir, dir);
+        });
     }
 
     pub fn reset(self: *FwCfg) void {
@@ -357,4 +447,18 @@ test "fw_cfg: the data port reads an item a byte at a time" {
     for ([_]u8{ 0x00, 0x10, 0, 0 }) |b| try std.testing.expectEqual(@as(u64, b), f.portRead(1, 1));
     // The DMA register's signature, as a 32-bit IN of each half sees it.
     try std.testing.expectEqual(@as(u64, 0x554d_4551), f.dmaRead(0, 4));
+}
+
+test "fw_cfg: the pc's items" {
+    var space = AddressSpace.init(std.testing.allocator);
+    defer space.deinit();
+    try std.testing.expectEqual(@as(usize, 31), pc_smbios_anchor.len);
+    try std.testing.expectEqual(@as(usize, 324), pc_smbios_tables.len);
+    const f = try FwCfg.create(std.testing.allocator, &space, .{ .flavor = .pc, .ram_size = 128 << 20 });
+    defer f.destroy();
+    f.portWrite(0, 2, K.file_dir);
+    for ([_]u8{ 0, 0, 0, 6 }) |b| try std.testing.expectEqual(@as(u64, b), f.portRead(1, 1));
+    f.portWrite(0, 2, K.nographic);
+    try std.testing.expectEqual(@as(u64, 1), f.portRead(1, 1));
+    try std.testing.expectError(error.UnsupportedRamSize, FwCfg.create(std.testing.allocator, &space, .{ .flavor = .pc, .ram_size = 64 << 20 }));
 }
