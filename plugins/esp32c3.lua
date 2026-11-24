@@ -2503,9 +2503,10 @@ M.systimer = systimer
 -- timg: hw/timer/esp_timg.c as the ESP32-C3's (one general timer, T0, and
 -- the watchdog; lines 0 and 1: T0 and WDT, sources 32/33 and 34/35). The
 -- RTC calibration answers at once, from the oscillator's nominal
--- frequency. The watchdog runs with the fork's wdt_disable (idf.py qemu
--- sets it, and so does the oracle): its timer fires to no effect, so only
--- its registers are kept. T0 is the fork's virtual counter (key 0).
+-- frequency. T0 is the fork's virtual counter (key 0). The watchdog's
+-- (key 1) counts as the fork's does, with its wdt_disable (idf.py qemu sets
+-- it, and so does the oracle): its alarm fires to no effect and is not
+-- re-armed -- but until it fires it is a deadline the clock can jump to.
 
 local timg = {}
 local APB, XTAL = 80000000, 40000000
@@ -2524,12 +2525,12 @@ local function vc_update(self, c, now)
   return c.value
 end
 
-local function vc_alarm_in(self, dev, c, ticks, now)
+local function vc_alarm_in(self, dev, c, ticks, now, key)
   if ticks < 0 then ticks = 0 end
   local delay = muldiv(ticks, 1000000000, c.freq)
   c.base = now
   c.value = 0
-  dev:schedule(0, clock_for(self, now + delay))
+  dev:schedule(key or 0, clock_for(self, now + delay))
 end
 
 local function t0_freq(config)
@@ -2583,10 +2584,56 @@ local function t0_alarm_update(self, dev, t, now)
   end
 end
 
+-- The watchdog (esp_wdt_*).
+local function wdt_ext_freq(w) return ((w.config0 >> 21) & 1 ~= 0) and XTAL or APB end
+local function wdt_enabled(w) return (w.config0 >> 31) & 1 ~= 0 end
+
+local function wdt_update_prescaler(w, value)
+  if value & 1 ~= 0 or value == 0 then w.prescaler = 1 else w.prescaler = (value >> 16) & 0xffff end
+  if w.prescaler ~= 0 then w.counter.freq = wdt_ext_freq(w) // w.prescaler end
+end
+
+local function wdt_update_stage(self, dev, w, i, value, verify, now)
+  w.stage[i] = value
+  if wdt_enabled(w) and w.current_stage == i and verify then
+    local diff = value - vc_update(self, w.counter, now)
+    if diff <= 0 then dev:cancel(1) else vc_alarm_in(self, dev, w.counter, diff, now, 1) end
+  end
+end
+
+local function wdt_update_config(self, dev, w, value, now)
+  if w.wkey ~= WKEY then return end
+  local former = w.config0
+  w.config0 = value & ~((1 << 22) | 0x7ff)
+  local en = (value >> 31) & 1 ~= 0
+  local changed = ((former >> 31) & 1 ~= 0) ~= en
+  if (value >> 22) & 1 ~= 0 then
+    if ((w.prescaler_mirror >> 16) & 0xffff) ~= w.prescaler or ((former >> 21) & 1) ~= ((value >> 21) & 1) then
+      wdt_update_prescaler(w, w.prescaler_mirror)
+    end
+    for i = 0, 3 do w.stage_conf[i] = (value >> (29 - 2 * i)) & 3 end
+    for i = 0, 3 do wdt_update_stage(self, dev, w, i, w.stage_mirror[i], en and not changed, now) end
+  end
+  if changed then
+    if en then
+      w.config0 = w.config0 | (1 << 31)
+      vc_alarm_in(self, dev, w.counter, w.stage[0], now, 1)
+    else
+      w.config0 = w.config0 & ~(1 << 31)
+      dev:cancel(1)
+    end
+  end
+end
+
 local function timg_reset(self)
   local w = self.wdt
   w.config0, w.wkey, w.current_stage = 0, WKEY, 0
   w.raw_st, w.int_enabled = 0, false
+  w.stage_conf = { [0] = 0, 0, 0, 0 }
+  w.stage = { [0] = 26000000, 0x7fffffff, 0x0fffffff, 0x0fffffff }
+  w.prescaler = 1
+  w.counter = { base = 0, value = 0, freq = APB }
+  w.counter.freq = wdt_ext_freq(w)
   local t = self.t0
   t.counter = { base = 0, value = 0, freq = APB }
   t.raw_st, t.int_enabled, t.value_rel = 0, false, 0
@@ -2607,10 +2654,13 @@ end
 
 function timg.reset(self, dev, kind)
   dev:cancel(0)
+  dev:cancel(1)
   timg_reset(self)
 end
 
 function timg.tick(self, dev, key, clock)
+  -- The watchdog's alarm: wdt_disable, nothing happens and nothing is re-armed.
+  if key == 1 then return end
   t0_fire(self, dev, self.t0, clock * self.tick)
 end
 
@@ -2699,14 +2749,12 @@ function timg.write(self, dev, offset, size, value)
     t.value_rel = t.value_toload
     t0_alarm_update(self, dev, t, now)
   elseif offset == 0x48 then
-    -- esp_wdt_update_config: only what the registers show.
-    if w.wkey == WKEY then
-      local former = w.config0
-      w.config0 = value & ~((1 << 22) | 0x7ff)
-      local en = (value >> 31) & 1
-      if ((former >> 31) & 1) ~= en then
-        if en == 1 then w.config0 = w.config0 | (1 << 31) else w.config0 = w.config0 & ~(1 << 31) end
-      end
+    wdt_update_config(self, dev, w, value, now)
+  elseif offset == 0x60 then
+    -- esp_wdt_feed
+    if wdt_enabled(w) then
+      w.current_stage = 0
+      vc_alarm_in(self, dev, w.counter, w.stage[0], now, 1)
     end
   elseif offset == 0x4c then w.prescaler_mirror = value
   elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then w.stage_mirror[(offset - 0x50) // 4] = value
