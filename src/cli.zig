@@ -578,6 +578,12 @@ pub const FuzzOptions = struct {
     /// Standalone: stop after this many executions. Zero means run until
     /// interrupted.
     iters: u64 = 0,
+    /// Standalone: the mutator's seed. A campaign is a function of the
+    /// seed, the corpus, the image and the budget: the same ones find the
+    /// same inputs at the same executions.
+    seed: u64 = 0xfaceb00c,
+    /// Standalone: end at the first crashing execution.
+    stop_on_crash: bool = false,
     /// Where to snapshot before fuzzing.
     start: StartSpec = .entry,
     max_insns: u64 = 1_000_000,
@@ -611,7 +617,7 @@ fn parseStart(v: []const u8) ParseError!StartSpec {
 /// Parse the arguments after `fuzz`:
 ///   --machine M [--plugin P]... (--afl | --corpus DIR --out DIR)
 ///   [--start entry|pc=ADDR|mmio=NAME] [--max-insns N] [--iters N]
-///   [--map-size N] [--semihosting] FIRMWARE
+///   [--seed N] [--stop-on-crash] [--map-size N] [--semihosting] FIRMWARE
 pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOptions {
     var opts = FuzzOptions{};
     var have_image = false;
@@ -640,6 +646,10 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.max_insns = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--iters")) {
             opts.iters = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            opts.seed = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--stop-on-crash")) {
+            opts.stop_on_crash = true;
         } else if (std.mem.eql(u8, a, "--map-size")) {
             opts.map_size = try parseSize(usize, try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--semihosting")) {
@@ -1296,6 +1306,11 @@ test "fuzz parses its modes and start points" {
     try testing.expect(sym.start.pc.addr == null);
     try testing.expectEqualStrings("handle_packet", sym.start.pc.name);
 
+    try testing.expectEqual(0xfaceb00c, a.seed);
+    try testing.expect(!a.stop_on_crash);
+    const seeded = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--seed", "7", "--stop-on-crash", "fw.elf" }, &diag);
+    try testing.expectEqual(7, seeded.seed);
+    try testing.expect(seeded.stop_on_crash);
     const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
     try testing.expect(b.afl);
     try testing.expectEqualStrings("uart0", b.start.mmio);
