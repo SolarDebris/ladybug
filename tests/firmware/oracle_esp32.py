@@ -12,8 +12,10 @@ qemu_ext.py) but for its `-m 4M` (PSRAM, which hello_world does not use):
 the flash image on the SPI flash, an eFuse image (a copy of --efuse,
 default efuse.bin beside the image, since the fork writes to it), the
 timer groups' watchdogs off; and -nic none and -icount (--icount, default
-shift=3,sleep=off). The fork's random number generator is the host's
-rand(): esp32c3_rand.c is preloaded, as for the ESP32-C3.
+shift=3,sleep=off). The ESP32's RNG register is QEMU's guest random source,
+the host's entropy unless -seed makes it deterministic: the fork runs with
+-seed 1, which plugins/esp32.lua's `rng` reproduces. (esp32c3_rand.c, the
+ESP32-C3's rand(), is preloaded as well, for anything else reading it.)
 
 The trace line is oracle_xtensa.py's dc233c line (`pc=XXXXXXXX a0=...
 a15=... sar=... ps=... lbeg=... lend=... lcount=... wb=... ws=...
@@ -114,7 +116,7 @@ def command(flash, efuse, serial, icount, extra=()):
             "-drive", f"file={efuse},if=none,format=raw,id=efuse",
             "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse",
             "-global", "driver=timer.esp32.timg,property=wdt_disable,value=true",
-            "-icount", icount] + list(extra)
+            "-icount", icount, "-seed", "1"] + list(extra)
 
 
 def main(argv=None):
