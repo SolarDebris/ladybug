@@ -1,0 +1,18 @@
+t_mmu2: xsr wb 00000000
+t_mmu2: xsr ptevaddr 00400000
+t_mmu2: rsr ptevaddr ffc48d14
+t_mmu2: rsr ptevaddr2 00448d14
+t_mmu2: ibreakenable 00000003
+t_mmu2: ring1 load 0000043f
+t_mmu2: ring1 causes 00000681
+t_mmu2: ring1 excs 00000320
+t_mmu2: ps 0006032f
+t_mmu2: s32c1i c300c3c3
+t_mmu2: s32c1i c3c300c3
+t_mmu2: s32c1i 00c3c3c3
+t_mmu2: s32c1i 000000c3
+t_mmu2: ihi itlb 18180588
+t_mmu2: ihi nx vaddr 20002040
+t_mmu2: ihi causes 00014514
+t_mmu2: ihi excs 00000003
+DONE a45cd69a
