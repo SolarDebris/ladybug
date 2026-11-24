@@ -25,6 +25,13 @@ static volatile u64 v_el SHARED = 9, v_daif SHARED = 9, v_spsel SHARED = 9, v_mp
  * and core 1's STXR -- beside the word (the same granule), then to it. */
 static volatile u32 xbuf[4] SHARED __attribute__((aligned(16))) = { 1, 2, 3, 4 };
 static volatile u64 x_step SHARED = 0, x_done SHARED = 0, x_st[2] SHARED = { 9, 9 };
+/* An SPI active on core 0, pending again, targeting both: core 1 takes
+ * it (QEMU's GICv2 keeps an active bit per CPU). */
+#define GICD_B(o) (*(volatile u8 *)(GICD + (o)))
+#define GICD_W(o) (*(volatile u32 *)(GICD + (o)))
+#define GICC_W(o) (*(volatile u32 *)(0x08010000ULL + (o)))
+#define SPI 33
+static volatile u64 g_step SHARED = 0, g_iar1 SHARED = 9, g_hppir1 SHARED = 9;
 void sec_main(void);
 void smp_done(void);
 
@@ -78,6 +85,14 @@ void sec_main(void) {
         __asm__ volatile("stxr %w0, %w2, [%1]" : "=&r"(st) : "r"(xbuf), "r"(v + 0x100) : "memory");
         x_st[k] = st;
     }
+    GICC_W(0x004) = 0xff;                        /* PMR */
+    GICC_W(0x000) = 1;                           /* group 0 */
+    while (g_step != 1) __asm__ volatile("wfe" ::: "memory");
+    g_hppir1 = GICC_W(0x018);
+    g_iar1 = GICC_W(0x00c);
+    if ((g_iar1 & 0x3ff) < 1020) GICC_W(0x010) = g_iar1;
+    g_step = 2;
+    __asm__ volatile("dsb sy\n\tsev" ::: "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     flag = 1;
     __asm__ volatile("dsb sy\n\tsev" ::: "memory");
@@ -101,6 +116,25 @@ int main(void) {
         x_done = k + 1;
         __asm__ volatile("dsb sy\n\tsev" ::: "memory");
     }
+    /* The SPI: group 0, enabled, priority 0x80, both CPUs. */
+    GICD_W(0x104) = 1u << (SPI - 32);            /* ISENABLER1 */
+    GICD_B(0x400 + SPI) = 0x80;                  /* IPRIORITYR */
+    GICD_B(0x800 + SPI) = 3;                     /* ITARGETSR */
+    GICC_W(0x004) = 0xff;
+    GICC_W(0x000) = 1;
+    GICD_W(0x204) = 1u << (SPI - 32);            /* ISPENDR1 */
+    u32 iar0 = GICC_W(0x00c);
+    GICD_W(0x204) = 1u << (SPI - 32);            /* pending again */
+    u32 act = GICD_W(0x304);                     /* ISACTIVER1 */
+    __asm__ volatile("dsb sy" ::: "memory");
+    g_step = 1;
+    __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+    for (u64 i = 0; i < 5000000 && g_step != 2; i++) __asm__ volatile("wfe" ::: "memory");
+    if ((iar0 & 0x3ff) < 1020) GICC_W(0x010) = iar0;
+    /* (Not looked at: QEMU's GICv2 keeps an SPI's pending bit per CPU
+     * too, so core 0 would take the SPI once more here; ladybug's is
+     * shared -- PLAN.md M22 D3.) */
+    GICD_W(0x284) = 1u << (SPI - 32);            /* ICPENDR1 */
     for (u64 i = 0; i < 5000000 && !flag; i++) __asm__ volatile("wfe" ::: "memory");
     report("sec", "flag", flag);
     report("sec", "el", v_el);
@@ -115,5 +149,9 @@ int main(void) {
     report("excl", "beside_st", x_st[0]);
     report("excl", "same_st", x_st[1]);
     report("excl", "buf", ((u64)xbuf[0] << 32) | xbuf[1]);
+    report("gic", "iar0", iar0);
+    report("gic", "isactiver1", act);
+    report("gic", "hppir1", g_hppir1);
+    report("gic", "iar1", g_iar1);
     return 0;
 }

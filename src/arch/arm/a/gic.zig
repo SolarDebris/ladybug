@@ -191,7 +191,9 @@ pub const Gic = struct {
     }
 
     /// Several CPUs: what is not banked, from this GIC to every other, and
-    /// each told its outputs may have changed.
+    /// each told its outputs may have changed. An SPI's active state is
+    /// each CPU's own, as QEMU's GICv2 keeps it (one bit per CPU): active
+    /// on one, it can still be taken on another (`activeWord`).
     fn share(self: *Gic) void {
         const p = self.peers orelse return;
         self.updateTmask();
@@ -199,7 +201,6 @@ pub const Gic = struct {
             if (g == self) continue;
             @memcpy(g.enabled[1..], self.enabled[1..]);
             @memcpy(g.latch[1..], self.latch[1..]);
-            @memcpy(g.active[1..], self.active[1..]);
             @memcpy(g.level[1..], self.level[1..]);
             @memcpy(g.edge[1..], self.edge[1..]);
             @memcpy(g.group[1..], self.group[1..]);
@@ -208,6 +209,31 @@ pub const Gic = struct {
             g.dist_ctlr = self.dist_ctlr;
             g.updateTmask();
             g.notify.func(g.notify.ctx);
+        }
+    }
+
+    /// GICD_ISACTIVER/ICACTIVER's word `idx`: this CPU's own for the SGIs
+    /// and PPIs, any CPU's for the SPIs.
+    fn activeWord(self: *const Gic, idx: usize) u32 {
+        const p = self.peers orelse return self.active[idx];
+        if (idx == 0) return self.active[0];
+        var v: u32 = 0;
+        for (p.gics[0..p.n]) |g| v |= g.active[idx];
+        return v;
+    }
+
+    /// And a write to it: the SPIs' bits on every CPU.
+    fn setActiveWord(self: *Gic, idx: usize, v: u32, set: bool) void {
+        const p = self.peers orelse {
+            if (set) self.active[idx] |= v else self.active[idx] &= ~v;
+            return;
+        };
+        if (idx == 0) {
+            if (set) self.active[0] |= v else self.active[0] &= ~v;
+            return;
+        }
+        for (p.gics[0..p.n]) |g| {
+            if (set) g.active[idx] |= v else g.active[idx] &= ~v;
         }
     }
 
@@ -508,7 +534,7 @@ pub const Gic = struct {
             0x080...0x0fc => if (idx < W) self.group[idx] else 0,
             0x100...0x17c, 0x180...0x1fc => if (idx < W) self.enabled[idx] else 0,
             0x200...0x27c, 0x280...0x2fc => if (idx < W) self.pendingWord(idx) else 0,
-            0x300...0x37c, 0x380...0x3fc => if (idx < W) self.active[idx] else 0,
+            0x300...0x37c, 0x380...0x3fc => if (idx < W) self.activeWord(idx) else 0,
             0xc00...0xcfc => blk: {
                 // Two bits per interrupt, the high one edge (1) or level.
                 const first = ((a - 0xc00) / 4) * 16;
@@ -595,10 +621,10 @@ pub const Gic = struct {
                 self.latch[idx] &= if (idx == 0) ~(v & 0xffff_0000) else ~v;
             },
             0x300...0x37c => if (idx < W) {
-                self.active[idx] |= v;
+                self.setActiveWord(idx, v, true);
             },
             0x380...0x3fc => if (idx < W) {
-                self.active[idx] &= ~v;
+                self.setActiveWord(idx, v, false);
             },
             0xc00...0xcfc => {
                 const first = ((a - 0xc00) / 4) * 16;

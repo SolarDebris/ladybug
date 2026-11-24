@@ -76,6 +76,10 @@ int main(void) {
     run_at(el2_psci, SPSR_EL2H, TOP(stk_el2));
     report("psci", "el2_x0", r[4]);
     log_from("psci", before);
+    /* HCR_EL2's write mask with EL3 and no PSCI conduit: HCD, TSC. */
+    MSR(HCR_EL2, (1ULL << 31) | (1ULL << 29) | (1ULL << 19));
+    report("hcr", "rw_hcd_tsc", MRS(HCR_EL2));
+    MSR(HCR_EL2, 1ULL << 31);
     MSR(SCR_EL3, MRS(SCR_EL3) & ~1ULL);
     MSR(CNTHCTL_EL2, 3);
     return 0;
