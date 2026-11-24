@@ -4397,6 +4397,126 @@ Cortex-M only.
   frontend-generic, with a target per family (A64 bare-metal, RV32,
   MIPS, Xtensa, the ESP32-C3). Acceptance: each finds a planted bug in a
   small test firmware within a fixed budget, deterministically by seed.
+
+  **FZ-1 design (2026-11-24).** What is Cortex-M-only today is small:
+  emu/fuzz.zig's `Cpu` is the M profile's, `prime` resets through
+  `cpu.reset()` (the vector table), and `Session.fuzzer` refuses any
+  other core. Everything else is already generic: coverage is the
+  engine's per-block `visit` (emu/coverage.zig hashes the guest pc, any
+  width), the snapshot is the address space's dirty pages, the devices'
+  saved state and the core's `saveCore`/`restoreCore` (every frontend
+  has them, for snapfiles), the `fuzz` unmapped policy and the per-site
+  MMIO models live in the address space, their IR inference
+  (emu/mmio_infer.zig) runs on the lifted IR every frontend emits, and
+  injections write registers through each core's `regSink`. So:
+  - **P1. A generic fuzzer.** `Fuzzer` keeps everything that is not the
+    core (the map, the virgin map, the memory/device/model snapshot, the
+    stats) and drives the core through `fuzz.Core`: a type-erased
+    `(cpu, engine)` pair with a comptime-built vtable (`Core.of(Cpu,
+    cpu, engine, boot)`: save/restore the core as bytes of its
+    `Cpu.Core`, run, the clock, the coverage pointer, stop-at, request
+    stop, flush). The reset before an `entry`/`pc`/`mmio` start point is
+    a `boot` callback: the session passes its own `boot()` (the
+    peripherals' cold reset, then every core's frontend `reset` at the
+    image's entry) -- exactly what `ladybug emu --input` does before
+    `reachStart`, so a find replays on every arch as it does on the M
+    profile. `Session.fuzzer` builds the `Core` for whichever frontend
+    the machine has (`inline else`, no per-arch arm); a machine with
+    several cores is refused (FZ-2 or later: the SMP scheduler's state
+    is not in the fuzz snapshot). `Outcome.of` is unchanged: the
+    frontends' `stop_on_fault` stops are the same `Stop`s
+    (unmapped_fetch, mem_fault, undefined_instruction) on every arch.
+  - **P2. Determinism by seed.** `ladybug fuzz --seed N` (default the
+    old fixed 0xfaceb00c, so a campaign without it is unchanged),
+    `--stop-on-crash` (end at the first crashing exec, reporting its
+    exec number), and the corpus read in name order (a directory's
+    order is the filesystem's). Same seed, image and budget: the same
+    crash input at the same exec, which the check asserts by running
+    each campaign twice and comparing with the numbers it records.
+  - **P3. Input delivery.** Three ways in, all already generic or made
+    so, and the ones FZ-2 builds on: the `fuzz` unmapped policy (an
+    unmodelled register reads the input: the bare-metal targets), the
+    MMIO models (per-site; the targets' status poll infers a
+    `bitextract` on each frontend's IR), injections (a declared buffer
+    at a pc), and a UART fed from the input: the ESP32-C3 plugin's
+    `"rx": "fuzz"` makes its UART0 receive FIFO take the next input
+    byte whenever the firmware finds it empty (a STATUS or FIFO read),
+    the input running out ending the run as it does elsewhere.
+  - **P4. Targets.** tests/firmware/fuzz/arch/: one C source
+    (target.c: a 48-byte packet read a byte at a time after a status
+    poll, a two-byte magic, then a length checked against the packet
+    and not the 16-byte buffer it is copied into, so a long one
+    overwrites the function pointer after the buffer, which is then
+    called) built for each family by its arch suite's toolchain
+    (clang for A64, RV32, MIPS; Buildroot's gcc for Xtensa dc233c)
+    and linked with that suite's start.S and runtime, and machine
+    files beside it (the bare boards with `"unmapped": "fuzz"`). The
+    ESP32-C3's is the same source as a second-stage bootloader image
+    (esp_image.py: the ROM loads it from flash as it loads ESP-IDF's)
+    on machines/esp32c3.json with UART0 fed from the input, the
+    campaign starting at `main` after the mask ROM's boot.
+  - **P5. The check.** tests/firmware/fuzz_check.py (percommit
+    `fuzz`): each family's campaign with its seed and budget, twice,
+    the crash input and exec count the same both times and the same as
+    recorded; the MMIO-model campaign, whose models file must hold the
+    inferred status model; the find replayed with `ladybug emu --input`
+    to the same crash; and the Cortex-M parser campaign, whose numbers
+    are recorded from before FZ-1.
+
+  **Done (2026-11-24).** As designed, with these specifics. The seed
+  corpus is one well-formed packet ("FZ", length 8; the bare targets'
+  with the status word 1 before it): from a zero packet the two magic
+  bytes take ~20k execs each at the Debug build's ~450 execs/s, too slow
+  for the gate, and a valid packet whose length the fuzzer has to push
+  past the buffer is the usual harness anyway. Budget 20,000 execs, 20,000
+  instructions an input, `--stop-on-crash`:
+
+  | family | machine | seed | crash at exec | replay (`emu --input`) |
+  |---|---|---|---|---|
+  | A64 | fz-a64 (virt, A53) | 1 | 1269 | unmapped-fetch 0xff00 |
+  | RV32 | fz-rv32 (virt) | 2 | 2060 | unmapped-fetch 0x0 |
+  | MIPS BE | fz-mips (Malta, 24Kc) | 3 | 1995 | unmapped-fetch 0x0 |
+  | Xtensa dc233c | fz-xtensa (lx60) | 4 | 2573 | undefined-instruction at 0xfb00 (the pointer landed in RAM) |
+  | ESP32-C3 | esp32c3.json, UART0 rx fuzz, from `main` | 5 | 1485 | unmapped-fetch 0xff01ff00 |
+
+  Each twice, the same exec and crash input (SHA-1 recorded in
+  fuzz_check.py), and the same on the Debug and the ReleaseFast build. The
+  whole check takes ~1 s on ReleaseFast, ~1 min on Debug. Cortex-M,
+  415beef's ReleaseFast against FZ-1's: parser 60k execs, P2IM PLC 20k with
+  `--mmio-models` discovery (727 edges, 1 crash from 11 crashing execs),
+  CNC 5k -- stats lines, queue and crash files identical (one tree hash),
+  the PLC's discovered models file byte for byte. Under MMIO models the
+  status poll (load, `& 1`, branch: one block) is inferred as a one-bit
+  `bitextract` on A64's, RV32's, MIPS's and Xtensa's IR alike.
+  `dev:fuzz_active()` is the Lua call the C3 UART needed: the mask ROM
+  reads UART0's STATUS during the boot to `main`, where the input is still
+  empty, and taking from it there ended the boot as input-exhausted.
+
+  The gate (Debug against this commit's ReleaseFast): every check passes,
+  `fuzz` 15 of 15 in 19 s. In a fresh worktree the first run's trace,
+  trace-opt1, trace-defer, snapshot and instr differed on 8 runs because
+  the reference traces were recorded before tests/firmware/plugins/build's
+  .so files existed (the reference runs could not load them); with the
+  cached reference deleted and rerun, 118 of 118 identical each, snapshot
+  118 restore exactly, instr ok, python 55 passed (LADYBUG_PYTHON).
+
+  Findings, not fixed (outside FZ-1):
+  - M10f's inference calls a site `passthrough` when the loaded value is
+    stored anywhere in the same block (its unit test stores it to another
+    address on purpose). A receive-data register whose byte goes straight
+    into a RAM buffer -- every UART receive loop, and target.c's data
+    register on every arch -- is then modelled as returning the last write
+    (0): the parser sees zeros and the models campaigns find nothing.
+    Requiring the store to go back to the load's own address would fix it,
+    but changes what Cortex-M campaigns discover; it is a decision for
+    M10f's owner, with a Cortex-M rerun.
+  - Multi-core machines are refused (`fuzz drives one core`): the fuzz
+    snapshot holds one core, not M19's scheduler. FZ-2's ESP32 and SMP
+    Linux need it.
+  - The C3's machine file for fuzzing is made by fuzz_check.py from
+    machines/esp32c3.json (UART0's `"rx": "fuzz"`, absolute paths), not
+    committed, so it cannot drift from the real one; FZ-2 might want a
+    machine-file override (`--set uart0.rx=fuzz`) instead.
 - **FZ-2. Snapshot fuzzing of a booted system.** Fuzz from a snapshot:
   boot once (Linux to a shell, an ESP-IDF app to its main loop), take a
   snapshot at a chosen point, then run each input from the restored

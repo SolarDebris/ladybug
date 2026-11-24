@@ -53,6 +53,33 @@ The machine files use the README's `"unmapped": "fuzz"` model: every read of an
 unmodelled peripheral returns the next bytes of the input. The memory maps come
 from each target's Fuzzware `config.yml`.
 
+## Beyond Cortex-M (PLAN.md M23 FZ-1)
+
+`ladybug fuzz` drives any frontend's core. `arch/` has one target,
+`arch/target.c` (a packet parser whose length check is the packet's, not
+the 16-byte buffer's, so a long packet overwrites the function pointer it
+then calls), built by `make -C arch` for AArch64, RV32, MIPS (big-endian)
+and Xtensa dc233c with each arch suite's toolchain and runtime, and for
+the ESP32-C3 as an ESP image the mask ROM boots from flash
+(`arch/esp_image.py`). The bare targets read their input from an
+unmodelled device (`machines/fz-*.json`, `"unmapped": "fuzz"`); the C3's
+comes through UART0's receive FIFO (`"rx": "fuzz"` on its uart in
+machines/esp32c3.json). `--seed N` and `--stop-on-crash` make a campaign
+reproducible: the same seed, corpus, image and budget find the same input
+at the same exec.
+
+```
+make -C arch
+ladybug fuzz --machine machines/fz-rv32.json --corpus SEEDS --out out \
+    --seed 2 --iters 20000 --max-insns 20000 --stop-on-crash arch/build/fz-rv32.elf
+ladybug emu --machine machines/fz-rv32.json --input out/crashes/id-000001 \
+    --stop-on-fault arch/build/fz-rv32.elf
+```
+
+tests/firmware/fuzz_check.py runs each family's campaign (twice), its
+replay, a short MMIO-model discovery run and the Cortex-M parser campaign
+against recorded results; it is the gate's `fuzz` check.
+
 ## How to run
 
 ```
