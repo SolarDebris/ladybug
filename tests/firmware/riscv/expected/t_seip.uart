@@ -1,0 +1,8 @@
+t_seip: line mip 00000200
+t_seip: csrw kept 00000200
+t_seip: csrc 00000000
+t_seip: csrs kept 00000200
+t_seip: csrs other 00000002
+t_seip: csrc line 00000200
+t_seip: csrc after 00000000
+DONE 10ab5fc7
