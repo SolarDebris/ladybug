@@ -332,6 +332,8 @@ pub const Cpu = struct {
     sleeping: enum { awake, wfi, off } = .awake,
     sleep_pc: u64 = 0,
     monitor: interp.Monitor = .{},
+    /// The second doubleword LDXP of two X registers read (`hExclHi`).
+    excl_hi: u64 = 0,
     /// Several cores: YIELD or WFE ran (`takeYield`), and a PSCI CPU_ON
     /// waiting to power this core on (QEMU's queued CPU work).
     yielded: bool = false,
@@ -521,6 +523,17 @@ pub const Cpu = struct {
     pub fn takeYield(self: *Cpu) bool {
         defer self.yielded = false;
         return self.yielded;
+    }
+
+    fn hExclHi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        from(ctx).excl_hi = args[0];
+        return 0;
+    }
+
+    fn hExclHiCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] != self.excl_hi) self.monitor.clear();
+        return 0;
     }
 
     fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -2540,6 +2553,8 @@ pub const Cpu = struct {
             .crc32 = hCrc32,
             .illegal_state = hIllegalState,
             .yield = hYield,
+            .excl_hi = hExclHi,
+            .excl_hi_check = hExclHiCheck,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

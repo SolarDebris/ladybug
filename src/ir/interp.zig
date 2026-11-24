@@ -237,13 +237,24 @@ pub const Tlb = struct {
 };
 
 /// The local exclusive monitor: the address an exclusive load tagged, while
-/// it is armed.
+/// it is armed, and the bytes it read there. A conditional store is QEMU's
+/// compare-and-swap against them: it stores only if the memory still holds
+/// what the exclusive load saw (`stillHolds`) -- whoever wrote it meanwhile,
+/// this core or another, and whatever else in the granule changed.
 pub const Monitor = struct {
     valid: bool = false,
     addr: u64 = 0,
+    val: u64 = 0,
 
     pub fn clear(self: *Monitor) void {
         self.valid = false;
+    }
+
+    /// Does `now`, read at the monitored address with the conditional
+    /// store's size, hold what the exclusive load read there?
+    pub fn stillHolds(self: *const Monitor, now: u64, size: u8) bool {
+        const mask: u64 = if (size >= 8) ~@as(u64, 0) else (@as(u64, 1) << @intCast(size * 8)) - 1;
+        return (now ^ self.val) & mask == 0;
     }
 };
 
@@ -443,7 +454,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 if (env.taint) |tk| tk.recordFault(block, inst, false);
                 return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .read, .err = e } };
             };
-            if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr };
+            if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr, .val = raw };
             const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
@@ -452,13 +463,25 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const addr = try get(block, env, scratch, inst.args[0]);
             const v = try get(block, env, scratch, inst.args[1]);
             const size = inst.mem.size.bytes();
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
             const ok = if (env.monitor) |mon| blk: {
-                const hit = mon.valid and mon.addr == addr;
+                var hit = mon.valid and mon.addr == addr;
                 mon.clear();
+                if (hit) {
+                    // The compare half of QEMU's compare-and-swap; a fault
+                    // is the store's.
+                    const now = (access: {
+                        if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                        break :access env.memory.load(env.memory.ctx, addr, info);
+                    }) catch |e| {
+                        if (env.taint) |tk| tk.recordFault(block, inst, true);
+                        return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                    };
+                    hit = mon.stillHolds(now, size);
+                }
                 break :blk hit;
             } else false;
             if (ok) {
-                const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
                 (access: {
                     if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                     break :access env.memory.store(env.memory.ctx, addr, info, v);

@@ -21,6 +21,10 @@ static u64 stk_sec2[512] __attribute__((aligned(16)));
 static volatile u64 v_el SHARED = 9, v_daif SHARED = 9, v_spsel SHARED = 9, v_mpidr SHARED = 9,
                     v_hcr SHARED = 9, v_ctlr SHARED = 9, v_igr1 SHARED = 9, v_nlog SHARED = 9,
                     v_esr SHARED = 9, go SHARED = 0, flag SHARED = 0;
+/* The exclusives across cores: core 1's LDXR, core 0's store between it
+ * and core 1's STXR -- beside the word (the same granule), then to it. */
+static volatile u32 xbuf[4] SHARED __attribute__((aligned(16))) = { 1, 2, 3, 4 };
+static volatile u64 x_step SHARED = 0, x_done SHARED = 0, x_st[2] SHARED = { 9, 9 };
 void sec_main(void);
 void smp_done(void);
 
@@ -65,6 +69,15 @@ void sec_main(void) {
     MSR(VBAR_EL3, vec_el3);
     MSR(SCR_EL3, MRS(SCR_EL3) | 1 | (1 << 8) | (1 << 10));     /* NS, HCE, RW */
     run_at(sec_ns, SPSR_EL2H, (void *)(stk_sec2 + 512));
+    for (u64 k = 0; k < 2; k++) {
+        u32 v, st;
+        __asm__ volatile("ldxr %w0, [%1]" : "=r"(v) : "r"(xbuf) : "memory");
+        x_step = 2 * k + 1;                      /* core 0: store now */
+        __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+        while (x_done != k + 1) __asm__ volatile("wfe" ::: "memory");
+        __asm__ volatile("stxr %w0, %w2, [%1]" : "=&r"(st) : "r"(xbuf), "r"(v + 0x100) : "memory");
+        x_st[k] = st;
+    }
     __asm__ volatile("dsb sy" ::: "memory");
     flag = 1;
     __asm__ volatile("dsb sy\n\tsev" ::: "memory");
@@ -81,6 +94,13 @@ int main(void) {
     __asm__ volatile("dsb sy" ::: "memory");
     go = 1;
     __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+    for (u64 k = 0; k < 2; k++) {
+        for (u64 i = 0; i < 5000000 && x_step != 2 * k + 1; i++) __asm__ volatile("wfe" ::: "memory");
+        if (k == 0) xbuf[1] = 0x77; else xbuf[0] = 0x55;
+        __asm__ volatile("dsb sy" ::: "memory");
+        x_done = k + 1;
+        __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+    }
     for (u64 i = 0; i < 5000000 && !flag; i++) __asm__ volatile("wfe" ::: "memory");
     report("sec", "flag", flag);
     report("sec", "el", v_el);
@@ -92,5 +112,8 @@ int main(void) {
     report("sec", "igroupr1", v_igr1);
     report("sec", "exceptions", v_nlog);
     report("sec", "esr", v_esr);
+    report("excl", "beside_st", x_st[0]);
+    report("excl", "same_st", x_st[1]);
+    report("excl", "buf", ((u64)xbuf[0] << 32) | xbuf[1]);
     return 0;
 }

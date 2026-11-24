@@ -75,6 +75,12 @@ pub const HelperId = enum(u32) {
     /// (pc): YIELD or WFE on one of several cores. PC is the next
     /// instruction.
     yield,
+    /// (value): the second doubleword LDXP of two X registers read, kept
+    /// beside the exclusive monitor (which holds the first).
+    excl_hi,
+    /// (value): STXP's: the second doubleword as it is now -- unless it is
+    /// what LDXP read, the monitor goes (QEMU compares all 128 bits).
+    excl_hi_check,
 };
 
 /// Where the lifter's globals live in the CPU state.
@@ -1379,6 +1385,8 @@ pub const L = struct {
     }
 
     /// LDXP/LDAXP and STXP/STLXP of two X registers (see `exclusive`).
+    /// The conditional store compares the first doubleword; the second's
+    /// compare is `excl_hi_check`'s, before it.
     pub fn exclusivePair128(self: *L, load: bool, addr: TempRef, rt: u32, rt2: u32, rs: u32) !Flow {
         const first = MemOp{ .size = .q, .align_to = 16 };
         const second = MemOp{ .size = .q };
@@ -1388,6 +1396,7 @@ pub const L = struct {
             const hi = try self.tmp(.i64);
             try self.b.emit(.{ .op = .guest_ld_excl, .ty = .i64, .dst = lo, .args = .{ addr, .none, .none, .none }, .mem = first });
             try self.b.guestLoad(.i64, hi, addr2, second);
+            try self.call(.excl_hi, .i64, null, &.{hi}, .{});
             try self.setReg(rt, .i64, lo);
             try self.setReg(rt2, .i64, hi);
             return .next;
@@ -1395,6 +1404,9 @@ pub const L = struct {
         // The address survives the branch in a local (a temp would not).
         const a = try self.b.newLocal(.i64);
         try self.b.mov(.i64, a, addr);
+        const hi_now = try self.tmp(.i64);
+        try self.b.guestLoad(.i64, hi_now, try self.bin(.i64, .add, a, try self.k(.i64, 8)), second);
+        try self.call(.excl_hi_check, .i64, null, &.{hi_now}, .{});
         const ok = try self.b.newLocal(.i64);
         try self.b.emit(.{ .op = .guest_st_cond, .ty = .i64, .dst = ok, .args = .{ a, try self.reg(rt, .i64), .none, .none }, .mem = first });
         const failed = try self.b.newLabel();
