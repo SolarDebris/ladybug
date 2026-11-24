@@ -4658,6 +4658,78 @@ and distributions ship.
 Acceptance: RVF-1..3 -- the RV64 suite and fuzz differ cover F/D/B with
 0 differing; the RV64GC Linux console identical to QEMU's.
 
+**Design (2026-11-24).** The oracle is QEMU 11.1.1's target/riscv
+(trans_rvf/rvd/rvb.c.inc, fpu_helper.c, csr.c) and fpu/softfloat on the
+float_status RISC-V sets up; read from its source, confirmed by tests.
+
+- **New harts, the old ones untouched.** The pinned `rv32`/`rv64` harts
+  (oracle_riscv.py's CPU strings with F, D and B off) stay as they are,
+  so every existing trace, console and fingerprint stays. New models
+  `rv32gc` and `rv64gc` are QEMU's default rv32/rv64 less what ladybug
+  does not model (H, Zfa, Zicbo*, Zawrs, Sstc, Svadu, Sv57) plus
+  Zicond (not a QEMU default; turned on): misa ACDFIMSU, F, D, Zba,
+  Zbb, Zbc, Zbs, Zicond, Zicntr, Zihpm. oracle_riscv.py gets `GC_CPU`
+  and `GC_CPU64` for them. A machine file names one with `"cpu"`; its
+  `"arch"` may say `rv32gc`/`rv64gc`. The ESP32-C3 stays RV32IMC: F/D
+  encodings illegal, as the fork's FS-off mstatus makes them.
+- **State.** f0-f31 are 64-bit IR globals (FLEN 64 on both XLENs, as
+  QEMU's virt harts have D); fflags is an i32 global in RISC-V's bit
+  layout; frm lives with the CSRs. mstatus.FS is writable on an F hart;
+  SD reads as FS == Dirty (QEMU's add_status_sd); sstatus shows both.
+- **The block key.** As QEMU's TB flags carry FS and its translator
+  caches frm: the mode word gains FS (bits 3:2) and frm (6:4). FS Off
+  makes every F/D instruction (and fflags/frm/fcsr) illegal at decode;
+  frm is known at translation, so a dynamic rounding mode is a constant
+  -- an invalid one (5-7), or a static rm of 5 or 6, raises the illegal
+  instruction QEMU's set_rounding_mode helper raises, at run time (so
+  the clock does not count it, as a CSR's refusal). frm and FS change
+  only through CSR writes, which end the block, and through FP
+  instructions marking FS dirty, which the next block's key sees.
+- **Dirty tracking** as QEMU's: an instruction that writes an FP
+  register marks FS dirty after it (once per block while the key says
+  not dirty, `HelperId.fs_dirty`); FEQ/FLT/FLE and FCVT to an integer
+  mark it only when they raise a flag fflags did not have
+  (riscv_cpu_check_fflags); writes to fflags/frm/fcsr mark it.
+- **The arithmetic** through the IR's FP ops, as A64 lifts them, with
+  `FpAttr.rv` asking for the RISC-V flavour of the softfloat (additive:
+  ARM's paths unchanged): the default-NaN mode (QEMU's
+  set_default_nan_mode(1): every NaN result is canonical), tininess
+  after rounding, the rounding mode from `FpAttr.round` (RMM = ties
+  away, for arithmetic too), FCVT to an integer giving the largest value
+  for a NaN (QEMU's parts_float_to_sint/uint), and FMIN/FMAX as IEEE
+  754-2019 minimumNumber/maximumNumber (priv 1.11+). The flags come back
+  in FPSCR's layout and are turned around into fflags' (rbit, shift).
+  FMSUB/FNMSUB/FNMADD negate operands before the fused op, as QEMU's
+  negate_c/negate_product flags do. NaN boxing: a single operand that
+  is not boxed reads as the canonical NaN (check_nanbox_s); results are
+  boxed; FSGNJ* keep the box of rs1/rs2 as QEMU's deposit does; FMV.X.W
+  and FSW take the low word as it is. FCLASS is a pure helper.
+- **B and Zicond** as IR integer ops (clz/ctz/ctpop, rotl/rotr, bswap,
+  andc/orc, movcond); ORC.B and CLMUL/CLMULH/CLMULR as pure helpers.
+- **Trace.** A machine file's `"fpu"` adds the F state to each trace
+  line (`fflags frm fcsr f0-f31`, QEMU's `-d cpu,fpu` dump);
+  oracle_riscv.py --fpu converts QEMU's. Without it the line is as
+  before.
+- **Checks.** tools/riscv_disas_diff.py: F/D against capstone; what
+  capstone 5 does not decode (B, Zicond, some rm forms) against LLVM's
+  llvm-objdump. tools/riscv_fuzz_diff.py can only use unicorn (QEMU
+  5.0) for the integer ISA; it gains `--oracle qemu` (QEMU 11 with the
+  gc hart, `-d cpu,fpu`), and `--fp` and `--bitmanip` program kinds
+  (random F/D/B words over edge-value registers, FS on, every rounding
+  mode), compared after every instruction, FP state included.
+- **Tests.** tests/firmware/riscv's t_fp (F and D at both XLENs: every
+  op, flags, rounding modes, NaN boxing, FS Off and dirty, invalid rm)
+  and t_bitmanip (Zba/Zbb/Zbc/Zbs/Zicond), built -march=..gc_zb.., run
+  on riscv(64)-virt-bare-gc.json against QEMU with the gc CPU, the trace
+  with the F state.
+- **RVF-3.** firmware/build_riscv64gc.sh: build_riscv64.sh's Buildroot
+  for rv64gc/lp64d (the tree on a tmpfs), an overlay init script doing
+  double arithmetic in busybox awk; machines/riscv64gc-virt-linux.json
+  with QEMU's DTB for the gc hart (riscv,isa lists F, D, Zb*: the
+  kernel patches in its Zbb string functions); the kernel check's
+  fingerprint of the first 20M instructions and the console to the
+  shell prompt, against QEMU.
+
 ### M25 — Multiple cores and ARM, finished (proposed 2026-11-24)
 
 M19's and M20's EL2/EL3 not-done lists.
