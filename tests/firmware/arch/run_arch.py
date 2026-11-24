@@ -28,6 +28,9 @@ import oracle_x86  # noqa: E402
 import oracle_xtensa  # noqa: E402
 import qemu_oracle  # noqa: E402
 
+# The Malta oracle's clock (see "mips" below).
+MALTA_ICOUNT = "-icount shift=3,sleep=off"
+
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
 ARCHES = {
     "v6m": dict(
@@ -88,13 +91,20 @@ ARCHES = {
         elfs="build/eb/*.elf",
         trace="pc r1-r31 hi lo (%08x; a branch and its delay slot two lines)",
         oracle="oracle_mips.py", omachine=None, unicorn=False,
+        # The oracle on -icount time (PLAN.md M22, D2): on host time Malta's
+        # PIT (channel 0 armed at reset, 55 ms) raised Cause.IP2 -- masked,
+        # but a handler reads Cause -- early whenever QEMU started slowly,
+        # and t_except's trace differed. On instruction time it is 55M
+        # instructions away, every run.
+        oflags=["--qemu-args", MALTA_ICOUNT], oracle_retries=0,
         lmachine="../../../machines/malta-bare.json"),
     "mipsel": dict(
         dir="../mips", make=["make", "-s", "ENDIAN=el"],
         board="malta", qemu="qemu-system-mipsel", cpu="24Kc", mem="128",
         elfs="build/el/*.elf",
         trace="pc r1-r31 hi lo (as mips)",
-        oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el"],
+        oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el", "--qemu-args", MALTA_ICOUNT],
+        oracle_retries=0,
         lmachine="../../../machines/malta-bare-el.json"),
     # RV32IMAC on QEMU's virt, the hart pinned as oracle_riscv.py has it.
     "riscv": dict(
@@ -233,7 +243,9 @@ UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
 # ladybug's count its machine clock, so the wait loop runs a different number
 # of times. Their UART output is written to be independent of that and is
 # compared as usual; only the trace diff is skipped, with the reason printed.
-# Extra QEMU runs before a trace difference from ladybug counts (see above).
+# Extra QEMU runs before a trace difference from ladybug counts (see
+# below), for an oracle that is not deterministic; an arch's
+# `oracle_retries` overrides it (Malta's, on -icount, needs none).
 ORACLE_RETRIES = 2
 
 TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3"}
@@ -416,14 +428,13 @@ def main(argv=None):
                             other = fold_fetch_faults(ref, other)
                         n = min(len(ref), len(other))
                         fd = first_diff(ref[:n], other[:n])
-                        # QEMU is not always the same twice on a loaded host:
-                        # Malta's PIT runs from reset, and a slow start lets
-                        # its interrupt (Cause.IP2, masked) land early, which
-                        # a handler reading Cause sees -- -icount or not. ladybug is deterministic, so a
+                        # An oracle on host time is not always the same twice
+                        # on a loaded host (Malta's PIT did this until its
+                        # oracle moved to -icount). ladybug is deterministic, so a
                         # QEMU run that matches it exactly settles it; a real
                         # difference differs every time.
                         retried = ""
-                        for k in range(ORACLE_RETRIES if who == "ladybug" and fd else 0):
+                        for k in range(a.get("oracle_retries", ORACLE_RETRIES) if who == "ladybug" and fd else 0):
                             again = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
                             mine = fold_fetch_faults(again, raw)
                             m = min(len(again), len(mine))

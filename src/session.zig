@@ -990,7 +990,7 @@ pub const Session = struct {
                 const core = F.saveCore(c.cpu);
                 snap.schema = comptime emu.trace.schemaOf(F.State);
                 snap.core_layout = comptime emu.snapfile.layoutHash(F.Cpu.Core);
-                snap.core = try a.dupe(u8, std.mem.asBytes(&core));
+                snap.core = try a.dupe(u8, &emu.snapfile.canonicalBytes(@TypeOf(core), &core));
             },
         }
         const sp = &self.sys.space;
@@ -1059,7 +1059,7 @@ pub const Session = struct {
                     const core = @TypeOf(c.*).Frontend.saveCore(c.cpu);
                     xc.* = .{
                         .state = try a.dupe(u8, c.cpu.stateBytes()),
-                        .core = try a.dupe(u8, std.mem.asBytes(&core)),
+                        .core = try a.dupe(u8, &emu.snapfile.canonicalBytes(@TypeOf(core), &core)),
                         .engine = .{
                             .retired = c.engine.retired(),
                             .sleep_offset = c.engine.sleep_offset,
@@ -1316,6 +1316,11 @@ pub const Session = struct {
         };
         if (self.smp) |sm| {
             sm.decode(snap.smp);
+            // The engine's half of a pending kick (`deadlineArmed` sets both
+            // on the running core; the turn's end clears both).
+            if (sm.next) |i| switch (self.coreAt(i).*) {
+                inline else => |*c| c.engine.kicked = sm.kicked,
+            };
             // The space, the clock and the devices' view follow the core
             // whose turn it was.
             const b = sm.bound orelse 0;
@@ -1501,7 +1506,11 @@ pub const Session = struct {
             w.writeInt(u64, self.turns, .little) catch unreachable;
             w.writeByte(@intFromBool(self.in_round)) catch unreachable;
             w.writeByte(self.bound orelse 0xff) catch unreachable;
-            w.writeInt(u16, 0, .little) catch unreachable;
+            // A kick pending: a stop (the caller's budget) can come right
+            // after the instruction that kicked, before the engine ends the
+            // turn; the restored run must end it there too (PLAN.md M22).
+            w.writeByte(@intFromBool(self.kicked)) catch unreachable;
+            w.writeByte(0) catch unreachable;
             for (self.exit_req) |x| w.writeByte(@intFromBool(x)) catch unreachable;
             for (self.mon_ok) |x| w.writeByte(@intFromBool(x)) catch unreachable;
             for (self.mon_bytes) |m| w.writeAll(&m) catch unreachable;
@@ -1528,7 +1537,8 @@ pub const Session = struct {
             self.in_round = (r.takeByte() catch unreachable) != 0;
             const b = r.takeByte() catch unreachable;
             self.bound = if (b == 0xff) null else b;
-            _ = r.takeInt(u16, .little) catch unreachable;
+            self.kicked = (r.takeByte() catch unreachable) != 0;
+            _ = r.takeByte() catch unreachable;
             for (&self.exit_req) |*x| x.* = (r.takeByte() catch unreachable) != 0;
             for (&self.mon_ok) |*x| x.* = (r.takeByte() catch unreachable) != 0;
             for (&self.mon_bytes) |*m| r.readSliceAll(m) catch unreachable;

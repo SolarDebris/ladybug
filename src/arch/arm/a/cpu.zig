@@ -296,15 +296,19 @@ pub const Cpu = struct {
             .vic = null,
             .gic = null,
         };
+        // The pointers are not state (and not the same twice): zero, and
+        // the bytes canonical (no padding garbage; PLAN.md M22, D1).
         if (self.vic) |v| {
             var copy = v.*;
-            copy.notify = undefined;
-            c.vic = std.mem.toBytes(copy);
+            @memset(std.mem.asBytes(&copy.notify), 0);
+            c.vic = emu.snapfile.canonicalBytes(vic_mod.Vic, &copy);
         }
         if (self.gic) |g| {
             var copy = g.*;
-            copy.notify = undefined;
-            c.gic = std.mem.toBytes(copy);
+            @memset(std.mem.asBytes(&copy.notify), 0);
+            copy.peers = null;
+            copy.space = null;
+            c.gic = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
         }
         return c;
     }
@@ -334,8 +338,12 @@ pub const Cpu = struct {
         };
         if (self.gic) |g| if (c.gic) |bytes| {
             const notify = g.notify;
+            const peers = g.peers;
+            const space = g.space;
             g.* = std.mem.bytesToValue(gic_mod.Gic, &bytes);
             g.notify = notify;
+            g.peers = peers;
+            g.space = space;
         };
     }
 

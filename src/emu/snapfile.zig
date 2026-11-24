@@ -226,7 +226,7 @@ pub const Snapshot = struct {
                 try s.writeInt(u32, @intCast(b.len), .little);
                 try s.writeAll(b);
             } else try s.writeByte(0);
-            try s.writeAll(std.mem.asBytes(&d.timers));
+            try s.writeAll(&canonicalBytes(device.Timers, &d.timers));
         }
         try s.writeInt(u32, @intCast(self.natives.len), .little);
         for (self.natives) |b| {
@@ -538,6 +538,83 @@ pub fn readLe(b: []const u8) u64 {
     var v: u64 = 0;
     for (b, 0..) |x, k| v |= @as(u64, x) << @intCast(8 * k);
     return v;
+}
+
+/// `std.mem.toBytes(v.*)`, but with every byte that is not part of a value
+/// zero: struct padding, and the payload of a null optional. A snapshot
+/// stores a core (and an A-profile GIC) as its struct's bytes; those bytes
+/// copied as they are carry whatever the padding held -- stack garbage
+/// where the struct was built -- so the same state written twice was not
+/// the same file (PLAN.md M22, D1). The layout is `T`'s own, so
+/// `std.mem.bytesToValue` reads it back. Pointers are copied as they are
+/// (the callers clear the ones that are not state).
+pub fn canonicalBytes(comptime T: type, v: *const T) [@sizeOf(T)]u8 {
+    var out: [@sizeOf(T)]u8 = @splat(0);
+    canonicalInto(T, &out, v);
+    return out;
+}
+
+fn canonicalInto(comptime T: type, out: []u8, v: *const T) void {
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (s.layout == .@"packed") {
+                @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(v));
+                return;
+            }
+            inline for (s.fields) |f| {
+                if (f.is_comptime or @sizeOf(f.type) == 0) continue;
+                const at = @offsetOf(T, f.name);
+                canonicalInto(f.type, out[at..][0..@sizeOf(f.type)], &@field(v.*, f.name));
+            }
+        },
+        .array => |a| {
+            if (@sizeOf(a.child) == 0) return;
+            for (v, 0..) |*e, i| canonicalInto(a.child, out[i * @sizeOf(a.child) ..][0..@sizeOf(a.child)], e);
+        },
+        .optional => |o| {
+            if (@typeInfo(o.child) == .pointer) {
+                @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(v));
+                return;
+            }
+            // Zig lays a non-pointer optional out as the payload, then the
+            // has-value byte at @sizeOf(payload) (checked by a test below;
+            // sanitizeTimers reads it the same way).
+            if (v.*) |*x| {
+                canonicalInto(o.child, out[0..@sizeOf(o.child)], x);
+                out[@sizeOf(o.child)] = 1;
+            }
+        },
+        .@"union" => |u| {
+            const Tag = u.tag_type orelse @compileError("canonicalBytes: untagged union " ++ @typeName(T));
+            // Zig's tagged-union layout (Zcu.getUnionLayout): the tag first
+            // when it is at least as aligned as the payload, else after the
+            // payload (checked by a test below).
+            comptime var pay_size: usize = 0;
+            comptime var pay_align: usize = 1;
+            inline for (u.fields) |f| {
+                pay_size = @max(pay_size, @sizeOf(f.type));
+                pay_align = @max(pay_align, @alignOf(f.type));
+            }
+            const tag_first = @alignOf(Tag) >= pay_align;
+            const tag_at = if (tag_first) 0 else std.mem.alignForward(usize, pay_size, @alignOf(Tag));
+            const pay_at = if (tag_first) std.mem.alignForward(usize, @sizeOf(Tag), pay_align) else 0;
+            const tag: Tag = v.*;
+            canonicalInto(Tag, out[tag_at..][0..@sizeOf(Tag)], &tag);
+            switch (v.*) {
+                inline else => |*x| {
+                    const P = @TypeOf(x.*);
+                    if (@sizeOf(P) != 0) canonicalInto(P, out[pay_at..][0..@sizeOf(P)], x);
+                },
+            }
+        },
+        .bool => out[0] = @intFromBool(v.*),
+        .int, .float, .pointer, .error_set => @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(v)),
+        .@"enum" => |e| {
+            const x: e.tag_type = @intFromEnum(v.*);
+            @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(&x)[0..@sizeOf(T)]);
+        },
+        else => @compileError("canonicalBytes: " ++ @typeName(T) ++ " is not supported"),
+    }
 }
 
 /// A hash of a type's layout: its size, and its fields' names, offsets
@@ -908,4 +985,69 @@ test "the layout hash describes the layout, not the build" {
     const Outer = struct { a: A = .{}, e: enum { p, q } = .p };
     const OuterB = struct { a: A = .{}, e: enum { p, r } = .p };
     try testing.expect(comptime layoutHash(Outer) != layoutHash(OuterB));
+}
+
+test "canonicalBytes: zero padding and null payloads, the layout bytesToValue reads" {
+    const P = struct { a: u64, b: u32 };
+    const T = struct { x: bool, y: u64, o: ?P, n: ?P, e: enum { a, b, c }, arr: [3]u8, p: ?*u8 };
+    var t: T = undefined;
+    @memset(std.mem.asBytes(&t), 0x5a);
+    t.x = true;
+    t.y = 0x1122334455667788;
+    t.o = .{ .a = 7, .b = 9 };
+    t.n = null;
+    t.e = .c;
+    t.arr = .{ 1, 2, 3 };
+    t.p = null;
+    const b = canonicalBytes(T, &t);
+    const back = std.mem.bytesToValue(T, &b);
+    try testing.expect(back.x);
+    try testing.expectEqual(t.y, back.y);
+    try testing.expectEqual(@as(u64, 7), back.o.?.a);
+    try testing.expectEqual(@as(u32, 9), back.o.?.b);
+    try testing.expect(back.n == null);
+    try testing.expect(back.e == .c);
+    try testing.expectEqualSlices(u8, &t.arr, &back.arr);
+    try testing.expect(back.p == null);
+    // The same value from memory that held other garbage: the same bytes.
+    var u: T = undefined;
+    @memset(std.mem.asBytes(&u), 0xc3);
+    u.x = true;
+    u.y = t.y;
+    u.o = t.o;
+    u.n = null;
+    u.e = .c;
+    u.arr = t.arr;
+    u.p = null;
+    try testing.expectEqualSlices(u8, &b, &canonicalBytes(T, &u));
+    // The optional's has-value byte is where canonicalInto puts it.
+    const some: ?u64 = 5;
+    try testing.expectEqual(@as(u8, 1), std.mem.asBytes(&some)[@sizeOf(u64)]);
+    const someP: ?P = P{ .a = 1, .b = 2 };
+    try testing.expectEqual(@as(u8, 1), std.mem.asBytes(&someP)[@sizeOf(P)]);
+}
+
+test "canonicalBytes: tagged unions, tag before and after the payload" {
+    const U1 = union(enum) { a, b: u64, c: struct { x: u8, y: u32 } }; // payload more aligned: tag after
+    // Tag as aligned as the payload: tag first. (Not a union(enum(u64)):
+    // Zig 0.16 lowers a constant slice of one with the wrong layout.)
+    const U2 = union(enum) { a, b: u8, c: [2]u8 };
+    try checkUnion(U1, &.{ .a, .{ .b = 0x0102030405060708 }, .{ .c = .{ .x = 3, .y = 99 } } });
+    try checkUnion(U2, &.{ .a, .{ .b = 0x42 }, .{ .c = .{ 0x12, 0x34 } } });
+}
+
+fn checkUnion(comptime U: type, vals: []const U) !void {
+    for (vals) |val| {
+        var v: U = undefined;
+        @memset(std.mem.asBytes(&v), 0x77);
+        v = val;
+        const b = canonicalBytes(U, &v);
+        const back = std.mem.bytesToValue(U, &b);
+        try testing.expectEqual(std.meta.activeTag(val), std.meta.activeTag(back));
+        try testing.expect(std.meta.eql(val, back));
+        var w: U = undefined;
+        @memset(std.mem.asBytes(&w), 0x11);
+        w = val;
+        try testing.expectEqualSlices(u8, &b, &canonicalBytes(U, &w));
+    }
 }

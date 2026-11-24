@@ -405,7 +405,7 @@ pub const Cpu = struct {
             @memset(std.mem.asBytes(&copy.notify), 0); // a pointer: not state, and not the same twice
             copy.peers = null;
             copy.space = null;
-            gic_bytes = std.mem.toBytes(copy);
+            gic_bytes = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
         }
         return .{
             .pending_on = self.pending_on,
