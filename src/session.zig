@@ -158,6 +158,8 @@ pub const Setup = struct {
     diag: *Diagnostic,
     /// The machine's flash region's base: where a flat image goes.
     flash_base: u64,
+    /// Where `loadInitrd` put the machine's initramfs: [start, end).
+    initrd: ?[2]u64 = null,
 
     /// Refuse the machine, saying why: `return setup.fail(...)`.
     pub fn fail(self: *Setup, comptime fmt: []const u8, args: anytype) Error {
@@ -214,17 +216,48 @@ pub const Setup = struct {
 
     /// The machine file's device tree's size (its header's totalsize).
     pub fn dtbSize(self: *Setup) Error!u64 {
-        const bytes = try self.readBeside(self.s.desc.dtb.?, 2 << 20, "device tree");
+        const bytes = try self.readDtb();
         defer self.gpa.free(bytes);
         if (bytes.len < 8) return self.fail("the device tree is too short", .{});
         return std.mem.readInt(u32, bytes[4..8], .big);
+    }
+
+    /// The machine file's `"initrd"`, into RAM at `at` (as QEMU's -initrd);
+    /// the device tree then names it in /chosen.
+    pub fn loadInitrd(self: *Setup, at: u64) Error!void {
+        const bytes = try self.readBeside(self.s.desc.initrd.?, 256 << 20, "initrd");
+        defer self.gpa.free(bytes);
+        self.s.sys.space.writeBytes(at, bytes) catch |e| {
+            return self.fail("the initrd ({d} bytes) at 0x{x:0>8} is not in the machine's memory: {t}", .{ bytes.len, at, e });
+        };
+        self.initrd = .{ at, at + bytes.len };
+    }
+
+    /// The device tree as the kernel gets it: the machine file's, with
+    /// /chosen's linux,initrd-start/-end if there is an initrd (as QEMU's
+    /// riscv_load_initrd sets them: 64-bit values).
+    fn readDtb(self: *Setup) Error![]u8 {
+        const bytes = try self.readBeside(self.s.desc.dtb.?, 2 << 20, "device tree");
+        const r = self.initrd orelse return bytes;
+        defer self.gpa.free(bytes);
+        var lo: [8]u8 = undefined;
+        var hi: [8]u8 = undefined;
+        std.mem.writeInt(u64, &lo, r[0], .big);
+        std.mem.writeInt(u64, &hi, r[1], .big);
+        return @import("fdt.zig").withChosen(self.gpa, bytes, &.{
+            .{ .name = "linux,initrd-start", .value = &lo },
+            .{ .name = "linux,initrd-end", .value = &hi },
+        }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("cannot add the initrd to the device tree: {t}", .{e}),
+        };
     }
 
     /// The machine file's device tree, into RAM at `at` -- after the
     /// kernel, which must not run into it.
     pub fn loadDtb(self: *Setup, at: u32) Error!void {
         const s = self.s;
-        const bytes = try self.readBeside(s.desc.dtb.?, 2 << 20, "device tree");
+        const bytes = try self.readDtb();
         defer self.gpa.free(bytes);
         for (s.image.segments) |seg| {
             if (seg.addr + seg.data.len + seg.zero_len > at and seg.addr < at + bytes.len) {
@@ -464,6 +497,10 @@ pub const Session = struct {
                 const cpu = try F.create(&setup);
                 errdefer cpu.destroy(gpa);
                 errdefer self.image.deinit();
+                if (self.desc.initrd != null and setup.initrd == null) {
+                    diag.set("{s}: an \"initrd\" goes with a RISC-V \"boot\": \"linux\" only", .{opts.machine_path});
+                    return Error.SetupFailed;
+                }
                 try self.addCores(F, &setup, cpu);
                 errdefer self.destroyCores();
                 try self.finish(gpa, io, opts, diag);

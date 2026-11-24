@@ -80,6 +80,52 @@ tests/firmware/fuzz_check.py runs each family's campaign (twice), its
 replay, a short MMIO-model discovery run and the Cortex-M parser campaign
 against recorded results; it is the gate's `fuzz` check.
 
+## A booted system (PLAN.md M23 FZ-2)
+
+Boot once, snapshot where the program under test asks for input, and fuzz
+from there: each exec restores the snapshot (dirty pages, every device's
+state, the core, the clock) and feeds the input to the console UART.
+Under an OS a crash is not a stop -- page faults are normal, so faults are
+delivered -- and a program that has handled its input asks for more
+instead of stopping; what the guest prints decides both. Three options do
+it, on `emu` and `fuzz` alike:
+
+- `emu --snapshot-at output=TEXT --snapshot-out F`: snapshot where the
+  console first prints TEXT (the target's prompt).
+- `--console-input` (fuzz): the input is the console's receive data (a UART
+  with `"rx": "console"`), all of it there when the exec starts; `emu
+  --console-in FILE` replays it.
+- `--crash-output TEXT` / `--end-output TEXT`: an exec whose console prints
+  TEXT is a crash (Linux's "unhandled signal") / ends there, ok (the
+  prompt again).
+
+The Linux target is `arch/target.c` built as a static RV32 user program
+(`-DFZ_LINUX`, no libc) and packed with an inittab that runs it on the
+console into an initrd (`arch/mkcpio.py`) that `machines/fz-linux-rv32.json`
+hands the kernel (`"initrd"`, as QEMU's -initrd); the ESP-IDF one is
+firmware/esp32c3/fuzz (`firmware/build_esp32c3.sh fuzz`), the same parser
+reading UART0 through ESP-IDF's driver.
+
+```
+make -C arch build/fz-linux-rv32.cpio
+ladybug emu -M machines/fz-linux-rv32.json IMAGE --snapshot-at "output=fuzz: ready" \
+    --snapshot-out boot.snap
+ladybug fuzz -M machines/fz-linux-rv32.json IMAGE --start snapshot:boot.snap \
+    --console-input --deliver-faults --crash-output "unhandled signal" \
+    --end-output "fuzz: ready" --corpus SEEDS --out out --seed 1 --stop-on-crash
+ladybug emu -M machines/fz-linux-rv32.json IMAGE --start snapshot:boot.snap \
+    --console-in out/crashes/id-000001 --deliver-faults \
+    --crash-output "unhandled signal" --end-output "fuzz: ready"
+```
+
+(IMAGE is firmware/images/linux/riscv32/Image.) The ESP-IDF app's campaign
+is the same on machines/esp32c3.json with its flash.bin, without
+`--deliver-faults`: the wild call's fetch is the crash.
+tests/firmware/fuzz_boot_check.py (the gate's `fuzz-boot`) runs both,
+twice, against recorded results, and replays each find from the snapfile
+in a fresh process to the same stop and instruction count;
+`bench.py --fuzz` reports their executions per second.
+
 ## How to run
 
 ```

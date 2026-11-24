@@ -61,6 +61,9 @@ pub fn For(comptime XLEN: u8) type {
                 }
                 bios = try b.readBeside(desc.bios.?, 4 << 20, "firmware");
                 kernel_at = std.mem.alignForward(u64, ram.base + bios.len, if (xlen == 64) 2 << 20 else 4 << 20);
+                // QEMU's riscv_load_initrd: far enough above the kernel
+                // that unpacking it does not reach it.
+                if (desc.initrd != null) try b.loadInitrd(kernel_at + @min(ram.size / 2, 128 << 20));
                 dtb_size = try b.dtbSize();
             }
             const fdt_at = (ram_end - dtb_size) & ~@as(u64, (2 << 20) - 1);

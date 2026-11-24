@@ -143,6 +143,12 @@ pub const Machine = struct {
     /// RAM (OpenSBI's fw_dynamic), relative to the machine file; the image
     /// is the kernel, placed at the next 4 MiB after it.
     bios: ?[]const u8 = null,
+    /// RISC-V, a Linux boot: an initramfs (QEMU's -initrd), relative to the
+    /// machine file, placed where riscv_load_initrd places it -- the kernel
+    /// plus min(RAM / 2, 128 MiB) -- and named in the device tree's /chosen
+    /// (linux,initrd-start/-end). The kernel unpacks it over its built-in
+    /// one (PLAN.md M23 FZ-2: a fuzz target and its inittab).
+    initrd: ?[]const u8 = null,
     /// RISC-V: virt's sifive_test device (poweroff, reboot), or null.
     test_device: ?u64 = null,
     /// HVC is answered by PSCI firmware (QEMU's virt board, `method =
@@ -417,7 +423,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
         "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
-        "entry_state",          "exception_levels", "cpus",
+        "entry_state",          "exception_levels", "cpus",     "initrd",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -516,6 +522,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     };
     m.dtb = try optString(obj, "dtb", diag);
     m.bios = try optString(obj, "bios", diag);
+    m.initrd = try optString(obj, "initrd", diag);
     m.test_device = try optNumber(obj, "test_device", diag);
     if (obj.get("psci")) |v| m.psci = switch (v) {
         .bool => |b| b,

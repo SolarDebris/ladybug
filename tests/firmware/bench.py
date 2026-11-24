@@ -10,6 +10,9 @@
                                     (with several builds, ratios are to the first)
   bench.py ... --only loop,upy-c    a subset (names below)
   bench.py ... --flags "--opt-after 1"   extra `emu` options for every run
+  bench.py ... --fuzz               also the snapshot fuzzing campaigns'
+                                    executions per second (fuzz-linux,
+                                    fuzz-esp32c3; --only picks them too)
 
 Timing noise: where a binary's file pages land changes its speed by 10-15%
 here, so every timed run uses a fresh copy of the binary (a new file, a new
@@ -68,6 +71,16 @@ Workloads:
               fast memory path is off whenever the address space has an MMU
               and the Security Extension installs one, so this is the run
               that shows what that costs
+
+Fuzzing workloads (--fuzz; PLAN.md M23 FZ-2), executions per second rather
+than MIPS: fuzz_boot_check.py's targets, each booted once per build to its
+prompt and snapshotted, then a campaign of a fixed number of execs from
+that snapshot (its seed and seed packet, no --stop-on-crash), timed from
+launch (the snapfile's load and the prime included) to the end:
+  fuzz-linux    RV32 Linux, target.c as a user program, input on the 16550
+                (FUZZ_ITERS["linux"] execs)
+  fuzz-esp32c3  the ESP-IDF app on the ESP32-C3, input on UART0
+                (FUZZ_ITERS["esp32c3"] execs)
 """
 from __future__ import annotations
 
@@ -278,6 +291,60 @@ def workloads():
 
 
 # ---------------------------------------------------------------------------
+# Snapshot fuzzing (--fuzz): executions per second.
+
+FUZZ_ITERS = {"linux": 1000, "esp32c3": 20000}
+
+
+def bench_fuzz(builds, a, only, copies, results):
+    sys.path.insert(0, HERE)
+    import fuzz_boot_check as F  # noqa: E402
+    for name, t in F.TARGETS.items():
+        wname = f"fuzz-{name}"
+        if (only and wname not in only) or (not only and not a.fuzz):
+            continue
+        if not all(os.path.exists(p) for p in [t["image"]] + t["needs"]):
+            print(f"{wname:<12} missing {t['image']}")
+            continue
+        if name == "linux":
+            subprocess.run(["make", "-s", "-C", F.ARCH, "build/fz-linux-rv32.cpio"], check=True)
+        iters = FUZZ_ITERS[name]
+        for label, exe, inc in builds:
+            build_plugins(inc)
+            work = tempfile.mkdtemp(prefix="ladybug-bench-fuzz-")
+            try:
+                snap = os.path.join(work, "boot.snap")
+                F.snapshot(exe, t, snap)
+                times = []
+                execs = None
+                for _ in range(a.runs):
+                    cp = fresh_copy(exe, copies)
+                    out = os.path.join(work, "run")
+                    shutil.rmtree(out, ignore_errors=True)
+                    os.makedirs(os.path.join(out, "seeds"))
+                    with open(os.path.join(out, "seeds", "packet"), "wb") as f:
+                        f.write(F.PACKET)
+                    cmd = [cp, "fuzz", "--machine", t["machine"], t["image"], "--start", "snapshot:" + snap,
+                           "--console-input", "--end-output", F.PROMPT] + t["flags"] + \
+                          ["--corpus", os.path.join(out, "seeds"), "--out", os.path.join(out, "out"),
+                           "--seed", str(t["seed"]), "--iters", str(iters), "--max-insns", str(t["max_insns"])]
+                    t0 = time.monotonic()
+                    p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+                    times.append(time.monotonic() - t0)
+                    os.unlink(cp)
+                    m = re.search(r"done: (\d+) execs", p.stdout)
+                    execs = int(m.group(1)) if m else None
+                if execs is None:
+                    print(f"{wname:<12} {label}: the campaign did not finish")
+                    continue
+                med = statistics.median(times)
+                r = dict(execs=execs, median_s=med, min_s=min(times), execs_per_s=execs / med, runs=len(times))
+                results[label][wname] = r
+                print(f"{wname:<12} {label:<12} {execs:>8} execs {med:>9.3f} {min(times):>8.3f} "
+                      f"{r['execs_per_s']:>9.1f} execs/s")
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
 
 def build_commit(rev: str, cache: str) -> tuple[str, str]:
     sha = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=10", rev], check=True,
@@ -398,6 +465,7 @@ def main(argv=None) -> int:
     ap.add_argument("--json")
     ap.add_argument("--compare")
     ap.add_argument("--flags", default="")
+    ap.add_argument("--fuzz", action="store_true")
     ap.add_argument("--cache", default=os.path.join(tempfile.gettempdir(), "ladybug-bench"))
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
@@ -492,6 +560,7 @@ def main(argv=None) -> int:
             note = f"{per[label]['bad']} runs failed the output check" if per[label]["bad"] else ""
             print(f"{w['name']:<10} {label:<12} {r['insns']:>12} {med:>9.3f} {min(t):>8.3f} {r['mips']:>8.1f} "
                   f"{(f'{q:.3f}' if q else '-'):>8} {vs:>8}  {note}")
+    bench_fuzz(builds, a, only, copies, results)
     shutil.rmtree(copies, ignore_errors=True)
     if a.json:
         with open(a.json, "w") as f:

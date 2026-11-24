@@ -20,6 +20,7 @@ const ladybug = @import("ladybug");
 const cli = ladybug.cli;
 const session_mod = ladybug.session;
 const fuzz = ladybug.emu.fuzz;
+const OutputWatch = ladybug.emu.output_watch.OutputWatch;
 
 // The libc bits the forkserver needs. libc is already linked for dlopen.
 const linux = std.os.linux;
@@ -71,14 +72,18 @@ fn primed(
     err: *Io.Writer,
     session_out: **session_mod.Session,
     external_map: ?[]u8,
+    /// Where the console goes: watched for the markers, then dropped.
+    watch: *OutputWatch,
 ) !?*fuzz.Fuzzer {
+    for (opts.markers.items()) |m| watch.add(m.text, if (m.crash) .crash else .end) catch unreachable;
     var sdiag = session_mod.Diagnostic{};
     const s = session_mod.Session.create(gpa, io, .{
         .machine_path = opts.machine,
         .image_path = opts.image,
         .plugins = opts.plugins(),
-        // The guest's console output is noise during fuzzing; drop it.
-        .console = null,
+        // The guest's console output is noise during fuzzing; dropped,
+        // once the markers have seen it.
+        .console = if (watch.active()) &watch.interface else null,
         .log_out = null,
         .semihosting = if (opts.semihosting) true else null,
         .mmio_models = opts.mmio_models,
@@ -138,6 +143,8 @@ fn primed(
         .max_insns = opts.max_insns,
         .map_size = opts.map_size,
         .external_map = external_map,
+        .console_input = opts.console_input,
+        .watch = if (watch.active()) watch else null,
     }) catch |e| switch (e) {
         error.UnsupportedArch => {
             try err.print("ladybug: fuzz drives one core; this machine has {d}\n", .{s.coreCount()});
@@ -188,7 +195,15 @@ const fuzz_usage =
     \\      --mmio-models-out F  write discovered/inferred models here
     \\                         [default: back into --mmio-models]
     \\      --deliver-faults   run fault handlers instead of stopping (for
-    \\                         firmware whose handlers are part of normal flow)
+    \\                         firmware whose handlers are part of normal flow,
+    \\                         and an OS, whose page faults are)
+    \\      --console-input    the input is console receive data (a UART with
+    \\                         "rx": "console"), all there at the exec's start,
+    \\                         not the fuzz stream; replay with emu --console-in
+    \\      --crash-output TEXT  an exec whose console prints TEXT is a crash
+    \\                         (a kernel's "unhandled signal"); may be repeated
+    \\      --end-output TEXT  an exec whose console prints TEXT ends there, ok
+    \\                         (the harness's prompt for its next input)
     \\      --semihosting      treat BKPT 0xAB as semihosting
     \\
     \\A fault is a crash: fuzzing stops at the first one (use --deliver-faults
@@ -237,7 +252,8 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     }
 
     var session: *session_mod.Session = undefined;
-    const fz = (try primed(gpa, io, opts, err, &session, null)) orelse return 3;
+    var watch = OutputWatch.init(null);
+    const fz = (try primed(gpa, io, opts, err, &session, null, &watch)) orelse return 3;
     defer fz.destroy();
     defer session.destroy();
 
@@ -260,8 +276,10 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
 
     var saved: u64 = 0;
     var crashes: u64 = 0;
-    // The first crashing exec, counting from 1.
+    // The first crashing exec, counting from 1, and how it ended: what a
+    // replay of its input from the start point must give again.
     var first_crash: ?u64 = null;
+    var first_result: fuzz.ExecResult = undefined;
     const start_ns = monoNs();
     const limit = opts.iters;
 
@@ -275,7 +293,10 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         // the output dirs hold distinct paths rather than thousands of
         // near-identical mutations (and, with --stop-on-crash, the crash).
         const first = r.outcome == .crash and first_crash == null;
-        if (first) first_crash = i + 1;
+        if (first) {
+            first_crash = i + 1;
+            first_result = r;
+        }
         if (r.new_edges > 0 or (first and opts.stop_on_crash)) {
             if (r.outcome == .crash) {
                 crashes += 1;
@@ -299,7 +320,13 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         "done: {d} execs, {d} edges, {d} queue finds, {d} crash input(s) saved from {d} crashing exec(s)\n",
         .{ fz.stats.execs, fz.stats.edges, saved, crashes, fz.stats.crashes },
     );
-    if (first_crash) |n| try out.print("first crash: exec {d}\n", .{n});
+    if (first_crash) |n| {
+        // The stop as `emu` words it, so a replay can be compared with it.
+        try out.print("first crash: exec {d}, {d} instructions, stop: ", .{ n, first_result.retired });
+        if (first_result.marker) |m| try out.print("crash-output \"{f}\", ", .{std.zig.fmtString(m.text)});
+        try first_result.stop.describe(out);
+        try out.writeByte('\n');
+    }
     return if (crashes > 0) 1 else 0;
 }
 
@@ -427,7 +454,8 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
     }
 
     var session: *session_mod.Session = undefined;
-    const fz = (try primed(gpa, io, opts, err, &session, map)) orelse return 3;
+    var watch = OutputWatch.init(null);
+    const fz = (try primed(gpa, io, opts, err, &session, map, &watch)) orelse return 3;
     defer fz.destroy();
     defer session.destroy();
     // AFL does its own coverage novelty classification, so skip ladybug's.

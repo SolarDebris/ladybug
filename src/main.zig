@@ -51,7 +51,11 @@ const usage =
     \\      --trace-out FILE   record the binary trace (docs/trace-format.md)
     \\      --snapshot-at WHEN --snapshot-out FILE
     \\                         write a snapshot and end the run; WHEN is
-    \\                         insn=N, pc=ADDR or stop (docs/snapshot-format.md)
+    \\                         insn=N, pc=ADDR, stop, or output=TEXT (where the
+    \\                         console first prints TEXT) (docs/snapshot-format.md)
+    \\      --crash-output TEXT  stop as a crash (exit 1) when the console
+    \\                         prints TEXT; may be repeated
+    \\      --end-output TEXT  stop (exit 0) when the console prints TEXT
     \\      --restore FILE     continue from a snapshot (the image is optional)
     \\      --force            ...even on a machine, image or plugin that differs
     \\      --from-kvm FILE    x86: start from a KVM snapshot (run --snapshot,
@@ -579,6 +583,17 @@ fn cmdEmu(
     }
     defer if (debugging) gate.interface.flush() catch {};
 
+    // Console markers (PLAN.md M23 FZ-2): `--snapshot-at output=S`,
+    // `--crash-output S`, `--end-output S` watch what the guest prints.
+    const OutputWatch = ladybug.emu.output_watch.OutputWatch;
+    var watch = OutputWatch.init(console);
+    for (opts.markers.items()) |m| watch.add(m.text, if (m.crash) .crash else .end) catch unreachable;
+    if (opts.snapshot_at) |at| if (at == .output) watch.add(at.output, .stop) catch {
+        try err.print("ladybug: --snapshot-at output=: at most 7 --crash-output/--end-output markers with it\n", .{});
+        return 2;
+    };
+    if (watch.active()) console = &watch.interface;
+
     // A snapshot to continue from: read first, since it names the image.
     var restored: ?ladybug.session.Session.Snapshot = null;
     defer if (restored) |*r| r.deinit();
@@ -646,6 +661,12 @@ fn cmdEmu(
         else => return e,
     };
     defer s.destroy();
+    watch.on_hit = .{ .ctx = s, .func = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const sess: *ladybug.session.Session = @ptrCast(@alignCast(ctx.?));
+            sess.requestStop();
+        }
+    }.f };
 
     // The fuzz input: read now, but fed only after any --start point, so a
     // crash input replays exactly what `fuzz` ran (the boot before the start
@@ -903,7 +924,7 @@ fn cmdEmu(
             };
             s.setStopAt(pc);
         },
-        .stop => {},
+        .stop, .output => {},
     };
     const stop = if (opts.gdb.len > 0) blk: {
         const r = ladybug.emu_debug.runGdb(gpa, io, s, opts.gdb, opts.break_buf[0..opts.break_len], opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
@@ -933,11 +954,14 @@ fn cmdEmu(
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
+    // The console marker that ended the run, if one did.
+    const marker = if (stop == .requested) watch.hitPattern() else null;
     if (opts.snapshot_at) |at| {
         const reached = switch (at) {
             .insn => snap_now and stop == .max_insns,
             .pc => stop == .requested,
             .stop => true,
+            .output => marker != null and marker.?.action == .stop,
         };
         if (reached) {
             writeSnapshot(gpa, io, s, opts.snapshot_out, err) catch return EXIT_SETUP;
@@ -947,6 +971,7 @@ fn cmdEmu(
             try err.print("ladybug: the snapshot point was not reached ({s}); no snapshot written\n", .{switch (at) {
                 .insn => "the run ended first",
                 .pc => "that pc was never the start of a block",
+                .output => if (marker != null) "another console marker came first" else "the console never printed it",
                 .stop => unreachable,
             }});
             return EXIT_SETUP;
@@ -964,6 +989,11 @@ fn cmdEmu(
     // The same words recording and replaying: stderr is in the trace.
     if (timeline.ended and stop == .requested) try err.writeAll("input: the console input log ends here\n");
     try err.writeAll("stop: ");
+    if (marker) |m| try err.print("{s} \"{f}\", ", .{ switch (m.action) {
+        .crash => "crash-output",
+        .end => "end-output",
+        .stop => "snapshot-output",
+    }, std.zig.fmtString(m.text) });
     try stop.describe(err);
     try err.writeByte('\n');
     if (timeline.write_failed) try err_raw.print("ladybug: could not write all of the input log '{s}'\n", .{opts.record_input});
@@ -1002,6 +1032,7 @@ fn cmdEmu(
             try err.writeByte('\n');
         }
     }
+    if (marker) |m| if (m.action == .crash) return EXIT_GUEST_FAULT;
     return exitFor(stop);
 }
 

@@ -245,6 +245,16 @@ kept.
 The boot must reach the start point the same way every time: it runs once,
 before the first input.
 
+**A booted system** (a Linux user program, an ESP-IDF app) is fuzzed from a
+snapshot taken where it asks for input -- `emu --snapshot-at
+"output=fuzz: ready" --snapshot-out boot.snap` stops where the console first
+prints that -- with `--start snapshot:boot.snap --console-input` (each input
+is the console UART's receive data), `--end-output TEXT` (the program
+printing its prompt again ends the exec) and `--crash-output TEXT` (a
+kernel's "unhandled signal" makes it a crash; with `--deliver-faults`,
+since page faults are normal there). tests/firmware/fuzz/README.md has the
+worked Linux and ESP-IDF campaigns (PLAN.md M23 FZ-2).
+
 **A fault is a crash, and fuzzing stops at the first one** it hits on an input
 (a mem fault, an escalated hard fault, a fault loop): the run classifies that
 input as a crash rather than continuing into the fault handler. For firmware
