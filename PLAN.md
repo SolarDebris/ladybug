@@ -4526,6 +4526,65 @@ Cortex-M only.
   an ESP-IDF app are found; executions per second reported by
   tests/firmware/bench.py.
 
+  **FZ-2 design (2026-11-24).** Most of it exists: `emu --snapshot-at
+  ... --snapshot-out F` writes a snapfile of the whole machine (memory,
+  every device's state with the Lua plugins' `self`, their timers, the
+  core), `fuzz --start snapshot:F` primes the fuzzer from it, and each
+  exec restores dirty pages, devices, core and clock. What a booted
+  system lacks is a way in, a way to tell a crash, and an end:
+  under an OS a user program's fault is a signal, not a stop (page
+  faults are normal, so the campaign runs with `--deliver-faults`), the
+  input arrives on the console UART at the times the driver polls, and
+  a program that has handled one packet blocks for the next rather than
+  stopping. So:
+  - **P1. The console as the input** (`fuzz --console-input`): each
+    exec's input becomes the console receive stream (`console_in`, what
+    a UART with `"rx": "console"` -- ns16550, PL011, the C3's -- takes
+    in) instead of the fuzz stream; all of it there from the start, as
+    `emu --console-in FILE` gives it, so `emu --start snapshot:F
+    --console-in CRASH` replays a find.
+  - **P2. Console markers** (src/emu/output_watch.zig): the guest's
+    console output scanned for strings as it is written. `--crash-output
+    S` (repeatable) makes an exec that prints S a crash (Linux's
+    "unhandled signal" from show_unhandled_signals; ESP-IDF's "Guru
+    Meditation"), `--end-output S` ends one that prints S as ok (the
+    harness's prompt for the next input), and `emu --snapshot-at
+    output=S` snapshots where S is first printed (block-granular: the
+    next block boundary). The same `--crash-output`/`--end-output` on
+    `emu`, so a replay ends where the exec did (exit 1 on a crash).
+  - **P3. The snapshot, whole.** What an exec restores is what the
+    snapfile holds for one core: the fuzz restore gains the engine's
+    fault-loop fields and clears a stop request left by an exec that
+    ended otherwise; the console stream and the marker state start over.
+    Checked by running the find again from the snapfile in a fresh
+    process: the same stop at the same instruction count as the exec in
+    the campaign that found it (`fuzz` prints both), which a restore
+    leaking state from earlier execs would break. Single core only, as
+    FZ-1 (M19's scheduler is not in the fuzz snapshot).
+  - **P4. An initrd for RISC-V Linux** (machine file `"initrd"`): the
+    file at QEMU's address (riscv_load_initrd: the kernel plus half of
+    RAM, at most 128 MiB) and /chosen's linux,initrd-start/-end added to
+    the device tree as QEMU's -initrd does. The kernel unpacks it over
+    its built-in initramfs, so a target program and an inittab that runs
+    it go in without rebuilding Buildroot's image.
+  - **P5. Targets.** Linux: tests/firmware/fuzz/linux/fztarget.c, FZ-1's
+    parser as a static RV32 user program (no libc: raw syscalls, the
+    console in raw mode), printing a prompt, reading a 48-byte packet,
+    parsing it; mkcpio.py packs it with an inittab that runs it on the
+    console after mounting /proc (newc, fixed owners and times: the same
+    bytes every build). ESP-IDF: firmware/esp32c3/fuzz, an app_main
+    that installs the UART0 driver and loops prompt, uart_read_bytes,
+    parse (the same parser), built by build_esp32c3.sh apps and pinned
+    by SHA-256. Both campaigns boot once to the first prompt, snapshot
+    there, and end each exec at the next prompt.
+  - **P6. Check and bench.** tests/firmware/fuzz_boot_check.py (percommit
+    `fuzz-boot`, on the reference build -- a Linux boot is minutes on
+    Debug): per target, the boot snapshot, the campaign twice with its
+    seed (same crash exec and input as recorded), and the find replayed
+    from the snapfile under `emu` to the same stop and instruction
+    count; exit 2 without the images. bench.py `--fuzz` reports each
+    campaign's execs per second.
+
 ### M24 — RISC-V for real-world binaries (proposed 2026-11-24)
 
 §4's M13 "not in scope" list, now that RV64 exists: what compilers emit

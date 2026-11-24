@@ -26,6 +26,8 @@ const space_mod = @import("space.zig");
 const AddressSpace = space_mod.AddressSpace;
 const coverage_mod = @import("coverage.zig");
 const Coverage = coverage_mod.Coverage;
+const output_watch = @import("output_watch.zig");
+const OutputWatch = output_watch.OutputWatch;
 
 /// Where to snapshot the machine before the fuzzed part begins.
 pub const StartPoint = union(enum) {
@@ -76,6 +78,8 @@ pub const ExecResult = struct {
     /// Pages copied back at the start of this exec. The cost of the restore,
     /// and the thing a snapshot fuzzer wants small.
     pages_restored: usize,
+    /// The console marker that ended this exec (`Options.watch`), if one did.
+    marker: ?output_watch.Pattern = null,
 };
 
 pub const Stats = struct {
@@ -100,6 +104,16 @@ pub const Options = struct {
     /// A per-run warm-reset counter (the session's boot-loop budget) to zero
     /// before every input, so the budget is per exec, not cumulative.
     reset_counter: ?*u32 = null,
+    /// The input is console receive data (`AddressSpace.console_in`, what a
+    /// UART with `"rx": "console"` takes in), all of it there from the
+    /// start of the exec, rather than the fuzz stream -- a booted system's
+    /// way in (PLAN.md M23 FZ-2).
+    console_input: bool = false,
+    /// Console markers: the guest printing a `crash` pattern makes the exec
+    /// a crash, an `end` pattern ends it as ok. The watch must be the
+    /// writer the machine's console goes to; the fuzzer arms it for each
+    /// exec and has it stop the core.
+    watch: ?*OutputWatch = null,
 };
 
 pub const Error = error{
@@ -131,6 +145,9 @@ const Snapshot = struct {
     /// all the inputs before it, and the run would not be reproducible.
     retired: u64,
     sleep_offset: u64,
+    /// The engine's fault-loop detector, which a guest that takes faults
+    /// (an OS paging) leaves set at the end of an exec.
+    faults: Core.Faults,
     /// The passthrough `last_write` of each MMIO model site, so a restore is
     /// deterministic. Empty when there is no model registry.
     models: []u64,
@@ -162,6 +179,9 @@ pub const Core = struct {
         func: *const fn (ctx: ?*anyopaque) ?Stop,
     };
 
+    /// The engine's fault-loop detector (`Engine.last_fault_pc` and the rest).
+    pub const Faults = struct { pc: u64, here: u32, retired: u64 };
+
     pub const VTable = struct {
         /// `@sizeOf(Arch.Core)`: what `save` writes and `restore` reads.
         core_size: usize,
@@ -170,9 +190,11 @@ pub const Core = struct {
         run: *const fn (engine: *anyopaque, max_insns: u64) RunError!Stop,
         retired: *const fn (engine: *anyopaque) u64,
         sleepOffset: *const fn (engine: *anyopaque) u64,
-        /// Put the clock at `retired` (+ `sleep_offset`) and make the next
-        /// run start fresh, as the first did.
-        rewind: *const fn (engine: *anyopaque, retired: u64, sleep_offset: u64) void,
+        /// Put the clock at `retired` (+ `sleep_offset`), the fault-loop
+        /// detector as it was, drop any stop request, and make the next run
+        /// start fresh, as the first did.
+        rewind: *const fn (engine: *anyopaque, retired: u64, sleep_offset: u64, faults: Faults) void,
+        faults: *const fn (engine: *anyopaque) Faults,
         setCoverage: *const fn (engine: *anyopaque, cov: ?*Coverage) void,
         setStopAt: *const fn (engine: *anyopaque, pc: ?u64) void,
         requestStop: *const fn (engine: *anyopaque) void,
@@ -205,14 +227,24 @@ pub const Core = struct {
             fn sleepOffset(p: *anyopaque) u64 {
                 return e(p).sleep_offset;
             }
-            fn rewind(p: *anyopaque, r: u64, sleep_offset: u64) void {
+            fn rewind(p: *anyopaque, r: u64, sleep_offset: u64, f: Faults) void {
                 const en = e(p);
                 en.env.retired = r;
                 en.sleep_offset = sleep_offset;
                 en.clock = r +% sleep_offset;
+                en.last_fault_pc = f.pc;
+                en.faults_here = f.here;
+                en.last_fault_retired = f.retired;
+                // A request the last exec ended without taking (a console
+                // marker as the budget ran out) is not this one's.
+                en.stop_requested = false;
                 // Every input starts as the first did: the between-blocks
                 // work at the start point runs again.
                 en.resume_at = .fresh;
+            }
+            fn faults(p: *anyopaque) Faults {
+                const en = e(p);
+                return .{ .pc = en.last_fault_pc, .here = en.faults_here, .retired = en.last_fault_retired };
             }
             fn setCoverage(p: *anyopaque, cov: ?*Coverage) void {
                 e(p).coverage = cov;
@@ -234,6 +266,7 @@ pub const Core = struct {
                 .retired = retired,
                 .sleepOffset = sleepOffset,
                 .rewind = rewind,
+                .faults = faults,
                 .setCoverage = setCoverage,
                 .setStopAt = setStopAt,
                 .requestStop = requestStop,
@@ -342,6 +375,12 @@ pub const Fuzzer = struct {
     /// Boot to the start point and snapshot there. Call once before `exec`.
     pub fn prime(self: *Fuzzer) Error!void {
         const core = self.core;
+        // The boot to the start point prints what it prints; markers count
+        // from the first exec on.
+        if (self.opts.watch) |w| {
+            w.armed = false;
+            w.on_hit = .{ .ctx = self, .func = markerHit };
+        }
         if (self.opts.start != .current) {
             if (core.boot.func(core.boot.ctx)) |_| return Error.BootFailed;
         }
@@ -373,10 +412,16 @@ pub const Fuzzer = struct {
             .core = core_bytes,
             .retired = core.retiredNow(),
             .sleep_offset = core.vt.sleepOffset(core.engine),
+            .faults = core.vt.faults(core.engine),
             .models = if (self.sys.space.models) |m| try m.saveState(self.gpa) else &.{},
         };
         errdefer snap.deinit(self.gpa);
         self.snapshot = snap;
+    }
+
+    fn markerHit(ctx: ?*anyopaque) void {
+        const self: *Fuzzer = @ptrCast(@alignCast(ctx.?));
+        self.core.vt.requestStop(self.core.engine);
     }
 
     fn removeLastHook(self: *Fuzzer) void {
@@ -397,9 +442,16 @@ pub const Fuzzer = struct {
         // Put the clock back to the snapshot, so SysTick and plugin icount
         // start each input from the same instant -- the property a
         // reproducible fuzzer needs -- and start fresh at the start point.
-        core.vt.rewind(core.engine, snap.retired, snap.sleep_offset);
+        core.vt.rewind(core.engine, snap.retired, snap.sleep_offset, snap.faults);
         if (self.sys.space.models) |m| m.restoreState(snap.models);
-        self.sys.space.input.reset(input);
+        if (self.opts.console_input) {
+            self.sys.space.input.reset(&.{});
+            self.sys.space.console_in.reset(input);
+        } else self.sys.space.input.reset(input);
+        if (self.opts.watch) |w| {
+            w.reset();
+            w.armed = true;
+        }
         if (self.opts.reset_counter) |c| c.* = 0;
         if (self.sys.space.code_written) core.vt.flush(core.engine);
 
@@ -410,7 +462,13 @@ pub const Fuzzer = struct {
         const retired = core.retiredNow() - before;
 
         const new_edges = if (self.skip_fold) 0 else self.foldCoverage();
-        const outcome = Outcome.of(stop);
+        // A marker decides only a run it ended: a fault or a budget that
+        // came first stands.
+        const marker: ?output_watch.Pattern = if (stop == .requested) if (self.opts.watch) |w| w.hitPattern() else null else null;
+        const outcome: Outcome = if (marker) |m| switch (m.action) {
+            .crash => .crash,
+            .end, .stop => .ok,
+        } else Outcome.of(stop);
         self.stats.execs += 1;
         switch (outcome) {
             .crash => self.stats.crashes += 1,
@@ -423,6 +481,7 @@ pub const Fuzzer = struct {
             .retired = retired,
             .new_edges = new_edges,
             .pages_restored = pages,
+            .marker = marker,
         };
     }
 

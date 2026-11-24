@@ -51,6 +51,9 @@ pub const Command = enum {
 pub const ParseError = error{
     /// An option that takes a value was the last argument.
     MissingValue,
+    /// More `--crash-output`/`--end-output` markers than the watch keeps,
+    /// or one that is empty or too long.
+    BadMarker,
     /// Not an option ladybug knows.
     UnknownOption,
     /// The value is not a number ladybug can read.
@@ -199,6 +202,38 @@ pub const RunOptions = struct {
     }
 };
 
+/// Console markers (PLAN.md M23 FZ-2, emu/output_watch.zig): `--crash-output
+/// S` makes a run that prints S a crash, `--end-output S` ends it there.
+pub const Markers = struct {
+    buf: [8]Marker = undefined,
+    len: usize = 0,
+
+    pub const Marker = struct {
+        /// Borrowed from argv.
+        text: []const u8,
+        crash: bool,
+    };
+
+    fn add(self: *Markers, text: []const u8, crash: bool) ParseError!void {
+        if (self.len == self.buf.len or text.len == 0 or text.len > 128) return ParseError.BadMarker;
+        self.buf[self.len] = .{ .text = text, .crash = crash };
+        self.len += 1;
+    }
+
+    pub fn items(self: *const Markers) []const Marker {
+        return self.buf[0..self.len];
+    }
+
+    /// `--crash-output S` / `--end-output S` at `args[i]`: true if it was one.
+    fn parse(self: *Markers, args: []const []const u8, i: *usize, diag: *Diagnostic) ParseError!bool {
+        const a = args[i.*];
+        const crash = std.mem.eql(u8, a, "--crash-output");
+        if (!crash and !std.mem.eql(u8, a, "--end-output")) return false;
+        try self.add(try next(args, i, diag), crash);
+        return true;
+    }
+};
+
 /// `emu --base`: an address, or `auto` (the base finder).
 pub const ImageBase = union(enum) { addr: u64, auto };
 
@@ -215,6 +250,9 @@ pub const EmuOptions = struct {
     /// write a snapshot there and end the run (at `stop`: when it ends).
     snapshot_at: ?SnapshotAt = null,
     snapshot_out: []const u8 = "",
+    /// `--crash-output S`, `--end-output S`: stop when the guest prints S
+    /// (a crash: exit status 1).
+    markers: Markers = .{},
     /// `--restore FILE`: continue from a snapshot (the image argument is
     /// then optional: the snapshot names it). `--force`: even on a machine
     /// file, image or plugin that differs from the snapshot's.
@@ -371,6 +409,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.trace = true;
         } else if (std.mem.eql(u8, a, "--trace-out")) {
             opts.trace_out = try next(args, &i, diag);
+        } else if (try opts.markers.parse(args, &i, diag)) {
+            // --crash-output / --end-output
         } else if (std.mem.eql(u8, a, "--snapshot-at")) {
             opts.snapshot_at = try SnapshotAt.parse(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--snapshot-out")) {
@@ -525,6 +565,9 @@ pub const SnapshotAt = union(enum) {
     pc: Where,
     insn: u64,
     stop,
+    /// Where the guest's console first prints this (borrowed from argv):
+    /// the next block boundary after the write that completes it.
+    output: []const u8,
 
     /// An address, or the name of one.
     pub const Where = struct {
@@ -544,6 +587,10 @@ pub const SnapshotAt = union(enum) {
             return .{ .pc = Where.parse(s[3..]) };
         }
         if (std.mem.startsWith(u8, s, "insn=")) return .{ .insn = try parseAddr(s[5..]) };
+        if (std.mem.startsWith(u8, s, "output=")) {
+            if (s.len == 7 or s.len > 7 + 128) return ParseError.BadMarker;
+            return .{ .output = s[7..] };
+        }
         return ParseError.BadNumber;
     }
 };
@@ -595,6 +642,11 @@ pub const FuzzOptions = struct {
     mmio_models_out: []const u8 = "",
     /// `--deliver-faults`: deliver faults as exceptions instead of stopping.
     deliver_faults: bool = false,
+    /// `--console-input`: the input is console receive data (a UART with
+    /// `"rx": "console"`), not the fuzz stream (PLAN.md M23 FZ-2).
+    console_input: bool = false,
+    /// `--crash-output S`, `--end-output S`: console markers.
+    markers: Markers = .{},
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -660,6 +712,10 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.mmio_models_out = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--deliver-faults")) {
             opts.deliver_faults = true;
+        } else if (std.mem.eql(u8, a, "--console-input")) {
+            opts.console_input = true;
+        } else if (try opts.markers.parse(args, &i, diag)) {
+            // --crash-output / --end-output
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -949,6 +1005,7 @@ pub fn parseWatch(spec: []const u8) ParseError!HwBreakpoint {
 pub fn explain(err: ParseError) []const u8 {
     return switch (err) {
         ParseError.MissingValue => "option needs a value",
+        ParseError.BadMarker => "a console marker is 1 to 128 bytes, and there are at most 8",
         ParseError.UnknownOption => "unknown option",
         ParseError.BadNumber => "not a number",
         ParseError.SizeTooLarge => "size is too large",
@@ -1318,4 +1375,19 @@ test "fuzz parses its modes and start points" {
     try testing.expectError(ParseError.NoFuzzMode, parseFuzz(&.{ "--machine", "m", "fw" }, &diag));
     try testing.expectError(ParseError.IncompleteFuzzDirs, parseFuzz(&.{ "--machine", "m", "--corpus", "in", "fw" }, &diag));
     try testing.expectError(ParseError.BadStart, parseFuzz(&.{ "--machine", "m", "--afl", "--start", "huh", "fw" }, &diag));
+}
+
+test "a booted system's campaign: console input and console markers (FZ-2)" {
+    var diag = Diagnostic{};
+    const f = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "snapshot:boot.snap", "--console-input", "--deliver-faults", "--crash-output", "unhandled signal", "--end-output", "fuzz: ready", "Image" }, &diag);
+    try testing.expect(f.console_input and f.deliver_faults);
+    try testing.expectEqual(2, f.markers.items().len);
+    try testing.expectEqualStrings("unhandled signal", f.markers.items()[0].text);
+    try testing.expect(f.markers.items()[0].crash and !f.markers.items()[1].crash);
+    try testing.expectError(ParseError.BadMarker, parseFuzz(&.{ "--machine", "m", "--afl", "--end-output", "", "fw" }, &diag));
+
+    const e = try parseEmu(&.{ "--machine", "m.json", "--snapshot-at", "output=fuzz: ready", "--snapshot-out", "s", "--crash-output", "Guru Meditation", "fw" }, &diag);
+    try testing.expectEqualStrings("fuzz: ready", e.snapshot_at.?.output);
+    try testing.expectEqualStrings("Guru Meditation", e.markers.items()[0].text);
+    try testing.expectError(ParseError.BadMarker, parseEmu(&.{ "--machine", "m.json", "--snapshot-at", "output=", "--snapshot-out", "s", "fw" }, &diag));
 }

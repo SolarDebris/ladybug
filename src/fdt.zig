@@ -246,6 +246,114 @@ pub fn cells(value: []const u8) ?u64 {
     };
 }
 
+/// A property to add (`withChosen`).
+pub const NewProp = struct { name: []const u8, value: []const u8 };
+
+/// A copy of the tree with `props` added to /chosen (the node made if
+/// there is none), as QEMU adds -initrd's linux,initrd-start/-end to a
+/// -dtb tree. The copy is laid out afresh: header, memory reservations,
+/// structure, strings. A property /chosen already has is an error, not a
+/// second copy.
+pub fn withChosen(gpa: std.mem.Allocator, bytes: []const u8, props: []const NewProp) (Error || std.mem.Allocator.Error)![]u8 {
+    const f = try Fdt.init(bytes);
+    if (be32(f.blob, 20) < 17) return Error.BadFdt;
+    const root_node = try f.root();
+    // Where the new properties go: after /chosen's own, or, for a new
+    // /chosen, before the root's END_NODE.
+    var at: usize = undefined;
+    const chosen = try f.child(root_node, "chosen");
+    if (chosen) |ch| {
+        at = ch.off;
+        while (true) {
+            const tok = try f.token(at);
+            if (tok == NOP) {
+                at += 4;
+                continue;
+            }
+            if (tok != PROP) break;
+            if (at + 12 > f.structs.len) return Error.TruncatedFdt;
+            const len = be32(f.structs, at + 4);
+            const nameoff = be32(f.structs, at + 8);
+            if (nameoff >= f.strings.len) return Error.BadFdt;
+            const name = try f.cstr(f.strings, nameoff);
+            for (props) |p| if (std.mem.eql(u8, p.name, name)) return Error.BadFdt;
+            if (len > f.structs.len - at - 12) return Error.TruncatedFdt;
+            at = align4(at + 12 + len);
+        }
+    } else {
+        at = (try f.skipNode(root_node.off)) - 4;
+    }
+
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var strs: std.ArrayList(u8) = .empty;
+    defer strs.deinit(gpa);
+    const put32 = struct {
+        fn put(l: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .big);
+            try l.appendSlice(a, &b);
+        }
+    }.put;
+    const pad = struct {
+        fn pad(l: *std.ArrayList(u8), a: std.mem.Allocator) !void {
+            while (l.items.len % 4 != 0) try l.append(a, 0);
+        }
+    }.pad;
+    if (chosen == null) {
+        try put32(&ins, gpa, BEGIN_NODE);
+        try ins.appendSlice(gpa, "chosen\x00");
+        try pad(&ins, gpa);
+    }
+    for (props) |p| {
+        try put32(&ins, gpa, PROP);
+        try put32(&ins, gpa, @intCast(p.value.len));
+        try put32(&ins, gpa, @intCast(f.strings.len + strs.items.len));
+        try ins.appendSlice(gpa, p.value);
+        try pad(&ins, gpa);
+        try strs.appendSlice(gpa, p.name);
+        try strs.append(gpa, 0);
+    }
+    if (chosen == null) try put32(&ins, gpa, END_NODE);
+
+    // The memory reservation block: 16-byte entries up to a (0, 0).
+    const rsv_off = be32(f.blob, 16);
+    var rsv_end: usize = rsv_off;
+    while (true) {
+        if (rsv_end > f.blob.len or f.blob.len - rsv_end < 16) return Error.TruncatedFdt;
+        const done = std.mem.allEqual(u8, f.blob[rsv_end..][0..16], 0);
+        rsv_end += 16;
+        if (done) break;
+    }
+    const rsv = f.blob[rsv_off..rsv_end];
+    const struct_off: usize = 40 + rsv.len;
+    const struct_len = f.structs.len + ins.items.len;
+    const strings_off = struct_off + struct_len;
+    const strings_len = f.strings.len + strs.items.len;
+    const total = strings_off + strings_len;
+
+    const out = try gpa.alloc(u8, total);
+    @memcpy(out[0..40], f.blob[0..40]);
+    const set = struct {
+        fn set(b: []u8, off: usize, v: usize) void {
+            std.mem.writeInt(u32, b[off..][0..4], @intCast(v), .big);
+        }
+    }.set;
+    set(out, 4, total);
+    set(out, 8, struct_off);
+    set(out, 12, strings_off);
+    set(out, 16, 40);
+    set(out, 32, strings_len);
+    set(out, 36, struct_len);
+    @memcpy(out[40..struct_off], rsv);
+    var o = struct_off;
+    for ([_][]const u8{ f.structs[0..at], ins.items, f.structs[at..], f.strings, strs.items }) |part| {
+        @memcpy(out[o..][0..part.len], part);
+        o += part.len;
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -386,5 +494,52 @@ test "a malformed tree is an error, never a panic" {
         const k = f.path("/images/kernel") catch continue;
         if (k) |n| _ = f.prop(n, "data") catch {};
         _ = f.path("/configurations/x") catch {};
+    }
+}
+
+test "properties go into /chosen, made if missing, and the rest stays" {
+    for ([_]bool{ true, false }) |has_chosen| {
+        var w = TestWriter{ .gpa = testing.allocator };
+        defer w.deinit();
+        try w.begin("");
+        try w.propU32("#address-cells", 2);
+        if (has_chosen) {
+            try w.begin("chosen");
+            try w.propStr("stdout-path", "/soc/serial@10000000");
+            try w.begin("child");
+            try w.propU32("x", 7);
+            try w.end();
+            try w.end();
+        }
+        try w.begin("memory@80000000");
+        try w.propStr("device_type", "memory");
+        try w.end();
+        try w.end();
+        const blob = try w.finish();
+        defer testing.allocator.free(blob);
+
+        var start: [8]u8 = undefined;
+        std.mem.writeInt(u64, &start, 0x8840_0000, .big);
+        var end_: [8]u8 = undefined;
+        std.mem.writeInt(u64, &end_, 0x8841_0000, .big);
+        const out = try withChosen(testing.allocator, blob, &.{
+            .{ .name = "linux,initrd-start", .value = &start },
+            .{ .name = "linux,initrd-end", .value = &end_ },
+        });
+        defer testing.allocator.free(out);
+
+        const f = try Fdt.init(out);
+        try testing.expectEqual(out.len, f.totalSize());
+        const ch = (try f.path("/chosen")).?;
+        try testing.expectEqual(0x8840_0000, cells((try f.prop(ch, "linux,initrd-start")).?).?);
+        try testing.expectEqual(0x8841_0000, cells((try f.prop(ch, "linux,initrd-end")).?).?);
+        try testing.expectEqualStrings("memory", str((try f.prop((try f.path("/memory")).?, "device_type")).?).?);
+        try testing.expectEqual(2, cells((try f.prop(try f.root(), "#address-cells")).?).?);
+        if (has_chosen) {
+            try testing.expectEqualStrings("/soc/serial@10000000", str((try f.prop(ch, "stdout-path")).?).?);
+            try testing.expectEqual(7, cells((try f.prop((try f.path("/chosen/child")).?, "x")).?).?);
+            // A property it has already is not added twice.
+            try testing.expectError(Error.BadFdt, withChosen(testing.allocator, out, &.{.{ .name = "linux,initrd-end", .value = &end_ }}));
+        }
     }
 }
