@@ -78,32 +78,44 @@ check() {
     echo "$sum  $f" | sha256sum -c --status || { echo "$(basename "$f") is not the pinned build:" >&2; sha256sum "$f" >&2; return 1; }
 }
 
+# One softmmu target of the fork into $QEMU_PREFIX: riscv32-softmmu for the
+# esp32c3, xtensa-softmmu for the esp32 (build_esp32.sh). Each is built on
+# its own, so adding one leaves the other's binary as it was. WORK (default
+# $IMG/_build) holds the source and the build tree while it builds; on a
+# btrfs short of metadata, point it at a tmpfs.
+build_qemu_target() {
+    local target="$1"
+    fetch "https://github.com/espressif/qemu/releases/download/$QEMU_TAG/qemu-$QEMU_VER-src.tar.xz" \
+        "$QEMU_SRC_SHA" "$DL/qemu-$QEMU_VER-src.tar.xz"
+    local work="${WORK:-$IMG/_build}"
+    local src="$work/qemu-$QEMU_VER-src"
+    mkdir -p "$work"
+    # roms/ is 112k files of firmware sources QEMU's build does not need.
+    [[ -d "$src" ]] || tar -xJf "$DL/qemu-$QEMU_VER-src.tar.xz" -C "$work" --exclude='*/roms/*'
+    local build="$work/qemu-esp-$target"
+    rm -rf "$build"; mkdir -p "$build"
+    say "configure QEMU $target (log: $build/build.log)"
+    (cd "$build" && "$src/configure" --prefix="$QEMU_PREFIX" --target-list="$target" \
+        --enable-gcrypt --enable-slirp --disable-docs --disable-sdl --disable-gtk --disable-vnc \
+        --disable-opengl --disable-virglrenderer --disable-spice --disable-curses --disable-tools \
+        --disable-guest-agent --disable-werror --disable-capstone --disable-xen --disable-kvm \
+        --disable-pa --disable-alsa --disable-jack --disable-oss --disable-pipewire --disable-sndio \
+        --disable-libusb --disable-usb-redir --disable-smartcard --disable-rbd --disable-glusterfs \
+        --disable-libiscsi --disable-libnfs --disable-libssh --disable-bpf --disable-vde \
+        --disable-rust --disable-plugins) > "$build/build.log" 2>&1 \
+        || { tail -40 "$build/build.log" >&2; exit 1; }
+    say "build QEMU $target"
+    make -C "$build" -j"$(nproc)" >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
+    make -C "$build" install >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
+    # The build tree and the source are ~25k files: not kept (the tarball is).
+    rm -rf "$build" "$src"
+}
+
 build_qemu() {
     if [[ -x "$QEMU_PREFIX/bin/qemu-system-riscv32" ]] && check "$ROM_SHA" "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin" 2>/dev/null; then
-        say "QEMU fork already installed"
+        say "QEMU fork (riscv32) already installed"
     else
-        fetch "https://github.com/espressif/qemu/releases/download/$QEMU_TAG/qemu-$QEMU_VER-src.tar.xz" \
-            "$QEMU_SRC_SHA" "$DL/qemu-$QEMU_VER-src.tar.xz"
-        local src="$SRC/qemu-$QEMU_VER-src"
-        # roms/ is 112k files of firmware sources QEMU's build does not need.
-        [[ -d "$src" ]] || tar -xJf "$DL/qemu-$QEMU_VER-src.tar.xz" -C "$SRC" --exclude='*/roms/*'
-        local build="$IMG/_build/qemu-esp"
-        rm -rf "$build"; mkdir -p "$build"
-        say "configure QEMU (log: $build/build.log)"
-        (cd "$build" && "$src/configure" --prefix="$QEMU_PREFIX" --target-list=riscv32-softmmu \
-            --enable-gcrypt --enable-slirp --disable-docs --disable-sdl --disable-gtk --disable-vnc \
-            --disable-opengl --disable-virglrenderer --disable-spice --disable-curses --disable-tools \
-            --disable-guest-agent --disable-werror --disable-capstone --disable-xen --disable-kvm \
-            --disable-pa --disable-alsa --disable-jack --disable-oss --disable-pipewire --disable-sndio \
-            --disable-libusb --disable-usb-redir --disable-smartcard --disable-rbd --disable-glusterfs \
-            --disable-libiscsi --disable-libnfs --disable-libssh --disable-bpf --disable-vde \
-            --disable-rust --disable-plugins) > "$build/build.log" 2>&1 \
-            || { tail -40 "$build/build.log" >&2; exit 1; }
-        say "build QEMU"
-        make -C "$build" -j"$(nproc)" >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
-        make -C "$build" install >> "$build/build.log" 2>&1 || { tail -40 "$build/build.log" >&2; exit 1; }
-        # The build tree and the source are ~25k files: not kept (the tarball is).
-        rm -rf "$build" "$src"
+        build_qemu_target riscv32-softmmu
     fi
     check "$ROM_SHA" "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin"
     cp "$QEMU_PREFIX/share/qemu/esp32c3-rom.bin" "$DEST/esp32c3-rom.bin"
@@ -181,6 +193,9 @@ EOF
     rm -rf "$proj"
     check "$FLASH_SHA" "$out/flash.bin"
 }
+
+# Sourced by build_esp32.sh for its functions; run, it does its own.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 case "${1:-all}" in
     --verify)

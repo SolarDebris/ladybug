@@ -4177,6 +4177,71 @@ Cortex-M only.
   they are the same IP. Acceptance: ESP-IDF hello_world on the ESP32,
   console byte-identical to the fork's for two boots, trace by
   fingerprint across both cores.
+
+  **ESP phases (2026-11-24).** The oracle is M20's: Espressif's QEMU fork
+  esp-develop-9.2.2-20261109, now also built for xtensa-softmmu
+  (build_esp32c3.sh's `build_qemu_target`, one target per build so the
+  installed riscv32 binary stays as it was; the build may run on a tmpfs,
+  WORK=), which has `-M esp32` and `-M esp32s3`; ESP-IDF v5.5.6 with its
+  xtensa-esp-elf toolchain (esp-14.2.0_20260121, from tools.json) added
+  for the ESP32. Each block is the fork's model reduced to its read and
+  write callbacks, as M20's were.
+  - **E1-1. Material.** Two ESP-IDF apps for the esp32c3 built by
+    build_esp32c3.sh (reproducible, pinned by SHA-256): `crypto`, an
+    app_main running mbedTLS's own self-tests (AES, SHA-1/256/512, MPI,
+    RSA, GCM) with CONFIG_MBEDTLS_HARDWARE_{AES,SHA,MPI} (their defaults)
+    so they run on the AES, SHA and RSA blocks and GDMA, then the HMAC
+    peripheral (esp_hmac_calculate on an eFuse key the eFuse image burns,
+    upstream's test vector) and DS (esp_ds_sign on that key's encrypted
+    parameters); and ESP-IDF's `peripherals/uart/uart_echo` on UART0 at
+    the console's pins. Acceptance: the fork runs both, twice the same.
+  - **E1-2. UART receive.** The UART's RX FIFO, its status and
+    interrupt bits (RXFIFO_FULL, RXFIFO_TOUT as the fork raises them)
+    fed by `--input` and M18's recorded console input; the oracle feeds
+    the same bytes to the fork's serial at the same virtual time.
+    Acceptance: uart_echo answers recorded input the same on both.
+  - **E1-3. The watchdogs' timers.** TIMG's MWDT and RTC_CNTL's RWDT
+    counting as the fork's do (wdt_disable: they fire, to no effect), so
+    every deadline the fork's clock can jump to exists here too.
+    Acceptance: hello_world's two-boot console and trace unchanged.
+  - **E1-4. GDMA and the hash/crypto blocks.** GDMA's channels and
+    descriptor walk (esp_gdma.c: the AHB peripherals SHA and AES as
+    peers), SHA's DMA mode (the C3 has no SHA-384/512: mbedTLS does
+    those in software), AES (typical and DMA modes, the block modes the
+    fork has), RSA (modular exponentiation, multiplication, modular
+    multiplication on the fork's big-number code), HMAC (eFuse keys,
+    upstream and downstream), DS. Acceptance: `crypto`'s console is the
+    fork's byte for byte and its trace agrees by fingerprint.
+  - **E1-5. Gate.** linux/esp32c3_crypto.py and esp32c3_echo.py
+    (consoles; skipped without the images), kernel_check fingerprints.
+  - **E2-1. Material and oracle.** firmware/build_esp32.sh (the
+    xtensa-softmmu fork, its ROMs -- esp32-v3-rom.bin for the PRO_CPU and
+    esp32-v3-rom-app.bin, the same ROM with its data pointers moved, for
+    the APP_CPU; the toolchain; hello_world for the esp32, the eFuse image
+    idf.py qemu writes) and tests/firmware/oracle_esp32.py (the fork as
+    idf.py qemu runs it but without `-m 4M`'s PSRAM, which hello_world
+    does not use; -icount shift=3,sleep=off; trace lines with the core).
+    Acceptance: two runs of the fork give the same console and trace.
+  - **E2-2. The LX6 core.** config.zig's `esp32` from the fork's
+    core-esp32/core-isa.h: 64 physical registers, windows, loops, MAC16,
+    booleans (BR and the boolean ops, branches on them), the FPU
+    (coprocessor 0: f0-f15, FCR/FSR, the .S ops QEMU's fpu_helper.c
+    computes, on the IR's softfloat), region protection, 32 interrupts in
+    6 levels, PRID per core, CPENABLE 0xff out of reset, the static
+    vector select between the two reset vectors.
+  - **E2-3. The SoC.** machines/esp32.json; per-core memory (each core
+    sees its own ROM at 0x40000000 and its DROM alias, RTC fast memory
+    only on the PRO_CPU); DPORT (the APP_CPU's reset, stall and clock
+    gate; the two flash caches' MMUs; the interrupt matrix for both cores;
+    the cross-core interrupts), RTC_CNTL, UART, eFuse, SPI0/1 with the
+    flash chip, TIMG, FRC timers, GPIO, RNG and SHA (the bootloader's
+    image hash), the I/O catch-all with APB_CTRL's "QEMU" and date words.
+  - **E2-4. Two cores.** The APP_CPU on M19's scheduler (`"cpus": 2`),
+    started by DPORT as the fork does; per-core memory views switched with
+    the running core.
+  - **E2-5. Trace and gate.** linux/esp32_hello.py (two boots' console)
+    and esp32-kernel (fingerprint of both cores' trace from reset), each
+    exiting 2 without the images. Acceptance: ESP-2's.
 - **ESP-3. ESP32-S3** (LX7, two cores) if the fork's model exists in the
   pinned version and ESP-2 carried over cheaply; otherwise listed here.
 - **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
