@@ -109,13 +109,13 @@ def _qemu(el):
     return "qemu-system-mipsel" if el else "qemu-system-mips"
 
 
-def run_qemu(image, el, timeout, done_regex, dflags, workdir, mem="128"):
+def run_qemu(image, el, timeout, done_regex, dflags, workdir, mem="128", extra=()):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     Q.unlink(serial, log)
     cmd = [_qemu(el), "-M", "malta", "-cpu", CPU, "-m", mem,
            "-display", "none", "-monitor", "none", "-serial", f"file:{serial}",
-           "-kernel", image]
+           "-kernel", image] + list(extra)
     if dflags:
         cmd += Q.trace_args(dflags, log)
     uart, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
@@ -230,7 +230,8 @@ def main(argv=None):
         print(f"oracle: {n} instructions traced", file=sys.stderr)
         return 0
     uart, log, reason = run_qemu(a.image, a.el, a.timeout, a.done_regex,
-                                 "cpu,exec,nochain,int" if a.trace_file else None, wd)
+                                 "cpu,exec,nochain,int" if a.trace_file else None, wd,
+                                 extra=shlex.split(a.qemu_args))
     sys.stdout.write(uart)
     if a.trace_file:
         with open(log, errors="replace") as f:
