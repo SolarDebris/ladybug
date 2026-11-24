@@ -24,59 +24,56 @@ the fast path for x86 guests, which is what M1-M4 built and what still works.
 
 ## 1. Where things stand
 
-*Rewritten 2026-11-15, MIPS and RISC-V added 2026-11-21; the milestone
-sections in §4 have the detail and the history.*
+*Rewritten 2026-11-24 for M14-M21; the milestone sections in §4 have
+the detail and the history.*
 
-**M1-M13 are done but for what §4 marks deferred**, and the emulator is
-past the target the M6 re-plan set: `ladybug emu` runs firmware from
-JSON machine files with C and Lua peripheral plugins, on its own IR, for
-every ARM profile, MIPS32 and RISC-V32.
+**M1-M21 are done but for what §4 marks deferred or not done.** `ladybug
+emu` runs firmware and kernels from JSON machine files with C and Lua
+peripheral plugins, on its own IR, for eight architecture families, each
+checked against QEMU instruction by instruction:
 
-- **ARM, all of it**: ARMv6-M, v7-M, v7E-M (DSP, FPv4/FPv5), v8-M
-  Baseline/Mainline with TrustZone, v8.1-M (Cortex-M55, no MVE); A32 and
-  T32 from v4T to ARMv7-A (VFP, NEON, the MMU short and LPAE formats,
-  GICv2, the generic timer, BE8); AArch64 at EL0/EL1 (VMSAv8-64,
-  FP/AdvSIMD, the Cryptographic Extension and CRC32, GICv2 and GICv3,
-  PSCI). Each is checked against QEMU instruction by instruction and
-  differentially fuzzed against unicorn.
-- **MIPS32r2** (a 24Kc, either byte order: CP0, the TLB, MIPS16e, QEMU's
-  Malta board) and **RV32IMAC** (Zicsr, Zifencei, M/S/U, PMP, Sv32, the
-  ACLINT and PLIC of QEMU's virt), checked the same way, with QEMU's time
-  under -icount kept to the instruction.
-- **Linux**: OpenWrt's armsr armv7 and armv8 kernels boot to a root shell
-  (19 and 18 of 18-19 milestones; armv8 on a GICv2 or a GICv3), in about
-  80 s and 48 s; OpenWrt on the Malta, both byte orders, and a Buildroot
-  RISC-V32 (firmware/build_riscv32.sh) under OpenSBI, to a shell whose
-  console is QEMU's word for word (the Malta's to 370 s of guest time,
-  RISC-V's to the end).
-- **The engine**: IR 3 with an optimiser (constant folding, cross-block
-  deferred writes, superblock traces), a compact threaded form and an
-  x86-64 JIT with direct chaining; physically keyed blocks that survive
-  translation changes; a soft TLB fast path (tests/firmware/bench.py has
-  the numbers, against QEMU too).
-- **For reverse engineering**: instruction traces (text and binary,
-  rendered and diffed), snapshots to file and a snapshot tree, reverse
-  execution, a debugger for `emu` (breakpoints, watchpoints, last writer),
-  instrumentation hooks from Lua and C, coverage (drcov), taint, MMIO
-  model inference, fuzzing with Fuzzware-style models, a C API and Python
-  bindings; disassemblers for T32, A32, A64, MIPS32 and RV32IMAC (the
-  last three held to capstone's output by the gate).
+- **ARM**: ARMv6-M to v8.1-M; A32/T32 to ARMv7-A (VFP, NEON, both MMU
+  formats, GICv2, BE8); AArch64 at EL0-EL3 (stage 2, SCR_EL3/HCR_EL2
+  routing, FP/AdvSIMD, crypto, GICv2 with Security Extensions and
+  GICv3, PSCI). OpenWrt's armsr armv7 and armv8 kernels boot to a shell
+  (armv8 also with two CPUs); TF-A, OP-TEE (xtest passes) and Linux at
+  EL2 agree with QEMU's trace for the whole 121.5M-instruction boot.
+- **MIPS32r2** (24Kc, Malta, both byte orders): OpenWrt to a shell,
+  console QEMU's to the prompt.
+- **RISC-V**: RV32IMAC and RV64IMAC (M/S/U, PMP, Sv32/Sv39, ACLINT,
+  PLIC): Buildroot Linux under OpenSBI to a shell with one or two harts,
+  consoles QEMU's line for line; the **ESP32-C3** (ESP-IDF hello_world,
+  console Espressif's QEMU fork's byte for byte, two boots).
+- **Xtensa**: dc233c (Linux on the lx60 to a shell, console identical)
+  and lx106.
+- **x86**: real, protected and long mode, paging, x87/SSE; Linux on
+  microvm to a shell, SeaBIOS on the pc to its boot prompt; a KVM
+  lockstep check (kvmcheck).
+- **Multiple cores** (M19): one thread, cores in turn as QEMU's
+  round-robin TCG under -icount.
+- **The engine**: IR 3 with an optimiser, a threaded form and an x86-64
+  JIT with direct chaining (split into engine, tbcache and chain);
+  physically keyed blocks; a soft TLB fast path.
+- **For reverse engineering**: traces (text and binary), snapshots and a
+  snapshot tree, reverse execution, a debugger and a GDB stub (a thread
+  per core), Lua/C instrumentation, drcov coverage, taint, MMIO model
+  inference, input record and replay, firmware image formats and a base
+  finder, Fuzzware-style fuzzing (Cortex-M), a C API and Python bindings;
+  disassemblers for every frontend held to capstone's or objdump's
+  output by the gate.
 - **The KVM half** (M1-M4) still boots x86 guests as before.
 
-`zig build test` runs ~560 unit tests; `tests/firmware/percommit.py` is
-the gate every commit passes on a Debug build.
+`zig build test` runs the unit tests; `tests/firmware/percommit.py` is
+the gate every merge passes on a Debug build against a ReleaseFast
+reference, in parallel; checks that need large images skip without them
+(firmware/build_*.sh build them, pinned).
 
-**Next** (§4): M13 is done (MIPS-1 to MIPS-6, RV-1 to RV-5); M14, the
-x86 frontend, is designed (X86-1 to X86-7) and under way (SeaBIOS boots
-on the pc in step with QEMU, X86-7); M15-M21
-(refactors, a GDB stub, firmware image formats, input record/replay,
-multiple cores, RV64, AArch64 EL2/EL3, Xtensa, ESP32-C3, leftovers)
-are designed and ordered at the end of §4. M21 closed the MIPS timer
-interrupt one instruction early (both Malta consoles are QEMU's to the
-prompt) and made the arm64 boot about 9% faster. Open on RISC-V: what
-§4's "not in scope" lists (F/D, B, V, RV64, vendor interrupt
-controllers). Open on ARM: EL2/EL3, and half-precision arithmetic, which
-waits for a modelled core that has it (M21).
+**Next** (§4): M22 (correctness debts: an ARM snapshot difference, the
+MIPS t_except flake, a proofreading pass, these documents), M23 (the
+ESP32 and ESP32-S3, the ESP32-C3's missing peripherals, fuzzing on every
+frontend and from a booted snapshot), M24 (RISC-V F/D/B and an RV64GC
+Linux), M25 (GICv3 and ARMv7-A with several CPUs, GICv2m, KVM in the
+guest, AArch32 EL0), M26 (speed, measured against QEMU).
 
 ## 2. Why Zig, concretely
 
@@ -4149,7 +4146,8 @@ new is built on it.
 - **D4. Documents.** §1 still says M14 is under way: rewrite it for
   M14-M21 (eight architecture families, SMP, the secure chain, the
   ESP32-C3) and bring README.md's status and architecture list to the
-  same point.
+  same point. *Done 2026-11-24:* §1 rewritten for M14-M21; README's
+  status, its table of what boots and the emulator's architecture list.
 
 Acceptance: D1's new gate check passes; D2's test passes without a
 retry 20 times running under a full gate's load; D3's findings fixed or

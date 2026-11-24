@@ -20,18 +20,30 @@ starts executing at the first byte.
 
 ## Status: an emulator for embedded firmware, and a KVM hypervisor
 
-ladybug emulates embedded-device firmware for reverse engineering -- ARM
-Cortex-M today, with more architectures to come -- and, on an x86 host, also
-runs x86 guests on the real CPU through KVM. The two share an IR and a
+ladybug emulates embedded-device firmware and kernels for reverse
+engineering -- ARM (Cortex-M, A32 and AArch64 to EL3), MIPS32, RISC-V
+(32- and 64-bit, and the ESP32-C3), Xtensa and x86 -- and, on an x86 host,
+also runs x86 guests on the real CPU through KVM. The two share an IR and a
 snapshot format.
 
 **The emulator** lifts guest code to an IR and interprets it against a machine
-you describe in JSON, with peripherals from runtime plugins. It runs firmware
-KVM cannot -- ARM, MIPS32 and RISC-V32 -- and is built for fuzzing (see
-below). Each is checked against QEMU instruction for instruction, and Linux
-boots to a shell on ARMv7-A, AArch64, MIPS32 (both byte orders) and
-RISC-V32 with a console that is QEMU's word for word. See
-[The emulator](#the-emulator-embedded-firmware).
+you describe in JSON, with peripherals from runtime plugins. It is built
+for fuzzing (see below), and every architecture is checked against QEMU
+instruction for instruction by a gate every commit passes. What boots:
+
+| Architecture | Furthest it boots, against QEMU |
+|---|---|
+| ARM Cortex-M (v6-M to v8.1-M) | firmware test suites, MicroPython, a CNC controller |
+| A32 / ARMv7-A | OpenWrt armsr armv7 to a shell |
+| AArch64 | OpenWrt armsr armv8 (GICv2 or GICv3, 1 or 2 CPUs); TF-A, OP-TEE and Linux at EL2 |
+| MIPS32r2 | OpenWrt on the Malta, both byte orders |
+| RISC-V | Buildroot RV32 and RV64 Linux (1 or 2 harts), console QEMU's line for line |
+| ESP32-C3 | ESP-IDF hello_world, console Espressif's QEMU fork's byte for byte |
+| Xtensa | Linux on the lx60 (dc233c); the lx106 core |
+| x86 | Linux on QEMU's microvm; SeaBIOS on the pc |
+
+Several cores take turns as QEMU's round-robin TCG does, so runs stay
+deterministic. See [The emulator](#the-emulator-embedded-firmware).
 
 **The hypervisor** runs an x86 guest on the real CPU through KVM. Fast, and
 everything you need to get a program *to* an interesting state:
@@ -73,16 +85,13 @@ $L0:
  exit_tb $0x0
 ```
 
-The IR core is built: the instruction set, temporaries and translation blocks,
-and the dump above. Nothing produces IR except by hand yet.
-
-**Where it is going**: ladybug is becoming an emulator for reverse engineering
-embedded-device firmware -- ARM (Cortex-M first), MIPS and RISC-V, none of
-which KVM can run on an x86 host. The IR interpreter becomes the main
-engine, machines are described in JSON, and peripherals are plugins -- Lua
-scripts or C-ABI shared objects -- loaded at runtime, with coverage, MMIO input injection and cheap snapshots built
-in for fuzzing. KVM stays as the fast path for x86 guests. See §4 of
-[`PLAN.md`](PLAN.md) for the milestones.
+Every frontend lifts to it; an optimiser and an x86-64 JIT with block
+chaining run it. Machines are described in JSON and peripherals are
+plugins -- Lua scripts or C-ABI shared objects -- loaded at runtime. On
+top: instruction traces, snapshots and a snapshot tree, reverse
+execution, a debugger and a GDB stub, coverage, taint, input record and
+replay, and fuzzing. See §4 of [`PLAN.md`](PLAN.md) for the milestones
+and what comes next.
 
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
@@ -99,9 +108,10 @@ zig build test --summary all          # look for "skip" in the output
 
 For firmware KVM cannot run -- ARM Cortex-M (ARMv6-M: M0/M0+/M1; ARMv7-M:
 M3; ARMv7E-M with the DSP extension and FPv4-SP/FPv5 floating point: M4/M7;
-ARMv8-M and v8.1-M), A32/T32 to ARMv7-A, AArch64, MIPS32r2 in either byte
-order, RV32IMAC with M/S/U and Sv32, and x86-64's integer ISA (qemu64, so
-far from the long-mode entry `machines/x86-bare.json` describes) --
+ARMv8-M and v8.1-M), A32/T32 to ARMv7-A, AArch64 (EL0-EL3, stage 2),
+MIPS32r2 in either byte order, RV32IMAC and RV64IMAC with M/S/U, Sv32 and
+Sv39, the ESP32-C3, Xtensa (dc233c, lx106), and x86 in all three modes
+with x87 and SSE (qemu64) --
 ladybug lifts each block to its IR and interprets it, against a machine you
 describe in JSON with peripherals loaded from plugins at run time:
 
