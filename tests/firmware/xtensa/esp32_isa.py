@@ -34,7 +34,7 @@ ORACLE = os.path.join(HERE, "..", "oracle_esp32.py")
 QEMU = os.path.join(REPO, "firmware", "images", "_tools", "qemu-esp", "bin", "qemu-system-xtensa")
 FLASH = os.path.join(REPO, "firmware", "images", "esp32", "hello_world", "flash.bin")
 MACHINE = os.path.join(REPO, "machines", "esp32.json")
-TESTS = ["t_fpu"]
+TESTS = ["t_fpu", "t_core"]
 INSNS = 200_000
 
 

@@ -4,7 +4,7 @@
 # xtensa-esp-elf (firmware/build_esp32.sh); XT_ESP names another.
 XT_ESP ?= $(abspath ../../../../firmware/images/_tools/espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin)
 CROSS := $(XT_ESP)/xtensa-esp32-elf-
-TESTS := t_fpu
+TESTS := t_fpu t_core
 OUT := build
 
 all: $(TESTS:%=$(OUT)/%.elf)

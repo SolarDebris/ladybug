@@ -5,6 +5,6 @@ MEMORY {
   dram (rw) : ORIGIN = 0x3ffb0000, LENGTH = 0x20000
 }
 SECTIONS {
-  .text : { *(.literal .text .literal.* .text.*) } > iram
+  .text : { *(.literal .text .literal.* .text.*) *(.vectors) } > iram
   .data : { *(.rodata .rodata.* .data .data.* .bss .bss.*) } > dram
 }
