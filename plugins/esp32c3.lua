@@ -69,47 +69,175 @@ local FIFO, INT_RAW, INT_ST, INT_ENA, INT_CLR = 0x0, 0x4, 0x8, 0xc, 0x10
 local CLKDIV, AUTOBAUD, STATUS, CONF0, CONF1 = 0x14, 0x18, 0x1c, 0x20, 0x24
 local LOWPULSE, HIGHPULSE, RXD_CNT = 0x28, 0x2c, 0x30
 local MEM_CONF_ESP32, MEM_RX_STATUS, C3_MEM_CONF, DATE = 0x58, 0x60, 0x60, 0x78
+local UART_FIFO_LEN = 128
+local NS_PER_S = 1000000000
+-- Timer keys: the console poll (the host's, not the machine's), the
+-- receive timeout and the receive throttle (QEMU timers).
+local U_POLL, U_TOUT, U_THROTTLE = 0, 1, 2
+-- INT_ENA's receive bits: RXFIFO_FULL, RXFIFO_OVF, RXFIFO_TOUT.
+local U_RX_INTS = (1 << 0) | (1 << 4) | (1 << 8)
 
 local uart = {}
 
-local function uart_reset(self)
+local function u_ns(self, dev) return (dev:icount() + 1) * self.tick end
+local function u_clock(self, ns)
+  local c = (ns + self.tick - 1) // self.tick
+  if c < 0 then c = 0 end
+  return c
+end
+
+local function rx_fifo_reset(self)
+  self.rx_cnt, self.rx_rd, self.rx_wr = 0, 0, 0
+end
+
+local function uart_reset(self, dev)
   self.reg = {}
   for i = 0, UART_REG_CNT - 1 do self.reg[i] = 0 end
   self.reg[CLKDIV // 4] = 0x2b6
+  self.baud = 115200
   self.conf1 = 0
   self.tx_empty_threshold = 0
   self.rx_full_threshold = 0
+  self.rx_tout_thres = 0
+  self.rx_tout_ena = false
+  self.rxfifo_tout = false
+  self.rxfifo_ovf = false
+  self.rx_mem = self.rx_mem or {}
+  rx_fifo_reset(self)
+  -- esp32_uart_reset_hold stops the throttle timer, not the receive
+  -- timeout's.
+  self.throttle_rx = false
+  self.throttle_expire = -1
+  if dev then
+    dev:cancel(U_THROTTLE)
+    if self.rx_console then dev:cancel(U_POLL); self.polling = false end
+  end
 end
 
 function uart.create(dev, args)
-  local self = { console = args.console == true }
-  uart_reset(self)
+  local self = {
+    console = args.console == true,
+    -- Console input (`"rx": "console"`): taken in, as much as the FIFO
+    -- has room for, every `poll` instructions while a receive interrupt
+    -- is enabled (QEMU's chardev hands what has come in whenever its
+    -- main loop runs; the poll is the host's, not a timer of the machine).
+    rx_console = args.rx == "console",
+    poll = math.tointeger(args.poll) or 10000,
+    tick = math.tointeger(args.tick_ns) or 8,
+    polling = false,
+    tout_expire = -1,
+  }
+  uart_reset(self, nil)
   return self
 end
 
-function uart.reset(self, dev, kind) uart_reset(self) end
+function uart.reset(self, dev, kind) uart_reset(self, dev) end
 
--- esp32_uart_update_irq: nothing is ever received and the TX FIFO is always
--- empty, so TXFIFO_EMPTY (0 <= threshold) and TX_DONE are raised.
+-- esp32_uart_update_irq: the TX FIFO is always empty (it drains at once),
+-- so TXFIFO_EMPTY (0 <= threshold) and TX_DONE are raised.
 local function uart_irq(self, dev)
   local raw = self.reg[INT_RAW // 4]
   raw = raw & ~((1 << 0) | (1 << 1) | (1 << 14) | (1 << 8) | (1 << 4))
   raw = raw | (1 << 1) | (1 << 14)
-  if 0 >= self.rx_full_threshold then raw = raw | 1 end
+  if self.rx_cnt >= self.rx_full_threshold then raw = raw | 1 end
+  if self.rxfifo_tout then raw = raw | (1 << 8) end
+  if self.rxfifo_ovf then raw = raw | (1 << 4) end
   self.reg[INT_RAW // 4] = raw
   local st = raw & self.reg[INT_ENA // 4]
   self.reg[INT_ST // 4] = st
   dev:irq(0, st ~= 0)
 end
 
+-- esp32_uart_set_rx_timeout
+local function set_rx_timeout(self, dev)
+  if self.rx_tout_ena then
+    local now = u_ns(self, dev)
+    local tout_ns = self.rx_tout_thres * NS_PER_S // self.baud
+    local at = now + tout_ns
+    if at <= self.throttle_expire then at = self.throttle_expire + 10000000 end
+    self.tout_expire = at
+    dev:schedule(U_TOUT, u_clock(self, at))
+  else
+    dev:cancel(U_TOUT)
+    self.tout_expire = -1
+    self.rxfifo_tout = false
+  end
+end
+
+-- The console poll runs while a receive interrupt is enabled.
+local function poll_update(self, dev)
+  if not self.rx_console then return end
+  local want = self.reg[INT_ENA // 4] & U_RX_INTS ~= 0
+  if want and not self.polling then
+    dev:host_poll(U_POLL)
+    dev:schedule(U_POLL, dev:icount() + self.poll)
+  elseif not want and self.polling then
+    dev:cancel(U_POLL)
+  end
+  self.polling = want
+end
+
+-- uart_receive (rx-overflow off: what does not fit is not taken).
+local function uart_receive(self, dev, bytes)
+  if #bytes == 0 then return end
+  if self.rx_cnt < UART_FIFO_LEN then
+    dev:cancel(U_TOUT)
+    self.tout_expire = -1
+    self.rxfifo_tout = false
+  end
+  for i = 1, #bytes do
+    if self.rx_cnt >= UART_FIFO_LEN then break end
+    self.rx_cnt = self.rx_cnt + 1
+    self.rx_mem[self.rx_wr] = bytes[i]
+    self.rx_wr = (self.rx_wr + 1) % UART_FIFO_LEN
+  end
+  if self.rx_cnt == UART_FIFO_LEN then
+    self.throttle_rx = true
+    self.throttle_expire = u_ns(self, dev) + UART_FIFO_LEN * 10 * NS_PER_S // self.baud
+    dev:schedule(U_THROTTLE, u_clock(self, self.throttle_expire))
+  end
+  set_rx_timeout(self, dev)
+  uart_irq(self, dev)
+end
+
+function uart.tick(self, dev, key, now)
+  if key == U_POLL then
+    if self.polling then
+      local room = self.throttle_rx and 0 or UART_FIFO_LEN - self.rx_cnt
+      local got = {}
+      while #got < room and dev:console_pending() do
+        local ch = dev:console_read()
+        if not ch then break end
+        got[#got + 1] = ch
+      end
+      uart_receive(self, dev, got)
+      dev:schedule(U_POLL, now + self.poll)
+    end
+  elseif key == U_TOUT then
+    self.tout_expire = -1
+    self.rxfifo_tout = true
+    uart_irq(self, dev)
+  elseif key == U_THROTTLE then
+    self.throttle_rx = false
+    self.throttle_expire = -1
+  end
+end
+
 function uart.read(self, dev, offset, size)
   if offset >= UART_REG_CNT * 4 then return 0 end
   if offset == CONF1 then return self.conf1 end
-  if offset == FIFO then return 0xee end -- empty
-  if offset == STATUS then return 0 end
+  if offset == FIFO then
+    if self.rx_cnt == 0 and self.rx_rd == self.rx_wr then return 0xee end
+    local r = self.rx_mem[self.rx_rd] or 0
+    self.rx_rd = (self.rx_rd + 1) % UART_FIFO_LEN
+    if self.rx_cnt > 0 then self.rx_cnt = self.rx_cnt - 1 end
+    uart_irq(self, dev)
+    return r
+  end
+  if offset == STATUS then return self.rx_cnt end
   if offset == LOWPULSE or offset == HIGHPULSE then return 337 end
   if offset == MEM_CONF_ESP32 then return (1 << 3) | (1 << 7) end
-  if offset == MEM_RX_STATUS then return 0 end
+  if offset == MEM_RX_STATUS then return (self.rx_wr << 13) | (self.rx_rd << 2) end
   if offset == DATE then return 0x15122500 end
   return self.reg[offset // 4] or 0
 end
@@ -124,17 +252,35 @@ function uart.write(self, dev, offset, size, value)
     self.reg[AUTOBAUD // 4] = ab
     uart_irq(self, dev)
     self.reg[CONF0 // 4] = value
+    if value & (1 << 17) ~= 0 then
+      rx_fifo_reset(self)
+      dev:cancel(U_TOUT)
+      self.tout_expire = -1
+    end
   elseif offset == C3_MEM_CONF then
-    return -- only the RX timeout threshold, unused here
+    self.rx_tout_thres = (value >> 16) & 0x3ff
+    return
   elseif offset == CONF1 then
     self.conf1 = value
+    self.rx_tout_ena = (value >> 21) & 1 ~= 0
     self.tx_empty_threshold = (value >> 9) & 0x1ff
     self.rx_full_threshold = value & 0x1ff
+    set_rx_timeout(self, dev)
+    uart_irq(self, dev)
   elseif offset == FIFO then
     if self.console then dev:console_write(string.char(value & 0xff)) end
   elseif offset == INT_CLR then
     self.reg[INT_ST // 4] = self.reg[INT_ST // 4] & ~value
     self.reg[INT_CLR // 4] = value
+    if value & (1 << 8) ~= 0 then self.rxfifo_tout = false end
+    if value & (1 << 4) ~= 0 then self.rxfifo_ovf = false end
+  elseif offset == INT_ENA then
+    self.reg[INT_ENA // 4] = value
+    poll_update(self, dev)
+  elseif offset == CLKDIV then
+    self.reg[CLKDIV // 4] = value
+    local div = ((value & 0xfffff) << 4) + ((value >> 20) & 0xf)
+    self.baud = (div ~= 0) and ((40000000 << 4) // div) or 115200
   elseif offset == AUTOBAUD then
     self.reg[RXD_CNT // 4] = (value & 1 ~= 0) and 0x3ff or 0
     self.reg[AUTOBAUD // 4] = value

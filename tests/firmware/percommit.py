@@ -121,7 +121,9 @@ tracecheck.json):
   esp32c3-hello  linux/esp32c3_hello.py: ESP-IDF's hello_world on the ESP32-C3,
                  two boots' console against Espressif's QEMU fork's
                  (skipped without firmware/build_esp32c3.sh's images); and
-                 esp32c3-kernel, its trace from reset by fingerprint
+                 esp32c3-kernel, its trace from reset by fingerprint;
+                 esp32c3-crypto (the reference build) and esp32c3-echo, M23's
+                 crypto app and uart_echo (linux/esp32c3_crypto.py, _echo.py)
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -296,6 +298,12 @@ CHECKS = [
                                   "--machine", f"{REPO}/machines/esp32c3.json",
                                   f"{REPO}/firmware/images/esp32c3/hello_world/flash.bin"],
       mem=1, est=200),
+    # M23's ESP32-C3 apps (PLAN.md E1): the crypto blocks' console (400M
+    # instructions: on the reference build, a Release one), and uart_echo
+    # answering input recorded with --record-input, then replayed; skipped
+    # without the images (firmware/build_esp32c3.sh apps).
+    C("esp32c3-crypto", [f"{HERE}/linux/esp32c3_crypto.py", "--ladybug", "{ref}"], mem=1, est=30),
+    C("esp32c3-echo", [f"{HERE}/linux/esp32c3_echo.py", "--ladybug", "{lb}"], mem=1, est=60),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.

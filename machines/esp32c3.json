@@ -69,7 +69,9 @@
       "size": "0x1000",
       "irq": 21,
       "args": {
-        "console": true
+        "console": true,
+        "rx": "console",
+        "tick_ns": 8
       }
     },
     {
