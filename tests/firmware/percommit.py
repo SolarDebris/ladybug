@@ -102,7 +102,9 @@ tracecheck.json):
   *-disas        tools/{a64,mips,riscv,x86,xtensa}_disas_diff.py: each
                  disassembler against its reference on 60000 random words
                  (RISC-V's at both XLENs; Xtensa's, objdump, for dc233c and
-                 lx106, skipped without firmware/build_xtensa.sh's toolchain)
+                 lx106, skipped without firmware/build_xtensa.sh's toolchain,
+                 and the ESP32's against ESP-IDF's objdump, skipped without
+                 firmware/build_esp32.sh's)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -130,6 +132,14 @@ tracecheck.json):
                  esp32c3-kernel, its trace from reset by fingerprint;
                  esp32c3-crypto (the reference build) and esp32c3-echo, M23's
                  crypto app and uart_echo (linux/esp32c3_crypto.py, _echo.py)
+  esp32-hello    linux/esp32_hello.py: ESP-IDF's hello_world on the ESP32 (two
+                 LX6 cores), two boots' console -- through the software reset
+                 -- against Espressif's QEMU fork's (skipped without
+                 firmware/build_esp32.sh's images); esp32-kernel, both cores'
+                 trace from reset by fingerprint (the reference build); and
+                 esp32-isa, xtensa/esp32_isa.py: the ESP32 core's FPU,
+                 booleans, options, run-time clock and two cores against the
+                 fork's -M esp32 -kernel, trace for trace
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -246,6 +256,10 @@ CHECKS = [
     C("xtensa-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000"], est=5),
     C("xtensa-lx106-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
                              "--core", "lx106"], est=5),
+    # The ESP32's core against ESP-IDF's xtensa-esp32-elf objdump
+    # (firmware/build_esp32.sh): skipped without it.
+    C("xtensa-esp32-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
+                             "--core", "esp32"], est=5),
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
       est=30),
@@ -317,6 +331,17 @@ CHECKS = [
                                 "--fingerprint", f"{HERE}/riscv/expected/esp32c3-crypto.kernel.sha1",
                                 "--machine", f"{REPO}/machines/esp32c3.json",
                                 f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
+    # ESP-IDF's hello_world on the ESP32 against Espressif's QEMU fork (PLAN.md
+    # M23, ESP-2): two boots' console, both cores' trace from reset by
+    # fingerprint (the reference build), and the ESP32 core's own tests
+    # against the fork's -M esp32 -kernel; skipped without the images
+    # (firmware/build_esp32.sh).
+    C("esp32-hello", [f"{HERE}/linux/esp32_hello.py", "--ladybug", "{lb}"], mem=1, est=90),
+    C("esp32-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "60000000",
+                       "--fingerprint", f"{HERE}/xtensa/expected/esp32-hello.kernel.sha1",
+                       "--machine", f"{REPO}/machines/esp32.json",
+                       f"{REPO}/firmware/images/esp32/hello_world/flash.bin"], mem=1, est=200),
+    C("esp32-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}"], mem=1, est=240),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
@@ -360,7 +385,8 @@ CHECKS = [
 STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
-              "riscv-disas", "riscv64-disas", "x86-disas", "xtensa-disas", "xtensa-lx106-disas", "arch")
+              "riscv-disas", "riscv64-disas", "x86-disas", "xtensa-disas", "xtensa-lx106-disas",
+              "xtensa-esp32-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

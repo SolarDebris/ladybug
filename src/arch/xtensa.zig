@@ -1,6 +1,7 @@
 //! Xtensa (PLAN.md M20): a core lifter and CPU parameterised by a core
-//! configuration (config.zig), as QEMU's target/xtensa is -- dc233c and
-//! lx106.
+//! configuration (config.zig), as QEMU's target/xtensa is -- dc233c,
+//! lx106, and the ESP32's esp32 with its SoC blocks (esp32.zig, PLAN.md
+//! M23).
 
 pub const config = @import("xtensa/config.zig");
 pub const cpu = @import("xtensa/cpu.zig");
@@ -23,4 +24,5 @@ test {
     _ = disas;
     _ = lift;
     _ = mmu;
+    _ = esp32;
 }

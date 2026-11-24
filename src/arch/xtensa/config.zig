@@ -53,6 +53,11 @@ pub const Config = struct {
     fpu: bool = false,
     /// S32NB.
     s32nb: bool = false,
+    /// The cache instructions (DHWB ... IHI, III); none on a core without
+    /// caches.
+    cache_ops: bool = true,
+    /// The disassembler shows RER's and WER's operands (the ESP32's binutils).
+    er_operands: bool = false,
     /// Unaligned loads and stores are done by the hardware
     /// (XCHAL_UNALIGNED_LOAD_HW, no exception option): only the ops QEMU
     /// marks MO_ALIGN (L32AI, S32RI, S32C1I) have their address rounded down.
@@ -326,6 +331,8 @@ pub const esp32: Config = .{
     .booleans = true,
     .fpu = true,
     .s32nb = true,
+    .cache_ops = false,
+    .er_operands = true,
     .unaligned_hw = true,
     .memctl_mask = 0x7,
     .coprocessor = true,

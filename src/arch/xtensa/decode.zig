@@ -613,7 +613,7 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
             11 => i.op = if (s == 0) .sra else .invalid,
             12 => i.op = if (cfg.mul16) .mul16u else .invalid,
             13 => i.op = if (cfg.mul16) .mul16s else .invalid,
-            15 => i.op = switch (r) {
+            15 => i.op = if (!cfg.cache_ops) .invalid else switch (r) {
                 0 => .lict,
                 1 => .sict,
                 2 => .licw,
@@ -800,6 +800,9 @@ fn decodeLsai(comptime cfg: Config, i: *Insn, w: u32, imm8: u32) void {
             i.imm = imm8 * 4;
         },
         7 => {
+            // The cache instructions; a core with no caches has none (the
+            // ESP32's ISA leaves op0 2, r 7 undefined: illegal).
+            if (!cfg.cache_ops) return;
             switch (t) {
                 0...7, 12, 14, 15 => {
                     i.op = switch (t) {

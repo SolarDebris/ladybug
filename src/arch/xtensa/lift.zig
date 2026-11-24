@@ -1232,13 +1232,16 @@ pub fn Lifter(comptime cfg: Config) type {
                     },
                     .any4, .all4, .any8, .all8 => {
                         // QEMU's translate_all: a carry out of the group.
+                        // The group is bs's aligned one (the operand's low
+                        // bits are not decoded).
                         const n: u5 = if (i.op == .any4 or i.op == .all4) 4 else 8;
                         const all = i.op == .all4 or i.op == .all8;
+                        const bs: u32 = i.s & ~@as(u32, n - 1);
                         const br = try self.sr(SR.BR);
-                        const mask: u32 = ((@as(u32, 1) << n) - 1) << @intCast(i.s);
+                        const mask: u32 = ((@as(u32, 1) << n) - 1) << @intCast(bs);
                         const m = try self.bin(.bit_and, br, try self.k(mask));
-                        const sum = try self.bin(.add, m, try self.k(if (all) @as(u32, 1) << @intCast(i.s) else mask));
-                        const v = try self.bin(.shr, sum, try self.k(@as(u32, i.s) + n));
+                        const sum = try self.bin(.add, m, try self.k(if (all) @as(u32, 1) << @intCast(bs) else mask));
+                        const v = try self.bin(.shr, sum, try self.k(bs + n));
                         try b.deposit(T, br, br, v, @intCast(i.t), 1);
                     },
                     .bf, .bt => {

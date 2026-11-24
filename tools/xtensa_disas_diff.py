@@ -3,7 +3,7 @@
 XT-6): capstone 5 has no Xtensa, so the reference is the objdump of
 firmware/build_xtensa.sh's toolchain (the dc233c overlay's binutils).
 
-    tools/xtensa_disas_diff.py [--core dc233c|lx106] [--n N] [--seed S]
+    tools/xtensa_disas_diff.py [--core dc233c|lx106|esp32] [--n N] [--seed S]
                                [--ladybug BIN] [--objdump OBJDUMP] [--elf F]
 
 Random instructions -- each a random first byte's length of random bytes,
@@ -31,6 +31,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "firmware", "images", "_build", "xtensa", "host", "bin")
 OBJDUMP = os.path.join(TOOLS, "xtensa-buildroot-linux-uclibc-objdump")
+ESP32_OBJDUMP = os.path.join(ROOT, "firmware", "images", "_tools", "espressif", "tools", "xtensa-esp-elf",
+                             "esp-14.2.0_20260121", "xtensa-esp-elf", "bin", "xtensa-esp32-elf-objdump")
 
 
 
@@ -101,14 +103,18 @@ def elf_lines(objdump, path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--core", default="dc233c", choices=("dc233c", "lx106"))
+    ap.add_argument("--core", default="dc233c", choices=("dc233c", "lx106", "esp32"))
     ap.add_argument("--n", type=int, default=100000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--ladybug", default=os.path.join(ROOT, "zig-out", "bin", "ladybug"))
-    ap.add_argument("--objdump", default=OBJDUMP)
+    ap.add_argument("--objdump", default=None, help="default: the Buildroot toolchain's (ESP-IDF's for esp32)")
     ap.add_argument("--elf", help="disassemble this ELF's code instead of random words")
     ap.add_argument("--show", type=int, default=20, help="differences to print")
     a = ap.parse_args(argv)
+    if a.objdump is None:
+        # The esp32 core's ISA (booleans, the FPU) is in ESP-IDF's toolchain's
+        # objdump (firmware/build_esp32.sh), not Buildroot's.
+        a.objdump = ESP32_OBJDUMP if a.core == "esp32" else OBJDUMP
     if not os.path.exists(a.objdump):
         print(f"xtensa_disas_diff: no {a.objdump} (firmware/build_xtensa.sh)")
         return 2

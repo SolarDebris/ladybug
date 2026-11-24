@@ -120,8 +120,11 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
     switch (i.op) {
         .invalid => return false,
         .ill, .ret, .retw, .isync, .rsync, .esync, .dsync, .excw, .memw, .extw, .nop, .rfe, .rfde, .rfwo, .rfwu,
-        .syscall, .simcall, .ret_n, .retw_n, .nop_n, .ill_n, .rer, .wer,
+        .syscall, .simcall, .ret_n, .retw_n, .nop_n, .ill_n,
         => try w.writeAll(mnemonic(i.op)),
+        // The ESP32's binutils prints RER's and WER's operands; dc233c's and
+        // lx106's (Buildroot's) leave them out.
+        .rer, .wer => if (cfg.er_operands) try w.print("{s}\ta{d}, a{d}", .{ mnemonic(i.op), t, s }) else try w.writeAll(mnemonic(i.op)),
         .jx, .callx0, .callx4, .callx8, .callx12, .ssr, .ssl, .ssa8l, .ssa8b, .iitlb, .idtlb => try w.print("{s}\ta{d}", .{ mnemonic(i.op), s }),
         .movsp, .nsa, .nsau, .ritlb0, .ritlb1, .rdtlb0, .rdtlb1, .pitlb, .pdtlb, .witlb, .wdtlb, .lict, .licw, .sict, .sicw, .ldct, .sdct, .mov_n => try w.print("{s}\ta{d}, a{d}", .{ mnemonic(i.op), t, s }),
         .rfi, .waiti, .ssai, .break_n => {
@@ -204,8 +207,14 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
         },
         .mac16 => try formatMac(w, i),
         .andb, .andbc, .orb, .orbc, .xorb => try w.print("{s}\tb{d}, b{d}, b{d}", .{ mnemonic(i.op), r, s, t }),
-        .any4, .all4 => try w.print("{s}\tb{d}, b{d}:b{d}:b{d}:b{d}", .{ mnemonic(i.op), t, s, s + 1, s + 2, s + 3 }),
-        .any8, .all8 => try w.print("{s}\tb{d}, b{d}:b{d}:b{d}:b{d}:b{d}:b{d}:b{d}:b{d}", .{ mnemonic(i.op), t, s, s + 1, s + 2, s + 3, s + 4, s + 5, s + 6, s + 7 }),
+        .any4, .all4 => {
+            const g = s & 0xc;
+            try w.print("{s}\tb{d}, b{d}:b{d}:b{d}:b{d}", .{ mnemonic(i.op), t, g, g + 1, g + 2, g + 3 });
+        },
+        .any8, .all8 => {
+            const g = s & 0x8;
+            try w.print("{s}\tb{d}, b{d}:b{d}:b{d}:b{d}:b{d}:b{d}:b{d}:b{d}", .{ mnemonic(i.op), t, g, g + 1, g + 2, g + 3, g + 4, g + 5, g + 6, g + 7 });
+        },
         .bf, .bt => try w.print("{s}\tb{d}, 0x{x}", .{ mnemonic(i.op), s, i.imm }),
         .movf, .movt => try w.print("{s}\ta{d}, a{d}, b{d}", .{ mnemonic(i.op), r, s, t }),
         .s32nb => {
