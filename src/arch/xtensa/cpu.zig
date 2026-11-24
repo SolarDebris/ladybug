@@ -830,6 +830,7 @@ pub fn Core(comptime cfg: Config) type {
                         self.updateCcompare(i);
                     },
                     SR.INTSET => sr[SR.INTSET] |= v & comptime cfg.typeMask(.software),
+                    SR.IBREAKENABLE => sr[n] = v & ((@as(u32, 1) << @intCast(cfg.nibreak)) - 1),
                     SR.INTCLEAR => sr[SR.INTSET] &= ~(v & comptime (cfg.typeMask(.software) | cfg.typeMask(.edge))),
                     else => sr[n] = v,
                 }
@@ -901,14 +902,43 @@ pub fn Core(comptime cfg: Config) type {
                     self.excCause(at, 29);
                     return self.leave();
                 }
-                // No data cache: ATOMCTL's bypass field.
+                // ATOMCTL's field for the page's cache attribute (QEMU's
+                // check_atomctl) -- the bypass field with no data cache;
+                // isolated memory always fails.
                 const atomctl = self.state.sr[SR.ATOMCTL];
-                const field: u32 = if (attr.isolate) 0 else (atomctl & 3);
+                const field: u32 = if (attr.isolate) 0 else if (!cfg.dcache) atomctl & 3 else switch (attr.cache) {
+                    .bypass => atomctl & 3,
+                    .wt => (atomctl >> 2) & 3,
+                    .wb => (atomctl >> 4) & 3,
+                    .none => 1,
+                };
                 if (field == 0) {
                     self.state.sr[SR.EXCVADDR] = va;
                     self.excCause(at, Cause.load_store_error);
                     return self.leave();
                 }
+                return 0;
+            }
+
+            fn hItlbHit(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                const at: u32 = @truncate(args[0]);
+                const va: u32 = @truncate(args[1]);
+                const res = self.mmu.translate(&self.state.sr, va, .fetch, self.cringOf(), self.space);
+                self.takeDirty();
+                _ = res catch {
+                    self.state.sr[SR.EXCVADDR] = va;
+                    self.excCause(at, self.mmu.cause);
+                    return self.leave();
+                };
+                return 0;
+            }
+
+            fn hPsWritten(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                const old: u32 = @truncate(args[0]);
+                const old_cring: u32 = if (old & PS.excm != 0) 0 else (old & PS.ring) >> PS.ring_shift;
+                if (old_cring != self.cringOf()) self.space.tlb.flush();
                 return 0;
             }
 
@@ -948,6 +978,8 @@ pub fn Core(comptime cfg: Config) type {
                     .rsil = hRsil,
                     .waiti = hWaiti,
                     .check_atomctl = hCheckAtomctl,
+                    .itlb_hit = hItlbHit,
+                    .ps_written = hPsWritten,
                     .tlb = hTlb,
                     .clock_sync = hClockSync,
                 };

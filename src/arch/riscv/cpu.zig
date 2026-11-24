@@ -298,6 +298,9 @@ pub fn Hart(comptime xlen: u8) type {
             sleep_pc: u64 = 0,
             clock_hook: ?emu.engine.ClockHook = null,
             monitor: interp.Monitor = .{},
+            /// The CSR write under way's mask: the bits it writes (all, but
+            /// for CSRRS and CSRRC). Only mip's SEIP looks.
+            csr_wmask: W = ~@as(W, 0),
             /// Misalignment faults only where an access asks for it (the A
             /// extension's): the runtime flag stays clear.
             unalign_trap: bool = false,
@@ -1044,6 +1047,9 @@ pub fn Hart(comptime xlen: u8) type {
                     }
                 }
                 if (was != c.priv) self.space.tlb.flush();
+                // QEMU's riscv_cpu_set_mode, on every trap, MRET and SRET:
+                // the LR reservation goes.
+                self.state.res_addr = ~@as(W, 0);
                 self.wake(self.last_retired);
                 if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = cause | (if (int) @as(u32, 1) << 31 else 0), .from = at, .to = self.state.pc });
             }
@@ -1504,12 +1510,11 @@ pub fn Hart(comptime xlen: u8) type {
                     0x342 => c.mcause = v,
                     0x343 => c.mtval = v,
                     0x344 => {
-                        // SEIP is the PLIC's line or'ed with the software's bit:
-                        // a CSRRS/CSRRC that leaves SEIP as read (the line's, say)
-                        // does not set the software's bit, as QEMU's write mask
-                        // keeps it out (software_seip changes only when written).
-                        const seip_read = self.mip() & IP.sei;
-                        const seip_sw = if ((v ^ seip_read) & IP.sei != 0) v & IP.sei else c.mip_sw & IP.sei;
+                        // SEIP is the PLIC's line or'ed with the software's bit,
+                        // which QEMU's rmw_mip64 sets from every write whose mask
+                        // has SEIP (CSRRW; CSRRS or CSRRC naming it) -- the line
+                        // high or not -- and from no other.
+                        const seip_sw = if (self.csr_wmask & IP.sei != 0) v & IP.sei else c.mip_sw & IP.sei;
                         c.mip_sw = (v & IP.sw & ~@as(W, IP.sei)) | seip_sw;
                     },
                     0x3a0...0x3a3 => {
@@ -1680,6 +1685,9 @@ pub fn Hart(comptime xlen: u8) type {
                         2 => old | v,
                         else => old & ~v,
                     };
+                    // The bits the instruction writes (QEMU's write mask).
+                    self.csr_wmask = if (f3 == 1) ~@as(W, 0) else v;
+                    defer self.csr_wmask = ~@as(W, 0);
                     if (!self.csrWrite(n, nv)) return self.raise(lift.Cause.illegal, at, w, w, false);
                 }
                 return old;
@@ -1706,6 +1714,7 @@ pub fn Hart(comptime xlen: u8) type {
                         if (to != .machine) st &= ~MS.mprv;
                         c.mstatus = st;
                         c.priv = to;
+                        self.state.res_addr = ~@as(W, 0); // as a trap's
                         self.state.pc = c.mepc;
                     },
                     lift.Sys.sret => {
@@ -1718,6 +1727,7 @@ pub fn Hart(comptime xlen: u8) type {
                         st &= ~MS.mprv;
                         c.mstatus = st;
                         c.priv = to;
+                        self.state.res_addr = ~@as(W, 0); // as a trap's
                         self.state.pc = c.sepc;
                     },
                     lift.Sys.wfi => {

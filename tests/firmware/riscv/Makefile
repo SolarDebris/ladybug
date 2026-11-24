@@ -7,7 +7,7 @@
 XLEN ?= 32
 CC  := clang
 LD  := ld.lld
-COMMON := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_plic
+COMMON := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_plic t_lrtrap t_seip
 ifeq ($(XLEN),64)
 # RAM at 0x80000000 is above medlow's +-2 GiB: medany.
 CFLAGS := --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mcmodel=medany
@@ -15,7 +15,7 @@ TESTS := $(COMMON) t_rv64 t_sv39 t_sv48
 OUT := build/rv64
 else
 CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32
-TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_sv32 t_plic
+TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_sv32 t_plic t_lrtrap t_seip
 OUT := build
 endif
 CFLAGS += -mno-relax -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra

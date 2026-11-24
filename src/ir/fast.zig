@@ -567,15 +567,16 @@ fn GuestLdExcl(comptime T: type, comptime AT: type) type {
                 tlbMiss(env, addr);
                 break :slow v;
             };
-            if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr };
+            if (env.monitor) |mon| mon.* = .{ .valid = true, .addr = addr, .val = raw };
             wr(T, x.d, @truncate(if (x.mem.signed) signExtend(raw, size) else raw));
             return go_next;
         }
     };
 }
 
-/// `guest_st_cond`: the store if the monitor holds the address, which it
-/// clears either way; the result is 1 if it stored. As `interp.exec`'s.
+/// `guest_st_cond`: the store if the monitor holds the address and the
+/// memory there still what the exclusive load read; the monitor is cleared
+/// either way; the result is 1 if it stored. As `interp.exec`'s.
 fn GuestStCond(comptime T: type, comptime AT: type) type {
     return struct {
         fn s(ip: *const Op, r: *Run) callconv(.c) u32 {
@@ -584,8 +585,25 @@ fn GuestStCond(comptime T: type, comptime AT: type) type {
             const addr: u64 = rd(AT, x.a);
             const size = x.mem.size.bytes();
             const ok = if (env.monitor) |mon| blk: {
-                const hit = mon.valid and mon.addr == addr;
+                var hit = mon.valid and mon.addr == addr;
                 mon.clear();
+                if (hit) {
+                    const now: u64 = if (tlbBytes(env, x.mem, addr, size, false)) |p| switch (x.mem.size) {
+                        .b => p[0],
+                        .w => std.mem.readInt(u16, p[0..2], x.mem.endian),
+                        .l => std.mem.readInt(u32, p[0..4], x.mem.endian),
+                        else => std.mem.readInt(u64, p[0..8], x.mem.endian),
+                    } else (access: {
+                        if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
+                        break :access env.memory.load(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem });
+                    }) catch |e| {
+                        var at = r.cur;
+                        at.op = x.x;
+                        r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .write, .err = e } };
+                        return go_stop;
+                    };
+                    hit = mon.stillHolds(now, size);
+                }
                 break :blk hit;
             } else false;
             if (ok) {

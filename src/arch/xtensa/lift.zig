@@ -76,6 +76,11 @@ pub const HelperId = enum(u32) {
     waiti,
     /// (pc, vaddr): S32C1I's ATOMCTL check.
     check_atomctl,
+    /// (pc, vaddr): IHI, IHU, IPFL's ITLB hit test (QEMU's
+    /// itlb_hit_test): a fetch's translation, refilling or raising.
+    itlb_hit,
+    /// (old PS): WSR PS changed the ring accesses are checked at, maybe.
+    ps_written,
     /// (op, a, b) -> result: the TLB instructions (`Tlb`).
     tlb,
     /// (): a block boundary a superblock trace swallowed.
@@ -729,7 +734,15 @@ pub fn Lifter(comptime cfg: Config) type {
                     SR.PS => {
                         var mask: u32 = PS.woe | PS.callinc | PS.owb | PS.um | PS.excm | PS.intlevel;
                         if (cfg.mmu == .ptp) mask |= PS.ring;
+                        if (cfg.mmu != .ptp) {
+                            try b.binop(.bit_and, T, try self.sr(n), v, try self.k(mask));
+                            return .end;
+                        }
+                        // The fast path's translations were checked at the old
+                        // ring (they carry none of their own).
+                        const old = try self.local(try self.sr(n));
                         try b.binop(.bit_and, T, try self.sr(n), v, try self.k(mask));
+                        try self.call(.ps_written, null, &.{old});
                         return .end;
                     },
                     SR.LBEG, SR.LEND => {
@@ -932,8 +945,10 @@ pub fn Lifter(comptime cfg: Config) type {
                         try b.guestLoad(T, d, try self.bin(.add, self.ar(i.s), try self.k(i.imm)), mo(.b, false, false));
                     },
                     .ihi, .ihu, .ipfl => {
-                        // The ITLB hit test: a fetch-side check QEMU makes; no
-                        // fault from the identity-mapped tests.
+                        // QEMU's itlb_hit_test: the address translated for a
+                        // fetch -- an ITLB refill, or the fetch's exception.
+                        const a = try self.local(try self.bin(.add, self.ar(i.s), try self.k(i.imm)));
+                        try self.call(.itlb_hit, null, &.{ try self.k(self.pc), a });
                     },
                     .ldct, .lict => try self.setAr(i.t, try self.k(0)),
                     .rer => try self.setAr(i.t, try self.k(0)),
@@ -1039,11 +1054,13 @@ pub fn Lifter(comptime cfg: Config) type {
                     .rsr => try self.setAr(i.t, try self.readSr(i.imm)),
                     .wsr => return self.writeSr(i.imm, try self.local(self.ar(i.t))),
                     .xsr => {
+                        // aT gets the register as it is (PTEVADDR's too, not
+                        // RSR's view of it), written before the new value
+                        // acts: XSR WINDOWBASE's lands in the window it named.
                         const nv = try self.local(self.ar(i.t));
-                        const old = try self.local(try self.readSr(i.imm));
-                        const f = try self.writeSr(i.imm, nv);
+                        const old = try self.local(if (i.imm == SR.PTEVADDR) try self.sr(SR.PTEVADDR) else try self.readSr(i.imm));
                         try self.setAr(i.t, old);
-                        return f;
+                        return self.writeSr(i.imm, nv);
                     },
                     .rur => try self.setAr(i.r, try self.local(try self.urReg(i.imm))),
                     .wur => try b.mov(T, try self.urReg(i.imm), self.ar(i.t)),

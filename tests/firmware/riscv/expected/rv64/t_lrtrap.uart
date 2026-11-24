@@ -1,0 +1,8 @@
+t_lrtrap: plain sc 00000000
+t_lrtrap: ecall sc 00000001
+t_lrtrap: ecalls 00000001
+t_lrtrap: mret sc 00000001
+t_lrtrap: sret sc 00000001
+t_lrtrap: ecalls 00000002
+t_lrtrap: word 00000007
+DONE 139b1b0e

@@ -34,6 +34,9 @@ pub const Config = struct {
     extended_l32r: bool,
     s32c1i: bool,
     atomctl: bool,
+    /// A data cache: S32C1I's ATOMCTL field then goes by the page's cache
+    /// attribute, not always the bypass field's.
+    dcache: bool = false,
     release_sync: bool,
     threadptr: bool,
     coprocessor: bool,
@@ -171,6 +174,7 @@ pub const dc233c: Config = .{
     .extended_l32r = true,
     .s32c1i = true,
     .atomctl = true,
+    .dcache = true,
     .release_sync = true,
     .threadptr = true,
     .coprocessor = true,

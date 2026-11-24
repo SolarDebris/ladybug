@@ -39,7 +39,11 @@ pub const Access = struct {
     write: bool,
     exec: bool,
     isolate: bool,
+    /// The cache attribute (S32C1I's ATOMCTL field goes by it).
+    cache: Cache = .none,
 };
+
+pub const Cache = enum { none, bypass, wt, wb };
 
 const region_mask: u32 = 0xe0000000;
 
@@ -192,6 +196,11 @@ pub fn Mmu(comptime cfg: Config) type {
                 a.read = true;
                 a.exec = attr & 1 != 0;
                 a.write = attr & 2 != 0;
+                a.cache = switch (attr & 0xc) {
+                    0 => .bypass,
+                    4 => .wb,
+                    else => .wt,
+                };
             } else if (attr == 13) {
                 a.read = true;
                 a.write = true;
@@ -202,9 +211,11 @@ pub fn Mmu(comptime cfg: Config) type {
 
         fn regionAccess(attr: u8) Access {
             return switch (attr & 0xf) {
-                0 => .{ .read = true, .write = true, .exec = false, .isolate = false },
-                1, 2, 4, 5 => .{ .read = true, .write = true, .exec = true, .isolate = false },
-                3 => .{ .read = false, .write = false, .exec = true, .isolate = false },
+                0 => .{ .read = true, .write = true, .exec = false, .isolate = false, .cache = .wt },
+                1 => .{ .read = true, .write = true, .exec = true, .isolate = false, .cache = .wt },
+                2 => .{ .read = true, .write = true, .exec = true, .isolate = false, .cache = .bypass },
+                4, 5 => .{ .read = true, .write = true, .exec = true, .isolate = false, .cache = .wb },
+                3 => .{ .read = false, .write = false, .exec = true, .isolate = false, .cache = .wb },
                 14 => .{ .read = true, .write = true, .exec = false, .isolate = true },
                 else => .{ .read = false, .write = false, .exec = false, .isolate = false },
             };

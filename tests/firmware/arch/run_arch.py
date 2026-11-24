@@ -76,14 +76,25 @@ ARCHES = {
         # board too); the rest keep gic-version=3 for t_gicv3. t_fp16
         # reports ID_AA64PFR0, whose GIC field says which.
         boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt",
-                "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on"},
+                "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on",
+                "t_el3b": "virt,secure=on,virtualization=on", "t_el2b": "virt,virtualization=on",
+                "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on"},
+        # t_smp3 has two cores.
+        qemu_test_extra={"t_smp3": ["-smp", "2"]},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
         # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
                    "t_el3": "../../../machines/virt-a53-secure.json",
-                   "t_el2": "../../../machines/virt-a53-el2.json"},
+                   "t_el2": "../../../machines/virt-a53-el2.json",
+                   "t_el3b": "../../../machines/virt-a53-secure.json",
+                   "t_el2b": "../../../machines/virt-a53-el2.json",
+                   "t_cnthctl": "../../../machines/virt-a53-el2.json",
+                   "t_smp3": "../../../machines/virt-a53-secure-smp2.json"},
         otest_flags={"t_el3": ["--board", "virt,secure=on,virtualization=on"],
-                     "t_el2": ["--board", "virt,virtualization=on"]}),
+                     "t_el2": ["--board", "virt,virtualization=on"],
+                     "t_el3b": ["--board", "virt,secure=on,virtualization=on"],
+                     "t_el2b": ["--board", "virt,virtualization=on"],
+                     "t_cnthctl": ["--board", "virt,virtualization=on"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(
         dir="../mips", make=["make", "-s"],
@@ -226,7 +237,7 @@ def run_qemu(a, elf, timeout=25):
         image = ["-bios", elf[:-4] + ".bin"] if a.get("image") == "bios" else ["-kernel", elf]
         cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}"] + image + \
-            a.get("qemu_extra", [])
+            a.get("qemu_extra", []) + a.get("qemu_test_extra", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
         uart, _ = qemu_oracle.run_until_done(cmd, ser, timeout, r"DONE |UNHANDLED|FAULT",
                                              settle=0.1, grace=3)
         return uart
@@ -248,7 +259,9 @@ UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
 # `oracle_retries` overrides it (Malta's, on -icount, needs none).
 ORACLE_RETRIES = 2
 
-TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3"}
+# t_cnthctl reads the counters (QEMU's real time); t_smp3's two cores
+# interleave as each scheduler has them.
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3", "t_cnthctl", "t_smp3"}
 FIRMWARE = os.path.dirname(HERE)
 
 

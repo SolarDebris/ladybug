@@ -39,10 +39,14 @@ pub const Regs = struct {
     s2: ?Stage2 = null,
     /// Stage 1 off (SCTLR_EL1.M clear) with stage 2 on: the VA is the IPA.
     s1_off: bool = false,
+    /// AT S1E1x/S1E0x: stage 2 for the walk's table reads only, the
+    /// output stage 1's IPA.
+    s2_tables_only: bool = false,
 };
 
-/// Stage 2's registers.
-pub const Stage2 = struct { vtcr: u64, vttbr: u64 };
+/// Stage 2's registers, and the core's physical address size
+/// (ID_AA64MMFR0.PARange) its start level is checked against.
+pub const Stage2 = struct { vtcr: u64, vttbr: u64, pa_bits: u7 = 40 };
 
 /// The status code of the last failed translation: ESR's DFSC/IFSC. On
 /// a walk that succeeds, the leaf descriptor (for AT's PAR_EL1).
@@ -188,11 +192,19 @@ fn stage2Walk(space: *AddressSpace, s2: Stage2, ipa: u64, gran16: bool, fault: *
         return AccessError.Translation;
     }
     const stride: u6 = g - 3;
-    var level: u3 = switch (g) {
-        16 => 3 - @as(u3, sl0),
-        else => 2 -% @as(u3, sl0),
-    };
-    if (level > 3) level = 0;
+    // SL0 counts from level 2 with the 4K granule, from 3 with 16K and
+    // 64K. A start the granule cannot have, or one whose concatenated
+    // tables T0SZ would not fill or would need more than 16 of, is a
+    // translation fault at level 0 (QEMU's check_s2_mmu_setup).
+    const start: i8 = if (g == 12) 2 - @as(i8, sl0) else 3 - @as(i8, sl0);
+    const startsize: i16 = @as(i16, inputsize) - ((3 - start) * @as(i16, stride) + g);
+    const bad_start = start < 0 or (start == 0 and (g != 12 or s2.pa_bits <= 42)) or
+        (start == 1 and ((g == 16 and s2.pa_bits <= 42) or (g == 14 and s2.pa_bits <= 40)));
+    if (bad_start or inputsize > s2.pa_bits or startsize < 1 or startsize > @as(i16, stride) + 4) {
+        fault.fsc = Fault.translation(0);
+        return AccessError.Translation;
+    }
+    var level: u3 = @intCast(start);
     var table: u64 = s2.vttbr & 0x0000_ffff_ffff_fffe;
     var first = true;
     while (true) {
@@ -386,11 +398,11 @@ pub fn translate(space: *AddressSpace, tlb: *Tlb, regs: Regs, va: u64, kind: Acc
         };
         if (!allowed(p, kind, priv)) {
             // Under stage 2 the entry would want its IPA's translation too.
-            if (regs.s2 == null) tlb.put(e);
+            if (regs.s2 == null or regs.s2_tables_only) tlb.put(e);
             fault.fsc = Fault.permission(lvl);
             return AccessError.Translation;
         }
-        if (regs.s2 != null) return finishStage2(space, tlb, regs, &e, out, va, kind, fault);
+        if (regs.s2 != null and !regs.s2_tables_only) return finishStage2(space, tlb, regs, &e, out, va, kind, fault);
         tlb.put(e);
         return out;
     }

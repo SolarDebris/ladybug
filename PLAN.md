@@ -4185,6 +4185,36 @@ new is built on it.
 - **D3. A proofreader pass** over M19 and M20 (RV64, EL2/EL3, Xtensa,
   ESP32-C3): read-only, against the architecture manuals and QEMU's
   source; each finding confirmed by a test that fails before the fix.
+  *Fixed 2026-11-24*, each checked on QEMU 11.1.1 first (the test in
+  brackets): AArch64 -- CNTHCTL_EL2 resets to 3 and its EL1PCTEN/EL1PCEN
+  trap to EL2, CNTKCTL_EL1's EL0 traps are EC 0x18 to EL1 (t_cnthctl);
+  CNTPS_* at Secure EL1 without SCR_EL3.ST trap to EL3 (t_el3b);
+  HCR_EL2.DC; AT S1E1x/S1E0x walk stage 1's tables through stage 2, a
+  stage 2 fault there from EL1 goes to EL2, PAR_EL1.S/PTW; a VTCR_EL2
+  start level or concatenation it cannot have faults, 16K's SL0 counts
+  from level 3 (unreachable: no 16K on the A53/A57) (t_el2b); a bare ELF
+  on secure=on has no PSCI and every core starts at EL3, a secondary's
+  GIC accesses carry its security state, CPU_ON with EL3 starts at
+  Non-secure EL2 (t_el3b, t_smp3 on virt-a53-secure-smp2); a
+  store-exclusive compares the bytes the exclusive load read, on one core
+  and across cores, LDXP/STXP all 128 bits (t_excl, t_smp3); a GICv2
+  SPI's active state per CPU (t_smp3). RISC-V -- traps, MRET and SRET
+  drop the LR reservation (t_lrtrap); mip.SEIP's software bit by the
+  write mask (t_seip). Xtensa -- XSR WINDOWBASE writes aT in the old
+  window, XSR PTEVADDR reads raw, IBREAKENABLE masked, WSR PS that moves
+  the ring flushes the fast path, S32C1I's ATOMCTL field by cache
+  attribute (dc233c has a data cache), IHI/IHU/IPFL are the ITLB hit
+  test (t_mmu2). *Not bugs:* HCR_EL2.TSC stays writable on QEMU 11 with
+  or without EL3 (HCD is masked with EL3), as ladybug has it; RFI 0/1/
+  above nlevel -- QEMU 11.1.1 segfaults on RFI 1, so ladybug's
+  IllegalInstruction stays. *Not done:* TLBI IPAS2E1IS/IPAS2LE1IS
+  broadcast (untested: QEMU's flushes only its stage-2 walk TLB on every
+  CPU, which ladybug's combined TLB has no counterpart of). *Found on the
+  way, open:* QEMU's GICv2 keeps an SPI's pending bit per CPU (taken
+  again on the CPU that already took it), ladybug's is shared; QEMU's
+  PLIC leaves a source claimed while its line is high un-pending until
+  the completion, ladybug re-pends it at the claim (visible in the
+  pending register between the two).
 - **D4. Documents.** §1 still says M14 is under way: rewrite it for
   M14-M21 (eight architecture families, SMP, the secure chain, the
   ESP32-C3) and bring README.md's status and architecture list to the

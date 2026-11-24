@@ -298,7 +298,6 @@ pub const Session = struct {
         }
         self.sys.space.tlb.flush();
         if (sm.bound) |b| if (b != i) {
-            self.saveMonitor(b);
             sm.bound = null;
         };
     }
@@ -1470,7 +1469,9 @@ pub const Session = struct {
         tick_ns: u32 = 1,
         /// Which core the address space is bound to.
         bound: ?u8 = null,
-        /// Each core's exclusive monitor's granule as it left it.
+        /// Unused (M22 D3): a core's conditional store compares the bytes
+        /// its exclusive load read, as QEMU's does, which is all another
+        /// core's stores can change. Kept for the snapshot format.
         mon_bytes: [max_cores][16]u8 = @splat(@splat(0)),
         mon_ok: [max_cores]bool = @splat(false),
         /// Turns taken (for --engine-stats).
@@ -1557,7 +1558,6 @@ pub const Session = struct {
     /// at core `i`, for its turn.
     fn bindCore(self: *Session, i: u8) void {
         const sm = self.smp.?;
-        if (sm.bound) |b| if (b != i) self.saveMonitor(b);
         self.sys.space.switchCore(i);
         if (self.trace_rec) |r| r.switchCore(i);
         switch (self.coreAt(i).*) {
@@ -1575,7 +1575,6 @@ pub const Session = struct {
                 }
             },
         }
-        if (sm.bound) |b| if (b != i) self.checkMonitor(i);
         sm.bound = i;
     }
 
@@ -1611,43 +1610,6 @@ pub const Session = struct {
             inline else => |*c| {
                 c.engine.kicked = true;
                 if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
-            },
-        }
-    }
-
-    /// The granule core `i`'s exclusive monitor holds, as the core leaves
-    /// it (its own translation still in place).
-    fn saveMonitor(self: *Session, i: u8) void {
-        const sm = self.smp.?;
-        sm.mon_ok[i] = false;
-        switch (self.coreAt(i).*) {
-            inline else => |*c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "monitorPtr")) {
-                const m = c.cpu.monitorPtr();
-                if (m.valid) {
-                    const at = m.addr & ~@as(u64, 15);
-                    if (self.sys.space.readVirtual(at, &sm.mon_bytes[i])) |_| {
-                        sm.mon_ok[i] = true;
-                    } else |_| {}
-                }
-            },
-        }
-    }
-
-    /// Core `i` is back: its exclusive monitor goes if another core changed
-    /// the granule meanwhile -- QEMU's store-exclusive compares the value
-    /// the exclusive load saw, so a store of a different value is what
-    /// fails it.
-    fn checkMonitor(self: *Session, i: u8) void {
-        const sm = self.smp.?;
-        switch (self.coreAt(i).*) {
-            inline else => |*c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "monitorPtr")) {
-                const m = c.cpu.monitorPtr();
-                if (!m.valid or !sm.mon_ok[i]) return;
-                var now: [16]u8 = undefined;
-                const at = m.addr & ~@as(u64, 15);
-                if (self.sys.space.readVirtual(at, &now)) |_| {
-                    if (!std.mem.eql(u8, &now, &sm.mon_bytes[i])) m.clear();
-                } else |_| m.clear();
             },
         }
     }
