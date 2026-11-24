@@ -44,6 +44,14 @@ pub const Mode = struct {
     /// Alternative half precision (no infinities or NaNs). Only the half
     /// conversions look at it.
     ahp: bool = false,
+    /// `nearest` rounds ties away from zero (RISC-V's RMM) instead of to
+    /// even. Not an FPSCR field: the IR's `FpAttr.round` sets it.
+    ties_away: bool = false,
+    /// RISC-V's flavour, as QEMU's softfloat runs target/riscv (PLAN.md
+    /// M24): tininess is detected after rounding, a NaN converts to the
+    /// largest integer, and minNum/maxNum are IEEE 754-2019's
+    /// minimumNumber/maximumNumber. Not an FPSCR field: `FpAttr.rv`.
+    riscv: bool = false,
 
     pub fn fromFpscr(fpscr: u32) Mode {
         return .{
@@ -238,23 +246,16 @@ fn roundFmt(comptime M: u16, comptime bias: i32, comptime field_limit: i64, sign
         const rem: u128 = if (s >= 128) sig else sig & ((@as(u128, 1) << @intCast(s)) - 1);
         mant = kept;
         inexact = rem != 0;
-        if (inexact) round_up = switch (m.rmode) {
-            // Ties to even. With 129+ bits dropped, sig is below half.
-            .nearest => s <= 128 and blk: {
-                const half: u128 = @as(u128, 1) << @intCast(s - 1);
-                break :blk rem > half or (rem == half and kept & 1 == 1);
-            },
-            .plus => !sign,
-            .minus => sign,
-            .zero => false,
-        };
+        if (inexact) round_up = roundsUp(m, sign, kept, rem, s);
     }
     if (round_up) mant += 1;
 
     if (inexact) {
         flags.* |= IXC;
-        // Tininess is decided before rounding (ARM).
-        if (tiny) flags.* |= UFC;
+        // Tininess is decided before rounding (ARM), or after it (RISC-V:
+        // a result that rounds to the smallest normal at the format's
+        // precision with an unbounded exponent is not tiny).
+        if (tiny and (!m.riscv or tinyAfterRounding(M, sign, sig, exp, top, emin, m))) flags.* |= UFC;
     }
 
     // Encode: for a normal, the hidden bit adds one to the exponent field, so
@@ -263,6 +264,36 @@ fn roundFmt(comptime M: u16, comptime bias: i32, comptime field_limit: i64, sign
     const enc: i128 = (@as(i128, biased) << M) + @as(i128, @intCast(mant));
     if (enc >= (@as(i128, field_limit) << M)) return null;
     return @intCast(enc);
+}
+
+/// Does dropping the low `s` bits of a value (`kept` above them, `rem` the
+/// bits dropped, nonzero) round its magnitude up, in `m`'s mode?
+fn roundsUp(m: Mode, sign: bool, kept: u128, rem: u128, s: u32) bool {
+    return switch (m.rmode) {
+        // Ties to even (or away). With 129+ bits dropped, sig is below half.
+        .nearest => s <= 128 and blk: {
+            const half: u128 = @as(u128, 1) << @intCast(s - 1);
+            break :blk rem > half or (rem == half and (m.ties_away or kept & 1 == 1));
+        },
+        .plus => !sign,
+        .minus => sign,
+        .zero => false,
+    };
+}
+
+/// Tininess after rounding (QEMU's uncanon_normal without
+/// tininess_before_rounding): a value below 2^emin is tiny unless,
+/// rounded to M+1 significant bits as if the exponent were unbounded, it
+/// becomes 2^emin.
+fn tinyAfterRounding(comptime M: u16, sign: bool, sig: u128, exp: i32, top: i32, emin: i32, m: Mode) bool {
+    if (top < emin - 1) return true;
+    const shift: i32 = (top - M) - exp;
+    if (shift <= 0) return true;
+    const s: u32 = @intCast(shift);
+    const kept: u128 = if (s >= 128) 0 else sig >> @intCast(s);
+    const rem: u128 = if (s >= 128) sig else sig & ((@as(u128, 1) << @intCast(s)) - 1);
+    if (rem == 0 or !roundsUp(m, sign, kept, rem, s)) return true;
+    return kept + 1 != @as(u128, 1) << (M + 1);
 }
 
 fn overflow(comptime F: type, sign: bool, m: Mode, flags: *u32) F.Bits {
@@ -522,6 +553,7 @@ pub fn minNum(comptime F: type, a: F.Bits, b: F.Bits, m: Mode) Result(F.Bits) {
 }
 
 fn minMaxNum(comptime F: type, a0: F.Bits, b0: F.Bits, want_max: bool, m: Mode) Result(F.Bits) {
+    if (m.riscv) return minMaxNumber(F, a0, b0, want_max, m);
     var a = a0;
     var b = b0;
     const qa = F.isNan(a) and !F.isSnan(a);
@@ -529,6 +561,24 @@ fn minMaxNum(comptime F: type, a0: F.Bits, b0: F.Bits, want_max: bool, m: Mode) 
     // A single quiet NaN is replaced by the infinity that loses.
     const loser = F.infinity(want_max);
     if (qa and !qb and !F.isSnan(b)) a = loser else if (qb and !qa and !F.isSnan(a)) b = loser;
+    return minMax(F, a, b, want_max, m);
+}
+
+/// IEEE 754-2019 minimumNumber/maximumNumber (RISC-V's FMIN/FMAX from
+/// priv 1.11, QEMU's minmax with float_minmax_isnumber): a NaN loses to a
+/// number, a signalling one raising invalid; two NaNs give the default NaN
+/// (invalid if either signals); -0 is below +0.
+fn minMaxNumber(comptime F: type, a0: F.Bits, b0: F.Bits, want_max: bool, m: Mode) Result(F.Bits) {
+    var fl: u32 = 0;
+    const a = flushIn(F, a0, m, &fl);
+    const b = flushIn(F, b0, m, &fl);
+    const na = F.isNan(a);
+    const nb = F.isNan(b);
+    if (na or nb) {
+        if (F.isSnan(a) or F.isSnan(b)) fl |= IOC;
+        if (na and nb) return .{ .value = F.default_nan, .flags = fl };
+        return .{ .value = if (na) b else a, .flags = fl };
+    }
     return minMax(F, a, b, want_max, m);
 }
 
@@ -619,7 +669,9 @@ pub fn toIntRounded(comptime F: type, x0: F.Bits, bits: u8, signed: bool, fbits:
     const x = flushIn(F, x0, m, &fl);
     const maxv: i128 = if (signed) (@as(i128, 1) << @intCast(bits - 1)) - 1 else (@as(i128, 1) << @intCast(bits)) - 1;
     const minv: i128 = if (signed) -(@as(i128, 1) << @intCast(bits - 1)) else 0;
-    if (F.isNan(x)) return .{ .value = 0, .flags = fl | IOC };
+    // A NaN is 0 on ARM, the largest value on RISC-V (QEMU's
+    // parts_float_to_sint/uint).
+    if (F.isNan(x)) return .{ .value = if (m.riscv) sat(maxv, bits) else 0, .flags = fl | IOC };
     const sign = F.neg(x);
     if (F.isInf(x)) return .{ .value = sat(if (sign) minv else maxv, bits), .flags = fl | IOC };
     if (F.isZero(x)) return .{ .value = 0, .flags = fl };

@@ -809,7 +809,15 @@ fn sfRound(r: op.FpRound, ctl: u32) sf.RMode {
 
 /// The FP ops, on the softfloat. `v` holds the value operands.
 fn fpCompute(inst: *const Inst, v: []const u64, ctl: u32) FpResult {
-    const m = sf.Mode.fromFpscr(ctl);
+    var m = sf.Mode.fromFpscr(ctl);
+    if (inst.fp.rv) {
+        m.riscv = true;
+        m.dn = true;
+        if (inst.fp.round != .control) {
+            m.rmode = sfRound(inst.fp.round, ctl);
+            m.ties_away = inst.fp.round == .away;
+        }
+    }
     const a = inst.fp;
     return switch (a.fmt) {
         .f16 => fpIn(sf.F16, inst, v, m, ctl),
