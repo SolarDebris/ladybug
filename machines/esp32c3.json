@@ -69,7 +69,9 @@
       "size": "0x1000",
       "irq": 21,
       "args": {
-        "console": true
+        "console": true,
+        "rx": "console",
+        "tick_ns": 8
       }
     },
     {
@@ -123,7 +125,7 @@
     },
     {
       "name": "efuse",
-      "plugin": "../plugins/esp32c3.lua",
+      "plugin": "esp32c3",
       "model": "efuse",
       "base": "0x60008800",
       "size": "0x800",
@@ -222,14 +224,23 @@
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
       "base": "0x60024000",
-      "size": "0x17000",
+      "size": "0x16000",
       "args": {
         "offset": "0x24000"
       }
     },
     {
+      "name": "aes",
+      "plugin": "esp32c3",
+      "model": "aes",
+      "base": "0x6003a000",
+      "size": "0x1000",
+      "irq": 48,
+      "args": {}
+    },
+    {
       "name": "sha",
-      "plugin": "../plugins/esp32c3.lua",
+      "plugin": "esp32c3",
       "model": "sha",
       "base": "0x6003b000",
       "size": "0x1000",
@@ -237,13 +248,54 @@
       "args": {}
     },
     {
+      "name": "rsa",
+      "plugin": "esp32c3",
+      "model": "rsa",
+      "base": "0x6003c000",
+      "size": "0x1000",
+      "irq": 47,
+      "args": {}
+    },
+    {
+      "name": "ds",
+      "plugin": "esp32c3",
+      "model": "ds",
+      "base": "0x6003d000",
+      "size": "0x1000",
+      "args": {}
+    },
+    {
+      "name": "hmac",
+      "plugin": "esp32c3",
+      "model": "hmac",
+      "base": "0x6003e000",
+      "size": "0x1000",
+      "args": {}
+    },
+    {
+      "name": "gdma",
+      "plugin": "esp32c3",
+      "model": "gdma",
+      "base": "0x6003f000",
+      "size": "0x1000",
+      "irqs": [
+        44,
+        45,
+        46
+      ],
+      "args": {
+        "dram": "0x3fc80000",
+        "dram_size": "0x60000"
+      }
+    },
+    {
       "name": "io7",
       "plugin": "../plugins/esp32c3.lua",
       "model": "io",
-      "base": "0x6003c000",
-      "size": "0x84000",
+      "base": "0x60040000",
+      "size": "0x80000",
       "args": {
-        "offset": "0x3c000"
+        "offset": "0x40000"
       }
     },
     {

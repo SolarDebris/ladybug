@@ -119,6 +119,15 @@ the SPI flash, held in a region of its own that the flash controller and
 the cache models of `plugins/esp32c3.lua` read; the mask ROM is `"bios"`,
 loaded at 0x40000000, where the core starts.
 
+The crypto blocks call each other as the fork's do (SHA and AES through
+GDMA, HMAC reading eFuse keys, DS driving HMAC, AES, SHA and RSA), so those
+peripherals (`efuse`, `sha`, `aes`, `rsa`, `ds`, `hmac`, `gdma`) name the
+plugin by its name, `"plugin": "esp32c3"`: a script named by a path is
+loaded afresh, with a Lua state of its own, while one named by its name is
+the instance already loaded (the first peripheral's), whose state they
+share. UART0's `"rx": "console"` takes console input (`--console-in`,
+`--replay-input`) while a receive interrupt is enabled.
+
 | Field | Meaning |
 |---|---|
 | `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |
