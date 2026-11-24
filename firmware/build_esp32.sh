@@ -33,7 +33,7 @@ ROM32_SHA=9115bbcd03da9f54d3baca5ad94d588a43da54ed332347137ba3dc9010df258b
 # pointers moved), which the fork maps for cpu1 alone.
 ROM32_APP_SHA=6d3240e7cdb1ec9c1d683515e0a8578e9fb8ece3e7736cb9a996512c656e8442
 # What the app build gives (two builds, the same bytes).
-FLASH32_SHA=""
+FLASH32_SHA=1f1405e8feba74b1c21c923b926bc81f60fe2d67b861adede76cce5b0d3a2850
 
 build_qemu_xtensa() {
     if [[ -x "$QEMU_PREFIX/bin/qemu-system-xtensa" ]]; then
@@ -65,36 +65,9 @@ open(sys.argv[2], "wb").write(bytes.fromhex(hexs))' "$IDF_DIR/tools/idf_py_actio
 }
 
 build_app32() {
-    [[ -d "$IDF_DIR/.git" ]] || { echo "no ESP-IDF: run $0 idf first" >&2; exit 1; }
-    local tc py
-    tc="$(echo "$IDF_TOOLS_PATH"/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin)"
-    py="$(echo "$IDF_TOOLS_PATH"/python_env/idf5.5_py*_env)"
-    export PATH="$py/bin:$tc:$PATH" IDF_PYTHON_ENV_PATH="$py"
-    export ESP_ROM_ELF_DIR="$(echo "$IDF_TOOLS_PATH"/tools/esp-rom-elfs/*)/"
-    export IDF_PATH="$IDF_DIR" IDF_SKIP_CHECK_SUBMODULES=1
-    export GIT_CEILING_DIRECTORIES="$IMG"
-    local proj="${WORK:-$IMG/_build}/esp32-hello_world"
-    rm -rf "$proj"; mkdir -p "$(dirname "$proj")"
-    cp -r "$IDF_DIR/examples/get-started/hello_world" "$proj"
-    cat > "$proj/sdkconfig.defaults" <<'EOF'
-CONFIG_IDF_TARGET="esp32"
-CONFIG_APP_REPRODUCIBLE_BUILD=y
-CONFIG_APP_COMPILE_TIME_DATE=n
-EOF
-    say "build hello_world for the esp32 (log: $proj/build.log)"
-    (cd "$proj" && python3 "$IDF_PATH/tools/idf.py" -B build set-target esp32 build) > "$proj/build.log" 2>&1 \
-        || { tail -40 "$proj/build.log" >&2; exit 1; }
-    local out="$DEST/hello_world"
-    mkdir -p "$out"
-    (cd "$proj/build" && python3 -m esptool --chip esp32 merge_bin --output "$out/flash.bin.new" \
-        --fill-flash-size 4MB @flash_args) >> "$proj/build.log" 2>&1
-    mv "$out/flash.bin.new" "$out/flash.bin"
-    cp "$proj/build/hello_world.elf" "$out/hello_world.elf"
-    cp "$proj/build/bootloader/bootloader.elf" "$out/bootloader.elf"
-    cp "$proj/sdkconfig" "$out/sdkconfig"
-    write_efuse32 "$out/efuse.bin"
-    rm -rf "$proj"
-    check "$FLASH32_SHA" "$out/flash.bin"
+    build_project esp32 xtensa-esp-elf "$IDF_DIR/examples/get-started/hello_world" hello_world "$DEST/hello_world"
+    write_efuse32 "$DEST/hello_world/efuse.bin"
+    check "$FLASH32_SHA" "$DEST/hello_world/flash.bin"
 }
 
 case "${1:-all}" in

@@ -56,8 +56,8 @@ export IDF_TOOLS_PATH="$TOOLS/espressif"
 # What the app build gives (two builds, the same bytes).
 FLASH_SHA=1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61
 # M23's apps (build_apps).
-CRYPTO_SHA=""
-ECHO_SHA=""
+CRYPTO_SHA=f5fe3073989f68b24a6e608926f891bd0e29a22ff526750ace72b9ee088e1620
+ECHO_SHA=b47b70b03b856f227c456ef1a13cdb1405c7be9bb4c625c4f1ffbd80a58ec00e
 
 say() { printf '==> %s\n' "$*"; }
 
