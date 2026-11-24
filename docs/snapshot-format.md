@@ -81,7 +81,9 @@ from the running build's.
               sleep state, the exclusive monitor, the interrupt
               trigger, the v8-M banked registers; A profile: the state,
               banked registers, SCTLR, sleep state, the monitor, the
-              VIC's registers)
+              VIC's registers), with every byte that is not part of a
+              value (padding, a null optional's payload) zero, so the
+              same state is the same bytes (`snapfile.canonicalBytes`)
 
 This section is only meaningful to a ladybug with the same `Core` layout
 (the hash checks it); the CPUS section is the portable description of
@@ -172,7 +174,9 @@ ENGN; CPUS, CORE and ENGN hold core 0. Absent with one core.
     len      u32, bytes  the scheduler's state (src/session.zig `Smp.encode`:
                          the machine clock, the time warped, the core
                          whose turn is next, the round's budget, what is
-                         left of the turn under way, rr's kick timer, the
+                         left of the turn under way, rr's kick timer, a
+                         kick pending on the running core (a byte, after
+                         the bound core's; zero in files before M22), the
                          exit requests, each core's exclusive-monitor
                          granule as it left it)
     ncores   u32         cores 1..

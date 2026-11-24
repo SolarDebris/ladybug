@@ -4143,6 +4143,48 @@ new is built on it.
   until run_arch's retry. Make the oracle deterministic instead
   (-icount on the oracle's Malta, or the PIT held off until the test
   arms it) so the retry can go, or prove it can't and say why here.
+
+  **D1, D2 done (2026-11-24).** *D1*, two causes, neither in the
+  registers or memory. (1) A Lua plugin's host fast path -- the `fast`
+  shadows, `live`, `captures`, `wshadow` hash maps -- was written in
+  iteration order, which is the map's insert/remove history (tombstones);
+  a restore inserts in the saved order, so the restored run saved the
+  same entries in another order: the "UART and RTC state" difference (the
+  pl011 and pl031 plugins shadow registers). lua_plugin.zig now writes
+  them in key order, and the counters field by field (asBytes copied
+  their padding). (2) A core's `Core` (non-extern) was written as its raw
+  bytes, and the A-profile GIC's copy likewise: padding and a null
+  optional's payload are whatever the stack held where saveCore built the
+  struct, so two straight two-CPU runs differed in the last two bytes of
+  CORE (Release; a Debug build fills them with 0xaa). snapfile
+  `canonicalBytes` writes a value in its own layout with every byte that
+  is not a value zero (structs by field, optionals and tagged unions by
+  Zig's layout, checked by tests); CORE, both GIC copies (A32's no longer
+  leaves `notify` undefined, and keeps peers/space over a restore as
+  A64's does) and DEVS' timers use it. The proofreader's `Smp.kicked`
+  finding: the SMP section now carries it (the spare byte after `bound`)
+  and a restore sets the running core's `engine.kicked` from it. Not the
+  D1 cause, and not reached in the armsr or RV32 boots (a 7-instruction
+  run-slice probe over 150M instructions never stopped with a kick
+  pending: the kicking instruction ends its block and the engine takes
+  the kick before the budget), but a restore must not drop it. Gate:
+  `snapboot` (tests/firmware/linux/snapshot_boot_check.py): armsr armv8
+  on GICv2, GICv3 and two CPUs, the secure chain, armsr armv7, RV32 with
+  two harts -- snapshot at 31234567, restore, run to 60M; the snapfile
+  and console the straight run's byte for byte, and two straight runs'
+  identical; skipped without the images. Before the fix it failed on all
+  but RV32. *D2*: the Malta oracle's PIT is QEMU's i8254, whose channel 0
+  is armed at reset (65536 ticks, 55 ms) on QEMU_CLOCK_VIRTUAL -- host
+  time without -icount; when QEMU (slowed by `-d exec,cpu` and a loaded
+  host) took longer than that to reach t_except's handlers, IP2 was set
+  in the Cause they read. oracle_mips.py's trace run takes --qemu-args,
+  run_arch gives mips and mipsel `-icount shift=3,sleep=off` (the PIT is
+  then 55M instructions away, every run) and `oracle_retries=0` (the
+  other arches keep ORACLE_RETRIES). t_except passed 20 of 20 on each
+  byte order with no retry while a full gate ran; the whole mips/mipsel
+  suites match QEMU's traces on the new clock. (The host-time oracle also
+  matched 20 of 20 at that load, ~6 on 24 cores: the flake needs a
+  slower start than this machine gave.)
 - **D3. A proofreader pass** over M19 and M20 (RV64, EL2/EL3, Xtensa,
   ESP32-C3): read-only, against the architecture manuals and QEMU's
   source; each finding confirmed by a test that fails before the fix.
