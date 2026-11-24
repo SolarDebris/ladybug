@@ -1900,6 +1900,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "mem_write", devMemWrite },
     .{ "mem_fill", devMemFill },
     .{ "fuzz_input", devFuzzInput },
+    .{ "fuzz_active", devFuzzActive },
     .{ "shadow", devShadow },
     .{ "shadowed", devShadowed },
     .{ "counter", devCounter },
@@ -2228,6 +2229,13 @@ fn devFuzzInput(L0: ?*State) callconv(.c) c_int {
     const n = c.luaL_checkinteger(L, 2);
     if (n < 1 or n > 8) return c.luaL_argerror(L, 2, "1 to 8 bytes");
     if (d.inst.fuzzInput(@intCast(n))) |v| c.lua_pushinteger(L, @bitCast(v)) else c.lua_pushnil(L);
+    return 1;
+}
+
+fn devFuzzActive(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    c.lua_pushboolean(L, @intFromBool(d.inst.fuzzActive()));
     return 1;
 }
 

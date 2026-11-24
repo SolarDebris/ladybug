@@ -14,7 +14,8 @@
 --             distance from 0x60000000.
 --   uart      hw/char/esp32_uart.c with esp32c3_uart.c's changes: the TX
 --             FIFO drains at once to the console (UART0; UART1 has no
---             backend and drops what it is sent), no receive.
+--             backend and drops what it is sent). Receive from the console
+--             (`"rx": "console"`) or from the fuzz input (`"rx": "fuzz"`).
 --   system    SYSTEM's clock registers and the CPU-to-CPU interrupts.
 --   gpio      the boot strap.
 --   spi       SPI1, the flash controller and the gd25q32 flash chip on it.
@@ -126,6 +127,13 @@ function uart.create(dev, args)
     -- interrupt is enabled (QEMU's chardev hands what has come in whenever its
     -- main loop runs; the poll is the host's, not a timer of the machine).
     rx_console = args.rx == "console",
+    -- Fuzz input (`"rx": "fuzz"`, PLAN.md M23 FZ-1): whenever the firmware
+    -- finds the receive FIFO empty (a STATUS or FIFO read), the next input
+    -- byte arrives in it; the input running out ends the run. Nothing
+    -- arrives before there is an input (the ROM's boot to the start point
+    -- reads STATUS). Not QEMU's: a fuzzing harness, as the `fuzz` unmapped
+    -- policy is.
+    rx_fuzz = args.rx == "fuzz",
     poll = math.tointeger(args.poll) or 10000,
     tick = math.tointeger(args.tick_ns) or 8,
     polling = false,
@@ -229,6 +237,11 @@ end
 
 function uart.read(self, dev, offset, size)
   if offset >= UART_REG_CNT * 4 then return 0 end
+  if self.rx_fuzz and self.rx_cnt == 0 and (offset == STATUS or offset == FIFO)
+      and dev:fuzz_active() then
+    local b = dev:fuzz_input(1)
+    if b then uart_receive(self, dev, {b}) end
+  end
   if offset == CONF1 then return self.conf1 end
   if offset == FIFO then
     if self.rx_cnt == 0 and self.rx_rd == self.rx_wr then return 0xee end
