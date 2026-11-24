@@ -133,12 +133,19 @@ fn primed(
     // needs every block boundary, which is exactly what a trace swallows --
     // but the flag is accepted and applied, so a campaign can say so.
     s.setTraceOpt(!opts.no_trace_opt);
-    const fz = try s.fuzzer(.{
+    const fz = s.fuzzer(.{
         .start = startSpec(opts.start, s),
         .max_insns = opts.max_insns,
         .map_size = opts.map_size,
         .external_map = external_map,
-    });
+    }) catch |e| switch (e) {
+        error.UnsupportedArch => {
+            try err.print("ladybug: fuzz drives one core; this machine has {d}\n", .{s.coreCount()});
+            s.destroy();
+            return null;
+        },
+        else => return e,
+    };
     errdefer fz.destroy();
     fz.prime() catch |e| {
         if (s.sys.failure.message()) |m| {
@@ -172,6 +179,10 @@ const fuzz_usage =
     \\                          pc= may name an ELF symbol
     \\      --max-insns N       instructions per input before a hang [default: 1000000]
     \\      --iters N          standalone: stop after N execs (0 = forever)
+    \\      --seed N           standalone: the mutator's seed [default: 0xfaceb00c];
+    \\                         the same seed, corpus, image and budget find the
+    \\                         same inputs at the same execs
+    \\      --stop-on-crash    standalone: end at the first crashing exec
     \\      --map-size N        coverage map size (power of two) [default: 64K]
     \\      --mmio-models FILE per-site MMIO models, loaded (read-only input)
     \\      --mmio-models-out F  write discovered/inferred models here
@@ -243,12 +254,14 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     }
     try err.print("ladybug fuzz: {d} seed input(s), start {s}\n", .{ queue.items.len, @tagName(opts.start) });
 
-    var prng = std.Random.DefaultPrng.init(0xfaceb00c);
+    var prng = std.Random.DefaultPrng.init(opts.seed);
     const rand = prng.random();
     var buf: [MAX_INPUT]u8 = undefined;
 
     var saved: u64 = 0;
     var crashes: u64 = 0;
+    // The first crashing exec, counting from 1.
+    var first_crash: ?u64 = null;
     const start_ns = monoNs();
     const limit = opts.iters;
 
@@ -260,8 +273,10 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
 
         // Save a crash or a queue input only when it reached new code, so
         // the output dirs hold distinct paths rather than thousands of
-        // near-identical mutations.
-        if (r.new_edges > 0) {
+        // near-identical mutations (and, with --stop-on-crash, the crash).
+        const first = r.outcome == .crash and first_crash == null;
+        if (first) first_crash = i + 1;
+        if (r.new_edges > 0 or (first and opts.stop_on_crash)) {
             if (r.outcome == .crash) {
                 crashes += 1;
                 try writeCase(io, crash_path, crashes, input, err);
@@ -270,6 +285,10 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
                 try queue.append(gpa, try gpa.dupe(u8, input));
                 try writeCase(io, queue_path, saved, input, err);
             }
+        }
+        if (first and opts.stop_on_crash) {
+            i += 1;
+            break;
         }
         if (i != 0 and i % 2000 == 0) try report(err, i, fz, monoNs() - start_ns);
     }
@@ -280,6 +299,7 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         "done: {d} execs, {d} edges, {d} queue finds, {d} crash input(s) saved from {d} crashing exec(s)\n",
         .{ fz.stats.execs, fz.stats.edges, saved, crashes, fz.stats.crashes },
     );
+    if (first_crash) |n| try out.print("first crash: exec {d}\n", .{n});
     return if (crashes > 0) 1 else 0;
 }
 
@@ -293,13 +313,28 @@ fn report(err: *Io.Writer, execs: u64, fz: *fuzz.Fuzzer, ns: u64) !void {
     err.flush() catch {};
 }
 
+/// The seeds, in name order: a directory's own order is the filesystem's,
+/// and the queue's order is part of what a seed reproduces.
 fn loadCorpus(gpa: Allocator, io: Io, path: []const u8, queue: *std.ArrayList([]u8)) !void {
     var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
     defer dir.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        const data = dir.readFileAlloc(io, entry.name, gpa, .limited(MAX_INPUT)) catch continue;
+        try names.append(gpa, try gpa.dupe(u8, entry.name));
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    for (names.items) |name| {
+        const data = dir.readFileAlloc(io, name, gpa, .limited(MAX_INPUT)) catch continue;
         try queue.append(gpa, data);
     }
 }

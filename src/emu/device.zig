@@ -434,6 +434,14 @@ pub const Instance = struct {
 
     /// The next `n` (1 to 8) bytes of the fuzz input, little-endian, or null
     /// once it is exhausted (which ends the run).
+    /// Has this run been given a fuzz input (a fuzzer's exec, `emu
+    /// --input`)? False while the stream holds none -- the boot to a
+    /// fuzzing start point -- so a device feeding the guest from the input
+    /// can stay quiet until fuzzing begins. Consumes nothing.
+    pub fn fuzzActive(self: *Instance) bool {
+        return self.host.input.data.len > 0;
+    }
+
     pub fn fuzzInput(self: *Instance, n: u64) ?u64 {
         if (n == 0 or n > 8) return null;
         return self.host.input.take(@intCast(n)) catch null;

@@ -1871,19 +1871,25 @@ pub const Session = struct {
         }
     }
 
-    /// A fuzzer over this session's machine. It boots and snapshots on
-    /// `prime`; the session must not be run separately while it is in use.
+    /// A fuzzer over this session's machine, whatever its frontend. It
+    /// boots (`boot`, as `emu` does before a replay's `reachStart`) and
+    /// snapshots on `prime`; the session must not be run separately while
+    /// it is in use. A machine with several cores is refused: the fuzz
+    /// snapshot holds one core, not the scheduler's state.
     pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) (Allocator.Error || error{UnsupportedArch})!*emu.fuzz.Fuzzer {
+        if (self.coreCount() > 1) return error.UnsupportedArch;
         var o = opts;
         // The boot-loop budget is per input, not per campaign.
         if (o.reset_counter == null) o.reset_counter = &self.resets;
-        return switch (self.core) {
-            // The fuzzer drives M-profile cores only, so far.
-            inline else => |*c| if (@TypeOf(c.cpu) == *emu.fuzz.Cpu)
-                emu.fuzz.Fuzzer.create(self.gpa, self.sys, c.cpu, &c.engine, o)
-            else
-                error.UnsupportedArch,
+        const core = switch (self.core) {
+            inline else => |*c| emu.fuzz.Core.of(@TypeOf(c.cpu.*), c.cpu, &c.engine, .{ .ctx = self, .func = fuzzBoot }),
         };
+        return emu.fuzz.Fuzzer.create(self.gpa, self.sys, core, o);
+    }
+
+    fn fuzzBoot(ctx: ?*anyopaque) ?Stop {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        return self.boot();
     }
 
     fn onBlock(ctx: ?*anyopaque, pc: u64) void {

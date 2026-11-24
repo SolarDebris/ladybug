@@ -17,12 +17,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const arm_m = @import("../arch/arm.zig").m;
-/// The core the fuzzer drives: the M profile's, so far.
-pub const Cpu = arm_m.Cpu;
 const engine_mod = @import("engine.zig");
-const Engine = engine_mod.Engine(Cpu);
 const Stop = engine_mod.Stop;
+const RunError = engine_mod.RunErrorSet;
 const system_mod = @import("system.zig");
 const System = system_mod.System;
 const space_mod = @import("space.zig");
@@ -120,13 +117,14 @@ pub const Error = error{
     /// A peripheral script raised an error; the system's failure says what.
     /// A script bug, not a finding: the campaign stops.
     PluginError,
-} || Engine.RunError || Allocator.Error;
+} || RunError || Allocator.Error;
 
 /// One captured machine state: memory, devices and the CPU core.
 const Snapshot = struct {
     mem: space_mod.Snapshot,
     devices: system_mod.DeviceState,
-    core: Cpu.Core,
+    /// The core's `Cpu.Core`, as bytes (`Core.VTable.save`).
+    core: []u8,
     /// The engine's retired-instruction count at the snapshot. Restored so
     /// the machine's clock -- SysTick, plugin icount -- starts each input
     /// from the same point; otherwise every input would see time advanced by
@@ -140,7 +138,116 @@ const Snapshot = struct {
     fn deinit(self: *Snapshot, gpa: Allocator) void {
         self.mem.deinit();
         self.devices.deinit();
+        gpa.free(self.core);
         gpa.free(self.models);
+    }
+};
+
+/// The core a fuzzer drives, whatever its architecture: the CPU and the
+/// engine running it, behind a vtable `of` builds at comptime for the
+/// frontend's `Cpu`. Everything the fuzzer does to the core goes through
+/// here; the rest of a snapshot (memory, devices, models) is the system's.
+pub const Core = struct {
+    cpu: *anyopaque,
+    engine: *anyopaque,
+    vt: *const VTable,
+    /// The reset before an `entry`, `pc` or `mmio_read` start point: what
+    /// a boot does (a session's `boot`: the peripherals' cold reset, then
+    /// the frontend's reset at the image's entry), so a find replays under
+    /// `ladybug emu --input` from the same state.
+    boot: Boot,
+
+    pub const Boot = struct {
+        ctx: ?*anyopaque,
+        func: *const fn (ctx: ?*anyopaque) ?Stop,
+    };
+
+    pub const VTable = struct {
+        /// `@sizeOf(Arch.Core)`: what `save` writes and `restore` reads.
+        core_size: usize,
+        save: *const fn (cpu: *anyopaque, out: []u8) void,
+        restore: *const fn (cpu: *anyopaque, in: []const u8) void,
+        run: *const fn (engine: *anyopaque, max_insns: u64) RunError!Stop,
+        retired: *const fn (engine: *anyopaque) u64,
+        sleepOffset: *const fn (engine: *anyopaque) u64,
+        /// Put the clock at `retired` (+ `sleep_offset`) and make the next
+        /// run start fresh, as the first did.
+        rewind: *const fn (engine: *anyopaque, retired: u64, sleep_offset: u64) void,
+        setCoverage: *const fn (engine: *anyopaque, cov: ?*Coverage) void,
+        setStopAt: *const fn (engine: *anyopaque, pc: ?u64) void,
+        requestStop: *const fn (engine: *anyopaque) void,
+        flush: *const fn (engine: *anyopaque) void,
+    };
+
+    /// The core of a frontend's `Cpu` (`Arch`) and its `Engine(Arch)`.
+    pub fn of(comptime Arch: type, cpu: *Arch, engine: *engine_mod.Engine(Arch), boot: Boot) Core {
+        const E = engine_mod.Engine(Arch);
+        const impl = struct {
+            fn c(p: *anyopaque) *Arch {
+                return @ptrCast(@alignCast(p));
+            }
+            fn e(p: *anyopaque) *E {
+                return @ptrCast(@alignCast(p));
+            }
+            fn save(p: *anyopaque, out: []u8) void {
+                const core = c(p).saveCore();
+                @memcpy(out, std.mem.asBytes(&core));
+            }
+            fn restore(p: *anyopaque, in: []const u8) void {
+                c(p).restoreCore(std.mem.bytesToValue(Arch.Core, in));
+            }
+            fn run(p: *anyopaque, max: u64) RunError!Stop {
+                return e(p).run(max);
+            }
+            fn retired(p: *anyopaque) u64 {
+                return e(p).retired();
+            }
+            fn sleepOffset(p: *anyopaque) u64 {
+                return e(p).sleep_offset;
+            }
+            fn rewind(p: *anyopaque, r: u64, sleep_offset: u64) void {
+                const en = e(p);
+                en.env.retired = r;
+                en.sleep_offset = sleep_offset;
+                en.clock = r +% sleep_offset;
+                // Every input starts as the first did: the between-blocks
+                // work at the start point runs again.
+                en.resume_at = .fresh;
+            }
+            fn setCoverage(p: *anyopaque, cov: ?*Coverage) void {
+                e(p).coverage = cov;
+            }
+            fn setStopAt(p: *anyopaque, pc: ?u64) void {
+                e(p).stop_at = pc;
+            }
+            fn requestStop(p: *anyopaque) void {
+                e(p).requestStop();
+            }
+            fn flush(p: *anyopaque) void {
+                e(p).flush();
+            }
+            const vt = VTable{
+                .core_size = @sizeOf(Arch.Core),
+                .save = save,
+                .restore = restore,
+                .run = run,
+                .retired = retired,
+                .sleepOffset = sleepOffset,
+                .rewind = rewind,
+                .setCoverage = setCoverage,
+                .setStopAt = setStopAt,
+                .requestStop = requestStop,
+                .flush = flush,
+            };
+        };
+        return .{ .cpu = cpu, .engine = engine, .vt = &impl.vt, .boot = boot };
+    }
+
+    fn runFor(self: Core, max_insns: u64) RunError!Stop {
+        return self.vt.run(self.engine, max_insns);
+    }
+    fn retiredNow(self: Core) u64 {
+        return self.vt.retired(self.engine);
     }
 };
 
@@ -149,7 +256,7 @@ const Snapshot = struct {
 const RegionTrigger = struct {
     lo: u64,
     hi: u64,
-    engine: *Engine,
+    core: Core,
     armed: bool = true,
 
     fn hook(ctx: ?*anyopaque, access: space_mod.Access) ?u64 {
@@ -158,7 +265,7 @@ const RegionTrigger = struct {
             access.addr >= self.lo and access.addr < self.hi)
         {
             self.armed = false;
-            self.engine.requestStop();
+            self.core.vt.requestStop(self.core.engine);
         }
         return null;
     }
@@ -167,8 +274,7 @@ const RegionTrigger = struct {
 pub const Fuzzer = struct {
     gpa: Allocator,
     sys: *System,
-    cpu: *Cpu,
-    engine: *Engine,
+    core: Core,
     opts: Options,
 
     /// This input's edges; wired into the engine.
@@ -189,7 +295,7 @@ pub const Fuzzer = struct {
 
     /// Heap-allocated and never moved: the engine holds a pointer to
     /// `self.cov`, so the fuzzer's address has to stay put.
-    pub fn create(gpa: Allocator, sys: *System, cpu: *Cpu, engine: *Engine, opts: Options) Allocator.Error!*Fuzzer {
+    pub fn create(gpa: Allocator, sys: *System, core: Core, opts: Options) Allocator.Error!*Fuzzer {
         var map: []u8 = undefined;
         var owns = false;
         if (opts.external_map) |ext| {
@@ -210,8 +316,7 @@ pub const Fuzzer = struct {
         self.* = .{
             .gpa = gpa,
             .sys = sys,
-            .cpu = cpu,
-            .engine = engine,
+            .core = core,
             .opts = opts,
             .cov = Coverage.init(map),
             .map = map,
@@ -236,35 +341,38 @@ pub const Fuzzer = struct {
 
     /// Boot to the start point and snapshot there. Call once before `exec`.
     pub fn prime(self: *Fuzzer) Error!void {
+        const core = self.core;
         if (self.opts.start != .current) {
-            if (self.cpu.reset()) |_| return Error.BootFailed;
+            if (core.boot.func(core.boot.ctx)) |_| return Error.BootFailed;
         }
-        self.engine.coverage = &self.cov;
+        core.vt.setCoverage(core.engine, &self.cov);
 
         switch (self.opts.start) {
             .entry, .current => {},
             .pc => |target| {
-                self.engine.stop_at = target;
-                defer self.engine.stop_at = null;
-                const stop = try self.engine.run(self.opts.boot_max_insns);
+                core.vt.setStopAt(core.engine, target);
+                defer core.vt.setStopAt(core.engine, null);
+                const stop = try core.runFor(self.opts.boot_max_insns);
                 if (stop != .requested) return Error.BootFailed;
             },
             .mmio_read => |name| {
                 const region = self.sys.space.regionNamed(name) orelse return Error.BootFailed;
-                var trig = RegionTrigger{ .lo = region.base, .hi = region.end(), .engine = self.engine };
+                var trig = RegionTrigger{ .lo = region.base, .hi = region.end(), .core = core };
                 try self.sys.space.addHook(.{ .ctx = &trig, .func = RegionTrigger.hook });
                 defer self.removeLastHook();
-                const stop = try self.engine.run(self.opts.boot_max_insns);
+                const stop = try core.runFor(self.opts.boot_max_insns);
                 if (stop != .requested) return Error.BootFailed;
             },
         }
 
+        const core_bytes = try self.gpa.alloc(u8, core.vt.core_size);
+        core.vt.save(core.cpu, core_bytes);
         var snap = Snapshot{
             .mem = try self.sys.space.snapshot(self.gpa),
             .devices = try self.sys.saveDevices(self.gpa),
-            .core = self.cpu.saveCore(),
-            .retired = self.engine.retired(),
-            .sleep_offset = self.engine.sleep_offset,
+            .core = core_bytes,
+            .retired = core.retiredNow(),
+            .sleep_offset = core.vt.sleepOffset(core.engine),
             .models = if (self.sys.space.models) |m| try m.saveState(self.gpa) else &.{},
         };
         errdefer snap.deinit(self.gpa);
@@ -284,26 +392,22 @@ pub const Fuzzer = struct {
 
         const pages = self.sys.space.restore(&snap.mem) catch return Error.NotPrimed;
         self.sys.restoreDevices(&snap.devices) catch return Error.DeviceRestoreFailed;
-        self.cpu.restoreCore(snap.core);
+        const core = self.core;
+        core.vt.restore(core.cpu, snap.core);
         // Put the clock back to the snapshot, so SysTick and plugin icount
         // start each input from the same instant -- the property a
-        // reproducible fuzzer needs.
-        self.engine.env.retired = snap.retired;
-        self.engine.sleep_offset = snap.sleep_offset;
-        self.engine.clock = snap.retired +% snap.sleep_offset;
-        // Every input starts as the first did: the between-blocks work at
-        // the start point runs again.
-        self.engine.resume_at = .fresh;
+        // reproducible fuzzer needs -- and start fresh at the start point.
+        core.vt.rewind(core.engine, snap.retired, snap.sleep_offset);
         if (self.sys.space.models) |m| m.restoreState(snap.models);
         self.sys.space.input.reset(input);
         if (self.opts.reset_counter) |c| c.* = 0;
-        if (self.sys.space.code_written) self.engine.flush();
+        if (self.sys.space.code_written) core.vt.flush(core.engine);
 
         self.cov.reset();
-        const before = self.engine.retired();
-        const stop = try self.engine.run(self.opts.max_insns);
+        const before = core.retiredNow();
+        const stop = try core.runFor(self.opts.max_insns);
         if (stop == .plugin_error) return Error.PluginError;
-        const retired = self.engine.retired() - before;
+        const retired = core.retiredNow() - before;
 
         const new_edges = if (self.skip_fold) 0 else self.foldCoverage();
         const outcome = Outcome.of(stop);
@@ -359,6 +463,9 @@ fn classBit(count: u8) u8 {
 
 const testing = std.testing;
 const machine_file = @import("machine_file.zig");
+/// The tests' core: the M profile's (any frontend's would do).
+const Cpu = @import("../arch/arm.zig").m.Cpu;
+const Engine = engine_mod.Engine(Cpu);
 
 /// A machine built in memory, with `code` in flash and RAM to run in. No
 /// plugins, so no clang needed: the test firmware reads the fuzz stream from
@@ -404,6 +511,17 @@ const Harness = struct {
         sys.onBlock(pc);
     }
 
+    /// A fuzzer over this machine's core, reset through the vector table.
+    fn fuzzer(self: *Harness, opts: Options) !*Fuzzer {
+        const core = Core.of(Cpu, self.cpu, &self.engine, .{ .ctx = self.cpu, .func = resetCpu });
+        return Fuzzer.create(testing.allocator, self.sys, core, opts);
+    }
+
+    fn resetCpu(ctx: ?*anyopaque) ?Stop {
+        const cpu: *Cpu = @ptrCast(@alignCast(ctx.?));
+        return cpu.reset();
+    }
+
     fn deinit(self: *Harness) void {
         self.engine.deinit();
         self.cpu.destroy(testing.allocator);
@@ -433,7 +551,7 @@ test "the fuzzer finds a byte-triggered crash and restores cheaply" {
     const h = try Harness.init(&code);
     defer h.deinit();
 
-    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    const fz = try h.fuzzer(.{ .max_insns = 1000 });
     defer fz.destroy();
     try fz.prime();
 
@@ -481,7 +599,7 @@ test "an input that writes memory restores only the pages it touched" {
     _ = &code;
     const h = try Harness.init(&code);
     defer h.deinit();
-    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    const fz = try h.fuzzer(.{ .max_insns = 1000 });
     defer fz.destroy();
     try fz.prime();
 
@@ -516,7 +634,7 @@ test "starting at a pc snapshots there, so earlier code runs once" {
     c[2] = 0x0009; // reset = 0x08 | thumb
     const h = try Harness.init(&c);
     defer h.deinit();
-    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000, .start = .{ .pc = 0x0c } });
+    const fz = try h.fuzzer(.{ .max_insns = 1000, .start = .{ .pc = 0x0c } });
     defer fz.destroy();
     try fz.prime();
     // r4 was set before the snapshot point and is part of it.
@@ -537,7 +655,7 @@ test "the same input runs identically every time" {
     code[2] = 0x0009;
     const h = try Harness.init(&code);
     defer h.deinit();
-    var fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000 });
+    var fz = try h.fuzzer(.{ .max_insns = 1000 });
     defer fz.destroy();
     try fz.prime();
 
@@ -565,7 +683,7 @@ test "the warm-reset budget is per input, not per campaign" {
     const h = try Harness.init(&code);
     defer h.deinit();
     var resets: u32 = 0;
-    const fz = try Fuzzer.create(testing.allocator, h.sys, h.cpu, &h.engine, .{ .max_insns = 1000, .reset_counter = &resets });
+    const fz = try h.fuzzer(.{ .max_insns = 1000, .reset_counter = &resets });
     defer fz.destroy();
     try fz.prime();
     resets = 99; // as if earlier inputs had reset 99 times

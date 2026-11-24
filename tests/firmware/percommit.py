@@ -65,6 +65,14 @@ tracecheck.json):
                  drcov_check.py) and --profile on GRBL, as four jobs
                  (instr itself is drcov; instr-hooks, instr-observe and
                  instr-bench the rest)
+  fuzz           fuzz_check.py: `ladybug fuzz` on each family (PLAN.md M23
+                 FZ-1) -- A64, RV32, MIPS, Xtensa and the ESP32-C3 find
+                 fuzz/arch/target.c's planted bug at the recorded exec with
+                 the recorded input, twice, and it replays under emu
+                 --input; with MMIO models the status poll is inferred; and
+                 the Cortex-M parser campaign's stats and queue are FZ-1's
+                 parent's (Xtensa and the C3 skipped without their
+                 toolchain and ROM)
   memwatch       memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -225,6 +233,7 @@ CHECKS = [
     C("instr-bench", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "bench"],
       group="instr", est=420),
     C("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"], est=10),
+    C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

@@ -126,7 +126,10 @@ plugin by its name, `"plugin": "esp32c3"`: a script named by a path is
 loaded afresh, with a Lua state of its own, while one named by its name is
 the instance already loaded (the first peripheral's), whose state they
 share. UART0's `"rx": "console"` takes console input (`--console-in`,
-`--replay-input`) while a receive interrupt is enabled.
+`--replay-input`) while a receive interrupt is enabled; `"rx": "fuzz"`
+takes the fuzz input instead (`ladybug fuzz`, `emu --input`): a byte
+arrives whenever the firmware finds the receive FIFO empty, once the run
+has an input, and the input running out ends the run (PLAN.md M23 FZ-1).
 
 | Field | Meaning |
 |---|---|

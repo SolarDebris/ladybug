@@ -1,0 +1,108 @@
+# FZ-1's fuzz targets (PLAN.md M23): target.c for each family, with the
+# toolchain, flags, start.S and runtime of that family's arch suite, and
+# the input register on unmapped space (machines/fz-*.json have
+# "unmapped": "fuzz"). The ESP32-C3's is an ESP image the mask ROM boots.
+#
+#   make            every target in build/
+#   make XT=0       all but Xtensa (its gcc is firmware/build_xtensa.sh's)
+#
+# tests/firmware/fuzz_check.py fuzzes them.
+
+T := ../..
+CLANG := clang
+LLD := ld.lld
+OUT := build
+XT ?= 1
+
+A64_CFLAGS := --target=aarch64-none-elf -mcpu=cortex-a53 -O1 -g -ffreestanding \
+	-fno-builtin -nostdlib -mgeneral-regs-only -Wall -Wextra -Wno-unused-parameter
+RV_CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -mno-relax \
+	-ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
+C3_CFLAGS := --target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32 -mno-relax \
+	-ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
+MIPS_CFLAGS := --target=mips-unknown-none-elf -march=mips32r2 -mno-abicalls -fno-pic -G0 \
+	-msoft-float -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
+XT_TOOLS ?= $(abspath ../../../../firmware/images/_build/xtensa/host/bin)
+XT_CC := $(XT_TOOLS)/xtensa-buildroot-linux-uclibc-gcc
+XT_LD := $(XT_TOOLS)/xtensa-buildroot-linux-uclibc-ld
+XT_CFLAGS := -DCORE_DC233C -mtext-section-literals -ffreestanding -fno-builtin -nostdlib -O1 -g \
+	-Wall -Wextra -fno-pic -fno-pie -fno-tree-loop-distribute-patterns
+
+TARGETS := a64 rv32 mips esp32c3
+ifeq ($(XT),1)
+TARGETS += xtensa
+endif
+
+all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin
+
+# AArch64 on virt (machines/virt-a53.json's board): the input at 0x0a000000.
+$(OUT)/a64/%.o: $(T)/arch/a64/src/%.S
+	@mkdir -p $(@D)
+	$(CLANG) $(A64_CFLAGS) -c -o $@ $<
+$(OUT)/a64/rt.o: $(T)/arch/a64/src/rt.c
+	@mkdir -p $(@D)
+	$(CLANG) $(A64_CFLAGS) -c -o $@ $<
+$(OUT)/a64/target.o: target.c
+	@mkdir -p $(@D)
+	$(CLANG) $(A64_CFLAGS) -DFZ_MMIO=0x0a000000u -c -o $@ $<
+$(OUT)/fz-a64.elf: $(OUT)/a64/start.o $(OUT)/a64/vectors.o $(OUT)/a64/target.o $(OUT)/a64/rt.o
+	$(LLD) -T $(T)/arch/a64/src/link.ld -o $@ $^
+
+# RV32 on virt (machines/riscv-virt-bare.json's): the input at 0x10010000.
+$(OUT)/rv32/start.o: $(T)/riscv/src/start.S
+	@mkdir -p $(@D)
+	$(CLANG) $(RV_CFLAGS) -c -o $@ $<
+$(OUT)/rv32/common.o: $(T)/riscv/src/common.c
+	@mkdir -p $(@D)
+	$(CLANG) $(RV_CFLAGS) -c -o $@ $<
+$(OUT)/rv32/target.o: target.c
+	@mkdir -p $(@D)
+	$(CLANG) $(RV_CFLAGS) -DFZ_MMIO=0x10010000u -c -o $@ $<
+$(OUT)/fz-rv32.elf: $(OUT)/rv32/start.o $(OUT)/rv32/target.o $(OUT)/rv32/common.o
+	$(LLD) -T $(T)/riscv/src/link.ld -o $@ $^
+
+# MIPS32r2 big-endian on Malta (machines/malta-bare.json's): the input at
+# KSEG1 0xb0000000, physical 0x10000000.
+$(OUT)/mips/start.o: $(T)/mips/src/start.S
+	@mkdir -p $(@D)
+	$(CLANG) $(MIPS_CFLAGS) -c -o $@ $<
+$(OUT)/mips/common.o: $(T)/mips/src/common.c
+	@mkdir -p $(@D)
+	$(CLANG) $(MIPS_CFLAGS) -c -o $@ $<
+$(OUT)/mips/target.o: target.c
+	@mkdir -p $(@D)
+	$(CLANG) $(MIPS_CFLAGS) -DFZ_MMIO=0xb0000000u -c -o $@ $<
+$(OUT)/fz-mips.elf: $(OUT)/mips/start.o $(OUT)/mips/target.o $(OUT)/mips/common.o
+	$(LLD) -T $(T)/mips/src/link.ld -o $@ $^
+
+# Xtensa dc233c on lx60 (machines/xtensa-lx60-bare.json's): the input at
+# 0xfd060000, beside the UART in the board's I/O space.
+$(OUT)/xtensa/start.o: $(T)/xtensa/src/start.S
+	@mkdir -p $(@D)
+	$(XT_CC) $(XT_CFLAGS) -c -o $@ $<
+$(OUT)/xtensa/common.o: $(T)/xtensa/src/common.c
+	@mkdir -p $(@D)
+	$(XT_CC) $(XT_CFLAGS) -c -o $@ $<
+$(OUT)/xtensa/target.o: target.c
+	@mkdir -p $(@D)
+	$(XT_CC) $(XT_CFLAGS) -DFZ_MMIO=0xfd060000u -c -o $@ $<
+$(OUT)/fz-xtensa.elf: $(OUT)/xtensa/start.o $(OUT)/xtensa/target.o $(OUT)/xtensa/common.o
+	$(XT_LD) -z noexecstack --no-warn-rwx-segments --defsym=RAM_ORIGIN=0x00000000 \
+		--defsym=RESET_VECTOR=0xfe000000 -T $(T)/xtensa/src/link.ld -o $@ $^
+
+# The ESP32-C3 (machines/esp32c3.json): an ESP image at flash offset 0,
+# its input UART0's receive FIFO.
+$(OUT)/esp32c3/start.o: esp32c3_start.S
+	@mkdir -p $(@D)
+	$(CLANG) $(C3_CFLAGS) -c -o $@ $<
+$(OUT)/esp32c3/target.o: target.c
+	@mkdir -p $(@D)
+	$(CLANG) $(C3_CFLAGS) -DFZ_ESP32C3 -c -o $@ $<
+$(OUT)/fz-esp32c3.elf: $(OUT)/esp32c3/start.o $(OUT)/esp32c3/target.o esp32c3.ld
+	$(LLD) -T esp32c3.ld -o $@ $(OUT)/esp32c3/start.o $(OUT)/esp32c3/target.o
+$(OUT)/fz-esp32c3.bin: $(OUT)/fz-esp32c3.elf esp_image.py
+	python3 esp_image.py $< $@
+
+clean:
+	rm -rf $(OUT)
+.PHONY: all clean

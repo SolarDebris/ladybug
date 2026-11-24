@@ -1,0 +1,25 @@
+{
+  "name": "fz-mips",
+  "description": "FZ-1's fuzz target (PLAN.md M23) tests/firmware/fuzz/arch/target.c on QEMU's Malta with a 24Kc, big-endian (machines/malta-bare.json): its input device at physical 0x10000000 (KSEG1 0xb0000000) is unmodelled, so with \"unmapped\": \"fuzz\" its reads take the fuzz input.",
+  "arch": "mips32r2",
+  "cpu": "24kc",
+  "memory": [
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x00000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "ram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../../../../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x180003f8",
+      "size": "8"
+    }
+  ],
+  "unmapped": "fuzz"
+}

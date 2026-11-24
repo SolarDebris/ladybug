@@ -222,6 +222,10 @@ fn faultName(e: AccessError) []const u8 {
     };
 }
 
+/// What a run can fail with, whatever the architecture: every
+/// `Engine(Arch).RunError` is this one set.
+pub const RunErrorSet = interp.Error || TranslateError || Allocator.Error;
+
 pub const TranslateError = error{
     /// The very first instruction of the block could not be fetched.
     /// Anything later just ends the block early.
@@ -1118,7 +1122,7 @@ pub fn Engine(comptime Arch: type) type {
             return null;
         }
 
-        pub const RunError = interp.Error || TranslateError || Allocator.Error;
+        pub const RunError = RunErrorSet;
 
         /// Run until something stops the guest. `max_insns` bounds the total
         /// retired across this call; null means no bound.
