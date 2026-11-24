@@ -96,9 +96,11 @@ pub fn create(b: *Setup) session.Error!*Cpu {
 }
 
 /// Core `index` of a machine with several (PLAN.md M19): powered off until
-/// core 0 asks PSCI's CPU_ON for it, with its own banked GICv2.
+/// core 0 asks PSCI's CPU_ON for it, with its own banked GICv2 -- or, on
+/// cores with EL3 and no PSCI (QEMU's virt booting a bare ELF at EL3),
+/// started at the entry with core 0.
 pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
-    if (!b.s.desc.psci) return b.fail("{s}: several cores start through PSCI (\"psci\": true)", .{b.opts.machine_path});
+    if (!b.s.desc.psci and b.s.desc.el_max != 3) return b.fail("{s}: several cores start through PSCI (\"psci\": true) below EL3", .{b.opts.machine_path});
     return Cpu.createSecondary(b.gpa, primary, index) catch |e| {
         return b.fail("cannot create core {d}: {t}", .{ index, e });
     };

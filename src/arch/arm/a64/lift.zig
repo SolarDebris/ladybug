@@ -813,11 +813,11 @@ pub const L = struct {
             }
             if (l == 1) {
                 const v = try self.tmp(.i64);
-                try self.call(.mrs, .i64, v, &.{ try self.k(.i64, enc), try self.k(.i64, self.pc) }, .{});
+                try self.call(.mrs, .i64, v, &.{ try self.k(.i64, enc | (rt << 16)), try self.k(.i64, self.pc) }, .{});
                 try self.setReg(rt, .i64, v);
                 return .next;
             }
-            try self.call(.msr, .i64, null, &.{ try self.k(.i64, enc), try self.reg(rt, .i64), try self.k(.i64, self.pc) }, .{});
+            try self.call(.msr, .i64, null, &.{ try self.k(.i64, enc | (rt << 16)), try self.reg(rt, .i64), try self.k(.i64, self.pc) }, .{});
             return .end;
         }
         return self.undef();
