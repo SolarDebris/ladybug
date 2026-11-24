@@ -749,3 +749,45 @@ test "the warm-reset budget is per input, not per campaign" {
     _ = try fz.exec("B");
     try testing.expectEqual(0, resets);
 }
+
+test "console markers decide an exec: a crash pattern is a crash, an end pattern ok" {
+    // crash_on_A reads its byte from 0x60000000; a hook there plays the
+    // console, "printing" the byte read, so the watch sees it as a UART's
+    // console_write would (PLAN.md M23 FZ-2).
+    var code = crash_on_A;
+    code[2] = 0x0009;
+    const h = try Harness.init(&code);
+    defer h.deinit();
+    var watch = OutputWatch.init(null);
+    try watch.add("C", .crash);
+    try watch.add("E", .end);
+    const Echo = struct {
+        fn hook(ctx: ?*anyopaque, a: space_mod.Access) ?u64 {
+            const w: *OutputWatch = @ptrCast(@alignCast(ctx.?));
+            if (a.kind == .read and a.phase == .after and a.addr == 0x6000_0000) w.feed(&.{@truncate(a.value)});
+            return null;
+        }
+    };
+    try h.sys.space.addHook(.{ .ctx = &watch, .func = Echo.hook });
+    const fz = try h.fuzzer(.{ .max_insns = 1000, .watch = &watch });
+    defer fz.destroy();
+    try fz.prime();
+
+    // 'C' and 'E' take the `b .` branch, which without a marker is a halt.
+    const c = try fz.exec("C");
+    try testing.expectEqual(Outcome.crash, c.outcome);
+    try testing.expectEqualStrings("C", c.marker.?.text);
+    try testing.expect(c.stop == .requested);
+    const e = try fz.exec("E");
+    try testing.expectEqual(Outcome.ok, e.outcome);
+    try testing.expectEqualStrings("E", e.marker.?.text);
+    const b = try fz.exec("B");
+    try testing.expectEqual(Outcome.ok, b.outcome);
+    try testing.expectEqual(null, b.marker);
+    try testing.expect(b.stop != .requested);
+    // No marker: the fault is the crash, as ever.
+    const a = try fz.exec("A");
+    try testing.expectEqual(Outcome.crash, a.outcome);
+    try testing.expectEqual(null, a.marker);
+    try testing.expectEqual(2, fz.stats.crashes);
+}
