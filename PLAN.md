@@ -4124,6 +4124,139 @@ then X86-2, X86-3 and X86-5 with M15 R3 between them; M16 (the GDB
 stub, with x86 targets once X86-3 is in); M17; M18; the rest of M14;
 M15 R2 and R4; M21; M20's RV64; M19; M20's EL2/EL3, Xtensa and ESP32-C3.
 
+### M22 — Correctness debts (proposed 2026-11-24)
+
+What M15-M21 left behind that is wrong, flaky or stale, before anything
+new is built on it.
+
+- **D1. ARM snapshot state.** A snapshot of an armsr armv8 run taken
+  mid-boot, restored and run on, ends with UART and RTC state that
+  differs from a straight run's; registers and memory match, single
+  core and SMP alike (M19's Done paragraph). Two straight two-CPU ARM
+  runs also differed by a few snapfile bytes (padding in the non-extern
+  `Core`?). Find both; the fix makes `snapshot`-style restore-and-run
+  byte-identical on armsr armv8 (GICv2 and GICv3, 1 and 2 CPUs) and on
+  the secure machine, and two straight runs' snapfiles identical. Add a
+  gate check that does exactly that, skipping without the images.
+- **D2. The MIPS `t_except` flake.** Under load QEMU's Malta PIT, running
+  on host time, lands its (masked) interrupt early and `t_except` differs
+  until run_arch's retry. Make the oracle deterministic instead
+  (-icount on the oracle's Malta, or the PIT held off until the test
+  arms it) so the retry can go, or prove it can't and say why here.
+- **D3. A proofreader pass** over M19 and M20 (RV64, EL2/EL3, Xtensa,
+  ESP32-C3): read-only, against the architecture manuals and QEMU's
+  source; each finding confirmed by a test that fails before the fix.
+- **D4. Documents.** §1 still says M14 is under way: rewrite it for
+  M14-M21 (eight architecture families, SMP, the secure chain, the
+  ESP32-C3) and bring README.md's status and architecture list to the
+  same point.
+
+Acceptance: D1's new gate check passes; D2's test passes without a
+retry 20 times running under a full gate's load; D3's findings fixed or
+listed here as not bugs; §1 and the README true.
+
+### M23 — More SoCs, and fuzzing on them (proposed 2026-11-24)
+
+The target is firmware reverse engineering (the M6 re-plan). The chips
+people actually pull firmware from are Espressif's, and fuzzing today is
+Cortex-M only.
+
+- **ESP-1. The ESP32-C3's gaps** (M20's not-modelled list): the
+  watchdogs' timers (and QEMU's reset landing on one), UART receive
+  (so `--input`/M18's replay can drive a console app), GDMA, AES, SHA's
+  DMA mode and SHA-512, RSA, HMAC and DS as the fork models them (TLS
+  firmware uses them). Acceptance: an ESP-IDF example that uses mbedTLS
+  hardware acceleration (e.g. `security/` or a self-test) prints the
+  fork's console and agrees with its trace by fingerprint; a UART-echo
+  example answers input recorded with M18 the same on both.
+- **ESP-2. ESP32 (Xtensa LX6, two cores)** on Espressif's QEMU fork
+  (`-M esp32`): the LX6 core configuration (windowed ABI, FPU, MAC16,
+  the ESP32's options) on src/arch/xtensa's configurable core; the
+  APP_CPU started as the fork does (DPORT), on M19's scheduler; the
+  peripherals the C3 plugin already has, at the ESP32's addresses, where
+  they are the same IP. Acceptance: ESP-IDF hello_world on the ESP32,
+  console byte-identical to the fork's for two boots, trace by
+  fingerprint across both cores.
+- **ESP-3. ESP32-S3** (LX7, two cores) if the fork's model exists in the
+  pinned version and ESP-2 carried over cheaply; otherwise listed here.
+- **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
+  any frontend: the harness, coverage and MMIO models are made
+  frontend-generic, with a target per family (A64 bare-metal, RV32,
+  MIPS, Xtensa, the ESP32-C3). Acceptance: each finds a planted bug in a
+  small test firmware within a fixed budget, deterministically by seed.
+- **FZ-2. Snapshot fuzzing of a booted system.** Fuzz from a snapshot:
+  boot once (Linux to a shell, an ESP-IDF app to its main loop), take a
+  snapshot at a chosen point, then run each input from the restored
+  state with dirty-page reset (M7's snapshots). Inputs reach the guest
+  through a declared buffer, a UART or an MMIO model. Acceptance: a
+  planted bug in a Linux user-space program (RV32 or armv8) and one in
+  an ESP-IDF app are found; executions per second reported by
+  tests/firmware/bench.py.
+
+### M24 — RISC-V for real-world binaries (proposed 2026-11-24)
+
+§4's M13 "not in scope" list, now that RV64 exists: what compilers emit
+and distributions ship.
+
+- **RVF-1. F and D**, on QEMU's softfloat semantics (NaN boxing, the
+  fflags, rounding modes, fcvt's saturation), with mstatus.FS dirty
+  tracking; lifted through the IR's float ops as A64's and x86's are.
+  The disassembler and the fuzz differ grow them.
+- **RVF-2. Zba, Zbb, Zbs** (and Zicond, Zicntr) as QEMU's rv64 enables
+  them by default.
+- **RVF-3. An RV64GC Linux**: build_riscv64.sh with a hard-float
+  userland, booting to a shell with its console QEMU's, fingerprinted;
+  the arch suites gain t_fp and t_bitmanip tests.
+- **RVF-4. H (hypervisor)**, if the above lands cleanly: two-stage
+  translation, VS/VU modes, the h* CSRs; acceptance a KVM-in-guest boot
+  of a nested kernel. V (vector) stays out of scope, unless asked.
+
+Acceptance: RVF-1..3 -- the RV64 suite and fuzz differ cover F/D/B with
+0 differing; the RV64GC Linux console identical to QEMU's.
+
+### M25 — Multiple cores and ARM, finished (proposed 2026-11-24)
+
+M19's and M20's EL2/EL3 not-done lists.
+
+- **MC-1. GICv3 redistributors for several CPUs**, so armsr armv8 on the
+  GICv3 machine boots with two CPUs (today a GICv3 machine with
+  `"cpus"` > 1 is refused).
+- **MC-2. SMP on ARMv7-A** (armsr armv7, two CPUs) and **Xtensa** (if a
+  QEMU board with two dc233c/lx-family cores exists to compare with).
+  MIPS stays out: the Malta's CPS/CM and GIC are out of scope (M19).
+- **MC-3. The turn end QEMU takes at OpenSBI's first UART RBR read**
+  (M19's first difference): find what ends it in QEMU's rr loop and
+  model it, so the two-hart RISC-V consoles are QEMU's to the timestamp.
+- **MC-4. GICv2m** (virt's MSI frame): armsr's "Invalid MSI base SPI"
+  goes away; with it the ARM consoles should come closer to QEMU's
+  timestamps -- the remaining differences listed here.
+- **EL-1. The GICv2 virtual interface (GICH/GICV)** and HCR_EL2's
+  TVM/TRVM/TID traps: KVM inside the guest. Acceptance: the armsr armv8
+  kernel with KVM enabled runs a nested guest kernel to its first
+  console line, in step with QEMU.
+- **EL-2. AArch32 at EL0** under an A64 kernel (32-bit user processes).
+  Secure EL2 and separate Secure/Non-secure physical address spaces
+  stay out unless asked.
+
+### M26 — Speed (proposed 2026-11-24)
+
+M12.P made ladybug fast enough; M14-M25 added architectures without
+measuring them. OP-TEE's xtest took 59 min on ladybug against 9 on QEMU.
+
+- **SP-1. Measure.** tests/firmware/bench.py across every Linux boot
+  (armsr v7/v8, Malta, RV32/RV64, x86 microvm, Xtensa, the secure
+  chain) and the ESP32 firmwares, against QEMU's time for the same
+  boot, Release builds, alternating runs. The table goes here.
+- **SP-2. The worst ratios first.** Profile (src/hostprof.zig) the
+  slowest relative to QEMU and fix what dominates: likely candidates are
+  the JIT's coverage of each frontend's common ops, the soft TLB fast
+  path for frontends without one, and chaining across exception levels.
+- Acceptance: SP-1's table recorded; the three worst ratios improved,
+  each with its before and after; the gate's traces unchanged.
+
+**Order (2026-11-24):** M22; M23 (ESP-1, ESP-2, FZ-1, FZ-2, ESP-3);
+M24; M25; M26.
+
 ---
 
 ## 5. Lessons carried over
