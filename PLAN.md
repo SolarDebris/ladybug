@@ -4258,7 +4258,11 @@ Cortex-M only.
   throttle timers) and the timer group's watchdog counter. The crypto
   app's console is the fork's byte for byte (linux/esp32c3_crypto.py,
   esp32c3-crypto in the gate, on the reference build: 400M instructions,
-  20 s Release); uart_echo answers a line sent once the app is up, its
+  20 s Release), and its trace from reset agrees with the fork's for all
+  400M instructions, past "crypto: done" (compared line by line: 3.5 h for
+  the fork's trace; the fingerprint is riscv/expected/
+  esp32c3-crypto.kernel.sha1, its first 100M checked in the gate as
+  esp32c3-crypto-kernel on the reference build); uart_echo answers a line sent once the app is up, its
   console the fork's but for the log timestamps (masked: on the fork the
   line arrives when QEMU's main loop hands it over), and a replay of the
   input recorded with --record-input gives the recording run's console
@@ -4277,7 +4281,12 @@ Cortex-M only.
   through as they are) and its result is QEMU's hmac_sha256_final's. DS
   resets HMAC, AES, SHA and RSA after using them. SHA-1's H_MEM words 5-6
   are its (zero) bit count after a START. The UART's receive timeout timer
-  survives a reset. Not modelled: SHA-384/512 (the C3 has none; mbedTLS does
+  survives a reset. ladybug's console poll runs only while that interrupt
+  is enabled (a receiving driver; the ROM enables RXFIFO_FULL alone): a
+  host poll's timer, though no deadline of the machine's, still moved
+  hello_world's clock (its systimer reads, 5.7M instructions in) -- not
+  investigated further; it looks like the single-core idle warp stopping
+  at it. Not modelled: SHA-384/512 (the C3 has none; mbedTLS does
   them in software), XTS-AES, the RTC watchdog (the fork has none on the
   C3), the watchdogs' non-disabled behaviour (interrupt and reset stages;
   the oracle runs with wdt_disable as idf.py qemu does), RX overflow
