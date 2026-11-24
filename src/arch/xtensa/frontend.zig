@@ -177,6 +177,20 @@ pub const Esp32 = struct {
         b.adopt(@This(), cpu);
         try b.loadImage(@This(), cpu, b.flash_base);
         errdefer b.s.image.deinit();
+        if (b.s.image.format == .elf32) {
+            // As the fork's -kernel: the ELF loaded where it says, no ROM
+            // (empty, zero), and unless it starts at the reset vector, a
+            // stub there in the PRO_CPU's ROM jumping to its entry.
+            const entry: u32 = @truncate(b.s.image.entry);
+            if (entry != cfg.reset_vector) {
+                var stub = [_]u8{ 0x06, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0x01, 0xff, 0xff, 0xa0, 0x00, 0x00 };
+                std.mem.writeInt(u32, stub[4..8], entry, .little);
+                b.s.sys.space.writeBytes(rom_at[0] + (cfg.reset_vector - cfg.vecbase), &stub) catch |e| {
+                    return b.fail("{s}: the boot stub: {t}", .{ b.opts.machine_path, e });
+                };
+            }
+            return cpu;
+        }
         try loadRom(b, bios, rom_at[0]);
         if (desc.cpus > 1) {
             if (!std.mem.endsWith(u8, bios, ".bin")) {

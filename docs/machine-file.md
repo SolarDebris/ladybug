@@ -133,6 +133,37 @@ share. UART0's `"rx": "console"` takes console input (`--console-in`,
 | `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |
 | `timebase` | `{ "tick_ns": 8, "count_hz": 10000000 }`: the fork's `-icount shift=3`. The plugins' `tick_ns` must agree. |
 
+## ESP32
+
+`"arch": "xtensa"`, `"cpu": "esp32"`, `"cpus": 2`: Espressif's ESP32 as its
+QEMU fork's `-M esp32` models it (PLAN.md M23, ESP-2; `machines/esp32.json`).
+Both cores are the fork's `esp32` LX6 (64 physical registers, booleans, the
+single-precision FPU as coprocessor 0, region protection; PRID 0xcdcd for the
+PRO_CPU and 0xabab for the APP_CPU), taking turns as M19's scheduler runs
+them. The core maps what is wired to the CPUs themselves
+(`src/arch/xtensa/esp32.zig`): DPORT at 0x3ff00000 (the APP_CPU's reset,
+clock gate, stall and boot address, the CPU period select, each CPU's flash
+cache MMU), the interrupt matrix for both CPUs and the cross-core interrupts
+inside it (a peripheral's `"irq": n` is matrix source n), and RTC_CNTL at
+0x3ff48000 (the CPUs' software resets and stalls, reset causes, scratch
+registers, the clock selects, from which the CPUs' clock and the APB clock
+follow at run time). The other peripherals are `plugins/esp32.lua`'s.
+
+Each CPU sees its own memory where the fork has `cpu_specific_mem`: its own
+mask ROM at 0x40000000 and its DROM alias at 0x3ff90000, RTC fast memory
+(the PRO_CPU only), and its flash cache windows (DROM0 at 0x3f400000, IRAM0
+under 0x40400000) -- memory regions with `"cores"`. The machine file places
+what the core reads and writes at fixed addresses: the flash image at
+0x70000000, each window's pages at 0x71000000 + 8 MiB per CPU + 4 MiB for
+IRAM0, the trap a disabled window reads at 0x74000000 (the core maps it), the
+ROMs at 0x72000000 and 0x72100000, and the clock word the timers' plugins
+read at 0x72300000 (the APB rate, then the CPU's).
+
+| Field | Meaning |
+|---|---|
+| `bios` | The PRO_CPU's ROM (the fork's `esp32-v3-rom.bin`); the APP_CPU's is the same name with `-app` before `.bin`. Required. |
+| `timebase` | `{ "tick_ns": 8, ... }`: the fork's `-icount shift=3`. |
+
 ## Memory regions
 
 Each entry in `memory`:
@@ -148,6 +179,9 @@ Each entry in `memory`:
 - `base`, `size` and (for an alias) `target` are addresses.
 - `fill` (ram/rom, optional): the byte the region starts filled with. Default
   0x00 for RAM, 0xff for ROM.
+- `cores` (optional): the cores that see the region, as a list of core
+  numbers (all by default). Regions seen by different cores may share
+  addresses: per-CPU memory, such as the ESP32's ROMs and cache windows.
 - `writes` (rom only, optional): the name of a plugin peripheral acting as the
   flash controller. Guest stores to the region are then passed to its
   `rom_write` callback instead of faulting -- see

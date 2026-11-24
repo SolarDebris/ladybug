@@ -1,0 +1,133 @@
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:6148
+load:0x40078000,len:15852
+load:0x40080400,len:3852
+entry 0x40080638
+I (301) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (301) boot: chip revision: v3.0
+I (301) boot.esp32: SPI Speed      : 40MHz
+I (301) boot.esp32: SPI Mode       : DIO
+I (301) boot.esp32: SPI Flash Size : 2MB
+I (301) boot: Partition Table:
+I (301) boot: ## Label            Usage          Type ST Offset   Length
+I (302) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (302) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (302) boot:  2 factory          factory app      00 00 00010000 00100000
+I (302) esp_image: segment 0: paddr=00010020 vaddr=3f400020 size=06cach ( 27820) map
+I (304) esp_image: segment 1: paddr=00016cd4 vaddr=3ffb0000 size=02624h (  9764) load
+I (305) esp_image: segment 2: paddr=00019300 vaddr=40080000 size=06d18h ( 27928) load
+I (308) esp_image: segment 3: paddr=00020020 vaddr=400d0020 size=0b908h ( 47368) map
+I (312) esp_image: segment 4: paddr=0002b930 vaddr=40086d18 size=05d44h ( 23876) load
+I (314) esp_image: segment 5: paddr=0003167c vaddr=50000000 size=00020h (    32) load
+I (316) boot: Loaded app from partition at offset 0x10000
+I (316) cpu_start: Multicore app
+I (453) cpu_start: GPIO 3 and 1 are used as console UART I/O pins
+I (453) cpu_start: Pro cpu start user code
+I (453) cpu_start: cpu freq: 160000000 Hz
+I (453) app_init: Application information:
+I (453) app_init: Project name:     hello_world
+I (453) app_init: App version:      1
+I (453) app_init: ELF file SHA256:  c901db967...
+I (453) app_init: ESP-IDF:          v5.5.6
+I (453) efuse_init: Min chip rev:     v0.0
+I (453) efuse_init: Max chip rev:     v3.99 
+I (453) efuse_init: Chip rev:         v3.0
+I (453) heap_init: Initializing. RAM available for dynamic allocation:
+I (453) heap_init: At 3FFAE6E0 len 00001920 (6 KiB): DRAM
+I (453) heap_init: At 3FFB2E88 len 0002D178 (180 KiB): DRAM
+I (453) heap_init: At 3FFE0440 len 00003AE0 (14 KiB): D/IRAM
+I (453) heap_init: At 3FFE4350 len 0001BCB0 (111 KiB): D/IRAM
+I (453) heap_init: At 4008CA5C len 000135A4 (77 KiB): IRAM
+I (551) spi_flash: detected chip: gd
+I (557) spi_flash: flash io: dio
+W (558) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+I (640) main_task: Started on CPU0
+I (640) main_task: Calling app_main()
+Hello world!
+This is esp32 chip with 2 CPU core(s), WiFi/BTBLE, silicon revision v3.0, 2MB external flash
+Minimum free heap size: 304988 bytes
+Restarting in 10 seconds...
+Restarting in 9 seconds...
+Restarting in 8 seconds...
+Restarting in 7 seconds...
+Restarting in 6 seconds...
+Restarting in 5 seconds...
+Restarting in 4 seconds...
+Restarting in 3 seconds...
+Restarting in 2 seconds...
+Restarting in 1 seconds...
+Restarting in 0 seconds...
+Restarting now.
+ets Jul 29 2019 12:21:46
+
+rst:0xc (SW_CPU_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:6148
+load:0x40078000,len:15852
+load:0x40080400,len:3852
+entry 0x40080638
+I (301) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (301) boot: chip revision: v3.0
+I (301) boot.esp32: SPI Speed      : 40MHz
+I (301) boot.esp32: SPI Mode       : DIO
+I (301) boot.esp32: SPI Flash Size : 2MB
+I (301) boot: Partition Table:
+I (301) boot: ## Label            Usage          Type ST Offset   Length
+I (301) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (301) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (301) boot:  2 factory          factory app      00 00 00010000 00100000
+I (302) esp_image: segment 0: paddr=00010020 vaddr=3f400020 size=06cach ( 27820) map
+I (304) esp_image: segment 1: paddr=00016cd4 vaddr=3ffb0000 size=02624h (  9764) load
+I (305) esp_image: segment 2: paddr=00019300 vaddr=40080000 size=06d18h ( 27928) load
+I (308) esp_image: segment 3: paddr=00020020 vaddr=400d0020 size=0b908h ( 47368) map
+I (312) esp_image: segment 4: paddr=0002b930 vaddr=40086d18 size=05d44h ( 23876) load
+I (314) esp_image: segment 5: paddr=0003167c vaddr=50000000 size=00020h (    32) load
+I (315) boot: Loaded app from partition at offset 0x10000
+I (316) cpu_start: Multicore app
+I (457) cpu_start: GPIO 3 and 1 are used as console UART I/O pins
+I (457) cpu_start: Pro cpu start user code
+I (457) cpu_start: cpu freq: 160000000 Hz
+I (457) app_init: Application information:
+I (457) app_init: Project name:     hello_world
+I (457) app_init: App version:      1
+I (457) app_init: ELF file SHA256:  c901db967...
+I (457) app_init: ESP-IDF:          v5.5.6
+I (457) efuse_init: Min chip rev:     v0.0
+I (457) efuse_init: Max chip rev:     v3.99 
+I (457) efuse_init: Chip rev:         v3.0
+I (457) heap_init: Initializing. RAM available for dynamic allocation:
+I (457) heap_init: At 3FFAE6E0 len 00001920 (6 KiB): DRAM
+I (457) heap_init: At 3FFB2E88 len 0002D178 (180 KiB): DRAM
+I (458) heap_init: At 3FFE0440 len 00003AE0 (14 KiB): D/IRAM
+I (458) heap_init: At 3FFE4350 len 0001BCB0 (111 KiB): D/IRAM
+I (458) heap_init: At 4008CA5C len 000135A4 (77 KiB): IRAM
+I (500) spi_flash: detected chip: gd
+I (593) spi_flash: flash io: dio
+W (599) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+I (607) main_task: Started on CPU0
+I (607) main_task: Calling app_main()
+Hello world!
+This is esp32 chip with 2 CPU core(s), WiFi/BTBLE, silicon revision v3.0, 2MB external flash
+Minimum free heap size: 304988 bytes
+Restarting in 10 seconds...
+Restarting in 9 seconds...
+Restarting in 8 seconds...
+Restarting in 7 seconds...
+Restarting in 6 seconds...
+Restarting in 5 seconds...
+Restarting in 4 seconds...
+Restarting in 3 seconds...
+Restarting in 2 seconds...
+Restarting in 1 seconds...
+Restarting in 0 seconds...
+Restarting now.
+ets Jul 29 2019 12:21:46
+
+rst:0xc (SW_CPU_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)

@@ -564,6 +564,17 @@ pub fn Core(comptime cfg: Config) type {
                 const ns = self.updateCcount();
                 const dcc: u64 = @as(u64, sr[SR.CCOMPARE0 + i] -% sr[SR.CCOUNT] -% 1) + 1;
                 self.regs.deadline[i] = ns + ticksToNs(self.regs.period, dcc);
+                // Several cores: the scheduler hears of a new head of the
+                // timers first (QEMU's timer_mod notifying), this core's other
+                // timers counted.
+                if (self.soc != null and self.space.cores > 1) {
+                    const at = self.clockFor(self.regs.deadline[i]);
+                    var others: u64 = std.math.maxInt(u64);
+                    for (0..cfg.timerint.len) |j| {
+                        if (j != i and self.regs.deadline[j] != std.math.maxInt(u64)) others = @min(others, self.clockFor(self.regs.deadline[j]));
+                    }
+                    if (at < others) self.space.deadlineArmed(at, self.opts.index);
+                }
                 if (self.opts.exact_time) self.regs.yield_due = true;
                 self.recomputeDue();
                 self.exit_request = true;
@@ -1206,9 +1217,10 @@ pub fn Core(comptime cfg: Config) type {
                 const self = from(ctx);
                 const st = &self.state;
                 const o: lift.Fp = @enumFromInt(@as(u32, @truncate(args[0])));
-                const x: u32 = @truncate(args[1]);
-                const y: u32 = @truncate(args[2]);
-                const z: u32 = @truncate(args[3]);
+                // The operands the operation has (the call passes no more).
+                var x: u32 = if (args.len > 1) @truncate(args[1]) else 0;
+                const y: u32 = if (args.len > 2) @truncate(args[2]) else 0;
+                const z: u32 = if (args.len > 3) @truncate(args[3]) else 0;
                 const m = fpMode(st.fcr);
                 var fl: u32 = 0;
                 var r: u32 = 0;
@@ -1268,7 +1280,22 @@ pub fn Core(comptime cfg: Config) type {
                         // float32_to_[u]int32(float32_scalbn(v, scale)) in the
                         // instruction's rounding mode.
                         const rm = fpMode(y).rmode;
-                        const scale: u8 = @truncate(z);
+                        var scale: u8 = @truncate(z);
+                        // float32_scalbn first: a finite value that overflows
+                        // becomes what that rounding gives (infinity, or the
+                        // largest finite toward zero), overflow and inexact.
+                        if (!F32.isNan(x) and !F32.isInf(x) and F32.expField(x) != 0 and F32.expField(x) + scale >= 0xff) {
+                            fl |= sf.OFC | sf.IXC;
+                            const neg = F32.neg(x);
+                            const to_inf = switch (rm) {
+                                .nearest => true,
+                                .zero => false,
+                                .plus => !neg,
+                                .minus => neg,
+                            };
+                            x = (if (neg) F32.sign_bit else 0) | (if (to_inf) @as(u32, 0x7f800000) else 0x7f7fffff);
+                            scale = 0;
+                        }
                         if (o == .ftoi) {
                             if (F32.isNan(x)) {
                                 r = 0x7fffffff;
@@ -1281,7 +1308,13 @@ pub fn Core(comptime cfg: Config) type {
                         } else if (F32.neg(x) and !F32.isNan(x)) {
                             const res = sf.toInt(F32, x, 32, true, scale, rm, m);
                             r = @truncate(res.value);
-                            fl |= if (r != 0) sf.IOC else res.flags;
+                            // QEMU's ftoui_s sets the flags to invalid alone
+                            // here, which drops every flag raised before.
+                            if (r != 0) {
+                                st.fflags = sf.IOC;
+                                return r;
+                            }
+                            fl |= res.flags;
                         } else if (F32.isNan(x)) {
                             r = 0xffffffff;
                             fl |= sf.IOC;
