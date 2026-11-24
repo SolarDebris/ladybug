@@ -24,7 +24,7 @@ pub fn For(comptime XLEN: u8) type {
         const W = Hart.W;
 
         pub const name = if (xlen == 64) "riscv64" else "riscv32";
-        pub const arch_names = if (xlen == 64) "rv64imac" else "rv32imac";
+        pub const arch_names = if (xlen == 64) "rv64imac, rv64gc" else "rv32imac, rv32gc";
         pub const Cpu = Hart.Cpu;
         pub const State = Hart.State;
         pub const status_reg = "mstatus";
@@ -94,6 +94,7 @@ pub fn For(comptime XLEN: u8) type {
                 .boot_entry = if (linux) ram.base else if (model.esp32c3) esp_reset else null,
                 .harts = desc.cpus,
                 .rom_start = desc.cpus > 1 and linux,
+                .trace_fp = if (desc.fpu) |f| !std.mem.eql(u8, f, "none") else false,
             }) catch |e| {
                 return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
             };
@@ -178,7 +179,9 @@ pub fn For(comptime XLEN: u8) type {
             return cpu.saveCore();
         }
 
-        pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
+        pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
+            const ext = cpu.cfg.model.ext;
+            if (ext.f or ext.zbb) return disas.listingExt(xlen, ext, w, bytes, addr);
             if (xlen == 64) return disas.listing64(w, bytes, addr);
             try disas.listing(w, bytes, @truncate(addr));
         }

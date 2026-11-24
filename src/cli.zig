@@ -737,7 +737,7 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
     return opts;
 }
 
-pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el, rv32imac, rv64imac, x86_16, x86_32, x86_64, xtensa_dc233c, xtensa_lx106 };
+pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el, rv32imac, rv64imac, rv32gc, rv64gc, x86_16, x86_32, x86_64, xtensa_dc233c, xtensa_lx106 };
 
 pub const DisasOptions = struct {
     image: []const u8 = "",
@@ -748,7 +748,7 @@ pub const DisasOptions = struct {
     stride: u32 = 0,
 };
 
-/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac|rv64imac|xtensa-dc233c|xtensa-lx106|x86-16|x86-32|x86-64 [--base ADDR] [--stride N] FILE`.
+/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac|rv64imac|rv32gc|rv64gc|xtensa-dc233c|xtensa-lx106|x86-16|x86-32|x86-64 [--base ADDR] [--stride N] FILE`.
 pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasOptions {
     var opts = DisasOptions{};
     var have_image = false;
@@ -783,6 +783,10 @@ pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasO
                 opts.arch = .rv32imac;
             } else if (std.mem.eql(u8, v, "rv64imac") or std.mem.eql(u8, v, "riscv64") or std.mem.eql(u8, v, "rv64")) {
                 opts.arch = .rv64imac;
+            } else if (std.mem.eql(u8, v, "rv32gc")) {
+                opts.arch = .rv32gc;
+            } else if (std.mem.eql(u8, v, "rv64gc")) {
+                opts.arch = .rv64gc;
             } else if (std.mem.eql(u8, v, "xtensa-dc233c") or std.mem.eql(u8, v, "xtensa") or std.mem.eql(u8, v, "dc233c")) {
                 opts.arch = .xtensa_dc233c;
             } else if (std.mem.eql(u8, v, "xtensa-lx106") or std.mem.eql(u8, v, "lx106")) {

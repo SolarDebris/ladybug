@@ -8,14 +8,27 @@
 //! decimal), compressed instructions as `c.` forms, branch and jump
 //! targets as offsets, and immediates in decimal to 9 and hex beyond.
 //! tools/riscv_disas_diff.py holds it to capstone. What the hart treats
-//! as illegal -- F/D, the other width's forms, RV32 shifts by 32-63 -- it
-//! leaves as data, as capstone sometimes does not.
+//! as illegal -- the other width's forms, RV32 shifts by 32-63, and
+//! without `Ext` F/D and the B parts -- it leaves as data, as capstone
+//! sometimes does not.
+//!
+//! With `Ext` (the gc harts, PLAN.md M24): F and D (capstone's forms and
+//! aliases: the rounding mode named unless DYN, fmv/fneg/fabs) and their
+//! compressed loads and stores; Zba, Zbb, Zbc, Zbs and Zicond, which
+//! capstone 5 does not decode, as LLVM's llvm-objdump prints them (zext.w
+//! for add.uw with x0) -- as it prints the forms capstone 5 refuses: the
+//! exact FCVT.D.S/W/WU with a rounding mode other than RNE (", dyn"
+//! included).
 
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Error = Writer.Error;
 
-const reg_names = @import("lift.zig").reg_names;
+const lift = @import("lift.zig");
+const reg_names = lift.reg_names;
+const freg_names = lift.freg_names;
+/// The extensions past IMAC to decode.
+pub const Ext = lift.Options;
 
 fn bits(x: u32, comptime hi: u5, comptime lo: u5) u32 {
     return (x >> lo) & ((@as(u32, 1) << (hi - lo + 1)) - 1);
@@ -139,8 +152,14 @@ pub fn format(w: *Writer, x: u32, pc: u32) Error!bool {
 
 /// ... on an `xlen`-bit hart.
 pub fn formatX(comptime xlen: u8, w: *Writer, x: u32, pc: u64) Error!bool {
+    return formatExt(xlen, .{}, w, x, pc);
+}
+
+/// ... with extensions `ext`.
+pub fn formatExt(comptime xlen: u8, ext: Ext, w: *Writer, x: u32, pc: u64) Error!bool {
     _ = pc;
-    if (x & 3 != 3) return compressed(xlen, w, x & 0xffff);
+    if (x & 3 != 3) return compressed(xlen, ext, w, x & 0xffff);
+    if (try extra(xlen, ext, w, x)) |done| return done;
     return full(xlen, w, x);
 }
 
@@ -155,7 +174,16 @@ pub fn listing64(w: *Writer, code: []const u8, at: u64) Error!void {
     return listingX(64, w, code, at);
 }
 
+/// A listing with extensions `ext` (the gc harts).
+pub fn listingExt(comptime xlen: u8, ext: Ext, w: *Writer, code: []const u8, at: u64) Error!void {
+    return listingE(xlen, ext, w, code, @truncate(at));
+}
+
 fn listingX(comptime xlen: u8, w: *Writer, code: []const u8, at: if (xlen == 64) u64 else u32) Error!void {
+    return listingE(xlen, .{}, w, code, at);
+}
+
+fn listingE(comptime xlen: u8, ext: Ext, w: *Writer, code: []const u8, at: if (xlen == 64) u64 else u32) Error!void {
     const A = @TypeOf(at);
     const digits = if (xlen == 64) "16" else "8";
     var off: usize = 0;
@@ -164,7 +192,7 @@ fn listingX(comptime xlen: u8, w: *Writer, code: []const u8, at: if (xlen == 64)
         const lo: u32 = std.mem.readInt(u16, code[off..][0..2], .little);
         if (lo & 3 != 3) {
             try w.print("{x:0>" ++ digits ++ "}:  {x:0>4}       ", .{ pc, lo });
-            if (!try formatX(xlen, w, lo, pc)) try w.print(".2byte 0x{x:0>4}", .{lo});
+            if (!try formatExt(xlen, ext, w, lo, pc)) try w.print(".2byte 0x{x:0>4}", .{lo});
             try w.writeByte('\n');
             off += 2;
             continue;
@@ -175,7 +203,7 @@ fn listingX(comptime xlen: u8, w: *Writer, code: []const u8, at: if (xlen == 64)
         }
         const x = std.mem.readInt(u32, code[off..][0..4], .little);
         try w.print("{x:0>" ++ digits ++ "}:  {x:0>8}   ", .{ pc, x });
-        if (!try formatX(xlen, w, x, pc)) try w.print(".word 0x{x:0>8}", .{x});
+        if (!try formatExt(xlen, ext, w, x, pc)) try w.print(".word 0x{x:0>8}", .{x});
         try w.writeByte('\n');
         off += 4;
     }
@@ -542,9 +570,10 @@ fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
 
 // -- compressed instructions ------------------------------------------------
 
-fn compressed(comptime xlen: u8, w: *Writer, h: u32) Error!bool {
+fn compressed(comptime xlen: u8, ext: Ext, w: *Writer, h: u32) Error!bool {
     const rv64 = xlen == 64;
     const f3 = bits(h, 15, 13);
+    if (try compressedFp(xlen, ext, w, h)) |done| return done;
     const rdp = reg_names[bits(h, 4, 2) + 8];
     const rs1p = reg_names[bits(h, 9, 7) + 8];
     const rd = bits(h, 11, 7);
@@ -686,6 +715,324 @@ fn compressed(comptime xlen: u8, w: *Writer, h: u32) Error!bool {
         },
         else => unreachable,
     }
+    return true;
+}
+
+
+// -- the gc harts' extensions (PLAN.md M24) -------------------------------
+
+const rm_names = [8][]const u8{ "rne", "rtz", "rdn", "rup", "rmm", "", "", "dyn" };
+
+fn freg(n: u32) []const u8 {
+    return freg_names[n];
+}
+
+/// ", rm" as capstone (and llvm-objdump) print it: nothing for DYN, or (an
+/// exact conversion's) for RNE; false for a reserved one.
+fn roundSuffix(w: *Writer, rm: u32, exact: bool) Error!bool {
+    if (rm == 5 or rm == 6) return false;
+    if (exact) {
+        if (rm != 0) try w.print(", {s}", .{rm_names[rm]});
+    } else if (rm != 7) try w.print(", {s}", .{rm_names[rm]});
+    return true;
+}
+
+/// Does the instruction have a rounding mode field, and is it reserved
+/// (5, 6)? Then neither capstone nor LLVM has it.
+fn badRounding(x: u32) bool {
+    const rm = bits(x, 14, 12);
+    if (rm != 5 and rm != 6) return false;
+    return switch (x & 0x7f) {
+        0x43, 0x47, 0x4b, 0x4f => true,
+        0x53 => switch (x >> 27) {
+            0, 1, 2, 3, 0x0b, 0x08, 0x18, 0x1a => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// The F/D/B/Zicond instructions; null for anything else (`full` then
+/// decides).
+fn extra(comptime xlen: u8, ext: Ext, w: *Writer, x: u32) Error!?bool {
+    if (badRounding(x)) return false;
+    const rv64 = xlen == 64;
+    const rd = bits(x, 11, 7);
+    const rs1 = bits(x, 19, 15);
+    const rs2 = bits(x, 24, 20);
+    const f3 = bits(x, 14, 12);
+    const f7 = x >> 25;
+    switch (x & 0x7f) {
+        0x07, 0x27 => {
+            if (!ext.f or !(f3 == 2 or (f3 == 3 and ext.d))) return false;
+            const st = x & 0x7f == 0x27;
+            const mn = if (f3 == 2) (if (st) "fsw" else "flw") else if (st) "fsd" else "fld";
+            const off: i64 = if (st) sext(f7 << 5 | rd, 12) else sext(x >> 20, 12);
+            try w.print("{s} {s}, ", .{ mn, freg(if (st) rs2 else rd) });
+            try imm(w, off);
+            try w.print("({s})", .{reg_names[rs1]});
+            return true;
+        },
+        0x43, 0x47, 0x4b, 0x4f => {
+            const fmt = bits(x, 26, 25);
+            if (!ext.f or fmt > 1 or (fmt == 1 and !ext.d)) return false;
+            const base = switch (x & 0x7f) {
+                0x43 => "fmadd",
+                0x47 => "fmsub",
+                0x4b => "fnmsub",
+                else => "fnmadd",
+            };
+            try w.print("{s}.{s} {s}, {s}, {s}, {s}", .{ base, if (fmt == 1) "d" else "s", freg(rd), freg(rs1), freg(rs2), freg(x >> 27) });
+            return try roundSuffix(w, f3, false);
+        },
+        0x53 => return try opFp(xlen, ext, w, x),
+        0x33 => {
+            const mn: []const u8 = switch (f7) {
+                0x10 => if (ext.zba) switch (f3) {
+                    2 => "sh1add",
+                    4 => "sh2add",
+                    6 => "sh3add",
+                    else => return null,
+                } else return null,
+                0x20 => if (ext.zbb) switch (f3) {
+                    7 => "andn",
+                    6 => "orn",
+                    4 => "xnor",
+                    else => return null,
+                } else return null,
+                0x05 => switch (f3) {
+                    4, 5, 6, 7 => if (ext.zbb) ([_][]const u8{ "min", "minu", "max", "maxu" })[f3 - 4] else return null,
+                    1, 2, 3 => if (ext.zbc) ([_][]const u8{ "clmul", "clmulr", "clmulh" })[f3 - 1] else return null,
+                    else => return null,
+                },
+                0x30 => if (ext.zbb) switch (f3) {
+                    1 => "rol",
+                    5 => "ror",
+                    else => return null,
+                } else return null,
+                0x04 => {
+                    // ZEXT.H (RV32's encoding).
+                    if (!ext.zbb or rv64 or f3 != 4 or rs2 != 0) return null;
+                    try w.print("zext.h {s}, {s}", .{ reg_names[rd], reg_names[rs1] });
+                    return true;
+                },
+                0x24 => if (ext.zbs) switch (f3) {
+                    1 => "bclr",
+                    5 => "bext",
+                    else => return null,
+                } else return null,
+                0x34 => if (ext.zbs and f3 == 1) "binv" else return null,
+                0x14 => if (ext.zbs and f3 == 1) "bset" else return null,
+                0x07 => if (ext.zicond) switch (f3) {
+                    5 => "czero.eqz",
+                    7 => "czero.nez",
+                    else => return null,
+                } else return null,
+                else => return null,
+            };
+            try w.print("{s} {s}, {s}, {s}", .{ mn, reg_names[rd], reg_names[rs1], reg_names[rs2] });
+            return true;
+        },
+        0x13 => {
+            if (f3 != 1 and f3 != 5) return null;
+            const imm12 = x >> 20;
+            // The single-operand ones, by their whole immediate.
+            const unary: ?[]const u8 = if (f3 == 1 and ext.zbb) switch (imm12) {
+                0x600 => "clz",
+                0x601 => "ctz",
+                0x602 => "cpop",
+                0x604 => "sext.b",
+                0x605 => "sext.h",
+                else => null,
+            } else if (f3 == 5 and ext.zbb) switch (imm12) {
+                0x287 => "orc.b",
+                0x698 => if (rv64) null else "rev8",
+                0x6b8 => if (rv64) "rev8" else null,
+                else => null,
+            } else null;
+            if (unary) |mn| {
+                try w.print("{s} {s}, {s}", .{ mn, reg_names[rd], reg_names[rs1] });
+                return true;
+            }
+            // The shift-immediate forms: bits 31:27 select, then the shamt
+            // (six bits on RV64, five on RV32).
+            const sel = x >> 27;
+            const shamt = if (rv64) bits(x, 25, 20) else rs2;
+            if (if (rv64) bit(x, 26) != 0 else bits(x, 26, 25) != 0) return null;
+            const mn: []const u8 = switch (sel) {
+                0x0c => if (f3 == 5 and ext.zbb) "rori" else return null,
+                0x09 => if (ext.zbs) (if (f3 == 1) "bclri" else "bexti") else return null,
+                0x0d => if (f3 == 1 and ext.zbs) "binvi" else return null,
+                0x05 => if (f3 == 1 and ext.zbs) "bseti" else return null,
+                else => return null,
+            };
+            try w.print("{s} {s}, {s}, ", .{ mn, reg_names[rd], reg_names[rs1] });
+            try imm(w, shamt);
+            return true;
+        },
+        0x3b => {
+            if (!rv64) return null;
+            if (f7 == 0x04 and f3 == 0 and ext.zba) {
+                if (rs2 == 0) {
+                    try w.print("zext.w {s}, {s}", .{ reg_names[rd], reg_names[rs1] });
+                } else try w.print("add.uw {s}, {s}, {s}", .{ reg_names[rd], reg_names[rs1], reg_names[rs2] });
+                return true;
+            }
+            if (f7 == 0x04 and f3 == 4 and rs2 == 0 and ext.zbb) {
+                try w.print("zext.h {s}, {s}", .{ reg_names[rd], reg_names[rs1] });
+                return true;
+            }
+            const mn: []const u8 = switch (f7) {
+                0x10 => if (ext.zba) switch (f3) {
+                    2 => "sh1add.uw",
+                    4 => "sh2add.uw",
+                    6 => "sh3add.uw",
+                    else => return null,
+                } else return null,
+                0x30 => if (ext.zbb) switch (f3) {
+                    1 => "rolw",
+                    5 => "rorw",
+                    else => return null,
+                } else return null,
+                else => return null,
+            };
+            try w.print("{s} {s}, {s}, {s}", .{ mn, reg_names[rd], reg_names[rs1], reg_names[rs2] });
+            return true;
+        },
+        0x1b => {
+            if (!rv64) return null;
+            if (f3 == 1 and f7 == 0x30 and ext.zbb and rs2 <= 2) {
+                try w.print("{s} {s}, {s}", .{ ([_][]const u8{ "clzw", "ctzw", "cpopw" })[rs2], reg_names[rd], reg_names[rs1] });
+                return true;
+            }
+            if (f3 == 5 and f7 == 0x30 and ext.zbb) {
+                try w.print("roriw {s}, {s}, ", .{ reg_names[rd], reg_names[rs1] });
+                try imm(w, rs2);
+                return true;
+            }
+            if (f3 == 1 and x >> 26 == 0x02 and ext.zba) {
+                try w.print("slli.uw {s}, {s}, ", .{ reg_names[rd], reg_names[rs1] });
+                try imm(w, bits(x, 25, 20));
+                return true;
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+/// OP-FP.
+fn opFp(comptime xlen: u8, ext: Ext, w: *Writer, x: u32) Error!bool {
+    const rv64 = xlen == 64;
+    const rd = bits(x, 11, 7);
+    const rs1 = bits(x, 19, 15);
+    const rs2 = bits(x, 24, 20);
+    const f3 = bits(x, 14, 12);
+    const f7 = x >> 25;
+    if (!ext.f or f7 & 3 > 1) return false;
+    const dbl = f7 & 1 == 1;
+    if (dbl and !ext.d) return false;
+    const sfx = if (dbl) "d" else "s";
+    switch (f7 >> 2) {
+        0, 1, 2, 3 => {
+            const mn = ([_][]const u8{ "fadd", "fsub", "fmul", "fdiv" })[f7 >> 2];
+            try w.print("{s}.{s} {s}, {s}, {s}", .{ mn, sfx, freg(rd), freg(rs1), freg(rs2) });
+            return roundSuffix(w, f3, false);
+        },
+        0x0b => {
+            if (rs2 != 0) return false;
+            try w.print("fsqrt.{s} {s}, {s}", .{ sfx, freg(rd), freg(rs1) });
+            return roundSuffix(w, f3, false);
+        },
+        0x04 => {
+            if (f3 > 2) return false;
+            if (rs1 == rs2) {
+                const mn = ([_][]const u8{ "fmv", "fneg", "fabs" })[f3];
+                try w.print("{s}.{s} {s}, {s}", .{ mn, sfx, freg(rd), freg(rs1) });
+            } else {
+                const mn = ([_][]const u8{ "fsgnj", "fsgnjn", "fsgnjx" })[f3];
+                try w.print("{s}.{s} {s}, {s}, {s}", .{ mn, sfx, freg(rd), freg(rs1), freg(rs2) });
+            }
+        },
+        0x05 => {
+            if (f3 > 1) return false;
+            try w.print("{s}.{s} {s}, {s}, {s}", .{ if (f3 == 0) "fmin" else "fmax", sfx, freg(rd), freg(rs1), freg(rs2) });
+        },
+        0x08 => {
+            // FCVT.S.D (rounds), FCVT.D.S (exact).
+            if (!ext.d) return false;
+            if (f7 == 0x20 and rs2 == 1) {
+                try w.print("fcvt.s.d {s}, {s}", .{ freg(rd), freg(rs1) });
+                return roundSuffix(w, f3, false);
+            }
+            if (f7 == 0x21 and rs2 == 0) {
+                try w.print("fcvt.d.s {s}, {s}", .{ freg(rd), freg(rs1) });
+                return roundSuffix(w, f3, true);
+            }
+            return false;
+        },
+        0x14 => {
+            if (f3 > 2) return false;
+            const mn = ([_][]const u8{ "fle", "flt", "feq" })[f3];
+            try w.print("{s}.{s} {s}, {s}, {s}", .{ mn, sfx, reg_names[rd], freg(rs1), freg(rs2) });
+        },
+        0x18, 0x1a => {
+            if (rs2 > 3 or (rs2 >= 2 and !rv64)) return false;
+            const int = ([_][]const u8{ "w", "wu", "l", "lu" })[rs2];
+            if (f7 >> 2 == 0x18) {
+                try w.print("fcvt.{s}.{s} {s}, {s}", .{ int, sfx, reg_names[rd], freg(rs1) });
+                return roundSuffix(w, f3, false);
+            }
+            try w.print("fcvt.{s}.{s} {s}, {s}", .{ sfx, int, freg(rd), reg_names[rs1] });
+            // A word into a double is exact.
+            return roundSuffix(w, f3, dbl and rs2 < 2);
+        },
+        0x1c => {
+            if (rs2 != 0) return false;
+            if (f3 == 1) {
+                try w.print("fclass.{s} {s}, {s}", .{ sfx, reg_names[rd], freg(rs1) });
+            } else if (f3 == 0 and (!dbl or rv64)) {
+                try w.print("fmv.x.{s} {s}, {s}", .{ if (dbl) "d" else "w", reg_names[rd], freg(rs1) });
+            } else return false;
+        },
+        0x1e => {
+            if (rs2 != 0 or f3 != 0 or (dbl and !rv64)) return false;
+            try w.print("fmv.{s}.x {s}, {s}", .{ if (dbl) "d" else "w", freg(rd), reg_names[rs1] });
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// The compressed F/D loads and stores; null for the rest.
+fn compressedFp(comptime xlen: u8, ext: Ext, w: *Writer, h: u32) Error!?bool {
+    const rv64 = xlen == 64;
+    const f3 = bits(h, 15, 13);
+    const q = h & 3;
+    const rdp = bits(h, 4, 2) + 8;
+    const rs1p = reg_names[bits(h, 9, 7) + 8];
+    const rd = bits(h, 11, 7);
+    const rs2 = bits(h, 6, 2);
+    // Doubles: f3 1 (load) and 5 (store); RV32's singles: 3 and 7.
+    const dbl = f3 == 1 or f3 == 5;
+    const sgl = !rv64 and (f3 == 3 or f3 == 7);
+    if (q == 3 or !(dbl and ext.d) and !(sgl and ext.f)) return null;
+    const load = f3 == 1 or f3 == 3;
+    const sz = if (dbl) "d" else "w";
+    if (q == 0) {
+        const u = if (dbl) bits(h, 12, 10) << 3 | bits(h, 6, 5) << 6 else bits(h, 12, 10) << 3 | bit(h, 6) << 2 | bit(h, 5) << 6;
+        try w.print("c.f{s}{s} {s}, ", .{ if (load) "l" else "s", sz, freg(rdp) });
+        try imm(w, u);
+        try w.print("({s})", .{rs1p});
+        return true;
+    }
+    if (q != 2) return null;
+    const u = if (load)
+        (if (dbl) bit(h, 12) << 5 | bits(h, 6, 5) << 3 | bits(h, 4, 2) << 6 else bit(h, 12) << 5 | bits(h, 6, 4) << 2 | bits(h, 3, 2) << 6)
+    else if (dbl) bits(h, 12, 10) << 3 | bits(h, 9, 7) << 6 else bits(h, 12, 9) << 2 | bits(h, 8, 7) << 6;
+    try w.print("c.f{s}{s}sp {s}, ", .{ if (load) "l" else "s", sz, freg(if (load) rd else rs2) });
+    try imm(w, u);
+    try w.writeAll("(sp)");
     return true;
 }
 

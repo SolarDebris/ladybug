@@ -127,6 +127,8 @@ const usage =
     \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57),
     \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16)
     \\                         rv32imac/rv64imac (RV32IMAC, RV64IMAC),
+    \\                         rv32gc/rv64gc (plus F, D, Zba, Zbb, Zbc, Zbs,
+    \\                         Zicond),
     \\                         xtensa-dc233c/xtensa-lx106 (Xtensa) or
     \\                         x86-16/x86-32/x86-64 (real, protected and
     \\                         long mode code); what the profile lacks
@@ -468,8 +470,8 @@ fn cmdDisas(
         .armv8a => .aarch64,
         .mips32r2 => .mips,
         .mips32r2el => .mipsel,
-        .rv32imac => .riscv32,
-        .rv64imac => .riscv64,
+        .rv32imac, .rv32gc => .riscv32,
+        .rv64imac, .rv64gc => .riscv64,
         .xtensa_dc233c, .xtensa_lx106 => .xtensa,
         .x86_16, .x86_32, .x86_64 => .x86,
         else => .arm,
@@ -500,6 +502,14 @@ fn cmdDisas(
             try ladybug.riscv.disas.listing64(out, seg.data, seg.addr);
             continue;
         }
+        if (opts.arch == .rv32gc or opts.arch == .rv64gc) {
+            const d = ladybug.riscv.disas;
+            const ext: d.Ext = .{ .f = true, .d = true, .zba = true, .zbb = true, .zbc = true, .zbs = true, .zicond = true };
+            if (opts.arch == .rv32gc) {
+                try d.listingExt(32, ext, out, seg.data, seg.addr);
+            } else try d.listingExt(64, ext, out, seg.data, seg.addr);
+            continue;
+        }
         if (opts.arch == .xtensa_dc233c) {
             try ladybug.xtensa.disas.listing(ladybug.xtensa.config.dc233c, out, seg.data, @truncate(seg.addr));
             continue;
@@ -527,7 +537,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106 => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106 => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }
