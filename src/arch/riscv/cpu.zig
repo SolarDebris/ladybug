@@ -1044,6 +1044,9 @@ pub fn Hart(comptime xlen: u8) type {
                     }
                 }
                 if (was != c.priv) self.space.tlb.flush();
+                // QEMU's riscv_cpu_set_mode, on every trap, MRET and SRET:
+                // the LR reservation goes.
+                self.state.res_addr = ~@as(W, 0);
                 self.wake(self.last_retired);
                 if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = cause | (if (int) @as(u32, 1) << 31 else 0), .from = at, .to = self.state.pc });
             }
@@ -1706,6 +1709,7 @@ pub fn Hart(comptime xlen: u8) type {
                         if (to != .machine) st &= ~MS.mprv;
                         c.mstatus = st;
                         c.priv = to;
+                        self.state.res_addr = ~@as(W, 0); // as a trap's
                         self.state.pc = c.mepc;
                     },
                     lift.Sys.sret => {
@@ -1718,6 +1722,7 @@ pub fn Hart(comptime xlen: u8) type {
                         st &= ~MS.mprv;
                         c.mstatus = st;
                         c.priv = to;
+                        self.state.res_addr = ~@as(W, 0); // as a trap's
                         self.state.pc = c.sepc;
                     },
                     lift.Sys.wfi => {
