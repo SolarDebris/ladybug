@@ -74,8 +74,12 @@ local NS_PER_S = 1000000000
 -- Timer keys: the console poll (the host's, not the machine's), the
 -- receive timeout and the receive throttle (QEMU timers).
 local U_POLL, U_TOUT, U_THROTTLE = 0, 1, 2
--- INT_ENA's receive bits: RXFIFO_FULL, RXFIFO_OVF, RXFIFO_TOUT.
-local U_RX_INTS = (1 << 0) | (1 << 4) | (1 << 8)
+-- The console is polled while RXFIFO_TOUT's interrupt is enabled: a driver
+-- receiving (ESP-IDF's enables it; the ROM's RXFIFO_FULL alone does not
+-- start the poll). The poll is the host's, but its timer still perturbs the
+-- machine's clock where it idles (hello_world's systimer reads move 5.7M
+-- instructions in), so it runs only when something may be received.
+local U_RX_INTS = 1 << 8
 
 local uart = {}
 
@@ -118,8 +122,8 @@ function uart.create(dev, args)
   local self = {
     console = args.console == true,
     -- Console input (`"rx": "console"`): taken in, as much as the FIFO
-    -- has room for, every `poll` instructions while a receive interrupt
-    -- is enabled (QEMU's chardev hands what has come in whenever its
+    -- has room for, every `poll` instructions while the receive timeout
+    -- interrupt is enabled (QEMU's chardev hands what has come in whenever its
     -- main loop runs; the poll is the host's, not a timer of the machine).
     rx_console = args.rx == "console",
     poll = math.tointeger(args.poll) or 10000,
