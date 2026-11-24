@@ -101,8 +101,10 @@ pub fn Core(comptime cfg: Config) type {
             /// RunStall (the ESP32's DPORT and RTC_CNTL): halted, no work.
             stalled: bool = false,
             /// A reset this core asked for (the ESP32's RTC_CNTL, DPORT) waits
-            /// for the clock to move on (`waitForReset`).
+            /// for the clock to move on (`waitForReset`), or is let go with
+            /// nothing to wait for (`releaseReset`).
             reset_wait: bool = false,
+            reset_go: bool = false,
         };
 
         pub const Cpu = struct {
@@ -281,6 +283,9 @@ pub fn Core(comptime cfg: Config) type {
                     self.sleep_pc = self.state.pc;
                 } else {
                     self.sleeping = false;
+                    // xtensa_runstall's qemu_cpu_kick: in round-robin mode the
+                    // running core's turn ends.
+                    self.space.kickRunning();
                 }
                 self.exit_request = true;
             }
@@ -305,6 +310,8 @@ pub fn Core(comptime cfg: Config) type {
                     if (d == std.math.maxInt(u64) or d <= self.regs.time_base) continue;
                     const dcc: u64 = @as(u64, self.state.sr[SR.CCOMPARE0 + i] -% self.regs.ccount_base -% 1) + 1;
                     self.regs.deadline[i] = self.regs.time_base + ticksToNs(period, dcc);
+                    // No kick here: the fork's trace shows the running core
+                    // going on (PLAN.md M23, ESP-2's notes).
                 }
                 self.recomputeDue();
             }
@@ -600,6 +607,11 @@ pub fn Core(comptime cfg: Config) type {
 
             pub const fetch_fault_uncounted = {};
 
+            /// Several cores: the trace pairs each line with the core's next
+            /// instruction start, as the ESP32 oracle pairs QEMU's dumps
+            /// (`Engine.hold_trace`).
+            pub const smp_trace_by_arrival = {};
+
             /// What `pc`, `mode` and `beforeBlock` read between blocks (the
             /// interrupt check: INTSET, INTENABLE, PS).
             pub const engine_state: []const [2]u32 = &.{
@@ -742,8 +754,9 @@ pub fn Core(comptime cfg: Config) type {
                 }
                 self.last_retired = t;
                 if (self.regs.reset_wait) {
-                    if (t <= self.regs.sleep_at) return null;
+                    if (t <= self.regs.sleep_at and !self.regs.reset_go) return null;
                     self.regs.reset_wait = false;
+                    self.regs.reset_go = false;
                     self.sleeping = self.regs.stalled;
                     if (self.soc) |sc| if (sc.takeResets()) return .{ .reset_request = self.state.pc };
                 }
@@ -783,10 +796,18 @@ pub fn Core(comptime cfg: Config) type {
                 return true;
             }
 
+            /// Every core idle and no deadline to warp to: a reset this core
+            /// waits for goes ahead now (true if there was one).
+            pub fn releaseReset(self: *Cpu) bool {
+                if (!self.regs.reset_wait) return false;
+                self.regs.reset_go = true;
+                return true;
+            }
+
             /// Something to do at clock `now` (QEMU's cpu_has_work: not
             /// stalled, and awake or with an interrupt that wakes it).
             pub fn hasWork(self: *Cpu, at: u64) bool {
-                if (self.regs.reset_wait) return at > self.regs.sleep_at;
+                if (self.regs.reset_wait) return at > self.regs.sleep_at or self.regs.reset_go;
                 if (self.regs.stalled) return false;
                 if (!self.sleeping) return true;
                 if (at >= self.regs.timer_due) return true;

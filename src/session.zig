@@ -559,6 +559,7 @@ pub const Session = struct {
                 // (`runSmp`), and the clock is the scheduler's.
                 c.engine.smp = self.extra.len > 0;
                 c.engine.core_index = @intCast(ci);
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "smp_trace_by_arrival")) c.engine.hold_trace = c.engine.smp;
                 if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
                     if (c.cpu.exactTime()) {
                         const h = c.engine.clockHook();
@@ -580,11 +581,20 @@ pub const Session = struct {
         };
         if (self.smp != null) {
             self.sys.space.deadline_hook = .{ .ctx = self, .func = deadlineArmed };
+            self.sys.space.kick_hook = .{ .ctx = self, .func = kickRunning };
             self.bindCore(0);
         }
         // The machine is built and the image loaded: a snapshot holds what
         // is written from here on.
         self.markLoaded();
+    }
+
+    /// The trace lines the cores hold (`Engine.hold_trace`), out: the end
+    /// of a run.
+    pub fn releaseTraces(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.releaseHeldTrace(),
+        };
     }
 
     /// Trace every retired instruction to `w` (null: off).
@@ -1615,6 +1625,25 @@ pub const Session = struct {
         }
     }
 
+    /// QEMU's qemu_cpu_kick from the vCPU thread in round-robin mode (a core
+    /// released from RunStall, say): the running core's turn ends after the
+    /// instruction, as a timer's kick does (`deadlineArmed`).
+    fn kickRunning(ctx: *anyopaque, at: u64, core: ?u8) void {
+        _ = at;
+        _ = core;
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const sm = self.smp orelse return;
+        if (sm.slice_left == null) return;
+        const i = sm.next orelse return;
+        sm.kicked = true;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                c.engine.kicked = true;
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
+            },
+        }
+    }
+
     /// The soonest virtual-clock deadline: a device timer's, a core's own
     /// timer's, and (unless left out) rr's kick timer.
     fn soonest(self: *Session, kick: bool) ?u64 {
@@ -1668,7 +1697,18 @@ pub const Session = struct {
         while (self.allIdle()) {
             if (self.stopAsked()) |s| return s;
             sm.kick_at = null; // rr_stop_kick_timer
-            const d = self.soonest(false) orelse return self.idleStop();
+            const d = self.soonest(false) orelse {
+                // A reset some core asked for (QEMU's qemu_system_reset_request
+                // stops it) is carried out with nothing to warp to first.
+                var released = false;
+                for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "releaseReset")) {
+                        if (c.cpu.releaseReset()) released = true;
+                    },
+                };
+                if (released) continue;
+                return self.idleStop();
+            };
             if (d > sm.clock) {
                 const by = d - sm.clock;
                 sm.clock = d;

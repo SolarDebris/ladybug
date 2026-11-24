@@ -21,9 +21,12 @@ acclo=... acchi=... m0=... m3=...`), then `br=` and the core,
 ` cpu=N` (PRO_CPU 0, APP_CPU 1), the state after the instruction retires.
 QEMU (-accel tcg,one-insn-per-tb=on -d cpu,exec,nochain) dumps each core's
 state before each of its instructions, the cores in turn: an instruction's
-line is its pc and its core's next dump, and the lines come out in the
-order the instructions ran (a core's last instruction of a turn waits for
-its next turn's first dump).
+line is its pc and its core's next dump, written when that dump comes -- so
+a core's last instruction of a turn comes out at its next turn's first
+dump, with the state then (an interrupt taken at the start of the turn,
+after WAITI, shows in the WAITI's line), after the lines of the other
+core's turn. ladybug's trace of several Xtensa cores pairs its lines the
+same way (Engine.hold_trace).
 
 Without --trace-file only the console is captured (--timeout seconds of
 the host's time, or until --done-regex matches a line).
@@ -31,7 +34,6 @@ the host's time, or until --done-regex matches a line).
 from __future__ import annotations
 
 import argparse
-import heapq
 import os
 import re
 import shlex
@@ -76,16 +78,12 @@ def fmt(cpu, pc, a, srs):
 
 
 class Interleave:
-    """Lines in the order their instructions ran: instruction k (the k-th
-    dump) is complete at its core's next dump."""
+    """Lines as their cores' next dumps come: instruction k (a dump) is
+    complete, and written, at its core's next dump."""
 
     def __init__(self, emit, max_insns):
         self.emit, self.max = emit, max_insns
-        self.k = 0                 # dumps seen
-        self.next_out = 0          # the next instruction index to emit
-        self.pending = {}          # cpu -> (k, pc) of its last dump
-        self.ready = []            # heap of (k, line)
-        self.skip = set()          # indices of TBs that did not run
+        self.pending = {}          # cpu -> pc of its last dump
         self.last = None
         self.n = 0
 
@@ -94,36 +92,18 @@ class Interleave:
         return self.n >= self.max
 
     def drop(self, pc):
-        """A TB that stopped before its instruction ran: QEMU logs that
-        right after the dump, so it is the last core's."""
-        p = self.pending.get(self.last)
-        if p is not None and p[1] == pc:
+        """A TB that stopped before its instruction ran (the yield): QEMU
+        logs that right after the dump, so it is the last core's."""
+        if self.pending.get(self.last) == pc:
             del self.pending[self.last]
-            self.skip.add(p[0])
-            self._flush()
-
-    def _flush(self):
-        while not self.done:
-            if self.next_out in self.skip:
-                self.skip.discard(self.next_out)
-                self.next_out += 1
-            elif self.ready and self.ready[0][0] == self.next_out:
-                _, line = heapq.heappop(self.ready)
-                self.emit(line)
-                self.n += 1
-                self.next_out += 1
-            else:
-                break
 
     def feed(self, st):
         cpu, pc, a, srs = st
-        if cpu in self.pending:
-            k, ppc = self.pending[cpu]
-            heapq.heappush(self.ready, (k, fmt(cpu, ppc, a, srs)))
-        self.pending[cpu] = (self.k, pc)
+        if cpu in self.pending and not self.done:
+            self.emit(fmt(cpu, self.pending[cpu], a, srs))
+            self.n += 1
+        self.pending[cpu] = pc
         self.last = cpu
-        self.k += 1
-        self._flush()
         return self.done
 
 

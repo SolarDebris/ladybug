@@ -439,6 +439,10 @@ pub const AddressSpace = struct {
     /// do what QEMU's qemu_timer_notify_cb does when a new deadline comes
     /// first (`Session.Smp`).
     deadline_hook: ?DeadlineHook = null,
+    /// Several cores: kick the core running now (QEMU's qemu_cpu_kick in
+    /// round-robin mode: rr_kick_vcpu_thread exits whichever runs), as a
+    /// core released from RunStall does.
+    kick_hook: ?DeadlineHook = null,
     peer_written: [max_cores]PeerWritten = @splat(.{}),
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush
@@ -1020,6 +1024,11 @@ pub const AddressSpace = struct {
     /// `deadline_hook`).
     pub fn deadlineArmed(self: *AddressSpace, at: u64, core: ?u8) void {
         if (self.deadline_hook) |h| h.func(h.ctx, at, core);
+    }
+
+    /// The running core's turn ends after this instruction (`kick_hook`).
+    pub fn kickRunning(self: *AddressSpace) void {
+        if (self.kick_hook) |h| h.func(h.ctx, 0, null);
     }
 
     /// Code pages written that one core's engine still has to drop.

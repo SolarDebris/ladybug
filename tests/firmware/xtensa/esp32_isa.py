@@ -8,8 +8,8 @@ xtensa-esp32-elf toolchain from firmware/build_esp32.sh) runs on the fork
 as `-M esp32 -kernel test.elf` (../oracle_esp32.py: both cores, -icount
 shift=3,sleep=off) and on ladybug's machines/esp32.json with the ELF as its
 image (the fork's -kernel: no ROM, a stub at the reset vector jumping to the
-entry), each to DONE on UART0 and on to the instruction count the fork's
-trace has. The two traces must be the same, line for line: t_fpu puts every
+entry), for the fork's trace's instructions (DONE on UART0 where the fork
+gets that far). The two traces must be the same, line for line: t_fpu puts every
 result of the FPU (arithmetic, MADD/MSUB, the MKDADJ/MKSADJ steps, the
 conversions with their scales, the compares, the flags through RUR FSR, in
 the four rounding modes, over awkward operands), the boolean ops and the
@@ -34,7 +34,7 @@ ORACLE = os.path.join(HERE, "..", "oracle_esp32.py")
 QEMU = os.path.join(REPO, "firmware", "images", "_tools", "qemu-esp", "bin", "qemu-system-xtensa")
 FLASH = os.path.join(REPO, "firmware", "images", "esp32", "hello_world", "flash.bin")
 MACHINE = os.path.join(REPO, "machines", "esp32.json")
-TESTS = ["t_fpu", "t_core"]
+TESTS = ["t_fpu", "t_core", "t_clk", "t_smp"]
 INSNS = 200_000
 
 
@@ -57,20 +57,23 @@ def main(argv=None):
         for t in TESTS:
             elf = os.path.join(SRC, "build", t + ".elf")
             ref = os.path.join(work, t + ".qemu.trace")
-            subprocess.run([sys.executable, ORACLE, "--trace-file", ref, "--max-insns", str(INSNS),
-                            "--timeout", "300", "--done-regex", "DONE", "--workdir", work,
-                            "--qemu-args", f"-kernel {elf}", FLASH],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            q = subprocess.run([sys.executable, ORACLE, "--trace-file", ref, "--max-insns", str(INSNS),
+                                "--timeout", "300", "--done-regex", "DONE", "--workdir", work,
+                                "--qemu-args", f"-kernel {elf}", FLASH],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
             with open(ref) as f:
                 want = f.read().splitlines()
-            p = subprocess.run([a.ladybug, "emu", "--machine", MACHINE, "--max-insns", str(len(want)), "--trace", elf],
+            # A little further than the fork's lines: with two cores, a line
+            # comes out at its core's next instruction (oracle_esp32.py).
+            p = subprocess.run([a.ladybug, "emu", "--machine", MACHINE, "--max-insns", str(len(want) + 64), "--trace", elf],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            got = [l for l in p.stderr.splitlines() if l.startswith("pc=")]
+            got = [l for l in p.stderr.splitlines() if l.startswith("pc=")][:len(want)]
             if a.keep:
                 with open(os.path.join(work, t + ".ladybug.trace"), "w") as f:
                     f.write("\n".join(got) + "\n")
             n = next((i for i, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
-            done = "DONE" in p.stdout
+            # DONE where the fork got to it within the trace's instructions.
+            done = ("DONE" in p.stdout) == ("DONE" in q.stdout)
             if n == len(want) == len(got) and done:
                 print(f"   {t:12} ok   trace: {len(want)} insns == the fork's")
                 continue

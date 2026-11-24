@@ -378,8 +378,11 @@ pub const Soc = struct {
             },
             A.appcpu_boot_addr => s.appcpu_boot_addr = v,
             A.cpu_per_conf => {
+                // The fork wires RTC_CNTL's clk-update line where DPORT's
+                // belongs (esp32.c connects rtc_cntl's twice), so this pulse
+                // goes nowhere: the period select acts at the next CLK_CONF
+                // write.
                 s.cpuperiod_sel = v & 3;
-                self.clockUpdate();
             },
             A.pro_cache_ctrl, A.app_cache_ctrl => {
                 const c: usize = if (off == A.pro_cache_ctrl) 0 else 1;

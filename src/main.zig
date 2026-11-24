@@ -930,6 +930,7 @@ fn cmdEmu(
         try err.print("ladybug: internal error while running: {t}\n", .{e});
         return EXIT_SETUP;
     };
+    s.releaseTraces();
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
