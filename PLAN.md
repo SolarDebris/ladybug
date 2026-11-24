@@ -4585,6 +4585,58 @@ Cortex-M only.
     count; exit 2 without the images. bench.py `--fuzz` reports each
     campaign's execs per second.
 
+  **Done (2026-11-24).** As designed. The Linux image is
+  build_riscv32.sh's, unchanged: the initrd (2.5 KiB: target.c built with
+  clang `-DFZ_LINUX`, 398 bytes of code, and the inittab) is unpacked over
+  its initramfs, and the boot reaches the target's prompt in 530,533,350
+  instructions (11 s ReleaseFast, 58 s Debug; the snapfile, 10,094 pages,
+  the same bytes from both builds). An exec is then ~190k instructions:
+  the 16550's console poll hands the packet in, the 8250 driver and the
+  tty pass it to the program, which parses it and prompts again -- or
+  jumps through the overwritten pointer, and the kernel's
+  "fztarget[47]: unhandled signal 11" ends it as a crash. The ESP-IDF app
+  (77f9790a..., two builds the same) reaches its prompt in 2,592,807
+  instructions; an exec is ~4-5k (UART0's poll, the driver's ISR and ring
+  buffer, the task woken), and the wild call's fetch stops it under
+  `stop_on_fault` as FZ-1's C3 target does. Seed packet FZ-1's ("FZ",
+  length 8, 48 bytes), `--stop-on-crash`:
+
+  | target | seed | boot (insns) | crash at exec | exec (insns) | stop | execs/s Release (Debug) |
+  |---|---|---|---|---|---|---|
+  | RV32 Linux user program | 1 | 530,533,350 | 215 | 189,519 | crash-output "unhandled signal" | 128 (23) |
+  | ESP-IDF app, ESP32-C3 | 2 | 2,592,807 | 440 | 4,034 | unmapped-fetch 0x0 | 2,054 (460) |
+
+  (execs/s: bench.py --fuzz, 1,000 and 20,000 execs from the boot
+  snapshot, median of 3 on ReleaseFast; Debug from the check.) Each
+  campaign twice gives the same exec, instructions, stop and input, on
+  Debug and ReleaseFast alike; the find replayed in a fresh process from
+  the snapfile stops the same way after exactly the same instructions
+  (530,722,869 = the boot's 530,533,350 + the exec's 189,519), so the
+  214 (439) execs before it left nothing behind
+  in the restored state: memory, the Lua 16550's FIFO and timers, the
+  C3 UART's and the driver's state, the PLIC and the engine's clock and
+  fault-loop detector. fuzz_boot_check.py (percommit `fuzz-boot`) runs
+  both in 88 s on Debug.
+
+  The gate (Debug against this commit's ReleaseFast, a fresh worktree):
+  0 failed, 0 skipped in 28 min -- `fuzz` 15 of 15 (FZ-1's numbers and
+  the Cortex-M parser campaign unchanged by the fuzz restore's new
+  fields), `fuzz-boot` 2 of 2 in 101 s, trace 117 identical, snapshot
+  117 restore exactly, snapboot 6 identical, python 55 passed.
+
+  Findings, not fixed:
+  - Snapfile provenance hashes the machine file, image and plugins, not
+    the files a machine file names besides them (`bios`, `dtb`, now
+    `initrd`): a snapfile restored after one of those changed is not
+    refused. The check takes its snapshot fresh each run.
+  - Linux execs cost ~190k instructions, most of it the kernel's console
+    and tty path; at RV32 Linux's ~25-45 MIPS that is the rate. A
+    coverage filter (the target's pages only) would keep the kernel's
+    interrupt-timing edges out of the map; the queue stayed small here
+    (5 finds) without one.
+  - Still single-core (FZ-1's limit), and M10f's `passthrough` inference
+    is untouched: neither was needed.
+
 ### M24 — RISC-V for real-world binaries (proposed 2026-11-24)
 
 §4's M13 "not in scope" list, now that RV64 exists: what compilers emit
