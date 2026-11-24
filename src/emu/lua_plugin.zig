@@ -51,8 +51,10 @@ const Instance = device.Instance;
 const space_mod = @import("space.zig");
 const AccessError = space_mod.AccessError;
 const lua_pattern = @import("lua_pattern.zig");
+const lua_bignum = @import("lua_bignum.zig");
 test {
     _ = lua_pattern;
+    _ = lua_bignum;
 }
 
 pub const c = @cImport({
@@ -678,6 +680,15 @@ pub const Script = struct {
             c.lua_setfield(L, -2, w[0]);
         }
         pop(L, 1);
+        // bignum: unsigned big-number arithmetic (lua_bignum.zig).
+        c.lua_createtable(L, 0, 3);
+        pushFn(L, bignumMul);
+        c.lua_setfield(L, -2, "mul");
+        pushFn(L, bignumMulm);
+        c.lua_setfield(L, -2, "mulm");
+        pushFn(L, bignumPowm);
+        c.lua_setfield(L, -2, "powm");
+        c.lua_setglobal(L, "bignum");
         _ = c.lua_pushstring(L, "");
         if (c.lua_getmetatable(L, -1) != 0) {
             _ = c.lua_pushstring(L, "string");
@@ -692,6 +703,29 @@ pub const Script = struct {
         return if (self.current) |d| &d.rng else &self.rng;
     }
 };
+
+fn bignumOp(L: *State, op: lua_bignum.Op) c_int {
+    var la: usize = 0;
+    var lb: usize = 0;
+    var lm: usize = 0;
+    const a = c.luaL_checklstring(L, 1, &la);
+    const b = c.luaL_checklstring(L, 2, &lb);
+    const m: [*c]const u8 = if (op == .mul) "" else c.luaL_checklstring(L, 3, &lm);
+    var out: [2 * lua_bignum.max_bytes]u8 = undefined;
+    const r = lua_bignum.run(op, a[0..la], b[0..lb], m[0..lm], &out) orelse
+        return c.luaL_error(L, "bignum: an operand is longer than %d bytes", @as(c_int, lua_bignum.max_bytes));
+    _ = c.lua_pushlstring(L, r.ptr, r.len);
+    return 1;
+}
+fn bignumMul(L0: ?*State) callconv(.c) c_int {
+    return bignumOp(L0.?, .mul);
+}
+fn bignumMulm(L0: ?*State) callconv(.c) c_int {
+    return bignumOp(L0.?, .mulm);
+}
+fn bignumPowm(L0: ?*State) callconv(.c) c_int {
+    return bignumOp(L0.?, .powm);
+}
 
 fn firstLine(s: []const u8) []const u8 {
     return s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len];

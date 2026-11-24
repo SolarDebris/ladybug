@@ -435,6 +435,8 @@ pub fn Hart(comptime xlen: u8) type {
             /// enabled in mie (what wakes WFI), the timer's included.
             pub fn hasWork(self: *Cpu, now: u64) bool {
                 if (self.sleeping == .awake) return true;
+                // esp_cpu_has_work: an asserted matrix line wakes it, whatever mie.
+                if (self.cfg.model.esp32c3 and self.esp.matrix.lines != 0) return true;
                 var ip = self.mip();
                 if (now >= self.csr.timer_due) ip |= IP.mti;
                 return ip & self.csr.mie != 0;
@@ -983,6 +985,9 @@ pub fn Hart(comptime xlen: u8) type {
                 const c = &self.csr;
                 const pend = self.mip() & c.mie;
                 if (pend == 0) return null;
+                // esp_cpu_exec_interrupt: nothing is taken while no matrix line
+                // is asserted, whatever mip & mie say.
+                if (self.cfg.model.esp32c3 and self.esp.matrix.lines == 0) return null;
                 const m_on = c.priv != .machine or c.mstatus & MS.mie != 0;
                 const s_on = c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.sie != 0);
                 var m_pend = pend & ~c.mideleg;
@@ -1035,9 +1040,10 @@ pub fn Hart(comptime xlen: u8) type {
                     c.mstatus = st;
                     c.priv = .machine;
                     self.state.pc = vector(c.mtvec, cause, int);
-                    // esp_cpu_exec_interrupt: the cause is the lowest asserted
-                    // line, and so is the vector.
-                    if (int and cause == 11 and self.cfg.model.esp32c3 and self.esp.matrix.lines != 0) {
+                    // esp_cpu_exec_interrupt: whichever interrupt the RISC-V
+                    // dispatcher picked, the cause is the lowest asserted line,
+                    // and so is the vector.
+                    if (int and self.cfg.model.esp32c3 and self.esp.matrix.lines != 0) {
                         const line: u32 = @ctz(self.esp.matrix.lines);
                         c.mcause = @as(W, line) | @as(W, 1) << (xlen - 1);
                         self.state.pc = vector(c.mtvec, line, true);

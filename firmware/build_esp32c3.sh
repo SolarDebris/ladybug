@@ -7,6 +7,7 @@
 #   firmware/build_esp32c3.sh qemu       only the QEMU fork
 #   firmware/build_esp32c3.sh idf        only ESP-IDF and its tools
 #   firmware/build_esp32c3.sh app        only hello_world (needs idf)
+#   firmware/build_esp32c3.sh apps       only M23's crypto and uart_echo
 #   firmware/build_esp32c3.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -54,6 +55,9 @@ export IDF_TOOLS_PATH="$TOOLS/espressif"
 
 # What the app build gives (two builds, the same bytes).
 FLASH_SHA=1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61
+# M23's apps (build_apps).
+CRYPTO_SHA=""
+ECHO_SHA=""
 
 say() { printf '==> %s\n' "$*"; }
 
@@ -155,43 +159,69 @@ hexs = "".join(re.findall(r"\x27([0-9a-f]{8,})\x27", blk))
 open(sys.argv[2], "wb").write(bytes.fromhex(hexs))' "$IDF_DIR/tools/idf_py_actions/qemu_ext.py" "$1"
 }
 
-build_app() {
+# An ESP-IDF project built into a flash image:
+#   build_project CHIP TOOLCHAIN SRC NAME OUT [sdkconfig lines...]
+# CHIP the IDF target, TOOLCHAIN its tools.json name, SRC the project (copied
+# to a scratch tree), NAME its ELF's name, OUT where the images go.
+build_project() {
+    local chip="$1" toolchain="$2" src="$3" name="$4" out="$5"
+    shift 5
     [[ -d "$IDF_DIR/.git" ]] || { echo "no ESP-IDF: run $0 idf first" >&2; exit 1; }
-    # ESP-IDF's export.sh, for the two tools installed (its own `export` wants
+    # ESP-IDF's export.sh, for the tools installed (its own `export` wants
     # every tool of every target).
     local tc py
-    tc="$(echo "$IDF_TOOLS_PATH"/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin)"
+    tc="$(echo "$IDF_TOOLS_PATH"/tools/"$toolchain"/*/"$toolchain"/bin)"
     py="$(echo "$IDF_TOOLS_PATH"/python_env/idf5.5_py*_env)"
+    (
     export PATH="$py/bin:$tc:$PATH" IDF_PYTHON_ENV_PATH="$py"
     export ESP_ROM_ELF_DIR="$(echo "$IDF_TOOLS_PATH"/tools/esp-rom-elfs/*)/"
     export IDF_PATH="$IDF_DIR" IDF_SKIP_CHECK_SUBMODULES=1
     # Reproducible: no build paths or git describe in the images.
     export GIT_CEILING_DIRECTORIES="$IMG"
-    local proj="$IMG/_build/esp32c3-hello_world"
-    rm -rf "$proj"; mkdir -p "$IMG/_build"
-    cp -r "$IDF_DIR/examples/get-started/hello_world" "$proj"
-    cat > "$proj/sdkconfig.defaults" <<'EOF'
-CONFIG_IDF_TARGET="esp32c3"
-CONFIG_APP_REPRODUCIBLE_BUILD=y
-CONFIG_APP_COMPILE_TIME_DATE=n
-EOF
-    say "build hello_world (log: $proj/build.log)"
-    (cd "$proj" && python3 "$IDF_PATH/tools/idf.py" -B build set-target esp32c3 build) > "$proj/build.log" 2>&1 \
+    local proj="${WORK:-$IMG/_build}/$chip-$name"
+    rm -rf "$proj"; mkdir -p "$(dirname "$proj")"
+    cp -r "$src" "$proj"
+    {
+        echo "CONFIG_IDF_TARGET=\"$chip\""
+        echo "CONFIG_APP_REPRODUCIBLE_BUILD=y"
+        echo "CONFIG_APP_COMPILE_TIME_DATE=n"
+        for l in "$@"; do echo "$l"; done
+    } > "$proj/sdkconfig.defaults"
+    say "build $name for the $chip (log: $proj/build.log)"
+    (cd "$proj" && python3 "$IDF_PATH/tools/idf.py" -B build set-target "$chip" build) > "$proj/build.log" 2>&1 \
         || { tail -40 "$proj/build.log" >&2; exit 1; }
-    local out="$DEST/hello_world"
     mkdir -p "$out"
     # Written aside and moved in: a QEMU running the old image reads it as it goes.
-    (cd "$proj/build" && python3 -m esptool --chip esp32c3 merge_bin --output "$out/flash.bin.new" \
+    (cd "$proj/build" && python3 -m esptool --chip "$chip" merge_bin --output "$out/flash.bin.new" \
         --fill-flash-size 4MB @flash_args) >> "$proj/build.log" 2>&1
     mv "$out/flash.bin.new" "$out/flash.bin"
-    cp "$proj/build/hello_world.elf" "$out/hello_world.elf"
+    cp "$proj/build/$name.elf" "$out/$name.elf"
     cp "$proj/build/bootloader/bootloader.elf" "$out/bootloader.elf"
     cp "$proj/build/partition_table/partition-table.bin" "$out/partition-table.bin"
     cp "$proj/sdkconfig" "$out/sdkconfig"
-    write_efuse "$out/efuse.bin"
     # The build tree is thousands of objects: not kept.
     rm -rf "$proj"
-    check "$FLASH_SHA" "$out/flash.bin"
+    )
+}
+
+build_app() {
+    build_project esp32c3 riscv32-esp-elf "$IDF_DIR/examples/get-started/hello_world" hello_world "$DEST/hello_world"
+    write_efuse "$DEST/hello_world/efuse.bin"
+    check "$FLASH_SHA" "$DEST/hello_world/flash.bin"
+}
+
+# M23's apps (PLAN.md E1-1): mbedTLS's self-tests, HMAC and DS on the crypto
+# blocks (firmware/esp32c3/crypto); ESP-IDF's uart_echo on UART0, the
+# console's UART, at its pins.
+build_apps() {
+    build_project esp32c3 riscv32-esp-elf "$HERE/esp32c3/crypto" crypto "$DEST/crypto" \
+        CONFIG_ESP_TASK_WDT_INIT=n CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+    write_efuse "$DEST/crypto/efuse.bin"
+    check "$CRYPTO_SHA" "$DEST/crypto/flash.bin"
+    build_project esp32c3 riscv32-esp-elf "$IDF_DIR/examples/peripherals/uart/uart_echo" uart_echo "$DEST/uart_echo" \
+        CONFIG_EXAMPLE_UART_PORT_NUM=0 CONFIG_EXAMPLE_UART_RXD=20 CONFIG_EXAMPLE_UART_TXD=21
+    write_efuse "$DEST/uart_echo/efuse.bin"
+    check "$ECHO_SHA" "$DEST/uart_echo/flash.bin"
 }
 
 # Sourced by build_esp32.sh for its functions; run, it does its own.
@@ -201,11 +231,14 @@ case "${1:-all}" in
     --verify)
         check "$ROM_SHA" "$DEST/esp32c3-rom.bin"
         check "$FLASH_SHA" "$DEST/hello_world/flash.bin"
+        check "$CRYPTO_SHA" "$DEST/crypto/flash.bin"
+        check "$ECHO_SHA" "$DEST/uart_echo/flash.bin"
         ;;
     qemu) build_qemu ;;
     idf) build_idf ;;
     app) build_app ;;
-    all) build_qemu; build_idf; build_app ;;
-    *) echo "usage: $0 [qemu|idf|app|--verify]" >&2; exit 2 ;;
+    apps) build_apps ;;
+    all) build_qemu; build_idf; build_app; build_apps ;;
+    *) echo "usage: $0 [qemu|idf|app|apps|--verify]" >&2; exit 2 ;;
 esac
 say "done"
