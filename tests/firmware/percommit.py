@@ -118,6 +118,12 @@ tracecheck.json):
                  build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp- and
                  a64-smp-kernel the two-core boots (PLAN.md M19), both
                  cores' trace by ladybug's own fingerprint
+  snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
+                 GICv2, GICv3 and two CPUs, the secure chain, armv7, RV32
+                 with two harts) snapshotted mid-way, restored and run on:
+                 snapfile and console the straight run's byte for byte, and
+                 two straight runs' the same (PLAN.md M22); skipped without
+                 the images
   esp32c3-hello  linux/esp32c3_hello.py: ESP-IDF's hello_world on the ESP32-C3,
                  two boots' console against Espressif's QEMU fork's
                  (skipped without firmware/build_esp32c3.sh's images); and
@@ -323,6 +329,12 @@ CHECKS = [
                                   "--machine", f"{REPO}/machines/virt-a57-linux-smp2.json",
                                   f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
+    # A Linux boot snapshotted mid-way and restored ends in the straight
+    # run's snapfile and console, byte for byte, and two straight runs agree
+    # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure
+    # chain, armsr armv7, RV32 with two harts; skipped without the images.
+    C("snapboot", [f"{HERE}/linux/snapshot_boot_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, mem=1.5,
+      est=150),
 ] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
                      "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
                      mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]

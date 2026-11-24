@@ -1447,34 +1447,55 @@ pub const LuaDev = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         for (self.rng.s) |w| try appendInt(&out, gpa, u64, w);
+        // The maps below go out in key order: a hash map's iteration order
+        // is its insertion and removal history (tombstones), which a
+        // restore -- inserting in the saved order -- does not reproduce, so
+        // the same state saved straight and saved after a restore were
+        // different bytes (PLAN.md M22, D1).
         // The fast-path registers (shadows change as the model runs).
         try appendInt(&out, gpa, u32, self.fast.count());
-        var fit = self.fast.iterator();
-        while (fit.next()) |kv| {
-            try appendInt(&out, gpa, u64, kv.key_ptr.*);
-            try appendInt(&out, gpa, u64, kv.value_ptr.*);
+        const fkeys = try sortedKeys(gpa, u64, self.fast);
+        defer gpa.free(fkeys);
+        for (fkeys) |k| {
+            try appendInt(&out, gpa, u64, k);
+            try appendInt(&out, gpa, u64, self.fast.get(k).?);
         }
         // The write fast path: counters, counter-read registers, captures.
-        try out.appendSlice(gpa, std.mem.asBytes(&self.counters));
+        // The counters field by field, in `Counter`'s layout with its
+        // padding zero (asBytes copied the padding, which nothing sets).
+        for (self.counters) |ct| {
+            try out.append(gpa, ct.active);
+            try out.append(gpa, ct.running);
+            try out.appendNTimes(gpa, 0, @offsetOf(Counter, "base") - 2);
+            try appendInt(&out, gpa, i64, ct.base);
+            try appendInt(&out, gpa, u64, ct.period);
+            try appendInt(&out, gpa, u64, ct.mask);
+            try appendInt(&out, gpa, u64, ct.value);
+        }
         try appendInt(&out, gpa, u32, self.live.count());
-        var lit = self.live.iterator();
-        while (lit.next()) |kv| {
-            try appendInt(&out, gpa, u64, kv.key_ptr.*);
-            try out.append(gpa, kv.value_ptr.*);
+        const lkeys = try sortedKeys(gpa, u8, self.live);
+        defer gpa.free(lkeys);
+        for (lkeys) |k| {
+            try appendInt(&out, gpa, u64, k);
+            try out.append(gpa, self.live.get(k).?);
         }
         try appendInt(&out, gpa, u32, self.captures.count());
-        var cit = self.captures.iterator();
-        while (cit.next()) |kv| {
-            try appendInt(&out, gpa, u64, kv.key_ptr.*);
-            try appendInt(&out, gpa, u64, kv.value_ptr.cc);
-            try out.append(gpa, kv.value_ptr.counter);
+        const ckeys = try sortedKeys(gpa, Capture, self.captures);
+        defer gpa.free(ckeys);
+        for (ckeys) |k| {
+            const v = self.captures.get(k).?;
+            try appendInt(&out, gpa, u64, k);
+            try appendInt(&out, gpa, u64, v.cc);
+            try out.append(gpa, v.counter);
         }
         try appendInt(&out, gpa, u32, self.wshadow.count());
-        var wit = self.wshadow.iterator();
-        while (wit.next()) |kv| {
-            try appendInt(&out, gpa, u64, kv.key_ptr.*);
-            try appendInt(&out, gpa, u64, kv.value_ptr.target);
-            try out.append(gpa, @intFromEnum(kv.value_ptr.op));
+        const wkeys = try sortedKeys(gpa, WriteShadow, self.wshadow);
+        defer gpa.free(wkeys);
+        for (wkeys) |k| {
+            const v = self.wshadow.get(k).?;
+            try appendInt(&out, gpa, u64, k);
+            try appendInt(&out, gpa, u64, v.target);
+            try out.append(gpa, @intFromEnum(v.op));
         }
         if (self.beginSelf(.save)) {
             // save(self) -> string.
@@ -1607,6 +1628,16 @@ pub const LuaDev = struct {
         }
     }
 };
+
+/// A hash map's keys, ascending.
+fn sortedKeys(gpa: Allocator, comptime V: type, map: std.AutoHashMapUnmanaged(u64, V)) Allocator.Error![]u64 {
+    const keys = try gpa.alloc(u64, map.count());
+    var it = map.keyIterator();
+    var i: usize = 0;
+    while (it.next()) |k| : (i += 1) keys[i] = k.*;
+    std.mem.sort(u64, keys, {}, std.sort.asc(u64));
+    return keys;
+}
 
 fn appendInt(out: *std.ArrayList(u8), gpa: Allocator, comptime T: type, v: T) Allocator.Error!void {
     var b: [@sizeOf(T)]u8 = undefined;
