@@ -198,6 +198,80 @@ pub const Op = enum {
     break_n,
     nop_n,
     ill_n,
+    // booleans
+    andb,
+    andbc,
+    orb,
+    orbc,
+    xorb,
+    any4,
+    all4,
+    any8,
+    all8,
+    bf,
+    bt,
+    movf,
+    movt,
+    s32nb,
+    // the FPU (coprocessor 0): loads and stores
+    lsi,
+    lsip,
+    ssi,
+    ssip,
+    lsx,
+    lsxp,
+    ssx,
+    ssxp,
+    // FP0
+    add_s,
+    sub_s,
+    mul_s,
+    madd_s,
+    msub_s,
+    maddn_s,
+    divn_s,
+    round_s,
+    trunc_s,
+    floor_s,
+    ceil_s,
+    float_s,
+    ufloat_s,
+    utrunc_s,
+    // FP1OP
+    mov_s,
+    abs_s,
+    const_s,
+    rfr,
+    wfr,
+    neg_s,
+    div0_s,
+    recip0_s,
+    sqrt0_s,
+    rsqrt0_s,
+    nexp01_s,
+    mksadj_s,
+    mkdadj_s,
+    addexp_s,
+    addexpm_s,
+    // FP1
+    un_s,
+    oeq_s,
+    ueq_s,
+    olt_s,
+    ult_s,
+    ole_s,
+    ule_s,
+    moveqz_s,
+    movnez_s,
+    movltz_s,
+    movgez_s,
+    movf_s,
+    movt_s,
+
+    /// A coprocessor 0 (FPU) instruction: CPENABLE's bit 0 must be set.
+    pub fn isFpu(op: Op) bool {
+        return @intFromEnum(op) >= @intFromEnum(Op.lsi) and @intFromEnum(op) <= @intFromEnum(Op.movt_s);
+    }
 };
 
 /// MAC16's operations, the operand sources and the halves.
@@ -321,6 +395,17 @@ pub fn decode(comptime cfg: Config, w: u32, pc: u32) Insn {
             i.imm = ((pc +% 3) & ~@as(u32, 3)) +% off;
         },
         2 => decodeLsai(cfg, &i, w, imm8),
+        3 => if (cfg.fpu) {
+            // LSCI: LSI, SSI, and the DFPU's post-increment LSIP, SSIP.
+            i.op = switch (r) {
+                0 => .lsi,
+                4 => .ssi,
+                8 => .lsip,
+                12 => .ssip,
+                else => .invalid,
+            };
+            i.imm = imm8 * 4;
+        },
         4 => if (cfg.mac16) decodeMac16(&i, w, op1, op2),
         5 => {
             const n = (w >> 4) & 3;
@@ -435,6 +520,15 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
                     i.op = .waiti;
                     i.imm = s;
                 },
+                8, 9, 10, 11 => {
+                    if (!cfg.booleans) return;
+                    i.op = switch (r) {
+                        8 => .any4,
+                        9 => .all4,
+                        10 => .any8,
+                        else => .all8,
+                    };
+                },
                 else => {},
             },
             1 => i.op = .@"and",
@@ -531,6 +625,11 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
             else => {},
         },
         2 => i.op = switch (op2) {
+            0 => if (cfg.booleans) .andb else .invalid,
+            1 => if (cfg.booleans) .andbc else .invalid,
+            2 => if (cfg.booleans) .orb else .invalid,
+            3 => if (cfg.booleans) .orbc else .invalid,
+            4 => if (cfg.booleans) .xorb else .invalid,
             8 => if (cfg.mul32) .mull else .invalid,
             10 => if (cfg.mul32_high) .muluh else .invalid,
             11 => if (cfg.mul32_high) .mulsh else .invalid,
@@ -565,6 +664,8 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
             9 => i.op = .movnez,
             10 => i.op = .movltz,
             11 => i.op = .movgez,
+            12 => i.op = if (cfg.booleans) .movf else .invalid,
+            13 => i.op = if (cfg.booleans) .movt else .invalid,
             14 => {
                 i.op = .rur;
                 i.imm = (@as(u32, s) << 4) | t;
@@ -580,6 +681,16 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
             i.imm = (@as(u32, op1 & 1) << 4) | s;
             i.imm2 = @as(u32, op2) + 1;
         },
+        8 => if (cfg.fpu) {
+            // LSCX.
+            i.op = switch (op2) {
+                0 => .lsx,
+                1 => .lsxp,
+                4 => .ssx,
+                5 => .ssxp,
+                else => .invalid,
+            };
+        },
         9 => switch (op2) {
             0 => {
                 if (!cfg.windowed) return;
@@ -591,7 +702,70 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
                 i.op = .s32e;
                 i.imm = (@as(u32, r) << 2) -% 64;
             },
+            5 => {
+                if (!cfg.s32nb) return;
+                i.op = .s32nb;
+                i.imm = @as(u32, r) << 2;
+            },
             else => {},
+        },
+        10 => if (cfg.fpu) {
+            // FP0; op2 15 is FP1OP, by t.
+            i.op = switch (op2) {
+                0 => .add_s,
+                1 => .sub_s,
+                2 => .mul_s,
+                4 => .madd_s,
+                5 => .msub_s,
+                6 => .maddn_s,
+                7 => .divn_s,
+                8 => .round_s,
+                9 => .trunc_s,
+                10 => .floor_s,
+                11 => .ceil_s,
+                12 => .float_s,
+                13 => .ufloat_s,
+                14 => .utrunc_s,
+                15 => switch (t) {
+                    0 => .mov_s,
+                    1 => .abs_s,
+                    3 => .const_s,
+                    4 => .rfr,
+                    5 => .wfr,
+                    6 => .neg_s,
+                    7 => .div0_s,
+                    8 => .recip0_s,
+                    9 => .sqrt0_s,
+                    10 => .rsqrt0_s,
+                    11 => .nexp01_s,
+                    12 => .mksadj_s,
+                    13 => .mkdadj_s,
+                    14 => .addexp_s,
+                    15 => .addexpm_s,
+                    else => .invalid,
+                },
+                else => .invalid,
+            };
+            // The scale of ROUND.S ... (t), FLOAT.S's (t); CONST.S's value (s).
+            i.imm = if (i.op == .const_s) s else t;
+        },
+        11 => if (cfg.fpu) {
+            i.op = switch (op2) {
+                1 => .un_s,
+                2 => .oeq_s,
+                3 => .ueq_s,
+                4 => .olt_s,
+                5 => .ult_s,
+                6 => .ole_s,
+                7 => .ule_s,
+                8 => .moveqz_s,
+                9 => .movnez_s,
+                10 => .movltz_s,
+                11 => .movgez_s,
+                12 => .movf_s,
+                13 => .movt_s,
+                else => .invalid,
+            };
         },
         else => {},
     }
@@ -738,12 +912,15 @@ fn decodeSi(comptime cfg: Config, i: *Insn, w: u32, pc: u32, imm8: u32) void {
             },
             1 => {
                 switch (r) {
+                    0 => i.op = if (cfg.booleans) .bf else .invalid,
+                    1 => i.op = if (cfg.booleans) .bt else .invalid,
                     8 => i.op = if (cfg.loops) .loop else .invalid,
                     9 => i.op = if (cfg.loops) .loopnez else .invalid,
                     10 => i.op = if (cfg.loops) .loopgtz else .invalid,
                     else => return,
                 }
-                i.imm = pc +% 4 +% imm8;
+                // LOOP's offset is unsigned; BF's and BT's a branch's.
+                i.imm = if (i.op == .bf or i.op == .bt) pc +% 4 +% sext(imm8, 8) else pc +% 4 +% imm8;
             },
             2, 3 => {
                 i.op = if (m == 2) .bltui else .bgeui;

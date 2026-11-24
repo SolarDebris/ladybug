@@ -1266,6 +1266,20 @@ pub fn Engine(comptime Arch: type) type {
                     return .max_insns;
                 };
                 idle_wakes = 0; // the CPU is awake and about to run a block
+                // An instruction's time with no instruction run (Xtensa's
+                // yield under QEMU's -icount, after a CCOMPARE or CCOUNT
+                // write): the machine clock moves on by one, and with several
+                // cores the turn is over (EXCP_YIELD ends the vCPU's).
+                if (comptime @hasDecl(Arch, "takeYieldTick")) {
+                    if (self.arch.takeYieldTick()) {
+                        self.sleep_offset +%= 1;
+                        if (self.smp) {
+                            self.turn_over = true;
+                            return .max_insns;
+                        }
+                        continue;
+                    }
+                }
 
                 if (self.space.code_written) try self.invalidateWritten();
 

@@ -58,6 +58,7 @@ pub const frontends = [_]type{
     riscv.Frontend64,
     xtensa.FrontendDc233c,
     xtensa.FrontendLx106,
+    xtensa.FrontendEsp32,
     x86.Frontend,
 };
 

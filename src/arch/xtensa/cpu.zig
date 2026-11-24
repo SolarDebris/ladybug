@@ -22,6 +22,8 @@ const Mode = lift.Mode;
 const Cause = lift.Cause;
 const HelperId = lift.HelperId;
 const mmu_mod = @import("mmu.zig");
+const sf = @import("../../ir/softfloat.zig");
+const esp32 = @import("esp32.zig");
 
 pub const State = lift.State;
 
@@ -34,7 +36,29 @@ pub const Options = struct {
     exact_time: bool = false,
     /// a2 at reset: the board's boot parameter tags.
     boot_a2: u32 = 0,
+    /// PRID (the ESP32's 0xcdcd and 0xabab), and the core's number.
+    prid: u32 = 0,
+    index: u8 = 0,
 };
+
+/// QEMU's Clock: the period in units of 2^-32 ns (CLOCK_PERIOD_FROM_HZ).
+pub fn clockPeriod(hz: u64) u64 {
+    if (hz == 0) return 0;
+    return (@as(u64, std.time.ns_per_s) << 32) / hz;
+}
+
+/// clock_ns_to_ticks: (ns << 32) / period, truncated to 64 bits.
+pub fn nsToTicks(period: u64, ns: u64) u64 {
+    if (period == 0) return 0;
+    return @truncate((@as(u128, ns) << 32) / period);
+}
+
+/// clock_ticks_to_ns: (period * ticks) >> 32, INT64_MAX past 2^63.
+pub fn ticksToNs(period: u64, ticks: u64) u64 {
+    const p = @as(u128, period) * ticks;
+    if (p >> 95 != 0) return std.math.maxInt(i64);
+    return @truncate(p >> 32);
+}
 
 /// Window exception vectors' offsets from VECBASE.
 const Win = struct {
@@ -72,6 +96,13 @@ pub fn Core(comptime cfg: Config) type {
             /// That yield is due before the next instruction.
             yield_due: bool = false,
             sleep_at: u64 = 0,
+            /// The core's clock (QEMU's clk-in): its period, 2^-32 ns units.
+            period: u64 = clockPeriod(cfg.clock_hz),
+            /// RunStall (the ESP32's DPORT and RTC_CNTL): halted, no work.
+            stalled: bool = false,
+            /// A reset this core asked for (the ESP32's RTC_CNTL, DPORT) waits
+            /// for the clock to move on (`waitForReset`).
+            reset_wait: bool = false,
         };
 
         pub const Cpu = struct {
@@ -93,11 +124,19 @@ pub fn Core(comptime cfg: Config) type {
             exit_request: bool = false,
             last_retired: u64 = 0,
             remap: u2 = 0,
+            /// The ESP32's SoC blocks the cores share (core 0 owns it).
+            soc: ?*esp32.Soc = null,
+            /// Several cores: the one whose `adj` is the machine's (the
+            /// virtual time offset is one for all, QEMU's icount bias).
+            primary: ?*Cpu = null,
+            /// A yield took its instruction's time: the turn ends there.
+            yielded: bool = false,
 
             pub const Core = struct {
                 state: State,
                 regs: Regs,
                 mmu: Mmu,
+                soc: esp32.State,
                 deferred_stop: ?Stop,
                 sleeping: bool,
                 sleep_pc: u64,
@@ -111,6 +150,7 @@ pub fn Core(comptime cfg: Config) type {
                     .state = self.state,
                     .regs = self.regs,
                     .mmu = self.mmu,
+                    .soc = if (self.primary == null) if (self.soc) |sc| sc.st else .{} else .{},
                     .deferred_stop = self.deferred_stop,
                     .sleeping = self.sleeping,
                     .sleep_pc = self.sleep_pc,
@@ -124,6 +164,7 @@ pub fn Core(comptime cfg: Config) type {
                 self.state = c.state;
                 self.regs = c.regs;
                 self.mmu = c.mmu;
+                if (self.primary == null) if (self.soc) |sc| sc.restoreState(c.soc);
                 self.deferred_stop = c.deferred_stop;
                 self.sleeping = c.sleeping;
                 self.sleep_pc = c.sleep_pc;
@@ -148,7 +189,33 @@ pub fn Core(comptime cfg: Config) type {
                 if (self.space.mmu) |m| if (m.ctx == @as(*anyopaque, self)) {
                     self.space.mmu = null;
                 };
+                if (self.primary == null) if (self.soc) |sc| sc.destroy(gpa);
                 gpa.destroy(self);
+            }
+
+            /// Core `index` of a machine with several, beside `primary`.
+            pub fn createSecondary(gpa: Allocator, primary: *Cpu, index: u8, opts: Options) !*Cpu {
+                const self = try gpa.create(Cpu);
+                self.* = .{ .space = primary.space, .opts = opts, .primary = primary, .soc = primary.soc };
+                self.opts.index = index;
+                // The address space translates as core 0 does until its turn.
+                primary.bindSpace();
+                return self;
+            }
+
+            /// Its turn (several cores): the address space translates as this
+            /// core does.
+            pub fn bindSpace(self: *Cpu) void {
+                self.space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe };
+            }
+
+            /// The virtual time offset, the machine's (core 0 keeps it).
+            fn adjPtr(self: *Cpu) *i64 {
+                return if (self.primary) |p| &p.regs.adj else &self.regs.adj;
+            }
+
+            fn adjOf(self: *const Cpu) i64 {
+                return if (self.primary) |p| p.regs.adj else self.regs.adj;
             }
 
             /// QEMU's reset (xtensa_cpu_reset_hold): PS 0x1f, VECBASE, ATOMCTL,
@@ -162,6 +229,10 @@ pub fn Core(comptime cfg: Config) type {
                 sr[SR.ATOMCTL] = if (cfg.atomctl) 0x28 else 0x15;
                 sr[SR.CONFIGID0] = cfg.configid[0];
                 sr[SR.CONFIGID1] = cfg.configid[1];
+                if (cfg.memctl_mask) |m| sr[SR.MEMCTL] = 1 & m;
+                sr[SR.PRID] = self.opts.prid;
+                // The ESP32's SoC: the silicon resets CPENABLE to 0xff.
+                if (cfg.fpu) sr[SR.CPENABLE] = 0xff;
                 self.mmu.reset(&self.state.sr);
                 self.state.a[2] = self.opts.boot_a2;
                 self.state.pc = @truncate(entry);
@@ -173,6 +244,99 @@ pub fn Core(comptime cfg: Config) type {
                 self.last_retired = 0;
                 self.mappingChanged();
                 return null;
+            }
+
+            /// A reset as QEMU's xtensa_cpu_reset_hold does it -- which keeps
+            /// the registers, the window, INTSET, INTENABLE and the timers --
+            /// at the reset vector the static vector select names; then the
+            /// ESP32's CPENABLE (esp32_soc_reset). A stalled core stays halted.
+            pub fn cpuReset(self: *Cpu, vector_sel: bool) void {
+                const sr = &self.state.sr;
+                self.state.pc = if (!vector_sel and cfg.reset_vector0 != null) cfg.reset_vector0.? else cfg.reset_vector;
+                sr[SR.LITBASE] &= ~@as(u32, 1);
+                sr[SR.PS] = 0x1f;
+                sr[SR.VECBASE] = cfg.vecbase;
+                sr[SR.IBREAKENABLE] = 0;
+                if (cfg.memctl_mask) |m| sr[SR.MEMCTL] = 1 & m;
+                sr[SR.ATOMCTL] = if (cfg.atomctl) 0x28 else 0x15;
+                sr[SR.CONFIGID0] = cfg.configid[0];
+                sr[SR.CONFIGID1] = cfg.configid[1];
+                self.mmu.reset(&self.state.sr);
+                if (cfg.fpu) sr[SR.CPENABLE] = 0xff;
+                self.sleeping = self.regs.stalled;
+                self.sleep_pc = self.state.pc;
+                self.monitor.clear();
+                self.deferred_stop = null;
+                self.exit_request = true;
+                self.mappingChanged();
+            }
+
+            /// RunStall (xtensa_runstall): halted while set; released, it runs
+            /// on from where it was (a halt not yet taken is dropped).
+            pub fn setStall(self: *Cpu, on: bool) void {
+                if (on == self.regs.stalled) return;
+                self.regs.stalled = on;
+                if (on) {
+                    self.sleeping = true;
+                    self.sleep_pc = self.state.pc;
+                } else {
+                    self.sleeping = false;
+                }
+                self.exit_request = true;
+            }
+
+            pub fn stalled(self: *const Cpu) bool {
+                return self.regs.stalled;
+            }
+
+            /// QEMU's xtensa_cpu_clock_changed for a new clk-in rate at virtual
+            /// time `now_ns`: CCOUNT rebased (no elapsed time rescaled), and
+            /// each pending CCOMPARE deadline moved to the new rate, but one
+            /// already due.
+            pub fn setClockHz(self: *Cpu, hz: u64, now_ns: u64) void {
+                const period = clockPeriod(hz);
+                if (period == self.regs.period) return;
+                self.state.sr[SR.CCOUNT] = self.ccountAt(now_ns);
+                self.regs.ccount_base = self.state.sr[SR.CCOUNT];
+                self.regs.time_base = now_ns;
+                self.regs.period = period;
+                for (0..cfg.timerint.len) |i| {
+                    const d = self.regs.deadline[i];
+                    if (d == std.math.maxInt(u64) or d <= self.regs.time_base) continue;
+                    const dcc: u64 = @as(u64, self.state.sr[SR.CCOMPARE0 + i] -% self.regs.ccount_base -% 1) + 1;
+                    self.regs.deadline[i] = self.regs.time_base + ticksToNs(period, dcc);
+                }
+                self.recomputeDue();
+            }
+
+            /// Virtual time now (ns), as this core's last instruction saw it.
+            pub fn nowNs(self: *const Cpu) u64 {
+                return self.now();
+            }
+
+            /// Virtual time now (ns), the clock brought up to the instruction
+            /// running (a device access in the middle of a block).
+            pub fn syncedNowNs(self: *Cpu) u64 {
+                self.syncClock();
+                return self.now();
+            }
+
+            /// A reset this core asked for (QEMU's qemu_system_reset_request):
+            /// the core stops, and under -icount with sleep=off the clock jumps
+            /// to the next timer's deadline -- whose callback runs -- before
+            /// the reset is carried out (as the ESP32-C3's, PLAN.md M20).
+            pub fn waitForReset(self: *Cpu) void {
+                self.syncClock();
+                self.regs.reset_wait = true;
+                self.sleeping = true;
+                self.sleep_pc = self.state.pc;
+                self.regs.sleep_at = self.last_retired + 1;
+                self.exit_request = true;
+            }
+
+            /// Virtual time at machine clock `t` (ns).
+            pub fn nsAtClock(self: *const Cpu, t: u64) u64 {
+                return self.nsAt(t);
             }
 
             fn mappingChanged(self: *Cpu) void {
@@ -359,23 +523,21 @@ pub fn Core(comptime cfg: Config) type {
 
             /// Virtual time (ns) as the instruction after `t` retired ones sees it.
             fn nsAt(self: *const Cpu, t: u64) u64 {
-                return @intCast(@as(i64, @intCast((t + 1) * self.opts.tick_ns)) + self.regs.adj);
+                return @intCast(@as(i64, @intCast((t + 1) * self.opts.tick_ns)) + self.adjOf());
             }
 
             fn now(self: *const Cpu) u64 {
                 return self.nsAt(self.last_retired);
             }
 
-            const period_ns: u64 = std.time.ns_per_s / cfg.clock_hz;
-
             fn ccountAt(self: *const Cpu, ns: u64) u32 {
-                return self.regs.ccount_base +% @as(u32, @truncate((ns - self.regs.time_base) / period_ns));
+                return self.regs.ccount_base +% @as(u32, @truncate(nsToTicks(self.regs.period, ns -% self.regs.time_base)));
             }
 
             /// The first machine clock at or past virtual time `ns`.
             fn clockFor(self: *const Cpu, ns: u64) u64 {
                 const tick = self.opts.tick_ns;
-                const rel = @as(i64, @intCast(ns)) - self.regs.adj;
+                const rel = @as(i64, @intCast(ns)) - self.adjOf();
                 if (rel <= 0) return 0;
                 return (@as(u64, @intCast(rel)) + tick - 1) / tick;
             }
@@ -401,7 +563,7 @@ pub fn Core(comptime cfg: Config) type {
                 sr[SR.INTSET] &= ~(@as(u32, 1) << @intCast(cfg.timerint[i]));
                 const ns = self.updateCcount();
                 const dcc: u64 = @as(u64, sr[SR.CCOMPARE0 + i] -% sr[SR.CCOUNT] -% 1) + 1;
-                self.regs.deadline[i] = ns + dcc * period_ns;
+                self.regs.deadline[i] = ns + ticksToNs(self.regs.period, dcc);
                 if (self.opts.exact_time) self.regs.yield_due = true;
                 self.recomputeDue();
                 self.exit_request = true;
@@ -507,7 +669,12 @@ pub fn Core(comptime cfg: Config) type {
 
             pub fn wakeDeadline(self: *Cpu, t: u64) ?u64 {
                 _ = t;
-                if (self.regs.timer_due == std.math.maxInt(u64)) return null;
+                if (self.regs.timer_due == std.math.maxInt(u64)) {
+                    // A reset waiting with no timer of the core's: the next
+                    // clock, unless a device's deadline comes first.
+                    if (self.regs.reset_wait) return self.regs.sleep_at + 1;
+                    return null;
+                }
                 return self.regs.timer_due;
             }
 
@@ -563,19 +730,22 @@ pub fn Core(comptime cfg: Config) type {
                     return s;
                 }
                 self.last_retired = t;
-                if (self.regs.yield_due) {
-                    // QEMU's XTENSA_TBFLAG_YIELD under -icount: the next TB raises
-                    // EXCP_YIELD having counted its instruction, which never runs.
-                    self.regs.yield_due = false;
-                    self.regs.adj += self.opts.tick_ns;
-                    self.recomputeDue();
+                if (self.regs.reset_wait) {
+                    if (t <= self.regs.sleep_at) return null;
+                    self.regs.reset_wait = false;
+                    self.sleeping = self.regs.stalled;
+                    if (self.soc) |sc| if (sc.takeResets()) return .{ .reset_request = self.state.pc };
+                }
+                if (self.regs.stalled) {
+                    self.sleeping = true;
+                    return null;
                 }
                 if (t >= self.regs.timer_due) {
                     for (0..cfg.timerint.len) |i| {
                         const d = self.regs.deadline[i];
                         if (d == std.math.maxInt(u64) or self.clockFor(d) > t) continue;
                         if (self.sleeping and t > self.regs.sleep_at and t == self.clockFor(d)) {
-                            self.regs.adj = @as(i64, @intCast(d)) - @as(i64, @intCast(t * self.opts.tick_ns));
+                            self.adjPtr().* = @as(i64, @intCast(d)) - @as(i64, @intCast(t * self.opts.tick_ns));
                         }
                         self.regs.deadline[i] = std.math.maxInt(u64);
                         self.state.sr[SR.INTSET] |= @as(u32, 1) << @intCast(cfg.timerint[i]);
@@ -589,6 +759,27 @@ pub fn Core(comptime cfg: Config) type {
                     self.takeInterrupt(level);
                 }
                 return null;
+            }
+
+            /// QEMU's XTENSA_TBFLAG_YIELD under -icount (after a CCOMPARE or
+            /// CCOUNT write): the next TB raises EXCP_YIELD having counted its
+            /// instruction, which does not run -- an instruction's time with
+            /// none run, which the engine adds to the machine clock; with
+            /// several cores the turn ends there.
+            pub fn takeYieldTick(self: *Cpu) bool {
+                if (!self.regs.yield_due) return false;
+                self.regs.yield_due = false;
+                return true;
+            }
+
+            /// Something to do at clock `now` (QEMU's cpu_has_work: not
+            /// stalled, and awake or with an interrupt that wakes it).
+            pub fn hasWork(self: *Cpu, at: u64) bool {
+                if (self.regs.reset_wait) return at > self.regs.sleep_at;
+                if (self.regs.stalled) return false;
+                if (!self.sleeping) return true;
+                if (at >= self.regs.timer_due) return true;
+                return self.pendingLevel() != 0;
             }
 
             pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
@@ -618,6 +809,7 @@ pub fn Core(comptime cfg: Config) type {
                     try w.print(" acclo={x:0>8} acchi={x:0>8} m0={x:0>8} m1={x:0>8} m2={x:0>8} m3={x:0>8}", .{
                         st.sr[SR.ACCLO], st.sr[SR.ACCHI], st.sr[SR.M0], st.sr[SR.M0 + 1], st.sr[SR.M0 + 2], st.sr[SR.M0 + 3],
                     });
+                    if (cfg.booleans) try w.print(" br={x:0>8}", .{st.sr[SR.BR]});
                 }
                 try w.writeByte('\n');
             }
@@ -636,7 +828,15 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
+                // The ESP32: devices drive the interrupt matrix's sources.
+                if (self.soc) |sc| return sc.irqSink();
                 return .{ .ctx = self, .func = irqLine };
+            }
+
+            /// Board interrupt line `irq` (an external interrupt's index, as
+            /// QEMU's extints are numbered) to `level`.
+            pub fn setExtint(self: *Cpu, irq: u32, level: bool) void {
+                irqLine(self, 0, irq, level);
             }
 
             /// A board interrupt line `irq` (an external interrupt number, as
@@ -957,6 +1157,178 @@ pub fn Core(comptime cfg: Config) type {
                 return r;
             }
 
+            // -- the FPU (QEMU's fpu_helper.c, the DFPU single-only core) ---------
+
+            const F32 = sf.F32;
+
+            /// FCR's rounding mode (nearest, to zero, up, down) as softfloat's.
+            fn fpMode(fcr: u32) sf.Mode {
+                const r: sf.RMode = switch (fcr & 3) {
+                    0 => .nearest,
+                    1 => .zero,
+                    2 => .plus,
+                    else => .minus,
+                };
+                return .{ .rmode = r };
+            }
+
+            /// softfloat's (ARM's) flags as QEMU's xtensa FSR flag bits (I U O Z V).
+            fn toXtFlags(f: u32) u32 {
+                var x: u32 = 0;
+                if (f & sf.IXC != 0) x |= 0x01;
+                if (f & sf.UFC != 0) x |= 0x02;
+                if (f & sf.OFC != 0) x |= 0x04;
+                if (f & sf.DZC != 0) x |= 0x08;
+                if (f & sf.IOC != 0) x |= 0x10;
+                return x;
+            }
+
+            fn fromXtFlags(x: u32) u32 {
+                var f: u32 = 0;
+                if (x & 0x01 != 0) f |= sf.IXC;
+                if (x & 0x02 != 0) f |= sf.UFC;
+                if (x & 0x04 != 0) f |= sf.OFC;
+                if (x & 0x08 != 0) f |= sf.DZC;
+                if (x & 0x10 != 0) f |= sf.IOC;
+                return f;
+            }
+
+            /// The NaN QEMU propagates (float_2nan_prop_ba, use_first_nan off:
+            /// b if it is a NaN, else a), quieted; invalid for a signalling one.
+            fn nan2(a: u32, b: u32, fl: *u32) ?u32 {
+                if (!F32.isNan(a) and !F32.isNan(b)) return null;
+                if (F32.isSnan(a) or F32.isSnan(b)) fl.* |= sf.IOC;
+                const pick = if (F32.isNan(b)) b else a;
+                return pick | F32.quiet_bit;
+            }
+
+            fn hFp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                const st = &self.state;
+                const o: lift.Fp = @enumFromInt(@as(u32, @truncate(args[0])));
+                const x: u32 = @truncate(args[1]);
+                const y: u32 = @truncate(args[2]);
+                const z: u32 = @truncate(args[3]);
+                const m = fpMode(st.fcr);
+                var fl: u32 = 0;
+                var r: u32 = 0;
+                switch (o) {
+                    .add, .sub, .mul => {
+                        if (nan2(x, y, &fl)) |n| {
+                            r = n;
+                        } else {
+                            const res = switch (o) {
+                                .add => sf.add(F32, x, y, m),
+                                .sub => sf.sub(F32, x, y, m),
+                                else => sf.mul(F32, x, y, m),
+                            };
+                            r = res.value;
+                            fl |= res.flags;
+                        }
+                    },
+                    .madd, .msub => {
+                        // float32_muladd(fs, ft, fr[, negate the product]).
+                        const fr = x;
+                        const fs = y;
+                        const ft = z;
+                        const nfs = if (o == .msub) fs ^ F32.sign_bit else fs;
+                        if (F32.isNan(fr) or F32.isNan(fs) or F32.isNan(ft)) {
+                            if (F32.isSnan(fr) or F32.isSnan(fs) or F32.isSnan(ft)) fl |= sf.IOC;
+                            const infzero = (F32.isInf(fs) and F32.isZero(ft)) or (F32.isZero(fs) and F32.isInf(ft));
+                            if (infzero) fl |= sf.IOC;
+                            const pick = if (infzero or F32.isNan(fr)) fr else if (F32.isNan(ft)) ft else fs;
+                            r = pick | F32.quiet_bit;
+                        } else {
+                            const res = sf.mulAdd(F32, fr, nfs, ft, m);
+                            r = res.value;
+                            fl |= res.flags;
+                        }
+                    },
+                    .div_rev => {
+                        // MKDADJ.S: fr = fs / fr, float32_div(fs, fr).
+                        if (nan2(y, x, &fl)) |n| {
+                            r = n;
+                        } else {
+                            const res = sf.div(F32, y, x, m);
+                            r = res.value;
+                            fl |= res.flags;
+                        }
+                    },
+                    .sqrt => {
+                        if (F32.isNan(x)) {
+                            if (F32.isSnan(x)) fl |= sf.IOC;
+                            r = x | F32.quiet_bit;
+                        } else {
+                            const res = sf.sqrt(F32, x, m);
+                            r = res.value;
+                            fl |= res.flags;
+                        }
+                    },
+                    .ftoi, .ftoui => {
+                        // float32_to_[u]int32(float32_scalbn(v, scale)) in the
+                        // instruction's rounding mode.
+                        const rm = fpMode(y).rmode;
+                        const scale: u8 = @truncate(z);
+                        if (o == .ftoi) {
+                            if (F32.isNan(x)) {
+                                r = 0x7fffffff;
+                                fl |= sf.IOC;
+                            } else {
+                                const res = sf.toInt(F32, x, 32, true, scale, rm, m);
+                                r = @truncate(res.value);
+                                fl |= res.flags;
+                            }
+                        } else if (F32.neg(x) and !F32.isNan(x)) {
+                            const res = sf.toInt(F32, x, 32, true, scale, rm, m);
+                            r = @truncate(res.value);
+                            fl |= if (r != 0) sf.IOC else res.flags;
+                        } else if (F32.isNan(x)) {
+                            r = 0xffffffff;
+                            fl |= sf.IOC;
+                        } else {
+                            const res = sf.toInt(F32, x, 32, false, scale, rm, m);
+                            r = @truncate(res.value);
+                            fl |= res.flags;
+                        }
+                    },
+                    .itof, .uitof => {
+                        const res = sf.fromInt(F32, x, 32, o == .itof, @truncate(y), m);
+                        r = res.value;
+                        fl |= res.flags;
+                    },
+                    .un, .oeq, .ueq, .olt, .ult, .ole, .ule => {
+                        const signal = o == .olt or o == .ole;
+                        const res = sf.compare(F32, x, y, signal, m);
+                        fl |= res.flags;
+                        const unordered = res.value == 0b0011;
+                        const eq = res.value == 0b0110;
+                        const lt = res.value == 0b1000;
+                        const t = switch (o) {
+                            .un => unordered,
+                            .oeq => eq,
+                            .ueq => eq or unordered,
+                            .olt => lt,
+                            .ult => lt or unordered,
+                            .ole => lt or eq,
+                            else => lt or eq or unordered,
+                        };
+                        r = @intFromBool(t);
+                    },
+                    .wfcr => {
+                        st.fcr = x & 0x7f;
+                        return 0;
+                    },
+                    .wfsr => {
+                        st.fflags = fromXtFlags((x >> 7) & 0x1f);
+                        return 0;
+                    },
+                    .rfsr => return toXtFlags(st.fflags) << 7,
+                }
+                st.fflags |= fl;
+                return r;
+            }
+
+
             fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
                 _ = ctx;
                 _ = args;
@@ -982,6 +1354,7 @@ pub fn Core(comptime cfg: Config) type {
                     .ps_written = hPsWritten,
                     .tlb = hTlb,
                     .clock_sync = hClockSync,
+                    .fp = hFp,
                 };
                 const ids = std.enums.values(HelperId);
                 var t: [ids.len]interp.Helper = undefined;

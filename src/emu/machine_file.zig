@@ -60,6 +60,10 @@ pub const MemRegion = struct {
     /// ROM only: the peripheral (by name) guest stores are routed to -- a
     /// flash controller (`"writes"`). Without it, ROM stores are bus faults.
     writes: ?[]const u8 = null,
+    /// The cores that see the region (`"cores": [0]`, bit n core n; all by
+    /// default): per-CPU memory, which another region at the same addresses
+    /// may give the other cores (the ESP32's ROMs and cache windows).
+    cores: u8 = 0xff,
 };
 
 pub const Peripheral = struct {
@@ -603,6 +607,28 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
                 return Error.BadValue;
             }
             regions[i].fill = @intCast(f);
+        }
+        if (r.get("cores")) |cv| {
+            const arr = switch (cv) {
+                .array => |x| x.items,
+                else => {
+                    diag.set("memory[{d}].cores (a list of core numbers)", .{i});
+                    return Error.BadValue;
+                },
+            };
+            var mask: u8 = 0;
+            for (arr) |e| {
+                const n: i64 = switch (e) {
+                    .integer => |x| x,
+                    else => -1,
+                };
+                if (n < 0 or n >= max_cpus) {
+                    diag.set("memory[{d}].cores (core numbers 0 to {d})", .{ i, max_cpus - 1 });
+                    return Error.BadValue;
+                }
+                mask |= @as(u8, 1) << @intCast(n);
+            }
+            regions[i].cores = mask;
         }
         if (try optString(r, "writes", diag)) |w| {
             if (regions[i].kind != .rom) {

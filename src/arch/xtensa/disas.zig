@@ -96,6 +96,11 @@ fn urName(n: u32) ?[]const u8 {
     return switch (n) {
         config.UR.THREADPTR => "threadptr",
         config.UR.EXPSTATE => "expstate",
+        config.UR.FCR => "fcr",
+        config.UR.FSR => "fsr",
+        config.UR.F64R_LO => "f64r_lo",
+        config.UR.F64R_HI => "f64r_hi",
+        config.UR.F64S => "f64s",
         else => null,
     };
 }
@@ -198,8 +203,38 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
             try imm(w, i.imm);
         },
         .mac16 => try formatMac(w, i),
+        .andb, .andbc, .orb, .orbc, .xorb => try w.print("{s}\tb{d}, b{d}, b{d}", .{ mnemonic(i.op), r, s, t }),
+        .any4, .all4 => try w.print("{s}\tb{d}, b{d}:b{d}:b{d}:b{d}", .{ mnemonic(i.op), t, s, s + 1, s + 2, s + 3 }),
+        .any8, .all8 => try w.print("{s}\tb{d}, b{d}:b{d}:b{d}:b{d}:b{d}:b{d}:b{d}:b{d}", .{ mnemonic(i.op), t, s, s + 1, s + 2, s + 3, s + 4, s + 5, s + 6, s + 7 }),
+        .bf, .bt => try w.print("{s}\tb{d}, 0x{x}", .{ mnemonic(i.op), s, i.imm }),
+        .movf, .movt => try w.print("{s}\ta{d}, a{d}, b{d}", .{ mnemonic(i.op), r, s, t }),
+        .s32nb => {
+            try w.print("s32nb\ta{d}, a{d}, ", .{ t, s });
+            try imm(w, i.imm);
+        },
+        .lsi, .lsip, .ssi, .ssip => {
+            try w.print("{s}\tf{d}, a{d}, ", .{ mnemonic(i.op), t, s });
+            try imm(w, i.imm);
+        },
+        .lsx, .lsxp, .ssx, .ssxp => try w.print("{s}\tf{d}, a{d}, a{d}", .{ mnemonic(i.op), r, s, t }),
+        .add_s, .sub_s, .mul_s, .madd_s, .msub_s, .maddn_s, .divn_s => try w.print("{s}\tf{d}, f{d}, f{d}", .{ mnemonic(i.op), r, s, t }),
+        .round_s, .trunc_s, .floor_s, .ceil_s, .utrunc_s => try w.print("{s}\ta{d}, f{d}, {d}", .{ mnemonic(i.op), r, s, i.imm }),
+        .float_s, .ufloat_s => try w.print("{s}\tf{d}, a{d}, {d}", .{ mnemonic(i.op), r, s, i.imm }),
+        .mov_s, .abs_s, .neg_s, .div0_s, .recip0_s, .sqrt0_s, .rsqrt0_s, .nexp01_s, .mksadj_s, .mkdadj_s, .addexp_s, .addexpm_s => try w.print("{s}\tf{d}, f{d}", .{ mnemonic(i.op), r, s }),
+        .const_s => try w.print("const.s\tf{d}, {d}", .{ r, i.imm }),
+        .rfr => try w.print("rfr\ta{d}, f{d}", .{ r, s }),
+        .wfr => try w.print("wfr\tf{d}, a{d}", .{ r, s }),
+        .un_s, .oeq_s, .ueq_s, .olt_s, .ult_s, .ole_s, .ule_s => try w.print("{s}\tb{d}, f{d}, f{d}", .{ mnemonic(i.op), r, s, t }),
+        .moveqz_s, .movnez_s, .movltz_s, .movgez_s => try w.print("{s}\tf{d}, f{d}, a{d}", .{ mnemonic(i.op), r, s, t }),
+        .movf_s, .movt_s => try w.print("{s}\tf{d}, f{d}, b{d}", .{ mnemonic(i.op), r, s, t }),
     }
     return true;
+}
+
+/// An FP op's name as the ISA spells it: `add_s` is `add.s`.
+fn dotted(comptime n: []const u8) []const u8 {
+    if (n.len > 2 and n[n.len - 2] == '_' and n[n.len - 1] == 's') return n[0 .. n.len - 2] ++ ".s";
+    return n;
 }
 
 fn formatMac(w: *std.Io.Writer, i: Insn) !void {
@@ -256,7 +291,7 @@ fn mnemonic(op: dec.Op) []const u8 {
         .break_n => "break.n",
         .nop_n => "nop.n",
         .ill_n => "ill.n",
-        else => @tagName(op),
+        inline else => |o| comptime dotted(@tagName(o)),
     };
 }
 

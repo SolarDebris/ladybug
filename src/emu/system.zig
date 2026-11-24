@@ -152,6 +152,7 @@ pub const System = struct {
 
         for (desc.memory) |r| {
             diag.set(r.name);
+            self.space.forCores(r.cores);
             const mapped = switch (r.kind) {
                 .ram => self.space.addMemory(r.name, r.base, r.size, r.fill orelse 0x00, false),
                 .rom => self.space.addMemory(r.name, r.base, r.size, r.fill orelse 0xff, true),

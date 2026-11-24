@@ -115,3 +115,133 @@ pub fn For(comptime cfg: Config) type {
 
 pub const Dc233c = For(config.dc233c);
 pub const Lx106 = For(config.lx106);
+
+/// The ESP32 (PLAN.md M23, ESP-2): two LX6 cores of the `esp32` config on
+/// Espressif's fork's `-M esp32`, as machines/esp32.json describes it. Each
+/// core boots its own copy of the mask ROM ("bios" for the PRO_CPU and the
+/// same name with "-app" before ".bin" for the APP_CPU, as the fork's
+/// pc-bios has them) at the reset vector; the image is the SPI flash. The
+/// SoC's CPU-side blocks are `esp32.Soc`'s.
+pub const Esp32 = struct {
+    const cfg = config.esp32;
+    const C = cpu_mod.Core(cfg);
+    const soc_mod = @import("esp32.zig");
+
+    pub const name = "xtensa_esp32";
+    pub const arch_names = "xtensa (cpu esp32)";
+    pub const Cpu = C.Cpu;
+    pub const State = cpu_mod.State;
+    pub const status_reg = "ps";
+
+    /// Where the machine keeps each CPU's ROM (its 0x40000000 alias).
+    pub const rom_at = [2]u64{ 0x7200_0000, 0x7210_0000 };
+    const rom_size = 0x70000;
+    const prid = [2]u32{ 0xcdcd, 0xabab };
+
+    pub fn claims(desc: *const Machine) bool {
+        return std.mem.eql(u8, desc.arch, "xtensa") and std.ascii.eqlIgnoreCase(desc.cpu, cfg.name);
+    }
+
+    fn options(b: *Setup, index: u8) cpu_mod.Options {
+        const tb = b.s.desc.timebase;
+        return .{
+            .fault_log = b.opts.fault_log,
+            .stop_on_fault = b.opts.stop_on_fault,
+            .tick_ns = if (tb) |t| t.tick_ns else 1,
+            .exact_time = tb != null,
+            .prid = prid[index],
+            .index = index,
+        };
+    }
+
+    fn loadRom(b: *Setup, path: []const u8, at: u64) session.Error!void {
+        const gpa = b.gpa;
+        const rom = try b.readBeside(path, rom_size + 1, "ROM");
+        defer gpa.free(rom);
+        b.s.sys.space.writeBytes(at, rom) catch |e| {
+            return b.fail("{s}: the ROM does not fit at 0x{x:0>8}: {t}", .{ b.opts.machine_path, at, e });
+        };
+    }
+
+    pub fn create(b: *Setup) session.Error!*Cpu {
+        const desc = &b.s.desc;
+        const gpa = b.gpa;
+        const bios = desc.bios orelse return b.fail("{s}: an esp32 machine needs its ROM as \"bios\"", .{b.opts.machine_path});
+        const cpu = Cpu.create(gpa, &b.s.sys.space, options(b, 0)) catch |e| {
+            return b.fail("cannot create the esp32 core: {t}", .{e});
+        };
+        errdefer cpu.destroy(gpa);
+        cpu.soc = soc_mod.Soc.create(gpa, &b.s.sys.space, cpu) catch |e| {
+            return b.fail("{s}: cannot map the ESP32's DPORT and RTC_CNTL: {t}", .{ b.opts.machine_path, e });
+        };
+        b.adopt(@This(), cpu);
+        try b.loadImage(@This(), cpu, b.flash_base);
+        errdefer b.s.image.deinit();
+        try loadRom(b, bios, rom_at[0]);
+        if (desc.cpus > 1) {
+            if (!std.mem.endsWith(u8, bios, ".bin")) {
+                return b.fail("{s}: the \"bios\" must end in .bin (the APP_CPU's is beside it, -app.bin)", .{b.opts.machine_path});
+            }
+            const app = std.fmt.allocPrint(gpa, "{s}-app.bin", .{bios[0 .. bios.len - 4]}) catch return session.Error.OutOfMemory;
+            defer gpa.free(app);
+            try loadRom(b, app, rom_at[1]);
+        }
+        return cpu;
+    }
+
+    /// The APP_CPU, stalled until DPORT starts it.
+    pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
+        if (index > 1) return b.fail("{s}: the ESP32 has two cores", .{b.opts.machine_path});
+        const cpu = Cpu.createSecondary(b.gpa, primary, index, options(b, index)) catch |e| {
+            return b.fail("cannot create the APP_CPU: {t}", .{e});
+        };
+        primary.soc.?.addCore(index, cpu);
+        return cpu;
+    }
+
+    pub fn elfArch(_: *const Cpu) loader.ElfArch {
+        return .xtensa;
+    }
+
+    pub fn loadAddr(addr: u64) u64 {
+        return addr;
+    }
+
+    /// The power-on reset (the session's boot, the APP_CPU first): every
+    /// register from scratch at the reset vector, the SoC's blocks to their
+    /// reset state. A later reset of the machine (a digital reset asked for
+    /// by RTC_CNTL) is the fork's esp32_soc_reset: the cores keep their
+    /// registers.
+    pub fn reset(cpu: *Cpu, entry: u64) ?Stop {
+        _ = entry;
+        const sc = cpu.soc.?;
+        const index = cpu.opts.index;
+        if (!sc.booted) {
+            _ = cpu.resetAt(cfg.reset_vector);
+            if (index == 0) {
+                sc.reset();
+                sc.booted = true;
+            }
+            cpu.setStall(sc.stalledAtReset(index));
+            return null;
+        }
+        sc.systemReset(index);
+        return null;
+    }
+
+    pub fn status(cpu: *Cpu) u64 {
+        return cpu.status();
+    }
+
+    pub fn traceFlags(cpu: *const Cpu) u32 {
+        return cpu.traceFlags();
+    }
+
+    pub fn saveCore(cpu: *const Cpu) Cpu.Core {
+        return cpu.saveCore();
+    }
+
+    pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
+        try disas.listing(cfg, w, bytes, @truncate(addr));
+    }
+};

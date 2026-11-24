@@ -13,6 +13,8 @@ const frontend = @import("xtensa/frontend.zig");
 /// The session's view of each configuration (`session.frontends`).
 pub const FrontendDc233c = frontend.Dc233c;
 pub const FrontendLx106 = frontend.Lx106;
+pub const FrontendEsp32 = frontend.Esp32;
+pub const esp32 = @import("xtensa/esp32.zig");
 
 test {
     _ = config;

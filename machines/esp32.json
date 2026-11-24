@@ -1,0 +1,44 @@
+{
+  "name": "esp32",
+  "description": "Espressif's ESP32 as its QEMU fork's esp32 machine has it (firmware/build_esp32.sh; qemu-system-xtensa -M esp32 -nic none -icount shift=3,sleep=off, the timer groups' watchdogs off, as tests/firmware/oracle_esp32.py runs it): two LX6 cores (\"cpus\": 2, the PRO_CPU and the APP_CPU, PRID 0xcdcd and 0xabab), each with its own mask ROM at 0x40000000 (\"bios\", and the APP_CPU's beside it, -app.bin) and DROM alias, RTC fast memory for the PRO_CPU only, and each CPU's flash cache windows (DROM0 at 0x3f400000, IRAM0 from 0x400c2000 -- 0x400c0000 for the APP_CPU) filled by DPORT's cache MMU from the flash; DPORT, the interrupt matrix and RTC_CNTL are in the core (src/arch/xtensa/esp32.zig), the other peripherals in plugins/esp32.lua. The image is the 4 MiB SPI flash (idf.py's merged flash image), held at 0x70000000 where only the flash and cache models read it. Time is the fork's under that -icount: 8 ns an instruction.",
+  "arch": "xtensa",
+  "cpu": "esp32",
+  "cpus": 2,
+  "memory": [
+    { "name": "irom-pro", "kind": "rom", "base": "0x72000000", "size": "0x70000", "fill": 0 },
+    { "name": "irom-app", "kind": "rom", "base": "0x72100000", "size": "0x70000", "fill": 0 },
+    { "name": "irom", "kind": "alias", "base": "0x40000000", "size": "0x70000", "target": "0x72000000", "cores": [0] },
+    { "name": "irom1", "kind": "alias", "base": "0x40000000", "size": "0x70000", "target": "0x72100000", "cores": [1] },
+    { "name": "drom", "kind": "alias", "base": "0x3ff90000", "size": "0x10000", "target": "0x72060000", "cores": [0] },
+    { "name": "drom1", "kind": "alias", "base": "0x3ff90000", "size": "0x10000", "target": "0x72160000", "cores": [1] },
+    { "name": "dram", "kind": "ram", "base": "0x3ffae000", "size": "0x52000" },
+    { "name": "iram", "kind": "ram", "base": "0x40080000", "size": "0x40000" },
+    { "name": "icache0", "kind": "ram", "base": "0x40070000", "size": "0x8000" },
+    { "name": "icache1", "kind": "ram", "base": "0x40078000", "size": "0x8000" },
+    { "name": "rtcslow", "kind": "ram", "base": "0x50000000", "size": "0x2000" },
+    { "name": "rtcfast", "kind": "ram", "base": "0x72200000", "size": "0x2000" },
+    { "name": "rtcfast_i", "kind": "alias", "base": "0x400c0000", "size": "0x2000", "target": "0x72200000", "cores": [0] },
+    { "name": "rtcfast_d", "kind": "alias", "base": "0x3ff80000", "size": "0x2000", "target": "0x72200000", "cores": [0] },
+    { "name": "cache-pro-drom0", "kind": "rom", "base": "0x71000000", "size": "0x400000", "fill": 0 },
+    { "name": "cache-pro-iram0", "kind": "rom", "base": "0x71400000", "size": "0x400000", "fill": 0 },
+    { "name": "cache-app-drom0", "kind": "rom", "base": "0x71800000", "size": "0x400000", "fill": 0 },
+    { "name": "cache-app-iram0", "kind": "rom", "base": "0x71c00000", "size": "0x400000", "fill": 0 },
+    { "name": "cpu0-drom0", "kind": "alias", "base": "0x3f400000", "size": "0x400000", "target": "0x74000000", "cores": [0] },
+    { "name": "cpu0-iram0", "kind": "alias", "base": "0x400c2000", "size": "0x33e000", "target": "0x744c2000", "cores": [0] },
+    { "name": "cpu1-drom0", "kind": "alias", "base": "0x3f400000", "size": "0x400000", "target": "0x74800000", "cores": [1] },
+    { "name": "cpu1-iram0", "kind": "alias", "base": "0x400c0000", "size": "0x340000", "target": "0x74cc0000", "cores": [1] },
+    { "name": "clock", "kind": "ram", "base": "0x72300000", "size": "0x1000" },
+    { "name": "apb", "kind": "alias", "base": "0x60000000", "size": "0x40000", "target": "0x3ff40000" },
+    { "name": "spiflash", "kind": "rom", "base": "0x70000000", "size": "4M" }
+  ],
+  "flash": "spiflash",
+  "bios": "../firmware/images/esp32/esp32-v3-rom.bin",
+  "peripherals": [
+  ],
+  "unmapped": "fault",
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 10000000,
+    "boot_ticks": 0
+  }
+}
