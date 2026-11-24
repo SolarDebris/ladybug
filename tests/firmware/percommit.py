@@ -304,6 +304,13 @@ CHECKS = [
     # without the images (firmware/build_esp32c3.sh apps).
     C("esp32c3-crypto", [f"{HERE}/linux/esp32c3_crypto.py", "--ladybug", "{ref}"], mem=1, est=30),
     C("esp32c3-echo", [f"{HERE}/linux/esp32c3_echo.py", "--ladybug", "{lb}"], mem=1, est=60),
+    # The crypto app's trace: 400M instructions agree with the fork's
+    # (recorded); the first 100M, through the SHA and AES self-tests, on the
+    # reference build.
+    C("esp32c3-crypto-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "100000000",
+                                "--fingerprint", f"{HERE}/riscv/expected/esp32c3-crypto.kernel.sha1",
+                                "--machine", f"{REPO}/machines/esp32c3.json",
+                                f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
