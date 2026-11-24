@@ -33,7 +33,7 @@ ifeq ($(XT),1)
 TARGETS += xtensa
 endif
 
-all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin
+all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin $(OUT)/fz-linux-rv32.cpio
 
 # AArch64 on virt (machines/virt-a53.json's board): the input at 0x0a000000.
 $(OUT)/a64/%.o: $(T)/arch/a64/src/%.S
@@ -102,6 +102,20 @@ $(OUT)/fz-esp32c3.elf: $(OUT)/esp32c3/start.o $(OUT)/esp32c3/target.o esp32c3.ld
 	$(LLD) -T esp32c3.ld -o $@ $(OUT)/esp32c3/start.o $(OUT)/esp32c3/target.o
 $(OUT)/fz-esp32c3.bin: $(OUT)/fz-esp32c3.elf esp_image.py
 	python3 esp_image.py $< $@
+
+# FZ-2: an RV32 Linux user program (static, no libc) and the initrd that
+# puts it and its inittab over the kernel's initramfs
+# (tests/firmware/fuzz/machines/fz-linux-rv32.json). No -g: debug info
+# names the build directory, and the cpio is to be the same bytes anywhere.
+LINUX_CFLAGS := --target=riscv32-unknown-linux-gnu -march=rv32imac -mabi=ilp32 -mno-relax \
+	-ffreestanding -fno-builtin -nostdlib -fno-pic -O1 -Wall -Wextra
+$(OUT)/linux-rv32/target.o: target.c
+	@mkdir -p $(@D)
+	$(CLANG) $(LINUX_CFLAGS) -DFZ_LINUX -c -o $@ $<
+$(OUT)/fz-linux-rv32.elf: $(OUT)/linux-rv32/target.o
+	$(LLD) -static -e _start -o $@ $<
+$(OUT)/fz-linux-rv32.cpio: $(OUT)/fz-linux-rv32.elf mkcpio.py
+	python3 mkcpio.py $< $@
 
 clean:
 	rm -rf $(OUT)

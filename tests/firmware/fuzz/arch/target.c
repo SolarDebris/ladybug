@@ -21,10 +21,63 @@
  *                  is inferred as a one-bit `bitextract`.
  *   FZ_ESP32C3     the ESP32-C3's UART0 (plugins/esp32c3.lua with
  *                  "rx": "fuzz"): wait for STATUS.RXFIFO_CNT, read FIFO.
+ *   FZ_LINUX       a static RV32 Linux user program (PLAN.md M23 FZ-2), no
+ *                  libc: the console (fd 0 and 1) in raw mode, the prompt
+ *                  "fuzz: ready" before each packet, the packet read from
+ *                  stdin. The overflow's call is then a fetch from an
+ *                  unmapped user address: SIGSEGV, and the kernel's
+ *                  "unhandled signal" on the console.
  */
 #include <stdint.h>
 
-#if defined(FZ_ESP32C3)
+#if defined(FZ_LINUX)
+static long sys(long n, long a, long b, long c) {
+    register long a0 __asm__("a0") = a;
+    register long a1 __asm__("a1") = b;
+    register long a2 __asm__("a2") = c;
+    register long a7 __asm__("a7") = n;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
+    return a0;
+}
+enum { SYS_ioctl = 29, SYS_read = 63, SYS_write = 64, SYS_exit = 93 };
+/* asm-generic's struct termios and its bits. */
+struct termios {
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t line, cc[19];
+};
+static int raw_done;
+static uint8_t rx[64];
+static long rx_pos, rx_len;
+static void wait_ready(void) {
+    if (!raw_done) {
+        struct termios t;
+        if (sys(SYS_ioctl, 0, 0x5401 /* TCGETS */, (long)&t) == 0) {
+            /* ~(IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON) */
+            t.iflag &= ~0x5ebu;
+            /* ~(ISIG ICANON ECHO ECHONL IEXTEN) */
+            t.lflag &= ~0x804bu;
+            t.cc[6] = 1; /* VMIN */
+            t.cc[5] = 0; /* VTIME */
+            sys(SYS_ioctl, 0, 0x5402 /* TCSETS */, (long)&t);
+        }
+        raw_done = 1;
+    }
+    static const char prompt[] = "fuzz: ready\n";
+    sys(SYS_write, 1, (long)prompt, sizeof prompt - 1);
+}
+int main(void);
+__attribute__((naked, noreturn)) void _start(void) {
+    __asm__ volatile("call main\n\tli a7, 93\n\tecall");
+}
+static uint8_t get_byte(void) {
+    while (rx_pos == rx_len) {
+        rx_len = sys(SYS_read, 0, (long)rx, sizeof rx);
+        rx_pos = 0;
+        if (rx_len <= 0) sys(SYS_exit, 0, 0, 0);
+    }
+    return rx[rx_pos++];
+}
+#elif defined(FZ_ESP32C3)
 #define UART_FIFO   (*(volatile uint32_t *)0x60000000u)
 #define UART_STATUS (*(volatile uint32_t *)0x6000001cu)
 static void wait_ready(void) {}
@@ -42,7 +95,7 @@ static void wait_ready(void) {
 }
 static uint8_t get_byte(void) { return FZ_DATA; }
 #else
-#error "FZ_MMIO=ADDR or FZ_ESP32C3"
+#error "FZ_MMIO=ADDR, FZ_ESP32C3 or FZ_LINUX"
 #endif
 
 #define PACKET 48

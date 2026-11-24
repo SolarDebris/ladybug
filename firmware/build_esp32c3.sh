@@ -7,7 +7,8 @@
 #   firmware/build_esp32c3.sh qemu       only the QEMU fork
 #   firmware/build_esp32c3.sh idf        only ESP-IDF and its tools
 #   firmware/build_esp32c3.sh app        only hello_world (needs idf)
-#   firmware/build_esp32c3.sh apps       only M23's crypto and uart_echo
+#   firmware/build_esp32c3.sh apps       only M23's crypto, uart_echo and fuzz
+#   firmware/build_esp32c3.sh fuzz       only M23 FZ-2's fuzz target app
 #   firmware/build_esp32c3.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -58,6 +59,8 @@ FLASH_SHA=1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61
 # M23's apps (build_apps).
 CRYPTO_SHA=f5fe3073989f68b24a6e608926f891bd0e29a22ff526750ace72b9ee088e1620
 ECHO_SHA=b47b70b03b856f227c456ef1a13cdb1405c7be9bb4c625c4f1ffbd80a58ec00e
+# M23 FZ-2's fuzz target (build_fuzz).
+FUZZ_SHA=77f9790a0d41eaad2ef5321cda12cc554986bab465b0ce1d4655f9d63b93cc28
 
 say() { printf '==> %s\n' "$*"; }
 
@@ -222,6 +225,16 @@ build_apps() {
         CONFIG_EXAMPLE_UART_PORT_NUM=0 CONFIG_EXAMPLE_UART_RXD=20 CONFIG_EXAMPLE_UART_TXD=21
     write_efuse "$DEST/uart_echo/efuse.bin"
     check "$ECHO_SHA" "$DEST/uart_echo/flash.bin"
+    build_fuzz
+}
+
+# M23 FZ-2 (PLAN.md): FZ-1's packet parser with its planted overflow as an
+# app reading UART0 through the driver (firmware/esp32c3/fuzz).
+build_fuzz() {
+    build_project esp32c3 riscv32-esp-elf "$HERE/esp32c3/fuzz" fuzz "$DEST/fuzz" \
+        CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse "$DEST/fuzz/efuse.bin"
+    check "$FUZZ_SHA" "$DEST/fuzz/flash.bin"
 }
 
 # Sourced by build_esp32.sh for its functions; run, it does its own.
@@ -233,12 +246,14 @@ case "${1:-all}" in
         check "$FLASH_SHA" "$DEST/hello_world/flash.bin"
         check "$CRYPTO_SHA" "$DEST/crypto/flash.bin"
         check "$ECHO_SHA" "$DEST/uart_echo/flash.bin"
+        check "$FUZZ_SHA" "$DEST/fuzz/flash.bin"
         ;;
     qemu) build_qemu ;;
     idf) build_idf ;;
     app) build_app ;;
     apps) build_apps ;;
+    fuzz) build_fuzz ;;
     all) build_qemu; build_idf; build_app; build_apps ;;
-    *) echo "usage: $0 [qemu|idf|app|apps|--verify]" >&2; exit 2 ;;
+    *) echo "usage: $0 [qemu|idf|app|apps|fuzz|--verify]" >&2; exit 2 ;;
 esac
 say "done"

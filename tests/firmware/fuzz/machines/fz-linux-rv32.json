@@ -1,0 +1,39 @@
+{
+  "name": "fz-linux-rv32",
+  "description": "FZ-2's Linux target (PLAN.md M23): machines/riscv-virt-linux.json (QEMU's RISC-V virt, OpenSBI, firmware/build_riscv32.sh's Linux 6.12) with an initrd, as QEMU's -initrd gives one, holding tests/firmware/fuzz/arch/target.c built as an RV32 Linux user program and an inittab that runs it on the console (fuzz/arch/mkcpio.py). The fuzz input is the 16550's console receive data (fuzz --console-input).",
+  "arch": "rv32imac",
+  "cpu": "rv32",
+  "memory": [
+    { "name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M" },
+    { "name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00" }
+  ],
+  "flash": "ram",
+  "interrupt_controller": { "kind": "plic", "base": "0x0c000000", "clint_base": "0x02000000" },
+  "test_device": "0x100000",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../../../../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x10000000",
+      "size": "0x100",
+      "irq": 10,
+      "args": { "rx": "console", "baudbase": 399193, "tick_ns": 8, "boot_ticks": 6 }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../../../../plugins/goldfish_rtc.lua",
+      "model": "goldfish_rtc",
+      "base": "0x101000",
+      "size": "0x1000",
+      "irq": 11,
+      "args": { "epoch": 1790812800, "tick_ns": 8, "boot_ticks": 6 }
+    }
+  ],
+  "unmapped": "fault",
+  "boot": "linux",
+  "bios": "../../../../firmware/images/linux/riscv32/fw_dynamic.bin",
+  "dtb": "../../../../machines/riscv-virt-linux.dtb",
+  "initrd": "../arch/build/fz-linux-rv32.cpio",
+  "timebase": { "tick_ns": 8, "count_hz": 10000000, "boot_ticks": 6 }
+}
