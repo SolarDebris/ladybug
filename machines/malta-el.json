@@ -1,0 +1,36 @@
+{
+  "name": "malta-el",
+  "description": "QEMU's MIPS Malta, little-endian (qemu-system-mipsel -M malta -cpu 24Kc -m 256 -nodefaults) set up to boot Linux as a -kernel ELF, in step with QEMU under -icount shift=9,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00 -seed 1: 256 MiB of RAM at physical 0, the boot ROM at 0x1fc00000 (its revision word says Malta with a CoreLV), the GT-64120 and PCI bus 0, the PIIX4's ISA devices, empty IDE channels and USB controller, and the Super I/O UARTs (plugins/malta.lua; COM1 is the console), the FPGA registers and their CBUS UART, and the PROM environment QEMU's boot stub leaves (rngseed is what -seed 1 makes). Time is QEMU's: 512 ns an instruction, Count at 160 MHz, 61 instructions of boot stub before the kernel. machines/malta.json is the big-endian board.",
+  "arch": "mips32r2el",
+  "cpu": "24kc",
+  "memory": [
+    { "name": "ram", "kind": "ram", "base": "0x00000000", "size": "256M" },
+    { "name": "bios", "kind": "rom", "base": "0x1fc00000", "size": "4M", "fill": "0x00" }
+  ],
+  "flash": "ram",
+  "peripherals": [
+    {
+      "name": "io",
+      "plugin": "../plugins/malta.lua",
+      "model": "malta_io",
+      "base": "0x18000000",
+      "size": "0x4000000",
+      "irq": 0,
+      "args": { "endian": "little", "tick_ns": 512, "boot_ticks": 61, "epoch": 1790812800, "rx": "console" }
+    },
+    {
+      "name": "fpga",
+      "plugin": "../plugins/malta.lua",
+      "model": "malta_fpga",
+      "base": "0x1f000000",
+      "size": "0x100000",
+      "irq": 2,
+      "args": { "endian": "little" }
+    }
+  ],
+  "unmapped": "log",
+  "boot": "linux",
+  "cmdline": "",
+  "rngseed": "a3d811736110e5781bcccea696762e6116c6e9c92d99bf358c2e0718822ce47c",
+  "timebase": { "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }
+}

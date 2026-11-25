@@ -1,0 +1,46 @@
+{
+  "name": "versatilepb",
+  "description": "ARM Versatile/PB with an ARM926EJ-S (ARMv5TE), laid out as qemu-system-arm -M versatilepb: 128 MiB of SDRAM at 0 (a -kernel image loads at 0x10000 and starts at its entry point), the PL190 VIC at 0x10140000 in the core, the two SP804 dual timers at 0x101e2000 (VIC line 4) and 0x101e3000 (line 5), and UART0 (a PL011) at 0x101f1000 on VIC line 12. The rest of the peripheral space reads as zero and is logged.",
+  "arch": "armv5te",
+  "cpu": "arm926",
+  "memory": [
+    {
+      "name": "sdram",
+      "kind": "ram",
+      "base": "0x00000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "sdram",
+  "interrupt_controller": {
+    "kind": "pl190",
+    "base": "0x10140000"
+  },
+  "peripherals": [
+    {
+      "name": "timer01",
+      "plugin": "../plugins/sp804.lua",
+      "model": "sp804",
+      "base": "0x101e2000",
+      "size": "0x1000",
+      "irq": 4
+    },
+    {
+      "name": "timer23",
+      "plugin": "../plugins/sp804.lua",
+      "model": "sp804",
+      "base": "0x101e3000",
+      "size": "0x1000",
+      "irq": 5
+    },
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x101f1000",
+      "size": "0x1000",
+      "irq": 12
+    }
+  ],
+  "unmapped": "log"
+}

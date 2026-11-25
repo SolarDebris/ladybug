@@ -1,0 +1,14 @@
+{
+  "name": "mps2-an500",
+  "description": "ARM MPS2 with the AN500 FPGA image (Cortex-M7 with FPv5-D16), memory only: 4 MiB SSRAM1 at 0 for code, 4 MiB SSRAM2 at 0x20000000. The map QEMU's -M mps2-an500 uses, for comparing traces; peripherals are left unmapped (logged). \"fpu\" is named so trace lines carry s0..s31 and fpscr.",
+  "arch": "armv7m",
+  "cpu": "cortex-m7",
+  "fpu": "fpv5-dp",
+  "memory": [
+    { "name": "ssram1", "kind": "rom", "base": "0x00000000", "size": "4M" },
+    { "name": "ssram2", "kind": "ram", "base": "0x20000000", "size": "4M" }
+  ],
+  "flash": "ssram1",
+  "vector_table": "0x00000000",
+  "unmapped": "log"
+}

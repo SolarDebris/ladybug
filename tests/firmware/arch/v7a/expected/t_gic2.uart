@@ -1,0 +1,12 @@
+gic2: typer 00000008
+gic2: pidr2 0000002b
+gic2: icfgr0 aaaaaaaa
+gic2: pmr 000000f8
+gic2: rpr_idle 000000ff
+gic2: iar_none 000003ff
+gic2: sgi 14bcecec
+gic2: prio 902a4701
+gic2: regs ffd43bd6
+gic2: eoimode 2a0af3ec
+gic2: vtimer 40b3459c
+DONE bc6e5b70

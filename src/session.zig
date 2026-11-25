@@ -1,0 +1,1963 @@
+//! A firmware session: a machine file, its plugins, a CPU, the firmware
+//! loaded, and an engine ready to run it.
+//!
+//! Everything `ladybug emu` and `ladybug fuzz` do before the first
+//! instruction, as a library call. A harness drives a `Session` the same
+//! way the CLI does, and a setup failure comes back as one error with a
+//! message ready to show -- so a caller can tell "the machine could not be
+//! built" (exit status 3) apart from anything the guest did.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const emu = @import("emu.zig");
+const arm = @import("arch/arm.zig");
+const mips = @import("arch/mips.zig");
+const riscv = @import("arch/riscv.zig");
+const xtensa = @import("arch/xtensa.zig");
+const x86 = @import("arch/x86.zig");
+const loader = @import("loader.zig");
+
+/// Every architecture a session runs, as its frontend: the one place the
+/// session names them. A frontend is its arch module's `Frontend`, a
+/// namespace that declares
+///
+///   name         the architecture's name in traces and snapshots
+///                ("arm-m"), and the core's tag here
+///   arch_names   the machine file "arch" values it takes, for the message
+///                that refuses any other
+///   Cpu, State   the CPU and the state the IR works on (whose schema,
+///                `emu.trace.schemaOf(State)`, names the registers)
+///   status_reg   the register the core composes rather than stores
+///                (`Session.derivedReg`), and `status(cpu)` reads it
+///   claims(desc) whether a machine file is this frontend's
+///   create(setup) the CPU for the machine file, with the image (and what a
+///                Linux boot needs beside it) loaded: see `Setup`
+///   elfArch(cpu) the ELF machine its images are
+///   loadAddr(a)  where an image segment linked at `a` is written
+///   reset(cpu, entry) the core's reset, `entry` the image's
+///   traceFlags(cpu) the trace formatter's flags
+///   saveCore(cpu) the core's part of a snapshot (`Cpu.Core`, whose layout
+///                hash a snapshot carries)
+///   listing(cpu, w, bytes, addr) the disassembly, in the core's current
+///                instruction set
+///
+///   gdb          (optional) the GDB stub's register table and target
+///                description (src/gdbstub/regs.zig); without one, `emu
+///                --gdb` says so
+///
+/// Adding an architecture is one entry here and one module.
+pub const frontends = [_]type{
+    arm.m.Frontend,
+    arm.a.Frontend,
+    arm.a64.Frontend,
+    mips.Frontend,
+    riscv.Frontend,
+    riscv.Frontend64,
+    xtensa.FrontendDc233c,
+    xtensa.FrontendLx106,
+    x86.Frontend,
+};
+
+/// A core of frontend `F`: its CPU and the engine running it.
+pub fn Slot(comptime F: type) type {
+    return struct {
+        pub const Frontend = F;
+        cpu: *F.Cpu,
+        engine: emu.engine.Engine(F.Cpu),
+    };
+}
+
+/// The CPU and engine, one field per frontend, named by its `name`.
+pub const Core = Core: {
+    var names: [frontends.len][]const u8 = undefined;
+    var types: [frontends.len]type = undefined;
+    for (frontends, &names, &types) |F, *n, *t| {
+        n.* = F.name;
+        t.* = Slot(F);
+    }
+    const Tag = @Enum(u8, .exhaustive, &names, &std.simd.iota(u8, frontends.len));
+    break :Core @Union(.auto, Tag, &names, &types, &@splat(.{}));
+};
+
+pub const RunError = emu.engine.Engine(frontends[0].Cpu).RunError;
+pub const Stop = emu.engine.Stop;
+
+pub const Options = struct {
+    machine_path: []const u8,
+    image_path: []const u8,
+    /// Plugins to load up front (`--plugin`).
+    plugins: []const []const u8 = &.{},
+    /// Where to look for plugins named without a path. Empty means next to
+    /// the running binary (`<exe>/../lib`, `<exe>`) and the machine file.
+    search_dirs: []const []const u8 = &.{},
+    /// Guest console output (UART TX, semihosting).
+    console: ?*Io.Writer = null,
+    /// Diagnostics: unmapped-access lines, plugin log lines.
+    log_out: ?*Io.Writer = null,
+    /// Override the machine file's `"semihosting"`.
+    semihosting: ?bool = null,
+    /// Stop at the first fault instead of delivering it as an exception.
+    stop_on_fault: bool = false,
+    /// Where per-fault notes go (stderr for `ladybug emu`).
+    fault_log: ?*Io.Writer = null,
+    /// Override the machine file's vector table base.
+    vector_table: ?u64 = null,
+    /// Per-site MMIO model file (`--mmio-models`), loaded if it exists.
+    mmio_models: []const u8 = "",
+    /// Where `saveModels` writes discovered/inferred sites. Empty = don't
+    /// write (a replay must not edit the input model file).
+    mmio_models_out: []const u8 = "",
+    /// Stop at a SYSRESETREQ instead of performing a warm reset.
+    stop_on_reset: bool = false,
+    /// Where a raw image goes, instead of the machine's flash (`--base`).
+    image_base: ?u64 = null,
+    /// The entry point, instead of the image's (`--entry`).
+    image_entry: ?u64 = null,
+    /// The image's format, instead of detecting it (`--format`).
+    image_format: ?loader.Format = null,
+};
+
+/// Why setup failed, as one line for the user.
+pub const Diagnostic = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn message(self: *const Diagnostic) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        var w = Io.Writer.fixed(&self.buf);
+        w.print(fmt, args) catch {};
+        self.len = w.buffered().len;
+    }
+};
+
+/// How many block hooks a session will take beyond the plugins'.
+pub const max_block_hooks = 4;
+
+pub const Error = error{
+    /// The machine could not be built or the firmware not loaded; see the
+    /// diagnostic. Distinct from anything the guest does.
+    SetupFailed,
+} || Allocator.Error;
+
+/// What a frontend's `create` builds its core from: the session as far as
+/// it is built (the machine file in `s.desc`, the system and its memory in
+/// `s.sys`), the options, and where a refusal goes. `create` makes the CPU,
+/// `adopt`s it, loads the image (`loadImage`) and whatever a Linux boot
+/// puts beside it; the session does the rest.
+pub const Setup = struct {
+    s: *Session,
+    gpa: Allocator,
+    io: Io,
+    opts: Options,
+    diag: *Diagnostic,
+    /// The machine's flash region's base: where a flat image goes.
+    flash_base: u64,
+    /// Where `loadInitrd` put the machine's initramfs: [start, end).
+    initrd: ?[2]u64 = null,
+
+    /// Refuse the machine, saying why: `return setup.fail(...)`.
+    pub fn fail(self: *Setup, comptime fmt: []const u8, args: anytype) Error {
+        self.diag.set(fmt, args);
+        return Error.SetupFailed;
+    }
+
+    /// Make `cpu` the session's core, the machine's interrupts its.
+    pub fn adopt(self: *Setup, comptime F: type, cpu: *F.Cpu) void {
+        self.s.sys.setIrqSink(cpu.irqSink());
+        self.s.core = @unionInit(Core, F.name, .{ .cpu = cpu, .engine = undefined });
+    }
+
+    /// Load the firmware image into the machine's memory, a flat one at
+    /// `at`.
+    pub fn loadImage(self: *Setup, comptime F: type, cpu: *const F.Cpu, at: u64) Error!void {
+        const s = self.s;
+        const path = self.opts.image_path;
+        // No image: the memory is filled some other way (`emu --from-kvm`).
+        if (path.len == 0) {
+            s.image = .{ .entry = 0, .segments = &.{}, .format = .flat, .bytes = &.{}, .gpa = self.gpa };
+            return;
+        }
+        var fdiag = loader.FormatDiagnostic{};
+        s.image = loader.loadFileWith(self.gpa, self.io, path, .{ .base = self.opts.image_base orelse at, .arch = F.elfArch(cpu), .format = self.opts.image_format, .diag = &fdiag }) catch |e| {
+            if (fdiag.line > 0) return self.fail("cannot load '{s}': {t} at line {d}", .{ path, e, fdiag.line });
+            return self.fail("cannot load '{s}': {t}{s}{s}", .{ path, e, if (fdiag.detail.len > 0) ": " else "", fdiag.detail });
+        };
+        errdefer s.image.deinit();
+        if (self.opts.image_entry) |e| s.image.entry = e;
+        for (s.image.segments) |seg| {
+            const to = F.loadAddr(seg.addr);
+            s.sys.space.writeBytes(to, seg.data) catch |e| {
+                return self.fail("'{s}': segment at 0x{x:0>8} ({d} bytes) is not in the machine's memory: {t}", .{ path, seg.addr, seg.data.len, e });
+            };
+            // .bss: zeroed in place, never a buffer the size of the segment
+            // (a hostile memsz of 0xdfffffff must not allocate 3.5 GiB).
+            s.sys.space.zeroBytes(to +% seg.data.len, seg.zero_len) catch |e| {
+                return self.fail("'{s}': .bss at 0x{x:0>8} is not in the machine's memory: {t}", .{ path, seg.addr +% seg.data.len, e });
+            };
+        }
+    }
+
+    /// A file named by the machine file, relative to it, up to `limit` bytes.
+    pub fn readBeside(self: *Setup, name: []const u8, limit: usize, what: []const u8) Error![]u8 {
+        const gpa = self.gpa;
+        const machine_dir = std.fs.path.dirname(self.opts.machine_path) orelse ".";
+        const path = if (std.fs.path.isAbsolute(name)) name else std.fs.path.join(gpa, &.{ machine_dir, name }) catch return Error.OutOfMemory;
+        defer if (path.ptr != name.ptr) gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, gpa, .limited(limit)) catch |e| {
+            return self.fail("cannot read the {s} '{s}': {t}", .{ what, path, e });
+        };
+    }
+
+    /// The machine file's device tree's size (its header's totalsize).
+    pub fn dtbSize(self: *Setup) Error!u64 {
+        const bytes = try self.readDtb();
+        defer self.gpa.free(bytes);
+        if (bytes.len < 8) return self.fail("the device tree is too short", .{});
+        return std.mem.readInt(u32, bytes[4..8], .big);
+    }
+
+    /// The machine file's `"initrd"`, into RAM at `at` (as QEMU's -initrd);
+    /// the device tree then names it in /chosen.
+    pub fn loadInitrd(self: *Setup, at: u64) Error!void {
+        const bytes = try self.readBeside(self.s.desc.initrd.?, 256 << 20, "initrd");
+        defer self.gpa.free(bytes);
+        self.s.sys.space.writeBytes(at, bytes) catch |e| {
+            return self.fail("the initrd ({d} bytes) at 0x{x:0>8} is not in the machine's memory: {t}", .{ bytes.len, at, e });
+        };
+        self.initrd = .{ at, at + bytes.len };
+    }
+
+    /// The device tree as the kernel gets it: the machine file's, with
+    /// /chosen's linux,initrd-start/-end if there is an initrd (as QEMU's
+    /// riscv_load_initrd sets them: 64-bit values).
+    fn readDtb(self: *Setup) Error![]u8 {
+        const bytes = try self.readBeside(self.s.desc.dtb.?, 2 << 20, "device tree");
+        const r = self.initrd orelse return bytes;
+        defer self.gpa.free(bytes);
+        var lo: [8]u8 = undefined;
+        var hi: [8]u8 = undefined;
+        std.mem.writeInt(u64, &lo, r[0], .big);
+        std.mem.writeInt(u64, &hi, r[1], .big);
+        return @import("fdt.zig").withChosen(self.gpa, bytes, &.{
+            .{ .name = "linux,initrd-start", .value = &lo },
+            .{ .name = "linux,initrd-end", .value = &hi },
+        }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("cannot add the initrd to the device tree: {t}", .{e}),
+        };
+    }
+
+    /// The machine file's device tree, into RAM at `at` -- after the
+    /// kernel, which must not run into it.
+    pub fn loadDtb(self: *Setup, at: u32) Error!void {
+        const s = self.s;
+        const bytes = try self.readDtb();
+        defer self.gpa.free(bytes);
+        for (s.image.segments) |seg| {
+            if (seg.addr + seg.data.len + seg.zero_len > at and seg.addr < at + bytes.len) {
+                return self.fail("'{s}' (0x{x:0>8}, {d} bytes) runs into the device tree at 0x{x:0>8}", .{ self.opts.image_path, seg.addr, seg.data.len, at });
+            }
+        }
+        s.sys.space.writeBytes(at, bytes) catch |e| {
+            return self.fail("the device tree at 0x{x:0>8} is not in the machine's memory: {t}", .{ at, e });
+        };
+    }
+};
+
+/// Heap-allocated and never moved: the engine and the plugins hold pointers
+/// into it.
+pub const Session = struct {
+    gpa: Allocator,
+    text: []u8,
+    desc: emu.machine_file.Machine,
+    sys: *emu.system.System,
+    /// Core 0 -- the only one, unless the machine has several (`extra`).
+    core: Core,
+    /// Cores 1.. of a machine with several ("cpus", PLAN.md M19), and how
+    /// they take turns (`runSmp`).
+    extra: []Core = &.{},
+    smp: ?*Smp = null,
+    /// The core the inspecting calls (the pc, the registers, a
+    /// disassembly) and the debugger mean.
+    focus: u8 = 0,
+    image: loader.Image,
+    models: ?emu.mmio_model.Registry = null,
+    models_path: []const u8 = "",
+    resets: u32 = 0,
+    injector: ?emu.inject.Injector = null,
+    /// The binary trace, while one is being recorded (`setTraceRecorder`).
+    trace_rec: ?*emu.trace.Recorder = null,
+    io: ?Io = null,
+    image_path: []const u8 = "",
+    /// Why the last `apply` refused a snapshot.
+    snap_diag: Diagnostic = .{},
+    /// Block hooks beyond the plugins': instrumentation, coverage, a
+    /// profile. Few enough to fan out with no allocation.
+    block_hooks: [max_block_hooks]?emu.engine.BlockHook = @splat(null),
+    search_buf: [3][]const u8 = undefined,
+    /// The default plugin search directories, when this session made them.
+    owned_dirs: [2][]u8 = .{ &.{}, &.{} },
+
+    /// How many cores the machine has.
+    pub fn coreCount(self: *const Session) usize {
+        return 1 + self.extra.len;
+    }
+
+    /// Core `i` (0 the first).
+    pub fn coreAt(self: *Session, i: usize) *Core {
+        return if (i == 0) &self.core else &self.extra[i - 1];
+    }
+
+    /// The core in focus (`focus`).
+    pub fn cur(self: *Session) *Core {
+        return self.coreAt(self.focus);
+    }
+
+    /// Put core `i` in focus: what the registers, the pc and memory read
+    /// through the MMU are (its translation installed in the address
+    /// space until the next run puts the running core's back).
+    pub fn setFocus(self: *Session, i: u8) void {
+        if (i >= self.coreCount()) return;
+        self.focus = i;
+        const sm = self.smp orelse return;
+        switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "bindSpace")) c.cpu.bindSpace(),
+        }
+        self.sys.space.tlb.flush();
+        if (sm.bound) |b| if (b != i) {
+            sm.bound = null;
+        };
+    }
+
+    /// The directory ladybug's own code lives in: beside the `ladybug`
+    /// binary when this is the CLI, and beside `libladybug.so` when
+    /// another program (a Python script, say) drove it through the C API.
+    /// Taken from the mapping that holds this function, because in that
+    /// case the running executable is the Python interpreter and its
+    /// directory means nothing -- which is what made a machine file whose
+    /// peripherals are named without a path fail from Python. Falls back
+    /// to the executable's directory where that cannot be worked out.
+    fn codeDirAlloc(io: Io, gpa: Allocator) Allocator.Error![]u8 {
+        if (builtin.os.tag == .linux) found: {
+            // A /proc file reports a size of zero, so it has to be read
+            // until EOF rather than in one piece from its stat.
+            var file = Io.Dir.cwd().openFile(io, "/proc/self/maps", .{}) catch break :found;
+            defer file.close(io);
+            const text = gpa.alloc(u8, 1 << 21) catch break :found;
+            defer gpa.free(text);
+            var rbuf: [4096]u8 = undefined;
+            var fr = file.reader(io, &rbuf);
+            var len: usize = 0;
+            while (len < text.len) {
+                const n = fr.interface.readSliceShort(text[len..]) catch break;
+                if (n == 0) break;
+                len += n;
+            }
+            const want = @intFromPtr(&codeDirAlloc);
+            var lines = std.mem.tokenizeScalar(u8, text[0..len], '\n');
+            while (lines.next()) |line| {
+                // "<lo>-<hi> perms offset dev inode   /path/to/file"
+                const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+                const dash = std.mem.indexOfScalar(u8, line[0..sp], '-') orelse continue;
+                const lo = std.fmt.parseInt(usize, line[0..dash], 16) catch continue;
+                const hi = std.fmt.parseInt(usize, line[dash + 1 .. sp], 16) catch continue;
+                if (want < lo or want >= hi) continue;
+                const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
+                const path = std.mem.trimEnd(u8, line[slash..], " \t");
+                const dir = std.fs.path.dirname(path) orelse continue;
+                if (dir.len != 0) return gpa.dupe(u8, dir);
+            }
+        }
+        return std.process.executableDirPathAlloc(io, gpa) catch gpa.dupe(u8, ".");
+    }
+
+    pub fn create(gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!*Session {
+        const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
+        // Initialise every field with a default up front: `gpa.create` returns
+        // uninitialised memory, so a field left unset (models/injector/resets
+        // when the machine has none) would otherwise be garbage.
+        self.* = .{
+            .gpa = gpa,
+            .text = &.{},
+            .desc = undefined,
+            .sys = undefined,
+            .core = undefined,
+            .image = undefined,
+        };
+        errdefer for (self.owned_dirs) |d| gpa.free(d);
+        self.io = io;
+        self.image_path = opts.image_path;
+
+        self.text = Io.Dir.cwd().readFileAlloc(io, opts.machine_path, gpa, .limited(1 << 20)) catch |e| {
+            diag.set("cannot read machine file '{s}': {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
+        errdefer gpa.free(self.text);
+
+        var mdiag = emu.machine_file.Diagnostic{};
+        self.desc = emu.machine_file.parse(gpa, self.text, &mdiag) catch |e| {
+            if (mdiag.fieldName().len > 0) {
+                diag.set("{s}: {t} at '{s}'", .{ opts.machine_path, e, mdiag.fieldName() });
+            } else diag.set("{s}: {t}", .{ opts.machine_path, e });
+            return Error.SetupFailed;
+        };
+        errdefer self.desc.deinit();
+
+        if (!claimed(&self.desc)) {
+            diag.set("{s}: architecture '{s}' is not supported yet ({s} are)", .{ opts.machine_path, self.desc.arch, supported });
+            return Error.SetupFailed;
+        }
+        const flash = self.desc.flashRegion() orelse {
+            diag.set("{s}: no flash region to load a flat image into", .{opts.machine_path});
+            return Error.SetupFailed;
+        };
+
+        const machine_dir = std.fs.path.dirname(opts.machine_path) orelse ".";
+        var search = opts.search_dirs;
+        if (search.len == 0) {
+            // A bare plugin name belongs to the machine file that names
+            // it, so its own directory is looked in first; then where
+            // ladybug's own code lives, which is where `zig build`
+            // installs the plugins it ships.
+            const code_dir = try codeDirAlloc(io, gpa);
+            self.owned_dirs[0] = code_dir;
+            var n: usize = 0;
+            self.search_buf[n] = machine_dir;
+            n += 1;
+            self.search_buf[n] = code_dir;
+            n += 1;
+            // Beside the `ladybug` binary is `bin`, whose plugins are
+            // installed one directory over in `lib`. Beside the library
+            // that is already where they are.
+            if (!std.mem.eql(u8, std.fs.path.basename(code_dir), "lib")) {
+                const lib = try std.fs.path.join(gpa, &.{ code_dir, "..", "lib" });
+                self.owned_dirs[1] = lib;
+                self.search_buf[n] = lib;
+                n += 1;
+            }
+            search = self.search_buf[0..n];
+        }
+
+        var sdiag = emu.system.Diagnostic{};
+        self.sys = emu.system.System.create(gpa, &self.desc, .{
+            .plugin_paths = opts.plugins,
+            .search_dirs = search,
+            .machine_dir = machine_dir,
+            .console = opts.console,
+            .log_out = opts.log_out,
+            .io = io,
+        }, &sdiag) catch |e| {
+            const subject = sdiag.subjectText();
+            switch (e) {
+                error.PluginLoadFailed => if (sdiag.plugin.plugin_abi != 0 and
+                    (sdiag.plugin.plugin_abi < emu.plugin.ABI_MIN_COMPAT or sdiag.plugin.plugin_abi > emu.plugin.ABI_VERSION))
+                {
+                    diag.set("plugin {s}: built for plugin ABI {d}, ladybug accepts {d} to {d}", .{ subject, sdiag.plugin.plugin_abi, emu.plugin.ABI_MIN_COMPAT, emu.plugin.ABI_VERSION });
+                } else if (sdiag.lua.len != 0) {
+                    diag.set("plugin {s}: {s}", .{ subject, sdiag.lua.text() });
+                } else {
+                    diag.set("plugin {s}: {s}", .{ subject, sdiag.plugin.text() });
+                },
+                error.CreateRefused => if (sdiag.lua.len != 0)
+                    diag.set("peripheral {s}: {s}", .{ subject, sdiag.lua.text() })
+                else
+                    diag.set("peripheral {s}: the plugin's create refused it", .{subject}),
+                error.PluginNotFound => {
+                    // Name the directories actually searched, and the file
+                    // names actually looked for: a name that already ends
+                    // in .lua is a script, not a native plugin.
+                    var dbuf: [512]u8 = undefined;
+                    var dw = Io.Writer.fixed(&dbuf);
+                    for (search, 0..) |d, i| dw.print("{s}{s}", .{ if (i == 0) "" else ", ", if (d.len == 0) "." else d }) catch break;
+                    const dirs = dw.buffered();
+                    if (std.mem.endsWith(u8, subject, ".lua"))
+                        diag.set("plugin '{s}' not found: give a path, --plugin it, or put {s} in one of {s}", .{ subject, subject, dirs })
+                    else
+                        diag.set("plugin '{s}' not found: give a path, --plugin it, or put liblb_{s}.so or {s}.lua in one of {s} (matched against each plugin's own name, not its file name)", .{ subject, subject, subject, dirs });
+                },
+                error.ModelNotFound => diag.set("no peripheral model {s}", .{subject}),
+                error.BadBuiltin => diag.set("built-in model '{s}' is misconfigured", .{subject}),
+                error.FlashControllerNotFound => diag.set("a rom region's \"writes\" names '{s}', which is not a plugin peripheral with a rom_write callback", .{subject}),
+                else => diag.set("{t} ({s})", .{ e, subject }),
+            }
+            return Error.SetupFailed;
+        };
+        errdefer self.sys.destroy();
+
+        inline for (frontends) |F| {
+            if (F.claims(&self.desc)) {
+                var setup = Setup{ .s = self, .gpa = gpa, .io = io, .opts = opts, .diag = diag, .flash_base = flash.base };
+                const cpu = try F.create(&setup);
+                errdefer cpu.destroy(gpa);
+                errdefer self.image.deinit();
+                if (self.desc.initrd != null and setup.initrd == null) {
+                    diag.set("{s}: an \"initrd\" goes with a RISC-V \"boot\": \"linux\" only", .{opts.machine_path});
+                    return Error.SetupFailed;
+                }
+                try self.addCores(F, &setup, cpu);
+                errdefer self.destroyCores();
+                try self.finish(gpa, io, opts, diag);
+                return self;
+            }
+        }
+        unreachable; // `claimed` said one would
+    }
+
+    /// Cores 1.. of a machine with several (its "cpus"), made by the
+    /// frontend's `createSecondary` beside `primary`.
+    fn addCores(self: *Session, comptime F: type, setup: *Setup, primary: *F.Cpu) Error!void {
+        const n = self.desc.cpus;
+        if (n <= 1) return;
+        if (comptime !@hasDecl(F, "createSecondary")) {
+            return setup.fail("{s}: \"cpus\": {d}, but ladybug's {s} has one core", .{ setup.opts.machine_path, n, F.name });
+        } else {
+            const gpa = self.gpa;
+            self.smp = try gpa.create(Smp);
+            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1 };
+            self.smp.?.resetSchedule();
+            self.extra = try gpa.alloc(Core, n - 1);
+            var made: usize = 0;
+            errdefer {
+                for (self.extra[0..made]) |*c| switch (c.*) {
+                    inline else => |x| x.cpu.destroy(gpa),
+                };
+                gpa.free(self.extra);
+                self.extra = &.{};
+                gpa.destroy(self.smp.?);
+                self.smp = null;
+            }
+            for (self.extra, 1..) |*slot, i| {
+                const cpu = try F.createSecondary(setup, primary, @intCast(i));
+                slot.* = @unionInit(Core, F.name, .{ .cpu = cpu, .engine = undefined });
+                made += 1;
+            }
+            self.sys.space.cores = n;
+        }
+    }
+
+    /// Undo `addCores` (before the engines exist).
+    fn destroyCores(self: *Session) void {
+        for (self.extra) |*c| switch (c.*) {
+            inline else => |x| x.cpu.destroy(self.gpa),
+        };
+        if (self.extra.len > 0) self.gpa.free(self.extra);
+        self.extra = &.{};
+        if (self.smp) |p| self.gpa.destroy(p);
+        self.smp = null;
+    }
+
+    fn claimed(desc: *const emu.machine_file.Machine) bool {
+        inline for (frontends) |F| if (F.claims(desc)) return true;
+        return false;
+    }
+
+    /// Every frontend's machine file "arch" values, for the refusal.
+    const supported = supported: {
+        var list: []const u8 = "";
+        for (frontends, 0..) |F, i| list = list ++ (if (i == 0) "" else ", ") ++ F.arch_names;
+        break :supported list;
+    };
+
+    /// Everything after the CPU and the image: MMIO models, the engine and
+    /// its hooks, injections.
+    fn finish(self: *Session, gpa: Allocator, io: Io, opts: Options, diag: *Diagnostic) Error!void {
+
+        // MMIO models for the fuzz policy. A registry is created when either a
+        // model file is given (to load) or an output file is given (to
+        // discover into).
+        self.models = null;
+        self.models_path = opts.mmio_models_out;
+        if (opts.mmio_models.len > 0 or opts.mmio_models_out.len > 0) {
+            self.models = emu.mmio_model.Registry.init(gpa);
+            if (opts.mmio_models.len > 0) {
+                self.models.?.loadFile(io, opts.mmio_models) catch |e| {
+                    diag.set("cannot read MMIO model file '{s}': {t}", .{ opts.mmio_models, e });
+                    return Error.SetupFailed;
+                };
+            }
+            self.sys.space.models = &self.models.?;
+        }
+
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                c.engine = @TypeOf(c.engine).init(gpa, c.cpu, &self.sys.space);
+                c.engine.timer = self.sys.timerSource();
+                c.engine.health = self.sys.health();
+                self.sys.setClock(&c.engine.clock);
+                // Several cores: a core asleep or yielding ends its turn
+                // (`runSmp`), and the clock is the scheduler's.
+                c.engine.smp = self.extra.len > 0;
+                c.engine.core_index = @intCast(ci);
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
+                    if (c.cpu.exactTime()) {
+                        const h = c.engine.clockHook();
+                        self.sys.setClockSync(.{ .ctx = h.ctx, .func = h.func });
+                    }
+                }
+                if (self.sys.hasBlockHooks()) c.engine.on_block = .{ .ctx = self.sys, .func = onBlock };
+                if (!opts.stop_on_reset) c.engine.on_reset = .{ .ctx = self, .func = onReset };
+                if (self.desc.injections.len > 0 and ci == 0) {
+                    self.injector = .{
+                        .injections = self.desc.injections,
+                        .space = &self.sys.space,
+                        .input = &self.sys.space.input,
+                        .regs = c.cpu.regSink(),
+                    };
+                    c.engine.on_pc = .{ .ctx = self, .func = onPcInject };
+                }
+            },
+        };
+        if (self.smp != null) {
+            self.sys.space.deadline_hook = .{ .ctx = self, .func = deadlineArmed };
+            self.bindCore(0);
+        }
+        // The machine is built and the image loaded: a snapshot holds what
+        // is written from here on.
+        self.markLoaded();
+    }
+
+    /// Trace every retired instruction to `w` (null: off).
+    pub fn setTrace(self: *Session, w: ?*Io.Writer) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.trace_out = w,
+        };
+    }
+
+    /// The block optimiser on or off, and the IR dumps (`-d op,op_opt`).
+    /// Join hot chains into superblock traces (M12.P S1).
+    pub fn setTraceOpt(self: *Session, on: bool) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.trace_opt = on,
+        };
+    }
+
+    /// Machine code for hot compact blocks (M12.P S4): on or off, after how
+    /// many compact runs, and the code cache's size in MiB.
+    /// Null `on` keeps the engine's default.
+    pub fn setJit(self: *Session, on: ?bool, after: ?u32, cache_mib: ?u32) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                if (on) |o| c.engine.jit_on = o and @import("ir.zig").jit.supported;
+                if (after) |n| c.engine.jit_after = n;
+                if (cache_mib) |m| c.engine.jit_cache_size = @as(usize, m) << 20;
+            },
+        };
+    }
+
+    /// Direct chaining between machine-code blocks (on by default).
+    pub fn setJitChain(self: *Session, on: bool) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.jit_chain = on,
+        };
+    }
+
+    /// Block runs before any trace is built.
+    pub fn setTraceWarmup(self: *Session, n: u64) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.trace_warmup = n,
+        };
+    }
+
+    /// Superblock traces built and how often one ran, for `--engine-stats`.
+    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, evictions: u64, invalidations: u64, remaps: u64, rechecks: u64, chained: u64, jit_blocks: u64, jit_bytes: u64, jit_resets: u64 } {
+        return switch (self.core) {
+            inline else => |*c| .{
+                .built = c.engine.stats.traces,
+                .runs = c.engine.stats.trace_runs,
+                .blocks = c.engine.stats.blocks_run,
+                .insns = c.engine.retired(),
+                .translations = c.engine.stats.translations,
+                .flushes = c.engine.stats.flushes,
+                .evictions = c.engine.stats.evictions,
+                .invalidations = c.engine.stats.invalidations,
+                .remaps = c.engine.stats.remaps,
+                .rechecks = c.engine.stats.rechecks,
+                .chained = c.engine.stats.chained,
+                .jit_blocks = if (c.engine.jit) |j| j.blocks else 0,
+                .jit_bytes = if (c.engine.jit) |j| j.used else 0,
+                .jit_resets = if (c.engine.jit) |j| j.resets else 0,
+            },
+        };
+    }
+
+    pub fn setOpt(self: *Session, on: bool, promote: bool, chain: bool, compact: bool, fast_mem: bool, exit_live: bool, deferral: bool, after: ?u8, defer_after: ?u8, dump: ?*Io.Writer, op: bool, op_opt: bool) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                c.engine.fast_mem = fast_mem;
+                if (after) |n| c.engine.hot = n;
+                if (defer_after) |n| c.engine.defer_after = n;
+                if (c.engine.defer_after < c.engine.hot) c.engine.defer_after = c.engine.hot;
+                c.engine.exit_live = exit_live;
+                c.engine.opt_options.deferral = deferral;
+                c.engine.optimize = on;
+                c.engine.chain = chain;
+                c.engine.compact = compact;
+                c.engine.opt_options = .{ .promote = promote, .promote_all = promote, .deferral = deferral };
+                c.engine.dump_out = dump;
+                c.engine.dump = .{ .op = op, .op_opt = op_opt };
+            },
+        };
+    }
+
+    /// Attach a taint tracker to the interpreter (null: detach).
+    pub fn setTaint(self: *Session, t: ?*@import("ir.zig").taint.Tracker) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.env.taint = t,
+        };
+    }
+
+    /// Instructions retired so far.
+    pub fn retired(self: *Session) u64 {
+        var n: u64 = 0;
+        for (0..self.coreCount()) |i| n += switch (self.coreAt(i).*) {
+            inline else => |*c| c.engine.retired(),
+        };
+        return n;
+    }
+
+    /// The CPU, for callers that know which frontend the machine is
+    /// (null if it is another's).
+    pub fn cpuOf(self: *Session, comptime F: type) ?*F.Cpu {
+        return switch (self.cur().*) {
+            inline else => |c| if (@TypeOf(c.cpu) == *F.Cpu) c.cpu else null,
+        };
+    }
+
+    /// The CPU state the IR works on.
+    pub fn stateBytes(self: *Session) []u8 {
+        return switch (self.cur().*) {
+            inline else => |c| c.cpu.stateBytes(),
+        };
+    }
+
+    /// Reset the core: the M profile through its vector table, the others
+    /// at the image's entry point (a bare-metal boot).
+    fn resetCpu(self: *Session) ?Stop {
+        var s: ?Stop = null;
+        var i = self.coreCount();
+        // The secondaries first, so core 0's reset is the last word on what
+        // they share (an interrupt controller's per-core parts).
+        while (i > 0) {
+            i -= 1;
+            const r = switch (self.coreAt(i).*) {
+                inline else => |c| @TypeOf(c).Frontend.reset(c.cpu, self.image.entry),
+            };
+            if (i == 0) s = r;
+        }
+        if (self.smp) |sm| sm.resetSchedule();
+        if (self.trace_rec) |r| r.event(.{ .kind = .reset, .to = self.programCounter() });
+        return s;
+    }
+
+    /// Disassemble `n` instructions from `addr` (virtual, with an MMU on)
+    /// in the core's current instruction set.
+    pub fn disassemble(self: *Session, addr: u64, n: u32, w: *Io.Writer) !void {
+        var buf: [4096]u8 = undefined;
+        var len: usize = @min(buf.len, @as(usize, n) * 4);
+        // As many bytes as are readable, up to what n instructions need.
+        while (len > 0) : (len -= 2) {
+            if (self.sys.space.readVirtual(addr, buf[0..len])) |_| break else |_| {}
+        }
+        if (len == 0) {
+            try w.print("cannot read 0x{x:0>8}\n", .{addr});
+            return;
+        }
+        var text: Io.Writer.Allocating = .init(self.gpa);
+        defer text.deinit();
+        switch (self.cur().*) {
+            inline else => |c| try @TypeOf(c).Frontend.listing(c.cpu, &text.writer, buf[0..len], addr),
+        }
+        var lines = std.mem.splitScalar(u8, text.written(), '\n');
+        var k: u32 = 0;
+        while (lines.next()) |l| : (k += 1) {
+            if (k == n or l.len == 0) break;
+            try w.print("{s}\n", .{l});
+        }
+    }
+
+    /// Stop the run in progress after the instruction being executed (a
+    /// watchpoint's hook): the budget is spent.
+    pub fn stopSoon(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.env.budget = 0,
+        };
+    }
+
+    /// Breakpoints (null: none), and every block in the exact form while
+    /// debugging.
+    pub fn setDebug(self: *Session, breaks: ?*const std.AutoHashMapUnmanaged(u64, void), exact: bool) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                c.engine.env.breaks = breaks;
+                c.engine.debug_exact = exact;
+            },
+        };
+    }
+
+    // -- instrumentation (M12.SI I1) -------------------------------------------
+
+    /// Called for every block translated (null: nobody is listening).
+    pub fn setTranslateHook(self: *Session, h: ?emu.engine.TranslateHook) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.on_translate = h,
+        };
+    }
+
+    /// Called before the instruction at one of the hook's pcs, which may
+    /// then redirect the pc or stop the run.
+    pub fn setInsnHook(self: *Session, h: ?@import("ir.zig").interp.InsnHook) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                c.engine.env.on_insn = h;
+                // Every block works out again whether it holds one of the
+                // hook's pcs.
+                c.engine.hook_gen +%= 1;
+                if (c.engine.hook_gen == 0) c.engine.hook_gen = 1;
+            },
+        };
+    }
+
+    /// Where the cores send exception entry, return and reset.
+    pub fn setEventSink(self: *Session, sink: ?emu.trace.EventSink) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.cpu.trace_events = sink,
+        };
+    }
+
+    /// Add a block hook, keeping the ones already there (the plugins',
+    /// the session's own). At most `max_block_hooks` of them.
+    pub fn addBlockHook(self: *Session, h: emu.engine.BlockHook) void {
+        for (&self.block_hooks) |*slot| {
+            if (slot.* == null) {
+                slot.* = h;
+                break;
+            }
+        }
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.on_block = .{ .ctx = self, .func = fanOutBlock },
+        };
+    }
+
+    /// Every block hook, in the order they were added.
+    fn fanOutBlock(ctx: ?*anyopaque, pc: u64) void {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        if (self.sys.hasBlockHooks()) onBlock(self.sys, pc);
+        for (self.block_hooks) |h| if (h) |x| x.func(x.ctx, pc);
+    }
+
+    /// Stop the run at the next block boundary.
+    pub fn requestStop(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.requestStop(),
+        };
+    }
+
+    /// The next run does the between-blocks work at its start again, as a
+    /// fuzzer's restore does.
+    pub fn resumeFresh(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.resume_at = .fresh,
+        };
+    }
+
+    /// A register the core composes rather than stores: the M profile's
+    /// `xpsr`, the A profile's `cpsr`. Read-only -- the pieces are the
+    /// state, and writing the whole would have to take it apart -- and
+    /// offered wherever a register name is taken, since that is what a
+    /// script or a debugger means by "the flags".
+    pub fn derivedReg(self: *Session, name: []const u8) ?u64 {
+        return switch (self.cur().*) {
+            inline else => |c| if (std.mem.eql(u8, name, @TypeOf(c).Frontend.status_reg)) @TypeOf(c).Frontend.status(c.cpu) else null,
+        };
+    }
+
+    /// Start the instruction count over, as a power-on reset does for a
+    /// machine driven through the C API. Memory keeps what the guest
+    /// wrote; a snapshot is how an exact starting point is kept.
+    pub fn resetCounters(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.resetCounters(),
+        };
+    }
+
+    /// The name of the composed register this architecture has.
+    pub fn derivedRegName(self: *Session) [:0]const u8 {
+        return switch (self.core) {
+            inline else => |c| @TypeOf(c).Frontend.status_reg,
+        };
+    }
+
+    /// The address of an ELF symbol of the loaded image, if it has one.
+    pub fn symbol(self: *Session, name: []const u8) ?u64 {
+        return self.image.symbolAddr(name);
+    }
+
+    /// Stop the next run when the pc reaches `pc` at a block start (null:
+    /// never).
+    pub fn setStopAt(self: *Session, pc: ?u64) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.stop_at = pc,
+        };
+    }
+
+    /// The program counter.
+    pub fn programCounter(self: *Session) u64 {
+        return switch (self.cur().*) {
+            inline else => |c| c.cpu.pc(),
+        };
+    }
+
+    /// The architecture's name in a binary trace, and its text formatter.
+    pub fn traceArch(self: *Session) emu.trace.ArchInfo {
+        return switch (self.core) {
+            inline else => |c| .{
+                .arch = @TypeOf(c).Frontend.name,
+                .cpu = self.desc.cpu,
+                .flags = @TypeOf(c).Frontend.traceFlags(c.cpu) | (if (self.smp != null) emu.trace.FLAG_SMP else 0),
+                .schema = comptime emu.trace.schemaOf(@TypeOf(c).Frontend.State),
+            },
+        };
+    }
+
+    /// The text-trace formatter for a binary trace's architecture name.
+    pub fn traceFormatter(arch: []const u8) ?emu.trace.Formatter {
+        inline for (frontends) |F| {
+            if (std.mem.eql(u8, arch, F.name)) return .{ .func = F.Cpu.formatTrace, .state_size = @sizeOf(F.State) };
+        }
+        return null;
+    }
+
+    // -- snapshots (M12.SI S1) -------------------------------------------------
+
+    pub const Snapshot = emu.snapfile.Snapshot;
+
+    pub const CaptureError = error{ Unsavable, ReadFailed } || Allocator.Error;
+
+    /// What this machine is: ladybug, the core, the hashes of the machine
+    /// file, the image and each plugin (by content, so the same files at
+    /// another path are the same machine).
+    fn provenance(self: *Session, a: Allocator) CaptureError!emu.snapfile.Provenance {
+        var p = emu.snapfile.Provenance{
+            .ladybug = @import("root.zig").version,
+            .arch = self.traceArch().arch,
+            .cpu = self.desc.cpu,
+            .machine = emu.snapfile.sha256(self.text),
+            .image = self.imageHash(),
+            .image_path = try a.dupe(u8, self.image_path),
+        };
+        var list: std.ArrayList(emu.snapfile.Plugin) = .empty;
+        for (self.pluginPaths(a) catch return error.OutOfMemory) |path| {
+            const io = self.io orelse return error.ReadFailed;
+            const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return error.ReadFailed;
+            try list.append(a, .{ .name = std.fs.path.basename(path), .hash = emu.snapfile.sha256(bytes) });
+        }
+        p.plugins = list.items;
+        return p;
+    }
+
+    /// Every plugin file loaded: native libraries, then Lua scripts.
+    fn pluginPaths(self: *Session, a: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (self.sys.paths.items) |p| try out.append(a, p);
+        for (self.sys.scripts.items) |sc| try out.append(a, sc.path);
+        return out.items;
+    }
+
+    /// What an input log is recorded on, and checked against: the machine
+    /// file and the image, hashed as a snapshot's provenance has them.
+    pub fn inputIdentity(self: *Session) emu.input_log.Identity {
+        return .{ .machine = emu.snapfile.sha256(self.text), .image = self.imageHash() };
+    }
+
+    /// Give console input a timeline (live, recorded or replayed): devices
+    /// see only what had arrived when they ask, and the timeline's end
+    /// stops the run at the next block boundary.
+    pub fn setConsoleTimeline(self: *Session, t: *emu.input_log.Timeline) void {
+        self.sys.space.console_in.timeline = t;
+        switch (self.core) {
+            inline else => |*c| t.stop = &c.engine.stop_requested,
+        }
+    }
+
+    /// The image, as loaded: its segments' addresses, bytes and .bss.
+    fn imageHash(self: *Session) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        for (self.image.segments) |seg| {
+            h.update(std.mem.asBytes(&seg.addr));
+            h.update(std.mem.asBytes(&@as(u64, seg.data.len)));
+            h.update(seg.data);
+            h.update(std.mem.asBytes(&@as(u64, seg.zero_len)));
+        }
+        h.update(std.mem.asBytes(&self.image.entry));
+        return h.finalResult();
+    }
+
+    /// Forget which pages the image load wrote: a snapshot holds the pages
+    /// written since (called once the machine is built).
+    pub fn markLoaded(self: *Session) void {
+        self.sys.space.clearTouched();
+    }
+
+    /// The machine's whole state now, as a snapshot (between runs: the
+    /// state is exact).
+    pub fn capture(self: *Session) CaptureError!Snapshot {
+        return self.captureWith(true);
+    }
+
+    /// `capture`, with or without the memory pages and the provenance (a
+    /// snapshot tree keeps memory its own way, and never leaves the
+    /// process).
+    pub fn captureWith(self: *Session, full: bool) CaptureError!Snapshot {
+        var snap = Snapshot.init(self.gpa);
+        errdefer snap.deinit();
+        const a = snap.allocator();
+        if (full) snap.prov = try self.provenance(a);
+        snap.state = try a.dupe(u8, self.stateBytes());
+        switch (self.core) {
+            inline else => |c| {
+                const F = @TypeOf(c).Frontend;
+                const core = F.saveCore(c.cpu);
+                snap.schema = comptime emu.trace.schemaOf(F.State);
+                snap.core_layout = comptime emu.snapfile.layoutHash(F.Cpu.Core);
+                snap.core = try a.dupe(u8, &emu.snapfile.canonicalBytes(@TypeOf(core), &core));
+            },
+        }
+        const sp = &self.sys.space;
+        var regions: std.ArrayList(emu.snapfile.Region) = .empty;
+        var pages: std.ArrayList(emu.snapfile.Page) = .empty;
+        for (sp.regions.items, 0..) |*r, i| {
+            try regions.append(a, .{ .name = r.name, .base = r.base, .size = r.size, .kind = regionKind(r) });
+            if (!full or r.bytes() == null) continue;
+            var it = r.touched.iterator(.{});
+            while (it.next()) |p| {
+                const data = sp.pageBytes(i, p) orelse continue;
+                try pages.append(a, .{ .region = @intCast(i), .index = @intCast(p), .data = try a.dupe(u8, data) });
+            }
+        }
+        snap.regions = regions.items;
+        snap.pages = pages.items;
+
+        var devs = self.sys.saveDevices(self.gpa) catch |e| switch (e) {
+            error.Unsavable => return error.Unsavable,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer devs.deinit();
+        const out = try a.alloc(emu.snapfile.Device, devs.blobs.len);
+        for (out, self.sys.peripherals.items, devs.blobs, devs.deadlines) |*d, p, b, t| {
+            d.* = .{ .name = p.name, .blob = if (b) |x| try a.dupe(u8, x) else null, .timers = t };
+        }
+        snap.devices = out;
+        const nat = try a.alloc([]const u8, devs.natives.len);
+        for (nat, devs.natives) |*d, b| d.* = try a.dupe(u8, b);
+        snap.natives = nat;
+        snap.irq_high = try a.dupe(emu.system.IrqHigh, devs.irq_high);
+
+        switch (self.core) {
+            inline else => |*c| snap.engine = .{
+                .retired = c.engine.retired(),
+                .sleep_offset = c.engine.sleep_offset,
+                .clock = c.engine.clock,
+                .fault_pc = c.engine.last_fault_pc,
+                .faults_here = c.engine.faults_here,
+                .fault_retired = c.engine.last_fault_retired,
+                .resume_at = @intFromEnum(c.engine.resume_at),
+                .resets = self.resets,
+                .input_pos = sp.input.pos,
+                .input_exhausted = sp.input.exhausted,
+                .console_pos = sp.console_in.pos,
+            },
+        }
+        if (sp.console_in.timeline) |t| {
+            const p = t.position(&sp.console_in);
+            snap.engine.console_seen = p.seen;
+            snap.engine.console_hash = p.hash;
+            snap.engine.console_q_at = p.q_at;
+            snap.engine.console_q_ord = p.q_ord;
+        }
+        if (sp.models) |m| {
+            const st = try m.saveState(self.gpa);
+            defer self.gpa.free(st);
+            snap.models = try a.dupe(u64, st);
+        }
+        // Several cores: the scheduler, and cores 1.. as core 0 is above.
+        if (self.smp) |sm| {
+            snap.smp = try sm.encode(a);
+            const cores = try a.alloc(emu.snapfile.ExtraCore, self.extra.len);
+            for (cores, self.extra) |*xc, *slot| switch (slot.*) {
+                inline else => |*c| {
+                    const core = @TypeOf(c.*).Frontend.saveCore(c.cpu);
+                    xc.* = .{
+                        .state = try a.dupe(u8, c.cpu.stateBytes()),
+                        .core = try a.dupe(u8, &emu.snapfile.canonicalBytes(@TypeOf(core), &core)),
+                        .engine = .{
+                            .retired = c.engine.retired(),
+                            .sleep_offset = c.engine.sleep_offset,
+                            .clock = c.engine.clock,
+                            .resume_at = @intFromEnum(c.engine.resume_at),
+                            .fault_pc = c.engine.last_fault_pc,
+                            .faults_here = c.engine.faults_here,
+                            .fault_retired = c.engine.last_fault_retired,
+                        },
+                    };
+                },
+            };
+            snap.cores = cores;
+        }
+        return snap;
+    }
+
+    fn regionKind(r: *const emu.space.Region) u8 {
+        return switch (r.kind) {
+            .ram => 0,
+            .rom => 1,
+            .mmio => 2,
+            .alias => 3,
+            else => 4,
+        };
+    }
+
+    pub const ApplyError = error{Refused} || Allocator.Error;
+
+    /// Is `snap` from this machine? Null if so; else why not (in
+    /// `snap_diag`). Compares the machine file, the image and the plugins
+    /// by content, and the CPU layout.
+    pub fn checkSnapshot(self: *Session, snap: *const Snapshot) Allocator.Error!?[]const u8 {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const d = &self.snap_diag;
+        if (!std.mem.eql(u8, snap.prov.arch, self.traceArch().arch)) {
+            d.set("the snapshot is of an {s} core, this machine is {s}", .{ snap.prov.arch, self.traceArch().arch });
+            return d.message();
+        }
+        if (!std.mem.eql(u8, &snap.prov.machine, &emu.snapfile.sha256(self.text))) {
+            d.set("the machine file differs from the one the snapshot was taken on", .{});
+            return d.message();
+        }
+        if (!std.mem.eql(u8, &snap.prov.image, &self.imageHash())) {
+            d.set("the image differs from the one the snapshot was taken on ({s})", .{snap.prov.image_path});
+            return d.message();
+        }
+        const mine = self.provenance(arena.allocator()) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                d.set("cannot read this machine's plugins to compare them", .{});
+                return d.message();
+            },
+        };
+        if (mine.plugins.len != snap.prov.plugins.len) {
+            d.set("the machine loads {d} plugin(s), the snapshot {d}", .{ mine.plugins.len, snap.prov.plugins.len });
+            return d.message();
+        }
+        for (mine.plugins, snap.prov.plugins) |m, s| {
+            if (!std.mem.eql(u8, &m.hash, &s.hash)) {
+                d.set("plugin {s} differs from the snapshot's {s}", .{ m.name, s.name });
+                return d.message();
+            }
+        }
+        const schema, const layout = switch (self.core) {
+            inline else => |c| comptime .{
+                emu.trace.schemaOf(@TypeOf(c).Frontend.State),
+                emu.snapfile.layoutHash(@TypeOf(c).Frontend.Cpu.Core),
+            },
+        };
+        var same = schema.len == snap.schema.len;
+        if (same) for (schema, snap.schema) |x, y| {
+            if (!std.mem.eql(u8, x.name, y.name) or x.offset != y.offset or x.size != y.size) same = false;
+        };
+        if (!same or layout != snap.core_layout) {
+            d.set("the CPU state layout differs (a snapshot from another ladybug build: {s})", .{snap.prov.ladybug});
+            return d.message();
+        }
+        const sp = &self.sys.space;
+        if (snap.regions.len != sp.regions.items.len) {
+            d.set("the memory map differs ({d} regions, the snapshot {d})", .{ sp.regions.items.len, snap.regions.len });
+            return d.message();
+        }
+        for (snap.regions, sp.regions.items) |x, r| {
+            if (x.base != r.base or x.size != r.size or !std.mem.eql(u8, x.name, r.name)) {
+                d.set("the memory map differs at region {s}", .{r.name});
+                return d.message();
+            }
+        }
+        if (snap.devices.len != self.sys.peripherals.items.len or snap.natives.len != self.sys.natives.items.len) {
+            d.set("the peripherals differ from the snapshot's", .{});
+            return d.message();
+        }
+        for (snap.devices, self.sys.peripherals.items) |x, p| {
+            if (!std.mem.eql(u8, x.name, p.name)) {
+                d.set("the peripherals differ: {s} where the snapshot has {s}", .{ p.name, x.name });
+                return d.message();
+            }
+        }
+        return null;
+    }
+
+    /// Put the machine in the state `snap` holds. Unless `force`, refuse a
+    /// snapshot of another machine (`checkSnapshot`). The memory map,
+    /// peripherals and CPU layout must match even when forced.
+    pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
+        if (try self.checkSnapshot(snap)) |_| {
+            const d = self.snap_diag.message();
+            const structural = std.mem.indexOf(u8, d, "layout") != null or std.mem.indexOf(u8, d, "memory map") != null or
+                std.mem.indexOf(u8, d, "peripherals") != null or std.mem.indexOf(u8, d, "core,") != null;
+            if (!force or structural) return error.Refused;
+        }
+        const sp = &self.sys.space;
+        // Console input under a timeline (a replay, a recording) must be
+        // able to carry on from where the snapshot's run had got to.
+        if (sp.console_in.timeline) |t| {
+            var d: emu.input_log.Diagnostic = .{};
+            if (t.checkRestore(&sp.console_in, consolePosition(snap), &d)) |m| {
+                self.snap_diag.set("{s}", .{m});
+                return error.Refused;
+            }
+        }
+        // A snapshot holds every page written since the image was loaded,
+        // as it was then. Anything written since -- this machine may have
+        // run on past the snapshot, or be another run of it -- has to go
+        // back to what the image left there, or memory would be a mixture
+        // of the two.
+        for (sp.regions.items, 0..) |*r, i| {
+            if (r.bytes() == null) continue;
+            var it = r.touched.iterator(.{});
+            while (it.next()) |page| {
+                if (snap.page(@intCast(i), @intCast(page)) != null) continue;
+                self.resetPageToImage(i, page);
+            }
+        }
+        for (snap.pages) |p| sp.putPage(p.region, p.index, p.data) catch {
+            self.snap_diag.set("page {d} of region {d} does not fit the machine", .{ p.index, p.region });
+            return error.Refused;
+        };
+        try self.applyState(snap);
+    }
+
+    /// Put page `page` of region `region` back to what the freshly built
+    /// machine had: the region's fill, with the image's bytes over it.
+    /// What a restore does to a page the snapshot does not carry (one
+    /// written after it was taken).
+    fn resetPageToImage(self: *Session, region: usize, page: usize) void {
+        const sp = &self.sys.space;
+        sp.resetPage(region, page);
+        const r = &sp.regions.items[region];
+        const lo = r.base + (page << emu.space.PAGE_SHIFT);
+        const hi = lo + emu.space.PAGE_SIZE;
+        for (self.image.segments) |seg| {
+            // The bytes the loader wrote, then its .bss tail.
+            const parts = [_]struct { at: u64, len: u64, data: ?[]const u8 }{
+                .{ .at = seg.addr, .len = seg.data.len, .data = seg.data },
+                .{ .at = seg.addr +% seg.data.len, .len = seg.zero_len, .data = null },
+            };
+            for (parts) |part| {
+                if (part.len == 0) continue;
+                const from = @max(lo, part.at);
+                const to = @min(hi, part.at +% part.len);
+                if (to <= from) continue;
+                if (part.data) |d| {
+                    sp.writeBytes(from, d[@intCast(from - part.at)..@intCast(to - part.at)]) catch {};
+                } else sp.zeroBytes(from, to - from) catch {};
+            }
+        }
+    }
+
+    fn consolePosition(snap: *const Snapshot) emu.input_log.Timeline.Position {
+        const e = snap.engine;
+        // Taken with no timeline: no query yet, as of the snapshot's clock
+        // (so a replay's input from before it is not taken for unread).
+        const none = e.console_q_at == 0 and e.console_q_ord == 0;
+        const clock = if (e.clock != 0) e.clock else e.retired +% e.sleep_offset;
+        return .{ .seen = e.console_seen, .hash = e.console_hash, .q_at = if (none) clock else e.console_q_at, .q_ord = e.console_q_ord };
+    }
+
+    /// Everything of `snap` but its memory pages, unchecked: the core, the
+    /// devices, the clock and the input positions. For a snapshot of this
+    /// very session (a snapshot tree).
+    pub fn applyState(self: *Session, snap: *const Snapshot) ApplyError!void {
+        const sp = &self.sys.space;
+        // As many cores as the machine has.
+        if (snap.cores.len != self.extra.len or (self.smp != null and !Smp.decodable(snap.smp))) {
+            self.snap_diag.set("the snapshot has {d} core(s), the machine {d}", .{ snap.cores.len + 1, self.coreCount() });
+            return error.Refused;
+        }
+        switch (self.core) {
+            inline else => |c| {
+                const CoreState = @TypeOf(c).Frontend.Cpu.Core;
+                if (snap.core.len != @sizeOf(CoreState)) return error.Refused;
+                c.cpu.restoreCore(std.mem.bytesToValue(CoreState, snap.core));
+            },
+        }
+        // The devices, through the system's own restore.
+        var st = emu.system.DeviceState{
+            .gpa = self.gpa,
+            .blobs = try self.gpa.alloc(?[]u8, snap.devices.len),
+            .deadlines = try self.gpa.alloc(emu.device.Timers, snap.devices.len),
+            .natives = try self.gpa.alloc([]u8, snap.natives.len),
+            .irq_high = try self.gpa.dupe(emu.system.IrqHigh, snap.irq_high),
+        };
+        for (st.blobs) |*b| b.* = null;
+        for (st.natives) |*b| b.* = &.{};
+        defer st.deinit();
+        for (snap.devices, 0..) |d, i| {
+            st.blobs[i] = if (d.blob) |b| try self.gpa.dupe(u8, b) else null;
+            st.deadlines[i] = d.timers;
+        }
+        for (snap.natives, 0..) |b, i| st.natives[i] = try self.gpa.dupe(u8, b);
+        self.sys.restoreDevices(&st) catch {
+            self.snap_diag.set("a peripheral refused its saved state{s}{s}", .{ if (self.sys.failure.message()) |_| ": " else "", self.sys.failure.message() orelse "" });
+            return error.Refused;
+        };
+        const e = snap.engine;
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.env.retired = e.retired;
+                c.engine.sleep_offset = e.sleep_offset;
+                c.engine.resume_at = std.enums.fromInt(@TypeOf(c.engine.resume_at), e.resume_at) orelse .fresh;
+                // Only a resume inside a block keeps its own clock (see
+                // `snapfile.Engine.clock`); anything else derives it, so an
+                // older snapshot without one still restores.
+                c.engine.clock = if (c.engine.resume_at == .after_hooks and e.clock != 0) e.clock else e.retired +% e.sleep_offset;
+                c.engine.last_fault_pc = e.fault_pc;
+                c.engine.faults_here = e.faults_here;
+                c.engine.last_fault_retired = e.fault_retired;
+                if (sp.code_written) c.engine.flush();
+                // The restored core may translate differently (its own
+                // TTBRs, ASID, SCTLR): every block is checked again.
+                c.engine.remap(3);
+            },
+        }
+        // Cores 1.., and where the scheduler was.
+        for (snap.cores, self.extra) |x, *slot| switch (slot.*) {
+            inline else => |*c| {
+                const CoreState = @TypeOf(c.*).Frontend.Cpu.Core;
+                if (x.core.len != @sizeOf(CoreState) or x.state.len != c.cpu.stateBytes().len) return error.Refused;
+                @memcpy(c.cpu.stateBytes(), x.state);
+                c.cpu.restoreCore(std.mem.bytesToValue(CoreState, x.core));
+                c.engine.env.retired = x.engine.retired;
+                c.engine.sleep_offset = x.engine.sleep_offset;
+                c.engine.resume_at = std.enums.fromInt(@TypeOf(c.engine.resume_at), x.engine.resume_at) orelse .fresh;
+                c.engine.clock = if (c.engine.resume_at == .after_hooks and x.engine.clock != 0) x.engine.clock else x.engine.retired +% x.engine.sleep_offset;
+                c.engine.last_fault_pc = x.engine.fault_pc;
+                c.engine.faults_here = x.engine.faults_here;
+                c.engine.last_fault_retired = x.engine.fault_retired;
+                if (sp.code_written) c.engine.flush();
+                c.engine.remap(3);
+            },
+        };
+        if (self.smp) |sm| {
+            sm.decode(snap.smp);
+            // The engine's half of a pending kick (`deadlineArmed` sets both
+            // on the running core; the turn's end clears both).
+            if (sm.next) |i| switch (self.coreAt(i).*) {
+                inline else => |*c| c.engine.kicked = sm.kicked,
+            };
+            // The space, the clock and the devices' view follow the core
+            // whose turn it was.
+            const b = sm.bound orelse 0;
+            sm.bound = null;
+            self.bindCore(b);
+        }
+        self.resets = e.resets;
+        sp.input.pos = @min(e.input_pos, sp.input.data.len);
+        sp.input.exhausted = e.input_exhausted;
+        sp.console_in.pos = @min(e.console_pos, sp.console_in.data.len);
+        if (sp.console_in.timeline) |t| t.restore(consolePosition(snap));
+        if (sp.models) |m| m.restoreState(snap.models);
+    }
+
+    /// Record a binary trace into `rec` (null: stop): the machine and the
+    /// state now, then every instruction, memory access, exception and
+    /// reset. `sync` is flushed before each text trace write (see
+    /// `Engine.trace_sync`).
+    pub fn setTraceRecorder(self: *Session, rec: ?*emu.trace.Recorder, sync: ?*Io.Writer) Allocator.Error!void {
+        if (rec) |r| {
+            // Core 0's state first; several cores' turns then say whose.
+            const st = switch (self.core) {
+                inline else => |c| c.cpu.stateBytes(),
+            };
+            try r.begin(self.traceArch(), st, &self.sys.space);
+            if (self.smp) |sm| if (sm.bound) |b| r.switchCore(b);
+            try self.sys.space.addHook(r.memHook());
+        }
+        self.trace_rec = rec;
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                c.engine.trace_rec = rec;
+                c.engine.trace_sync = sync;
+                c.cpu.trace_events = if (rec) |r| r.eventSink() else null;
+            },
+        };
+    }
+
+    /// Write discovered/edited models back to the model file, so new sites
+    /// persist across runs like Fuzzware's config.yml.
+    pub fn saveModels(self: *Session, io: Io) !void {
+        if (self.models) |*m| {
+            if (self.models_path.len > 0) try m.saveFile(io, self.models_path);
+        }
+    }
+
+    pub fn destroy(self: *Session) void {
+        const gpa = self.gpa;
+        if (self.models) |*m| m.deinit();
+        // The secondaries first: core 0 owns what they share.
+        var i = self.coreCount();
+        while (i > 0) {
+            i -= 1;
+            switch (self.coreAt(i).*) {
+                inline else => |*c| {
+                    c.engine.deinit();
+                    c.cpu.destroy(gpa);
+                },
+            }
+        }
+        if (self.extra.len > 0) gpa.free(self.extra);
+        if (self.smp) |p| gpa.destroy(p);
+        self.image.deinit();
+        self.sys.destroy();
+        self.desc.deinit();
+        gpa.free(self.text);
+        for (self.owned_dirs) |d| gpa.free(d);
+        gpa.destroy(self);
+    }
+
+    /// Reset the CPU to the vector table. A non-null result means it could
+    /// not even start (a bad vector table).
+    pub fn boot(self: *Session) ?Stop {
+        self.sys.reset(.cold); // power-on reset of every peripheral
+        return self.resetCpu();
+    }
+
+    /// The largest number of guest-requested warm resets before ladybug
+    /// assumes a boot loop and stops.
+    pub const RESET_BUDGET: u32 = 100;
+
+    /// Perform a warm reset: the CPU re-reads the vector table and every
+    /// peripheral resets, but RAM and ROM are kept -- as SYSRESETREQ does on
+    /// hardware. Returns a stop after too many (a boot loop), or if the reset
+    /// itself fails.
+    fn onReset(ctx: ?*anyopaque, pc: u64) ?Stop {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        self.resets += 1;
+        if (self.resets > RESET_BUDGET) return .{ .reset_loop = @truncate(pc) };
+        // A warm reset: plugins keep their non-volatile state (flash, UICR).
+        self.sys.reset(.warm);
+        if (self.resetCpu()) |s| return s;
+        return null;
+    }
+
+    /// Save every device and restore it straight away, as a fuzz snapshot
+    /// restore would: Lua plugin state is rebuilt in its saved layout, so a
+    /// replay of a fuzz input iterates tables in the same order the fuzz
+    /// run did.
+    pub fn roundTripDevices(self: *Session) !void {
+        var st = try self.sys.saveDevices(self.gpa);
+        defer st.deinit();
+        try self.sys.restoreDevices(&st);
+    }
+
+    pub fn run(self: *Session, max_insns: ?u64) RunError!Stop {
+        if (self.smp != null) return self.runSmp(max_insns);
+        return switch (self.core) {
+            inline else => |*c| c.engine.run(max_insns),
+        };
+    }
+
+    // -- several cores (PLAN.md M19) ---------------------------------------------
+
+    /// How the cores take turns: QEMU 11's round-robin TCG under -icount
+    /// (accel/tcg/tcg-accel-ops-rr.c's rr_cpu_thread_fn, -icount.c). A
+    /// round starts at the "top of the loop": with every core idle the
+    /// clock warps to the next deadline (sleep=off; rr's kick timer is
+    /// stopped meanwhile and restarted after), timers due fire, and the
+    /// round's per-core budget is the instructions to the soonest deadline
+    /// divided by the cores (`icount_percpu_budget`). Each core then runs
+    /// in order for that budget or to the deadline, whichever is sooner
+    /// (`icount_prepare_for_run`), its turn ending early when it sleeps or
+    /// yields; one with no time left runs nothing, which is where QEMU
+    /// fires the timers due -- and where rr's kick timer, firing, sets that
+    /// core's exit request, which skips its next turn and starts the round
+    /// after at it. The clock is one for all the cores: every core's
+    /// instructions plus the warps, QEMU's icount.
+    pub const Smp = struct {
+        n: u8,
+        /// The machine clock (each engine's `clock` is set to it for its
+        /// turn), and the time warped over while every core was idle.
+        clock: u64 = 0,
+        warped: u64 = 0,
+        /// QEMU's `cpu`: the core whose turn is next, null past the last.
+        next: ?u8 = 0,
+        in_round: bool = false,
+        /// The round's per-core budget.
+        budget: u64 = 0,
+        /// What is left of the turn under way (null: between turns).
+        slice_left: ?u64 = null,
+        /// rr's kick timer: its deadline (null while stopped) and the
+        /// exit requests it left.
+        kick_at: ?u64 = null,
+        exit_req: [max_cores]bool = @splat(false),
+        /// ns per instruction (the machine's timebase; 1 without).
+        tick_ns: u32 = 1,
+        /// Which core the address space is bound to.
+        bound: ?u8 = null,
+        /// Unused (M22 D3): a core's conditional store compares the bytes
+        /// its exclusive load read, as QEMU's does, which is all another
+        /// core's stores can change. Kept for the snapshot format.
+        mon_bytes: [max_cores][16]u8 = @splat(@splat(0)),
+        mon_ok: [max_cores]bool = @splat(false),
+        /// Turns taken (for --engine-stats).
+        turns: u64 = 0,
+        /// The running core was kicked (`deadlineArmed`).
+        kicked: bool = false,
+
+        pub const max_cores = emu.machine_file.max_cpus;
+
+        /// TCG_KICK_PERIOD, NANOSECONDS_PER_SECOND / 10, in instructions.
+        fn kickPeriod(self: *const Smp) u64 {
+            return std.time.ns_per_s / 10 / self.tick_ns;
+        }
+
+        /// The furthest icount_get_limit looks: INT32_MAX ns.
+        fn limitCap(self: *const Smp) u64 {
+            return (std.math.maxInt(i32) + @as(u64, self.tick_ns) - 1) / self.tick_ns;
+        }
+
+        const enc_len = 8 * 7 + 4 + max_cores * 2 + max_cores * 16;
+
+        /// The scheduler's state as bytes (a snapshot's SMP section).
+        fn encode(self: *const Smp, a: Allocator) Allocator.Error![]u8 {
+            const out = try a.alloc(u8, enc_len);
+            var w = Io.Writer.fixed(out);
+            const none = std.math.maxInt(u64);
+            w.writeInt(u64, self.clock, .little) catch unreachable;
+            w.writeInt(u64, self.warped, .little) catch unreachable;
+            w.writeInt(u64, if (self.next) |x| x else none, .little) catch unreachable;
+            w.writeInt(u64, self.budget, .little) catch unreachable;
+            w.writeInt(u64, self.slice_left orelse none, .little) catch unreachable;
+            w.writeInt(u64, self.kick_at orelse none, .little) catch unreachable;
+            w.writeInt(u64, self.turns, .little) catch unreachable;
+            w.writeByte(@intFromBool(self.in_round)) catch unreachable;
+            w.writeByte(self.bound orelse 0xff) catch unreachable;
+            // A kick pending: a stop (the caller's budget) can come right
+            // after the instruction that kicked, before the engine ends the
+            // turn; the restored run must end it there too (PLAN.md M22).
+            w.writeByte(@intFromBool(self.kicked)) catch unreachable;
+            w.writeByte(0) catch unreachable;
+            for (self.exit_req) |x| w.writeByte(@intFromBool(x)) catch unreachable;
+            for (self.mon_ok) |x| w.writeByte(@intFromBool(x)) catch unreachable;
+            for (self.mon_bytes) |m| w.writeAll(&m) catch unreachable;
+            return out;
+        }
+
+        fn decodable(bytes: []const u8) bool {
+            return bytes.len == enc_len;
+        }
+
+        fn decode(self: *Smp, bytes: []const u8) void {
+            var r = Io.Reader.fixed(bytes);
+            const none = std.math.maxInt(u64);
+            self.clock = r.takeInt(u64, .little) catch unreachable;
+            self.warped = r.takeInt(u64, .little) catch unreachable;
+            const next = r.takeInt(u64, .little) catch unreachable;
+            self.next = if (next == none) null else @intCast(next);
+            self.budget = r.takeInt(u64, .little) catch unreachable;
+            const sl = r.takeInt(u64, .little) catch unreachable;
+            self.slice_left = if (sl == none) null else sl;
+            const k = r.takeInt(u64, .little) catch unreachable;
+            self.kick_at = if (k == none) null else k;
+            self.turns = r.takeInt(u64, .little) catch unreachable;
+            self.in_round = (r.takeByte() catch unreachable) != 0;
+            const b = r.takeByte() catch unreachable;
+            self.bound = if (b == 0xff) null else b;
+            self.kicked = (r.takeByte() catch unreachable) != 0;
+            _ = r.takeByte() catch unreachable;
+            for (&self.exit_req) |*x| x.* = (r.takeByte() catch unreachable) != 0;
+            for (&self.mon_ok) |*x| x.* = (r.takeByte() catch unreachable) != 0;
+            for (&self.mon_bytes) |*m| r.readSliceAll(m) catch unreachable;
+        }
+
+        fn resetSchedule(self: *Smp) void {
+            const n = self.n;
+            const tick = self.tick_ns;
+            self.* = .{ .n = n, .tick_ns = tick };
+            // rr_start_kick_timer, as the vCPU thread starts.
+            self.kick_at = self.kickPeriod();
+        }
+    };
+
+    /// Point the address space, the devices' clock and the core's engine
+    /// at core `i`, for its turn.
+    fn bindCore(self: *Session, i: u8) void {
+        const sm = self.smp.?;
+        self.sys.space.switchCore(i);
+        if (self.trace_rec) |r| r.switchCore(i);
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "bindSpace")) c.cpu.bindSpace();
+                // The machine clock, as this core's engine counts it.
+                c.engine.sleep_offset = sm.clock -% c.engine.env.retired;
+                c.engine.clock = sm.clock;
+                self.sys.setClock(&c.engine.clock);
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
+                    if (c.cpu.exactTime()) {
+                        const h = c.engine.clockHook();
+                        self.sys.setClockSync(.{ .ctx = h.ctx, .func = h.func });
+                    }
+                }
+            },
+        }
+        sm.bound = i;
+    }
+
+    /// A timer of the machine's was armed for `at` (by core `core`'s own
+    /// timer, or a device's): if it now comes before every other deadline,
+    /// the running core is kicked -- its turn ends after the instruction,
+    /// and its next is skipped for a new round -- as QEMU's timer_mod,
+    /// finding a new head, has qemu_timer_notify_cb kick the vCPU so its
+    /// budget is worked out again.
+    fn deadlineArmed(ctx: *anyopaque, at: u64, core: ?u8) void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const sm = self.smp orelse return;
+        if (sm.slice_left == null) return; // between turns: no core runs
+        var head: ?u64 = self.sys.nextMachineDeadline();
+        for (0..self.coreCount()) |i| {
+            if (core) |k| if (k == i) continue;
+            switch (self.coreAt(i).*) {
+                inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
+                    const due = c.cpu.nextDue();
+                    if (due != std.math.maxInt(u64)) head = if (head) |x| @min(x, due) else due;
+                },
+            }
+        }
+        if (sm.kick_at) |k| head = if (head) |x| @min(x, k) else k;
+        if (core == null) {
+            // A device's: the earliest pending of its own is `at` now; the
+            // others must be later.
+            if (head) |h| if (h < at) return;
+        } else if (head) |h| if (h <= at) return;
+        const i = sm.next orelse return;
+        sm.kicked = true;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                c.engine.kicked = true;
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
+            },
+        }
+    }
+
+    /// The soonest virtual-clock deadline: a device timer's, a core's own
+    /// timer's, and (unless left out) rr's kick timer.
+    fn soonest(self: *Session, kick: bool) ?u64 {
+        const sm = self.smp.?;
+        // The warp (no kick) goes to the host polls too, or console input
+        // would never be looked at while every core sleeps.
+        var d: ?u64 = if (kick) self.sys.nextMachineDeadline() else self.sys.nextDeadline();
+        for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
+                const due = c.cpu.nextDue();
+                if (due != std.math.maxInt(u64)) d = if (d) |x| @min(x, due) else due;
+            },
+        };
+        if (kick) if (sm.kick_at) |k| {
+            d = if (d) |x| @min(x, k) else k;
+        };
+        return d;
+    }
+
+    /// icount_get_limit: instructions to the soonest deadline, at most
+    /// INT32_MAX ns' worth.
+    fn limitNow(self: *Session) u64 {
+        const sm = self.smp.?;
+        const cap = sm.limitCap();
+        const d = self.soonest(true) orelse return cap;
+        return if (d <= sm.clock) 0 else @min(d - sm.clock, cap);
+    }
+
+    /// Does core `i` have something to do at the clock now: awake, or
+    /// asleep with an interrupt that would wake it (QEMU's cpu_has_work)?
+    fn coreHasWork(self: *Session, i: usize) bool {
+        const now = self.smp.?.clock;
+        return switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "hasWork")) c.cpu.hasWork(now) else !c.cpu.isSleeping(),
+        };
+    }
+
+    fn allIdle(self: *Session) bool {
+        for (0..self.coreCount()) |i| if (self.coreHasWork(i)) return false;
+        return true;
+    }
+
+    /// The top of rr's loop: wait out an all-idle machine (the clock
+    /// warping to each deadline, the devices' timers firing there), restart
+    /// the kick timer, fire what is due, and work out the round's budget.
+    /// A stop if nothing can ever wake a core.
+    fn roundTop(self: *Session) ?Stop {
+        const sm = self.smp.?;
+        if (sm.next) |c| sm.exit_req[c] = false;
+        var spins: u32 = 0;
+        while (self.allIdle()) {
+            if (self.stopAsked()) |s| return s;
+            sm.kick_at = null; // rr_stop_kick_timer
+            const d = self.soonest(false) orelse return self.idleStop();
+            if (d > sm.clock) {
+                const by = d - sm.clock;
+                sm.clock = d;
+                sm.warped +%= by;
+                for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "onWarp")) c.cpu.onWarp(d, by),
+                };
+            }
+            self.serviceAt(sm.clock);
+            spins += 1;
+            if (spins >= 1 << 20) {
+                if (!self.sys.space.console_in.awaiting()) return self.idleStop();
+                spins = 0;
+            }
+        }
+        if (sm.kick_at == null) sm.kick_at = sm.clock + sm.kickPeriod(); // rr_start_kick_timer
+        // Each core's queued work (a PSCI CPU_ON), as rr_wait_io_event runs it.
+        for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "runQueuedWork")) c.cpu.runQueuedWork(),
+        };
+        // icount_handle_deadline: what is due now fires (the kick timer
+        // too, with no core running to kick).
+        self.serviceAt(sm.clock);
+        if (sm.kick_at.? <= sm.clock) sm.kick_at = sm.clock + sm.kickPeriod();
+        const limit = self.limitNow();
+        sm.budget = limit / sm.n;
+        if (sm.budget == 0) sm.budget = limit;
+        if (sm.next == null) sm.next = 0;
+        sm.in_round = true;
+        return null;
+    }
+
+    /// The devices' timers due by `now`, with the clock they read at it.
+    fn serviceAt(self: *Session, now: u64) void {
+        const sm = self.smp.?;
+        const b = sm.bound orelse 0;
+        switch (self.coreAt(b).*) {
+            inline else => |*c| c.engine.clock = now,
+        }
+        self.sys.serviceTimers(now);
+    }
+
+    /// A stop asked for while every core sleeps (the end of a console
+    /// input log): core 0's engine holds the request.
+    fn stopAsked(self: *Session) ?Stop {
+        for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+            inline else => |*c| if (c.engine.stop_requested) {
+                c.engine.stop_requested = false;
+                return .{ .requested = c.cpu.pc() };
+            },
+        };
+        return null;
+    }
+
+    /// Nothing can wake any core: core 0's sleep stop.
+    fn idleStop(self: *Session) Stop {
+        return switch (self.core) {
+            inline else => |c| c.cpu.sleepStop(),
+        };
+    }
+
+    fn endTurn(self: *Session, i: u8) void {
+        const sm = self.smp.?;
+        sm.slice_left = null;
+        sm.turns += 1;
+        if (i + 1 < sm.n) {
+            sm.next = i + 1;
+        } else {
+            sm.next = null;
+            sm.in_round = false;
+        }
+    }
+
+    /// `run` on a machine with several cores: the cores in turn (`Smp`)
+    /// until something stops one, `max_insns` bounding the instructions
+    /// all of them retire. A stop in the middle of a turn leaves the turn
+    /// to finish in the next run, so a run in pieces is the run in one.
+    fn runSmp(self: *Session, max_insns: ?u64) RunError!Stop {
+        const sm = self.smp.?;
+        var left = max_insns;
+        while (true) {
+            if (left) |l| if (l == 0) return .max_insns;
+            if (sm.slice_left == null) {
+                if (!sm.in_round) if (self.roundTop()) |s| return s;
+                const i = sm.next.?;
+                // A core with work queued (a PSCI CPU_ON), or one the kick
+                // timer asked to exit, ends the round here; the next starts
+                // with it.
+                const queued = switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "hasQueuedWork")) c.cpu.hasQueuedWork() else false,
+                };
+                if (queued or sm.exit_req[i]) {
+                    sm.in_round = false;
+                    continue;
+                }
+                const slice = @min(self.limitNow(), sm.budget);
+                // With no time left the timers due fire as the core is
+                // prepared, and the kick timer kicks it.
+                if (slice == 0) if (sm.kick_at) |k| if (k <= sm.clock) {
+                    sm.kick_at = sm.clock + sm.kickPeriod();
+                    sm.exit_req[i] = true;
+                };
+                sm.slice_left = slice;
+                self.bindCore(i);
+                // A turn starts as cpu_exec does: a fresh look at the pc,
+                // the interrupts first -- even in the middle of a block,
+                // where the last turn ran out.
+                switch (self.coreAt(i).*) {
+                    inline else => |*c| c.engine.resume_at = .fresh,
+                }
+            }
+            const i = sm.next.?;
+            if (sm.bound != i) self.bindCore(i);
+            self.focus = i;
+            const want = if (left) |l| @min(l, sm.slice_left.?) else sm.slice_left.?;
+            var stop: Stop = undefined;
+            var ran: u64 = 0;
+            var used: u64 = 0;
+            var over = false;
+            switch (self.coreAt(i).*) {
+                inline else => |*c| {
+                    const ret0 = c.engine.env.retired;
+                    c.engine.sleep_offset = sm.clock -% ret0;
+                    stop = try c.engine.run(want);
+                    const now = c.engine.env.retired +% c.engine.sleep_offset;
+                    used = now -% sm.clock;
+                    sm.clock = now;
+                    ran = c.engine.env.retired - ret0;
+                    over = c.engine.turn_over;
+                },
+            }
+            if (left) |*l| l.* -|= ran;
+            sm.slice_left = sm.slice_left.? -| used;
+            if (over) {
+                // A kick is cpu_exit: the exit request stays until the
+                // round reaches the core again.
+                if (sm.kicked) sm.exit_req[i] = true;
+                sm.kicked = false;
+                self.endTurn(i);
+                continue;
+            }
+            // A kick as the slice ran out: the exit request all the same.
+            if (sm.kicked and stop == .max_insns and sm.slice_left.? == 0) {
+                sm.exit_req[i] = true;
+                sm.kicked = false;
+                switch (self.coreAt(i).*) {
+                    inline else => |*c| c.engine.kicked = false,
+                }
+            }
+            switch (stop) {
+                .max_insns => {
+                    if (sm.slice_left.? == 0) {
+                        self.endTurn(i);
+                        continue;
+                    }
+                    // The caller's budget, or instructions that faulted
+                    // (retired, but not in the clock): carry on.
+                    if (left) |l| if (l == 0) return .max_insns;
+                    continue;
+                },
+                else => {
+                    self.focus = i;
+                    return stop;
+                },
+            }
+        }
+    }
+
+
+    pub const StartError = error{StartUnreached} || RunError;
+
+    /// Run from the current state until a start point is reached, without
+    /// consuming the fuzz input -- so `emu` can replay a fuzz crash: reach the
+    /// same snapshot point the fuzzer did, then feed the input and continue.
+    /// `pc` stops at a block boundary; `region` at the first read of a named
+    /// region.
+    pub fn reachStart(self: *Session, pc: ?u64, region: ?[]const u8, max_insns: u64) StartError!void {
+        switch (self.core) {
+            inline else => |*c| {
+                if (pc) |target| {
+                    c.engine.stop_at = target;
+                    defer c.engine.stop_at = null;
+                    if (try c.engine.run(max_insns) != .requested) return error.StartUnreached;
+                } else if (region) |name| {
+                    const r = self.sys.space.regionNamed(name) orelse return error.StartUnreached;
+                    const E = @TypeOf(c.engine);
+                    var trig = RegionTrigger{ .lo = r.base, .hi = r.end(), .ctx = &c.engine, .stop = struct {
+                        fn f(ctx: *anyopaque) void {
+                            const e: *E = @ptrCast(@alignCast(ctx));
+                            e.requestStop();
+                        }
+                    }.f };
+                    try self.sys.space.addHook(.{ .ctx = &trig, .func = RegionTrigger.hook });
+                    defer _ = self.sys.space.hooks.pop();
+                    if (try c.engine.run(max_insns) != .requested) return error.StartUnreached;
+                }
+                // A replay continues from the start point as the fuzzer's
+                // restore does: the between-blocks work there runs again.
+                c.engine.resume_at = .fresh;
+            },
+        }
+    }
+
+    /// A fuzzer over this session's machine, whatever its frontend. It
+    /// boots (`boot`, as `emu` does before a replay's `reachStart`) and
+    /// snapshots on `prime`; the session must not be run separately while
+    /// it is in use. A machine with several cores is refused: the fuzz
+    /// snapshot holds one core, not the scheduler's state.
+    pub fn fuzzer(self: *Session, opts: emu.fuzz.Options) (Allocator.Error || error{UnsupportedArch})!*emu.fuzz.Fuzzer {
+        if (self.coreCount() > 1) return error.UnsupportedArch;
+        var o = opts;
+        // The boot-loop budget is per input, not per campaign.
+        if (o.reset_counter == null) o.reset_counter = &self.resets;
+        const core = switch (self.core) {
+            inline else => |*c| emu.fuzz.Core.of(@TypeOf(c.cpu.*), c.cpu, &c.engine, .{ .ctx = self, .func = fuzzBoot }),
+        };
+        return emu.fuzz.Fuzzer.create(self.gpa, self.sys, core, o);
+    }
+
+    fn fuzzBoot(ctx: ?*anyopaque) ?Stop {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        return self.boot();
+    }
+
+    fn onBlock(ctx: ?*anyopaque, pc: u64) void {
+        const sys: *emu.system.System = @ptrCast(@alignCast(ctx.?));
+        sys.onBlock(pc);
+    }
+
+    /// A one-shot hook that stops the engine at the first read of a region,
+    /// for the `mmio` start point.
+    const RegionTrigger = struct {
+        lo: u64,
+        hi: u64,
+        ctx: *anyopaque,
+        stop: *const fn (ctx: *anyopaque) void,
+        armed: bool = true,
+        fn hook(ctx: ?*anyopaque, access: emu.space.Access) ?u64 {
+            const self: *RegionTrigger = @ptrCast(@alignCast(ctx.?));
+            if (self.armed and access.kind == .read and access.phase == .before and
+                access.addr >= self.lo and access.addr < self.hi)
+            {
+                self.armed = false;
+                self.stop(self.ctx);
+            }
+            return null;
+        }
+    };
+
+    /// Pre-lookup hook: apply data injections. Runs before the block is
+    /// fetched, so an injection that sets the PC redirects correctly.
+    fn onPcInject(ctx: ?*anyopaque, pc: u64) void {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        if (self.injector) |*inj| inj.apply(pc);
+    }
+};

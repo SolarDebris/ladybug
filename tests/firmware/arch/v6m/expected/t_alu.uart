@@ -1,0 +1,24 @@
+alu: adds 56534d17
+alu: subs 8c174715
+alu: adcs bc78ee91
+alu: sbcs 96926401
+alu: ands a49537ed
+alu: orrs f4a236e5
+alu: eors a13811fa
+alu: bics 2d3798dc
+alu: muls 50062614
+alu: lsls 0f35fae1
+alu: lsrs 41d4c8d7
+alu: asrs 65387f35
+alu: rors 5ea52ee9
+alu: cmp c0b66e17
+alu: cmn 455a3e1e
+alu: tst 79e90863
+alu: mvns 300e2981
+alu: rsbs ed6a3c27
+alu: rev b0814cfa
+alu: rev16 0ea5c14f
+alu: revsh d2ec382e
+alu: sxtb 500fdf8a
+alu: uxth 17c6c0d7
+DONE f05b9e43

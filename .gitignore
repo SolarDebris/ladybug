@@ -6,3 +6,12 @@ zig-out/
 examples/*.o
 examples/*.elf
 examples/*.bin
+examples/cortex-m/*.o
+examples/cortex-m/*.elf
+examples/cortex-m/*.bin
+
+# Python: the bindings' caches, and a venv for their tests
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

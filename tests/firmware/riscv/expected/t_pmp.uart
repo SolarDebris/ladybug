@@ -1,0 +1,53 @@
+t_pmp: cfg 00000000 00000000
+t_pmp: cfg 00000001 00000001
+t_pmp: cfg 00000002 00000002
+t_pmp: cfg 00000003 00000003
+t_pmp: cfg 00000007 00000007
+t_pmp: cfg 0000001f 0000001f
+t_pmp: cfg 00000060 00000000
+t_pmp: cfg 0000007f 0000001f
+t_pmp: cfg 0000000a 0000000a
+t_pmp: cfg 00000012 00000012
+t_pmp: cfg 0000001b 0000001b
+t_pmp: cfg 0000000c 0000000c
+t_pmp: cfg bytes 7b07f432
+t_pmp: pmpaddr3 12345678
+t_pmp: cfg0 140b0019
+t_pmp: mcause 00000007
+t_pmp: mepc 800004c4
+t_pmp: mtval 80003004
+t_pmp: mcause 00000005
+t_pmp: mepc 800004da
+t_pmp: mtval 80005010
+t_pmp: mcause 00000005
+t_pmp: mepc 800004de
+t_pmp: mtval 800040fe
+t_pmp: mcause 00000001
+t_pmp: mepc 80001000
+t_pmp: mtval 80001000
+t_pmp: mcause 00000007
+t_pmp: mepc 800004c4
+t_pmp: mtval 80003004
+t_pmp: mcause 00000005
+t_pmp: mepc 800004da
+t_pmp: mtval 80005010
+t_pmp: mcause 00000005
+t_pmp: mepc 800004de
+t_pmp: mtval 800040fe
+t_pmp: mcause 00000001
+t_pmp: mepc 80001000
+t_pmp: mtval 80001000
+t_pmp: mcause 00000007
+t_pmp: mepc 800003f2
+t_pmp: mtval 80003004
+t_pmp: mcause 00000005
+t_pmp: mepc 800003f6
+t_pmp: mtval 80005010
+t_pmp: mcause 00000005
+t_pmp: mepc 80000422
+t_pmp: mtval 80005010
+t_pmp: pmpaddr1 00000000
+t_pmp: pmpaddr3 00000000
+t_pmp: cfg0 948b0019
+t_pmp: faults 0000000b
+DONE 5ca31583

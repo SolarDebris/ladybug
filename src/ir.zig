@@ -15,6 +15,14 @@
 
 pub const op = @import("ir/op.zig");
 pub const print = @import("ir/print.zig");
+pub const interp = @import("ir/interp.zig");
+pub const taint = @import("ir/taint.zig");
+pub const vec = @import("ir/vec.zig");
+pub const opt = @import("ir/opt.zig");
+pub const @"defer" = @import("ir/defer.zig");
+pub const fast = @import("ir/fast.zig");
+pub const trace = @import("ir/trace.zig");
+pub const jit = @import("ir/jit.zig");
 
 const block_mod = @import("ir/block.zig");
 
@@ -23,6 +31,7 @@ pub const Block = block_mod.Block;
 pub const Temp = block_mod.Temp;
 pub const TempKind = block_mod.TempKind;
 pub const Label = block_mod.Label;
+pub const BlockError = block_mod.Error;
 
 pub const Opcode = op.Opcode;
 pub const Inst = op.Inst;
@@ -30,14 +39,24 @@ pub const Type = op.Type;
 pub const Cond = op.Cond;
 pub const MemOp = op.MemOp;
 pub const Field = op.Field;
+pub const Vece = op.Vece;
 pub const TempRef = op.TempRef;
 pub const LabelRef = op.LabelRef;
 
 pub const writeBlock = print.writeBlock;
+pub const writeBlockAt = print.writeBlockAt;
 pub const writeInst = print.writeInst;
 
 test {
     _ = op;
     _ = block_mod;
     _ = print;
+    _ = vec;
+    _ = opt;
+    _ = @"defer";
+    _ = fast;
+    _ = trace;
+    _ = jit;
+    _ = interp;
+    _ = taint;
 }

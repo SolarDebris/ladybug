@@ -1,0 +1,221 @@
+ESP-ROM:esp32c3-api1-20210207
+Build:Feb  7 2021
+rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fcd5820,len:0x144c
+load:0x403cbf10,len:0xc0c
+load:0x403ce710,len:0x2f98
+entry 0x403cbf1a
+I (0) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (0) boot: chip revision: v0.3
+I (0) boot.esp32c3: SPI Speed      : 80MHz
+I (0) boot.esp32c3: SPI Mode       : SLOW READ
+I (0) boot.esp32c3: SPI Flash Size : 2MB
+I (0) boot: Partition Table:
+I (0) boot: ## Label            Usage          Type ST Offset   Length
+I (0) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (1) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (1) boot:  2 factory          factory app      00 00 00010000 00100000
+I (1) esp_image: segment 0: paddr=00010020 vaddr=3c030020 size=17f4ch ( 98124) map
+I (10) esp_image: segment 1: paddr=00027f74 vaddr=3fc8b800 size=01700h (  5888) load
+I (10) esp_image: segment 2: paddr=0002967c vaddr=40380000 size=0699ch ( 27036) load
+I (14) esp_image: segment 3: paddr=00030020 vaddr=42000020 size=214f4h (136436) map
+I (25) esp_image: segment 4: paddr=0005151c vaddr=4038699c size=04e04h ( 19972) load
+I (28) esp_image: segment 5: paddr=00056328 vaddr=50000000 size=00020h (    32) load
+I (31) boot: Loaded app from partition at offset 0x10000
+I (32) cpu_start: Unicore app
+I (40) cpu_start: GPIO 20 and 21 are used as console UART I/O pins
+I (40) cpu_start: Pro cpu start user code
+I (40) cpu_start: cpu freq: 160000000 Hz
+I (40) app_init: Application information:
+I (40) app_init: Project name:     crypto
+I (40) app_init: App version:      1
+I (40) app_init: ELF file SHA256:  be098439b...
+I (40) app_init: ESP-IDF:          v5.5.6
+I (40) efuse_init: Min chip rev:     v0.3
+I (40) efuse_init: Max chip rev:     v1.99 
+I (40) efuse_init: Chip rev:         v0.3
+I (40) heap_init: Initializing. RAM available for dynamic allocation:
+I (40) heap_init: At 3FC8EF10 len 000310F0 (196 KiB): RAM
+I (40) heap_init: At 3FCC0000 len 0001C710 (113 KiB): Retention RAM
+I (40) heap_init: At 3FCDC710 len 00002950 (10 KiB): Retention RAM
+I (41) heap_init: At 50000020 len 00001FC8 (7 KiB): RTCRAM
+I (41) spi_flash: detected chip: gd
+I (41) spi_flash: flash io: dio
+W (41) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+I (41) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (41) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (41) main_task: Started on CPU0
+I (41) main_task: Calling app_main()
+crypto: start
+  MD5 test #1: passed
+  MD5 test #2: passed
+  MD5 test #3: passed
+  MD5 test #4: passed
+  MD5 test #5: passed
+  MD5 test #6: passed
+  MD5 test #7: passed
+
+md5 self-test: ok
+  SHA-1 test #1: passed
+  SHA-1 test #2: passed
+  SHA-1 test #3: passed
+
+sha1 self-test: ok
+  SHA-256 test #1: passed
+  SHA-256 test #2: passed
+  SHA-256 test #3: passed
+
+sha256 self-test: ok
+  SHA-512 test #1: passed
+  SHA-512 test #2: passed
+  SHA-512 test #3: passed
+
+sha512 self-test: ok
+  AES note: alternative implementation.
+  AES-ECB-128 (dec): passed
+  AES-ECB-128 (enc): passed
+  AES-ECB-192 (dec): skipped
+  AES-ECB-192 (enc): skipped
+  AES-ECB-256 (dec): passed
+  AES-ECB-256 (enc): passed
+
+  AES-CBC-128 (dec): passed
+  AES-CBC-128 (enc): passed
+  AES-CBC-192 (dec): skipped
+  AES-CBC-192 (enc): skipped
+  AES-CBC-256 (dec): passed
+  AES-CBC-256 (enc): passed
+
+  AES-CFB128-128 (dec): passed
+  AES-CFB128-128 (enc): passed
+  AES-CFB128-192 (dec): skipped
+  AES-CFB128-192 (enc): skipped
+  AES-CFB128-256 (dec): passed
+  AES-CFB128-256 (enc): passed
+
+  AES-OFB-128 (dec): passed
+  AES-OFB-128 (enc): passed
+  AES-OFB-192 (dec): skipped
+  AES-OFB-192 (enc): skipped
+  AES-OFB-256 (dec): passed
+  AES-OFB-256 (enc): passed
+
+  AES-CTR-128 (dec): passed
+  AES-CTR-128 (enc): passed
+  AES-CTR-128 (dec): passed
+  AES-CTR-128 (enc): passed
+  AES-CTR-128 (dec): passed
+  AES-CTR-128 (enc): passed
+
+  AES-XTS-128 (dec): passed
+  AES-XTS-128 (enc): passed
+  AES-XTS-128 (dec): passed
+  AES-XTS-128 (enc): passed
+  AES-XTS-128 (dec): passed
+  AES-XTS-128 (enc): passed
+
+aes self-test: ok
+  GCM note: alternative implementation.
+  AES-GCM-128 #0 (enc): passed
+  AES-GCM-128 #0 (dec): passed
+  AES-GCM-128 #0 split (enc): passed
+  AES-GCM-128 #0 split (dec): passed
+  AES-GCM-128 #1 (enc): passed
+  AES-GCM-128 #1 (dec): passed
+  AES-GCM-128 #1 split (enc): passed
+  AES-GCM-128 #1 split (dec): passed
+  AES-GCM-128 #2 (enc): passed
+  AES-GCM-128 #2 (dec): passed
+  AES-GCM-128 #2 split (enc): passed
+  AES-GCM-128 #2 split (dec): passed
+  AES-GCM-128 #3 (enc): passed
+  AES-GCM-128 #3 (dec): passed
+  AES-GCM-128 #3 split (enc): passed
+  AES-GCM-128 #3 split (dec): passed
+  AES-GCM-128 #4 (enc): passed
+  AES-GCM-128 #4 (dec): passed
+  AES-GCM-128 #4 split (enc): passed
+  AES-GCM-128 #4 split (dec): passed
+  AES-GCM-128 #5 (enc): passed
+  AES-GCM-128 #5 (dec): passed
+  AES-GCM-128 #5 split (enc): passed
+  AES-GCM-128 #5 split (dec): passed
+  AES-GCM-192 #0 (enc): skipped
+  AES-GCM-256 #0 (enc): passed
+  AES-GCM-256 #0 (dec): passed
+  AES-GCM-256 #0 split (enc): passed
+  AES-GCM-256 #0 split (dec): passed
+  AES-GCM-256 #1 (enc): passed
+  AES-GCM-256 #1 (dec): passed
+  AES-GCM-256 #1 split (enc): passed
+  AES-GCM-256 #1 split (dec): passed
+  AES-GCM-256 #2 (enc): passed
+  AES-GCM-256 #2 (dec): passed
+  AES-GCM-256 #2 split (enc): passed
+  AES-GCM-256 #2 split (dec): passed
+  AES-GCM-256 #3 (enc): passed
+  AES-GCM-256 #3 (dec): passed
+  AES-GCM-256 #3 split (enc): passed
+  AES-GCM-256 #3 split (dec): passed
+  AES-GCM-256 #4 (enc): passed
+  AES-GCM-256 #4 (dec): passed
+  AES-GCM-256 #4 split (enc): passed
+  AES-GCM-256 #4 split (dec): passed
+  AES-GCM-256 #5 (enc): passed
+  AES-GCM-256 #5 (dec): passed
+  AES-GCM-256 #5 split (enc): passed
+  AES-GCM-256 #5 split (dec): passed
+
+gcm self-test: ok
+  MPI test #1 (mul_mpi): passed
+  MPI test #2 (div_mpi): passed
+  MPI test #3 (exp_mod): passed
+  MPI test #4 (inv_mod): passed
+  MPI test #5 (simple gcd): passed
+
+mpi self-test: ok
+  RSA key validation: passed
+  PKCS#1 encryption : passed
+  PKCS#1 decryption : passed
+  PKCS#1 data sign  : passed
+  PKCS#1 sig. verify: passed
+
+rsa self-test: ok
+I (3171) efuse: Batch mode of writing fields is enabled
+I (3171) efuse: BURN BLOCK9
+I (3171) efuse: BURN BLOCK9 - OK (write block == read block)
+I (3171) efuse: BURN BLOCK0
+I (3171) efuse: BURN BLOCK0 - OK (write block == read block)
+I (3171) efuse: Batch mode. Prepared fields are committed
+hmac key: ESP_OK
+hmac zeroes: ok
+hmac message: ok
+521a14c3b485f0b582e940c20c6d5964867d0a3b7f8578eaea6648fa4ade5cd3
+I (3181) efuse: Batch mode of writing fields is enabled
+I (3181) efuse: BURN BLOCK5
+I (3181) efuse: BURN BLOCK5 - OK (write block == read block)
+I (3181) efuse: BURN BLOCK0
+I (3181) efuse: BURN BLOCK0 - OK (all write block bits are set)
+I (3181) efuse: Batch mode. Prepared fields are committed
+ds key 0: ESP_OK
+I (3181) efuse: Batch mode of writing fields is enabled
+I (3181) efuse: BURN BLOCK6
+I (3181) efuse: BURN BLOCK6 - OK (write block == read block)
+I (3181) efuse: BURN BLOCK0
+I (3181) efuse: BURN BLOCK0 - OK (all write block bits are set)
+I (3181) efuse: Batch mode. Prepared fields are committed
+ds key 1: ESP_OK
+I (3181) efuse: Batch mode of writing fields is enabled
+I (3181) efuse: BURN BLOCK7
+I (3181) efuse: BURN BLOCK7 - OK (write block == read block)
+I (3181) efuse: BURN BLOCK0
+I (3181) efuse: BURN BLOCK0 - OK (all write block bits are set)
+I (3181) efuse: Batch mode. Prepared fields are committed
+ds key 2: ESP_OK
+ds encrypt 0: ok
+ds sign 0: ok
+ds encrypt 1: ok
+ds sign 1: ok
+crypto: done, 0 failed

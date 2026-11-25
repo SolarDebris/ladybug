@@ -1,0 +1,180 @@
+[    0.000000] Linux version 5.15.167 (builder@buildhost) (mips-openwrt-linux-musl-gcc (OpenWrt GCC 12.3.0 r24106-10cc5fcd00) 12.3.0, GNU ld (GNU Binutils) 2.40.0) #0 SMP Mon Sep 23 12:34:46 2024
+[    0.000000] earlycon: uart8250 at I/O port 0x3f8 (options '38400n8')
+[    0.000000] printk: bootconsole [uart8250] enabled
+[    0.000000] Config serial console: console=ttyS0,38400n8r
+[    0.000000] CPU0 revision is: 00019300 (MIPS 24Kc)
+[    0.000000] OF: fdt: No chosen node found, continuing without
+[    0.000000] MIPS: machine is mti,malta
+[    0.000000] Software DMA cache coherency enabled
+[    0.000000] Initrd not found or empty - disabling initrd
+[    0.000000] Primary instruction cache 2kB, VIPT, 2-way, linesize 16 bytes.
+[    0.000000] Primary data cache 2kB, 2-way, VIPT, no aliases, linesize 16 bytes
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000000000000-0x0000000000ffffff]
+[    0.000000]   Normal   [mem 0x0000000001000000-0x000000000fffefff]
+[    0.000000]   HighMem  empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000000000000-0x000000000fffefff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000000000000-0x000000000fffefff]
+[    0.000000] percpu: Embedded 12 pages/cpu s19344 r8192 d21616 u49152
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 64959
+[    0.000000] Kernel command line:  console=ttyS0,38400n8r
+[    0.000000] Dentry cache hash table entries: 32768 (order: 5, 131072 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 16384 (order: 4, 65536 bytes, linear)
+[    0.000000] Writing ErrCtl register=00000000
+[    0.000000] Readback ErrCtl register=00000000
+[    0.000000] mem auto-init: stack:off, heap alloc:off, heap free:off
+[    0.000000] Memory: 234032K/262140K available (7591K kernel code, 645K rwdata, 864K rodata, 15148K init, 254K bss, 28108K reserved, 0K cma-reserved, 0K highmem)
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1
+[    0.000000] rcu: Hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=2 to nr_cpu_ids=1.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 10 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=1
+[    0.000000] NR_IRQS: 256
+[    0.000000] CPU frequency 320.00 MHz
+[    0.000000] clocksource: MIPS: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 11945420573 ns
+[    0.000140] sched_clock: 32 bits at 159MHz, resolution 6ns, wraps every 13421820924ns
+[    0.065545] Console: colour dummy device 80x25
+[    0.078224] Calibrating delay loop... 1.90 BogoMIPS (lpj=9536)
+[    0.258735] pid_max: default: 32768 minimum: 301
+[    0.558486] Mount-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.568787] Mountpoint-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    1.336846] rcu: Hierarchical SRCU implementation.
+[    1.428749] smp: Bringing up secondary CPUs ...
+[    1.433193] smp: Brought up 1 node, 1 CPU
+[    1.988988] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[    2.000906] futex hash table entries: 256 (order: 2, 16384 bytes, linear)
+[    2.466970] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    2.600517] thermal_sys: Registered thermal governor 'step_wise'
+[    5.536497] SCSI subsystem initialized
+[    5.972658] PCI host bridge to bus 0000:00
+[    5.979471] pci_bus 0000:00: root bus resource [mem 0x10000000-0x17ffffff]
+[    5.987937] pci_bus 0000:00: root bus resource [io  0x1000-0x1fffff]
+[    5.997639] pci_bus 0000:00: No busn resource found for root bus, will use [bus 00-ff]
+[    6.018718] pci 0000:00:00.0: [11ab:4620] type 00 class 0x060000
+[    6.027833] pci 0000:00:00.0: reg 0x10: [mem 0x00000000-0x00000fff pref]
+[    6.038314] pci 0000:00:00.0: reg 0x14: [mem 0x01000000-0x01000fff pref]
+[    6.049051] pci 0000:00:00.0: reg 0x18: [mem 0x1c000000-0x1c000fff]
+[    6.059472] pci 0000:00:00.0: reg 0x1c: [mem 0x1f000000-0x1f000fff]
+[    6.068064] pci 0000:00:00.0: reg 0x20: [mem 0x1be00000-0x1be00fff]
+[    6.078480] pci 0000:00:00.0: reg 0x24: [io  0x14000000-0x14000fff]
+[    6.150294] pci 0000:00:0a.0: [8086:7110] type 00 class 0x060100
+[    6.220846] pci 0000:00:0a.1: [8086:7111] type 00 class 0x010180
+[    6.233485] pci 0000:00:0a.1: reg 0x20: [io  0x0000-0x000f]
+[    6.243772] pci 0000:00:0a.1: legacy IDE quirk: reg 0x10: [io  0x01f0-0x01f7]
+[    6.253708] pci 0000:00:0a.1: legacy IDE quirk: reg 0x14: [io  0x03f6]
+[    6.261149] pci 0000:00:0a.1: legacy IDE quirk: reg 0x18: [io  0x0170-0x0177]
+[    6.271024] pci 0000:00:0a.1: legacy IDE quirk: reg 0x1c: [io  0x0376]
+[    6.318754] pci 0000:00:0a.2: [8086:7112] type 00 class 0x0c0300
+[    6.331469] pci 0000:00:0a.2: reg 0x20: [io  0x0000-0x001f]
+[    6.388396] pci 0000:00:0a.3: [8086:7113] type 00 class 0x068000
+[    6.405833] pci 0000:00:0a.3: quirk: [io  0x1000-0x103f] claimed by PIIX4 ACPI
+[    6.416294] pci 0000:00:0a.3: quirk: [io  0x1100-0x110f] claimed by PIIX4 SMB
+[    6.426926] pci 0000:00:0a.3: 0x8053cc1c took 19531 usecs
+[    6.521293] pci_bus 0000:00: busn_res: [bus 00-ff] end is updated to 00
+[    6.532236] pci 0000:00:0a.2: BAR 4: assigned [io  0x1040-0x105f]
+[    6.542395] pci 0000:00:0a.1: BAR 4: assigned [io  0x1060-0x106f]
+[    6.626703] clocksource: Switched to clocksource MIPS
+[    6.756817] VFS: Disk quotas dquot_6.6.0
+[    6.791461] VFS: Dquot-cache hash table entries: 1024 (order 0, 4096 bytes)
+[    8.318184] NET: Registered PF_INET protocol family
+[    8.382855] IP idents hash table entries: 4096 (order: 3, 32768 bytes, linear)
+[    8.703375] tcp_listen_portaddr_hash hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    8.721343] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    8.732424] TCP established hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    8.758493] TCP bind hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    8.786734] TCP: Hash tables configured (established 2048 bind 2048)
+[    8.817819] UDP hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    8.831966] UDP-Lite hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    8.916657] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    8.940837] pci 0000:00:0a.2: enabling device (0000 -> 0001)
+[    8.951047] pci 0000:00:0a.2: 0x80618ea4 took 10307 usecs
+[    8.963085] PCI: CLS 0 bytes, default 16
+[   13.049797] workingset: timestamp_bits=14 max_order=16 bucket_order=2
+[   15.741195] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[   15.802655] jffs2: version 2.2 (NAND) (SUMMARY) (LZMA) (RTIME) (CMODE_PRIORITY) (c) 2001-2006 Red Hat, Inc.
+[   20.776733] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 251)
+[   21.853079] Serial: 8250/16550 driver, 16 ports, IRQ sharing enabled
+[   22.488887] printk: console [ttyS0] disabled
+[   22.528140] serial8250.0: ttyS0 at I/O 0x3f8 (irq = 4, base_baud = 115200) is a 16550A
+[   22.538853] serial8250.0: ttyS0 extra baud rates supported: 230400, 460800
+[   22.538853] serial8250.0: ttyS0 extra baud rates supported: 230400, 460800
+[   22.546738] printk: console [ttyS0] enabled
+[   22.546738] printk: console [ttyS0] enabled
+[   22.566004] printk: bootconsole [uart8250] disabled
+[   22.566004] printk: bootconsole [uart8250] disabled
+[   22.667385] serial8250.0: ttyS1 at I/O 0x2f8 (irq = 3, base_baud = 115200) is a 16550A
+[   22.678567] serial8250.0: ttyS1 extra baud rates supported: 230400, 460800
+[   22.769666] serial8250.0: ttyS2 at MMIO 0x1f000900 (irq = 20, base_baud = 230400) is a 16550A
+[   33.508862] brd: module loaded
+[   37.771144] loop: module loaded
+[   37.778136] Loading iSCSI transport class v2.0-870.
+[   38.678830] ata_piix 0000:00:0a.1: enabling device (0000 -> 0001)
+[   39.889257] scsi host0: ata_piix
+[   40.397189] scsi host1: ata_piix
+[   40.549113] ata1: PATA max UDMA/33 cmd 0x1f0 ctl 0x3f6 bmdma 0x1060 irq 14
+[   40.558873] ata2: PATA max UDMA/33 cmd 0x170 ctl 0x376 bmdma 0x1068 irq 15
+[   40.867825] mousedev: PS/2 mouse device common for all mice
+[   40.920139] rtc_cmos 70.rtc: registered as rtc0
+[   40.930662] rtc_cmos 70.rtc: setting system clock to 2026-10-01T00:00:47 UTC (1790812847)
+[   40.942901] rtc_cmos 70.rtc: alarms up to one day, 242 bytes nvram
+[   41.419162] NET: Registered PF_INET6 protocol family
+[   44.116164] Segment Routing with IPv6
+[   44.142195] In-situ OAM (IOAM) with IPv6
+[   44.172935] NET: Registered PF_PACKET protocol family
+[   44.187923] bridge: filtering via arp/ip/ip6tables is no longer available by default. Update your scripts to load br_netfilter if you need this.
+[   44.432669] 8021q: 802.1Q VLAN Support v1.8
+[   44.958287] clk: Disabling unused clocks
+[   77.369476] Warning: unable to open an initial console.
+[   82.266836] Freeing unused kernel image (initmem) memory: 15148K
+[   82.273256] This architecture does not have kernel memory protection.
+[   82.282484] Run /init as init process
+[  226.038467] init: Console is alive
+[  229.720078] kmodloader: loading kernel modules from /etc/modules-boot.d/*
+[  230.243425] kmodloader: done loading kernel modules from /etc/modules-boot.d/*
+[  230.492811] init: - preinit -
+[  251.602103] random: crng init done
+Press the [f] key and hit [enter] to enter failsafe mode
+Press the [1], [2], [3] or [4] key and hit [enter] to select the debug level
+[  325.195989] procd: - early -
+[  371.387313] procd: - ubus -
+[  374.162280] procd: - init -
+Please press Enter to activate this console.
+
+
+
+BusyBox v1.36.1 (2024-09-23 12:34:46 UTC) built-in shell (ash)
+
+  _______                     ________        __
+ |       |.-----.-----.-----.|  |  |  |.----.|  |_
+ |   -   ||  _  |  -__|     ||  |  |  ||   _||   _|
+ |_______||   __|_____|__|__||________||__|  |____|
+          |__| W I R E L E S S   F R E E D O M
+ -----------------------------------------------------
+ OpenWrt 23.05.5, r24106-10cc5fcd00
+ -----------------------------------------------------
+=== WARNING! =====================================
+There is no root password defined on this device!
+Use the "passwd" command to set up a new password
+in order to prevent unauthorized SSH logins.
+--------------------------------------------------
+root@(none):/# [  510.312313] kmodloader: loading kernel modules from /etc/modules.d/*
+[  691.747618] Loading modules backported from Linux version v6.1.110-0-g5f55cad62cc9d
+[  691.758699] Backport generated by backports.git v6.1.110-1-0-g965f73fc
+
+root@(none):/# [  712.689057] mac80211_hwsim: initializing netlink
+[  744.678885] PPP generic driver version 2.4.2
+[  745.507573] NET: Registered PF_PPPOX protocol family
+[  749.080851] kmodloader: done loading kernel modules from /etc/modules.d/*
+
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@OpenWrt:/# uname -a
+Linux OpenWrt 5.15.167 #0 SMP Mon Sep 23 12:34:46 2024 mips GNU/Linux
+root@OpenWrt:/# echo SHELL-OK $((2*3))
+SHELL-OK 6
+root@OpenWrt:/# 

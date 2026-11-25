@@ -1,0 +1,36 @@
+{
+  "name": "mps2-an519",
+  "description": "ARM MPS2+ with the AN519 FPGA image: a Cortex-M23 (ARMv8-M Baseline with the Security Extension) in the IoTKit subsystem. QEMU has no AN519 (nor a Cortex-M23); the memory map is AN505's, which QEMU -M mps2-an505 models, in its Secure view: SSRAM1 (4 MiB, code) at 0x10000000 with its Non-secure alias at 0; SSRAM2/3 (4 MiB, data) at 0x38000000 (alias 0x28000000); the IoTKit SRAM (32 KiB) at 0x30000000 (alias 0x20000000); 16 MiB PSRAM at 0x80000000. The IDAU is the SSE's bit-28 rule (0x1xxxxxxx, 0x3xxxxxxx, 0x5xxxxxxx Secure). The security controller's NSCCFG is not modelled: idau_nsc 3 lets both Secure regions be Non-secure callable, which firmware enables there before its first Non-secure call (the SAU still decides which addresses are NSC). The core boots Secure from 0x10000000 (VTOR_NS 0). UART0 is a CMSDK APB UART at 0x40200000 (Secure alias 0x50200000). The four MPCs' registers are modelled (tz_mpc.lua) but not their gating of accesses; the PPCs, the security controller and the other peripherals are unmapped (read as zero, logged).",
+  "arch": "armv8m.base",
+  "cpu": "cortex-m23",
+  "memory": [
+    { "name": "ssram1", "kind": "ram", "base": "0x10000000", "size": "4M" },
+    { "name": "ssram1_ns", "kind": "alias", "base": "0x00000000", "size": "4M", "target": "0x10000000" },
+    { "name": "sram", "kind": "ram", "base": "0x30000000", "size": "32K" },
+    { "name": "sram_ns", "kind": "alias", "base": "0x20000000", "size": "32K", "target": "0x30000000" },
+    { "name": "ssram23", "kind": "ram", "base": "0x38000000", "size": "4M" },
+    { "name": "ssram23_ns", "kind": "alias", "base": "0x28000000", "size": "4M", "target": "0x38000000" },
+    { "name": "psram", "kind": "ram", "base": "0x80000000", "size": "16M" },
+    { "name": "uart0_s", "kind": "alias", "base": "0x50200000", "size": "0x1000", "target": "0x40200000" }
+  ],
+  "flash": "ssram1",
+  "vector_table": "0x10000000",
+  "vector_table_ns": "0x00000000",
+  "idau": "armsse",
+  "idau_nsc": 3,
+  "peripherals": [
+    { "name": "uart0", "plugin": "../plugins/cmsdk_uart.lua", "model": "cmsdk-uart",
+      "base": "0x40200000", "size": "0x1000", "irqs": [32, 33, 42] },
+    { "name": "mpc_sram", "plugin": "../plugins/tz_mpc.lua", "model": "tz-mpc",
+      "base": "0x50083000", "size": "0x1000", "args": { "size": "32K" } },
+    { "name": "mpc_ssram1", "plugin": "../plugins/tz_mpc.lua", "model": "tz-mpc",
+      "base": "0x58007000", "size": "0x1000", "args": { "size": "4M" } },
+    { "name": "mpc_ssram2", "plugin": "../plugins/tz_mpc.lua", "model": "tz-mpc",
+      "base": "0x58008000", "size": "0x1000", "args": { "size": "2M" } },
+    { "name": "mpc_ssram3", "plugin": "../plugins/tz_mpc.lua", "model": "tz-mpc",
+      "base": "0x58009000", "size": "0x1000", "args": { "size": "2M" } }
+  ],
+  "nvic_irqs": 96,
+  "nvic_prio_bits": 8,
+  "unmapped": "log"
+}

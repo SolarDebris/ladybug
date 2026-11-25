@@ -1,0 +1,29 @@
+{
+  "name": "m10f-p2im-heat_press",
+  "description": "M10f acceptance target p2im-heat_press: memory map from 02-comparison-with-state-of-the-art/P2IM/Heat_Press/config.yml (grown to cover the ELF), every peripheral fed from the fuzz input. Round-robin interrupt trigger every 1000 insns (Fuzzware default); MMIO sites auto-modelled via --mmio-models.",
+  "arch": "armv7m",
+  "cpu": "cortex-m3",
+  "memory": [
+    {
+      "name": "text",
+      "kind": "rom",
+      "base": "0x00080000",
+      "size": "0x7000"
+    },
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x20070000",
+      "size": "0x40000"
+    }
+  ],
+  "flash": "text",
+  "vector_table": "0x00080000",
+  "peripherals": [],
+  "nvic_irqs": 96,
+  "unmapped": "fuzz",
+  "interrupts": {
+    "mode": "round-robin",
+    "every": 1000
+  }
+}

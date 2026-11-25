@@ -414,8 +414,11 @@ pub const Machine = struct {
             .protected => &.{.{ l.gdt_addr, 32 }},
             .long => &.{ .{ l.gdt_addr, 32 }, .{ l.page_table_base, l.pageTableBytes() } },
         };
+        // Saturating: an image segment near the top of the address space
+        // must not panic here -- the loader rejects it with a proper error
+        // straight after.
         for (ranges) |r| {
-            if (addr < r[0] + r[1] and r[0] < addr + len) return true;
+            if (addr < r[0] +| r[1] and r[0] < addr +| len) return true;
         }
         return false;
     }
@@ -609,6 +612,11 @@ pub const Machine = struct {
                 try self.traceLine();
                 self.trace_pending = false;
             }
+            // Lift the breakpoint being stepped off only now, at the last
+            // moment before entry. Anything between the stop and here -- a
+            // snapshot, a restore -- is free to re-plant every `int3`, and
+            // the step still runs the guest's own instruction.
+            if (self.stepping_off) |addr| try self.liftBreakpoint(addr);
             try self.applyGuestDebug();
 
             try self.vcpu.enter();
@@ -708,9 +716,10 @@ pub const Machine = struct {
     /// `int3` bytes would trap in a later session at addresses nothing marked.
     pub fn snapshot(self: *Machine, gpa: Allocator) !Snapshot {
         try self.liftAllBreakpoints();
-        const captured = self.capture(gpa);
-        try self.insertAllBreakpoints();
-        return captured;
+        // Re-plant the breakpoints whatever happens, so a failed capture does
+        // not leave the guest's own bytes in place of the int3s.
+        defer self.insertAllBreakpoints() catch {};
+        return self.capture(gpa);
     }
 
     fn capture(self: *Machine, gpa: Allocator) !Snapshot {
@@ -728,10 +737,15 @@ pub const Machine = struct {
             filled = i + 1;
         }
 
+        const msrs = try captureMsrs(self.vcpu, gpa);
+        errdefer gpa.free(msrs);
         return .{
             .cpu_bits = try self.currentBits(),
             .regs = try self.vcpu.getRegs(),
             .sregs = try self.vcpu.getSregs(),
+            .msrs = msrs,
+            .debugregs = try captureDebugRegs(self.vcpu),
+            .fpu = try self.vcpu.getFpu(),
             .regions = regions,
             .gpa = gpa,
         };
@@ -742,15 +756,23 @@ pub const Machine = struct {
         try snap.restoreMemory(&self.memory);
         try self.vcpu.setSregs(snap.sregs);
         try self.vcpu.setRegs(snap.regs);
+        try restoreMsrsAndDebug(self.vcpu, self.gpa, snap);
 
         self.prev_regs = null;
-        self.stepping_off = null;
         self.trace_pending = true;
 
         // The snapshot's memory has no `int3` in it, so every breakpoint is
         // now lifted whether the bookkeeping thought so or not.
         for (self.breakpoints.values()) |*bp| bp.inserted = false;
         try self.insertAllBreakpoints();
+
+        // A snapshot taken at a breakpoint restores to sitting *on* it, and
+        // continuing from there has to run the instruction rather than trap
+        // on it again -- the same thing gdb does when continuing from a PC
+        // that carries a breakpoint. Without this a restored guest parked on
+        // a breakpoint could never make progress.
+        const linear = try self.linearRip(snap.regs);
+        self.stepping_off = if (self.breakpoints.contains(linear)) linear else null;
     }
 
     /// One line of instruction trace.
@@ -885,6 +907,36 @@ pub const Machine = struct {
         });
     }
 };
+
+/// The MSRs a snapshot keeps (`arch.SNAPSHOT_MSRS`), as KVM has them. One
+/// the host's KVM does not know stays out. Caller owns the result.
+pub fn captureMsrs(vcpu: kvm.VCpu, gpa: Allocator) ![]abi.kvm_msr_entry {
+    var list: std.ArrayList(abi.kvm_msr_entry) = .empty;
+    errdefer list.deinit(gpa);
+    // One at a time: KVM_GET_MSRS stops at the first index it refuses.
+    for (arch.SNAPSHOT_MSRS) |index| {
+        var e = [1]abi.kvm_msr_entry{.{ .index = index, .reserved = 0, .data = 0 }};
+        if ((vcpu.getMsrs(gpa, &e) catch 0) == 1) try list.append(gpa, e[0]);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// DR0-DR3, DR6, DR7 as `Snapshot.debugregs` keeps them.
+pub fn captureDebugRegs(vcpu: kvm.VCpu) ![6]u64 {
+    const d = try vcpu.getDebugRegs();
+    return .{ d.db[0], d.db[1], d.db[2], d.db[3], d.dr6, d.dr7 };
+}
+
+/// Put a snapshot's MSRs and debug registers back.
+pub fn restoreMsrsAndDebug(vcpu: kvm.VCpu, gpa: Allocator, snap: Snapshot) !void {
+    if (snap.msrs.len > 0) _ = try vcpu.setMsrs(gpa, snap.msrs);
+    var d = std.mem.zeroes(abi.kvm_debugregs);
+    d.db = snap.debugregs[0..4].*;
+    d.dr6 = snap.debugregs[4];
+    d.dr7 = snap.debugregs[5];
+    try vcpu.setDebugRegs(d);
+    if (snap.fpu) |f| try vcpu.setFpu(f);
+}
 
 /// Write the registers that changed between two snapshots as `name=value`.
 ///

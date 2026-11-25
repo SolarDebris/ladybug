@@ -1,0 +1,8 @@
+sautt: tt_secure 01cc0000
+sautt: tt_ns 00be0000
+sautt: tt_nsc 01ce0100
+sautt: tta_secure 03cc0000
+sautt: tta_ns 00be0000
+sautt: sau_ctrl 00000001
+sautt: rlar1 1006ffe3
+DONE 6b5a9c4b

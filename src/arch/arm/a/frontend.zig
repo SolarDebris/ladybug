@@ -1,0 +1,178 @@
+//! The 32-bit A profile (ARMv4T/v5TE/v7-A) as a session runs it
+//! (`session.frontends`): its model, the core interrupt controller, a
+//! Linux boot's device tree, the A32 and Thumb listings.
+
+const std = @import("std");
+
+const emu = @import("../../../emu.zig");
+const loader = @import("../../../loader.zig");
+const session = @import("../../../session.zig");
+const Setup = session.Setup;
+const Machine = emu.machine_file.Machine;
+const Stop = emu.engine.Stop;
+const disas = @import("../common/disas.zig");
+const decode_a32 = @import("../common/decode_a32.zig");
+const cpu_mod = @import("cpu.zig");
+const regs = @import("../../../gdbstub/regs.zig");
+
+pub const name = "arm-a";
+pub const arch_names = "armv4t, armv5te, armv7a";
+pub const Cpu = cpu_mod.Cpu;
+pub const State = cpu_mod.State;
+pub const status_reg = "cpsr";
+
+pub fn claims(desc: *const Machine) bool {
+    const aarch = desc.aArch() orelse return false;
+    return aarch != .v8a;
+}
+
+pub fn create(b: *Setup) session.Error!*Cpu {
+    const desc = &b.s.desc;
+    const opts = b.opts;
+    const aarch = desc.aArch().?;
+    const cpu_name = if (desc.cpu.len == 0) aarch.defaultCpu() else desc.cpu;
+    const model = cpu_mod.Model.named(cpu_name) orelse {
+        return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, cpu_mod.Model.known });
+    };
+    const want: @TypeOf(model.arch) = switch (aarch) {
+        .v4t => .v4t,
+        .v5te => .v5te,
+        .v7a => .v7a,
+        .v8a => unreachable, // the AArch64 frontend's
+    };
+    if (model.arch != want) {
+        return b.fail("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, desc.arch });
+    }
+    // A Linux boot puts the kernel and the device tree where QEMU's
+    // `-kernel` does on the same board.
+    var load_at = b.flash_base;
+    var dtb_at: ?u32 = null;
+    if (desc.boot == .linux) {
+        const ram = desc.flashRegion().?;
+        if (desc.dtb == null) {
+            return b.fail("{s}: \"boot\": \"linux\" needs a \"dtb\"", .{opts.machine_path});
+        }
+        load_at = ram.base + 0x10000;
+        dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
+    }
+    if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
+        return b.fail("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
+    };
+    const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+        .model = model,
+        .high_vectors = desc.high_vectors,
+        .vic_base = if (desc.interrupt_controller) |ic| (if (ic.kind == .pl190) @as(u32, @truncate(ic.base)) else null) else null,
+        .gic = if (desc.interrupt_controller) |ic| (if (ic.kind == .gicv2) .{
+            .dist = @truncate(ic.base),
+            .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
+        } else null) else null,
+        .fault_log = opts.fault_log,
+        .stop_on_fault = opts.stop_on_fault,
+        .console = opts.console,
+        .psci = desc.psci,
+        .linux_dtb = dtb_at,
+    }) catch |e| {
+        return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
+    };
+    errdefer cpu.destroy(b.gpa);
+    b.adopt(@This(), cpu);
+    try b.loadImage(@This(), cpu, load_at);
+    errdefer b.s.image.deinit();
+    if (dtb_at) |at| try b.loadDtb(at);
+    return cpu;
+}
+
+pub fn elfArch(_: *const Cpu) loader.ElfArch {
+    return .arm;
+}
+
+pub fn loadAddr(addr: u64) u64 {
+    return addr;
+}
+
+/// At the image's entry point (a bare-metal boot).
+pub fn reset(cpu: *Cpu, entry: u64) ?Stop {
+    return cpu.resetAt(@truncate(entry));
+}
+
+pub fn status(cpu: *Cpu) u64 {
+    return cpu.cpsr();
+}
+
+pub fn traceFlags(_: *const Cpu) u32 {
+    return 0;
+}
+
+pub fn saveCore(cpu: *const Cpu) Cpu.Core {
+    return cpu.saveCore();
+}
+
+/// Thumb or A32, as the T bit says.
+pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !void {
+    if (cpu.state.ctl & (1 << 5) != 0) return disas.listingFor(w, .v7em, bytes, @truncate(addr));
+    var off: usize = 0;
+    while (off + 4 <= bytes.len) : (off += 4) {
+        const word = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        const pc: u32 = @truncate(addr + off);
+        try w.print("{x:0>8}:  {x:0>8}   ", .{ pc, word });
+        try disas.format(w, decode_a32.decodeA32(cpu.cfg.model.arch, word), pc);
+        try w.writeByte('\n');
+    }
+}
+
+/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's ARM core
+/// feature (CPSR at 25, after the FPA registers GDB still numbers), the
+/// VFP's D registers over the state's words, and the NEON feature, which
+/// only says the Q registers can be made from them.
+pub const gdb = struct {
+    pub const arch = "arm";
+    /// GDB's ARM takes a watchpoint as stopping before the access, and
+    /// steps over the access itself.
+    pub const watch_before = true;
+
+    const CPSR = 0;
+
+    const core = regs.seq("r", 13, "r", 0, 1, .{ .name = "", .from = .zero }) ++ [_]regs.Reg{
+        .{ .name = "sp", .type = "data_ptr", .from = .{ .state = "r13" } },
+        .{ .name = "lr", .from = .{ .state = "r14" } },
+        .{ .name = "pc", .type = "code_ptr", .from = .{ .state = "r15" } },
+        .{ .name = "cpsr", .regnum = 25, .from = .{ .special = CPSR } },
+    };
+    const d_proto: regs.Reg = .{ .name = "", .bits = 64, .type = "ieee_double", .from = .zero };
+    const fpscr = [_]regs.Reg{.{ .name = "fpscr", .group = "float", .from = .{ .state = "fpscr" } }};
+    const vfp32 = regs.seq("d", 32, "fp", 0, 2, d_proto) ++ fpscr;
+    const vfp16 = regs.seq("d", 16, "fp", 0, 2, d_proto) ++ fpscr;
+    pub const features = [_]regs.Feature{
+        .{ .name = "org.gnu.gdb.arm.core", .regs = &core },
+        .{ .name = "org.gnu.gdb.arm.vfp", .regs = &vfp32, .id = "vfp32" },
+        .{ .name = "org.gnu.gdb.arm.vfp", .regs = &vfp16, .id = "vfp16" },
+        .{ .name = "org.gnu.gdb.arm.neon", .regs = &.{}, .id = "neon" },
+    };
+
+    pub fn has(cpu: *Cpu, id: []const u8) bool {
+        const fpu = cpu.cfg.model.fpu orelse return false;
+        if (std.mem.eql(u8, id, "vfp32")) return fpu.d32;
+        if (std.mem.eql(u8, id, "vfp16")) return !fpu.d32;
+        if (std.mem.eql(u8, id, "neon")) return fpu.neon and fpu.d32;
+        return true;
+    }
+
+    pub fn read(cpu: *Cpu, id: u16) u64 {
+        return if (id == CPSR) cpu.cpsr() else 0;
+    }
+
+    /// CPSR's flags (NZCVQ and GE): a mode or state change is the
+    /// guest's to make, through its banked registers.
+    pub fn write(cpu: *Cpu, id: u16, v: u64) bool {
+        if (id != CPSR) return false;
+        const s = &cpu.state;
+        const x: u32 = @truncate(v);
+        s.nf = (x >> 31) & 1;
+        s.zf = (x >> 30) & 1;
+        s.cf = (x >> 29) & 1;
+        s.vf = (x >> 28) & 1;
+        s.qf = (x >> 27) & 1;
+        s.ge = (x >> 16) & 0xf;
+        return true;
+    }
+};

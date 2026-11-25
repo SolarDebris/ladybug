@@ -1,0 +1,7 @@
+mmu: enabled 00000001
+mmu: rw_ok 0000cafe
+mmu: ro_write_dfsr 0000100d
+mmu: ro_write_dfar 41000000
+mmu: unmapped_dfsr 00001005
+mmu: unmapped_dfar 50000000
+DONE ad3f247c

@@ -1,0 +1,1738 @@
+//! The A-profile ARM CPU (ARMv4T, ARMv5TE; ARMv7-A as it lands): the
+//! register banks, CPSR/SPSR, the exception model, CP15, and the engine
+//! interface. A32 and Thumb are lifted by the shared lifter
+//! (`../common/lift.zig`); everything system-level is a helper here.
+//!
+//! Banked registers are swapped in and out of `State` on a mode change, as
+//! QEMU does, so lifted code always sees the current mode's r8-r14 and SPSR
+//! at fixed offsets.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../../../ir.zig");
+const interp = ir.interp;
+const emu = @import("../../../emu.zig");
+const AddressSpace = emu.space.AddressSpace;
+const Stop = emu.engine.Stop;
+const TranslateError = emu.engine.TranslateError;
+
+const lift = @import("../common/lift.zig");
+const decode = @import("../common/decode.zig");
+const decode_a32 = @import("../common/decode_a32.zig");
+const dsp = @import("../common/dsp.zig");
+const vic_mod = @import("vic.zig");
+const gic_mod = @import("gic.zig");
+const timer_mod = @import("timer.zig");
+const mmu_mod = @import("mmu.zig");
+
+pub const HelperId = lift.HelperId;
+
+/// The state the IR sees: 32-bit fields at fixed offsets.
+pub const State = extern struct {
+    /// The current mode's r0-r15 (r15 the address of the next instruction).
+    r: [16]u32 = @splat(0),
+    nf: u32 = 0,
+    zf: u32 = 0,
+    cf: u32 = 0,
+    vf: u32 = 0,
+    qf: u32 = 0,
+    /// Thumb-2 ITSTATE (ARMv6T2 on; zero before).
+    itstate: u32 = 0,
+    /// CPSR.GE[3:0] (ARMv6 on).
+    ge: u32 = 0,
+    /// The rest of the CPSR: mode (4:0), T (5), F (6), I (7), A (8), E (9).
+    /// The flags, Q, GE and IT live in their own fields.
+    ctl: u32 = 0,
+    /// The current mode's SPSR (zero in User/System mode).
+    spsr: u32 = 0,
+    /// The VFP register file, D0-D31 as 32-bit words (S<n> is word n, D<n>
+    /// words 2n and 2n+1), FPSCR, and FPEXC (bit 30 EN: the FPU is on).
+    fp: [64]u32 = @splat(0),
+    fpscr: u32 = 0,
+    fpexc: u32 = 0,
+};
+
+const layout = lift.Layout{
+    .r = @offsetOf(State, "r"),
+    .nf = @offsetOf(State, "nf"),
+    .zf = @offsetOf(State, "zf"),
+    .cf = @offsetOf(State, "cf"),
+    .vf = @offsetOf(State, "vf"),
+    .itstate = @offsetOf(State, "itstate"),
+    .qf = @offsetOf(State, "qf"),
+    .ge = @offsetOf(State, "ge"),
+    .fp = @offsetOf(State, "fp"),
+    .fpscr = @offsetOf(State, "fpscr"),
+    .sp_align = false,
+};
+
+pub const MODE_USR: u5 = 0x10;
+pub const MODE_FIQ: u5 = 0x11;
+pub const MODE_IRQ: u5 = 0x12;
+pub const MODE_SVC: u5 = 0x13;
+pub const MODE_ABT: u5 = 0x17;
+pub const MODE_UND: u5 = 0x1b;
+pub const MODE_SYS: u5 = 0x1f;
+
+/// ARMv7-A SCTLR bits that read as one whatever is written (DDI 0406,
+/// B4.1.130), which is what QEMU's Cortex-A15 resets to (0x00c50078) and
+/// what a guest reading SCTLR back expects to see.
+const SCTLR_RAO: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 16) | (1 << 18) | (1 << 22) | (1 << 23);
+
+/// The bits a write can change. The rest are RAO above, or reserved.
+const SCTLR_V7_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 10) | (1 << 11) | (1 << 12) |
+    (1 << 13) | (1 << 14) | (1 << 17) | (1 << 19) | (1 << 20) | (1 << 21) |
+    (1 << 24) | (1 << 25) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
+
+const CTL_T: u32 = 1 << 5;
+/// CPSR.E: data accesses are big-endian (BE8).
+const CTL_E: u32 = 1 << 9;
+const CTL_F: u32 = 1 << 6;
+const CTL_I: u32 = 1 << 7;
+const CTL_A: u32 = 1 << 8;
+
+/// What differs between the A-profile cores ladybug models.
+pub const Model = struct {
+    arch: decode_a32.Arch,
+    /// MIDR (CP15 c0, c0, 0), as QEMU reports it.
+    midr: u32,
+    /// CP15 c0 cache type register.
+    ctr: u32 = 0,
+    /// The FPU: VFPv3 or VFPv4 with 32 double registers on the Cortex-A
+    /// cores, none before. With `fpsid`, MVFR0 and MVFR1 as QEMU reports.
+    fpu: ?decode.vfp.Features = null,
+    fpsid: u32 = 0,
+    mvfr0: u32 = 0,
+    mvfr1: u32 = 0,
+    /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
+    /// has them; without, neither (0).
+    idiv: bool = false,
+
+    pub fn named(name: []const u8) ?Model {
+        const eql = std.ascii.eqlIgnoreCase;
+        if (eql(name, "arm926") or eql(name, "arm926ej-s")) return .{ .arch = .v5te, .midr = 0x4106_9265, .ctr = 0x1dd2_0d2 };
+        if (eql(name, "arm7tdmi")) return .{ .arch = .v4t, .midr = 0x4107_0700 };
+        if (eql(name, "arm946") or eql(name, "arm946e-s")) return .{ .arch = .v5te, .midr = 0x4105_9461, .ctr = 0x0f00_4006 };
+        // The MIDR and CTR QEMU reports for these, because that is what
+        // the guests being compared against see: Linux prints the MIDR
+        // ("CPU: ARMv7 Processor [414fc0f0]") and sizes its cache
+        // maintenance from the CTR.
+        if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4103_3090, .mvfr0 = 0x1111_0222, .mvfr1 = 0x0111_1111 };
+        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111 };
+        return null;
+    }
+
+    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15";
+};
+
+/// The CP15 system registers an ARMv7-A core keeps. Not part of `State`:
+/// the IR never addresses them, they move through the `cp_read`/`cp_write`
+/// helpers -- but they are core state, so they go in a snapshot.
+///
+/// ARMv4T/v5TE use only `sctlr` (kept beside this, as it always was).
+pub const Cp15 = extern struct {
+    /// c1: auxiliary control and coprocessor access.
+    actlr: u32 = 0,
+    cpacr: u32 = 0,
+    /// c2, c3: translation table bases and their control, domain access.
+    /// The bases are 64-bit registers: the long-descriptor format uses all
+    /// of it, and a 32-bit MCR writes the low word (the architecture leaves
+    /// the rest alone, as QEMU does).
+    ttbr0: u64 = 0,
+    ttbr1: u64 = 0,
+    ttbcr: u32 = 0,
+    dacr: u32 = 0,
+    /// c5, c6: what the last fault was, and where.
+    dfsr: u32 = 0,
+    ifsr: u32 = 0,
+    dfar: u32 = 0,
+    ifar: u32 = 0,
+    adfsr: u32 = 0,
+    aifsr: u32 = 0,
+    /// c7: the result of an address-translation operation, 64-bit under
+    /// the long-descriptor format.
+    par: u64 = 0,
+    /// c10: the remap registers, and LPAE's memory attributes.
+    prrr: u32 = 0,
+    nmrr: u32 = 0,
+    mair0: u32 = 0,
+    mair1: u32 = 0,
+    /// c12: where the vectors are when SCTLR.V is clear.
+    vbar: u32 = 0,
+    /// c13: the context (ASID in 7:0) and the thread-ID registers.
+    contextidr: u32 = 0,
+    tpidrurw: u32 = 0,
+    tpidruro: u32 = 0,
+    tpidrprw: u32 = 0,
+    /// c0: which cache CCSIDR describes.
+    csselr: u32 = 0,
+    /// c14: the generic timer.
+    timer: timer_mod.Timer = .{},
+    /// CP14: the ThumbEE configuration (bit 0 XED, User access to TEEHBR
+    /// disabled) and handler base registers, which ID_PFR0 promises and
+    /// Linux's __v7_setup initialises.
+    teecr: u32 = 0,
+    teehbr: u32 = 0,
+};
+
+pub const Config = struct {
+    model: Model,
+    /// Where the vectors are with SCTLR.V clear (0) -- or 0xffff0000 set.
+    high_vectors: bool = false,
+    /// The interrupt controller, if the machine has one in the core: a
+    /// PL190 VIC, or a GICv2 (distributor and CPU interface).
+    vic_base: ?u32 = null,
+    gic: ?struct { dist: u32, cpu: u32 } = null,
+    fault_log: ?*std.Io.Writer = null,
+    stop_on_fault: bool = false,
+    console: ?*std.Io.Writer = null,
+    semihosting: bool = false,
+    /// HVC is answered by PSCI firmware, as QEMU's virt board does for a
+    /// guest with no Hyp mode of its own; otherwise it is UNDEFINED.
+    psci: bool = false,
+    /// A Linux boot: at reset r0 = 0, r1 = ~0 (no machine number: the
+    /// device tree describes the board) and r2 = the device tree's address.
+    linux_dtb: ?u32 = null,
+};
+
+/// Bank indices: User/System share one.
+fn bankOf(mode: u5) usize {
+    return switch (mode) {
+        MODE_FIQ => 1,
+        MODE_IRQ => 2,
+        MODE_SVC => 3,
+        MODE_ABT => 4,
+        MODE_UND => 5,
+        else => 0,
+    };
+}
+
+fn validMode(mode: u5) bool {
+    return switch (mode) {
+        MODE_USR, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND, MODE_SYS => true,
+        else => false,
+    };
+}
+
+pub const Cpu = struct {
+    state: State = .{},
+    space: *AddressSpace,
+    cfg: Config,
+    /// The banked r13, r14 and SPSR of every mode (by `bankOf`), while
+    /// that mode is not current; and the r8-r12 of the two r8 banks.
+    bank: Banks = .{},
+    /// CP15 c1: the system control register.
+    sctlr: u32 = 0,
+    /// The ARMv7-A system registers (zero, and unused, on v4T/v5TE).
+    cp15: Cp15 = .{},
+    /// Set by the engine: what to call at a block boundary a superblock
+    /// trace swallowed.
+    clock_hook: ?emu.engine.ClockHook = null,
+
+    /// SCTLR changed what every translated block means. Polled by the
+    /// engine (`takeTbFlush`).
+    tb_flush: bool = false,
+    /// Translation may have changed: the engine checks each block's pages
+    /// again before it next runs (`takeRemap`; one half, the whole space).
+    remap: u2 = 0,
+    /// The translation cache (ARMv7-A). Not snapshotted: it caches what
+    /// the tables say, and a restore flushes it.
+    mmu_tlb: mmu_mod.Tlb = .{},
+    /// What the last failed translation was, for DFSR/IFSR.
+    mmu_fault: mmu_mod.Fault = .{ .fs = 0 },
+    vic: ?*vic_mod.Vic = null,
+    gic: ?*gic_mod.Gic = null,
+    stop: ?Stop = null,
+    redirect: bool = false,
+    /// Exception entry and return, for the binary trace (`emu.trace`).
+    trace_events: ?emu.trace.EventSink = null,
+    sleeping: enum { awake, wfi, idle } = .awake,
+    sleep_pc: u32 = 0,
+    /// The local exclusive monitor (LDREX/STREX), which the interpreter's
+    /// exclusive ops use; taking or returning from an exception clears it.
+    monitor: interp.Monitor = .{},
+    /// SCTLR.A, as a live flag for the interpreter.
+    unalign_trap: bool = false,
+    exit_request: bool = false,
+    last_retired: u64 = 0,
+
+    /// Everything that changes as the guest runs, with no pointers: what a
+    /// snapshot captures (the M profile's `Core`).
+    ///
+    /// `stop` and `redirect` are not in it: both are set and consumed
+    /// inside one `run` -- a helper raises them and the engine reads them
+    /// before the next block -- so a snapshot, which is taken between
+    /// blocks, never has one pending. `restoreCore` clears them.
+    pub const Core = struct {
+        state: State,
+        bank: Banks,
+        sctlr: u32,
+        cp15: Cp15,
+        sleeping: @FieldType(Cpu, "sleeping"),
+        sleep_pc: u32,
+        monitor: interp.Monitor,
+        unalign_trap: bool,
+        exit_request: bool,
+        last_retired: u64,
+        /// The VIC's registers (its `notify` is the core's own).
+        vic: ?[@sizeOf(vic_mod.Vic)]u8,
+        /// The GIC's, likewise.
+        gic: ?[@sizeOf(gic_mod.Gic)]u8,
+    };
+
+    pub fn saveCore(self: *const Cpu) Core {
+        var c = Core{
+            .state = self.state,
+            .bank = self.bank,
+            .sctlr = self.sctlr,
+            .cp15 = self.cp15,
+            .sleeping = self.sleeping,
+            .sleep_pc = self.sleep_pc,
+            .monitor = self.monitor,
+            .unalign_trap = self.unalign_trap,
+            .exit_request = self.exit_request,
+            .last_retired = self.last_retired,
+            .vic = null,
+            .gic = null,
+        };
+        // The pointers are not state (and not the same twice): zero, and
+        // the bytes canonical (no padding garbage; PLAN.md M22, D1).
+        if (self.vic) |v| {
+            var copy = v.*;
+            @memset(std.mem.asBytes(&copy.notify), 0);
+            c.vic = emu.snapfile.canonicalBytes(vic_mod.Vic, &copy);
+        }
+        if (self.gic) |g| {
+            var copy = g.*;
+            @memset(std.mem.asBytes(&copy.notify), 0);
+            copy.peers = null;
+            copy.space = null;
+            c.gic = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
+        }
+        return c;
+    }
+
+    pub fn restoreCore(self: *Cpu, c: Core) void {
+        self.state = c.state;
+        self.bank = c.bank;
+        self.sctlr = c.sctlr;
+        self.cp15 = c.cp15;
+        self.space.tlb.flush();
+        // The translation cache is a cache: whatever it held described the
+        // machine before this one.
+        self.mmu_tlb.flush();
+        self.syncMmu();
+        self.sleeping = c.sleeping;
+        self.sleep_pc = c.sleep_pc;
+        self.monitor = c.monitor;
+        self.unalign_trap = c.unalign_trap;
+        self.exit_request = c.exit_request;
+        self.last_retired = c.last_retired;
+        self.stop = null;
+        self.redirect = false;
+        if (self.vic) |v| if (c.vic) |bytes| {
+            const notify = v.notify;
+            v.* = std.mem.bytesToValue(vic_mod.Vic, &bytes);
+            v.notify = notify;
+        };
+        if (self.gic) |g| if (c.gic) |bytes| {
+            const notify = g.notify;
+            const peers = g.peers;
+            const space = g.space;
+            g.* = std.mem.bytesToValue(gic_mod.Gic, &bytes);
+            g.notify = notify;
+            g.peers = peers;
+            g.space = space;
+        };
+    }
+
+    pub const Banks = struct {
+        sp: [6]u32 = @splat(0),
+        lr: [6]u32 = @splat(0),
+        spsr: [6]u32 = @splat(0),
+        r8_usr: [5]u32 = @splat(0),
+        r8_fiq: [5]u32 = @splat(0),
+    };
+
+    pub fn create(gpa: Allocator, space: *AddressSpace, cfg: Config) !*Cpu {
+        const self = try gpa.create(Cpu);
+        errdefer gpa.destroy(self);
+        self.* = .{ .space = space, .cfg = cfg };
+        if (cfg.vic_base) |base| {
+            self.vic = try vic_mod.Vic.create(gpa, space, base, .{ .ctx = self, .func = vicLines });
+        }
+        if (cfg.gic) |g| {
+            self.gic = try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = vicLines });
+        }
+        return self;
+    }
+
+    pub fn destroy(self: *Cpu, gpa: Allocator) void {
+        if (self.vic) |v| v.destroy(gpa);
+        if (self.gic) |g| g.destroy(gpa);
+        gpa.destroy(self);
+    }
+
+    /// Reset into SVC mode with IRQ, FIQ and aborts masked, at `entry` (the
+    /// image's entry point for a bare-metal boot) -- QEMU's -kernel ELF.
+    pub fn resetAt(self: *Cpu, entry: u32) ?Stop {
+        self.state = .{};
+        self.bank = .{};
+        self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
+        self.cp15 = .{};
+        self.mmu_tlb.flush();
+        if (self.cfg.model.arch == .v7a) {
+            // Out of reset an ARMv7-A core has the MMU and caches off and
+            // unaligned access allowed (SCTLR.A clear); the read-as-one
+            // bits are already one, which is the 0x00c50078 a guest reads
+            // back on QEMU's Cortex-A15.
+            self.sctlr |= SCTLR_RAO;
+        }
+        self.stop = null;
+        self.sleeping = .awake;
+        self.monitor.clear();
+        self.exit_request = false;
+        self.last_retired = 0;
+        self.state.ctl = MODE_SVC | CTL_A | CTL_I | CTL_F;
+        // QEMU's reset leaves Z set (its internal ZF is zero).
+        self.state.zf = 1;
+        self.state.r[15] = entry & ~@as(u32, 1);
+        if (entry & 1 != 0) self.state.ctl |= CTL_T;
+        if (self.cfg.linux_dtb) |dtb| {
+            self.state.r[0] = 0;
+            self.state.r[1] = 0xffff_ffff;
+            self.state.r[2] = dtb;
+        }
+        self.syncUnalign();
+        if (self.vic) |v| v.reset();
+        if (self.gic) |g| {
+            g.reset();
+            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
+            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+        }
+        return null;
+    }
+
+    // -- engine interface --------------------------------------------------
+
+    pub fn stateBytes(self: *Cpu) []u8 {
+        return std.mem.asBytes(&self.state);
+    }
+
+    pub fn pc(self: *Cpu) u64 {
+        return self.state.r[15];
+    }
+
+    /// The state the engine reads between blocks (`pc`, `mode`): r15,
+    /// ITSTATE and the control bits (the T bit).
+    pub const engine_state: []const [2]u32 = &.{
+        .{ @offsetOf(State, "r") + 15 * 4, 4 },
+        .{ @offsetOf(State, "itstate"), 4 },
+        .{ @offsetOf(State, "ctl"), 4 },
+    };
+
+    pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
+        self.state.r[15] = @truncate(at);
+        self.state.itstate = @truncate(extra);
+    }
+
+    fn thumb(self: *const Cpu) bool {
+        return self.state.ctl & CTL_T != 0;
+    }
+
+    pub fn mode(self: *Cpu) u64 {
+        var m: u64 = self.state.itstate;
+        if (self.thumb()) m |= lift.MODE_THUMB;
+        // Privilege, where there is an MMU to care: a block fetched from a
+        // privileged-only page must not be reused in User mode, where the
+        // fetch aborts. Keyed rather than flushed, so switching mode does
+        // not throw away the blocks of the mode being left.
+        if (self.cfg.model.arch == .v7a and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
+        if (self.fpReady()) m |= lift.MODE_FP_READY;
+        if (self.state.ctl & CTL_E != 0) m |= lift.MODE_BE;
+        return m;
+    }
+
+    /// May an FP instruction run now: FPEXC.EN set, and CPACR granting
+    /// coprocessors 10 and 11 at this privilege level (01: PL1 only, 11:
+    /// PL0 too)? Otherwise it is UNDEFINED -- which is how Linux switches
+    /// FP contexts lazily.
+    fn fpReady(self: *const Cpu) bool {
+        return self.fpAccess() and self.state.fpexc & (1 << 30) != 0;
+    }
+
+    /// CPACR's grant of coprocessors 10 and 11 at the current level.
+    fn fpAccess(self: *const Cpu) bool {
+        if (self.cfg.model.fpu == null) return false;
+        const cp10 = (self.cp15.cpacr >> 20) & 3;
+        const cp11 = (self.cp15.cpacr >> 22) & 3;
+        const need: u32 = if (self.curMode() == MODE_USR) 3 else 1;
+        return cp10 & need == need and cp11 & need == need and cp10 != 2 and cp11 != 2;
+    }
+
+    fn thumbProfile(self: *const Cpu) decode.Profile {
+        return switch (self.cfg.model.arch) {
+            .v4t => .a_v4t,
+            .v5te => .a_v5te,
+            .v7a => .a_v7a,
+        };
+    }
+
+    pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu }, @truncate(at), m, max_insns, b);
+    }
+
+    pub fn monitorPtr(self: *Cpu) *interp.Monitor {
+        return &self.monitor;
+    }
+
+    pub fn trapUnalignedPtr(self: *Cpu) *const bool {
+        return &self.unalign_trap;
+    }
+
+    pub fn exitRequestPtr(self: *Cpu) *bool {
+        return &self.exit_request;
+    }
+
+    /// Unaligned word and halfword accesses fault with SCTLR.A -- and, on
+    /// ARMv7-A, whenever the MMU is off: every data access is then to
+    /// Strongly-ordered memory, where an unaligned one faults whatever A
+    /// says (DDI 0406C A3.5.1, B3.2.1). QEMU does the same.
+    fn syncUnalign(self: *Cpu) void {
+        const mmu_off = self.cfg.model.arch == .v7a and self.sctlr & 1 == 0;
+        self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
+    }
+
+    pub fn takeStop(self: *Cpu) ?Stop {
+        defer self.stop = null;
+        return self.stop;
+    }
+
+    pub fn redirected(self: *Cpu) bool {
+        defer self.redirect = false;
+        return self.redirect;
+    }
+
+    pub fn isSleeping(self: *Cpu) bool {
+        return self.sleeping != .awake;
+    }
+
+    /// The generic timer's next rising output, the only thing the core
+    /// wakes itself for.
+    pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
+        if (self.gic == null) return null;
+        return self.cp15.timer.nextDue(now);
+    }
+
+    /// The soonest clock at which the core has something to do by itself
+    /// (the generic timer firing), so a superblock trace is not run past
+    /// the boundary where it would have been taken.
+    pub fn nextDue(self: *const Cpu) u64 {
+        if (self.gic == null) return std.math.maxInt(u64);
+        return self.cp15.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+    }
+
+    /// Drive the timer PPIs from the counter at `now`.
+    fn updateTimer(self: *Cpu, now: u64) void {
+        const g = self.gic orelse return;
+        const t = &self.cp15.timer;
+        g.setInput(gic_mod.PPI_PHYS_TIMER, t.phys.output(now));
+        g.setInput(gic_mod.PPI_VIRT_TIMER, t.virt.output(t.virtCount(now)));
+    }
+
+    pub fn sleepStop(self: *Cpu) Stop {
+        return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
+    }
+
+    pub fn resyncClock(self: *Cpu, now: u64) void {
+        self.last_retired = now;
+    }
+
+    // -- CPSR and the banks ------------------------------------------------
+
+    /// The mode CPSR says the core is in. Not `mode()`, which is the
+    /// block-cache key (the IT state and the instruction set) and is never
+    /// a mode number -- a privilege check written against it is dead code,
+    /// which is exactly how User mode came to be treated as privileged by
+    /// the MMU and by CP15.
+    fn curMode(self: *const Cpu) u5 {
+        return @truncate(self.state.ctl);
+    }
+
+    pub fn cpsr(self: *const Cpu) u32 {
+        return cpsrOf(&self.state);
+    }
+
+    /// Switch to `new` mode, swapping the banked registers.
+    fn setMode(self: *Cpu, new: u5) void {
+        const s = &self.state;
+        const old = self.curMode();
+        const ob = bankOf(old);
+        const nb = bankOf(new);
+        if (ob != nb) {
+            self.bank.sp[ob] = s.r[13];
+            self.bank.lr[ob] = s.r[14];
+            self.bank.spsr[ob] = s.spsr;
+            if (old == MODE_FIQ) {
+                @memcpy(&self.bank.r8_fiq, s.r[8..13]);
+                @memcpy(s.r[8..13], &self.bank.r8_usr);
+            } else if (new == MODE_FIQ) {
+                @memcpy(&self.bank.r8_usr, s.r[8..13]);
+                @memcpy(s.r[8..13], &self.bank.r8_fiq);
+            }
+            s.r[13] = self.bank.sp[nb];
+            s.r[14] = self.bank.lr[nb];
+            s.spsr = if (nb == 0) 0 else self.bank.spsr[nb];
+        }
+        s.ctl = (s.ctl & ~@as(u32, 0x1f)) | new;
+        // Privilege decides what the fast path may cache under the MMU:
+        // crossing into or out of User mode drops it.
+        if ((old == MODE_USR) != (new == MODE_USR) and self.space.mmu != null) self.space.tlb.flush();
+    }
+
+    /// Write the CPSR (an exception return, or MSR with `mask` per byte:
+    /// bit 0 control, 1 extension, 2 status, 3 flags).
+    fn writeCpsr(self: *Cpu, v: u32, mask: u4, allow_t: bool) void {
+        const s = &self.state;
+        const privileged = self.curMode() != MODE_USR;
+        if (mask & 8 != 0) {
+            s.nf = (v >> 31) & 1;
+            s.zf = (v >> 30) & 1;
+            s.cf = (v >> 29) & 1;
+            s.vf = (v >> 28) & 1;
+            if (self.cfg.model.arch != .v4t) s.qf = (v >> 27) & 1;
+            if (allow_t) s.itstate = (s.itstate & 0xfc) | ((v >> 25) & 3);
+        }
+        // E may be written at any privilege (DDI 0406C B1.3.3), as SETEND
+        // can; the rest of that byte only at PL1.
+        if (mask & 2 != 0 and self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (v & CTL_E);
+        if (!privileged) return;
+        if (mask & 4 != 0 and self.cfg.model.arch == .v7a) s.ge = (v >> 16) & 0xf;
+        if (mask & 2 != 0) {
+            if (allow_t) s.itstate = (s.itstate & 3) | (((v >> 10) & 0x3f) << 2);
+            if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~@as(u32, 0x300)) | (v & 0x300);
+        }
+        if (mask & 1 != 0) {
+            const t_bit = if (allow_t) v & CTL_T else s.ctl & CTL_T;
+            s.ctl = (s.ctl & ~@as(u32, 0xe0)) | (v & 0xc0) | t_bit;
+            const m: u5 = @truncate(v);
+            if (validMode(m)) self.setMode(m);
+        }
+    }
+
+    // -- exceptions --------------------------------------------------------
+
+    pub const Exception = enum(u3) { reset, undef, svc, pabt, dabt, irq = 6, fiq = 7 };
+
+    /// Take exception `e` with LR `lr`.
+    fn takeException(self: *Cpu, e: Exception, lr: u32) void {
+        const s = &self.state;
+        const old = self.cpsr();
+        const new: u5 = switch (e) {
+            .reset, .svc => MODE_SVC,
+            .undef => MODE_UND,
+            .pabt, .dabt => MODE_ABT,
+            .irq => MODE_IRQ,
+            .fiq => MODE_FIQ,
+        };
+        self.setMode(new);
+        s.spsr = old;
+        s.r[14] = lr;
+        s.ctl &= ~CTL_T;
+        s.ctl |= CTL_I;
+        if (e == .fiq or e == .reset) s.ctl |= CTL_F;
+        // Exceptions are taken in the endianness SCTLR.EE names.
+        if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (if (self.sctlr & (1 << 25) != 0) CTL_E else 0);
+        if (self.cfg.model.arch == .v7a and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
+        s.itstate = 0;
+        self.monitor.clear();
+        // SCTLR.V picks the high vectors; otherwise ARMv7-A takes the base
+        // from VBAR, where earlier architectures always used 0.
+        const base: u32 = if (self.sctlr & (1 << 13) != 0)
+            0xffff_0000
+        else if (self.cfg.model.arch == .v7a)
+            self.cp15.vbar & ~@as(u32, 0x1f)
+        else
+            0;
+        s.r[15] = base + @as(u32, @intFromEnum(e)) * 4;
+        self.sleeping = .awake;
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = @intFromEnum(e), .from = lr, .to = s.r[15] });
+    }
+
+    /// An exception raised inside a helper at the instruction `at`: taken,
+    /// or a stop.
+    fn raise(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop) interp.HelperError!u64 {
+        if (why == .undefined_instruction and why.undefined_instruction.insn != 0) {
+            if (self.cfg.fault_log) |w| {
+                w.print("fault: undef at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ at, why.undefined_instruction.insn }) catch {};
+                w.flush() catch {};
+            }
+        } else self.logFault(e, at);
+        if (self.cfg.stop_on_fault) return self.stopWith(why);
+        self.takeException(e, lr);
+        self.redirect = true;
+        return interp.HelperError.Stop;
+    }
+
+    fn logFault(self: *Cpu, e: Exception, at: u32) void {
+        const w = self.cfg.fault_log orelse return;
+        w.print("fault: {t} at pc=0x{x:0>8}\n", .{ e, at }) catch {};
+        w.flush() catch {};
+    }
+
+    pub fn onMemFault(self: *Cpu, f: emu.engine.MemFault) ?Stop {
+        const at: u32 = @truncate(f.pc);
+        if (self.cfg.stop_on_fault) {
+            return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
+        }
+        self.state.r[15] = at;
+        if (self.cfg.model.arch == .v7a) self.setFaultRegs(f);
+        if (f.kind == .fetch) {
+            self.logFault(.pabt, at);
+            self.takeException(.pabt, at +% 4);
+        } else {
+            self.logFault(.dabt, at);
+            self.takeException(.dabt, at +% 8);
+        }
+        return null;
+    }
+
+    /// DFSR/DFAR (or IFSR/IFAR) for the fault being taken, in the
+    /// short-descriptor format: FS[3:0] in bits 3:0, the domain in 7:4,
+    /// FS[4] in bit 10 and, for a data abort, WnR in bit 11. A failure
+    /// that was not a translation fault -- nothing mapped at the physical
+    /// address, a device refusing the access -- is a synchronous external
+    /// abort, which is what it is.
+    fn setFaultRegs(self: *Cpu, f: emu.engine.MemFault) void {
+        // With TTBCR.EAE every abort reports in the long format (bit 9).
+        var v: u32 = if (self.lpae()) @as(u32, switch (f.err) {
+            error.Translation => self.mmu_fault.fs,
+            error.Unaligned => mmu_mod.LongFs.alignment,
+            else => mmu_mod.LongFs.external,
+        }) | (1 << 9) else blk: {
+            const fs: u32 = switch (f.err) {
+                error.Translation => self.mmu_fault.fs,
+                error.Unaligned => mmu_mod.Fs.alignment,
+                else => mmu_mod.Fs.external,
+            };
+            const domain: u32 = if (f.err == error.Translation) self.mmu_fault.domain else 0;
+            break :blk (fs & 0xf) | (domain << 4) | ((fs >> 4) << 10);
+        };
+        if (f.kind == .fetch) {
+            self.cp15.ifsr = v;
+            self.cp15.ifar = @truncate(f.va);
+            return;
+        }
+        if (f.kind == .write) v |= 1 << 11; // WnR
+        self.cp15.dfsr = v;
+        self.cp15.dfar = @truncate(f.va);
+    }
+
+    pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
+        _ = space;
+        self.last_retired = now;
+        self.updateTimer(now);
+        const s = &self.state;
+        const irq = if (self.vic) |v| v.irqOut() else if (self.gic) |g| g.irqOut() else false;
+        const fiq = if (self.vic) |v| v.fiqOut() else if (self.gic) |g| g.fiqOut() else false;
+        if (fiq and s.ctl & CTL_F == 0) {
+            settle.run(); // the entry reads the CPSR and banks registers
+            self.takeException(.fiq, s.r[15] +% 4);
+        } else if (irq and s.ctl & CTL_I == 0) {
+            settle.run();
+            self.takeException(.irq, s.r[15] +% 4);
+        } else if (self.sleeping != .awake and (irq or fiq)) {
+            self.sleeping = .awake; // masked, but WFI still wakes
+        }
+        return null;
+    }
+
+    /// Would `beforeBlock` at `now` do anything but note the time? Not if
+    /// the VIC or GIC asked to be looked at (`exit_request`), translation
+    /// or the blocks are to change, or the timer outputs are no longer
+    /// what the GIC was last given; an interrupt cannot have become
+    /// deliverable otherwise, since MSR, CPS and every exception return end
+    /// their block with `exit_tb` or a computed exit, never a direct one.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.tb_flush or self.remap != 0 or self.sleeping != .awake) return false;
+        if (self.gic) |g| {
+            const t = &self.cp15.timer;
+            if (g.inputLevel(gic_mod.PPI_PHYS_TIMER) != t.phys.output(now)) return false;
+            if (g.inputLevel(gic_mod.PPI_VIRT_TIMER) != t.virt.output(t.virtCount(now))) return false;
+        }
+        self.last_retired = now;
+        return true;
+    }
+
+    fn vicLines(ctx: ?*anyopaque) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        self.exit_request = true;
+    }
+
+    pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
+        return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
+    }
+
+    /// A text trace line from a state alone: what `writeTrace` writes, and
+    /// what `ladybug trace render` uses on a binary trace.
+    pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
+        _ = flags;
+        var st: State = .{};
+        // A short state (a hostile trace) renders with the rest zero.
+        const n = @min(bytes.len, @sizeOf(State));
+        @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
+        const r = st.r;
+        try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
+        for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, r[i] });
+        try w.print(" sp={x:0>8} lr={x:0>8} cpsr={x:0>8}\n", .{ r[13], r[14], cpsrOf(&st) });
+    }
+
+    fn cpsrOf(s: *const State) u32 {
+        const it = s.itstate & 0xff;
+        return (s.nf << 31) | (s.zf << 30) | (s.cf << 29) | (s.vf << 28) | (s.qf << 27) |
+            ((it & 3) << 25) | ((s.ge & 0xf) << 16) | ((it >> 2) << 10) | (s.ctl & 0x3ff);
+    }
+
+    pub fn regSink(self: *Cpu) emu.inject.RegSink {
+        return .{ .ctx = self, .set = regSet };
+    }
+
+    fn regSet(ctx: *anyopaque, reg: u8, value: u64) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (reg < 16) self.state.r[reg] = @truncate(value);
+    }
+
+    pub fn irqSink(self: *Cpu) emu.plugin.IrqSink {
+        return .{ .ctx = self, .func = irqLine };
+    }
+
+    fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
+        _ = source;
+        const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        if (self.vic) |v| v.setLine(irq, level);
+        if (self.gic) |g| g.setLine(irq, level);
+    }
+
+    // -- helpers -------------------------------------------------------------
+
+    fn from(ctx: ?*anyopaque) *Cpu {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
+        self.stop = s;
+        return interp.HelperError.Stop;
+    }
+
+    /// BXWritePC: bit 0 picks the instruction set.
+    fn bxWritePc(self: *Cpu, target: u32) void {
+        if (target & 1 != 0) {
+            self.state.ctl |= CTL_T;
+            self.state.r[15] = target & ~@as(u32, 1);
+        } else {
+            self.state.ctl &= ~CTL_T;
+            self.state.r[15] = target & ~@as(u32, 3);
+        }
+    }
+
+    fn hBxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        from(ctx).bxWritePc(@truncate(args[0]));
+        return 0;
+    }
+
+    fn hExcReturn(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const target: u32 = @truncate(args[0]);
+        if (bankOf(self.curMode()) == 0) {
+            // No SPSR in User/System mode: UNPREDICTABLE; a plain branch.
+            self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
+            return 0;
+        }
+        const old_mode = self.curMode();
+        self.writeCpsr(self.state.spsr, 0xf, true);
+        self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = old_mode, .from = target, .to = self.state.r[15] });
+        return 0;
+    }
+
+    fn hUndefined(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[0]);
+        const raw: u32 = @truncate(args[1]);
+        const len: u32 = if (!self.thumb()) 4 else if (raw > 0xffff) 4 else 2;
+        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
+    }
+
+    /// Where mode `m`'s SP lives now: r13 if it is the current bank's,
+    /// else its bank slot.
+    fn bankedSp(self: *Cpu, m: u5) *u32 {
+        return if (bankOf(m) == bankOf(self.curMode())) &self.state.r[13] else &self.bank.sp[bankOf(m)];
+    }
+
+    fn hBankedSp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const m: u5 = @truncate(args[0]);
+        const at: u32 = @truncate(args[1]);
+        const next: u32 = @truncate(args[2]);
+        // SRS is UNDEFINED in User mode; in System mode, or to a mode that
+        // does not exist, UNPREDICTABLE -- undefined here too.
+        if (bankOf(self.curMode()) == 0 or !validMode(m) or m == MODE_USR or m == MODE_SYS) {
+            self.state.r[15] = at;
+            return self.raise(.undef, next, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        return self.bankedSp(m).*;
+    }
+
+    fn hBankedSpSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.bankedSp(@truncate(args[0])).* = @truncate(args[1]);
+        return 0;
+    }
+
+    /// RFE: as an exception return, with the CPSR from memory. In User
+    /// mode (UNPREDICTABLE) only the flags change, as MSR's would.
+    fn hRfe(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const target: u32 = @truncate(args[1]);
+        const old_mode = self.curMode();
+        self.writeCpsr(@truncate(args[0]), 0xf, true);
+        self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = old_mode, .from = target, .to = self.state.r[15] });
+        return 0;
+    }
+
+    fn hSetend(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.state.ctl = (self.state.ctl & ~CTL_E) | (if (args[0] != 0) CTL_E else 0);
+        return 0;
+    }
+
+    /// HVC: PSCI, as QEMU implements it for a guest without EL2/EL3
+    /// (target/arm/psci.c) -- one CPU, so CPU_ON finds it already on. With
+    /// no PSCI on the machine HVC is UNDEFINED, as on a core with no Hyp
+    /// mode; with it, every HVC is a PSCI call and a function it does not
+    /// know answers NOT_SUPPORTED. r15 already holds the next instruction.
+    fn hHvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[0]);
+        const r = &self.state.r;
+        const NOT_SUPPORTED: u32 = @bitCast(@as(i32, -1));
+        const INVALID: u32 = @bitCast(@as(i32, -2));
+        const DENIED: u32 = @bitCast(@as(i32, -3));
+        const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
+        const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
+        if (!self.cfg.psci) {
+            return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        // With PSCI on the HVC conduit every HVC is a PSCI call, as in
+        // QEMU: a function it does not know answers NOT_SUPPORTED.
+        if (std.mem.indexOfScalar(u32, &known, r[0]) == null) {
+            r[0] = NOT_SUPPORTED;
+            return 0;
+        }
+        const mpidr_ok = struct {
+            fn f(m: u32) bool {
+                return m & 0x00ff_ffff == 0; // affinity 0.0.0: the only CPU
+            }
+        }.f;
+        r[0] = switch (r[0]) {
+            0x8400_0000 => 0x0001_0001, // PSCI_VERSION: 1.1
+            0x8400_0006 => 2, // MIGRATE_INFO_TYPE: no Trusted OS to migrate
+            0x8400_000a => switch (r[1]) {
+                // PSCI_FEATURES: what QEMU implements.
+                0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004 => 0,
+                else => NOT_SUPPORTED,
+            },
+            0x8400_0004, 0xc400_0004 => if (r[2] != 0 or !mpidr_ok(r[1])) INVALID else 0, // AFFINITY_INFO: on
+            0x8400_0003, 0xc400_0003 => if (mpidr_ok(r[1])) ALREADY_ON else INVALID, // CPU_ON
+            0x8400_0005, 0xc400_0005 => NOT_SUPPORTED, // MIGRATE
+            0x8400_0001, 0xc400_0001 => blk: {
+                // CPU_SUSPEND: a power-down state is refused; standby is WFI.
+                if (r[1] & (1 << 16) != 0) break :blk DENIED;
+                self.sleeping = .wfi;
+                self.sleep_pc = at;
+                break :blk 0;
+            },
+            0x8400_0002, 0x8400_0008 => return self.stopWith(.{ .halt = at }), // CPU_OFF, SYSTEM_OFF
+            0x8400_0009 => return self.stopWith(.{ .reset_request = at }), // SYSTEM_RESET
+            else => unreachable,
+        };
+        return 0;
+    }
+
+    fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        _ = args;
+        // r15 already holds the next instruction: the return address.
+        self.takeException(.svc, self.state.r[15]);
+        return 0;
+    }
+
+    fn hWfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.sleeping = .wfi;
+        self.sleep_pc = @truncate(args[0]);
+        return 0;
+    }
+
+    fn hIdle(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        // A branch to itself with interrupts that can come: keep running.
+        if ((self.vic != null or self.gic != null) and self.state.ctl & CTL_I == 0) return 0;
+        self.sleeping = .idle;
+        self.sleep_pc = @truncate(args[0]);
+        return 0;
+    }
+
+    fn hBkpt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        return self.stopWith(.{ .bkpt = .{ .pc = args[0], .imm = @truncate(args[1]) } });
+    }
+
+    fn hDiv0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = ctx;
+        _ = args;
+        return 0; // the A profile's divide by zero gives zero
+    }
+
+    fn hUserGet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const r: usize = @intCast(args[0]);
+        const m = self.curMode();
+        if (r <= 12) {
+            if (m == MODE_FIQ and r >= 8) return self.bank.r8_usr[r - 8];
+            return self.state.r[r];
+        }
+        if (bankOf(m) == 0) return self.state.r[r];
+        return if (r == 13) self.bank.sp[0] else self.bank.lr[0];
+    }
+
+    fn hUserSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const r: usize = @intCast(args[0]);
+        const v: u32 = @truncate(args[1]);
+        const m = self.curMode();
+        if (r <= 12) {
+            if (m == MODE_FIQ and r >= 8) self.bank.r8_usr[r - 8] = v else self.state.r[r] = v;
+        } else if (bankOf(m) == 0) {
+            self.state.r[r] = v;
+        } else if (r == 13) self.bank.sp[0] = v else self.bank.lr[0] = v;
+        return 0;
+    }
+
+    fn hPsrRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] == 1) return self.state.spsr;
+        // MRS reads CPSR without the execution state bits (T, IT).
+        return self.cpsr() & ~@as(u32, 0x0600_fc20);
+    }
+
+    fn hPsrWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const mask: u4 = @truncate(args[1]);
+        const v: u32 = @truncate(args[2]);
+        if (args[0] == 1) {
+            if (bankOf(self.curMode()) == 0) return 0;
+            var m: u32 = 0;
+            for (0..4) |i| {
+                if (mask & (@as(u4, 1) << @intCast(i)) != 0) m |= @as(u32, 0xff) << @intCast(i * 8);
+            }
+            self.state.spsr = (self.state.spsr & ~m) | (v & m);
+            return 0;
+        }
+        self.writeCpsr(v, mask, false);
+        return 0;
+    }
+
+    /// CP15 on the ARMv5 cores: the ID registers, the control register
+    /// (MMU off: the V bit and alignment checking matter), and the cache
+    /// and TLB maintenance operations (nothing to do); wait for interrupt.
+    fn hCpRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const at: u32 = @truncate(args[1]);
+        if (self.thumbEeReg(enc, false)) |r| return r.*;
+        if ((enc >> 16) & 0xf != 15) return self.undefAt(at);
+        const op1 = (enc >> 12) & 7;
+        const crn = (enc >> 8) & 0xf;
+        const crm = (enc >> 4) & 0xf;
+        const op2 = enc & 7;
+        if (self.cfg.model.arch == .v7a) {
+            // User mode may read the two thread-ID registers meant for it
+            // and nothing else; everything else is UNDEFINED there.
+            const priv = self.curMode() != MODE_USR;
+            if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and op2 == 3) and
+                !(crn == 14 and self.pl0Timer(crm, op2, false))) return self.undefAt(at);
+            return self.cp15Read(op1, crn, crm, op2);
+        }
+        return switch (crn) {
+            0 => switch (op2) {
+                1 => self.cfg.model.ctr,
+                else => if (crm == 0) self.cfg.model.midr else 0,
+            },
+            1 => self.sctlr,
+            // Test-and-clean the data cache: always clean (Z set in APSR).
+            7 => if (crm == 10 or crm == 14) @as(u64, 1 << 30) else 0,
+            else => 0,
+        };
+    }
+
+    /// ARMv7-A's CP15 read side. The feature registers report what this
+    /// core actually does, because a guest -- Linux above all -- decides
+    /// what to use from them: no Security or Virtualization Extensions, a
+    /// VMSAv7 MMU with the short and long descriptor formats, Thumb-2 and
+    /// the DSP instructions, and no cache to maintain.
+    fn cp15Read(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32) u64 {
+        const c = &self.cp15;
+        return switch (crn) {
+            0 => switch (op1) {
+                0 => switch (crm) {
+                    0 => switch (op2) {
+                        0 => self.cfg.model.midr,
+                        1 => self.cfg.model.ctr,
+                        2 => 0, // TCMTR: no tightly coupled memory
+                        3 => 0, // TLBTR: unified, not separate
+                        5 => 0, // MPIDR: one processor, affinity 0
+                        6 => 0x0f0f_0f0f, // REVIDR
+                        else => self.cfg.model.midr,
+                    },
+                    1 => switch (op2) {
+                        0 => 0x0000_1131, // ID_PFR0: A32 and T32, no ThumbEE
+                        // ID_PFR1: programmers model v7, no Security/Virt;
+                        // the generic timer with a GIC to deliver it.
+                        1 => if (self.gic != null) 0x0001_0011 else 0x0000_0011,
+                        2 => 0x0000_0000, // ID_DFR0: no debug
+                        3 => 0, // ID_AFR0
+                        4 => 0x1010_1105, // ID_MMFR0: VMSAv7, PXN, no shareability levels
+                        5 => 0x4000_0000, // ID_MMFR1
+                        6 => 0x0122_0000, // ID_MMFR2: TLB maintenance
+                        7 => 0x0001_1142, // ID_MMFR3: hierarchical maintenance, no coherent walk
+                        else => 0,
+                    },
+                    2 => switch (op2) {
+                        0 => 0x0001_0110 | @as(u32, if (self.cfg.model.idiv) 0x0200_0000 else 0), // ID_ISAR0
+                        1 => 0x1311_1011, // ID_ISAR1
+                        2 => 0x2111_2041, // ID_ISAR2
+                        3 => 0x1111_2131, // ID_ISAR3
+                        4 => 0x0010_1142, // ID_ISAR4
+                        5 => 0, // ID_ISAR5
+                        else => 0,
+                    },
+                    else => 0,
+                },
+                1 => switch (op2) {
+                    0 => 0x700f_e01a, // CCSIDR, as QEMU reports for a 32K L1
+                    1 => 0x0a20_0023, // CLIDR: one level, instruction and data
+                    7 => 0, // AIDR
+                    else => 0,
+                },
+                2 => c.csselr,
+                else => 0,
+            },
+            1 => switch (op1) {
+                0 => switch (op2) {
+                    0 => self.sctlr,
+                    1 => c.actlr,
+                    2 => c.cpacr,
+                    else => 0,
+                },
+                else => 0,
+            },
+            2 => switch (op2) {
+                0 => @as(u32, @truncate(c.ttbr0)),
+                1 => @as(u32, @truncate(c.ttbr1)),
+                2 => c.ttbcr,
+                else => 0,
+            },
+            3 => c.dacr,
+            5 => switch (crm) {
+                0 => if (op2 == 0) c.dfsr else c.ifsr,
+                1 => if (op2 == 0) c.adfsr else c.aifsr,
+                else => 0,
+            },
+            6 => switch (op2) {
+                0 => c.dfar,
+                2 => c.ifar,
+                else => 0,
+            },
+            7 => if (crm == 4 and op2 == 0) @as(u32, @truncate(c.par)) else 0,
+            9, 11 => 0, // performance monitors, implementation defined
+            10 => switch (crm) {
+                2 => switch (op2) {
+                    0 => if (self.lpae()) c.mair0 else c.prrr,
+                    1 => if (self.lpae()) c.mair1 else c.nmrr,
+                    else => 0,
+                },
+                3 => if (op2 == 0) c.mair0 else c.mair1, // AMAIR
+                else => 0,
+            },
+            12 => if (crm == 0 and op2 == 0) c.vbar else 0,
+            14 => self.timerRead(op1, crm, op2),
+            13 => switch (op2) {
+                0 => 0, // FCSEIDR: not implemented (reads as zero)
+                1 => c.contextidr,
+                2 => c.tpidrurw,
+                3 => c.tpidruro,
+                4 => c.tpidrprw,
+                else => 0,
+            },
+            else => 0,
+        };
+    }
+
+    /// MRRC: the 64-bit coprocessor registers. `enc` packs the
+    /// coprocessor (19:16), opc1 (15:12) and CRm (3:0) -- there is no CRn
+    /// in this form.
+    fn hCpRead64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const at: u32 = @truncate(args[1]);
+        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, false)) return self.undefAt(at);
+        const op1 = (enc >> 12) & 0xf;
+        const crm = enc & 0xf;
+        return switch (crm) {
+            2 => switch (op1) {
+                0 => self.cp15.ttbr0,
+                1 => self.cp15.ttbr1,
+                else => 0,
+            },
+            7 => self.cp15.par,
+            14 => switch (op1) {
+                0 => self.last_retired, // CNTPCT
+                1 => self.cp15.timer.virtCount(self.last_retired), // CNTVCT
+                2 => self.cp15.timer.phys.cval,
+                3 => self.cp15.timer.virt.cval,
+                else => 0,
+            },
+            else => 0,
+        };
+    }
+
+    /// MCRR, likewise.
+    fn hCpWrite64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const v = args[1];
+        const at: u32 = @truncate(args[2]);
+        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, true)) return self.undefAt(at);
+        const op1 = (enc >> 12) & 0xf;
+        const crm = enc & 0xf;
+        switch (crm) {
+            2 => switch (op1) {
+                0 => {
+                    self.cp15.ttbr0 = v;
+                    self.flushTranslations();
+                },
+                1 => {
+                    self.cp15.ttbr1 = v;
+                    self.flushTranslations();
+                },
+                else => {},
+            },
+            7 => self.cp15.par = v,
+            14 => {
+                switch (op1) {
+                    2 => self.cp15.timer.phys.cval = v,
+                    3 => self.cp15.timer.virt.cval = v,
+                    else => {},
+                }
+                self.updateTimer(self.last_retired);
+            },
+            else => {},
+        }
+        return 0;
+    }
+
+    /// CP14 opc1 6 on ARMv7-A: TEECR (c0, c0, 0) and TEEHBR (c1, c0, 0),
+    /// if this access may reach them. TEECR is privileged; User mode may
+    /// use TEEHBR unless TEECR.XED says not.
+    fn thumbEeReg(self: *Cpu, enc: u32, write: bool) ?*u32 {
+        _ = write;
+        if (self.cfg.model.arch != .v7a or (enc >> 16) & 0xf != 14) return null;
+        if ((enc >> 12) & 7 != 6 or (enc >> 4) & 0xf != 0 or enc & 7 != 0) return null;
+        const user = self.curMode() == MODE_USR;
+        return switch ((enc >> 8) & 0xf) {
+            0 => if (user) null else &self.cp15.teecr,
+            1 => if (user and self.cp15.teecr & 1 != 0) null else &self.cp15.teehbr,
+            else => null,
+        };
+    }
+
+    /// May User mode reach this c14 register? CNTKCTL decides: PL0PCTEN
+    /// (bit 0) and PL0VCTEN (1) open the counters and, either, CNTFRQ for
+    /// reading; PL0VTEN (8) and PL0PTEN (9) the virtual and physical timer
+    /// registers. Linux opens the virtual counter for its vDSO.
+    fn pl0Timer(self: *const Cpu, crm: u32, op2: u32, write: bool) bool {
+        if (self.gic == null) return false;
+        const k = self.cp15.timer.kctl;
+        return switch (crm) {
+            0 => op2 == 0 and !write and k & 3 != 0,
+            2 => op2 <= 1 and k & (1 << 9) != 0,
+            3 => op2 <= 1 and k & (1 << 8) != 0,
+            else => false,
+        };
+    }
+
+    fn pl0Timer64(self: *const Cpu, enc: u32, write: bool) bool {
+        if (self.gic == null or enc & 0xf != 14) return false;
+        const k = self.cp15.timer.kctl;
+        return switch ((enc >> 12) & 0xf) {
+            0 => !write and k & 1 != 0, // CNTPCT
+            1 => !write and k & 2 != 0, // CNTVCT
+            2 => k & (1 << 9) != 0, // CNTP_CVAL
+            3 => k & (1 << 8) != 0, // CNTV_CVAL
+            else => false,
+        };
+    }
+
+    /// The generic timer's 32-bit registers (c14). With no GIC to deliver
+    /// its interrupts there is no timer, and they read as zero.
+    fn timerRead(self: *const Cpu, op1: u32, crm: u32, op2: u32) u32 {
+        if (self.gic == null or op1 != 0) return 0;
+        const t = &self.cp15.timer;
+        const now = self.last_retired;
+        return switch (crm) {
+            0 => if (op2 == 0) t.frq else 0,
+            1 => if (op2 == 0) t.kctl else 0,
+            2 => switch (op2) {
+                0 => t.phys.readTval(now),
+                1 => t.phys.readCtl(now),
+                else => 0,
+            },
+            3 => switch (op2) {
+                0 => t.virt.readTval(t.virtCount(now)),
+                1 => t.virt.readCtl(t.virtCount(now)),
+                else => 0,
+            },
+            else => 0,
+        };
+    }
+
+    fn timerWrite(self: *Cpu, op1: u32, crm: u32, op2: u32, v: u32) void {
+        if (self.gic == null or op1 != 0) return;
+        const t = &self.cp15.timer;
+        const now = self.last_retired;
+        switch (crm) {
+            0 => if (op2 == 0) {
+                t.frq = v;
+            },
+            1 => if (op2 == 0) {
+                t.kctl = v & 0x3ff;
+            },
+            2 => switch (op2) {
+                0 => t.phys.writeTval(now, v),
+                1 => t.phys.writeCtl(v),
+                else => {},
+            },
+            3 => switch (op2) {
+                0 => t.virt.writeTval(t.virtCount(now), v),
+                1 => t.virt.writeCtl(v),
+                else => {},
+            },
+            else => {},
+        }
+        self.updateTimer(now);
+    }
+
+    /// Is the long-descriptor (LPAE) format selected? TTBCR.EAE.
+    pub fn lpae(self: *const Cpu) bool {
+        return self.cfg.model.arch == .v7a and self.cp15.ttbcr & (1 << 31) != 0;
+    }
+
+    fn hCpWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const v: u32 = @truncate(args[1]);
+        const at: u32 = @truncate(args[2]);
+        if (self.thumbEeReg(enc, true)) |r| {
+            r.* = if (r == &self.cp15.teecr) v & 1 else v & ~@as(u32, 3);
+            return 0;
+        }
+        if ((enc >> 16) & 0xf != 15) return self.undefAt(at);
+        const op1 = (enc >> 12) & 7;
+        const crn = (enc >> 8) & 0xf;
+        const crm = (enc >> 4) & 0xf;
+        const op2 = enc & 7;
+        if (self.cfg.model.arch == .v7a) {
+            // Writing any of these from User mode is UNDEFINED, including
+            // the thread-ID register User mode may read -- but for the
+            // timers CNTKCTL hands it.
+            if (self.curMode() == MODE_USR and !(crn == 14 and op1 == 0 and self.pl0Timer(crm, op2, true))) return self.undefAt(at);
+            self.cp15Write(op1, crn, crm, op2, v, at);
+            return 0;
+        }
+        switch (crn) {
+            1 => {
+                // ARM926: V (13), I (12), R/S (9:8), B (7), C (2), A (1), M (0).
+                self.sctlr = v & 0x0000_3387;
+                self.syncUnalign();
+            },
+            7 => if (crm == 0 and op2 == 4) {
+                self.sleeping = .wfi; // wait for interrupt
+                self.sleep_pc = at;
+            },
+            else => {},
+        }
+        return 0;
+    }
+
+    /// ARMv7-A's CP15 write side. A write that changes how addresses are
+    /// translated, or where the vectors are, also has to reach the block
+    /// cache and the soft TLB -- the architecture requires an ISB after
+    /// such a write, but a guest that forgets one should not see stale
+    /// translations, and QEMU does not make it.
+    fn cp15Write(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, v: u32, at: u32) void {
+        const c = &self.cp15;
+        switch (crn) {
+            0 => if (op1 == 2) {
+                c.csselr = v & 0xf;
+            },
+            1 => switch (op2) {
+                0 => {
+                    const old = self.sctlr;
+                    self.sctlr = (v & SCTLR_V7_MASK) | SCTLR_RAO;
+                    self.syncUnalign();
+                    // M, V, TE and EE change what a block means or where
+                    // it is fetched from; M also turns translation on.
+                    if ((old ^ self.sctlr) & ((1 << 0) | (1 << 13) | (1 << 29) | (1 << 30) | (1 << 25)) != 0) {
+                        self.flushTranslations();
+                        self.tb_flush = true;
+                        self.syncMmu();
+                    }
+                },
+                1 => c.actlr = v,
+                2 => c.cpacr = v & 0x0fff_ffff,
+                else => {},
+            },
+            2 => switch (op2) {
+                0 => {
+                    c.ttbr0 = (c.ttbr0 & 0xffff_ffff_0000_0000) | v;
+                    self.flushTranslations();
+                },
+                1 => {
+                    c.ttbr1 = (c.ttbr1 & 0xffff_ffff_0000_0000) | v;
+                    self.flushTranslations();
+                },
+                2 => {
+                    c.ttbcr = v;
+                    self.flushTranslations();
+                },
+                else => {},
+            },
+            3 => {
+                c.dacr = v;
+                self.flushTranslations();
+            },
+            5 => switch (crm) {
+                0 => if (op2 == 0) {
+                    c.dfsr = v;
+                } else {
+                    c.ifsr = v;
+                },
+                1 => if (op2 == 0) {
+                    c.adfsr = v;
+                } else {
+                    c.aifsr = v;
+                },
+                else => {},
+            },
+            6 => switch (op2) {
+                0 => c.dfar = v,
+                2 => c.ifar = v,
+                else => {},
+            },
+            7 => if (crm == 0 and op2 == 4) {
+                self.sleeping = .wfi; // WFI, as c7 on v5TE
+                self.sleep_pc = at;
+            },
+            // Cache maintenance (c7) is a no-op: ladybug has no caches, and
+            // a write to the code is noticed by the engine itself.
+            8 => {
+                // TLB maintenance (DDI 0406, B4.2.2). The unified and the
+                // instruction/data forms are the same here, and so are the
+                // inner-shareable variants (one processor).
+                switch (op2) {
+                    1 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVA
+                    2 => self.mmu_tlb.flushAsid(@truncate(v)), // TLBIASID
+                    3 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVAA
+                    else => self.mmu_tlb.flush(), // TLBIALL and the rest
+                }
+                // The block cache and the fast path follow whatever the
+                // TLB just forgot: a block translated through a mapping
+                // that is gone must not run again.
+                self.remap = 3;
+                self.space.tlb.flush();
+            },
+            10 => switch (crm) {
+                2 => switch (op2) {
+                    0 => {
+                        if (self.lpae()) c.mair0 = v else c.prrr = v;
+                        self.flushTranslations();
+                    },
+                    1 => {
+                        if (self.lpae()) c.mair1 = v else c.nmrr = v;
+                        self.flushTranslations();
+                    },
+                    else => {},
+                },
+                3 => if (op2 == 0) {
+                    c.mair0 = v;
+                } else {
+                    c.mair1 = v;
+                },
+                else => {},
+            },
+            12 => if (crm == 0 and op2 == 0) {
+                c.vbar = v;
+            },
+            14 => self.timerWrite(op1, crm, op2, v),
+            13 => switch (op2) {
+                1 => {
+                    // The ASID changes which translations apply.
+                    const old = c.contextidr;
+                    c.contextidr = v;
+                    if ((old ^ v) & 0xff != 0) self.flushTranslations();
+                },
+                2 => c.tpidrurw = v,
+                3 => c.tpidruro = v,
+                4 => c.tpidrprw = v,
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    /// Everything translated so far may now mean something else: the
+    /// address space's fast-path TLB and the MMU's own translation cache
+    /// go, and the engine checks its blocks' pages again.
+    fn flushTranslations(self: *Cpu) void {
+        self.remap = 3;
+        self.space.tlb.flush();
+        self.mmu_tlb.flush();
+    }
+
+    /// Install or remove the MMU as SCTLR.M says. While it is off, the
+    /// address space translates nothing and keeps its fast path, which is
+    /// what a bootloader (and every v4T/v5TE machine) runs with.
+    fn syncMmu(self: *Cpu) void {
+        const want = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        const have = self.space.mmu != null;
+        if (want == have) return;
+        self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
+        self.space.tlb.flush();
+    }
+
+    /// The fast path's question (`Mmu.probe`): the physical page for a
+    /// virtual one at the current privilege, if `kind` is allowed. The
+    /// walk works at 4 KiB granularity at the finest, so a page has one
+    /// answer. The fault it may compute goes to a scratch record, not to
+    /// the one DFSR/DFAR are built from.
+    fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        var scratch: mmu_mod.Fault = .{ .fs = 0 };
+        const pa = mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), @truncate(page), kind, self.curMode() != MODE_USR, &scratch) catch return null;
+        return pa;
+    }
+
+    fn mmuRegs(self: *const Cpu) mmu_mod.Regs {
+        const lpae_on = self.lpae();
+        // With LPAE the ASID is in the TTBR TTBCR.A1 names, bits 55:48.
+        const asid: u8 = if (lpae_on)
+            @truncate((if (self.cp15.ttbcr & (1 << 22) != 0) self.cp15.ttbr1 else self.cp15.ttbr0) >> 48)
+        else
+            @truncate(self.cp15.contextidr);
+        return .{
+            .ttbr0 = self.cp15.ttbr0,
+            .ttbr1 = self.cp15.ttbr1,
+            .ttbcr = self.cp15.ttbcr,
+            .dacr = self.cp15.dacr,
+            .afe = self.sctlr & (1 << 29) != 0,
+            .asid = asid,
+            .lpae = lpae_on,
+        };
+    }
+
+    /// The address space's translation hook: the ARMv7-A walk, with this
+    /// core's registers and privilege.
+    fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const priv = self.curMode() != MODE_USR and !unpriv;
+        return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), @truncate(va), kind, priv, &self.mmu_fault);
+    }
+
+    /// Drop every translated block: translation, or where the vectors are,
+    /// changed under them.
+    pub fn takeTbFlush(self: *Cpu) bool {
+        defer self.tb_flush = false;
+        return self.tb_flush;
+    }
+
+    pub fn takeRemap(self: *Cpu) u2 {
+        defer self.remap = 0;
+        return self.remap;
+    }
+
+    fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
+        self.state.r[15] = at;
+        const len: u32 = if (self.thumb()) 2 else 4;
+        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// Helpers only the M profile has: an A-profile block never calls them.
+    fn hNeon(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const x: u32 = @truncate(args[0]);
+        return decode.neon.exec(x, &self.state.fp, &self.state.fpscr, @truncate(args[1])) catch {
+            // The decoder only lets defined encodings through.
+            return self.stopWith(.{ .lifter_error = self.state.r[15] });
+        };
+    }
+
+    fn hFpCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.fpReady()) return 0;
+        const at: u32 = @truncate(args[0]);
+        return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// May VMRS/VMSR reach `reg` now? FPSCR needs the FPU on; FPSID, MVFR0/1
+    /// and FPEXC need only CPACR's grant and privilege.
+    fn fpSysOk(self: *const Cpu, reg: u64) bool {
+        if (!self.fpAccess()) return false;
+        if (reg == 1) return self.state.fpexc & (1 << 30) != 0;
+        if (self.curMode() == MODE_USR) return false;
+        return switch (reg) {
+            0, 6, 7, 8 => true,
+            else => false,
+        };
+    }
+
+    fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[1]);
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        const m = &self.cfg.model;
+        return switch (args[0]) {
+            0 => m.fpsid,
+            1 => self.state.fpscr,
+            6 => m.mvfr1,
+            7 => m.mvfr0,
+            8 => self.state.fpexc,
+            else => 0,
+        };
+    }
+
+    fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at: u32 = @truncate(args[2]);
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        const v: u32 = @truncate(args[1]);
+        switch (args[0]) {
+            // NZCV, QC, AHP, DN, FZ, RMode and the cumulative flags; no
+            // short vectors and no trapped exceptions on these cores.
+            1 => self.state.fpscr = v & 0xffc0_009f,
+            8 => self.state.fpexc = v & 0x4000_0000,
+            else => {},
+        }
+        return 0;
+    }
+
+    fn hNotA(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.r[15] });
+    }
+
+    const helper_table = blk: {
+        const impl = .{
+            .bx_write_pc = hBxWritePc,
+            .undefined_insn = hUndefined,
+            .svc = hSvc,
+            .wfi = hWfi,
+            .idle = hIdle,
+            .bkpt = hBkpt,
+            .mrs = hNotA,
+            .msr = hNotA,
+            .cps = hCps,
+            .div0 = hDiv0,
+            .fp_check = hFpCheck,
+            .vmrs = hVmrs,
+            .vmsr = hVmsr,
+            .tt = hNotA,
+            .sg = hNotA,
+            .bxns = hNotA,
+            .blxns = hNotA,
+            .stack_limit = hNotA,
+            .sec_fetch = hNotA,
+            .vlsm = hNotA,
+            .exc_return = hExcReturn,
+            .user_get = hUserGet,
+            .user_set = hUserSet,
+            .clock_sync = hClockSync,
+            .cp_read = hCpRead,
+            .cp_write = hCpWrite,
+            .cp_read64 = hCpRead64,
+            .cp_write64 = hCpWrite64,
+            .psr_read = hPsrRead,
+            .psr_write = hPsrWrite,
+            .hvc = hHvc,
+            .neon = hNeon,
+            .setend = hSetend,
+            .banked_sp = hBankedSp,
+            .banked_sp_set = hBankedSpSet,
+            .rfe = hRfe,
+        };
+        const ids = std.enums.values(HelperId);
+        var t: [ids.len]interp.Helper = undefined;
+        for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
+        break :blk t;
+    };
+
+    /// Where the engine wants to be told about a block boundary a trace
+    /// swallowed (`clock_sync`).
+    pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
+        self.clock_hook = h;
+    }
+
+    /// Which helper a trace calls at a boundary it swallowed.
+    pub fn clockSyncHelper() u64 {
+        return @intFromEnum(lift.HelperId.clock_sync);
+    }
+
+    /// CPS: set or clear the A, I and F masks, and optionally change
+    /// mode (DDI 0406, B9.3.1). Nothing at all in User mode, which is
+    /// what makes it safe for a guest to use unconditionally.
+    fn hCps(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.curMode() == MODE_USR) return 0;
+        const mask: u32 = @truncate(args[0]);
+        const set = args[1] != 0;
+        var ctl = self.state.ctl;
+        if (mask & 4 != 0) ctl = if (set) ctl | CTL_A else ctl & ~CTL_A;
+        if (mask & 2 != 0) ctl = if (set) ctl | CTL_I else ctl & ~CTL_I;
+        if (mask & 1 != 0) ctl = if (set) ctl | CTL_F else ctl & ~CTL_F;
+        self.state.ctl = ctl;
+        const m: u32 = @truncate(args[2]);
+        if (m & 0x100 != 0) {
+            const want: u5 = @truncate(m & 0x1f);
+            if (validMode(want)) self.setMode(want);
+        }
+        return 0;
+    }
+
+    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        if (self.clock_hook) |h| h.func(h.ctx);
+        return 0;
+    }
+
+    pub fn helpers(self: *Cpu) []const interp.Helper {
+        _ = self;
+        return &helper_table;
+    }
+};

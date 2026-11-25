@@ -1,0 +1,12 @@
+timer: count-runs 00000001
+timer: irqs 00000001
+timer: cause 40008000
+timer: exl-in-handler 00000001
+timer: ti-after-ack 00000000
+timer: ti-before 00000000
+timer: ti-polled 00000001
+timer: ip7-polled 00000001
+timer: spun 00000001
+timer: ti-cleared 00000000
+timer: irqs-after 00000001
+DONE 7737a1f1

@@ -1,0 +1,35 @@
+{
+  "name": "cortex-m4-generic",
+  "description": "As cortex-m-generic.json, but a Cortex-M4 (ARMv7E-M, with the DSP extension).",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x00000000",
+      "size": "1M"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "256K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "uart.lua",
+      "model": "pl011",
+      "base": "0x4000c000",
+      "size": "0x1000",
+      "irq": 5
+    }
+  ],
+  "nvic_irqs": 64,
+  "nvic_prio_bits": 8,
+  "unmapped": "log"
+}

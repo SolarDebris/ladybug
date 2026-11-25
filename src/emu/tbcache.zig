@@ -1,0 +1,501 @@
+//! The block cache: translated blocks (`Tb`) by `(pc, mode, pa)`, the jump
+//! cache for computed branches, and what drops them -- a code write to a
+//! page they were fetched from (counted per page, so code the guest keeps
+//! rewriting is marked `hot_written`), a remap that made one stale, a full
+//! cache, or a flush.
+//!
+//! The functions are `Engine`'s methods (engine.zig aliases them), written
+//! here against its fields.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../ir.zig");
+const space_mod = @import("space.zig");
+const AddressSpace = space_mod.AddressSpace;
+const VPage = AddressSpace.VPage;
+const TranslateError = @import("engine.zig").TranslateError;
+const Link = @import("chain.zig").Link;
+
+/// A block is the code at a virtual pc, in a mode, from a physical
+/// address: two processes' code at one VA are two blocks, and both
+/// stay cached across the switches between them.
+pub const Key = struct { pc: u64, mode: u64, pa: u64 };
+
+/// A translated block: the lifter's IR, and the optimiser's.
+pub const Tb = struct {
+    /// As lifted and verified. Run when every instruction boundary
+    /// must be exact: tracing, taint, a budget that ends inside it.
+    raw: ir.Block,
+    /// The optimised form (`ir.opt`), once the block is hot; boxed,
+    /// so the Tb itself -- read on every block -- stays small.
+    opt: ?*Opt = null,
+    /// `opt` in the compact execution form (`ir.fast`).
+    fast: ?ir.fast.Code = null,
+    /// The state bytes the block reads before writing (`ir.opt.liveIn`
+    /// of `raw`), computed when a predecessor is optimised against
+    /// it. Boxed, as `opt`.
+    live_in: ?*ir.opt.StateBits = null,
+    /// Guest instructions in it (its `insn_start`s).
+    insns: u64 = 0,
+    /// Does the block hold an instruction an `on_insn` hook wants?
+    /// Computed against the hook set of generation `hook_gen`,
+    /// from the block's own guest pcs: a hook forces the exact
+    /// form only in the blocks it watches.
+    has_hook: bool = false,
+    hook_gen: u32 = 0,
+    /// Times it has run, up to `hot`: a block is optimised (and
+    /// compiled to the compact form) once it has run `hot` times,
+    /// so code that runs a few times does not pay for it.
+    runs: u8 = 0,
+    key: Key = .{ .pc = 0, .mode = 0, .pa = 0 },
+    /// Chaining: the block each direct exit (`goto_tb n`) last led
+    /// to. Used only if its key matches the PC and mode at the next
+    /// block, so a changed mode (Thumb/ARM, IT, Security state, an
+    /// exception) simply misses. Never outlives a flush: every Tb
+    /// goes at once.
+    next: [2]?*Tb = .{ null, null },
+    /// A superblock trace starting here (M12.P S1): this block's
+    /// lifted IR joined with what it runs into, optimised as one
+    /// unit, so the engine's per-block work happens once for the
+    /// chain. A `Tb` itself, with the same key, but not in the
+    /// cache: `trace_of` is where it came from. Null until the
+    /// chain proves itself; freed with this block.
+    trace: ?*Tb = null,
+    /// How many times the chain from `trace_exit` has repeated,
+    /// before it is worth joining.
+    chain_runs: u8 = 0,
+    /// Which exit that chain leaves through, and where it went.
+    /// A chain is only counted when it keeps arriving at the same
+    /// pc through the same exit: an exception handler reached from
+    /// this boundary once is not a chain.
+    chain_exit: u8 = 0,
+    chain_pc: u64 = 0,
+    /// This block *is* a trace: how many blocks it joined. Zero
+    /// for an ordinary block.
+    trace_blocks: u8 = 0,
+    /// A trace's own head, the cached block it hangs off, so a
+    /// chain that keeps going can replace it with a longer one.
+    trace_owner: ?*Tb = null,
+    /// The code pages this block was fetched from (`codeKey`s): a
+    /// write to one of them drops this block and nothing else.
+    /// `npages == pages_unknown`: more than fit, so any code write
+    /// drops it.
+    pages: [4]u64 = undefined,
+    npages: u8 = 0,
+    /// One of its pages has been rewritten often enough that the
+    /// guest is evidently generating code there: never joined into
+    /// a trace (and, with a JIT, never compiled), because whatever
+    /// is built for it is about to be thrown away.
+    hot_written: bool = false,
+    /// Direct chaining (M12.P S4 step 5): per direct exit, the
+    /// block its machine code may jump straight into, while the
+    /// engine's `link_gen` is still `gen`.
+    links: [2]Link = .{ .{}, .{} },
+
+    /// Which virtual pages it was fetched through, to which
+    /// physical ones; `nvmap == pages_unknown`: more than fit, so
+    /// the block cannot be checked and goes when its half remaps.
+    vmap: [4]VPage = undefined,
+    nvmap: u8 = 0,
+    /// The halves of the address space (`codeHalf`) its pages are
+    /// in, and each half's epoch when it was last checked against
+    /// the current translation. A block whose halves' epochs have
+    /// not moved since is known good without looking.
+    halves: u2 = 0,
+    seen: [2]u32 = .{ 0, 0 },
+
+    pub const pages_unknown: u8 = 0xff;
+
+    pub fn onPage(self: *const Tb, key: u64) bool {
+        if (self.npages == pages_unknown) return true;
+        for (self.pages[0..self.npages]) |k| if (k == key) return true;
+        return false;
+    }
+};
+
+/// The optimised form of a block, everything the engine needs
+/// beyond `Tb.fast` to run it.
+pub const Opt = struct {
+    /// Optimised (`ir.opt`), verified.
+    block: ir.Block,
+    /// The block's own temps when it runs in the interpreter (no
+    /// compact form): an exit epilogue reads them after the
+    /// successor has run, so they cannot be the engine's shared
+    /// scratch. (The compact form has its frame.)
+    scratch: []u64 = &.{},
+    /// Per direct exit optimised against a successor: that
+    /// successor (the exit's epilogue is applied, masked, when
+    /// anything else sees the state). Null: the exit was optimised
+    /// for everything live.
+    exit_succ: [2]?*Tb = .{ null, null },
+    /// The epilogues and stop masks (`ir.defer`).
+    deferred: Deferred,
+};
+
+/// An epilogue as the engine runs it: the block over the optimised
+/// block's temps (`fast` shares its frame), and the writes to
+/// store afterwards.
+pub const Epi = struct {
+    key: ir.@"defer".Key,
+    block: ir.Block,
+    fast: ?ir.fast.Code = null,
+    writes: []const ir.@"defer".Write,
+    wbits: ir.@"defer".StateBits,
+    /// `wbits` as its nonzero words: what `covered` checks.
+    wwords: []const WordBits = &.{},
+};
+
+pub const WordBits = struct { index: usize, bits: usize };
+
+/// The deferred-write side of an optimised block: its epilogues
+/// and, per stop point, the mask (`must`) and the epilogue index.
+pub const Deferred = struct {
+    epis: []Epi,
+    stops: []ir.@"defer".Stop,
+    /// Per stop, the index into `epis`, or none.
+    stop_epi: []?u32,
+    /// Per instruction index of the block, the stop index, or none.
+    stop_of: []?u32,
+    /// `stops`, `stop_of`, `stop_epi` and the exit masks are filled
+    /// in (`ensureStops`); until then the block has no epilogues of
+    /// its own, and nothing has needed its masks.
+    ready: bool = false,
+    /// Exit n's epilogue index and its mask; the other exits' mask
+    /// (the intersection over them).
+    exit_epi: [2]?u32 = .{ null, null },
+    exit_must: [2]?*const ir.@"defer".StateBits = .{ null, null },
+    other_must: ?ir.@"defer".StateBits = null,
+
+    pub fn stopAt(self: *const Deferred, index: u32) ?usize {
+        if (index >= self.stop_of.len) return null;
+        return if (self.stop_of[index]) |i| i else null;
+    }
+};
+
+/// The jump cache for computed branches (`lookup_and_goto_ptr`):
+/// direct-mapped by PC, checked by key, cleared on a flush.
+pub const jump_cache_size = 1024;
+
+/// Thumb pcs are 2-aligned, A32 ones 4-aligned: fold a higher part
+/// in so both spread over the whole jump cache.
+pub fn jumpSlot(pc: u64) usize {
+    return @as(usize, @truncate((pc >> 1) ^ (pc >> 11))) % jump_cache_size;
+}
+
+/// The block cache's methods of `Engine(Arch)` (`Self`).
+pub fn Ops(comptime Self: type, comptime Arch: type) type {
+    return struct {
+        /// Forget every translated block.
+        pub fn flush(self: *Self) void {
+            self.settle();
+            var it = self.cache.valueIterator();
+            while (it.next()) |tb| {
+                self.freeTb(tb.*);
+            }
+            self.cache.clearRetainingCapacity();
+            self.jump_cache = @splat(null);
+            self.last_exit = .none;
+            self.space.clearCodePages();
+            self.stats.flushes += 1;
+            self.drops +%= 1;
+        }
+
+        /// The cache is full: drop the blocks not current in the address
+        /// space as it is now -- another process's, mostly, or one long
+        /// gone -- and only if that leaves it more than three quarters
+        /// full, everything (M21). A boot that runs one short-lived process
+        /// after another fills the cache with the dead; dropping the whole
+        /// of it threw the kernel's and the running process's blocks away
+        /// with them, to be translated again at once.
+        pub fn evict(self: *Self) Allocator.Error!void {
+            self.settle();
+            self.last_exit = .none;
+            self.jump_cache = @splat(null);
+            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            defer dead.deinit(self.gpa);
+            var dead_keys: std.ArrayList(Key) = .empty;
+            defer dead_keys.deinit(self.gpa);
+            var it = self.cache.iterator();
+            while (it.next()) |e| {
+                const tb = e.value_ptr.*;
+                if (self.current(tb)) continue;
+                try dead.put(self.gpa, tb, {});
+                try dead_keys.append(self.gpa, e.key_ptr.*);
+            }
+            if (self.cache.count() - dead.count() > self.max_blocks / 4 * 3) {
+                self.flush();
+                return;
+            }
+            for (dead_keys.items) |k| _ = self.cache.remove(k);
+            var live = self.cache.valueIterator();
+            while (live.next()) |p| {
+                const tb = p.*;
+                self.unlinkFrom(tb, &dead);
+                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
+            }
+            var di = dead.keyIterator();
+            while (di.next()) |p| self.freeTb(p.*);
+            self.stats.evictions += 1;
+        }
+
+        /// Code was written: drop the blocks (and superblock traces) that
+        /// were fetched from the written pages, and keep everything else
+        /// (M12.P S4 step 0). The whole cache used to go on any code write,
+        /// so firmware that writes one page of code -- a trampoline, a
+        /// patched jump table, a JIT of its own -- retranslated all of its
+        /// code each time.
+        ///
+        /// What a dropped block leaves behind has to go too: chains into
+        /// it (`next`), the exit successors other blocks were optimised
+        /// against (`exit_succ`, which would otherwise let an epilogue be
+        /// skipped for a different block at the same address), the jump
+        /// cache, the last exit, and any pending epilogue (settled first).
+        pub fn invalidateWritten(self: *Self) Allocator.Error!void {
+            const written = self.space.takeWrittenCode() orelse {
+                self.flush();
+                return;
+            };
+            self.settle();
+            self.last_exit = .none;
+            self.jump_cache = @splat(null);
+            if (written.len == 0) return;
+            for (written) |k| {
+                const gop = try self.smc_counts.getOrPut(self.gpa, k);
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
+            }
+
+            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            defer dead.deinit(self.gpa);
+            var dead_keys: std.ArrayList(Key) = .empty;
+            defer dead_keys.deinit(self.gpa);
+            var it = self.cache.iterator();
+            while (it.next()) |e| {
+                const tb = e.value_ptr.*;
+                const hit = for (written) |k| {
+                    if (tb.onPage(k)) break true;
+                } else false;
+                if (hit) {
+                    try dead.put(self.gpa, tb, {});
+                    try dead_keys.append(self.gpa, e.key_ptr.*);
+                    continue;
+                }
+                // The block survives, but a trace through it may not.
+                if (tb.trace) |tr| {
+                    const thit = for (written) |k| {
+                        if (tr.onPage(k)) break true;
+                    } else false;
+                    if (thit) {
+                        self.freeTb(tr);
+                        tb.trace = null;
+                        tb.chain_runs = 0;
+                    }
+                }
+            }
+            if (dead.count() == 0) return;
+            for (dead_keys.items) |k| _ = self.cache.remove(k);
+
+            // Unlink the survivors from the dead, then free the dead.
+            var live = self.cache.valueIterator();
+            while (live.next()) |p| {
+                const tb = p.*;
+                self.unlinkFrom(tb, &dead);
+                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
+            }
+            var di = dead.keyIterator();
+            while (di.next()) |p| self.freeTb(p.*);
+            self.stats.invalidations += 1;
+        }
+
+        pub fn unlinkFrom(self: *Self, tb: *Tb, dead: *const std.AutoHashMapUnmanaged(*Tb, void)) void {
+            _ = self;
+            for (&tb.next) |*n| if (n.*) |t| if (dead.contains(t)) {
+                n.* = null;
+            };
+            if (tb.opt) |o| for (&o.exit_succ) |*n| if (n.*) |t| if (dead.contains(t)) {
+                n.* = null;
+            };
+        }
+
+        pub fn freeTb(self: *Self, tb: *Tb) void {
+            tb.raw.deinit();
+            if (tb.opt) |o| {
+                // The epilogues' code borrows the block's frame: first.
+                self.freeDeferred(&o.deferred);
+                o.block.deinit();
+                self.gpa.free(o.scratch);
+                self.gpa.destroy(o);
+            }
+            if (tb.fast) |*f| f.deinit(self.gpa);
+            if (tb.live_in) |l| {
+                l.deinit(self.gpa);
+                self.gpa.destroy(l);
+            }
+            // The trace hanging off it is a Tb of its own.
+            if (tb.trace) |tr| self.freeTb(tr);
+            self.gpa.destroy(tb);
+            self.link_gen +%= 1;
+        }
+
+        pub fn freeDeferred(self: *Self, d: *Deferred) void {
+            for (d.epis) |*e| {
+                if (e.fast) |*f| f.deinit(self.gpa);
+                e.block.deinit();
+                self.gpa.free(e.writes);
+                e.wbits.deinit(self.gpa);
+                self.gpa.free(e.wwords);
+            }
+            self.gpa.free(d.epis);
+            for (d.stops) |*st| st.must.deinit(self.gpa);
+            self.gpa.free(d.stops);
+            self.gpa.free(d.stop_epi);
+            self.gpa.free(d.stop_of);
+            if (d.other_must) |*m| m.deinit(self.gpa);
+        }
+
+        pub fn codeHalf(va: u64) u1 {
+            return if (comptime @hasDecl(Arch, "codeHalf")) Arch.codeHalf(va) else 0;
+        }
+
+        /// Is `tb` known to mean what it did when translated: have none of
+        /// its halves remapped since it was last checked?
+        pub fn current(self: *const Self, tb: *const Tb) bool {
+            inline for (0..2) |h| {
+                if (tb.halves >> h & 1 != 0 and tb.seen[h] != self.epochs[h]) return false;
+            }
+            return true;
+        }
+
+        /// Check `tb`'s pages against the translation as it is now, and
+        /// mark it current if each still goes where it went.
+        pub fn recheck(self: *Self, tb: *Tb) bool {
+            self.stats.rechecks += 1;
+            if (tb.nvmap == Tb.pages_unknown) return false;
+            for (tb.vmap[0..tb.nvmap]) |m| {
+                const pa = self.space.translate(.fetch, m.va, false) catch return false;
+                if (pa != m.pa) return false;
+            }
+            tb.seen = self.epochs;
+            return true;
+        }
+
+        /// The translation of some halves of the address space may have
+        /// changed. Blocks stay; the ones there are checked again before
+        /// they next run, through the hash table (the chains and the jump
+        /// cache only lead to current blocks, so they stay too: Linux
+        /// remaps the user half on every kernel entry and exit, and the
+        /// kernel's own blocks should not notice).
+        pub fn remap(self: *Self, halves: u2) void {
+            // An arch that owns its epochs remaps itself (its restore
+            // does); bumping ours could meet one of its values later.
+            if (comptime @hasDecl(Arch, "codeEpochs")) return;
+            self.settle();
+            inline for (0..2) |h| {
+                if (halves >> h & 1 != 0) self.epochs[h] +%= 1;
+            }
+            self.last_exit = .none;
+            self.stats.remaps += 1;
+        }
+
+        /// Drop one block that no longer means what it did (`recheck`
+        /// failed), as `invalidateWritten` drops the blocks on a written
+        /// page.
+        pub fn dropStale(self: *Self, key: Key, tb: *Tb) Allocator.Error!void {
+            self.settle();
+            self.drops +%= 1;
+            self.last_exit = .none;
+            self.jump_cache = @splat(null);
+            _ = self.cache.remove(key);
+            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            defer dead.deinit(self.gpa);
+            try dead.put(self.gpa, tb, {});
+            var live = self.cache.valueIterator();
+            while (live.next()) |p| {
+                self.unlinkFrom(p.*, &dead);
+                if (p.*.trace) |tr| self.unlinkFrom(tr, &dead);
+            }
+            self.freeTb(tb);
+        }
+
+        pub fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
+            // A pc that does not translate is left to the arch's own
+            // translate below, which takes the fault properly.
+            const pa = self.space.translate(.fetch, pc, false) catch pc;
+            const key = Key{ .pc = pc, .mode = mode, .pa = pa };
+            if (self.cache.get(key)) |tb| {
+                if (self.current(tb) or self.recheck(tb)) return tb;
+                try self.dropStale(key, tb);
+            }
+            if (self.cache.count() >= self.max_blocks) try self.evict();
+
+            const tb = try self.gpa.create(Tb);
+            errdefer self.gpa.destroy(tb);
+            tb.* = .{ .raw = ir.Block.init(self.gpa), .key = key };
+            errdefer tb.raw.deinit();
+            const b = &tb.raw;
+            b.pc = pc;
+            self.space.beginFetchPages();
+            const translated = self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
+            const pages = self.space.endFetchPages();
+            try translated;
+            if (pages) |ps| {
+                @memcpy(tb.pages[0..ps.len], ps);
+                tb.npages = @intCast(ps.len);
+                for (ps) |k| if ((self.smc_counts.get(k) orelse 0) >= self.smc_limit) {
+                    tb.hot_written = true;
+                };
+            } else tb.npages = Tb.pages_unknown;
+            if (self.space.fetchMap()) |ms| {
+                @memcpy(tb.vmap[0..ms.len], ms);
+                tb.nvmap = @intCast(ms.len);
+                for (ms) |m| tb.halves |= @as(u2, 1) << codeHalf(m.va);
+            } else {
+                tb.nvmap = Tb.pages_unknown;
+                tb.halves = 3;
+            }
+            tb.seen = self.epochs;
+            // Always verify a freshly translated block: a lifter bug or a
+            // hostile encoding must be a stop, not a panic or unchecked IR.
+            b.verify() catch return error.LifterError;
+            for (b.insts.items) |inst| {
+                if (inst.op == .insn_start) tb.insns += 1;
+            }
+            if (self.dump.op) if (self.dump_out) |w| {
+                ir.writeBlock(w, b.*) catch {};
+            };
+            if (self.on_translate) |h| h.func(h.ctx, pc, b.pc_end, tb.insns);
+            try self.cache.put(self.gpa, key, tb);
+            if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
+            self.stats.translations += 1;
+            return tb;
+        }
+
+        /// The block for `pc` in `mode`: through the last block's direct
+        /// exit or the jump cache when they hold it, else the hash table.
+        /// Only the lookup is skipped; everything the loop checks between
+        /// blocks (interrupts, budget, stop points, code writes and
+        /// flushes) is checked before this, chained or not.
+        pub fn find(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
+            const last = self.last_exit;
+            self.last_exit = .none;
+            if (!self.chain) return self.lookup(pc, mode);
+            const slot = &self.jump_cache[jumpSlot(pc)];
+            switch (last) {
+                .direct => |d| {
+                    if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t;
+                    const drops = self.drops;
+                    const t = try self.lookup(pc, mode);
+                    // The lookup may have freed the block that exited (a
+                    // flush, or a stale block dropped -- the one itself).
+                    if (self.drops == drops) d.tb.next[d.slot] = t;
+                    return t;
+                },
+                .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t,
+                .none => {},
+            }
+            const t = try self.lookup(pc, mode);
+            slot.* = t;
+            return t;
+        }
+    };
+}

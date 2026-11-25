@@ -1,0 +1,6 @@
+dsp: mul16 d69a1a09
+dsp: muldual 5ef50ef8
+dsp: sat 85e146dc
+dsp: simd 08294a63
+dsp: pack_misc 1cbb5533
+DONE 5a7d0c9f

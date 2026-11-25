@@ -10,12 +10,40 @@ pub const kvm = @import("kvm.zig");
 
 pub const mem = @import("mem.zig");
 pub const arch = @import("arch/x86_64.zig");
+pub const arm = @import("arch/arm.zig");
+/// The M-profile ARM frontend (Cortex-M0 to M7).
+pub const arm_m = arm.m;
+/// The MIPS32 frontend.
+pub const mips = @import("arch/mips.zig");
+/// The RISC-V32 frontend.
+pub const riscv = @import("arch/riscv.zig");
+pub const xtensa = @import("arch/xtensa.zig");
+/// The x86 frontend's decoder and disassembler (16-, 32- and 64-bit).
+pub const x86 = @import("arch/x86.zig");
 pub const loader = @import("loader.zig");
+/// Firmware containers: Intel HEX, S-records, uImage, FIT, Android boot.
+pub const image_formats = @import("image_formats.zig");
+pub const fdt = @import("fdt.zig");
+/// Finding a raw image's load address (`--base auto`).
+pub const basefind = @import("basefind.zig");
+/// `ladybug inspect`.
+pub const inspect = @import("inspect.zig");
 pub const devices = @import("devices.zig");
 pub const machine = @import("machine.zig");
 pub const snapshot = @import("snapshot.zig");
+/// KVM to the interpreter: `emu --from-kvm` and `kvmcheck` (x86).
+pub const x86_kvm = @import("x86_kvm.zig");
 pub const dump = @import("dump.zig");
 pub const ir = @import("ir.zig");
+pub const emu = @import("emu.zig");
+pub const session = @import("session.zig");
+pub const snaptree = @import("snaptree.zig");
+pub const emu_debug = @import("emu_debug.zig");
+/// The GDB stub over the emu debugger (`emu --gdb`).
+pub const gdbstub = @import("gdbstub.zig");
+pub const instrument = @import("instrument.zig");
+pub const lua_instr = @import("lua_instr.zig");
+pub const capi = @import("capi.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 
@@ -30,12 +58,29 @@ test {
     _ = kvm;
     _ = mem;
     _ = arch;
+    _ = arm;
+    _ = mips;
+    _ = riscv;
+    _ = xtensa;
+    _ = x86;
     _ = loader;
+    _ = image_formats;
+    _ = fdt;
+    _ = basefind;
+    _ = inspect;
     _ = devices;
     _ = machine;
     _ = snapshot;
     _ = dump;
     _ = ir;
+    _ = emu;
+    _ = session;
+    _ = snaptree;
+    _ = emu_debug;
+    _ = gdbstub;
+    _ = instrument;
+    _ = lua_instr;
+    _ = capi;
     _ = debugger;
     _ = cli;
     std.testing.refAllDecls(@This());

@@ -1,0 +1,26 @@
+alu: addu f90fb77d
+alu: subu 474575b0
+alu: slt e8de6d36
+alu: sltu 48d26903
+alu: and 46903bca
+alu: or ce630bfb
+alu: xor 7c1d2232
+alu: nor 7ff09c47
+alu: sllv d3de13b6
+alu: srlv 01c68b0f
+alu: srav 26cbc117
+alu: rotrv 69502ce5
+alu: movn 20684ef9
+alu: movz 304b9ddd
+alu: sll d5f5c80a
+alu: srl 14bc86fc
+alu: sra 2eb71d00
+alu: rotr 35d27492
+alu: slti 14bc86f3
+alu: sltiu dd861b45
+alu: addiu 394c8a8d
+alu: andi 116e27b8
+alu: ori 0887e320
+alu: xori 7b559439
+alu: lui d0c71f9e
+DONE 49826340

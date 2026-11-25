@@ -1,4 +1,12 @@
 # LADYBUG
+## Documentation
+- [The IR](/docs/ir.md)
+- [The debugger](/docs/debugger.md) (both halves: `emu --debug`, `run -i`)
+- [Instrumentation: Lua scripts, coverage, profiling](/docs/instrumentation.md)
+- [Driving ladybug from Python](/docs/python.md) (and the C API in [`include/ladybug.h`](/include/ladybug.h))
+- [The snapshot format](/docs/snapshot-format.md)
+- [The trace format](/docs/trace-format.md)
+- [Machine files](/docs/machine-file.md) and [peripheral plugins](/docs/plugins.md)
 
 A hypervisor for reverse engineering and security research, in Zig. Point it at
 a blob of x86 code and watch what it does: trace every instruction, break on
@@ -10,11 +18,34 @@ than being interpreted. No BIOS, no firmware, no device tree — ladybug puts th
 vCPU straight into the mode you asked for, drops your image in memory, and
 starts executing at the first byte.
 
-## Status: a hypervisor with a debugger, and an IR taking shape
+## Status: an emulator for embedded firmware, and a KVM hypervisor
 
-ladybug has two halves that are meant to be used together.
+ladybug emulates embedded-device firmware and kernels for reverse
+engineering -- ARM (Cortex-M, A32 and AArch64 to EL3), MIPS32, RISC-V
+(32- and 64-bit, and the ESP32-C3), Xtensa and x86 -- and, on an x86 host,
+also runs x86 guests on the real CPU through KVM. The two share an IR and a
+snapshot format.
 
-**The hypervisor** runs a guest on the real CPU through KVM. Fast, and
+**The emulator** lifts guest code to an IR and interprets it against a machine
+you describe in JSON, with peripherals from runtime plugins. It is built
+for fuzzing (see below), and every architecture is checked against QEMU
+instruction for instruction by a gate every commit passes. What boots:
+
+| Architecture | Furthest it boots, against QEMU |
+|---|---|
+| ARM Cortex-M (v6-M to v8.1-M) | firmware test suites, MicroPython, a CNC controller |
+| A32 / ARMv7-A | OpenWrt armsr armv7 to a shell |
+| AArch64 | OpenWrt armsr armv8 (GICv2 or GICv3, 1 or 2 CPUs); TF-A, OP-TEE and Linux at EL2 |
+| MIPS32r2 | OpenWrt on the Malta, both byte orders |
+| RISC-V | Buildroot RV32 and RV64 Linux (1 or 2 harts), console QEMU's line for line |
+| ESP32-C3 | ESP-IDF hello_world, console Espressif's QEMU fork's byte for byte |
+| Xtensa | Linux on the lx60 (dc233c); the lx106 core |
+| x86 | Linux on QEMU's microvm; SeaBIOS on the pc |
+
+Several cores take turns as QEMU's round-robin TCG does, so runs stay
+deterministic. See [The emulator](#the-emulator-embedded-firmware).
+
+**The hypervisor** runs an x86 guest on the real CPU through KVM. Fast, and
 everything you need to get a program *to* an interesting state:
 
 ```
@@ -54,23 +85,215 @@ $L0:
  exit_tb $0x0
 ```
 
-The IR core is built: the instruction set, temporaries and translation blocks,
-and the dump above. The interpreter is M6, and lifting x86 into it is M7 —
-until then nothing produces IR except by hand. A snapshot is the intended
-handover point between the two halves: run under KVM to reach the interesting
-state, then lift and interpret from there.
+Every frontend lifts to it; an optimiser and an x86-64 JIT with block
+chaining run it. Machines are described in JSON and peripherals are
+plugins -- Lua scripts or C-ABI shared objects -- loaded at runtime. On
+top: instruction traces, snapshots and a snapshot tree, reverse
+execution, a debugger and a GDB stub, coverage, taint, input record and
+replay, and fuzzing. See §4 of [`PLAN.md`](PLAN.md) for the milestones
+and what comes next.
 
 [`PLAN.md`](PLAN.md) has the staged plan and the KVM gotchas worth knowing
 before touching this code.
 
-**A caveat worth reading**: the tests that boot a real guest live in
-`tests/guest.zig` and skip themselves where `/dev/kvm` is missing, which is the
-case in the container this was written in. They are the only tests that prove
-the KVM layer works — the IR's tests need nothing and genuinely run. Before
-trusting the hypervisor half:
+The tests that boot a real guest live in `tests/guest.zig` and skip themselves
+where `/dev/kvm` is missing. They have been run on a KVM host and pass; they
+are the only tests that prove the KVM layer works, so on a new machine:
 
 ```
 zig build test --summary all          # look for "skip" in the output
+```
+
+## The emulator: embedded firmware
+
+For firmware KVM cannot run -- ARM Cortex-M (ARMv6-M: M0/M0+/M1; ARMv7-M:
+M3; ARMv7E-M with the DSP extension and FPv4-SP/FPv5 floating point: M4/M7;
+ARMv8-M and v8.1-M), A32/T32 to ARMv7-A, AArch64 (EL0-EL3, stage 2),
+MIPS32r2 in either byte order, RV32IMAC and RV64IMAC with M/S/U, Sv32 and
+Sv39, the ESP32-C3, Xtensa (dc233c, lx106), and x86 in all three modes
+with x87 and SSE (qemu64) --
+ladybug lifts each block to its IR and interprets it, against a machine you
+describe in JSON with peripherals loaded from plugins at run time:
+
+```
+make -C examples/cortex-m
+ladybug emu --machine machines/lm3s6965evb.json examples/cortex-m/hello.elf
+hello
+stop: halt at pc=0x00000140
+```
+
+```
+ladybug emu --machine M.json [--plugin P.lua|P.so]... [--trace] [--max-insns N] [--input FILE] FIRMWARE
+```
+
+- An ELF loads at its physical addresses; a flat `.bin` at the machine's
+  flash. Boot is the Cortex-M way: SP and PC from the vector table. x86
+  starts from the register state the machine file's `"entry_state"` gives
+  (the reset vector without one), and a peripheral with `"io": PORT` sits
+  on that port.
+- `--trace` prints one line per retired instruction on stderr, registers as
+  they are after it:
+  `pc=00000084 r0=00000004 ... r12=00000000 sp=20010000 lr=ffffffff xpsr=01000000`.
+  Guest output goes to stdout, so the two separate cleanly.
+- The run ends with a `stop:` line. The reasons: `halt` (a semihosting exit,
+  or a branch to itself nothing can interrupt), `wfi` (sleeping with nothing
+  to wake it), `max-insns`, `bkpt`, `undefined-instruction`, `unmapped-fetch`,
+  `mem-fault`, `invalid-state`, `lockup`, `fault-loop` (a fault handler
+  spinning with nothing to preempt it), `reset-loop` (the guest reset itself
+  too many times), `input-exhausted`, `lifter-error`, and `plugin-error` (a
+  peripheral script raised an error; its traceback is on stderr). The faults among
+  these count as a crash (exit 1). A SYSRESETREQ warm-resets the machine by
+  default (RAM kept); `--stop-on-reset` stops instead (`reset-request`).
+- Exit status: **0** a clean stop, **1** a guest fault (what a fuzzer counts
+  as a crash), **2** bad usage, **3** ladybug could not set up or run the
+  machine -- a bad machine file, a plugin that will not load, firmware that
+  does not fit, a peripheral script that fails. A harness never mistakes a broken setup for a crashing input.
+- Semihosting (`BKPT 0xAB`) is off unless the machine file says
+  `"semihosting": true` or you pass `--semihosting`, as in QEMU: production
+  firmware can contain that encoding for its own reasons.
+- `--input FILE` is the fuzz input stream: what unmapped reads return under
+  `"unmapped": "fuzz"`, and what a UART with `"rx": "fuzz"` receives.
+
+**Machines** are JSON (`machines/`): memory regions (RAM, ROM, aliases), the
+vector table, the NVIC's shape, peripherals, and what an unmapped access does
+(`log`, `fault` or `fuzz`). `lm3s6965evb.json` follows the board QEMU models,
+so the two can be compared -- `tools/qemu_trace_diff.py` does that, instruction
+by instruction, and the example firmware matches it exactly.
+
+**Peripherals are plugins**, usually Lua scripts: a model is a table of
+`create`/`read`/`write`/`reset`/`tick` functions, with the instance's state
+in a `self` table that ladybug snapshots on its own (see
+[`docs/plugins.md`](docs/plugins.md) and
+[`docs/machine-file.md`](docs/machine-file.md)). A plugin can raise
+interrupts, print to the console, schedule timers, do DMA, act as a flash
+controller and pull bytes from the fuzz input. `plugins/uart.lua` is a PL011
+in about 100 lines; `"plugin": "uart.lua"` in a machine file finds it where
+`zig build` installs it (`zig-out/lib`). Lua 5.4 is built in -- no system
+Lua needed -- and scripts run sandboxed and deterministically. For speed or
+existing C code, a plugin can instead be a shared object speaking the C ABI
+in `include/ladybug_plugin.h` (`plugins/uart.c` is the same UART natively).
+
+`ladybug disas --arch armv7m [--base ADDR] FILE` disassembles Thumb-2;
+`--arch armv7em` adds the DSP and FP instructions, `--arch armv6m` shows what
+a Cortex-M0 would decode (the rest as undefined); `--arch armv8a` is A64 and
+`--arch mips32r2` (or `mips32r2el`) MIPS32, `--arch rv32imac` RISC-V32 and
+`--arch x86-16`, `x86-32` or `x86-64` x86 in each mode, each printing what
+capstone prints. The `--trace` line format
+for every architecture is in [`docs/trace-format.md`](docs/trace-format.md).
+
+Firmware need not be ELF: `ladybug emu` reads Intel HEX, S-records, U-Boot
+uImages (gzip or not) and FIT images, and Android boot images, by their
+contents. A raw dump goes to the machine's flash, or to `--base ADDR`, or to
+`--base auto`, which finds the base from the image's own pointers (to strings
+and function prologues), a Cortex-M vector table, or a Linux kernel header;
+`--entry ADDR` says where a raw image starts. `ladybug inspect FILE
+[--machine M]` shows the format, its header, the segments and the entry, and
+for a raw image the base finder's candidates and scores.
+
+## Fuzzing firmware
+
+Fuzzing is built in, not bolted on: every guest access goes through one hook,
+the engine keeps an AFL-style edge-coverage map, and a snapshot of the machine
+(memory, device state and the CPU) restores in time proportional to the pages
+an input dirtied -- a few page copies after a long boot. `ladybug fuzz` boots
+once to a start point, snapshots there, and then per input restores, feeds the
+input in, runs, and classifies the result (crash / hang / ok).
+
+**Where the input goes.** Firmware reads its attacker-controlled bytes in one
+of two ways, and ladybug feeds both from the same stream:
+
+- *Through a peripheral it does not model.* Set `"unmapped": "fuzz"` in the
+  machine file (or point a register at a `fuzz` model): every read of an
+  unmodelled device returns the next bytes of the input. This is the
+  Fuzzware/P2IM approach.
+- *Through a buffer a driver fills.* Add an injection: at the pc where, say,
+  `recv()` returns, write the input into the packet buffer and set `r0` to its
+  length.
+
+```json
+"injections": [
+  { "pc": "0x08001a20",
+    "set":   [ { "reg": 0, "value": "input32" } ],
+    "write": [ { "addr": "0x20004000", "len": 256, "from": "input" } ] }
+]
+```
+
+**A standalone run**, needing nothing installed:
+
+```
+ladybug fuzz --machine machines/board.json --corpus seeds/ --out findings/ firmware.elf
+  2000 execs, 27310/s, 41 edges, 0 crashes, 0 hangs
+  ...
+done: 50000 execs, 63 edges, 3 queue finds, 1 crash input(s) saved from 7 crashing exec(s)
+```
+
+New-coverage inputs land in `findings/queue/`, crashes in `findings/crashes/`.
+Only an input that reached new code is written, so the directories hold
+distinct paths rather than thousands of near-identical mutations: the
+progress line counts crashing *executions*, the summary counts the inputs
+kept.
+
+**Where the campaign starts** is `--start`:
+
+| | |
+|---|---|
+| `entry` | after reset, before the first instruction (the default) |
+| `pc=ADDR` | the first time execution reaches that address; `ADDR` may be an ELF symbol (`--start pc=handle_packet`) |
+| `mmio=NAME` | the first read of that machine-file region, so the driver's setup is inside the snapshot |
+| `snapshot:FILE` | a snapshot file from `emu --snapshot-out` or the debugger's `save`: fuzz on from a state you got to by hand |
+
+The boot must reach the start point the same way every time: it runs once,
+before the first input.
+
+**A booted system** (a Linux user program, an ESP-IDF app) is fuzzed from a
+snapshot taken where it asks for input -- `emu --snapshot-at
+"output=fuzz: ready" --snapshot-out boot.snap` stops where the console first
+prints that -- with `--start snapshot:boot.snap --console-input` (each input
+is the console UART's receive data), `--end-output TEXT` (the program
+printing its prompt again ends the exec) and `--crash-output TEXT` (a
+kernel's "unhandled signal" makes it a crash; with `--deliver-faults`,
+since page faults are normal there). tests/firmware/fuzz/README.md has the
+worked Linux and ESP-IDF campaigns (PLAN.md M23 FZ-2).
+
+**A fault is a crash, and fuzzing stops at the first one** it hits on an input
+(a mem fault, an escalated hard fault, a fault loop): the run classifies that
+input as a crash rather than continuing into the fault handler. For firmware
+whose fault handlers are part of normal flow, `--deliver-faults` runs them
+instead, so only a lockup or hang ends the run. Replay a saved crash with
+`ladybug emu --input CRASH` (add `--deliver-faults` to match a campaign that
+used it); the emulator stops in fault-delivery mode so the crash reproduces at
+the faulting instruction.
+
+**Per-site MMIO models** (`--mmio-models FILE`) make each `(pc, addr)` access
+site draw only the bits the firmware uses; ladybug infers a model for each new
+site from the lifted IR. The file passed to `--mmio-models` is read-only input;
+discovered and inferred models are written to `--mmio-models-out` (which
+defaults back to the same file). See [docs/machine-file.md](docs/machine-file.md).
+
+**Under AFL++**, for real campaigns -- ladybug is the forkserver, AFL does the
+scheduling, mutation and triage, with coverage shared through its own memory:
+
+```
+afl-fuzz -i seeds/ -o out/ -- ladybug fuzz --afl --machine machines/board.json firmware.elf @@
+```
+
+A crash becomes a signal AFL saves; a run that exceeds `--max-insns`
+(default 1,000,000) blocks so AFL's `-t` timeout records it as a hang -- so
+set `--max-insns` above a normal run but well under a runaway one. The
+coverage map size follows `AFL_MAP_SIZE`. The forkserver currently forks per
+input; a snapshot restore still makes each child cheap, but persistent mode
+(reusing one process) is future work.
+
+**When it gets stuck**, `--mmio-stats` shows which register the firmware is
+polling and what it reads back, so you can model the one that gates progress
+-- often with a built-in `constant`, `set` or `passthrough` model in the
+machine file, no plugin needed:
+
+```
+ladybug emu --machine machines/board.json --mmio-stats firmware.elf
+mmio-stats: address     w   reads  writes  first-pc   values
+  0x40004018  4    9210       0  0x08000c22  0x90
+  0x4000c000  4       0       6  0x08000118
 ```
 
 ## Building
@@ -194,6 +417,16 @@ for (inputs) |input| {
 Breakpoints are lifted for the capture and re-planted afterwards, so a snapshot
 file holds the guest's own code rather than ladybug's `int3` bytes.
 
+A KVM snapshot also keeps the MSRs the interpreter models, the debug
+registers and the x87, MXCSR and XMM state (format version 3), and the
+interpreter can carry on from one: `ladybug emu -M
+machines/x86-bare-reset.json --from-kvm after.snap` puts its memory and
+registers into the machine file's x86 machine (the image is optional). `ladybug
+kvmcheck -M MACHINE IMAGE --tenths` checks the two agree: KVM runs the image
+from the reset vector, single-stepping, and the interpreter, started from a KVM
+snapshot at every tenth of the run, is compared with it register for register
+after every step (tests/firmware/kvm_check.py runs it on tests/firmware/x86).
+
 ## Examples
 
 `examples/` holds three freestanding guests, kept from the Rust tree because
@@ -212,6 +445,28 @@ in `PLAN.md` are written against.
 
 ```
 build.zig                build, test and run steps
+include/ladybug_plugin.h the native (C ABI) plugin header
+plugins/uart.lua         example PL011 UART plugin (Lua); uart.c natively
+plugins/timer.lua        example timer plugin (Lua); timer.c natively
+deps/lua/                Lua 5.4.9, vendored (MIT)
+machines/                JSON machine descriptions
+src/emu.zig              the emulator
+src/emu/space.zig        address space: RAM, ROM, MMIO, aliases, one hook
+src/emu/engine.zig       run loop, the frontend interface
+src/emu/tbcache.zig      block cache: lookup, invalidation, code-write counts
+src/emu/chain.zig        superblock traces, direct chaining
+src/emu/coverage.zig     AFL-style edge coverage
+src/emu/device.zig       a peripheral instance: timers, IRQs, snapshots, ...
+src/emu/lua_plugin.zig   Lua plugins: the script API and sandbox
+src/emu/plugin.zig       native plugins: the C ABI loader
+src/emu/machine_file.zig machine descriptions
+src/emu/system.zig       a machine file, assembled
+src/arch/arm/common/     ARM T32: decode, disas, lift (shared by the profiles)
+src/arch/arm/m/          Cortex-M: cpu, nvic (M-profile system model)
+src/ir/interp.zig        the IR interpreter
+tools/                   decoder/lifter differential tests, QEMU trace diff
+tests/emu.zig            the emulator end to end
+examples/cortex-m/       example firmware
 src/main.zig             CLI front end
 src/cli.zig              argument parsing
 src/root.zig             library root -- the binary is a thin shell over this

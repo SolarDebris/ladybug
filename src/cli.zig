@@ -7,22 +7,33 @@
 const std = @import("std");
 const arch = @import("arch/x86_64.zig");
 const HwBreakpoint = arch.HwBreakpoint;
+const loader = @import("loader.zig");
 
 pub const Command = enum {
     run,
+    emu,
+    fuzz,
     info,
     disas,
     snapshot,
+    trace,
+    inspect,
+    kvmcheck,
     help,
     version,
 
     pub fn parse(word: []const u8) ?Command {
         const table = .{
             .{ "run", Command.run },
+            .{ "emu", Command.emu },
+            .{ "fuzz", Command.fuzz },
             .{ "info", Command.info },
             .{ "disas", Command.disas },
             .{ "disassemble", Command.disas },
             .{ "snapshot", Command.snapshot },
+            .{ "trace", Command.trace },
+            .{ "inspect", Command.inspect },
+            .{ "kvmcheck", Command.kvmcheck },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },
@@ -40,6 +51,9 @@ pub const Command = enum {
 pub const ParseError = error{
     /// An option that takes a value was the last argument.
     MissingValue,
+    /// More `--crash-output`/`--end-output` markers than the watch keeps,
+    /// or one that is empty or too long.
+    BadMarker,
     /// Not an option ladybug knows.
     UnknownOption,
     /// The value is not a number ladybug can read.
@@ -72,6 +86,22 @@ pub const ParseError = error{
     TooManyBreakpoints,
     /// More than four `--watch` points: x86 has only four debug registers.
     TooManyWatchpoints,
+    /// `emu` needs `--machine`.
+    MissingMachine,
+    /// More `--plugin` options than ladybug tracks from the command line.
+    TooManyPlugins,
+    /// `disas --arch` names an architecture ladybug cannot decode.
+    UnknownArch,
+    /// A `--start` that is not entry, pc=ADDR or mmio=NAME.
+    BadStart,
+    /// `fuzz` needs either --afl or --corpus/--out.
+    NoFuzzMode,
+    /// --corpus without --out, or the other way round.
+    IncompleteFuzzDirs,
+    /// A `-d` item ladybug does not know.
+    BadDumpItem,
+    /// `--format` names no image format ladybug reads.
+    BadFormat,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -171,6 +201,617 @@ pub const RunOptions = struct {
         };
     }
 };
+
+/// Console markers (PLAN.md M23 FZ-2, emu/output_watch.zig): `--crash-output
+/// S` makes a run that prints S a crash, `--end-output S` ends it there.
+pub const Markers = struct {
+    buf: [8]Marker = undefined,
+    len: usize = 0,
+
+    pub const Marker = struct {
+        /// Borrowed from argv.
+        text: []const u8,
+        crash: bool,
+    };
+
+    fn add(self: *Markers, text: []const u8, crash: bool) ParseError!void {
+        if (self.len == self.buf.len or text.len == 0 or text.len > 128) return ParseError.BadMarker;
+        self.buf[self.len] = .{ .text = text, .crash = crash };
+        self.len += 1;
+    }
+
+    pub fn items(self: *const Markers) []const Marker {
+        return self.buf[0..self.len];
+    }
+
+    /// `--crash-output S` / `--end-output S` at `args[i]`: true if it was one.
+    fn parse(self: *Markers, args: []const []const u8, i: *usize, diag: *Diagnostic) ParseError!bool {
+        const a = args[i.*];
+        const crash = std.mem.eql(u8, a, "--crash-output");
+        if (!crash and !std.mem.eql(u8, a, "--end-output")) return false;
+        try self.add(try next(args, i, diag), crash);
+        return true;
+    }
+};
+
+/// `emu --base`: an address, or `auto` (the base finder).
+pub const ImageBase = union(enum) { addr: u64, auto };
+
+/// The most `--plugin` options one command line may give.
+pub const MAX_PLUGINS: usize = 16;
+
+pub const EmuOptions = struct {
+    image: []const u8 = "",
+    machine: []const u8 = "",
+    trace: bool = false,
+    /// `--trace-out FILE`: record the binary trace (`emu.trace`) there.
+    trace_out: []const u8 = "",
+    /// `--snapshot-at pc=ADDR|insn=N|stop` with `--snapshot-out FILE`:
+    /// write a snapshot there and end the run (at `stop`: when it ends).
+    snapshot_at: ?SnapshotAt = null,
+    snapshot_out: []const u8 = "",
+    /// `--crash-output S`, `--end-output S`: stop when the guest prints S
+    /// (a crash: exit status 1).
+    markers: Markers = .{},
+    /// `--restore FILE`: continue from a snapshot (the image argument is
+    /// then optional: the snapshot names it). `--force`: even on a machine
+    /// file, image or plugin that differs from the snapshot's.
+    restore: []const u8 = "",
+    force: bool = false,
+    /// `--from-kvm FILE`: start from a KVM snapshot (`ladybug run
+    /// --snapshot`, `ladybug kvmcheck --snapshot-out`); the image is then
+    /// optional, the snapshot's memory being the machine's.
+    from_kvm: []const u8 = "",
+    /// `--debug` (`-i`): the debugger, before the first instruction.
+    debug: bool = false,
+    /// `--break ADDR` (repeatable): the debugger at that pc.
+    break_buf: [16]u64 = undefined,
+    break_len: usize = 0,
+    /// `--gdb [HOST:]PORT`: the debugger, driven by gdb over TCP.
+    gdb: []const u8 = "",
+    /// `--keyframe-every N`: instructions between the debugger's
+    /// reverse-execution keyframes.
+    keyframe_every: ?u64 = null,
+    /// `--coverage FILE`: write the blocks the guest ran, in drcov format.
+    coverage: []const u8 = "",
+    /// `--profile`: report where the instructions went, by function.
+    profile: bool = false,
+    /// `--script FILE.lua`: an analysis script (may be repeated).
+    script_buf: [8][]const u8 = undefined,
+    script_len: usize = 0,
+    /// Stop after this many instructions retire. Null is no limit.
+    max_insns: ?u64 = null,
+    /// A file of bytes for the fuzz input stream: what unmapped reads return
+    /// under the `fuzz` policy, and what a UART told to use it receives.
+    input: []const u8 = "",
+    /// `--semihosting`: overrides the machine file's setting to on.
+    semihosting: bool = false,
+    /// `--stop-on-fault`: stop at the first fault instead of delivering it.
+    stop_on_fault: bool = false,
+    /// `--mmio-stats`: record and print per-register MMIO access statistics.
+    mmio_stats: bool = false,
+    /// `--vector-table ADDR`: override the machine file's vector table base.
+    vector_table: ?u64 = null,
+    /// `--console-in FILE`: UART receive data, separate from the fuzz input.
+    console_in: []const u8 = "",
+    /// `--record-input FILE`: log when each byte of console input arrived,
+    /// so the run can be replayed (src/emu/input_log.zig).
+    record_input: []const u8 = "",
+    /// `--replay-input FILE`: console input from such a log, not the terminal.
+    replay_input: []const u8 = "",
+    /// `--mmio-models FILE`: per-site MMIO model file (read-only input).
+    mmio_models: []const u8 = "",
+    /// `--mmio-models-out FILE`: where discovered/inferred sites are written.
+    mmio_models_out: []const u8 = "",
+    /// `--deliver-faults`: deliver faults as exceptions even when replaying.
+    deliver_faults: bool = false,
+    /// `--triage`: on a crash, run with taint tracking and report whether the
+    /// input steered the fault (a wild pointer or a corrupted PC).
+    triage: bool = false,
+    /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
+    stop_on_reset: bool = false,
+    /// `--start`: reach this point (without consuming --input) before running
+    /// with the input, to replay a fuzz finding.
+    start: ?StartSpec = null,
+    /// `-d op,op_opt`: print each block's IR as lifted (`op`) and as
+    /// optimised (`op_opt`) when it is translated, on stderr.
+    dump_op: bool = false,
+    dump_op_opt: bool = false,
+    /// `--no-opt`: run the lifted IR without the optimiser.
+    no_opt: bool = false,
+    /// `--no-chain`: look every block up in the cache (no chaining).
+    no_chain: bool = false,
+    /// `--no-trace-opt`: never join hot chains of blocks into one
+    /// (M12.P S1's superblock traces).
+    no_trace_opt: bool = false,
+    /// `--engine-stats`: blocks, translations and traces at the stop.
+    engine_stats: bool = false,
+    /// `--trace-warmup N`: block runs before any superblock trace is built
+    /// (default 200,000). 0 builds them as soon as a chain is hot, which is
+    /// what a check wants that must see traces inside a short run.
+    trace_warmup: ?u64 = null,
+    /// `--no-compact`: run optimised blocks in the interpreter, not the
+    /// compact form.
+    no_compact: bool = false,
+    /// `--jit` / `--no-jit`: compile hot compact blocks to machine code, or
+    /// run them threaded (M12.P S4). Null: the engine's default (on).
+    jit: ?bool = null,
+    /// `--jit-after N`: compact runs before a block is compiled to machine
+    /// code (default 64; 1: at once).
+    jit_after: ?u32 = null,
+    /// `--jit-cache MIB`: the machine-code cache's size (default 32).
+    jit_cache_mib: ?u32 = null,
+    /// `--no-jit-chain`: a direct exit of machine code always returns to
+    /// the engine, never jumps into the next block's (M12.P S4 step 5).
+    no_jit_chain: bool = false,
+    /// `--no-fast-mem`: every guest access through the address space (no
+    /// direct RAM/ROM page access from the compact form).
+    no_fast_mem: bool = false,
+    /// `--opt-after N`: optimise a block on its Nth run (1-255; default 8).
+    opt_after: ?u8 = null,
+    /// `--defer-after N`: optimise it again with deferred writes on its Nth
+    /// run (default 32).
+    defer_after: ?u8 = null,
+    /// `--no-exit-live`: every direct exit writes every global (no
+    /// optimisation against the successor's live-in set).
+    no_exit_live: bool = false,
+    /// `--defer`: deferred writes at stop points and exits (`ir.defer`);
+    /// `--no-defer` is the default.
+    do_defer: bool = false,
+    /// `--opt-promote`: the optimiser keeps every global in a local between
+    /// stop points (off by default: slower in this interpreter).
+    opt_promote: bool = false,
+    /// `--state-hash`: at the stop, print a hash of the whole CPU state and
+    /// the instructions retired (to compare two runs that should agree).
+    state_hash: bool = false,
+    /// `--state-dump`: at the stop, print the whole CPU state as hex.
+    state_dump: bool = false,
+    plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
+    plugin_len: usize = 0,
+    /// `--base ADDR|auto`: where a raw image goes (default: the machine's
+    /// flash), or the base finder's answer.
+    base: ?ImageBase = null,
+    /// `--entry ADDR`: start here instead of the image's entry point (a
+    /// raw image's is its base). Not the M profile, which resets through
+    /// its vector table.
+    entry: ?u64 = null,
+    /// `--format F`: the image's format, instead of detecting it.
+    format: ?loader.Format = null,
+
+    /// The analysis scripts (`--script`).
+    pub fn scripts(self: *const EmuOptions) []const []const u8 {
+        return self.script_buf[0..self.script_len];
+    }
+
+    pub fn plugins(self: *const EmuOptions) []const []const u8 {
+        return self.plugin_buf[0..self.plugin_len];
+    }
+};
+
+/// Parse the arguments after `emu`:
+///
+///     --machine FILE [--plugin FILE]... [--trace] [--max-insns N] [--input FILE] IMAGE
+pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptions {
+    var opts = EmuOptions{};
+    var have_image = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        diag.* = .{ .arg = a };
+        if (std.mem.eql(u8, a, "--machine") or std.mem.eql(u8, a, "-M")) {
+            opts.machine = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--plugin")) {
+            const p = try next(args, &i, diag);
+            if (opts.plugin_len == MAX_PLUGINS) return ParseError.TooManyPlugins;
+            opts.plugin_buf[opts.plugin_len] = p;
+            opts.plugin_len += 1;
+        } else if (std.mem.eql(u8, a, "--trace") or std.mem.eql(u8, a, "-t")) {
+            opts.trace = true;
+        } else if (std.mem.eql(u8, a, "--trace-out")) {
+            opts.trace_out = try next(args, &i, diag);
+        } else if (try opts.markers.parse(args, &i, diag)) {
+            // --crash-output / --end-output
+        } else if (std.mem.eql(u8, a, "--snapshot-at")) {
+            opts.snapshot_at = try SnapshotAt.parse(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--snapshot-out")) {
+            opts.snapshot_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--restore")) {
+            opts.restore = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--force")) {
+            opts.force = true;
+        } else if (std.mem.eql(u8, a, "--from-kvm")) {
+            opts.from_kvm = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-i")) {
+            opts.debug = true;
+        } else if (std.mem.eql(u8, a, "--coverage")) {
+            opts.coverage = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            opts.profile = true;
+        } else if (std.mem.eql(u8, a, "--script")) {
+            const p = try next(args, &i, diag);
+            if (opts.script_len == opts.script_buf.len) return ParseError.TooManyPlugins;
+            opts.script_buf[opts.script_len] = p;
+            opts.script_len += 1;
+        } else if (std.mem.eql(u8, a, "--gdb")) {
+            opts.gdb = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--keyframe-every")) {
+            opts.keyframe_every = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--break") or std.mem.eql(u8, a, "-b")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (opts.break_len == opts.break_buf.len) return ParseError.BadNumber;
+            opts.break_buf[opts.break_len] = n;
+            opts.break_len += 1;
+        } else if (std.mem.eql(u8, a, "--max-insns")) {
+            // Zero means no limit, matching --max-exits on the KVM side.
+            const n = try parseAddr(try next(args, &i, diag));
+            opts.max_insns = if (n == 0) null else n;
+        } else if (std.mem.eql(u8, a, "--input")) {
+            opts.input = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--semihosting")) {
+            opts.semihosting = true;
+        } else if (std.mem.eql(u8, a, "--stop-on-fault")) {
+            opts.stop_on_fault = true;
+        } else if (std.mem.eql(u8, a, "--mmio-stats")) {
+            opts.mmio_stats = true;
+        } else if (std.mem.eql(u8, a, "--vector-table")) {
+            opts.vector_table = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--console-in")) {
+            opts.console_in = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--record-input")) {
+            opts.record_input = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--replay-input")) {
+            opts.replay_input = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-models")) {
+            opts.mmio_models = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-models-out")) {
+            opts.mmio_models_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--deliver-faults")) {
+            opts.deliver_faults = true;
+        } else if (std.mem.eql(u8, a, "--triage")) {
+            opts.triage = true;
+        } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
+            opts.stop_on_reset = true;
+        } else if (std.mem.eql(u8, a, "--start")) {
+            opts.start = try parseStart(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "-d")) {
+            var it = std.mem.splitScalar(u8, try next(args, &i, diag), ',');
+            while (it.next()) |item| {
+                if (std.mem.eql(u8, item, "op")) {
+                    opts.dump_op = true;
+                } else if (std.mem.eql(u8, item, "op_opt")) {
+                    opts.dump_op_opt = true;
+                } else return ParseError.BadDumpItem;
+            }
+        } else if (std.mem.eql(u8, a, "--no-opt")) {
+            opts.no_opt = true;
+        } else if (std.mem.eql(u8, a, "--no-chain")) {
+            opts.no_chain = true;
+        } else if (std.mem.eql(u8, a, "--no-trace-opt")) {
+            opts.no_trace_opt = true;
+        } else if (std.mem.eql(u8, a, "--engine-stats")) {
+            opts.engine_stats = true;
+        } else if (std.mem.eql(u8, a, "--trace-warmup")) {
+            opts.trace_warmup = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--no-compact")) {
+            opts.no_compact = true;
+        } else if (std.mem.eql(u8, a, "--jit")) {
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--no-jit")) {
+            opts.jit = false;
+        } else if (std.mem.eql(u8, a, "--jit-after")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n == 0 or n > std.math.maxInt(u32)) return ParseError.BadNumber;
+            opts.jit_after = @intCast(n);
+        } else if (std.mem.eql(u8, a, "--no-jit-chain")) {
+            opts.no_jit_chain = true;
+        } else if (std.mem.eql(u8, a, "--jit-cache")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n == 0 or n > 4096) return ParseError.BadNumber;
+            opts.jit_cache_mib = @intCast(n);
+        } else if (std.mem.eql(u8, a, "--no-fast-mem")) {
+            opts.no_fast_mem = true;
+        } else if (std.mem.eql(u8, a, "--no-exit-live")) {
+            opts.no_exit_live = true;
+        } else if (std.mem.eql(u8, a, "--defer")) {
+            opts.do_defer = true;
+        } else if (std.mem.eql(u8, a, "--no-defer")) {
+            opts.do_defer = false;
+        } else if (std.mem.eql(u8, a, "--defer-after")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n < 1 or n > 255) return ParseError.BadNumber;
+            opts.defer_after = @intCast(n);
+        } else if (std.mem.eql(u8, a, "--opt-after")) {
+            const n = try parseAddr(try next(args, &i, diag));
+            if (n < 1 or n > 255) return ParseError.BadNumber;
+            opts.opt_after = @intCast(n);
+        } else if (std.mem.eql(u8, a, "--opt-promote")) {
+            opts.opt_promote = true;
+        } else if (std.mem.eql(u8, a, "--state-hash")) {
+            opts.state_hash = true;
+        } else if (std.mem.eql(u8, a, "--state-dump")) {
+            opts.state_dump = true;
+        } else if (std.mem.eql(u8, a, "--base")) {
+            const v = try next(args, &i, diag);
+            opts.base = if (std.mem.eql(u8, v, "auto")) .auto else .{ .addr = try parseAddr(v) };
+        } else if (std.mem.eql(u8, a, "--entry")) {
+            opts.entry = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--format")) {
+            opts.format = loader.Format.parse(try next(args, &i, diag)) orelse return ParseError.BadFormat;
+        } else if (a.len > 1 and a[0] == '-') {
+            return ParseError.UnknownOption;
+        } else {
+            if (have_image) return ParseError.TooManyImages;
+            opts.image = a;
+            have_image = true;
+        }
+    }
+    diag.* = .{};
+    if (opts.machine.len == 0) return ParseError.MissingMachine;
+    if (!have_image and opts.restore.len == 0 and opts.from_kvm.len == 0) return ParseError.MissingImage;
+    if (opts.restore.len > 0 and opts.from_kvm.len > 0) {
+        diag.* = .{ .arg = "--from-kvm" };
+        return ParseError.UnknownOption;
+    }
+    if ((opts.snapshot_at != null) != (opts.snapshot_out.len > 0)) {
+        diag.* = .{ .arg = if (opts.snapshot_at != null) "--snapshot-at" else "--snapshot-out" };
+        return ParseError.MissingValue;
+    }
+    return opts;
+}
+
+/// Where `--snapshot-at` takes its snapshot. A pc may be given as an ELF
+/// symbol, which only the loaded image can resolve (`Where.resolve`).
+pub const SnapshotAt = union(enum) {
+    pc: Where,
+    insn: u64,
+    stop,
+    /// Where the guest's console first prints this (borrowed from argv):
+    /// the next block boundary after the write that completes it.
+    output: []const u8,
+
+    /// An address, or the name of one.
+    pub const Where = struct {
+        addr: ?u64 = null,
+        /// Borrowed from argv.
+        name: []const u8 = "",
+
+        pub fn parse(word: []const u8) Where {
+            return .{ .addr = parseAddr(word) catch null, .name = word };
+        }
+    };
+
+    pub fn parse(s: []const u8) ParseError!SnapshotAt {
+        if (std.mem.eql(u8, s, "stop")) return .stop;
+        if (std.mem.startsWith(u8, s, "pc=")) {
+            if (s.len == 3) return ParseError.BadNumber;
+            return .{ .pc = Where.parse(s[3..]) };
+        }
+        if (std.mem.startsWith(u8, s, "insn=")) return .{ .insn = try parseAddr(s[5..]) };
+        if (std.mem.startsWith(u8, s, "output=")) {
+            if (s.len == 7 or s.len > 7 + 128) return ParseError.BadMarker;
+            return .{ .output = s[7..] };
+        }
+        return ParseError.BadNumber;
+    }
+};
+
+pub const StartSpec = union(enum) {
+    entry,
+    /// An address, or the name of one (an ELF symbol).
+    pc: SnapshotAt.Where,
+    /// Region name, borrowed from argv.
+    mmio: []const u8,
+    /// A snapshot file (`emu --snapshot-out`), borrowed from argv: start
+    /// from the state it holds.
+    snapshot: []const u8,
+};
+
+pub const FuzzOptions = struct {
+    image: []const u8 = "",
+    machine: []const u8 = "",
+    /// AFL forkserver mode: coverage through __AFL_SHM_ID, testcase from the
+    /// file argument each round.
+    afl: bool = false,
+    /// `--no-trace-opt`: do not join hot chains into superblock traces.
+    /// Accepted for symmetry with `emu`; a campaign gets no traces either
+    /// way, because the coverage map needs every block boundary.
+    no_trace_opt: bool = false,
+    /// Standalone mode: mutate `corpus`, write finds to `out`.
+    corpus: []const u8 = "",
+    out: []const u8 = "",
+    /// AFL mode: the testcase file AFL rewrites each round (the `@@`
+    /// argument). Empty in standalone mode.
+    testcase: []const u8 = "",
+    /// Standalone: stop after this many executions. Zero means run until
+    /// interrupted.
+    iters: u64 = 0,
+    /// Standalone: the mutator's seed. A campaign is a function of the
+    /// seed, the corpus, the image and the budget: the same ones find the
+    /// same inputs at the same executions.
+    seed: u64 = 0xfaceb00c,
+    /// Standalone: end at the first crashing execution.
+    stop_on_crash: bool = false,
+    /// Where to snapshot before fuzzing.
+    start: StartSpec = .entry,
+    max_insns: u64 = 1_000_000,
+    map_size: usize = 1 << 16,
+    semihosting: bool = false,
+    /// `--mmio-models FILE`: per-site MMIO model file (loaded and appended).
+    mmio_models: []const u8 = "",
+    /// `--mmio-models-out FILE`: separate file for discoveries (else in-place).
+    mmio_models_out: []const u8 = "",
+    /// `--deliver-faults`: deliver faults as exceptions instead of stopping.
+    deliver_faults: bool = false,
+    /// `--console-input`: the input is console receive data (a UART with
+    /// `"rx": "console"`), not the fuzz stream (PLAN.md M23 FZ-2).
+    console_input: bool = false,
+    /// `--crash-output S`, `--end-output S`: console markers.
+    markers: Markers = .{},
+    plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
+    plugin_len: usize = 0,
+
+    pub fn plugins(self: *const FuzzOptions) []const []const u8 {
+        return self.plugin_buf[0..self.plugin_len];
+    }
+};
+
+fn parseStart(v: []const u8) ParseError!StartSpec {
+    if (std.mem.eql(u8, v, "entry")) return .entry;
+    if (std.mem.startsWith(u8, v, "pc=")) {
+        if (v.len == 3) return ParseError.BadStart;
+        return .{ .pc = SnapshotAt.Where.parse(v[3..]) };
+    }
+    if (std.mem.startsWith(u8, v, "mmio=")) return .{ .mmio = v[5..] };
+    if (std.mem.startsWith(u8, v, "snapshot:") and v.len > 9) return .{ .snapshot = v[9..] };
+    return ParseError.BadStart;
+}
+
+/// Parse the arguments after `fuzz`:
+///   --machine M [--plugin P]... (--afl | --corpus DIR --out DIR)
+///   [--start entry|pc=ADDR|mmio=NAME] [--max-insns N] [--iters N]
+///   [--seed N] [--stop-on-crash] [--map-size N] [--semihosting] FIRMWARE
+pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOptions {
+    var opts = FuzzOptions{};
+    var have_image = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        diag.* = .{ .arg = a };
+        if (std.mem.eql(u8, a, "--machine") or std.mem.eql(u8, a, "-M")) {
+            opts.machine = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--plugin")) {
+            const p = try next(args, &i, diag);
+            if (opts.plugin_len == MAX_PLUGINS) return ParseError.TooManyPlugins;
+            opts.plugin_buf[opts.plugin_len] = p;
+            opts.plugin_len += 1;
+        } else if (std.mem.eql(u8, a, "--no-trace-opt")) {
+            opts.no_trace_opt = true;
+        } else if (std.mem.eql(u8, a, "--afl")) {
+            opts.afl = true;
+        } else if (std.mem.eql(u8, a, "--corpus")) {
+            opts.corpus = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--out")) {
+            opts.out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--start")) {
+            opts.start = try parseStart(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--max-insns")) {
+            opts.max_insns = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--iters")) {
+            opts.iters = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            opts.seed = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--stop-on-crash")) {
+            opts.stop_on_crash = true;
+        } else if (std.mem.eql(u8, a, "--map-size")) {
+            opts.map_size = try parseSize(usize, try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--semihosting")) {
+            opts.semihosting = true;
+        } else if (std.mem.eql(u8, a, "--mmio-models")) {
+            opts.mmio_models = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-models-out")) {
+            opts.mmio_models_out = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--deliver-faults")) {
+            opts.deliver_faults = true;
+        } else if (std.mem.eql(u8, a, "--console-input")) {
+            opts.console_input = true;
+        } else if (try opts.markers.parse(args, &i, diag)) {
+            // --crash-output / --end-output
+        } else if (a.len > 1 and a[0] == '-') {
+            return ParseError.UnknownOption;
+        } else {
+            // First positional is the firmware; a second (AFL's `@@`) is the
+            // testcase file.
+            if (!have_image) {
+                opts.image = a;
+                have_image = true;
+            } else if (opts.testcase.len == 0) {
+                opts.testcase = a;
+            } else return ParseError.TooManyImages;
+        }
+    }
+    diag.* = .{};
+    if (opts.machine.len == 0) return ParseError.MissingMachine;
+    if (!have_image) return ParseError.MissingImage;
+    if (!opts.afl and opts.corpus.len == 0 and opts.out.len == 0) return ParseError.NoFuzzMode;
+    if (!opts.afl and (opts.corpus.len == 0 or opts.out.len == 0)) return ParseError.IncompleteFuzzDirs;
+    return opts;
+}
+
+pub const DisasArch = enum { armv7m, armv7em, armv6m, armv8m_base, armv8m_main, armv81m_main, armv8a, mips32r2, mips32r2el, rv32imac, rv64imac, x86_16, x86_32, x86_64, xtensa_dc233c, xtensa_lx106 };
+
+pub const DisasOptions = struct {
+    image: []const u8 = "",
+    arch: DisasArch = .armv7m,
+    base: u64 = 0,
+    /// Decode one instruction at the start of each `stride`-byte slot
+    /// rather than a stream (x86 only; 0 for a stream).
+    stride: u32 = 0,
+};
+
+/// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac|rv64imac|xtensa-dc233c|xtensa-lx106|x86-16|x86-32|x86-64 [--base ADDR] [--stride N] FILE`.
+pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasOptions {
+    var opts = DisasOptions{};
+    var have_image = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        diag.* = .{ .arg = a };
+        if (std.mem.eql(u8, a, "--arch")) {
+            const v = try next(args, &i, diag);
+            // Accept the names people actually type for Cortex-M code.
+            if (std.mem.eql(u8, v, "armv7m") or std.mem.eql(u8, v, "thumb") or std.mem.eql(u8, v, "cortex-m")) {
+                opts.arch = .armv7m;
+            } else if (std.mem.eql(u8, v, "armv7em") or std.mem.eql(u8, v, "cortex-m4") or std.mem.eql(u8, v, "cortex-m7")) {
+                opts.arch = .armv7em;
+            } else if (std.mem.eql(u8, v, "armv6m") or std.mem.eql(u8, v, "cortex-m0")) {
+                opts.arch = .armv6m;
+            } else if (std.mem.eql(u8, v, "armv8m.base") or std.mem.eql(u8, v, "cortex-m23")) {
+                opts.arch = .armv8m_base;
+            } else if (std.mem.eql(u8, v, "armv8m.main") or std.mem.eql(u8, v, "cortex-m33")) {
+                opts.arch = .armv8m_main;
+            } else if (std.mem.eql(u8, v, "armv8.1m.main") or std.mem.eql(u8, v, "cortex-m55")) {
+                opts.arch = .armv81m_main;
+            } else if (std.mem.eql(u8, v, "armv8a") or std.mem.eql(u8, v, "aarch64") or std.mem.eql(u8, v, "a64") or
+                std.mem.eql(u8, v, "cortex-a53") or std.mem.eql(u8, v, "cortex-a57"))
+            {
+                opts.arch = .armv8a;
+            } else if (std.mem.eql(u8, v, "mips32r2") or std.mem.eql(u8, v, "mips") or std.mem.eql(u8, v, "mips32")) {
+                opts.arch = .mips32r2;
+            } else if (std.mem.eql(u8, v, "mips32r2el") or std.mem.eql(u8, v, "mipsel")) {
+                opts.arch = .mips32r2el;
+            } else if (std.mem.eql(u8, v, "rv32imac") or std.mem.eql(u8, v, "riscv32") or std.mem.eql(u8, v, "rv32")) {
+                opts.arch = .rv32imac;
+            } else if (std.mem.eql(u8, v, "rv64imac") or std.mem.eql(u8, v, "riscv64") or std.mem.eql(u8, v, "rv64")) {
+                opts.arch = .rv64imac;
+            } else if (std.mem.eql(u8, v, "xtensa-dc233c") or std.mem.eql(u8, v, "xtensa") or std.mem.eql(u8, v, "dc233c")) {
+                opts.arch = .xtensa_dc233c;
+            } else if (std.mem.eql(u8, v, "xtensa-lx106") or std.mem.eql(u8, v, "lx106")) {
+                opts.arch = .xtensa_lx106;
+            } else if (std.mem.eql(u8, v, "x86-16") or std.mem.eql(u8, v, "i8086")) {
+                opts.arch = .x86_16;
+            } else if (std.mem.eql(u8, v, "x86-32") or std.mem.eql(u8, v, "i386") or std.mem.eql(u8, v, "x86")) {
+                opts.arch = .x86_32;
+            } else if (std.mem.eql(u8, v, "x86-64") or std.mem.eql(u8, v, "x86_64") or std.mem.eql(u8, v, "amd64")) {
+                opts.arch = .x86_64;
+            } else return ParseError.UnknownArch;
+        } else if (std.mem.eql(u8, a, "--base")) {
+            opts.base = try parseAddr(try next(args, &i, diag));
+        } else if (std.mem.eql(u8, a, "--stride")) {
+            const v = try next(args, &i, diag);
+            opts.stride = std.fmt.parseInt(u32, v, 0) catch return ParseError.BadNumber;
+            if (opts.stride == 0) return ParseError.BadNumber;
+        } else if (a.len > 1 and a[0] == '-') {
+            return ParseError.UnknownOption;
+        } else {
+            if (have_image) return ParseError.TooManyImages;
+            opts.image = a;
+            have_image = true;
+        }
+    }
+    diag.* = .{};
+    if (!have_image) return ParseError.MissingImage;
+    return opts;
+}
 
 /// Parse the arguments after `run`.
 pub fn parseRun(args: []const []const u8, diag: *Diagnostic) ParseError!RunOptions {
@@ -364,6 +1005,7 @@ pub fn parseWatch(spec: []const u8) ParseError!HwBreakpoint {
 pub fn explain(err: ParseError) []const u8 {
     return switch (err) {
         ParseError.MissingValue => "option needs a value",
+        ParseError.BadMarker => "a console marker is 1 to 128 bytes, and there are at most 8",
         ParseError.UnknownOption => "unknown option",
         ParseError.BadNumber => "not a number",
         ParseError.SizeTooLarge => "size is too large",
@@ -380,6 +1022,14 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.MisalignedWatch => "a data watchpoint must be aligned to its own length",
         ParseError.TooManyBreakpoints => "too many --break addresses",
         ParseError.TooManyWatchpoints => "x86 has only four debug registers",
+        ParseError.MissingMachine => "emu needs --machine FILE",
+        ParseError.TooManyPlugins => "too many --plugin options",
+        ParseError.UnknownArch => "unknown architecture (armv7m)",
+        ParseError.BadStart => "expected --start entry, pc=ADDR or mmio=NAME",
+        ParseError.NoFuzzMode => "fuzz needs --afl or --corpus DIR --out DIR",
+        ParseError.IncompleteFuzzDirs => "standalone fuzzing needs both --corpus and --out",
+        ParseError.BadDumpItem => "-d takes a list of op, op_opt",
+        ParseError.BadFormat => "--format takes elf, bin, ihex, srec, uimage, fit or android",
     };
 }
 
@@ -643,4 +1293,101 @@ test "every parse error has an explanation" {
         const err = @field(ParseError, e.name);
         try testing.expect(explain(err).len > 0);
     }
+}
+
+test "emu parses the contract's options" {
+    var diag = Diagnostic{};
+    const o = try parseEmu(&.{
+        "--machine", "m.json",      "--plugin", "a.so",   "--plugin", "b.so",
+        "--trace",   "--max-insns", "1000",     "fw.elf",
+    }, &diag);
+    try testing.expectEqualStrings("m.json", o.machine);
+    try testing.expectEqual(2, o.plugins().len);
+    try testing.expectEqualStrings("b.so", o.plugins()[1]);
+    try testing.expect(o.trace);
+    try testing.expectEqual(1000, o.max_insns.?);
+    try testing.expectEqualStrings("fw.elf", o.image);
+
+    // The fault and diagnostic flags.
+    const o2 = try parseEmu(&.{ "--machine", "m", "--stop-on-fault", "--mmio-stats", "--semihosting", "fw" }, &diag);
+    try testing.expect(o2.stop_on_fault and o2.mmio_stats and o2.semihosting);
+    // --max-insns 0 means no limit.
+    const o4 = try parseEmu(&.{ "--machine", "m", "--record-input", "a.log", "--replay-input", "b.log", "fw" }, &diag);
+    try testing.expectEqualStrings("a.log", o4.record_input);
+    try testing.expectEqualStrings("b.log", o4.replay_input);
+    const o3 = try parseEmu(&.{ "--machine", "m", "--max-insns", "0", "fw" }, &diag);
+    try testing.expect(o3.max_insns == null);
+
+    try testing.expectError(ParseError.MissingMachine, parseEmu(&.{"fw.elf"}, &diag));
+    try testing.expectError(ParseError.MissingImage, parseEmu(&.{ "--machine", "m.json" }, &diag));
+    // A KVM snapshot is the machine's memory: the image is optional.
+    const k = try parseEmu(&.{ "--machine", "m", "--from-kvm", "k.snap" }, &diag);
+    try testing.expectEqualStrings("k.snap", k.from_kvm);
+    try testing.expectError(ParseError.UnknownOption, parseEmu(&.{ "--machine", "m", "--from-kvm", "k", "--restore", "r" }, &diag));
+    try testing.expectError(ParseError.UnknownOption, parseEmu(&.{ "--machine", "m", "--bogus", "x" }, &diag));
+    try testing.expectEqualStrings("--bogus", diag.arg);
+}
+
+test "emu takes an image's base, entry and format" {
+    var diag = Diagnostic{};
+    const o = try parseEmu(&.{ "--machine", "m", "--base", "0x8000", "--entry", "0x8040", "--format", "srec", "fw" }, &diag);
+    try testing.expectEqual(ImageBase{ .addr = 0x8000 }, o.base.?);
+    try testing.expectEqual(0x8040, o.entry.?);
+    try testing.expectEqual(loader.Format.srec, o.format.?);
+    const a = try parseEmu(&.{ "--machine", "m", "--base", "auto", "fw" }, &diag);
+    try testing.expectEqual(ImageBase.auto, a.base.?);
+    try testing.expectError(ParseError.BadFormat, parseEmu(&.{ "--machine", "m", "--format", "cpio", "fw" }, &diag));
+    try testing.expectEqual(Command.inspect, Command.parse("inspect").?);
+}
+
+test "disas parses an architecture and a base" {
+    var diag = Diagnostic{};
+    const o = try parseDisas(&.{ "--arch", "armv7m", "--base", "0x8000", "fw.bin" }, &diag);
+    try testing.expectEqual(0x8000, o.base);
+    try testing.expectEqualStrings("fw.bin", o.image);
+    try testing.expectError(ParseError.UnknownArch, parseDisas(&.{ "--arch", "sparc", "x" }, &diag));
+    const x = try parseDisas(&.{ "--arch", "x86-64", "--stride", "16", "c.bin" }, &diag);
+    try testing.expectEqual(DisasArch.x86_64, x.arch);
+    try testing.expectEqual(16, x.stride);
+}
+
+test "fuzz parses its modes and start points" {
+    var diag = Diagnostic{};
+    const a = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "pc=0x1234", "fw.elf" }, &diag);
+    try testing.expectEqualStrings("in", a.corpus);
+    try testing.expectEqual(0x1234, a.start.pc.addr.?);
+    try testing.expect(!a.afl);
+
+    // A pc that is not a number is a symbol for the image to resolve.
+    const sym = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "pc=handle_packet", "fw.elf" }, &diag);
+    try testing.expect(sym.start.pc.addr == null);
+    try testing.expectEqualStrings("handle_packet", sym.start.pc.name);
+
+    try testing.expectEqual(0xfaceb00c, a.seed);
+    try testing.expect(!a.stop_on_crash);
+    const seeded = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--seed", "7", "--stop-on-crash", "fw.elf" }, &diag);
+    try testing.expectEqual(7, seeded.seed);
+    try testing.expect(seeded.stop_on_crash);
+    const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
+    try testing.expect(b.afl);
+    try testing.expectEqualStrings("uart0", b.start.mmio);
+
+    try testing.expectError(ParseError.NoFuzzMode, parseFuzz(&.{ "--machine", "m", "fw" }, &diag));
+    try testing.expectError(ParseError.IncompleteFuzzDirs, parseFuzz(&.{ "--machine", "m", "--corpus", "in", "fw" }, &diag));
+    try testing.expectError(ParseError.BadStart, parseFuzz(&.{ "--machine", "m", "--afl", "--start", "huh", "fw" }, &diag));
+}
+
+test "a booted system's campaign: console input and console markers (FZ-2)" {
+    var diag = Diagnostic{};
+    const f = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--start", "snapshot:boot.snap", "--console-input", "--deliver-faults", "--crash-output", "unhandled signal", "--end-output", "fuzz: ready", "Image" }, &diag);
+    try testing.expect(f.console_input and f.deliver_faults);
+    try testing.expectEqual(2, f.markers.items().len);
+    try testing.expectEqualStrings("unhandled signal", f.markers.items()[0].text);
+    try testing.expect(f.markers.items()[0].crash and !f.markers.items()[1].crash);
+    try testing.expectError(ParseError.BadMarker, parseFuzz(&.{ "--machine", "m", "--afl", "--end-output", "", "fw" }, &diag));
+
+    const e = try parseEmu(&.{ "--machine", "m.json", "--snapshot-at", "output=fuzz: ready", "--snapshot-out", "s", "--crash-output", "Guru Meditation", "fw" }, &diag);
+    try testing.expectEqualStrings("fuzz: ready", e.snapshot_at.?.output);
+    try testing.expectEqualStrings("Guru Meditation", e.markers.items()[0].text);
+    try testing.expectError(ParseError.BadMarker, parseEmu(&.{ "--machine", "m.json", "--snapshot-at", "output=", "--snapshot-out", "s", "fw" }, &diag));
 }

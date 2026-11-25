@@ -1,0 +1,14 @@
+{
+  "name": "cortex-m33-generic",
+  "description": "A generic Cortex-M33 (ARMv8-M Mainline with the Security Extension, DSP and FPv5-SP): 1 MiB of flash at 0 and 256 KiB of SRAM at 0x20000000, no IDAU, no peripherals. The core boots Secure and, with the SAU off, everything is Secure. A starting point to copy for a real v8-M part; see mps2-an505.json for a TrustZone memory map with Non-secure aliases.",
+  "arch": "armv8m.main",
+  "cpu": "cortex-m33",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "1M" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "256K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "nvic_irqs": 64,
+  "unmapped": "log"
+}

@@ -1,0 +1,61 @@
+{
+  "name": "x86-pc-seabios",
+  "description": "QEMU's pc board (i440FX, PIIX3) as SeaBIOS boots on it, in step with qemu-system-x86_64 -M pc-i440fx-11.1,acpi=off,hpet=off,smbus=off,smm=off,vmport=off,graphics=off -global apic-common.vapic=off -cpu qemu64,-svm -m 128M -smp 1 -nodefaults -bios bios-256k.bin -icount shift=3,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00 -boot menu=on (oracle_x86.py --pc): 128 MiB of RAM, the image -- QEMU's bios-256k.bin, SeaBIOS -- as the 256 KiB ROM at the top of 4 GiB, from the reset vector; the chipset in the core (the PCI configuration of 00.0 i440FX, 01.0 PIIX3 and 01.1 its IDE with no drives, PAM over 0xc0000-0xfffff with the ROM's top 128 KiB behind it, the i8042 and PS/2 keyboard, ports 0x61 and 0x92), with the i8259 pair, the PIT, the IOAPIC and the local APIC; fw_cfg on port 0x510 with the pc's items; the CMOS RTC (ISA IRQ 8) with the pc's CMOS bytes, the DMA controllers and the ISA 16550 COM1 (IRQ 4), SeaBIOS's console with no graphics. No VGA: 0xa0000-0xbffff reads as nothing, as QEMU's does. Time is QEMU's: 8 ns an instruction from reset.",
+  "arch": "x86_64",
+  "cpu": "qemu64",
+  "memory": [
+    { "name": "lowram", "kind": "ram", "base": "0x0", "size": "0xa0000" },
+    { "name": "ram", "kind": "ram", "base": "0x100000", "size": "0x7f00000" },
+    { "name": "bios", "kind": "rom", "base": "0xfffc0000", "size": "256K" }
+  ],
+  "flash": "bios",
+  "interrupt_controller": { "kind": "pc", "base": "0xfee00000" },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "io": "0x3f8",
+      "size": "8",
+      "irq": 4,
+      "args": { "rx": "console", "baudbase": 115200, "tick_ns": 8, "boot_ticks": 0 }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/mc146818.lua",
+      "model": "mc146818",
+      "io": "0x70",
+      "size": "2",
+      "irq": 8,
+      "args": {
+        "epoch": 1790812800, "tick_ns": 8, "boot_ticks": 0, "base_year": 2000,
+        "cmos": { "20": 6, "21": 128, "22": 2, "23": 255, "24": 255, "48": 255, "49": 255, "52": 0, "53": 7, "56": 48, "61": 18 }
+      }
+    },
+    {
+      "name": "dma1",
+      "plugin": "../plugins/i8257.lua",
+      "model": "i8257",
+      "io": "0x0",
+      "size": "16",
+      "args": { "dshift": 0 }
+    },
+    {
+      "name": "dma2",
+      "plugin": "../plugins/i8257.lua",
+      "model": "i8257",
+      "io": "0xc0",
+      "size": "32",
+      "args": { "dshift": 1 }
+    },
+    {
+      "name": "dma-page",
+      "plugin": "../plugins/i8257.lua",
+      "model": "i8257_page",
+      "io": "0x80",
+      "size": "16"
+    }
+  ],
+  "unmapped": "log",
+  "timebase": { "tick_ns": 8, "count_hz": 1000000000, "boot_ticks": 0 }
+}

@@ -1,0 +1,6 @@
+t_irq: software 08011800
+t_irq: waiti 00000001
+t_irq: uart 00010101
+t_irq: level3 01000800
+t_irq: exc 00000000
+DONE b762a153

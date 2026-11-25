@@ -1,0 +1,77 @@
+t_sv32: satp 81400000
+t_sv32: rw load 00000010
+t_sv32: rw store deadbeef
+t_sv32: stored 5a5a0014
+t_sv32: ro load 10000004
+t_sv32: mcause 0000000f
+t_sv32: mepc 80000a7c
+t_sv32: mtval 40001008
+t_sv32: ro store deadbeef
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40002000
+t_sv32: invalid 40002000
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40003000
+t_sv32: w only 40003000
+t_sv32: a clear 40000000
+t_sv32: d clear load 50000000
+t_sv32: d clear store deadbeef
+t_sv32: pte a 000000c7
+t_sv32: pte d 000000c7
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40006000
+t_sv32: u page, no sum 40006000
+t_sv32: u page, sum 60000004
+t_sv32: mcause 0000000c
+t_sv32: mepc 40008000
+t_sv32: mtval 40008000
+t_sv32: u page fetch 00000100
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40007000
+t_sv32: x only load 40007000
+t_sv32: x only, mxr 00150513
+t_sv32: x only fetch 00000101
+t_sv32: a0 after 00000000
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40800000
+t_sv32: misaligned superpage 40800000
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40fff000
+t_sv32: level 0 pointer 40fff000
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 50000000
+t_sv32: unmapped 50000000
+t_sv32: mcause 0000000c
+t_sv32: mepc 50000000
+t_sv32: mtval 50000000
+t_sv32: unmapped fetch 00000100
+t_sv32: mcause 0000000c
+t_sv32: mepc 40009ffe
+t_sv32: mtval 4000a000
+t_sv32: straddle fetch 00000100
+t_sv32: mcause 00000005
+t_sv32: mepc 80000a60
+t_sv32: mtval 40400000
+t_sv32: pte pmp 40400000
+t_sv32: retargeted 10000010
+t_sv32: code 00000101
+t_sv32: code remapped 00000102
+t_sv32: u: u page 60000008
+t_sv32: mcause 0000000d
+t_sv32: mepc 80000a60
+t_sv32: mtval 40000010
+t_sv32: u: s page 40000010
+t_sv32: u: x only u fetch 00000101
+t_sv32: mcause 0000000d
+t_sv32: mepc 800009f4
+t_sv32: mtval 40002000
+t_sv32: mprv load 00000020
+t_sv32: faults 0000000e
+DONE f9430b74

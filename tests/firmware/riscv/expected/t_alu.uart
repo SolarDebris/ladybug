@@ -1,0 +1,25 @@
+t_alu: add 6bfb6115
+t_alu: sub aea3e431
+t_alu: slt 565a5b89
+t_alu: sltu 71bae227
+t_alu: and b2044b77
+t_alu: or 819b73dd
+t_alu: xor d25a37e9
+t_alu: sll 6ec5aab0
+t_alu: srl 9a3fc527
+t_alu: sra 48c273ad
+t_alu: addi_lo b1e6a561
+t_alu: addi_hi 99cbc616
+t_alu: slti 96fbae16
+t_alu: sltiu 2a0853a8
+t_alu: sltiu1 66fc1bd6
+t_alu: xori a1f70ddc
+t_alu: ori feedb5df
+t_alu: andi daf1daa7
+t_alu: slli 11f61497
+t_alu: srli 9012a0e9
+t_alu: srai 9f5e8b36
+t_alu: srai31 5be47f94
+t_alu: consts c0000004
+t_alu: zero 00000003
+DONE fa9e3b30

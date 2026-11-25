@@ -1,0 +1,42 @@
+{
+  "name": "fz-xtensa",
+  "description": "FZ-1's fuzz target (PLAN.md M23) tests/firmware/fuzz/arch/target.c on QEMU's lx60 with the dc233c core (machines/xtensa-lx60-bare.json): its input device at 0xfd060000 is unmodelled, so with \"unmapped\": \"fuzz\" its reads take the fuzz input.",
+  "arch": "xtensa",
+  "cpu": "dc233c",
+  "memory": [
+    {
+      "name": "sysram",
+      "kind": "ram",
+      "base": "0x00000000",
+      "size": "64M"
+    },
+    {
+      "name": "sysrom",
+      "kind": "ram",
+      "base": "0xfe000000",
+      "size": "32M"
+    }
+  ],
+  "flash": "sysram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../../../../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0xfd050020",
+      "size": "0x20",
+      "irq": 0,
+      "args": {
+        "regshift": 2,
+        "baudbase": 115200,
+        "tick_ns": 128
+      }
+    }
+  ],
+  "unmapped": "fuzz",
+  "timebase": {
+    "tick_ns": 128,
+    "count_hz": 10000000,
+    "boot_ticks": 0
+  }
+}

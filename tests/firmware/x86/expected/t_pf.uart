@@ -1,0 +1,7 @@
+t_pf: cr3 0000000000111000
+t_pf: ad_bits 3da03c4fdc9ddffc
+t_pf: faults 6e4fb350938978bb
+t_pf: tlb d755cf32c8acbbdb
+t_pf: user 9ccd4311c6682c2a
+t_pf: tables dc9067a6fded21aa
+DONE 6a9689083da55822

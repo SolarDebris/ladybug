@@ -1,0 +1,269 @@
+# The machine-file schema
+
+A ladybug machine is described in JSON: the CPU, the memory map, the
+peripherals, and how the unmapped address space behaves. `ladybug emu
+--machine board.json firmware.elf` reads it. Examples are in
+[`machines/`](../machines/).
+
+Numbers may be JSON integers or strings, and a string may be decimal, `0x`
+hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
+
+## Top-level fields
+
+| Field | Meaning |
+|---|---|
+| `name` | A label for the board. Optional. |
+| `arch` | The architecture: `"armv6m"`, `"armv7m"` (also the ARMv7E-M cores), `"armv8m.base"`, `"armv8m.main"` or `"armv8.1m.main"`; `"armv4t"`, `"armv5te"`, `"armv7a"`, `"armv8a"`; `"mips32r2"`, `"mips32r2el"` ([MIPS](#mips)). Required. |
+| `cpu` | The core (below). Selects the profile, CPUID and optional features. |
+| `memory` | The memory regions (below). Required. |
+| `flash` | Which region a flat `.bin` image loads into. Defaults to the first `rom`. |
+| `vector_table` | The Cortex-M vector table base (VTOR at reset). Default 0. Override with `--vector-table`. |
+| `peripherals` | The peripherals (below). Optional. |
+| `injections` | Data-injection points for fuzzing (below). Optional. |
+| `interrupts` | A periodic interrupt trigger (below). Optional. |
+| `unmapped` | What an access to unmapped space does: `"log"` (read 0, log it — the default), `"fault"`, or `"fuzz"` (reads come from the fuzz input). |
+| `semihosting` | `true` to treat `BKPT 0xAB` as ARM semihosting. Default false. Also `--semihosting`. |
+| `bitband` | Map the Cortex-M bit-band alias windows. Default true for ARMv7-M, false for ARMv6-M and ARMv8-M (which have none). |
+| `nvic_irqs` | Number of external interrupts the NVIC implements. Default 64 (ARMv7-M), 32 (ARMv6-M, also the maximum there). |
+| `nvic_prio_bits` | Implemented priority bits (3 on Stellaris parts, 8 max). Default 8 (ARMv7-M), 2 (ARMv6-M). |
+| `fpu` | The FPU, overriding the core's: `"none"`, `"fpv4-sp"` (Cortex-M4's default), `"fpv5-sp"`, `"fpv5-dp"` (Cortex-M7's default). Naming one also adds `s0..s31 fpscr` to `--trace` lines. On x86 (`"sse"`) the FPU is always there and naming it adds the x87, MXCSR and XMM state to `--trace` lines (docs/trace-format.md). |
+| `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
+| `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
+| `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |
+| `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI), yields (WFE, YIELD) or arms a timer that becomes the soonest; the clock is all the cores' instructions together. Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
+| `initrd` | RISC-V with `"boot": "linux"`: an initramfs (QEMU's `-initrd`), relative to the machine file, loaded where QEMU's riscv_load_initrd puts it (the kernel's address plus half of RAM, at most 128 MiB) and named in the device tree's `/chosen` (`linux,initrd-start`/`-end`, added to the `dtb`). The kernel unpacks it over its built-in initramfs: how tests/firmware/fuzz/machines/fz-linux-rv32.json adds a program and an inittab without rebuilding the kernel (PLAN.md M23 FZ-2). |
+| `idau_nsc` | With `"armsse"`: the security controller's NSCCFG, 0-3 (bit 0 lets the Secure code region 0x1xxxxxxx be Non-secure callable, bit 1 the Secure RAM region 0x3xxxxxxx). Fixed for the run: ladybug does not model the NSCCFG register itself. |
+
+## CPU models
+
+| `cpu` | Profile | CPUID | Notes |
+|---|---|---|---|
+| `cortex-m0` | ARMv6-M | 0x410CC200 | no VTOR |
+| `cortex-m0+` (`cortex-m0plus`) | ARMv6-M | 0x410CC601 | VTOR |
+| `cortex-m1` | ARMv6-M | 0x411CC210 | no VTOR |
+| `cortex-m3` (default) | ARMv7-M | 0x410FC231 | |
+| `cortex-m4` | ARMv7E-M (DSP) | 0x410FC241 | FPv4-SP |
+| `cortex-m7` | ARMv7E-M (DSP) | 0x411FC272 | FPv5-D16 (double precision) |
+| `cortex-m23` | ARMv8-M Baseline | 0x411CD200 | Security Extension; no FPU |
+| `cortex-m33` | ARMv8-M Mainline (DSP) | 0x410FD213 | Security Extension, FPv5-SP |
+| `cortex-m55` | ARMv8.1-M Mainline (DSP) | 0x410FD221 | Security Extension, FPv5-D16; no MVE |
+
+ARMv8-M cores (`machines/mps2-an505.json`, `mps2-an519.json`,
+`mps3-an547.json`, `cortex-m33-generic.json`) boot in Secure state and model
+the Security Extension: the SAU and the `idau`, the banked registers and
+the Non-secure alias of the SCS at 0xe002e000, SG/BXNS/BLXNS and
+FNC_RETURN, secure exception stacking, SecureFault, TT, and MSPLIM/PSPLIM
+stack limits (a STKOF UsageFault; a HardFault on Baseline). Not modelled:
+an MPU (TT reports no MPU region), FPCCR.TS/CLRONRET/CLRONRETS (the Secure
+FP context is not cleared on entry to Non-secure code), MVE, the v8.1-M
+FPCXT system registers and half-precision arithmetic, and the SSE security
+controller and MPC/PPC gating of Non-secure accesses (the MPC registers are
+modelled by `plugins/tz_mpc.lua` so firmware that programs them runs).
+
+`"arch": "armv6m"` with no `cpu` means a Cortex-M0; an `armv6m` machine with a
+v7-M `cpu` (or the reverse) is refused. On ARMv6-M ladybug decodes only the
+v6-M instruction set -- the 16-bit Thumb subset plus BL, MRS, MSR, DMB, DSB
+and ISB -- so a Thumb-2 instruction (CBZ, IT, SDIV, any other 32-bit form)
+is UNDEFINED; every fault is a HardFault (there is no UsageFault, BusFault or
+MemManage); every unaligned halfword or word access faults; BASEPRI and
+FAULTMASK read as zero and ignore writes; and the SCB has no SHCSR, CFSR,
+HFSR, MMFAR, BFAR, STIR or PRIGROUP, with a read-only CCR (STKALIGN and
+UNALIGN_TRP set). `machines/microbit.json` is an nRF51822 (micro:bit v1).
+ARMv8-M Baseline (Cortex-M23) is the same small system, plus CBZ/CBNZ,
+MOVW/MOVT, SDIV/UDIV, B.W, the exclusives, load-acquire/store-release and
+the Security Extension's instructions.
+
+## MIPS
+
+`"arch": "mips32r2"` (big-endian) or `"mips32r2el"`, `"cpu": "24kc"`: a
+MIPS32r2 24Kc as QEMU models it (`machines/malta-bare.json` for bare-metal
+test firmware, `machines/malta.json` for Linux). An ELF is entered as
+QEMU's Malta boot stub leaves a `-kernel`: kernel mode with BEV set, a0-a3,
+sp, t9, k0, k1 and ra as the stub sets them. The core has the MIPS16e ASE:
+code at an odd address is MIPS16, as a jump or EPC with bit 0 set says (the
+trace prints the PC without the bit, as QEMU's does). plugins/malta.lua's
+`malta_io` takes `"rx": "console"` to feed `--console-in` to COM1.
+
+| Field | Meaning |
+|---|---|
+| `timebase` | Time to the instruction, as QEMU's `-icount` keeps it: `{ "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }` is `-icount shift=9` on QEMU's Malta (each instruction 512 ns, Count at half the 320 MHz CPU clock, 61 instructions of boot stub before the entry). Count reads and writes see the instruction doing them, the timer fires on the instruction it falls on, a wake from WAIT lands on the timer's deadline (`sleep=off`), a faulting instruction takes no time, and devices see the time of the access. Without it Count runs at half the instruction rate and time moves per block. |
+| `boot` | `"linux"`: also write the PROM environment QEMU's Malta leaves at physical 0x2000 (argv[0] the image's file name, argv[1] `cmdline`, then memsize, ememsize, modetty0 and `rngseed`) and the board ID (0x420, a CoreLV) in the boot ROM's revision word at 0x1fc00010. |
+| `cmdline` | The kernel command line (QEMU's `-append`). Default empty. |
+| `rngseed` | The PROM environment's `rngseed`: 64 hex digits, what QEMU's `-seed` makes. The kernel parses it, so a fixed one keeps a run reproducible. |
+
+## x86
+
+`"arch": "x86_64"`, `"cpu": "qemu64"`: QEMU's qemu64 less SVM (PLAN.md M14;
+X86-2 so far runs its integer ISA in long mode at CPL 0, with
+`machines/x86-bare.json` the board tests/firmware/x86 runs on). The CPU
+starts in the state the machine file gives, the reset vector's in real
+mode without one. Ports are a window at 2^52 in the physical space: a
+peripheral with `"io": PORT` in place of `"base"` sits on that port, and
+IN and OUT reach it.
+
+| Field | Meaning |
+|---|---|
+| `entry_state` | The register state to start from, as `tests/firmware/oracle_x86.py`'s `# entry state:` comment writes it: `key=value` words in hex -- the GPRs by name, `rip`, `rflags`, `cpl`, each segment (and `ldtr`, `tr`) as `selector:base:limit:attributes` (QEMU's descriptor flags), `gdtr` and `idtr` as `base:limit`, `cr0` `cr2` `cr3` `cr4`, `dr6`, `dr7`, `efer`. Other words are ignored. |
+| `timebase` | `{ "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": N }`: the TSC is QEMU's `-icount shift=0` clock, one tick an instruction, with `N` instructions before the entry. |
+| `interrupt_controller` | `{ "kind": "microvm", "base": "0xfee00000" }`: QEMU's i8259 pair, PIT, IOAPIC and local APIC in the core, a peripheral's `"irq": n` its ISA line n (`machines/x86-microvm-linux.json`). `"kind": "pc"`: the same, plus QEMU's pc chipset in the core -- the PCI configuration of the i440FX, the PIIX3 and its IDE (no drives), PAM over 0xc0000-0xfffff with the `flash` ROM's top 128 KiB behind it, the i8042 with a PS/2 keyboard and mouse, ports 0x61 and 0x92 -- and fw_cfg with the pc's items; the image is the BIOS, in a `flash` ROM ending at 4 GiB, and RAM must be 128 MiB (`machines/x86-pc-seabios.json`, SeaBIOS). |
+
+## ESP32-C3
+
+`"arch": "rv32imac"`, `"cpu": "esp32c3"`: Espressif's ESP32-C3 as its QEMU
+fork models it (PLAN.md M20; `machines/esp32c3.json`). The core is the
+RV32 hart with what the fork's CPU adds -- Espressif's CSRs, the cycle
+counter at 0x7e2 (and mcycle) counting virtual time at 160 MHz, the mstatus
+mask, and 31 interrupt lines fed by the interrupt matrix, which the core
+maps at 0x600c2000 (a peripheral's `"irq": n` is matrix source n) together
+with RTC_CNTL at 0x60008000 (reset reasons, software reset). The image is
+the SPI flash, held in a region of its own that the flash controller and
+the cache models of `plugins/esp32c3.lua` read; the mask ROM is `"bios"`,
+loaded at 0x40000000, where the core starts.
+
+The crypto blocks call each other as the fork's do (SHA and AES through
+GDMA, HMAC reading eFuse keys, DS driving HMAC, AES, SHA and RSA), so those
+peripherals (`efuse`, `sha`, `aes`, `rsa`, `ds`, `hmac`, `gdma`) name the
+plugin by its name, `"plugin": "esp32c3"`: a script named by a path is
+loaded afresh, with a Lua state of its own, while one named by its name is
+the instance already loaded (the first peripheral's), whose state they
+share. UART0's `"rx": "console"` takes console input (`--console-in`,
+`--replay-input`) while a receive interrupt is enabled; `"rx": "fuzz"`
+takes the fuzz input instead (`ladybug fuzz`, `emu --input`): a byte
+arrives whenever the firmware finds the receive FIFO empty, once the run
+has an input, and the input running out ends the run (PLAN.md M23 FZ-1).
+
+| Field | Meaning |
+|---|---|
+| `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |
+| `timebase` | `{ "tick_ns": 8, "count_hz": 10000000 }`: the fork's `-icount shift=3`. The plugins' `tick_ns` must agree. |
+
+## Memory regions
+
+Each entry in `memory`:
+
+```json
+{ "name": "flash", "kind": "rom",   "base": "0x00000000", "size": "256K" }
+{ "name": "sram",  "kind": "ram",   "base": "0x20000000", "size": "64K" }
+{ "name": "boot",  "kind": "alias", "base": "0x0",        "size": "0x1000", "target": "0x08000000" }
+```
+
+- `kind` is `ram` (zeroed, writable), `rom` (erased to 0xff, guest writes
+  fault), or `alias` (another view of the region at `target`).
+- `base`, `size` and (for an alias) `target` are addresses.
+- `fill` (ram/rom, optional): the byte the region starts filled with. Default
+  0x00 for RAM, 0xff for ROM.
+- `writes` (rom only, optional): the name of a plugin peripheral acting as the
+  flash controller. Guest stores to the region are then passed to its
+  `rom_write` callback instead of faulting -- see
+  [plugins.md, Flash controllers](plugins.md#flash-controllers-abi-4).
+
+A flat `.bin` loads at the `flash` region's base; an ELF loads each segment at
+its physical address, which must land in a mapped region.
+
+## Peripherals
+
+Each entry in `peripherals` maps a device into the address space:
+
+```json
+{ "name": "uart0", "plugin": "uart", "model": "pl011",
+  "base": "0x4000c000", "size": "0x1000", "irq": 5, "args": { "rx": "console" } }
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | A label (used in logs and `--mmio-stats`). |
+| `plugin` | The plugin to load (a name, a path, or `"builtin"`). See resolution rules in [`docs/plugins.md`](plugins.md). |
+| `model` | Which peripheral model within that plugin. |
+| `base`, `size` | Where the device is mapped. On x86, `"io": PORT` in place of `base` maps it on the port. |
+| `irq` / `irqs` | The machine interrupt(s) the device's lines 0, 1, ... map to. |
+| `args` | An object passed to the plugin's `create`. |
+
+### Built-in models
+
+With `"plugin": "builtin"`, `model` names a model ladybug implements itself,
+so a register you only need to stub needs no plugin:
+
+- `constant` — every read returns `args.value`; writes ignored.
+- `set` — reads cycle through `args.values` (round-robin); writes ignored.
+- `passthrough` — reads return what was written (byte-granular); like RAM but
+  as MMIO, so `--mmio-stats` and access hooks see it.
+- `regfile` — passthrough seeded with reset register values and optional
+  read-only registers. `args.reset` maps a word register's offset to its reset
+  value (`{ "0x0": "0x400" }`); `args.readonly` lists offsets whose writes are
+  dropped (`["0x0"]`). Firmware that polls a status/ID word before writing it
+  reads the right default, and writes to a read-only word are ignored -- what a
+  real peripheral does, without a plugin.
+
+```json
+{ "name": "status", "plugin": "builtin", "model": "constant",
+  "base": "0x40000000", "size": "0x100", "args": { "value": "0xffffffff" } }
+
+{ "name": "rcc", "plugin": "builtin", "model": "regfile",
+  "base": "0x40021000", "size": "0x400",
+  "args": { "reset": { "0x0": "0x83", "0x4": "0x0f" }, "readonly": ["0x0"] } }
+```
+
+## Fuzzing the unmapped space
+
+With `"unmapped": "fuzz"`, a read of an address nothing maps returns bytes from
+the fuzz input (`--input`, or AFL's testcase). Without a model file each read
+consumes its access width, little-endian (a 4-byte read takes 4 bytes). With
+`--mmio-models FILE`, each access site `(pc, addr)` draws through its own
+model and consumes the *model's* width, not the access width -- so a status
+register modelled as one tested bit consumes one byte, keeping a mutation
+local to one register. Newly seen sites are appended to the file, and ladybug
+infers a model for each from the lifted IR (a masked bit-test, a value stored
+straight back, a compare against constants). The model kinds are:
+
+- `constant` — always returns `value`; consumes nothing.
+- `passthrough` — returns the last value written to that address; consumes
+  nothing.
+- `set` — one input byte picks from `values`.
+- `bitextract` — `bits` contiguous bits at `shift` are fuzzed (ceil(bits/8)
+  input bytes).
+- `masked` — the bits set in `mask` (possibly non-contiguous, e.g. `TXE|RXNE`)
+  are fuzzed; ceil(popcount/8) input bytes are scattered onto them.
+- `fuzz` — full-width: `width` input bytes.
+
+See the Fuzzing section of the README.
+
+## Periodic interrupt trigger
+
+Interrupt-driven firmware often waits in a main loop for a peripheral ladybug
+does not model. `interrupts` fires an IRQ periodically to keep it moving, as
+Fuzzware does:
+
+```json
+"interrupts": { "mode": "round-robin", "every": 1000, "irqs": [5, 6] }
+```
+
+- `mode`: `round-robin` cycles the IRQs in turn; `fuzzed` draws which one from
+  the fuzz input.
+- `every`: instructions between firings.
+- `irqs`: the IRQ numbers (0-based, as `"irq"` uses) to fire; omit for every
+  enabled IRQ. The trigger pends the interrupt; the NVIC takes it when its
+  priority allows.
+
+## Data injection
+
+`injections` write attacker-controlled data at a chosen pc, for harnessing
+firmware whose input does not arrive through a modelled peripheral (a
+`recv()` that fills a buffer). Each entry:
+
+```json
+{ "pc": "0x08001a20",
+  "set":   [ { "reg": 0, "value": "input32" }, { "reg": 1, "value": "0x40" } ],
+  "write": [ { "addr": "0x20004000", "len": 256, "from": "input" } ] }
+```
+
+- `pc` is where the injection fires (the Thumb bit is ignored). It should be a
+  block boundary — a function entry or a return address.
+- `set` writes registers: `reg` 0–15, `value` a number, `input8`/`input16`/
+  `input32`/`input64` (that many bytes from the fuzz input), `written` (the
+  bytes this injection's writes consumed — the real length for `r0 = len`), or
+  `input_remaining`.
+- `write` fills memory: `addr`, `len`, and `from` = `"input"` (that many
+  bytes, or fewer if the input is short — which does not end the run) or a
+  fill byte like `"0xff"`.
+
+Writes run before register sets, so a `written` register reflects them.

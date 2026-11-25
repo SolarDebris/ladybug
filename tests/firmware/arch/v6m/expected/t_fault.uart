@@ -1,0 +1,5 @@
+fault: svc fffff917
+fault: udf_hardfault ffeff903
+fault: unaligned_hardfault ffeff99a
+fault: count 00000003
+DONE 7edcfe51

@@ -1,0 +1,660 @@
+"""The Python bindings, against the example firmware in the checkout.
+
+`examples/cortex-m/hello.c` copies .data, prints "hello\\n" through a PL011
+at 0x4000c000 and spins, which is enough to exercise every part of the
+interface: registers, memory, each kind of hook, snapshots, traces,
+coverage and scripts.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+
+import pytest
+from conftest import IMAGE, MACHINE, PLUGINS, new_machine
+
+UART = 0x4000C000
+UART_END = 0x4000D000
+SRAM = 0x20000000
+
+
+# -- the library and the machine --------------------------------------------
+
+
+def test_version(lb):
+    assert lb.api_version() >= 1
+    assert lb.version()
+
+
+def test_run_to_completion(machine, lb):
+    stop = machine.run(1_000_000)
+    assert bytes(machine.console_output) == b"hello\n"
+    assert stop.kind == lb.StopKind.HALT
+    assert not stop.is_fault
+    assert "halt" in str(stop)
+    assert machine.retired > 0
+
+
+def test_console_callback(lb):
+    chunks = []
+    with new_machine(lb, console=chunks.append) as m:
+        m.run(1_000_000)
+        assert b"".join(chunks) == b"hello\n"
+        assert bytes(m.console_output) == b""  # the callback took it
+
+
+def test_log_callback(lb):
+    """ladybug's own notes, kept apart from the guest's output."""
+    notes = []
+    with new_machine(lb, log=notes.append) as m:
+        m.run(1_000_000)
+    assert isinstance(b"".join(notes), bytes)  # may be empty on a clean run
+
+
+def test_plugins_found_without_a_search_path(lb):
+    """A machine file naming "uart.lua" with no path works through the
+    library as it does through the CLI: the plugin is looked for beside
+    the machine file, then beside libladybug itself."""
+    with lb.Machine(MACHINE, IMAGE) as m:
+        m.run(1_000_000)
+        assert bytes(m.console_output) == b"hello\n"
+
+
+def test_machine_json(lb):
+    with open(MACHINE) as f:
+        text = f.read()
+    with lb.Machine(machine_json=text, image=IMAGE, plugin_dirs=[PLUGINS]) as m:
+        m.run(1_000_000)
+        assert bytes(m.console_output) == b"hello\n"
+
+
+def test_open_options_plumb_through(lb):
+    """The options that only matter to a guest that uses them still open."""
+    with new_machine(
+        lb,
+        semihosting=True,
+        stop_on_fault=True,
+        input=b"\x01\x02\x03\x04",
+        console_in=b"go\n",
+    ) as m:
+        m.run(1_000_000)
+        assert bytes(m.console_output) == b"hello\n"
+
+
+def test_reset_runs_again(machine):
+    """A reset starts the count over and the guest boots again."""
+    machine.run(1_000_000)
+    first = machine.retired
+    machine.reset()
+    assert machine.retired == 0
+    assert machine.pc == machine.symbol("reset_handler")
+    machine.console_output.clear()
+    machine.run(1_000_000)
+    assert bytes(machine.console_output) == b"hello\n"
+    assert machine.retired == first
+
+
+def test_repr_and_context_manager(lb):
+    with new_machine(lb) as m:
+        assert "Machine(pc=" in repr(m)
+    assert repr(m) == "Machine(<closed>)"
+
+
+# -- registers --------------------------------------------------------------
+
+
+def test_register_names(machine):
+    """The state schema's names, plus the aliases and the composed flags."""
+    names = machine.regs.names()
+    for want in ("r0", "r1", "r13", "pc", "sp", "lr", "xpsr"):
+        assert want in names
+    assert len(machine.regs) == len(names)
+    assert set(machine.regs) == set(names)
+
+
+def test_register_read_write(machine):
+    machine.regs.r0 = 0xDEADBEEF
+    assert machine.regs.r0 == 0xDEADBEEF
+    assert machine.regs["r0"] == 0xDEADBEEF
+    machine.regs["r1"] = 7
+    assert machine.regs.r1 == 7
+
+
+def test_unknown_register(machine):
+    with pytest.raises(KeyError):
+        machine.regs["nosuchreg"]
+    with pytest.raises(AttributeError):
+        machine.regs.nosuchreg
+    with pytest.raises(AttributeError):
+        machine.regs.nosuchreg = 1
+
+
+def test_composed_register_is_read_only(machine):
+    """xpsr is assembled from the flags, so it reads but does not write."""
+    assert isinstance(machine.regs.xpsr, int)
+    with pytest.raises(AttributeError):
+        machine.regs.xpsr = 0
+
+
+def test_pc_property(machine):
+    start = machine.pc
+    machine.pc = start + 2
+    assert machine.pc == start + 2
+    machine.pc = start
+
+
+# -- running ----------------------------------------------------------------
+
+
+def test_step_one_instruction(machine):
+    machine.step(1)
+    assert machine.retired == 1
+    machine.step(4)
+    assert machine.retired == 5
+
+
+def test_run_to_a_symbol(machine):
+    """`symbol` gives the address with the Thumb bit already off."""
+    putc = machine.symbol("uart_putc")
+    assert putc & 1 == 0
+    stop = machine.run_to(putc, 1_000_000)
+    assert machine.pc == putc, str(stop)
+    assert machine.retired > 0
+    assert bytes(machine.console_output) == b""  # stopped before the first write
+
+
+def test_request_stop_from_a_hook(machine, lb):
+    """A stop asked for from a hook takes effect at the next block."""
+    seen = []
+
+    @machine.on_block
+    def quit_early(ev):
+        seen.append(ev.pc)
+        if len(seen) == 3:
+            machine.request_stop()
+
+    stop = machine.run(1_000_000)
+    assert stop.kind == lb.StopKind.REQUESTED
+    assert len(seen) == 3
+
+
+# -- memory -----------------------------------------------------------------
+
+
+def test_memory_round_trip(machine):
+    machine.write(SRAM + 0x100, b"\x01\x02\x03\x04")
+    assert machine.read(SRAM + 0x100, 4) == b"\x01\x02\x03\x04"
+    machine.write_u32(SRAM + 0x200, 0xA5A5_1234)
+    assert machine.read_u32(SRAM + 0x200) == 0xA5A5_1234
+    assert machine.read(SRAM, 0) == b""
+
+
+def test_memory_refuses_a_device(machine, lb):
+    """A host read of a device would change it, so it is refused."""
+    with pytest.raises(lb.BadAddress):
+        machine.read(UART, 4)
+
+
+def test_memory_refuses_nothing(machine, lb):
+    with pytest.raises(lb.BadAddress):
+        machine.read(0xF000_0000, 4)
+
+
+def test_regions(machine, lb):
+    regions = {r.name: r for r in machine.regions}
+    assert regions["flash"].kind == lb.RegionKind.ROM
+    assert regions["sram"].kind == lb.RegionKind.RAM
+    assert regions["sram"].base == SRAM
+    assert SRAM + 4 in regions["sram"]
+    assert regions["sram"].end == SRAM + regions["sram"].size
+
+
+def test_symbol(machine):
+    assert machine.symbol("reset_handler") > 0
+    assert machine.symbol("uart_puts") < machine.symbol("uart_putc")
+    with pytest.raises(KeyError):
+        machine.symbol("no_such_function")
+
+
+# -- hooks ------------------------------------------------------------------
+
+
+def test_block_hook(machine):
+    seen = []
+    machine.on_block(seen.append)
+    machine.run(1_000_000)
+    assert seen
+    assert all(e.kind == 1 for e in seen)
+    assert seen[0].pc == machine.symbol("reset_handler")
+
+
+def test_translate_hook(machine):
+    blocks = {}
+
+    @machine.on_translate
+    def lifted(ev):
+        blocks[ev.pc] = (ev.pc_end, ev.insns)
+
+    machine.run(1_000_000)
+    assert blocks
+    assert all(end > pc and insns > 0 for pc, (end, insns) in blocks.items())
+
+
+def test_memory_hook_sees_the_uart(machine):
+    writes = []
+    reads = []
+    machine.on_write(UART, UART_END, lambda ev: writes.append(ev))
+    machine.on_read(UART, UART_END, lambda ev: reads.append(ev))
+    machine.run(1_000_000)
+    assert bytes(e.value & 0xFF for e in writes) == b"hello\n"
+    assert all(e.is_write and e.is_mmio and not e.is_host for e in writes)
+    assert reads and all(not e.is_write for e in reads)
+    # Every access was made by a guest instruction, in flash.
+    assert all(0 < e.pc < 0x1000 for e in writes)
+
+
+def test_memory_hook_range_excludes(machine):
+    """A hook with a range is not called for accesses outside it."""
+    seen = []
+    machine.on_mem(SRAM, SRAM + 0x10, lambda ev: seen.append(ev))
+    machine.run(1_000_000)
+    assert all(SRAM <= e.addr < SRAM + 0x10 for e in seen)
+
+
+def test_insn_hook_counts_calls(machine):
+    """A hook on a function's first instruction runs once per call."""
+    hit = []
+    machine.on_pc(machine.symbol("uart_putc"), hit.append)
+    machine.run(1_000_000)
+    assert [e.pc for e in hit] == [machine.symbol("uart_putc")] * len(b"hello\n")
+
+
+def test_insn_hook_skips_a_function(machine):
+    """Function hooking: return from uart_puts before it prints anything."""
+    puts = machine.symbol("uart_puts")
+    hit = []
+
+    @machine.on_pc(puts)
+    def skip(ev):
+        hit.append(ev.pc)
+        machine.pc = machine.regs.lr & ~1
+
+    stop = machine.run(1_000_000)
+    assert hit == [puts], str(stop)
+    assert bytes(machine.console_output) == b""
+    assert stop.kind == 3  # it still reaches the spin at the end
+
+
+def test_insn_hook_needs_an_address(machine, lb):
+    with pytest.raises(lb.ArgumentError):
+        machine.on_insn([], lambda ev: None)
+
+
+def test_stop_hook(machine):
+    stops = []
+    machine.on_stop(lambda ev: stops.append(ev.stop))
+    machine.run(1_000_000)
+    assert len(stops) == 1
+    assert stops[0].text
+    assert stops[0].kind == 3  # halt
+
+
+def test_hook_remove(machine):
+    seen = []
+
+    @machine.on_block
+    def count(ev):
+        seen.append(ev.pc)
+
+    machine.step(2)
+    before = len(seen)
+    assert before
+    assert count.hook in machine.hooks
+    count.hook.remove()
+    assert count.hook not in machine.hooks
+    machine.run(1_000_000)
+    assert len(seen) == before
+
+
+def test_an_exception_in_a_hook_reaches_the_caller(machine):
+    @machine.on_block
+    def boom(ev):
+        raise ValueError("from a hook")
+
+    with pytest.raises(ValueError, match="from a hook"):
+        machine.run(1_000_000)
+    # The machine is still usable: the hook asked for a stop, nothing more.
+    boom.hook.remove()
+    machine.run(1_000_000)
+
+
+def test_running_from_a_hook_is_refused(machine, lb):
+    errors = []
+
+    @machine.on_block
+    def nested(ev):
+        try:
+            machine.run(10)
+        except lb.Reentrant as e:
+            errors.append(e)
+
+    machine.step(2)
+    assert errors
+
+
+# -- snapshots --------------------------------------------------------------
+
+
+def test_snapshot_in_memory(machine):
+    machine.run_to(machine.symbol("uart_putc"), 1_000_000)
+    machine.snapshot("at-putc")
+    at_main = (machine.pc, machine.retired)
+    machine.write(SRAM + 0x300, b"junk")
+    machine.run(1_000_000)
+    assert machine.pc != at_main[0]
+    machine.goto("at-putc")
+    assert (machine.pc, machine.retired) == at_main
+    assert machine.read(SRAM + 0x300, 4) != b"junk"
+    # ...and it runs on from there to the same end.
+    machine.console_output.clear()
+    machine.run(1_000_000)
+    assert bytes(machine.console_output) == b"hello\n"
+
+
+def test_snapshot_goto_unknown(machine, lb):
+    with pytest.raises(lb.LadybugError):
+        machine.goto("never-taken")
+
+
+def test_snapshot_file(machine, tmp_path, lb):
+    path = tmp_path / "at-putc.lbs"
+    machine.run_to(machine.symbol("uart_putc"), 1_000_000)
+    machine.save(path)
+    assert path.stat().st_size > 0
+    before = (machine.pc, machine.retired)
+    machine.run(1_000_000)
+    machine.load(path)
+    assert (machine.pc, machine.retired) == before
+    machine.console_output.clear()
+    machine.run(1_000_000)
+    assert bytes(machine.console_output) == b"hello\n"
+
+
+def test_snapshot_file_into_another_machine(lb, tmp_path):
+    path = tmp_path / "half.lbs"
+    with new_machine(lb) as a:
+        a.run_to(a.symbol("uart_putc"), 1_000_000)
+        a.save(path)
+        state = (a.pc, a.retired, a.regs.r0, a.regs.sp)
+    with new_machine(lb) as b:
+        b.load(path)
+        assert (b.pc, b.retired, b.regs.r0, b.regs.sp) == state
+        b.run(1_000_000)
+        assert bytes(b.console_output) == b"hello\n"
+
+
+# -- tracing, coverage, scripts ---------------------------------------------
+
+
+def test_text_trace(machine, tmp_path):
+    path = tmp_path / "run.trace"
+    machine.trace_text(path)
+    machine.run(1_000_000)
+    machine.trace_text(None)
+    text = path.read_text()
+    assert text.startswith("pc=")
+    assert len(text.splitlines()) >= machine.retired
+
+
+def test_binary_trace(machine, tmp_path):
+    path = tmp_path / "run.lbt"
+    machine.trace_binary(path)
+    machine.run(1_000_000)
+    machine.trace_binary(None)
+    blob = path.read_bytes()
+    assert blob[:4] == b"LBTR"  # the format's magic (docs/trace-format.md)
+    assert len(blob) > 16
+
+
+def test_coverage(machine, tmp_path):
+    path = tmp_path / "run.drcov"
+    machine.coverage(path)
+    machine.run(1_000_000)
+    machine.write_coverage()
+    text = path.read_bytes()
+    assert text.startswith(b"DRCOV VERSION: 2")
+    assert b"BB Table" in text
+
+
+def test_script(machine, tmp_path):
+    script = tmp_path / "count.lua"
+    script.write_text(
+        "local n = 0\n"
+        "on_block(function(cpu, pc) n = n + 1 end)\n"
+        "on_stop(function() print('blocks ' .. n) end)\n"
+    )
+    notes = []
+    machine._on_log = notes.append  # ladybug's own output, including print
+    machine.script(script)
+    machine.run(1_000_000)
+    out = b"".join(notes).decode()
+    assert "blocks " in out
+    assert int(out.split("blocks ")[1].split()[0]) > 0
+
+
+def test_broken_script(machine, tmp_path, lb):
+    bad = tmp_path / "bad.lua"
+    bad.write_text("this is not lua(\n")
+    with pytest.raises(lb.LadybugError):
+        machine.script(bad)
+
+
+# -- errors -----------------------------------------------------------------
+
+
+def test_open_needs_one_machine(lb):
+    with pytest.raises(lb.ArgumentError):
+        lb.Machine()
+    with pytest.raises(lb.ArgumentError):
+        lb.Machine(MACHINE, IMAGE, machine_json="{}")
+
+
+def test_open_a_missing_image(lb):
+    with pytest.raises(lb.SetupError) as e:
+        lb.Machine(MACHINE, "/nonexistent/firmware.elf", plugin_dirs=[PLUGINS])
+    assert str(e.value)
+
+
+def test_a_closed_machine(lb):
+    m = new_machine(lb)
+    m.close()
+    m.close()  # idempotent
+    with pytest.raises(lb.LadybugError):
+        m.run(1)
+    with pytest.raises(lb.LadybugError):
+        m.read(SRAM, 4)
+
+
+def test_status_on_the_exception(lb):
+    try:
+        lb.Machine(MACHINE, "/nonexistent/firmware.elf", plugin_dirs=[PLUGINS])
+    except lb.LadybugError as e:
+        assert e.status == 1  # LB_ERR_SETUP
+    else:  # pragma: no cover
+        pytest.fail("a missing image was accepted")
+
+
+def test_struct_sizes_match_the_header():
+    """Every struct carries its own size; a mismatch would silently read
+    fields the library never wrote."""
+    import ctypes
+
+    from ladybug import _capi
+
+    header = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "include", "ladybug.h")
+    text = open(header).read()
+    # Every struct in the header ends with "} lb_name;": the fields we
+    # declare must at least be as many as the header's.
+    for name, cls in (
+        ("lb_open_options", _capi.OpenOptions),
+        ("lb_stop", _capi.StopStruct),
+        ("lb_region", _capi.RegionStruct),
+        ("lb_hook_event", _capi.HookEvent),
+        ("lb_hook_options", _capi.HookOptions),
+    ):
+        body = text.split("} " + name + ";")[0].rsplit("typedef struct {", 1)[1]
+        # One ';' per field declaration, with `uint64_t lo, hi;` counting twice.
+        fields = sum(1 + line.count(",") for line in body.splitlines()
+                     if line.strip().endswith(";") and not line.strip().startswith("/*")
+                     and "(*" not in line)
+        funcs = body.count("(*")  # function-pointer fields
+        assert len(cls._fields_) >= fields + funcs, f"{name}: header has more fields"
+        assert ctypes.sizeof(cls) > 0
+
+
+# -- what the proofreader probed (round 16) ---------------------------------
+
+
+def test_a_high_address_is_an_error_not_a_crash(machine, lb):
+    """The diagnostic for a failed access must not overflow computing
+    addr+len: it used to abort the whole process."""
+    for addr, size in ((0xFFFFFFFFFFFFFFFF, 16), (0xFFFFFFFFFFFFFFF0, 32), (2**64 - 1, 1)):
+        with pytest.raises(lb.LadybugError):
+            machine.read(addr, size)
+        with pytest.raises(lb.LadybugError):
+            machine.write(addr, b"x" * size)
+    assert machine.pc >= 0  # still alive
+
+
+def test_an_unknown_hook_kind_is_refused(machine, lb):
+    """An out-of-range enum from the caller is an error, not a panic."""
+    import ctypes
+
+    from ladybug import _capi
+
+    o = _capi.HookOptions()
+    o.struct_size = ctypes.sizeof(o)
+    o.kind = 99
+    o.func = _capi.HOOK_FN(lambda a, b, c: None)
+    ident = ctypes.c_uint32(0)
+    st = _capi.lib().lb_hook_add(machine._handle, ctypes.byref(o), ctypes.byref(ident))
+    assert st == _capi.LB_ERR_ARG
+    assert "99" in machine_error(machine)
+
+
+def test_a_short_options_struct_is_read_only_as_far_as_it_goes(lb):
+    """A caller built against an older header has a shorter struct; the
+    fields it does not have must read as zero, not past its end."""
+    import ctypes
+
+    from ladybug import _capi
+
+    buf = ctypes.create_string_buffer(8)
+    ctypes.memmove(buf, (ctypes.c_size_t * 1)(8), 8)
+    handle = ctypes.c_void_p()
+    st = _capi.lib().lb_open(ctypes.cast(buf, ctypes.POINTER(_capi.OpenOptions)), ctypes.byref(handle))
+    assert st == _capi.LB_ERR_ARG
+    assert "too small" in _capi.lib().lb_error(None).decode()
+
+
+def machine_error(m):
+    from ladybug import _capi
+
+    return _capi.lib().lb_error(m._handle).decode()
+
+
+def test_hooks_cannot_be_changed_from_inside_one(machine, lb):
+    seen = []
+
+    @machine.on_block
+    def b(ev):
+        if seen:
+            return
+        seen.append(ev.pc)
+        with pytest.raises(lb.Reentrant):
+            machine.on_block(lambda e: None)
+        with pytest.raises(lb.Reentrant):
+            b.hook.remove()
+
+    machine.step(3)
+    assert seen
+
+
+def test_removing_a_hook_rewires(machine):
+    """A removed memory hook stops being called -- and gives the address
+    space back its fast path, which is the same thing from outside."""
+    seen = []
+    h = machine.on_write(0x4000C000, 0x4000D000, seen.append)
+    machine.run_to(machine.symbol("uart_putc"), 1_000_000)
+    machine.step(20)
+    before = len(seen)
+    assert before
+    h.hook.remove()
+    machine.run(1_000_000)
+    assert len(seen) == before
+
+
+def test_a_snapshot_from_a_mid_instruction_hook_is_refused(machine, lb, tmp_path):
+    attempts = []
+
+    @machine.on_mem(0x4000C000, 0x4000D000)
+    def w(ev):
+        try:
+            machine.snapshot("mid")
+            attempts.append("allowed")
+        except lb.Reentrant:
+            attempts.append("refused")
+
+    machine.run(1_000_000)
+    assert attempts and set(attempts) == {"refused"}
+
+
+def test_a_snapshot_from_a_block_hook_resumes_exactly(lb, tmp_path):
+    """A block hook is at a settled instruction boundary, so a snapshot
+    taken there is a real one: it continues to the same end."""
+    with new_machine(lb) as ref:
+        ref.run(1_000_000)
+        want = (ref.retired, ref.pc, bytes(ref.console_output))
+
+    path = tmp_path / "from-hook.lbs"
+    with new_machine(lb) as m:
+        putc = m.symbol("uart_putc")
+        taken = []
+
+        @m.on_block
+        def b(ev):
+            if ev.pc == putc and not taken:
+                m.snapshot("at-putc")
+                m.save(path)
+                taken.append(m.retired)
+
+        m.run(1_000_000)
+        assert taken and 0 < taken[0] < want[0]
+        m.goto("at-putc")
+        m.console_output.clear()
+        m.run(1_000_000)
+        assert (m.retired, m.pc, bytes(m.console_output)) == want
+
+    with new_machine(lb) as m2:
+        m2.load(path)
+        m2.run(1_000_000)
+        assert (m2.retired, m2.pc, bytes(m2.console_output)) == want
+
+
+def test_machine_json_leaves_no_file_behind(lb, tmp_path):
+    """The description goes through a temporary file that is created
+    exclusively and deleted before lb_open returns."""
+    import glob
+
+    # Where lb_open writes it: $TMPDIR, else /tmp (src/capi.zig, tmpDir).
+    pattern = os.path.join(os.environ.get("TMPDIR") or "/tmp", "ladybug-capi-*.json")
+    before = set(glob.glob(pattern))
+    with open(MACHINE) as f:
+        text = f.read()
+    for _ in range(3):
+        with lb.Machine(machine_json=text, image=IMAGE, plugin_dirs=[PLUGINS]) as m:
+            m.run(1_000_000)
+            assert bytes(m.console_output) == b"hello\n"
+    assert set(glob.glob(pattern)) == before

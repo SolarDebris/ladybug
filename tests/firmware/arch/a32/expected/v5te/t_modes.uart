@@ -1,0 +1,5 @@
+modes: svc 00000100
+modes: interwork 00006a5a
+modes: cpsr_flags 00000000
+modes: mode 00000013
+DONE ffe4f549

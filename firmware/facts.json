@@ -1,0 +1,1843 @@
+{
+ "micropython-microbit": {
+  "sha256": "ab3cc8032b8d66730ff831fdde501e1cdd3c1aa1714bc8cd96c63d5403c49d07",
+  "size": 231268,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x18c91",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 231124,
+    "memsz": 231124,
+    "flags": 7
+   },
+   {
+    "vaddr": 268439744,
+    "paddr": 268439744,
+    "filesz": 28,
+    "memsz": 28,
+    "flags": 7
+   }
+  ],
+  "n_func_symbols": 0,
+  "main": null,
+  "tag_cpu_name": null,
+  "tag_cpu_arch": null,
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x20004000",
+  "reset_pc": "0x18c91",
+  "reset_pc_sym": null,
+  "memory_map": [
+   {
+    "name": "flash",
+    "base": "0x0",
+    "size": "0x40000",
+    "kind": "ram"
+   },
+   {
+    "name": "ficr_uicr",
+    "base": "0x10000000",
+    "size": "0x2000",
+    "kind": "ram"
+   },
+   {
+    "name": "sram",
+    "base": "0x20000000",
+    "size": "0x4000",
+    "kind": "ram"
+   },
+   {
+    "name": "romtable",
+    "base": "0xf0000000",
+    "size": "0x1000",
+    "kind": "mmio"
+   },
+   {
+    "name": "periph",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ppb",
+    "base": "0xe0000000",
+    "size": "0x100000",
+    "kind": "mmio"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00019accx33334",
+    "0x00019ac8x33333",
+    "0x00019acax33333"
+   ],
+   "mmio_pages": [
+    "0x40000100",
+    "0x40000500",
+    "0xf0000f00"
+   ],
+   "hot_sym": [
+    "0x00019accx33334 (?)",
+    "0x00019ac8x33333 (?)",
+    "0x00019acax33333 (?)"
+   ]
+  },
+  "qemu_uart": "\u0000MicroPython v1.9.2-34-gd64154c73 on 2017-09-01; micro:bit v1.1.1 with nRF51822\r\nType \"help()\" for more information.\r\n>>> "
+ },
+ "espruino-stm32vldiscovery": {
+  "sha256": "ece081f4cb75abffacb15842d224a03726b7b2ed88692c2d5a157e20757e27e2",
+  "size": 123484,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0xc49",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 123400,
+    "memsz": 123400,
+    "flags": 7
+   }
+  ],
+  "n_func_symbols": 0,
+  "main": null,
+  "tag_cpu_name": null,
+  "tag_cpu_arch": null,
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20002000",
+  "reset_pc": "0xc49",
+  "reset_pc_sym": null,
+  "memory_map": [
+   {
+    "name": "flash",
+    "base": "0x8000000",
+    "size": "0x20000",
+    "kind": "ram"
+   },
+   {
+    "name": "flash_alias",
+    "base": "0x0",
+    "size": "0x20000",
+    "kind": "alias"
+   },
+   {
+    "name": "sram",
+    "base": "0x20000000",
+    "size": "0x2000",
+    "kind": "ram"
+   },
+   {
+    "name": "periph",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ppb",
+    "base": "0xe0000000",
+    "size": "0x100000",
+    "kind": "mmio"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x0000ae4cx14286",
+    "0x0000ae50x14286",
+    "0x0000ae52x14286",
+    "0x0000ae1ax14286",
+    "0x0000ae1cx14286"
+   ],
+   "mmio_pages": [
+    "0x40010000",
+    "0x40010800",
+    "0x40010c00",
+    "0x40011000",
+    "0x40011400",
+    "0x40013800",
+    "0x40021000",
+    "0xe000e000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x0000ae4cx14286 (?)",
+    "0x0000ae50x14286 (?)",
+    "0x0000ae52x14286 (?)",
+    "0x0000ae1ax14286 (?)",
+    "0x0000ae1cx14286 (?)"
+   ]
+  },
+  "qemu_uart": "\u001b[?7l\r\n ____                 _ \r\n|  __|___ ___ ___ _ _|_|___ ___ \r\n|  __|_ -| . |  _| | | |   | . |\r\n|____|___|  _|_| |___|_|_|_|___|\r\n         |_| espruino.com\r\n 2v25 (c) 2024 G.Williams\r\n\r\nEspruino is Open Source. Our work is supported\r\nonly by sales of official boards and donations:\r\nhttp://espruino.com/Donate\r\n\r\n>"
+ },
+ "espruino-stm32f4discovery": {
+  "sha256": "405af1f02188702cf5ce1acc8411f93f36ae31112523f3f9bf8ca01c77ecf1c3",
+  "size": 446712,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0xc01",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 446628,
+    "memsz": 446628,
+    "flags": 7
+   }
+  ],
+  "n_func_symbols": 0,
+  "main": null,
+  "tag_cpu_name": null,
+  "tag_cpu_arch": null,
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20020000",
+  "reset_pc": "0xc01",
+  "reset_pc_sym": null,
+  "memory_map": [
+   {
+    "name": "flash",
+    "base": "0x8000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "flash_alias",
+    "base": "0x0",
+    "size": "0x100000",
+    "kind": "alias"
+   },
+   {
+    "name": "ccm",
+    "base": "0x10000000",
+    "size": "0x10000",
+    "kind": "ram"
+   },
+   {
+    "name": "sram",
+    "base": "0x20000000",
+    "size": "0x30000",
+    "kind": "ram"
+   },
+   {
+    "name": "periph",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ppb",
+    "base": "0xe0000000",
+    "size": "0x100000",
+    "kind": "mmio"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00059aa4x12500",
+    "0x00059aa6x12500",
+    "0x00059a88x12500",
+    "0x00059a8ax12500",
+    "0x00059a8cx12500"
+   ],
+   "mmio_pages": [
+    "0x40002800",
+    "0x40004400",
+    "0x40012000",
+    "0x40012300",
+    "0x40020000",
+    "0x40020400",
+    "0x40020800",
+    "0x40020c00",
+    "0x40021000",
+    "0x40021c00",
+    "0x40023800",
+    "0xe000e000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x00059aa4x12500 (?)",
+    "0x00059aa6x12500 (?)",
+    "0x00059a88x12500 (?)",
+    "0x00059a8ax12500 (?)",
+    "0x00059a8cx12500 (?)"
+   ]
+  }
+ },
+ "espruino-microbit2": {
+  "sha256": "c06a4bbedec027fbfa1864a1b4fad7ccb5f4a2ca205d43b0ddc85c6a60974912",
+  "size": 426516,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x8e5",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 2404,
+    "memsz": 2404,
+    "flags": 7
+   },
+   {
+    "vaddr": 4096,
+    "paddr": 4096,
+    "filesz": 121840,
+    "memsz": 121840,
+    "flags": 7
+   },
+   {
+    "vaddr": 126976,
+    "paddr": 126976,
+    "filesz": 302124,
+    "memsz": 302124,
+    "flags": 7
+   }
+  ],
+  "n_func_symbols": 0,
+  "main": null,
+  "tag_cpu_name": null,
+  "tag_cpu_arch": null,
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x20000400",
+  "reset_pc": "0x8e5",
+  "reset_pc_sym": null,
+  "memory_map": [
+   {
+    "name": "flash",
+    "base": "0x0",
+    "size": "0x80000",
+    "kind": "ram"
+   },
+   {
+    "name": "ficr_uicr",
+    "base": "0x10000000",
+    "size": "0x2000",
+    "kind": "ram"
+   },
+   {
+    "name": "sram",
+    "base": "0x20000000",
+    "size": "0x20000",
+    "kind": "ram"
+   },
+   {
+    "name": "periph",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ppb",
+    "base": "0xe0000000",
+    "size": "0x100000",
+    "kind": "mmio"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x000008ecx3572",
+    "0x000008eex3572",
+    "0x000008f2x3572",
+    "0x000008f4x3572",
+    "0x000008e4x3572"
+   ],
+   "mmio_pages": [],
+   "hot_sym": [
+    "0x000008ecx3572 (?)",
+    "0x000008eex3572 (?)",
+    "0x000008f2x3572 (?)",
+    "0x000008f4x3572 (?)",
+    "0x000008e4x3572 (?)"
+   ]
+  }
+ },
+ "p2im-cnc": {
+  "sha256": "c9515b77382dd196970fcd059ee1b8ecaba51bc9395a46b9f4b03063793b1716",
+  "size": 293656,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x8009261",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 49320,
+    "memsz": 49320,
+    "flags": 7
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 134267048,
+    "filesz": 1100,
+    "memsz": 1100,
+    "flags": 6
+   },
+   {
+    "vaddr": 536872012,
+    "paddr": 536872012,
+    "filesz": 0,
+    "memsz": 4308,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 433,
+  "main": "0x80074ec",
+  "tag_cpu_name": "7E-M",
+  "tag_cpu_arch": "v7E-M",
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x2001ffff",
+  "reset_pc": "0x8009261",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x40000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x8000000",
+    "size": "0xd000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x08005d52x5556",
+    "0x08005d54x5556",
+    "0x08005d5ax5556",
+    "0x08005d5cx5556",
+    "0x08005d5ex5556"
+   ],
+   "mmio_pages": [
+    "0x40007000",
+    "0x40023800",
+    "0x40023c00",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x08005d52x5556 (HAL_RCC_OscConfig+0xb2)",
+    "0x08005d54x5556 (HAL_RCC_OscConfig+0xb4)",
+    "0x08005d5ax5556 (HAL_RCC_OscConfig+0xba)",
+    "0x08005d5cx5556 (HAL_RCC_OscConfig+0xbc)",
+    "0x08005d5ex5556 (HAL_RCC_OscConfig+0xbe)"
+   ]
+  }
+ },
+ "p2im-console": {
+  "sha256": "037fff45795956aa42977edd0eaa1a1c32feca67575ca8eb97ba255c3fb14852",
+  "size": 1149976,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x99d",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 1024,
+    "memsz": 1024,
+    "flags": 6
+   },
+   {
+    "vaddr": 1024,
+    "paddr": 1024,
+    "filesz": 16,
+    "memsz": 16,
+    "flags": 4
+   },
+   {
+    "vaddr": 1040,
+    "paddr": 1040,
+    "filesz": 29004,
+    "memsz": 29004,
+    "flags": 5
+   },
+   {
+    "vaddr": 536805888,
+    "paddr": 30044,
+    "filesz": 672,
+    "memsz": 3376,
+    "flags": 6
+   },
+   {
+    "vaddr": 536805376,
+    "paddr": 536805376,
+    "filesz": 0,
+    "memsz": 512,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 398,
+  "main": "0x2388",
+  "tag_cpu_name": "Cortex-M4",
+  "tag_cpu_arch": "v7E-M",
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x1fff0200",
+  "reset_pc": "0x99d",
+  "reset_pc_sym": "reset_handler_default+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x1fff0000",
+    "size": "0x10000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x0",
+    "size": "0x8000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00001c3ax16667",
+    "0x00001c3cx16667",
+    "0x00001c40x16667",
+    "0x00001c42x16667",
+    "0x00001c36x16666"
+   ],
+   "mmio_pages": [
+    "0x40048000",
+    "0x40049000",
+    "0x40064000",
+    "0x4007e000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x00001c3ax16667 (kinetis_mcg_set_safe_mode+0x96)",
+    "0x00001c3cx16667 (kinetis_mcg_set_safe_mode+0x98)",
+    "0x00001c40x16667 (kinetis_mcg_set_safe_mode+0x9c)",
+    "0x00001c42x16667 (kinetis_mcg_set_safe_mode+0x9e)",
+    "0x00001c36x16666 (kinetis_mcg_set_safe_mode+0x92)"
+   ]
+  }
+ },
+ "p2im-drone": {
+  "sha256": "23e6e73575d9492ba0678544459f6265c0badd023e90baf6f711c7d05e1ee1c9",
+  "size": 432868,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x8004f45",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 29736,
+    "memsz": 29736,
+    "flags": 7
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 134247464,
+    "filesz": 552,
+    "memsz": 5788,
+    "flags": 6
+   },
+   {
+    "vaddr": 536876700,
+    "paddr": 134248016,
+    "filesz": 0,
+    "memsz": 1536,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 285,
+  "main": "0x8004192",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20005000",
+  "reset_pc": "0x8004f45",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "flash",
+    "base": "0x0",
+    "size": "0x1000",
+    "kind": "ram"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x8000000",
+    "size": "0xd000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x08001f8ax6667",
+    "0x08001f8cx6667",
+    "0x08001f90x6667",
+    "0x08001f94x6667",
+    "0x08001f98x6667"
+   ],
+   "mmio_pages": [
+    "0x40021000",
+    "0x40022000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x08001f8ax6667 (HAL_RCC_OscConfig+0x432)",
+    "0x08001f8cx6667 (HAL_RCC_OscConfig+0x434)",
+    "0x08001f90x6667 (HAL_RCC_OscConfig+0x438)",
+    "0x08001f94x6667 (HAL_RCC_OscConfig+0x43c)",
+    "0x08001f98x6667 (HAL_RCC_OscConfig+0x440)"
+   ]
+  }
+ },
+ "p2im-heat-press": {
+  "sha256": "73f667524ed0ff8f24b460d4678b74f15eec13d954b93cdc92c839c2c3f1044e",
+  "size": 261365,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000002",
+  "entry": "0x80f35",
+  "segments": [
+   {
+    "vaddr": 524288,
+    "paddr": 524288,
+    "filesz": 22692,
+    "memsz": 22692,
+    "flags": 5
+   },
+   {
+    "vaddr": 537329664,
+    "paddr": 546980,
+    "filesz": 2204,
+    "memsz": 4548,
+    "flags": 7
+   }
+  ],
+  "n_func_symbols": 246,
+  "main": "0x816cc",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x80000",
+  "reset_sp": "0x20088000",
+  "reset_pc": "0x80f35",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20070000",
+    "size": "0x40000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x80000",
+    "size": "0x7000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00080ecex33334",
+    "0x00080ecax33333",
+    "0x00080eccx33333"
+   ],
+   "mmio_pages": [
+    "0x400e0600"
+   ],
+   "hot_sym": [
+    "0x00080ecex33334 (SystemInit+0x22)",
+    "0x00080ecax33333 (SystemInit+0x1e)",
+    "0x00080eccx33333 (SystemInit+0x20)"
+   ]
+  }
+ },
+ "p2im-plc": {
+  "sha256": "2054ad421c70814d1d99de9d9682ab4a3cb05ef409ba6057e2037369874666cc",
+  "size": 779696,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x8000d19",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 24592,
+    "memsz": 24592,
+    "flags": 7
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 134242320,
+    "filesz": 260,
+    "memsz": 260,
+    "flags": 6
+   },
+   {
+    "vaddr": 536871172,
+    "paddr": 536871172,
+    "filesz": 0,
+    "memsz": 10612,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 361,
+  "main": "0x8004634",
+  "tag_cpu_name": "7E-M",
+  "tag_cpu_arch": "v7E-M",
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20030000",
+  "reset_pc": "0x8000d19",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "zero",
+    "base": "0x0",
+    "size": "0x1000",
+    "kind": "ram"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x40000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x8000000",
+    "size": "0x7000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x08002060x9091",
+    "0x08002062x9091",
+    "0x08002050x9091",
+    "0x08002052x9091",
+    "0x08002054x9091"
+   ],
+   "mmio_pages": [
+    "0x40007000",
+    "0x40023800",
+    "0x40023c00",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x08002060x9091 (HAL_RCC_OscConfig+0x68)",
+    "0x08002062x9091 (HAL_RCC_OscConfig+0x6a)",
+    "0x08002050x9091 (HAL_RCC_OscConfig+0x58)",
+    "0x08002052x9091 (HAL_RCC_OscConfig+0x5a)",
+    "0x08002054x9091 (HAL_RCC_OscConfig+0x5c)"
+   ]
+  }
+ },
+ "p2im-soldering-iron": {
+  "sha256": "44a6f0e31a6187a6e4f53032390157cfbba3a2ff68c4a7ea2fd83baf22e9a519",
+  "size": 500996,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x8000269",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 65716,
+    "memsz": 65716,
+    "flags": 7
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 134283444,
+    "filesz": 1780,
+    "memsz": 1780,
+    "flags": 6
+   },
+   {
+    "vaddr": 536872696,
+    "paddr": 134285224,
+    "filesz": 0,
+    "memsz": 11860,
+    "flags": 6
+   },
+   {
+    "vaddr": 536884556,
+    "paddr": 134285224,
+    "filesz": 0,
+    "memsz": 1540,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 407,
+  "main": "0x8003140",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20005000",
+  "reset_pc": "0x8000269",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "zero",
+    "base": "0x0",
+    "size": "0x1000",
+    "kind": "ram"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x40000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x8000000",
+    "size": "0x11000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x08008e68x5264",
+    "0x08008e6ax5264",
+    "0x08008e70x5264",
+    "0x08008e72x5263",
+    "0x08008e74x5263"
+   ],
+   "mmio_pages": [
+    "0x40010000",
+    "0x40012c00",
+    "0x40021000",
+    "0x40022000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x08008e68x5264 (HAL_RCC_OscConfig+0x224)",
+    "0x08008e6ax5264 (HAL_RCC_OscConfig+0x226)",
+    "0x08008e70x5264 (HAL_RCC_OscConfig+0x22c)",
+    "0x08008e72x5263 (HAL_RCC_OscConfig+0x22e)",
+    "0x08008e74x5263 (HAL_RCC_OscConfig+0x230)"
+   ]
+  }
+ },
+ "uemu-6lowpan-rx": {
+  "sha256": "1dcbb90d74baf0a5fb6cb11ccf02c38bc9974de9bc1e767e42c266de80a88cfd",
+  "size": 2328704,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x283d",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 70144,
+    "memsz": 70144,
+    "flags": 5
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 70144,
+    "filesz": 560,
+    "memsz": 20880,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 547,
+  "main": "0xd51c",
+  "tag_cpu_name": "6S-M",
+  "tag_cpu_arch": "v6S-M",
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x20005190",
+  "reset_pc": "0x283d",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "mmio_MAC",
+    "base": "0x805000",
+    "size": "0xa000",
+    "kind": "ram"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x40000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x0",
+    "size": "0x12000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00001f14x33334",
+    "0x00001f16x33333",
+    "0x00001f18x33333"
+   ],
+   "mmio_pages": [
+    "0x40000800",
+    "0x40000c00",
+    "0x41004000",
+    "0x41004800",
+    "0x41005000"
+   ],
+   "hot_sym": [
+    "0x00001f14x33334 (system_clock_init+0x64)",
+    "0x00001f16x33333 (system_clock_init+0x66)",
+    "0x00001f18x33333 (system_clock_init+0x68)"
+   ]
+  }
+ },
+ "uemu-rf-door-lock": {
+  "sha256": "3f11439e1c7982b29d2afcb0c54f857f3003fae2ae8dbfcd5ecc023cf4d0a43a",
+  "size": 410864,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x1175",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 37204,
+    "memsz": 37204,
+    "flags": 5
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 37204,
+    "filesz": 2728,
+    "memsz": 2728,
+    "flags": 6
+   },
+   {
+    "vaddr": 536873984,
+    "paddr": 40448,
+    "filesz": 0,
+    "memsz": 780,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 423,
+  "main": "0x45c",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x20008000",
+  "reset_pc": "0x1175",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x10000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x0",
+    "size": "0x9000",
+    "kind": "ram"
+   },
+   {
+    "name": "rodata",
+    "base": "0x9000",
+    "size": "0x2000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x0000121ax33334",
+    "0x00001214x33333",
+    "0x00001218x33333"
+   ],
+   "mmio_pages": [
+    "0x40052000",
+    "0x40053000",
+    "0x40080100",
+    "0x40090500",
+    "0x400e0000"
+   ],
+   "hot_sym": [
+    "0x0000121ax33334 (ICC_Enable+0x22)",
+    "0x00001214x33333 (ICC_Enable+0x1c)",
+    "0x00001218x33333 (ICC_Enable+0x20)"
+   ]
+  }
+ },
+ "uemu-utasker-modbus": {
+  "sha256": "1c42831f637ee4749ea8256c39d828f0ee0ac4294c187b914ba1f9b65217055e",
+  "size": 491292,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000000",
+  "entry": "0x8015ecd",
+  "segments": [
+   {
+    "vaddr": 134267008,
+    "paddr": 134267008,
+    "filesz": 8,
+    "memsz": 8,
+    "flags": 4
+   },
+   {
+    "vaddr": 134267016,
+    "paddr": 134267016,
+    "filesz": 40897,
+    "memsz": 40897,
+    "flags": 5
+   }
+  ],
+  "n_func_symbols": 267,
+  "main": "0x800c088",
+  "tag_cpu_name": null,
+  "tag_cpu_arch": "v7E-M",
+  "tag_fp_arch": null,
+  "vtor": "0x800c080",
+  "reset_sp": "0x2002fffc",
+  "reset_pc": "0x8015ecd",
+  "reset_pc_sym": "__iar_program_start+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "zero",
+    "base": "0x0",
+    "size": "0x1000",
+    "kind": "ram"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x30000",
+    "kind": "ram"
+   },
+   {
+    "name": "flash",
+    "base": "0x8000000",
+    "size": "0xc000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x800c080",
+    "size": "0xb000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x0800c0ccx33334",
+    "0x0800c0cex33333",
+    "0x0800c0d0x33333"
+   ],
+   "mmio_pages": [
+    "0x40023800"
+   ],
+   "hot_sym": [
+    "0x0800c0ccx33334 (main+0x44)",
+    "0x0800c0cex33333 (main+0x46)",
+    "0x0800c0d0x33333 (main+0x48)"
+   ]
+  }
+ },
+ "contiki-cc2538-hello": {
+  "sha256": "d03e5a344e16d677af59141cd7aeaf1f15bc764b556a02fc726019f022829a62",
+  "size": 547448,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x27ffd4",
+  "segments": [
+   {
+    "vaddr": 2097152,
+    "paddr": 2097152,
+    "filesz": 48482,
+    "memsz": 48482,
+    "flags": 5
+   },
+   {
+    "vaddr": 536870976,
+    "paddr": 2145636,
+    "filesz": 846,
+    "memsz": 846,
+    "flags": 6
+   },
+   {
+    "vaddr": 2146484,
+    "paddr": 2146484,
+    "filesz": 8,
+    "memsz": 8,
+    "flags": 4
+   },
+   {
+    "vaddr": 2621396,
+    "paddr": 2621396,
+    "filesz": 44,
+    "memsz": 44,
+    "flags": 4
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 536870912,
+    "filesz": 0,
+    "memsz": 13704,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 461,
+  "main": "0x203844",
+  "tag_cpu_name": "Cortex-M3",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x202000",
+  "reset_sp": "0x20003588",
+  "reset_pc": "0x20228d",
+  "reset_pc_sym": "reset_handler+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x202000",
+    "size": "0x8e000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x002029c2x33334",
+    "0x002029c4x33333",
+    "0x002029c0x33333"
+   ],
+   "mmio_pages": [
+    "0x400d2000",
+    "0x400dc400"
+   ],
+   "hot_sym": [
+    "0x002029c2x33334 (sys_ctrl_init+0x56)",
+    "0x002029c4x33333 (sys_ctrl_init+0x58)",
+    "0x002029c0x33333 (sys_ctrl_init+0x54)"
+   ]
+  }
+ },
+ "zephyr-l475-cve-2020-10065": {
+  "sha256": "b530fa58f07598fcdaedb9cfcb9a503c9fd762b0f8fe6624fa600bc7899ce384",
+  "size": 1256292,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x8001cd9",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 51244,
+    "memsz": 51244,
+    "flags": 7
+   },
+   {
+    "vaddr": 536882824,
+    "paddr": 134268976,
+    "filesz": 1808,
+    "memsz": 1808,
+    "flags": 6
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 536870912,
+    "filesz": 0,
+    "memsz": 11908,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 598,
+  "main": "0x80004a4",
+  "tag_cpu_name": "Cortex-M4",
+  "tag_cpu_arch": "v7E-M",
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20001b18",
+  "reset_pc": "0x8001cd9",
+  "reset_pc_sym": "z_arm_reset+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x8000000",
+    "size": "0x1cf40",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x08001024x33334",
+    "0x08001020x33333",
+    "0x08001022x33333"
+   ],
+   "mmio_pages": [
+    "0x40007000",
+    "0x40021000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x08001024x33334 (config_enable_default_clocks+0x24)",
+    "0x08001020x33333 (config_enable_default_clocks+0x20)",
+    "0x08001022x33333 (config_enable_default_clocks+0x22)"
+   ]
+  }
+ },
+ "mbed-lpc1768": {
+  "sha256": "4850c766b2b118cd55a2f735e0ac790689233752964ab4d7fb712e78e3271d58",
+  "size": 111528,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x11cd",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 32088,
+    "memsz": 32088,
+    "flags": 5
+   },
+   {
+    "vaddr": 268435656,
+    "paddr": 32088,
+    "filesz": 2760,
+    "memsz": 3352,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 297,
+  "main": "0x13ac",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x10007fe0",
+  "reset_pc": "0x11cd",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "sram",
+    "base": "0x10000000",
+    "size": "0x8000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x0",
+    "size": "0x800000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00001266x33334",
+    "0x00001260x33333",
+    "0x00001264x33333"
+   ],
+   "mmio_pages": [
+    "0x400fc000",
+    "0x400fc100"
+   ],
+   "hot_sym": [
+    "0x00001266x33334 (SystemInit+0x56)",
+    "0x00001260x33333 (SystemInit+0x50)",
+    "0x00001264x33333 (SystemInit+0x54)"
+   ]
+  }
+ },
+ "mbed-efm32gg": {
+  "sha256": "053b7b67043021b30e4f78c06380952cd7951526e0c0b212ebba07f9aff2547a",
+  "size": 151156,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x1e05",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 35380,
+    "memsz": 35380,
+    "flags": 5
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 35380,
+    "filesz": 2988,
+    "memsz": 2988,
+    "flags": 6
+   },
+   {
+    "vaddr": 38368,
+    "paddr": 38368,
+    "filesz": 0,
+    "memsz": 0,
+    "flags": 6
+   },
+   {
+    "vaddr": 536873900,
+    "paddr": 536873900,
+    "filesz": 0,
+    "memsz": 25228,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 352,
+  "main": "0x20a0",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x20020000",
+  "reset_pc": "0x1e05",
+  "reset_pc_sym": "Reset_Handler+0x0",
+  "memory_map": [
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "mmio_information",
+    "base": "0xfe00000",
+    "size": "0x9000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x0",
+    "size": "0x800000",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00000848x33334",
+    "0x0000084ax33333",
+    "0x0000084cx33333"
+   ],
+   "mmio_pages": [
+    "0x400c8000",
+    "0x43900500",
+    "0xe000ed00",
+    "0xe00fff00"
+   ],
+   "hot_sym": [
+    "0x00000848x33334 (CMU_OscillatorEnable+0x24)",
+    "0x0000084ax33333 (CMU_OscillatorEnable+0x26)",
+    "0x0000084cx33333 (CMU_OscillatorEnable+0x28)"
+   ]
+  }
+ },
+ "riot-f103-usart": {
+  "sha256": "593ed14effbe81d1cdf351d17e4f400ab85c3f61125987c35d4af63971892da0",
+  "size": 736600,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x800041d",
+  "segments": [
+   {
+    "vaddr": 134217728,
+    "paddr": 134217728,
+    "filesz": 8604,
+    "memsz": 8604,
+    "flags": 5
+   },
+   {
+    "vaddr": 536871424,
+    "paddr": 134226332,
+    "filesz": 140,
+    "memsz": 2272,
+    "flags": 6
+   },
+   {
+    "vaddr": 536870912,
+    "paddr": 536870912,
+    "filesz": 0,
+    "memsz": 512,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 168,
+  "main": "0x8000d48",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x8000000",
+  "reset_sp": "0x20000200",
+  "reset_pc": "0x800041d",
+  "reset_pc_sym": "reset_handler_default+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x8000000",
+    "size": "0x12228",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x08000bdcx33334",
+    "0x08000bdex33333",
+    "0x08000bdax33333"
+   ],
+   "mmio_pages": [
+    "0x40021000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x08000bdcx33334 (stmclk_enable_hsi+0xc)",
+    "0x08000bdex33333 (stmclk_enable_hsi+0xe)",
+    "0x08000bdax33333 (stmclk_enable_hsi+0xa)"
+   ]
+  }
+ },
+ "riot-k64f-usart": {
+  "sha256": "ad1ee16ec8a8123039ece693847148976d1b8d3cbf6272f313c1223ed1579747",
+  "size": 1068544,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x741",
+  "segments": [
+   {
+    "vaddr": 0,
+    "paddr": 0,
+    "filesz": 1024,
+    "memsz": 1024,
+    "flags": 4
+   },
+   {
+    "vaddr": 1024,
+    "paddr": 1024,
+    "filesz": 16,
+    "memsz": 16,
+    "flags": 4
+   },
+   {
+    "vaddr": 1040,
+    "paddr": 1040,
+    "filesz": 8772,
+    "memsz": 8772,
+    "flags": 5
+   },
+   {
+    "vaddr": 536805888,
+    "paddr": 9812,
+    "filesz": 136,
+    "memsz": 2244,
+    "flags": 6
+   },
+   {
+    "vaddr": 536805376,
+    "paddr": 536805376,
+    "filesz": 0,
+    "memsz": 512,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 251,
+  "main": "0x1150",
+  "tag_cpu_name": "Cortex-M4",
+  "tag_cpu_arch": "v7E-M",
+  "tag_fp_arch": null,
+  "vtor": "0x0",
+  "reset_sp": "0x1fff0200",
+  "reset_pc": "0x741",
+  "reset_pc_sym": "reset_handler_default+0x0",
+  "memory_map": [
+   {
+    "name": ".stack",
+    "base": "0x1fff0000",
+    "size": "0xac4",
+    "kind": "ram"
+   },
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x0",
+    "size": "0x126dc",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x00000fbax33334",
+    "0x00000fbcx33333",
+    "0x00000fbex33333"
+   ],
+   "mmio_pages": [
+    "0x40048000",
+    "0x40049000",
+    "0x40064000",
+    "0x4007e000",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x00000fbax33334 (kinetis_mcg_init+0x62)",
+    "0x00000fbcx33333 (kinetis_mcg_init+0x64)",
+    "0x00000fbex33333 (kinetis_mcg_init+0x66)"
+   ]
+  }
+ },
+ "riot-sam3x-usart": {
+  "sha256": "9a3e99bcac98fd906f18a96dfc2c3a3e9aa76a6e48631459e970032d9aeb76b3",
+  "size": 898324,
+  "e_machine": "EM_ARM",
+  "e_flags": "0x5000200",
+  "entry": "0x80425",
+  "segments": [
+   {
+    "vaddr": 524288,
+    "paddr": 524288,
+    "filesz": 8148,
+    "memsz": 8148,
+    "flags": 5
+   },
+   {
+    "vaddr": 537330176,
+    "paddr": 532436,
+    "filesz": 136,
+    "memsz": 2264,
+    "flags": 6
+   },
+   {
+    "vaddr": 537329664,
+    "paddr": 537329664,
+    "filesz": 0,
+    "memsz": 512,
+    "flags": 6
+   }
+  ],
+  "n_func_symbols": 148,
+  "main": "0x80b80",
+  "tag_cpu_name": "7-M",
+  "tag_cpu_arch": "v7",
+  "tag_fp_arch": null,
+  "vtor": "0x80000",
+  "reset_sp": "0x20070200",
+  "reset_pc": "0x80425",
+  "reset_pc_sym": "reset_handler_default+0x0",
+  "memory_map": [
+   {
+    "name": "mmio",
+    "base": "0x40000000",
+    "size": "0x20000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "nvic",
+    "base": "0xe0000000",
+    "size": "0x10000000",
+    "kind": "mmio"
+   },
+   {
+    "name": "ram",
+    "base": "0x20000000",
+    "size": "0x100000",
+    "kind": "ram"
+   },
+   {
+    "name": "text",
+    "base": "0x80000",
+    "size": "0x1205c",
+    "kind": "ram"
+   }
+  ],
+  "raz_run": {
+   "stop": "max-insns",
+   "retired": 1000000,
+   "uart": "",
+   "hot": [
+    "0x000808a8x33334",
+    "0x000808aax33333",
+    "0x000808acx33333"
+   ],
+   "mmio_pages": [
+    "0x400e0600",
+    "0x400e1a00",
+    "0xe000ed00"
+   ],
+   "hot_sym": [
+    "0x000808a8x33334 (cpu_init+0x28)",
+    "0x000808aax33333 (cpu_init+0x2a)",
+    "0x000808acx33333 (cpu_init+0x2c)"
+   ]
+  }
+ }
+}

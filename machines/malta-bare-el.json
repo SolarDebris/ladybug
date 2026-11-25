@@ -1,0 +1,25 @@
+{
+  "name": "malta-bare-el",
+  "description": "QEMU's MIPS Malta (qemu-system-mips -M malta) with a 24Kc, as much of it as bare-metal test firmware uses: 128 MiB of RAM at physical 0 (reached through KSEG0 at 0x80000000 and KSEG1 at 0xa0000000) and the PIIX4's 16550 UART, COM1, at ISA I/O 0x3f8 (physical 0x180003f8). A -kernel ELF is entered with the register state QEMU's boot stub leaves. Little-endian (qemu-system-mipsel); machines/malta-bare.json is the big-endian board.",
+  "arch": "mips32r2el",
+  "cpu": "24kc",
+  "memory": [
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x00000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "ram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x180003f8",
+      "size": "8"
+    }
+  ],
+  "unmapped": "log"
+}

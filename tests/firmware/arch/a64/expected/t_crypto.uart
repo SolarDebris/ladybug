@@ -1,0 +1,23 @@
+crypto: id_aa64isar0 0000000000011120
+crypto: crc32 123456789 00000000cbf43926
+crypto: crc32c 123456789 00000000e3069283
+crypto: aes128 lo fb09dc021d842539
+crypto: aes128 hi 320b6a19978511dc
+crypto: aese v16.16b, v17.16b 5e8c226d1708b31d
+crypto: aesd v16.16b, v17.16b 495d903b52e5828b
+crypto: aesmc v18.16b, v16.16b fc0df981b58b024d
+crypto: aesimc v18.16b, v16.16b c239cbd97a698081
+crypto: sha1c q16, s17, v18.4s d94bd2f3161a3d32
+crypto: sha1p q16, s17, v18.4s d7d6a4a9f432302f
+crypto: sha1m q16, s17, v18.4s d94cf7917591abfe
+crypto: sha1su0 v16.4s, v17.4s, v18.4s e4ef2fa10febea95
+crypto: sha1h s18, s16 677b9b962234f3fd
+crypto: sha1su1 v16.4s, v17.4s 21fac26f05604721
+crypto: sha256h q16, q17, v18.4s 38001c070aa86e8d
+crypto: sha256h2 q16, q17, v18.4s 34d67e2bf3a64c45
+crypto: sha256su0 v16.4s, v17.4s 3e43a7cc7112a08d
+crypto: sha256su1 v16.4s, v17.4s, v18.4s 324187c81faa45c2
+crypto: pmull v18.1q, v16.1d, v17.1d c80ed561e12534cf
+crypto: pmull2 v18.1q, v16.2d, v17.2d 54cdd4b81fa14b7e
+crypto: crc32 widths 1ea167d354a9f29e
+DONE ac40f4f46e70cb6a

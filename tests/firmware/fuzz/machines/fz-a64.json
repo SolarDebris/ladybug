@@ -1,0 +1,35 @@
+{
+  "name": "fz-a64",
+  "description": "FZ-1's fuzz target (PLAN.md M23) tests/firmware/fuzz/arch/target.c on QEMU's virt with a Cortex-A53 (machines/virt-a53.json): its input device at 0x0a000000 is unmodelled, so with \"unmapped\": \"fuzz\" its reads take the fuzz input.",
+  "arch": "armv8a",
+  "cpu": "cortex-a53",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../../../../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm"
+      }
+    }
+  ],
+  "unmapped": "fuzz",
+  "psci": true
+}

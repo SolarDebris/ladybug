@@ -1,0 +1,49 @@
+{
+  "name": "virt-a57-linux",
+  "description": "virt with a Cortex-A57 set up to boot an arm64 Linux Image as qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -kernel <Image> does: 256 MiB of DRAM at 0x40000000, the Image at RAM + 2 MiB (its text_offset 0 moved past QEMU's boot stub), the device tree at 0x48000000 (virt-a57-linux.dtb, compiled from tests/firmware/linux/expected/armsr-armv8-virt.dts, QEMU's for that command line with its random seeds fixed), entry at EL1 with x0 = the tree; the GICv2, PL011 (console receive), PL031 RTC and PSCI over HVC.",
+  "arch": "armv8a",
+  "cpu": "cortex-a57",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "256M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm",
+        "rx": "console"
+      }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/pl031.lua",
+      "model": "pl031",
+      "base": "0x09010000",
+      "size": "0x1000",
+      "irq": 2,
+      "args": {
+        "epoch": 1790535667
+      }
+    }
+  ],
+  "unmapped": "log",
+  "boot": "linux",
+  "dtb": "virt-a57-linux.dtb",
+  "psci": true
+}

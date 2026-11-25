@@ -1,0 +1,35 @@
+{
+  "name": "virt-a53",
+  "description": "QEMU's `virt` board with a Cortex-A53 (ARMv8-A, AArch64), as qemu-system-aarch64 -M virt -cpu cortex-a53 lays it out with its default 128 MiB: DRAM at 0x40000000 (a bare -kernel ELF loads where it says, 0x40080000 for the a64 tests, entered at EL1 with every exception masked) and a PL011 UART at 0x09000000 (SPI 1); PSCI over HVC, as QEMU gives an EL1 guest. The GICv2 at 0x08000000 (distributor) and 0x08010000 (CPU interface), QEMU's default, and the generic timer at 62.5 MHz on PPIs 30 (physical) and 27 (virtual); the rest of the peripheral space reads as zero and is logged.",
+  "arch": "armv8a",
+  "cpu": "cortex-a53",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm"
+      }
+    }
+  ],
+  "unmapped": "log",
+  "psci": true
+}

@@ -1,0 +1,232 @@
+# ladybug from Python
+
+Drive the emulator from a script: run firmware, read and write its
+registers and memory, hook what it does, snapshot it and put it back.
+
+```python
+from ladybug import Machine
+
+with Machine("machines/cortex-m-generic.json", "zig-out/bin/hello") as m:
+    stop = m.run(1_000_000)
+    print(stop, hex(m.pc), m.regs.r0, m.retired)
+    print(bytes(m.console_output))      # b'hello\n'
+```
+
+The bindings are ctypes over the C API (`include/ladybug.h`), so there is
+nothing to compile: they need `libladybug.so`, which `zig build` puts in
+`zig-out/lib`. They are found there automatically from a checkout;
+otherwise point `LADYBUG_LIB` at the library, or install it where the
+loader looks.
+
+    zig build                       # the library, the CLI and the examples
+    PYTHONPATH=python python3 -c "import ladybug; print(ladybug.version())"
+
+Everything here is the same machinery `ladybug emu` drives: the snapshots
+of [docs/snapshot-format.md](snapshot-format.md), the hooks of
+[docs/instrumentation.md](instrumentation.md), the traces of
+[docs/trace-format.md](trace-format.md). Anything the CLI can do that is
+not here is an omission, not a design decision.
+
+## Opening a machine
+
+```python
+m = Machine("board.json", "firmware.elf")
+```
+
+A machine description (a path, or `machine_json=` with the JSON itself)
+and an image. The rest is optional:
+
+| | |
+|---|---|
+| `plugins=[...]` | peripheral plugins to load (`.lua` or `.so`), as `--plugin` |
+| `plugin_dirs=[...]` | more places to look for plugins named without a path |
+| `semihosting=True` | treat `BKPT 0xAB` as semihosting (default: the machine file's setting) |
+| `stop_on_fault=True` | stop at the first fault instead of delivering it |
+| `console=fn` | called with each chunk of the guest's output |
+| `log=fn` | called with ladybug's own notes (and a script's `print`) |
+| `input=b"..."` | the fuzz input stream (`--input`) |
+| `console_in=b"..."` | bytes a UART receives (`--console-in`) |
+
+Without `console=`, everything the guest prints is collected in
+`m.console_output`, a `bytearray`. `m.close()` releases the machine
+(writing any pending coverage file); `with` does it for you.
+
+A machine file's peripherals usually name their plugins without a path
+(`"plugin": "uart.lua"`). Those are looked for beside the machine file
+first, then beside ladybug's own library -- `zig-out/lib`, where
+`zig build` installs the plugins it ships -- so a machine file that works
+with the `ladybug` binary works here with no extra arguments.
+`plugin_dirs=[...]` adds directories to that list, and `plugins=[...]`
+loads a plugin by path up front whatever a machine file says.
+
+`m.reset()` is a power-on reset: the CPU and every peripheral, with the
+instruction count back to zero. Memory keeps what the guest wrote --
+hardware does not clear RAM either -- so a snapshot is how an exact
+starting point is kept.
+
+## Running
+
+```python
+stop = m.run(1_000_000)     # until something stops the guest (0: no bound)
+stop = m.step(5)            # five instructions
+stop = m.run_to(m.symbol("main"), 1_000_000)
+```
+
+Each returns a `Stop`: `kind` (a `StopKind`), `pc`, `addr`, `is_fault`,
+and `text`, the line `ladybug emu` prints after `stop:`. A fault is not
+an exception here -- it is a result, like any other stop. `m.retired` is
+the instruction count and `m.request_stop()` ends the run in progress at
+the next block boundary (it is safe from inside a hook).
+
+## Registers and memory
+
+```python
+m.regs.r0 = 0
+m.regs["pc"] = m.regs.lr & ~1
+print(m.regs.names())        # r0..r15, the flags, sp, lr, pc, xpsr...
+```
+
+The names are the architecture's own, with `sp`, `lr` and `pc` for
+`r13`..`r15`. `xpsr` (`cpsr` on the A profile) is composed from the flags
+and the mode bits, so it reads but does not write: set the pieces
+(`m.regs.zf = 1`). An unknown name raises `AttributeError` (or `KeyError`
+through `m.regs[...]`).
+
+```python
+m.write(0x20000000, b"\x01\x02\x03\x04")
+data = m.read(0x20000000, 4)
+m.write_u32(addr, 0xdeadbeef)
+value = m.read_u32(addr)
+```
+
+These are host accesses: no hooks fire, nothing counts as a guest access,
+and a device address is refused (`BadAddress`) because reading a device
+would change it. `m.regions` is the address map -- `name`, `base`,
+`size`, `kind`, and `addr in region` -- and `m.symbol("name")` is an ELF
+symbol's address, with the Thumb bit already off.
+
+## Hooks
+
+Each one takes a function and returns it, so it works as a decorator or a
+plain call. The function is handed an `Event`.
+
+```python
+@m.on_block
+def block(ev):              # before every basic block
+    seen.add(ev.pc)
+
+@m.on_pc(m.symbol("uart_putc"))
+def putc(ev):               # before that instruction, every time
+    print(f"putc({chr(m.regs.r0)!r}) from {m.regs.lr:#x}")
+
+@m.on_write(0x20000100, 0x20000140)
+def wrote(ev):              # after a guest write to those bytes
+    print(f"{ev.addr:#x} <- {ev.value:#x} by {ev.pc:#x}")
+
+@m.on_exception
+def exc(ev):                # 1 entry, 2 return, 3 reset
+    print(ev.exc_kind, ev.exc_number, hex(ev.from_pc), hex(ev.to))
+
+@m.on_stop
+def done(ev):
+    print("ended:", ev.stop)
+```
+
+| | |
+|---|---|
+| `on_block(fn)` | before each basic block; `ev.pc` |
+| `on_translate(fn)` | once per block lifted; `ev.pc`, `ev.pc_end`, `ev.insns` |
+| `on_pc(addrs)` / `on_insn(addrs)` | before the instruction at one address or a list of them |
+| `on_mem(lo, hi)` | after each guest access to `[lo, hi)` |
+| `on_read(lo, hi)`, `on_write(lo, hi)` | the same, one direction |
+| `on_exception(fn)` | an exception taken or returned from, or a reset |
+| `on_stop(fn)` | once, when the run ends; `ev.stop` |
+
+A memory event carries `addr` (where the access landed, after an alias or
+a bit-band window), `size` (the bytes that changed there, so
+`m.read(ev.addr, ev.size)` reads exactly what the access touched),
+`value`, `pc` (the instruction that made it, 0 for one ladybug made for
+the guest), and `is_write`, `is_mmio` and `is_host`.
+
+Setting `m.pc` from an `on_pc` hook skips that instruction and the guest
+goes on from wherever you put it: that is function hooking.
+
+```python
+@m.on_pc(m.symbol("delay_ms"))
+def skip_delay(ev):
+    m.pc = m.regs.lr & ~1       # return immediately
+```
+
+From inside a hook you may read and write registers and memory, set the
+pc and ask for a stop. You may not start another run, reset the machine,
+add or remove hooks, or save or restore a snapshot: those raise
+`Reentrant`. The exception is `m.snapshot(...)` and `m.save(...)` from an
+`on_block` hook, where the machine is at an instruction boundary -- there
+they work, and from any other hook they are refused, because a snapshot
+taken in the middle of an instruction would not resume the same way.
+A hook that raises anything else stops the run, and the exception comes
+out of the `run()` call that was in progress -- it is not swallowed.
+
+Each registrar returns a `Hook`, decorator or not: it is callable, so a
+decorated function still works as a function, and `hook.remove()` takes
+it off (`fn.hook.remove()` reads the same way). `m.hooks` lists the ones
+in place. Hooks cannot be added or removed from inside a hook -- that
+rewires the engine while one of its hooks is running -- so change them
+between runs; `Reentrant` says so.
+
+## Snapshots
+
+```python
+m.snapshot("before")         # kept in memory, cheap
+...
+m.goto("before")             # back, exactly
+
+m.save("run.lbs")            # the whole machine, to a file
+m.load("run.lbs")
+```
+
+An in-memory snapshot holds the pages written since the one it was taken
+from, so taking one costs very little. A file is the format in
+[docs/snapshot-format.md](snapshot-format.md), and a restore across
+processes is exact; one taken on a different machine file, image or
+plugin set is refused unless `force=True`.
+
+## Traces, coverage and scripts
+
+```python
+m.trace_text("run.trace")    # one line per instruction (None: off)
+m.trace_binary("run.lbt")    # the binary trace
+m.coverage("run.drcov")      # block coverage, for Lighthouse or Ghidra
+m.script("count.lua")        # a Lua analysis script, alongside your hooks
+```
+
+Coverage is written when the machine is closed, or by
+`m.write_coverage()`. A Lua script's `print` goes to `log=`, with
+ladybug's other notes.
+
+## Errors
+
+Every failure raises a subclass of `LadybugError`, which carries the C
+status in `.status`: `SetupError` (the machine or image), `ArgumentError`,
+`NoMemory`, `FileError`, `BadAddress` (not memory, or not writable),
+`Refused` (a snapshot of something else), `Reentrant`, `RunEnded`,
+`PluginError`, `Unsupported`. `LibraryNotFound` means the shared library
+itself was not found, and says where it looked.
+
+## Tests
+
+`python/tests` is a pytest suite over all of the above, against the
+example firmware in the checkout:
+
+    zig build && python3 -m pytest python/tests
+
+Without a build it skips rather than fails. It is also one check in the
+per-commit gate (`tests/firmware/percommit.py --only python`), which
+runs it through `tools/pycheck.py` against the build it made. Where the
+system Python has no pytest, point `LADYBUG_PYTHON` at an interpreter
+that does, or make a venv in the repository:
+
+    python3 -m venv .venv && .venv/bin/pip install pytest
+
+`pip install ./python` installs the package itself; it still finds the
+library through `LADYBUG_LIB` or a checkout's `zig-out/lib`.

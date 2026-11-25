@@ -1,0 +1,41 @@
+{
+  "name": "x86-microvm-linux",
+  "description": "QEMU's microvm set up to boot Linux through qboot, in step with qemu-system-x86_64 -M microvm,acpi=off,x-option-roms=off,auto-kernel-cmdline=off,pic=on,pit=on,rtc=on -cpu qemu64,-svm -m 128M -smp 1 -bios qboot.rom -kernel bzImage -icount shift=3,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00 (tests/firmware/linux/x86_microvm.py): 128 MiB of RAM at 0, qboot (QEMU's, 64 KiB of RAM at the top of 4 GiB and again at 0xf0000, as x86_bios_rom_init maps it for microvm) from the reset vector, fw_cfg on port 0x510 holding the kernel as x86_load_linux does, the i8259 pair, the PIT, the IOAPIC and the local APIC in the core, the CMOS RTC (ISA IRQ 8) and the ISA 16550 console (IRQ 4, console input). The kernel comes from firmware/build_x86_64.sh. Time is QEMU's: 8 ns an instruction from reset; the TSC, the PIT and the APIC timer run on it.",
+  "arch": "x86_64",
+  "cpu": "qemu64",
+  "memory": [
+    { "name": "lowram", "kind": "ram", "base": "0x0", "size": "0xf0000" },
+    { "name": "isa-bios", "kind": "alias", "base": "0xf0000", "size": "64K", "target": "0xffff0000" },
+    { "name": "ram", "kind": "ram", "base": "0x100000", "size": "0x7f00000" },
+    { "name": "bios", "kind": "ram", "base": "0xffff0000", "size": "64K" }
+  ],
+  "flash": "bios",
+  "interrupt_controller": { "kind": "microvm", "base": "0xfee00000" },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "io": "0x3f8",
+      "size": "8",
+      "irq": 4,
+      "args": { "rx": "console", "baudbase": 115200, "tick_ns": 8, "boot_ticks": 0 }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/mc146818.lua",
+      "model": "mc146818",
+      "io": "0x70",
+      "size": "2",
+      "irq": 8,
+      "args": {
+        "epoch": 1790812800, "tick_ns": 8, "boot_ticks": 0, "base_year": 2000,
+        "cmos": { "21": 128, "22": 2, "23": 255, "24": 255, "48": 255, "49": 255, "52": 0, "53": 7, "91": 0, "92": 0, "93": 0 }
+      }
+    }
+  ],
+  "unmapped": "log",
+  "boot": "linux",
+  "bios": "../firmware/images/linux/x86_64/qboot.rom",
+  "timebase": { "tick_ns": 8, "count_hz": 1000000000, "boot_ticks": 0 }
+}

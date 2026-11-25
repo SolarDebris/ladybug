@@ -1,0 +1,201 @@
+simd: trap_esr 000000001fe00000
+simd: add v18.16b, v16.16b, v17.16b e59f53e2da666816
+simd: sub v18.2d, v16.2d, v17.2d cd8cea7bd98c284b
+simd: sqadd v18.8h, v16.8h, v17.8h cdbf497402348bec
+simd: uqsub v18.4s, v16.4s, v17.4s 57d003fdeac70c3e
+simd: shadd v18.16b, v16.16b, v17.16b fb589b3908de6098
+simd: urhadd v18.8h, v16.8h, v17.8h 5bb2c545867fcccd
+simd: cmgt v18.4s, v16.4s, v17.4s 48b60a20480d461a
+simd: cmhs v18.16b, v16.16b, v17.16b 31f0c5472c7d57f3
+simd: cmeq v18.2d, v16.2d, v17.2d 4425b93a705f0a99
+simd: cmtst v18.8h, v16.8h, v17.8h 2040f2a0ee7ac5dc
+simd: sshl v18.4s, v16.4s, v17.4s 5e7cb818d6d3a4f7
+simd: uqrshl v18.16b, v16.16b, v17.16b 28eedf6fa8270023
+simd: smax v18.8h, v16.8h, v17.8h f24158fcb65ef2c2
+simd: uminp v18.4s, v16.4s, v17.4s 4f648f0ed0b3be29
+simd: sabd v18.16b, v16.16b, v17.16b 3035c6c924d6b735
+simd: uaba v18.4s, v16.4s, v17.4s 338c84bb0d602b78
+simd: mul v18.8h, v16.8h, v17.8h 99b444a81507c1cc
+simd: mla v18.4s, v16.4s, v17.4s 9d3ff6428f2c3414
+simd: pmul v18.16b, v16.16b, v17.16b 4247da1a4d375a4c
+simd: sqdmulh v18.8h, v16.8h, v17.8h b14f821f87c92828
+simd: sqrdmulh v18.4s, v16.4s, v17.4s bf76a94e366d7d7c
+simd: addp v18.2d, v16.2d, v17.2d 8cccdb779d6a1c64
+simd: and v18.16b, v16.16b, v17.16b 7e29a9ca215f32fb
+simd: bic v18.8b, v16.8b, v17.8b 4c71863aca1b5cfe
+simd: orn v18.16b, v16.16b, v17.16b 4041878f4601f418
+simd: bsl v18.16b, v16.16b, v17.16b 0d488260520bb2c7
+simd: bit v18.16b, v16.16b, v17.16b 03e0aec6a0a5c1c4
+simd: bif v18.8b, v16.8b, v17.8b 0f50e8f7c0721051
+simd: saddl2 v18.8h, v16.16b, v17.16b 59b9697a78d11ed8
+simd: uaddw v18.4s, v16.4s, v17.4h b944c560e5749f93
+simd: ssubl v18.2d, v16.2s, v17.2s a139bfc503ce9ff0
+simd: raddhn2 v18.16b, v16.8h, v17.8h 5b8bfc3a15088384
+simd: uabal v18.8h, v16.8b, v17.8b 8c927b489de6f197
+simd: smlsl2 v18.4s, v16.8h, v17.8h 8ccbe0efd2e0dff7
+simd: umull v18.2d, v16.2s, v17.2s 52e43eeaca8f0d0c
+simd: sqdmlal v18.4s, v16.4h, v17.4h 3994007509be6f8c
+simd: sqdmull2 v18.2d, v16.4s, v17.4s 3935e3005b1348f8
+simd: pmull v18.8h, v16.8b, v17.8b 45d34fb0c351cdef
+simd: rev64 v18.16b, v16.16b 781215e5534a9836
+simd: rev32 v18.8h, v16.8h ef5a4d6b8121e0e2
+simd: rev16 v18.16b, v16.16b 586dc4f1eb9ba162
+simd: saddlp v18.4s, v16.8h d7173d7273a72e39
+simd: uadalp v18.2d, v16.4s e926162f7cb50bb3
+simd: cls v18.8h, v16.8h f7ca819d7a9fb46b
+simd: clz v18.4s, v16.4s 5b2ce3ef197461dc
+simd: cnt v18.16b, v16.16b d977cf592540cd79
+simd: not v18.16b, v16.16b 39798c1415778261
+simd: rbit v18.8b, v16.8b 7bd667cec8fd340e
+simd: sqabs v18.4s, v16.4s ae2700af7821d22c
+simd: sqneg v18.16b, v16.16b a0bd3fda653a9b48
+simd: cmge v18.8h, v16.8h, #0 2380dd6d020d971a
+simd: cmlt v18.2d, v16.2d, #0 ce29d6fbf15b1d59
+simd: abs v18.4s, v16.4s 46cbb45edc79bf76
+simd: neg v18.2d, v16.2d 86d734797cc4e3b0
+simd: xtn2 v18.16b, v16.8h 5556370ce11c5e9c
+simd: sqxtun v18.4h, v16.4s 686b49b98d12964b
+simd: uqxtn v18.2s, v16.2d 2f41b9096487c61f
+simd: shll2 v18.4s, v16.8h, #16 5f37c204fc6baa00
+simd: suqadd v18.8h, v16.8h 1af5bbec2c37d59a
+simd: usqadd v18.4s, v16.4s d218b00afe7eb0f9
+simd: addv b18, v16.16b b3874eb058680a2a
+simd: uaddlv s18, v16.8h b6de0b943b4b5fc9
+simd: smaxv h18, v16.8h b625a7bde8791422
+simd: uminv s18, v16.4s 5056308c720a1e5c
+simd: addp d18, v16.2d 09b1eae843770bb3
+simd: zip1 v18.16b, v16.16b, v17.16b b435e2cd2ebcf0b4
+simd: zip2 v18.4s, v16.4s, v17.4s 79d5943e0df4e68b
+simd: uzp1 v18.8h, v16.8h, v17.8h 9ddb86e58c0bb977
+simd: uzp2 v18.2d, v16.2d, v17.2d a6fe881a124a4ec0
+simd: trn1 v18.16b, v16.16b, v17.16b 882e2bb03a98749b
+simd: trn2 v18.4h, v16.4h, v17.4h 9eebc28d0df40ee2
+simd: ext v18.16b, v16.16b, v17.16b, #5 ab93b82aafccfe22
+simd: ext v18.8b, v16.8b, v17.8b, #3 44fe891f94fae724
+simd: tbl v18.16b, {v16.16b}, v17.16b 1a9db9a77e4fc7e4
+simd: tbl v18.8b, {v16.16b, v17.16b}, v0.8b 25bf7a4227f5428d
+simd: tbx v18.16b, {v16.16b, v17.16b, v18.16b}, v1.16b 533fdcd4746f5ecd
+simd: dup v18.8h, v16.h[5] cf20d52a810f6e80
+simd: dup v18.2d, v16.d[1] 342da687ae8b4fd4
+simd: mov v18.s[3], v16.s[1] 852b81fec1d39c84
+simd: dup s18, v16.s[2] 92e3fb7e553d06f7
+simd: movi v18.16b, #0xa5 7f450089427c6a5b
+simd: movi v18.4s, #0x5c, lsl #16 1f77ca58ac0b371b
+simd: movi v18.2d, #0xff00ff0000ff00ff f57119cd46bebb96
+simd: mvni v18.8h, #0x7f 4125235cfecba66b
+simd: orr v18.4s, #0x80, lsl #8 de3a7fe103ee0182
+simd: bic v18.8h, #0x99 f8ae7f19b0b64658
+simd: fmov v18.4s, #-2.5 809ccf7c1f01c4f7
+simd: fmov v18.2d, #0.125 feb7271f92ae6348
+simd: sshr v18.8h, v16.8h, #3 686e40d4ac5b1d12
+simd: ushr v18.2d, v16.2d, #64 cc433c17e347716c
+simd: ssra v18.4s, v16.4s, #31 a9a03b2b51a251ad
+simd: urshr v18.16b, v16.16b, #8 c643a65aeb65a032
+simd: srsra v18.2d, v16.2d, #40 d91da2ff7d9d7441
+simd: sri v18.4s, v16.4s, #9 8a99ae475504f16e
+simd: shl v18.8h, v16.8h, #15 01b0301cd875dfe2
+simd: sli v18.16b, v16.16b, #2 104ee9d5414731f7
+simd: sqshlu v18.4s, v16.4s, #5 ba53514791548d71
+simd: uqshl v18.2d, v16.2d, #3 67d64c6b93db8322
+simd: shrn2 v18.16b, v16.8h, #7 2d55d8d682498d1a
+simd: rshrn v18.4h, v16.4s, #13 b4189969555c24b8
+simd: sqshrun v18.2s, v16.2d, #17 64a9f3427bdd475f
+simd: uqrshrn2 v18.8h, v16.4s, #9 17680693bad305ba
+simd: sshll2 v18.2d, v16.4s, #3 700d19793c590dea
+simd: uxtl v18.8h, v16.8b 7234c9d727e56746
+simd: scvtf v18.4s, v16.4s, #16 d25a498f2fc0f7d6
+simd: fcvtzu v18.2d, v16.2d, #8 4a656c97530cb8b3
+simd: sqshl d18, d16, #7 41063824fc9c6dcc
+simd: srshr d18, d16, #3 3f99b7c18bdb09f8
+simd: sqrshrn s18, d16, #9 c78acebaec1aa372
+simd: fadd v18.4s, v16.4s, v17.4s 975e3c147f5f609d
+simd: fsub v18.2d, v16.2d, v17.2d 64f5a1568f5bdfdc
+simd: fmul v18.4s, v16.4s, v17.4s 9b2a29b1227dadbc
+simd: fdiv v18.2d, v16.2d, v17.2d 637b5eda4d0ff056
+simd: fmla v18.4s, v16.4s, v17.4s 0c15e440e7c5f0fa
+simd: fmls v18.2d, v16.2d, v17.2d d2aac83d350060ed
+simd: fmax v18.4s, v16.4s, v17.4s 8b87bb01852fa3aa
+simd: fminnm v18.2d, v16.2d, v17.2d 205c334ce55db69b
+simd: fmaxp v18.4s, v16.4s, v17.4s 408d73182207f5d0
+simd: faddp v18.2d, v16.2d, v17.2d 9dc48a7ab67a8ae3
+simd: fabd v18.4s, v16.4s, v17.4s b7c8754aea6f834f
+simd: fmulx v18.2d, v16.2d, v17.2d 36ef0dd002f1eca5
+simd: fcmeq v18.4s, v16.4s, v17.4s 554ee68da3e76018
+simd: fcmge v18.2d, v16.2d, v17.2d 837c139d7efe2d50
+simd: facgt v18.4s, v16.4s, v17.4s 7cc39e2b2623b3f6
+simd: frecps v18.4s, v16.4s, v17.4s f5506d118c4774cb
+simd: frsqrts v18.2d, v16.2d, v17.2d 3f84e46652869b93
+simd: fabs v18.4s, v16.4s f8a87bba195f6416
+simd: fneg v18.2d, v16.2d 8ac3b93c4f657781
+simd: fsqrt v18.4s, v16.4s f7d7b132468190e6
+simd: frintn v18.4s, v16.4s 78815268c494a853
+simd: frinta v18.2d, v16.2d 14da04fc56b823c9
+simd: frintx v18.4s, v16.4s e52c0fbb0c1a2e27
+simd: frinti v18.2d, v16.2d 6869d65e5665865c
+simd: fcvtns v18.4s, v16.4s 82669abcce7464d0
+simd: fcvtzu v18.2d, v16.2d 563cbf5c3a6d7e58
+simd: fcvtas v18.4s, v16.4s 82669abcce7464d0
+simd: ucvtf v18.2d, v16.2d 973fe1c1956cf02a
+simd: frecpe v18.4s, v16.4s 690f1d3a4884c78d
+simd: frsqrte v18.2d, v16.2d 4332ee37f11c4a60
+simd: urecpe v18.4s, v16.4s 66860cbde0868c5a
+simd: ursqrte v18.4s, v16.4s 618ad36876e04537
+simd: fcvtn2 v18.8h, v16.4s f6d4d9309bfbd365
+simd: fcvtl v18.2d, v16.2s 0cd49af1647db6d0
+simd: fcvtxn v18.2s, v16.2d b4d04822aec9c429
+simd: fcmlt v18.4s, v16.4s, #0.0 9dd4267bdfe3bf3f
+simd: fmaxnmv s18, v16.4s 9fd9753ea73d5438
+simd: fminv s18, v16.4s cba2104bf585597d
+simd: fmla v18.4s, v16.4s, v17.s[3] 8116765328c77dac
+simd: fmul v18.2d, v16.2d, v17.d[1] f16b4990d4289d47
+simd: mul v18.8h, v16.8h, v0.h[7] c2e6dac9b175addf
+simd: sqdmull2 v18.4s, v16.8h, v0.h[2] 6048ee450f63f2a8
+simd: umlsl v18.2d, v16.2s, v17.s[1] 010eb0ae19cfa74b
+simd: sqrdmulh s18, s16, v17.s[2] f2320d96f8683208
+simd: frecpx s18, s16 266c52383aa1d31d
+simd: fmaxnmp d18, v16.2d 3de470c945b1617e
+simd: fadd s18, s16, s17 a21786483e53c9dd
+simd: fmadd d18, d16, d17, d19 b94ece9229ef50f6
+simd: fnmsub s18, s16, s17, s19 431d539920fa6da5
+simd: fcvt h18, d16 2d85b0f13133961f
+simd: fcvtzs w9, d16
+	fmov s18, w9 7d9b05e61114d08e
+simd: scvtf d18, x9 742e03322226a13e
+simd: fcmp s16, s17
+	cset x9, ge
+	fmov d18, x9 8b94f0cd43e3d014
+simd: fccmpe d16, d17, #5, ne
+	cset x9, hi
+	fmov d18, x9 1a0c080312aab8ab
+simd: fcsel s18, s16, s17, mi 512250a45d3126ec
+simd: frintm d18, d16 37fe80f40f840fd6
+simd: umov w9, v16.b[13]
+	dup v18.4s, w9 7d3ff45fafacf082
+simd: smov x9, v16.h[6]
+	mov v18.d[1], x9 a7795556fe427524
+simd: umov x9, v16.d[1]
+	ins v18.b[3], w9 ec1f0364e7f4c0fa
+simd: fmov x9, v16.d[1]
+	fmov v18.d[1], x9 6f53f454d096a5ba
+simd: add x9, %4, #128
+	st2 {v16.4s, v17.4s}, [x9]
+	ld1 {v18.16b}, [x9] a87985e1921b0aa4
+simd: add x9, %4, #128
+	st1 {v16.16b, v17.16b}, [x9]
+	ld4 {v18.8b, v19.8b, v20.8b, v21.8b}, [x9]
+	mov v16.16b, v20.16b
+	mov v17.16b, v21.16b cb9901509ff67ad8
+simd: add x9, %4, #128
+	st1 {v16.2d}, [x9]
+	ld1r {v18.8h}, [x9]
+	ld3 {v19.b, v20.b, v21.b}[5], [x9]
+	mov v17.16b, v21.16b d295eedfe01f6a81
+simd: add x9, %4, #128
+	stp q16, q17, [x9, #-32]!
+	ldp q19, q18, [x9], #32
+	sub x10, x9, %4
+	fmov d0, x10 a07815fb79b21ad6
+simd: add x9, %4, #128
+	st4 {v16.h, v17.h, v18.h, v19.h}[2], [x9]
+	ldr q18, [x9] c2b7503d5aeb0c36
+DONE f81307cf1bb8c200

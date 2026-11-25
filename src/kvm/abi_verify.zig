@@ -68,6 +68,10 @@ test "kvm_guest_debug" {
     try expectEqual(@sizeOf(c.struct_kvm_guest_debug_arch), @sizeOf(abi.kvm_guest_debug_arch));
 }
 
+test "kvm_debugregs" {
+    try expectLayout(abi.kvm_debugregs, c.struct_kvm_debugregs, &.{ "db", "dr6", "dr7", "flags", "reserved" });
+}
+
 test "kvm_pit_config" {
     try expectLayout(abi.kvm_pit_config, c.struct_kvm_pit_config, &.{"flags"});
 }
@@ -113,6 +117,8 @@ test "ioctl request numbers match the kernel macros" {
     try expectEqual(@as(u32, c.KVM_TRANSLATE), abi.TRANSLATE);
     try expectEqual(@as(u32, c.KVM_INTERRUPT), abi.INTERRUPT);
     try expectEqual(@as(u32, c.KVM_GET_MSRS), abi.GET_MSRS);
+    try expectEqual(@as(u32, c.KVM_GET_DEBUGREGS), abi.GET_DEBUGREGS);
+    try expectEqual(@as(u32, c.KVM_SET_DEBUGREGS), abi.SET_DEBUGREGS);
     try expectEqual(@as(u32, c.KVM_SET_MSRS), abi.SET_MSRS);
     try expectEqual(@as(u32, c.KVM_SET_CPUID2), abi.SET_CPUID2);
     try expectEqual(@as(u32, c.KVM_SET_GUEST_DEBUG), abi.SET_GUEST_DEBUG);

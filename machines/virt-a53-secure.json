@@ -1,0 +1,36 @@
+{
+  "name": "virt-a53-secure",
+  "description": "QEMU's `virt,secure=on,virtualization=on` with a Cortex-A53, as qemu-system-aarch64 -M virt,secure=on,virtualization=on -cpu cortex-a53 lays it out: virt-a53.json's DRAM, GICv2, PL011 and timer, and a core with EL2 and EL3 that a bare -kernel ELF enters at EL3h, Secure (SCR_EL3 at reset), with every exception masked; ID_AA64PFR0 says EL2 and EL3. No PSCI: QEMU disables its own for a bare ELF it boots at EL3 (hw/arm/boot.c), so every SMC goes to EL3 (t_el3b). QEMU's secure-only regions (secure flash, SRAM, UART) are not here: the a64 tests do not use them.",
+  "arch": "armv8a",
+  "cpu": "cortex-a53",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm"
+      }
+    }
+  ],
+  "unmapped": "log",
+  "psci": false,
+  "exception_levels": 3
+}

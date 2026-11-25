@@ -1,0 +1,15 @@
+t_mode: pat 0007040600070406
+t_mode: apic_base 00000000fee00900
+t_mode: 32-bit protected mode
+t_mode: real mode
+t_mode: efer 0000000000000900
+t_mode: fs_far32 00000f32abcd1234
+t_mode: paging32 000000e3abcd1234
+t_mode: pg_real 4321567855aa55aa
+t_mode: lds_les 00002345beef2345
+t_mode: opsize 5441555312345678
+t_mode: int_far 00000f1600460103
+t_mode: efer_back 0000000000000d00
+t_mode: cr0 0000000080000011
+t_mode: cr4 0000000000000020
+DONE 73ba953225058a52

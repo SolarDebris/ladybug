@@ -1,0 +1,31 @@
+{
+  "name": "lpc1759",
+  "description": "NXP LPC1759 (Cortex-M3), as on Ubertooth One: 512K flash at 0, 64K SRAM. UART0 (16550-style) at 0x4000c000; all other peripherals read as zero and are logged. App links at 0x4000, behind the DFU bootloader.",
+  "arch": "armv7m",
+  "cpu": "cortex-m3",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x00000000",
+      "size": "512K"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x10000000",
+      "size": "32K"
+    },
+    {
+      "name": "ahbram",
+      "kind": "ram",
+      "base": "0x2007c000",
+      "size": "32K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00004000",
+  "peripherals": [],
+  "nvic_irqs": 35,
+  "unmapped": "log"
+}

@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Per-architecture acceptance runner: build each arch's ground-truth tests,
+run them on the right QEMU board, and diff UART against the recorded expected/
+output. A companion to the Cortex-M ../run.py; once ladybug grows each
+frontend, point --ladybug at it and this compares its output/trace instead.
+
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
+
+Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
+With --ladybug, every test is also run through `ladybug emu` and its UART is
+compared (trace diffing is left to the per-arch oracles: ../oracle_qemu.py for
+Cortex-M, ../oracle_a32.py for A32/v7-A, ../oracle_mips.py for MIPS; A64 uses
+Unicorn/QEMU as in ../oracle_a32.py's A64 sibling).
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from oracle_riscv import CPU as RISCV_CPU, CPU64 as RISCV_CPU64  # noqa: E402
+import oracle_x86  # noqa: E402
+import oracle_xtensa  # noqa: E402
+import qemu_oracle  # noqa: E402
+
+# The Malta oracle's clock (see "mips" below).
+MALTA_ICOUNT = "-icount shift=3,sleep=off"
+
+# arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
+ARCHES = {
+    "v6m": dict(
+        dir="v6m", make=["make", "-s"],
+        board="microbit", qemu="qemu-system-arm", cpu="cortex-m0",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (same as v7-M; xpsr with no IT bits)",
+        oracle="oracle_qemu.py", omachine="microbit", unicorn=False,
+        lmachine="../machines/nrf51-microbit.json"),
+    "dspvfp": dict(
+        dir="dspvfp", make=["make", "-s"],
+        board="netduinoplus2", qemu="qemu-system-arm", cpu="cortex-m4",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr xpsr s0-s31 fpscr",
+        oracle="oracle_qemu.py", omachine="netduinoplus2", unicorn=False, oflags=["--fpu"],
+        lmachine="../machines/stm32f4-fpu.json"),
+    "a32": dict(
+        dir="a32", make=["make", "-s", "ARCH=v5te"],
+        board="versatilepb", qemu="qemu-system-arm", cpu="arm926",
+        elfs="build/v5te/*.elf",
+        trace="pc r0-r12 sp lr cpsr  (pc=r15, sp=r13, lr=r14; cpsr full)",
+        oracle="oracle_a32.py", omachine="versatilepb",
+        # QEMU's UART run on -icount time: on real time a loaded host
+        # (the gate runs its checks side by side) changed what t_irq saw.
+        qemu_extra=["-icount", "shift=3,sleep=off"],
+        lmachine="../../../machines/versatilepb.json"),
+    "v7a": dict(
+        dir="v7a", make=["make", "-s"],
+        board="virt", qemu="qemu-system-arm", cpu="cortex-a15",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr cpsr  (as A32; --trace-sys adds SCTLR/TTBR/DACR)",
+        oracle="oracle_a32.py", omachine="virt", oflags=["--mem", "256"],
+        qemu_extra=["-icount", "shift=3,sleep=off"],   # as a32's
+        lmachine="../../../machines/virt-a15.json"),
+    "a64": dict(
+        dir="a64", make=["make", "-s"],
+        board="virt,gic-version=3", qemu="qemu-system-aarch64", cpu="cortex-a53",
+        elfs="build/*.elf",
+        trace="pc x0-x30 sp nzcv el daif spsel (%016x)",
+        oracle="oracle_a64.py", omachine=None,
+        lmachine="../../../machines/virt-a53.json",
+        # Tests of the GICv2 run on virt's default GIC (oracle_a64.py's
+        # board too); the rest keep gic-version=3 for t_gicv3. t_fp16
+        # reports ID_AA64PFR0, whose GIC field says which.
+        boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt",
+                "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on",
+                "t_el3b": "virt,secure=on,virtualization=on", "t_el2b": "virt,virtualization=on",
+                "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on"},
+        # t_smp3 has two cores.
+        qemu_test_extra={"t_smp3": ["-smp", "2"]},
+        # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
+        # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
+        lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
+                   "t_el3": "../../../machines/virt-a53-secure.json",
+                   "t_el2": "../../../machines/virt-a53-el2.json",
+                   "t_el3b": "../../../machines/virt-a53-secure.json",
+                   "t_el2b": "../../../machines/virt-a53-el2.json",
+                   "t_cnthctl": "../../../machines/virt-a53-el2.json",
+                   "t_smp3": "../../../machines/virt-a53-secure-smp2.json"},
+        otest_flags={"t_el3": ["--board", "virt,secure=on,virtualization=on"],
+                     "t_el2": ["--board", "virt,virtualization=on"],
+                     "t_el3b": ["--board", "virt,secure=on,virtualization=on"],
+                     "t_el2b": ["--board", "virt,virtualization=on"],
+                     "t_cnthctl": ["--board", "virt,virtualization=on"]}),
+    # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
+    "mips": dict(
+        dir="../mips", make=["make", "-s"],
+        board="malta", qemu="qemu-system-mips", cpu="24Kc", mem="128",
+        elfs="build/eb/*.elf",
+        trace="pc r1-r31 hi lo (%08x; a branch and its delay slot two lines)",
+        oracle="oracle_mips.py", omachine=None, unicorn=False,
+        # The oracle on -icount time (PLAN.md M22, D2): on host time Malta's
+        # PIT (channel 0 armed at reset, 55 ms) raised Cause.IP2 -- masked,
+        # but a handler reads Cause -- early whenever QEMU started slowly,
+        # and t_except's trace differed. On instruction time it is 55M
+        # instructions away, every run.
+        oflags=["--qemu-args", MALTA_ICOUNT], oracle_retries=0,
+        lmachine="../../../machines/malta-bare.json"),
+    "mipsel": dict(
+        dir="../mips", make=["make", "-s", "ENDIAN=el"],
+        board="malta", qemu="qemu-system-mipsel", cpu="24Kc", mem="128",
+        elfs="build/el/*.elf",
+        trace="pc r1-r31 hi lo (as mips)",
+        oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el", "--qemu-args", MALTA_ICOUNT],
+        oracle_retries=0,
+        lmachine="../../../machines/malta-bare-el.json"),
+    # RV32IMAC on QEMU's virt, the hart pinned as oracle_riscv.py has it.
+    "riscv": dict(
+        dir="../riscv", make=["make", "-s"],
+        board="virt", qemu="qemu-system-riscv32", cpu=RISCV_CPU, mem="128",
+        qemu_extra=["-bios", "none", "-icount", "shift=3,sleep=off"],
+        elfs="build/*.elf",
+        trace="pc x1-x31 (%08x)",
+        oracle="oracle_riscv.py", omachine=None, unicorn=False,
+        oflags=["--qemu-args", "-icount shift=3,sleep=off"],
+        # Under -icount QEMU's time is the instruction count's, which
+        # ladybug keeps: its timer tests are traced too.
+        exact_time=True,
+        lmachine="../../../machines/riscv-virt-bare.json"),
+    # The same sources as RV64IMAC (PLAN.md M20, RV64-1): `make XLEN=64`,
+    # their own expectations (XLEN-wide values print in 16 digits).
+    "riscv64": dict(
+        dir="../riscv", make=["make", "-s", "XLEN=64"],
+        board="virt", qemu="qemu-system-riscv64", cpu=RISCV_CPU64, mem="128",
+        qemu_extra=["-bios", "none", "-icount", "shift=3,sleep=off"],
+        elfs="build/rv64/*.elf", expected="expected/rv64",
+        trace="pc x1-x31 (%016x)",
+        oracle="oracle_riscv.py", omachine=None, unicorn=False,
+        oflags=["--xlen", "64", "--qemu-args", "-icount shift=3,sleep=off"],
+        exact_time=True,
+        lmachine="../../../machines/riscv64-virt-bare.json"),
+    # Xtensa (PLAN.md M20): dc233c on QEMU's lx60 (windowed ABI) and lx106
+    # on lx60-nommu (CALL0), as oracle_xtensa.py runs them; under -icount,
+    # so the timer tests are traced too.
+    "xtensa": dict(
+        dir="../xtensa", make=["make", "-s"],
+        board="lx60", qemu="qemu-system-xtensa", cpu="dc233c", mem="64",
+        qemu_extra=["-nic", "none", "-icount", oracle_xtensa.ICOUNT],
+        elfs="build/dc233c/*.elf", expected="expected/dc233c",
+        trace="pc a0-a15 sar ps lbeg lend lcount wb ws acclo acchi m0-m3 (%08x)",
+        oracle="oracle_xtensa.py", omachine=None, unicorn=False,
+        exact_time=True,
+        lmachine="../../../machines/xtensa-lx60-bare.json"),
+    "xtensa-lx106": dict(
+        dir="../xtensa", make=["make", "-s", "CORE=lx106"],
+        board="lx60-nommu", qemu="qemu-system-xtensa", cpu="lx106", mem="64",
+        qemu_extra=["-nic", "none", "-icount", oracle_xtensa.ICOUNT],
+        elfs="build/lx106/*.elf", expected="expected/lx106",
+        trace="pc a0-a15 sar ps (%08x)",
+        oracle="oracle_xtensa.py", omachine=None, unicorn=False, oflags=["--core", "lx106"],
+        exact_time=True,
+        lmachine="../../../machines/xtensa-lx60-nommu-lx106.json"),
+    # x86-64 on QEMU's microvm, qemu64 less SVM (PLAN.md M14), as
+    # oracle_x86.py runs it. Each test is a flat ROM (build/t_*.bin) given
+    # as -bios; the ELF beside it has the symbols. X86-2's tests are traced
+    # from _start64 (the ELF's entry, long mode reached), X86-3's from the
+    # reset vector, X86-4's (t_sse, t_sse_int, t_fp) from _start64 again.
+    # Their QEMU logs are 300-340k instructions, ~20 s and ~400 MB of
+    # `-d cpu` under /tmp each: the oracle gets more than its default 30 s.
+    # Inert until machines/x86-bare.json exists: without --ladybug only
+    # QEMU's UART is checked.
+    "x86": dict(
+        dir="../x86", make=["make", "-s"],
+        board=oracle_x86.MACHINE, qemu="qemu-system-x86_64", cpu=oracle_x86.CPU, mem="128M",
+        image="bios",
+        qemu_extra=["-smp", "1", "-nodefaults", "-no-user-config", "-no-reboot",
+                    "-icount", oracle_x86.ICOUNT],
+        elfs="build/*.elf",
+        trace="pc rax-r15 rflags es cs ss ds fs gs (%016x, %08x, %04x; "
+              "eax-edi and eflags outside 64-bit mode)",
+        oracle="oracle_x86.py", omachine=None, unicorn=False, oflags=["--timeout", "120"],
+        otest_flags={**{t: ["--from-reset"] for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+                     # X86-4's: the FPU state in every line too.
+                     **{t: ["--fpu"] for t in ("t_sse", "t_sse_int", "t_fp")}},
+        exact_time=True,
+        lmachine="../../../machines/x86-bare.json", lmachine_optional=True,
+        lmachines={**{t: "../../../machines/x86-bare-reset.json"
+                      for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+                   **{t: "../../../machines/x86-bare-fpu.json"
+                      for t in ("t_sse", "t_sse_int", "t_fp")}}),
+    # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
+    # -cpu cortex-m23), so the M23 build's goldens and traces come from the
+    # M33; the tests use only baseline instructions, so the traces must agree.
+    # Unicorn has no v8-M, so --trace is QEMU vs ladybug only (unicorn=False).
+    "v8m": dict(
+        dir="v8m", make=["make", "-s"],
+        board="mps2-an505", qemu="qemu-system-arm", cpu="cortex-m33", mem="16",
+        elfs="build/m33/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (as v7-M; secure state only)",
+        oracle="oracle_qemu.py", omachine="mps2-an505", unicorn=False,
+        lmachine="../machines/mps2-an505.json"),
+    "v8m23": dict(
+        dir="v8m", make=["make", "-s", "CPU=m23"],
+        board="mps2-an505", qemu="qemu-system-arm", cpu="cortex-m33", mem="16",
+        elfs="build/m23/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (M23 build; QEMU runs it on the M33)",
+        oracle="oracle_qemu.py", omachine="mps2-an505", unicorn=False,
+        lmachine="../machines/mps2-an519.json"),
+    # ARMv8.1-M (Cortex-M55): low-overhead loops, CSEL family, CLRM/VSCCLRM.
+    "v81m": dict(
+        dir="v81m", make=["make", "-s"],
+        board="mps3-an547", qemu="qemu-system-arm", cpu="cortex-m55", mem="2G",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr xpsr  (as v7-M; secure state only)",
+        oracle="oracle_qemu.py", omachine="mps3-an547", unicorn=False,
+        lmachine="../machines/mps3-an547.json"),
+}
+
+
+def ladybug_machine(a, t):
+    """The machine file ladybug runs test `t` of arch `a` on."""
+    m = a.get("lmachines", {}).get(t) or a.get("lmachine")
+    m = m and os.path.join(HERE, m)
+    if m and a.get("lmachine_optional") and not os.path.exists(m):
+        return None         # a frontend still being written: QEMU only
+    return m
+
+
+def run_qemu(a, elf, timeout=25):
+    board = a.get("boards", {}).get(os.path.splitext(os.path.basename(elf))[0], a["board"])
+    with tempfile.TemporaryDirectory() as d:
+        ser = os.path.join(d, "s")
+        # A flat ROM (x86) is the .bin beside the ELF, given as -bios.
+        image = ["-bios", elf[:-4] + ".bin"] if a.get("image") == "bios" else ["-kernel", elf]
+        cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
+               "-display", "none", "-monitor", "none", "-serial", f"file:{ser}"] + image + \
+            a.get("qemu_extra", []) + a.get("qemu_test_extra", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
+        uart, _ = qemu_oracle.run_until_done(cmd, ser, timeout, r"DONE |UNHANDLED|FAULT",
+                                             settle=0.1, grace=3)
+        return uart
+
+
+# Tests Unicorn cannot trace to the end: it has no A-profile exception entry
+# (SVC/abort/IRQ vectors) and no GIC/MMU-fault model. For these the trace is
+# diffed QEMU vs ladybug only; Unicorn is used where it can run to completion.
+UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
+                       "t_exc", "t_sys", "t_gicv3"}
+
+# Tests whose instruction stream depends on when a timer expires, which no two
+# implementations agree on: QEMU's SP804 and generic timer count real time,
+# ladybug's count its machine clock, so the wait loop runs a different number
+# of times. Their UART output is written to be independent of that and is
+# compared as usual; only the trace diff is skipped, with the reason printed.
+# Extra QEMU runs before a trace difference from ladybug counts (see
+# below), for an oracle that is not deterministic; an arch's
+# `oracle_retries` overrides it (Malta's, on -icount, needs none).
+ORACLE_RETRIES = 2
+
+# t_cnthctl reads the counters (QEMU's real time); t_smp3's two cores
+# interleave as each scheduler has them.
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3", "t_cnthctl", "t_smp3"}
+FIRMWARE = os.path.dirname(HERE)
+
+
+def oracle_trace(a, elf, kind, max_insns, out):
+    cmd = [sys.executable, os.path.join(FIRMWARE, a["oracle"]), "--trace-file", out,
+           "--max-insns", str(max_insns)]
+    if kind == "unicorn":
+        cmd += ["--oracle", "unicorn"]
+    if a["oracle"] == "oracle_qemu.py":
+        cmd += ["--timeout", "120"]
+    cmd += a.get("oflags", [])
+    cmd += a.get("otest_flags", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
+    if a.get("omachine"):
+        cmd += ["--machine", a["omachine"]]
+    subprocess.run(cmd + [elf], capture_output=True, timeout=900)
+    # Comment lines (oracle_mips.py's boot state) are not instructions.
+    return [l for l in open(out).read().splitlines() if not l.startswith("#")] if os.path.exists(out) else []
+
+
+def ladybug_trace(ladybug, machine, elf, max_insns, out, timeout=900):
+    """ladybug's trace lines, and why there are none when there are none: an
+    empty trace used to be reported as "produced nothing", which says nothing
+    about a setup error (a plugin .so being rebuilt underneath it, a machine
+    file it cannot load) -- so the exit status and its last words come too."""
+    try:
+        with open(out, "w") as f:
+            p = subprocess.run([ladybug, "emu", "--machine", machine, "--trace", "--max-insns",
+                                str(max_insns), elf], stdout=subprocess.DEVNULL, stderr=f,
+                               timeout=timeout)
+    except subprocess.TimeoutExpired:
+        n = sum(1 for l in open(out) if l.startswith("pc="))
+        return WhyNothing(f"no end within {timeout:g}s ({n} instructions traced)")
+    lines = open(out).read().splitlines()
+    pcs = [l for l in lines if l.startswith("pc=")]
+    if pcs:
+        return pcs
+    why = [l for l in lines if not l.startswith("pc=")][-2:]
+    return WhyNothing(f"exit {p.returncode}" + (": " + " / ".join(x.strip() for x in why) if why else ""))
+
+
+def ladybug_uart(ladybug, machine, elf, max_insns=50_000_000, timeout=300):
+    """What the program prints on ladybug, run to its end: the same contract
+    as the QEMU run (stdout is the UART; ladybug's stop line is on stderr)."""
+    try:
+        p = subprocess.run([ladybug, "emu", "--machine", machine, "--max-insns", str(max_insns), elf],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        return (e.stdout or b"").decode("latin-1"), f"no end within {timeout:g}s"
+    stop = [l for l in p.stderr.decode("latin-1").splitlines() if l.startswith("stop:")]
+    return p.stdout.decode("latin-1"), (stop[-1] if stop else f"exit {p.returncode}")
+
+
+class WhyNothing(list):
+    """An empty trace that knows why it is empty."""
+
+    def __init__(self, why):
+        super().__init__()
+        self.why = why
+
+
+def fold_fetch_faults(ref, got):
+    """ladybug's trace in the oracle's convention for a prefetch abort.
+
+    ladybug retires a fetch that faults as an event of its own: the branch
+    to the faulting address has its line (its own state), then the fault
+    has one at the address it could not fetch (the state after the abort
+    was taken). QEMU's oracle writes a line per instruction it executes,
+    with the state before the next one -- so the branch's line already
+    shows the abort taken, and the fetch has none. Where ladybug has that
+    pair and the oracle the one line, fold the pair into it."""
+    def split(line):
+        pc, _, rest = line.partition(" ")
+        return pc, rest
+    out, j = [], 0
+    for i, want in enumerate(ref):
+        if j >= len(got):
+            break
+        if got[j] == want:
+            out.append(got[j])
+            j += 1
+            continue
+        if j + 1 < len(got):
+            wpc, wrest = split(want)
+            gpc, _ = split(got[j])
+            npc, nrest = split(got[j + 1])
+            nxt = split(ref[i + 1])[0] if i + 1 < len(ref) else None
+            if gpc == wpc and nrest == wrest and npc != nxt:
+                out.append(want)
+                j += 2
+                continue
+        out.extend(got[j:])
+        return out
+    out.extend(got[j:])
+    return out
+
+
+def first_diff(ref, got):
+    import re
+    for i, (x, y) in enumerate(zip(ref, got)):
+        if x != y:
+            A = dict(re.findall(r"(\w+)=([0-9a-f]+)", x))
+            B = dict(re.findall(r"(\w+)=([0-9a-f]+)", y))
+            return i + 1, A.get("pc"), {k: (A[k], B.get(k)) for k in A if A[k] != B.get(k)}
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--arch", default="all", choices=list(ARCHES) + ["all"])
+    ap.add_argument("--ladybug")
+    ap.add_argument("--trace", action="store_true",
+                    help="also diff per-instruction traces (A32/v7-A/A64): QEMU vs ladybug "
+                         "when --ladybug is given, else QEMU vs Unicorn as a self-check")
+    ap.add_argument("--machine", help="ladybug machine file for --trace with --ladybug")
+    ap.add_argument("--max-insns", type=int, default=300000)
+    ap.add_argument("--only", help="comma-separated test names (t_alu,t_mmu): a subset")
+    ap.add_argument("--lb-timeout", type=float, default=900,
+                    help="seconds a ladybug trace may take before it counts as a hang")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+    names = list(ARCHES) if args.arch == "all" else [args.arch]
+    total_pass = total = 0
+    for name in names:
+        a = ARCHES[name]
+        d = os.path.join(HERE, a["dir"])
+        subprocess.run(a["make"], cwd=d, capture_output=True)
+        elfs = sorted(glob.glob(os.path.join(d, a["elfs"])))
+        print(f"\n== {name}  (QEMU -M {a['board']} -cpu {a['cpu']}; trace: {a['trace']})")
+        for elf in elfs:
+            t = os.path.basename(elf)[:-4]
+            if args.only and t not in args.only.split(","):
+                continue
+            # expected dir may be per-variant (a32/expected/v5te) or flat
+            exp = os.path.join(d, a.get("expected", "expected"), t + ".uart")
+            if not os.path.exists(exp) and not a.get("expected"):
+                exp = os.path.join(os.path.dirname(elf).replace("build", "expected"), t + ".uart")
+            got = run_qemu(a, elf)
+            total += 1
+            if os.path.exists(exp):
+                want = open(exp, encoding="latin-1").read()
+                ok = got.strip() == want.strip()
+            else:
+                ok = "DONE " in got
+            last = (got.strip().splitlines() or ["(no output)"])[-1]
+            tnote = ""
+            # ladybug's own UART against the same expectation: the trace
+            # diff below stops at --max-insns, and a timer-driven test has
+            # none, so without this a test can pass with ladybug never
+            # printing its result.
+            lm = args.machine or ladybug_machine(a, t)
+            if args.ladybug and lm:
+                lgot, lstop = ladybug_uart(args.ladybug, lm, elf)
+                lok = (lgot.strip() == want.strip()) if os.path.exists(exp) else ("DONE " in lgot)
+                if not lok:
+                    ok = False
+                    tnote += f"  ladybug UART differs ({lstop}; last: " \
+                             f"{(lgot.strip().splitlines() or ['(no output)'])[-1]!r})"
+            if args.trace and t in TIMING_DEPENDENT and not a.get("exact_time"):
+                tnote = "  trace: skipped (timer-driven: QEMU counts real time)"
+            elif args.trace and a.get("oracle"):
+                with tempfile.TemporaryDirectory() as d:
+                    ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
+                    lm = args.machine or ladybug_machine(a, t)
+                    if args.ladybug and lm:
+                        other, who = ladybug_trace(args.ladybug, lm, elf, len(ref),
+                                                   os.path.join(d, "l"),
+                                                   args.lb_timeout), "ladybug"
+                    elif t in UNICORN_UNSUPPORTED or a.get("unicorn") is False:
+                        other, who = None, "unicorn"
+                    else:
+                        other, who = oracle_trace(a, elf, "unicorn", len(ref), os.path.join(d, "u")), "unicorn"
+                    if other is None:
+                        tnote = f"  trace: {who} n/a"
+                    else:
+                        raw = other
+                        if who == "ladybug":
+                            other = fold_fetch_faults(ref, other)
+                        n = min(len(ref), len(other))
+                        fd = first_diff(ref[:n], other[:n])
+                        # An oracle on host time is not always the same twice
+                        # on a loaded host (Malta's PIT did this until its
+                        # oracle moved to -icount). ladybug is deterministic, so a
+                        # QEMU run that matches it exactly settles it; a real
+                        # difference differs every time.
+                        retried = ""
+                        for k in range(a.get("oracle_retries", ORACLE_RETRIES) if who == "ladybug" and fd else 0):
+                            again = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
+                            mine = fold_fetch_faults(again, raw)
+                            m = min(len(again), len(mine))
+                            if m == n and first_diff(again[:m], mine[:m]) is None:
+                                fd, retried = None, f" (QEMU's run {k + 2}; its first differed)"
+                                break
+                        tnote = (f"  trace: {n} insns == {who}{retried}" if fd is None and n > 0
+                                 else f"  trace: DIFF vs {who} at #{fd[0]} pc={fd[1]} {fd[2]}" if fd
+                                 else f"  trace: {who} produced nothing"
+                                      f" ({getattr(raw, 'why', None) or getattr(ref, 'why', None) or 'no reason given'})")
+                        if fd is not None or n == 0:
+                            ok = False
+            # Counted after the trace diff, so a trace regression fails the
+            # suite rather than printing FAIL beside a passing total.
+            total_pass += ok
+            print(f"   {t:<16} {'ok' if ok else 'FAIL'}   {last}{tnote}")
+            if not ok and args.verbose:
+                print("     got:", repr(got[-160:]))
+    what = "expected UART on QEMU" + (" and QEMU's trace" if args.trace else "")
+    print(f"\n{total_pass}/{total} arch tests match {what}")
+    return 0 if total_pass == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

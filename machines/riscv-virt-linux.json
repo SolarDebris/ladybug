@@ -1,0 +1,38 @@
+{
+  "name": "riscv-virt-linux",
+  "description": "QEMU's RISC-V virt board set up to boot Linux under OpenSBI, in step with qemu-system-riscv32 -M virt -cpu <tests/firmware/oracle_riscv.py's hart> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv-virt-linux.dtb -icount shift=3,sleep=off -rtc clock=vm,base=2026-10-01T00:00:00: 256 MiB of RAM, the reset ROM, the ACLINT and PLIC, the 16550 console (PLIC source 10, console input), the Goldfish RTC (11) and the sifive_test power-off device -- what riscv-virt-linux.dts describes. The firmware and kernel come from firmware/build_riscv32.sh. Time is QEMU's: 8 ns an instruction, mtime at 10 MHz, the reset ROM's 6 instructions first.",
+  "arch": "rv32imac",
+  "cpu": "rv32",
+  "memory": [
+    { "name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M" },
+    { "name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00" }
+  ],
+  "flash": "ram",
+  "interrupt_controller": { "kind": "plic", "base": "0x0c000000", "clint_base": "0x02000000" },
+  "test_device": "0x100000",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x10000000",
+      "size": "0x100",
+      "irq": 10,
+      "args": { "rx": "console", "baudbase": 399193, "tick_ns": 8, "boot_ticks": 6 }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/goldfish_rtc.lua",
+      "model": "goldfish_rtc",
+      "base": "0x101000",
+      "size": "0x1000",
+      "irq": 11,
+      "args": { "epoch": 1790812800, "tick_ns": 8, "boot_ticks": 6 }
+    }
+  ],
+  "unmapped": "fault",
+  "boot": "linux",
+  "bios": "../firmware/images/linux/riscv32/fw_dynamic.bin",
+  "dtb": "riscv-virt-linux.dtb",
+  "timebase": { "tick_ns": 8, "count_hz": 10000000, "boot_ticks": 6 }
+}

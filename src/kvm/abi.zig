@@ -155,6 +155,37 @@ pub const kvm_msrs = extern struct {
     pad: u32,
 };
 
+/// The guest's own debug registers (not the ones `kvm_guest_debug` plants).
+/// The x87, MXCSR and the XMM registers (FXSAVE's layout, in pieces).
+pub const kvm_fpu = extern struct {
+    /// ST(0)-ST(7), 10 bytes used of each 16.
+    fpr: [8][16]u8,
+    fcw: u16,
+    fsw: u16,
+    /// The abridged tag word: a bit per physical register, 1 if in use.
+    ftwx: u8,
+    pad1: u8,
+    last_opcode: u16,
+    last_ip: u64,
+    last_dp: u64,
+    xmm: [16][16]u8,
+    mxcsr: u32,
+    pad2: u32,
+};
+
+/// The XSAVE area in its standard format: FXSAVE's 512 bytes first.
+pub const kvm_xsave = extern struct {
+    region: [1024]u32,
+};
+
+pub const kvm_debugregs = extern struct {
+    db: [4]u64,
+    dr6: u64,
+    dr7: u64,
+    flags: u64,
+    reserved: [9]u64,
+};
+
 // ---------------------------------------------------------------------------
 // ioctls
 //
@@ -190,6 +221,11 @@ pub const GET_MSRS = IOCTL.IOWR(KVMIO, 0x88, kvm_msrs);
 pub const SET_MSRS = IOCTL.IOW(KVMIO, 0x89, kvm_msrs);
 pub const SET_CPUID2 = IOCTL.IOW(KVMIO, 0x90, kvm_cpuid2);
 pub const SET_GUEST_DEBUG = IOCTL.IOW(KVMIO, 0x9b, kvm_guest_debug);
+pub const GET_FPU = IOCTL.IOR(KVMIO, 0x8c, kvm_fpu);
+pub const GET_XSAVE = IOCTL.IOR(KVMIO, 0xa4, kvm_xsave);
+pub const SET_FPU = IOCTL.IOW(KVMIO, 0x8d, kvm_fpu);
+pub const GET_DEBUGREGS = IOCTL.IOR(KVMIO, 0xa1, kvm_debugregs);
+pub const SET_DEBUGREGS = IOCTL.IOW(KVMIO, 0xa2, kvm_debugregs);
 
 // ---------------------------------------------------------------------------
 // Capabilities (CHECK_EXTENSION)

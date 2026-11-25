@@ -1,0 +1,5 @@
+ldst: loads 6015006b
+ldst: stores 5b5bd34b
+ldst: unaligned_lr a7c2ff72
+ldst: endian 04030201
+DONE 3320e379

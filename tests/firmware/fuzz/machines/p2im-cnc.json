@@ -1,0 +1,26 @@
+{
+  "name": "p2im-cnc",
+  "description": "P2IM CNC for fuzzing: memory map from the Fuzzware config, all peripherals unmodelled and fed from the fuzz input (README 'unmapped: fuzz'). No interrupt triggers (ladybug has none), so only the polled-input paths are reachable.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x8000000",
+      "size": "0xd000"
+    },
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "0x40000"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x8000000",
+  "peripherals": [],
+  "nvic_irqs": 64,
+  "nvic_prio_bits": 4,
+  "unmapped": "fuzz"
+}

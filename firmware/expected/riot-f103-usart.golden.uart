@@ -1,0 +1,4 @@
+main(): This is RIOT! (Version: 2020.01-devel-1516-g3a29d)
+Hello World!
+You are running RIOT on a(n) nucleo-f103rb board.
+This board features a(n) stm32f1 MCU.

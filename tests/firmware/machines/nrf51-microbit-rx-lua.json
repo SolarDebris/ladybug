@@ -1,0 +1,204 @@
+{
+  "name": "nrf51-microbit-rx-lua",
+  "description": "BBC micro:bit v1 with UART0 receiving from --console-in (typed REPL input).",
+  "arch": "armv7m",
+  "cpu": "cortex-m0",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "ram",
+      "base": "0x00000000",
+      "size": "256K"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "16K"
+    },
+    {
+      "name": "uicr",
+      "kind": "rom",
+      "base": "0x10001000",
+      "size": "4K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    {
+      "name": "clock",
+      "plugin": "../plugins/nrf.lua",
+      "model": "clock",
+      "base": "0x40000000",
+      "size": "0x1000",
+      "irq": 0
+    },
+    {
+      "name": "uart0",
+      "plugin": "../plugins/nrf.lua",
+      "model": "uart",
+      "base": "0x40002000",
+      "size": "0x1000",
+      "irq": 2,
+      "args": {
+        "rx": "console",
+        "rx_gap": 20000
+      }
+    },
+    {
+      "name": "rtc0",
+      "plugin": "../plugins/nrf.lua",
+      "model": "rtc",
+      "base": "0x4000b000",
+      "size": "0x1000",
+      "irq": 11,
+      "args": {
+        "insns_per_tick": 488
+      }
+    },
+    {
+      "name": "rng",
+      "plugin": "../plugins/nrf.lua",
+      "model": "rng",
+      "base": "0x4000d000",
+      "size": "0x1000",
+      "irq": 13
+    },
+    {
+      "name": "rtc1",
+      "plugin": "../plugins/nrf.lua",
+      "model": "rtc",
+      "base": "0x40011000",
+      "size": "0x1000",
+      "irq": 17,
+      "args": {
+        "insns_per_tick": 488
+      }
+    },
+    {
+      "name": "nvmc",
+      "plugin": "../plugins/nrf.lua",
+      "model": "nvmc",
+      "base": "0x4001e000",
+      "size": "0x1000",
+      "args": {
+        "page_size": 1024,
+        "flash_size": "256K"
+      }
+    },
+    {
+      "name": "ficr",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x10000000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000",
+        "fill": "0xffffffff",
+        "init": {
+          "0x10": "1024",
+          "0x14": "256",
+          "0x28": "0xffffffff"
+        }
+      }
+    },
+    {
+      "name": "gpio",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x50000000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000"
+      }
+    },
+    {
+      "name": "temp",
+      "plugin": "../plugins/nrf.lua",
+      "model": "instant",
+      "base": "0x4000c000",
+      "size": "0x1000",
+      "irq": 12
+    },
+    {
+      "name": "ecb",
+      "plugin": "../plugins/nrf.lua",
+      "model": "instant",
+      "base": "0x4000e000",
+      "size": "0x1000",
+      "irq": 14
+    },
+    {
+      "name": "adc",
+      "plugin": "../plugins/nrf.lua",
+      "model": "instant",
+      "base": "0x40007000",
+      "size": "0x1000",
+      "irq": 7
+    },
+    {
+      "name": "gpiote",
+      "plugin": "../plugins/nrf.lua",
+      "model": "instant",
+      "base": "0x40006000",
+      "size": "0x1000",
+      "irq": 6
+    },
+    {
+      "name": "timer0",
+      "plugin": "../plugins/nrf.lua",
+      "model": "timer",
+      "base": "0x40008000",
+      "size": "0x1000",
+      "irq": 8
+    },
+    {
+      "name": "timer1",
+      "plugin": "../plugins/nrf.lua",
+      "model": "timer",
+      "base": "0x40009000",
+      "size": "0x1000",
+      "irq": 9
+    },
+    {
+      "name": "timer2",
+      "plugin": "../plugins/nrf.lua",
+      "model": "timer",
+      "base": "0x4000a000",
+      "size": "0x1000",
+      "irq": 10
+    },
+    {
+      "name": "wdt",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x40010000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000"
+      }
+    },
+    {
+      "name": "ppi",
+      "plugin": "../plugins/stm32.lua",
+      "model": "regfile",
+      "base": "0x4001f000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000"
+      }
+    },
+    {
+      "name": "twi0",
+      "plugin": "../plugins/nrf.lua",
+      "model": "twi",
+      "base": "0x40003000",
+      "size": "0x1000",
+      "irq": 3
+    }
+  ],
+  "nvic_irqs": 32,
+  "nvic_prio_bits": 2,
+  "unmapped": "log"
+}

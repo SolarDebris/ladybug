@@ -1,0 +1,27 @@
+t_atomic: l_add 2f71da8191a26750
+t_atomic: l_adc c1d38a43d2f0b41b
+t_atomic: l_sub 130a09bcd0d0f6a9
+t_atomic: l_sbb 4b9f7f598c042ee9
+t_atomic: l_and 90154401295457c6
+t_atomic: l_or 2af0cdde95730bd2
+t_atomic: l_xor d5ebefa24fda024f
+t_atomic: l_incdec 9cc6e2afb19dc5b7
+t_atomic: l_negnot c3ef54c756293802
+t_atomic: l_bt 217ecbc00576a549
+t_atomic: l_xaddq a98160646b847852
+t_atomic: l_xaddl e9bfd5228aedfeec
+t_atomic: l_xaddw ac37fcbece38a3b0
+t_atomic: l_xaddb 1f0d98c8e4887183
+t_atomic: l_xchg 4d4df0e67cac0142
+t_atomic: xadd_reg c4e3cf5ef9ba2603
+t_atomic: cx_q 3feb76034657e845
+t_atomic: cx_l cb195267f2fcb652
+t_atomic: cx_w 9f6bdfeb6db86220
+t_atomic: cx_b b8aae44f610a95a1
+t_atomic: cx_rq 0209c146d9792e12
+t_atomic: cx_rl e79eb8976f01400b
+t_atomic: cx_rb dbf16f88d8419def
+t_atomic: cx8b 2cdcbb3cef1ec554
+t_atomic: cx16b d8aa553a9baa938c
+t_atomic: builtins 72b46f930a294916
+DONE eff1b70cd61c6696

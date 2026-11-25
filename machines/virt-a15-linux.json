@@ -1,0 +1,49 @@
+{
+  "name": "virt-a15-linux",
+  "description": "virt-a15 set up to boot Linux as qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 256 -kernel <zImage> does: the image at 0x40010000, the device tree at 0x48000000 (virt-a15-linux.dtb, compiled from tests/firmware/linux/expected/armsr-armv7-virt.dts, the one QEMU generates for that command line, with its random seeds fixed), entry in SVC mode with r0=0, r1=0xffffffff, r2=the device tree, PSCI over HVC, and a PL031 RTC reading the time QEMU's reference transcript shows (1790535667).",
+  "arch": "armv7a",
+  "cpu": "cortex-a15",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "256M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm",
+        "rx": "console"
+      }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/pl031.lua",
+      "model": "pl031",
+      "base": "0x09010000",
+      "size": "0x1000",
+      "irq": 2,
+      "args": {
+        "epoch": 1790535667
+      }
+    }
+  ],
+  "unmapped": "log",
+  "boot": "linux",
+  "dtb": "virt-a15-linux.dtb",
+  "psci": true
+}

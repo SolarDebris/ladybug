@@ -1,0 +1,16 @@
+{
+  "name": "microbit",
+  "description": "BBC micro:bit v1 (Nordic nRF51822, Cortex-M0, ARMv6-M): 256 KiB flash at 0, 16 KiB RAM at 0x20000000, 32 IRQs, 2 priority bits, no SysTick and no VTOR, as on the real part. The same memory map as QEMU's -M microbit. CPU and memory only: the peripherals (UART, RNG, timers) are unmapped and read as zero, so firmware that polls them spins; for console I/O add an nRF UART model, e.g. tests/firmware/plugins/nrf.lua as tests/firmware/machines/nrf51-microbit-lua.json does.",
+  "arch": "armv6m",
+  "cpu": "cortex-m0",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "256K" },
+    { "name": "ficr",  "kind": "rom", "base": "0x10000000", "size": "0x1000" },
+    { "name": "uicr",  "kind": "rom", "base": "0x10001000", "size": "0x1000" },
+    { "name": "sram",  "kind": "ram", "base": "0x20000000", "size": "16K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "systick": false,
+  "unmapped": "log"
+}
