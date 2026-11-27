@@ -4699,7 +4699,74 @@ measuring them. OP-TEE's xtest took 59 min on ladybug against 9 on QEMU.
   each with its before and after; the gate's traces unchanged.
 
 **Order (2026-11-24):** M22; M23 (ESP-1, ESP-2, FZ-1, FZ-2, ESP-3);
-M24; M25; M26.
+M24; M25; M26. **(2026-11-27):** M27 alongside ESP-2 and M24, ahead of
+ESP-3, M25 and M26.
+
+### M27 — Agent-driven rehosting (proposed 2026-11-27)
+
+The user wants to hand an agent a firmware image and have it build the
+emulation: the machine file, the peripheral models, the checks. Today
+every piece exists (the base finder, mmio_infer, Lua plugins, snapshots,
+the Python bindings, the QEMU trace diff), but they are driven by a human
+reading text output. M27 makes them an agent's tools: structured output,
+a session it can poke, a loop that is cheap to iterate, and instructions.
+
+- **AG-1. Machine-readable output.** `--json` on `emu`, `info`,
+  `inspect`, `disas` and `fuzz`: one JSON object per run (or JSON lines
+  for streams) with a documented, versioned schema (docs/json.md). A stop
+  says why in fields, not prose: kind (unmapped read/write/fetch,
+  undefined instruction, fault loop, breakpoint, budget, guest exit),
+  pc, symbol, address, size, value, the last N instructions and a
+  backtrace where the frontend can give one. Exit codes documented and
+  stable. The text output stays the default and unchanged.
+- **AG-2. The peripheral report.** `emu --mmio-report FILE`: every
+  access outside RAM/ROM grouped by device window (or by 0x1000 page
+  when unmodelled) and register: reads/writes, values seen, PCs and
+  symbols, and the patterns that tell an agent what to model -- a poll
+  loop (one PC reading one register until a bit changes: "waits for
+  bit 5 of 0x40011000"), write-then-read-back, a register read once at
+  init. `--svd FILE` names peripherals and registers/fields from a CMSIS
+  SVD. `--stop-on unmodelled` stops at the first access no model owns.
+- **AG-3. Stubs from the report.** `ladybug scaffold`: from an image
+  (and optional SVD) write a starting machine file (architecture and
+  base from M17's detection and base finder, memory map from the ELF or
+  the SVD, the vector table's reset/stack) and, from a report, a Lua
+  plugin per peripheral with a register table and the inferred models
+  (M10f's bitextract/constant/set) filled in, every guess commented as
+  one. Fix M10f's passthrough misinference of receive-data registers
+  (FZ-1's finding) here, with the Cortex-M fuzz numbers re-recorded.
+- **AG-4. A session an agent can drive.** `ladybug mcp`: an MCP server
+  (stdio) over the Python bindings' machinery, one machine per session:
+  open, run (count / until pc / until output / until unmodelled), step,
+  registers, memory, disas, symbols, breakpoints and watchpoints,
+  snapshot save/restore/list, the MMIO report so far, console in/out,
+  reload a Lua plugin in place and rerun from a snapshot, and diff
+  against an oracle (AG-5). The same operations as a Python API where
+  they are missing there. Tests drive it with a scripted MCP client.
+- **AG-5. Divergence as a tool.** `ladybug diff`: run ladybug and a
+  reference (QEMU, Espressif's fork, or a recorded trace) on the same
+  image and report the first divergence as JSON -- the instruction,
+  both register states, the MMIO accesses in the preceding window --
+  generalising tests/firmware/qemu_trace_diff.py and the oracles of M15
+  R2. For hardware-only targets the reference is a recorded trace.
+- **AG-6. Instructions.** AGENTS.md (how the repo is laid out, how to
+  build, test and gate) and a rehosting skill
+  (`.claude/skills/rehost/SKILL.md`, plain Markdown any agent can read):
+  the loop -- identify, scaffold, run, read the report, model, verify
+  against a reference or the firmware's own output, snapshot past
+  solved boot stages -- with worked examples from this repo's
+  plugins.
+- **AG-7. Acceptance trial.** Fresh agents, given only the skill, the
+  tools and an image ladybug has no machine file for, each reach the
+  firmware's console output / main loop: at least one Cortex-M HAL
+  firmware (STM32 or nRF, an SVD available), and one non-ARM bare-metal
+  image. Record iterations, wall time and what the agent got stuck on;
+  fix the tools for each recurring stall and rerun.
+
+Order: AG-1, AG-2, AG-6 (a first cut), AG-3, AG-4, AG-5, AG-7; AG-6
+revised after AG-7. Acceptance: AG-7's trials succeed; the JSON schemas,
+the MCP tools and scaffold covered by unit tests and a gate check; text
+output and all existing gate results unchanged.
 
 ---
 
