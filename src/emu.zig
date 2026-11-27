@@ -28,6 +28,7 @@ pub const output_watch = @import("emu/output_watch.zig");
 pub const snapdiff = @import("emu/snapdiff.zig");
 pub const drcov = @import("emu/drcov.zig");
 pub const profile = @import("emu/profile.zig");
+pub const mmio_report = @import("emu/mmio_report.zig");
 
 pub const AddressSpace = space.AddressSpace;
 pub const Coverage = coverage.Coverage;
@@ -53,6 +54,7 @@ test {
     _ = profile;
     _ = inject;
     _ = mmio_stats;
+    _ = mmio_report;
     _ = native_mmio;
     _ = mmio_model;
     _ = mmio_infer;

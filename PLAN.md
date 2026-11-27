@@ -4768,6 +4768,52 @@ revised after AG-7. Acceptance: AG-7's trials succeed; the JSON schemas,
 the MCP tools and scaffold covered by unit tests and a gate check; text
 output and all existing gate results unchanged.
 
+**M27 design (2026-11-27), AG-1/2/3/6.** Where things live, and what is
+reused rather than rebuilt:
+
+- *JSON.* `src/agent_json.zig`: the schema versions, the exit codes, and
+  the writers every command shares (a stop, a symbolised address, the
+  registers from the trace schema `Session.traceArch()` already gives the
+  debugger). Written with `std.json.Stringify`; addresses are `"0x..."`
+  strings (a 64-bit address does not survive a JSON double), counts are
+  integers. `--json` is parsed in src/cli.zig (additive fields) and acted
+  on in src/main.zig's `cmdEmu`, `cmdDisas`, `cmdInfo`, src/inspect.zig and
+  src/fuzz_cli.zig. With `emu --json` stdout is one JSON object and the
+  guest's console goes into it (`console`), so the two cannot interleave;
+  stderr keeps its lines. The stop's history is the last blocks entered (a
+  block hook, only under `--json`), the instruction at the stop
+  disassembled with `Session.disassemble`, and a backtrace of the link
+  register (and on the M profile the exception frame). docs/json.md is
+  the schema.
+- *The report.* `src/emu/mmio_report.zig`, an address-space hook like
+  `mmio_stats` (which it does not replace): per register and per access
+  site, grouped by the machine's device windows (the space's MMIO regions)
+  or by 4 KiB page when nothing models the address. Which bits a poll loop
+  tests comes from M10f's own IR inference (`mmio_infer` via the
+  engine's `inferPending`): the report queues each new read site on an
+  `mmio_model.Registry` of its own (or the session's under `"unmapped":
+  "fuzz"` with models) and reads back the inferred model. `--stop-on
+  unmodelled` is the same hook stopping the run (`Session.stopSoon`) at
+  the first access no region claims. `--svd FILE` is `src/svd.zig`, a
+  small purpose-built XML reader (no dependency) for CMSIS-SVD's
+  peripherals, registers (with `dim` arrays and `derivedFrom`), fields and
+  interrupts.
+- *Scaffold.* `src/scaffold.zig`, `ladybug scaffold`: the image through
+  M17's `image_formats.detect`, the loader and `basefind` (src/inspect.zig's
+  `autoBase` helpers), the ELF's segments or the Cortex-M vector table for
+  the memory map, the SVD's CPU and peripherals, and a report's registers
+  and inferred models into one Lua plugin per peripheral (the layer of
+  docs/plugins.md), every guess a comment. The `passthrough` fix is in
+  `mmio_infer.infer`: a value stored back to the address it was loaded
+  from is passthrough; stored anywhere else it is data, and the site keeps
+  full-width fuzzing.
+- *Instructions.* AGENTS.md at the root and `.claude/skills/rehost/SKILL.md`:
+  the build, the tests and gate, and the rehosting loop with the commands
+  as they exist after AG-1..3.
+- Checks: unit tests beside each module; tests/firmware/agent_check.py
+  (percommit `agent`) runs `--json`, the report and scaffold on the P2IM
+  PLC, MicroPython and the ESP32-C3 hello_world (exit 2 without them).
+
 ---
 
 ## 5. Lessons carried over
