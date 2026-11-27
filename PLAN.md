@@ -4795,6 +4795,68 @@ M19's and M20's EL2/EL3 not-done lists.
   Secure EL2 and separate Secure/Non-secure physical address spaces
   stay out unless asked.
 
+**Design (2026-11-27).** Read from QEMU 11.1.1's source (hw/intc/
+arm_gicv3*.c, arm_gicv2m.c, accel/tcg/tcg-accel-ops-rr.c, util/async.c,
+chardev/char-fe.c, hw/char/serial.c and pl011.c). The phases in the
+order they are done:
+
+- **MC-1.** The GICv3 grows the GICv2's per-CPU shape (M19): one `Gic`
+  per core with the redistributor (SGI/PPI state, ICC_* interface) its
+  own and the distributor's SPI state kept the same in all (`share`,
+  which on a GICv3 carries the SPIs' active bits and GICD_IROUTER as
+  well -- QEMU's GICv3 keeps one active bit per SPI, unlike its GICv2).
+  The redistributor region is one frame pair per core (0x20000 each, as
+  `virt` lays them out), an access going to the frame's core, not the
+  accessing one. GICR_TYPER is QEMU's: affinity in [63:32], CommonLPIAff
+  1, Processor_Number the core's index, Last on the last frame (no PLPIS:
+  ladybug has no ITS/LPIs, as on one core). An SPI goes to the core whose
+  affinity GICD_IROUTER names (Interrupt_Routing_Mode ignored, as QEMU's
+  gicv3_cache_target_cpustate does; no such core: to none); ICC_SGI1R/
+  SGI0R/ASGI1R reach the cores the affinity and target list name, or all
+  but the writer with IRM, and only when the SGI's group is the one the
+  register generates (QEMU's gicv3_redist_send_sgi under DS=1: SGI1R
+  group 1, SGI0R and ASGI1R group 0). machines/virt-a57-gicv3-linux-smp2
+  .json with QEMU's `-M virt,gic-version=3 -smp 2` tree;
+  armsr_armv8.py `--gic 3`; gate `a64-smp-gicv3-kernel` (20M lines'
+  fingerprint, as a64-smp-kernel).
+- **MC-4.** The GICv2m frame (`interrupt_controller.msi_base`, virt's
+  0x08020000): MSI_TYPER (base SPI 80 = 32 + virt's 48, 64 SPIs),
+  MSI_IIDR ('Q' << 20), the ID words zero, MSI_SETSPI_NS pulsing the SPI
+  it names (qemu_irq_pulse). Every armsr armv8/armv7 virt machine file
+  with a GICv2 gets it (QEMU's virt always has the frame with a GICv2).
+- **MC-3.** QEMU ends the running vCPU's turn whenever a bottom half is
+  scheduled under -icount: aio_bh_enqueue calls icount_notify_exit, which
+  is qemu_cpu_kick(current_cpu) -- rr's cpu_exit, the TB ends after the
+  instruction and rr moves to the next CPU with the exit request left set.
+  qemu_notify_event schedules such a bottom half, and
+  qemu_chr_fe_accept_input calls qemu_notify_event: every 16550 RBR read
+  (FIFO on or off, outside loopback, DLAB clear) and every PL011 DR read
+  does it. So OpenSBI's first RBR read ends hart 0's turn. Modelled as a
+  device's `dev:notify_event()` (Lua; plugins' Instance.notifyEvent):
+  the kick deadlineArmed already gives (M19), unconditional. Nothing in
+  session.zig's scheduler changes.
+- **MC-2.** SMP on the A32 (ARMv7-A) core as on A64: MPIDR, the banked
+  GICv2, PSCI CPU_ON over HVC, WFE/YIELD ending the turn, TLBI's IS
+  forms; machines/virt-a15-linux-smp2.json, armsr_armv7.py `--smp 2`.
+  Xtensa: QEMU 11.1.1's xtfpga boards (lx60, lx200, ml605, kc705) take
+  `-smp N` (max 32) with the MX interrupt distributor (hw/xtensa/
+  mx_pic.c, on each core's ERI) and RunStall for the secondaries; sim
+  and virt too, without the MX. Linux cannot use it on dc233c (Xtensa
+  SMP needs XTENSA_VARIANT_CUSTOM with MX), so the comparison would be
+  a bare-metal suite on lx60 -smp 2: the MX model, PRID per core, the
+  static vector select. It waits for ESP-2, which brings the Xtensa
+  cores to M19's scheduler (src/arch/xtensa, session.zig).
+- **EL-2.** AArch32 at EL0 under an A64 EL1: PSTATE.nRW, SPSR.M[4],
+  exceptions from AArch32 EL0 to AArch64 EL1 (ESR's AArch32 classes, the
+  register mapping x0-x14 = r0-r14 for EL0's view), ERET to AArch32,
+  the A32/T32 decoders driven from the A64 core. Checked with a 32-bit
+  static binary on armsr armv8 against QEMU.
+- **EL-1.** GICH/GICV (the GICv2 virtualization extensions: list
+  registers, maintenance interrupt PPI 25, the virtual CPU interface),
+  HCR_EL2.TVM/TRVM/TID* traps with EC 0x18's ISS; acceptance a nested
+  kernel's first console line under KVM in the guest, in step with
+  QEMU. Last; if time runs out, left here as not done.
+
 ### M26 — Speed (proposed 2026-11-24)
 
 M12.P made ladybug fast enough; M14-M25 added architectures without
