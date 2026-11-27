@@ -90,6 +90,13 @@ tracecheck.json):
                  MMIO report's polls (inferred bits, SVD names), scaffold's
                  machines and models moving each boot on, inspect/disas
                  --json (skipped without the images; ~5 s)
+  mcp            mcp_check.py: `ladybug mcp` driven by a scripted MCP client
+                 (PLAN.md M27 AG-4/5) -- both protocol eras, tool errors;
+                 the PLC's rehosting loop (run until unmodelled, the report,
+                 scaffold from it, edit a model, reload, restore, rerun past
+                 the stall); `diff` finding a planted 16550 LSR bug against
+                 QEMU, a recorded trace and on the command line (skipped
+                 without the images or qemu-system-riscv32; ~15 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -260,6 +267,7 @@ CHECKS = [
     C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
     C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
+    C("mcp", [f"{HERE}/mcp_check.py", "--ladybug", "{lb}"], est=30),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

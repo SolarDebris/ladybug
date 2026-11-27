@@ -755,19 +755,25 @@ class Session:
                 "sent": len(data)}
 
     def t_reload(self, a):
-        m = self.live()
-        keep = a.get("keep_state", True)
+        if self.m is None and not self.args:
+            raise ToolError("no machine is open: call `open` first")
+        m = self.m
+        # After a reload that failed the machine is closed: build it again
+        # from reset (there is no state to carry over).
+        keep = a.get("keep_state", True) and m is not None
         here = None
         if keep:
             self.snap_seq += 1
             here = os.path.join(self.dir, f"reload-{self.snap_seq}.lbs")
             m.save(here)
-        self._persist_memory()
+        if m is not None:
+            self._persist_memory()
         reloaded = [p for p in [self.args.get("machine")] + list(self.args.get("plugins") or []) if p]
         if a.get("plugins") is not None:
             self.args["plugins"] = list(a["plugins"])
         old_breaks = dict(self.breaks)
-        m.close()
+        if m is not None:
+            m.close()
         self.m = None
         self.generation += 1
         try:

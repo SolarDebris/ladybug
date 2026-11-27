@@ -9,6 +9,25 @@ when the guest still "works".
 To rehost a firmware image (build a machine file and peripheral models for
 it), follow `.claude/skills/rehost/SKILL.md`.
 
+## The MCP server
+
+`ladybug mcp` is an MCP server on stdio: one emulated machine per session,
+with tools to run, inspect, snapshot, reload models and diff against QEMU
+(docs/mcp.md). After `zig build`, register it with Claude Code:
+
+```sh
+claude mcp add ladybug -- "$PWD/zig-out/bin/ladybug" mcp
+```
+
+or as a project `.mcp.json`:
+
+```json
+{ "mcpServers": { "ladybug": { "command": "/abs/path/zig-out/bin/ladybug", "args": ["mcp"] } } }
+```
+
+It runs `python3` (or `$LADYBUG_PYTHON`) with the build's own library.
+`ladybug diff` is the same divergence finder on the command line.
+
 ## Layout
 
 | Where | What |
@@ -20,7 +39,8 @@ it), follow `.claude/skills/rehost/SKILL.md`.
 | `src/ir/` | the IR, its optimiser, interpreter and JIT (docs/ir.md) |
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
 | `plugins/` | shipped peripheral models (Lua, C) |
-| `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the debugger |
+| `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
+| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`) and `ladybug diff` (`diff.py`) |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
 | `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |
