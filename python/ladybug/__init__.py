@@ -148,6 +148,11 @@ class StopKind(enum.IntEnum):
     INPUT = 8
     PLUGIN = 9
     OTHER = 10
+    # API version 2: an agent's session.
+    BREAKPOINT = 11
+    WATCHPOINT = 12
+    UNMODELLED = 13
+    OUTPUT = 14
 
 
 class RegionKind(enum.IntEnum):
@@ -850,3 +855,126 @@ class Machine:
         """Run a Lua analysis script (docs/instrumentation.md) alongside."""
         h = self._live()
         _check(_capi.lib().lb_script(h, os.fspath(path).encode()), h, f"loading {path}")
+
+    # -- an agent's session (C API version 2) ------------------------------
+
+    def _v2(self, name: str):
+        fn = getattr(_capi.lib(), name, None)
+        if fn is None or fn.argtypes is None:
+            raise Unsupported(f"{name}: the ladybug library is older than C API version 2", _capi.LB_ERR_UNSUPPORTED)
+        return fn
+
+    def _json_call(self, name: str, *args, what: str):
+        out = ctypes.c_char_p()
+        h = self._live()
+        _check(self._v2(name)(h, *args, ctypes.byref(out)), h, what)
+        return out.value.decode("utf-8", "replace") if out.value else ""
+
+    def history(self) -> None:
+        """Keep the last blocks entered from now on, for `recent_blocks` in
+        `stop_json()` (a block hook: runs get a little slower)."""
+        h = self._live()
+        _check(self._v2("lb_history_enable")(h), h, "lb_history_enable")
+
+    def add_breakpoint(self, pc: int) -> None:
+        """Stop runs before the instruction at `pc` (`StopKind.BREAKPOINT`).
+        Not the first instruction of a run, so a run resumed at a
+        breakpoint gets past it."""
+        h = self._live()
+        _check(self._v2("lb_breakpoint_add")(h, pc), h, f"adding a breakpoint at 0x{pc:x}")
+
+    def remove_breakpoint(self, pc: int) -> None:
+        h = self._live()
+        _check(self._v2("lb_breakpoint_remove")(h, pc), h, f"removing the breakpoint at 0x{pc:x}")
+
+    def add_watchpoint(self, addr: int, size: int = 4, *, reads: bool = False, writes: bool = True) -> int:
+        """Stop runs after the instruction that reads or writes any of
+        `[addr, addr+size)` (`StopKind.WATCHPOINT`); returns its id."""
+        ident = ctypes.c_uint32(0)
+        h = self._live()
+        _check(
+            self._v2("lb_watchpoint_add")(h, addr, size, int(bool(reads)), int(bool(writes)), ctypes.byref(ident)),
+            h,
+            f"adding a watchpoint at 0x{addr:x}",
+        )
+        return ident.value
+
+    def remove_watchpoint(self, ident: int) -> None:
+        h = self._live()
+        _check(self._v2("lb_watchpoint_remove")(h, ident), h, f"removing watchpoint {ident}")
+
+    def stop_on_output(self, text: str | bytes | None) -> None:
+        """End runs once the console has printed `text` (`StopKind.OUTPUT`,
+        at the block boundary after it). None turns it off."""
+        if isinstance(text, str):
+            text = text.encode()
+        h = self._live()
+        _check(self._v2("lb_stop_on_output")(h, text or None), h, "lb_stop_on_output")
+
+    def console_input(self, data: bytes | str) -> None:
+        """Give the console's receive side more bytes, after what it has
+        not read yet."""
+        if isinstance(data, str):
+            data = data.encode()
+        if not data:
+            return
+        buf = ctypes.create_string_buffer(bytes(data), len(data))
+        h = self._live()
+        _check(self._v2("lb_console_input")(h, ctypes.cast(buf, ctypes.c_void_p), len(data)), h, "lb_console_input")
+
+    def report_enable(self, svd: str | os.PathLike | None = None) -> None:
+        """Start the peripheral report (`emu --mmio-report`): every access
+        outside RAM and ROM from now on. `svd` names the registers."""
+        h = self._live()
+        arg = os.fspath(svd).encode() if svd else None
+        _check(self._v2("lb_report_enable")(h, arg), h, "lb_report_enable")
+
+    def stop_on_unmodelled(self, on: bool = True, new_only: bool = True) -> None:
+        """Make runs stop after an access no model owns
+        (`StopKind.UNMODELLED`); with `new_only`, only at an address no run
+        stopped at before. Needs `report_enable()`."""
+        h = self._live()
+        _check(
+            self._v2("lb_report_stop_on_unmodelled")(h, int(bool(on)), int(bool(new_only))),
+            h,
+            "lb_report_stop_on_unmodelled",
+        )
+
+    def report(self) -> dict:
+        """The report so far: a `ladybug.mmio-report/1` object (docs/json.md)."""
+        import json
+
+        return json.loads(self._json_call("lb_report_json", what="lb_report_json"))
+
+    def stop_json(self) -> dict:
+        """The last run as a `ladybug.emu/1` object (docs/json.md): the
+        stop, registers, disassembly, backtrace and recent blocks.
+        `console` is empty: the machine's console is yours."""
+        import json
+
+        return json.loads(self._json_call("lb_stop_json", what="lb_stop_json"))
+
+    def disassemble(self, addr: int, count: int = 8) -> list[dict]:
+        """`count` instructions from `addr`, as `ladybug.disas/1` objects."""
+        import json
+
+        text = self._json_call("lb_disas_json", addr, count, what=f"disassembling at 0x{addr:x}")
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def symbol_at(self, addr: int) -> str | None:
+        """The symbol `addr` is in, as `name` or `name+0x1c`; None if none."""
+        out = ctypes.c_char_p()
+        h = self._live()
+        status = self._v2("lb_symbol_at")(h, addr, ctypes.byref(out))
+        if status == _capi.LB_ERR_ARG:
+            return None
+        _check(status, h, "lb_symbol_at")
+        return out.value.decode("utf-8", "replace") if out.value else None
+
+    def symbols(self, filter: str = "", limit: int = 0) -> list[dict]:
+        """The image's symbols whose names contain `filter` (any case), at
+        most `limit` (0: all), by address: `{"name", "addr", "size"}`."""
+        import json
+
+        text = self._json_call("lb_symbols_json", filter.encode() if filter else None, limit, what="lb_symbols_json")
+        return json.loads(text) if text else []

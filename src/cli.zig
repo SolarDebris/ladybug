@@ -20,6 +20,8 @@ pub const Command = enum {
     inspect,
     scaffold,
     kvmcheck,
+    mcp,
+    diff,
     help,
     version,
 
@@ -36,6 +38,8 @@ pub const Command = enum {
             .{ "inspect", Command.inspect },
             .{ "scaffold", Command.scaffold },
             .{ "kvmcheck", Command.kvmcheck },
+            .{ "mcp", Command.mcp },
+            .{ "diff", Command.diff },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },

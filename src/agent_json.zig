@@ -83,8 +83,9 @@ pub const Symbols = struct {
         var ctx = Ctx{ .list = &list, .gpa = gpa, .thumb = thumb };
         image.eachSymbol(&ctx, struct {
             fn each(c: *Ctx, s: loader.Image.Symbol) void {
-                // ARM's mapping symbols ($a, $t, $d) name no function.
-                if (s.name.len == 0 or s.name[0] == '$') return;
+                // ARM's mapping symbols ($a, $t, $d) name no function,
+                // nor do an assembler's local labels (RISC-V's ".L0 ").
+                if (s.name.len == 0 or s.name[0] == '$' or std.mem.startsWith(u8, s.name, ".L")) return;
                 var x = s;
                 if (c.thumb) x.addr &= ~@as(u64, 1);
                 c.list.append(c.gpa, x) catch {

@@ -26,6 +26,9 @@ pub fn build(b: *std.Build) void {
     build_options.addOptionPath("lua_uart", b.path("plugins/uart.lua"));
     build_options.addOptionPath("lua_timer", b.path("plugins/timer.lua"));
     build_options.addOptionPath("lua_testdir", b.path("tests/plugins/lua"));
+    // `ladybug mcp` and `ladybug diff` (src/pylaunch.zig) run the Python
+    // package and the QEMU oracles from the tree they were built from.
+    build_options.addOption([]const u8, "src_root", b.pathFromRoot("."));
 
     // The example Cortex-M firmware, built here with Zig's own clang so
     // `zig build test` needs no external toolchain and never skips the
@@ -77,6 +80,14 @@ pub fn build(b: *std.Build) void {
     const capi_static = b.addLibrary(.{ .name = "ladybug", .linkage = .static, .root_module = capi_mod });
     b.installArtifact(capi_static);
     b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/ladybug.h"), "ladybug.h").step);
+    // The Python package (the bindings, `ladybug mcp`, `ladybug diff`), for
+    // a ladybug installed away from its source tree.
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+        .source_dir = b.path("python/ladybug"),
+        .install_dir = .{ .custom = "share/ladybug/python" },
+        .install_subdir = "ladybug",
+        .exclude_extensions = &.{".pyc"},
+    }).step);
 
     const exe = b.addExecutable(.{
         .name = "ladybug",

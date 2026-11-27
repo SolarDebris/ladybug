@@ -44,6 +44,12 @@ const usage =
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
     \\                  entry, and for a raw image the base finder's guesses
+    \\  mcp             an MCP server on stdio: one machine per session, to
+    \\                  open, run, inspect, model and diff (docs/mcp.md)
+    \\  diff -M MACHINE IMAGE --ref REF
+    \\                  run IMAGE on ladybug and on a reference (QEMU, an
+    \\                  oracle, a recorded trace) and report the first
+    \\                  divergence as JSON (`ladybug diff --help`)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -229,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
     var err_file: Io.File.Writer = .init(.stderr(), io, &err_buf);
     const err = &err_file.interface;
 
-    const code = dispatch(gpa, io, args, out, err) catch |e| blk: {
+    const code = dispatch(gpa, io, init.environ_map, args, out, err) catch |e| blk: {
         err.print("ladybug: {t}\n", .{e}) catch {};
         break :blk @as(u8, 1);
     };
@@ -243,6 +249,7 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(
     gpa: std.mem.Allocator,
     io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const [:0]const u8,
     out: *Io.Writer,
     err: *Io.Writer,
@@ -281,6 +288,16 @@ fn dispatch(
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
+        // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
+        // and the first divergence from a reference.
+        .mcp => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .mcp, rest, err);
+        },
+        .diff => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .diff, rest, err);
+        },
     };
 }
 
