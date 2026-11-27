@@ -229,15 +229,16 @@ pub const Machine = struct {
     };
 
     /// Is the architecture RISC-V32 ("rv32imac": RV32IMAC with Zicsr and
-    /// Zifencei, M/S/U and Sv32; PLAN.md M13)?
+    /// Zifencei, M/S/U and Sv32; PLAN.md M13; or "rv32gc", the same with F,
+    /// D and the rest a "cpu" of rv32gc has, M24)?
     pub fn isRiscv(self: *const Machine) bool {
-        return std.mem.eql(u8, self.arch, "rv32imac");
+        return std.mem.eql(u8, self.arch, "rv32imac") or std.mem.eql(u8, self.arch, "rv32gc");
     }
 
     /// Is the architecture RISC-V64 ("rv64imac": RV64IMAC with Zicsr and
-    /// Zifencei, M/S/U and Sv39/Sv48; PLAN.md M20)?
+    /// Zifencei, M/S/U and Sv39/Sv48; PLAN.md M20; or "rv64gc", M24)?
     pub fn isRiscv64(self: *const Machine) bool {
-        return std.mem.eql(u8, self.arch, "rv64imac");
+        return std.mem.eql(u8, self.arch, "rv64imac") or std.mem.eql(u8, self.arch, "rv64gc");
     }
 
     /// Is the architecture x86 ("x86_64": qemu64, from real mode to long

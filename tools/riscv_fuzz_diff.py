@@ -30,8 +30,16 @@ LD, LWU, SD and the .D atomics; C.ADDIW, C.ADDW, C.SUBW, C.LD, C.SD,
 C.LDSP, C.SDSP -- and no C.JAL), 64-bit random registers, and the program
 at 0x40001000 (below 2 GiB, so LUI reaches it).
 
+--oracle qemu (PLAN.md M24): against the installed QEMU 11 instead, on
+the rv32gc/rv64gc hart, with --fp (random F and D: OP-FP, the fused ops,
+FLW/FLD/FSW/FSD, every rounding mode static and DYN, FSRMI changing frm,
+the registers from edge values -- singles boxed and not) and/or
+--bitmanip (Zba, Zbb, Zbc, Zbs, Zicond); every instruction's x1-x31,
+fcsr and f0-f31 compared.
+
 Usage: tools/riscv_fuzz_diff.py [--programs N] [--length L] [--seed S]
                                 [--mem] [--rvc] [--branch] [--xlen 32|64]
+                                [--oracle unicorn|qemu [--fp] [--bitmanip]]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, struct, subprocess, sys, tempfile
@@ -356,6 +364,248 @@ def elf(code):
     return ehdr + phdr + b"\0" * (0x1000 - len(ehdr) - len(phdr)) + bytes(seg), bytes(seg)
 
 
+# -- --oracle qemu: F, D and the B parts against QEMU 11 (PLAN.md M24) --------
+
+# Unicorn's QEMU (5.0) has no B extension and older F/D rules (minNum,
+# NaN boxing), so these are held to the installed QEMU itself: the
+# program runs under tests/firmware/oracle_riscv.py --gc --fpu (the
+# rv32gc/rv64gc hart, -d cpu,fpu) and under ladybug on
+# machines/riscv(64)-virt-bare-gc.json, and every line -- x1-x31, fcsr,
+# f0-f31 -- is compared from the entry on.
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ORACLE = os.path.join(HERE, "..", "tests", "firmware", "oracle_riscv.py")
+GC_MACHINE = os.path.join(HERE, "..", "machines", "riscv{}-virt-bare-gc.json")
+QBASE = 0x80000000
+
+F32_EDGE = [0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3fc00000, 0x7f7fffff, 0x00800000,
+            0x007fffff, 0x00000001, 0x807fffff, 0x3f7fffff, 0x3f800001, 0x4b000000, 0xcf000000,
+            0x4f000000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc12345, 0x5f000000,
+            0x3eaaaaab, 0x40490fdb]
+F64_EDGE = [0x0000000000000000, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000,
+            0x7fefffffffffffff, 0x0010000000000000, 0x000fffffffffffff, 0x0000000000000001,
+            0x3fefffffffffffff, 0x3ff0000000000001, 0x4330000000000000, 0xc1e0000000000000,
+            0x41e0000000000000, 0x43e0000000000000, 0x7ff0000000000000, 0xfff0000000000000,
+            0x7ff8000000000000, 0x7ff0000000000001, 0xfff8123456789abc, 0x41dfffffffc00000,
+            0xc3e0000000000001, 0x400921fb54442d18]
+FP_F7 = [0, 1, 4, 5, 8, 9, 0xc, 0xd, 0x2c, 0x2d, 0x10, 0x11, 0x14, 0x15, 0x20, 0x21, 0x50, 0x51,
+         0x60, 0x61, 0x68, 0x69, 0x70, 0x71, 0x78, 0x79]
+
+
+def fp_word(rng):
+    """A random F/D instruction (no memory): OP-FP and the fused ops, any
+    rounding mode QEMU takes (static or DYN), any registers (an integer
+    destination never s0, the scratch pointer)."""
+    rm = rng.choice([0, 1, 2, 3, 4, 7, 7])
+    r = lambda: rng.randrange(32)
+    if rng.random() < 0.2:
+        op = rng.choice([0x43, 0x47, 0x4b, 0x4f])
+        return r() << 27 | rng.randrange(2) << 25 | r() << 20 | r() << 15 | rm << 12 | r() << 7 | op
+    # RV32 has no FMV.X.D/FMV.D.X (nor the L conversions, below).
+    f7 = rng.choice([f for f in FP_F7 if XLEN == 64 or f not in (0x71, 0x79)] + ([0x71] if XLEN == 32 else []))
+    rs2 = rng.randrange(4 if XLEN == 64 else 2) if f7 >> 2 in (0x18, 0x1a) else r()
+    if f7 == 0x20:
+        rs2 = 1
+    if f7 in (0x21, 0x2c, 0x2d, 0x70, 0x71, 0x78, 0x79):
+        rs2 = 0
+    f3 = rm
+    if f7 >> 2 == 0x04:
+        f3 = rng.randrange(3)
+    elif f7 >> 2 == 0x05:
+        f3 = rng.randrange(2)
+    elif f7 >> 2 == 0x1c:
+        f3 = 1 if XLEN == 32 and f7 == 0x71 else rng.randrange(2)
+    elif f7 >> 2 == 0x14:
+        f3 = rng.randrange(3)
+    elif f7 >> 2 == 0x1e:
+        f3 = 0
+    rd = r()
+    if f7 >> 2 in (0x14, 0x18, 0x1c) and rd == S0:
+        rd = 9
+    return f7 << 25 | rs2 << 20 | r() << 15 | f3 << 12 | rd << 7 | 0x53
+
+
+def fp_mem_word(rng):
+    """FLW/FLD/FSW/FSD through s0 (the scratch buffer), any offset in it."""
+    f3 = rng.choice([2, 3])
+    off = rng.randrange(-256, 256) & ~(7 if f3 == 3 else 3)
+    off &= 0xfff
+    if rng.random() < 0.5:
+        return off << 20 | S0 << 15 | f3 << 12 | rng.randrange(32) << 7 | 0x07
+    return (off >> 5) << 25 | rng.randrange(32) << 20 | S0 << 15 | f3 << 12 | (off & 31) << 7 | 0x27
+
+
+B_OP = [(0x10, 2), (0x10, 4), (0x10, 6), (0x20, 7), (0x20, 6), (0x20, 4), (0x05, 4), (0x05, 5), (0x05, 6),
+        (0x05, 7), (0x05, 1), (0x05, 2), (0x05, 3), (0x30, 1), (0x30, 5), (0x24, 1), (0x24, 5), (0x34, 1),
+        (0x14, 1), (0x07, 5), (0x07, 7)]
+B_OP32 = [(0x04, 0), (0x10, 2), (0x10, 4), (0x10, 6), (0x30, 1), (0x30, 5)]
+
+
+def b_word(rng):
+    """A random Zba/Zbb/Zbc/Zbs/Zicond instruction (and the reserved words
+    around them: they trap the same on both)."""
+    rd, rs1, rs2 = rng.randrange(1, 32), rng.randrange(32), rng.randrange(32)
+    if rd == S0:
+        rd = 9
+    k = rng.random()
+    if XLEN == 64 and k < 0.2:
+        f7, f3 = rng.choice(B_OP32)
+        return f7 << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x3b
+    if XLEN == 64 and k < 0.3:
+        c = rng.randrange(4)
+        if c == 0:
+            return 0x30 << 25 | rng.randrange(3) << 20 | rs1 << 15 | 1 << 12 | rd << 7 | 0x1b
+        if c == 1:
+            return 0x30 << 25 | rng.randrange(32) << 20 | rs1 << 15 | 5 << 12 | rd << 7 | 0x1b
+        if c == 2:
+            return 0x02 << 26 | rng.randrange(64) << 20 | rs1 << 15 | 1 << 12 | rd << 7 | 0x1b
+        return 0x04 << 25 | rs1 << 15 | 4 << 12 | rd << 7 | 0x3b   # zext.h
+    if k < 0.6:
+        f7, f3 = rng.choice(B_OP)
+        return f7 << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x33
+    if k < 0.75:
+        imm = rng.choice([0x600, 0x601, 0x602, 0x604, 0x605, 0x287, 0x6b8 if XLEN == 64 else 0x698])
+        return imm << 20 | rs1 << 15 | (5 if imm in (0x287, 0x698, 0x6b8) else 1) << 12 | rd << 7 | 0x13
+    if not XLEN == 64 and k < 0.8:
+        return 0x04 << 25 | rs1 << 15 | 4 << 12 | rd << 7 | 0x33   # zext.h
+    sel, f3 = rng.choice([(0x0c, 5), (0x09, 1), (0x09, 5), (0x0d, 1), (0x05, 1)])
+    sh = rng.randrange(XLEN)
+    return sel << 27 | sh << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x13
+
+
+def auipc_addi(r, delta):
+    """r = pc + delta (two words; delta from the auipc)."""
+    hi = ((delta + 0x800) >> 12) & 0xFFFFF
+    lo = delta & 0xFFF
+    return [hi << 12 | r << 7 | 0x17, lo << 20 | r << 15 | r << 7 | 0x13]
+
+
+def qemu_program(rng, args):
+    """The preamble (FS on, frm, every register from an edge table), then
+    the random words, then `j .`. Returns the code and how many
+    instructions run to the loop."""
+    n = args.length
+    body = []
+    for _ in range(n):
+        if args.bitmanip and (not args.fp or rng.random() < 0.5):
+            body.append(b_word(rng))
+        elif rng.random() < 0.12:
+            body.append(fp_mem_word(rng))
+        elif rng.random() < 0.05:
+            body.append(2 << 20 | rng.randrange(5) << 15 | 5 << 12 | rng.randrange(9, 16) << 7 | 0x73)  # fsrmi
+        else:
+            body.append(fp_word(rng))
+    # The data: 32 F values (singles boxed, sometimes not), 31 X values.
+    fvals = []
+    for i in range(32):
+        c = rng.random()
+        if c < 0.45:
+            fvals.append(0xFFFFFFFF00000000 | rng.choice(F32_EDGE))
+        elif c < 0.9:
+            fvals.append(rng.choice(F64_EDGE))
+        elif c < 0.95:
+            fvals.append(rng.choice(F32_EDGE))   # not boxed
+        else:
+            fvals.append(rng.randrange(1 << 64))
+    edge = [0, 1, 2, 3, 7, 31, 32, 63, 64, 0x7F, 0x80, 0xFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000,
+            0xFFFFFFFF, 0x12345678, 0xDEADBEEF]
+    if XLEN == 64:
+        edge += [0x100000000, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF,
+                 0x0123456789ABCDEF, 0xFFFFFFFF80000000, 0x00000000FFFFFFFF]
+    xvals = [rng.randrange(1 << XLEN) if rng.random() < 0.3 else rng.choice(edge) & mask() for _ in range(31)]
+    # Preamble: FS Dirty; fcsr; t0 at the data; the F and X registers.
+    pre = [6 << 12 | 5 << 7 | 0x37,                        # lui t0, 6 (0x6000)
+           0x300 << 20 | 5 << 15 | 2 << 12 | 0x73,          # csrs mstatus, t0
+           2 << 20 | rng.randrange(5) << 15 | 5 << 12 | 0x73]  # csrwi frm, rm
+    lw = 3 if XLEN == 64 else 2   # ld / lw
+    xb = XLEN // 8
+    n_pre = len(pre) + 2 + 32 + 31 + 2 + 2
+    code_words = n_pre + len(body) + 1
+    data = code_words * 4
+    data = (data + 7) & ~7
+    words = list(pre)
+    words += auipc_addi(5, data - 4 * len(words))   # t0 = data
+    for i in range(32):
+        words.append((8 * i) << 20 | 5 << 15 | 3 << 12 | i << 7 | 0x07)   # fld fi, 8i(t0)
+    for r in range(1, 32):
+        if r == 5:
+            continue
+        words.append((256 + xb * (r - 1)) << 20 | 5 << 15 | lw << 12 | r << 7 | 0x03)
+    words += auipc_addi(S0, data + 512 - 4 * len(words))   # s0 = the scratch buffer
+    words.append((256 + xb * 4) << 20 | 5 << 15 | lw << 12 | 5 << 7 | 0x03)   # t0 last
+    words.append(0x13)   # nop
+    assert len(words) <= n_pre, (len(words), n_pre)
+    while len(words) < n_pre:
+        words.append(0x13)
+    words += body
+    words.append(0x6F)   # j .
+    code = b"".join(struct.pack("<I", w) for w in words)
+    code += b"\0" * (data - len(code))
+    code += b"".join(struct.pack("<Q", v) for v in fvals)
+    code += b"".join(struct.pack("<Q" if XLEN == 64 else "<I", v) for v in xvals)
+    code += b"\0" * (data + 512 - len(code))
+    code += bytes((i * 37 + 11) & 0xFF for i in range(512))
+    return code, n_pre, body
+
+
+def qemu_elf(code):
+    if XLEN == 64:
+        ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\0" * 9,
+                           2, 243, 1, QBASE, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+        phdr = struct.pack("<IIQQQQQQ", 1, 7, 0x1000, QBASE, QBASE, len(code), len(code), 0x1000)
+    else:
+        ehdr = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01" + b"\0" * 9,
+                           2, 243, 1, QBASE, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+        phdr = struct.pack("<IIIIIIII", 1, 0x1000, QBASE, QBASE, len(code), len(code), 7, 0x1000)
+    return ehdr + phdr + b"\0" * (0x1000 - len(ehdr) - len(phdr)) + code
+
+
+def main_qemu(a):
+    rng = random.Random(a.seed)
+    failures = checked = 0
+    machine = GC_MACHINE.format("64" if XLEN == 64 else "")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "fw.elf")
+        for prog in range(a.programs):
+            code, n_pre, body = qemu_program(rng, a)
+            open(path, "wb").write(qemu_elf(code))
+            n = n_pre + len(body)
+            q = os.path.join(d, "q.trace")
+            subprocess.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--gc", "--fpu",
+                            "--xlen", str(XLEN), "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
+                            path], capture_output=True, timeout=300)
+            ref = [l for l in open(q).read().splitlines() if l.startswith("pc=")] if os.path.exists(q) else []
+            lb = subprocess.run([a.ladybug, "emu", "--machine", machine, "--trace", "--max-insns", str(n), path],
+                                capture_output=True, text=True, timeout=300)
+            got = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
+            if len(ref) < n:
+                failures += 1
+                print(f"program {prog}: QEMU traced {len(ref)} of {n} instructions")
+                continue
+            bad = None
+            for i in range(n):
+                if i >= len(got) or got[i] != ref[i]:
+                    bad = i
+                    break
+            checked += max(0, n - n_pre)
+            if bad is None:
+                continue
+            failures += 1
+            if failures > 10:
+                continue
+            A = parse(ref[bad])
+            B = parse(got[bad]) if bad < len(got) else {}
+            diff = ", ".join(f"{k} ladybug={B.get(k, 0):x} qemu={A[k]:x}" for k in A if A[k] != B.get(k))
+            at = bad - n_pre
+            what = f"{body[at]:08x}" if 0 <= at < len(body) else "(preamble)"
+            print(f"program {prog}, instruction {bad} ({what} at {A.get('pc', 0):x}): {diff or 'ladybug stopped'}")
+            if 0 <= at < len(body):
+                for w in body[max(0, at - 3):at + 1]:
+                    print(f"      {w:08x}")
+    print(f"{a.programs} programs, {checked} instructions compared, {failures} programs differing")
+    return 1 if failures else 0
+
+
 REGS = [f"x{i}" for i in range(1, 32)]
 
 
@@ -377,7 +627,16 @@ def main():
     ap.add_argument("--rvc", action="store_true")
     ap.add_argument("--branch", action="store_true")
     ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
+    ap.add_argument("--oracle", choices=("unicorn", "qemu"), default="unicorn")
+    ap.add_argument("--fp", action="store_true", help="--oracle qemu: F and D")
+    ap.add_argument("--bitmanip", action="store_true", help="--oracle qemu: Zba, Zbb, Zbc, Zbs, Zicond")
     a = ap.parse_args()
+    if a.oracle == "qemu":
+        global XLEN
+        XLEN = a.xlen
+        if not (a.fp or a.bitmanip):
+            ap.error("--oracle qemu wants --fp and/or --bitmanip")
+        return main_qemu(a)
     set_xlen(a.xlen)
     rng = random.Random(a.seed)
     failures = checked = 0

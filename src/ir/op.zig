@@ -237,6 +237,12 @@ pub const FpAttr = struct {
     exact: bool = false,
     /// `fcmp`: signal invalid on a quiet NaN too (VCMPE, FCMPE).
     signal: bool = false,
+    /// RISC-V's flavour of the arithmetic (PLAN.md M24): the default NaN
+    /// always, tininess after rounding, a NaN converting to the largest
+    /// integer, `fminnm`/`fmaxnm` as IEEE 754-2019 minimumNumber and
+    /// maximumNumber -- and `round`, unless `control`, rounds every op
+    /// (`away` being RMM), not only `frint` and `fcvt`.
+    rv: bool = false,
 };
 
 /// A vector op's element size (TCG's `vece`): 8 << vece bits.

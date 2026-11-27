@@ -1,0 +1,42 @@
+{
+  "name": "riscv-virt-bare-gc",
+  "description": "QEMU's RISC-V virt board (qemu-system-riscv32 -M virt -bios none -icount shift=3,sleep=off) with the RV32GC hart tests/firmware/oracle_riscv.py pins as GC_CPU (PLAN.md M24: F, D, Zba, Zbb, Zbc, Zbs, Zicond; each --trace line with the F state, as oracle_riscv.py --fpu has QEMU's), as much of it as bare-metal test firmware uses: 128 MiB of RAM at 0x80000000, the ACLINT, the PLIC, and the 16550 UART at 0x10000000 on PLIC source 10. A -kernel ELF is entered in M-mode with the register state QEMU's reset ROM leaves. Time is QEMU's under that -icount: 8 ns an instruction, mtime at 10 MHz, the reset ROM's 6 instructions first.",
+  "arch": "rv32gc",
+  "cpu": "rv32gc",
+  "fpu": "fd",
+  "memory": [
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x80000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "ram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x10000000",
+      "size": "0x100",
+      "irq": 10,
+      "args": {
+        "baudbase": 399193,
+        "tick_ns": 8,
+        "boot_ticks": 6
+      }
+    }
+  ],
+  "unmapped": "fault",
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 10000000,
+    "boot_ticks": 6
+  },
+  "interrupt_controller": {
+    "kind": "plic",
+    "base": "0xc000000",
+    "clint_base": "0x2000000"
+  }
+}

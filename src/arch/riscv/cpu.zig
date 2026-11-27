@@ -16,6 +16,7 @@ const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const lift = @import("lift.zig");
+const sf = @import("../../ir/softfloat.zig");
 const plic_mod = @import("plic.zig");
 const esp = @import("esp32c3.zig");
 
@@ -32,6 +33,8 @@ pub const Model = struct {
     /// Espressif's ESP32-C3 core as its QEMU fork has it (esp32c3.zig): its
     /// CSRs, cycle counter, mstatus mask and interrupt lines.
     esp32c3: bool = false,
+    /// The extensions past IMAC (PLAN.md M24): F, D, the B parts, Zicond.
+    ext: lift.Options = .{},
 
     /// The model `name` names on an `xlen`-bit hart.
     pub fn named(comptime xlen: u8, name: []const u8) ?Model {
@@ -48,6 +51,17 @@ pub const Model = struct {
             .marchid = 0x2a,
             .mimpid = 0,
         };
+        // QEMU's default rv32 and rv64 less what ladybug does not model (H,
+        // Zfa, the cache-block ops, Zawrs, Sstc, Svadu; Sv57 on RV64), with
+        // Zicond: oracle_riscv.py's GC_CPU and GC_CPU64 (PLAN.md M24). misa
+        // reads A C D F I M S U.
+        if (std.mem.eql(u8, name, if (xlen == 64) "rv64gc" else "rv32gc")) return .{
+            .misa = if (xlen == 64) 0x8000_0000_0014_112d else 0x4014_112d,
+            .mvendorid = 0,
+            .marchid = 0x2a,
+            .mimpid = 0,
+            .ext = .{ .f = true, .d = true, .zba = true, .zbb = true, .zbc = true, .zbs = true, .zicond = true },
+        };
         // The fork's EspRISCVCPU. It sets misa to I M C, but QEMU 9.2's
         // defaults win: misa reads A C D F H I M S U, and the hart has S and U
         // (A, F and D are there, but mstatus's WARL mask keeps FS off).
@@ -62,7 +76,7 @@ pub const Model = struct {
     }
 
     pub fn known(comptime xlen: u8) []const u8 {
-        return if (xlen == 64) "rv64" else "rv32, esp32c3";
+        return if (xlen == 64) "rv64, rv64gc" else "rv32, rv32gc, esp32c3";
     }
 };
 
@@ -107,6 +121,8 @@ pub const Config = struct {
     hart: u8 = 0,
     harts: u8 = 1,
     rom_start: bool = false,
+    /// The F state in each trace line (a machine file's `"fpu"`).
+    trace_fp: bool = false,
 };
 
 /// The privilege levels.
@@ -127,6 +143,10 @@ pub fn MsOf(comptime T: type) type {
         pub const tvm: T = 1 << 20;
         pub const tw: T = 1 << 21;
         pub const tsr: T = 1 << 22;
+        /// The F extension's state: Off, Initial, Clean, Dirty (an F hart's).
+        pub const fs: T = 3 << 13;
+        /// FS (or XS, VS) is Dirty: read-only, computed (QEMU's add_status_sd).
+        pub const sd: T = 1 << (@bitSizeOf(T) - 1);
         /// RV64's UXL and SXL (2: 64-bit), none on RV32.
         pub const uxl: T = if (@bitSizeOf(T) == 64) 3 << 32 else 0;
         pub const sxl: T = if (@bitSizeOf(T) == 64) 3 << 34 else 0;
@@ -193,6 +213,11 @@ pub fn Hart(comptime xlen: u8) type {
             pc: W = 0,
             res_addr: W = ~@as(W, 0),
             res_val: W = 0,
+            /// The F and D registers (FLEN 64; a single NaN-boxed), fflags in
+            /// RISC-V's layout (NV DZ OF UF NX, bits 4-0) and frm (PLAN.md M24).
+            f: [32]u64 = @splat(0),
+            fflags: u32 = 0,
+            frm: u32 = 0,
         };
 
         const layout = lift.Layout{
@@ -200,6 +225,8 @@ pub fn Hart(comptime xlen: u8) type {
             .pc = @offsetOf(State, "pc"),
             .res_addr = @offsetOf(State, "res_addr"),
             .res_val = @offsetOf(State, "res_val"),
+            .f = @offsetOf(State, "f"),
+            .fflags = @offsetOf(State, "fflags"),
         };
 
         /// The CSRs that hold state.
@@ -739,14 +766,17 @@ pub fn Hart(comptime xlen: u8) type {
                 self.state.pc = @truncate(at);
             }
 
-            /// The block key's mode: the privilege.
+            /// The block key's mode: the privilege, and on an F hart mstatus.FS
+            /// and frm (lift.MODE_FS_SHIFT, MODE_FRM_SHIFT).
             pub fn mode(self: *Cpu) u64 {
-                return @intFromEnum(self.csr.priv);
+                const p: u64 = @intFromEnum(self.csr.priv);
+                if (!self.cfg.model.ext.f) return p;
+                const fs: u64 = @truncate((self.csr.mstatus & MS.fs) >> 13);
+                return p | fs << lift.MODE_FS_SHIFT | @as(u64, self.state.frm & 7) << lift.MODE_FRM_SHIFT;
             }
 
             pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-                _ = self;
-                return lift.Lifter(xlen).translate(space, layout, .{}, at, m, max_insns, b);
+                return lift.Lifter(xlen).translate(space, layout, self.cfg.model.ext, at, m, max_insns, b);
             }
 
             pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -891,18 +921,18 @@ pub fn Hart(comptime xlen: u8) type {
             }
 
             pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-                return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
+                return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
             }
 
             pub fn traceFlags(self: *const Cpu) u32 {
-                _ = self;
-                return 0;
+                return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
             }
 
             /// The pinned RISC-V trace line (tests/firmware/oracle_riscv.py): `pc
-            /// x1-x31`, each %08x.
+            /// x1-x31`, each %08x (%016x on RV64). With FLAG_FP (PLAN.md M24),
+            /// the F state QEMU's `-d cpu,fpu` dumps follows: `fcsr` (%02x,
+            /// frm and fflags) and `f0..f31` (%016x).
             pub fn formatTrace(bytes: []const u8, flags: u32, w: *std.Io.Writer, at: u64) std.Io.Writer.Error!void {
-                _ = flags;
                 var st: State = .{};
                 const n = @min(bytes.len, @sizeOf(State));
                 @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
@@ -912,6 +942,10 @@ pub fn Hart(comptime xlen: u8) type {
                 } else {
                     try w.print("pc={x:0>8}", .{@as(u32, @truncate(at))});
                     for (1..32) |i| try w.print(" x{d}={x:0>8}", .{ i, st.x[i] });
+                }
+                if (flags & emu.trace.FLAG_FP != 0) {
+                    try w.print(" fcsr={x:0>2}", .{(st.fflags & 0x1f) | (st.frm & 7) << 5});
+                    for (0..32) |i| try w.print(" f{d}={x:0>16}", .{ i, st.f[i] });
                 }
                 try w.writeByte('\n');
             }
@@ -1397,7 +1431,17 @@ pub fn Hart(comptime xlen: u8) type {
                         if (i >= 3) return if (n >= 0xc80) c.hpmh[i - 3] else c.hpm[i - 3];
                         return self.counterHalf(i, @intFromBool(n >= 0xc80));
                     },
-                    0x100 => c.mstatus & MS.sview,
+                    0x001, 0x002, 0x003 => {
+                        // fflags, frm, fcsr: an F hart's, while FS is not Off.
+                        if (!self.cfg.model.ext.f or c.mstatus & MS.fs == 0) return null;
+                        const st = &self.state;
+                        return switch (n) {
+                            1 => st.fflags & 0x1f,
+                            2 => st.frm & 7,
+                            else => (st.fflags & 0x1f) | (st.frm & 7) << 5,
+                        };
+                    },
+                    0x100 => self.withSd(c.mstatus & self.sview()),
                     0x104 => c.mie & c.mideleg,
                     0x105 => c.stvec,
                     0x106 => c.scounteren,
@@ -1408,7 +1452,7 @@ pub fn Hart(comptime xlen: u8) type {
                     0x143 => c.stval,
                     0x144 => self.mip() & c.mideleg,
                     0x180 => if (c.priv == .supervisor and c.mstatus & MS.tvm != 0) null else c.satp,
-                    0x300 => c.mstatus,
+                    0x300 => self.withSd(c.mstatus),
                     0x301 => @truncate(self.cfg.model.misa),
                     0x302 => c.medeleg,
                     0x303 => c.mideleg,
@@ -1466,7 +1510,23 @@ pub fn Hart(comptime xlen: u8) type {
                 }
                 if ((n >> 10) & 3 == 3) return false;
                 switch (n) {
-                    0x100 => self.writeMstatus((c.mstatus & ~MS.sview) | (v & MS.sview)),
+                    0x001, 0x002, 0x003 => {
+                        // QEMU's write_fflags/frm/fcsr: FS goes Dirty.
+                        const st = &self.state;
+                        c.mstatus |= MS.fs;
+                        switch (n) {
+                            1 => st.fflags = @truncate(v & 0x1f),
+                            2 => st.frm = @truncate(v & 7),
+                            else => {
+                                st.fflags = @truncate(v & 0x1f);
+                                st.frm = @truncate((v >> 5) & 7);
+                            },
+                        }
+                    },
+                    0x100 => {
+                        const sv = self.sview();
+                        self.writeMstatus((c.mstatus & ~sv) | (v & sv));
+                    },
                     0x104 => c.mie = (c.mie & ~@as(W, c.mideleg)) | (v & c.mideleg & ip_enable),
                     0x105 => if (v & 3 < 2) {
                         c.stvec = v;
@@ -1580,6 +1640,17 @@ pub fn Hart(comptime xlen: u8) type {
                 };
             }
 
+            /// sstatus's view of mstatus: FS too on an F hart.
+            fn sview(self: *const Cpu) W {
+                return if (self.cfg.model.ext.f) MS.sview | MS.fs else MS.sview;
+            }
+
+            /// mstatus (or sstatus) as read: SD says FS is Dirty.
+            fn withSd(self: *const Cpu, v: W) W {
+                _ = self;
+                return if (v & MS.fs == MS.fs) v | MS.sd else v;
+            }
+
             /// Does any PMP entry have an address-matching mode?
             fn pmpAnySet(self: *const Cpu) bool {
                 for (0..16) |i| if (self.pmpCfg(i) & 0x18 != 0) return true;
@@ -1601,8 +1672,8 @@ pub fn Hart(comptime xlen: u8) type {
             /// 32-bit user code.)
             fn writeMstatus(self: *Cpu, v: W) void {
                 const c = &self.csr;
-                // The ESP32-C3's WARL mask (MIE, MPIE, MPP, TW).
-                const mask = if (self.cfg.model.esp32c3) MS.mie | MS.mpie | MS.mpp | MS.tw else MS.writable;
+                // The ESP32-C3's WARL mask (MIE, MPIE, MPP, TW); FS on an F hart.
+                const mask = if (self.cfg.model.esp32c3) MS.mie | MS.mpie | MS.mpp | MS.tw else if (self.cfg.model.ext.f) MS.writable | MS.fs else MS.writable;
                 var nv = (c.mstatus & ~mask) | (v & mask);
                 if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
                 if (xlen == 64) {
@@ -1766,12 +1837,65 @@ pub fn Hart(comptime xlen: u8) type {
                 return 0;
             }
 
+            /// mstatus.FS = Dirty (QEMU's mark_fs_dirty, riscv_cpu_check_fflags).
+            fn hFsDirty(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                if (args[0] != 0) self.csr.mstatus |= MS.fs;
+                return 0;
+            }
+
+            /// QEMU's helper_set_rounding_mode refusing rm (or frm).
+            fn hIllegalRt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                const at: W = @truncate(args[0]);
+                const word: u32 = @truncate(args[1]);
+                return self.raise(lift.Cause.illegal, at, word, word, false);
+            }
+
+            fn hFclass(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                _ = ctx;
+                return if (args[1] != 0) fclass(sf.F64, args[0]) else fclass(sf.F32, @truncate(args[0]));
+            }
+
+            fn hOrcB(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                _ = ctx;
+                var r: u64 = 0;
+                for (0..xlen / 8) |i| {
+                    if ((args[0] >> @intCast(8 * i)) & 0xff != 0) r |= @as(u64, 0xff) << @intCast(8 * i);
+                }
+                return r;
+            }
+
+            /// Carry-less multiplication: the low XLEN bits of the 2*XLEN-bit
+            /// product (kind 0), the high (1), or bits 2*XLEN-2..XLEN-1 (2,
+            /// CLMULR).
+            fn hClmul(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                _ = ctx;
+                const a: u128 = @as(W, @truncate(args[0]));
+                const b: W = @truncate(args[1]);
+                var p: u128 = 0;
+                for (0..xlen) |i| {
+                    if ((b >> @intCast(i)) & 1 != 0) p ^= a << @intCast(i);
+                }
+                const r: u128 = switch (args[2]) {
+                    0 => p,
+                    1 => p >> xlen,
+                    else => p >> (xlen - 1),
+                };
+                return @as(W, @truncate(r));
+            }
+
             const helper_table = blk: {
                 const impl = .{
                     .exception = hException,
                     .csr = hCsr,
                     .system = hSystem,
                     .clock_sync = hClockSync,
+                    .fs_dirty = hFsDirty,
+                    .illegal_rt = hIllegalRt,
+                    .fclass = hFclass,
+                    .orc_b = hOrcB,
+                    .clmul = hClmul,
                 };
                 const ids = std.enums.values(HelperId);
                 var t: [ids.len]interp.Helper = undefined;
@@ -1789,6 +1913,22 @@ pub fn Hart(comptime xlen: u8) type {
             }
         };
     };
+}
+
+/// FCLASS.S/.D: one bit for -inf, -normal, -subnormal, -0, +0,
+/// +subnormal, +normal, +inf, signalling NaN, quiet NaN (bits 0-9).
+fn fclass(comptime F: type, x: F.Bits) u64 {
+    const neg = F.neg(x);
+    const n: u4 = if (F.isInf(x))
+        (if (neg) 0 else 7)
+    else if (F.isNan(x))
+        (if (F.isSnan(x)) 8 else 9)
+    else if (F.isZero(x))
+        (if (neg) 3 else 4)
+    else if (F.isDenormal(x))
+        (if (neg) 2 else 5)
+    else if (neg) 1 else 6;
+    return @as(u64, 1) << n;
 }
 
 /// RV32's core.
