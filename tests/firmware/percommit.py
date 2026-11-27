@@ -71,8 +71,9 @@ tracecheck.json):
                  the recorded input, twice, and it replays under emu
                  --input; with MMIO models the status poll is inferred; and
                  the Cortex-M parser campaign's stats and queue are FZ-1's
-                 parent's (Xtensa and the C3 skipped without their
-                 toolchain and ROM)
+                 parent's; the P2IM PLC and CNC with inferred models give
+                 their recorded stats and models (M27 AG-3) (Xtensa and
+                 the C3 skipped without their toolchain and ROM)
   fuzz-boot      fuzz_boot_check.py: snapshot fuzzing of a booted system
                  (PLAN.md M23 FZ-2) -- RV32 Linux booted to a user program's
                  prompt, and an ESP-IDF app on the ESP32-C3 to its own,
@@ -82,6 +83,13 @@ tracecheck.json):
                  to the same stop and instruction count (skipped without
                  firmware/build_riscv32.sh's and build_esp32c3.sh fuzz's
                  images)
+  agent          agent_check.py: the agent-facing tools (PLAN.md M27) on the
+                 P2IM PLC, MicroPython (micro:bit, models removed) and the
+                 ESP32-C3 hello_world (timers removed) -- emu --json and its
+                 setup/usage failures, --stop-on unmodelled (exit 4), the
+                 MMIO report's polls (inferred bits, SVD names), scaffold's
+                 machines and models moving each boot on, inspect/disas
+                 --json (skipped without the images; ~5 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -244,6 +252,7 @@ CHECKS = [
     C("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"], est=10),
     C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
+    C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

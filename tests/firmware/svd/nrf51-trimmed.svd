@@ -1,0 +1,2365 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- File naming: <vendor>_<part/series name>_svd.xml -->
+<!-- Trimmed for ladybug tests (tests/firmware/svd/README.md): nine peripherals of cmsis-svd-data data/Nordic/nrf51.svd, descriptions and enumerated values removed. -->
+<device schemaVersion="1.1" xmlns:xs="http://www.w3.org/2001/XMLSchema-instance" noNamespaceSchemaLocation="CMSIS-SVD.xsd">
+  <vendor>Nordic Semiconductor</vendor>                           <!-- Name for Doxygroup -->
+  <vendorID>Nordic</vendorID>                                     <!-- Vendor ID -->
+  <name>nrf51</name>                                              <!-- Official name of part or part series -->
+  <series>nrf51</series>
+  <version>522</version>                                          <!-- Version of this description. It is the run of the automatic generation of SUS. -->
+  <description>nRF51 reference description for radio MCU with ARM 32-bit Cortex-M0 Microcontroller at 16MHz CPU clock</description>
+  <licenseText>
+Copyright (c) 2010 - 2021, Nordic Semiconductor ASA All rights reserved.\n
+\n
+Redistribution and use in source and binary forms, with or without\n
+modification, are permitted provided that the following conditions are met:\n
+\n
+1. Redistributions of source code must retain the above copyright notice, this\n
+   list of conditions and the following disclaimer.\n
+\n
+2. Redistributions in binary form must reproduce the above copyright\n
+   notice, this list of conditions and the following disclaimer in the\n
+   documentation and/or other materials provided with the distribution.\n
+\n
+3. Neither the name of Nordic Semiconductor ASA nor the names of its\n
+   contributors may be used to endorse or promote products derived from this\n
+   software without specific prior written permission.\n
+\n
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"\n
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE\n
+IMPLIED WARRANTIES OF MERCHANTABILITY, AND FITNESS FOR A PARTICULAR PURPOSE\n
+ARE DISCLAIMED. IN NO EVENT SHALL NORDIC SEMICONDUCTOR ASA OR CONTRIBUTORS BE\n
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR\n
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF\n
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS\n
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN\n
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)\n
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE\n
+POSSIBILITY OF SUCH DAMAGE.\n
+  </licenseText>
+
+
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <size>32</size>
+  <resetValue>0x00000000</resetValue>
+  <resetMask>0xFFFFFFFF</resetMask>
+
+  <cpu>
+    <name>CM0</name>
+    <revision>r3p1</revision>
+    <endian>little</endian>
+    <mpuPresent>0</mpuPresent>
+    <fpuPresent>0</fpuPresent>
+    <nvicPrioBits>2</nvicPrioBits>
+    <vendorSystickConfig>0</vendorSystickConfig>
+  </cpu>
+
+  <headerSystemFilename>system_nrf51</headerSystemFilename>
+  <headerDefinitionsPrefix>NRF_</headerDefinitionsPrefix>
+
+  <vendorExtensions>
+    <ExampleStackSize>2048</ExampleStackSize>
+    <ExampleHeapSize>2048</ExampleHeapSize>
+    <MaxInterrupts>32</MaxInterrupts>
+  </vendorExtensions>
+
+  <peripherals>
+
+    <peripheral>
+      <name>POWER</name>
+      <version>522</version>
+      <groupName>POWER</groupName>
+      <baseAddress>0x40000000</baseAddress>
+      <size>32</size>
+      <access>read-write</access>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <interrupt>
+        <name>POWER_CLOCK</name>
+        <value>0</value>
+      </interrupt>
+
+      <registers>
+        <register>
+          <name>TASKS_CONSTLAT</name>
+          <addressOffset>0x078</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_LOWPWR</name>
+          <addressOffset>0x07C</addressOffset>
+          <access>write-only</access>
+        </register>
+
+        <register>
+          <name>EVENTS_POFWARN</name>
+          <addressOffset>0x108</addressOffset>
+        </register>
+
+        <register>
+          <name>INTENSET</name>
+          <addressOffset>0x304</addressOffset>
+          <fields>
+            <field>
+              <name>POFWARN</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>INTENCLR</name>
+          <addressOffset>0x308</addressOffset>
+          <fields>
+            <field>
+              <name>POFWARN</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>RESETREAS</name>
+          <addressOffset>0x400</addressOffset>
+          <fields>
+            <field>
+              <name>RESETPIN</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>DOG</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>SREQ</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>LOCKUP</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>OFF</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>LPCOMP</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>DIF</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>RAMSTATUS</name>
+          <addressOffset>0x428</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>RAMBLOCK0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>RAMBLOCK1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>RAMBLOCK2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>RAMBLOCK3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>SYSTEMOFF</name>
+          <addressOffset>0x500</addressOffset>
+          <access>write-only</access>
+          <fields>
+            <field>
+              <name>SYSTEMOFF</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>POFCON</name>
+          <addressOffset>0x510</addressOffset>
+          <fields>
+            <field>
+              <name>POF</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>THRESHOLD</name>
+              <lsb>1</lsb> <msb>2</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>GPREGRET</name>
+          <addressOffset>0x51C</addressOffset>
+          <fields>
+            <field>
+              <name>GPREGRET</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>RAMON</name>
+          <addressOffset>0x524</addressOffset>
+          <resetValue>0x00000003</resetValue>
+          <fields>
+            <field>
+              <name>ONRAM0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>ONRAM1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>OFFRAM0</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>OFFRAM1</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>RESET</name>
+          <addressOffset>0x544</addressOffset>
+          <fields>
+            <field>
+              <name>RESET</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>RAMONB</name>
+          <addressOffset>0x554</addressOffset>
+          <resetValue>0x00000003</resetValue>
+          <fields>
+            <field>
+              <name>ONRAM2</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>ONRAM3</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>OFFRAM2</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>OFFRAM3</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>DCDCEN</name>
+          <addressOffset>0x578</addressOffset>
+          <fields>
+            <field>
+              <name>DCDCEN</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>DCDCFORCE</name>
+          <addressOffset>0xA08</addressOffset>
+          <fields>
+            <field>
+              <name>FORCEOFF</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>FORCEON</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+          </fields>
+        </register>
+        
+      </registers>
+    </peripheral>
+
+    <peripheral>
+      <name>CLOCK</name>
+      <version>522</version>
+      <groupName>CLOCK</groupName>
+      <baseAddress>0x40000000</baseAddress>
+      <size>32</size>
+      <access>read-write</access>
+      <alternatePeripheral>POWER</alternatePeripheral>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <interrupt>
+        <name>POWER_CLOCK</name>
+        <value>0</value>
+      </interrupt>
+
+      <registers>
+        <register>
+          <name>TASKS_HFCLKSTART</name>
+          <addressOffset>0x000</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_HFCLKSTOP</name>
+          <addressOffset>0x004</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_LFCLKSTART</name>
+          <addressOffset>0x008</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_LFCLKSTOP</name>
+          <addressOffset>0x00C</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_CAL</name>
+          <addressOffset>0x010</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_CTSTART</name>
+          <addressOffset>0x014</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_CTSTOP</name>
+          <addressOffset>0x018</addressOffset>
+          <access>write-only</access>
+        </register>
+
+        <register>
+          <name>EVENTS_HFCLKSTARTED</name>
+          <addressOffset>0x100</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_LFCLKSTARTED</name>
+          <addressOffset>0x104</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_DONE</name>
+          <addressOffset>0x10C</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_CTTO</name>
+          <addressOffset>0x110</addressOffset>
+        </register>
+
+        <register>
+          <name>INTENSET</name>
+          <addressOffset>0x304</addressOffset>
+          <fields>
+            <field>
+              <name>HFCLKSTARTED</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>LFCLKSTARTED</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>DONE</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>CTTO</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>INTENCLR</name>
+          <addressOffset>0x308</addressOffset>
+          <fields>
+            <field>
+              <name>HFCLKSTARTED</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>LFCLKSTARTED</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>DONE</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>CTTO</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>HFCLKRUN</name>
+          <addressOffset>0x408</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>STATUS</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>HFCLKSTAT</name>
+          <addressOffset>0x40C</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>SRC</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>STATE</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>LFCLKRUN</name>
+          <addressOffset>0x414</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>STATUS</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>LFCLKSTAT</name>
+          <addressOffset>0x418</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>SRC</name>
+              <lsb>0</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>STATE</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>LFCLKSRCCOPY</name>
+          <addressOffset>0x41C</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>SRC</name>
+              <lsb>0</lsb> <msb>1</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>LFCLKSRC</name>
+          <addressOffset>0x518</addressOffset>
+          <fields>
+            <field>
+              <name>SRC</name>
+              <lsb>0</lsb> <msb>1</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>CTIV</name>
+          <addressOffset>0x538</addressOffset>
+          <fields>
+            <field>
+              <name>CTIV</name>
+              <lsb>0</lsb> <msb>6</msb>
+            </field>
+          </fields>
+        </register> 
+        
+        <register>
+          <name>XTALFREQ</name>
+          <addressOffset>0x550</addressOffset>
+          <resetValue>0xFFFFFFFF</resetValue>
+          <fields>
+            <field>
+              <name>XTALFREQ</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+          </fields>
+        </register> 
+      </registers>
+    </peripheral>
+
+    <peripheral>
+      <name>UART0</name>
+      <version>522</version>
+      <baseAddress>0x40002000</baseAddress>
+      <groupName>UART</groupName>
+      <size>32</size>
+      <access>read-write</access>
+      <headerStructName>UART</headerStructName>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <interrupt>
+        <name>UART0</name>
+        <value>2</value>
+      </interrupt>
+
+      <registers>
+        <register>
+          <name>TASKS_STARTRX</name>
+          <addressOffset>0x000</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_STOPRX</name>
+          <addressOffset>0x004</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_STARTTX</name>
+          <addressOffset>0x008</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_STOPTX</name>
+          <addressOffset>0x00C</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_SUSPEND</name>
+          <addressOffset>0x01C</addressOffset>
+          <access>write-only</access>
+        </register>
+
+        <register>
+          <name>EVENTS_CTS</name>
+          <addressOffset>0x100</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_NCTS</name>
+          <addressOffset>0x104</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_RXDRDY</name>
+          <addressOffset>0x108</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_TXDRDY</name>
+          <addressOffset>0x11C</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_ERROR</name>
+          <addressOffset>0x124</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_RXTO</name>
+          <addressOffset>0x144</addressOffset>
+        </register>
+        
+        <register>
+          <name>SHORTS</name>
+          <addressOffset>0x200</addressOffset>
+          <fields>
+            <field>
+              <name>CTS_STARTRX</name>
+              <lsb>3</lsb>
+              <msb>3</msb>
+            </field>
+            <field>
+              <name>NCTS_STOPRX</name>
+              <lsb>4</lsb>
+              <msb>4</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>INTENSET</name>
+          <addressOffset>0x304</addressOffset>
+          <fields>
+            <field>
+              <name>CTS</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>NCTS</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>RXDRDY</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>TXDRDY</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>ERROR</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>RXTO</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>INTENCLR</name>
+          <addressOffset>0x308</addressOffset>
+          <fields>
+            <field>
+              <name>CTS</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>NCTS</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>RXDRDY</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>TXDRDY</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>ERROR</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>RXTO</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>ERRORSRC</name>
+          <addressOffset>0x480</addressOffset>
+          <fields>
+            <field>
+              <name>OVERRUN</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PARITY</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>FRAMING</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>BREAK</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>ENABLE</name>
+          <addressOffset>0x500</addressOffset>
+          <fields>
+            <field>
+              <name>ENABLE</name>
+              <lsb>0</lsb> <msb>2</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>PSELRTS</name>
+          <addressOffset>0x508</addressOffset>
+          <resetValue>0xFFFFFFFF</resetValue>
+        </register>
+        <register>
+          <name>PSELTXD</name>
+          <addressOffset>0x50C</addressOffset>
+          <resetValue>0xFFFFFFFF</resetValue>
+        </register>
+        <register>
+          <name>PSELCTS</name>
+          <addressOffset>0x510</addressOffset>
+          <resetValue>0xFFFFFFFF</resetValue>
+        </register>
+        <register>
+          <name>PSELRXD</name>
+          <addressOffset>0x514</addressOffset>
+          <resetValue>0xFFFFFFFF</resetValue>
+        </register>
+        
+        <register>
+          <name>RXD</name>
+          <addressOffset>0x518</addressOffset>
+          <access>read-only</access>
+          <readAction>modifyExternal</readAction>
+          <fields>
+            <field>
+              <name>RXD</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>TXD</name>
+          <addressOffset>0x51C</addressOffset>
+          <access>write-only</access>
+          <fields>
+            <field>
+              <name>TXD</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>BAUDRATE</name>
+          <addressOffset>0x524</addressOffset>
+          <fields>
+            <field>
+              <name>BAUDRATE</name>
+              <lsb>0</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>CONFIG</name>
+          <addressOffset>0x56C</addressOffset>
+          <fields>
+            <field>
+              <name>HWFC</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PARITY</name>
+              <lsb>1</lsb> <msb>3</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>POWER</name>
+          <addressOffset>0xFFC</addressOffset>
+          <fields>
+            <field>
+              <name>POWER</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+      </registers>
+    </peripheral>
+
+    <peripheral>
+      <name>RTC0</name>
+      <version>522</version>
+      <baseAddress>0x4000B000</baseAddress>
+      <groupName>RTC</groupName>
+      <size>32</size>
+      <access>read-write</access>
+      <headerStructName>RTC</headerStructName>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <interrupt>
+        <name>RTC0</name>
+        <value>11</value>
+      </interrupt>
+
+      <registers>
+        <register>
+          <name>TASKS_START</name>
+          <addressOffset>0x000</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_STOP</name>
+          <addressOffset>0x004</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_CLEAR</name>
+          <addressOffset>0x008</addressOffset>
+          <access>write-only</access>
+        </register>
+        <register>
+          <name>TASKS_TRIGOVRFLW</name>
+          <addressOffset>0x00C</addressOffset>
+          <access>write-only</access>
+        </register>
+
+        <register>
+          <name>EVENTS_TICK</name>
+          <addressOffset>0x100</addressOffset>
+        </register>
+        <register>
+          <name>EVENTS_OVRFLW</name>
+          <addressOffset>0x104</addressOffset>
+        </register>
+        <register>
+          <dim>4</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>EVENTS_COMPARE[%s]</name>
+          <addressOffset>0x140</addressOffset>
+        </register>
+
+        <register>
+          <name>INTENSET</name>
+          <addressOffset>0x304</addressOffset>
+          <fields>
+            <field>
+              <name>TICK</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>OVRFLW</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>COMPARE0</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>COMPARE1</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>COMPARE2</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>COMPARE3</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>INTENCLR</name>
+          <addressOffset>0x308</addressOffset>
+          <fields>
+            <field>
+              <name>TICK</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>OVRFLW</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>COMPARE0</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>COMPARE1</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>COMPARE2</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>COMPARE3</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>EVTEN</name>
+          <addressOffset>0x340</addressOffset>
+          <fields>
+            <field>
+              <name>TICK</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>OVRFLW</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>COMPARE0</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>COMPARE1</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>COMPARE2</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>COMPARE3</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>EVTENSET</name>
+          <addressOffset>0x344</addressOffset>
+          <fields>
+            <field>
+              <name>TICK</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>OVRFLW</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>COMPARE0</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>COMPARE1</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>COMPARE2</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>COMPARE3</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>EVTENCLR</name>
+          <addressOffset>0x348</addressOffset>
+          <fields>
+            <field>
+              <name>TICK</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>OVRFLW</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>COMPARE0</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>COMPARE1</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>COMPARE2</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>COMPARE3</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>COUNTER</name>
+          <addressOffset>0x504</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>COUNTER</name>
+              <lsb>0</lsb> <msb>23</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>PRESCALER</name>
+          <addressOffset>0x508</addressOffset>
+          <fields>
+            <field>
+              <name>PRESCALER</name>
+              <lsb>0</lsb> <msb>11</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <dim>4</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>CC[%s]</name>
+          <addressOffset>0x540</addressOffset>
+          <fields>
+            <field>
+              <name>COMPARE</name>
+              <lsb>0</lsb> <msb>23</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>POWER</name>
+          <addressOffset>0xFFC</addressOffset>
+          <fields>
+            <field>
+              <name>POWER</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+      </registers>
+    </peripheral>
+
+    <peripheral derivedFrom="RTC0">
+      <name>RTC1</name>
+      <version>522</version>
+      <baseAddress>0x40011000</baseAddress>
+      <access>read-write</access>
+      <interrupt>
+        <name>RTC1</name>
+        <value>17</value>
+      </interrupt>
+    </peripheral>
+
+    <peripheral>
+      <name>NVMC</name>
+      <version>522</version>
+      <groupName>NVMC</groupName>
+      <baseAddress>0x4001E000</baseAddress>
+      <size>32</size>
+      <access>read-write</access>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <registers>
+        <register>
+          <name>READY</name>
+          <addressOffset>0x400</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>READY</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>CONFIG</name>
+          <addressOffset>0x504</addressOffset>
+          <fields>
+            <field>
+              <name>WEN</name>
+              <lsb>0</lsb> <msb>1</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>ERASEPAGE</name>
+          <addressOffset>0x508</addressOffset>
+        </register>
+        <register>
+          <name>ERASEPCR1</name>
+          <addressOffset>0x508</addressOffset>
+          <alternateRegister>ERASEPAGE</alternateRegister>
+        </register>
+        
+        <register>
+          <name>ERASEALL</name>
+          <addressOffset>0x50C</addressOffset>
+          <fields>
+            <field>
+              <name>ERASEALL</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>ERASEPCR0</name>
+          <addressOffset>0x510</addressOffset>
+        </register>
+        
+        <register>
+          <name>ERASEUICR</name>
+          <addressOffset>0x514</addressOffset>
+          <fields>
+            <field>
+              <name>ERASEUICR</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+
+    <peripheral>
+      <name>FICR</name>
+      <version>522</version>
+      <groupName>FICR</groupName>
+      <baseAddress>0x10000000</baseAddress>
+      <size>32</size>
+      <access>read-only</access>
+      <resetValue>0xFFFFFFFF</resetValue>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <registers>
+        <register>
+          <name>CODEPAGESIZE</name>
+          <addressOffset>0x010</addressOffset>
+        </register>
+        <register>
+          <name>CODESIZE</name>
+          <addressOffset>0x014</addressOffset>
+        </register>
+      
+        <register>
+          <name>CLENR0</name>
+          <addressOffset>0x028</addressOffset>
+        </register>
+        <register>
+          <name>PPFC</name>
+          <addressOffset>0x02C</addressOffset>
+          <fields>
+            <field>
+              <name>PPFC</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>NUMRAMBLOCK</name>
+          <addressOffset>0x034</addressOffset>
+        </register>
+        <register>
+          <name>SIZERAMBLOCKS</name>
+          <addressOffset>0x038</addressOffset>
+        </register>
+        <register>
+          <dim>4</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>SIZERAMBLOCK[%s]</name>
+          <addressOffset>0x038</addressOffset>
+          <alternateRegister>SIZERAMBLOCKS</alternateRegister>
+        </register>
+        
+        <register>
+          <name>CONFIGID</name>
+          <addressOffset>0x05C</addressOffset>
+          <fields>
+            <field>
+              <name>HWID</name>
+              <lsb>0</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>FWID</name>
+              <lsb>16</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <dim>2</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>DEVICEID[%s]</name>
+          <addressOffset>0x060</addressOffset>
+        </register>
+        
+        <register>
+          <dim>4</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>ER[%s]</name>
+          <addressOffset>0x080</addressOffset>
+        </register>
+        
+        <register>
+          <dim>4</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>IR[%s]</name>
+          <addressOffset>0x090</addressOffset>
+        </register>
+        
+        <register>
+          <name>DEVICEADDRTYPE</name>
+          <addressOffset>0x0A0</addressOffset>
+           <fields>
+            <field>
+              <name>DEVICEADDRTYPE</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <dim>2</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>DEVICEADDR[%s]</name>
+          <addressOffset>0x0A4</addressOffset>
+        </register>
+        
+        <register>
+          <name>OVERRIDEEN</name>
+          <addressOffset>0x0AC</addressOffset>
+          <fields>
+          <field>
+              <name>NRF_1MBIT</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>BLE_1MBIT</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <dim>5</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>NRF_1MBIT[%s]</name>
+          <addressOffset>0x0B0</addressOffset>
+        </register>
+        <register>
+          <dim>5</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>BLE_1MBIT[%s]</name>
+          <addressOffset>0x0EC</addressOffset>
+        </register>
+        
+      </registers>
+    </peripheral>
+
+    <peripheral>
+      <name>UICR</name>
+      <version>522</version>
+      <groupName>UICR</groupName>
+      <baseAddress>0x10001000</baseAddress>
+      <size>32</size>
+      <access>read-write</access>
+      <resetValue>0xFFFFFFFF</resetValue>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <registers>
+        <register>
+          <name>CLENR0</name>
+          <addressOffset>0x000</addressOffset>
+        </register>
+        
+        <register>
+          <name>RBPCONF</name>
+          <addressOffset>0x004</addressOffset>
+          <fields>
+            <field>
+              <name>PR0</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PALL</name>
+              <lsb>8</lsb> <msb>15</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>XTALFREQ</name>
+          <addressOffset>0x008</addressOffset>
+          <fields>
+            <field>
+              <name>XTALFREQ</name>
+              <lsb>0</lsb> <msb>7</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>FWID</name>
+          <addressOffset>0x010</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>FWID</name>
+              <lsb>0</lsb> <msb>15</msb>
+            </field>
+          </fields>
+        </register>
+        
+        <register>
+          <name>BOOTLOADERADDR</name>
+          <addressOffset>0x014</addressOffset>
+        </register>
+        
+        <register>
+          <dim>15</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>NRFFW[%s]</name>
+          <addressOffset>0x014</addressOffset>
+          <alternateRegister>BOOTLOADERADDR</alternateRegister>
+        </register>
+        <register>
+          <dim>12</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>NRFHW[%s]</name>
+          <addressOffset>0x050</addressOffset>
+        </register>
+        <register>
+          <dim>32</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>CUSTOMER[%s]</name>
+          <addressOffset>0x080</addressOffset>
+        </register>
+        
+      </registers>
+    </peripheral>
+
+    <peripheral>
+      <name>GPIO</name>
+      <version>522</version>
+      <baseAddress>0x50000000</baseAddress>
+      <groupName>GPIO</groupName>
+      <size>32</size>
+      <access>read-write</access>
+
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+
+      <registers>
+        <register>
+          <name>OUT</name>
+          <addressOffset>0x504</addressOffset>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>OUTSET</name>
+          <addressOffset>0x508</addressOffset>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>OUTCLR</name>
+          <addressOffset>0x50C</addressOffset>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>IN</name>
+          <addressOffset>0x510</addressOffset>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+
+        <register>
+          <name>DIR</name>
+          <addressOffset>0x514</addressOffset>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>DIRSET</name>
+          <addressOffset>0x518</addressOffset>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>DIRCLR</name>
+          <addressOffset>0x51C</addressOffset>
+          <fields>
+            <field>
+              <name>PIN0</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>PIN1</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PIN2</name>
+              <lsb>2</lsb> <msb>2</msb>
+            </field>
+            <field>
+              <name>PIN3</name>
+              <lsb>3</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>PIN4</name>
+              <lsb>4</lsb> <msb>4</msb>
+            </field>
+            <field>
+              <name>PIN5</name>
+              <lsb>5</lsb> <msb>5</msb>
+            </field>
+            <field>
+              <name>PIN6</name>
+              <lsb>6</lsb> <msb>6</msb>
+            </field>
+            <field>
+              <name>PIN7</name>
+              <lsb>7</lsb> <msb>7</msb>
+            </field>
+            <field>
+              <name>PIN8</name>
+              <lsb>8</lsb> <msb>8</msb>
+            </field>
+            <field>
+              <name>PIN9</name>
+              <lsb>9</lsb> <msb>9</msb>
+            </field>
+            <field>
+              <name>PIN10</name>
+              <lsb>10</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>PIN11</name>
+              <lsb>11</lsb> <msb>11</msb>
+            </field>
+            <field>
+              <name>PIN12</name>
+              <lsb>12</lsb> <msb>12</msb>
+            </field>
+            <field>
+              <name>PIN13</name>
+              <lsb>13</lsb> <msb>13</msb>
+            </field>
+            <field>
+              <name>PIN14</name>
+              <lsb>14</lsb> <msb>14</msb>
+            </field>
+            <field>
+              <name>PIN15</name>
+              <lsb>15</lsb> <msb>15</msb>
+            </field>
+            <field>
+              <name>PIN16</name>
+              <lsb>16</lsb> <msb>16</msb>
+            </field>
+            <field>
+              <name>PIN17</name>
+              <lsb>17</lsb> <msb>17</msb>
+            </field>
+            <field>
+              <name>PIN18</name>
+              <lsb>18</lsb> <msb>18</msb>
+            </field>
+            <field>
+              <name>PIN19</name>
+              <lsb>19</lsb> <msb>19</msb>
+            </field>
+            <field>
+              <name>PIN20</name>
+              <lsb>20</lsb> <msb>20</msb>
+            </field>
+            <field>
+              <name>PIN21</name>
+              <lsb>21</lsb> <msb>21</msb>
+            </field>
+            <field>
+              <name>PIN22</name>
+              <lsb>22</lsb> <msb>22</msb>
+            </field>
+            <field>
+              <name>PIN23</name>
+              <lsb>23</lsb> <msb>23</msb>
+            </field>
+            <field>
+              <name>PIN24</name>
+              <lsb>24</lsb> <msb>24</msb>
+            </field>
+            <field>
+              <name>PIN25</name>
+              <lsb>25</lsb> <msb>25</msb>
+            </field>
+            <field>
+              <name>PIN26</name>
+              <lsb>26</lsb> <msb>26</msb>
+            </field>
+            <field>
+              <name>PIN27</name>
+              <lsb>27</lsb> <msb>27</msb>
+            </field>
+            <field>
+              <name>PIN28</name>
+              <lsb>28</lsb> <msb>28</msb>
+            </field>
+            <field>
+              <name>PIN29</name>
+              <lsb>29</lsb> <msb>29</msb>
+            </field>
+            <field>
+              <name>PIN30</name>
+              <lsb>30</lsb> <msb>30</msb>
+            </field>
+            <field>
+              <name>PIN31</name>
+              <lsb>31</lsb> <msb>31</msb>
+            </field>
+          </fields>
+        </register>
+
+
+        <register>
+          <dim>32</dim>
+          <dimIncrement>0x04</dimIncrement>
+          <name>PIN_CNF[%s]</name>
+          <addressOffset>0x700</addressOffset>
+          <resetValue>0x00000002</resetValue>
+          <fields>
+            <field>
+              <name>DIR</name>
+              <lsb>0</lsb> <msb>0</msb>
+            </field>
+            <field>
+              <name>INPUT</name>
+              <lsb>1</lsb> <msb>1</msb>
+            </field>
+            <field>
+              <name>PULL</name>
+              <lsb>2</lsb> <msb>3</msb>
+            </field>
+            <field>
+              <name>DRIVE</name>
+              <lsb>8</lsb> <msb>10</msb>
+            </field>
+            <field>
+              <name>SENSE</name>
+              <lsb>16</lsb> <msb>17</msb>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
