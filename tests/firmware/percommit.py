@@ -259,6 +259,18 @@ CHECKS = [
     C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("riscv64-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
                         "--xlen", "64"], est=2),
+    # The gc harts' F, D, B and Zicond (PLAN.md M24): capstone, and LLVM's
+    # llvm-objdump where capstone 5 has nothing.
+    C("riscv-gc-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--gc"],
+      est=4),
+    C("riscv64-gc-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--gc",
+                           "--xlen", "64"], est=4),
+    # ... and random F/D/B programs against QEMU 11 itself, every
+    # instruction's x, f and fcsr compared.
+    C("riscv-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
+                        "--bitmanip", "--programs", "30", "--length", "60"], est=60),
+    C("riscv64-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
+                          "--bitmanip", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     # Xtensa's reference is binutils' objdump (capstone 5 has none), from
     # firmware/build_xtensa.sh's toolchain: skipped without it.
@@ -302,6 +314,12 @@ CHECKS = [
     C("riscv64-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt.kernel.sha1",
                                   "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
+      mem=1, est=230),
+    # The RV64GC one (M24, RVF-3: F, D and the B parts, a hard-float
+    # userland); skipped without the image (firmware/build_riscv64gc.sh).
+    C("riscv64gc-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64gc-virt.kernel.sha1",
+                                    "--machine", f"{REPO}/machines/riscv64gc-virt-linux.json",
+                                    f"{REPO}/firmware/images/linux/riscv64gc/Image"],
       mem=1, est=230),
     # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
     # X86-6); skipped without the image (firmware/build_x86_64.sh).
@@ -379,7 +397,8 @@ CHECKS = [
 STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
-              "riscv-disas", "riscv64-disas", "x86-disas", "xtensa-disas", "xtensa-lx106-disas", "arch")
+              "riscv-disas", "riscv64-disas", "riscv-gc-disas", "riscv64-gc-disas", "x86-disas", "xtensa-disas",
+              "xtensa-lx106-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

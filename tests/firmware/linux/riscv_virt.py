@@ -9,6 +9,13 @@ modules), qemu-system-riscv64 with oracle_riscv.CPU64, and
 machines/riscv64-virt-linux.json / .dtb; its transcript is
 linux/expected/riscv64-virt.qemu.console.
 
+--gc is RV64GC's (PLAN.md M24, RVF-3): firmware/build_riscv64gc.sh's
+images (a hard-float lp64d userland whose init prints busybox awk's
+double arithmetic, "fp: ..."), qemu-system-riscv64 with
+oracle_riscv.GC_CPU64 (F, D, Zba, Zbb, Zbc, Zbs, Zicond), and
+machines/riscv64gc-virt-linux.json / .dtb; its transcript is
+linux/expected/riscv64gc-virt.qemu.console.
+
 The images come from firmware/build_riscv32.sh (Buildroot 2025.11.3: an
 RV32IMAC soft-float musl userland as the initramfs of Linux 6.12.47's
 rv32_defconfig, and OpenSBI 1.6's fw_dynamic), in
@@ -54,7 +61,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tests", "firmware"))
-from oracle_riscv import CPU, CPU64  # noqa: E402
+from oracle_riscv import CPU, CPU64, GC_CPU64  # noqa: E402
 
 IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv32")
 MACHINE = os.path.join(REPO, "machines", "riscv-virt-linux.json")
@@ -69,14 +76,36 @@ QEMU = "qemu-system-riscv32"
 XLEN = 32
 
 
-def configure(xlen, smp=1):
-    """Point the module at RV64's images, machine and QEMU, and at the
-    two-hart machine (PLAN.md M19) for --smp 2."""
+def configure(xlen, smp=1, gc=False):
+    """Point the module at RV64's images, machine and QEMU, at the
+    two-hart machine (PLAN.md M19) for --smp 2, at RV64GC's (M24) for
+    --gc."""
     global IMAGES, MACHINE, DTB, QEMU_ARGS, QEMU, XLEN, MILESTONES
-    if xlen == 64:
+    if xlen == 64 or gc:
         configure64()
+    if gc:
+        configure_gc()
     if smp == 2:
         configure_smp(xlen)
+
+
+def configure_gc():
+    """RV64GC (PLAN.md M24, RVF-3): its images, hart, machine and tree; the
+    boot reports F and D, and init's awk prints its numbers."""
+    global IMAGES, MACHINE, DTB, QEMU_ARGS, MILESTONES
+    old_images, old_dtb = IMAGES, DTB
+    IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv64gc")
+    MACHINE = os.path.join(REPO, "machines", "riscv64gc-virt-linux.json")
+    DTB = os.path.join(REPO, "machines", "riscv64gc-virt-linux.dtb")
+    QEMU_ARGS = [GC_CPU64 if a == CPU64 else DTB if a == old_dtb else
+                 os.path.join(IMAGES, "fw_dynamic.bin") if a == os.path.join(old_images, "fw_dynamic.bin") else a
+                 for a in QEMU_ARGS]
+    MILESTONES = [m.replace("rv64imac", "rv64imafdc").replace("acim", "acdfim")
+                  .replace("ladybug riscv64", "ladybug riscv64gc") for m in MILESTONES]
+    i = MILESTONES.index(r"Welcome to Buildroot|ladybug riscv64gc")
+    MILESTONES[i:i] = [r"^fp: 1469\.77\d+ 4\.27854\d+ 1\.41421356\d+$",
+                       r"^fp: 2\.71828\d+ 3\.14\d+ -7 142857142$",
+                       r"^fp: inf -inf 3\.333333e-01 0\.667 0$"]
 
 
 def configure64():
@@ -218,11 +247,12 @@ def main(argv=None) -> int:
     ap.add_argument("--machine", help="with --ladybug: the machine file")
     ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="harts (2: the M19 machine)")
+    ap.add_argument("--gc", action="store_true", help="RV64GC's boot (PLAN.md M24)")
     a = ap.parse_args(argv)
-    configure(a.xlen, a.smp)
+    configure(a.xlen, a.smp, a.gc)
     if a.record:
         if not os.path.exists(image()):
-            print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}.sh)")
+            print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}{'gc' if a.gc else ''}.sh)")
             return 2
         return record(a.record, a.timeout, a.ladybug, a.machine)
     if a.check:
