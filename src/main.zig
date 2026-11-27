@@ -35,6 +35,11 @@ const usage =
     \\                  snapshot, start the interpreter from it, and compare
     \\                  every register after every step to the halt
     \\                  (--snapshot-out: write the first one and stop)
+    \\  scaffold IMAGE --out DIR [--report R.json] [--svd F] [--machine M]
+    \\                  a starting machine file for IMAGE and, from an
+    \\                  emu --mmio-report file, a Lua model per device the
+    \\                  firmware touched, every guess commented
+    \\                  (`ladybug scaffold --help`)
     \\  inspect FILE [--machine M] [--json]
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
@@ -272,6 +277,7 @@ fn dispatch(
         .emu => cmdEmu(gpa, io, rest, out, err),
         .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
+        .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
     };
 }

@@ -4509,7 +4509,10 @@ Cortex-M only.
     (0): the parser sees zeros and the models campaigns find nothing.
     Requiring the store to go back to the load's own address would fix it,
     but changes what Cortex-M campaigns discover; it is a decision for
-    M10f's owner, with a Cortex-M rerun.
+    M10f's owner, with a Cortex-M rerun. *(Fixed in M27 AG-3: passthrough
+    is a value stored back to its own register or kept whole; a byte or
+    halfword stored elsewhere is data. Cortex-M reruns in
+    tests/firmware/fuzz_check.py's CM_MODELS.)*
   - Multi-core machines are refused (`fuzz drives one core`): the fuzz
     snapshot holds one core, not M19's scheduler. FZ-2's ESP32 and SMP
     Linux need it.

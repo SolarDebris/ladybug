@@ -212,8 +212,10 @@ consumes its access width, little-endian (a 4-byte read takes 4 bytes). With
 model and consumes the *model's* width, not the access width -- so a status
 register modelled as one tested bit consumes one byte, keeping a mutation
 local to one register. Newly seen sites are appended to the file, and ladybug
-infers a model for each from the lifted IR (a masked bit-test, a value stored
-straight back, a compare against constants). The model kinds are:
+infers a model for each from the lifted IR (a masked bit-test; a value stored
+back to its own register, or kept whole elsewhere -- passthrough -- while a
+byte or halfword of it stored into memory is data, fuzzed in full; a compare
+against constants). The model kinds are:
 
 - `constant` — always returns `value`; consumes nothing.
 - `passthrough` — returns the last value written to that address; consumes

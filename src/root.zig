@@ -50,6 +50,8 @@ pub const cli = @import("cli.zig");
 pub const agent_json = @import("agent_json.zig");
 /// CMSIS-SVD (PLAN.md M27 AG-2).
 pub const svd = @import("svd.zig");
+/// `ladybug scaffold` (PLAN.md M27 AG-3).
+pub const scaffold = @import("scaffold.zig");
 
 pub const GuestMemory = mem.GuestMemory;
 pub const CpuMode = arch.CpuMode;
@@ -89,5 +91,6 @@ test {
     _ = cli;
     _ = agent_json;
     _ = svd;
+    _ = scaffold;
     std.testing.refAllDecls(@This());
 }

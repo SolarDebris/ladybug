@@ -378,14 +378,20 @@ pub const Report = struct {
             set |= m & ~p.seen;
             clear |= m & p.seen;
         }
-        const base = reset orelse if (r.reads > 0) r.first_value else 0;
+        // Unmodelled, a register reads 0 whatever was written: a read-back
+        // that differs says nothing about the register.
+        const unmodelled = self.windows.items[r.window].name == null;
+        // Unmodelled reads are all 0: the SVD's reset value says more.
+        const base = reset orelse if (r.reads > 0 and !unmodelled) r.first_value else 0;
         const value = (base | set) & ~clear;
-        if (r.writes > 0 and (r.rb_count == 0 or r.rb_match * 2 >= r.rb_count))
-            return .{ .model = "rw", .value = value, .set_bits = set, .clear_bits = clear, .why = if (r.rb_count > 0) "reads back what was written: storage" else "written, never read back: storage" };
         if (set != 0 or clear != 0)
-            return .{ .model = "ro", .value = value, .set_bits = set, .clear_bits = clear, .why = "polled: hold the bits it waits for" };
+            return .{ .model = if (r.writes > 0) "rw" else "ro", .value = value, .set_bits = set, .clear_bits = clear, .why = if (r.writes > 0) "polled and written: storage, with the bits it waits for held" else "polled: hold the bits it waits for" };
+        if (r.writes > 0 and (r.rb_count == 0 or r.rb_match * 2 >= r.rb_count))
+            return .{ .model = "rw", .value = value, .why = if (r.rb_count > 0) "reads back what was written: storage" else "written, never read back: storage" };
         if (r.reads == 1 and r.writes == 0)
             return .{ .model = "ro", .value = value, .why = "read once: an ID, calibration or reset-cause register" };
+        if (r.writes > 0 and unmodelled)
+            return .{ .model = "rw", .value = value, .why = "written; nothing modelled it, so reads gave 0: storage first" };
         if (r.writes > 0)
             return .{ .model = "rw", .value = value, .why = "written, and reads back something else: a status or self-clearing register" };
         return .{ .model = "ro", .value = value, .why = "read, never written" };
@@ -560,7 +566,9 @@ pub const Report = struct {
                     try line.writer.print("{s} reads back what was written ({d} of {d} reads after a write): storage is enough", .{ name, r.rb_match, r.rb_count });
                 } else {
                     const mm = r.rb_mismatch.?;
-                    try line.writer.print("{s}: 0x{x} written at pc 0x{x:0>8}, then 0x{x} read at pc 0x{x:0>8} ({d} of {d} reads after a write differ): a status or read-only register", .{ name, mm.written, mm.write_pc, mm.read, mm.read_pc, r.rb_count - r.rb_match, r.rb_count });
+                    if (self.windows.items[r.window].name == null) {
+                        try line.writer.print("{s}: 0x{x} written at pc 0x{x:0>8}, then read at pc 0x{x:0>8}; nothing models it, so the read gave 0x{x}: model it as storage first", .{ name, mm.written, mm.write_pc, mm.read_pc, mm.read });
+                    } else try line.writer.print("{s}: 0x{x} written at pc 0x{x:0>8}, then 0x{x} read at pc 0x{x:0>8} ({d} of {d} reads after a write differ): a status or read-only register", .{ name, mm.written, mm.write_pc, mm.read, mm.read_pc, r.rb_count - r.rb_match, r.rb_count });
                 }
                 try jw.beginObject();
                 try jw.objectField("kind");
