@@ -4817,6 +4817,69 @@ reused rather than rebuilt:
   (percommit `agent`) runs `--json`, the report and scaffold on the P2IM
   PLC, MicroPython and the ESP32-C3 hello_world (exit 2 without them).
 
+**AG-1, AG-2, AG-3, AG-6 results (2026-11-27).** Done as designed, with
+these decisions an agent-user should know:
+
+- `emu --json`: stdout is the object, the console inside it (first MiB);
+  a run that fails at setup or on its command line still prints one
+  object (`exit_code`, `error`). The stop's `kind` is a fixed vocabulary
+  (docs/json.md); `--stop-on unmodelled` is a new kind and exit status 4.
+  The history is the last 16 blocks entered, not instructions (a block
+  hook, only under `--json`); the backtrace is one level (the link
+  register, or the M profile's exception frame) -- there is no unwinder.
+- The report keys registers by where the access lands (a bit-band write
+  counts against its word, its value not kept); with an SVD an unmodelled
+  window is the SVD's peripheral, else its 4 KiB page. Under `"unmapped":
+  "fault"` an unmodelled access is recorded as issued (it never
+  completes). A poll's bits come from M10f's inference where it runs (not
+  under `"fuzz"` without models); Thumb's `cmp reg, #0; beq` loop is not
+  inferred (the flag arithmetic hides the compare from `inferSet`), and
+  the report then guesses "anything but what it reads", marked
+  `guess: true`. A site that read more than two values with nothing
+  inferred is not a poll (counters, an RNG).
+- On real firmware: the PLC stuck on PWR.CSR ODRDY (bit 16, from the IR)
+  after an HSERDY timeout; scaffold's models from that report move it to
+  ODSWRDY (bit 17). MicroPython with no models spins on
+  CLOCK.EVENTS_LFCLKSTARTED, then (models from the report) on
+  EVENTS_HFCLKSTARTED. The ESP32-C3 without its timers stops (exit 4) at
+  the 2nd-stage bootloader's TIMG0 write-protect key; the scaffolded stub
+  lets it load the app.
+- Scaffold: Cortex-M from an ELF (segments, the vector table's SP,
+  segments 16 MiB or more from flash as small ROMs -- the nRF51's UICR) or
+  a raw image (M17's base finder over the usual flash bases); other
+  architectures get one RAM region over the segments (a raw one needs
+  `--machine`). The default core for `armv7m` is the Cortex-M4. Models are
+  `periph_<name>.lua` (never a shipped plugin's name), with `aligned32`,
+  and a device modelled in an earlier round is not regenerated: the next
+  poll on it is a line the agent adds.
+- M10f's passthrough (FZ-1's finding): passthrough is now a value stored
+  back to the address it came from (also through a literal-pool address
+  loaded twice) or a whole word kept elsewhere (HAL's `tmpreg`, -O0
+  frame slots); a byte or halfword stored elsewhere is data (full-width
+  fuzz). Also a register overwritten after the read no longer carries it
+  (a stale taint gave bogus masks and passthroughs). A rule by store
+  address alone (only a store back) made the P2IM CNC lose half its
+  coverage (366 -> 174 edges) to HAL's dummy reads costing input; the
+  width rule keeps them free. Recorded in fuzz_check.py's CM_MODELS: PLC
+  601 -> 616 edges, CNC 366 -> 426, every FZ-1 family's data register
+  fuzz, every FZ-1 crash exec and input unchanged.
+- SVD: tested on cmsis-svd-data's STM32F429 and nRF51 files (field
+  names: `PWR.CSR [ODRDY]`); a trimmed nRF51 file (Nordic's BSD-3) is
+  committed for the check; ST's are not (their license).
+
+The gate (Debug against this commit's ReleaseFast, a fresh worktree with
+the prerequisites AGENTS.md lists): 0 failed, 0 skipped -- trace 78 of
+78 identical (and -opt1, -defer), snapshot 78 restore exactly, `fuzz` 17
+of 17 (FZ-1's crash execs and inputs unchanged, the new Cortex-M model
+campaigns as recorded), `agent` 14 of 14 in 5 s, run-c/run-lua pass=60,
+every kernel fingerprint, arch all.
+
+Not done (left for AG-4/5/7 and later): the MCP server and `ladybug diff`;
+`--json` on `snapshot info`/`trace info`; `derivedFrom` on a register or
+cluster, and enumerated values, in the SVD reader; regenerating a model
+scaffold wrote before (it extends, never edits). AG-6 is a first cut, to
+be revised after AG-7's trials.
+
 ---
 
 ## 5. Lessons carried over
