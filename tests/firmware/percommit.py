@@ -118,8 +118,14 @@ tracecheck.json):
                  (skipped without /dev/kvm)
   *-disas        tools/{a64,mips,riscv,x86,xtensa}_disas_diff.py: each
                  disassembler against its reference on 60000 random words
-                 (RISC-V's at both XLENs; Xtensa's, objdump, for dc233c and
-                 lx106, skipped without firmware/build_xtensa.sh's toolchain)
+                 (RISC-V's at both XLENs, and riscv(64)-gc-disas the gc
+                 harts' F/D/B/Zicond, llvm-objdump where capstone 5 has
+                 nothing; Xtensa's, objdump, for dc233c and lx106, skipped
+                 without firmware/build_xtensa.sh's toolchain)
+  riscv-gc-fuzz, riscv64-gc-fuzz
+                 tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
+                 programs per XLEN against QEMU 11's gc hart, every
+                 instruction's x, f and fcsr (PLAN.md M24)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -127,11 +133,12 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
-                 the RISC-V32 and RISC-V64 ones, the x86-64 one (from
+                 the RISC-V32, RISC-V64 and RV64GC (M24) ones, the x86-64 one (from
                  reset, through qboot), the Xtensa lx60 one and the AArch64
                  secure chain (TF-A, OP-TEE, Linux) against QEMU's trace, by
                  fingerprint; skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh,
+                 firmware/build_riscv32.sh, build_riscv64.sh, build_riscv64gc.sh,
+                 build_x86_64.sh,
                  build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp- and
                  a64-smp-kernel the two-core boots (PLAN.md M19), both
                  cores' trace by ladybug's own fingerprint

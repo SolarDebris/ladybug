@@ -4730,6 +4730,44 @@ float_status RISC-V sets up; read from its source, confirmed by tests.
   fingerprint of the first 20M instructions and the console to the
   shell prompt, against QEMU.
 
+**Results (2026-11-27).** RVF-1, RVF-2 and RVF-3 done; RVF-4 (H) not
+done -- left for a milestone of its own (two-stage translation, VS/VU,
+the h* CSRs and a nested kernel are bigger than what remained), and V
+stays out.
+
+- **RVF-1/2.** t_fp and t_bitmanip at both XLENs: UART QEMU's, and the
+  trace with the F state identical for 300000 instructions (t_bitmanip on
+  RV32 runs 138467 to its end) -- arch-riscv and arch-riscv64 run them.
+  riscv_disas_diff.py --gc, 60000 words: RV32 39902 match, 0 differ (831
+  capstone-only words: RV32's shifts by 32-63, the x0 hints, as before);
+  RV64 39916 match, 0 differ; ~5200 a run judged by llvm-objdump. The
+  plain RV32/RV64 checks unchanged (0 differ). riscv_fuzz_diff.py
+  --oracle qemu --fp --bitmanip: 0 programs differing (first runs: 20 x
+  60 instructions at each XLEN; the gate's 30 per XLEN).
+- **RVF-3.** firmware/build_riscv64gc.sh builds in ~35 min on tmpfs;
+  OpenSBI comes out byte for byte build_riscv64.sh's (the ABI does not
+  reach it). The console to the shell -- the awk lines, every timestamp
+  -- is QEMU's byte for byte on the first boot (riscv64gc-virt.*.console);
+  the first 20M instructions agree with QEMU's streamed trace line for
+  line (percommit riscv64gc-kernel by fingerprint).
+- **QEMU's ways, confirmed by tests:** FS goes Dirty after FEQ/FLT/FLE or
+  FCVT-to-int only when a flag new to fflags is raised, so an inexact
+  FCVT with NX already set leaves Clean; FSFLAGS/FSRM/CSRW to the F CSRs
+  dirty; FSW, FMV.X.W, FCLASS do not. A refused rounding mode is raised
+  by a run-time helper (the clock does not count it). Exact conversions
+  (FCVT.D.S/W/WU) still check rm. Capstone 5 decodes FCVT.D.S/W/WU only
+  with rm 000 and none of B or Zicond; LLVM 23 prints the others with
+  `, dyn` etc. Buildroot's busybox awk has no libm (the init script's
+  roots and series are by hand).
+- **Gate** (Debug vs a ReleaseFast reference, fc85e14+): 0 failed, 0
+  skipped; arch riscv 17/17, riscv64 19/19; riscv(64)-gc-fuzz 30
+  programs each, 0 differing; riscv64gc-kernel 20M agree; every existing
+  trace, fingerprint and console unchanged.
+- **Not done:** H (RVF-4); Zfa, Zfh, Zicbo*, Zawrs, Sstc, Svadu stay off
+  on the gc harts; the GDB stub has no F registers; no 32-bit (rv32gc)
+  Linux image -- the RV32 gc hart is covered by the arch suite, the disas
+  check and the fuzz differ only.
+
 ### M25 — Multiple cores and ARM, finished (proposed 2026-11-24)
 
 M19's and M20's EL2/EL3 not-done lists.
