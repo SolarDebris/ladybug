@@ -20,7 +20,7 @@ const usage =
     \\  run <image>     boot an x86 image under KVM and run it
     \\  emu <firmware>  emulate firmware on a machine described in JSON
     \\  fuzz <firmware> fuzz firmware (standalone, or an AFL++ forkserver)
-    \\  info            report what this host's KVM supports
+    \\  info [--json]   report what this host's KVM supports
     \\  disas <file>    disassemble a file without running it
     \\  snapshot <file> describe a snapshot (a KVM one, or an emu one)
     \\  snapshot info FILE      an emu snapshot: machine, registers, memory, devices
@@ -35,7 +35,7 @@ const usage =
     \\                  snapshot, start the interpreter from it, and compare
     \\                  every register after every step to the halt
     \\                  (--snapshot-out: write the first one and stop)
-    \\  inspect FILE [--machine M]
+    \\  inspect FILE [--machine M] [--json]
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
     \\                  entry, and for a raw image the base finder's guesses
@@ -265,7 +265,7 @@ fn dispatch(
             break :blk 0;
         },
         .run => cmdRun(gpa, io, rest, out, err),
-        .info => cmdInfo(gpa, out, err),
+        .info => cmdInfo(gpa, rest, out, err),
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
         .trace => cmdTrace(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
@@ -472,6 +472,24 @@ fn cmdDisas(
 ) !u8 {
     var diag = cli.Diagnostic{};
     const opts = cli.parseDisas(args, &diag) catch |e| return usageError(err, e, diag);
+    if (!opts.json) return disasTo(gpa, io, opts, out, err);
+    // `--json`: JSON lines, one per instruction (`ladybug.disas/1`), from
+    // the listing the disassemblers print.
+    var listing: Io.Writer.Allocating = .init(gpa);
+    defer listing.deinit();
+    const code = try disasTo(gpa, io, opts, &listing.writer, err);
+    var lines = std.mem.splitScalar(u8, listing.written(), '\n');
+    while (lines.next()) |l| try AgentJson.writeListingLine(out, l);
+    return code;
+}
+
+fn disasTo(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    opts: cli.DisasOptions,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
 
     const elf_arch: loader.ElfArch = switch (opts.arch) {
         .armv8a => .aarch64,
@@ -1500,12 +1518,56 @@ fn reportDevices(m: *machine.Machine, err: *Io.Writer) !void {
     }
 }
 
-fn cmdInfo(gpa: std.mem.Allocator, out: *Io.Writer, err: *Io.Writer) !u8 {
+fn cmdInfo(gpa: std.mem.Allocator, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    var json = false;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--json")) json = true else {
+            try err.print("ladybug info: unknown option '{s}' (it takes --json)\n", .{a});
+            return 2;
+        }
+    }
     var sys = kvm.Kvm.open() catch |e| {
         try explainMachineError(err, e);
+        if (json) try AgentJson.writeFailure(out, AgentJson.schema.info, 1, @errorName(e));
         return 1;
     };
     defer sys.deinit();
+    if (json) {
+        // `ladybug.info/1` (docs/json.md).
+        var jw: std.json.Stringify = .{ .writer = out };
+        try jw.beginObject();
+        try jw.objectField("schema");
+        try jw.write(AgentJson.schema.info);
+        try jw.objectField("exit_code");
+        try jw.write(0);
+        try jw.objectField("version");
+        try jw.write(ladybug.version);
+        try jw.objectField("kvm_api_version");
+        try jw.write(try sys.apiVersion());
+        try jw.objectField("max_vcpus");
+        try jw.write(sys.checkExtension(abi.CAP.MAX_VCPUS));
+        try jw.objectField("max_memslots");
+        try jw.write(sys.checkExtension(abi.CAP.NR_MEMSLOTS));
+        try jw.objectField("capabilities");
+        try jw.beginObject();
+        const jcaps = [_]struct { []const u8, u32 }{
+            .{ "user_memory", abi.CAP.USER_MEMORY },
+            .{ "set_tss_address", abi.CAP.SET_TSS_ADDR },
+            .{ "extended_cpuid", abi.CAP.EXT_CPUID },
+            .{ "guest_debug", abi.CAP.SET_GUEST_DEBUG },
+            .{ "irqchip", abi.CAP.IRQCHIP },
+            .{ "xsave", abi.CAP.XSAVE },
+            .{ "immediate_exit", abi.CAP.IMMEDIATE_EXIT },
+        };
+        for (jcaps) |c| {
+            try jw.objectField(c[0]);
+            try jw.write(sys.checkExtension(c[1]) != 0);
+        }
+        try jw.endObject();
+        try jw.endObject();
+        try out.writeByte('\n');
+        return 0;
+    }
 
     try out.print("KVM API version:      {d}\n", .{try sys.apiVersion()});
     try out.print("vCPU mmap size:       {d} bytes\n", .{sys.vcpu_mmap_size});

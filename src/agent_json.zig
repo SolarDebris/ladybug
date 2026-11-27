@@ -471,6 +471,30 @@ pub const Keep = struct {
     }
 };
 
+/// One line of a disassembly listing (`ADDR:  BYTES  TEXT`, every
+/// disassembler's form) as a `ladybug.disas/1` JSON line. Lines that are
+/// not an instruction (a blank, a label) are skipped.
+pub fn writeListingLine(w: *Io.Writer, line: []const u8) !void {
+    const colon = std.mem.indexOf(u8, line, ": ") orelse return;
+    const addr = std.fmt.parseInt(u64, std.mem.trim(u8, line[0..colon], " "), 16) catch return;
+    const rest = std.mem.trimStart(u8, line[colon + 1 ..], " ");
+    const gap = std.mem.indexOf(u8, rest, "  ") orelse rest.len;
+    const bytes = rest[0..gap];
+    const text = std.mem.trim(u8, rest[gap..], " ");
+    var jw: Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("schema");
+    try jw.write(schema.disas);
+    try jw.objectField("addr");
+    try hex(&jw, addr);
+    try jw.objectField("bytes");
+    try jw.write(bytes);
+    try jw.objectField("text");
+    try jw.write(text);
+    try jw.endObject();
+    try w.writeByte('\n');
+}
+
 /// A JSON object for a command that ended before it had anything else to
 /// say: `{"schema": ..., "exit_code": N, "error": "..."}`.
 pub fn writeFailure(w: *Io.Writer, schema_name: []const u8, code: u8, message: ?[]const u8) !void {
@@ -562,6 +586,19 @@ test "the recent-block ring keeps the last N, oldest first" {
     try testing.expectEqual(Recent.N, got.len);
     try testing.expectEqual(4, got[0]);
     try testing.expectEqual(19, got[got.len - 1]);
+}
+
+test "a listing line becomes a disas JSON line" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeListingLine(&out.writer, "0800359c:  f042 0201  orr r2, r2, #0x1");
+    try writeListingLine(&out.writer, "");
+    try writeListingLine(&out.writer, "0000000000000004:  00000000   .inst 0x00000000");
+    try testing.expectEqualStrings(
+        \\{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1"}
+        \\{"schema":"ladybug.disas/1","addr":"0x00000004","bytes":"00000000","text":".inst 0x00000000"}
+        \\
+    , out.written());
 }
 
 test "Keep keeps the head or the tail" {

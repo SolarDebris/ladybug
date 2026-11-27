@@ -205,6 +205,8 @@ const fuzz_usage =
     \\      --end-output TEXT  an exec whose console prints TEXT ends there, ok
     \\                         (the harness's prompt for its next input)
     \\      --semihosting      treat BKPT 0xAB as semihosting
+    \\      --json             standalone: the result as one JSON object on stdout
+    \\                         (docs/json.md, ladybug.fuzz/1) in place of done:
     \\
     \\A fault is a crash: fuzzing stops at the first one (use --deliver-faults
     \\to run handlers). An input is a crash, a hang (over --max-insns), or ok.
@@ -316,6 +318,49 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     try report(err, i, fz, monoNs() - start_ns);
     // Persist any MMIO models discovered during the run.
     session.saveModels(io) catch |e| try err.print("  could not write MMIO models: {t}\n", .{e});
+    if (opts.json) {
+        // `ladybug.fuzz/1` (docs/json.md): the same facts as the `done:`
+        // and `first crash:` lines.
+        const aj = ladybug.agent_json;
+        var syms = try aj.Symbols.init(gpa, &session.image, std.mem.eql(u8, session.traceArch().arch, "arm-m"));
+        defer syms.deinit();
+        var jw: std.json.Stringify = .{ .writer = out };
+        try jw.beginObject();
+        try jw.objectField("schema");
+        try jw.write(aj.schema.fuzz);
+        try jw.objectField("exit_code");
+        try jw.write(@as(u8, if (crashes > 0) 1 else 0));
+        try jw.objectField("execs");
+        try jw.write(fz.stats.execs);
+        try jw.objectField("edges");
+        try jw.write(fz.stats.edges);
+        try jw.objectField("queue_finds");
+        try jw.write(saved);
+        try jw.objectField("crashes_saved");
+        try jw.write(crashes);
+        try jw.objectField("crashing_execs");
+        try jw.write(fz.stats.crashes);
+        try jw.objectField("out");
+        try jw.write(opts.out);
+        // Saved crash inputs are <out>/crashes/id-000001, ...
+        try jw.objectField("crash_dir");
+        try jw.write(crash_path);
+        try jw.objectField("first_crash");
+        if (first_crash) |n| {
+            try jw.beginObject();
+            try jw.objectField("exec");
+            try jw.write(n);
+            try jw.objectField("retired");
+            try jw.write(first_result.retired);
+            try jw.objectField("stop");
+            const cause: aj.Cause = if (first_result.marker) |m| .{ .marker = .{ .action = @tagName(m.action), .text = m.text } } else .none;
+            try aj.writeStop(&jw, first_result.stop, cause, &syms, 0);
+            try jw.endObject();
+        } else try jw.write(null);
+        try jw.endObject();
+        try out.writeByte('\n');
+        return if (crashes > 0) 1 else 0;
+    }
     try out.print(
         "done: {d} execs, {d} edges, {d} queue finds, {d} crash input(s) saved from {d} crashing exec(s)\n",
         .{ fz.stats.execs, fz.stats.edges, saved, crashes, fz.stats.crashes },
