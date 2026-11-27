@@ -1,0 +1,164 @@
+---
+name: rehost
+description: Rehost a firmware image in ladybug -- build the machine file, peripheral models and checks that make it boot. Use when given a firmware image (ELF, raw .bin, HEX) with no machine file, when a firmware stalls in ladybug on a peripheral it does not model, or when asked to write a peripheral model for one.
+---
+
+# Rehosting a firmware image
+
+The goal: the firmware reaches its **console output or its main loop** in
+`ladybug emu`, with every device it needs on the way modelled well enough.
+The loop is *identify, scaffold, run, read the report, model, verify*,
+round after round, each round moving the stop further into the boot.
+Every command below has `--json`; read that, not the text. The schemas,
+stop kinds and exit codes are docs/json.md.
+
+Run every ladybug command under `timeout -s KILL N`. Keep each round's
+files in its own directory (`board/r1`, `board/r2`, ...) so a wrong guess
+can be undone.
+
+## 1. Identify
+
+```sh
+ladybug inspect IMAGE --json
+```
+
+`format`, `elf_arch`, `segments`, `entry`, and for a raw image the base
+finder's `candidates`. Then find the part: strings in the image (`strings
+IMAGE | grep -i -E 'stm32|nrf|esp|sam|lpc|version'`), the symbols
+(`symbols` > 0 means `nm` names the HAL), the vector table's size. For a
+Cortex-M part, get its CMSIS-SVD (the cmsis-svd-data repository has most
+vendors'): it names every register in what follows.
+
+If `machines/` holds the same board or a close one (`grep -l` its name or
+its UART's base address there), start from it with `--machine` below
+instead of from nothing: its CPU, memory map and devices are verified
+against QEMU.
+
+Done when you know the architecture, the core, and where flash and RAM
+are -- or which of them scaffold will have to guess.
+
+## 2. Scaffold
+
+```sh
+ladybug scaffold IMAGE --svd PART.svd --out board/r1 --json
+```
+
+Writes `board/r1/machine.json`. Read every entry of `notes`: each is a
+guess (the core, the sizes, an STM32's flash alias at 0) to confirm against
+the datasheet. `"unmapped": "log"` makes every access to a device nobody
+models read 0 and print an `unmapped ...` line, which is what the next
+step needs.
+
+## 3. Run
+
+```sh
+ladybug emu -M board/r1/machine.json --max-insns 5000000 --json \
+    --mmio-report board/r1/report.json --svd PART.svd IMAGE > board/r1/run.json
+```
+
+Read `stop` first:
+
+| `stop.kind` | What it usually means | Next |
+|---|---|---|
+| `budget` | still running: check `console`, and the report's stuck polls | step 4 |
+| `unmodelled` (`--stop-on unmodelled`) | the first access nothing claims | model that device |
+| `unmapped_fetch`, `mem_fault`, `unmapped_read`/`_write` | a wrong memory map (flash too small, RAM missing, a base off), or a device read returned garbage that became a pointer | `backtrace`, `recent_blocks`, `disassembly`; fix the map or the model |
+| `undefined_instruction` | the wrong core (FPU or DSP instructions on a core without them), or executing data | `--cpu`, or the map |
+| `fault_loop`, `lockup` | stuck in a fault handler: the `backtrace`'s exception frame says where it faulted | as for the fault |
+| `wfi` | waiting for an interrupt nothing raises: a timer or a UART interrupt to model | model it, or `interrupts` in the machine file |
+| `plugin_error` (exit 3) | your Lua model raised an error: `stop.message` | fix the model |
+
+`--stop-on unmodelled` (exit 4) ends the run at the first unclaimed
+access: the quickest way to see the next device the boot needs.
+
+## 4. Read the report
+
+`board/r1/report.json` (`ladybug.mmio-report/1`): `patterns` first, most
+useful first.
+
+- **poll, `stuck: true`**: the firmware is spinning on a register right
+  now; `summary` says which bit it waits for (`waits ... for bit 17 of
+  RCC.CR [HSERDY] to be set`). This is the stall to fix first.
+- **poll, `stuck: false`**: a wait it left (or timed out of: `then went on
+  with the value unchanged`). A timeout usually still matters: HAL code
+  returns an error and takes a different path.
+- **read_back**: a register read after it was written. Echoing what was
+  written means storage is enough; on a modelled device, a mismatch means
+  a status or read-only register.
+- **read_once**: an ID, calibration or reset-cause register: give it the
+  value the datasheet says.
+
+`windows[].registers[].suggest` is the per-register guess scaffold uses:
+`rw` (storage) or `ro`, the value to read, the bits to hold.
+
+## 5. Model
+
+Generate a model for every device the report saw unmodelled, into the
+next round's directory:
+
+```sh
+ladybug scaffold IMAGE --svd PART.svd --machine board/r1/machine.json \
+    --report board/r1/report.json --out board/r2
+```
+
+Each `board/r2/periph_<name>.lua` holds a register table, the bits a poll
+waits for held set or clear (`HOLD_SET`, `HOLD_CLEAR`), and every guess as
+a comment. Edit them: a device already modelled by an earlier round is not
+regenerated, so a new stuck poll on it (`ODSWRDY` after `ODRDY`) is a
+line you add to its `HOLD_SET`. Write a real model where behaviour
+matters -- a UART that prints, a timer that interrupts. docs/plugins.md is
+the API; worked examples:
+
+- `tests/firmware/plugins/stm32.lua`: STM32 RCC (ready bits following
+  enable bits), a register file with set/read-only bits, a USART that
+  prints (`dev:console_write`) and receives (`dev:console_read`) with its
+  interrupt;
+- `tests/firmware/plugins/nrf.lua`: nRF CLOCK events and tasks, RTC,
+  TIMER and UART with `dev:schedule` timers;
+- `plugins/uart.lua` (PL011), `plugins/ns16550.lua`,
+  `plugins/esp32c3.lua` (a whole SoC).
+
+A built-in model needs no Lua for a register you only need to stub:
+`"plugin": "builtin"`, model `constant`, `set`, `passthrough` or
+`regfile` (docs/machine-file.md, "Built-in models").
+
+Then run again (step 3) with `board/r2/machine.json`. Done with a round
+when the stop has moved past the stall the round addressed.
+
+## 6. Verify
+
+The boot is right when it does what the firmware does on hardware, not
+just when it stops stalling:
+
+- the firmware's own output: `console` in the run's JSON, or end the run
+  on it with `--end-output "TEXT"` (exit 0) and catch failures with
+  `--crash-output "TEXT"` (exit 1);
+- a reference: for a board QEMU models, `tools/qemu_trace_diff.py`
+  compares the trace instruction by instruction (Cortex-M); for the others
+  the arch suites' oracles in `tests/firmware/oracle_*.py` show how;
+- the report again: no stuck poll, no unmodelled device at the stop.
+
+## 7. Snapshot past solved stages
+
+Once a boot stage is right, stop re-running it:
+
+```sh
+ladybug emu -M board/r3/machine.json --snapshot-at pc=main --snapshot-out board/main.snap IMAGE
+ladybug emu -M board/r3/machine.json --restore board/main.snap --json ...
+```
+
+`--snapshot-at` also takes `insn=N` and `output=TEXT`. A restored run's
+`--max-insns` counts the instructions the snapshot already holds
+(`retired`): add the budget to it. A snapshot names
+its machine file, image and plugins by hash: one taken before a model
+changed is refused on restore (`--force` overrides, for a change that does
+not touch the saved state). A snapshot is also where `ladybug fuzz --start
+snapshot:FILE` begins.
+
+## Done
+
+The firmware prints its banner or reaches its main loop; the final report
+has no stuck poll and no unmodelled access on the path; the machine file
+and each model carry the datasheet's values where they were guesses. Leave
+behind the machine file, the models, and the command that shows it
+working.

@@ -7,6 +7,7 @@
 - [The snapshot format](/docs/snapshot-format.md)
 - [The trace format](/docs/trace-format.md)
 - [Machine files](/docs/machine-file.md) and [peripheral plugins](/docs/plugins.md)
+- [Machine-readable output (`--json`), the MMIO report, exit codes](/docs/json.md); rehosting a new image: [AGENTS.md](/AGENTS.md) and [the rehost skill](/.claude/skills/rehost/SKILL.md)
 
 A hypervisor for reverse engineering and security research, in Zig. Point it at
 a blob of x86 code and watch what it does: trace every instruction, break on

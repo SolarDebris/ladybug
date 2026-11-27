@@ -18,6 +18,7 @@ pub const Command = enum {
     snapshot,
     trace,
     inspect,
+    scaffold,
     kvmcheck,
     help,
     version,
@@ -33,6 +34,7 @@ pub const Command = enum {
             .{ "snapshot", Command.snapshot },
             .{ "trace", Command.trace },
             .{ "inspect", Command.inspect },
+            .{ "scaffold", Command.scaffold },
             .{ "kvmcheck", Command.kvmcheck },
             .{ "help", Command.help },
             .{ "-h", Command.help },
@@ -102,6 +104,8 @@ pub const ParseError = error{
     BadDumpItem,
     /// `--format` names no image format ladybug reads.
     BadFormat,
+    /// `--stop-on` names no stop condition ladybug knows.
+    BadStopOn,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -377,6 +381,19 @@ pub const EmuOptions = struct {
     entry: ?u64 = null,
     /// `--format F`: the image's format, instead of detecting it.
     format: ?loader.Format = null,
+    /// `--json`: stdout is one JSON object (docs/json.md, `ladybug.emu/1`)
+    /// with the guest's console inside it (PLAN.md M27 AG-1).
+    json: bool = false,
+    /// `--mmio-report FILE`: every access outside RAM/ROM, grouped by
+    /// device and register, with the patterns found, as JSON
+    /// (`ladybug.mmio-report/1`; PLAN.md M27 AG-2).
+    mmio_report: []const u8 = "",
+    /// `--svd FILE`: a CMSIS-SVD file naming the report's peripherals,
+    /// registers and fields.
+    svd: []const u8 = "",
+    /// `--stop-on unmodelled`: stop at the first access that no device
+    /// or memory region claims (exit status 4).
+    stop_on_unmodelled: bool = false,
 
     /// The analysis scripts (`--script`).
     pub fn scripts(self: *const EmuOptions) []const []const u8 {
@@ -537,6 +554,16 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.entry = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--format")) {
             opts.format = loader.Format.parse(try next(args, &i, diag)) orelse return ParseError.BadFormat;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            opts.json = true;
+        } else if (std.mem.eql(u8, a, "--mmio-report")) {
+            opts.mmio_report = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--svd")) {
+            opts.svd = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--stop-on")) {
+            const v = try next(args, &i, diag);
+            if (!std.mem.eql(u8, v, "unmodelled")) return ParseError.BadStopOn;
+            opts.stop_on_unmodelled = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -647,6 +674,9 @@ pub const FuzzOptions = struct {
     console_input: bool = false,
     /// `--crash-output S`, `--end-output S`: console markers.
     markers: Markers = .{},
+    /// `--json`: the campaign's result as one JSON object on stdout
+    /// (`ladybug.fuzz/1`), in place of the `done:` lines.
+    json: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -714,6 +744,8 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.deliver_faults = true;
         } else if (std.mem.eql(u8, a, "--console-input")) {
             opts.console_input = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            opts.json = true;
         } else if (try opts.markers.parse(args, &i, diag)) {
             // --crash-output / --end-output
         } else if (a.len > 1 and a[0] == '-') {
@@ -746,6 +778,8 @@ pub const DisasOptions = struct {
     /// Decode one instruction at the start of each `stride`-byte slot
     /// rather than a stream (x86 only; 0 for a stream).
     stride: u32 = 0,
+    /// `--json`: JSON lines, one per instruction (`ladybug.disas/1`).
+    json: bool = false,
 };
 
 /// Parse the arguments after `disas`: `--arch armv7m|armv7em|armv6m|armv8m.base|armv8m.main|armv8.1m.main|armv8a|mips32r2|mips32r2el|rv32imac|rv64imac|rv32gc|rv64gc|xtensa-dc233c|xtensa-lx106|x86-16|x86-32|x86-64 [--base ADDR] [--stride N] FILE`.
@@ -804,6 +838,8 @@ pub fn parseDisas(args: []const []const u8, diag: *Diagnostic) ParseError!DisasO
             const v = try next(args, &i, diag);
             opts.stride = std.fmt.parseInt(u32, v, 0) catch return ParseError.BadNumber;
             if (opts.stride == 0) return ParseError.BadNumber;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            opts.json = true;
         } else if (a.len > 1 and a[0] == '-') {
             return ParseError.UnknownOption;
         } else {
@@ -1034,6 +1070,7 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.IncompleteFuzzDirs => "standalone fuzzing needs both --corpus and --out",
         ParseError.BadDumpItem => "-d takes a list of op, op_opt",
         ParseError.BadFormat => "--format takes elf, bin, ihex, srec, uimage, fit or android",
+        ParseError.BadStopOn => "--stop-on takes unmodelled",
     };
 }
 
@@ -1353,6 +1390,21 @@ test "disas parses an architecture and a base" {
     const x = try parseDisas(&.{ "--arch", "x86-64", "--stride", "16", "c.bin" }, &diag);
     try testing.expectEqual(DisasArch.x86_64, x.arch);
     try testing.expectEqual(16, x.stride);
+    try testing.expect((try parseDisas(&.{ "--json", "c.bin" }, &diag)).json);
+}
+
+test "emu parses the agent options (PLAN.md M27)" {
+    var diag = Diagnostic{};
+    const o = try parseEmu(&.{ "--machine", "m", "--json", "--mmio-report", "r.json", "--svd", "d.svd", "--stop-on", "unmodelled", "fw" }, &diag);
+    try testing.expect(o.json);
+    try testing.expectEqualStrings("r.json", o.mmio_report);
+    try testing.expectEqualStrings("d.svd", o.svd);
+    try testing.expect(o.stop_on_unmodelled);
+    try testing.expectError(ParseError.BadStopOn, parseEmu(&.{ "--machine", "m", "--stop-on", "fault", "fw" }, &diag));
+    const plain = try parseEmu(&.{ "--machine", "m", "fw" }, &diag);
+    try testing.expect(!plain.json and !plain.stop_on_unmodelled and plain.mmio_report.len == 0);
+    const f = try parseFuzz(&.{ "--machine", "m", "--corpus", "c", "--out", "o", "--json", "fw" }, &diag);
+    try testing.expect(f.json);
 }
 
 test "fuzz parses its modes and start points" {

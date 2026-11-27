@@ -3,8 +3,9 @@
 //!
 //! When a peripheral register is read, the firmware does one of a few things
 //! with the value, and the lifted IR shows which: it masks a bit and branches
-//! on it, compares it against a command byte, stores it straight back, or
-//! ignores it. Reading that off the IR lets ladybug fuzz only the bits the
+//! on it, compares it against a command byte, stores it back to the
+//! register (a read-modify-write: passthrough), stores a byte of it into a
+//! buffer (data: fuzzed in full), or ignores it. Reading that off the IR lets ladybug fuzz only the bits the
 //! firmware actually uses, the way a per-site model does -- without a config
 //! written by hand.
 //!
@@ -39,7 +40,9 @@ pub fn infer(block: *const ir.Block, ld_index: usize) ?Model {
     if (block.temps.items.len > tainted.len) return null;
     tainted[ld.dst.index()] = true;
 
-    var stored_back = false; // the value written straight back somewhere
+    var stored_back = false; // the value written back to the address it came from
+    var stored_word = false; // ...or kept whole somewhere else (a register value)
+    var stored_elsewhere = false; // ...or a byte or halfword of it stored: data
     var and_mask: ?u64 = null; // the (single) AND mask applied
     var multi_mask = false; // more than one distinct AND mask -> not a bitextract
     var masked_control = false; // a masked value fed a branch (the bit-test shape)
@@ -55,11 +58,33 @@ pub fn infer(block: *const ir.Block, ld_index: usize) ?Model {
             if (a.isNone()) continue;
             if (tainted[a.index()]) tainted_arg = true else if (constOf(block, a)) |c| other_const = c;
         }
-        if (!tainted_arg) continue;
+        if (!tainted_arg) {
+            // A register written from something else no longer holds the
+            // value (`movs r3, #2` after `ldr r3, [r3, #64]`): what is
+            // stored from it later is not the register's.
+            if (!inst.dst.isNone()) tainted[inst.dst.index()] = false;
+            if (!inst.dst2.isNone()) tainted[inst.dst2.index()] = false;
+            continue;
+        }
 
         switch (inst.op) {
             .guest_st => {
-                if (!inst.args[1].isNone() and tainted[inst.args[1].index()]) stored_back = true;
+                // Passthrough is a value written back to the register it
+                // came from (a read-modify-write), or a whole register
+                // kept in memory (STM32 HAL's `tmpreg = RCC->APB1ENR`, an
+                // -O0 local in a frame slot). A byte or halfword of it
+                // stored elsewhere is data -- a receive register's byte
+                // going into a buffer -- and keeps full-width fuzzing.
+                // FZ-1 found the old rule (any store: passthrough) starving
+                // every UART receive loop, which then read back the last
+                // value written there, 0 (PLAN.md M27 AG-3).
+                if (!inst.args[1].isNone() and tainted[inst.args[1].index()]) {
+                    if (sameValue(block, ld.args[0], ld_index, inst.args[0], i, 3)) {
+                        stored_back = true;
+                    } else if (@intFromEnum(inst.mem.size) < 4) {
+                        stored_elsewhere = true;
+                    } else stored_word = true;
+                }
             },
             .bit_and => {
                 if (other_const) |m| {
@@ -76,11 +101,12 @@ pub fn infer(block: *const ir.Block, ld_index: usize) ?Model {
             else => {},
         }
 
-        if (!inst.dst.isNone() and taintsForward(inst.op)) tainted[inst.dst.index()] = true;
-        if (!inst.dst2.isNone() and taintsForward(inst.op)) tainted[inst.dst2.index()] = true;
+        if (!inst.dst.isNone()) tainted[inst.dst.index()] = taintsForward(inst.op);
+        if (!inst.dst2.isNone()) tainted[inst.dst2.index()] = taintsForward(inst.op);
     }
 
-    if (stored_back) return .passthrough;
+    if (stored_back or (stored_word and !stored_elsewhere)) return .passthrough;
+    if (stored_elsewhere) return null;
     if (masked_control and !multi_mask) {
         if (and_mask) |m| return maskModel(m);
     }
@@ -134,6 +160,75 @@ fn taintsForward(op: ir.Opcode) bool {
         => true,
         else => false,
     };
+}
+
+/// Do `a` (as read at instruction `ai`) and `b` (at `bi`, later) hold the
+/// same value? The same constant; the same global not written in between;
+/// or the same operation on operands that are the same (to `depth`
+/// levels): `ldr r2, [r3, #8] ... str r2, [r3, #8]` lifts to two `add`s of
+/// r3 and 8.
+fn sameValue(block: *const ir.Block, a: ir.TempRef, ai: usize, b: ir.TempRef, bi: usize, depth: u8) bool {
+    if (a.isNone() or b.isNone()) return false;
+    const ca = valueOf(block, a, ai);
+    const cb = valueOf(block, b, bi);
+    if (ca != null and cb != null) return ca.? == cb.?;
+    const temps = block.temps.items;
+    if (a == b) {
+        // A global must keep its value between the two reads.
+        if (temps[a.index()].kind == .global) return !writtenBetween(block, a, ai, bi);
+        return defOf(block, a, ai) == defOf(block, b, bi);
+    }
+    if (depth == 0) return false;
+    const da = defOf(block, a, ai) orelse return false;
+    const db = defOf(block, b, bi) orelse return false;
+    const x = block.insts.items[da];
+    const y = block.insts.items[db];
+    if (x.op != y.op or x.imm != y.imm or x.cond != y.cond) return false;
+    switch (x.op) {
+        .mov, .add, .sub, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ext32u, .extu_i32_i64, .extrl_i64_i32 => {},
+        // Two loads of one address with no store between: the register's
+        // address fetched twice from a literal pool (`ldr r2, [pc, #56];
+        // ldr r3, [pc, #56]`, a compiler's read-modify-write).
+        .guest_ld => {
+            if (!std.meta.eql(x.mem, y.mem)) return false;
+            var k = @min(da, db) + 1;
+            while (k < @max(da, db)) : (k += 1) if (block.insts.items[k].op == .guest_st) return false;
+        },
+        else => return false,
+    }
+    const shape = ir.op.shapeOf(x.op);
+    for (0..shape.args) |k| if (!sameValue(block, x.args[k], da, y.args[k], db, depth - 1)) return false;
+    return true;
+}
+
+/// The constant a temp holds at instruction `at`: an interned constant,
+/// or a temp a `movi` set.
+fn valueOf(block: *const ir.Block, ref: ir.TempRef, at: usize) ?u64 {
+    if (constOf(block, ref)) |c| return c;
+    if (block.temps.items[ref.index()].kind == .global) return null;
+    const d = defOf(block, ref, at) orelse return null;
+    const inst = block.insts.items[d];
+    return if (inst.op == .movi) inst.imm else null;
+}
+
+/// The last instruction before `at` that writes `ref`.
+fn defOf(block: *const ir.Block, ref: ir.TempRef, at: usize) ?usize {
+    var i = @min(at, block.insts.items.len);
+    while (i > 0) {
+        i -= 1;
+        const inst = block.insts.items[i];
+        if (inst.dst == ref or inst.dst2 == ref) return i;
+    }
+    return null;
+}
+
+fn writtenBetween(block: *const ir.Block, ref: ir.TempRef, lo: usize, hi: usize) bool {
+    var i = lo + 1;
+    while (i < hi) : (i += 1) {
+        const inst = block.insts.items[i];
+        if (inst.dst == ref or inst.dst2 == ref) return true;
+    }
+    return false;
 }
 
 fn constOf(block: *const ir.Block, ref: ir.TempRef) ?u64 {
@@ -275,16 +370,102 @@ test "a test of scattered bits infers a masked model" {
     try testing.expectEqual(0xa0, m.masked);
 }
 
-test "storing the value back infers passthrough" {
+test "storing the value back to its register infers passthrough" {
     var block = ir.Block.init(testing.allocator);
     defer block.deinit();
     const v = try B.read(&block);
+    const set = try block.newTemp(.i32);
+    try block.binop(.bit_or, .i32, set, v, try block.constant(.i32, 1));
+    // The same address, made again (as a lifter does for the store).
     const addr2 = try block.newTemp(.i32);
-    try block.movi(.i32, addr2, 0x2000_0000);
-    try block.guestStore(.i32, addr2, v, .{ .size = .l });
+    try block.movi(.i32, addr2, 0x4000_0000);
+    try block.guestStore(.i32, addr2, set, .{ .size = .l });
     try block.exitTb(0);
 
     try testing.expect(infer(&block, B.ldIndex(&block)).? == .passthrough);
+}
+
+test "a byte of the value stored elsewhere is data, not passthrough (FZ-1's receive loop)" {
+    // A receive loop: the data register's byte goes into a RAM buffer
+    // (`lbu a1, 0(s1); sb a1, 0(a0)`). M10f called this passthrough (the
+    // last value written there, 0), which starved the parser of input; it
+    // keeps full-width fuzzing. A whole word kept elsewhere (HAL's
+    // `tmpreg = RCC->APB1ENR`, an -O0 local) stays passthrough.
+    for ([_]bool{ true, false }) |byte| {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const addr2 = try block.newTemp(.i32);
+        try block.movi(.i32, addr2, 0x2000_0000);
+        try block.guestStore(.i32, addr2, v, .{ .size = if (byte) .b else .l });
+        try block.exitTb(0);
+        const m = infer(&block, B.ldIndex(&block));
+        if (byte) try testing.expect(m == null) else try testing.expect(m.? == .passthrough);
+    }
+}
+
+test "a read-modify-write through a base register is passthrough; another base is not" {
+    // ldr r2, [r3, #8]; orr r2, #1; str r2, [r3, #8] -- two adds of r3 and
+    // 8 -- and the same with the store through r4.
+    for ([_]bool{ true, false }) |same| {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const r3 = try block.addGlobal("r3", .i32, 12);
+        const r4 = try block.addGlobal("r4", .i32, 16);
+        const eight = try block.constant(.i32, 8);
+        const a1 = try block.newTemp(.i32);
+        try block.binop(.add, .i32, a1, r3, eight);
+        const v = try block.newTemp(.i32);
+        try block.guestLoad(.i32, v, a1, .{ .size = .l });
+        const set = try block.newTemp(.i32);
+        try block.binop(.bit_or, .i32, set, v, try block.constant(.i32, 1));
+        const a2 = try block.newTemp(.i32);
+        try block.binop(.add, .i32, a2, if (same) r3 else r4, eight);
+        try block.guestStore(.i32, a2, set, .{ .size = .b }); // a byte: elsewhere, it is data
+        try block.exitTb(0);
+        const m = infer(&block, B.ldIndex(&block));
+        if (same) try testing.expect(m.? == .passthrough) else try testing.expect(m == null);
+    }
+}
+
+test "a register overwritten after the read no longer carries it" {
+    // ldr r3, [..]; str r3, [sp, #12]; movs r3, #2; strb r3, [r4, #68]:
+    // the byte stored is the constant, not the register's (PLC's
+    // __HAL_RCC_USART3_CLK_ENABLE then `huart->gState = ...`).
+    var block = ir.Block.init(testing.allocator);
+    defer block.deinit();
+    const v = try B.read(&block);
+    const r3 = try block.addGlobal("r3", .i32, 12);
+    try block.mov(.i32, r3, v);
+    const slot = try block.newTemp(.i32);
+    try block.movi(.i32, slot, 0x2000_0f00);
+    try block.guestStore(.i32, slot, r3, .{ .size = .l });
+    try block.movi(.i32, r3, 2);
+    const field = try block.newTemp(.i32);
+    try block.movi(.i32, field, 0x2000_0044);
+    try block.guestStore(.i32, field, r3, .{ .size = .b });
+    try block.exitTb(0);
+    try testing.expect(infer(&block, B.ldIndex(&block)).? == .passthrough);
+}
+
+test "a read-modify-write whose address comes twice from a literal pool is passthrough" {
+    // ldr r2, [pc, #56]; ldr r3, [pc, #56]; ldr r3, [r3]; orr; str r3, [r2]
+    var block = ir.Block.init(testing.allocator);
+    defer block.deinit();
+    const pool = try block.newTemp(.i32);
+    try block.movi(.i32, pool, 0x0800_59ac);
+    const r2 = try block.newTemp(.i32);
+    try block.guestLoad(.i32, r2, pool, .{ .size = .l });
+    const r3 = try block.newTemp(.i32);
+    try block.guestLoad(.i32, r3, pool, .{ .size = .l });
+    const v = try block.newTemp(.i32);
+    try block.guestLoad(.i32, v, r3, .{ .size = .l });
+    const ld_index = block.insts.items.len - 1;
+    const set = try block.newTemp(.i32);
+    try block.binop(.bit_or, .i32, set, v, try block.constant(.i32, 0x200));
+    try block.guestStore(.i32, r2, set, .{ .size = .l });
+    try block.exitTb(0);
+    try testing.expect(infer(&block, ld_index).? == .passthrough);
 }
 
 test "equality compares infer a value set" {

@@ -12,6 +12,7 @@ const loader = @import("loader.zig");
 const formats = @import("image_formats.zig");
 const basefind = @import("basefind.zig");
 const machine_file = @import("emu/machine_file.zig");
+const agent_json = @import("agent_json.zig");
 
 /// The base finder's instruction set for a machine.
 pub fn archOf(desc: *const machine_file.Machine) basefind.Arch {
@@ -102,7 +103,7 @@ pub fn autoBase(gpa: Allocator, io: Io, machine_path: []const u8, image_path: []
 }
 
 const usage =
-    \\usage: ladybug inspect FILE [--machine M] [--format F]
+    \\usage: ladybug inspect FILE [--machine M] [--format F] [--json]
     \\
     \\  The detected format (ELF, Intel HEX, S-records, uImage, FIT, Android
     \\  boot image, else raw), its header, the segments and the entry. For a
@@ -115,6 +116,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     var path: []const u8 = "";
     var machine_path: []const u8 = "";
     var format: ?loader.Format = null;
+    var json = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -126,6 +128,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             i += 1;
             if (i == args.len) return usageError(err, "--format needs a value");
             format = loader.Format.parse(args[i]) orelse return usageError(err, "unknown --format");
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             try out.writeAll(usage);
             return 0;
@@ -150,8 +154,32 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     };
     defer gpa.free(bytes);
     const fmt = format orelse formats.detect(bytes);
-    try out.print("{s}: {s}, {d} bytes\n", .{ path, fmt.name(), bytes.len });
-    try formats.describe(out, bytes, fmt);
+    // `--json` (PLAN.md M27 AG-1): the same facts as one
+    // `ladybug.inspect/1` object; the text goes nowhere.
+    var discard_buf: [256]u8 = undefined;
+    var discard = Io.Writer.Discarding.init(&discard_buf);
+    const text = if (json) &discard.writer else out;
+    var header: Io.Writer.Allocating = .init(gpa);
+    defer header.deinit();
+    try text.print("{s}: {s}, {d} bytes\n", .{ path, fmt.name(), bytes.len });
+    try formats.describe(if (json) &header.writer else out, bytes, fmt);
+    var jw: std.json.Stringify = .{ .writer = out };
+    if (json) {
+        try jw.beginObject();
+        try jw.objectField("schema");
+        try jw.write(agent_json.schema.inspect);
+        try jw.objectField("path");
+        try jw.write(path);
+        try jw.objectField("format");
+        try jw.write(fmt.name());
+        try jw.objectField("bytes");
+        try jw.write(bytes.len);
+        try jw.objectField("header");
+        try jw.beginArray();
+        var lines = std.mem.splitScalar(u8, header.written(), '\n');
+        while (lines.next()) |l| if (std.mem.trim(u8, l, " ").len > 0) try jw.write(std.mem.trim(u8, l, " "));
+        try jw.endArray();
+    }
 
     if (fmt != .flat) {
         var d = formats.Diagnostic{};
@@ -167,38 +195,118 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             if (d.line > 0) try err.print(" at line {d}", .{d.line});
             if (d.detail.len > 0) try err.print(" ({s})", .{d.detail});
             try err.writeAll("\n");
+            if (json) {
+                try jw.objectField("exit_code");
+                try jw.write(1);
+                try jw.objectField("error");
+                try jw.print("\"{t}\"", .{e});
+                try jw.endObject();
+                try out.writeByte('\n');
+            }
             return 1;
         };
         defer img.deinit();
-        try out.writeAll("segments:\n");
-        for (img.segments) |s| {
+        try text.writeAll("segments:\n");
+        for (img.segments) |sg| {
             var pb: [3]u8 = undefined;
-            try out.print("  0x{x:0>8}-0x{x:0>8}  {d:>9} bytes  {s}\n", .{ s.addr, s.addr + s.data.len, s.data.len, s.perms(&pb) });
-            if (s.zero_len > 0) try out.print("  0x{x:0>8}-0x{x:0>8}  {d:>9} bytes  zeroed\n", .{ s.addr + s.data.len, s.end(), s.zero_len });
+            try text.print("  0x{x:0>8}-0x{x:0>8}  {d:>9} bytes  {s}\n", .{ sg.addr, sg.addr + sg.data.len, sg.data.len, sg.perms(&pb) });
+            if (sg.zero_len > 0) try text.print("  0x{x:0>8}-0x{x:0>8}  {d:>9} bytes  zeroed\n", .{ sg.addr + sg.data.len, sg.end(), sg.zero_len });
         }
-        try out.print("entry: 0x{x:0>8}\n", .{img.entry});
+        try text.print("entry: 0x{x:0>8}\n", .{img.entry});
+        if (json) {
+            try jw.objectField("exit_code");
+            try jw.write(0);
+            try jw.objectField("segments");
+            try jw.beginArray();
+            for (img.segments) |sg| {
+                var pb: [3]u8 = undefined;
+                try jw.beginObject();
+                try jw.objectField("addr");
+                try agent_json.hex(&jw, sg.addr);
+                try jw.objectField("size");
+                try jw.write(sg.data.len);
+                try jw.objectField("zeroed");
+                try jw.write(sg.zero_len);
+                try jw.objectField("perms");
+                try jw.write(sg.perms(&pb));
+                try jw.endObject();
+            }
+            try jw.endArray();
+            try jw.objectField("entry");
+            try agent_json.hex(&jw, img.entry);
+            try jw.objectField("symbols");
+            var n: usize = 0;
+            img.eachSymbol(&n, struct {
+                fn f(c: *usize, _: loader.Image.Symbol) void {
+                    c.* += 1;
+                }
+            }.f);
+            try jw.write(n);
+            try jw.objectField("elf_arch");
+            if (loader.elfArchOf(bytes)) |ea| try jw.write(@tagName(ea)) else try jw.write(null);
+            try jw.endObject();
+            try out.writeByte('\n');
+        }
         return 0;
     }
 
-    try out.writeAll("segments: none (a raw image has no addresses; --base gives one)\n");
+    try text.writeAll("segments: none (a raw image has no addresses; --base gives one)\n");
     var rbuf: [32]basefind.Region = undefined;
     const regions: []const basefind.Region = if (desc) |*m| regionsOf(m, &rbuf) else &.{};
     const arch: basefind.Arch = if (desc) |*m| archOf(m) else .any;
     const r = try basefind.find(gpa, bytes, arch, regions);
-    try out.print("base finder: {s} ({s}; {d} targets, {d} distinct pointers)\n", .{
+    try text.print("base finder: {s} ({s}; {d} targets, {d} distinct pointers)\n", .{
         r.method.name(),
         if (desc != null) machine_path else "no machine: strings only, anywhere in 4 GiB",
         r.targets,
         r.pointers,
     });
-    if (r.method != .linux_header and r.method != .reset_vector) for (r.top()) |c| try out.print("  0x{x:0>8}  score {d}\n", .{ c.base, c.score });
+    if (r.method != .linux_header and r.method != .reset_vector) for (r.top()) |c| try text.print("  0x{x:0>8}  score {d}\n", .{ c.base, c.score });
     if (r.base) |b| {
-        try out.print("base: 0x{x:0>8} ", .{b});
+        try text.print("base: 0x{x:0>8} ", .{b});
     } else {
-        try out.writeAll("base: no clear base ");
+        try text.writeAll("base: no clear base ");
     }
-    try r.explain(out);
-    try out.writeAll("\n");
+    try r.explain(text);
+    try text.writeAll("\n");
+    if (json) {
+        try jw.objectField("exit_code");
+        try jw.write(0);
+        try jw.objectField("segments");
+        try jw.beginArray();
+        try jw.endArray();
+        try jw.objectField("base_finder");
+        try jw.beginObject();
+        try jw.objectField("method");
+        try jw.write(r.method.name());
+        try jw.objectField("machine");
+        try jw.write(if (desc != null) machine_path else null);
+        try jw.objectField("targets");
+        try jw.write(r.targets);
+        try jw.objectField("pointers");
+        try jw.write(r.pointers);
+        try jw.objectField("candidates");
+        try jw.beginArray();
+        for (r.top()) |c| {
+            try jw.beginObject();
+            try jw.objectField("base");
+            try agent_json.hex(&jw, c.base);
+            try jw.objectField("score");
+            try jw.write(c.score);
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.objectField("base");
+        try agent_json.hexOpt(&jw, r.base);
+        try jw.objectField("why");
+        var why: Io.Writer.Allocating = .init(gpa);
+        defer why.deinit();
+        try r.explain(&why.writer);
+        try jw.write(why.written());
+        try jw.endObject();
+        try jw.endObject();
+        try out.writeByte('\n');
+    }
     return 0;
 }
 
