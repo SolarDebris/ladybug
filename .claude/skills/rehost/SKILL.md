@@ -121,7 +121,7 @@ Read `stop` first:
 | `unmapped_fetch`, `mem_fault`, `unmapped_read`/`_write` | a wrong memory map (flash too small, RAM missing, a base off), or a device read returned garbage that became a pointer | `backtrace`, `recent_blocks`, `disassembly`; fix the map or the model |
 | `undefined_instruction` | the wrong core (FPU or DSP instructions on a core without them), or executing data | `--cpu`, or the map |
 | `fault_loop`, `lockup` | stuck in a fault handler: the `backtrace`'s exception frame says where it faulted; a `lockup` at pc 0 early on is usually a missing RAM region (the stack) -- the `unmapped write` lines in stderr give its address | as for the fault |
-| `halt` | a branch to itself with nothing to leave it: the program's end (`_exit`), or an error handler with interrupts off -- HAL's `Error_Handler` after a timeout | `backtrace` says who called it; the report's polls with `stuck: false` that "went on with the value unchanged" are the waits that timed out |
+| `halt` | a branch to itself with nothing to leave it: the program's end (`_exit`), or an error handler with interrupts off -- HAL's `Error_Handler` after a timeout. With a timer interrupt that could still leave it (a CLINT, an enabled SysTick) the same loop runs to the `budget` instead: end such a run with `--end-output` | `backtrace` says who called it; the report's polls with `stuck: false` that "went on with the value unchanged" are the waits that timed out |
 | `wfi` | waiting for an interrupt nothing raises: a timer or a UART interrupt to model | model it, or `interrupts` in the machine file |
 | `plugin_error` (exit 3) | your Lua model raised an error: `stop.message` | fix the model |
 

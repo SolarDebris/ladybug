@@ -1,0 +1,33 @@
+{
+  "name": "nucleo-g474re",
+  "description": "STM32G474RE (NUCLEO-G474RE): 512K flash aliased at 0, 128K SRAM (SRAM1+SRAM2+CCM contiguous at 0x20000000). RCC ready-on-enable (g4 family); LPUART1 (the ST-LINK VCP) and USART1-3 print to stdout.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x08000000", "size": "512K" },
+    { "name": "flash_alias", "kind": "alias", "base": "0x00000000", "size": "512K", "target": "0x08000000" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "128K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    { "name": "rcc", "plugin": "stm32g4.lua", "model": "rcc", "base": "0x40021000", "size": "0x400", "args": { "family": "g4" } },
+    { "name": "flash_if", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x40022000", "size": "0x400", "args": { "init": { "0x0": "0x600" } } },
+    { "name": "pwr", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x40007000", "size": "0x400", "args": { "init": { "0x0": "0x200", "0x80": "0x100" } } },
+    { "name": "syscfg", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x40010000", "size": "0x400" },
+    { "name": "lpuart1", "plugin": "stm32g4.lua", "model": "usart", "base": "0x40008000", "size": "0x400", "irq": 91, "args": { "layout": "v2" } },
+    { "name": "usart1", "plugin": "stm32g4.lua", "model": "usart", "base": "0x40013800", "size": "0x400", "irq": 37, "args": { "layout": "v2" } },
+    { "name": "usart2", "plugin": "stm32g4.lua", "model": "usart", "base": "0x40004400", "size": "0x400", "irq": 38, "args": { "layout": "v2" } },
+    { "name": "usart3", "plugin": "stm32g4.lua", "model": "usart", "base": "0x40004800", "size": "0x400", "irq": 39, "args": { "layout": "v2" } },
+    { "name": "gpioa", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48000000", "size": "0x400", "args": { "init": { "0x0": "0xabffffff", "0x8": "0x0c000000", "0xc": "0x64000000" } } },
+    { "name": "gpiob", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48000400", "size": "0x400", "args": { "init": { "0x0": "0xffffebff", "0xc": "0x00000100" } } },
+    { "name": "gpioc", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48000800", "size": "0x400", "args": { "init": { "0x0": "0xffffffff" } } },
+    { "name": "gpiod", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48000c00", "size": "0x400", "args": { "init": { "0x0": "0xffffffff" } } },
+    { "name": "gpioe", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48001000", "size": "0x400", "args": { "init": { "0x0": "0xffffffff" } } },
+    { "name": "gpiof", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48001400", "size": "0x400", "args": { "init": { "0x0": "0xffffffff" } } },
+    { "name": "gpiog", "plugin": "stm32g4.lua", "model": "regfile", "base": "0x48001800", "size": "0x400", "args": { "init": { "0x0": "0xffffffff" } } }
+  ],
+  "nvic_irqs": 102,
+  "nvic_prio_bits": 4,
+  "unmapped": "log"
+}
