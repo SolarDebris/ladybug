@@ -29,8 +29,13 @@ const Stop = session_mod.Stop;
 const emu = @import("emu.zig");
 const instrument = @import("instrument.zig");
 const snaptree = @import("snaptree.zig");
+const agent_json = @import("agent_json.zig");
+const svd = @import("svd.zig");
 
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
+
+/// A watchpoint (`lb_watchpoint_add`).
+const WatchPoint = struct { id: u32, addr: u64, len: u64, reads: bool, writes: bool };
 
 // -- the C types ---------------------------------------------------------------
 
@@ -60,6 +65,11 @@ pub const StopKind = enum(c_int) {
     input = 8,
     plugin = 9,
     other = 10,
+    // API version 2.
+    breakpoint = 11,
+    watchpoint = 12,
+    unmodelled = 13,
+    output = 14,
 };
 
 pub const CStop = extern struct {
@@ -236,6 +246,43 @@ pub const Machine = struct {
     text_writer: ?*Io.File.Writer = null,
     scripts: ?*@import("lua_instr.zig").Scripts = null,
 
+    // -- an agent's session (API version 2, PLAN.md M27 AG-4) --
+    /// What the machine was opened with, for the JSON objects.
+    image_path: []const u8 = "",
+    machine_name: []const u8 = "",
+    /// The console goes through this on its way to `console`:
+    /// `lb_stop_on_output`'s text (one pattern, in `marker_buf`).
+    watch: *emu.output_watch.OutputWatch = undefined,
+    marker_buf: [emu.output_watch.max_len]u8 = undefined,
+    /// The image's symbols, made on first use.
+    syms: ?agent_json.Symbols = null,
+    /// The last blocks entered (`lb_history_enable`).
+    recent: agent_json.Recent = .{},
+    recent_on: bool = false,
+    /// Host breakpoints, and watchpoints with the access that hit one.
+    breaks: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    watches: std.ArrayList(WatchPoint) = .empty,
+    next_watch_id: u32 = 1,
+    watch_hooked: bool = false,
+    hit: ?agent_json.Cause.Access = null,
+    /// The peripheral report (`lb_report_enable`), its SVD, and whether a
+    /// run stops at an access no model owns.
+    report: ?*emu.mmio_report.Report = null,
+    device: ?svd.Device = null,
+    svd_path: []const u8 = "",
+    stop_unmodelled: bool = false,
+    unmodelled_new_only: bool = false,
+    unmodelled_seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The last run's stop as the engine gave it, and what ended it.
+    last_engine_stop: Stop = .max_insns,
+    last_cause: agent_json.Cause = .none,
+    /// The last JSON handed out (`lb_*_json`), NUL-terminated.
+    json_out: ?[:0]u8 = null,
+    sym_buf: [256]u8 = undefined,
+    /// Console input given with `lb_console_input`, not yet read.
+    console_in_buf: []u8 = &.{},
+    run_start: u64 = 0,
+
     fn setError(self: *Machine, comptime fmt: []const u8, args: anytype) void {
         var w = Io.Writer.fixed(&self.err_buf);
         w.print(fmt, args) catch {};
@@ -405,6 +452,12 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
         return .nomem;
     };
     m.log.* = Sink.init(opts.log, opts.user);
+    m.watch = a.create(emu.output_watch.OutputWatch) catch {
+        cleanup(m);
+        return .nomem;
+    };
+    m.watch.* = emu.output_watch.OutputWatch.init(&m.console.interface);
+    m.watch.on_hit = .{ .ctx = m, .func = onOutputHit };
 
     // A machine description given as JSON goes to a temporary file: the
     // session reads machines from files, and one path through the parser
@@ -463,7 +516,7 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
         .image_path = image_path,
         .plugins = plugins.items,
         .search_dirs = dirs.items,
-        .console = &m.console.interface,
+        .console = &m.watch.interface,
         .log_out = &m.log.interface,
         .fault_log = &m.log.interface,
         .semihosting = if (opts.semihosting < 0) null else opts.semihosting != 0,
@@ -476,6 +529,8 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
         cleanup(m);
         return if (e == error.OutOfMemory) .nomem else .setup;
     };
+    m.image_path = image_path;
+    m.machine_name = if (json_tmp.len != 0) "(machine_json)" else machine_path;
     m.instr = instrument.Core.init(m.gpa, m.s);
     m.instr.out = &m.log.interface;
     m.tree = snaptree.Tree.init(m.gpa, m.s);
@@ -525,6 +580,18 @@ export fn lb_close(m_in: ?*Machine) void {
     if (m.cov) |*c| c.deinit();
     stopTextTrace(m);
     stopBinaryTrace(m);
+    // The report points into the session's address space: before it goes.
+    if (m.report) |r| {
+        r.deinit();
+        m.gpa.destroy(r);
+    }
+    if (m.device) |*d| d.deinit();
+    if (m.syms) |*x| x.deinit();
+    m.breaks.deinit(m.gpa);
+    m.watches.deinit(m.gpa);
+    m.unmodelled_seen.deinit(m.gpa);
+    if (m.json_out) |j| m.gpa.free(j);
+    if (m.console_in_buf.len > 0) m.gpa.free(m.console_in_buf);
     m.s.destroy();
     cleanup(m);
 }
@@ -582,9 +649,60 @@ fn cStop(m: *Machine, stop: Stop) CStop {
     return out;
 }
 
+/// What ended the run beyond the engine's stop: an access no model owns
+/// (with `lb_report_stop_on_unmodelled`), a watchpoint, the console text
+/// of `lb_stop_on_output`, or a host breakpoint.
+fn causeOf(m: *Machine, stop: Stop, start: u64) agent_json.Cause {
+    if (m.report) |r| if (m.stop_unmodelled) if (r.unmodelled) |u| return .{ .unmodelled = u };
+    if (m.hit) |h| return .{ .watchpoint = h };
+    if (stop == .requested) if (m.watch.hitPattern()) |p| return .{ .marker = .{ .action = "end", .text = p.text } };
+    if (stop == .max_insns and m.s.retired() != start and m.breaks.contains(m.s.programCounter()))
+        return .{ .pc_breakpoint = m.s.programCounter() };
+    return .none;
+}
+
+/// The C stop for a cause: its kind, pc and words (as `stop.text` in the
+/// JSON says them).
+fn causeStop(m: *Machine, stop: Stop, cause: agent_json.Cause) void {
+    var w = Io.Writer.fixed(m.stop_text[0 .. m.stop_text.len - 1]);
+    const c = &m.last_stop;
+    switch (cause) {
+        .none => return,
+        .unmodelled => |u| {
+            c.kind = .unmodelled;
+            c.pc = u.pc;
+            c.addr = u.addr;
+            w.print("unmodelled {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }) catch {};
+        },
+        .watchpoint => |u| {
+            c.kind = .watchpoint;
+            c.pc = u.pc;
+            c.addr = u.addr;
+            w.print("watchpoint: {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }) catch {};
+        },
+        .pc_breakpoint => |pc| {
+            c.kind = .breakpoint;
+            c.pc = pc;
+            c.addr = pc;
+            w.print("breakpoint at pc=0x{x:0>8}", .{pc}) catch {};
+        },
+        .marker => |mk| {
+            c.kind = .output;
+            w.print("end-output \"{f}\", ", .{std.zig.fmtString(mk.text)}) catch {};
+            stop.describe(&w) catch {};
+        },
+    }
+    c.is_fault = 0;
+    m.stop_text_len = w.buffered().len;
+    m.stop_text[m.stop_text_len] = 0;
+}
+
 fn finishRun(m: *Machine, stop: Stop, out: ?*CStop) Status {
     // Describe it before telling the hooks, so a stop hook can read it.
     m.last_stop = cStop(m, stop);
+    m.last_engine_stop = stop;
+    m.last_cause = causeOf(m, stop, m.run_start);
+    causeStop(m, stop, m.last_cause);
     m.instr.finish(stop);
     if (out) |p| {
         const want = @min(p.struct_size, @sizeOf(CStop));
@@ -601,6 +719,11 @@ fn finishRun(m: *Machine, stop: Stop, out: ?*CStop) Status {
 export fn lb_run(m_in: ?*Machine, max_insns: u64, out: ?*CStop) Status {
     const m = m_in orelse return .arg;
     if (m.in_hook) return .reentrant;
+    // A new run: what ended the last one is forgotten.
+    m.hit = null;
+    m.watch.reset();
+    if (m.report) |r| r.unmodelled = null;
+    m.run_start = m.s.retired();
     const stop = m.s.run(if (max_insns == 0) null else max_insns) catch |e| {
         m.setError("the run failed: {t}", .{e});
         return if (e == error.OutOfMemory) .nomem else .setup;
@@ -1168,6 +1291,355 @@ export fn lb_script(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     return .ok;
 }
 
+// -- an agent's session (API version 2, PLAN.md M27 AG-4) -----------------------
+//
+// What `ladybug mcp` drives beyond version 1: breakpoints and watchpoints
+// that stop a run where they say, the console watched for a text, console
+// input given as the run goes, the peripheral report with its stop at an
+// access no model owns, and the JSON objects `--json` and the report
+// already define (docs/json.md), written by the same code.
+
+/// Hand out `bytes` as the machine's current JSON string.
+fn giveJson(m: *Machine, bytes: []const u8, out: ?*?[*:0]const u8) Status {
+    const p = out orelse return .arg;
+    const owned = m.gpa.dupeZ(u8, bytes) catch return .nomem;
+    if (m.json_out) |old| m.gpa.free(old);
+    m.json_out = owned;
+    p.* = owned.ptr;
+    return .ok;
+}
+
+fn symbolsOf(m: *Machine) ?*const agent_json.Symbols {
+    if (m.syms == null) {
+        const thumb = std.mem.eql(u8, m.s.traceArch().arch, "arm-m");
+        m.syms = agent_json.Symbols.init(m.gpa, &m.s.image, thumb) catch return null;
+    }
+    return &m.syms.?;
+}
+
+fn onOutputHit(ctx: ?*anyopaque) void {
+    const m: *Machine = @ptrCast(@alignCast(ctx.?));
+    m.s.requestStop();
+}
+
+/// Keep the last blocks entered from now on, for `recent_blocks` in
+/// `lb_stop_json` (a block hook: a little slower; it cannot be taken off).
+export fn lb_history_enable(m_in: ?*Machine) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    if (m.recent_on) return .ok;
+    m.s.addBlockHook(.{ .ctx = &m.recent, .func = agent_json.Recent.hook });
+    m.recent_on = true;
+    return .ok;
+}
+
+fn applyBreaks(m: *Machine) void {
+    const any = m.breaks.count() > 0;
+    m.s.setDebug(if (any) &m.breaks else null, any);
+}
+
+/// Stop before the instruction at `pc` (not the first of a run, so a run
+/// resumed there gets past it).
+export fn lb_breakpoint_add(m_in: ?*Machine, pc: u64) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    m.breaks.put(m.gpa, pc, {}) catch return .nomem;
+    applyBreaks(m);
+    return .ok;
+}
+
+export fn lb_breakpoint_remove(m_in: ?*Machine, pc: u64) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    if (!m.breaks.remove(pc)) {
+        m.setError("no breakpoint at 0x{x}", .{pc});
+        return .arg;
+    }
+    applyBreaks(m);
+    return .ok;
+}
+
+fn watchHook(ctx: ?*anyopaque, a: emu.space.Access) ?u64 {
+    const m: *Machine = @ptrCast(@alignCast(ctx.?));
+    if (a.phase != .after or a.kind == .fetch or m.hit != null) return null;
+    for (m.watches.items) |wt| {
+        if (if (a.kind == .write) !wt.writes else !wt.reads) continue;
+        // Where it was issued, or where it landed (an alias, a bit-band
+        // window), as the debugger's watchpoints match.
+        const n = @max(a.pa_size, 1);
+        const issued = a.addr < wt.addr + wt.len and wt.addr < a.addr + a.size;
+        const landed = a.pa < wt.addr + wt.len and wt.addr < a.pa + n;
+        if (!issued and !landed) continue;
+        m.hit = .{
+            .pc = a.pc,
+            .kind = a.kind.name(),
+            .addr = if (landed) a.pa else a.addr,
+            .size = @intCast(@min(if (landed) n else a.size, 255)),
+            .value = a.value,
+        };
+        // Stop once the access's instruction is done.
+        m.s.stopSoon();
+        break;
+    }
+    return null;
+}
+
+/// One address-space hook over the hull of the watchpoints, put back
+/// whenever they change.
+fn rehookWatches(m: *Machine) Allocator.Error!void {
+    const sp = &m.s.sys.space;
+    if (m.watch_hooked) {
+        for (sp.hooks.items, 0..) |h, i| if (h.ctx == @as(?*anyopaque, m) and h.func == &watchHook) {
+            _ = sp.hooks.orderedRemove(i);
+            break;
+        };
+        sp.tlb.flush();
+        m.watch_hooked = false;
+    }
+    if (m.watches.items.len == 0) return;
+    var lo: u64 = std.math.maxInt(u64);
+    var hi: u64 = 0;
+    for (m.watches.items) |w| {
+        lo = @min(lo, w.addr);
+        hi = @max(hi, w.addr +| w.len);
+    }
+    try sp.addHook(.{ .ctx = m, .func = watchHook, .lo = lo, .hi = hi, .ranged = true });
+    m.watch_hooked = true;
+}
+
+/// Stop after the instruction that reads (`reads`) or writes (`writes`)
+/// any of `[addr, addr+len)`; `id` receives a handle for removing it.
+export fn lb_watchpoint_add(m_in: ?*Machine, addr: u64, len: u64, reads: c_int, writes: c_int, id: ?*u32) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    if (len == 0 or (reads == 0 and writes == 0)) {
+        m.setError("lb_watchpoint_add: a watchpoint needs a length and reads, writes or both", .{});
+        return .arg;
+    }
+    const w = WatchPoint{ .id = m.next_watch_id, .addr = addr, .len = len, .reads = reads != 0, .writes = writes != 0 };
+    m.watches.append(m.gpa, w) catch return .nomem;
+    m.next_watch_id += 1;
+    rehookWatches(m) catch return .nomem;
+    if (id) |p| p.* = w.id;
+    return .ok;
+}
+
+export fn lb_watchpoint_remove(m_in: ?*Machine, id: u32) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    for (m.watches.items, 0..) |w, i| if (w.id == id) {
+        _ = m.watches.orderedRemove(i);
+        rehookWatches(m) catch return .nomem;
+        return .ok;
+    };
+    m.setError("no watchpoint {d}", .{id});
+    return .arg;
+}
+
+/// End a run when the guest's console has printed `text` (at the block
+/// boundary after it). NULL or "" turns it off.
+export fn lb_stop_on_output(m_in: ?*Machine, text: ?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    const t = span(text);
+    m.watch.n = 0;
+    m.watch.reset();
+    if (t.len == 0) return .ok;
+    if (t.len > m.marker_buf.len) {
+        m.setError("lb_stop_on_output: at most {d} bytes", .{m.marker_buf.len});
+        return .arg;
+    }
+    @memcpy(m.marker_buf[0..t.len], t);
+    m.watch.add(m.marker_buf[0..t.len], .end) catch return .arg;
+    return .ok;
+}
+
+/// More bytes for the console's receive side, after what it has not read
+/// yet.
+export fn lb_console_input(m_in: ?*Machine, bytes: ?*const anyopaque, len: usize) Status {
+    const m = m_in orelse return .arg;
+    if (len == 0) return .ok;
+    const p = bytes orelse return .arg;
+    const ci = &m.s.sys.space.console_in;
+    if (ci.live != null or ci.timeline != null) {
+        m.setError("the console input is a live source or a timeline: it cannot be added to", .{});
+        return .unsupported;
+    }
+    const rest = ci.data[@min(ci.pos, ci.data.len)..];
+    const new = m.gpa.alloc(u8, rest.len + len) catch return .nomem;
+    @memcpy(new[0..rest.len], rest);
+    @memcpy(new[rest.len..], @as([*]const u8, @ptrCast(p))[0..len]);
+    if (m.console_in_buf.len > 0) m.gpa.free(m.console_in_buf);
+    m.console_in_buf = new;
+    ci.data = new;
+    ci.pos = 0;
+    ci.exhausted = false;
+    return .ok;
+}
+
+fn onUnmodelled(ctx: ?*anyopaque) void {
+    const m: *Machine = @ptrCast(@alignCast(ctx.?));
+    const r = m.report orelse return;
+    const u = r.unmodelled orelse return;
+    // Not stopping (or not here again): forget it, so the next access
+    // nothing claims is noticed.
+    if (!m.stop_unmodelled or (m.unmodelled_new_only and m.unmodelled_seen.contains(u.addr))) {
+        r.unmodelled = null;
+        return;
+    }
+    m.unmodelled_seen.put(m.gpa, u.addr, {}) catch {};
+    m.s.stopSoon();
+}
+
+/// Start the peripheral report (`emu --mmio-report`, docs/json.md):
+/// every access outside RAM and ROM from now on. `svd_path` (may be NULL)
+/// names the registers from a CMSIS-SVD file.
+export fn lb_report_enable(m_in: ?*Machine, svd_path: ?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    if (m.report != null) {
+        m.setError("the report is already on", .{});
+        return .arg;
+    }
+    const path = span(svd_path);
+    if (path.len > 0) {
+        const text = Io.Dir.cwd().readFileAlloc(m.io, path, m.gpa, .limited(64 << 20)) catch |e| {
+            m.setError("cannot read SVD '{s}': {t}", .{ path, e });
+            return .io;
+        };
+        defer m.gpa.free(text);
+        m.device = svd.parse(m.gpa, text) catch |e| {
+            m.setError("'{s}' is not a CMSIS-SVD file ladybug can read: {t}", .{ path, e });
+            return .arg;
+        };
+        m.svd_path = own(m, svd_path) catch return .nomem;
+    }
+    const r = m.gpa.create(emu.mmio_report.Report) catch return .nomem;
+    r.* = emu.mmio_report.Report.init(m.gpa, &m.s.sys.space);
+    r.device = if (m.device) |*d| d else null;
+    r.on_unmodelled = .{ .ctx = m, .func = onUnmodelled };
+    r.install() catch {
+        r.deinit();
+        m.gpa.destroy(r);
+        return .nomem;
+    };
+    m.report = r;
+    return .ok;
+}
+
+/// Make the next runs stop at an access no model owns (`--stop-on
+/// unmodelled`), or not. With `new_only`, only at an address no run has
+/// stopped at before.
+export fn lb_report_stop_on_unmodelled(m_in: ?*Machine, on: c_int, new_only: c_int) Status {
+    const m = m_in orelse return .arg;
+    if (m.report == null) {
+        m.setError("the report is off: lb_report_enable first", .{});
+        return .arg;
+    }
+    m.stop_unmodelled = on != 0;
+    m.unmodelled_new_only = new_only != 0;
+    return .ok;
+}
+
+/// The report so far, a `ladybug.mmio-report/1` object.
+export fn lb_report_json(m_in: ?*Machine, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    const r = m.report orelse {
+        m.setError("the report is off: lb_report_enable first", .{});
+        return .arg;
+    };
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    r.writeJson(&bytes.writer, .{
+        .syms = symbolsOf(m),
+        .device = if (m.device) |*d| d else null,
+        .image = m.image_path,
+        .machine = m.machine_name,
+        .svd_path = if (m.svd_path.len > 0) m.svd_path else null,
+        .retired = m.s.retired(),
+    }) catch return .nomem;
+    return giveJson(m, bytes.written(), out);
+}
+
+/// The last run as a `ladybug.emu/1` object: the stop, registers,
+/// disassembly, backtrace and recent blocks (`console` is empty: the
+/// caller has the console). Valid until the next `lb_*_json` call.
+export fn lb_stop_json(m_in: ?*Machine, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    agent_json.writeEmu(&bytes.writer, m.s, .{
+        .image = m.image_path,
+        .machine = m.machine_name,
+        .stop = m.last_engine_stop,
+        .cause = m.last_cause,
+        .code = agent_json.exitFor(m.last_engine_stop, m.last_cause),
+        .syms = symbolsOf(m),
+        .recent = if (m.recent_on) &m.recent else null,
+    }) catch return .nomem;
+    const text = std.mem.trimEnd(u8, bytes.written(), "\n");
+    return giveJson(m, text, out);
+}
+
+/// `n` instructions from `addr` as `ladybug.disas/1` JSON lines.
+export fn lb_disas_json(m_in: ?*Machine, addr: u64, n: u32, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    var text: Io.Writer.Allocating = .init(m.gpa);
+    defer text.deinit();
+    m.s.disassemble(addr, @max(n, 1), &text.writer) catch |e| {
+        m.setError("cannot disassemble at 0x{x}: {t}", .{ addr, e });
+        return .memory;
+    };
+    var lines: Io.Writer.Allocating = .init(m.gpa);
+    defer lines.deinit();
+    var it = std.mem.splitScalar(u8, text.written(), '\n');
+    while (it.next()) |l| agent_json.writeListingLine(&lines.writer, l) catch return .nomem;
+    return giveJson(m, lines.written(), out);
+}
+
+/// The symbol `addr` falls in, as `name` or `name+0x1c`.
+export fn lb_symbol_at(m_in: ?*Machine, addr: u64, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    const p = out orelse return .arg;
+    const syms = symbolsOf(m) orelse return .nomem;
+    const s = syms.format(addr, m.sym_buf[0 .. m.sym_buf.len - 1]) orelse {
+        m.setError("no symbol at 0x{x}", .{addr});
+        return .arg;
+    };
+    m.sym_buf[s.len] = 0;
+    p.* = @ptrCast(&m.sym_buf);
+    return .ok;
+}
+
+/// The image's symbols whose names contain `filter` (NULL or "": all), at
+/// most `max` (0: no limit), sorted by address: a JSON array of
+/// `{"name", "addr", "size"}`.
+export fn lb_symbols_json(m_in: ?*Machine, filter: ?[*:0]const u8, max: usize, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    const syms = symbolsOf(m) orelse return .nomem;
+    const f = span(filter);
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    var jw: std.json.Stringify = .{ .writer = &bytes.writer };
+    var n: usize = 0;
+    jw.beginArray() catch return .nomem;
+    for (syms.items) |s| {
+        if (f.len > 0 and std.ascii.indexOfIgnoreCase(s.name, f) == null) continue;
+        if (max != 0 and n == max) break;
+        n += 1;
+        jw.beginObject() catch return .nomem;
+        jw.objectField("name") catch return .nomem;
+        jw.write(s.name) catch return .nomem;
+        jw.objectField("addr") catch return .nomem;
+        agent_json.hex(&jw, s.addr) catch return .nomem;
+        jw.objectField("size") catch return .nomem;
+        jw.write(s.size) catch return .nomem;
+        jw.endObject() catch return .nomem;
+    }
+    jw.endArray() catch return .nomem;
+    return giveJson(m, bytes.written(), out);
+}
+
 // ---------------------------------------------------------------------------
 
 test {
@@ -1176,5 +1648,5 @@ test {
     // library.
     std.testing.refAllDecls(@This());
     try std.testing.expect(@sizeOf(OpenOptions) > 0);
-    try std.testing.expectEqual(1, API_VERSION);
+    try std.testing.expectEqual(2, API_VERSION);
 }

@@ -16,6 +16,28 @@ Run every ladybug command under `timeout -s KILL N`. Keep each round's
 files in its own directory (`board/r1`, `board/r2`, ...) so a wrong guess
 can be undone.
 
+## With the `ladybug` MCP tools
+
+When the `ladybug` MCP server is connected (docs/mcp.md; `claude mcp add
+ladybug -- <build>/bin/ladybug mcp`), drive the loop through it: one
+session keeps the machine, its snapshots and the report between steps, so
+a round costs a reload and a restore instead of a boot. The steps below
+map onto tools:
+
+| Step | Tool |
+|---|---|
+| 2 scaffold | `open {image, svd}` with no `machine` scaffolds one; later rounds: `scaffold {out}` from the session's report |
+| 3 run | `snapshot {action: save, name: reset}` once, then `run {until_unmodelled: true}` or `run {max_insns}` |
+| 4 read the report | `mmio_report {patterns_only: true}`; a run's `report_patterns` has the top five |
+| 5 model | edit the `.lua`, `reload {}`, `snapshot {action: restore, name: reset}`, `run` |
+| 6 verify | `diff {reference}`, `run {until_output}`, `console` |
+| 7 snapshot | `snapshot {action: save, name, file}` |
+
+Each result is the JSON the CLI's `--json` gives (docs/json.md). A tool
+that fails says why in its error text: fix the argument or the model and
+call it again. The CLI commands below stay the reference for what each
+step means.
+
 ## 1. Identify
 
 ```sh
@@ -133,9 +155,14 @@ just when it stops stalling:
 - the firmware's own output: `console` in the run's JSON, or end the run
   on it with `--end-output "TEXT"` (exit 0) and catch failures with
   `--crash-output "TEXT"` (exit 1);
-- a reference: for a board QEMU models, `tools/qemu_trace_diff.py`
-  compares the trace instruction by instruction (Cortex-M); for the others
-  the arch suites' oracles in `tests/firmware/oracle_*.py` show how;
+- a reference: `ladybug diff -M MACHINE IMAGE --ref REF` (MCP `diff`)
+  runs both and reports the first divergent instruction with both register
+  states and the device accesses just before it -- usually the read your
+  model answered differently. REF is `qemu-m:BOARD` for a Cortex-M board
+  QEMU models, `qemu:PRESET` for the arch suites' boards, `esp32c3`/`esp32`
+  for Espressif's QEMU, or `trace:FILE` -- a trace recorded on hardware, or
+  ladybug's own `--trace-out` from a model you trust, to catch a
+  regression while you change it (docs/mcp.md, "ladybug diff");
 - the report again: no stuck poll, no unmodelled device at the stop.
 
 ## 7. Snapshot past solved stages

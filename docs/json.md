@@ -14,6 +14,9 @@ output is the default and does not change.
 | `fuzz ... --json` (standalone) | one object when the campaign ends | `ladybug.fuzz/1` |
 | `info --json` | one object | `ladybug.info/1` |
 | `scaffold ...` | one object describing what it wrote | `ladybug.scaffold/1` |
+| `diff ...` | the first divergence from a reference (docs/mcp.md) | `ladybug.diff/1` |
+| `mcp` (MCP tools) | a run, the report, a diff: the objects here; a session's state | `ladybug.session/1` |
+| C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
 ## Conventions
 
@@ -129,10 +132,23 @@ The rest depends on the kind:
 | `plugin_error` | a peripheral script raised an error (exit 3) | `message` |
 | `unmodelled` | `--stop-on unmodelled`: the first access nothing claims. `pc` is the instruction that made it | `access`, `address`, `size`, `value` (writes) |
 | `crash_output`, `end_output`, `snapshot_output` | a console marker ended the run (`--crash-output`, `--end-output`, `--snapshot-at output=`) | `marker` (the text) |
+| `pc_breakpoint` | a host breakpoint: the MCP `breakpoint` tool, `run`'s `until_pc`, the C API's `lb_breakpoint_add`. `pc` is the instruction it stopped before | |
+| `watchpoint` | a watchpoint (MCP `watchpoint`, `lb_watchpoint_add`): `pc` is the instruction that made the access, which has completed | `access`, `address`, `size`, `value` |
 
 `fault` is true for `unmapped_*`, `mem_fault`, `undefined_instruction`,
 `lifter_error`, `invalid_state`, `security_fault`, `fault_loop`, `lockup`
 and `crash_output`.
+
+### In an MCP session
+
+`ladybug mcp`'s `run` and `step` return this object (through the C API's
+`lb_stop_json`, the same writer as `emu --json`) with `console` holding
+what the guest printed during that run (its last 64 KiB; `console_dropped`
+counts the rest), and two more fields: `log`, ladybug's own notes during
+the run (`unmapped ...` lines, a Lua `print`; the last 4 KiB, with
+`log_dropped`), and `report_patterns`, the summaries of the report's first
+five patterns. `mmio_report` and `snapshot` are `null` there: the report
+is a tool of its own.
 
 ## `ladybug.mmio-report/1`
 
@@ -273,3 +289,69 @@ What `ladybug scaffold` wrote and why; see [scaffold](#scaffold) below.
 
 `notes` are the guesses scaffold made that a person (or agent) should
 check: where a base or a size came from, a peripheral with no SVD name.
+
+## `ladybug.diff/1`
+
+`ladybug diff` and the MCP `diff` tool (docs/mcp.md): the first
+instruction where ladybug's trace and a reference's differ.
+
+```json
+{
+  "schema": "ladybug.diff/1",
+  "image": "t_alu.elf", "machine": "riscv-planted.json", "plugins": [],
+  "reference": { "spec": "qemu:riscv", "kind": "qemu", "preset": "riscv",
+                 "command": ["oracle_riscv.py", "--qemu-args", "-icount shift=3,sleep=off"],
+                 "insns": 20000 },
+  "ladybug": { "insns": 20000, "stop": "max-insns", "command": ["ladybug", "emu", "..."] },
+  "compared": 4159,
+  "diverged": true,
+  "divergence": {
+    "index": 4158, "pc": "0x80000920", "symbol": "report+0x2a",
+    "differing": ["x15"],
+    "ladybug":   { "line": "pc=80000920 x1=... x15=000000e0 ...", "registers": { "pc": "0x80000920", "x15": "0x000000e0", "...": "..." } },
+    "reference": { "line": "pc=80000920 x1=... x15=00000060 ...", "registers": { "pc": "0x80000920", "x15": "0x00000060", "...": "..." } },
+    "mmio": [ { "index": 4158, "pc": "0x80000920", "access": "read", "address": "0x10000005",
+                "size": 1, "value": "0xe0", "unmapped": false } ],
+    "previous": [ { "index": 4142, "pc": "0x8000090c", "symbol": "...", "line": "pc=8000090c ..." } ]
+  },
+  "ended": null,
+  "exit_code": 1,
+  "error": null
+}
+```
+
+| Field | |
+|---|---|
+| `reference` | `spec` as given; `kind` `qemu`, `oracle` or `trace`; `preset`, `oracle`, `path`, `command` where they apply; `insns`, the lines it traced |
+| `ladybug` | the instructions it traced, its stop line, its command |
+| `compared` | the instructions compared: up to and including the divergence, else as far as both go |
+| `divergence` | `null` when they agree. `index`: the instruction (0 is the first traced), the line both traces' formats share (docs/trace-format.md: the instruction and the state it left). `pc`/`symbol`: ladybug's pc there. `differing`: the fields of the line that differ (`pc` among them when the two went different ways). `registers` are the line's fields as `"0x..."`. `mmio`: ladybug's device accesses (MMIO, or unmapped space that completed) by instructions `index - window` .. `index`, oldest first -- `index` is the instruction that made each; `reference_mmio` the same from a binary-trace reference. `previous`: the `last` instructions before it |
+| `ended` | with no divergence, which trace ended first (`"ladybug"`: it stopped -- a fault, a halt -- where the reference went on; `"reference"`), or `null` |
+| `exit_code` | 0 agree, 1 diverged, 3 a side produced no trace (2 is a bad command line, with no object) |
+| `error` | why there is nothing to compare, else `null` |
+
+## `ladybug.session/1`
+
+The MCP `open`, `status` and `reload` tools: what is open.
+
+```json
+{
+  "schema": "ladybug.session/1",
+  "image": "PLC.elf", "machine": "board/r2/machine.json", "plugins": [], "svd": null,
+  "arch": "arm-m", "cpu": "cortex-m4", "retired": 0,
+  "pc": "0x08000d18", "symbol": "Reset_Handler",
+  "report": true,
+  "regions": [ { "name": "flash", "base": "0x08000000", "size": "0x100000", "kind": "rom" } ],
+  "breakpoints": [ { "address": "0x08000400", "symbol": "main" } ],
+  "watchpoints": [ { "id": 1, "address": "0x40011004", "size": 4, "access": "write" } ],
+  "snapshots": [ { "name": "reset", "kind": "memory", "file": null, "retired": 0,
+                   "pc": "0x08000d18", "symbol": "Reset_Handler", "before_reload": false } ],
+  "reloads": 0
+}
+```
+
+`open` adds `scaffold` (the `ladybug.scaffold/1` object) when it wrote the
+machine; `reload` adds `reloaded` (the files read again), `state` (`kept`
+or `reset`) and, if the old state could not be put back, `note`. A
+snapshot's `kind` is `memory` or `file`; `before_reload` means it restores
+forced onto a machine whose plugins changed since.

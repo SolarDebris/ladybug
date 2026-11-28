@@ -1,0 +1,257 @@
+"""`ladybug mcp` (python/ladybug/mcp.py, PLAN.md M27 AG-4): the protocol
+in both eras, its errors, and a session on the example firmware -- run to
+a symbol, snapshot, edit a Lua model, reload, restore, run again."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import pytest
+from conftest import IMAGE, LIB, MACHINE, PLUGINS, REPO
+
+MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+
+
+@pytest.fixture
+def server(lb, tmp_path):
+    if lb.api_version() < 2:
+        pytest.skip("the library is older than C API version 2")
+    from ladybug import mcp
+
+    s = mcp.Session(str(tmp_path / "session"))
+    os.makedirs(s.dir, exist_ok=True)
+    srv = mcp.Server(s, io.BytesIO())
+    yield srv
+    s.cleanup()
+
+
+def rpc(srv, method, params=None, id_=1):
+    msg = {"jsonrpc": "2.0", "id": id_, "method": method}
+    if params is not None:
+        msg["params"] = params
+    return srv.handle(msg)
+
+
+def call(srv, tool, /, **args):
+    r = rpc(srv, "tools/call", {"name": tool, "arguments": args})
+    assert "result" in r, r
+    res = r["result"]
+    if res["isError"]:
+        return None, res["content"][0]["text"]
+    assert json.loads(res["content"][0]["text"]) == res["structuredContent"]
+    return res["structuredContent"], None
+
+
+def ok(srv, tool, /, **args):
+    obj, err = call(srv, tool, **args)
+    assert err is None, err
+    return obj
+
+
+# -- the protocol ----------------------------------------------------------------
+
+
+def test_initialize_legacy_and_tools(server):
+    r = rpc(server, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                   "clientInfo": {"name": "t", "version": "0"}})
+    assert r["result"]["protocolVersion"] == "2025-06-18"
+    assert r["result"]["capabilities"]["tools"] == {"listChanged": False}
+    assert r["result"]["serverInfo"]["name"] == "ladybug"
+    # A version it does not know: the newest legacy one.
+    r = rpc(server, "initialize", {"protocolVersion": "2023-01-01"})
+    assert r["result"]["protocolVersion"] == "2025-11-25"
+    assert server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    tools = rpc(server, "tools/list")["result"]["tools"]
+    names = {t["name"] for t in tools}
+    assert {"open", "run", "step", "registers", "read_memory", "write_memory", "disassemble", "symbols",
+            "breakpoint", "watchpoint", "snapshot", "mmio_report", "console", "reload", "scaffold", "diff",
+            "status", "close"} <= names
+    for t in tools:
+        assert t["inputSchema"]["type"] == "object" and t["description"]
+    assert rpc(server, "ping")["result"] == {}
+
+
+def test_modern_era(server):
+    r = rpc(server, "server/discover", {"_meta": MODERN})["result"]
+    assert r["resultType"] == "complete" and "2026-07-28" in r["supportedVersions"]
+    assert r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "ladybug"
+    r = rpc(server, "tools/list", {"_meta": MODERN})["result"]
+    assert r["resultType"] == "complete" and r["tools"]
+    bad = rpc(server, "tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "1900-01-01"}})
+    assert bad["error"]["code"] == -32022 and bad["error"]["data"]["requested"] == "1900-01-01"
+    assert "2026-07-28" in bad["error"]["data"]["supported"]
+
+
+def test_protocol_errors(server):
+    assert rpc(server, "no/such/method")["error"]["code"] == -32601
+    assert rpc(server, "tools/call", {"name": "nope"})["error"]["code"] == -32602
+    assert server.handle({"id": 3, "method": "ping"})["error"]["code"] == -32600
+    out = io.BytesIO()
+    server.out = out
+    server.serve([b"not json\n", b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n'])
+    lines = [json.loads(x) for x in out.getvalue().splitlines()]
+    assert lines[0]["error"]["code"] == -32700 and lines[1]["id"] == 7
+
+
+def test_tool_errors_are_results(server):
+    _, err = call(server, "run")
+    assert "no machine is open" in err
+    _, err = call(server, "open", image="/nonexistent.elf", machine=MACHINE)
+    assert "no image" in err
+    ok(server, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    _, err = call(server, "read_memory", address="0x4000c000", size=4)
+    assert "a device register" in err
+    _, err = call(server, "breakpoint", action="add", address="no_such_symbol")
+    assert "no symbol" in err
+    _, err = call(server, "registers", set={"xpsr": "0"})
+    assert "composed" in err
+    _, err = call(server, "snapshot", action="restore", name="never")
+    assert "no snapshot" in err
+    _, err = call(server, "run", max_insns=0)
+    assert "max_insns" in err
+    # ... and the session still works.
+    assert ok(server, "run")["stop"]["kind"] == "halt"
+
+
+# -- a session -------------------------------------------------------------------
+
+
+def test_session_run_inspect_snapshot(server):
+    s = ok(server, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    assert s["schema"] == "ladybug.session/1" and s["arch"] == "arm-m" and s["symbol"] == "reset_handler"
+    assert any(r["kind"] == "ram" for r in s["regions"])
+    ok(server, "snapshot", action="save", name="start")
+    r = ok(server, "run", until_pc="uart_putc")
+    assert r["schema"] == "ladybug.emu/1" and r["stop"]["kind"] == "pc_breakpoint"
+    assert r["stop"]["symbol"] == "uart_putc" and r["recent_blocks"]
+    regs = ok(server, "registers", names=["r0", "pc"])["registers"]
+    assert regs["r0"] == "0x00000068"  # 'h'
+    d = ok(server, "disassemble", count=2)
+    assert len(d["instructions"]) == 2 and d["instructions"][0]["symbol"] == "uart_putc"
+    assert ok(server, "symbols", name="main")["address"].startswith("0x")
+    assert ok(server, "symbols", address="uart_putc+2")["symbol"] == "uart_putc+0x2"
+    assert any(x["name"] == "uart_puts" for x in ok(server, "symbols", filter="uart")["symbols"])
+    ok(server, "watchpoint", action="add", address="0x4000c000", access="write")
+    r = ok(server, "run")
+    assert r["stop"]["kind"] == "watchpoint" and r["console"] == "h"
+    ok(server, "watchpoint", action="clear")
+    ok(server, "breakpoint", action="add", address="uart_putc")
+    assert len(ok(server, "breakpoint", action="list")["breakpoints"]) == 1
+    ok(server, "breakpoint", action="clear")
+    r = ok(server, "run", until_output="ll")
+    assert r["stop"]["kind"] == "end_output"
+    r = ok(server, "run")
+    assert r["stop"]["kind"] == "halt"
+    assert ok(server, "console", since=0)["output"] == "hello\n"
+    sram = ok(server, "write_memory", address="0x20000100", words=["0x11223344"])
+    assert sram["hex"] == "44332211"
+    assert ok(server, "read_memory", address="0x20000100", size=4)["words"] == ["0x11223344"]
+    back = ok(server, "snapshot", action="restore", name="start")
+    assert back["retired"] == 0 and back["symbol"] == "reset_handler"
+    st = ok(server, "step", count=3)
+    assert st["retired"] == 3
+    f = os.path.join(server.s.dir, "x.lbs")
+    ok(server, "snapshot", action="save", name="three", file=f)
+    ok(server, "run")
+    assert ok(server, "snapshot", action="restore", name="three")["retired"] == 3
+    # The in-memory one survives a file restore.
+    assert ok(server, "snapshot", action="restore", name="start")["retired"] == 0
+
+
+def test_reload_an_edited_model_then_restore_and_rerun(server, tmp_path):
+    """The rehosting loop's inner step: change a Lua model, reload, go back
+    to a snapshot, run again -- and see the new model's behaviour."""
+    board = tmp_path / "board"
+    board.mkdir()
+    shutil.copy(os.path.join(PLUGINS, "uart.lua"), board / "uart.lua")
+    m = json.load(open(MACHINE))
+    (board / "machine.json").write_text(json.dumps(m))
+    ok(server, "open", machine=str(board), image=IMAGE)
+    ok(server, "snapshot", action="save", name="start")
+    assert ok(server, "run")["console"] == "hello\n"
+    # The edit: the UART shouts.
+    src = (board / "uart.lua").read_text()
+    assert "dev:console_write(string.char(ch))" in src
+    (board / "uart.lua").write_text(src.replace("dev:console_write(string.char(ch))",
+                                                "dev:console_write(string.upper(string.char(ch)))"))
+    r = ok(server, "reload")
+    assert r["state"] == "kept" and r["reloads"] == 1 and r["retired"] > 0
+    snap = next(x for x in r["snapshots"] if x["name"] == "start")
+    assert snap["before_reload"]
+    back = ok(server, "snapshot", action="restore", name="start")
+    assert back["retired"] == 0
+    assert ok(server, "run")["console"] == "HELLO\n"
+    # A broken model: the reload says why, and a fixed one recovers.
+    (board / "uart.lua").write_text("this is not lua")
+    _, err = call(server, "reload")
+    assert "cannot open the machine" in err
+    (board / "uart.lua").write_text(src)
+    assert ok(server, "reload", keep_state=False)["retired"] == 0
+    assert ok(server, "run")["console"] == "hello\n"
+
+
+def ladybug_bin():
+    b = os.environ.get("LADYBUG_BIN") or os.path.join(os.path.dirname(os.path.dirname(LIB)), "bin", "ladybug")
+    return b if os.path.exists(b) else None
+
+
+def test_unmodelled_report_scaffold(server, tmp_path):
+    if not ladybug_bin():
+        pytest.skip("no ladybug binary beside the library")
+    os.environ.setdefault("LADYBUG_BIN", ladybug_bin())
+    m = json.load(open(MACHINE))
+    m["peripherals"] = []
+    ok(server, "open", machine_json=m, image=IMAGE)
+    r = ok(server, "run", until_unmodelled=True)
+    assert r["stop"]["kind"] == "unmodelled" and r["stop"]["address"] == "0x4000c018"
+    assert r["exit_code"] == 4
+    r = ok(server, "run", until_unmodelled=True)
+    assert r["stop"]["address"] == "0x4000c000"
+    rep = ok(server, "mmio_report")
+    assert rep["schema"] == "ladybug.mmio-report/1" and rep["windows"]
+    sc = ok(server, "scaffold", out=str(tmp_path / "r2"))
+    assert sc["schema"] == "ladybug.scaffold/1"
+    assert os.path.exists(tmp_path / "r2" / "machine.json")
+    s = ok(server, "open", machine=str(tmp_path / "r2"), image=IMAGE)
+    assert s["machine"].endswith("machine.json")
+    assert ok(server, "run")["stop"]["kind"] == "halt"
+
+
+def test_diff_against_a_recorded_trace(server, tmp_path):
+    lb = ladybug_bin()
+    if not lb:
+        pytest.skip("no ladybug binary beside the library")
+    os.environ.setdefault("LADYBUG_BIN", lb)
+    good = tmp_path / "good.lbt"
+    subprocess.run([lb, "emu", "-M", MACHINE, "--trace-out", str(good), "--max-insns", "200", IMAGE],
+                   capture_output=True, timeout=60, check=False)
+    board = tmp_path / "bad"
+    board.mkdir()
+    src = open(os.path.join(PLUGINS, "uart.lua")).read()
+    (board / "uart.lua").write_text(src)
+    (board / "machine.json").write_text(open(MACHINE).read())
+    ok(server, "open", machine=str(board), image=IMAGE)
+    same = ok(server, "diff", reference=f"trace:{good}", max_insns=200)
+    assert same["schema"] == "ladybug.diff/1" and not same["diverged"] and same["compared"] > 50
+    # A planted divergence: the flag register reads with BUSY (bit 3) set,
+    # which the firmware never tests -- only the register it loads differs.
+    assert src.count("local fr = FR_TXFE\n") == 2
+    (board / "uart.lua").write_text(src.replace("local fr = FR_TXFE\n", "local fr = FR_TXFE | 0x08\n"))
+    ok(server, "reload")
+    d = ok(server, "diff", reference=f"trace:{good}", max_insns=200)
+    assert d["diverged"] and d["exit_code"] == 1
+    dv = d["divergence"]
+    assert dv["symbol"].startswith("uart_putc")
+    assert len(dv["differing"]) == 1
+    reg = dv["differing"][0]
+    assert int(dv["ladybug"]["registers"][reg], 16) == int(dv["reference"]["registers"][reg], 16) | 0x08
+    last = dv["mmio"][-1]
+    assert last["address"] == "0x4000c018" and last["access"] == "read" and last["index"] == dv["index"]
+    # The recorded trace's own accesses are there too (a binary trace).
+    assert dv["reference_mmio"][-1]["address"] == "0x4000c018"
+    assert len(dv["previous"]) == 16

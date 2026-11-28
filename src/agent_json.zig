@@ -83,8 +83,9 @@ pub const Symbols = struct {
         var ctx = Ctx{ .list = &list, .gpa = gpa, .thumb = thumb };
         image.eachSymbol(&ctx, struct {
             fn each(c: *Ctx, s: loader.Image.Symbol) void {
-                // ARM's mapping symbols ($a, $t, $d) name no function.
-                if (s.name.len == 0 or s.name[0] == '$') return;
+                // ARM's mapping symbols ($a, $t, $d) name no function,
+                // nor do an assembler's local labels (RISC-V's ".L0 ").
+                if (s.name.len == 0 or s.name[0] == '$' or std.mem.startsWith(u8, s.name, ".L")) return;
                 var x = s;
                 if (c.thumb) x.addr &= ~@as(u64, 1);
                 c.list.append(c.gpa, x) catch {
@@ -215,6 +216,11 @@ pub const Cause = union(enum) {
     marker: struct { action: []const u8, text: []const u8 },
     /// `--stop-on unmodelled`: the access nothing claims.
     unmodelled: Access,
+    /// A host breakpoint (the C API's `lb_breakpoint_add`, an MCP run's
+    /// `until_pc`): the pc it stopped before.
+    pc_breakpoint: u64,
+    /// A watchpoint (`lb_watchpoint_add`): the access that hit it.
+    watchpoint: Access,
 
     pub const Access = struct { pc: u64, kind: []const u8, addr: u64, size: u8, value: u64 };
 };
@@ -228,15 +234,18 @@ pub fn writeStop(jw: *Stringify, stop: Stop, cause: Cause, syms: ?*const Symbols
         .none => try jw.write(stopKind(stop)),
         .marker => |m| try jw.write(if (std.mem.eql(u8, m.action, "crash")) "crash_output" else if (std.mem.eql(u8, m.action, "end")) "end_output" else "snapshot_output"),
         .unmodelled => try jw.write("unmodelled"),
+        .pc_breakpoint => try jw.write("pc_breakpoint"),
+        .watchpoint => try jw.write("watchpoint"),
     }
     try jw.objectField("fault");
     try jw.write(switch (cause) {
         .marker => |m| std.mem.eql(u8, m.action, "crash"),
-        .unmodelled => false,
+        .unmodelled, .pc_breakpoint, .watchpoint => false,
         .none => stop.isFault(),
     });
     const pc = switch (cause) {
-        .unmodelled => |u| u.pc,
+        .unmodelled, .watchpoint => |u| u.pc,
+        .pc_breakpoint => |p| p,
         else => stopPc(stop) orelse pc_now,
     };
     try jw.objectField("pc");
@@ -248,7 +257,8 @@ pub fn writeStop(jw: *Stringify, stop: Stop, cause: Cause, syms: ?*const Symbols
             try jw.objectField("marker");
             try jw.write(m.text);
         },
-        .unmodelled => |u| {
+        .pc_breakpoint => {},
+        .unmodelled, .watchpoint => |u| {
             try jw.objectField("access");
             try jw.write(u.kind);
             try jw.objectField("address");
@@ -309,10 +319,15 @@ pub fn writeStop(jw: *Stringify, stop: Stop, cause: Cause, syms: ?*const Symbols
     switch (cause) {
         .marker => |m| w.print("{s}-output \"{f}\", ", .{ m.action, std.zig.fmtString(m.text) }) catch {},
         .unmodelled => |u| w.print("unmodelled {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }) catch {},
+        .pc_breakpoint => |p| w.print("breakpoint at pc=0x{x:0>8}", .{p}) catch {},
+        .watchpoint => |u| w.print("watchpoint: {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }) catch {},
         .none => {},
     }
     // The engine's stop is how the run was ended, not why.
-    if (cause != .unmodelled) stop.describe(&w) catch {};
+    switch (cause) {
+        .unmodelled, .pc_breakpoint, .watchpoint => {},
+        else => stop.describe(&w) catch {},
+    }
     try jw.write(w.buffered());
     try jw.endObject();
 }
@@ -322,6 +337,7 @@ pub fn exitFor(stop: Stop, cause: Cause) u8 {
     switch (cause) {
         .marker => |m| if (std.mem.eql(u8, m.action, "crash")) return Exit.guest_fault,
         .unmodelled => return Exit.unmodelled,
+        .pc_breakpoint, .watchpoint => return Exit.ok,
         .none => {},
     }
     if (stop == .plugin_error) return Exit.setup;
@@ -358,6 +374,112 @@ pub fn regValue(regs: []const @import("emu/trace.zig").Reg, state: []const u8, n
     for (regs) |r| if (std.mem.eql(u8, r.name, name) and r.size <= 8 and r.offset + r.size <= state.len)
         return snapfile.readLe(state[r.offset..][0..r.size]);
     return null;
+}
+
+// -- the run object -------------------------------------------------------------
+
+/// What `writeEmu` needs beyond the session.
+pub const EmuFields = struct {
+    image: []const u8,
+    machine: []const u8,
+    stop: Stop,
+    cause: Cause = .none,
+    code: u8,
+    syms: ?*const Symbols = null,
+    recent: ?*const Recent = null,
+    console: []const u8 = "",
+    console_dropped: u64 = 0,
+    mmio_report: ?[]const u8 = null,
+    snapshot: ?[]const u8 = null,
+};
+
+/// The `ladybug.emu/1` object (docs/json.md) for session `s` (a
+/// `*Session`; `anytype` so this file does not import the session) as it
+/// stands after a run: `emu --json` writes it, and the C API's
+/// `lb_stop_json` (an MCP session's run results) is the same object.
+pub fn writeEmu(w: *Io.Writer, s: anytype, f: EmuFields) !void {
+    var jw: Stringify = .{ .writer = w };
+    const info = s.traceArch();
+    const state = s.stateBytes();
+    const pc_now = s.programCounter();
+    const syms = f.syms;
+    try jw.beginObject();
+    try jw.objectField("schema");
+    try jw.write(schema.emu);
+    try jw.objectField("exit_code");
+    try jw.write(f.code);
+    try jw.objectField("image");
+    try jw.write(f.image);
+    try jw.objectField("machine");
+    try jw.write(f.machine);
+    try jw.objectField("arch");
+    try jw.write(info.arch);
+    try jw.objectField("cpu");
+    try jw.write(info.cpu);
+    try jw.objectField("retired");
+    try jw.write(s.retired());
+    try jw.objectField("stop");
+    try writeStop(&jw, f.stop, f.cause, syms, pc_now);
+    try jw.objectField("console");
+    try jw.write(f.console);
+    if (f.console_dropped > 0) {
+        try jw.objectField("console_dropped");
+        try jw.write(f.console_dropped);
+    }
+    // The instructions at the stop's pc, as the disassembler reads them.
+    const at = switch (f.cause) {
+        .unmodelled, .watchpoint => |u| u.pc,
+        .pc_breakpoint => |p| p,
+        else => stopPc(f.stop) orelse pc_now,
+    };
+    try jw.objectField("disassembly");
+    {
+        var text: Io.Writer.Allocating = .init(s.gpa);
+        defer text.deinit();
+        s.disassemble(at, 4, &text.writer) catch {};
+        try jw.beginArray();
+        var lines = std.mem.splitScalar(u8, text.written(), '\n');
+        while (lines.next()) |l| if (l.len > 0) try jw.write(l);
+        try jw.endArray();
+    }
+    try jw.objectField("backtrace");
+    try jw.beginArray();
+    try writeLocation(&jw, syms, pc_now);
+    if (linkRegister(info.arch)) |lr_name| if (regValue(info.schema, state, lr_name)) |lr| {
+        const exc_return = std.mem.eql(u8, info.arch, "arm-m") and lr >= 0xff00_0000;
+        if (exc_return) {
+            // An exception handler: the interrupted code's pc and lr are in
+            // the frame on the stack EXC_RETURN names.
+            const sp = regValue(info.schema, state, "r13") orelse 0;
+            const other = regValue(info.schema, state, "other_sp") orelse sp;
+            const frame = if (lr & 4 != 0) other else sp;
+            var b: [8]u8 = undefined;
+            if (s.sys.space.readVirtual(frame + 20, &b)) |_| {
+                const f_lr = std.mem.readInt(u32, b[0..4], .little);
+                const f_pc = std.mem.readInt(u32, b[4..8], .little);
+                try writeLocation(&jw, syms, f_pc);
+                try writeLocation(&jw, syms, f_lr);
+            } else |_| {}
+        } else if (lr != 0) try writeLocation(&jw, syms, lr);
+    };
+    try jw.endArray();
+    try jw.objectField("recent_blocks");
+    try jw.beginArray();
+    if (f.recent) |recent| {
+        var rb: [Recent.N]u64 = undefined;
+        for (recent.items(&rb)) |pc| try writeLocation(&jw, syms, pc);
+    }
+    try jw.endArray();
+    try jw.objectField("registers");
+    try writeRegisters(&jw, info.schema, state);
+    try jw.objectField("mmio_report");
+    try jw.write(f.mmio_report);
+    try jw.objectField("snapshot");
+    try jw.write(f.snapshot);
+    try jw.objectField("error");
+    try jw.write(null);
+    try jw.endObject();
+    try w.writeByte('\n');
 }
 
 // -- history ------------------------------------------------------------------

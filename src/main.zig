@@ -44,6 +44,12 @@ const usage =
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
     \\                  entry, and for a raw image the base finder's guesses
+    \\  mcp             an MCP server on stdio: one machine per session, to
+    \\                  open, run, inspect, model and diff (docs/mcp.md)
+    \\  diff -M MACHINE IMAGE --ref REF
+    \\                  run IMAGE on ladybug and on a reference (QEMU, an
+    \\                  oracle, a recorded trace) and report the first
+    \\                  divergence as JSON (`ladybug diff --help`)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -229,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
     var err_file: Io.File.Writer = .init(.stderr(), io, &err_buf);
     const err = &err_file.interface;
 
-    const code = dispatch(gpa, io, args, out, err) catch |e| blk: {
+    const code = dispatch(gpa, io, init.environ_map, args, out, err) catch |e| blk: {
         err.print("ladybug: {t}\n", .{e}) catch {};
         break :blk @as(u8, 1);
     };
@@ -243,6 +249,7 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(
     gpa: std.mem.Allocator,
     io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const [:0]const u8,
     out: *Io.Writer,
     err: *Io.Writer,
@@ -281,6 +288,16 @@ fn dispatch(
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
+        // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
+        // and the first divergence from a reference.
+        .mcp => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .mcp, rest, err);
+        },
+        .diff => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .diff, rest, err);
+        },
     };
 }
 
@@ -634,7 +651,8 @@ const EmuJson = struct {
     written: bool = false,
 };
 
-/// The `ladybug.emu/1` object (docs/json.md).
+/// The `ladybug.emu/1` object (docs/json.md), through the writer the C
+/// API's `lb_stop_json` shares.
 fn writeEmuJson(
     js: *EmuJson,
     s: *ladybug.session.Session,
@@ -647,85 +665,19 @@ fn writeEmuJson(
     recent: *const AgentJson.Recent,
 ) !void {
     js.console.interface.flush() catch {};
-    const w = js.out;
-    var jw: std.json.Stringify = .{ .writer = w };
-    const info = s.traceArch();
-    const state = s.stateBytes();
-    const pc_now = s.programCounter();
-    try jw.beginObject();
-    try jw.objectField("schema");
-    try jw.write(AgentJson.schema.emu);
-    try jw.objectField("exit_code");
-    try jw.write(code);
-    try jw.objectField("image");
-    try jw.write(image_path);
-    try jw.objectField("machine");
-    try jw.write(opts.machine);
-    try jw.objectField("arch");
-    try jw.write(info.arch);
-    try jw.objectField("cpu");
-    try jw.write(info.cpu);
-    try jw.objectField("retired");
-    try jw.write(s.retired());
-    try jw.objectField("stop");
-    try AgentJson.writeStop(&jw, stop, cause, syms, pc_now);
-    try jw.objectField("console");
-    try jw.write(js.console.bytes());
-    if (js.console.dropped > 0) {
-        try jw.objectField("console_dropped");
-        try jw.write(js.console.dropped);
-    }
-    // The instructions at the stop's pc, as the disassembler reads them.
-    const at = switch (cause) {
-        .unmodelled => |u| u.pc,
-        else => AgentJson.stopPc(stop) orelse pc_now,
-    };
-    try jw.objectField("disassembly");
-    {
-        var text: Io.Writer.Allocating = .init(s.gpa);
-        defer text.deinit();
-        s.disassemble(at, 4, &text.writer) catch {};
-        try jw.beginArray();
-        var lines = std.mem.splitScalar(u8, text.written(), '\n');
-        while (lines.next()) |l| if (l.len > 0) try jw.write(l);
-        try jw.endArray();
-    }
-    try jw.objectField("backtrace");
-    try jw.beginArray();
-    try AgentJson.writeLocation(&jw, syms, pc_now);
-    if (AgentJson.linkRegister(info.arch)) |lr_name| if (AgentJson.regValue(info.schema, state, lr_name)) |lr| {
-        const exc_return = std.mem.eql(u8, info.arch, "arm-m") and lr >= 0xff00_0000;
-        if (exc_return) {
-            // An exception handler: the interrupted code's pc and lr are in
-            // the frame on the stack EXC_RETURN names.
-            const sp = AgentJson.regValue(info.schema, state, "r13") orelse 0;
-            const other = AgentJson.regValue(info.schema, state, "other_sp") orelse sp;
-            const frame = if (lr & 4 != 0) other else sp;
-            var b: [8]u8 = undefined;
-            if (s.sys.space.readVirtual(frame + 20, &b)) |_| {
-                const f_lr = std.mem.readInt(u32, b[0..4], .little);
-                const f_pc = std.mem.readInt(u32, b[4..8], .little);
-                try AgentJson.writeLocation(&jw, syms, f_pc);
-                try AgentJson.writeLocation(&jw, syms, f_lr);
-            } else |_| {}
-        } else if (lr != 0) try AgentJson.writeLocation(&jw, syms, lr);
-    };
-    try jw.endArray();
-    try jw.objectField("recent_blocks");
-    try jw.beginArray();
-    var rb: [AgentJson.Recent.N]u64 = undefined;
-    for (recent.items(&rb)) |pc| try AgentJson.writeLocation(&jw, syms, pc);
-    try jw.endArray();
-    try jw.objectField("registers");
-    try AgentJson.writeRegisters(&jw, info.schema, state);
-    try jw.objectField("mmio_report");
-    try jw.write(if (opts.mmio_report.len > 0) opts.mmio_report else null);
-    try jw.objectField("snapshot");
-    try jw.write(if (opts.snapshot_out.len > 0) opts.snapshot_out else null);
-    try jw.objectField("error");
-    try jw.write(null);
-    try jw.endObject();
-    try w.writeByte('\n');
+    try AgentJson.writeEmu(js.out, s, .{
+        .image = image_path,
+        .machine = opts.machine,
+        .stop = stop,
+        .cause = cause,
+        .code = code,
+        .syms = syms,
+        .recent = recent,
+        .console = js.console.bytes(),
+        .console_dropped = js.console.dropped,
+        .mmio_report = if (opts.mmio_report.len > 0) opts.mmio_report else null,
+        .snapshot = if (opts.snapshot_out.len > 0) opts.snapshot_out else null,
+    });
     js.written = true;
 }
 

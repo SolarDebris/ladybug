@@ -52,6 +52,8 @@ pub const agent_json = @import("agent_json.zig");
 pub const svd = @import("svd.zig");
 /// `ladybug scaffold` (PLAN.md M27 AG-3).
 pub const scaffold = @import("scaffold.zig");
+/// `ladybug mcp` and `ladybug diff`: the Python package (PLAN.md M27 AG-4/5).
+pub const pylaunch = @import("pylaunch.zig");
 
 pub const GuestMemory = mem.GuestMemory;
 pub const CpuMode = arch.CpuMode;
@@ -92,5 +94,6 @@ test {
     _ = agent_json;
     _ = svd;
     _ = scaffold;
+    _ = pylaunch;
     std.testing.refAllDecls(@This());
 }

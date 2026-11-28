@@ -1,0 +1,176 @@
+# ladybug as an agent's tools: `ladybug mcp` and `ladybug diff`
+
+`ladybug mcp` is an [MCP](https://modelcontextprotocol.io) server on
+stdio: an agent (Claude Code, or any MCP client) opens one machine and
+drives it -- runs it to where it stops, reads the peripheral report,
+edits a Lua model, reloads, goes back to a snapshot and runs again.
+`ladybug diff` runs an image on ladybug and on a reference (QEMU, an
+oracle, a recorded trace) and reports the first instruction where they
+part ways. The rehosting loop that uses both is
+`.claude/skills/rehost/SKILL.md`.
+
+Both are Python (`python/ladybug/mcp.py`, `python/ladybug/diff.py`, the
+standard library only) over the C API's bindings ([python.md](python.md)),
+started by the `ladybug` binary, which points them at the library, the
+binary and the source tree of its own build. They need a Python 3.10 or
+newer (`$LADYBUG_PYTHON`, else `python3`); the diff against QEMU also
+needs the QEMU the oracles use and pyelftools, as the gate does.
+
+## Setting it up in Claude Code
+
+Build first (`zig build`, or a `--prefix` of your own); then, from the
+directory you will work in:
+
+```sh
+claude mcp add ladybug -- /path/to/ladybug/zig-out/bin/ladybug mcp
+```
+
+or check this into the project as `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "ladybug": {
+      "command": "/path/to/ladybug/zig-out/bin/ladybug",
+      "args": ["mcp"],
+      "env": { "LADYBUG_PYTHON": "python3" }
+    }
+  }
+}
+```
+
+`ladybug mcp --machine board.json --image fw.elf` opens a machine when the
+server starts (the agent can still `open` another). Any other MCP client
+takes the same command line. One server process is one session with one
+machine; start another server for a second machine.
+
+## The tools
+
+Addresses are strings: `"0x08000100"`, a decimal number, or a symbol
+(`"main"`, `"uart_putc+0x4"`). Values in results are `"0x..."` strings,
+as everywhere in [json.md](json.md). Results are JSON objects, returned as
+`structuredContent` and as the same JSON in a text block.
+
+| Tool | What it does | Returns |
+|---|---|---|
+| `open` | a machine file (or a directory with `machine.json`, or `machine_json`) and an image; without a machine, `ladybug scaffold` writes one first. `svd`, `plugins`, `report` (default on), `console_in` | `ladybug.session/1` |
+| `status` | the open machine | `ladybug.session/1` |
+| `run` | until something stops it: `max_insns` (default 5,000,000), `until_pc`, `until_output`, `until_unmodelled` (with `new_only`, default true: only addresses not stopped at before), `console_in` | `ladybug.emu/1`, with this run's `console`, ladybug's `log`, the report's top `report_patterns` |
+| `step` | `count` instructions | `ladybug.emu/1` |
+| `registers` | read all (or `names`), after writing `set` | `{registers, pc, symbol, retired}` |
+| `read_memory`, `write_memory` | RAM and ROM (a device is refused: reading it would change it); `hex` or `words` | `{address, size, hex, words}` |
+| `disassemble` | `count` instructions from `address` (default the pc) | `ladybug.disas/1` objects |
+| `symbols` | `name` -> address, `address` -> symbol, `filter` -> list | |
+| `breakpoint` | `add`/`remove`/`list`/`clear`: a run stops before the instruction | the list |
+| `watchpoint` | `add` (`address`, `size`, `access` read/write/rw), `remove` (`id`), `list`, `clear`: a run stops after the access | the list |
+| `snapshot` | `save` (in memory, or to `file`), `restore` (by `name` or `file`), `list`, `delete` | the list |
+| `mmio_report` | the report so far (`patterns_only` for just the patterns) | `ladybug.mmio-report/1` |
+| `console` | output since the last call (or byte offset `since`); `input` / `input_hex` to the UART | `{output, offset, sent}` |
+| `reload` | rebuild the machine from its files after editing a model or the machine file; `keep_state` (default true) carries the CPU, memory and devices over | `ladybug.session/1` + `reloaded`, `state` |
+| `scaffold` | Lua models for what the report saw unmodelled, extending the open machine, into `out` | `ladybug.scaffold/1` |
+| `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
+| `close` | close the machine | |
+
+A typical round:
+
+```
+open {machine: "board/r1", image: "fw.elf", svd: "part.svd"}
+snapshot {action: "save", name: "reset"}
+run {until_unmodelled: true}            -> stop.kind "unmodelled", the access
+run {max_insns: 2000000}
+mmio_report {patterns_only: true}       -> "waits ... for bit 17 of RCC.CR [HSERDY] to be set"
+scaffold {out: "board/r2"}              -> periph_rcc.lua, ...
+open {machine: "board/r2", image: "fw.elf", svd: "part.svd"}
+  ... edit board/r2/periph_rcc.lua ...
+reload {}
+snapshot {action: "restore", name: "reset"}
+run {until_output: "> "}
+```
+
+### Behaviour worth knowing
+
+- **Errors** are MCP tool errors (`isError: true`) with the reason:
+  an unknown symbol, a device address, a Lua model that does not load.
+  The server never exits on one. A run that ends in a fault is not an
+  error: it is a result, with `stop.kind` saying which.
+- **Runs are bounded** by `max_insns`, never by wall time: a guest that
+  spins forever returns `budget` when the instructions run out.
+- **`reload`** builds the machine again from its files (the machine file
+  and every plugin are read anew), then puts back the state it had (a
+  forced snapshot restore: the plugins changed). A Lua device's `self`
+  comes back as it was saved, so a field a new `create` adds is not there
+  after the restore; module-level tables (`HOLD_SET`, `REGS`) are code,
+  and take the new values. `keep_state: false` starts from reset instead.
+  Breakpoints, watchpoints and snapshots carry over; snapshots taken
+  before the reload restore onto the new machine (forced). The report
+  starts again. If the new files do not load, the machine is closed and
+  the error says why: fix the file and `reload` again.
+- **Snapshots** in memory are cheap (the pages written since the one
+  before). A file restore ends the in-memory tree, so the server first
+  writes the in-memory snapshots out to files in its session directory;
+  they stay listed and restorable.
+- **The report** is on unless `open` says `report: false`. It counts
+  every access outside RAM and ROM from `open` (or the last `reload`)
+  on, across runs and restores.
+- **`until_unmodelled`** stops after an access no model owns (exit code
+  4 in the object). With `new_only` (the default) a run does not stop
+  again at an address an earlier run stopped at, so a firmware polling an
+  unmodelled register can be run past it.
+- **stdout** carries only protocol messages: the server points the
+  process's fd 1 at stderr, so nothing the emulator or a plugin prints can
+  corrupt the stream. ladybug's own notes (`unmapped read ...`, a Lua
+  `print`) come back in a run's `log`.
+
+## The protocol
+
+JSON-RPC 2.0, one message per line on stdin and stdout. Both eras of the
+MCP specification are served:
+
+- **2026-07-28** (the current revision): every request carries
+  `_meta["io.modelcontextprotocol/protocolVersion"]`; `server/discover`
+  answers with the supported versions; a request at a version not
+  supported gets error -32022 with `data.supported`. Results carry
+  `resultType: "complete"`.
+- **2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05**: the `initialize`
+  handshake (the server answers with the client's version if it is one of
+  these, else 2025-11-25), `notifications/initialized`, batches (an array
+  of requests) for 2025-03-26.
+
+Methods: `initialize`, `server/discover`, `ping`, `tools/list`,
+`tools/call`; `resources/list` and `prompts/list` answer with empty
+lists. The server declares the `tools` capability only.
+
+## `ladybug diff`
+
+```sh
+ladybug diff -M board.json fw.elf --ref qemu:riscv [--max-insns N] [--text]
+ladybug diff fw.elf --ref qemu:riscv            # the preset's machine
+ladybug diff -M board.json fw.elf --ref trace:good.lbt
+```
+
+One `ladybug.diff/1` object on stdout ([json.md](json.md)): the first
+instruction (`index`, `pc`, `symbol`) where the two traces differ, both
+register states and which registers differ, the device accesses ladybug
+made in the `--window` instructions before it (from its binary trace;
+and the reference's, when the reference is a binary trace), and the
+`--last` instructions leading up to it. Exit 0 when the traces agree as
+far as both go, 1 at a divergence, 2 on a bad command line, 3 when a side
+produced no trace (`error` says why).
+
+| `--ref` | The reference |
+|---|---|
+| `qemu:PRESET` | QEMU through the arch suites' oracles, configured as `tests/firmware/arch/run_arch.py` does: `v6m`, `dspvfp`, `v8m`, `v8m23`, `v81m`, `a32`, `v7a`, `a64`, `mips`, `mipsel`, `riscv`, `riscv64`, `xtensa`, `xtensa-lx106`, `x86`. Without `-M`, the preset's machine file. For `a32`, `v7a` and `a64` ladybug's two lines for a prefetch abort are folded into the oracle's one |
+| `qemu-m:BOARD` | any Cortex-M board QEMU has (`oracle_qemu.py --machine BOARD`); `tools/qemu_trace_diff.py` is this |
+| `esp32c3`, `esp32` | Espressif's QEMU fork (`oracle_esp32c3.py`, `oracle_esp32.py`) |
+| `oracle:SCRIPT` | any `tests/firmware/oracle_*.py`, with `--oracle-args` |
+| `trace:FILE` | a recorded trace: text (`emu --trace`'s stderr, an oracle's `--trace-file`) or binary (`emu --trace-out`). The reference for a target only hardware runs |
+
+The traces are compared line by line in ladybug's text format
+([trace-format.md](trace-format.md)): line *i* is instruction *i* with
+the state it left. QEMU is run first, for `--max-insns`; ladybug then for
+as many instructions as QEMU traced. The oracles come from
+`$LADYBUG_SRC/tests/firmware` (`ladybug diff` sets it to the tree it was
+built from).
+
+The MCP `diff` tool runs the open machine's files from reset; it is the
+same function.
