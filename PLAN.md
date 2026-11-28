@@ -5756,6 +5756,104 @@ machine file named:
   gate check (`io-bus`, `io-hw`, `io-net`, `io-usb`; exit 2 without the
   images firmware/build_io.sh makes).
 
+**IO-1, IO-2, IO-4 results (2026-11-28).** Done as designed but for what
+is listed as not done; IO-3 not started. Every image is built by
+firmware/build_io.sh (pinned sources, pinned image hashes) and checked by
+tests/firmware/io_check.py, the gate's `io` line (jobs io, io-hw, io-net).
+
+- *IO-2, buses.* The STM32G474 HAL application (I2C v2, SPI v2) gives its
+  console line for line on tests/firmware/io/g474-bus.json: the 24C32's
+  boot counter (1, then 2 on a second run: eeprom.bin written back), a
+  32-byte page write read back, HAL_I2C_IsDeviceReady's NACK for an absent
+  0x51, the sensor's three-value sequence (25.00, 25.06, 26.25 C), the
+  SSD1306 frame (the PNG decodes to the drawn frame, 0 pixels differ), the
+  W25Q32's JEDEC ID, HELLO.TXT read through the FAT12 volume mkfs.fat made,
+  and LittleFS (v2.11.3) formatted on the first boot and mounted on the
+  second (boot_count 2: flash.img written back). 29 I2C and 53 SPI
+  transactions logged as hwtrace lines. Scaffold's library rounds wire
+  stm32.i2c_v2 and stm32.spi_v2 for the image's I2C1/SPI1. I2C v1 runs
+  under the F4 HAL in IO-1's F407 firmware (its MAC from a 24C02 at 0xfa).
+- *IO-4, recorded hardware.* `emu --mmio-log` (2593 accesses for I2C1 in
+  the bus run); `hwtrace import` from OpenOCD, GDB and CSV logs (each the
+  run's 2592 accesses back in order), Saleae I2C (29 transactions) and SPI
+  (53) exports and an ITM/SWO capture (445 DWT data-value packets on
+  LPUART1's TDR: the console, with PCs); `diff --ref hw:` agrees on the
+  same recording (2584 events after polls collapse), and classifies a
+  sensor byte the hardware read differently (read-value at i2c1+0x24,
+  0x1a against 0x19), an extra poll (skipped; read-value with --strict), a
+  missing write (path, after 39 events), a changed console byte (write-
+  value at lpuart1+0x28, event 5), an I2C sensor byte at the bus level
+  (transaction 12), and agrees on SPI at the bus level (53 of 53).
+  replay.lua answers I2C1 from a recording with the console unchanged, and
+  a recording with another temperature makes the firmware print 27.25 C.
+  No recording here comes from real hardware -- ladybug never drives any
+  and none was given: the check builds each importer's format from a run,
+  as the recorder would have seen it.
+- *IO-1, networking.* lwIP 2.2.1 (NO_SYS, raw API) with a TCP echo on 7
+  and a UDP command port with a planted stack overflow, on two MACs:
+  lan9118.lua (QEMU's hw/net/lan9118.c, register for register) on the
+  MPS2-AN385, and stm32_eth.lua (the Synopsys MAC and DMA) under ST's HAL
+  ETH on an STM32F407. The scripted peer (tests/firmware/io/netpeer.py,
+  user mode, a socket in QEMU's stream framing: no TAP, no host network
+  change) gets the ARP reply, three echo replies with their payloads, the
+  TCP echo of 36 bytes with a clean close, and a UDP pong from both
+  boards on ladybug and from `qemu-system-arm -M mps2-an385 -netdev
+  stream` (QEMU 11.1.1) -- the same exchanges and console; a pcap
+  replayed twice gives byte-identical output pcaps; packet fuzzing
+  (`"net": {"fuzz": true}`, `fuzz --start pc=net_idle`) from one valid UDP
+  frame finds the overflow at exec 1223 on the LAN9118 (2563 instructions,
+  a branch to 0 returning from set_name's tail call) and exec 3609 through
+  the F407's DMA descriptors; the crash replays under `emu --input`; a TAP
+  the user cannot open is exit 3 naming CAP_NET_ADMIN. `emu --json` (and
+  an MCP run's result) has `net`.
+
+Decisions: a script named by a path is loaded once per file (it was once
+per peripheral, so two instances of a library file never shared a
+script's globals despite docs/plugins.md -- found because the SPI could
+not see its GPIO's chip select; behaviour for machines whose instances
+share nothing is unchanged); a writable host file is in the device's
+snapshot; a MAC takes one frame at a time, when the firmware is ready, so
+a fuzz-fed port ends the run right after the firmware handled the last
+frame (reading ahead ended runs before the frame was processed); sockets
+may be in Linux's abstract namespace (`@NAME`; the check's scratch paths
+are past AF_UNIX's 108 bytes); the SSD1306 renders as a mounted module
+shows it after the usual 0xa1/0xc8 init (upright); lwIP's IP/UDP/ICMP
+checksums are not checked on receive (as a port to a checksum-offloading
+MAC does) so mutated frames reach the parser.
+
+Findings: QEMU's lan9118 computes the TX end padding from bits 25:24 of a
+word count (always 0) and its RX_DP_CTRL fast-forward leaves the packet's
+size behind -- copied, and noted in the model. `ladybug diff --ref
+qemu-m:mps2-an385` on the never-halting network firmware ran QEMU's
+oracle past --max-insns (8.9 GB of trace for 40k instructions before it
+was killed): the oracle has no stop for a firmware that never halts, so
+IO-1's QEMU comparison is behavioural (consoles and the peer's exchanges),
+not per instruction. The shared tmpfs quota is tight with several agents:
+hw diffs now remove their temporary directories.
+
+Not done: IO-3 (USB) entirely -- the OTG_FS/USBD model, the USB/IP
+server and the descriptor/setup fuzzing (the design above stands; the
+DWC2 core's FIFOs and endpoint-0 state machine are the bulk). The ESP32's
+EMAC and Wi-Fi as a packet interface, virtio-net and smc91x (the LAN9118
+is QEMU's MAC for the Cortex-M boards and was compared instead); checksum
+offload in stm32_eth (CIC ignored); nRF TWIM/SPIM and Espressif I2C/SPI
+controllers for busdev; NVS images (an ESP-IDF partition is a file-backed
+SPI flash the C3/ESP32 models would need to route through "files"); the
+SSD1306's scrolling; the native C plugin ABI's equivalents of
+dev:file_*/dev:net_* (Lua only); instruction-level QEMU comparison of
+the network firmware (above); a recording from real hardware.
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree with
+AGENTS.md's prerequisites): 1 failed, 0 skipped -- unit, trace 79 of 79
+(and -opt1, -defer), snapshot 79, tracejoin 120, jit 160, fuzz 17 of 17,
+fuzz-boot 2, agent 15, mcp 17, library 16, hle 19, python 82 passed, run-c
+and run-lua pass=60, every kernel fingerprint, arch all; `io` 31 of 31
+(io 7, io-hw 16, io-net 8). The failure is agent_trial's FE310 scaffold
+expectation (flash at 0x20400000 from the ELF; scaffold now gives the
+FE310 family's memory map of RH-1, flash at 0x20000000 and the DTIM): W4
+touches neither scaffold, modellib, the FE310 family nor that check, so it
+is the RH-1/RH-2 merge's, left to its owner.
+
 ---
 
 ## 5. Lessons carried over
