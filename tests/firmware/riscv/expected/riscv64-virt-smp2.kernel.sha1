@@ -1,11 +1,11 @@
-# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; core 0 checked against QEMU -smp 2 when recorded)
-467897227a9259d83ff4100557c15df7dfb94801
-d88f62f4bb301a97ec1bca9d1cf3e3d4b4a0265b
-c051f3763022dc82e3a8d935b73a803a6c8b6862
-dbdc3ef22a1266ff5f0538a86eb1211dba8f4a62
-0ee2d44e5d6760a66f8e5431f9000de1260a5cf9
-2f9a64b5f6544fbbceb9aa4349c717e181da478a
-3cbb1b001ffa5be19379b28371a178979d207615
+# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks)
+03a9696af3c997e687bbbed1e1244de9579c7dcb
+e7668cca3155e257cde2d7faa2cb1c4e8f919798
+31fa933554ea6bc28d8b3e0934e356eb0aa59545
+e0bc5ea39073c19b7f9ecada7117626d186a0bbf
+3be0aa857241e2cfb23f5ef064f964687562bbd9
+33168486a917c78a82141addb1637a394ecbccaf
+3c04fbe991edcf84079e6a9ae1b1e3a58edb5c88
 c88e9e1c3f94eecaf92eaa534166e0cc31309403
 f00dd0f3303d90e043c06c20af047804ecab1407
 44980fdcad40ee5d8b5f283bcb3bfd8c59d6496e

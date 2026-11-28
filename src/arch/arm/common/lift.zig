@@ -106,6 +106,9 @@ pub const Target = struct {
     /// SDIV and UDIV exist (in both instruction sets on the A profile).
     /// Cortex-A9 has neither; Cortex-A15 (ARMv7VE) has both.
     idiv: bool = true,
+    /// One of several cores (PLAN.md M25 MC-2): WFE and YIELD end its turn
+    /// (`HelperId.yield`), as QEMU's EXCP_YIELD in a round-robin TB.
+    smp: bool = false,
 };
 
 /// A profile: set in the block key when the core is in Thumb state.
@@ -225,6 +228,9 @@ pub const HelperId = enum(u32) {
     /// (cpsr, target): RFE -- CPSR = `cpsr` (the instruction set too),
     /// then branch to `target`.
     rfe,
+    /// (pc): WFE or YIELD on one of several cores: its turn ends (A
+    /// profile, `Target.smp`).
+    yield,
 };
 
 const G = struct {
@@ -335,7 +341,7 @@ fn translateT32(space: *AddressSpace, target: Target, start: u32, mode: u64, max
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate, .be = mode & MODE_BE != 0 };
+        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .smp = target.smp, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate, .be = mode & MODE_BE != 0 };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -412,6 +418,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             .be = mode & MODE_BE != 0,
             .a_arch = arch,
             .idiv = target.idiv,
+            .smp = target.smp,
         };
         var skip: ?LabelRef = null;
         if (cond != .al and insn.op != .undefined) {
@@ -500,6 +507,7 @@ const L = struct {
     ns: bool = false,
     sg_gate: bool = false,
     idiv: bool = true,
+    smp: bool = false,
     /// The A profile: the ARM version, and whether this instruction is A32
     /// (PC reads 8 ahead, and no Thumb bit in link values).
     a_arch: ?decode_a32.Arch = null,
@@ -1136,7 +1144,14 @@ const L = struct {
                 try self.call(.setend, null, &.{try self.c(i.imm)}, .{ .writes_globals = false });
                 break :blk .end;
             },
-            .it, .nop, .yield, .sev, .wfe, .pld, .dmb, .dsb => .next,
+            .yield, .wfe => blk: {
+                if (!self.smp) break :blk .next;
+                try self.b.movi(.i32, self.g.r[15], self.next);
+                try self.call(.yield, null, &.{try self.c(self.pc)}, .{});
+                try self.b.exitTb(0);
+                break :blk .jumped;
+            },
+            .it, .nop, .sev, .pld, .dmb, .dsb => .next,
             // ISB: whatever came before must be visible to the next fetch,
             // so end the block.
             .isb => .end,

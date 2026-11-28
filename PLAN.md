@@ -4795,6 +4795,177 @@ M19's and M20's EL2/EL3 not-done lists.
   Secure EL2 and separate Secure/Non-secure physical address spaces
   stay out unless asked.
 
+**Design (2026-11-27).** Read from QEMU 11.1.1's source (hw/intc/
+arm_gicv3*.c, arm_gicv2m.c, accel/tcg/tcg-accel-ops-rr.c, util/async.c,
+chardev/char-fe.c, hw/char/serial.c and pl011.c). The phases in the
+order they are done:
+
+- **MC-1.** The GICv3 grows the GICv2's per-CPU shape (M19): one `Gic`
+  per core with the redistributor (SGI/PPI state, ICC_* interface) its
+  own and the distributor's SPI state kept the same in all (`share`,
+  which on a GICv3 carries the SPIs' active bits and GICD_IROUTER as
+  well -- QEMU's GICv3 keeps one active bit per SPI, unlike its GICv2).
+  The redistributor region is one frame pair per core (0x20000 each, as
+  `virt` lays them out), an access going to the frame's core, not the
+  accessing one. GICR_TYPER is QEMU's: affinity in [63:32], CommonLPIAff
+  1, Processor_Number the core's index, Last on the last frame (no PLPIS:
+  ladybug has no ITS/LPIs, as on one core). An SPI goes to the core whose
+  affinity GICD_IROUTER names (Interrupt_Routing_Mode ignored, as QEMU's
+  gicv3_cache_target_cpustate does; no such core: to none); ICC_SGI1R/
+  SGI0R/ASGI1R reach the cores the affinity and target list name, or all
+  but the writer with IRM, and only when the SGI's group is the one the
+  register generates (QEMU's gicv3_redist_send_sgi under DS=1: SGI1R
+  group 1, SGI0R and ASGI1R group 0). machines/virt-a57-gicv3-linux-smp2
+  .json with QEMU's `-M virt,gic-version=3 -smp 2` tree;
+  armsr_armv8.py `--gic 3`; gate `a64-smp-gicv3-kernel` (20M lines'
+  fingerprint, as a64-smp-kernel).
+- **MC-4.** The GICv2m frame (`interrupt_controller.msi_base`, virt's
+  0x08020000): MSI_TYPER (base SPI 80 = 32 + virt's 48, 64 SPIs),
+  MSI_IIDR ('Q' << 20), the ID words zero, MSI_SETSPI_NS pulsing the SPI
+  it names (qemu_irq_pulse). Every armsr armv8/armv7 virt machine file
+  with a GICv2 gets it (QEMU's virt always has the frame with a GICv2).
+- **MC-3.** QEMU ends the running vCPU's turn whenever a bottom half is
+  scheduled under -icount: aio_bh_enqueue calls icount_notify_exit, which
+  is qemu_cpu_kick(current_cpu) -- rr's cpu_exit, the TB ends after the
+  instruction and rr moves to the next CPU with the exit request left set.
+  qemu_notify_event schedules such a bottom half, and
+  qemu_chr_fe_accept_input calls qemu_notify_event: every 16550 RBR read
+  (FIFO on or off, outside loopback, DLAB clear) and every PL011 DR read
+  does it. So OpenSBI's first RBR read ends hart 0's turn. Modelled as a
+  device's `dev:notify_event()` (Lua; plugins' Instance.notifyEvent):
+  the kick deadlineArmed already gives (M19), unconditional. Nothing in
+  session.zig's scheduler changes.
+- **MC-2.** SMP on the A32 (ARMv7-A) core as on A64: MPIDR, the banked
+  GICv2, PSCI CPU_ON over HVC, WFE/YIELD ending the turn, TLBI's IS
+  forms; machines/virt-a15-linux-smp2.json, armsr_armv7.py `--smp 2`.
+  Xtensa: QEMU 11.1.1's xtfpga boards (lx60, lx200, ml605, kc705) take
+  `-smp N` (max 32) with the MX interrupt distributor (hw/xtensa/
+  mx_pic.c, on each core's ERI) and RunStall for the secondaries; sim
+  and virt too, without the MX. Linux cannot use it on dc233c (Xtensa
+  SMP needs XTENSA_VARIANT_CUSTOM with MX), so the comparison would be
+  a bare-metal suite on lx60 -smp 2: the MX model, PRID per core, the
+  static vector select. It waits for ESP-2, which brings the Xtensa
+  cores to M19's scheduler (src/arch/xtensa, session.zig).
+- **EL-2.** AArch32 at EL0 under an A64 EL1: PSTATE.nRW, SPSR.M[4],
+  exceptions from AArch32 EL0 to AArch64 EL1 (ESR's AArch32 classes, the
+  register mapping x0-x14 = r0-r14 for EL0's view), ERET to AArch32,
+  the A32/T32 decoders driven from the A64 core. Checked with a 32-bit
+  static binary on armsr armv8 against QEMU.
+- **EL-1.** GICH/GICV (the GICv2 virtualization extensions: list
+  registers, maintenance interrupt PPI 25, the virtual CPU interface),
+  HCR_EL2.TVM/TRVM/TID* traps with EC 0x18's ISS; acceptance a nested
+  kernel's first console line under KVM in the guest, in step with
+  QEMU. Last; if time runs out, left here as not done.
+
+**Done (2026-11-28): MC-1, MC-4, MC-3, MC-2.** EL-2 and EL-1 not done
+(below). Consoles are compared with tests/firmware/linux/expected's QEMU
+transcripts, timestamps stripped for the text and then line by line for
+the timestamps of the lines both have.
+
+- *MC-1* as designed (a/gic.zig `createV3(.., cpus)`, `redistOf`,
+  `redistTyper`, `iccSgi(v, g1)`). Found on the way: QEMU's
+  id_aa64pfr0_read sets ID_AA64PFR0.GIC (and ID_PFR1.GIC) with a GICv3,
+  which ladybug did not: Linux's "CPU features: detected: GIC system
+  register CPU interface" now prints, single core too; GICD_TYPER gains
+  A3V and No1N (QEMU's). machines/virt-a57-gicv3-linux-smp2.json (QEMU's
+  `virt,gic-version=3 -smp 2` tree, expected/
+  armsr-armv8-virt-gicv3-smp2.dts) boots to a shell: "GICv3: CPU1: found
+  redistributor 1 region 0:0x00000000080c0000", /proc/cpuinfo 2. Against
+  QEMU's -icount shift=4 console (expected/armsr-armv8-gicv3-smp2.*):
+  timestamps equal on 56 of 160 common lines, the first different at
+  QEMU's line 63 (Mount-cache, 2 us). What remains is the ITS: QEMU's
+  virt,gic-version=3 has one (GICD_TYPER.LPIS, its own MMIO frame and
+  command queue, the LPI property and pending tables in guest memory),
+  and Linux allocates its tables and creates the MSI domains; ladybug has
+  no ITS, so Linux says "its@8080000: unable to locate ITS domain" three
+  times instead, and the 28K Memory-line difference all armsr boots have.
+  Gate: a64-smp-gicv3-kernel (20M lines, ladybug's own as M19's), snapboot
+  armv8-gicv3-smp2.
+- *MC-4* as designed (a/gic.zig `addV2m`, `"msi_base"` on all nine virt
+  GICv2 machine files). "GICv2m: range[mem 0x08020000-0x08020fff],
+  SPI[80:143]" is QEMU's line now, on armv8 and armv7, one core or two.
+  armsr armv8 with two CPUs (the -icount shift=4 machine): timestamps
+  equal on 53 of 154 common lines (50 before), the first different moves
+  from QEMU's line 53 (Mount-cache) to 55 ("/cpus/cpu-map: empty cluster",
+  1 us early). The remaining differences, all the same on one core: the
+  Memory line (28K more reserved on QEMU), the PL061 GPIO at 0x09030000,
+  the PCIe host (gpex: ECAM, "pci 0000:00:00.0: [1b36:0008]"), the 32
+  empty virtio-mmio slots (QEMU's answer magic "virt", version 2, device
+  0; ladybug's read 0: "Wrong magic value"), none of which ladybug models;
+  past the shell prompt the consoles part on kmodloader timing.
+- *MC-3* as designed: `dev:notify_event()` (device.zig
+  `Instance.notifyEvent`), called by ns16550.lua's RBR read and uart.lua's
+  PL011 DR read. No scheduler change: a notify is `deadlineArmed` at
+  clock 0, the kick M19 already had. ladybug's hart 0 now ends its first
+  turn after instruction 905532 (OpenSBI's first RBR read), and hart 1
+  runs its reset ROM and 416 instructions of OpenSBI before hart 0 goes on
+  at 905948 (pc 80012838) -- what M19's -d exec trace showed QEMU doing.
+  The consoles' first timestamp difference does not move: RV32 still at
+  QEMU's line 120 (ASID allocator, 1 us; 59 of 151 timestamps equal, 61
+  before), RV64 at line 133 (72 of 189, unchanged). Not found: what QEMU
+  does differently next. QEMU's own -smp 2 boot is not repeatable either:
+  of three runs of riscv_virt.py --smp 2 on QEMU 11.1.1 two reproduced the
+  reference console exactly and one differed from line 129. A turn-list
+  TCG plugin (an insn callback logging vCPU changes) was tried and given
+  up: under rr its vCPU index flips inside one core's code (OpenSBI's
+  function at 80004684, which ladybug shows hart 0 calling), and its own
+  slowness changes QEMU's start-up race (resume_all_vcpus's qemu_cpu_kick
+  from the main thread landing after 3 of hart 0's instructions in half
+  the runs).
+- *MC-2*: the A32 core (a/cpu.zig) on M19's scheduler: `Config.index/
+  cpus`, `Peers`, `createSecondary` with a banked GICv2, MPIDR
+  0x80000000 | index (QEMU's Cortex-A15: the MP format bit, U clear --
+  single core too, where ladybug read 0 and Linux's SMP_ON_UP patched the
+  kernel to uniprocessor; QEMU's does not), PSCI CPU_ON (queued, carried
+  out at the round's top: SVC mode, Thumb by bit 0, r0 the context),
+  CPU_OFF, AFFINITY_INFO, a powered-off state no interrupt wakes,
+  `hasWork`, `bindSpace`, the TLB maintenance's Inner Shareable forms
+  (c8, CRm 3) on every core, WFE and YIELD ending the turn (the shared
+  lifter's `Target.smp` and `HelperId.yield`). Found on the way: PLDW (the
+  Multiprocessing Extensions' A32 preload for write), which Linux's SMP
+  alternatives use once MPIDR says MP, was UNDEFINED in the A32 decoder;
+  it is a PLD now. machines/virt-a15-linux-smp2.json (QEMU's -smp 2 tree,
+  expected/armsr-armv7-virt-smp2.dts); armsr_armv7.py `--smp 2`.
+  It boots to a shell: "CPU1: thread -1, cpu 1, socket 0, mpidr
+  80000001", "SMP: Total of 2 processors activated (250.00 BogoMIPS)",
+  /proc/cpuinfo 2. Its text against QEMU's -smp 2 boot (expected/
+  armsr-armv7-smp2.*) differs only where the one-core boot's does (the
+  Memory line, PL061, PCIe, virtio-mmio, kmodloader); the timestamps are
+  not comparable (no exact time on A32, and QEMU's armv7 runs on host
+  time). The one-core armv7 console with QEMU's MPIDR: 11 of QEMU's lines
+  missing from ladybug's (14 before). The v7a, a32, v6m and v8m suites
+  still match QEMU's traces (18/18, 6/6, 4/4, 4/4). Gate: a32-smp-kernel
+  (20M lines, ladybug's own), snapboot armv7-smp2.
+  Xtensa: see the design above; not done here.
+
+*Not done.* **EL-2** (AArch32 at EL0 under an A64 kernel) and **EL-1**
+(GICH/GICV, HCR_EL2.TVM/TRVM/TID traps, KVM in the guest): not started,
+each larger than the four phases above together. What EL-2 needs, as
+read: the A64 core running the shared A32/T32 lifter with a `Layout` over
+its own state (r0-r14 as x0-x14, NZCV, D0-D31 over V0-V15's halves),
+PSTATE.nRW in the block key, the helpers an A32 EL0 calls (SVC as EC
+0x11, the CP15 user registers TPIDRURW/TPIDRURO and their EC 0x03/0x04
+traps, UNDEFINED as EC 0), exceptions from AArch32 EL0 to AArch64 EL1
+(ELR the A32 pc, SPSR with M[4], T and IT) and ERET back, aborts with the
+AArch32 ISS, the AArch64 EL1&0 regime translating 32-bit VAs; acceptance
+needs a 32-bit static binary typed into the armsr armv8 shell (the
+initramfs is in the Image). EL-1 needs, beyond M20's EL2: the GICv2
+virtualization extension (GICH list registers, the maintenance interrupt,
+GICV as a CPU interface over them, the virtual timer's EL2 view), the
+TVM/TRVM/TID* traps with EC 0x18's ISS (the lifter's helpers are not
+given the register number), and a kernel built with KVM plus a nested
+guest image. Also not done: the GICv3 ITS (MC-1's remaining difference),
+QEMU's virt devices ladybug lacks (PL061, gpex, virtio-mmio's empty
+slots), exact time on the A32 core (so armsr armv7 two-CPU timestamps
+are not comparable with QEMU's -icount), Xtensa SMP (after ESP-2), and
+D3's two findings: QEMU's GICv2 keeps an SPI's pending bit per target
+CPU and ladybug's is shared, and QEMU's PLIC leaves a claimed source with
+its line high un-pended until completion while ladybug re-pends it at
+the claim. Neither was needed by these phases (Linux's GIC driver
+targets each SPI at one CPU, so the per-CPU pending bit should not show
+in its boots; the PLIC one was not chased with the RV32 difference
+unexplained), so both stay open.
+
 ### M26 — Speed (proposed 2026-11-24)
 
 M12.P made ladybug fast enough; M14-M25 added architectures without
