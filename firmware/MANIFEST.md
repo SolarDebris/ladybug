@@ -452,3 +452,16 @@ Provenance of the new Linux image: OpenWrt 23.05.5 armsr/armv8 initramfs kernel
 Built from source in `tests/firmware/` (no third-party code); see
 `tests/firmware/src/common.h` for the output contract and
 `tests/firmware/expected/<board>/` for the UART text QEMU produces.
+
+## M27 AG-7's trial images (built, not downloaded)
+
+`firmware/build_agent_trial.sh` builds the two firmwares of the agent
+acceptance trial into `images/agent-trial/`, from sources pinned by SHA-256
+(GitHub tarballs by commit) with pinned toolchains (Arm GNU 14.2.rel1;
+Espressif's riscv32-esp-elf esp-14.2.0_20260121), on a tmpfs; two clean
+builds give the same bytes. Ladybug has no machine file for either part.
+
+| Image | Part | Source | Licence | Expected behaviour |
+|---|---|---|---|---|
+| `stm32g474/app.elf` (sha256 `5dd0b6f121944b2b49efb7819aefaf9b5e64cbd0abfd80af4d79d913136ec160`), `STM32G474xx.svd` | STM32G474RE (NUCLEO-G474RE), Cortex-M4F | `firmware/agent-trial/stm32g474/` on ST's stm32g4xx_hal_driver v1.2.7 and cmsis_device_g4 v1.2.6; SVD from cmsis-svd-data | BSD-3 (ST HAL), Apache-2.0 (CMSIS, the SVD) | LPUART1 at 115200: `expected.txt` -- the HAL version, `SYSCLK 170000000 Hz, ...`, then `tick N` every 100 ms. QEMU has no G4 board |
+| `fe310/hello.elf` (sha256 `23fd6e98b27404844ce2e92d93d68ef0e01b422740323c9001e8bcf59220112a`) | SiFive FE310-G000 (HiFive1), RV32IMAC | freedom-e-sdk v20180402's `software/hello` and BSP, plus `firmware/agent-trial/fe310/newlib_esp.c` (Espressif's newlib) | Apache-2.0 / MIT (SiFive) | `qemu-system-riscv32 -M sifive_e -kernel hello.elf`: `core freq at N Hz`, `hello world!`, `Progam has exited with code:0x00000000` (`expected.txt`; N is measured against the RTC and differs between emulators) |

@@ -1554,6 +1554,7 @@ pub fn Engine(comptime Arch: type) type {
                         } else if (mmio_infer.infer(block, idx)) |model| {
                             m.setInferred(key, model) catch {};
                         }
+                        if (mmio_infer.inferTested(block, idx)) |t| m.tested.put(m.gpa, key, t) catch {};
                     }
                 } else i += 1;
             }

@@ -97,6 +97,10 @@ pub const Registry = struct {
     infer: bool = true,
     /// Sites seen this run with no model yet, awaiting IR inference.
     pending: std.ArrayList(Key) = .empty,
+    /// The bits a site's branch tests, where `mmio_infer.inferTested`
+    /// follows a shape `infer` does not (a shift into the sign bit, a sign
+    /// test): read by the MMIO report only, never by `read`.
+    tested: std.AutoHashMapUnmanaged(Key, u64) = .empty,
 
     pub fn init(gpa: Allocator) Registry {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -105,6 +109,7 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         self.sites.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        self.tested.deinit(self.gpa);
         self.last_write.deinit(self.gpa);
         self.arena.deinit();
     }

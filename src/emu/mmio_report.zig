@@ -287,12 +287,15 @@ pub const Report = struct {
     /// The bits a site's IR tests, from the inferred model.
     pub fn testedMask(self: *const Report, key: Key) ?u64 {
         const m = self.registry orelse return null;
-        const site = m.sites.get(key) orelse return null;
-        return switch (site.model) {
-            .bitextract => |b| (if (b.bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(b.bits)) - 1) << b.shift,
-            .masked => |mask| mask,
-            else => null,
+        if (m.sites.get(key)) |site| switch (site.model) {
+            .bitextract => |b| return (if (b.bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(b.bits)) - 1) << b.shift,
+            .masked => |mask| return mask,
+            else => {},
         };
+        // A shape only the report's analysis follows (`lsls #21; bpl`,
+        // `bgez`): the bits its branch tests. It overrides a `set` of {0}
+        // (a zero compare of what is left after the shift).
+        return m.tested.get(key);
     }
 
     pub fn inferred(self: *const Report, key: Key) ?Model {
@@ -389,12 +392,12 @@ pub const Report = struct {
         if (r.writes > 0 and (r.rb_count == 0 or r.rb_match * 2 >= r.rb_count))
             return .{ .model = "rw", .value = value, .why = if (r.rb_count > 0) "reads back what was written: storage" else "written, never read back: storage" };
         if (r.reads == 1 and r.writes == 0)
-            return .{ .model = "ro", .value = value, .why = "read once: an ID, calibration or reset-cause register" };
+            return .{ .model = "rw", .value = value, .why = "read once, not written (yet): an ID, calibration or reset-cause register, or one the code writes later -- storage at its reset value serves both" };
         if (r.writes > 0 and unmodelled)
             return .{ .model = "rw", .value = value, .why = "written; nothing modelled it, so reads gave 0: storage first" };
         if (r.writes > 0)
             return .{ .model = "rw", .value = value, .why = "written, and reads back something else: a status or self-clearing register" };
-        return .{ .model = "ro", .value = value, .why = "read, never written" };
+        return .{ .model = "rw", .value = value, .why = "read, not written (yet): storage at its reset value" };
     }
 
     // -- output -----------------------------------------------------------------------
@@ -558,7 +561,12 @@ pub const Report = struct {
             try jw.endObject();
         };
         for (self.regs.values()) |*r| {
-            if (r.rb_count > 0) {
+            // The M profile's AIRCR: VECTKEY is written 0x05fa and reads
+            // 0xfa05 by design -- not a finding (AG-7: it was the G474's
+            // second pattern, ahead of real ones).
+            const aircr_key = r.addr == 0xe000_ed0c and r.rb_match != r.rb_count and
+                if (r.rb_mismatch) |mm| (mm.written ^ mm.read) & 0xffff == 0 and mm.written >> 16 == 0x05fa else false;
+            if (r.rb_count > 0 and !aircr_key) {
                 line.clearRetainingCapacity();
                 var nb: [96]u8 = undefined;
                 const name = regName(ctx, r.addr, &nb);
@@ -756,6 +764,10 @@ pub const Report = struct {
                 try jw.objectField("inferred");
                 try writeModel(jw, m);
             }
+            if (self.registry) |reg| if (reg.tested.get(.{ .pc = s.pc, .addr = s.addr })) |t| {
+                try jw.objectField("tested");
+                try agent_json.hex(jw, t);
+            };
             try jw.endObject();
         }
         try jw.endArray();

@@ -7,7 +7,10 @@ every merge. A change that makes a trace differ from QEMU's is a bug, even
 when the guest still "works".
 
 To rehost a firmware image (build a machine file and peripheral models for
-it), follow `.claude/skills/rehost/SKILL.md`.
+it), follow `.claude/skills/rehost/SKILL.md`. M27 AG-7's trial (PLAN.md)
+measured it: fresh agents with the skill and the CLI took an STM32G4 HAL
+application and a SiFive FE310 bare-metal hello to their consoles in two
+rounds each; `tests/firmware/agent-trial/` is what they wrote.
 
 ## The MCP server
 
@@ -73,7 +76,8 @@ Done means 0 failed **and 0 skipped**: a skip is a missing prerequisite,
 not a pass. A fresh checkout or worktree needs, before its first run:
 
 - `firmware/images/` populated (in a worktree, a symlink to the main
-  checkout's);
+  checkout's; `firmware/build_*.sh` and `fetch.sh` make it, the
+  `agent_trial` check's from `build_agent_trial.sh`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);
 - `make` in each of `tests/firmware/arch/*`, `mips`, `riscv`, `xtensa`,
@@ -82,7 +86,10 @@ not a pass. A fresh checkout or worktree needs, before its first run:
   repository's `.venv`) for the python check.
 
 Run every ladybug and QEMU process under `timeout -s KILL N`: a guest that
-spins forever is an ordinary outcome.
+spins forever is an ordinary outcome. `emu --json` writes its one object
+to stdout (redirect it; there is no output-file option), and with
+`"unmapped": "log"` stderr gets a line per unmodelled access -- send it to
+a file, not to your context.
 
 ## Conventions
 

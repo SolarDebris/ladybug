@@ -5045,7 +5045,9 @@ a session it can poke, a loop that is cheap to iterate, and instructions.
   firmware's console output / main loop: at least one Cortex-M HAL
   firmware (STM32 or nRF, an SVD available), and one non-ARM bare-metal
   image. Record iterations, wall time and what the agent got stuck on;
-  fix the tools for each recurring stall and rerun.
+  fix the tools for each recurring stall and rerun. *(Done 2026-11-28:
+  an STM32G474 HAL app and an FE310 hello, 3 and 4 rounds, then 2 and 2
+  after the fixes; AG-7 results below.)*
 
 Order: AG-1, AG-2, AG-6 (a first cut), AG-3, AG-4, AG-5, AG-7; AG-6
 revised after AG-7. Acceptance: AG-7's trials succeed; the JSON schemas,
@@ -5246,6 +5248,105 @@ only; the bindings are single-threaded); reloading one plugin without
 restoring every device's `self` as saved (a per-device fresh restore needs
 the system's restore to skip chosen devices); `diff` from a snapshot (both
 sides from reset); a second machine per server.
+
+**AG-7 results (2026-11-28): both trials succeed, twice.**
+
+*The images* (`firmware/build_agent_trial.sh`, pinned, two clean builds the
+same bytes, firmware/MANIFEST.md): (a) a NUCLEO-G474RE application on ST's
+STM32G4 HAL (v1.2.7) -- CubeMX's 170 MHz HSI/PLL tree with voltage scale 1
+boost, LPUART1 at 115200, printf, a `HAL_Delay(100)` main loop printing
+`tick N` -- with cmsis-svd-data's STM32G474xx.svd; QEMU has no G4 board, so
+the reference is its fixed output (`expected.txt`). The first pick, an
+STM32L475, was dropped: tests/firmware/machines has one. (b) SiFive's legacy
+freedom-e-sdk `hello` for the FE310 (RV32IMAC), its BSP's `_init` measuring
+the core clock with `mcycle` against the 32 kHz `mtime` before `main`;
+QEMU's `sifive_e` is the reference (`core freq at N Hz`, `hello world!`,
+`Progam has exited ...`; N is each emulator's own). Espressif's newlib
+(the RISC-V toolchain at hand) needed two lines the SDK's stock newlib
+does not: `__getreent` and `_init` from `__libc_init_array`
+(`firmware/agent-trial/fe310/newlib_esp.c`) -- without the second QEMU sat
+on a TX FIFO no one enabled.
+
+*The trials.* Each a fresh general-purpose agent given only the image (and
+SVD), "use the rehost skill and the ladybug tools", an output directory, a
+90-minute budget and the environment rules. Every result checked here by
+running the agent's machine file (G474: byte for byte `expected.txt`;
+FE310: QEMU's console). Wall time is the agent's run as the harness timed
+it.
+
+| Trial | Tools | Rounds | Wall | Tool calls | Outcome |
+|---|---|---|---|---|---|
+| 1a G474 | cf90baa | 3 | 3.2 min | 30 | banner, clocks at 170 MHz, ticks |
+| 2a FE310 | cf90baa | 4 | 4.8 min | 39 | QEMU's console |
+| 1b G474 | after the fixes | 2 | 2.8 min | 26 | the same |
+| 2b FE310 | after the fixes | 2 | 3.3 min | 31 | the same |
+
+No agent used the MCP server: a subagent cannot register one with itself,
+and for boots this short the CLI was enough (the MCP loop is covered by
+`mcp`). None used `diff` (no preset for either board).
+
+*The stalls, and what fixed them* (one commit each):
+
+- *A poll's bit through a shift or a sign test* -- both agents. HAL's
+  `while (!(RCC->CR & RCC_CR_HSIRDY))` is `ldr; lsls r3, r3, #21; bpl` (bit
+  10 into N) and the FE310 BSP's PRCI wait a `bgez` (bit 31); M10f's
+  inference follows neither, the report said "other than 0x0" and scaffold
+  held bit 0 -- a model that never ends the loop. Both agents found the bit
+  in the disassembly. Fix: `mmio_infer.inferTested`, the loaded value
+  followed through shifts, `extract`, constant and/xor/or and 0/1 compares
+  to the branches, kept in the Registry apart from the models (`tested`),
+  so fuzzing is unchanged; the report's poll and the JSON use it. Round b:
+  both reports named the bit (`bit 10 of RCC.RCC_CR [HSIRDY]`).
+- *A non-Cortex-M ELF's RAM* -- 2a's first round locked up at pc 0: scaffold
+  covered the load image (0x20400000) and missed the RAM at 0x80000000
+  where `.data` (a PT_LOAD whose virtual address is not its physical one)
+  and `.bss`/stack (a PT_NULL) run. Fix: `runtimeRam` from the program and
+  section headers; the load image becomes a flash ROM. 2b's first round
+  went straight to the PRCI poll.
+- *Read once, so read-only* -- 1a: CFGR and PLLCFGR, read once before the run
+  stopped, were suggested `ro`; HAL_RCC_ClockConfig writes both. Fix: a
+  register read and not yet written is `rw` at its reset value.
+- *An output-file option* -- both a-agents (and 1b) tried `-o`/`--output`;
+  the JSON error said "unknown option" without naming it. Fix: it names it;
+  the skill and AGENTS.md say stdout is the object.
+- *The CLINT* -- 2a read src/arch/riscv/frontend.zig to give the FE310 an
+  `mtime`. Fix: docs/machine-file.md's RISC-V section (and scaffold's note).
+- *The skill* (revised): reuse a model family (stm32.lua's rcc/usart --
+  1a's quickest step, and both 1a and 1b took it); SVD reset values can be
+  another part's (cmsis-svd-data's G474 RCC_CR is the L4's 0x63, RM0440
+  says 0x500); time is instructions (1a saw one tick in 5M: a 100 ms delay
+  at 170 MHz is 17M) -- a large budget and `--end-output`; the `halt` stop
+  (HAL's Error_Handler after a timeout, 1a's first stop) and that a
+  self-loop with a timer interrupt runs to the budget instead (2b's
+  `_exit`); a guessed bit is a guess; scaffold models only what one run
+  reached; compare consoles with QEMU where `diff` has no preset.
+- *AIRCR* -- 1b: VECTKEY's inverted read-back ranked second in the report.
+  Fix: not a pattern.
+
+Kept as a regression: `tests/firmware/agent-trial/` (round b's machine
+files and models: stm32.lua with a g4 RCC family, an fe310.lua with PRCI
+and UART) and `agent_trial_check.py` (percommit `agent_trial`, 6 checks):
+both consoles, and scaffold's first round on both images -- the named
+bits, the FE310's map, no AIRCR.
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree with
+AGENTS.md's prerequisites): 0 failed, 0 skipped, 69 checks -- unit, trace
+120 of 120 identical (tracejoin 120), snapshot 120 restore exactly, fuzz 17
+of 17 (inferTested leaves fuzzing's models alone), agent 15 of 15 (a usage
+error names its option), mcp 17 of 17, `agent_trial` 6 of 6, python 69
+passed, run-c/run-lua pass=60, every kernel fingerprint, arch all. The
+first run lost its `--out` directory under it near the end (percommit could
+not write its last result files; every check had passed); the rerun into a
+fresh directory is the one recorded.
+
+Not done: a shipped FE310/`sifive_e` machine and models, and a g4 family in
+tests/firmware/plugins/stm32.lua/.c (both are in agent-trial/ as the
+agents wrote them; promoting them means a QEMU-checked machine, M15
+style); a `diff` reference for QEMU boards without a run_arch preset
+(sifive_e: oracle_riscv.py pins virt); scaffold's flash size from the part
+(an SVD has none; it rounds the image up); emu's text usage error still
+prints the whole help; the sandbox's own refusals (compound commands, a
+`!` in an argument) cost the agents more retries than any ladybug tool.
 
 ### M28 — Rehosting, bug finding and reach (proposed 2026-11-28)
 

@@ -605,7 +605,19 @@ fn cmdEmu(
     const opts = cli.parseEmu(args, &diag) catch |e| {
         const code = try usageError(err_raw, e, diag);
         for (args) |a| if (std.mem.eql(u8, a, "--json")) {
-            try AgentJson.writeFailure(out, AgentJson.schema.emu, code, cli.explain(e));
+            // Name the argument (AG-7: both trial agents tried an output
+            // file option, `-o`, and got a bare "unknown option").
+            var mb: [600]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "{s}{s}{s}{s}{s}{s}{s}", .{
+                cli.explain(e),
+                if (diag.arg.len > 0) ": '" else "",
+                diag.arg[0..@min(diag.arg.len, 200)],
+                if (diag.arg.len > 0) "'" else "",
+                if (diag.value.len > 0) " '" else "",
+                diag.value[0..@min(diag.value.len, 200)],
+                if (diag.value.len > 0) "'" else "",
+            }) catch cli.explain(e);
+            try AgentJson.writeFailure(out, AgentJson.schema.emu, code, msg);
             break;
         };
         return code;

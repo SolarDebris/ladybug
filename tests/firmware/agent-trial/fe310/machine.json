@@ -1,0 +1,24 @@
+{
+  "name": "hifive1-fe310",
+  "description": "SiFive HiFive1 (FE310-G000) for freedom-e-sdk hello.elf: 16 MiB QSPI flash executed in place at 0x20000000, 16 KiB DTIM at 0x80000000, the CLINT with mtime at the 32768 Hz RTC, PRCI and UART0 modelled in fe310.lua, AON/GPIO/SPI0 as storage.",
+  "arch": "rv32imac",
+  "cpu": "rv32",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x20000000", "size": "16M" },
+    { "name": "dtim", "kind": "ram", "base": "0x80000000", "size": "16K" }
+  ],
+  "flash": "flash",
+  "peripherals": [
+    { "name": "aon", "plugin": "builtin", "model": "regfile", "base": "0x10000000", "size": "0x1000",
+      "args": { "reset": {} } },
+    { "name": "prci", "plugin": "fe310.lua", "model": "prci", "base": "0x10008000", "size": "0x1000" },
+    { "name": "gpio0", "plugin": "builtin", "model": "regfile", "base": "0x10012000", "size": "0x1000",
+      "args": { "reset": {} } },
+    { "name": "uart0", "plugin": "fe310.lua", "model": "uart", "base": "0x10013000", "size": "0x1000" },
+    { "name": "spi0", "plugin": "builtin", "model": "regfile", "base": "0x10014000", "size": "0x1000",
+      "args": { "reset": { "0x0": "0x3" } } }
+  ],
+  "unmapped": "log",
+  "timebase": { "tick_ns": 1, "count_hz": 32768, "boot_ticks": 0 },
+  "interrupt_controller": { "kind": "clint", "base": "0x2000000" }
+}
