@@ -64,9 +64,11 @@ class DiffError(Exception):
 
 
 def ladybug_binary(given: str | None = None) -> str:
-    """The `ladybug` to run: `given`, `$LADYBUG_BIN`, the checkout's
+    """The `ladybug` to run: `given`, `$LADYBUG_BIN`, the one a wheel
+    bundles (`ladybug/_prefix/bin`, PLAN.md M28 PK-1), the checkout's
     `zig-out/bin/ladybug`, or the PATH's."""
-    for c in (given, os.environ.get("LADYBUG_BIN"), os.path.join(_REPO, "zig-out", "bin", "ladybug")):
+    for c in (given, os.environ.get("LADYBUG_BIN"), os.path.join(_HERE, "_prefix", "bin", "ladybug"),
+              os.path.join(_REPO, "zig-out", "bin", "ladybug")):
         if c and os.path.exists(c):
             return c
     found = shutil.which("ladybug")
@@ -123,20 +125,33 @@ def device_accesses(path: str) -> list[dict]:
     """Every device access (MMIO, or unmapped space that completed) in a
     binary trace, with the index of the instruction that made it: the
     count of instructions retired before it (the text trace's line)."""
+    return read_trace(path)["mmio"]
+
+
+def read_trace(path: str, pcs: bool = False) -> dict:
+    """A binary trace in one pass: {"mmio": device_accesses(path)'s list,
+    "pcs": every instruction's pc in order (with pcs=True, else None)}.
+    `ladybug bdiff` (bdiff.py) reads both."""
     out: list[dict] = []
+    pcl: list[int] | None = [] if pcs else None
     with open(path, "rb") as f:
         data = f.read()
     if data[:8] != b"LBTRACE\0":
         raise DiffError(f"{path} is not a binary trace")
     pos, index = 12, 0
+    unpack = struct.unpack_from
     while pos + 5 <= len(data):
         tag = data[pos]
-        (n,) = struct.unpack_from("<I", data, pos + 1)
+        (n,) = unpack("<I", data, pos + 1)
+        if tag in (TAG_INSN, TAG_FAULT_INSN):
+            if pcl is not None and n >= 8:
+                pcl.append(unpack("<Q", data, pos + 5)[0])
+            index += 1
+            pos += 5 + n
+            continue
         body = data[pos + 5 : pos + 5 + n]
         pos += 5 + n
-        if tag in (TAG_INSN, TAG_FAULT_INSN):
-            index += 1
-        elif tag == TAG_MEM and len(body) >= 26:
+        if tag == TAG_MEM and len(body) >= 26:
             flags, size = body[0], body[1]
             pc, addr, value = struct.unpack_from("<QQQ", body, 2)
             if flags & (MEM_MMIO | MEM_UNMAPPED) and not flags & MEM_HOST:
@@ -151,7 +166,7 @@ def device_accesses(path: str) -> list[dict]:
                         "unmapped": bool(flags & MEM_UNMAPPED),
                     }
                 )
-    return out
+    return {"mmio": out, "pcs": pcl}
 
 
 # -- the two sides -------------------------------------------------------------

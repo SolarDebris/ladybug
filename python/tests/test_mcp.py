@@ -274,3 +274,29 @@ def test_diff_against_a_recorded_trace(server, tmp_path):
     # The recorded trace's own accesses are there too (a binary trace).
     assert dv["reference_mmio"][-1]["address"] == "0x4000c018"
     assert len(dv["previous"]) == 16
+
+
+def test_bdiff_two_versions(server, tmp_path):
+    """M28 PK-3: the `bdiff` tool. hello against itself is the same; a copy
+    whose greeting is patched prints differently and writes other bytes to
+    the UART, but runs the same code: control flow the same."""
+    lb = ladybug_bin()
+    if not lb:
+        pytest.skip("no ladybug binary beside the library")
+    os.environ.setdefault("LADYBUG_BIN", lb)
+    ok(server, "open", machine=MACHINE, image=IMAGE)
+    same = ok(server, "bdiff", new=IMAGE, max_insns=5000)
+    assert same["schema"] == "ladybug.bdiff/1" and same["exit_code"] == 0 and not same["diverged"]
+    assert same["a"]["names"] == "symbols" and same["a"]["insns"] == same["b"]["insns"] > 50
+    data = open(IMAGE, "rb").read()
+    assert data.count(b"hello\n") == 1
+    other = tmp_path / "jello.elf"
+    other.write_bytes(data.replace(b"hello\n", b"jello\n"))
+    d = ok(server, "bdiff", new=str(other), max_insns=5000)
+    assert d["diverged"] and d["exit_code"] == 1
+    assert d["control_flow"]["same"] and d["control_flow"]["divergences"] == []
+    assert not d["output"]["same"] and d["output"]["first"] == 0 and d["output"]["b"].startswith("jello")
+    assert d["device"]["first"]["a"]["value"].endswith("68") and d["device"]["first"]["b"]["value"].endswith("6a")
+    assert d["device"]["first"]["a"]["symbol"].startswith("uart_putc")
+    _, msg = call(server, "bdiff", new=str(tmp_path / "missing.elf"))
+    assert "no image" in msg

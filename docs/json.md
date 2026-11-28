@@ -18,6 +18,7 @@ output is the default and does not change.
 | `mcp` (MCP tools) | a run, the report, a diff: the objects here; a session's state | `ladybug.session/1` |
 | `identify IMAGE --json` | the library functions named by signature | `ladybug.identify/1` |
 | `triage IMAGE --json` | what the image is, and its static device map | `ladybug.triage/1` |
+| `bdiff -M M OLD NEW` | where two versions' behaviour parts (docs/bdiff.md) | `ladybug.bdiff/1` |
 | C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
 ## Conventions
@@ -538,3 +539,72 @@ device access site the P2IM PLC and MicroPython make in their first
 millions of instructions is in the static map; on ESP-IDF, whose HAL
 passes register blocks through context structs, PLAN.md M28 RH-4 has the
 share.
+
+## `ladybug.bdiff/1`
+
+`ladybug bdiff -M MACHINE OLD NEW [--console-in F] [--input F]` and the MCP
+`bdiff` tool (PLAN.md M28 PK-3, [bdiff.md](bdiff.md)): two versions of a
+firmware run on the same input, aligned by function name. `a` is OLD, `b`
+is NEW throughout.
+
+```json
+{
+  "schema": "ladybug.bdiff/1", "exit_code": 1, "error": null, "diverged": true,
+  "a": { "image": "v1.elf", "machine": "board.json", "names": "symbols", "functions": 13,
+         "insns": 998, "stop": "halt at pc=0x000001b4", "exit": 0, "console_bytes": 23,
+         "device_accesses": 83, "segments": 173 },
+  "b": { "image": "v2.elf", "...": "..." },
+  "input": { "console_in": "in.txt", "input": null }, "max_insns": 1000000,
+  "control_flow": {
+    "same": false,
+    "first": { "...": "divergences[0]" },
+    "divergences": [
+      { "kind": "call", "segment_a": 72, "segment_b": 72, "in": "cmd_set",
+        "from": { "a": { "index": 646, "pc": "0x0000010e", "function": "cmd_set", "symbol": "cmd_set+0x28" },
+                  "b": { "index": 650, "pc": "0x00000108", "function": "cmd_set", "symbol": "cmd_set+0x22" } },
+        "a": { "index": 647, "pc": "0x00000230", "function": "pwm_write", "symbol": "pwm_write" },
+        "b": { "index": 651, "pc": "0x00000230", "function": "log_reject", "symbol": "log_reject" },
+        "previous": [ { "function": "parse_uint", "insns_a": 30, "insns_b": 30 } ],
+        "resynced": { "a": { "...": "" }, "b": { "...": "" }, "skipped_a": 2, "skipped_b": 1 } },
+      { "kind": "path", "in": "_ZN6Modbus4pollEPth",
+        "branch": { "a": { "pc": "0x08000b48", "symbol": "_ZN6Modbus4pollEPth+0x14", "...": "" }, "b": { "...": "" } },
+        "a": { "pc": "0x08000b56", "...": "" }, "b": { "pc": "0x08000b4a", "...": "" },
+        "then": { "a": { "...": "" }, "b": { "...": "" } } }
+    ],
+    "code_changed": ["cmd_set"],
+    "executed_a": 12, "executed_b": 13, "executed_both": 12, "differ": 7,
+    "only_a": [], "only_b": ["log_reject"],
+    "functions": [ { "function": "pwm_write", "a": { "entries": 2, "segments": 2, "insns": 14, "offsets": 7 },
+                     "b": { "entries": 1, "segments": 1, "insns": 7, "offsets": 7 } } ],
+    "functions_omitted": 0
+  },
+  "device": {
+    "same": false, "accesses_a": 83, "accesses_b": 100,
+    "first": { "n": 14, "a": { "n": 14, "index": 652, "pc": "0x00000236", "symbol": "pwm_write+0x6",
+                               "access": "write", "address": "0x40020020", "size": 4, "value": "0x00000001" },
+               "b": { "...": "" } },
+    "only_a": [ { "function": "pwm_write", "access": "write", "address": "0x40020020", "size": 4,
+                  "value": "0x00000001", "count": 1 } ],
+    "only_b": [ "..." ], "omitted": 0
+  },
+  "output": { "same": false, "bytes_a": 23, "bytes_b": 32, "first": 13,
+              "a": "pwm ready\nOK\nOK\n5\nbye\n", "b": "pwm ready\nOK\nERR range 8\n5\nbye\n",
+              "diff": ["--- a", "+++ b", "@@ -2,3 +2,3 @@", " OK", "-OK", "+ERR range 8", " 5"] },
+  "static": { "functions_a": 13, "functions_b": 15, "only_a": [], "only_b": ["log_reject", "rejected"],
+              "resized": [ { "function": "print_uint", "size_a": 70, "size_b": 72 } ] }
+}
+```
+
+| Field | |
+|---|---|
+| `a.names` | Where the function names came from: `symbols` (the ELF's; data objects with a size are in the table too, harmlessly), `identify` (a stripped image), or `names:FILE`. `functions` counts the table. |
+| `a.insns`, `a.stop`, `a.exit` | The run: instructions retired, `emu`'s stop line, its exit status (0, 1 a fault, 4 `--stop-on unmodelled`; 2 and 3 are an `error`). |
+| segment, `function`, `symbol` | A segment is a maximal run of instructions in one function. `function` is the table's name for a pc, or `after:NAME` for code past the end of NAME that no entry covers (a stripped image's application code), or `<unnamed>` before the first entry; `symbol` adds `+0xOFF`. `index` is the instruction's number in its run. |
+| `control_flow.divergences[].kind` | `call`: the next function differs (a call or return one version makes and the other does not); `in` is the function both were in and `from` the instruction each left it at. `path`: the same function, a different path: `branch` is the last instruction both ran alike (the branch that went the other way; `null` if they differ from its first), `a`/`b` the next instruction each ran, `then` the different calls it led to. `path_length`: one left the function where the other went on in it. `ended`: one run ended (`ended`) while the other went on. |
+| `resynced` | Where the walk picked both runs up again (both in the same functions for 4 segments), and how many segments it skipped on each side; `false` if they never realign within 4000 segments (the walk stops there). |
+| `code_changed` | Functions whose copies have different instruction boundaries (from the disassembler): their offsets are not compared, only what they call. |
+| `functions` | The functions whose `entries` (segments starting at offset 0), `segments` or `insns` differ, or that only one version ran (`a` or `b` `null`), in order of first execution; `offsets` is the count of distinct instructions run. At most `--limit` (default 50) rows. |
+| `device` | Every MMIO and unmapped access, as (function, access, address, size, value). `first` is the first position where the two sequences differ (`n` its position in the sequence, `index` the instruction); `only_a`/`only_b` the accesses one made more often than the other, with how many more (`count`). |
+| `output` | The console (stdout): the first differing byte, 32 bytes either side of it from each, and a unified line diff (`diff_omitted` beyond `--limit` lines). |
+| `static` | The function tables: names only one has, and same-named functions whose size changed. |
+| `exit_code` | 0 the versions behave the same on this input, 1 they diverge, 2 a bad command line (`--align`), 3 a version could not be run or named (`error`). |

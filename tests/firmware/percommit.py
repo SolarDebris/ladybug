@@ -144,6 +144,19 @@ tracecheck.json):
                  Ghidra is installed, tools/ghidra/LadybugImport.java run
                  headless on the stripped PLC and MicroPython (PLAN.md M28
                  PK-2; skipped without the images; ~20 s)
+  package        package_check.py: the release packaging (PLAN.md M28
+                 PK-1) -- tools/release.py packs this build's prefix as a
+                 tarball and a wheel; the tarball's ladybug runs hello,
+                 the wheel installs offline into a fresh venv and its
+                 console script, bindings and MCP server work from
+                 there; tools/setup.sh's dry run; and zig build
+                 cross-compiles for aarch64 Linux and macOS (~2 min)
+  bdiff          bdiff_check.py: `ladybug bdiff` (PLAN.md M28 PK-3) on
+                 planted changes -- the test app built twice (a fixed
+                 range check, every function moved) and the P2IM PLC
+                 with a branch inverted, with symbols and stripped
+                 (identify's names): the divergence named where it was
+                 planted (skipped without zig or the PLC; ~1 min)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -336,6 +349,9 @@ CHECKS = [
     C("identify", [f"{HERE}/identify_check.py", "--ladybug", "{lb}"], est=15),
     C("triage", [f"{HERE}/triage_check.py", "--ladybug", "{lb}"], est=100),
     C("ghidra", [f"{HERE}/ghidra_check.py", "--ladybug", "{lb}"], cpu=2, mem=2, est=25),
+    # PLAN.md M28 PK-1/PK-3.
+    C("package", [f"{HERE}/package_check.py", "--ladybug", "{lb}"], cpu=4, mem=2, est=120),
+    C("bdiff", [f"{HERE}/bdiff_check.py", "--ladybug", "{lb}"], est=60),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

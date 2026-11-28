@@ -6019,6 +6019,85 @@ signatures from a FreeRTOS/Zephyr/nRF SDK the repository does not build;
 Xtensa signatures (the ESP32 hello_world gets none); feeding identify's
 names into RH-2's handler resolution.
 
+**PK-1, PK-3 design (2026-11-28).** docs/packaging.md and docs/bdiff.md
+are the user's view.
+
+- *PK-1 release builds.* `tools/release.py build` runs `zig build
+  -Doptimize=ReleaseFast -Dstrip=true` (new, additive: no debug info in
+  the binary and libladybug) once per target -- x86_64-linux-gnu.2.28,
+  aarch64-linux-gnu.2.28 (glibc 2.28: RHEL 8, Debian 10 and later),
+  x86_64-macos.13.0, aarch64-macos.13.0 -- each into its own prefix and
+  cache under `--out`, and packs each prefix as it is installed (bin/,
+  lib/, include/, share/ladybug/{python,plugins}) into
+  `ladybug-VERSION-OS-ARCH.tar.gz`, plus SHA256SUMS. build.zig.zon has no
+  dependencies, so nothing is fetched at build time. What is not Linux:
+  the KVM commands (`run`, `info`, `kvmcheck`, a KVM snapshot) refuse
+  with exit 3 on another host; the handful of raw Linux calls outside the
+  KVM layer (the Lua watchdog's sleep and clock, the forkserver's pipe
+  I/O and clock, the C API's pid) go through src/host.zig, which is
+  `std.os.linux` on Linux (unchanged) and libc elsewhere -- a Linux
+  syscall compiles for macOS and does something else at run time. The
+  x86-64 JIT is off where it is not x86-64 Linux (it already was); its
+  one cast needed `@alignCast` to compile for aarch64.
+- *PK-1 wheel.* `tools/release.py` writes the wheel itself (a zip with
+  METADATA, WHEEL, RECORD and an entry point: the format is small, and
+  setuptools under pip's build isolation would fetch from the network).
+  One per target, tagged py3-none-manylinux_2_28_{x86_64,aarch64} /
+  macosx_13_0_{x86_64,arm64}: the package, libladybug beside it (where
+  _capi already looks first), and the whole install prefix under
+  `ladybug/_prefix` so the binary finds its plugins, model library and
+  handlers as an installed ladybug does. A `ladybug` console script
+  (ladybug/_cli.py) execs the bundled binary with LADYBUG_PYTHON set to
+  the wheel's interpreter and LADYBUG_PYTHONPATH (new in pylaunch,
+  additive: the package directory for `ladybug mcp`/`diff`/`bdiff`,
+  before the source tree's and the prefix's) to its site-packages, so
+  `pip install ladybug-*.whl` alone gives the CLI, the bindings and the
+  MCP server. diff.ladybug_binary also looks for the bundled binary.
+- *PK-1 Docker.* tools/docker/Dockerfile: Arch Linux (the distribution
+  this repository is developed on: QEMU 11.1.1, Zig 0.16.0, clang/lld 23
+  -- the oracles' QEMU version matters for exactness) pinned to an Arch
+  Linux Archive date, the QEMU system emulators the oracles run, clang,
+  lld, llvm, gcc, make, Python with pyelftools and pytest, and the
+  source tree built and installed at /opt/ladybug; LADYBUG_SRC points at
+  the tree, so `ladybug diff --ref qemu:...` works in it. Espressif's QEMU
+  fork (esp32/esp32c3 references) is a build argument (WITH_ESP=1), built
+  by firmware/build_esp32c3.sh's pinned steps. x86-64 only: Arch Linux has
+  no arm64 image. tools/docker/build.sh builds and smoke-tests it.
+- *PK-1 one command.* tools/setup.sh: from a checkout or a release
+  directory, installs (a wheel into a venv, else a tarball into a prefix,
+  else `zig build` from source), checks the install (`ladybug version`,
+  an emu run of the bundled hello, the MCP handshake) and registers the
+  MCP server with the agent's client (`claude mcp add`, or prints the
+  JSON to paste). `--docker` does the same with the image.
+- *PK-3 behavioural diff.* `ladybug bdiff A B` (python/ladybug/bdiff.py,
+  `ladybug.bdiff/1`, MCP `bdiff`): both versions run under ladybug on
+  their machine files (one -M for both, or -M/--machine-b) with the same
+  input (`--console-in`, `--input`, more `--emu-args`), recorded with
+  `--trace-out` and read with diff.py's binary-trace reader (extended to
+  return every instruction's pc in the same pass as the device
+  accesses); stdout is the console. Each version gets a function table:
+  its ELF symbols through the bindings, else `ladybug identify`'s names
+  (`--names` takes identify/triage JSON as `emu --names` does); code no
+  function covers is keyed by the named function before it (`after:NAME`)
+  so a byte-patched stripped image still aligns. A run becomes a sequence
+  of segments (a maximal run of instructions in one function: name,
+  instruction offsets from its start); difflib's SequenceMatcher (as
+  diff.py would, on lines) aligns the two by function name. Reported:
+  the first control-flow divergence (the first segment that is not
+  matched, or a matched one whose in-function path differs: the
+  offset and both pcs, the segments leading up to it), per-function
+  totals (calls, instructions) where they differ and the functions only
+  one side ran; the device accesses as (function, kind, address, size,
+  value) aligned the same way, with the first difference and the
+  added/removed ones by function; the console output's first differing
+  byte, both excerpts and a line diff; for functions both tables size,
+  whether their bytes changed. Exit 0 the same, 1 diverged, 2 usage, 3
+  setup, as diff. Acceptance: tests/firmware/bdiff/app.c built twice with
+  Zig's clang (v2 fixes an off-by-one in a range check and inserts a
+  function, so every address moves) on a planted input; and the P2IM
+  PLC with one conditional branch inverted, both stripped, aligned by
+  identify's names -- gate check `bdiff`.
+
 ---
 
 ## 5. Lessons carried over

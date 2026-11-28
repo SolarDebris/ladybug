@@ -246,6 +246,12 @@ just when it stops stalling:
   sifive_e -kernel IMAGE`, `-M b-l475e-iot01a`, ...): compare the
   consoles. A number the firmware measures from time (a CPU frequency
   against its RTC) differs between the two by design;
+- two firmware versions (a vendor's patch, a rebuild): `ladybug bdiff -M
+  MACHINE OLD NEW --console-in F` (MCP `bdiff {new, console_in}`) runs
+  both on the same input and lists where control flow parts, by function
+  name even when every address moved (identify's names for stripped
+  images), the device accesses only one made, and the output diff
+  (docs/bdiff.md);
 - the report again: no stuck poll, no unmodelled device at the stop.
   Its `summary` (`sites`: distinct instructions that touched a device;
   `stuck_polls`) is the number to compare two rounds or two machines by:
