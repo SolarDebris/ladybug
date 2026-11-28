@@ -681,6 +681,15 @@ pub const FuzzOptions = struct {
     /// `--json`: the campaign's result as one JSON object on stdout
     /// (`ladybug.fuzz/1`), in place of the `done:` lines.
     json: bool = false,
+    /// `--cmplog`: input-to-state mutation from logged compares (PLAN.md
+    /// M28 FZ-3). Off by default: a campaign without it is the one it was.
+    cmplog: bool = false,
+    /// `--sanitize`: heap, stack, null-page and code-write checks (PLAN.md
+    /// M28 FZ-4); a finding is a crash.
+    sanitize: bool = false,
+    /// `--triage`: deduplicate, minimise and classify the crashes after
+    /// the campaign (PLAN.md M28 FZ-5). On under `--json`.
+    triage: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -736,6 +745,12 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.seed = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--stop-on-crash")) {
             opts.stop_on_crash = true;
+        } else if (std.mem.eql(u8, a, "--cmplog")) {
+            opts.cmplog = true;
+        } else if (std.mem.eql(u8, a, "--sanitize")) {
+            opts.sanitize = true;
+        } else if (std.mem.eql(u8, a, "--triage")) {
+            opts.triage = true;
         } else if (std.mem.eql(u8, a, "--map-size")) {
             opts.map_size = try parseSize(usize, try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--semihosting")) {
@@ -1428,6 +1443,9 @@ test "fuzz parses its modes and start points" {
     const seeded = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--seed", "7", "--stop-on-crash", "fw.elf" }, &diag);
     try testing.expectEqual(7, seeded.seed);
     try testing.expect(seeded.stop_on_crash);
+    try testing.expect(!seeded.cmplog and !seeded.sanitize and !seeded.triage);
+    const fz3 = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--cmplog", "--sanitize", "--triage", "fw.elf" }, &diag);
+    try testing.expect(fz3.cmplog and fz3.sanitize and fz3.triage);
     const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
     try testing.expect(b.afl);
     try testing.expectEqualStrings("uart0", b.start.mmio);

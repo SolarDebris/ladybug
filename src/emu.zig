@@ -21,6 +21,7 @@ pub const mmio_model = @import("emu/mmio_model.zig");
 pub const mmio_infer = @import("emu/mmio_infer.zig");
 pub const triage = @import("emu/triage.zig");
 pub const fuzz = @import("emu/fuzz.zig");
+pub const i2s = @import("emu/i2s.zig");
 pub const trace = @import("emu/trace.zig");
 pub const snapfile = @import("emu/snapfile.zig");
 pub const input_log = @import("emu/input_log.zig");
@@ -45,6 +46,7 @@ test {
     _ = machine_file;
     _ = system;
     _ = fuzz;
+    _ = i2s;
     _ = trace;
     _ = snapfile;
     _ = input_log;

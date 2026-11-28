@@ -74,6 +74,9 @@ fn primed(
     external_map: ?[]u8,
     /// Where the console goes: watched for the markers, then dropped.
     watch: *OutputWatch,
+    /// The calling convention and compare functions (FZ-3..5), when a
+    /// feature wants them; freed by `Extras.deinit` after the fuzzer.
+    extras: *Extras,
 ) !?*fuzz.Fuzzer {
     for (opts.markers.items()) |m| watch.add(m.text, if (m.crash) .crash else .end) catch unreachable;
     var sdiag = session_mod.Diagnostic{};
@@ -138,6 +141,15 @@ fn primed(
     // needs every block boundary, which is exactly what a trace swallows --
     // but the flag is accepted and applied, so a campaign can say so.
     s.setTraceOpt(!opts.no_trace_opt);
+    if (!opts.afl and (opts.cmplog or opts.sanitize or opts.triage or opts.json)) {
+        if (ladybug.fuzz_abi.Impl.init(s)) |impl| {
+            const p = try gpa.create(ladybug.fuzz_abi.Impl);
+            p.* = impl;
+            extras.abi_impl = p;
+            extras.gpa = gpa;
+            if (opts.cmplog) extras.cmp_funcs = try ladybug.fuzz_abi.cmpFuncs(gpa, s, p.abi());
+        }
+    }
     const fz = s.fuzzer(.{
         .start = startSpec(opts.start, s),
         .max_insns = opts.max_insns,
@@ -145,6 +157,8 @@ fn primed(
         .external_map = external_map,
         .console_input = opts.console_input,
         .watch = if (watch.active()) watch else null,
+        .abi = if (extras.abi_impl) |p| p.abi() else null,
+        .cmp_funcs = extras.cmp_funcs,
     }) catch |e| switch (e) {
         error.UnsupportedArch => {
             try err.print("ladybug: fuzz drives one core; this machine has {d}\n", .{s.coreCount()});
@@ -164,6 +178,20 @@ fn primed(
     };
     return fz;
 }
+
+/// What `primed` builds beside the fuzzer and the session.
+const Extras = struct {
+    gpa: ?Allocator = null,
+    abi_impl: ?*ladybug.fuzz_abi.Impl = null,
+    cmp_funcs: []fuzz.CmpFunc = &.{},
+
+    fn deinit(self: *Extras) void {
+        const gpa = self.gpa orelse return;
+        if (self.abi_impl) |p| gpa.destroy(p);
+        gpa.free(self.cmp_funcs);
+        self.* = .{};
+    }
+};
 
 const fuzz_usage =
     \\ladybug fuzz -- snapshot fuzzing of firmware
@@ -205,6 +233,11 @@ const fuzz_usage =
     \\      --end-output TEXT  an exec whose console prints TEXT ends there, ok
     \\                         (the harness's prompt for its next input)
     \\      --semihosting      treat BKPT 0xAB as semihosting
+    \\      --cmplog           standalone: input-to-state mutation -- each queue
+    \\                         entry run once logging its compares (and memcmp/
+    \\                         strcmp-family calls, by symbol), then inputs
+    \\                         with one operand put where the input held the
+    \\                         other; every exec counts against --iters
     \\      --json             standalone: the result as one JSON object on stdout
     \\                         (docs/json.md, ladybug.fuzz/1) in place of done:
     \\
@@ -237,6 +270,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
 // -- standalone --------------------------------------------------------------
 
 const MAX_INPUT = 1 << 16;
+/// Input-to-state candidates made from one queue entry's compares, at most.
+const I2S_CAP = 4096;
 
 fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer, err: *Io.Writer) !u8 {
     // The output layout first, so it is there however the run ends --
@@ -255,7 +290,9 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
 
     var session: *session_mod.Session = undefined;
     var watch = OutputWatch.init(null);
-    const fz = (try primed(gpa, io, opts, err, &session, null, &watch)) orelse return 3;
+    var extras: Extras = .{};
+    defer extras.deinit();
+    const fz = (try primed(gpa, io, opts, err, &session, null, &watch, &extras)) orelse return 3;
     defer fz.destroy();
     defer session.destroy();
 
@@ -285,11 +322,48 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     const start_ns = monoNs();
     const limit = opts.iters;
 
+    // Input-to-state (FZ-3): each queue entry, oldest first, through the
+    // stage (ladybug.emu.i2s.Stage), every other exec while it has work --
+    // the rest are havoc, so a check the stage cannot see past (a bit
+    // test) is still mutated at.
+    var stage = ladybug.emu.i2s.Stage.init(gpa, I2S_CAP);
+    defer stage.deinit();
+    if (opts.cmplog) for (queue.items) |q| try stage.add(q);
+    var havoc_turn = false;
+    var i2s_execs: u64 = 0;
+    var i2s_finds: u64 = 0;
+
     var i: u64 = 0;
     while (limit == 0 or i < limit) : (i += 1) {
-        const seed = queue.items[rand.intRangeLessThan(usize, 0, queue.items.len)];
-        const input = mutate(rand, seed, &buf);
-        const r = fz.exec(input) catch |e| return execFailed(err, fz, e);
+        // What this exec runs: the stage's next step, or a havoc mutation.
+        // The stage takes no random numbers.
+        var step: ?ladybug.emu.i2s.Stage.Step = null;
+        if (opts.cmplog and stage.busy()) {
+            if (!havoc_turn) step = try stage.next();
+            havoc_turn = !havoc_turn;
+        }
+        const input: []const u8 = if (step) |st| st.input else blk: {
+            const seed = queue.items[rand.intRangeLessThan(usize, 0, queue.items.len)];
+            break :blk mutate(rand, seed, &buf);
+        };
+        const logged = step != null and step.?.kind == .log;
+        const r = (if (logged) fz.execCmpLog(input) else fz.exec(input)) catch |e| return execFailed(err, fz, e);
+        if (step) |st| {
+            try stage.done(fz.pathHash(), if (logged) fz.log.? else null);
+            i2s_execs += 1;
+            if (logged and c.getenv("LB_CMPLOG_DEBUG") != null) {
+                std.debug.print("cmplog exec {d}: input {x}\n", .{ i + 1, input });
+                for (fz.log.?.items()) |p| std.debug.print("  pc {x}: {x} vs {x} ({d})\n", .{ p.pc, p.a, p.b, p.size });
+                for (fz.log.?.byteItems()) |*p| std.debug.print("  pc {x}: bytes {x} vs {x}\n", .{ p.pc, p.left(), p.right() });
+                std.debug.print("  {d} candidates\n", .{stage.cands.?.list.items.len});
+            }
+            _ = st;
+        }
+        // The stage's baseline and log runs are of a queue entry (or one
+        // that takes its path): no find, though the first exec of a
+        // campaign reaches new code.
+        const replay = if (step) |st| st.kind == .baseline or st.kind == .log else false;
+        const from_i2s = if (step) |st| st.kind == .candidate else false;
 
         // Save a crash or a queue input only when it reached new code, so
         // the output dirs hold distinct paths rather than thousands of
@@ -299,14 +373,16 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
             first_crash = i + 1;
             first_result = r;
         }
-        if (r.new_edges > 0 or (first and opts.stop_on_crash)) {
+        if ((r.new_edges > 0 and !(replay and r.outcome != .crash)) or (first and opts.stop_on_crash)) {
             if (r.outcome == .crash) {
                 crashes += 1;
                 try writeCase(io, crash_path, crashes, input, err);
             } else {
                 saved += 1;
+                if (from_i2s) i2s_finds += 1;
                 try queue.append(gpa, try gpa.dupe(u8, input));
                 try writeCase(io, queue_path, saved, input, err);
+                if (opts.cmplog) try stage.add(queue.items[queue.items.len - 1]);
             }
         }
         if (first and opts.stop_on_crash) {
@@ -316,6 +392,7 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         if (i != 0 and i % 2000 == 0) try report(err, i, fz, monoNs() - start_ns);
     }
     try report(err, i, fz, monoNs() - start_ns);
+    if (opts.cmplog) try err.print("  cmplog: {d} input-to-state execs, {d} of them finds\n", .{ i2s_execs, i2s_finds });
     // Persist any MMIO models discovered during the run.
     session.saveModels(io) catch |e| try err.print("  could not write MMIO models: {t}\n", .{e});
     if (opts.json) {
@@ -500,7 +577,9 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
 
     var session: *session_mod.Session = undefined;
     var watch = OutputWatch.init(null);
-    const fz = (try primed(gpa, io, opts, err, &session, map, &watch)) orelse return 3;
+    var extras: Extras = .{};
+    defer extras.deinit();
+    const fz = (try primed(gpa, io, opts, err, &session, map, &watch, &extras)) orelse return 3;
     defer fz.destroy();
     defer session.destroy();
     // AFL does its own coverage novelty classification, so skip ladybug's.

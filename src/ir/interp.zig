@@ -16,6 +16,7 @@ const std = @import("std");
 const op = @import("op.zig");
 const block_mod = @import("block.zig");
 const taint_mod = @import("taint.zig");
+const cmplog_mod = @import("cmplog.zig");
 const sf = @import("softfloat.zig");
 const vec = @import("vec.zig");
 
@@ -171,6 +172,11 @@ pub const Env = struct {
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.
     taint: ?*taint_mod.Tracker = null,
+    /// Comparison logging (`ir/cmplog.zig`, PLAN.md M28 FZ-3): when set,
+    /// every compare's operands are logged. Null on every ordinary run; the
+    /// engine runs blocks in the exact form (this interpreter) while it is
+    /// set.
+    cmplog: ?*cmplog_mod.Log = null,
 };
 
 /// The fast memory path (M12.IR2 1c): guest pages that are plain host
@@ -318,6 +324,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // fuzzer comparing runs depends on. A verified block needs none of it.
     if (!block.verified) @memset(scratch[0..temps.len], 0);
     if (env.taint) |tk| tk.resetTemps(temps.len);
+    if (env.cmplog) |l| l.newBlock();
 
     var cur: Loc = .{ .pc = block.pc };
     // Whether an instruction has started and not yet been reported retired.
@@ -361,6 +368,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .brcond => {
                 const a = try get(block, env, scratch, inst.args[0]);
                 const b = try get(block, env, scratch, inst.args[1]);
+                if (env.cmplog) |l| logCompare(l, inst, a, b, cur.pc);
                 if (inst.cond.eval(a, b, inst.ty)) ip = try target(block, inst);
             },
             .exit_tb => {
@@ -599,6 +607,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
             if (env.taint) |tk| tk.compute(block, inst);
         } else {
+            if (env.cmplog) |l| try noteCmpLog(l, block, env, scratch, inst, cur.pc);
             const v = try compute(block, env, scratch, inst);
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.compute(block, inst);
@@ -606,6 +615,51 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
         .insn_start, .set_label, .br, .brcond, .exit_tb, .goto_tb, .lookup_and_goto_ptr => unreachable,
     }
     return null;
+}
+
+/// CmpLog (PLAN.md M28 FZ-3): a compare's operands, and what the temps
+/// it may test were computed from. Before the op runs, so its operands
+/// are as it reads them.
+fn noteCmpLog(l: *cmplog_mod.Log, block: *const Block, env: *Env, scratch: []u64, inst: *const Inst, pc: u64) Error!void {
+    if (inst.ty == .v128) return;
+    switch (inst.op) {
+        .setcond, .movcond => {
+            const a = try get(block, env, scratch, inst.args[0]);
+            const b = try get(block, env, scratch, inst.args[1]);
+            logCompare(l, inst, a, b, pc);
+        },
+        .bit_not => l.setNot(inst.dst.index(), try get(block, env, scratch, inst.args[0])),
+        .sub => l.setPair(inst.dst.index(), try get(block, env, scratch, inst.args[0]), try get(block, env, scratch, inst.args[1])),
+        .add => {
+            const p = inst.args[0].index();
+            const q = inst.args[1].index();
+            const pv = try get(block, env, scratch, inst.args[0]);
+            const qv = try get(block, env, scratch, inst.args[1]);
+            const d = inst.dst.index();
+            // `a + ~x` is `a - x - 1`: A64's SUBS, before its `+ 1`.
+            if (l.originOf(q)) |o| if (o.kind == .not) return l.setPair(d, pv, o.a);
+            if (l.originOf(p)) |o| if (o.kind == .not) return l.setPair(d, qv, o.a);
+            // ... and the `+ 1` after it keeps what it was computed from.
+            if (qv == 1) if (l.originOf(p)) |o| if (o.kind == .pair) return l.setPair(d, o.a, o.b);
+            l.clearOrigin(d);
+        },
+        else => if (!inst.dst.isNone()) l.clearOrigin(inst.dst.index()),
+    }
+}
+
+fn logCompare(l: *cmplog_mod.Log, inst: *const Inst, a: u64, b: u64, pc: u64) void {
+    if (inst.ty == .v128) return;
+    const size: u8 = if (inst.ty == .i64) 8 else 4;
+    const m = inst.ty.mask();
+    // A result tested (against zero, or against an operand: a carry):
+    // the operands it was computed from are the compare, the result is
+    // not.
+    var origin = false;
+    for (inst.args[0..2]) |r| if (!r.isNone()) if (l.originOf(r.index())) |o| if (o.kind == .pair) {
+        l.add(o.a & m, o.b & m, size, pc);
+        origin = true;
+    };
+    if (!origin) l.add(a & m, b & m, size, pc);
 }
 
 /// The double-width ops: `.{ low, high }`.

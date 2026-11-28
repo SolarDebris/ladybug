@@ -28,6 +28,8 @@ const coverage_mod = @import("coverage.zig");
 const Coverage = coverage_mod.Coverage;
 const output_watch = @import("output_watch.zig");
 const OutputWatch = output_watch.OutputWatch;
+const cmplog = @import("../ir/cmplog.zig");
+pub const CmpLog = cmplog.Log;
 
 /// Where to snapshot the machine before the fuzzed part begins.
 pub const StartPoint = union(enum) {
@@ -114,6 +116,105 @@ pub const Options = struct {
     /// writer the machine's console goes to; the fuzzer arms it for each
     /// exec and has it stop the core.
     watch: ?*OutputWatch = null,
+    /// The target's calling convention, for function compares, the
+    /// sanitizer's allocator hooks and backtraces (`Abi`). Null: none of
+    /// those (an architecture the session has no convention for).
+    abi: ?Abi = null,
+    /// Function compares to log under CmpLog (memcmp, strcmp, ...), by
+    /// entry address (PLAN.md M28 FZ-3).
+    cmp_funcs: []const CmpFunc = &.{},
+};
+
+/// A function whose arguments CmpLog logs at its entry.
+pub const CmpFunc = struct {
+    addr: u64,
+    kind: Kind,
+
+    pub const Kind = enum {
+        /// (a, b, n): memcmp, bcmp, strncmp, strncasecmp.
+        counted,
+        /// (a, b), up to a NUL: strcmp, strcasecmp.
+        string,
+    };
+
+    /// The kind of a function by name, or null if it is not a compare.
+    pub fn kindOf(name: []const u8) ?Kind {
+        const counted = [_][]const u8{ "memcmp", "bcmp", "strncmp", "strncasecmp", "esp_rom_memcmp" };
+        const string = [_][]const u8{ "strcmp", "strcasecmp" };
+        for (counted) |n| if (std.mem.eql(u8, name, n)) return .counted;
+        for (string) |n| if (std.mem.eql(u8, name, n)) return .string;
+        return null;
+    }
+};
+
+/// The target's calling convention, as far as the fuzzer needs it: a
+/// function's arguments at its entry, its result at the return, and the
+/// link register (PLAN.md M28 FZ-3..5). The session builds one per
+/// frontend (AAPCS, A64, RISC-V, MIPS o32, Xtensa's windows).
+pub const Abi = struct {
+    ctx: *anyopaque,
+    vt: *const VTable,
+
+    /// A call, as seen at the callee's first instruction.
+    pub const Call = struct {
+        /// Where it returns to (the Thumb bit and Xtensa's window bits
+        /// cleared): the block its return is.
+        ret_addr: u64,
+        /// The stack pointer at the entry, which the return restores.
+        sp: u64,
+        /// Xtensa: the window increment the call used (PS.CALLINC); 0
+        /// elsewhere.
+        window: u8 = 0,
+    };
+
+    pub const VTable = struct {
+        /// At a function's first instruction: the call that got there.
+        entry: *const fn (ctx: *anyopaque) Call,
+        /// Argument `i` (0-based) of `call`, at its entry.
+        arg: *const fn (ctx: *anyopaque, call: Call, i: u8) u64,
+        setArg: *const fn (ctx: *anyopaque, call: Call, i: u8, v: u64) void,
+        /// At `call`'s return address: its result.
+        result: *const fn (ctx: *anyopaque, call: Call) u64,
+        setResult: *const fn (ctx: *anyopaque, call: Call, v: u64) void,
+        /// The stack pointer now.
+        sp: *const fn (ctx: *anyopaque) u64,
+        /// The return address the link register holds now (cleaned as
+        /// `Call.ret_addr`), or null where there is none.
+        link: *const fn (ctx: *anyopaque) ?u64,
+        /// Guest memory, without side effects (no device is read).
+        read: *const fn (ctx: *anyopaque, addr: u64, buf: []u8) bool,
+        /// The pc as a block address (the Thumb bit cleared): what `on_pc`
+        /// is handed and what symbols are compared with.
+        cleanPc: *const fn (ctx: *anyopaque, pc: u64) u64,
+    };
+
+    pub fn entry(self: Abi) Call {
+        return self.vt.entry(self.ctx);
+    }
+    pub fn arg(self: Abi, call: Call, i: u8) u64 {
+        return self.vt.arg(self.ctx, call, i);
+    }
+    pub fn setArg(self: Abi, call: Call, i: u8, v: u64) void {
+        self.vt.setArg(self.ctx, call, i, v);
+    }
+    pub fn result(self: Abi, call: Call) u64 {
+        return self.vt.result(self.ctx, call);
+    }
+    pub fn setResult(self: Abi, call: Call, v: u64) void {
+        self.vt.setResult(self.ctx, call, v);
+    }
+    pub fn sp(self: Abi) u64 {
+        return self.vt.sp(self.ctx);
+    }
+    pub fn link(self: Abi) ?u64 {
+        return self.vt.link(self.ctx);
+    }
+    pub fn read(self: Abi, addr: u64, buf: []u8) bool {
+        return self.vt.read(self.ctx, addr, buf);
+    }
+    pub fn cleanPc(self: Abi, pc: u64) u64 {
+        return self.vt.cleanPc(self.ctx, pc);
+    }
 };
 
 pub const Error = error{
@@ -199,6 +300,11 @@ pub const Core = struct {
         setStopAt: *const fn (engine: *anyopaque, pc: ?u64) void,
         requestStop: *const fn (engine: *anyopaque) void,
         flush: *const fn (engine: *anyopaque) void,
+        /// Comparison logging (`interp.Env.cmplog`): on while set.
+        setCmpLog: *const fn (engine: *anyopaque, log: ?*CmpLog) void,
+        /// The engine's `on_pc` hook (before each block's lookup).
+        getOnPc: *const fn (engine: *anyopaque) ?engine_mod.BlockHook,
+        setOnPc: *const fn (engine: *anyopaque, hook: ?engine_mod.BlockHook) void,
     };
 
     /// The core of a frontend's `Cpu` (`Arch`) and its `Engine(Arch)`.
@@ -258,6 +364,15 @@ pub const Core = struct {
             fn flush(p: *anyopaque) void {
                 e(p).flush();
             }
+            fn setCmpLog(p: *anyopaque, log: ?*CmpLog) void {
+                e(p).env.cmplog = log;
+            }
+            fn getOnPc(p: *anyopaque) ?engine_mod.BlockHook {
+                return e(p).on_pc;
+            }
+            fn setOnPc(p: *anyopaque, h: ?engine_mod.BlockHook) void {
+                e(p).on_pc = h;
+            }
             const vt = VTable{
                 .core_size = @sizeOf(Arch.Core),
                 .save = save,
@@ -271,6 +386,9 @@ pub const Core = struct {
                 .setStopAt = setStopAt,
                 .requestStop = requestStop,
                 .flush = flush,
+                .setCmpLog = setCmpLog,
+                .getOnPc = getOnPc,
+                .setOnPc = setOnPc,
             };
         };
         return .{ .cpu = cpu, .engine = engine, .vt = &impl.vt, .boot = boot };
@@ -326,6 +444,16 @@ pub const Fuzzer = struct {
     /// per-exec scan over the whole map.
     skip_fold: bool = false,
 
+    /// CmpLog's table (`execCmpLog`), allocated on first use.
+    log: ?*CmpLog = null,
+    /// The shadow call stack of a `execTraced` run (FZ-5's backtraces).
+    shadow: ?*Backtrace = null,
+    /// This exec logs function compares (`Options.cmp_funcs`) at `onPc`.
+    log_funcs: bool = false,
+    /// The engine's `on_pc` before the fuzzer chained onto it (an
+    /// injector's), called first.
+    prev_on_pc: ?engine_mod.BlockHook = null,
+
     /// Heap-allocated and never moved: the engine holds a pointer to
     /// `self.cov`, so the fuzzer's address has to stay put.
     pub fn create(gpa: Allocator, sys: *System, core: Core, opts: Options) Allocator.Error!*Fuzzer {
@@ -360,6 +488,7 @@ pub const Fuzzer = struct {
     }
 
     pub fn destroy(self: *Fuzzer) void {
+        if (self.log) |l| self.gpa.destroy(l);
         if (self.snapshot) |*s| s.deinit(self.gpa);
         if (self.owns_map) self.gpa.free(self.map);
         self.gpa.free(self.virgin);
@@ -429,6 +558,83 @@ pub const Fuzzer = struct {
         if (hooks.items.len > 0) _ = hooks.pop();
     }
 
+    /// Run `input` with comparison logging (PLAN.md M28 FZ-3): the exec
+    /// `exec` would run, in the exact form, with every compare's operands
+    /// and each function compare's buffers in `self.log` after it. Its
+    /// coverage counts as any exec's.
+    pub fn execCmpLog(self: *Fuzzer, input: []const u8) Error!ExecResult {
+        const l = self.log orelse blk: {
+            const l = try self.gpa.create(CmpLog);
+            l.* = .{};
+            self.log = l;
+            break :blk l;
+        };
+        l.reset();
+        const core = self.core;
+        core.vt.setCmpLog(core.engine, l);
+        defer core.vt.setCmpLog(core.engine, null);
+        self.log_funcs = self.opts.abi != null and self.opts.cmp_funcs.len > 0;
+        defer self.log_funcs = false;
+        if (self.log_funcs) self.chainOnPc();
+        defer if (self.log_funcs) self.unchainOnPc();
+        return self.exec(input);
+    }
+
+    /// Run `input` with a shadow call stack (`Backtrace`), for crash
+    /// triage (PLAN.md M28 FZ-5): `bt` holds the calls open when the run
+    /// stopped.
+    pub fn execTraced(self: *Fuzzer, input: []const u8, bt: *Backtrace) Error!ExecResult {
+        bt.* = .{};
+        if (self.opts.abi == null) return self.exec(input);
+        self.shadow = bt;
+        defer self.shadow = null;
+        self.chainOnPc();
+        defer self.unchainOnPc();
+        return self.exec(input);
+    }
+
+    fn chainOnPc(self: *Fuzzer) void {
+        const core = self.core;
+        self.prev_on_pc = core.vt.getOnPc(core.engine);
+        core.vt.setOnPc(core.engine, .{ .ctx = self, .func = onPc });
+    }
+
+    fn unchainOnPc(self: *Fuzzer) void {
+        const core = self.core;
+        core.vt.setOnPc(core.engine, self.prev_on_pc);
+        self.prev_on_pc = null;
+    }
+
+    /// Before each block, while something of the fuzzer's wants to see it.
+    fn onPc(ctx: ?*anyopaque, raw_pc: u64) void {
+        const self: *Fuzzer = @ptrCast(@alignCast(ctx.?));
+        if (self.prev_on_pc) |h| h.func(h.ctx, raw_pc);
+        const abi = self.opts.abi orelse return;
+        const pc = abi.cleanPc(raw_pc);
+        if (self.log_funcs) for (self.opts.cmp_funcs) |f| if (f.addr == pc) self.logFuncCompare(abi, f);
+        if (self.shadow) |bt| bt.step(abi, pc);
+    }
+
+    /// A compare function's entry: its two buffers, into the log.
+    fn logFuncCompare(self: *Fuzzer, abi: Abi, f: CmpFunc) void {
+        const l = self.log orelse return;
+        const call = abi.entry();
+        const pa = abi.arg(call, 0);
+        const pb = abi.arg(call, 1);
+        const max = cmplog.Bytes.max_bytes;
+        const n: usize = switch (f.kind) {
+            .counted => @intCast(@min(abi.arg(call, 2), max)),
+            .string => max,
+        };
+        var a: [max]u8 = undefined;
+        var b: [max]u8 = undefined;
+        const la = readUpTo(abi, pa, a[0..n], f.kind == .string);
+        const lb = readUpTo(abi, pb, b[0..n], f.kind == .string);
+        if (la == 0 and lb == 0) return;
+        // The call site, near enough: where it returns to.
+        l.addBytes(a[0..la], b[0..lb], call.ret_addr, f.kind == .string);
+    }
+
     /// Restore the snapshot, run one input, and report. The input is the
     /// fuzz stream: what unmapped reads return under the `fuzz` policy, and
     /// what a peripheral asking for `fuzz_input` receives.
@@ -485,6 +691,22 @@ pub const Fuzzer = struct {
         };
     }
 
+    /// The path the last exec took, as a hash of its coverage map with
+    /// each count reduced to its class: two execs with the same hash took
+    /// the same edges, loops running about as often (colorization, PLAN.md
+    /// M28 FZ-3).
+    pub fn pathHash(self: *Fuzzer) u64 {
+        var h = std.hash.Wyhash.init(0);
+        var chunk: [256]u8 = undefined;
+        var i: usize = 0;
+        while (i < self.map.len) : (i += chunk.len) {
+            const n = @min(chunk.len, self.map.len - i);
+            for (self.map[i..][0..n], chunk[0..n]) |c, *o| o.* = classBit(c);
+            h.update(chunk[0..n]);
+        }
+        return h.final();
+    }
+
     /// Fold this exec's map into the cumulative one, returning how many
     /// buckets were newly reached. AFL's hit-count classes, so a loop that
     /// runs more times can count as new coverage.
@@ -500,6 +722,78 @@ pub const Fuzzer = struct {
             }
         }
         return new;
+    }
+};
+
+/// Up to `buf.len` bytes from `addr`, byte by byte (a buffer may end at
+/// the edge of memory); a string stops at its NUL. How many were read.
+fn readUpTo(abi: Abi, addr: u64, buf: []u8, string: bool) usize {
+    for (buf, 0..) |*c, i| {
+        var one: [1]u8 = undefined;
+        if (!abi.read(addr +% i, &one)) return i;
+        if (string and one[0] == 0) return i;
+        c.* = one[0];
+    }
+    return buf.len;
+}
+
+/// A shadow call stack, kept from block to block (PLAN.md M28 FZ-5): no
+/// unwinder, no frame pointers, nothing the architecture has to tell. A
+/// call is seen as the link register changing to an address just past a
+/// block that ran recently (the call's own block: `bl` and `jal` write
+/// the return address and leave it); reaching an address on the stack is
+/// its return, which pops everything above it too (a longjmp, a
+/// function that never returned). Heuristic, and good for telling one
+/// crash's path from another's.
+pub const Backtrace = struct {
+    pub const max_frames = 32;
+    /// How far past a recent block's start a return address may be.
+    const reach = 256;
+
+    /// Return addresses, outermost first.
+    frames: [max_frames]u64 = undefined,
+    len: usize = 0,
+    /// Calls deeper than `max_frames`, not kept.
+    lost: u32 = 0,
+    recent: [4]u64 = @splat(0),
+    last_link: ?u64 = null,
+
+    pub fn items(self: *const Backtrace) []const u64 {
+        return self.frames[0..self.len];
+    }
+
+    pub fn step(self: *Backtrace, abi: Abi, pc: u64) void {
+        // A return: to an address on the stack.
+        var i = self.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.frames[i] == pc) {
+                self.len = i;
+                self.lost = 0;
+                break;
+            }
+        }
+        const link = abi.link();
+        if (link) |lr| if (self.last_link == null or self.last_link.? != lr) {
+            self.last_link = lr;
+            for (self.recent) |h| {
+                if (h != 0 and lr > h and lr - h <= reach and lr != pc) {
+                    if (self.len == 0 or self.frames[self.len - 1] != lr) self.push(lr);
+                    break;
+                }
+            }
+        };
+        std.mem.copyBackwards(u64, self.recent[1..], self.recent[0 .. self.recent.len - 1]);
+        self.recent[0] = pc;
+    }
+
+    fn push(self: *Backtrace, ra: u64) void {
+        if (self.len == max_frames) {
+            self.lost += 1;
+            return;
+        }
+        self.frames[self.len] = ra;
+        self.len += 1;
     }
 };
 
@@ -700,6 +994,37 @@ test "starting at a pc snapshots there, so earlier code runs once" {
     try testing.expectEqual(7, h.cpu.state.r[4]);
     const crash = try fz.exec("A");
     try testing.expectEqual(Outcome.crash, crash.outcome);
+}
+
+test "a compare-logging exec logs the compare's operands, and the run is the run without it" {
+    var code = crash_on_A;
+    code[2] = 0x0009;
+    const h = try Harness.init(&code);
+    defer h.deinit();
+    const fz = try h.fuzzer(.{ .max_insns = 1000 });
+    defer fz.destroy();
+    try fz.prime();
+
+    const plain = try fz.exec("B");
+    const plain_path = fz.pathHash();
+    const logged = try fz.execCmpLog("B");
+    try testing.expectEqual(plain.retired, logged.retired);
+    try testing.expectEqual(plain_path, fz.pathHash());
+    // `cmp r0, #0x41` with r0 = 'B': the carry's `setcond geu r0, 0x41`
+    // (and the Z flag's `sub`, the same pair).
+    var found = false;
+    for (fz.log.?.items()) |p| {
+        if (p.a == 'B' and p.b == 'A' and p.size == 4) found = true;
+    }
+    try testing.expect(found);
+    // The input-to-state candidate from it is the crash.
+    var c = try @import("i2s.zig").candidates(testing.allocator, "B", fz.log.?, 16);
+    defer c.deinit();
+    try testing.expectEqualSlices(u8, "A", c.list.items[0]);
+    try testing.expectEqual(Outcome.crash, (try fz.exec(c.list.items[0])).outcome);
+    // Logging is off again for the next exec.
+    _ = try fz.exec("B");
+    try testing.expectEqual(null, h.engine.env.cmplog);
 }
 
 test "count classes bucket the way AFL's do" {

@@ -30,6 +30,10 @@ Cortex-M campaigns with inferred MMIO models (the P2IM PLC and CNC,
 PLAN.md M27 AG-3): their stats and the models inferred, as recorded
 (CM_MODELS says what M10f's passthrough fix changed in them).
 
+And CmpLog (PLAN.md M28 FZ-3): each family from an all-zero seed with
+--cmplog, the same budget, twice, the crash exec and input as recorded
+(CMPLOG_EXPECT), the crash replayed.
+
 Skipped (exit 2) without a family's toolchain or images: Xtensa without
 firmware/build_xtensa.sh's gcc, the ESP32-C3 without its ROM
 (firmware/build_esp32c3.sh).
@@ -114,6 +118,18 @@ EXPECT = {
     "xtensa": (2573, "11c480566a9c"),
     "esp32c3": (1485, "41ee00bf1d87"),
 }
+# FZ-3 (PLAN.md M28): each family again from an all-zero seed of the seed
+# packet's length (status word included), with --cmplog, the same mutator
+# seed and budget: (first-crash exec, crash input's SHA-1 prefix). Without
+# --cmplog none of them crashes in the budget (the magic bytes alone take
+# ~20k execs each).
+CMPLOG_EXPECT = {
+    "a64": (921, "20f81e862011"),
+    "rv32": (657, "20f81e862011"),
+    "mips": (989, "20f81e862011"),
+    "xtensa": (1625, "20f81e862011"),
+    "esp32c3": (81, "f940e559152c"),
+}
 # The Cortex-M parser campaign, from FZ-1's parent (415beef).
 PARSER_DONE = "done: 10000 execs, 25 edges, 6 queue finds, 0 crash input(s) saved from 0 crashing exec(s)"
 PARSER_QUEUE = "58abbcc45aea13002acfd4eee08b938cec62c00d"
@@ -162,7 +178,7 @@ def symbol(elf, name):
         return next(x["st_value"] for x in s.iter_symbols() if x.name == name)
 
 
-def campaign(lb, machine, image, start, seed, rng, out, models=None):
+def campaign(lb, machine, image, start, seed, rng, out, models=None, extra=()):
     """One --stop-on-crash campaign (with `models`, a short discovery run
     instead): (first-crash exec or None, crash bytes, the stats line, the
     run's text)."""
@@ -172,7 +188,7 @@ def campaign(lb, machine, image, start, seed, rng, out, models=None):
     open(os.path.join(corpus, "packet.bin"), "wb").write(seed)
     cmd = [lb, "fuzz", "--machine", machine, "--corpus", corpus, "--out", out,
            "--iters", str(MODEL_ITERS if models else BUDGET),
-           "--max-insns", str(MAX_INSNS), "--seed", str(rng)] + ([] if models else ["--stop-on-crash"])
+           "--max-insns", str(MAX_INSNS), "--seed", str(rng)] + ([] if models else ["--stop-on-crash"]) + list(extra)
     if start is not None:
         cmd += ["--start", f"pc={start:#x}"]
     if models:
@@ -256,6 +272,46 @@ def family(lb, name, tmp, xt):
     return res
 
 
+def cmplog_family(lb, name, tmp, xt):
+    """FZ-3: the family's campaign from zeros with --cmplog, twice, as
+    recorded, and its crash replayed."""
+    fam = name[:-len("-cmplog")]
+    mach, img, start_sym, seed, rng = FAMILIES[fam]
+    image = os.path.join(BUILD, img)
+    if fam == "xtensa" and not xt:
+        return [(None, f"{name}: skipped (no firmware/build_xtensa.sh toolchain)")]
+    if mach is None:
+        machine = c3_machine(os.path.join(tmp, "fz-esp32c3-cmplog.json"))
+        if machine is None:
+            return [(None, f"{name}: skipped (no ROM: firmware/build_esp32c3.sh)")]
+    else:
+        machine = os.path.join(FZ, "machines", mach)
+    start = symbol(image.replace(".bin", ".elf"), start_sym) if start_sym else None
+    zero = bytes(len(seed))
+    runs = [campaign(lb, machine, image, start, zero, rng, os.path.join(tmp, f"{name}-{i}"), extra=["--cmplog"])
+            for i in (1, 2)]
+    (n1, c1, d1, t1), (n2, c2, d2, _) = runs
+    if n1 is None or c1 is None:
+        tail = " | ".join(t1.strip().splitlines()[-3:])
+        return [(False, f"{name}: no crash from zeros in {BUDGET} execs (seed {rng}): {tail}")]
+    sha = hashlib.sha1(c1).hexdigest()[:12]
+    stage = re.search(r"cmplog: (\d+) input-to-state execs, (\d+) of them finds", t1)
+    line = (f"{name}: from {len(zero)} zero bytes, crash at exec {n1} of {BUDGET} (seed {rng}), input {sha}"
+            + (f"; {stage.group(1)} input-to-state execs" if stage else ""))
+    want = CMPLOG_EXPECT.get(fam)
+    res = []
+    if (n1, c1, d1) != (n2, c2, d2):
+        res.append((False, f"{line}; the second run differs: exec {n2}"))
+    elif want and (want[0] != n1 or (want[1] and want[1] != sha)):
+        res.append((False, f"{line}; recorded: exec {want[0]}, input {want[1]}"))
+    else:
+        res.append((True, line + ", twice" + ("" if want and want[1] else " (not recorded)")))
+    stop = replay(lb, machine, image, start, c1, os.path.join(tmp, name))
+    fault = re.match(r"(unmapped-fetch|mem-fault|undefined-instruction)", stop)
+    res.append((bool(fault), f"{name}: emu --input replays it: {stop}"))
+    return res
+
+
 def cm_models(lb, name, tmp):
     """A Cortex-M campaign with inferred models: its stats line and the
     count of each model kind, as recorded."""
@@ -311,7 +367,9 @@ def main():
         print("fuzz_check: this ladybug has no --stop-on-crash (before FZ-1): skipped")
         return 2
     xt = build()
-    names = [n for n in list(FAMILIES) + ["parser"] + list(CM_MODELS) if not a.only or n in a.only.split(",")]
+    cmplog = [f"{n}-cmplog" for n in FAMILIES] if "--cmplog" in sh([lb, "fuzz", "--help"]).stdout else []
+    names = [n for n in list(FAMILIES) + ["parser"] + list(CM_MODELS) + cmplog
+             if not a.only or n in a.only.split(",")]
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-fz-")
     os.makedirs(tmp, exist_ok=True)
 
@@ -320,6 +378,8 @@ def main():
             return parser(lb, tmp)
         if n in CM_MODELS:
             return cm_models(lb, n, tmp)
+        if n.endswith("-cmplog"):
+            return cmplog_family(lb, n, tmp, xt)
         return family(lb, n, tmp, xt)
 
     try:
