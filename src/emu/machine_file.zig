@@ -28,6 +28,7 @@
 const std = @import("std");
 const hostio = @import("hostio.zig");
 const netdev = @import("netdev.zig");
+const usbdev = @import("usbdev.zig");
 const Allocator = std.mem.Allocator;
 
 const UnmappedPolicy = @import("space.zig").UnmappedPolicy;
@@ -103,6 +104,9 @@ pub const Peripheral = struct {
     files: []const hostio.Spec = &.{},
     /// An Ethernet port (`"net"`, src/emu/netdev.zig). Null: none.
     net: ?netdev.Spec = null,
+    /// A USB port for a device controller model (`"usb"`,
+    /// src/emu/usbdev.zig). Null: none.
+    usb: ?usbdev.Spec = null,
 };
 
 pub const Machine = struct {
@@ -755,6 +759,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             var why: []const u8 = "";
             out[i].net = netdev.parseSpec(nv, &why) catch {
                 diag.set("peripherals[{d}].net.{s}", .{ i, why });
+                return Error.BadValue;
+            };
+        }
+        if (p.get("usb")) |uv| {
+            var why: []const u8 = "";
+            out[i].usb = usbdev.parseSpec(uv, &why) catch {
+                diag.set("peripherals[{d}].usb.{s}", .{ i, why });
                 return Error.BadValue;
             };
         }

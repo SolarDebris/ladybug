@@ -6307,15 +6307,62 @@ machine file named:
   planted bug from a valid UDP seed. The ESP32's EMAC and Wi-Fi are left
   for later unless time allows (ESP-IDF's ethernet example needs a PHY
   driver and the ESP32's EMAC DMA, a block QEMU's fork does not model).
-- *IO-3 USB*: an STM32 OTG_FS device controller model (the DWC2 core in
-  device mode: the FIFOs, endpoint 0 control transfers, bulk/interrupt IN
-  and OUT endpoints) behind a host-side USB/IP server
-  (`src/emu/usbip.zig`: OP_REQ_DEVLIST, OP_REQ_IMPORT, USBIP_CMD_SUBMIT/
-  UNLINK on a TCP or Unix socket) and `"usb": {"fuzz": true}` for setup
-  packets and descriptors from the fuzz input; tested with an in-process
-  USB/IP client (the check), not the kernel's vhci (root). Acceptance
-  firmware: TinyUSB's CDC example on the F4's OTG_FS, enumerated and
-  echoing through the client.
+- *IO-3 USB* (design, 2026-11-28, second coder): three layers, as IO-1's
+  packet port. (1) A **USB port** on the host side, `src/emu/usbdev.zig`
+  (a peripheral's `"usb"` in the machine file, beside `"net"`): it moves
+  URBs, nothing more -- events for the model (a bus reset, an URB: an
+  endpoint, a direction, a setup packet on EP0, OUT data or the IN length
+  wanted, transfer flags; the cancellation of one) and the model's result
+  per URB (a status -- 0 or a negative errno, -EPIPE for a STALL -- and IN
+  data or the OUT count). Lua gets `dev:usb_next()`, `dev:usb_done(id,
+  status, data|actual)` and `dev:usb_pending()`. Sources: `"usbip": ADDR`,
+  a USB/IP server (`src/emu/usbip.zig`, the wire format of the kernel's
+  usbip_protocol.rst) on a Unix socket (`@NAME` abstract, or a path) or
+  TCP (`HOST:PORT`/`PORT`, 127.0.0.1 by default) answering OP_REQ_DEVLIST
+  and OP_REQ_IMPORT from the device's own descriptors -- the port probes
+  the device once it connects (a reset, GET_DESCRIPTOR device and
+  configuration, as a hub driver does) -- then USBIP_CMD_SUBMIT/RET_SUBMIT
+  and CMD_UNLINK/RET_UNLINK; vhci's SET_FEATURE(PORT_RESET) to the port is
+  a bus reset, as usbip-host takes it; `"exit_on_detach"` ends the run when
+  the importing client disconnects. `"fuzz": true`: the fuzz input, one URB
+  at a time -- a record is a byte (0x40: a bus reset; else the endpoint in
+  bits 3:0 and IN in bit 7), then for EP0 an 8-byte setup packet and an
+  OUT request's wLength bytes of data, for another endpoint a 2-byte length
+  and the OUT bytes -- with a bus reset first, an URB timeout (default
+  50000 instructions: an IN the firmware never answers does not hang an
+  exec) and, once the input is used up, a grace period before the run ends
+  so the firmware handles the last URB. `"record": FILE` writes a USB/IP
+  session's URBs in that format: a session is a seed. `emu --json`'s `usb`
+  per port: URBs, setups, bytes each way, stalls, errors, resets, unlinks,
+  timeouts, imports, the VID:PID and configuration the firmware gave. (2)
+  The **controller model** `plugins/lib/stm32_otg.lua` (`otg`): the DWC2
+  core in device mode, slave (FIFO) mode, as ST's LL_USB and TinyUSB's
+  dwc2 drive it -- the shared RX FIFO's status entries (SETUP/"setup done",
+  OUT data/"transfer complete", STUP and XFRC when the "done" entry is
+  popped), a TX FIFO per IN endpoint with DTXFSTS and TXFE, DxEPCTL/
+  DxEPTSIZ/DxEPINT counted down a packet at a time, DAINT and the
+  interrupt, the core reset and FIFO flushes, GSNPSID 0x4F54281A (the F4's
+  2.81a). It runs URBs as a host controller: SETUP (always ACKed), data
+  packets of the endpoint's MPS, the status stage; IN tokens until a short
+  packet or the URB is full; NAK while the endpoint is disabled, NAKing or
+  its data is not in the FIFO; STALL ends the URB with -EPIPE. Host events
+  are taken once the device has been soft-connected (PWRDWN, !SDIS) for a
+  debounce, and control transfers leave a gap between them, as a host's
+  go in later frames. (3) **Tests**: `tests/firmware/io/usbipclient.py`, a
+  user-mode USB/IP client doing what vhci-hcd and the usb core do (port
+  resets, GET_DESCRIPTOR 64 at address 0, SET_ADDRESS, the descriptors and
+  strings, SET_CONFIGURATION) then CDC-ACM class traffic -- no vhci, no
+  root, no module. Acceptance firmware: ST's STM32 USB Device library
+  (stm32-mw-usb-device v2.11.7) CDC-ACM on the F4 HAL PCD (v1.8.6) on an
+  STM32F407's OTG_FS (firmware/build_io.sh f407usb), echoing what the host
+  writes; a planted stack overflow in SEND_ENCAPSULATED_COMMAND's handler
+  (a class request with data: a length byte trusted into a 16-byte stack
+  buffer) found by `fuzz --start pc=usb_idle` with `"usb": {"fuzz":
+  true}` from a recorded enumeration seed. QEMU has no USB device
+  controller to compare with (its hw/usb/hcd-dwc2.c is the DWC2 in host
+  mode, for the Raspberry Pi; no STM32 OTG, no nRF USBD), so the cross-
+  check is a second driver stack on the same model if time allows
+  (TinyUSB's dwc2), then the nRF52840's USBD.
 - Each lands with `--json` fields and schemas, MCP tools (`hwtrace`,
   `net`-status in `run`'s output, `framebuffer`), a rehost-skill line,
   docs (docs/devices.md for IO-1/2/3, docs/hw-trace.md), unit tests and a

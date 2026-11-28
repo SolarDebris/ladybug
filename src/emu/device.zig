@@ -28,6 +28,7 @@ const AddressSpace = space_mod.AddressSpace;
 const AccessError = space_mod.AccessError;
 const hostio = @import("hostio.zig");
 const netdev = @import("netdev.zig");
+const usbdev = @import("usbdev.zig");
 
 /// How many independent keyed timers one device may hold.
 pub const MAX_TIMER_KEYS = 16;
@@ -110,6 +111,8 @@ pub const Host = struct {
     files: ?*hostio.Files = null,
     /// Its Ethernet port (`"net"`). Owned by the system.
     net: ?*netdev.Port = null,
+    /// Its USB port (`"usb"`). Owned by the system.
+    usb: ?*usbdev.Port = null,
 };
 
 /// A device's pending timer deadlines: the plain one and the keyed ones.
@@ -324,13 +327,14 @@ pub const Instance = struct {
         if (own) |o| try out.appendSlice(gpa, o);
         if (self.host.files) |f| try f.saveInto(gpa, &out);
         if (self.host.net) |n| try n.saveInto(gpa, &out);
+        if (self.host.usb) |u| try u.saveInto(gpa, &out);
         return try out.toOwnedSlice(gpa);
     }
 
     const HOST_MAGIC: u32 = 0x4648424c; // "LBHF"
 
     fn hasHostState(self: *const Instance) bool {
-        if (self.host.net != null) return true;
+        if (self.host.net != null or self.host.usb != null) return true;
         const f = self.host.files orelse return false;
         return f.hasState();
     }
@@ -351,6 +355,7 @@ pub const Instance = struct {
         }
         if (self.host.files) |f| at += f.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
         if (self.host.net) |n| at += n.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
+        if (self.host.usb) |u| at += u.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
     }
 
     // -- accesses -------------------------------------------------------------

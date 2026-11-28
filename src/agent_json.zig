@@ -21,6 +21,7 @@ const Stringify = std.json.Stringify;
 const loader = @import("loader.zig");
 const engine = @import("emu/engine.zig");
 const snapfile = @import("emu/snapfile.zig");
+const usbdev = @import("emu/usbdev.zig");
 
 pub const Stop = engine.Stop;
 
@@ -532,10 +533,37 @@ pub fn writeEmu(w: *Io.Writer, s: anytype, f: EmuFields) !void {
         }
         try jw.endArray();
     }
+    // The peripherals' USB ports (PLAN.md M28 IO-3); absent when none.
+    if (s.sys.usb_ports.items.len > 0) {
+        try jw.objectField("usb");
+        try jw.beginArray();
+        for (s.sys.usb_ports.items) |up| try writeUsbPort(&jw, up.name, up.port);
+        try jw.endArray();
+    }
     try jw.objectField("error");
     try jw.write(null);
     try jw.endObject();
     try w.writeByte('\n');
+}
+
+fn writeUsbPort(jw: anytype, name: []const u8, p: *const usbdev.Port) !void {
+    const st = p.stats;
+    try jw.beginObject();
+    try jw.objectField("peripheral");
+    try jw.write(name);
+    try jw.objectField("backend");
+    try jw.write(p.backend);
+    inline for (.{ "urbs", "setups", "in_bytes", "out_bytes", "stalls", "errors", "resets", "unlinks", "timeouts", "imports" }) |f| {
+        try jw.objectField(f);
+        try jw.write(@field(st, f));
+    }
+    try jw.objectField("vid");
+    try jw.write(p.vid);
+    try jw.objectField("pid");
+    try jw.write(p.pid);
+    try jw.objectField("configuration");
+    try jw.write(p.configuration);
+    try jw.endObject();
 }
 
 // -- history ------------------------------------------------------------------
