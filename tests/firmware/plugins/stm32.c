@@ -422,23 +422,35 @@ static void usart_write(void *dev, uint64_t off, uint32_t size, uint64_t value) 
 }
 
 #define USART_MAGIC 0x55535254u
+/* The registers, then the receive side's wire state: when the next
+ * console byte may come, and whether the input ran dry. Without those a
+ * restore to before the input was read never read it again (M28 AN-2's
+ * finding); a blob of the registers alone still restores. */
 static size_t usart_save(void *dev, void *buf, size_t cap) {
     usart *u = dev;
-    size_t need = 4 + sizeof u->r;
+    size_t need = 4 + sizeof u->r + sizeof u->rx_next + sizeof u->rx_drained;
     if (cap >= need) {
         uint32_t m = USART_MAGIC;
-        memcpy(buf, &m, 4);
-        memcpy((char *)buf + 4, &u->r, sizeof u->r);
+        char *p = buf;
+        memcpy(p, &m, 4);
+        memcpy(p + 4, &u->r, sizeof u->r);
+        memcpy(p + 4 + sizeof u->r, &u->rx_next, sizeof u->rx_next);
+        memcpy(p + 4 + sizeof u->r + sizeof u->rx_next, &u->rx_drained, sizeof u->rx_drained);
     }
     return need;
 }
 static int usart_restore(void *dev, const void *buf, size_t len) {
     usart *u = dev;
     uint32_t m;
-    if (len != 4 + sizeof u->r) return 1;
+    size_t regs = 4 + sizeof u->r, full = regs + sizeof u->rx_next + sizeof u->rx_drained;
+    if (len != regs && len != full) return 1;
     memcpy(&m, buf, 4);
     if (m != USART_MAGIC) return 1;
     memcpy(&u->r, (const char *)buf + 4, sizeof u->r);
+    if (len == full) {
+        memcpy(&u->rx_next, (const char *)buf + regs, sizeof u->rx_next);
+        memcpy(&u->rx_drained, (const char *)buf + regs + sizeof u->rx_next, sizeof u->rx_drained);
+    }
     usart_irq(u);
     return 0;
 }

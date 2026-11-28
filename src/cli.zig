@@ -403,6 +403,14 @@ pub const EmuOptions = struct {
     /// device and register, with the patterns found, as JSON
     /// (`ladybug.mmio-report/1`; PLAN.md M27 AG-2).
     mmio_report: []const u8 = "",
+    /// `--taint SPEC` (repeatable), `--taint-branch ADDR` (repeatable),
+    /// `--dataflow FILE`: a data-flow query over the run, its report
+    /// (`ladybug.dataflow/1`) to FILE (PLAN.md M28 AN-1).
+    taint_buf: [16][]const u8 = undefined,
+    taint_len: usize = 0,
+    taint_branch_buf: [16][]const u8 = undefined,
+    taint_branch_len: usize = 0,
+    dataflow: []const u8 = "",
     /// `--svd FILE`: a CMSIS-SVD file naming the report's peripherals,
     /// registers and fields.
     svd: []const u8 = "",
@@ -415,6 +423,14 @@ pub const EmuOptions = struct {
     names: []const u8 = "",
 
     /// The analysis scripts (`--script`).
+    pub fn taints(self: *const EmuOptions) []const []const u8 {
+        return self.taint_buf[0..self.taint_len];
+    }
+
+    pub fn taintBranches(self: *const EmuOptions) []const []const u8 {
+        return self.taint_branch_buf[0..self.taint_branch_len];
+    }
+
     pub fn hles(self: *const EmuOptions) []const []const u8 {
         return self.hle_buf[0..self.hle_len];
     }
@@ -588,6 +604,18 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.json = true;
         } else if (std.mem.eql(u8, a, "--mmio-report")) {
             opts.mmio_report = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--taint")) {
+            const p = try next(args, &i, diag);
+            if (opts.taint_len == opts.taint_buf.len) return ParseError.TooManyPlugins;
+            opts.taint_buf[opts.taint_len] = p;
+            opts.taint_len += 1;
+        } else if (std.mem.eql(u8, a, "--taint-branch")) {
+            const p = try next(args, &i, diag);
+            if (opts.taint_branch_len == opts.taint_branch_buf.len) return ParseError.TooManyPlugins;
+            opts.taint_branch_buf[opts.taint_branch_len] = p;
+            opts.taint_branch_len += 1;
+        } else if (std.mem.eql(u8, a, "--dataflow")) {
+            opts.dataflow = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--svd")) {
             opts.svd = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--names")) {
@@ -1454,6 +1482,11 @@ test "emu parses the agent options (PLAN.md M27)" {
     try testing.expectError(ParseError.BadStopOn, parseEmu(&.{ "--machine", "m", "--stop-on", "fault", "fw" }, &diag));
     const plain = try parseEmu(&.{ "--machine", "m", "fw" }, &diag);
     try testing.expect(!plain.json and !plain.stop_on_unmodelled and plain.mmio_report.len == 0);
+    const df = try parseEmu(&.{ "--machine", "m", "--taint", "console", "--taint", "mem:0x20000000+16", "--taint-branch", "main+0x10", "--dataflow", "d.json", "fw" }, &diag);
+    try testing.expectEqual(@as(usize, 2), df.taints().len);
+    try testing.expectEqualStrings("mem:0x20000000+16", df.taints()[1]);
+    try testing.expectEqualStrings("main+0x10", df.taintBranches()[0]);
+    try testing.expectEqualStrings("d.json", df.dataflow);
     const f = try parseFuzz(&.{ "--machine", "m", "--corpus", "c", "--out", "o", "--json", "fw" }, &diag);
     try testing.expect(f.json);
 }

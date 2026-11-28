@@ -383,6 +383,10 @@ pub fn Engine(comptime Arch: type) type {
         /// Every block in the exact form (a debugger's watchpoints stop a
         /// run at the next instruction boundary).
         debug_exact: bool = false,
+        /// Called after every instruction retires (M28 AN-2: the C API's
+        /// timeline watching a register while it replays). Null: nobody.
+        /// Like a trace, it makes every block exact.
+        retire_observer: ?interp.RetireHook = null,
         /// Bumped whenever the `on_insn` hook or its pcs change, so each
         /// block works out again whether it holds one.
         hook_gen: u32 = 1,
@@ -991,6 +995,7 @@ pub fn Engine(comptime Arch: type) type {
             self.traceRelease();
             if (self.trace_rec) |r| r.insn(pc, extra, self.env.state);
             self.traceHold(pc);
+            if (self.retire_observer) |h| h.func(h.ctx, pc, extra);
         }
 
         fn tracing(self: *const Self) bool {
@@ -1157,7 +1162,7 @@ pub fn Engine(comptime Arch: type) type {
             self.env.budget = max_insns;
             self.env.break_armed = false;
             self.last_exit = .none;
-            self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else null;
+            self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else self.retire_observer;
             // Direct chaining skips the loop between blocks: only when
             // nothing attached wants to see each boundary or instruction
             // (the test `needsExact` and `traceUsable` make per block).

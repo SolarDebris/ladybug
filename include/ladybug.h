@@ -55,7 +55,7 @@
 extern "C" {
 #endif
 
-#define LB_API_VERSION 2u
+#define LB_API_VERSION 3u
 
 /* The version of the library actually linked. */
 uint32_t lb_api_version(void);
@@ -385,6 +385,53 @@ lb_status lb_symbol_at(lb_machine *m, uint64_t addr, const char **name);
 /* The symbols whose names contain `filter` (any case; NULL: all), at most
  * `max` (0: all), by address: [{"name", "addr", "size"}, ...]. */
 lb_status lb_symbols_json(lb_machine *m, const char *filter, size_t max, const char **json);
+
+/* -- reverse execution (API version 3) -------------------------------------
+ *
+ * A timeline, as the debugger keeps one (docs/debugger.md): a keyframe
+ * every `keyframe_every` instructions and a log of every store, from
+ * `lb_timeline_enable` on. With it the machine can be put back at any
+ * instruction it ran since, and asked who last wrote a byte or changed a
+ * register. Runs past the furthest instruction reached keyframe as they
+ * go; a replay is quiet (console, log, report, watchpoints, breakpoints,
+ * the output watch and unmodelled stops are off while it runs; hooks added
+ * with lb_hook_add and Lua scripts do see it). Registers, memory or
+ * console input changed by hand drop the timeline's future and keyframe
+ * there; a snapshot restore or a reset starts it again. The store log
+ * hook takes the fast memory path away, so runs are slower while it is
+ * on. */
+
+/* Start (0: a keyframe every 1,000,000 instructions); again while on sets
+ * a new interval. */
+lb_status lb_timeline_enable(lb_machine *m, uint64_t keyframe_every);
+lb_status lb_timeline_disable(lb_machine *m);
+/* Put the machine at instruction count `n` (lb_retired's count) of the
+ * timeline: between its start and the furthest instruction run.
+ * LB_ERR_REFUSED outside that. */
+lb_status lb_timeline_seek(lb_machine *m, uint64_t n);
+/* `ladybug.timeline/1`: start, now, frontier, keyframes, stores. */
+lb_status lb_timeline_json(lb_machine *m, const char **json);
+/* The last `count` stores at or before now that touched [addr, addr+len),
+ * newest first (`ladybug.last-write/1`, docs/json.md). */
+lb_status lb_last_write_json(lb_machine *m, uint64_t addr, uint64_t len, uint32_t count, const char **json);
+/* The last instruction, at most `max_back` (0: 10,000,000) instructions
+ * back, that changed register `name` (`ladybug.last-change/1`). The
+ * machine stays where it is. */
+lb_status lb_reg_last_change_json(lb_machine *m, const char *name, uint64_t max_back, const char **json);
+
+/* -- data-flow queries (API version 3) ---------------------------------------
+ *
+ * Where does an input reach, and what decides a branch (docs/json.md,
+ * `ladybug.dataflow/1`): taint tracking with a label per source, from
+ * lb_dataflow_begin until lb_dataflow_end. `spec_json`:
+ *   {"sources": ["console", "fuzz", "devices", "mmio:0x40011004+4",
+ *                "mem:0x20000000+64:bytes"],
+ *    "branches": ["0x08000400"]}
+ * NULL, or no sources: console, fuzz and every device read. Runs while a
+ * query is on use the interpreter's exact form: several times slower. */
+lb_status lb_dataflow_begin(lb_machine *m, const char *spec_json);
+lb_status lb_dataflow_json(lb_machine *m, const char **json);
+lb_status lb_dataflow_end(lb_machine *m);
 
 #ifdef __cplusplus
 }

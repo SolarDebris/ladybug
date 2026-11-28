@@ -274,3 +274,84 @@ def test_diff_against_a_recorded_trace(server, tmp_path):
     # The recorded trace's own accesses are there too (a binary trace).
     assert dv["reference_mmio"][-1]["address"] == "0x4000c018"
     assert len(dv["previous"]) == 16
+
+
+# -- M28: reverse execution, data flow, forks ------------------------------------
+
+
+@pytest.fixture
+def hub(lb, tmp_path):
+    if lb.api_version() < 3:
+        pytest.skip("the library is older than C API version 3")
+    from ladybug import mcp
+
+    s = mcp.Session(str(tmp_path / "session"))
+    os.makedirs(s.dir, exist_ok=True)
+    h = mcp.Hub(s)
+    srv = mcp.Server(h, io.BytesIO())
+    yield srv
+    h.cleanup()
+
+
+def test_reverse_last_write_registers_goto(hub):
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    _, err = call(hub, "reverse", action="last_write", address="0x4000c000")
+    assert "no timeline" in err
+    assert ok(hub, "reverse", action="start", keyframe_every=16)["schema"] == "ladybug.timeline/1"
+    r = ok(hub, "run", max_insns=100000)
+    assert r["console"] == "hello\n"
+    end = ok(hub, "status")["retired"]
+    lw = ok(hub, "reverse", action="last_write", address="0x4000c000", size=4, count=6)
+    assert [w["value"] for w in lw["writes"]][::-1] == [f"0x{c:08x}" for c in b"hello\n"]
+    assert all(w["symbol"].startswith("uart_putc") for w in lw["writes"])
+    back = ok(hub, "reverse", action="registers", ago=10, names=["r0", "pc"])
+    assert back["at"] == end - 10 and ok(hub, "status")["retired"] == end
+    first = lw["writes"][-1]["at"]
+    mem = ok(hub, "reverse", action="memory", at=first, address="0x20000000", size=4)
+    assert mem["at"] == first and len(mem["hex"]) == 8
+    ch = ok(hub, "reverse", action="last_change", register="r0")
+    assert ch["found"] and ch["at"] <= end
+    _, err = call(hub, "reverse", action="last_change", register="pc")
+    assert "pc" in err
+    g = ok(hub, "reverse", action="goto", at=first)
+    assert g["retired"] == first
+    # The replays printed nothing twice.
+    assert ok(hub, "console")["output"] == "hello\n"
+    _, err = call(hub, "reverse", action="goto", at=end + 100)
+    assert "beyond" in err
+
+
+def test_dataflow_where_the_string_goes(hub):
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    r = ok(hub, "dataflow", sources=["mem:0x0+0x2000"], branches=["uart_putc"], max_insns=100000)
+    df = r["dataflow"]
+    assert df["schema"] == "ladybug.dataflow/1" and r["console"] == "hello\n"
+    assert [w["address"] for w in df["device_writes"]] == ["0x4000c000"]
+    assert df["device_writes"][0]["count"] == 6
+    assert df["decisions"], "the string's bytes decide uart_puts' loop"
+    assert len(df["branches"]) == 1
+    _, err = call(hub, "dataflow", sources=["disk"])
+    assert "source" in err
+
+
+def test_fork_compare_keep(hub):
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork")
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    ok(hub, "run", max_insns=20)
+    ok(hub, "snapshot", action="save", name="early")
+    f = ok(hub, "fork", **{"from": "early", "names": ["a", "b"]})
+    assert [x["machine"] for x in f["forks"]] == ["a", "b"] and all(x["retired"] == 20 for x in f["forks"])
+    ms = ok(hub, "machines")
+    assert [m["machine"] for m in ms["machines"]] == ["main", "a", "b"]
+    assert all(m["pid"] for m in ms["machines"][1:])
+    # A fork runs on its own: main does not move.
+    assert ok(hub, "run", target="a", max_insns=5)["retired"] == 25
+    assert ok(hub, "status")["retired"] == 20
+    c = ok(hub, "compare", goal={"output": "hello"}, run={"max_insns": 100000})
+    assert c["schema"] == "ladybug.compare/1" and all(r["reached"] for r in c["results"]), c
+    k = ok(hub, "keep", target="b")
+    assert k["kept"] == "b" and set(k["closed"]) == {"main", "a"}
+    assert ok(hub, "snapshot", action="restore", name="early")["retired"] == 20
+    assert ok(hub, "run", max_insns=100000)["console"] == "hello\n"
+    assert [m["machine"] for m in ok(hub, "machines")["machines"]] == ["b"]

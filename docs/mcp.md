@@ -41,8 +41,11 @@ or check this into the project as `.mcp.json`:
 
 `ladybug mcp --machine board.json --image fw.elf` opens a machine when the
 server starts (the agent can still `open` another). Any other MCP client
-takes the same command line. One server process is one session with one
-machine; start another server for a second machine.
+takes the same command line. One server process holds the machine `open`
+made (`main`) and any others: `machines {action: open}` opens another in
+the same process, and `fork` copies one N ways into child processes (see
+"Several machines and forks" below). Every tool takes `target` to say
+which; without it a tool acts on the current machine.
 
 ## The tools
 
@@ -74,6 +77,12 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `identify` | name a stripped image's library functions by signature (`ladybug identify`); `image` (default the open one's), `arch`, `base`, `sigs`. No machine needed | `ladybug.identify/1` |
 | `triage` | what an image is and which functions touch which device registers, statically (`ladybug triage`); `image`, `svd`, `arch`, `base`, `functions_limit` (default 60: the device map's per-function list trimmed, `functions_omitted` says how many; `peripherals` is a count). No machine needed | `ladybug.triage/1` |
 | `close` | close the machine | |
+| `dataflow` | a run (as `run`, with its arguments) tracking taint from `sources` -- `console`, `fuzz`, `devices`, `mmio:ADDR[+LEN]`, `mem:ADDR+LEN[:bytes]` -- and what decides the `branches` | the run's `stop`, `console`, and `dataflow`: `ladybug.dataflow/1` |
+| `reverse` | `start` a timeline (`keyframe_every`), then `last_write` (`address`, `size`, `count`, `goto`), `registers` / `memory` `ago` N or `at` N, `last_change` (`register`, `max_back`), `goto`, `status`, `stop` | `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1` |
+| `machines` | `list` (each machine, its process and private memory), `select` (`target`), `open` (`name`, `open`'s arguments in `open`), `close` (`target`) | `{current, machines}` |
+| `fork` | copy `target` (default the current machine) from snapshot `from` into `count` forks or one per `candidates` entry (`{name, machine, plugins, hle}`) | `ladybug.fork/1` |
+| `compare` | run every machine in `targets` (default all) with `run`'s arguments to `goal` (`{output}` or `{pc}`), in parallel, and rank them | `ladybug.compare/1` |
+| `keep` | make `target` the current machine (a fork comes into the server's process) and, unless `close_others: false`, close the rest | `ladybug.session/1` + `kept`, `closed` |
 
 A typical round:
 
@@ -124,6 +133,74 @@ run {until_output: "> "}
   process's fd 1 at stderr, so nothing the emulator or a plugin prints can
   corrupt the stream. ladybug's own notes (`unmapped read ...`, a Lua
   `print`) come back in a run's `log`.
+
+### Where an input goes: `dataflow`
+
+```
+snapshot {action: "save", name: "before"}
+dataflow {sources: ["console"], branches: ["protocol_execute_line+0xe"], max_insns: 6000000, console_in: "$$\n"}
+  -> labels: console[0..2] read by usart_getc from USART2.DR;
+     decisions: serial_rx_hook, protocol_process, protocol_execute_line;
+     branches[0].decided_by: ["console[0]"]; memory: 0x20000d10 <- console[0]
+snapshot {action: "restore", name: "before"}
+```
+
+The run moves the machine on, as `run` does: snapshot first to ask again
+from the same place. While it runs the tracker is attached (the
+interpreter's exact form: several times slower); it is detached when the
+run returns. With no `sources`: console, fuzz and every device read. A
+branch's `decided_by` names the sources its condition depends on; empty,
+no source reaches it. docs/json.md has the whole object.
+
+### Going back: `reverse`
+
+```
+reverse {action: "start"}                         # keyframes every 1M, a log of every store
+run {max_insns: 6000000}
+reverse {action: "last_write", address: "0x20000d10"}   -> protocol_process+0xcc at instruction 71717
+reverse {action: "registers", ago: 1000}          # the machine stays where it is
+reverse {action: "last_change", register: "r4"}   -> debounce_isr+0x86 at 5550985
+reverse {action: "goto", at: 71717}               # and stay there; `run` goes on from it
+```
+
+Instruction N is the state after N instructions retired (`retired`). A
+replay (to answer a question, or a `goto`) is quiet: nothing reaches the
+console or the log, the report does not count, breakpoints, watchpoints
+and unmodelled stops are off; it sees the console input it saw the first
+time (input given later is not seen early). Running from a point in the
+past re-executes and prints again, as the firmware would. Editing
+registers, memory or the console input drops the timeline's future; a
+snapshot restore, a reset or a reload starts it again from there. The
+store-logging hook takes the fast memory path away: runs on a timeline
+are slower (GRBL's 6M instructions: 2.7 s against about 1 s). The pc has
+no `last_change` (the state holds it only at block ends): ask
+`last_write` of the stack, or a trace.
+
+### Several machines and forks
+
+```
+open {image: "app.elf", svd: "part.svd"}            # main
+run {until_pc: "HAL_RCC_OscConfig"}
+snapshot {action: "save", name: "clocks"}
+fork {from: "clocks", candidates: [{name: "a", machine: "r2/machine.json"},
+                                   {name: "b", plugins: ["my_rcc.lua"]},
+                                   {name: "c", hle: {library: "stm32_hal"}}]}
+compare {goal: {output: "tick 2"}, run: {max_insns: 120000000}}   -> results ranked, best: "a"
+keep {target: "a"}
+```
+
+A fork is a child process of the server: `os.fork` after restoring the
+snapshot, so it starts as a copy-on-write image of the whole machine --
+guest memory, devices, every in-memory snapshot -- and pays only for what
+it changes (about 2 MiB for an STM32 firmware; a candidate with its own
+machine file or plugins rebuilds the machine with the state kept, about
+14 MiB). Forks run on separate cores: `compare` sends every fork its run
+before reading any result. The ranking is the goal reached, then fewer
+stuck polls, then more device-access sites (each machine's report
+`summary`), then more console output. `keep` of a fork brings it into the
+server's process (its state, snapshots, breakpoints and files), so it can
+be forked again; forks fork only from an in-process machine. POSIX only.
+A fork's Lua timeout watchdog is off (the watchdog thread is not copied).
 
 ## The protocol
 

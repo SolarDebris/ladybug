@@ -1,0 +1,145 @@
+{
+  "name": "PLC",
+  "description": "Written by `ladybug scaffold` for PLC.elf: a starting point, every value a guess (see the notes it printed).",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x08000000",
+      "size": "0x00010000"
+    },
+    {
+      "name": "flash_alias",
+      "kind": "alias",
+      "base": "0x00000000",
+      "size": "0x00010000",
+      "target": "0x08000000"
+    },
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "0x00040000"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    {
+      "name": "pwr",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "pwr",
+      "base": "0x40007000",
+      "size": "0x00000400",
+      "args": {
+        "family": "f4"
+      },
+      "comment": "model library stm32f4.pwr (matched by address): CSR.ODRDY/ODSWRDY following CR.ODEN/ODSWEN (HAL_PWREx_EnableOverDrive), VOSRDY set, BRR following BRE. Leaves out: PVD, wake-up and standby flags; the F7's CR2/CSR2"
+    },
+    {
+      "name": "rcc",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "rcc",
+      "base": "0x40023800",
+      "size": "0x00000400",
+      "args": {
+        "family": "f4"
+      },
+      "comment": "model library stm32f4.rcc (matched by address): reset values; HSI/HSE/PLL/PLLI2S/PLLSAI/LSE/LSI ready bits following their enables; CFGR.SWS following SW; the rest storage. Leaves out: CSS; reset flags beyond their reset value; the interrupt"
+    },
+    {
+      "name": "flash",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "flash",
+      "base": "0x40023c00",
+      "size": "0x00000400",
+      "args": {
+        "family": "f4"
+      },
+      "comment": "model library stm32f4.flash (matched by address): ACR kept, SR never busy, CR.LOCK cleared by the key sequence. Leaves out: programming, erasing, option bytes"
+    },
+    {
+      "name": "usart2",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "usart",
+      "base": "0x40004400",
+      "size": "0x00000400",
+      "irq": 38,
+      "args": {
+        "layout": "v1"
+      },
+      "comment": "model library stm32.usart_v1 (matched by address): SR/DR/BRR/CR1-3/GTPR; transmit to the console at once (TXE and TC always set), receive from console input (args.rx), the TXE/TC/RXNE interrupt. Leaves out: DMA requests, LIN/IrDA/smartcard, hardware flow control, error flags"
+    },
+    {
+      "name": "usart3",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "usart",
+      "base": "0x40004800",
+      "size": "0x00000400",
+      "irq": 39,
+      "args": {
+        "layout": "v1"
+      },
+      "comment": "model library stm32.usart_v1 (matched by address): SR/DR/BRR/CR1-3/GTPR; transmit to the console at once (TXE and TC always set), receive from console input (args.rx), the TXE/TC/RXNE interrupt. Leaves out: DMA requests, LIN/IrDA/smartcard, hardware flow control, error flags"
+    },
+    {
+      "name": "uart4",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "usart",
+      "base": "0x40004c00",
+      "size": "0x00000400",
+      "irq": 52,
+      "args": {
+        "layout": "v1"
+      },
+      "comment": "model library stm32.usart_v1 (matched by address): SR/DR/BRR/CR1-3/GTPR; transmit to the console at once (TXE and TC always set), receive from console input (args.rx), the TXE/TC/RXNE interrupt. Leaves out: DMA requests, LIN/IrDA/smartcard, hardware flow control, error flags"
+    },
+    {
+      "name": "gpioa",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x40020000",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2"
+      },
+      "comment": "model library stm32.gpio (matched by address): MODER..AFR as storage, BSRR/BRR into ODR, IDR from ODR for outputs and args.idr (or PUPDR's pull-up) for inputs. Leaves out: the lock sequence, EXTI, analog inputs"
+    },
+    {
+      "name": "gpiob",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x40020400",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2"
+      },
+      "comment": "model library stm32.gpio (matched by address): MODER..AFR as storage, BSRR/BRR into ODR, IDR from ODR for outputs and args.idr (or PUPDR's pull-up) for inputs. Leaves out: the lock sequence, EXTI, analog inputs"
+    },
+    {
+      "name": "gpioc",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x40020800",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2"
+      },
+      "comment": "model library stm32.gpio (matched by address): MODER..AFR as storage, BSRR/BRR into ODR, IDR from ODR for outputs and args.idr (or PUPDR's pull-up) for inputs. Leaves out: the lock sequence, EXTI, analog inputs"
+    },
+    {
+      "name": "gpiod",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x40020c00",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2"
+      },
+      "comment": "model library stm32.gpio (matched by address): MODER..AFR as storage, BSRR/BRR into ODR, IDR from ODR for outputs and args.idr (or PUPDR's pull-up) for inputs. Leaves out: the lock sequence, EXTI, analog inputs"
+    }
+  ],
+  "unmapped": "log"
+}

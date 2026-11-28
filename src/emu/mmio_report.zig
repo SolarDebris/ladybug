@@ -128,6 +128,8 @@ pub const Site = struct {
 pub const Report = struct {
     gpa: Allocator,
     space: *AddressSpace,
+    /// Not counting (a timeline's replay re-runs what it counted already).
+    paused: bool = false,
     windows: std.ArrayList(Window) = .empty,
     regs: std.AutoArrayHashMapUnmanaged(u64, Reg) = .empty,
     sites: std.AutoArrayHashMapUnmanaged(Key, Site) = .empty,
@@ -191,7 +193,7 @@ pub const Report = struct {
 
     fn onAccess(ctx: ?*anyopaque, a: Access) ?u64 {
         const self: *Report = @ptrCast(@alignCast(ctx.?));
-        if (a.kind == .fetch or a.host) return null;
+        if (a.kind == .fetch or a.host or self.paused) return null;
         if (a.phase == .before) {
             // Under `"unmapped": "fault"` an access to nothing fails, and
             // there is no after: it is recorded here, as it is issued (a

@@ -246,6 +246,18 @@ def _declare(L: ctypes.CDLL) -> None:
         "lb_symbol_at": (i, [p, u64, ccp]),
         "lb_symbols_json": (i, [p, cp, sz, ccp]),
     }
+    # API version 3: reverse execution (M28 AN-2), data flow (AN-1).
+    sig2.update({
+        "lb_timeline_enable": (i, [p, u64]),
+        "lb_timeline_disable": (i, [p]),
+        "lb_timeline_seek": (i, [p, u64]),
+        "lb_timeline_json": (i, [p, ccp]),
+        "lb_last_write_json": (i, [p, u64, u64, u32, ccp]),
+        "lb_reg_last_change_json": (i, [p, cp, u64, ccp]),
+        "lb_dataflow_begin": (i, [p, cp]),
+        "lb_dataflow_json": (i, [p, ccp]),
+        "lb_dataflow_end": (i, [p]),
+    })
     for name, (ret, args) in sig2.items():
         try:
             fn = getattr(L, name)
