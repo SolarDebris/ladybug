@@ -102,13 +102,14 @@ tracecheck.json):
                  apps and MicroPython, as if stripped: precision and recall
                  against each ELF's own symbols, floors at the measured
                  numbers; the PLC with its symbol table zeroed and as a raw
-                 .bin (skipped without the images or pyelftools; ~5 s)
+                 .bin, emu --names on it (skipped without the images or
+                 pyelftools; ~15 s)
   triage         triage_check.py: `ladybug triage` (PLAN.md M28 RH-4) -- the
                  PLC's, MicroPython's, the ESP32-C3's, Zephyr's, Espruino's
                  and the ESP32's facts (RTOS/SDK/compiler and versions, the
                  vector table), the static device map against real runs'
                  device accesses (floors at the measured shares), stripped
-                 and raw (skipped without the images; ~15 s)
+                 and raw, the MCP tools (skipped without the images; ~100 s)
   ghidra         ghidra_check.py: the Ghidra/IDA importers' input (triage and
                  identify JSON, drcov as Lighthouse reads it) and, where
                  Ghidra is installed, tools/ghidra/LadybugImport.java run
@@ -287,9 +288,9 @@ CHECKS = [
     C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
     C("mcp", [f"{HERE}/mcp_check.py", "--ladybug", "{lb}"], est=30),
     # PLAN.md M28 RH-3/RH-4/PK-2.
-    C("identify", [f"{HERE}/identify_check.py", "--ladybug", "{lb}"], est=10),
-    C("triage", [f"{HERE}/triage_check.py", "--ladybug", "{lb}"], est=30),
-    C("ghidra", [f"{HERE}/ghidra_check.py", "--ladybug", "{lb}"], cpu=2, mem=2, est=40),
+    C("identify", [f"{HERE}/identify_check.py", "--ladybug", "{lb}"], est=15),
+    C("triage", [f"{HERE}/triage_check.py", "--ladybug", "{lb}"], est=100),
+    C("ghidra", [f"{HERE}/ghidra_check.py", "--ladybug", "{lb}"], cpu=2, mem=2, est=25),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
