@@ -6467,6 +6467,104 @@ FE310 family's memory map of RH-1, flash at 0x20000000 and the DTIM): W4
 touches neither scaffold, modellib, the FE310 family nor that check, so it
 is the RH-1/RH-2 merge's, left to its owner.
 
+**IO-3 results (2026-11-28, second coder).** Done as designed (the IO-3
+design bullet above), and the nRF USBD too. Every image is built by
+firmware/build_io.sh from pinned sources with pinned image hashes
+(reproducible wherever the toolchain is unpacked: its path is mapped out
+of the debug info as WORK's is) and checked by io_check.py's `usb` part,
+the gate's `io-usb` job (13 checks, ~25 s on ReleaseFast, ~2 min Debug).
+
+- *Enumeration over USB/IP.* ST's STM32 USB Device library v2.11.7
+  CDC-ACM on the F4 HAL PCD v1.8.6 (firmware/io/usb/, an STM32F407 board,
+  tests/firmware/io/f407-usb.json) exported with `"usb": {"usbip":
+  "@NAME"}`: OP_REQ_DEVLIST from the device's own descriptors (0483:5740,
+  class 2, interfaces 2/2/1 and 10/0/0, read by the port's probe when the
+  device connects), OP_REQ_IMPORT, then python/ladybug/usbip.py -- a user-
+  mode client doing what vhci-hcd and the usb core do -- runs 15 control
+  transfers (vhci's two SET_FEATURE(PORT_RESET)s, GET_DESCRIPTOR(64) at
+  address 0, SET_ADDRESS, the device descriptor, the 9- and 67-byte
+  configuration, the language IDs and three strings, SET_CONFIGURATION,
+  GET_CONFIGURATION 1, GET_STATUS self-powered, a BOS request STALLed),
+  then CDC-ACM: SET/GET_LINE_CODING round trip, SET_CONTROL_LINE_STATE,
+  SEND_ENCAPSULATED_COMMAND, three echoes through the bulk endpoints (10,
+  66 -- two packets -- and 7 bytes, byte for byte), an IN with nothing to
+  send unlinked (RET_UNLINK -ECONNRESET) and the device answering after
+  it. `emu --json`'s usb: 30 URBs, 21 setups, 385 bytes in, 95 out, 1
+  stall, 3 resets, 1 unlink, 1 import, 0483:5740, configuration 1; the
+  run ends when the client leaves (`exit_on_detach`). Scaffold's library
+  rounds wire stm32.otg_fs by address (no SVD), and the machine they make,
+  given a USB port, enumerates the same way. MCP `usb` does the session
+  for an agent (open, then usb cdc=true) and records it as a seed.
+- *The cross-check.* QEMU has no USB device controller to compare with --
+  hw/usb/hcd-dwc2.c is the DWC2 in host mode (the Raspberry Pi's), and
+  there is neither an STM32 OTG nor an nRF USBD -- so the cross-check is a
+  second, independent driver on the same model: TinyUSB 0.19.0's dcd_dwc2
+  and CDC class on the same board (firmware/io/usb/tinyusb_f407.c)
+  enumerates through the same session with the same 15 statuses, echoes
+  the same three messages and STALLs SEND_ENCAPSULATED_COMMAND (TinyUSB's
+  CDC has none). It found two host-timing assumptions in the model, both
+  fixed: the first SETUP after a bus reset must wait out the reset
+  recovery time (TinyUSB flushes the RX FIFO in its reset handler; ST's
+  does not), and a SETUP flushed before the driver took it is sent again.
+- *nRF USBD.* plugins/lib/nrf_usbd.lua (EasyDMA endpoints, EP0's tasks
+  and events, SET_ADDRESS done by the hardware as the USBD does it) under
+  TinyUSB's dcd_nrf5x on an nRF52840 (firmware/io/usb/nrf52840/, nrfx
+  3.4.0's MDK; tests/firmware/io/nrf52840-usb.json): the same enumeration,
+  line coding, echoes and unlink.
+- *Fuzzing.* `"record": FILE` wrote the client's session as a 286-byte
+  seed in the fuzz input's format (18 control, 3 OUT, 6 IN records, 2
+  resets); through `"usb": {"fuzz": true}` it replays to the same console
+  twice (27 URBs, the unlinked IN timing out after 50000 instructions as
+  designed). `fuzz --start pc=usb_idle --seed 1`, 2000 execs with
+  --triage (128 execs/s ReleaseFast, 0 hangs), finds the planted overflow
+  (run_command: SEND_ENCAPSULATED_COMMAND's length byte into a 16-byte
+  stack buffer; the return goes to 0) at exec 501 by two routes -- the OUT
+  class request through USBD_CDC_EP0_RxReady, and an IN class request
+  through USBD_CDC_Setup, which passes the unclamped wLength -- the same
+  exec on a second campaign, on Debug and ReleaseFast alike; the crash
+  replays under `emu --input` to `invalid-state branch to 0x00000000 in
+  run_command`.
+
+Findings: (1) ST's USB Device library arms EP0 OUT with a NULL buffer
+twice around a multi-packet IN data stage ("prepare endpoint for premature
+end of transfer", then USBD_CtlReceiveStatus); when the host's status OUT
+lands on the first arming, the second is left outstanding, and a later
+standard OUT request carrying an unexpected data stage (SET_CONFIGURATION
+with wLength 256) has its data written to address 0 by USB_ReadPacket --
+a host-driven write through a NULL pointer, the fuzzer's first crash (exec
+31). On hardware it depends on the ISR's latency against the host's status
+stage; on an F4 the write hits the flash alias and is ignored, with SRAM
+remapped at 0 it would land in the vector table. ladybug reports it as a
+write to read-only memory. Not planted: kept as a found bug, the check
+asserts it. (2) The same stack STALLs EP0 IN on the last data packet's
+XFRC; a host that starts the next SETUP before the driver handled that
+interrupt sees its next IN data stage STALLed -- which is why the model's
+host leaves a gap between control transfers, as a real host's (later
+frames) does. (3) Scaffold left `nvic_irqs` at ARMv7-M's default 64 while
+wiring the F4's OTG_FS at interrupt 67 (never delivered): it now raises
+nvic_irqs to the highest interrupt it wires.
+
+Decisions: the port moves URBs and the controller model runs them (the
+packet-level work -- FIFOs, NAKs, toggles of state per stage -- is the
+controller's, so a second controller model reuses the port and the host);
+the probe enumerates nothing beyond the descriptors (vhci's enumeration
+starts from the default state); fuzz mode takes one URB at a time with a
+timeout and a grace period, so an exec's length is the input's; the fuzz
+record format puts the setup packet first for EP0, so mutations hit
+bmRequestType/bRequest/wLength directly; GHWCFG1-4 are an F407's as
+TinyUSB's dwc2_info.md lists them (read from hardware); the client lives
+in the Python package (python -m ladybug.usbip, MCP usb) rather than
+tests/.
+
+Not done: the kernel's vhci-hcd (needs root and a module: never loaded
+here; `usbip attach` against a TCP `"usbip": "3240"` should work and is
+documented, not tested); isochronous endpoints, DMA mode and the OTG_HS
+core; SOF timing, suspend/resume and remote wakeup; the nRF USBD's SHORTS
+and the POWER block's USB events (the firmware calls TinyUSB's power-event
+hook itself, as its BSP does from USBREGSTATUS); a fuzz campaign on the
+nRF and TinyUSB images (they enumerate and echo; the planted bug is in the
+ST image); the native C plugin ABI's dev:usb_* (Lua only, as dev:net_*).
+
 **PK-1, PK-3 design (2026-11-28).** docs/packaging.md and docs/bdiff.md
 are the user's view.
 

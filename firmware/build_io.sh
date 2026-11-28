@@ -27,10 +27,13 @@
 #   io/stm32f407-tinyusb/app.elf  IO-3's cross-check: the same board's OTG_FS
 #                             under another driver, TinyUSB 0.19.0's dcd_dwc2
 #                             and CDC class (MIT), echoing.
+#   io/nrf52840-usb/app.elf   IO-3 on Nordic's USBD: a CDC-ACM echo on an
+#                             nRF52840 through TinyUSB's dcd_nrf5x, on nrfx
+#                             3.4.0's MDK (BSD-3-Clause).
 #
 #   firmware/build_io.sh            build all (a few minutes)
 #   firmware/build_io.sh --verify   only check what is present
-#   firmware/build_io.sh g474bus | an385net | f407net | f407usb | f407tusb
+#   firmware/build_io.sh g474bus | an385net | f407net | f407usb | f407tusb | n52usb
 #
 # Inputs are pinned by SHA-256 (GitHub tarballs by commit); the Arm GNU
 # Toolchain is build_agent_trial.sh's. Downloads and builds go to a tmpfs
@@ -66,6 +69,8 @@ USBDEV_COMMIT=49f3818f31f5f227e5956a21f42bd87ffc28698f  # stm32-mw-usb-device v2
 USBDEV_SHA=74f071709e0bc4c69f07cd69cee5a15d1ac73680a0f0d6bb58db01c31908a01b
 TUSB_COMMIT=331c263400dd5ccf77264cab1fa6bbd9f374b44e    # tinyusb 0.19.0
 TUSB_SHA=20274cb32c665e67da96cb6b54341343450596a073706b463fd115d7e7227769
+NRFX_COMMIT=7c47cc0a56ce44658e6da2458e86cd8783ccc4a2    # nrfx v3.4.0 (TinyUSB 0.19.0's)
+NRFX_SHA=0f31fae4297f8307448f32ac19195df6a5e3b0c62ae5c123aa3895cc95dc8816
 
 # What the builds give (two clean builds, the same bytes).
 G474BUS_SHA=a33ae341d9b02121c8072ca4efabd7809a0d3a71c22d7a6d2a32e99fa5c4577a
@@ -73,6 +78,7 @@ AN385NET_SHA=5864159316a71e1247266cdf11d24836cccc5be2daa6d9425ca511094f374c73
 F407NET_SHA=75e991035881c29c6e32588eb5481b5c210c1baa2543407f3c10cdc85adc0186
 F407USB_SHA=c32ff44aa526cb6ea583dfedf96be3d40f1ce9445809991d0a16858fb44da04a
 F407TUSB_SHA=6b73ce294935a04719ff5e40727a6b5c34032f4b6f1835b3ef40fc0326dc263a
+N52USB_SHA=
 
 say() { printf '==> %s\n' "$*" >&2; }
 
@@ -120,6 +126,7 @@ verify() {
     if [[ -f "$DEST/stm32f407-net/app.elf" || -n "$F407NET_SHA" ]]; then check "$F407NET_SHA" "$DEST/stm32f407-net/app.elf"; fi
     if [[ -f "$DEST/stm32f407-usb/app.elf" || -n "$F407USB_SHA" ]]; then check "$F407USB_SHA" "$DEST/stm32f407-usb/app.elf"; fi
     if [[ -f "$DEST/stm32f407-tinyusb/app.elf" || -n "$F407TUSB_SHA" ]]; then check "$F407TUSB_SHA" "$DEST/stm32f407-tinyusb/app.elf"; fi
+    if [[ -f "$DEST/nrf52840-usb/app.elf" || -n "$N52USB_SHA" ]]; then check "$N52USB_SHA" "$DEST/nrf52840-usb/app.elf"; fi
 }
 
 arm_toolchain() {
@@ -332,16 +339,48 @@ build_f407tusb() {
     "$bin/arm-none-eabi-size" "$DEST/stm32f407-tinyusb/app.elf"
 }
 
+build_n52usb() {
+    local bin; bin="$(arm_toolchain)"
+    local core tusb nrfx
+    core="$(gh STMicroelectronics/cmsis_core "$CORE_COMMIT" "$CORE_SHA" core)"
+    tusb="$(gh hathach/tinyusb "$TUSB_COMMIT" "$TUSB_SHA" tinyusb)"
+    nrfx="$(gh NordicSemiconductor/nrfx "$NRFX_COMMIT" "$NRFX_SHA" nrfx)"
+    local b="$WORK/build/nrf52840-usb" u="$SRCDIR/usb/nrf52840"
+    rm -rf "$b"; mkdir -p "$b"
+    local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
+        -ffunction-sections -fdata-sections -Wall -DNRF52840_XXAA -D__STARTUP_CLEAR_BSS -D__HEAP_SIZE=0 -D__START=main
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
+        -I"$u" -I"$tusb/src" -I"$tusb/hw/bsp/nrf/nrfx_config" -I"$nrfx" -I"$nrfx/mdk" -I"$nrfx/hal"
+        -I"$nrfx/drivers/include" -I"$core/Include")
+    local objs=() f o
+    for f in "$tusb/src/tusb.c" "$tusb/src/common/tusb_fifo.c" "$tusb/src/device/usbd.c" \
+             "$tusb/src/device/usbd_control.c" "$tusb/src/class/cdc/cdc_device.c" \
+             "$tusb/src/portable/nordic/nrf5x/dcd_nrf5x.c" "$u/main.c" "$nrfx/mdk/system_nrf52840.c"; do
+        o="$b/$(basename "$f" .c).o"
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+        objs+=("$o")
+    done
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$nrfx/mdk/gcc_startup_nrf52840.S" -o "$b/startup.o"
+    objs+=("$b/startup.o")
+    "$bin/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -nostartfiles \
+        -L"$nrfx/mdk" -T "$nrfx/mdk/nrf52840_xxaa.ld" --specs=nano.specs --specs=nosys.specs \
+        -Wl,--gc-sections -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
+    mkdir -p "$DEST/nrf52840-usb"
+    cp "$b/app.elf" "$DEST/nrf52840-usb/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/nrf52840-usb/app.elf"
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; build_an385net; build_f407net; build_f407usb; build_f407tusb; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_an385net; build_f407net; build_f407usb; build_f407tusb; build_n52usb; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     f407net) build_f407net ;;
     f407usb) build_f407usb ;;
     f407tusb) build_f407tusb ;;
+    n52usb) build_n52usb ;;
     f407src)  # only fetch and unpack the F4 sources (for reading)
         gh STMicroelectronics/stm32f4xx_hal_driver "$F4HAL_COMMIT" "$F4HAL_SHA" f4hal
         gh STMicroelectronics/cmsis_device_f4 "$F4DEV_COMMIT" "$F4DEV_SHA" f4dev ;;
     g474bus) build_g474bus ;;
     an385net) build_an385net ;;
-    *) echo "usage: $0 [--verify|g474bus|an385net|f407net|f407usb|f407tusb]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--verify|g474bus|an385net|f407net|f407usb|f407tusb|n52usb]" >&2; exit 2 ;;
 esac
