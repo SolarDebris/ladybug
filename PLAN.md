@@ -4366,30 +4366,65 @@ Cortex-M only.
   little-endian byte strings, for RSA and DS, which libgcrypt does in the
   fork and Lua could not within a callback's budget).
 
-  **ESP-2 status (2026-11-24): E2-1 only.** firmware/build_esp32.sh builds
-  the fork's xtensa-softmmu (minutes, on a tmpfs; the build tree deleted),
-  installs xtensa-esp-elf and builds hello_world for the esp32 (pinned);
-  the fork prints hello_world's two boots ("ets Jul 29 2019", the
-  bootloader, "Multicore app", the countdown, SW_CPU_RESET and the second
-  boot). tests/firmware/oracle_esp32.py runs it and interleaves both
-  cores' dumps into one trace (` cpu=N`), each instruction's line at its
-  core's next dump, in the order the instructions ran; two runs give the
-  same 2M-instruction trace (the APP_CPU is still stalled there). What
-  the rest needs, as read from the fork: the cores see different ROMs
-  (esp32-v3-rom.bin for the PRO_CPU, esp32-v3-rom-app.bin -- the same code
-  with 102 bytes of data pointers moved -- for the APP_CPU) and different
-  memory (RTC fast memory and each CPU's flash-cache windows are
-  per-CPU regions in the fork's `cpu_specific_mem`), so the address space
-  needs per-core regions switched with the running core; the core config
-  has 64 physical registers, booleans, the DFPU (single precision, with
-  DIV/SQRT/RECIP/RSQRT: its .S ops, FCR/FSR) and MUL32_HIGH, none of which
-  the Xtensa frontend has yet; PS reads 0x1f, CPENABLE 0xff (the SoC's
-  reset), ATOMCTL 0x28 and MEMCTL 1 out of reset, PRID 0xcdcd/0xabab; the
-  CPU clock (CCOUNT's rate) follows RTC_CNTL and DPORT's CPU period at run
-  time; and the SoC's devices are the ESP32's own (esp32_uart's base
-  layout, esp32_spi, esp32_timg with timg0's watchdog enabled out of reset,
-  FRC timers, esp32_sha, esp32_efuse, DPORT's cache MMU, the interrupt
-  matrix for two CPUs, cross-core interrupts). ESP-3 not started.
+  **ESP-2 status (2026-11-28): E2-1..E2-5 in, acceptance not yet.**
+  firmware/build_esp32.sh builds the fork's xtensa-softmmu and hello_world
+  for the esp32 (pinned). The core is `config.esp32` (src/arch/xtensa:
+  64 physical registers, booleans, the single-precision FPU with the
+  DIV/SQRT/RECIP/RSQRT sequence ops and FCR/FSR, MUL32_HIGH, S32NB, the
+  fork's reset values and PRIDs, ER operands); the address space has
+  per-core regions (`"cores"` in the machine file: each CPU's ROM, RTC fast
+  memory and flash-cache windows); the SoC blocks the cores need are in
+  src/arch/xtensa/esp32.zig (DPORT with the cache MMU, RunStall and the
+  APP_CPU's reset, the interrupt matrix for two CPUs, cross-core
+  interrupts, RTC_CNTL with the CPU clock following it at run time,
+  CCOUNT rebased); the devices are plugins/esp32.lua (SPI0-3 and the
+  gd25q32, FRC, TIMG, eFuse, SHA, RNG, flash encryption, the unimplemented
+  devices) with the UARTs and GPIO strap from plugins/esp32c3.lua; the two
+  cores run on M19's round-robin scheduler, traced in the fork's arrival
+  order. tests/firmware/oracle_esp32.py runs the fork with -seed 1 (its
+  RNG is otherwise host entropy) and the fork's console is deterministic.
+
+  What passes: xtensa/esp32_isa.py's t_fpu, t_core, t_clk and t_smp agree
+  with the fork's -M esp32 -kernel trace for trace (200,000 instructions
+  each); tools/xtensa_disas_diff.py --core esp32 agrees with ESP-IDF's
+  objdump; hello_world boots twice on ladybug (through SW_CPU_RESET, both
+  cores, 200M instructions, ~15 s ReleaseFast) and the console is the
+  fork's 6313 bytes but for ten lines' timestamps (five per boot,
+  spi_flash's three and main_task's two: ladybug ~100 ms ahead, e.g.
+  "I (453) spi_flash" against the fork's "I (551)"); both cores' trace
+  agrees with the fork's through line 55,068,609 (the APP_CPU's DPORT
+  reset by the PRO_CPU and the turns after it included). The gate:
+  esp32-hello (console, timestamps masked: --mask-times), esp32-kernel
+  (fingerprint, 55M of the 100M recorded), esp32-isa, xtensa-esp32-disas.
+
+  Not done: the byte-identical console and the trace through both boots.
+  The first difference, at line 55,068,610, is one tick: the PRO_CPU's
+  `wsr.ccount` at 0x400d1558 (the first instruction of its block) yields,
+  and in the fork that yield costs no instruction's time there, where
+  every other yield so far (t_clk, t_smp: CCOMPARE writes mid-block) costs
+  one. The likely cause, from the fork's source: the yield is a TB of its
+  own that runs after the write (XTENSA_TBFLAG_YIELD, counted by -icount),
+  and something ends the turn before it runs, so its time lands in the
+  core's next turn -- a kick from timer_mod finding a new head of the
+  virtual clock is the candidate, but the CCOUNT write's new CCOMPARE
+  deadlines are seconds away, so that is unconfirmed. Treating "first in
+  its block" as the rule breaks t_smp; next is the fork's trace with
+  timer events (-d or a gdb breakpoint on qemu_timer_notify_cb) at that
+  point. Past it, the ~100 ms console drift is the schedule's, likely the
+  same family (one rr kick period is 100 ms). Fork quirks found and kept:
+  DPORT's CPU_PER_CONF is stored without reaching the clock; ATOMCTL 0x28
+  out of reset makes S32C1I to DRAM a load/store error; FTOUI of a negative
+  replaces the flags with invalid; SCALBN overflow raises OFC|IXC; the
+  eFuse op timer is 100 ms (its comment says 10 ms); cache ops are illegal
+  on the ESP32; a reset request lets the running core do two more
+  instructions; a core let run starts a round whose first turn is one
+  instruction short of the budget.
+
+  ESP-3: the fork has -M esp32s3 (hw/xtensa/esp32s3.c, core-esp32s3, LX7)
+  but the core needs the S3's TIE (translate_tie_esp32s3.c, ~6200 lines
+  of vector ops) and its devices are closer to the C3's (GDMA, SYSTIMER,
+  EXTMEM-style cache) than the ESP32's: not cheap, though config.esp32,
+  the per-core regions and the scheduler carry over. Not started.
 - **ESP-3. ESP32-S3** (LX7, two cores) if the fork's model exists in the
   pinned version and ESP-2 carried over cheaply; otherwise listed here.
 - **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
