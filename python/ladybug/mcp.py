@@ -1,6 +1,8 @@
 """`ladybug mcp`: an MCP server on stdio (PLAN.md M27 AG-4, docs/mcp.md).
 
-One machine per server process, driven through the bindings (the C API):
+Machines driven through the bindings (the C API) -- one opened by `open`,
+others by `machines`, and forks of either (M28 AG-8: `fork`, `compare`,
+`keep`; a fork is a child process, a copy-on-write image of the machine):
 open it, run it (by count, to a pc or symbol, to console text, to the
 next access no model owns), step, read and write registers and memory,
 disassemble, look up symbols, set breakpoints and watchpoints, snapshot
@@ -49,7 +51,12 @@ RUN_LOG_CAP = 4 << 10
 
 INSTRUCTIONS = """\
 ladybug emulates firmware (ARM, MIPS, RISC-V, Xtensa, x86) and executes what
-QEMU executes. One machine per session. The rehosting loop
+QEMU executes. One machine per session, plus forks: `fork` copies a machine
+N ways (copy-on-write, in parallel processes) to try candidate models,
+`compare` runs them to a goal and ranks them, `keep` keeps the best; every
+tool takes `machine` to pick one. `dataflow` says where an input reaches and
+what decides a branch; `reverse` goes back in time (who last wrote a byte,
+a register N instructions ago). The rehosting loop
 (.claude/skills/rehost/SKILL.md in the ladybug repository): `open` an image
 (with a machine file, or let it scaffold one), `snapshot` the start, `run`
 with until_unmodelled to find the next device the firmware needs, read
@@ -242,6 +249,49 @@ TOOLS = [
            "oracle_args": {"type": "string"}, "timeout": {"type": "number"}},
           required=["reference"], read_only=True),
     _tool("close", "Close the machine", "Close the open machine.", destructive=True),
+    # M28 AN-1: data-flow queries over the taint tracker's labels.
+    _tool("dataflow", "Data-flow query",
+          "Where does an input reach, and what decides a branch: run (as `run`, with its arguments) while "
+          "tracking taint from `sources` -- console (the bytes the UART hands the firmware, a label per byte), "
+          "fuzz (the fuzz input), devices (every device register read), mmio:ADDR[+LEN] (those registers), "
+          "mem:ADDR+LEN[:bytes] (memory as it is now; :bytes for a label per byte); default console, fuzz, "
+          "devices. Returns the run's stop and a ladybug.dataflow/1 report: `decisions` (every condition a source "
+          "reached: pc, symbol, executions, which sources, the last compared values), `branches` (for each address "
+          "in `branches`: what decides it, or that no source does), `pointers` (loads/stores through "
+          "input-derived addresses), `jumps` (input-steered pc), `device_writes` (input reaching a device), "
+          "`memory` (where the input landed), `registers` (tainted at the end). Snapshot first to ask again from "
+          "the same place: the run moves the machine on. Runs about 5-10x slower while tracking.",
+          {"sources": {"type": "array", "items": {"type": "string"}},
+           "branches": {"type": "array", "items": ADDR},
+           "max_insns": {"type": "integer", "minimum": 1},
+           "until_pc": ADDR,
+           "until_output": {"type": "string"},
+           "console_in": {"type": "string", "description": "Bytes to give the UART before running."},
+           "limit": {"type": "integer", "minimum": 1, "description": "At most this many decisions, pointers, ... (default 50 each)."}}),
+    # M28 AN-2: reverse execution over the C API's timeline.
+    _tool("reverse", "Reverse execution",
+          "Go back in time (M12.SI's reverse execution, docs/mcp.md). `start` keeps a timeline from now on "
+          "(keyframes every `keyframe_every` instructions, default 1,000,000, and a log of every store; runs get "
+          "slower). Then: `last_write` -- when was [address, address+size) last written, by which instruction "
+          "(`count` writes, newest first; goto=true puts the machine just after the newest); `registers` -- the "
+          "registers (all, or `names`) `ago` instructions ago or `at` instruction N, the machine left where it "
+          "is; `memory` -- `size` bytes at `address` `ago`/`at` the same way; `last_change` -- the last "
+          "instruction that changed `register` (at most `max_back` instructions back, default 10,000,000); "
+          "`goto` -- put the machine at instruction `at` (or `ago` back) and leave it there; `status`; `stop`. "
+          "Instruction N is the state after N instructions retired (`retired` in every result). Editing "
+          "registers, memory or console input drops the timeline's future; a snapshot restore, reset or reload "
+          "starts it again from there.",
+          {"action": {"type": "string", "enum": ["start", "status", "stop", "last_write", "registers", "memory",
+                                                 "last_change", "goto"]},
+           "keyframe_every": {"type": "integer", "minimum": 1},
+           "address": ADDR, "size": {"type": "integer", "minimum": 1, "maximum": 65536},
+           "count": {"type": "integer", "minimum": 1, "maximum": 4096},
+           "names": {"type": "array", "items": {"type": "string"}},
+           "register": {"type": "string"},
+           "ago": {"type": "integer", "minimum": 0}, "at": {"type": "integer", "minimum": 0},
+           "max_back": {"type": "integer", "minimum": 1},
+           "goto": {"type": "boolean"}},
+          required=["action"]),
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -269,6 +319,7 @@ class Session:
         self.watches: dict[int, dict] = {}
         self.generation = 0
         self.scaffold: dict | None = None
+        self.timeline_every: int | None = None
         self.own_dir = workdir is None
         self.dir = workdir or tempfile.mkdtemp(prefix="ladybug-mcp-")
 
@@ -353,6 +404,8 @@ class Session:
                 m.report_enable(a.get("svd"))
             for pc in self.breaks:
                 m.add_breakpoint(pc)
+            if self.timeline_every:
+                m.timeline_enable(self.timeline_every)
             old = self.watches
             self.watches = {}
             for w in old.values():
@@ -466,6 +519,7 @@ class Session:
         self.breaks.clear()
         self.watches.clear()
         self.generation = 0
+        self.timeline_every = None
         self._build()
         r = self.info()
         if scaffold is not None:
@@ -891,6 +945,134 @@ class Session:
             raise ToolError(f"diff: {obj['error']}")
         return obj
 
+    # -- data-flow queries (M28 AN-1) --
+
+    def t_dataflow(self, a):
+        m = self.live()
+        branches = [self._code_addr(b) for b in (a.get("branches") or [])]
+        try:
+            m.dataflow_begin(a.get("sources") or (), branches)
+        except self.lb.LadybugError as e:
+            raise ToolError(str(e)) from None
+        try:
+            run_args = {k: a[k] for k in ("max_insns", "until_pc", "until_output", "console_in") if k in a}
+            r = self.t_run(run_args)
+            flow = m.dataflow()
+        finally:
+            m.dataflow_end()
+        limit = parse_int(a.get("limit", 50), "limit")
+        for k in ("decisions", "pointers", "jumps", "device_writes", "memory", "labels"):
+            if len(flow.get(k, [])) > limit:
+                flow[k + "_dropped"] = len(flow[k]) - limit
+                flow[k] = flow[k][:limit]
+        return {"stop": r.get("stop"), "retired": m.retired, "console": r.get("console", ""), "dataflow": flow}
+
+    def _code_addr(self, v) -> int:
+        """An address of code: on the M profile a Thumb symbol's bit 0 dropped."""
+        addr = self.addr(v)
+        if not isinstance(v, int) and not str(v).strip().lower().startswith("0x") and not str(v).strip().isdigit():
+            try:
+                if self.m.stop_json().get("arch") == "arm-m":
+                    addr &= ~1
+            except Exception:  # noqa: BLE001
+                pass
+        return addr
+
+    # -- reverse execution (M28 AN-2) --
+
+    def _when(self, a, m) -> int:
+        now = m.retired
+        if a.get("at") is not None:
+            return parse_int(a["at"], "at")
+        if a.get("ago") is not None:
+            ago = parse_int(a["ago"], "ago")
+            if ago > now:
+                raise ToolError(f"ago: only {now} instructions have run")
+            return now - ago
+        raise ToolError("give `at` (an instruction count) or `ago` (instructions back)")
+
+    def _seek(self, m, n: int):
+        try:
+            m.seek(n)
+        except self.lb.LadybugError as e:
+            raise ToolError(str(e)) from None
+
+    def _regs(self, m, names) -> dict:
+        out = {}
+        for n in names or m.regs.names():
+            try:
+                out[n] = f"0x{m.regs[n]:08x}"
+            except KeyError as e:
+                if names:
+                    raise ToolError(str(e).strip('"')) from None
+        return out
+
+    def t_reverse(self, a):
+        m = self.live()
+        act = a.get("action")
+        if act == "start":
+            every = parse_int(a.get("keyframe_every", 1_000_000), "keyframe_every")
+            m.timeline_enable(every)
+            self.timeline_every = every
+            return m.timeline()
+        if act == "stop":
+            m.timeline_disable()
+            self.timeline_every = None
+            return {"stopped": True, "retired": m.retired}
+        if not self.timeline_every:
+            raise ToolError("no timeline: `reverse {action: \"start\"}` first, then run (it answers about what "
+                            "ran since)")
+        if act == "status":
+            return m.timeline()
+        if act == "last_write":
+            if a.get("address") is None:
+                raise ToolError("last_write needs `address` (and `size`, default 1)")
+            addr = self.addr(a["address"])
+            size = parse_int(a.get("size", 1), "size")
+            r = m.last_write(addr, size, parse_int(a.get("count", 1), "count"))
+            if a.get("goto") and r["writes"]:
+                self._seek(m, r["writes"][0]["at"])
+                r["moved_to"] = {"retired": m.retired, **self.where(m.pc)}
+            if not r["writes"]:
+                r["note"] = (f"not written since the timeline started (instruction {r['timeline_start']})"
+                             + ("" if r["complete"] else "; the store log is full, so older writes were dropped"))
+            return r
+        if act in ("registers", "memory"):
+            now = m.retired
+            n = self._when(a, m)
+            self._seek(m, n)
+            try:
+                r = {"at": m.retired, "now": now, **self.where(m.pc)}
+                if act == "registers":
+                    r["registers"] = self._regs(m, a.get("names"))
+                else:
+                    if a.get("address") is None:
+                        raise ToolError("memory needs `address` and `size`")
+                    addr = self.addr(a["address"])
+                    size = parse_int(a.get("size", 4), "size")
+                    try:
+                        data = m.read(addr, size)
+                    except self.lb.LadybugError as e:
+                        raise ToolError(str(e)) from None
+                    r.update(address=f"0x{addr:08x}", size=size, hex=data.hex())
+                    if size % 4 == 0 and size <= 1024:
+                        r["words"] = [f"0x{int.from_bytes(data[i:i + 4], 'little'):08x}" for i in range(0, size, 4)]
+            finally:
+                self._seek(m, now)
+            return r
+        if act == "last_change":
+            reg = a.get("register")
+            if not reg:
+                raise ToolError("last_change needs `register`")
+            try:
+                return m.last_change(reg, parse_int(a.get("max_back", 0), "max_back"))
+            except self.lb.LadybugError as e:
+                raise ToolError(str(e)) from None
+        if act == "goto":
+            self._seek(m, self._when(a, m))
+            return {"retired": m.retired, **self.where(m.pc), "timeline": m.timeline()}
+        raise ToolError("action: start, status, stop, last_write, registers, memory, last_change or goto")
+
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)
 
@@ -948,6 +1130,473 @@ def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False
         why = (obj or {}).get("error") or r.stderr.decode("utf-8", "replace").strip()[-500:]
         raise ToolError(f"scaffold failed (exit {r.returncode}): {why}")
     return obj
+
+
+# -- several machines, and forks (M28 AG-8) ------------------------------------
+
+MACHINE_ARG = {"type": "string", "description": "Which machine (`machines` lists them; default: the current one)."}
+HUB_TOOL_NAMES = ("machines", "fork", "compare", "keep")
+MAX_FORKS = 16
+
+HUB_TOOLS = [
+    _tool("machines", "Machines",
+          "The machines this server holds: the one `open` made (\"main\"), others opened here, and forks. "
+          "action: list (default; each machine's image, pc, retired, whether it is a fork, its process and "
+          "private memory), select (make `machine` current: tools without `machine` act on it), open (a new "
+          "machine named `name`, with `open`'s arguments in `open`), close (`machine`).",
+          {"action": {"type": "string", "enum": ["list", "select", "open", "close"]},
+           "machine": MACHINE_ARG, "name": {"type": "string"}, "open": {"type": "object"}}),
+    _tool("fork", "Fork the machine",
+          "Fork a machine N ways from a snapshot (`from`: a snapshot name; default the state now). Each fork is a "
+          "copy-on-write copy of the whole machine in its own process -- memory, devices, every snapshot -- and "
+          "pays only for the pages it changes; forks run in parallel. `count` identical forks (default 2), or "
+          "`candidates`: one fork each, with its own models -- {name, plugins (replace the extra plugins), "
+          "machine (another machine file), hle ({library, functions, ...} as the hle tool)} applied in the fork "
+          "with the state kept. Every tool then takes `machine` to act on a fork; `compare` runs them all to a "
+          "goal; `keep` keeps the best.",
+          {"machine": MACHINE_ARG, "from": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": MAX_FORKS},
+           "names": {"type": "array", "items": {"type": "string"}},
+           "candidates": {"type": "array", "items": {"type": "object"}}}),
+    _tool("compare", "Compare machines",
+          "Run every machine in `machines` (default: all) the same way -- `run`'s arguments in `run` -- to a "
+          "`goal` ({output: console text, pc: an address or symbol}), in parallel, and rank them: the goal "
+          "reached first, then fewer stuck polls, then more device-access sites (the report's measure of how "
+          "far a boot got), then more console output. Returns ladybug.compare/1: each machine's stop, "
+          "instructions, console, report summary, and `best`.",
+          {"machines": {"type": "array", "items": {"type": "string"}}, "run": {"type": "object"},
+           "goal": {"type": "object"}}),
+    _tool("keep", "Keep one machine",
+          "Keep `machine` (a fork or any other) as the current machine, its state, snapshots, breakpoints and "
+          "files carried over; with close_others (default true) every other machine is closed.",
+          {"machine": MACHINE_ARG, "close_others": {"type": "boolean"}}, required=["machine"]),
+]
+
+
+def _with_machine_arg(tools):
+    for t in tools:
+        props = t["inputSchema"]["properties"]
+        if "machine" not in props:
+            props["machine"] = MACHINE_ARG
+    return tools
+
+
+def _memory_of(pid: int) -> dict | None:
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            text = f.read()
+    except OSError:
+        return None
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition(":")
+        if k in ("Rss", "Pss", "Private_Dirty", "Shared_Dirty", "Shared_Clean"):
+            out[k.lower() + "_kib"] = int(v.split()[0])
+    return out
+
+
+class Remote:
+    """A fork: a child process serving one Session over a pipe pair."""
+
+    def __init__(self, name, pid, rfd, wfd, parent):
+        self.name, self.pid, self.parent = name, pid, parent
+        self.rf = os.fdopen(rfd, "rb")
+        self.wf = os.fdopen(wfd, "wb", buffering=0)
+        self.alive = True
+
+    def send(self, tool, args):
+        if not self.alive:
+            raise ToolError(f"fork {self.name!r} is closed")
+        try:
+            self.wf.write((json.dumps({"tool": tool, "args": args}) + "\n").encode())
+        except OSError:
+            self.alive = False
+            raise ToolError(f"fork {self.name!r} (pid {self.pid}) is gone") from None
+
+    def recv(self):
+        line = self.rf.readline()
+        if not line:
+            self.alive = False
+            raise ToolError(f"fork {self.name!r} (pid {self.pid}) is gone")
+        r = json.loads(line)
+        if "error" in r:
+            raise ToolError(r["error"])
+        return r["ok"]
+
+    def call(self, tool, args):
+        if not self.alive:
+            raise ToolError(f"fork {self.name!r} is closed")
+        self.send(tool, args)
+        return self.recv()
+
+    def close(self):
+        if not self.alive:
+            return
+        try:
+            self.wf.write(b'{"exit": true}\n')
+        except OSError:
+            pass
+        try:
+            self.wf.close()
+            self.rf.close()
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        self.alive = False
+
+    def cleanup(self):
+        self.close()
+
+
+def _child_serve(sess, rfd, wfd):
+    """A fork's loop: tools in, results out, until told to exit."""
+    inp = os.fdopen(rfd, "rb")
+    out = os.fdopen(wfd, "wb", buffering=0)
+    for line in inp:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("exit"):
+            break
+        try:
+            if msg["tool"] == "__export":
+                obj = _export(sess)
+            elif msg["tool"] == "__setup":
+                obj = _setup(sess, msg["args"])
+            else:
+                obj = sess.call(msg["tool"], msg["args"])
+            resp = {"ok": obj}
+        except ToolError as e:
+            resp = {"error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            resp = {"error": f"{type(e).__name__}: {e}"}
+        out.write((json.dumps(resp) + "\n").encode())
+    try:
+        if sess.m is not None:
+            sess.m.close()
+    finally:
+        os._exit(0)
+
+
+def _setup(sess, cand: dict) -> dict:
+    """A candidate's models, applied in its fork with the state kept."""
+    applied = []
+    if cand.get("machine") or cand.get("plugins") is not None:
+        if cand.get("machine"):
+            mf = cand["machine"]
+            if os.path.isdir(mf):
+                mf = os.path.join(mf, "machine.json")
+            if not os.path.exists(mf):
+                raise ToolError(f"candidate: no machine file {mf!r}")
+            sess.args["machine"], sess.args["machine_json"] = os.path.abspath(mf), None
+            applied.append("machine")
+        r = sess.t_reload({"keep_state": True, **({"plugins": cand["plugins"]} if cand.get("plugins") is not None else {})})
+        if cand.get("plugins") is not None:
+            applied.append("plugins")
+        if r.get("state") != "kept":
+            raise ToolError(f"candidate: the state could not be carried over: {r.get('note')}")
+    if cand.get("hle"):
+        sess.t_hle(dict(cand["hle"]))
+        applied.append("hle")
+    info = sess.info()
+    info["applied"] = applied
+    return info
+
+
+def _export(sess) -> dict:
+    """Everything a parent needs to take the fork over in-process."""
+    m = sess.live()
+    sess._persist_memory()
+    sess.snap_seq += 1
+    state = os.path.join(sess.dir, f"export-{sess.snap_seq}.lbs")
+    m.save(state)
+    return {"args": sess.args, "snaps": sess.snaps, "snap_seq": sess.snap_seq,
+            "breaks": [int(pc) for pc in sess.breaks], "watches": list(sess.watches.values()),
+            "generation": sess.generation, "timeline_every": sess.timeline_every, "state": state,
+            "console": sess.console.decode("latin-1"), "console_base": sess.console_base,
+            "console_read": sess.console_read, "dir": sess.dir}
+
+
+class Hub:
+    """The machines one server holds, and which one tools act on."""
+
+    def __init__(self, first: Session):
+        self.lb = first.lb
+        self.machines: dict[str, object] = {"main": first}
+        self.current = "main"
+        self.root = first.dir
+        self.forks = 0
+
+    # The Server talks to this as it did to one Session.
+    def call(self, name, args):
+        args = dict(args)
+        if name in HUB_TOOL_NAMES:
+            return getattr(self, "h_" + name)(args)
+        target = args.pop("machine", None)
+        return self.get(target).call(name, args)
+
+    def get(self, name):
+        name = name or self.current
+        m = self.machines.get(name)
+        if m is None:
+            raise ToolError(f"no machine {name!r}; have: {', '.join(self.machines)}")
+        return m
+
+    def cleanup(self):
+        for k, m in list(self.machines.items()):
+            if k != "main" and isinstance(m, Remote):
+                m.cleanup()
+        for k, m in list(self.machines.items()):
+            if isinstance(m, Session):
+                m.cleanup()
+
+    # -- tools --
+
+    def _describe(self, name, m) -> dict:
+        d = {"machine": name, "current": name == self.current, "fork": isinstance(m, Remote)}
+        try:
+            st = m.call("status", {})
+            d.update(image=st.get("image"), arch=st.get("arch"), pc=st.get("pc"), symbol=st.get("symbol"),
+                     retired=st.get("retired"))
+        except ToolError as e:
+            d["error"] = str(e)
+        if isinstance(m, Remote):
+            d["pid"] = m.pid
+            d["memory"] = _memory_of(m.pid)
+        return d
+
+    def h_machines(self, a):
+        act = a.get("action") or "list"
+        if act == "select":
+            self.get(a.get("machine"))
+            self.current = a["machine"]
+        elif act == "open":
+            name = a.get("name")
+            if not name or name in self.machines:
+                raise ToolError("open needs a new `name`" + (f" ({name!r} is taken)" if name else ""))
+            sess = Session(os.path.join(self.root, f"machine-{name}"))
+            os.makedirs(sess.dir, exist_ok=True)
+            r = sess.t_open(a.get("open") or {})
+            self.machines[name] = sess
+            self.current = name
+            return {"opened": name, **r}
+        elif act == "close":
+            name = a.get("machine")
+            if not name:
+                raise ToolError("close needs `machine`")
+            self._close(name)
+        elif act != "list":
+            raise ToolError("action: list, select, open or close")
+        return {"current": self.current,
+                "machines": [self._describe(k, m) for k, m in self.machines.items()]}
+
+    def _close(self, name):
+        m = self.get(name)
+        if isinstance(m, Remote):
+            m.close()
+        elif m.m is not None:
+            m.m.close()
+            m.m = None
+        del self.machines[name]
+        if self.current == name:
+            self.current = next(iter(self.machines), None)
+
+    def h_fork(self, a):
+        if not hasattr(os, "fork"):
+            raise ToolError("fork needs a POSIX system (os.fork)")
+        src_name = a.get("machine") or self.current
+        src = self.get(src_name)
+        if not isinstance(src, Session):
+            raise ToolError(f"{src_name!r} is a fork: `keep` it first (forks fork from an in-process machine)")
+        m = src.live()
+        cands = a.get("candidates")
+        if cands is not None and not isinstance(cands, list):
+            raise ToolError("candidates: a list of {name, plugins, machine, hle}")
+        n = len(cands) if cands else parse_int(a.get("count", 2), "count")
+        if not 1 <= n <= MAX_FORKS:
+            raise ToolError(f"between 1 and {MAX_FORKS} forks")
+        names = list(a.get("names") or [])
+        cands = cands or [{} for _ in range(n)]
+        here = None
+        if a.get("from"):
+            if a["from"] not in src.snaps:
+                raise ToolError(f"no snapshot {a['from']!r}; have: {', '.join(src.snaps) or 'none'}")
+            src.snap_seq += 1
+            here = f"__fork_here_{src.snap_seq}"
+            src.t_snapshot({"action": "save", "name": here})
+            src.t_snapshot({"action": "restore", "name": a["from"]})
+        base = {"retired": m.retired, **src.where(m.pc)}
+        made = []
+        try:
+            for k, cand in enumerate(cands):
+                self.forks += 1
+                name = cand.get("name") or (names[k] if k < len(names) else f"{src_name}.{self.forks}")
+                if name in self.machines:
+                    raise ToolError(f"there is already a machine {name!r}")
+                made.append(self._spawn(src, name, cand))
+        finally:
+            if here:
+                src.t_snapshot({"action": "restore", "name": here})
+                src.t_snapshot({"action": "delete", "name": here})
+        return {"schema": "ladybug.fork/1", "from": a.get("from") or "now", "base": base, "forks": made}
+
+    def _spawn(self, src: Session, name: str, cand: dict) -> dict:
+        p2c_r, p2c_w = os.pipe()
+        c2p_r, c2p_w = os.pipe()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(p2c_w)
+                os.close(c2p_r)
+                # Nothing of the parent's protocol, or of its other forks.
+                devnull = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(devnull, 0)
+                for other in self.machines.values():
+                    if isinstance(other, Remote):
+                        for f in (other.rf, other.wf):
+                            try:
+                                os.close(f.fileno())
+                            except OSError:
+                                pass
+                if _PROTO_FD[0] is not None:
+                    try:
+                        os.close(_PROTO_FD[0])
+                    except OSError:
+                        pass
+                src.own_dir = False
+                src.dir = os.path.join(self.root, f"fork-{name}")
+                os.makedirs(src.dir, exist_ok=True)
+                for s in src.snaps.values():
+                    s["owned"] = False
+            except Exception:  # noqa: BLE001
+                os._exit(1)
+            _child_serve(src, p2c_r, c2p_w)
+            os._exit(0)
+        os.close(p2c_r)
+        os.close(c2p_w)
+        r = Remote(name, pid, c2p_r, p2c_w, src)
+        self.machines[name] = r
+        out = {"machine": name, "pid": pid}
+        try:
+            info = r.call("__setup", cand)
+            out.update(applied=info.get("applied"), pc=info.get("pc"), symbol=info.get("symbol"),
+                       retired=info.get("retired"))
+        except ToolError as e:
+            out["error"] = str(e)
+        return out
+
+    def h_compare(self, a):
+        names = a.get("machines") or list(self.machines)
+        for n in names:
+            self.get(n)
+        run = dict(a.get("run") or {})
+        goal = a.get("goal") or {}
+        if goal.get("output"):
+            run["until_output"] = goal["output"]
+        if goal.get("pc"):
+            run["until_pc"] = goal["pc"]
+        results = {}
+        # Every fork's run first, so they go in parallel; the in-process
+        # machines meanwhile.
+        sent = []
+        for n in names:
+            m = self.machines[n]
+            if isinstance(m, Remote):
+                try:
+                    m.send("run", run)
+                    sent.append(n)
+                except ToolError as e:
+                    results[n] = {"__error": str(e)}
+        for n in names:
+            m = self.machines[n]
+            if isinstance(m, Session):
+                try:
+                    results[n] = m.call("run", run)
+                except ToolError as e:
+                    results[n] = {"__error": str(e)}
+        for n in sent:
+            try:
+                results[n] = self.machines[n].recv()
+            except ToolError as e:
+                results[n] = {"__error": str(e)}
+        rows = []
+        for n in names:
+            r = results[n]
+            row = {"machine": n}
+            if "__error" in r:
+                row.update(error=r["__error"], reached=False)
+                rows.append(row)
+                continue
+            stop = r.get("stop") or {}
+            kind = stop.get("kind")
+            reached = bool(goal) and ((goal.get("output") and kind in ("output", "end_output")) or
+                                      (goal.get("pc") and kind == "breakpoint"))
+            con = r.get("console") or ""
+            row.update(reached=bool(reached), stop=kind, pc=stop.get("pc"), symbol=stop.get("symbol"),
+                       retired=r.get("retired"), console_bytes=len(con), console_tail=con[-200:])
+            try:
+                rep = self.machines[n].call("mmio_report", {})
+                summ = rep.get("summary") or {}
+                row.update(sites=summ.get("sites"), stuck_polls=summ.get("stuck_polls"),
+                           first_stuck=summ.get("first_stuck"), unmodelled_windows=summ.get("unmodelled_windows"))
+            except ToolError:
+                pass
+            m = self.machines[n]
+            if isinstance(m, Remote):
+                row["memory"] = _memory_of(m.pid)
+            rows.append(row)
+
+        def key(row):
+            return (1 if row.get("reached") else 0, -(row.get("stuck_polls") or 0), row.get("sites") or 0,
+                    row.get("console_bytes") or 0, 0 if row.get("error") else 1)
+
+        rows.sort(key=key, reverse=True)
+        return {"schema": "ladybug.compare/1", "goal": goal, "run": run, "results": rows,
+                "best": rows[0]["machine"] if rows and not rows[0].get("error") else None}
+
+    def h_keep(self, a):
+        name = a["machine"]
+        m = self.get(name)
+        if isinstance(m, Remote):
+            ex = m.call("__export", {})
+            sess = Session(ex["dir"])
+            sess.args = ex["args"]
+            sess.snaps = ex["snaps"]
+            sess.snap_seq = ex["snap_seq"]
+            sess.breaks = {int(pc): None for pc in ex["breaks"]}
+            sess.watches = {w["id"]: w for w in ex["watches"]}
+            sess.generation = ex["generation"]
+            sess.timeline_every = ex["timeline_every"]
+            sess.console = bytearray(ex["console"].encode("latin-1"))
+            sess.console_base = ex["console_base"]
+            sess.console_read = ex["console_read"]
+            sess._build()
+            try:
+                sess.m.load(ex["state"], force=True)
+            except self.lb.LadybugError as e:
+                raise ToolError(f"keep: the fork's state did not load here: {e}") from None
+            m.close()
+            self.machines[name] = sess
+        self.current = name
+        closed = []
+        if a.get("close_others", True):
+            for other in [k for k in self.machines if k != name]:
+                self._close(other)
+                closed.append(other)
+        return {"kept": name, "closed": closed, **self.machines[name].info()}
+
+
+_PROTO_FD = [None]
+
+
+# Every tool takes `machine`; the hub's own tools join the list.
+TOOLS = _with_machine_arg(TOOLS + HUB_TOOLS)
+TOOL_NAMES = {t["name"] for t in TOOLS}
 
 
 # -- the protocol --------------------------------------------------------------
@@ -1080,20 +1729,22 @@ def main(argv=None) -> int:
     # The protocol's own stdout; fd 1 goes to stderr, so a stray write by
     # the emulator or a plugin cannot corrupt the stream.
     proto = os.fdopen(os.dup(1), "wb", buffering=0)
+    _PROTO_FD[0] = proto.fileno()
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     session = Session(a.workdir)
+    hub = Hub(session)
     try:
         if a.machine and a.image:
             try:
                 session.t_open({"machine": a.machine, "image": a.image, "plugins": a.plugin, "svd": a.svd})
             except ToolError as e:
                 print(f"ladybug mcp: {e}", file=sys.stderr)
-        Server(session, proto).serve(sys.stdin.buffer)
+        Server(hub, proto).serve(sys.stdin.buffer)
     except KeyboardInterrupt:
         pass
     finally:
-        session.cleanup()
+        hub.cleanup()
     return 0
 
 

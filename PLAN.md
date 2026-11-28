@@ -5656,6 +5656,89 @@ completion callbacks; floats in fmt.lua print `<float>`; the i386 cdecl
 convention is unit-tested only (the x86 suite runs in long mode); handler
 state in snapshots.
 
+**AG-8, AG-9, AN-1, AN-2 design (2026-11-28).** Where things live, and
+what is reused rather than rebuilt:
+
+- *AN-2 first: a timeline in the C API.* The debugger's reverse execution
+  (src/emu_debug.zig: keyframes in a snapshot tree, a store log, `goto`)
+  lives inside the REPL; the MCP session is the C API's. So the C API's
+  machine gets a timeline of its own (src/timeline.zig, reusing
+  `emu_debug.StoreLog` and the machine's `snaptree.Tree`): `lb_timeline_enable`
+  (keyframe interval, default 1M instructions) takes a keyframe now and
+  hooks stores; every `lb_run` past the frontier runs keyframe to
+  keyframe; `lb_timeline_seek(n)` restores the last keyframe at or before
+  `n` and runs forward quietly (a keyframe is taken at the frontier first,
+  so coming back is a restore); `lb_last_write_json(addr, len, count)`
+  answers from the store log; `lb_reg_last_change_json(name)` replays
+  the segments newest first with a retire hook watching the register.
+  While replaying: console and log sinks muted, the report, output watch,
+  unmodelled stops, watchpoints and breakpoints off, the recent-blocks
+  ring put back after. Determinism needs the console input the original
+  run had: `lb_console_input` while the timeline is on takes a keyframe
+  that records the input buffer, and a replay from it uses that buffer, so
+  bytes that arrived later are not seen early. State changed by hand
+  (registers, memory, console input) drops the future and keyframes here,
+  as `EmuDebug.diverged`; a snapshot restore or a reset starts the
+  timeline again (its past is not this run's). MCP's `reverse` tool:
+  `start`, `status`, `last_write` (with `goto`), `registers` `ago` N / `at`
+  N, `memory` at N, `last_change` of a register, `goto` N, `stop`.
+- *AN-1: label taint.* src/ir/taint.zig's tracker is a bool per byte; a
+  data-flow query needs which source. Additive: an optional label plane
+  (`u64` masks, one bit per source, bit 63 the overflow "other sources")
+  beside the bools, a label memory shadow, and an observer told about
+  conditions (`brcond`, `movcond`), loads and stores through input-derived
+  addresses, and stores of input-derived values to the pc; the
+  interpreter calls `tk.condition` at `brcond` and sets `tk.pc` at each
+  instruction boundary (two lines; the triage path is unchanged).
+  src/dataflow.zig owns the sources and the report: `console` (an MMIO
+  read during which console input was consumed: label per byte), `fuzz`
+  (an unmapped `fuzz` read or a device read consuming fuzz input),
+  `mmio:ADDR[+LEN]` (reads of those registers, one label per register),
+  `mem:ADDR+LEN[:bytes]` (tainted at start; one label, or one per byte).
+  With no source: console, fuzz and every device read. The report
+  (`ladybug.dataflow/1`): the labels, the decisions (each condition the
+  sources reach: pc, symbol, executions, tainted executions, sources, the
+  last compared values and outcome), input-indexed loads/stores, tainted
+  indirect jumps, device writes of tainted values (input reaching a
+  device), the RAM it landed in (coalesced ranges), registers tainted at
+  the end; with `--taint-branch ADDR` (or `branches`), what decides each
+  named branch even when nothing tainted it ("not reached by any source").
+  CLI: `emu --taint SPEC ... [--taint-branch ADDR] --dataflow FILE`; C
+  API `lb_dataflow_begin(spec_json)`, `lb_dataflow_json`,
+  `lb_dataflow_end`; MCP `dataflow` (sources, branches, run arguments: a
+  run with tracking, its stop and the report).
+- *AG-8: forks are processes.* "Copy-on-write over the dirty-page
+  snapshots": the server forks itself (os.fork) once per candidate, after
+  restoring the base snapshot; each child owns a copy-on-write image of the
+  whole machine (guest RAM, devices, the snapshot tree, so every in-memory
+  snapshot is restorable in every fork) and pays only for the pages it
+  dirties. A child serves the same tools over a pipe; the parent proxies.
+  Forks run in parallel on separate cores (a `compare` sends every run
+  before reading any result). A candidate is the base's files, or its own
+  `plugins`/`machine`/`hle` entry (applied in the child by the existing
+  reload, state kept). Several machines per server: every tool takes an
+  optional `machine` (default the current one); `machines` lists (with
+  each fork's private dirty memory from /proc), selects, opens another
+  in-process machine, closes; `compare` runs the same goal (`until_output`,
+  `until_pc`, budget) on each and ranks by goal reached, then stuck polls,
+  then the report's `sites`, then console bytes; `keep` makes one current
+  and closes the rest. POSIX only (os.fork); a server without fork says so.
+- *AG-9: the benchmark is files plus two scripts.* tests/agent-bench/:
+  `tasks.json` (`ladybug.agent-bench-tasks/1`: image, SVD, goal -- console
+  text, a function reached -- budget, time limit), `prompt.md` (the task
+  as a fresh agent sees it: the skill's path, the tools, the output
+  contract: `OUT/machine.json`), `score.py` (runs the agent's machine on
+  the image with the bindings and scores the goal: success, instructions
+  to the goal, console), `run.py` (the runner: per task a fresh directory
+  and a headless `claude -p --output-format stream-json` with
+  `--mcp-config` naming `ladybug mcp` and `--strict-mcp-config`, or
+  `--mode cli` without it; parses the stream for tool calls, rounds
+  (`emu`/`run` invocations), wall time, cost; scores; writes
+  `ladybug.agent-bench/1` results). `reference/` holds a known-good
+  machine per task. The gate check (`agent_bench`) validates the task
+  file, scores every reference (success) and a stub machine (failure),
+  and parses a recorded transcript fixture: never an agent.
+
 ---
 
 ## 5. Lessons carried over

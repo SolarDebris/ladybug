@@ -856,6 +856,14 @@ pub const Session = struct {
         };
     }
 
+    /// Called after every instruction retires, on every core (null: off).
+    /// Every block runs in the exact form while one is set.
+    pub fn setRetireObserver(self: *Session, h: ?@import("ir.zig").interp.RetireHook) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.retire_observer = h,
+        };
+    }
+
     /// Every block hook, in the order they were added.
     fn fanOutBlock(ctx: ?*anyopaque, pc: u64) void {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
@@ -1287,6 +1295,27 @@ pub const Session = struct {
         return .{ .seen = e.console_seen, .hash = e.console_hash, .q_at = if (none) clock else e.console_q_at, .q_ord = e.console_q_ord };
     }
 
+    /// `applyState`'s devices when the snapshot's are not the machine's,
+    /// matched by name; the built-in models only if they line up.
+    fn applyDevicesByName(self: *Session, snap: *const Snapshot) ApplyError!void {
+        for (self.sys.peripherals.items) |p| {
+            for (snap.devices) |d| if (std.mem.eql(u8, d.name, p.name)) {
+                p.instance.restore(d.blob) catch {
+                    self.snap_diag.set("peripheral '{s}' refused its saved state", .{p.name});
+                    return error.Refused;
+                };
+                p.instance.timers = d.timers;
+                break;
+            };
+        }
+        self.sys.next_due = 0;
+        if (snap.natives.len == self.sys.natives.items.len) {
+            for (self.sys.natives.items, snap.natives) |m, nb| m.restore(nb);
+        }
+        self.sys.irq_high.clearRetainingCapacity();
+        self.sys.irq_high.appendSlice(self.sys.gpa, snap.irq_high) catch {};
+    }
+
     /// Everything of `snap` but its memory pages, unchecked: the core, the
     /// devices, the clock and the input positions. For a snapshot of this
     /// very session (a snapshot tree).
@@ -1304,26 +1333,34 @@ pub const Session = struct {
                 c.cpu.restoreCore(std.mem.bytesToValue(CoreState, snap.core));
             },
         }
-        // The devices, through the system's own restore.
-        var st = emu.system.DeviceState{
-            .gpa = self.gpa,
-            .blobs = try self.gpa.alloc(?[]u8, snap.devices.len),
-            .deadlines = try self.gpa.alloc(emu.device.Timers, snap.devices.len),
-            .natives = try self.gpa.alloc([]u8, snap.natives.len),
-            .irq_high = try self.gpa.dupe(emu.system.IrqHigh, snap.irq_high),
-        };
-        for (st.blobs) |*b| b.* = null;
-        for (st.natives) |*b| b.* = &.{};
-        defer st.deinit();
-        for (snap.devices, 0..) |d, i| {
-            st.blobs[i] = if (d.blob) |b| try self.gpa.dupe(u8, b) else null;
-            st.deadlines[i] = d.timers;
+        // A forced restore onto another device set (the machine file
+        // edited between the save and the restore: MCP's reload, a fork's
+        // candidate): each device takes the saved state of the one with
+        // its name, one the snapshot does not have stays as it is.
+        if (snap.devices.len != self.sys.peripherals.items.len) {
+            try self.applyDevicesByName(snap);
+        } else {
+            // The devices, through the system's own restore.
+            var st = emu.system.DeviceState{
+                .gpa = self.gpa,
+                .blobs = try self.gpa.alloc(?[]u8, snap.devices.len),
+                .deadlines = try self.gpa.alloc(emu.device.Timers, snap.devices.len),
+                .natives = try self.gpa.alloc([]u8, snap.natives.len),
+                .irq_high = try self.gpa.dupe(emu.system.IrqHigh, snap.irq_high),
+            };
+            for (st.blobs) |*b| b.* = null;
+            for (st.natives) |*b| b.* = &.{};
+            defer st.deinit();
+            for (snap.devices, 0..) |d, i| {
+                st.blobs[i] = if (d.blob) |b| try self.gpa.dupe(u8, b) else null;
+                st.deadlines[i] = d.timers;
+            }
+            for (snap.natives, 0..) |b, i| st.natives[i] = try self.gpa.dupe(u8, b);
+            self.sys.restoreDevices(&st) catch {
+                self.snap_diag.set("a peripheral refused its saved state{s}{s}", .{ if (self.sys.failure.message()) |_| ": " else "", self.sys.failure.message() orelse "" });
+                return error.Refused;
+            };
         }
-        for (snap.natives, 0..) |b, i| st.natives[i] = try self.gpa.dupe(u8, b);
-        self.sys.restoreDevices(&st) catch {
-            self.snap_diag.set("a peripheral refused its saved state{s}{s}", .{ if (self.sys.failure.message()) |_| ": " else "", self.sys.failure.message() orelse "" });
-            return error.Refused;
-        };
         const e = snap.engine;
         switch (self.core) {
             inline else => |*c| {

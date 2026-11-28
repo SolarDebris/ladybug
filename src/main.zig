@@ -139,6 +139,12 @@ const usage =
     \\                         register, with poll loops, read-backs and
     \\                         read-once registers found (JSON, docs/json.md)
     \\      --svd FILE         a CMSIS-SVD file naming the report's registers
+    \\      --taint SPEC       a data-flow source (repeatable): console, fuzz,
+    \\                         devices, mmio:ADDR[+LEN], mem:ADDR+LEN[:bytes]
+    \\      --taint-branch ADDR  say what decides the condition at ADDR (a
+    \\                         number or SYMBOL[+OFF]; repeatable)
+    \\      --dataflow FILE    where the sources reach and what they decide,
+    \\                         as JSON (docs/json.md, ladybug.dataflow/1)
     \\      --stop-on unmodelled  stop (exit 4) at the first access that no
     \\                         device or memory region claims
     \\
@@ -1121,6 +1127,37 @@ fn emuRun(
         gpa.free(temp_taint);
     };
 
+    // A data-flow query (M28 AN-1): the label plane over the same tracker.
+    const want_flow = opts.dataflow.len > 0 or opts.taints().len > 0 or opts.taintBranches().len > 0;
+    var flow: ?ladybug.dataflow.DataFlow = null;
+    if (want_flow) {
+        if (opts.triage) {
+            try err.writeAll("ladybug: --triage and a data-flow query (--taint, --dataflow) both track taint: give one\n");
+            return 2;
+        }
+        if (opts.dataflow.len == 0) {
+            try err.writeAll("ladybug: --taint and --taint-branch need --dataflow FILE for the report\n");
+            return 2;
+        }
+        flow = ladybug.dataflow.DataFlow.init(gpa, s);
+        for (opts.taints()) |t| {
+            const spec = ladybug.dataflow.Spec.parse(t) catch {
+                try err.print("ladybug: --taint {s}: expected console, fuzz, devices, mmio:ADDR[+LEN] or mem:ADDR+LEN[:bytes]\n", .{t});
+                return 2;
+            };
+            try flow.?.addSource(spec);
+        }
+        for (opts.taintBranches()) |b| {
+            const pc = flowAddr(s, b) orelse {
+                try err.print("ladybug: --taint-branch {s}: not a number, and the image has no such symbol\n", .{b});
+                return 2;
+            };
+            try flow.?.addBranch(pc);
+        }
+        try flow.?.attach();
+    }
+    defer if (flow) |*f| f.deinit();
+
     // The budget is a limit on the instructions retired, which a restored
     // snapshot carries.
     var budget: ?u64 = if (opts.max_insns) |m| m -| s.retired() else null;
@@ -1199,6 +1236,19 @@ fn emuRun(
     // What ended the run, beyond the engine's stop.
     const cause: AgentJson.Cause = if (report) |*r| (if (r.unmodelled) |u| .{ .unmodelled = u } else .none) else .none;
     const cause_all: AgentJson.Cause = if (cause != .none) cause else if (marker) |m| .{ .marker = .{ .action = @tagName(m.action), .text = m.text } } else .none;
+    if (flow) |*f| {
+        f.detach();
+        var fbytes: Io.Writer.Allocating = .init(gpa);
+        defer fbytes.deinit();
+        var fsyms = try AgentJson.Symbols.init(gpa, &s.image, std.mem.eql(u8, s.traceArch().arch, "arm-m"));
+        defer fsyms.deinit();
+        try f.writeJson(&fbytes.writer, &fsyms, true);
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.dataflow, .data = fbytes.written() }) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.dataflow, e });
+            return EXIT_SETUP;
+        };
+        try err.print("dataflow: {d} source(s), {d} decision(s) they reach -> {s}\n", .{ f.labels.items.len + f.other, f.decisions.count(), opts.dataflow });
+    }
     if (report) |*r| if (opts.mmio_report.len > 0) {
         const rctx = ladybug.emu.mmio_report.Report.Context{
             .syms = if (syms) |*x| x else null,
@@ -1724,4 +1774,19 @@ fn kvmcheckUsage(err: *Io.Writer, arg: []const u8) !u8 {
     if (arg.len > 0) try err.print("ladybug: kvmcheck: '{s}'\n", .{arg});
     try err.writeAll("usage: ladybug kvmcheck -M MACHINE IMAGE (--tenths [--to-end] | --at N [--at N]...) [--snapshot-out FILE] [--max-steps N] [-v]\n");
     return 2;
+}
+
+/// A data-flow query's address: a number, or SYMBOL[+OFF] (a Thumb
+/// symbol's bit 0 dropped: a pc is even).
+fn flowAddr(s: *ladybug.session.Session, text: []const u8) ?u64 {
+    if (std.fmt.parseInt(u64, text, 0)) |v| return v else |_| {}
+    var name = text;
+    var off: u64 = 0;
+    if (std.mem.lastIndexOfScalar(u8, text, '+')) |i| {
+        off = std.fmt.parseInt(u64, std.mem.trim(u8, text[i + 1 ..], " "), 0) catch return null;
+        name = std.mem.trim(u8, text[0..i], " ");
+    }
+    const base = s.symbol(name) orelse return null;
+    const thumb = std.mem.eql(u8, s.traceArch().arch, "arm-m");
+    return (if (thumb) base & ~@as(u64, 1) else base) + off;
 }

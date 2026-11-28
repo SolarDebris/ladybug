@@ -44,6 +44,10 @@ pub const gdbstub = @import("gdbstub.zig");
 pub const instrument = @import("instrument.zig");
 pub const lua_instr = @import("lua_instr.zig");
 pub const hle = @import("hle.zig");
+/// Reverse execution for a driven session (PLAN.md M28 AN-2).
+pub const timeline = @import("timeline.zig");
+/// Data-flow queries over the taint tracker (PLAN.md M28 AN-1).
+pub const dataflow = @import("dataflow.zig");
 pub const capi = @import("capi.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");

@@ -336,6 +336,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const merged = inst.field.len;
                 env.retired += merged;
                 cur = .{ .pc = inst.imm, .extra = inst.extra, .op = @intCast(ip - 1) };
+                if (env.taint) |tk| tk.pc = cur.pc;
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;
                     if (in_insn) return .{ .interrupted = cur };
@@ -361,7 +362,9 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .brcond => {
                 const a = try get(block, env, scratch, inst.args[0]);
                 const b = try get(block, env, scratch, inst.args[1]);
-                if (inst.cond.eval(a, b, inst.ty)) ip = try target(block, inst);
+                const taken = inst.cond.eval(a, b, inst.ty);
+                if (env.taint) |tk| tk.condition(block, inst, a, b, taken);
+                if (taken) ip = try target(block, inst);
             },
             .exit_tb => {
                 if (in_insn) retire(env, cur);

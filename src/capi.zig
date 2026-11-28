@@ -31,8 +31,9 @@ const instrument = @import("instrument.zig");
 const snaptree = @import("snaptree.zig");
 const agent_json = @import("agent_json.zig");
 const svd = @import("svd.zig");
+const timeline_mod = @import("timeline.zig");
 
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 /// A watchpoint (`lb_watchpoint_add`).
 const WatchPoint = struct { id: u32, addr: u64, len: u64, reads: bool, writes: bool };
@@ -159,6 +160,8 @@ const Sink = struct {
     user: ?*anyopaque,
     interface: Io.Writer,
     buf: [1024]u8 = undefined,
+    /// Dropping what it is given (a timeline replaying).
+    muted: bool = false,
 
     fn init(func: ?*const fn ([*]const u8, usize, ?*anyopaque) callconv(.c) void, user: ?*anyopaque) Sink {
         return .{ .func = func, .user = user, .interface = .{
@@ -168,7 +171,7 @@ const Sink = struct {
     }
 
     fn pass(self: *Sink, b: []const u8) void {
-        if (b.len == 0) return;
+        if (b.len == 0 or self.muted) return;
         if (self.func) |f| f(b.ptr, b.len, self.user);
     }
 
@@ -284,6 +287,13 @@ pub const Machine = struct {
     /// Console input given with `lb_console_input`, not yet read.
     console_in_buf: []u8 = &.{},
     run_start: u64 = 0,
+    /// API version 3 (M28 AN-2): reverse execution, and what a replay put
+    /// aside while it was quiet.
+    timeline: ?*timeline_mod.Timeline = null,
+    /// A data-flow query (M28 AN-1).
+    dataflow: ?*@import("dataflow.zig").DataFlow = null,
+    replaying: bool = false,
+    quiet_saved: struct { armed: bool = true, stop_unmodelled: bool = false, recent: agent_json.Recent = .{} } = .{},
 
     fn setError(self: *Machine, comptime fmt: []const u8, args: anytype) void {
         var w = Io.Writer.fixed(&self.err_buf);
@@ -592,6 +602,8 @@ export fn lb_close(m_in: ?*Machine) void {
     const m = m_in orelse return;
     if (m.in_hook) return; // refused: the run is inside a callback
     coverageWrite(m) catch {};
+    timelineOff(m);
+    dataflowOff(m);
     if (m.scripts) |x| x.destroy();
     if (m.hle) |h| h.destroy();
     m.instr.deinit();
@@ -622,6 +634,7 @@ export fn lb_reset(m_in: ?*Machine) Status {
     const m = m_in orelse return .arg;
     if (m.in_hook) return .reentrant;
     m.s.resetCounters();
+    defer timelineRestart(m, false);
     if (m.s.boot()) |stop| {
         m.last_stop = cStop(m, stop);
         return .stopped;
@@ -746,7 +759,8 @@ export fn lb_run(m_in: ?*Machine, max_insns: u64, out: ?*CStop) Status {
     m.watch.reset();
     if (m.report) |r| r.unmodelled = null;
     m.run_start = m.s.retired();
-    const stop = m.s.run(if (max_insns == 0) null else max_insns) catch |e| {
+    const budget: ?u64 = if (max_insns == 0) null else max_insns;
+    const stop = (if (m.timeline) |t| t.run(budget, &m.breaks, .{ .ctx = m, .func = runStopped }) else m.s.run(budget)) catch |e| {
         m.setError("the run failed: {t}", .{e});
         return if (e == error.OutOfMemory) .nomem else .setup;
     };
@@ -828,8 +842,10 @@ export fn lb_reg_write(m_in: ?*Machine, name: ?[*:0]const u8, value: u64) Status
     const cx = ctxOf(m);
     if (std.mem.eql(u8, span(name), "pc")) {
         cx.setPc(value);
+        timelineDiverged(m);
         return .ok;
     }
+    defer timelineDiverged(m);
     if (!cx.setReg(span(name), value)) {
         if (std.mem.eql(u8, span(name), m.s.derivedRegName())) {
             m.setError("'{s}' is composed from the flags and the mode bits, not stored, so it reads but cannot be written: write the parts instead", .{span(name)});
@@ -869,6 +885,7 @@ export fn lb_mem_write(m_in: ?*Machine, addr: u64, buf: ?*const anyopaque, len: 
         m.setError("cannot write 0x{x}..0x{x}: {t}", .{ addr, addr +| len, e });
         return .memory;
     };
+    timelineDiverged(m);
     return .ok;
 }
 
@@ -1127,6 +1144,7 @@ export fn lb_snapshot_load(m_in: ?*Machine, path: ?[*:0]const u8, force: c_int) 
         return if (e == error.OutOfMemory) .nomem else .refused;
     };
     m.tree.reset();
+    timelineRestart(m, true);
     return .ok;
 }
 
@@ -1160,6 +1178,7 @@ export fn lb_snapshot_goto(m_in: ?*Machine, name: ?[*:0]const u8) Status {
         m.setError("cannot restore '{s}': {t}", .{ span(name), e });
         return .refused;
     };
+    timelineRestart(m, false);
     return .ok;
 }
 
@@ -1383,7 +1402,7 @@ export fn lb_breakpoint_remove(m_in: ?*Machine, pc: u64) Status {
 
 fn watchHook(ctx: ?*anyopaque, a: emu.space.Access) ?u64 {
     const m: *Machine = @ptrCast(@alignCast(ctx.?));
-    if (a.phase != .after or a.kind == .fetch or m.hit != null) return null;
+    if (a.phase != .after or a.kind == .fetch or m.hit != null or m.replaying) return null;
     for (m.watches.items) |wt| {
         if (if (a.kind == .write) !wt.writes else !wt.reads) continue;
         // Where it was issued, or where it landed (an alias, a bit-band
@@ -1496,6 +1515,7 @@ export fn lb_console_input(m_in: ?*Machine, bytes: ?*const anyopaque, len: usize
     ci.data = new;
     ci.pos = 0;
     ci.exhausted = false;
+    timelineDiverged(m);
     return .ok;
 }
 
@@ -1671,5 +1691,331 @@ test {
     // library.
     std.testing.refAllDecls(@This());
     try std.testing.expect(@sizeOf(OpenOptions) > 0);
-    try std.testing.expectEqual(2, API_VERSION);
+    try std.testing.expectEqual(3, API_VERSION);
+}
+
+// -- reverse execution (API version 3, PLAN.md M28 AN-2) -----------------------
+
+fn runStopped(ctx: *anyopaque) bool {
+    const m: *Machine = @ptrCast(@alignCast(ctx));
+    if (m.hit != null) return true;
+    if (m.report) |r| if (m.stop_unmodelled and r.unmodelled != null) return true;
+    return false;
+}
+
+/// While a timeline replays: nothing it does is news. The console and the
+/// log are muted, the report stops counting, the output watch, unmodelled
+/// stops, watchpoints and breakpoints are off, and the recent-blocks ring
+/// is put back after.
+fn quietFn(ctx: *anyopaque, on: bool) void {
+    const m: *Machine = @ptrCast(@alignCast(ctx));
+    if (on) {
+        m.console.interface.flush() catch {};
+        m.log.interface.flush() catch {};
+        m.quiet_saved = .{ .armed = m.watch.armed, .stop_unmodelled = m.stop_unmodelled, .recent = m.recent };
+        m.watch.armed = false;
+        m.stop_unmodelled = false;
+        m.console.muted = true;
+        m.log.muted = true;
+        if (m.report) |r| r.paused = true;
+        m.replaying = true;
+        m.s.setDebug(null, false);
+        if (m.text_writer != null) m.s.setTrace(null);
+    } else {
+        m.console.interface.flush() catch {};
+        m.log.interface.flush() catch {};
+        m.watch.armed = m.quiet_saved.armed;
+        m.stop_unmodelled = m.quiet_saved.stop_unmodelled;
+        m.recent = m.quiet_saved.recent;
+        m.console.muted = false;
+        m.log.muted = false;
+        if (m.report) |r| r.paused = false;
+        m.replaying = false;
+        applyBreaks(m);
+        if (m.text_writer) |w| m.s.setTrace(&w.interface);
+        m.hit = null;
+    }
+}
+
+fn timelineDiverged(m: *Machine) void {
+    const t = m.timeline orelse return;
+    if (m.replaying) return;
+    t.diverged() catch {};
+}
+
+fn timelineRestart(m: *Machine, tree_reset: bool) void {
+    const t = m.timeline orelse return;
+    t.restart(tree_reset) catch {};
+}
+
+fn timelineOff(m: *Machine) void {
+    const t = m.timeline orelse return;
+    // A seek left the console reading from the timeline's copy of its
+    // input: the machine takes it over.
+    const ci = &m.s.sys.space.console_in;
+    if (t.live_input.len > 0 and ci.data.ptr == t.live_input.ptr) {
+        if (m.console_in_buf.len > 0) m.gpa.free(m.console_in_buf);
+        m.console_in_buf = t.live_input;
+        t.live_input = &.{};
+    }
+    t.deinit();
+    m.gpa.destroy(t);
+    m.timeline = null;
+}
+
+fn timelineErr(m: *Machine, what: []const u8, e: anyerror) Status {
+    switch (e) {
+        error.BeforeTimeline => m.setError("{s}: before where the timeline starts ({d})", .{ what, if (m.timeline) |t| t.start else 0 }),
+        error.BeyondFrontier => m.setError("{s}: beyond the furthest instruction run ({d}); run forward to get there", .{ what, if (m.timeline) |t| t.frontier else 0 }),
+        error.StoppedShort => m.setError("{s}: the guest stopped before getting there", .{what}),
+        else => m.setError("{s}: {t}", .{ what, e }),
+    }
+    return if (e == error.OutOfMemory) .nomem else .refused;
+}
+
+/// Start keeping a timeline: a keyframe every `keyframe_every`
+/// instructions (0: 1,000,000) and a log of every store, from now on.
+/// Again while on: a new interval, the timeline kept.
+export fn lb_timeline_enable(m_in: ?*Machine, keyframe_every: u64) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    const every = if (keyframe_every == 0) timeline_mod.default_every else keyframe_every;
+    if (m.timeline) |t| {
+        t.every = every;
+        return .ok;
+    }
+    const t = m.gpa.create(timeline_mod.Timeline) catch return .nomem;
+    t.* = timeline_mod.Timeline.init(m.gpa, m.s, &m.tree, .{ .ctx = m, .func = quietFn }, every);
+    m.timeline = t;
+    t.begin() catch |e| {
+        timelineOff(m);
+        return timelineErr(m, "lb_timeline_enable", e);
+    };
+    return .ok;
+}
+
+export fn lb_timeline_disable(m_in: ?*Machine) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    timelineOff(m);
+    return .ok;
+}
+
+fn liveTimeline(m: *Machine) ?*timeline_mod.Timeline {
+    return m.timeline orelse {
+        m.setError("no timeline: lb_timeline_enable first", .{});
+        return null;
+    };
+}
+
+/// Put the machine at instruction count `n` of the timeline (between its
+/// start and the furthest instruction run).
+export fn lb_timeline_seek(m_in: ?*Machine, n: u64) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    const t = liveTimeline(m) orelse return .arg;
+    t.seek(n) catch |e| return timelineErr(m, "lb_timeline_seek", e);
+    return .ok;
+}
+
+/// `ladybug.timeline/1`: where the timeline starts, now, the frontier,
+/// keyframes and stores logged.
+export fn lb_timeline_json(m_in: ?*Machine, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    const t = liveTimeline(m) orelse return .arg;
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    var jw: std.json.Stringify = .{ .writer = &bytes.writer };
+    t.writeStatus(&jw) catch return .nomem;
+    return giveJson(m, bytes.written(), out);
+}
+
+fn writeLastWrites(j: *std.json.Stringify, tl: *timeline_mod.Timeline, a: u64, l: u64, f: []const timeline_mod.Store, sy: ?*const agent_json.Symbols) !void {
+    try j.beginObject();
+    try j.objectField("schema");
+    try j.write("ladybug.last-write/1");
+    try j.objectField("address");
+    try agent_json.hex(j, a);
+    try j.objectField("size");
+    try j.write(l);
+    try j.objectField("now");
+    try j.write(tl.s.retired());
+    try j.objectField("timeline_start");
+    try j.write(tl.start);
+    try j.objectField("writes");
+    try j.beginArray();
+    for (f) |st| try timeline_mod.Timeline.writeStore(j, st, sy);
+    try j.endArray();
+    // False when the log lost its oldest entries: an older write may be
+    // missing.
+    try j.objectField("complete");
+    try j.write(!tl.stores.dropped);
+    try j.endObject();
+}
+
+/// The last `count` (0: 1) stores at or before now that touched
+/// `[addr, addr+len)`, newest first (`ladybug.last-write/1`).
+export fn lb_last_write_json(m_in: ?*Machine, addr: u64, len: u64, count: u32, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    const t = liveTimeline(m) orelse return .arg;
+    const want: usize = @min(@max(count, 1), 4096);
+    const buf = m.gpa.alloc(timeline_mod.Store, want) catch return .nomem;
+    defer m.gpa.free(buf);
+    const found = t.lastWrites(addr, @max(len, 1), buf);
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    var jw: std.json.Stringify = .{ .writer = &bytes.writer };
+    writeLastWrites(&jw, t, addr, @max(len, 1), found, symbolsOf(m)) catch return .nomem;
+    return giveJson(m, bytes.written(), out);
+}
+
+fn writeLastChange(j: *std.json.Stringify, nm: []const u8, c: ?timeline_mod.Timeline.Change, now: u64, floor: u64, sy: ?*const agent_json.Symbols) !void {
+    try j.beginObject();
+    try j.objectField("schema");
+    try j.write("ladybug.last-change/1");
+    try j.objectField("register");
+    try j.write(nm);
+    try j.objectField("now");
+    try j.write(now);
+    try j.objectField("searched_from");
+    try j.write(floor);
+    try j.objectField("found");
+    try j.write(c != null);
+    if (c) |x| {
+        try j.objectField("at");
+        try j.write(x.at);
+        try j.objectField("pc");
+        try agent_json.hex(j, x.pc);
+        try j.objectField("symbol");
+        if (sy) |q| try q.write(j, x.pc) else try j.write(null);
+        try j.objectField("old");
+        try agent_json.hex(j, x.old);
+        try j.objectField("new");
+        try agent_json.hex(j, x.new);
+    }
+    try j.endObject();
+}
+
+/// The last instruction, no further back than `max_back` (0: 10,000,000),
+/// that changed register `name` (`ladybug.last-change/1`). The machine
+/// stays where it is.
+export fn lb_reg_last_change_json(m_in: ?*Machine, name: ?[*:0]const u8, max_back: u64, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    const t = liveTimeline(m) orelse return .arg;
+    const want = span(name);
+    if (std.mem.eql(u8, want, "pc") or std.mem.eql(u8, want, "r15")) {
+        m.setError("the pc changes with every instruction (and the state holds it only at block ends): ask lb_last_write_json or a trace instead", .{});
+        return .arg;
+    }
+    const reg = stateReg(m, want) orelse {
+        m.setError("no register '{s}' in the state (a composed register has no history of its own: ask for its parts)", .{want});
+        return .arg;
+    };
+    const back = if (max_back == 0) 10_000_000 else max_back;
+    const now = m.s.retired();
+    const ch = t.lastChange(reg.offset, reg.size, back) catch |e| return timelineErr(m, "lb_reg_last_change_json", e);
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    var jw: std.json.Stringify = .{ .writer = &bytes.writer };
+    writeLastChange(&jw, want, ch, now, @max(t.start, now -| back), symbolsOf(m)) catch return .nomem;
+    return giveJson(m, bytes.written(), out);
+}
+
+/// A register of the state schema by name, or by an alias (sp, lr, pc
+/// as r13..r15 where the schema has no such name).
+fn stateReg(m: *Machine, want: []const u8) ?emu.trace.Reg {
+    const schema = m.s.traceArch().schema;
+    for (schema) |r| if (std.mem.eql(u8, r.name, want)) return r;
+    for (alias_regs, [_][]const u8{ "r13", "r14", "r15" }) |a, real| if (std.mem.eql(u8, want, a)) {
+        for (schema) |r| if (std.mem.eql(u8, r.name, real)) return r;
+    };
+    return null;
+}
+
+// -- data-flow queries (API version 3, PLAN.md M28 AN-1) ------------------------
+
+const dataflow_mod = @import("dataflow.zig");
+
+fn dataflowOff(m: *Machine) void {
+    const f = m.dataflow orelse return;
+    f.deinit();
+    m.gpa.destroy(f);
+    m.dataflow = null;
+}
+
+/// Start a data-flow query: from now on every run propagates labels from
+/// the sources. `spec_json`: `{"sources": ["console", "mmio:0x40011004",
+/// "mem:0x20000000+64:bytes", ...], "branches": ["0x08000400", 134218752]}`
+/// (NULL or no sources: console, fuzz and every device read). A query
+/// already running is replaced.
+export fn lb_dataflow_begin(m_in: ?*Machine, spec_json: ?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    dataflowOff(m);
+    const f = m.gpa.create(dataflow_mod.DataFlow) catch return .nomem;
+    f.* = dataflow_mod.DataFlow.init(m.gpa, m.s);
+    m.dataflow = f;
+    const text = span(spec_json);
+    if (text.len > 0) {
+        const parsed = std.json.parseFromSlice(std.json.Value, m.gpa, text, .{}) catch {
+            dataflowOff(m);
+            m.setError("lb_dataflow_begin: the spec is not JSON", .{});
+            return .arg;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            dataflowOff(m);
+            m.setError("lb_dataflow_begin: the spec is a JSON object: {{\"sources\": [...], \"branches\": [...]}}", .{});
+            return .arg;
+        }
+        if (parsed.value.object.get("sources")) |src| if (src == .array) for (src.array.items) |x| {
+            const str = if (x == .string) x.string else "";
+            const spec = dataflow_mod.Spec.parse(str) catch {
+                m.setError("lb_dataflow_begin: source '{s}': expected console, fuzz, devices, mmio:ADDR[+LEN] or mem:ADDR+LEN[:bytes]", .{str});
+                dataflowOff(m);
+                return .arg;
+            };
+            f.addSource(spec) catch return .nomem;
+        };
+        if (parsed.value.object.get("branches")) |br| if (br == .array) for (br.array.items) |x| {
+            const pc: ?u64 = switch (x) {
+                .integer => |i| if (i >= 0) @intCast(i) else null,
+                .string => |str| std.fmt.parseInt(u64, str, 0) catch null,
+                else => null,
+            };
+            const v = pc orelse {
+                m.setError("lb_dataflow_begin: a branch is an address (a number or \"0x...\")", .{});
+                dataflowOff(m);
+                return .arg;
+            };
+            f.addBranch(v) catch return .nomem;
+        };
+    }
+    f.attach() catch {
+        dataflowOff(m);
+        return .nomem;
+    };
+    return .ok;
+}
+
+/// The query so far: a `ladybug.dataflow/1` object (docs/json.md).
+export fn lb_dataflow_json(m_in: ?*Machine, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    const f = m.dataflow orelse {
+        m.setError("no data-flow query: lb_dataflow_begin first", .{});
+        return .arg;
+    };
+    var bytes: Io.Writer.Allocating = .init(m.gpa);
+    defer bytes.deinit();
+    f.writeJson(&bytes.writer, symbolsOf(m), false) catch return .nomem;
+    return giveJson(m, bytes.written(), out);
+}
+
+/// End the query: runs go back to full speed.
+export fn lb_dataflow_end(m_in: ?*Machine) Status {
+    const m = m_in orelse return .arg;
+    if (m.in_hook) return .reentrant;
+    dataflowOff(m);
+    return .ok;
 }
