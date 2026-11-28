@@ -107,9 +107,29 @@ def find_ghidra(arg):
     return shutil.which("analyzeHeadless")
 
 
+def project_dir(tmp):
+    """Where Ghidra's throwaway project goes: Ghidra refuses a path with an
+    element starting with '.' (percommit's scratch is under
+    tests/firmware/.cache), so then $LADYBUG_GHIDRA_PROJECTS or a fresh
+    directory in /tmp (removed after)."""
+    if not any(p.startswith(".") for p in os.path.abspath(tmp).split(os.sep) if p):
+        return tmp, False
+    base = os.environ.get("LADYBUG_GHIDRA_PROJECTS") or "/tmp"
+    return tempfile.mkdtemp(prefix="lb-ghidra-proj-", dir=base), True
+
+
 def headless(ah, tmp, name, image, script_args, timeout=600):
     out = os.path.join(tmp, f"{name}.dump.json")
-    r = run([ah, tmp, f"proj_{name}", "-import", image, "-overwrite", "-noanalysis",
+    proj, own = project_dir(tmp)
+    try:
+        return _headless(ah, proj, name, image, script_args, out, timeout)
+    finally:
+        if own:
+            shutil.rmtree(proj, ignore_errors=True)
+
+
+def _headless(ah, tmp, name, image, script_args, out, timeout):
+    r = run([ah, tmp, f"proj_{name}","-import", image, "-overwrite", "-noanalysis",
              "-processor", "ARM:LE:32:Cortex", "-scriptPath", f"{TOOLS};{DUMP}",
              "-postScript", "LadybugImport.java", *script_args,
              "-postScript", "LadybugDump.java", out, "-deleteProject"], timeout)
@@ -182,23 +202,9 @@ def main():
             check(True, "ghidra: not installed (--ghidra, $GHIDRA_INSTALL_DIR, /opt/ghidra): the importers' data above is all that was tested")
         else:
             dump, log = headless(ah, tmp, "plc", bare, [tpath, cov])
-            if not check(dump is not None, f"ghidra: analyzeHeadless ({ah}) ran LadybugImport and LadybugDump on the PLC"
-                         + ("" if dump is not None else f": {log[-600:]}")):
-                raise SystemExit
-            gf = {f["address"]: f["name"] for f in dump["functions"]}
-            want = {v: k for k, v in named.items()}
-            hit = sum(1 for addr, nm in want.items() if gf.get(addr) == nm)
-            check(hit >= len(want) * 0.95,
-                  f"ghidra: {hit} of identify's {len(want)} names are Ghidra functions of that name "
-                  f"(HAL_RCC_OscConfig: {gf.get(named.get('HAL_RCC_OscConfig'))})")
-            pcs = {(x["pc"], x["address"]) for f in dm.get("functions", []) for x in f["accesses"]}
-            refs = {(r["from"], r["to"]) for r in dump["refs"]}
-            cm = [r for r in dump["refs"] if r.get("comment", "").startswith(("reads ", "writes "))]
-            check(dump["imported_refs"] >= len(pcs) * 0.95 and len(pcs & refs) >= min(len(refs), len(pcs)) * 0.95 and cm,
-                  f"ghidra: {dump['imported_refs']} imported references for {len(pcs)} device accesses, e.g. {cm[:1]}")
-            in_mod = sum(1 for s, _, mod in bbs if mod == 0)
-            check(dump["coverage_bookmarks"] == in_mod,
-                  f"ghidra: {dump['coverage_bookmarks']} coverage bookmarks for {in_mod} drcov blocks")
+            if check(dump is not None, f"ghidra: analyzeHeadless ({ah}) ran LadybugImport and LadybugDump on the PLC"
+                     + ("" if dump is not None else f": {log[-600:]}")):
+                plc_checks(dump, named, dm, bbs)
             dump2, log2 = headless(ah, tmp, "upy", UPY, [upath])
             if check(dump2 is not None, "ghidra: analyzeHeadless on MicroPython with the SVD's peripherals"
                      + ("" if dump2 is not None else f": {log2[-600:]}")):
@@ -217,6 +223,24 @@ def main():
     bad = sum(not ok for ok, _ in results)
     print(f"ghidra: {len(results) - bad} passed, {bad} failed")
     return 1 if bad else 0
+
+
+def plc_checks(dump, named, dm, bbs):
+    """What the PLC's Ghidra program holds after the import."""
+    gf = {f["address"]: f["name"] for f in dump["functions"]}
+    want = {v: k for k, v in named.items()}
+    hit = sum(1 for addr, nm in want.items() if gf.get(addr) == nm)
+    check(hit >= len(want) * 0.95,
+          f"ghidra: {hit} of identify's {len(want)} names are Ghidra functions of that name "
+          f"(HAL_RCC_OscConfig: {gf.get(named.get('HAL_RCC_OscConfig'))})")
+    pcs = {(x["pc"], x["address"]) for f in dm.get("functions", []) for x in f["accesses"]}
+    refs = {(r["from"], r["to"]) for r in dump["refs"]}
+    cm = [r for r in dump["refs"] if r.get("comment", "").startswith(("reads ", "writes "))]
+    check(dump["imported_refs"] >= len(pcs) * 0.95 and len(pcs & refs) >= min(len(refs), len(pcs)) * 0.95 and cm,
+          f"ghidra: {dump['imported_refs']} imported references for {len(pcs)} device accesses, e.g. {cm[:1]}")
+    in_mod = sum(1 for s, _, mod in bbs if mod == 0)
+    check(dump["coverage_bookmarks"] == in_mod,
+          f"ghidra: {dump['coverage_bookmarks']} coverage bookmarks for {in_mod} drcov blocks")
 
 
 if __name__ == "__main__":

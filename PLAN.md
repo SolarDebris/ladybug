@@ -5460,6 +5460,18 @@ user's view.
   SVD's peripherals volatile blocks with register labels; 16 s for both
   images. The IDA script is not run: no IDA here.
 
+The gate (Debug against this branch's ReleaseFast, a fresh worktree):
+0 failed, 0 skipped -- trace 79 of 79 identical (and -opt1, -defer),
+snapshot 79 restore exactly, fuzz 17 of 17 (numbers unchanged), agent 14,
+mcp 17, identify 34 (18 s), triage 17 (115 s), ghidra 10 (21 s), python
+69, run-lua pass=60, every kernel fingerprint, arch all. Two reruns:
+run-c alone (pass=60; in the full run it raced run-lua's make of the
+same stm32vldiscovery tests, pass=49 and a missing t_unaligned.elf), and
+ghidra after a fix -- Ghidra refuses a project path with a `.`-element
+(percommit's scratch is tests/firmware/.cache), and the check had exited
+0 silently on that; it now prints the failure and puts the throwaway
+project in /tmp (or $LADYBUG_GHIDRA_PROJECTS) when its own path has one.
+
 Not done: device maps for MIPS, Xtensa, AArch64/A32 and x86 (their pc,
 link and delay-slot conventions; MIPS's `btarget`); a sound treatment of
 stores through unknown pointers (they are ignored, so a RAM word can be
