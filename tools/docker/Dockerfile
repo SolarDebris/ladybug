@@ -55,7 +55,7 @@ RUN test "$(zig version)" = 0.16.0 || { echo "Zig $(zig version), not 0.16.0: mo
 RUN zig build -Doptimize=ReleaseFast -p /opt/ladybug --cache-dir /tmp/zig-local \
  && python3 -c "import sys; sys.path.insert(0, 'tests/firmware'); import bench; bench.build_plugins('include')" \
  && for d in tests/firmware/arch/*/ tests/firmware/mips tests/firmware/riscv tests/firmware/x86 tests/firmware/fuzz/arch; do \
-        make -s -C "$d" -j"$(nproc)" >/dev/null || exit 1; done \
+        make -s -C "$d" XT=0 -j"$(nproc)" >/dev/null || exit 1; done \
  && rm -rf /tmp/zig-global /tmp/zig-local
 
 RUN if [ "$WITH_ESP" = 1 ]; then firmware/build_esp32c3.sh qemu && firmware/build_esp32.sh qemu \

@@ -41,7 +41,7 @@ fi
 # (no buildx) would need at the repository root.
 (cd "$REPO" && git ls-files -z --cached --others --exclude-standard \
     | while IFS= read -r -d '' f; do
-        [[ -e "$f" && ! -L "$f" && "$f" != firmware/images* ]] && printf '%s\0' "$f"; done \
+        [[ -e "$f" && "$f" != firmware/images* ]] && printf '%s\0' "$f"; done \
     | sort -zu | tar --null -T - -cf -) \
     | docker build -f tools/docker/Dockerfile --build-arg WITH_ESP="$ESP" -t "$TAG" -
 [[ $CHECK -eq 1 ]] || exit 0
