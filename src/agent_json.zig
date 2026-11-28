@@ -489,6 +489,29 @@ pub fn writeEmu(w: *Io.Writer, s: anytype, f: EmuFields) !void {
         try jw.objectField("hle");
         try part.write(part.ctx, &jw);
     }
+    // The peripherals' Ethernet ports (PLAN.md M28 IO-1); absent when none.
+    if (s.sys.net_ports.items.len > 0) {
+        try jw.objectField("net");
+        try jw.beginArray();
+        for (s.sys.net_ports.items) |np| {
+            const st = np.port.stats;
+            try jw.beginObject();
+            try jw.objectField("peripheral");
+            try jw.write(np.name);
+            try jw.objectField("backend");
+            try jw.write(np.port.spec_backend);
+            try jw.objectField("tx_frames");
+            try jw.write(st.tx_frames);
+            try jw.objectField("tx_bytes");
+            try jw.write(st.tx_bytes);
+            try jw.objectField("rx_frames");
+            try jw.write(st.rx_frames);
+            try jw.objectField("rx_bytes");
+            try jw.write(st.rx_bytes);
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
     try jw.objectField("error");
     try jw.write(null);
     try jw.endObject();

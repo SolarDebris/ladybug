@@ -472,9 +472,152 @@ def t_hw(lb, tmp):
           f"({[l for l in console_lines(r.stdout) if l.startswith('tmp102 2')]})")
 
 
+# -- IO-1 ----------------------------------------------------------------------------------
+
+NET_AN385 = os.path.join(IMG, "an385-net", "app.elf")
+NET_MACHINE = os.path.join(HERE, "io", "an385-net.json")
+sys.path.insert(0, os.path.join(HERE, "io"))
+
+
+def net_machine(d, net, src=NET_MACHINE, name="eth"):
+    def ed(m):
+        for p in m["peripherals"]:
+            if p["name"] == name:
+                p["net"] = net
+    return machine_in(d, src, ed)
+
+
+def with_peer(cmd, sock, timeout=120):
+    """Run `cmd` (which connects to `sock`) against netpeer; the peer's
+    result and the process's output."""
+    import threading
+    import netpeer
+    out = {}
+    th = threading.Thread(target=lambda: out.update(netpeer.run(sock, timeout)))
+    th.start()
+    import time
+    time.sleep(0.3)
+    proc = subprocess.Popen(["timeout", "-s", "KILL", str(timeout + 30)] + cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace")
+    th.join()
+    time.sleep(0.3)
+    proc.kill()
+    o, e = proc.communicate()
+    return out, o, e
+
+
+def peer_ok(r):
+    return (r.get("connected") and r.get("arp") == "52:54:00:12:34:56" and r.get("pings") == 3
+            and r.get("ping_payload_ok") and r.get("tcp_handshake") and r.get("tcp_echo_ok")
+            and r.get("tcp_closed") and r.get("udp_pong"))
+
+
+def peer_line(r):
+    return (f"ARP {r.get('arp')}, {r.get('pings')}/3 pings, TCP echo {r.get('tcp_echo_ok')}, close "
+            f"{r.get('tcp_closed')}, UDP pong {r.get('udp_pong')}, frames {r.get('frames')}"
+            + (f" -- {r.get('error')}" if r.get("error") else ""))
+
+
+def t_net(lb, tmp):
+    import netframes
+    d = os.path.join(tmp, "net")
+    os.makedirs(d, exist_ok=True)
+    sock = f"@lbio-{os.getpid()}"
+    # The scripted peer against ladybug: ARP, ping, TCP echo, UDP.
+    m = net_machine(d, {"socket": sock, "pcap": os.path.join(d, "peer.pcap")})
+    r, o, e = with_peer([lb, "emu", "-M", m, NET_AN385, "--max-insns", "4000000000"], sock)
+    check(peer_ok(r) and "tcp: echoed 36 bytes" in o,
+          f"net (an385, LAN9118): the peer over a socket: {peer_line(r)}")
+    frames = netframes.read_pcap(open(os.path.join(d, "peer.pcap"), "rb").read()) \
+        if os.path.exists(os.path.join(d, "peer.pcap")) else []
+    check(len(frames) == r.get("frames", {}).get("in", -1) + r.get("frames", {}).get("out", -1),
+          f"net: the pcap has every frame both ways ({len(frames)})")
+    # The same firmware and peer on QEMU's mps2-an385.
+    if shutil.which("qemu-system-arm"):
+        qc = os.path.join(d, "qemu.console")
+        r, _, e = with_peer(["qemu-system-arm", "-M", "mps2-an385", "-display", "none", "-monitor", "none",
+                             "-kernel", NET_AN385, "-serial", "file:" + qc, "-netdev",
+                             f"stream,id=n0,server=off,addr.type=unix,addr.path={sock[1:]},addr.abstract=on",
+                             "-net", "nic,netdev=n0,model=lan9118"], sock)
+        qtext = open(qc).read() if os.path.exists(qc) else ""
+        check(peer_ok(r) and console_lines(qtext)[:3] == console_lines(o)[:3],
+              f"net: QEMU's mps2-an385 with the same peer: {peer_line(r)}; the first three console lines "
+              f"{'the same' if console_lines(qtext)[:3] == console_lines(o)[:3] else 'differ'}")
+    else:
+        check(False, "net: qemu-system-arm is not installed")
+
+    # A pcap replayed, deterministically: ARP, two pings, a UDP ping.
+    who = netframes.eth(b"\xff" * 6, 0x0806, netframes.arp(1, b"\0" * 6, netframes.GUEST_IP))
+    pin = netframes.pcap([who, netframes.icmp_echo(1, b"A" * 24), netframes.icmp_echo(2, b"B" * 24),
+                          netframes.udp_frame(b"\x00\x00")])
+    open(os.path.join(d, "in.pcap"), "wb").write(pin)
+    outs = []
+    for k in (1, 2):
+        m = net_machine(d, {"pcap_in": "in.pcap", "gap": 200000, "pcap": f"out{k}.pcap"})
+        rr = run([lb, "emu", "-M", m, NET_AN385, "--max-insns", "6000000", "--json"], 300)
+        outs.append((rr, open(os.path.join(d, f"out{k}.pcap"), "rb").read()))
+    rr, p1 = outs[0]
+    fr = netframes.read_pcap(p1)
+    sent = [f for f in fr if f[6:12] == netframes.GUEST_MAC]
+    kinds = []
+    for f in sent:
+        if f[12:14] == b"\x08\x06":
+            kinds.append("arp-reply" if f[21] == 2 else "arp-request")
+        elif f[23] == 1 and f[34] == 0:
+            kinds.append("echo-reply")
+        elif f[23] == 17 and f[42:46] == b"pong":
+            kinds.append("pong")
+    try:
+        nj = json.loads(rr.stdout).get("net") or []
+    except ValueError:
+        nj = []
+    check([k for k in kinds if k != "arp-request"] == ["arp-reply", "echo-reply", "echo-reply", "pong"]
+          and p1 == outs[1][1] and nj and nj[0].get("rx_frames") == 4 and nj[0].get("tx_frames") == len(sent)
+          and nj[0].get("backend") == "pcap",
+          f"net: a pcap replayed: the guest's frames {kinds}; two runs, the same pcap bytes "
+          f"({p1 == outs[1][1]}); emu --json net {nj}")
+
+    # Packet fuzzing finds the planted bug (firmware/io/net/app.c's set_name).
+    fz = os.path.join(d, "fuzz")
+    os.makedirs(os.path.join(fz, "seeds"), exist_ok=True)
+    open(os.path.join(fz, "seeds", "udp.bin"), "wb").write(netframes.seed())
+    m = net_machine(fz, {"fuzz": True})
+    rf = run([lb, "fuzz", "--machine", m, "--corpus", os.path.join(fz, "seeds"), "--out", os.path.join(fz, "out"),
+              "--start", "pc=net_idle", "--iters", "20000", "--max-insns", "200000", "--seed", "1",
+              "--stop-on-crash", NET_AN385], 600)
+    text = rf.stdout + rf.stderr
+    import re
+    mm = re.search(r"first crash: exec (\d+)", text)
+    crash = os.path.join(fz, "out", "crashes", "id-000001")
+    data = open(crash, "rb").read() if os.path.exists(crash) else b""
+    # The crash's frame: a UDP command 1 to port 7777 with a length past the buffer.
+    payload, at = b"", 0
+    while at + 2 <= len(data):
+        n = struct.unpack("<H", data[at:at + 2])[0]
+        f = data[at + 2:at + 2 + n]
+        at += 2 + n
+        if len(f) >= 44 and f[36:38] == b"\x1e\x61" and f[42] == 1:
+            payload = f[42:]
+    planted = len(payload) >= 2 and payload[1] > 16
+    rp = run([lb, "emu", "--machine", m, "--input", crash, "--start", "pc=net_idle", "--stop-on-fault",
+              "--max-insns", "3000000", NET_AN385], 120) if data else None
+    stop = re.search(r"^stop: (.*)$", (rp.stdout + rp.stderr) if rp else "", re.M)
+    check(mm is not None and planted and stop and "input-exhausted" not in stop.group(1),
+          f"net: packet fuzzing from a valid UDP seed finds the planted overflow at exec "
+          f"{mm.group(1) if mm else None} (command 1, length {payload[1] if len(payload) > 1 else None}); "
+          f"replayed: {stop.group(1) if stop else None}")
+
+    # TAP: refused with the reason unless the user has one; never configured.
+    m = net_machine(d, {"tap": "lbio-notap0"})
+    rt = run([lb, "emu", "-M", m, NET_AN385, "--max-insns", "1000"], 60)
+    check(rt.returncode == 3 and "CAP_NET_ADMIN" in rt.stderr or rt.returncode == 0,
+          f"net: a TAP this user cannot open: exit {rt.returncode}, {rt.stderr.strip()[-160:]}")
+
+
 # -- driver ---------------------------------------------------------------------------------
 
-PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH])}
+PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH]),
+         "net": (t_net, [NET_AN385])}
 
 
 def main():

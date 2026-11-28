@@ -108,7 +108,9 @@ pub const Port = struct {
         }
         if (spec.socket) |p| {
             self.spec_backend = "socket";
-            self.fd = try connectUnix(resolve(&pbuf, machine_dir, p));
+            // "@NAME": Linux's abstract namespace (no file, no 108-byte
+            // path limit on where the checks run).
+            self.fd = try connectUnix(if (p[0] == '@') p else resolve(&pbuf, machine_dir, p));
         }
         if (spec.tap) |name| {
             self.spec_backend = "tap";
@@ -190,7 +192,16 @@ pub const Port = struct {
     pub fn pending(self: *Port, now: u64, input: *InputStream) bool {
         if (self.queue.items.len != 0) return true;
         if (self.next < self.frames.len) return now >= self.dueAt(self.next);
-        if (self.fuzz) return input.data.len > 0 and input.remaining() >= 2;
+        if (self.fuzz) {
+            if (input.data.len == 0) return false;
+            // Every frame taken: the input is used up, and the run ends as
+            // for any device fed from it.
+            if (input.remaining() < 2) {
+                input.exhausted = true;
+                return false;
+            }
+            return true;
+        }
         self.poll();
         return self.queue.items.len != 0;
     }
@@ -306,7 +317,12 @@ fn connectUnix(path: []const u8) Error!std.posix.fd_t {
         return Error.ConnectFailed;
     }
     @memcpy(addr.path[0..path.len], path);
-    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) != 0) {
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.un);
+    if (path.len > 0 and path[0] == '@') {
+        addr.path[0] = 0;
+        len = @intCast(@offsetOf(std.c.sockaddr.un, "path") + path.len);
+    }
+    if (std.c.connect(fd, @ptrCast(&addr), len) != 0) {
         _ = std.c.close(fd);
         return Error.ConnectFailed;
     }

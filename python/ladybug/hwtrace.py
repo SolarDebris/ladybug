@@ -603,7 +603,9 @@ def diff_reference(image: str, path: str, *, machine: str | None, lb: str, max_i
     scope = header.get("scope", "windows")
     obj["scope"] = scope
     wins = sorted({r["addr"] & ~0x3FF for r in ref if "bus" not in r})
-    tmp = workdir or tempfile.mkdtemp(prefix="lb-hwdiff-")
+    # Removed when the function returns (the object's finalizer).
+    tmpdir = None if workdir else tempfile.TemporaryDirectory(prefix="lb-hwdiff-")
+    tmp = workdir or tmpdir.name
     log = os.path.join(tmp, "ladybug.jsonl")
     cmd = ["timeout", "-s", "KILL", str(int(timeout)), lb, "emu"]
     if machine:

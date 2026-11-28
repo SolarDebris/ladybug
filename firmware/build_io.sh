@@ -51,7 +51,7 @@ F4DEV_SHA=
 LFS_COMMIT=6cb4e86540eca0d9ba62500a298385c9d863c8be     # littlefs v2.11.3
 LFS_SHA=4803faf6db6c60093558a315a10c50926d2cfa5668a3f03fa2523fd09b10b747
 LWIP_COMMIT=77dcd25a72509eb83f72b033d219b1d40cd8eb95    # lwip STABLE-2_2_1_RELEASE
-LWIP_SHA=
+LWIP_SHA=85a09ebe68c260d4876e800220588e5a0b624266c994cc25da978210c2813f14
 
 # What the builds give (two clean builds, the same bytes).
 G474BUS_SHA=
@@ -165,9 +165,42 @@ build_g474bus() {
     python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(d + b'\xff'*((4<<20)-len(d)))" "$fat" "$DEST/stm32g474-bus/flash.img"
 }
 
+# lwIP's core, IPv4 and Ethernet sources (what NO_SYS with the raw API needs).
+lwip_sources() {
+    local l="$1" f
+    for f in init def inet_chksum ip mem memp netif pbuf raw stats sys tcp tcp_in tcp_out timeouts udp; do
+        echo "$l/src/core/$f.c"
+    done
+    for f in etharp icmp ip4 ip4_addr ip4_frag; do echo "$l/src/core/ipv4/$f.c"; done
+    echo "$l/src/netif/ethernet.c"
+}
+
+build_an385net() {
+    local bin; bin="$(arm_toolchain)"
+    local lwip; lwip="$(gh lwip-tcpip/lwip "$LWIP_COMMIT" "$LWIP_SHA" lwip)"
+    local b="$WORK/build/an385-net" n="$SRCDIR/net"
+    rm -rf "$b"; mkdir -p "$b"
+    local cflags=(-mcpu=cortex-m3 -mthumb -Os -g -ffunction-sections -fdata-sections -Wall
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -I"$n" -I"$lwip/src/include")
+    local objs=() f o
+    for f in $(lwip_sources "$lwip") "$n/app.c" "$n/main_an385.c"; do
+        o="$b/$(basename "$(dirname "$f")")_$(basename "$f" .c).o"
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+        objs+=("$o")
+    done
+    "$bin/arm-none-eabi-gcc" -mcpu=cortex-m3 -mthumb -nostartfiles -T "$n/an385.ld" \
+        --specs=nano.specs --specs=nosys.specs -Wl,--gc-sections -Wl,--build-id=none \
+        -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
+    mkdir -p "$DEST/an385-net"
+    cp "$b/app.elf" "$DEST/an385-net/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/an385-net/app.elf"
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_an385net; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     g474bus) build_g474bus ;;
+    an385net) build_an385net ;;
     *) echo "usage: $0 [--verify|g474bus|an385net|f407net]" >&2; exit 2 ;;
 esac
