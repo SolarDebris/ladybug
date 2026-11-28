@@ -539,6 +539,12 @@ pub fn Engine(comptime Arch: type) type {
         /// turn ends at the next boundary (QEMU's qemu_timer_notify_cb
         /// kicking the running vCPU).
         kicked: bool = false,
+        /// Several cores, traced as QEMU's per-core dumps are paired (the
+        /// ESP32's oracle): the line of a turn's last instruction stays held
+        /// until the core next starts an instruction, and shows its state
+        /// then -- an interrupt taken at the start of its next turn, a reset
+        /// another core gave it -- in the order the lines are released.
+        hold_trace: bool = false,
         /// The instruction whose fault was last delivered, and how many
         /// times in a row: see `retireFault`.
         last_fault_pc: u64 = std.math.maxInt(u64),
@@ -1030,6 +1036,14 @@ pub fn Engine(comptime Arch: type) type {
             w.print("{s} cpu={d}\n", .{ body, self.core_index }) catch {};
         }
 
+        /// The line held back, out (`hold_trace`: at the end of a run).
+        pub fn releaseHeldTrace(self: *Self) void {
+            const held = self.trace_held != null;
+            self.traceRelease();
+            if (held) if (self.trace_rec) |r| r.release();
+            if (self.trace_out) |w| w.flush() catch {};
+        }
+
         /// Write the held line out.
         fn traceRelease(self: *Self) void {
             if (self.trace_held == null) return;
@@ -1153,9 +1167,11 @@ pub fn Engine(comptime Arch: type) type {
                 self.on_block == null and self.on_pc == null and self.stop_at == null and
                 self.space.models == null;
             defer if (self.tracing()) {
-                const held = self.trace_held != null;
-                self.traceRelease();
-                if (held) if (self.trace_rec) |r| r.release();
+                if (!self.hold_trace) {
+                    const held = self.trace_held != null;
+                    self.traceRelease();
+                    if (held) if (self.trace_rec) |r| r.release();
+                }
                 if (self.trace_out) |w| w.flush() catch {};
             };
 
@@ -1204,7 +1220,7 @@ pub fn Engine(comptime Arch: type) type {
                     if (self.arch.pc() != pc_before) self.last_exit = .none;
                     // An exception taken between instructions belongs, in the
                     // trace, to the line of the instruction before it.
-                    if (self.trace_held) |held| if (self.arch.pc() != pc_before) {
+                    if (self.trace_held) |held| if (self.arch.pc() != pc_before or self.hold_trace) {
                         if (self.trace_rec) |r| r.rehold(self.env.state);
                         self.traceHold(held);
                     };
@@ -1270,6 +1286,22 @@ pub fn Engine(comptime Arch: type) type {
                     return .max_insns;
                 };
                 idle_wakes = 0; // the CPU is awake and about to run a block
+                // An instruction's time with no instruction run (Xtensa's
+                // yield under QEMU's -icount, after a CCOMPARE or CCOUNT
+                // write): the machine clock moves on by one, and with several
+                // cores the turn is over (EXCP_YIELD ends the vCPU's).
+                if (comptime @hasDecl(Arch, "takeYieldTick")) {
+                    if (self.arch.takeYieldTick()) {
+                        self.sleep_offset +%= 1;
+                        // The held line (the writing instruction's) waits
+                        // for the core's next block, as in the fork's traces.
+                        if (self.smp) {
+                            self.turn_over = true;
+                            return .max_insns;
+                        }
+                        continue;
+                    }
+                }
 
                 if (self.space.code_written) try self.invalidateWritten();
 

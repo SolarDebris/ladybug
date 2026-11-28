@@ -143,7 +143,9 @@ tracecheck.json):
                  (RISC-V's at both XLENs, and riscv(64)-gc-disas the gc
                  harts' F/D/B/Zicond, llvm-objdump where capstone 5 has
                  nothing; Xtensa's, objdump, for dc233c and lx106, skipped
-                 without firmware/build_xtensa.sh's toolchain)
+                 without firmware/build_xtensa.sh's toolchain, and the
+                 ESP32's against ESP-IDF's objdump, skipped without
+                 firmware/build_esp32.sh's)
   riscv-gc-fuzz, riscv64-gc-fuzz
                  tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
                  programs per XLEN against QEMU 11's gc hart, every
@@ -177,6 +179,16 @@ tracecheck.json):
                  esp32c3-kernel, its trace from reset by fingerprint;
                  esp32c3-crypto (the reference build) and esp32c3-echo, M23's
                  crypto app and uart_echo (linux/esp32c3_crypto.py, _echo.py)
+  esp32-hello    linux/esp32_hello.py: ESP-IDF's hello_world on the ESP32 (two
+                 LX6 cores), two boots' console -- through the software reset
+                 -- against Espressif's QEMU fork's, ESP-IDF's log timestamps
+                 masked for now (skipped without firmware/build_esp32.sh's
+                 images); esp32-kernel, both cores' trace from reset by
+                 fingerprint, its first 55M instructions (the reference
+                 build); and
+                 esp32-isa, xtensa/esp32_isa.py: the ESP32 core's FPU,
+                 booleans, options, run-time clock and two cores against the
+                 fork's -M esp32 -kernel, trace for trace
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -310,6 +322,10 @@ CHECKS = [
     C("xtensa-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000"], est=5),
     C("xtensa-lx106-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
                              "--core", "lx106"], est=5),
+    # The ESP32's core against ESP-IDF's xtensa-esp32-elf objdump
+    # (firmware/build_esp32.sh): skipped without it.
+    C("xtensa-esp32-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
+                             "--core", "esp32"], est=5),
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
       est=30),
@@ -387,6 +403,19 @@ CHECKS = [
                                 "--fingerprint", f"{HERE}/riscv/expected/esp32c3-crypto.kernel.sha1",
                                 "--machine", f"{REPO}/machines/esp32c3.json",
                                 f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
+    # ESP-IDF's hello_world on the ESP32 against Espressif's QEMU fork (PLAN.md
+    # M23, ESP-2): two boots' console (200M instructions, the reference
+    # build; ESP-IDF's log timestamps masked until the two-core schedule after
+    # the APP_CPU starts is the fork's -- PLAN.md's ESP-2 entry), both cores'
+    # trace from reset by fingerprint as far as it agrees (55M), and the ESP32
+    # core's own tests against the fork's -M esp32 -kernel; skipped without
+    # the images (firmware/build_esp32.sh).
+    C("esp32-hello", [f"{HERE}/linux/esp32_hello.py", "--ladybug", "{ref}", "--mask-times"], mem=1, est=30),
+    C("esp32-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "55000000",
+                       "--fingerprint", f"{HERE}/xtensa/expected/esp32-hello.kernel.sha1",
+                       "--machine", f"{REPO}/machines/esp32.json",
+                       f"{REPO}/firmware/images/esp32/hello_world/flash.bin"], mem=1, est=200),
+    C("esp32-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}"], mem=1, est=240),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
@@ -441,7 +470,7 @@ STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
               "riscv-disas", "riscv64-disas", "riscv-gc-disas", "riscv64-gc-disas", "x86-disas", "xtensa-disas",
-              "xtensa-lx106-disas", "arch")
+              "xtensa-lx106-disas", "xtensa-esp32-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

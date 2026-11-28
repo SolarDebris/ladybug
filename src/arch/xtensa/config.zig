@@ -1,13 +1,16 @@
 //! Xtensa core configurations (PLAN.md M20, Xtensa): what QEMU's
 //! target/xtensa/core-<name>/core-isa.h says about a core, through its
 //! overlay_tool.h, as a comptime value the CPU and the lifter are generic
-//! over. Two are modelled: dc233c (QEMU's lx60 board, Linux: windowed
-//! registers, loops, MAC16, the full MMU) and lx106 (the ESP8266's core:
-//! CALL0 only, region protection, no MAC16, no DIV32).
+//! over. Three are modelled: dc233c (QEMU's lx60 board, Linux: windowed
+//! registers, loops, MAC16, the full MMU), lx106 (the ESP8266's core:
+//! CALL0 only, region protection, no MAC16, no DIV32) and esp32 (the
+//! ESP32's LX6, Espressif's fork's core-esp32: 64 physical registers,
+//! booleans, the single-precision FPU as coprocessor 0, region
+//! protection, unaligned accesses done by the hardware).
 
 const std = @import("std");
 
-pub const IntType = enum { level, edge, nmi, software, timer };
+pub const IntType = enum { level, edge, nmi, software, timer, profiling };
 
 pub const Mmu = enum {
     /// The full MMU with page table (ITLB/DTLB with autorefill ways).
@@ -39,6 +42,28 @@ pub const Config = struct {
     dcache: bool = false,
     release_sync: bool,
     threadptr: bool,
+    /// EXPSTATE, a user register.
+    expstate: bool = false,
+    /// The boolean registers (BR, SR 4): ANDB..., ANY4..., BF/BT, MOVF/MOVT.
+    booleans: bool = false,
+    /// The single-precision FPU of a DFPU core (XCHAL_HAVE_DFPU_SINGLE_ONLY:
+    /// QEMU's xtensa_fpu_opcodes with the fpu2k arithmetic helpers) as
+    /// coprocessor 0: f0-f15, FCR and FSR; the F64R_LO/F64R_HI/F64S user
+    /// registers (their RUR/WUR are no-ops in QEMU).
+    fpu: bool = false,
+    /// S32NB.
+    s32nb: bool = false,
+    /// The cache instructions (DHWB ... IHI, III); none on a core without
+    /// caches.
+    cache_ops: bool = true,
+    /// The disassembler shows RER's and WER's operands (the ESP32's binutils).
+    er_operands: bool = false,
+    /// Unaligned loads and stores are done by the hardware
+    /// (XCHAL_UNALIGNED_LOAD_HW, no exception option): only the ops QEMU
+    /// marks MO_ALIGN (L32AI, S32RI, S32C1I) have their address rounded down.
+    unaligned_hw: bool = false,
+    /// MEMCTL's writable bits (null: no MEMCTL).
+    memctl_mask: ?u32 = null,
     coprocessor: bool,
     /// MISC0.. registers.
     nmisc: u32,
@@ -69,6 +94,9 @@ pub const Config = struct {
     vec_window: u32 = 0,
     vec_level: [8]u32,
     reset_vector: u32,
+    /// The static vector select's other reset vector (XCHAL_RESET_VECTOR0;
+    /// `reset_vector` is VECTOR1, selected out of reset), if any.
+    reset_vector0: ?u32 = null,
     configid: [2]u32,
     clock_hz: u64,
     /// The special registers this core's ISA has (QEMU's -d cpu lists
@@ -154,6 +182,11 @@ pub const SR = struct {
 pub const UR = struct {
     pub const EXPSTATE = 230;
     pub const THREADPTR = 231;
+    pub const FCR = 232;
+    pub const FSR = 233;
+    pub const F64R_LO = 234;
+    pub const F64R_HI = 235;
+    pub const F64S = 236;
 };
 
 /// QEMU's dc233c, as `-M lx60 -cpu dc233c` runs it.
@@ -217,6 +250,7 @@ pub const dc233c: Config = .{
     },
     .sysrom = 0xfe000000,
     .sysram = 0x00000000,
+    .expstate = true,
 };
 
 /// QEMU's lx106, as `-M lx60-nommu -cpu lx106` runs it.
@@ -272,7 +306,80 @@ pub const lx106: Config = .{
     .sysram = 0x60000000,
 };
 
-pub const all = [_]Config{ dc233c, lx106 };
+/// Espressif's fork's esp32 core (target/xtensa/core-esp32/core-isa.h), as
+/// `-M esp32` runs it on both CPUs.
+pub const esp32: Config = .{
+    .name = "esp32",
+    .nareg = 64,
+    .windowed = true,
+    .loops = true,
+    .mac16 = true,
+    .mul16 = true,
+    .mul32 = true,
+    .mul32_high = true,
+    .div32 = true,
+    .nsa = true,
+    .minmax = true,
+    .sext = true,
+    .clamps = true,
+    .extended_l32r = false,
+    .s32c1i = true,
+    .atomctl = true,
+    .release_sync = true,
+    .threadptr = true,
+    .expstate = true,
+    .booleans = true,
+    .fpu = true,
+    .s32nb = true,
+    .cache_ops = false,
+    .er_operands = true,
+    .unaligned_hw = true,
+    .memctl_mask = 0x7,
+    .coprocessor = true,
+    .nmisc = 4,
+    .nibreak = 2,
+    .ndbreak = 2,
+    .mmu = .region,
+    .ninterrupt = 32,
+    .int_level = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 7, 3, 5, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 3, 4, 3, 4, 5 },
+    .int_type = &.{
+        .level, .level, .level, .level,    .level, .level, .timer, .software, .level, .level, .edge,
+        .profiling, .level, .level, .nmi,  .timer, .timer, .level, .level,    .level, .level, .level,
+        .edge,  .level, .level, .level,    .level, .level, .edge,  .software, .edge,  .level,
+    },
+    .nlevel = 7,
+    .excm_level = 3,
+    .debug_level = 6,
+    .nmi_level = 7,
+    .timerint = &.{ 6, 15, 16 },
+    .extint = &.{ 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31 },
+    .vecbase = 0x40000000,
+    .vec_kernel = 0x300,
+    .vec_user = 0x340,
+    .vec_double = 0x3c0,
+    .vec_window = 0,
+    .vec_level = .{ 0, 0, 0x180, 0x1c0, 0x200, 0x240, 0x280, 0x2c0 },
+    .reset_vector = 0x40000400,
+    .reset_vector0 = 0x50000000,
+    .configid = .{ 0xc2bcfffe, 0x1cc5fe96 },
+    .clock_hz = 40_000_000,
+    .srs = &.{
+        SR.LBEG,     SR.LEND,        SR.LCOUNT,     SR.BR,         SR.ACCLO,   SR.ACCHI,       SR.M0,
+        SR.M0 + 1,   SR.M0 + 2,      SR.M0 + 3,     SR.MMID,        SR.DDR,     SR.CONFIGID0,   SR.CONFIGID1,
+        SR.INTSET,   SR.INTCLEAR,    SR.CCOUNT,     SR.PRID,        SR.ICOUNT,  SR.CCOMPARE0,   SR.CCOMPARE0 + 1,
+        SR.CCOMPARE0 + 2, SR.VECBASE, SR.EPC1,      SR.EPC1 + 1,    SR.EPC1 + 2, SR.EPC1 + 3,   SR.EPC1 + 4,
+        SR.EPC1 + 5, SR.EPC1 + 6,    SR.EXCSAVE1,   SR.EXCSAVE1 + 1, SR.EXCSAVE1 + 2, SR.EXCSAVE1 + 3, SR.EXCSAVE1 + 4,
+        SR.EXCSAVE1 + 5, SR.EXCSAVE1 + 6, SR.EPS2, SR.EPS2 + 1,    SR.EPS2 + 2, SR.EPS2 + 3,   SR.EPS2 + 4,
+        SR.EPS2 + 5, SR.EXCCAUSE,    SR.DEPC,       SR.EXCVADDR,    SR.WINDOWBASE, SR.WINDOWSTART, SR.MEMCTL,
+        SR.SAR,      SR.PS,          SR.MISC0,      SR.MISC0 + 1,   SR.MISC0 + 2, SR.MISC0 + 3, SR.INTENABLE,
+        SR.DBREAKA0, SR.DBREAKC0,    SR.DBREAKA0 + 1, SR.DBREAKC0 + 1, SR.IBREAKA0, SR.IBREAKA0 + 1, SR.IBREAKENABLE,
+        SR.ICOUNTLEVEL, SR.DEBUGCAUSE, SR.CPENABLE, SR.SCOMPARE1,   SR.ATOMCTL,
+    },
+    .sysrom = 0x40000000,
+    .sysram = 0x3ffae000,
+};
+
+pub const all = [_]Config{ dc233c, lx106, esp32 };
 
 pub fn named(name: []const u8) ?Config {
     inline for (all) |c| if (std.mem.eql(u8, c.name, name)) return c;
