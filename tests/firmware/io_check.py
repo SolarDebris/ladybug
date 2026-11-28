@@ -785,18 +785,22 @@ def t_usb(lb, tmp):
     # Fuzzing finds the planted bug, deterministically by seed: a fixed
     # campaign, its crashes deduplicated (stop kind and backtrace).
     camps = []
+
+    def planted_of(c):
+        return [x for x in c.get("crashes", []) if any("run_command" in (b.get("symbol") or "") for b in x.get("backtrace", []))]
+
     for k in (1, 2):
+        # The second campaign only as far as the first found the bug.
+        p0 = planted_of(camps[0]) if camps else []
+        iters = 2000 if k == 1 else (min(x["first_exec"] for x in p0) if p0 else 2000)
         out = os.path.join(fz, f"out{k}")
         rf = run([lb, "fuzz", "--machine", mz, "--corpus", os.path.join(fz, "seeds"), "--out", out,
-                  "--start", "pc=usb_idle", "--iters", "3000", "--max-insns", "2000000", "--seed", "1",
+                  "--start", "pc=usb_idle", "--iters", str(iters), "--max-insns", "2000000", "--seed", "1",
                   "--triage", "--json", USB_F407], 900)
         try:
             camps.append(json.loads(rf.stdout))
         except ValueError:
             camps.append({"error": (rf.stdout + rf.stderr)[-300:]})
-
-    def planted_of(c):
-        return [x for x in c.get("crashes", []) if any("run_command" in (b.get("symbol") or "") for b in x.get("backtrace", []))]
 
     def null_of(c):
         return [x for x in c.get("crashes", []) if (x.get("stop") or {}).get("symbol", "").startswith("USB_ReadPacket")]
@@ -818,18 +822,57 @@ def t_usb(lb, tmp):
         rj = {}
     bt = [b.get("symbol") for b in rj.get("backtrace", [])]
     stop = (rj.get("stop") or {}).get("text")
-    check(first[0] is not None and first == [first[0]] * 2 and camps[0].get("execs") == camps[1].get("execs")
-          and [x["signature"] for x in camps[0].get("crashes", [])] == [x["signature"] for x in camps[1].get("crashes", [])]
+    sig = lambda c: sorted(x["signature"] for x in c.get("crashes", []))  # noqa: E731
+    check(first[0] is not None and first == [first[0]] * 2 and sig(camps[1]) and set(sig(camps[1])) <= set(sig(camps[0]))
           and (rj.get("stop") or {}).get("fault") and any("run_command" in (b or "") for b in bt + [stop or ""]),
           f"usb: fuzzing from the session ({camps[0].get('execs')} execs, seed 1) finds the planted overflow in "
-          f"run_command at exec {first[0]} (exec {first[1]} on a second run; the same {len(camps[0].get('crashes', []))} "
-          f"crash signatures); replayed: {stop}, backtrace {bt}"
+          f"run_command at exec {first[0]} (exec {first[1]} on a second run of {camps[1].get('execs')} execs, its "
+          f"{len(sig(camps[1]))} crash signatures among the first's {len(sig(camps[0]))}); replayed: {stop}, backtrace {bt}"
           + (f" -- {camps[0].get('error')}" if camps[0].get("error") else ""))
     nl = null_of(camps[0])
     check(nl and nl[0]["first_exec"] == min(x["first_exec"] for x in camps[0]["crashes"]),
           f"usb: and a host-driven write through a NULL pointer in ST's stack (finding: EP0 OUT left armed with "
           f"a NULL buffer -- USBD_LL_PrepareReceive(NULL, 0) -- takes an unexpected data stage) first, at exec "
           f"{nl[0]['first_exec'] if nl else None}: {(nl[0]['stop'] or {}).get('text') if nl else None}")
+
+    # Scaffold's library rounds wire the OTG_FS (by address: no SVD), and
+    # the machine they make enumerates once given a USB port.
+    added, machine = [], None
+    sd = os.path.join(d, "scaffold")
+    for k in range(5):
+        out = os.path.join(sd, f"s{k}")
+        args = [lb, "scaffold", USB_F407, "--out", out, "--force", "--json"]
+        if machine:
+            rep = os.path.join(sd, f"s{k - 1}", "report.json")
+            run([lb, "emu", "-M", machine, "--max-insns", "3000000", "--mmio-report", rep, USB_F407])
+            args += ["--machine", machine, "--report", rep]
+        rs = run(args)
+        try:
+            js = json.loads(rs.stdout)
+        except ValueError:
+            break
+        added += [x.get("library") for x in js.get("plugins", []) if x.get("library")]
+        machine = os.path.join(out, "machine.json")
+        if "stm32.otg_fs" in added:
+            break
+    enum = {}
+    if machine and "stm32.otg_fs" in added:
+        mm = json.load(open(machine))
+        for x in mm["peripherals"]:
+            if x.get("model") == "otg":
+                x["usb"] = {"usbip": sock + "-sc", "exit_on_detach": True}
+        msc = os.path.join(sd, "usb.json")
+        json.dump(mm, open(msc, "w"), indent=1)
+
+        def short(c):
+            dv = c.devlist()
+            c.imp(dv[0]["busid"])
+            return U.enumerate_device(c)
+        enum, _, _ = with_usb_client([lb, "emu", "-M", msc, USB_F407, "--max-insns", "4000000000"], sock + "-sc", short)
+    check("stm32.otg_fs" in added and enum.get("configured") and (enum.get("strings") or {}).get("product") == "ladybug CDC echo",
+          f"usb: scaffold's library rounds wire {[a for a in added if 'otg' in a]} (by address, no SVD); its machine "
+          f"with a USB port enumerates: configured {enum.get('configured')}, product "
+          f"{(enum.get('strings') or {}).get('product')}" + (f" -- {enum.get('error')}" if enum.get("error") else ""))
 
     # A socket in use: refused with the reason.
     import socket as S

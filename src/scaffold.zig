@@ -1073,6 +1073,20 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         if (plugins.items.len == 0) try plan.note("the report has no unmodelled device the machine does not map", .{});
     } else try plan.note("no --report: no device models; run emu --mmio-report with this machine, then scaffold --machine {s}/machine.json --report", .{o.out});
 
+    // An NVIC that has every interrupt a model was wired to (an F4's OTG_FS
+    // is 67, past ARMv7-M's default of 64).
+    if (isMArch(plan.arch) and !std.mem.eql(u8, plan.arch, "armv6m")) if (machine_obj.get("peripherals")) |pv| if (pv == .array) {
+        var top: i64 = -1;
+        for (pv.array.items) |pe| if (pe == .object) if (pe.object.get("irq")) |iv| if (iv == .integer) {
+            top = @max(top, iv.integer);
+        };
+        const have: i64 = if (machine_obj.get("nvic_irqs")) |nv| (if (nv == .integer) nv.integer else 64) else 64;
+        if (top >= have and top < 496) {
+            try machine_obj.put(a, "nvic_irqs", .{ .integer = top + 1 });
+            try plan.note("nvic_irqs {d}: a model is wired to interrupt {d}, past the NVIC's {d}", .{ top + 1, top, have });
+        }
+    };
+
     // Write it all.
     Io.Dir.cwd().createDirPath(io, o.out) catch |e| {
         try err.print("ladybug scaffold: cannot create '{s}': {t}\n", .{ o.out, e });
