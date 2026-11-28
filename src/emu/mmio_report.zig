@@ -561,7 +561,12 @@ pub const Report = struct {
             try jw.endObject();
         };
         for (self.regs.values()) |*r| {
-            if (r.rb_count > 0) {
+            // The M profile's AIRCR: VECTKEY is written 0x05fa and reads
+            // 0xfa05 by design -- not a finding (AG-7: it was the G474's
+            // second pattern, ahead of real ones).
+            const aircr_key = r.addr == 0xe000_ed0c and r.rb_match != r.rb_count and
+                if (r.rb_mismatch) |mm| (mm.written ^ mm.read) & 0xffff == 0 and mm.written >> 16 == 0x05fa else false;
+            if (r.rb_count > 0 and !aircr_key) {
                 line.clearRetainingCapacity();
                 var nb: [96]u8 = undefined;
                 const name = regName(ctx, r.addr, &nb);
