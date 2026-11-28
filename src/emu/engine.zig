@@ -1289,8 +1289,8 @@ pub fn Engine(comptime Arch: type) type {
                 if (comptime @hasDecl(Arch, "takeYieldTick")) {
                     if (self.arch.takeYieldTick()) {
                         self.sleep_offset +%= 1;
-                        // The yielding TB's dump pairs the line before it.
-                        if (self.hold_trace) self.releaseHeldTrace();
+                        // The held line (the writing instruction's) waits
+                        // for the core's next block, as in the fork's traces.
                         if (self.smp) {
                             self.turn_over = true;
                             return .max_insns;

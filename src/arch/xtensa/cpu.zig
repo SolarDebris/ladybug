@@ -22,6 +22,7 @@ const Mode = lift.Mode;
 const Cause = lift.Cause;
 const HelperId = lift.HelperId;
 const mmu_mod = @import("mmu.zig");
+const dec = @import("decode.zig");
 const sf = @import("../../ir/softfloat.zig");
 const esp32 = @import("esp32.zig");
 
@@ -285,7 +286,7 @@ pub fn Core(comptime cfg: Config) type {
                     self.sleeping = false;
                     // xtensa_runstall's qemu_cpu_kick: in round-robin mode the
                     // running core's turn ends.
-                    self.space.kickRunning();
+                    self.space.kickRunning(self.opts.index);
                 }
                 self.exit_request = true;
             }
@@ -339,6 +340,7 @@ pub fn Core(comptime cfg: Config) type {
                 self.sleep_pc = self.state.pc;
                 self.regs.sleep_at = self.last_retired + 1;
                 self.exit_request = true;
+                self.space.resetAsked(self.opts.index);
             }
 
             /// Virtual time at machine clock `t` (ns).
@@ -783,6 +785,26 @@ pub fn Core(comptime cfg: Config) type {
                     self.takeInterrupt(level);
                 }
                 return null;
+            }
+
+            /// Is the next instruction a load or store to a device (QEMU's I/O
+            /// access, which under -icount a TB may have to give back and
+            /// run again: its count rewound)?
+            pub fn nextIsIo(self: *Cpu) bool {
+                const sp = self.space;
+                var w: u32 = 0;
+                for (0..3) |k| {
+                    const b = sp.fetch(self.state.pc +% @as(u32, @intCast(k)), 1, .little) catch return false;
+                    w |= @as(u32, @truncate(b)) << @intCast(8 * k);
+                }
+                const in = dec.decode(cfg, w, self.state.pc);
+                switch (in.op) {
+                    .l8ui, .l16ui, .l16si, .l32i, .l32i_n, .s8i, .s16i, .s32i, .s32i_n, .l32ai, .s32ri, .s32c1i, .s32nb => {},
+                    else => return false,
+                }
+                const va = self.state.a[in.s] +% in.imm;
+                const r = sp.resolve(va) orelse return false;
+                return r[0].kind == .mmio;
             }
 
             /// QEMU's XTENSA_TBFLAG_YIELD under -icount (after a CCOMPARE or

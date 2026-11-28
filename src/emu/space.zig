@@ -1026,9 +1026,15 @@ pub const AddressSpace = struct {
         if (self.deadline_hook) |h| h.func(h.ctx, at, core);
     }
 
-    /// The running core's turn ends after this instruction (`kick_hook`).
-    pub fn kickRunning(self: *AddressSpace) void {
-        if (self.kick_hook) |h| h.func(h.ctx, 0, null);
+    /// The running core's turn ends after this instruction (`kick_hook`);
+    /// `released`, a core just let run, starts the round after.
+    pub fn kickRunning(self: *AddressSpace, released: ?u8) void {
+        if (self.kick_hook) |h| h.func(h.ctx, 0, released);
+    }
+
+    /// Core `core` asked for a reset (`kick_hook` with 1).
+    pub fn resetAsked(self: *AddressSpace, core: u8) void {
+        if (self.kick_hook) |h| h.func(h.ctx, 1, core);
     }
 
     /// Code pages written that one core's engine still has to drop.

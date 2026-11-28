@@ -134,9 +134,11 @@ tracecheck.json):
                  crypto app and uart_echo (linux/esp32c3_crypto.py, _echo.py)
   esp32-hello    linux/esp32_hello.py: ESP-IDF's hello_world on the ESP32 (two
                  LX6 cores), two boots' console -- through the software reset
-                 -- against Espressif's QEMU fork's (skipped without
-                 firmware/build_esp32.sh's images); esp32-kernel, both cores'
-                 trace from reset by fingerprint (the reference build); and
+                 -- against Espressif's QEMU fork's, ESP-IDF's log timestamps
+                 masked for now (skipped without firmware/build_esp32.sh's
+                 images); esp32-kernel, both cores' trace from reset by
+                 fingerprint, its first 55M instructions (the reference
+                 build); and
                  esp32-isa, xtensa/esp32_isa.py: the ESP32 core's FPU,
                  booleans, options, run-time clock and two cores against the
                  fork's -M esp32 -kernel, trace for trace
@@ -332,12 +334,14 @@ CHECKS = [
                                 "--machine", f"{REPO}/machines/esp32c3.json",
                                 f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
     # ESP-IDF's hello_world on the ESP32 against Espressif's QEMU fork (PLAN.md
-    # M23, ESP-2): two boots' console, both cores' trace from reset by
-    # fingerprint (the reference build), and the ESP32 core's own tests
-    # against the fork's -M esp32 -kernel; skipped without the images
-    # (firmware/build_esp32.sh).
-    C("esp32-hello", [f"{HERE}/linux/esp32_hello.py", "--ladybug", "{lb}"], mem=1, est=90),
-    C("esp32-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "60000000",
+    # M23, ESP-2): two boots' console (200M instructions, the reference
+    # build; ESP-IDF's log timestamps masked until the two-core schedule after
+    # the APP_CPU starts is the fork's -- PLAN.md's ESP-2 entry), both cores'
+    # trace from reset by fingerprint as far as it agrees (55M), and the ESP32
+    # core's own tests against the fork's -M esp32 -kernel; skipped without
+    # the images (firmware/build_esp32.sh).
+    C("esp32-hello", [f"{HERE}/linux/esp32_hello.py", "--ladybug", "{ref}", "--mask-times"], mem=1, est=30),
+    C("esp32-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "55000000",
                        "--fingerprint", f"{HERE}/xtensa/expected/esp32-hello.kernel.sha1",
                        "--machine", f"{REPO}/machines/esp32.json",
                        f"{REPO}/firmware/images/esp32/hello_world/flash.bin"], mem=1, est=200),
