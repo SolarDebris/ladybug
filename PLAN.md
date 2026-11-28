@@ -5344,6 +5344,56 @@ line in the rehost skill.
   - **P4. Check.** fuzz_check.py: FZ-1's five targets from an all-zero
     seed of the seed packet's length, the same budget, `--cmplog`, twice
     each, crash exec and input recorded; FZ-2's if the cost allows.
+
+  **Done (2026-11-28).** As designed, with these changes found on the
+  way. The zero seed matches every zero operand, so the stage (in
+  src/emu/i2s.zig) is REDQUEEN's: per entry a baseline run (its path: a
+  hash of the coverage map by count class), colorization (ranges of
+  bytes replaced by a position hash and kept when the path is the same,
+  split when not; at most 64 execs), the logged run of the colored
+  input, then its candidates; the stage runs every other exec while it
+  has work, so a check it cannot see (a bit test: A64's `tbz` on the
+  status bit, whose operands are equal) is still havoc's. A compare that
+  tests a subtraction's result logs only the origin pair, not the
+  result. Each compare site logs at most 16 pairs: the RV32 start code's
+  bss clear filled the 512-entry table before the parser ran. From an
+  all-zero seed of the packet's length, --cmplog, seed and budget as
+  FZ-1's (20,000 execs, Debug and ReleaseFast the same, twice each):
+
+  | family | crash at exec | stage execs | replay |
+  |---|---|---|---|
+  | A64 | 859 | 430 | unmapped-fetch 0x23c5c1df2f5e992b |
+  | RV32 | 657 | 329 | unmapped-fetch 0x2f5e992a |
+  | MIPS BE | 989 | 495 | unmapped-fetch 0x2b995e2e |
+  | Xtensa | 1387 | 694 | unmapped-fetch 0x2f5e992b |
+  | ESP32-C3 | 57 | 29 | unmapped-fetch 0x5f1ce198 |
+  | ESP-IDF app (FZ-2, ReleaseFast) | 1369 | | unmapped-fetch 0x5f1ce198 |
+
+  Without --cmplog none of them crashes in the budget (RV32: 18 edges
+  in 20,000; the ESP-IDF app: 672 edges, nothing). The crash pointers are
+  the colorization's bytes. FZ-1's campaigns (without --cmplog) and the
+  Cortex-M ones are unchanged, byte for byte. Checks: percommit
+  `fuzz-bugs` (fuzz_check.py --m28) and fuzz_boot_check's
+  `esp32c3-cmplog`.
+
+  Not done / findings:
+  - FZ-2's Linux target from zeros: no find in 3,000 execs. An exec is
+    ~190k instructions of kernel, whose compares fill the log before the
+    program's; a compare (and coverage) filter to the target's pages is
+    what it needs (FZ-2's finding again).
+  - A switch compiled to a binary search (clang -O1 makes heap.c's
+    if-chain one) hides most of its constants: a byte below one is never
+    compared with the rest, so plain input-to-state cannot walk it.
+    REDQUEEN's +-1 variants and logging equal compares would; not done
+    (the heap target is built -O0, as the parser ground truth is).
+  - Function compares by ELF symbol only; Image.eachSymbol reads
+    little-endian ELF only, so a big-endian MIPS image has none (nor
+    allocator hooks). RH-3's recognised names are the way in for
+    stripped images.
+  - A target whose data shares a page with its code is retranslated on
+    every write (code-write detection is per page): heap.c on RV32 virt
+    ran at 7 execs/s until its link script put the data a page away
+    (heap-rv32.ld); 923/s after.
 - **FZ-4. Sanitizers.** Heap: hook the allocator (malloc/free, newlib,
   pvPortMalloc/vPortFree, k_malloc, heap_caps_malloc) with redzones and
   quarantine: overflow, use-after-free, double free. Stack: guard below
@@ -5396,6 +5446,50 @@ line in the rehost skill.
     (a length checked against the packet, not the allocation) and a
     use-after-free (a freed session read back), neither of which
     crashes without the sanitizer.
+
+  **Done (2026-11-28).** As designed; the targets are
+  tests/firmware/fuzz/arch/heap.c (not a directory of their own): a
+  command parser over FreeRTOS's API (pvPortMalloc/vPortFree on a small
+  first-fit heap with block headers, written for the test, not FreeRTOS's
+  code) on a Cortex-M3 (fz-heap-cm.json) and RV32 virt, built -O0. Its 'N'
+  copies a length checked against the packet into 12 bytes (the overflow:
+  up to 4 bytes land in the allocator's slack), 'C' frees the session and
+  keeps the pointer (the use-after-free with 'V' reading it, 'O' writing
+  it; 'C' twice a double free). From one packet ("N" 4 "abcd" "O" 7 "V"),
+  --sanitize --cmplog, 20,000 execs, twice each, the buckets:
+
+  | target | heap-buffer-overflow | use-after-free (write) | double-free | use-after-free (read) |
+  |---|---|---|---|---|
+  | Cortex-M3 | exec 105 | 1815 | 1819 | 1823 |
+  | RV32 | exec 69 | 1259 | 1263 | 1267 |
+
+  Each minimised input replays under `emu --sanitize` (added: the same
+  checks on an emu run, armed from the start point) to the same finding,
+  exit 1, and without it runs clean (input-exhausted, exit 0). Reported,
+  e.g. "sanitizer heap-buffer-overflow write of 1 at 0x2000003c,
+  pc=0x000002ee; chunk 0x20000030 of 12 bytes allocated from
+  0x000002c8", with the allocation's backtrace in triage. Cortex-M ~2,600
+  execs/s Debug with the sanitizer (every access through the hook).
+  On real RTOS firmware, for false findings: FZ-2's ESP-IDF app (FreeRTOS,
+  newlib's malloc/_malloc_r, heap_caps_*, all hooked) from its boot
+  snapshot, --sanitize, 3,000 execs (Debug, 320/s): one bucket, the
+  planted bad-pc, first at exec 440 -- the exec FZ-2 records without the
+  sanitizer, so the redzones and the quarantine changed nothing else.
+
+  Findings / not done:
+  - The stack guard and the switch-out canary are tested on a synthetic
+    TCB (unit tests), not a running FreeRTOS scheduler: no FreeRTOS
+    Cortex-M image with tasks is in the repo. pxStack's offset is
+    FreeRTOS's default layout (48, or 96 on 64-bit); an MPU build's TCB
+    differs. ESP-IDF's `pxCurrentTCBs[]` is taken as core 0's.
+  - A campaign from `--start snapshot:` attaches after the restore: the
+    boot's allocations are unknown, so their frees pass through
+    unchecked (no false finding, a missed one possible).
+  - Accesses from an interrupt taken inside an allocator call count as
+    the allocator's.
+  - The sanitizer's memory hook is unranged: every access leaves the
+    fast path while it is on.
+- **FZ-5. Crash triage.**
 - **FZ-5. Crash triage.** Deduplicate by stop kind and backtrace hash;
   minimise each crash input; classify (bad PC, write-what-where, read
   out of bounds, sanitizer kind); `fuzz --json` and an MCP tool list them.
@@ -5425,6 +5519,26 @@ line in the rehost skill.
     `--triage`. Triage runs after the campaign, so its execs are not in
     the stats. The MCP tool `fuzz` runs a campaign on the open machine's
     image and machine and returns that object.
+
+  **Done (2026-11-28).** src/emu/crashes.zig (keys, signatures, classes,
+  minimisation: unit-tested) and src/fuzz_triage.zig. Changes from the
+  design: the key of a fetch from nowhere is the link register at the
+  stop, not the wild pc (the pc is the input's bytes: every crashing
+  input of FZ-1's overflow has its own), and up to four inputs per key
+  are replayed, so two paths to one place are two buckets. The class
+  `write-what-where` comes from a taint replay (emu --triage's tracker,
+  the fuzz stream as the source; `input_controlled`). Backtraces on the
+  heap targets: parse <- main <- Reset_Handler (Cortex-M), parse <- main
+  <- _start (RV32). Minimisation shrinks nothing on these targets (a
+  packet is read whole before it is parsed: a shorter input never
+  parses) but zeroes every byte the bug does not need, e.g. the
+  overflow's to "01000000 4e2e 00...". The MCP `fuzz` tool is in
+  mcp_check (4 buckets on the Cortex-M heap target, the overflow's chunk
+  allocated by parse+0x60).
+
+  Not done: AFL mode has no triage (AFL owns its crashes); the shadow
+  stack is a heuristic (a function reusing the link register as a
+  scratch register can add a frame).
 - **AN-1. Data-flow queries.** src/ir/taint.zig exposed: "where does the
   input (UART, fuzz buffer, a memory range) reach", "what decides this
   branch", as CLI and MCP tools.

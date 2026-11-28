@@ -229,7 +229,9 @@ pub fn sanitizer(gpa: std.mem.Allocator, s: *Session, abi: fuzz.Abi, funcs: *[]e
     p.* = San.Sanitizer.init(gpa, &s.sys.space, abi, .{
         .funcs = funcs.*,
         .code = code.*,
-        .current_tcb = s.symbol("pxCurrentTCB"),
+        // FreeRTOS's running task; ESP-IDF's FreeRTOS has one per core
+        // (`pxCurrentTCBs[]`), and a fuzzer drives core 0.
+        .current_tcb = s.symbol("pxCurrentTCB") orelse s.symbol("pxCurrentTCBs"),
         .tcb_stack_offset = if (impl.width == 8) 96 else 48,
         .ptr_size = impl.width,
     }, null, noStop);
