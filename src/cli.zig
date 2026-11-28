@@ -316,6 +316,9 @@ pub const EmuOptions = struct {
     /// `--triage`: on a crash, run with taint tracking and report whether the
     /// input steered the fault (a wild pointer or a corrupted PC).
     triage: bool = false,
+    /// `--sanitize`: `fuzz --sanitize`'s checks on this run (PLAN.md M28
+    /// FZ-4), armed from the start point; a finding stops it, exit 1.
+    sanitize: bool = false,
     /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
     stop_on_reset: bool = false,
     /// `--start`: reach this point (without consuming --input) before running
@@ -490,6 +493,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.deliver_faults = true;
         } else if (std.mem.eql(u8, a, "--triage")) {
             opts.triage = true;
+        } else if (std.mem.eql(u8, a, "--sanitize")) {
+            opts.sanitize = true;
         } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
             opts.stop_on_reset = true;
         } else if (std.mem.eql(u8, a, "--start")) {
@@ -1371,6 +1376,8 @@ test "emu parses the contract's options" {
     // The fault and diagnostic flags.
     const o2 = try parseEmu(&.{ "--machine", "m", "--stop-on-fault", "--mmio-stats", "--semihosting", "fw" }, &diag);
     try testing.expect(o2.stop_on_fault and o2.mmio_stats and o2.semihosting);
+    try testing.expect(!o2.sanitize);
+    try testing.expect((try parseEmu(&.{ "--machine", "m", "--sanitize", "fw" }, &diag)).sanitize);
     // --max-insns 0 means no limit.
     const o4 = try parseEmu(&.{ "--machine", "m", "--record-input", "a.log", "--replay-input", "b.log", "fw" }, &diag);
     try testing.expectEqualStrings("a.log", o4.record_input);

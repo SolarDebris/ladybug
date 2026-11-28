@@ -238,6 +238,39 @@ pub fn sanitizer(gpa: std.mem.Allocator, s: *Session, abi: fuzz.Abi, funcs: *[]e
 
 fn noStop(_: ?*anyopaque) void {}
 
+/// The sanitizer on a session outside a fuzzer (`emu --sanitize`, a
+/// replay): its memory hook, its function hooks chained after the
+/// engine's own `on_pc`, a finding stopping the run. `chain` must outlive
+/// the session's runs. Single core only.
+pub const Attached = struct {
+    prev: ?emu.engine.BlockHook = null,
+    san: *emu.sanitizer.Sanitizer,
+    abi: fuzz.Abi,
+
+    fn onPc(ctx: ?*anyopaque, pc: u64) void {
+        const self: *Attached = @ptrCast(@alignCast(ctx.?));
+        if (self.prev) |h| h.func(h.ctx, pc);
+        self.san.onPc(self.abi.cleanPc(pc));
+    }
+
+    fn stop(ctx: ?*anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ctx.?));
+        s.requestStop();
+    }
+};
+
+pub fn attach(s: *Session, san: *emu.sanitizer.Sanitizer, chain: *Attached) !void {
+    if (s.coreCount() > 1) return error.UnsupportedArch;
+    try s.sys.space.addHook(san.hook());
+    san.stop = .{ .ctx = s, .func = Attached.stop };
+    switch (s.core) {
+        inline else => |*c| {
+            chain.prev = c.engine.on_pc;
+            c.engine.on_pc = .{ .ctx = chain, .func = Attached.onPc };
+        },
+    }
+}
+
 /// The compare functions the image has symbols for (FZ-3's function
 /// compares), into `out`.
 pub fn cmpFuncs(gpa: std.mem.Allocator, s: *Session, abi: fuzz.Abi) ![]fuzz.CmpFunc {

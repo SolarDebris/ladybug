@@ -289,7 +289,8 @@ second free a double-free; besides, a write to the image's code, an access
 to an unmapped null page, and a write into the bottom of the running
 FreeRTOS task's stack (from `pxCurrentTCB`). A finding ends the exec as a
 crash, reported with the access and where the chunk was allocated and
-freed.
+freed; `ladybug emu --input CRASH --sanitize` replays it (`stop: sanitizer
+...`, exit 1).
 
 **Triage: `--triage`** (always under `--json`). After the campaign, its
 crashes are bucketed by stop kind and a backtrace (a shadow call stack kept

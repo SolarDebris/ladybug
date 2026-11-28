@@ -123,6 +123,10 @@ const usage =
     \\      --mmio-stats       print per-register MMIO access stats at exit
     \\      --triage           on a crash, taint-track and report whether the
     \\                         input steered the faulting address or PC
+    \\      --sanitize         fuzz --sanitize's checks (heap redzones and
+    \\                         quarantine, stack guards, null page, code
+    \\                         writes), armed from the start point: replays a
+    \\                         sanitizer find (stop: sanitizer ..., exit 1)
     \\      --vector-table ADDR  override the machine file's vector table
     \\      --base ADDR|auto   where a raw image goes (default: the machine's
     \\                         flash); auto: find it from the image's pointers
@@ -820,6 +824,33 @@ fn emuRun(
         }
     }.f };
 
+    // `--sanitize` (PLAN.md M28 FZ-4): the fuzzer's checks on this run,
+    // tracking allocations from the boot and armed from the start point,
+    // so a sanitizer find replays.
+    var san_impl: ladybug.fuzz_abi.Impl = undefined;
+    var san_chain: ladybug.fuzz_abi.Attached = undefined;
+    var san_funcs: []ladybug.emu.sanitizer.Func = &.{};
+    var san_code: [][2]u64 = &.{};
+    var san: ?*ladybug.emu.sanitizer.Sanitizer = null;
+    defer if (san) |p| {
+        p.deinit();
+        gpa.destroy(p);
+        gpa.free(san_funcs);
+        gpa.free(san_code);
+    };
+    if (opts.sanitize) {
+        san_impl = ladybug.fuzz_abi.Impl.init(s) orelse {
+            try err.print("ladybug: --sanitize needs a calling convention, and this core ({s}) has none here\n", .{s.traceArch().arch});
+            return EXIT_SETUP;
+        };
+        san = try ladybug.fuzz_abi.sanitizer(gpa, s, san_impl.abi(), &san_funcs, &san_code);
+        san_chain = .{ .san = san.?, .abi = san_impl.abi() };
+        ladybug.fuzz_abi.attach(s, san.?, &san_chain) catch {
+            try err.print("ladybug: --sanitize drives one core; this machine has {d}\n", .{s.coreCount()});
+            return EXIT_SETUP;
+        };
+    }
+
     // The fuzz input: read now, but fed only after any --start point, so a
     // crash input replays exactly what `fuzz` ran (the boot before the start
     // point must not consume it).
@@ -1109,6 +1140,7 @@ fn emuRun(
         },
         .stop, .output => {},
     };
+    if (san) |p| p.armed = true;
     const stop = if (opts.gdb.len > 0) blk: {
         const r = ladybug.emu_debug.runGdb(gpa, io, s, opts.gdb, opts.break_buf[0..opts.break_len], opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
             out.flush() catch {};
@@ -1198,7 +1230,12 @@ fn emuRun(
         .end => "end-output",
         .stop => "snapshot-output",
     }, std.zig.fmtString(m.text) });
-    switch (cause) {
+    const finding = if (san) |p| p.finding else null;
+    if (finding) |f| {
+        // As `fuzz` words it, so a replay can be compared with the find.
+        try err.writeAll("sanitizer ");
+        try f.describe(err);
+    } else switch (cause) {
         // `--stop-on unmodelled` stopped it: the access, not the budget
         // the stop spent to end the run.
         .unmodelled => |u| try err.print("unmodelled {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }),
@@ -1243,7 +1280,8 @@ fn emuRun(
     }
     // AgentJson.exitFor is exitFor plus the markers and the unmodelled
     // stop (exit 4): the same statuses the text run always gave.
-    const code = AgentJson.exitFor(stop, cause_all);
+    // A sanitizer finding is a crash: exit 1, as `fuzz` counts it.
+    const code = if (finding != null) EXIT_GUEST_FAULT else AgentJson.exitFor(stop, cause_all);
     if (js) |j| try writeEmuJson(j, s, opts, image_path, stop, cause_all, code, if (syms) |*x| x else null, &recent);
     return code;
 }

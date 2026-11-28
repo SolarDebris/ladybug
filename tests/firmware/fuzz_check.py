@@ -37,7 +37,8 @@ And CmpLog (PLAN.md M28 FZ-3): each family from an all-zero seed with
 whose planted heap overflow and use-after-free do not crash, fuzzed with
 --sanitize --cmplog --json twice: the same buckets both times and as
 recorded (HEAP_EXPECT), the overflow and the use-after-free among them,
-and every bucket's minimised input clean without the sanitizer.
+and every bucket's minimised input replaying under emu --sanitize to
+the same kind, and clean without it.
 
 Skipped (exit 2) without a family's toolchain or images: Xtensa without
 firmware/build_xtensa.sh's gcc, the ESP32-C3 without its ROM
@@ -371,13 +372,18 @@ def heap_family(lb, name, tmp):
         res.append((False, f"{line}; recorded: {want}"))
     else:
         res.append((True, line + ", twice" + ("" if want is not None else " (not recorded)")))
-    # Without the sanitizer each minimised input is no crash.
-    clean = []
+    # Each minimised input replays under emu --sanitize to the same kind
+    # (exit 1), and without the sanitizer is no crash.
+    clean, again = [], []
     for c in a.get("crashes", []):
-        rr = sh(["timeout", "-s", "KILL", "300", lb, "emu", "--machine", machine, "--input", c["minimized"],
-                 "--stop-on-fault", "--max-insns", str(MAX_INSNS), image])
-        m = re.search(r"^stop: (.*)$", rr.stdout + rr.stderr, re.M)
-        clean.append((c["class"], rr.returncode, m.group(1) if m else "?"))
+        for san, into in ((["--sanitize"], again), ([], clean)):
+            rr = sh(["timeout", "-s", "KILL", "300", lb, "emu", "--machine", machine, "--input", c["minimized"],
+                     "--stop-on-fault", "--max-insns", str(MAX_INSNS)] + san + [image])
+            m = re.search(r"^stop: (.*)$", rr.stdout + rr.stderr, re.M)
+            into.append((c["class"], rr.returncode, m.group(1) if m else "?"))
+    ok = bool(again) and all(code == 1 and s.startswith(f"sanitizer {k} ") for k, code, s in again)
+    res.append((ok, f"{name}: emu --sanitize replays each minimised input: "
+                    + "; ".join(f"exit {code}, {s.split(';')[0]}" for _, code, s in again)))
     ok = bool(clean) and all(code == 0 for _, code, _ in clean)
     res.append((ok, f"{name}: unsanitized, each minimised input runs clean: "
                     + "; ".join(f"{c}: exit {code}, {s}" for c, code, s in clean)))

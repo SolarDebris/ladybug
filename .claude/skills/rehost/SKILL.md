@@ -187,7 +187,7 @@ Once it runs, fuzz it: `fuzz {seeds, cmplog: true, sanitize: true}` (or
 `ladybug fuzz --json --cmplog --sanitize`) gets past magic values and
 reports heap bugs that do not crash; its `crashes` are already
 deduplicated, minimised and classified -- replay one with `emu --input
-MINIMIZED` (PLAN.md M28 FZ-3..5).
+MINIMIZED` (add `--sanitize` for a sanitizer's; PLAN.md M28 FZ-3..5).
 
 ## Done
 
