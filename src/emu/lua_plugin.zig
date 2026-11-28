@@ -2257,7 +2257,7 @@ fn devFuzzActive(L0: ?*State) callconv(.c) c_int {
 /// is a machine-file number ("0x34000", "64K", "12") the integer it names,
 /// as numbers everywhere else in a machine file are. Any other string stays
 /// a string. False if the args are not JSON.
-fn pushJsonArgs(L: *State, json: []const u8) bool {
+pub fn pushJsonArgs(L: *State, json: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), if (json.len == 0) "{}" else json, .{}) catch return false;

@@ -514,11 +514,50 @@ pub const Report = struct {
             try jw.endObject();
         } else try jw.write(null);
 
+        var line: Io.Writer.Allocating = .init(self.gpa);
+        defer line.deinit();
+
+        // How far the run got, in numbers (PLAN.md M28 RH-1: the measure
+        // two machines are compared by). `sites` only grows as a boot gets
+        // further: each distinct instruction that touched a device.
+        try jw.objectField("summary");
+        {
+            var unmodelled: usize = 0;
+            for (self.windows.items) |win| unmodelled += @intFromBool(win.name == null);
+            var pcs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer pcs.deinit(self.gpa);
+            var stuck: usize = 0;
+            var first: ?*const Site = null;
+            for (self.sites.values()) |*s| {
+                try pcs.put(self.gpa, s.pc, {});
+                const p = self.poll(s) orelse continue;
+                if (!p.stuck) continue;
+                stuck += 1;
+                if (first == null) first = s;
+            }
+            try jw.beginObject();
+            try jw.objectField("windows");
+            try jw.write(self.windows.items.len);
+            try jw.objectField("unmodelled_windows");
+            try jw.write(unmodelled);
+            try jw.objectField("registers");
+            try jw.write(self.regs.count());
+            try jw.objectField("sites");
+            try jw.write(pcs.count());
+            try jw.objectField("stuck_polls");
+            try jw.write(stuck);
+            try jw.objectField("first_stuck");
+            if (first) |s| {
+                line.clearRetainingCapacity();
+                try self.pollSummary(ctx, self.poll(s).?, &line.writer);
+                try jw.write(line.written());
+            } else try jw.write(null);
+            try jw.endObject();
+        }
+
         // The patterns first: what an agent acts on.
         try jw.objectField("patterns");
         try jw.beginArray();
-        var line: Io.Writer.Allocating = .init(self.gpa);
-        defer line.deinit();
         // Stuck polls, then polls that were left, then the rest.
         for ([_]bool{ true, false }) |want_stuck| for (self.sites.values()) |*s| {
             const p = self.poll(s) orelse continue;

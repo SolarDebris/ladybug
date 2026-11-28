@@ -41,7 +41,7 @@ It runs `python3` (or `$LADYBUG_PYTHON`) with the build's own library.
 | `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86` |
 | `src/ir/` | the IR, its optimiser, interpreter and JIT (docs/ir.md) |
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
-| `plugins/` | shipped peripheral models (Lua, C) |
+| `plugins/` | shipped peripheral models (Lua, C); `plugins/lib/` the model library scaffold wires in (docs/model-library.md), `plugins/hle/` the high-level handler libraries (docs/hle.md) |
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
 | `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`) and `ladybug diff` (`diff.py`) |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |

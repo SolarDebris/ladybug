@@ -215,6 +215,7 @@ when it runs. A failed access has no record; the fault that follows does.
 | 1 | exception entry | the exception number (M: 2 NMI, 3 HardFault, 16+ IRQ; A: the vector index) | the return address | the handler |
 | 2 | exception return | M: the exception returned from; A: the mode left | where the return was made | where execution continues |
 | 3 | reset | 0 | 0 | the reset pc |
+| 4 | a call replaced by a high-level handler (docs/hle.md) | the replacement's index | the function | the return address |
 
 ### stop
 

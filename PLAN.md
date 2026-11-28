@@ -5488,6 +5488,174 @@ Order: W1 and W3 first (RH-1+RH-2, RH-3+RH-4, FZ-3..5), then W2 and AN-1/2,
 then W4 and W5. Acceptance per item as above; all existing gate results
 unchanged.
 
+**RH-1, RH-2 design (2026-11-28).** Where things live, and what is
+reused rather than rebuilt:
+
+- *The library is files, the matching is Zig.* `plugins/lib/` holds the
+  Lua models (`stm32.lua`: RCC by family F1/F4/L4-G4, PWR F4/L4-G4,
+  FLASH, GPIO v1/v2, USART v1/v2, TIM; `nrf.lua`: CLOCK, POWER, UART,
+  UARTE, RTC, TIMER, GPIOTE; `sifive.lua`: UART, PRCI, GPIO for the
+  FE310) and `plugins/lib/manifest.json` (`ladybug.model-library/1`): one
+  entry per model with the SVD peripheral names and device globs it
+  matches, its base address per family (for a run without an SVD), its
+  size, `args`, what it covers and what it leaves out. Entries may name a
+  model in an existing shipped plugin (`plugins/ns16550.lua`,
+  `plugins/uart.lua`'s PL011, `plugins/sp804.lua`, `plugins/esp32c3.lua`'s
+  UART/TIMG/SYSTIMER) instead of copying it. The library is found in the
+  source tree the binary was built from (`build_options.src_root`), else
+  installed under `share/ladybug/plugins/lib`; `--library DIR` overrides.
+- *Matching* (`src/modellib.zig`): per unmodelled report window, a model
+  matches by (a) the SVD peripheral name (`USART2` against `USART*`) and
+  device name (`STM32F429*` against the model's globs), or (b) with no
+  SVD, its base address inside the window for the image's family. The
+  family is `--family`, else the SVD's device name, else a fingerprint of
+  the image's bytes (`stm32f4xx`, `nrf51`, `esp32c3`, `fe310`/`freedom-e`
+  strings, HAL symbol names), else unknown -- and then an address match
+  is taken only when one family's model claims the address, and says so
+  in a note. A 4 KiB page window (no SVD) may hold several matched models
+  (an F4's RCC at 0x40023800 and FLASH at 0x40023c00 share a page): each
+  is wired at its own base, and the page's registers no model covers get
+  a scaffold stub over the gap, as before. `--no-library` is the old
+  behaviour. The scaffold JSON's `plugins[]` gain `library` (the manifest
+  id) and `covers`/`leaves_out`; the notes say why each matched.
+- *The measure* is the report's: `ladybug.mmio-report/1` gains `summary`
+  (`windows`, `unmodelled_windows`, `registers`, `sites` -- distinct
+  device-access pcs, which only grows as a boot gets further --
+  `stuck_polls`, `first_stuck`), and tests/firmware/library_check.py
+  (percommit `library`) runs the same N-round loop (run, report, scaffold
+  the next round) with stubs and with the library on each target, and
+  compares the last rounds' summaries and consoles.
+- *HLE is a session's, over the instrumentation core.* `src/hle.zig`: a
+  set of replaced functions, each an `on_pc` hook at its entry (the Thumb
+  bit dropped) calling a Lua handler in the analysis sandbox
+  (`lua.Script.loadAnalysis`, as `--script`). A handler library is a Lua
+  file returning `{ name, handlers = { HAL_Delay = function(call) ... } }`;
+  the handler gets a `call` object -- `call:arg(i)`, `call:ret(v)`,
+  `call.ra`, `call:cstring(a)`, `call:read/write`, `call:console(s)`
+  (the machine's console sink, so `--end-output` and `console` in the JSON
+  see it), `call:icount()`, `call:log(s)`, `call:stop()` -- and returns
+  nothing to replace the call, or `false` to let the body run. ladybug
+  then returns to the caller by the frontend's convention (below) without
+  executing the body. Libraries ship in `plugins/hle/` (`stm32_hal.lua`,
+  `nrf_sdk.lua` -- nRF SDK and Zephyr, `esp_idf.lua`, `libc.lua` for the
+  printf family and `puts`/`putchar`); a bare name resolves there.
+- *Conventions* (`hle.Abi`), at the entry before the first instruction:
+  AAPCS (r0-r3 then the stack; r0; return to lr, on the A profile the
+  T bit from lr bit 0 -- interworking -- and on the M profile an
+  EXC_RETURN lr refused), AArch64 (x0-x7; x0; x30), RISC-V (a0-a7 then
+  the stack; a0; ra), Xtensa windowed (before `entry`: the caller's
+  `callN` left PS.CALLINC = N, the arguments in a(4N+2)..a(4N+7), the
+  return address in a(4N) with the window increment in its top two bits;
+  the result goes to a(4N+2) and the pc to a(4N)'s low 30 bits with the
+  pc's top two -- the window never rotates) and call0 (a2-a7; a2; a0;
+  chosen when the function does not start with `entry`), MIPS o32 (a0-a3
+  then sp+16; v0; ra), SysV x86-64 (rdi, rsi, rdx, rcx, r8, r9 then
+  rsp+8; rax; pop the return address) and i386 cdecl (esp+4; eax; pop).
+- *Configured by* the machine file's `"hle": [{ "library": "stm32_hal",
+  "functions": ["HAL_Delay", "HAL_GetTick", "HAL_UART_Transmit"] }]` (a
+  function is a symbol, `SYMBOL=HANDLER`, or `0xADDR=HANDLER`; no
+  `functions`: every handler whose symbol the image has), `emu --hle
+  LIB[:FN,...]` (repeatable, added to the machine's), and MCP's `hle` tool
+  (adds entries to the session's machine and reloads it). The C API
+  builds a machine file's `"hle"` at open, so the MCP session has it.
+- *Marked in traces*: a replaced call is a binary-trace `event` of a new
+  kind 4 (`hle`: number = the entry's index, from = the function, to =
+  the return address) and a `log` record `hle: NAME(args) -> value`;
+  `trace info` counts them; `emu --json` gains `hle` (each function, its
+  address, its calls). An instruction trace shows the call going to the
+  entry and the next instruction at the return address, with the event
+  between.
+- Checks: unit tests in modellib.zig, hle.zig (each convention on a
+  synthetic state) and scaffold.zig; tests/firmware/hle_check.py
+  (percommit `hle`): the G474 HAL trial firmware with no UART or timer
+  model gets to `tick 2` with HAL_UART_Transmit/HAL_Delay/HAL_GetTick
+  replaced, the trace's events, and one function per frontend (built
+  test programs) through each convention.
+
+**RH-1, RH-2 results (2026-11-28).** Done as designed, with these
+decisions and changes:
+
+- *No family, no address match* (changed from the design's "one family's
+  claim"): 0x4000c000 is an nRF's TEMP and the example hello's UART, so
+  an address alone is no evidence. Scaffold says when some family has a
+  model at an unmatched window ("give --family"). The family came from the
+  image's strings on every target without an SVD (`stm32f4xx` 318 times
+  in the PLC, `freedom-e300-hifive1` in the FE310's) and from the SVD's
+  device name otherwise.
+- A page window (no SVD) takes every instance of the family it overlaps,
+  each at its own base; what they leave gets stubs per run of 1 KiB
+  blocks. A large model (the FE310's CLINT, 64 KiB) matches the page its
+  mtime read fell in. Two manifest features came from the targets: a
+  family's `memory` map (the FE310's DTIM is not in its segments: the data
+  segment's load address is in flash), and `rom_writes` (MicroPython
+  faulted until the flash region sent its stores to the NVMC model, as the
+  curated nrf51-microbit machine does). L4 and G4 share the PWR and FLASH
+  models; the G4's RCC is AG-7's.
+- The measure is the report's new `summary`. tests/firmware/library_check.py
+  (8 rounds at most of 3M instructions, until scaffold adds nothing; both
+  arms from the same first machine, so the stub arm gets the FE310's
+  memory map too), Debug build:
+
+  | Target | stubs: rounds, sites, stuck, console | library: rounds, sites, stuck, console |
+  |---|---|---|
+  | P2IM PLC (F429, no SVD) | 2, 46, 1 (PWR.CSR ODSWRDY), 0 B | 3, 114, 0, 0 B: in `Modbus::poll` |
+  | P2IM CNC (F407, no SVD) | 2, 32, 1 (RCC.CR HSERDY), 0 B | 3, 184, 1 (USART2 RXNE: waiting for G-code), 891 B: GRBL's `$0=`... |
+  | MicroPython (nRF51, SVD) | 3, 11, 1 (CLOCK HFCLKSTARTED), 0 B | 6, 210, 0, 122 B: the banner and `>>> ` |
+  | AG-7 STM32G474 (SVD) | 2, 37, 1 (RCC.CR PLLRDY), 0 B | 4, 134, 0, 104 B: banner, `SYSCLK 170000000 Hz`, `tick 0` |
+  | AG-7 FE310 (no SVD) | 2, 4, 1 (PRCI hfrosccfg), 0 B | 4, 35, 0, 84 B: `core freq at ... Hz`, `hello world!`, exit code 0 |
+
+  The stubs stall at the first poll they cannot answer because scaffold
+  never regenerates a device it modelled (by design: the next bit is a
+  line the agent adds); the library models answer the whole family of
+  polls. All five in about 25 s, run in parallel.
+- *HLE*: handlers register with `handler(name, fn)` (an analysis load
+  drops a chunk's return value). On the STM32G474 trial firmware with no
+  peripheral at all, `stm32_hal` gets to `tick 2` in 10007 instructions
+  (the banner and clock line exact); on the library's machine with its
+  UART and timer models removed, HAL_UART_Transmit/HAL_Delay/HAL_GetTick
+  alone get there; ESP-IDF's hello_world on the C3 (names from the app
+  ELF, `"symbols"`) runs to esp_restart in 2,478,596 instructions,
+  vTaskDelay x11; every arch suite's t_hello with puts_/report replaced
+  -- v6m, v7a, a64, mips, mipsel, riscv, riscv64, xtensa (windowed),
+  xtensa-lx106 (CALL0), x86-64 -- and v7a's t_be_t (Thumb main, ARM
+  report) prints the unreplaced run's reports. A 400k-instruction trace of
+  the G474 has 882 replaced calls. Checks: hle_check.py (percommit `hle`,
+  19 checks), library_check.py (`library`, 16), test_mcp's `hle` tool.
+- MCP `hle` writes a copy of the session's machine (relative paths made
+  absolute; a bare "uart.lua" stays a search name unless it is the
+  machine file's) with the entry added, and reloads with the state kept;
+  a bad entry puts the machine back. A handler library's own state is not
+  in a snapshot (documented): a restored run's HAL_GetTick restarts from
+  the instruction count.
+
+Found and fixed on the way: the loader read no symbols from a big-endian
+ELF (MIPS BE had none for the debugger, `--profile`, `--start pc=`), and
+cleared bit 0 of every symbol on every machine (an x86 hook landed a byte
+early); a script's `sp`/`lr`/`pc` were ARM's names on every architecture,
+so `cpu.pc = x` on RISC-V wrote nothing and `cpu.sp` on MIPS read r13;
+scaffold refused a vector table whose SP has its low bits set (the CNC's
+0x2001ffff -- it took the CNC for armv7a) and, extending a machine, made a
+bare plugin name absolute against the machine's directory.
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree with
+AGENTS.md's prerequisites): 0 failed, 0 skipped -- trace 79 of 79
+identical (and -opt1, -defer), snapshot 79 restore exactly, tracejoin 120,
+jit 160, fuzz 17 of 17 (numbers unchanged), agent 14, mcp 17 (19 tools),
+`library` 16 of 16 in 27 s, `hle` 19 of 19 in 21 s, python 70 passed,
+run-c/run-lua pass=60, every kernel fingerprint, arch all. agent_check's
+PLC case and mcp_check's stub-editing story now ask for `--no-library`
+(their subject is the stubs); agent_check's ESP32-C3 case gets the
+library's TIMG0 (esp32c3.lua's) instead of a stub and still loads the app.
+
+Not done: STM32H7 (RCC/PWR by D-domain differ; no target here), the F0/F3/
+L0/G0 families, an ESP32 (Xtensa) UART/timer set; UARTE receive DMA, GPIOTE
+pin events, TIM compare/capture; nrf_sdk's handlers tested only through the
+convention check, not on an nRF5 SDK or Zephyr image with symbols (none
+here); esp_flash_read not exercised; HAL_UART_*_IT/_DMA do not call their
+completion callbacks; floats in fmt.lua print `<float>`; the i386 cdecl
+convention is unit-tested only (the x86 suite runs in long mode); handler
+state in snapshots.
+
 ---
 
 ## 5. Lessons carried over

@@ -36,6 +36,19 @@ pub const max_cpus = 8;
 
 pub const MemKind = enum { ram, rom, alias };
 
+/// One `"hle"` entry (PLAN.md M28 RH-2): a handler library and the
+/// functions it replaces (`SYMBOL`, `SYMBOL=HANDLER`, `0xADDR=HANDLER`;
+/// none: every handler whose symbol the image has).
+pub const HleSpec = struct {
+    library: []const u8,
+    functions: []const []const u8 = &.{},
+    args_json: []const u8 = "{}",
+    /// An ELF to take the functions' addresses from, relative to the
+    /// machine file (`"symbols"`): for an image without symbols of its own
+    /// (a raw flash image built from that ELF).
+    symbols: ?[]const u8 = null,
+};
+
 /// The `"interrupts"` block: a periodic IRQ trigger.
 pub const Interrupts = struct {
     round_robin: bool = true,
@@ -98,6 +111,8 @@ pub const Machine = struct {
     unmapped: UnmappedPolicy,
     /// Data-injection points (see `inject.zig`). Empty if the file has none.
     injections: []inject.Injection = &.{},
+    /// Functions replaced by high-level handlers (`"hle"`, src/hle.zig).
+    hle: []HleSpec = &.{},
     /// Interrupt controller shape, for architectures that have one. Null
     /// means the architecture's default.
     nvic_irqs: ?u32 = null,
@@ -430,6 +445,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
         "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
         "entry_state",          "exception_levels", "cpus",     "initrd",
+        "hle",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -721,6 +737,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     }
     m.peripherals = out;
     m.injections = try parseInjections(a, obj, diag);
+    m.hle = try parseHle(a, obj, diag);
 
     m.arena = arena;
     return m;
@@ -798,6 +815,54 @@ fn parseInterrupts(a: Allocator, v: std.json.Value, diag: *Diagnostic) Error!Int
         it.irqs = out;
     }
     return it;
+}
+
+fn parseHle(a: Allocator, obj: std.json.ObjectMap, diag: *Diagnostic) Error![]HleSpec {
+    const arr = switch (obj.get("hle") orelse return &.{}) {
+        .array => |arr| arr.items,
+        else => {
+            diag.set("hle", .{});
+            return Error.BadValue;
+        },
+    };
+    const out = try a.alloc(HleSpec, arr.len);
+    for (arr, 0..) |item, i| {
+        const o = asObject(item) orelse {
+            diag.set("hle[{d}]", .{i});
+            return Error.BadValue;
+        };
+        var it = o.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            if (!(std.mem.eql(u8, k, "library") or std.mem.eql(u8, k, "functions") or std.mem.eql(u8, k, "args") or std.mem.eql(u8, k, "symbols") or std.mem.eql(u8, k, "comment"))) {
+                diag.set("hle[{d}].{s}", .{ i, k });
+                return Error.UnknownKey;
+            }
+        }
+        const lib = try reqStringAt(o, "library", "hle", i, diag);
+        var fns: []const []const u8 = &.{};
+        if (o.get("functions")) |fv| {
+            const fa = switch (fv) {
+                .array => |x| x.items,
+                else => {
+                    diag.set("hle[{d}].functions", .{i});
+                    return Error.BadValue;
+                },
+            };
+            const list = try a.alloc([]const u8, fa.len);
+            for (fa, 0..) |f, k| list[k] = switch (f) {
+                .string => |str| str,
+                else => {
+                    diag.set("hle[{d}].functions[{d}]", .{ i, k });
+                    return Error.BadValue;
+                },
+            };
+            fns = list;
+        }
+        const args_json: []const u8 = if (o.get("args")) |args| std.json.Stringify.valueAlloc(a, args, .{}) catch return error.OutOfMemory else "{}";
+        out[i] = .{ .library = lib, .functions = fns, .args_json = args_json, .symbols = try optString(o, "symbols", diag) };
+    }
+    return out;
 }
 
 fn parseInjections(a: Allocator, obj: std.json.ObjectMap, diag: *Diagnostic) Error![]inject.Injection {
@@ -1035,6 +1100,30 @@ test "an unknown top-level key is an error, not a silent default" {
         \\{ "arch": "armv7m", "memory": [], "unmaped": "fuzz" }
     , &diag));
     try testing.expectEqualStrings("unmaped", diag.fieldName());
+}
+
+test "\"hle\": libraries, their functions, args and a symbols ELF" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "hle": [ { "library": "stm32_hal", "functions": ["HAL_Delay", "0x08001234=putc"],
+        \\             "args": { "insns_per_ms": 100 } },
+        \\           { "library": "esp_idf", "symbols": "app.elf" } ] }
+    , &diag);
+    defer m.deinit();
+    try testing.expectEqual(2, m.hle.len);
+    try testing.expectEqualStrings("stm32_hal", m.hle[0].library);
+    try testing.expectEqualStrings("0x08001234=putc", m.hle[0].functions[1]);
+    try testing.expectEqualStrings("{\"insns_per_ms\":100}", m.hle[0].args_json);
+    try testing.expectEqual(0, m.hle[1].functions.len);
+    try testing.expectEqualStrings("app.elf", m.hle[1].symbols.?);
+    try testing.expectError(Error.UnknownKey, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "hle": [ { "library": "x", "funcs": [] } ] }
+    , &diag));
+    try testing.expectEqualStrings("hle[0].funcs", diag.fieldName());
+    try testing.expectError(Error.MissingField, parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [], "hle": [ { "functions": [] } ] }
+    , &diag));
 }
 
 test "errors name the field that is wrong" {

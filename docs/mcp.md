@@ -67,7 +67,8 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `mmio_report` | the report so far (`patterns_only` for just the patterns) | `ladybug.mmio-report/1` |
 | `console` | output since the last call (or byte offset `since`); `input` / `input_hex` to the UART | `{output, offset, sent}` |
 | `reload` | rebuild the machine from its files after editing a model or the machine file; `keep_state` (default true) carries the CPU, memory and devices over | `ladybug.session/1` + `reloaded`, `state` |
-| `scaffold` | Lua models for what the report saw unmodelled, extending the open machine, into `out` | `ladybug.scaffold/1` |
+| `scaffold` | models for what the report saw unmodelled, extending the open machine, into `out`: the model library's where one matches the part's `family` (docs/model-library.md), Lua stubs for the rest; `library: false` for stubs only | `ladybug.scaffold/1` |
+| `hle` | replace functions with high-level handlers (docs/hle.md): `library`, `functions`, `args`, `symbols`; adds the entry to a copy of the session's machine and reloads it (`keep_state`, default true). A run's result then has `hle` | `ladybug.session/1` + `hle`, `machine_file` |
 | `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
 | `close` | close the machine | |
 

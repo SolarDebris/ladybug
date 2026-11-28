@@ -222,6 +222,25 @@ def test_unmodelled_report_scaffold(server, tmp_path):
     assert ok(server, "run")["stop"]["kind"] == "halt"
 
 
+def test_hle_replaces_a_function(server, tmp_path):
+    """M28 RH-2: the `hle` tool adds a replacement to the session's machine
+    and reloads it; the function's body (here the UART loop) never runs."""
+    lib = tmp_path / "puts.lua"
+    lib.write_text('handler("uart_puts", function(call) call:console("[" .. call:cstring(call:arg(1)) .. "]") end)\n')
+    ok(server, "open", machine=MACHINE, image=IMAGE)
+    h = ok(server, "hle", library=str(lib), functions=["uart_puts"])
+    assert h["hle"][-1]["functions"] == ["uart_puts"] and h["state"] == "kept"
+    assert os.path.exists(h["machine_file"])
+    r = ok(server, "run")
+    assert r["stop"]["kind"] == "halt"
+    assert r["hle"][0]["function"] == "uart_puts" and r["hle"][0]["calls"] == 1
+    assert ok(server, "console")["output"] == "[hello\n]"
+    # A function the image does not have: an error, and the machine as it was.
+    _, msg = call(server, "hle", library=str(lib), functions=["no_such_function=uart_puts"])
+    assert "no_such_function" in msg
+    assert ok(server, "status")["machine"] == h["machine_file"]
+
+
 def test_diff_against_a_recorded_trace(server, tmp_path):
     lb = ladybug_bin()
     if not lb:

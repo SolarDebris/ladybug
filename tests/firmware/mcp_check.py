@@ -158,7 +158,8 @@ def t_plc(c, tmp):
           and r.get("report_patterns"),
           f"plc: the report: {p.get('summary')}")
     r2 = os.path.join(tmp, "plc-r2")
-    sc, err = c.tool("scaffold", out=r2)
+    # The stub-editing story (M27 AG-4): stubs, not the library (M28 RH-1).
+    sc, err = c.tool("scaffold", out=r2, library=False)
     bases = sorted(x["base"] for x in (sc or {}).get("plugins", []))
     check(bases == ["0x40007000", "0x40023000"], f"plc: scaffold from the session's report: {err or bases}")
     if not sc:

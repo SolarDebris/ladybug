@@ -245,6 +245,8 @@ pub const Machine = struct {
     text_trace: ?Io.File = null,
     text_writer: ?*Io.File.Writer = null,
     scripts: ?*@import("lua_instr.zig").Scripts = null,
+    /// The machine file's `"hle"` replacements (PLAN.md M28 RH-2).
+    hle: ?*@import("hle.zig").Hle = null,
 
     // -- an agent's session (API version 2, PLAN.md M27 AG-4) --
     /// What the machine was opened with, for the JSON objects.
@@ -534,6 +536,25 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
     m.instr = instrument.Core.init(m.gpa, m.s);
     m.instr.out = &m.log.interface;
     m.tree = snaptree.Tree.init(m.gpa, m.s);
+    {
+        // The machine file's high-level handlers: an MCP session (which
+        // opens through here) gets them as `emu` does.
+        var why_buf: [600]u8 = undefined;
+        var why = Io.Writer.fixed(&why_buf);
+        m.hle = @import("hle.zig").Hle.fromMachine(m.gpa, m.io, m.s, &m.instr, machine_path, &.{}, &m.watch.interface, &why) catch |e| {
+            const said = std.mem.trimEnd(u8, why.buffered(), "\n");
+            if (said.len > 0) setOpenError("{s}", .{said}) else setOpenError("hle: {t}", .{e});
+            m.instr.deinit();
+            m.tree.deinit();
+            m.s.destroy();
+            cleanup(m);
+            return if (e == error.OutOfMemory) .nomem else .setup;
+        };
+        if (m.hle != null) m.instr.attach() catch {
+            cleanup(m);
+            return .nomem;
+        };
+    }
 
     if (opts.input) |p| {
         const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.input_len]) catch {
@@ -572,6 +593,7 @@ export fn lb_close(m_in: ?*Machine) void {
     if (m.in_hook) return; // refused: the run is inside a callback
     coverageWrite(m) catch {};
     if (m.scripts) |x| x.destroy();
+    if (m.hle) |h| h.destroy();
     m.instr.deinit();
     for (m.hooks.items) |h| m.gpa.destroy(h);
     m.hooks.deinit(m.gpa);
@@ -1576,6 +1598,7 @@ export fn lb_stop_json(m_in: ?*Machine, out: ?*?[*:0]const u8) Status {
         .code = agent_json.exitFor(m.last_engine_stop, m.last_cause),
         .syms = symbolsOf(m),
         .recent = if (m.recent_on) &m.recent else null,
+        .hle = if (m.hle) |h| h.part() else null,
     }) catch return .nomem;
     const text = std.mem.trimEnd(u8, bytes.written(), "\n");
     return giveJson(m, text, out);

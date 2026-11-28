@@ -43,6 +43,7 @@ pub const emu_debug = @import("emu_debug.zig");
 pub const gdbstub = @import("gdbstub.zig");
 pub const instrument = @import("instrument.zig");
 pub const lua_instr = @import("lua_instr.zig");
+pub const hle = @import("hle.zig");
 pub const capi = @import("capi.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
@@ -52,6 +53,7 @@ pub const agent_json = @import("agent_json.zig");
 pub const svd = @import("svd.zig");
 /// `ladybug scaffold` (PLAN.md M27 AG-3).
 pub const scaffold = @import("scaffold.zig");
+pub const modellib = @import("modellib.zig");
 /// `ladybug mcp` and `ladybug diff`: the Python package (PLAN.md M27 AG-4/5).
 pub const pylaunch = @import("pylaunch.zig");
 
@@ -88,12 +90,14 @@ test {
     _ = gdbstub;
     _ = instrument;
     _ = lua_instr;
+    _ = hle;
     _ = capi;
     _ = debugger;
     _ = cli;
     _ = agent_json;
     _ = svd;
     _ = scaffold;
+    _ = modellib;
     _ = pylaunch;
     std.testing.refAllDecls(@This());
 }
