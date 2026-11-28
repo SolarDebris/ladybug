@@ -131,6 +131,12 @@ tracecheck.json):
                  snapshot with candidate models, compared to `tick 2` in
                  parallel, the best kept (skipped without
                  build_agent_trial.sh's images; ~40 s)
+  agent_bench    agent_bench_check.py: the rehosting benchmark's scoring
+                 and fixtures (PLAN.md M28 AG-9; never an agent) -- the task
+                 file, score.py on every task's reference machine (reached)
+                 and on scaffold's stubs (not), run.py's stream parser on a
+                 recorded transcript, its prompts in both modes (skipped
+                 without the images; ~25 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -320,6 +326,7 @@ CHECKS = [
     C("hle", [f"{HERE}/hle_check.py", "--ladybug", "{lb}"], est=20),
     C("analysis", [f"{HERE}/analysis_check.py", "--ladybug", "{lb}"], est=35),
     C("fork", [f"{HERE}/fork_check.py", "--ladybug", "{lb}"], cpu=3, est=40),
+    C("agent_bench", [f"{HERE}/agent_bench_check.py", "--ladybug", "{lb}"], est=25),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

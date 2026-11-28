@@ -32,6 +32,9 @@ map onto tools:
 | 5 model | edit the `.lua`, `reload {}`, `snapshot {action: restore, name: reset}`, `run`; or `hle {library, functions}` to replace a driver call instead |
 | 6 verify | `diff {reference}`, `run {until_output}`, `console` |
 | 7 snapshot | `snapshot {action: save, name, file}` |
+| try models side by side | `fork {from: SNAPSHOT, candidates: [{name, machine or plugins or hle}, ...]}`, then `compare {goal: {output: "TEXT"}}` ranks them by goal, stuck polls and sites; `keep {target}` the best |
+| why does it branch there | `dataflow {sources: ["console"], branches: ["func+0x1c"]}`: which input byte (or device register: `devices`, `mmio:ADDR`) decides the branch, where the input lands |
+| who wrote this | `reverse {action: start}` before the run; then `reverse {action: last_write, address}`, `registers {ago: N}`, `last_change {register}`, `goto {at}` |
 
 Each result is the JSON the CLI's `--json` gives (docs/json.md). A tool
 that fails says why in its error text: fix the argument or the model and

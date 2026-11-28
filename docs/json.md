@@ -378,3 +378,150 @@ machine; `reload` adds `reloaded` (the files read again), `state` (`kept`
 or `reset`) and, if the old state could not be put back, `note`. A
 snapshot's `kind` is `memory` or `file`; `before_reload` means it restores
 forced onto a machine whose plugins changed since.
+
+## `ladybug.dataflow/1`
+
+A data-flow query (PLAN.md M28 AN-1): `emu --taint SPEC ... --dataflow
+FILE`, the C API's `lb_dataflow_json`, MCP's `dataflow` tool. Taint
+tracking with one label per source, over the run from where the query
+began (`from`) to `retired`.
+
+```json
+{
+  "schema": "ladybug.dataflow/1", "from": 0, "retired": 6000000,
+  "queries": ["console"],
+  "labels": [ { "id": 0, "name": "console[0]", "kind": "console", "address": "0x40004404",
+                "pc": "0x08007dd8", "symbol": "usart_getc+0xc", "at": 71650 } ],
+  "other_sources": 0,
+  "decisions": [ { "pc": "0x08003f04", "symbol": "protocol_process+0xc", "kind": "branch",
+                   "executions": 3, "tainted": 3, "taken": 3,
+                   "sources": ["console[0]", "console[1]", "console[2]"],
+                   "last": { "compared": ["0x00000001", "0x00000000"], "taken": true, "sources": ["console[2]"] } } ],
+  "branches": [ { "pc": "0x08003c36", "symbol": "protocol_execute_line+0xe", "reached": true,
+                  "decided_by": ["console[0]"], "executions": 1, "tainted": 1, "taken": 0,
+                  "last": { "compared": ["0x00000000", "0x00000000"], "taken": false, "sources": ["console[0]"] },
+                  "note": "its condition depends on the sources listed" } ],
+  "pointers": [ { "pc": "0x...", "symbol": "...", "loads": 2, "stores": 0, "last_address": "0x...", "sources": ["..."] } ],
+  "jumps": [ { "pc": "0x...", "symbol": "...", "count": 1, "sources": ["..."] } ],
+  "device_writes": [ { "address": "0x4000c000", "count": 6, "last_pc": "0x...", "symbol": "uart_putc+0x4", "sources": ["mem 0x00000000+8192"] } ],
+  "memory": [ { "address": "0x20000d10", "size": 1, "sources": ["console[0]"] } ],
+  "registers": [ { "name": "r3", "sources": ["console[2]"] } ]
+}
+```
+
+- `queries` are the sources asked for: `console` (the bytes the console's
+  receive side hands the firmware; a label per byte, named `console[i]`
+  for the i-th byte read: a byte taken from the input on one access waits,
+  and labels the next device read whose value it is), `fuzz` (bytes of the
+  fuzz input, `fuzz[i]` by offset), `devices` (every device register read,
+  `mmio 0x...` per register), `mmio:ADDR[+LEN]` (those registers),
+  `mem:ADDR+LEN[:bytes]` (memory as it was when the query began: one label,
+  or one per byte). None given: console, fuzz and devices.
+- `labels`: each source that came in, where (`address`: the register or
+  the byte) and by which instruction (`pc`, `at` the instruction count).
+  At most 63; then every new source is "other" (`other_sources` counts
+  them).
+- `decisions`: each conditional instruction (`kind: branch`: a conditional
+  branch or skip; `select`: a conditional move) whose operands a source
+  reached at least once, the most tainted first: how often it ran, how
+  often with tainted operands, how often taken, every source that reached
+  it, and its last execution (`compared`: the two compared values -- on ARM
+  often a flag and 0 -- and the outcome).
+- `branches`: each address asked about (`--taint-branch`, MCP `branches`),
+  whether a condition there ran, and what decided it; `decided_by` empty
+  means no source reaches it (constants, code, state from before the query).
+- `pointers`: loads and stores whose address came from a source (an
+  input-indexed table, a wild pointer); `jumps`: instructions that set the
+  pc from a source, other than conditional branches on one.
+- `device_writes`: a source's value written to a device (input reaching a
+  UART's transmit register, a DMA address); `memory`: RAM holding a
+  source's value at the end, as ranges of bytes with the same sources (at
+  most 256 ranges); `registers`: the CPU state's registers holding one.
+
+Propagation over-approximates (a result is tainted when any operand is),
+as crash triage's does; control dependences are not followed (a value
+chosen by an input-decided branch is clean unless its operands are). The
+query runs in the interpreter's exact form: several times slower than a
+plain run.
+
+## `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1`
+
+Reverse execution in a driven session (PLAN.md M28 AN-2): the C API's
+`lb_timeline_json`, `lb_last_write_json`, `lb_reg_last_change_json`, and
+MCP's `reverse` tool.
+
+```json
+{ "schema": "ladybug.timeline/1", "start": 0, "now": 6000000, "frontier": 6000000,
+  "keyframe_every": 500000, "keyframes": 13, "stores": 873420, "stores_dropped": false, "restarts": 0 }
+```
+
+`start` is where the timeline begins (its first keyframe), `now` the
+instruction count, `frontier` the furthest instruction run; the machine
+can be put anywhere between `start` and `frontier`. `restarts` counts the
+times a snapshot restore or reset started it again.
+
+```json
+{ "schema": "ladybug.last-write/1", "address": "0x20000d10", "size": 1, "now": 6000000, "timeline_start": 0,
+  "writes": [ { "at": 71717, "pc": "0x08003fc4", "symbol": "protocol_process+0xcc",
+                "address": "0x20000d10", "size": 1, "value": "0x00000024", "by": "instruction" } ],
+  "complete": true }
+```
+
+`writes`, newest first: the instruction count after the store (`at`: go
+there to be just after it), who made it (`by`: `instruction`,
+`exception_entry` -- a stacked frame --, `peripheral` -- a device's DMA
+for that pc --, or `host`: an injection), where it landed and what it
+wrote. `complete` is false once the store log (4 million entries) has
+dropped its oldest.
+
+```json
+{ "schema": "ladybug.last-change/1", "register": "r4", "now": 6000000, "searched_from": 0,
+  "found": true, "at": 5550985, "pc": "0x0800794e", "symbol": "debounce_isr+0x86",
+  "old": "0x00000001", "new": "0x00000000" }
+```
+
+The last instruction (no further back than `searched_from`) after which
+the register held a different value; `found: false` if none did.
+
+## `ladybug.fork/1`, `ladybug.compare/1`
+
+MCP's `fork` and `compare` tools (PLAN.md M28 AG-8).
+
+```json
+{ "schema": "ladybug.fork/1", "from": "clocks",
+  "base": { "retired": 1205, "pc": "0x08000738", "symbol": "HAL_RCC_OscConfig" },
+  "forks": [ { "machine": "agents", "pid": 3120001, "applied": ["machine"],
+               "pc": "0x08000738", "symbol": "HAL_RCC_OscConfig", "retired": 1205 } ] }
+```
+
+`applied` says what a candidate changed in its fork (`machine`,
+`plugins`, `hle`); a candidate that failed has `error` instead, and the
+fork is still listed (with the base's models).
+
+```json
+{ "schema": "ladybug.compare/1", "goal": { "output": "tick 2" }, "run": { "max_insns": 120000000, "until_output": "tick 2" },
+  "results": [ { "machine": "agents", "reached": true, "stop": "end_output", "pc": "0x...", "symbol": "...",
+                 "retired": 34342598, "console_bytes": 120, "console_tail": "...",
+                 "sites": 120, "stuck_polls": 0, "first_stuck": null, "unmodelled_windows": 0,
+                 "memory": { "rss_kib": 40600, "pss_kib": 21809, "private_dirty_kib": 13988 } } ],
+  "best": "agents" }
+```
+
+`results` are ranked: the goal reached, then fewer `stuck_polls`, then more
+`sites` (both from each machine's report `summary`, which counts from its
+`open` or last reload), then more console output. `memory` (a fork's, from
+/proc) shows what copy-on-write costs it.
+
+## `ladybug.agent-bench/1`, `ladybug.agent-bench-score/1`
+
+The rehosting benchmark (tests/agent-bench/, PLAN.md M28 AG-9).
+`score.py` prints one `ladybug.agent-bench-score/1` object: `task`,
+`machine`, `goal`, `success`, `stop`, `retired`, `reached_at` (the
+instruction count at the goal, null if not reached), `console_bytes`,
+`console_tail`, `seconds`, or `error` (the machine did not open). Exit 0
+reached, 1 not, 2 a bad task, 3 the machine did not open. `run.py` writes
+`ladybug.agent-bench/1`: `commit`, `mode` (`mcp` or `cli`), `model`,
+`results` (per task and run: `success`, `score`, `tool_calls`, `tools` by
+name, `rounds` -- firmware runs --, `scaffold_calls`, `tool_errors`,
+`mcp_tools`, `mcp_servers`, `turns`, `wall_s`, `agent_ms`, `cost_usd`,
+`agent_says` -- its last line --, `looked_at_answers`), `succeeded`, `runs`.

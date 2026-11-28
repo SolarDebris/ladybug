@@ -244,6 +244,37 @@ The stop kinds these add are `StopKind.BREAKPOINT`, `WATCHPOINT`,
 `UNMODELLED` and `OUTPUT`; in `stop_json()` they are `pc_breakpoint`,
 `watchpoint`, `unmodelled` and `end_output`.
 
+## Going back, and where data goes
+
+C API version 3 (PLAN.md M28 AN-1, AN-2; MCP's `reverse` and `dataflow`):
+
+```python
+m.timeline_enable(1_000_000)            # keyframes, and a log of every store
+m.run(6_000_000)
+m.last_write(0x20000d10, 1)             # ladybug.last-write/1: who wrote it, when
+now = m.retired
+m.seek(now - 1000); r0 = m.regs.r0      # the machine 1000 instructions back
+m.seek(now)                             # and here again (a restore)
+m.last_change("r4")                     # ladybug.last-change/1
+m.timeline()                            # ladybug.timeline/1
+
+m.dataflow_begin(["console"], branches=[0x08003c36])
+m.run(6_000_000)
+flow = m.dataflow()                     # ladybug.dataflow/1
+m.dataflow_end()
+```
+
+| | |
+|---|---|
+| `timeline_enable(every=0)`, `timeline_disable()`, `timeline()` | a timeline from now on: a keyframe every `every` instructions (0: 1,000,000) and the store log; runs are slower while it is on |
+| `seek(n)` | the machine at instruction count `n`, between the timeline's start and the furthest instruction run (quiet: nothing printed, reported or stopped at on the way) |
+| `last_write(addr, size=1, count=1)` | the newest stores to the range |
+| `last_change(reg, max_back=0)` | the last instruction that changed `reg` (not the pc) |
+| `dataflow_begin(sources, branches)`, `dataflow()`, `dataflow_end()` | a data-flow query: sources `console`, `fuzz`, `devices`, `mmio:ADDR[+LEN]`, `mem:ADDR+LEN[:bytes]` |
+
+Registers, memory or console input written by hand drop the timeline's
+future; `goto`, `load` and `reset` start it again.
+
 ## Errors
 
 Every failure raises a subclass of `LadybugError`, which carries the C
