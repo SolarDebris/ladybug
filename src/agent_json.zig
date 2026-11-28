@@ -391,6 +391,15 @@ pub const EmuFields = struct {
     console_dropped: u64 = 0,
     mmio_report: ?[]const u8 = null,
     snapshot: ?[]const u8 = null,
+    /// The functions replaced by high-level handlers (src/hle.zig), as
+    /// `"hle"`; absent when there are none.
+    hle: ?Part = null,
+
+    /// A field written by its owner, so this file need not import it.
+    pub const Part = struct {
+        ctx: *const anyopaque,
+        write: *const fn (ctx: *const anyopaque, jw: *Stringify) anyerror!void,
+    };
 };
 
 /// The `ladybug.emu/1` object (docs/json.md) for session `s` (a
@@ -476,6 +485,10 @@ pub fn writeEmu(w: *Io.Writer, s: anytype, f: EmuFields) !void {
     try jw.write(f.mmio_report);
     try jw.objectField("snapshot");
     try jw.write(f.snapshot);
+    if (f.hle) |part| {
+        try jw.objectField("hle");
+        try part.write(part.ctx, &jw);
+    }
     try jw.objectField("error");
     try jw.write(null);
     try jw.endObject();

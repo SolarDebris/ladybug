@@ -122,6 +122,18 @@ pub const Image = struct {
         self.* = undefined;
     }
 
+    /// Does a code address's bit 0 name the instruction set (ARM's Thumb,
+    /// MIPS16)? True for anything but an ELF of another machine.
+    pub fn isaBitInAddress(self: Image) bool {
+        const b = self.bytes;
+        if ((self.format != .elf32 and self.format != .elf64) or b.len < 20) return true;
+        const m = if (b[elf.EI.DATA] == elf.ELFDATA2MSB) std.mem.readInt(u16, b[18..20], .big) else std.mem.readInt(u16, b[18..20], .little);
+        return switch (m) {
+            40, 8, 10 => true, // EM_ARM, EM_MIPS, EM_MIPS_RS3_LE
+            else => false,
+        };
+    }
+
     /// One function or object from the image's symbol table.
     pub const Symbol = struct { name: []const u8, addr: u64, size: u64 };
 
@@ -132,18 +144,23 @@ pub const Image = struct {
     pub fn eachSymbol(self: Image, ctx: anytype, comptime each: fn (@TypeOf(ctx), Symbol) void) void {
         const b = self.bytes;
         if (self.format != .elf32 and self.format != .elf64) return;
-        if (b.len < elf.EI.NIDENT or b[elf.EI.DATA] != elf.ELFDATA2LSB) return;
+        if (b.len < elf.EI.NIDENT) return;
+        // A big-endian ELF (MIPS) has its tables in its own byte order
+        // (PLAN.md M28 RH-2: before, such an image had no symbols at all).
+        const big = b[elf.EI.DATA] == elf.ELFDATA2MSB;
+        if (!big and b[elf.EI.DATA] != elf.ELFDATA2LSB) return;
+        const endian: std.builtin.Endian = if (big) .big else .little;
         const is64 = self.format == .elf64;
         var shoff: usize = 0;
         var shentsize: usize = 0;
         var shnum: usize = 0;
         if (is64) {
-            const eh = readStruct(elf.Elf64_Ehdr, b, 0, "") catch return;
+            const eh = readStructEndian(elf.Elf64_Ehdr, b, 0, "", endian) catch return;
             shoff = @intCast(eh.e_shoff);
             shentsize = eh.e_shentsize;
             shnum = eh.e_shnum;
         } else {
-            const eh = readStruct(elf.Elf32_Ehdr, b, 0, "") catch return;
+            const eh = readStructEndian(elf.Elf32_Ehdr, b, 0, "", endian) catch return;
             shoff = eh.e_shoff;
             shentsize = eh.e_shentsize;
             shnum = eh.e_shnum;
@@ -157,14 +174,14 @@ pub const Image = struct {
             var sh_link: usize = 0;
             var sh_entsize: usize = 0;
             if (is64) {
-                const sh = readStruct(elf.Elf64_Shdr, b, off, "") catch return;
+                const sh = readStructEndian(elf.Elf64_Shdr, b, off, "", endian) catch return;
                 stype = sh.sh_type;
                 sh_off = @intCast(sh.sh_offset);
                 sh_size = @intCast(sh.sh_size);
                 sh_link = sh.sh_link;
                 sh_entsize = @intCast(sh.sh_entsize);
             } else {
-                const sh = readStruct(elf.Elf32_Shdr, b, off, "") catch return;
+                const sh = readStructEndian(elf.Elf32_Shdr, b, off, "", endian) catch return;
                 stype = sh.sh_type;
                 sh_off = sh.sh_offset;
                 sh_size = sh.sh_size;
@@ -178,13 +195,13 @@ pub const Image = struct {
             if (sh_link < shnum) {
                 const loff = shoff + sh_link * shentsize;
                 if (is64) {
-                    if (readStruct(elf.Elf64_Shdr, b, loff, "")) |lh| {
+                    if (readStructEndian(elf.Elf64_Shdr, b, loff, "", endian)) |lh| {
                         const o: usize = @intCast(lh.sh_offset);
                         const n: usize = @intCast(lh.sh_size);
                         if (o + n <= b.len) str = b[o..][0..n];
                     } else |_| {}
                 } else {
-                    if (readStruct(elf.Elf32_Shdr, b, loff, "")) |lh| {
+                    if (readStructEndian(elf.Elf32_Shdr, b, loff, "", endian)) |lh| {
                         if (lh.sh_offset + lh.sh_size <= b.len) str = b[lh.sh_offset..][0..lh.sh_size];
                     } else |_| {}
                 }
@@ -196,12 +213,12 @@ pub const Image = struct {
                 var value: u64 = 0;
                 var size: u64 = 0;
                 if (is64) {
-                    const sym = readStruct(elf.Elf64_Sym, b, sh_off + k, "") catch break;
+                    const sym = readStructEndian(elf.Elf64_Sym, b, sh_off + k, "", endian) catch break;
                     nameoff = sym.st_name;
                     value = sym.st_value;
                     size = sym.st_size;
                 } else {
-                    const sym = readStruct(elf.Elf32_Sym, b, sh_off + k, "") catch break;
+                    const sym = readStructEndian(elf.Elf32_Sym, b, sh_off + k, "", endian) catch break;
                     nameoff = sym.st_name;
                     value = sym.st_value;
                     size = sym.st_size;
@@ -215,17 +232,19 @@ pub const Image = struct {
     }
 
     /// The address of the symbol named `name`, if the image has one.
-    /// Thumb function symbols have bit 0 set in the table; it is cleared
-    /// here, so the address is where the instruction is.
+    /// Thumb (and MIPS16) function symbols have bit 0 set in the table; on
+    /// those architectures it is cleared here, so the address is where the
+    /// instruction is. Elsewhere (x86, Xtensa) an odd address is an address.
     pub fn symbolAddr(self: Image, name: []const u8) ?u64 {
         const Find = struct {
             want: []const u8,
+            mask: u64,
             got: ?u64 = null,
             fn each(c: *@This(), sym: Symbol) void {
-                if (c.got == null and std.mem.eql(u8, sym.name, c.want)) c.got = sym.addr & ~@as(u64, 1);
+                if (c.got == null and std.mem.eql(u8, sym.name, c.want)) c.got = sym.addr & c.mask;
             }
         };
-        var f = Find{ .want = name };
+        var f = Find{ .want = name, .mask = if (self.isaBitInAddress()) ~@as(u64, 1) else ~@as(u64, 0) };
         self.eachSymbol(&f, Find.each);
         return f.got;
     }
@@ -809,8 +828,14 @@ test "symbols come out of an ELF's symbol table" {
 
     var img = try parseElf(testing.allocator, try testing.allocator.dupe(u8, buf));
     defer img.deinit();
-    // A Thumb symbol's low bit is not part of the address.
+    // On x86 an odd address is an address (M28 RH-2: the bit was cleared
+    // on every machine, which put a hook one byte early on x86)...
+    try testing.expectEqual(0x1235, img.symbolAddr("scribble").?);
+    // ...and on ARM a Thumb symbol's low bit is not part of it.
+    const machine = img.bytes[18];
+    img.bytes[18] = 40; // EM_ARM
     try testing.expectEqual(0x1234, img.symbolAddr("scribble").?);
+    img.bytes[18] = machine;
     try testing.expectEqual(0x1260, img.symbolAddr("after_scribble").?);
     try testing.expect(img.symbolAddr("no_such_symbol") == null);
     const Count = struct {

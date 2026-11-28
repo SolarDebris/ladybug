@@ -287,6 +287,9 @@ pub const EmuOptions = struct {
     /// `--script FILE.lua`: an analysis script (may be repeated).
     script_buf: [8][]const u8 = undefined,
     script_len: usize = 0,
+    /// `--hle LIB[:FN,...]` (PLAN.md M28 RH-2), in order.
+    hle_buf: [8][]const u8 = undefined,
+    hle_len: usize = 0,
     /// Stop after this many instructions retire. Null is no limit.
     max_insns: ?u64 = null,
     /// A file of bytes for the fuzz input stream: what unmapped reads return
@@ -400,6 +403,10 @@ pub const EmuOptions = struct {
     stop_on_unmodelled: bool = false,
 
     /// The analysis scripts (`--script`).
+    pub fn hles(self: *const EmuOptions) []const []const u8 {
+        return self.hle_buf[0..self.hle_len];
+    }
+
     pub fn scripts(self: *const EmuOptions) []const []const u8 {
         return self.script_buf[0..self.script_len];
     }
@@ -448,6 +455,11 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.coverage = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--profile")) {
             opts.profile = true;
+        } else if (std.mem.eql(u8, a, "--hle")) {
+            const p = try next(args, &i, diag);
+            if (opts.hle_len == opts.hle_buf.len) return ParseError.TooManyPlugins;
+            opts.hle_buf[opts.hle_len] = p;
+            opts.hle_len += 1;
         } else if (std.mem.eql(u8, a, "--script")) {
             const p = try next(args, &i, diag);
             if (opts.script_len == opts.script_buf.len) return ParseError.TooManyPlugins;

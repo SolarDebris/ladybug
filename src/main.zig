@@ -80,6 +80,10 @@ const usage =
     \\                         keyframes (default 100000)
     \\      --script FILE.lua  run an analysis script (docs/instrumentation.md);
     \\                         may be repeated
+    \\      --hle LIB[:FN,...] replace functions with high-level handlers
+    \\                         (docs/hle.md): LIB a library in plugins/hle/ or
+    \\                         a .lua file; FN a symbol, SYM=HANDLER or
+    \\                         0xADDR=HANDLER (none: all it has); repeatable
     \\      --coverage FILE    write block coverage in drcov format (Lighthouse)
     \\      --profile          report where the instructions went, by function
     \\      --max-insns N      stop after N instructions
@@ -677,9 +681,13 @@ fn writeEmuJson(
         .console_dropped = js.console.dropped,
         .mmio_report = if (opts.mmio_report.len > 0) opts.mmio_report else null,
         .snapshot = if (opts.snapshot_out.len > 0) opts.snapshot_out else null,
+        .hle = if (hle_live) |h| h.part() else null,
     });
     js.written = true;
 }
+
+/// The run's high-level handlers, for the JSON written at its end.
+var hle_live: ?*ladybug.hle.Hle = null;
 
 fn emuRun(
     gpa: std.mem.Allocator,
@@ -1027,6 +1035,15 @@ fn emuRun(
             return EXIT_SETUP;
         };
     }
+    // High-level emulation of functions (PLAN.md M28 RH-2): the machine
+    // file's "hle" entries and --hle, through the same core.
+    const hle = ladybug.hle.Hle.fromMachine(gpa, io, s, &instr, opts.machine, opts.hles(), console, err) catch |e| {
+        if (e != error.SetupFailed) try err.print("ladybug: hle: {t}\n", .{e});
+        return EXIT_SETUP;
+    };
+    defer if (hle) |h| h.destroy();
+    hle_live = hle;
+    defer hle_live = null;
     try instr.attach();
 
     // The peripheral report and `--stop-on unmodelled` (PLAN.md M27 AG-2):

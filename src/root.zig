@@ -43,6 +43,7 @@ pub const emu_debug = @import("emu_debug.zig");
 pub const gdbstub = @import("gdbstub.zig");
 pub const instrument = @import("instrument.zig");
 pub const lua_instr = @import("lua_instr.zig");
+pub const hle = @import("hle.zig");
 pub const capi = @import("capi.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
@@ -88,6 +89,7 @@ test {
     _ = gdbstub;
     _ = instrument;
     _ = lua_instr;
+    _ = hle;
     _ = capi;
     _ = debugger;
     _ = cli;

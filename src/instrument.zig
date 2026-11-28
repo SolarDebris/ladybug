@@ -60,8 +60,36 @@ pub const Ctx = struct {
     }
 
     fn find(self: Ctx, name: []const u8) ?emu.trace.Reg {
-        const which = if (std.mem.eql(u8, name, "sp")) "r13" else if (std.mem.eql(u8, name, "lr")) "r14" else if (std.mem.eql(u8, name, "pc")) "r15" else name;
-        for (self.s.traceArch().schema) |r| if (std.mem.eql(u8, r.name, which)) return r;
+        const info = self.s.traceArch();
+        // A name the state has is itself (`pc` on RISC-V, MIPS, Xtensa and
+        // AArch64); else the architecture's alias for it. The ARM aliases
+        // applied everywhere before M28 RH-2: `cpu.pc = x` on RISC-V wrote
+        // nothing (there is no r15) and `cpu.sp` on MIPS read r13.
+        for (info.schema) |r| if (std.mem.eql(u8, r.name, name)) return r;
+        const which = aliasOf(info.arch, name) orelse return null;
+        for (info.schema) |r| if (std.mem.eql(u8, r.name, which)) return r;
+        return null;
+    }
+
+    /// The architecture's conventional names for its stack pointer, link
+    /// register and pc, as the state stores them.
+    pub fn aliasOf(arch: []const u8, name: []const u8) ?[]const u8 {
+        const T = struct { []const u8, []const u8 };
+        const table: []const T = if (std.mem.startsWith(u8, arch, "arm-a64"))
+            &.{ .{ "lr", "x30" }, .{ "fp", "x29" } }
+        else if (std.mem.startsWith(u8, arch, "arm"))
+            &.{ .{ "sp", "r13" }, .{ "lr", "r14" }, .{ "pc", "r15" } }
+        else if (std.mem.startsWith(u8, arch, "riscv"))
+            &.{ .{ "ra", "x1" }, .{ "sp", "x2" }, .{ "lr", "x1" } }
+        else if (std.mem.eql(u8, arch, "mips32"))
+            &.{ .{ "sp", "r29" }, .{ "ra", "r31" }, .{ "lr", "r31" } }
+        else if (std.mem.startsWith(u8, arch, "xtensa"))
+            &.{ .{ "sp", "a1" }, .{ "ra", "a0" }, .{ "lr", "a0" } }
+        else if (std.mem.eql(u8, arch, "x86"))
+            &.{ .{ "sp", "r4" }, .{ "pc", "rip" } }
+        else
+            &.{};
+        for (table) |e| if (std.mem.eql(u8, e[0], name)) return e[1];
         return null;
     }
 
