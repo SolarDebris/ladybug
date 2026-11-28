@@ -227,8 +227,14 @@ controllers take an EEPROM, a SPI NOR flash, a register-map sensor or an
 SSD1306 in `args.devices`, backed by host files the machine file names in
 `"files"` (a FAT or LittleFS image is mounted by being the flash; the
 display is a PNG). A MAC gets frames through `"net"` (a socket peer, a
-pcap, TAP or the fuzz input). A device you have a hardware recording of
-can be `replay.lua` instead of a model (docs/hw-trace.md).
+pcap, TAP or the fuzz input). A USB device controller (the STM32 OTG_FS:
+`stm32_otg.lua`, scaffold wires it) gets URBs through `"usb"`: `"usbip":
+"@NAME"` exports the device over USB/IP -- enumerate it with
+`python3 -m ladybug.usbip @NAME --cdc` or MCP `usb` (descriptors, strings,
+class traffic), `"record"` the session -- or `"fuzz": true` fuzzes setup
+packets and OUT data from that recording (`fuzz --start pc=<main loop>`).
+A device you have a hardware recording of can be `replay.lua` instead of a
+model (docs/hw-trace.md).
 
 A built-in model needs no Lua for a register you only need to stub:
 `"plugin": "builtin"`, model `constant`, `set`, `passthrough` or

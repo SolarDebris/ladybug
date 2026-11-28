@@ -106,6 +106,8 @@ else stderr's last line; `null` when the run reached its stop.
 | `mmio_report` | The `--mmio-report` path, or `null`. |
 | `snapshot` | The `--snapshot-out` path, or `null`. |
 | `hle` | Only when functions are replaced by high-level handlers (docs/hle.md): one `{function, address, library, handler, calls}` per function, `calls` the calls its handler replaced, and `passed` (when nonzero) the calls it let the body run. |
+| `net` | Only when a peripheral has an Ethernet port (`"net"`, docs/devices.md): one `{peripheral, backend, tx_frames, tx_bytes, rx_frames, rx_bytes}` per port, `backend` `pcap`, `socket`, `tap`, `fuzz` or `none`. |
+| `usb` | Only when a peripheral has a USB port (`"usb"`, docs/devices.md): one object per port -- `peripheral`; `backend` (`usbip`, `fuzz` or `none`); `urbs` (given to the model, the port's own descriptor reads included), `setups`, `in_bytes`, `out_bytes`; `stalls` (URBs ended -EPIPE), `errors` (other non-zero statuses), `resets`, `unlinks` (USBIP_CMD_UNLINKs), `timeouts`, `imports` (OP_REQ_IMPORTs answered); `vid`, `pid` (from the last device descriptor the firmware returned) and `configuration` (the last SET_CONFIGURATION that completed), each `null` until seen. |
 
 ### The stop
 

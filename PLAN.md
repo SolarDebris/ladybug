@@ -6348,7 +6348,7 @@ machine file named:
   its data is not in the FIFO; STALL ends the URB with -EPIPE. Host events
   are taken once the device has been soft-connected (PWRDWN, !SDIS) for a
   debounce, and control transfers leave a gap between them, as a host's
-  go in later frames. (3) **Tests**: `tests/firmware/io/usbipclient.py`, a
+  go in later frames. (3) **Tests**: `python/ladybug/usbip.py`, a
   user-mode USB/IP client doing what vhci-hcd and the usb core do (port
   resets, GET_DESCRIPTOR 64 at address 0, SET_ADDRESS, the descriptors and
   strings, SET_CONFIGURATION) then CDC-ACM class traffic -- no vhci, no

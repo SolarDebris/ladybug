@@ -3,16 +3,22 @@
 the usb core do when `usbip attach` imports a device, in Python, so a check
 can enumerate a device ladybug exports without root or a kernel module.
 
-  usbipclient.py ADDR [--cdc] [--json]
+  python3 -m ladybug.usbip ADDR [--cdc]
+  python3 -m ladybug.usbip --run IMAGE -M MACHINE [--cdc] [--record SEED]
 
+The first talks to a ladybug already exporting a device ("usb": {"usbip":
+ADDR} in its machine file); the second runs IMAGE with MACHINE's USB
+controller exported, enumerates it and prints emu --json's usb too.
 ADDR is a Unix socket (a path, or @NAME in the abstract namespace) or
 HOST:PORT. The protocol is the kernel's Documentation/usb/usbip_protocol.rst:
 OP_REQ_DEVLIST, OP_REQ_IMPORT, then USBIP_CMD_SUBMIT/RET_SUBMIT and
 USBIP_CMD_UNLINK/RET_UNLINK, all big-endian.
 
 As a module: Client(addr).devlist(), .imp(busid), .control(...), .bulk_in,
-.bulk_out, .unlink; enumerate(client) runs a host's enumeration and returns
-what it learnt; cdc_echo(client, ...) the CDC-ACM class traffic.
+.bulk_out, .unlink; enumerate_device(client) runs a host's enumeration and
+returns what it learnt; cdc_echo(client, ...) the CDC-ACM class traffic;
+session(...) the --run mode; parse_records/control_record the fuzz input's
+records (src/emu/usbdev.zig).
 """
 from __future__ import annotations
 
@@ -331,13 +337,91 @@ def control_record(req_type: int, req: int, value: int, index: int, length: int,
         (b"" if req_type & 0x80 else data.ljust(length, b"\0")[:length])
 
 
+def session(lb: str, image: str, machine: str, *, peripheral: str | None = None, cdc: bool = False,
+            messages=None, record: str | None = None, max_insns: int = 4_000_000_000, timeout: float = 120.0,
+            workdir: str | None = None, plugins=()) -> dict:
+    """Run `image` under ladybug with its USB controller exported over
+    USB/IP, enumerate it (and with `cdc`, a CDC-ACM session), then let the
+    run end (`exit_on_detach`): the client's view, and emu --json's usb,
+    stop and console. `peripheral` names the controller (default: the
+    first with a "usb" port, else the first `stm32_otg.lua` one)."""
+    import os
+    import subprocess
+    import tempfile
+    m = json.load(open(machine))
+    base = os.path.dirname(os.path.abspath(machine))
+    from .mcp import absolutise_machine
+    absolutise_machine(m, base)
+    per = m.get("peripherals", [])
+    want = ([p for p in per if p.get("name") == peripheral] if peripheral else
+            [p for p in per if "usb" in p] or [p for p in per if str(p.get("plugin", "")).endswith("stm32_otg.lua")])
+    if not want:
+        return {"error": f"no USB controller in {machine}" + (f" named {peripheral}" if peripheral else
+                                                               " (give `peripheral`)")}
+    addr = f"@ladybug-usbip-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+    want[0]["usb"] = {"usbip": addr, "exit_on_detach": True}
+    if record:
+        want[0]["usb"]["record"] = os.path.abspath(record)
+    tmp = workdir or tempfile.mkdtemp(prefix="ladybug-usb-")
+    mpath = os.path.join(tmp, "usb-machine.json")
+    json.dump(m, open(mpath, "w"), indent=1)
+    cmd = [lb, "emu", "-M", mpath, image, "--max-insns", str(max_insns), "--json"]
+    for p in plugins:
+        cmd += ["--plugin", p]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    c = Client(addr, timeout)
+    res: dict = {"peripheral": want[0].get("name")}
+    try:
+        res["devlist"] = c.devlist()
+        if not res["devlist"]:
+            raise UsbipError("no device exported")
+        res["import"] = c.imp(res["devlist"][0]["busid"])
+        res["enumeration"] = enumerate_device(c)
+        if cdc:
+            res["cdc"] = cdc_echo(c, res["enumeration"], *( [messages] if messages else []))
+    except (UsbipError, OSError, StopIteration, KeyError) as e:
+        res["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        c.close()
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    try:
+        j = json.loads(out.decode("utf-8", "replace"))
+    except ValueError:
+        j = {"error": err.decode("utf-8", "replace").strip()[-500:]}
+    res["usb"] = j.get("usb")
+    res["stop"] = (j.get("stop") or {}).get("text")
+    res["console"] = (j.get("console") or "")[-4000:]
+    if j.get("error"):
+        res.setdefault("error", j["error"])
+    return res
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("addr")
+    ap.add_argument("addr", nargs="?")
     ap.add_argument("--cdc", action="store_true", help="then CDC-ACM class traffic (an echo)")
     ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--run", metavar="IMAGE", help="run IMAGE under ladybug and export its USB device")
+    ap.add_argument("-M", "--machine", help="the machine file (with --run)")
+    ap.add_argument("--peripheral", help="the USB controller's peripheral (with --run; default: found)")
+    ap.add_argument("--record", help="write the session as a fuzz seed (with --run)")
     a = ap.parse_args()
+    if a.run:
+        from .diff import ladybug_binary
+        if not a.machine:
+            ap.error("--run needs -M MACHINE")
+        res = session(ladybug_binary(), a.run, a.machine, peripheral=a.peripheral, cdc=a.cdc, record=a.record,
+                      timeout=a.timeout)
+        json.dump(res, sys.stdout, indent=1)
+        print()
+        return 1 if "error" in res else 0
+    if not a.addr:
+        ap.error("give ADDR, or --run IMAGE -M MACHINE")
     c = Client(a.addr, a.timeout)
     res: dict = {}
     try:

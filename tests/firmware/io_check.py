@@ -30,7 +30,7 @@ networking and USB, each on real firmware built by firmware/build_io.sh.
   usb   IO-3: ST's USB Device library CDC-ACM on an STM32F407's OTG_FS
         (stm32_otg.lua, tests/firmware/io/f407-usb.json) exported over
         USB/IP and enumerated by a user-mode client
-        (tests/firmware/io/usbipclient.py: DEVLIST, IMPORT, vhci's port
+        (python/ladybug/usbip.py: DEVLIST, IMPORT, vhci's port
         resets, GET_DESCRIPTOR at address 0, SET_ADDRESS, the device,
         configuration and string descriptors, SET_CONFIGURATION, a STALLed
         request) with the class traffic (line coding, control line state,
@@ -676,7 +676,7 @@ def usb_machine(d, usb, args=None, name="machine.json"):
 def with_usb_client(cmd, sock, fn, timeout=120):
     """Run ladybug (`cmd`, exporting on `sock`) and `fn(client)` against
     it; fn's result, the run's stdout and stderr."""
-    import usbipclient
+    from ladybug import usbip as usbipclient
     proc = subprocess.Popen(["timeout", "-s", "KILL", str(timeout + 30)] + cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, errors="replace")
     c = usbipclient.Client(sock, 30)
@@ -696,7 +696,7 @@ def with_usb_client(cmd, sock, fn, timeout=120):
 
 def t_usb(lb, tmp):
     import re
-    import usbipclient as U
+    from ladybug import usbip as U
     d = os.path.join(tmp, "usb")
     os.makedirs(d, exist_ok=True)
     sock = f"@lbusb-{os.getpid()}"
@@ -873,6 +873,34 @@ def t_usb(lb, tmp):
           f"usb: scaffold's library rounds wire {[a for a in added if 'otg' in a]} (by address, no SVD); its machine "
           f"with a USB port enumerates: configured {enum.get('configured')}, product "
           f"{(enum.get('strings') or {}).get('product')}" + (f" -- {enum.get('error')}" if enum.get("error") else ""))
+
+    # MCP's `usb`: the same session from an agent's side, recorded as a seed.
+    import mcp_check
+    errlog = open(os.path.join(d, "mcp.stderr"), "wb")
+    os.environ.setdefault("LADYBUG_BIN", lb)
+    mc = mcp_check.Client(lb, errlog)
+    mres, merr = {}, None
+    try:
+        mc.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                  "clientInfo": {"name": "io_check", "version": "0"}})
+        _, merr = mc.tool("open", machine=USB_MACHINE, image=USB_F407)
+        if not merr:
+            mres, merr = mc.tool("usb", cdc=True, messages=["agent says hi"], record=os.path.join(d, "mcp-seed.bin"),
+                                 timeout=120)
+    except (TimeoutError, EOFError, ValueError) as ex:
+        merr = f"{type(ex).__name__}: {ex}"
+    finally:
+        mc.close()
+        errlog.close()
+    mres = mres or {}
+    me = mres.get("enumeration") or {}
+    mcdc = mres.get("cdc") or {}
+    mu = (mres.get("usb") or [{}])[0]
+    check(not merr and me.get("configured") and mcdc.get("echo_ok") and (mcdc.get("echoes") or [{}])[0].get("sent") == 13
+          and mu.get("configuration") == 1 and os.path.getsize(os.path.join(d, "mcp-seed.bin")) > 100,
+          f"usb: MCP usb (open, then usb cdc=true): {(me.get('strings') or {}).get('product')}, "
+          f"{len(me.get('steps') or [])} control transfers, echo {mcdc.get('echo_ok')}, emu --json usb "
+          f"configuration {mu.get('configuration')}, the seed recorded" + (f" -- {merr}" if merr else ""))
 
     # A socket in use: refused with the reason.
     import socket as S

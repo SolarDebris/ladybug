@@ -30,6 +30,7 @@ names the part's family; `--library DIR` uses another library.
 | QEMU boards (`--family` only) | 16550 (riscv virt), PL011 (versatilepb, arm virt), SP804 (versatilepb) |
 | STM32 buses (M28 IO-2) | I2C v1 (F1/F2/F4) and v2 (F7/L4/G4), SPI v1 and v2: masters with `plugins/lib/busdev.lua`'s devices in `args.devices` -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306 (docs/devices.md). Scaffold wires the controller with no devices: add them |
 | Ethernet (M28 IO-1) | the STM32F2/F4/F7 MAC and DMA (`stm32_eth.lua`), the MPS2 boards' LAN9118 (`lan9118.lua`, family `mps2`, `--family` only): frames through the machine file's `"net"` (docs/devices.md) |
+| USB (M28 IO-3) | the STM32F2/F4/F7/L4 OTG_FS (`stm32_otg.lua`: the DWC2 core in device mode): URBs through the machine file's `"usb"` -- a USB/IP server or the fuzz input (docs/devices.md) |
 | Any (M28 IO-4) | `replay.lua`: a device answered from a hardware recording (docs/hw-trace.md); not matched by scaffold |
 
 `plugins/lib/manifest.json` has each model's `covers` and `leaves_out`; the

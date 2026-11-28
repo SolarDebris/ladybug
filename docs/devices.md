@@ -1,10 +1,10 @@
 # The target's world: buses, files, networks
 
 A firmware's peripherals talk to things off the chip: an EEPROM and a
-sensor on I2C, a flash chip on SPI, a display, an Ethernet link (PLAN.md
-M28 W4). ladybug models those as Lua, like every other device, and gives
-the models two host services a machine file grants: **host files** and a
-**packet port**. The sandbox of docs/plugins.md is unchanged -- a script
+sensor on I2C, a flash chip on SPI, a display, an Ethernet link, a USB
+host (PLAN.md M28 W4). ladybug models those as Lua, like every other
+device, and gives the models three host services a machine file grants:
+**host files**, a **packet port** and a **USB port**. The sandbox of docs/plugins.md is unchanged -- a script
 still names no path; it reaches only what the machine file named.
 
 ## Host files
@@ -167,12 +167,13 @@ per port its `backend`, `urbs`, `setups`, `in_bytes`, `out_bytes`,
 With the kernel's USB/IP client (root: `modprobe vhci-hcd`, `usbip attach
 -r 127.0.0.1 -b 1-1` against a TCP `"usbip": "3240"`) the device would be
 a local USB device -- ladybug never loads a module or changes the host's
-configuration; tests/firmware/io/usbipclient.py is a user-mode client that
+configuration; python/ladybug/usbip.py is a user-mode client that
 does what vhci-hcd and the usb core do (port resets, GET_DESCRIPTOR at
 address 0, SET_ADDRESS, the descriptors and strings, SET_CONFIGURATION)
 and then a CDC-ACM session:
 
-    python3 tests/firmware/io/usbipclient.py @ladybug-usb --cdc
+    python3 -m ladybug.usbip @ladybug-usb --cdc          # a running ladybug
+    python3 -m ladybug.usbip --run app.elf -M board.json --cdc --record seed.bin
 
 ## USB device controllers
 
