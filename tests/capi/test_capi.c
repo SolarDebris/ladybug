@@ -219,6 +219,68 @@ static void agent_session(const char *machine, const char *image, const char *pl
     lb_close(m);
 }
 
+/* API version 3: reverse execution and data-flow queries, on hello. */
+static void reverse_and_flow(const char *machine, const char *image, const char *plugin_dir) {
+    lb_open_options o = {0};
+    o.struct_size = sizeof o;
+    o.machine_file = machine;
+    o.image = image;
+    o.console = console;
+    if (plugin_dir) {
+        o.plugin_dirs = &plugin_dir;
+        o.plugin_dir_count = 1;
+    }
+    lb_machine *m = NULL;
+    CHECK(lb_open(&o, &m) == LB_OK, "lb_open: %s", lb_error(NULL));
+    if (!m) return;
+    const char *js = NULL;
+    lb_stop stop = {0};
+    stop.struct_size = sizeof stop;
+    CHECK(lb_timeline_json(m, &js) == LB_ERR_ARG, "a timeline before lb_timeline_enable");
+    CHECK(lb_timeline_enable(m, 16) == LB_OK, "lb_timeline_enable: %s", lb_error(m));
+    size_t before = console_bytes;
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run hello on a timeline");
+    uint64_t end = lb_retired(m);
+    size_t printed = console_bytes - before;
+    CHECK(printed == 6, "hello printed %zu bytes on a timeline", printed);
+    CHECK(lb_timeline_json(m, &js) == LB_OK && js && strstr(js, "\"schema\":\"ladybug.timeline/1\""),
+          "lb_timeline_json: %s", js ? js : lb_error(m));
+    /* Who wrote the UART's data register last: uart_putc. */
+    CHECK(lb_last_write_json(m, 0x4000c000, 4, 6, &js) == LB_OK && js && strstr(js, "uart_putc") &&
+              strstr(js, "\"value\":\"0x0000000a\""),
+          "lb_last_write_json: %.300s", js ? js : lb_error(m));
+    /* Back, and forward again: the same state, and nothing printed twice. */
+    uint64_t r0_end = 0, r0_mid = 0, r0_again = 0;
+    lb_reg_read(m, "r0", &r0_end);
+    CHECK(lb_timeline_seek(m, end / 2) == LB_OK && lb_retired(m) == end / 2, "seek back: %s", lb_error(m));
+    lb_reg_read(m, "r0", &r0_mid);
+    CHECK(lb_timeline_seek(m, end) == LB_OK && lb_retired(m) == end, "seek forward: %s", lb_error(m));
+    lb_reg_read(m, "r0", &r0_again);
+    CHECK(r0_again == r0_end, "r0 0x%" PRIx64 " after coming back, 0x%" PRIx64 " before", r0_again, r0_end);
+    CHECK(console_bytes - before == printed, "a replay printed %zu bytes", console_bytes - before - printed);
+    CHECK(lb_timeline_seek(m, end + 10) == LB_ERR_REFUSED, "a seek past the frontier was accepted");
+    CHECK(lb_reg_last_change_json(m, "r0", 0, &js) == LB_OK && js && strstr(js, "\"found\":true"),
+          "lb_reg_last_change_json: %.300s", js ? js : lb_error(m));
+    CHECK(lb_reg_last_change_json(m, "pc", 0, &js) == LB_ERR_ARG, "the pc's last change was answered");
+    CHECK(lb_retired(m) == end, "last_change moved the machine to %" PRIu64, lb_retired(m));
+    CHECK(lb_timeline_disable(m) == LB_OK, "lb_timeline_disable");
+    lb_close(m);
+
+    /* Data flow: hello's string, as a memory source, reaches the UART. */
+    m = NULL;
+    CHECK(lb_open(&o, &m) == LB_OK, "lb_open: %s", lb_error(NULL));
+    if (!m) return;
+    CHECK(lb_dataflow_begin(m, "{\"sources\": [\"disk\"]}") == LB_ERR_ARG, "a bad source was accepted");
+    CHECK(lb_dataflow_begin(m, "{\"sources\": [\"mem:0x0+0x2000\"]}") == LB_OK, "lb_dataflow_begin: %s", lb_error(m));
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run under a data-flow query");
+    CHECK(lb_dataflow_json(m, &js) == LB_OK && js && strstr(js, "\"schema\":\"ladybug.dataflow/1\"") &&
+              strstr(js, "\"device_writes\":[{\"address\":\"0x4000c000\""),
+          "lb_dataflow_json: %.400s", js ? js : lb_error(m));
+    CHECK(lb_dataflow_end(m) == LB_OK, "lb_dataflow_end");
+    CHECK(lb_dataflow_json(m, &js) == LB_ERR_ARG, "a report after lb_dataflow_end");
+    lb_close(m);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: test_capi <machine.json> <firmware.elf> [plugin-dir]\n");
@@ -456,6 +518,7 @@ int main(int argc, char **argv) {
 
     lb_close(m);
     agent_session(machine, image, plugin_dir);
+    reverse_and_flow(machine, image, plugin_dir);
     /* Leave nothing behind, here or in the source tree. */
     remove(snap_path);
     remove(trace_path);

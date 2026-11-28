@@ -54,7 +54,7 @@ ladybug emulates firmware (ARM, MIPS, RISC-V, Xtensa, x86) and executes what
 QEMU executes. One machine per session, plus forks: `fork` copies a machine
 N ways (copy-on-write, in parallel processes) to try candidate models,
 `compare` runs them to a goal and ranks them, `keep` keeps the best; every
-tool takes `machine` to pick one. `dataflow` says where an input reaches and
+tool takes `target` to pick one. `dataflow` says where an input reaches and
 what decides a branch; `reverse` goes back in time (who last wrote a byte,
 a register N instructions ago). The rehosting loop
 (.claude/skills/rehost/SKILL.md in the ladybug repository): `open` an image
@@ -1134,7 +1134,7 @@ def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False
 
 # -- several machines, and forks (M28 AG-8) ------------------------------------
 
-MACHINE_ARG = {"type": "string", "description": "Which machine (`machines` lists them; default: the current one)."}
+TARGET_ARG = {"type": "string", "description": "Which machine (`machines` lists them; default: the current one)."}
 HUB_TOOL_NAMES = ("machines", "fork", "compare", "keep")
 MAX_FORKS = 16
 
@@ -1142,41 +1142,41 @@ HUB_TOOLS = [
     _tool("machines", "Machines",
           "The machines this server holds: the one `open` made (\"main\"), others opened here, and forks. "
           "action: list (default; each machine's image, pc, retired, whether it is a fork, its process and "
-          "private memory), select (make `machine` current: tools without `machine` act on it), open (a new "
-          "machine named `name`, with `open`'s arguments in `open`), close (`machine`).",
+          "private memory), select (make `target` current: tools without `target` act on it), open (a new "
+          "machine named `name`, with `open`'s arguments in `open`), close (`target`).",
           {"action": {"type": "string", "enum": ["list", "select", "open", "close"]},
-           "machine": MACHINE_ARG, "name": {"type": "string"}, "open": {"type": "object"}}),
+           "target": TARGET_ARG, "name": {"type": "string"}, "open": {"type": "object"}}),
     _tool("fork", "Fork the machine",
           "Fork a machine N ways from a snapshot (`from`: a snapshot name; default the state now). Each fork is a "
           "copy-on-write copy of the whole machine in its own process -- memory, devices, every snapshot -- and "
           "pays only for the pages it changes; forks run in parallel. `count` identical forks (default 2), or "
           "`candidates`: one fork each, with its own models -- {name, plugins (replace the extra plugins), "
           "machine (another machine file), hle ({library, functions, ...} as the hle tool)} applied in the fork "
-          "with the state kept. Every tool then takes `machine` to act on a fork; `compare` runs them all to a "
+          "with the state kept. Every tool then takes `target` to act on a fork; `compare` runs them all to a "
           "goal; `keep` keeps the best.",
-          {"machine": MACHINE_ARG, "from": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": MAX_FORKS},
+          {"target": TARGET_ARG, "from": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": MAX_FORKS},
            "names": {"type": "array", "items": {"type": "string"}},
            "candidates": {"type": "array", "items": {"type": "object"}}}),
     _tool("compare", "Compare machines",
-          "Run every machine in `machines` (default: all) the same way -- `run`'s arguments in `run` -- to a "
+          "Run every machine in `targets` (default: all) the same way -- `run`'s arguments in `run` -- to a "
           "`goal` ({output: console text, pc: an address or symbol}), in parallel, and rank them: the goal "
           "reached first, then fewer stuck polls, then more device-access sites (the report's measure of how "
           "far a boot got), then more console output. Returns ladybug.compare/1: each machine's stop, "
           "instructions, console, report summary, and `best`.",
-          {"machines": {"type": "array", "items": {"type": "string"}}, "run": {"type": "object"},
+          {"targets": {"type": "array", "items": {"type": "string"}}, "run": {"type": "object"},
            "goal": {"type": "object"}}),
     _tool("keep", "Keep one machine",
-          "Keep `machine` (a fork or any other) as the current machine, its state, snapshots, breakpoints and "
+          "Keep `target` (a fork or any other) as the current machine, its state, snapshots, breakpoints and "
           "files carried over; with close_others (default true) every other machine is closed.",
-          {"machine": MACHINE_ARG, "close_others": {"type": "boolean"}}, required=["machine"]),
+          {"target": TARGET_ARG, "close_others": {"type": "boolean"}}, required=["target"]),
 ]
 
 
 def _with_machine_arg(tools):
     for t in tools:
         props = t["inputSchema"]["properties"]
-        if "machine" not in props:
-            props["machine"] = MACHINE_ARG
+        if "target" not in props:
+            props["target"] = TARGET_ARG
     return tools
 
 
@@ -1335,7 +1335,7 @@ class Hub:
         args = dict(args)
         if name in HUB_TOOL_NAMES:
             return getattr(self, "h_" + name)(args)
-        target = args.pop("machine", None)
+        target = args.pop("target", None)
         return self.get(target).call(name, args)
 
     def get(self, name):
@@ -1371,8 +1371,8 @@ class Hub:
     def h_machines(self, a):
         act = a.get("action") or "list"
         if act == "select":
-            self.get(a.get("machine"))
-            self.current = a["machine"]
+            self.get(a.get("target"))
+            self.current = a["target"]
         elif act == "open":
             name = a.get("name")
             if not name or name in self.machines:
@@ -1384,9 +1384,9 @@ class Hub:
             self.current = name
             return {"opened": name, **r}
         elif act == "close":
-            name = a.get("machine")
+            name = a.get("target")
             if not name:
-                raise ToolError("close needs `machine`")
+                raise ToolError("close needs `target`")
             self._close(name)
         elif act != "list":
             raise ToolError("action: list, select, open or close")
@@ -1407,7 +1407,7 @@ class Hub:
     def h_fork(self, a):
         if not hasattr(os, "fork"):
             raise ToolError("fork needs a POSIX system (os.fork)")
-        src_name = a.get("machine") or self.current
+        src_name = a.get("target") or self.current
         src = self.get(src_name)
         if not isinstance(src, Session):
             raise ToolError(f"{src_name!r} is a fork: `keep` it first (forks fork from an in-process machine)")
@@ -1448,7 +1448,14 @@ class Hub:
         c2p_r, c2p_w = os.pipe()
         sys.stdout.flush()
         sys.stderr.flush()
-        pid = os.fork()
+        # The only other thread is the Lua watchdog's (src/emu/lua_plugin.zig),
+        # which marks a forked child with pthread_atfork and stays off there:
+        # nothing holds a lock across the fork.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
         if pid == 0:
             try:
                 os.close(p2c_w)
@@ -1491,7 +1498,7 @@ class Hub:
         return out
 
     def h_compare(self, a):
-        names = a.get("machines") or list(self.machines)
+        names = a.get("targets") or list(self.machines)
         for n in names:
             self.get(n)
         run = dict(a.get("run") or {})
@@ -1560,7 +1567,7 @@ class Hub:
                 "best": rows[0]["machine"] if rows and not rows[0].get("error") else None}
 
     def h_keep(self, a):
-        name = a["machine"]
+        name = a["target"]
         m = self.get(name)
         if isinstance(m, Remote):
             ex = m.call("__export", {})

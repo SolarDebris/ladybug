@@ -119,6 +119,18 @@ tracecheck.json):
                  t_hello (and Thumb-to-ARM interworking), ESP-IDF's
                  hello_world to esp_restart, the error paths (skipped
                  without the images; ~20 s)
+  analysis       analysis_check.py: data-flow queries and reverse execution
+                 as tools (PLAN.md M28 AN-1, AN-2) on GRBL given a `$$` line --
+                 `emu --taint/--dataflow` and MCP's dataflow tool: which
+                 console byte decides which branch, where it lands; MCP's
+                 reverse tool: who last wrote the line buffer, registers N
+                 back, a register's last change, goto (skipped without the
+                 image; ~35 s)
+  fork           fork_check.py: forked MCP sessions (PLAN.md M28 AG-8) --
+                 AG-7's STM32G474 firmware forked four ways from a
+                 snapshot with candidate models, compared to `tick 2` in
+                 parallel, the best kept (skipped without
+                 build_agent_trial.sh's images; ~40 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -306,6 +318,8 @@ CHECKS = [
     C("agent_trial", [f"{HERE}/agent_trial_check.py", "--ladybug", "{lb}"], est=60),
     C("library", [f"{HERE}/library_check.py", "--ladybug", "{lb}"], est=25),
     C("hle", [f"{HERE}/hle_check.py", "--ladybug", "{lb}"], est=20),
+    C("analysis", [f"{HERE}/analysis_check.py", "--ladybug", "{lb}"], est=35),
+    C("fork", [f"{HERE}/fork_check.py", "--ladybug", "{lb}"], cpu=3, est=40),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
