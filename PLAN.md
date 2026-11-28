@@ -5739,6 +5739,126 @@ what is reused rather than rebuilt:
   file, scores every reference (success) and a stub machine (failure),
   and parses a recorded transcript fixture: never an agent.
 
+**AG-8, AG-9, AN-1, AN-2 results (2026-11-28).** Done as designed, with
+these decisions and findings:
+
+- *AN-2, reverse execution in MCP.* src/timeline.zig over the C API's
+  machine (C API version 3: `lb_timeline_enable/disable/seek/json`,
+  `lb_last_write_json`, `lb_reg_last_change_json`); MCP `reverse`. A run on
+  the timeline goes keyframe to keyframe and stops where the uncut run would
+  have (a stop, a watchpoint or unmodelled access reported between chunks, a
+  breakpoint at a chunk's end). `last_change` replays the segments newest
+  first with a new, additive engine hook (`retire_observer`, an
+  `on_retire` that is not the trace's), and refuses the pc (the state holds
+  it only at block ends). On GRBL given `$$\n`: 6M instructions on a
+  timeline (500k keyframes) in 2.7 s Debug, 13 keyframes, 873,420 stores;
+  the line buffer's `$` was last written by `protocol_process+0xcc` at
+  instruction 71717; registers 1000 back and r4's last change
+  (`debounce_isr+0x86`, 0.7 s) with the machine left where it was; `goto`
+  the write prints nothing. A replay mutes the console and log, pauses the
+  report (a new `paused` flag in mmio_report.zig), turns the output watch,
+  unmodelled stops, watchpoints and breakpoints off and puts the
+  recent-blocks ring back; C hooks and Lua scripts do see it (documented),
+  and an HLE handler's call counts grow. A run from the past re-executes
+  and prints again, as the firmware would.
+- *AN-1, data-flow queries.* The label plane is additive in
+  src/ir/taint.zig (`labels: ?LabelPlane`, `Observer`; bool-only triage
+  unchanged) and two lines in the interpreter (`tk.condition` at `brcond`,
+  `tk.pc` at each boundary). src/dataflow.zig: sources, the label shadow,
+  `ladybug.dataflow/1`. `emu --taint SPEC --taint-branch ADDR --dataflow
+  FILE`, `lb_dataflow_begin/json/end`, MCP `dataflow` (a run with tracking,
+  detached after). Console bytes needed a change from the design: GRBL's
+  USART takes a byte from the input on a status read and returns it on the
+  data register's later read, so "the read during which input was
+  consumed" labelled the wrong access. A consumed byte now waits, and labels
+  the next device read whose value it is (an address-space hook sees the
+  value). On GRBL: three labels, each delivered by `usart_getc` reading
+  USART2.DR; 17 decisions in serial_rx_hook, protocol_process and
+  protocol_execute_line; `$$` in the line buffer at 0x20000d10;
+  `protocol_execute_line+0xe` decided by `console[0]`; 9 s for 6M
+  instructions in Debug (the exact form). The MCP tool gives the same 17
+  decisions. 63 labels, then a shared "other". Control dependences are
+  not followed; on ARM a branch's compared values are the flag and 0.
+- *AG-8, forks.* The server holds machines (python/ladybug/mcp.py `Hub`):
+  `main`, others from `machines {action: open}`, forks. A fork is
+  `os.fork` of the server after restoring the snapshot: a copy-on-write
+  image of the whole machine, snapshot tree included, serving the tools
+  over a pipe. Every tool takes `target` (`open` already has `machine`).
+  `compare` sends every fork its run before reading any result. `keep` of a
+  fork exports its state, snapshots and breakpoints into an in-process
+  machine, so it can be forked again. On AG-7's G474, forked four ways at
+  HAL_RCC_OscConfig (the agents' machine twice, scaffold's as is, plus an
+  empty plugin): an identical fork costs about 1.8 MiB private dirty; a
+  candidate with its own machine file costs about 14 MiB (the machine is
+  rebuilt). Comparing all five to `tick 2` took 14.6 s against 14.1 s for
+  one alone; the agents' two rank first (120 sites, no stuck poll), the
+  scaffolded ones stall on a poll (26 sites). The only other thread at a
+  fork is the Lua watchdog, which marks a forked child (pthread_atfork):
+  in a fork, Lua timeouts are off.
+- *AG-9, the benchmark.* tests/agent-bench/: five tasks, the prompt,
+  score.py (the bindings, the task's budget), run.py (a headless `claude
+  -p --output-format stream-json --strict-mcp-config`, with `--mcp-config`
+  naming `ladybug mcp` in mcp mode; tools limited to file tools, the
+  ladybug binary, `timeout` and a few shell commands). The PLC's reference
+  is the model library's machine (library_check's last round). First run,
+  MCP mode, this branch's Debug build, the default model:
+
+  | Task | Success | Rounds | Tool calls | Wall | Cost |
+  |---|---|---|---|---|---|
+  | fe310-hello | yes | 3 | 7 | 2.3 min | $0.39 |
+  | g474-hal | yes | 4 | 12 | 6.0 min | $0.43 |
+  | cnc-grbl | yes | 3 | 8 | 1.2 min | $0.41 |
+  | plc-modbus | yes | 5 | 8 | 1.2 min | $0.39 |
+  | upy-microbit | yes | 3 | 9 | 2.1 min | $0.44 |
+
+  None read an answer. *Every agent used the CLI only*: the MCP server was
+  connected in each (`mcp_servers: ladybug:connected`), and no agent
+  called an MCP tool. With the model library a boot takes one or two
+  rounds of `emu` and `scaffold`, and the CLI loop is enough, as AG-7
+  found. A benchmark that rewards the MCP tools needs tasks where a round
+  is expensive: long boots past a snapshot, or a choice between models.
+  Not run: cli mode, repeats.
+
+Found and fixed on the way:
+- A forced snapshot restore onto a machine with a different device set
+  (MCP `reload` after adding a peripheral to the machine file, a fork's
+  candidate machine) panicked in `restoreDevices` (a for loop over
+  slices of different lengths). Devices now match by name; a device the
+  snapshot lacks stays at reset (`Session.applyDevicesByName`).
+- The test plugin's USART (tests/firmware/plugins/stm32.c) left
+  `rx_drained`/`rx_next` out of its saved state. After a run drained the
+  console input, restoring to before the input was read never read it
+  again (seen on 7b5facf). Both are saved now; a blob of the registers
+  alone still restores.
+- Restoring a snapshot rewinds the console input (its position is in the
+  snapshot), so input given again after the restore is read twice. This
+  is by design, and docs/mcp.md now says so.
+
+- RH-1 had left agent_trial_check's scaffold expectation stale: since
+  the model library's FE310 map, scaffold gives QSPI flash at 0x20000000
+  and a `dtim` at 0x80000000, not `flash` at 0x20400000 and `ram`. The
+  check now asks for a ROM over the load address and a RAM at 0x80000000,
+  under any name.
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree with
+AGENTS.md's prerequisites): 0 failed, 0 skipped once agent_trial's
+expectation was fixed (that check failed in the full run and passes 6 of
+6 alone). trace 79 of 79 identical (and -opt1, -defer), snapshot 80
+restore exactly, tracejoin 120, jit 240, fuzz 17 of 17 (numbers
+unchanged), agent 15, mcp 17, library 16, hle 19, `analysis` 23 of 23 in
+73 s, `fork` 15 of 15 in 64 s, `agent_bench` 12 of 12 in 83 s, python 73
+passed, run-c/run-lua pass=60, every kernel fingerprint, arch all. The
+first full run filled the user's /tmp quota (the scratch builds, other
+agents' files) and wrote no results; it was run again after clearing the
+caches.
+
+Not done: a register's last change on a machine with several cores
+(the observer counts every core's retires and reads the focus core's
+state); taint across a timeline replay (a query is one run); labels by
+fuzz-input offset through a model that buffers input (only direct reads);
+the benchmark in cli mode and repeated (variance); forks on a non-POSIX
+host; a fork of a fork without `keep` first.
+
 ---
 
 ## 5. Lessons carried over
