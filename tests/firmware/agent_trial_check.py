@@ -15,8 +15,10 @@ and models fresh agents wrote for them from the rehost skill
             the RTC is the emulator's own)
   scaffold  from scratch, as an agent's first round: the G474's report
             names the bit its first poll waits for (RCC_CR bit 10, HSIRDY:
-            Thumb's lsls/bpl), the FE310's ELF gets flash and its RAM at
-            0x80000000, and its report names PRCI's bit 31 (a bgez)
+            Thumb's lsls/bpl), the FE310's ELF gets the family's map from
+            the model library, and without it (--no-library) flash and
+            its RAM at 0x80000000 from the ELF, whose report names PRCI's
+            bit 31 (a bgez)
 
 Exit 2 (skipped) without the images (firmware/build_agent_trial.sh).
 """
@@ -107,8 +109,20 @@ def scaffold(lb, tmp):
     check(rb is not None and "SCB.AIRCR" not in rb,
           f"scaffold: G474's read-backs leave out AIRCR's VECTKEY (0x05fa written, 0xfa05 read): {rb}")
 
+    # With the model library (M28 RH-1) scaffold knows the FE310's family
+    # and uses its map; this check's subject is the map from the ELF alone
+    # (AG-7's fix), so that run is --no-library.
+    dl = os.path.join(tmp, "fe310-lib")
+    rc, out, err = run(lb, ["scaffold", FE310, "--out", dl, "--json"])
+    try:
+        meml = {r["name"]: (r["kind"], r["base"]) for r in json.load(open(os.path.join(dl, "machine.json")))["memory"]}
+    except (OSError, ValueError, KeyError):
+        meml = {}
+    check(meml.get("flash") == ("rom", "0x20000000") and meml.get("dtim") == ("ram", "0x80000000"),
+          f"scaffold: FE310's ELF with the library -> the family's map: {meml or err[-200:]}")
+
     d = os.path.join(tmp, "fe310")
-    rc, out, err = run(lb, ["scaffold", FE310, "--out", d, "--json"])
+    rc, out, err = run(lb, ["scaffold", FE310, "--no-library", "--out", d, "--json"])
     try:
         mem = {r["name"]: (r["kind"], r["base"]) for r in json.load(open(os.path.join(d, "machine.json")))["memory"]}
     except (OSError, ValueError, KeyError):
