@@ -126,6 +126,24 @@ tracecheck.json):
                  t_hello (and Thumb-to-ARM interworking), ESP-IDF's
                  hello_world to esp_restart, the error paths (skipped
                  without the images; ~20 s)
+  identify       identify_check.py: `ladybug identify` (PLAN.md M28 RH-3) on
+                 the P2IM firmware, AG-7's STM32G474 app, ESP-IDF's ESP32-C3
+                 apps and MicroPython, as if stripped: precision and recall
+                 against each ELF's own symbols, floors at the measured
+                 numbers; the PLC with its symbol table zeroed and as a raw
+                 .bin, emu --names on it (skipped without the images or
+                 pyelftools; ~15 s)
+  triage         triage_check.py: `ladybug triage` (PLAN.md M28 RH-4) -- the
+                 PLC's, MicroPython's, the ESP32-C3's, Zephyr's, Espruino's
+                 and the ESP32's facts (RTOS/SDK/compiler and versions, the
+                 vector table), the static device map against real runs'
+                 device accesses (floors at the measured shares), stripped
+                 and raw, the MCP tools (skipped without the images; ~100 s)
+  ghidra         ghidra_check.py: the Ghidra/IDA importers' input (triage and
+                 identify JSON, drcov as Lighthouse reads it) and, where
+                 Ghidra is installed, tools/ghidra/LadybugImport.java run
+                 headless on the stripped PLC and MicroPython (PLAN.md M28
+                 PK-2; skipped without the images; ~20 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -314,6 +332,10 @@ CHECKS = [
     C("agent_trial", [f"{HERE}/agent_trial_check.py", "--ladybug", "{lb}"], est=60),
     C("library", [f"{HERE}/library_check.py", "--ladybug", "{lb}"], est=25),
     C("hle", [f"{HERE}/hle_check.py", "--ladybug", "{lb}"], est=20),
+    # PLAN.md M28 RH-3/RH-4/PK-2.
+    C("identify", [f"{HERE}/identify_check.py", "--ladybug", "{lb}"], est=15),
+    C("triage", [f"{HERE}/triage_check.py", "--ladybug", "{lb}"], est=100),
+    C("ghidra", [f"{HERE}/ghidra_check.py", "--ladybug", "{lb}"], cpu=2, mem=2, est=25),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

@@ -42,6 +42,21 @@ step means.
 ## 1. Identify
 
 ```sh
+ladybug triage IMAGE --svd PART.svd --json     # MCP: triage {image, svd}
+```
+
+Start here: it reads the image without running it. `isa`, `base`,
+`entry`, `vector_table`; `findings` -- the RTOS, the SDK (STM32Cube HAL,
+ESP-IDF, nRF5, ...), the libraries and the compiler, each with a version
+and `version_from` (a `signatures` version is the closest one ladybug
+knows, not proof); `identify` -- the library functions it named in a
+stripped image (`ladybug identify IMAGE --json` alone; MCP `identify`);
+and `device_map.devices` -- every device register some function reads or
+writes, found statically: the devices the boot will need, before the
+first run. Pass the triage (or identify) JSON to `emu --names FILE` so a
+stripped image's report and stops name HAL functions. docs/static-analysis.md.
+
+```sh
 ladybug inspect IMAGE --json
 ```
 

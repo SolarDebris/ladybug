@@ -16,6 +16,8 @@ output is the default and does not change.
 | `scaffold ...` | one object describing what it wrote | `ladybug.scaffold/1` |
 | `diff ...` | the first divergence from a reference (docs/mcp.md) | `ladybug.diff/1` |
 | `mcp` (MCP tools) | a run, the report, a diff: the objects here; a session's state | `ladybug.session/1` |
+| `identify IMAGE --json` | the library functions named by signature | `ladybug.identify/1` |
+| `triage IMAGE --json` | what the image is, and its static device map | `ladybug.triage/1` |
 | C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
 ## Conventions
@@ -432,3 +434,107 @@ machine; `reload` adds `reloaded` (the files read again), `state` (`kept`
 or `reset`) and, if the old state could not be put back, `note`. A
 snapshot's `kind` is `memory` or `file`; `before_reload` means it restores
 forced onto a machine whose plugins changed since.
+
+## `ladybug.identify/1`
+
+`ladybug identify IMAGE --json` (PLAN.md M28 RH-3): the library functions
+of a stripped image, named from signatures of the objects tools/sigs/
+builds (newlib, libgcc, STM32 HAL, ESP-IDF and its FreeRTOS). The image's
+own symbols are never read.
+
+```json
+{
+  "schema": "ladybug.identify/1", "exit_code": 0,
+  "image": "PLC.elf", "format": "ELF32", "isa": ["thumb"], "base": null,
+  "min_bytes": 12, "signatures": 24933,
+  "libraries": [ { "lib": "stm32f4-hal 1.7.6 gcc-6.3.1 -O0/-Og/-Os/-O2", "isa": "thumb",
+                   "signatures": 4542, "named": 37 } ],
+  "functions": [
+    { "address": "0x08001ff8", "name": "HAL_RCC_OscConfig", "size": 1100,
+      "lib": "stm32f4-hal 1.7.6 gcc-6.3.1 -O0/-Og/-Os/-O2", "how": "bytes", "strong": 984 },
+    { "address": "0x08000e0c", "name": "HAL_GetTick", "size": 12, "lib": "...",
+      "how": "callgraph_bytes", "strong": 6, "caller": "0x08002dac" },
+    { "address": "0x08005ab8", "name": "HAL_DBGMCU_EnableDBGSleepMode", "size": 28, "lib": "...",
+      "how": "bytes", "strong": 24, "aliases": ["HAL_EnableDBGSleepMode"] }
+  ],
+  "ambiguous": [ { "address": "0x08003860", "size": 2, "names": ["HAL_I2C_MemTxCpltCallback", "HAL_I2C_MemRxCpltCallback"] } ],
+  "counts": { "bytes": 57, "bytes_calls": 11, "callgraph_bytes": 6, "callgraph": 25, "ambiguous": 4, "call_conflicts": 0 },
+  "scanned": 24592, "error": null
+}
+```
+
+| Field | |
+|---|---|
+| `isa` | The instruction sets scanned: from the ELF (`thumb` for an ARM ELF with a Thumb entry or a Cortex-M vector table, else `arm` and `thumb`), a raw image's vector table, or `--arch`. |
+| `base` | A raw image's base (`--base`, else M17's base finder); `null` for an ELF or container. |
+| `functions[].how` | `bytes`: its bytes matched signatures of this one name. `bytes_calls`: they matched several names, and the calls it makes chose this one. `callgraph_bytes`: too short to scan for (fewer than `min_bytes` unmasked bytes), named by a named function's call to it and confirmed by its signature. `callgraph`: named by a call only (its bytes differ from every signature of that name, or there is none): `size` is `null`. |
+| `functions[].strong` | The signature's unmasked bytes: how much evidence the match is. |
+| `functions[].aliases` | Other names of the same code: an older HAL's (`stm32_hal_legacy.h`) or CMSIS's (`NVIC_SetPriority` for `__NVIC_SetPriority`). |
+| `functions[].caller` | For `callgraph*`: the function whose call named it. |
+| `ambiguous` | Matches whose bytes fit several names and nothing chose one: not in `functions`. |
+| `counts.call_conflicts` | Calls from a named function to an address named otherwise: a sign of a wrong name on one side. |
+| `exit_code` | 0, or 3 when the image or the signatures could not be read (then the object has only `schema`, `exit_code`, `error`). 2 is a bad command line. |
+
+Measured on this repository's images as if stripped
+(tests/firmware/identify_check.py): precision 0.99 and recall 0.80 over 15
+images; PLAN.md M28 RH-3 has each image's numbers.
+
+## `ladybug.triage/1`
+
+`ladybug triage IMAGE [--svd F] --json` (PLAN.md M28 RH-4): what a
+firmware image is, without running it.
+
+```json
+{
+  "schema": "ladybug.triage/1", "exit_code": 0,
+  "image": "PLC.elf", "format": "ELF32", "elf_arch": "arm", "isa": ["thumb"],
+  "base": null, "base_how": "the image's own addresses", "entry": "0x08000d19",
+  "segments": [ { "addr": "0x08000000", "size": 24592, "zeroed": 0, "perms": "rwx" } ],
+  "symbols": 371,
+  "vector_table": { "address": "0x08000000", "initial_sp": "0x20030000",
+    "entries": [ { "index": 1, "name": "reset", "handler": "0x08000d18", "function": "Reset_Handler" } ] },
+  "findings": [
+    { "kind": "sdk", "name": "STM32Cube HAL", "version": "1.7.6", "version_from": "signatures",
+      "evidence": ["function HAL_Init at 0x08000dc1", "identify: HAL_RCC_OscConfig [stm32f4-hal 1.7.6 ...]"] },
+    { "kind": "compiler", "name": "GCC", "version": "6.3.1", "version_from": "elf_comment", "evidence": ["..."] }
+  ],
+  "esp_app_desc": null,
+  "strings": { "count": 312, "interesting": [ { "address": "0x08005c40", "why": "format", "text": "%d\r\n" } ] },
+  "identify": { "named": 101, "ambiguous": 4, "functions": [ { "address": "...", "name": "...", "size": 12, "lib": "...", "how": "bytes" } ] },
+  "peripherals": [ { "name": "RCC", "base": "0x40023800", "size": 1024,
+                     "registers": [ { "name": "CR", "address": "0x40023800", "size": 4 } ] } ],
+  "device_map": {
+    "layout": "cortex_m", "functions_walked": 302, "blocks": 7199, "lift_failures": 0,
+    "truncated": false, "passes": 3, "accesses": 177,
+    "functions": [ { "address": "0x08001ff8", "name": "HAL_RCC_OscConfig", "source": "symbol",
+      "accesses": [ { "pc": "0x08002002", "address": "0x40023808", "access": "read", "size": 4,
+                      "peripheral": "RCC", "register": "CFGR" },
+                    { "pc": "0x0800205c", "address": "0x40023800", "access": "write", "size": 4,
+                      "value": null, "peripheral": "RCC", "register": "CR" } ] } ],
+    "devices": [ { "name": "RCC", "base": "0x40023800",
+      "registers": [ { "address": "0x40023800", "name": "CR", "reads": 9, "writes": 6,
+                       "functions": ["HAL_RCC_OscConfig", "HAL_RCC_ClockConfig"] } ] } ]
+  },
+  "svd": "STM32F429.svd", "error": null
+}
+```
+
+| Field | |
+|---|---|
+| `isa`, `base`, `base_how` | As `identify` opens the image (M17's detection and base finder). |
+| `vector_table` | A Cortex-M table at the image's (first segment's) start: the initial SP and each nonzero handler, by exception name (`reset`, `hardfault`, ..., `systick`, then `irqN`), with the function named there. `null` for other architectures. An image linked to run from an alias of its flash (an STM32's boot alias at 0) is seen at both. |
+| `findings` | The RTOS (`rtos`: FreeRTOS, Zephyr, ThreadX, NuttX, RIOT, Keil RTX, Contiki, the CMSIS-RTOS API), SDK (`sdk`: STM32Cube HAL, ESP-IDF, nRF5 SDK, Arduino, Mbed OS, MicroPython, Espruino, ...), libraries (`library`: newlib, libgcc) and compiler (`compiler`: GCC, clang, IAR, Arm Compiler), each with up to six pieces of `evidence` (a function name from the symbols or `identify`, a string, the ELF's `.comment`, ESP-IDF's app descriptor). `version_from`: `string`, `elf_comment`, `esp_app_desc`, `function_return` (what `HAL_GetHalVersion` returns, by the device map's propagation), or `signatures` -- the version of the signatures that matched, the closest the database has: a lower bound on how sure to be. |
+| `esp_app_desc` | ESP-IDF's `esp_app_desc_t` (magic 0xABCD5432): project, app version, IDF version. |
+| `strings` | Printable runs of 5 bytes or more in the image (`count`) and up to `--strings N` (default 60) of the interesting ones: `why` is `version`, `copyright`, `error`, `url`, `rtos`, `boot`, `sdk`, `secret`, `source`, `device` or `format` (a `%` conversion). |
+| `identify` | `identify`'s names (`--no-identify`: `null`). |
+| `peripherals` | With `--svd`: the SVD's peripherals and registers, for an importer (tools/ghidra, tools/ida) to make memory blocks and labels of. |
+| `device_map` | Which functions touch which device registers, found by constant propagation over each frontend's lifted IR (Cortex-M and RISC-V; otherwise `{ "note": "..." }`). `layout`: what counts as a device -- `cortex_m` (0x40000000-0x5fffffff, 0xa0000000's first 4 KiB, 0xe0000000 up), `esp32c3` (0x60000000-0x600d0fff), `outside_image`. `functions_walked`: the image's symbols, `identify`'s names, the vector table, the entry, and the calls and code pointers found on the way (`source`: `symbol`, `identify`, `vector`, `entry`, `call`, `pointer`). `passes`: the interprocedural rounds (arguments every direct call agrees on; RAM words every constant-address store writes with one value). `truncated`: `--max-blocks` (per pass) ran out. An access's `value` is the stored value when it is a constant, else `null`. `devices` groups the accesses by the SVD's peripheral, else by 4 KiB page. |
+
+What the device map cannot see: an address computed from what is not a
+constant at that point -- a handle a caller passes through a pointer it
+loaded, a table indexed at run time -- and code reached only through
+tables. Measured against real runs (tests/firmware/triage_check.py): every
+device access site the P2IM PLC and MicroPython make in their first
+millions of instructions is in the static map; on ESP-IDF, whose HAL
+passes register blocks through context structs, PLAN.md M28 RH-4 has the
+share.

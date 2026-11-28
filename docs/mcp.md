@@ -71,6 +71,8 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `hle` | replace functions with high-level handlers (docs/hle.md): `library`, `functions`, `args`, `symbols`; adds the entry to a copy of the session's machine and reloads it (`keep_state`, default true). A run's result then has `hle` | `ladybug.session/1` + `hle`, `machine_file` |
 | `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
 | `fuzz` | a `ladybug fuzz` campaign on the open machine's image and machine file, in its own process (the session's machine is untouched): `seeds` (hex strings) or `corpus`, `iters` (default 10,000), `seed`, `max_insns` (default 100,000), `start`, `cmplog`, `sanitize`, `stop_on_crash`, `out`, `timeout` (default 900 s); the crashes deduplicated, minimised and classified (PLAN.md M28 FZ-3..5) | `ladybug.fuzz/1` with `crashes` |
+| `identify` | name a stripped image's library functions by signature (`ladybug identify`); `image` (default the open one's), `arch`, `base`, `sigs`. No machine needed | `ladybug.identify/1` |
+| `triage` | what an image is and which functions touch which device registers, statically (`ladybug triage`); `image`, `svd`, `arch`, `base`, `functions_limit` (default 60: the device map's per-function list trimmed, `functions_omitted` says how many; `peripherals` is a count). No machine needed | `ladybug.triage/1` |
 | `close` | close the machine | |
 
 A typical round:
