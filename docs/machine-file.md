@@ -107,6 +107,20 @@ IN and OUT reach it.
 | `timebase` | `{ "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": N }`: the TSC is QEMU's `-icount shift=0` clock, one tick an instruction, with `N` instructions before the entry. |
 | `interrupt_controller` | `{ "kind": "microvm", "base": "0xfee00000" }`: QEMU's i8259 pair, PIT, IOAPIC and local APIC in the core, a peripheral's `"irq": n` its ISA line n (`machines/x86-microvm-linux.json`). `"kind": "pc"`: the same, plus QEMU's pc chipset in the core -- the PCI configuration of the i440FX, the PIIX3 and its IDE (no drives), PAM over 0xc0000-0xfffff with the `flash` ROM's top 128 KiB behind it, the i8042 with a PS/2 keyboard and mouse, ports 0x61 and 0x92 -- and fw_cfg with the pc's items; the image is the BIOS, in a `flash` ROM ending at 4 GiB, and RAM must be 128 MiB (`machines/x86-pc-seabios.json`, SeaBIOS). |
 
+## RISC-V
+
+`"arch": "rv32imac"` / `"rv64imac"` (or the `gc` harts, `rv32gc` /
+`rv64gc`), `"cpu": "rv32"` / `"rv64"`: a hart as QEMU's TCG runs it
+(`machines/riscv-virt-bare.json` is QEMU's virt for bare-metal firmware).
+An ELF is entered at its entry in M-mode with the registers QEMU's reset ROM
+leaves; a part whose flash is executed in place (a SiFive FE310's QSPI at
+0x20000000) is a `rom` memory region named by `"flash"`.
+
+| Field | Meaning |
+|---|---|
+| `interrupt_controller` | `{ "kind": "clint", "base": "0x2000000" }`: a CLINT (ACLINT) in the core at `base` -- `msip` at +0, `mtimecmp` at +0x4000, `mtime` at +0xbff8 -- the machine timer interrupt from it. `{ "kind": "plic", "base": "0xc000000", "clint_base": "0x2000000" }`: also a PLIC (QEMU virt's layout), a peripheral's `"irq": n` its source n; `clint_base` defaults to 0x2000000. Without one there is no `mtime` and no timer interrupt: a firmware that waits for `mtime` to move (a delay, a clock measured against the RTC) spins. |
+| `timebase` | `{ "tick_ns": 8, "count_hz": 10000000, "boot_ticks": 6 }`: time to the instruction (QEMU's `-icount shift=3` on virt: 8 ns an instruction), `mtime` at `count_hz` (a SiFive part's 32768 Hz RTC: `"count_hz": 32768`), `boot_ticks` instructions of reset ROM before the entry. `mcycle` counts the virtual nanoseconds and `minstret` the instructions, as QEMU's under `-icount`: firmware that measures its clock with `mcycle` against `mtime` finds 1 GHz (a nanosecond a cycle), whatever `tick_ns` is. Without `timebase`, 1 ns an instruction and `mtime` at 10 MHz. |
+
 ## ESP32-C3
 
 `"arch": "rv32imac"`, `"cpu": "esp32c3"`: Espressif's ESP32-C3 as its QEMU
