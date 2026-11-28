@@ -44,6 +44,7 @@
 //! order on every run.
 
 const std = @import("std");
+const hostcall = @import("../host.zig");
 const Allocator = std.mem.Allocator;
 
 const device = @import("device.zig");
@@ -199,8 +200,7 @@ const stall = struct {
         var last: u64 = 0;
         var still: u64 = 0;
         while (true) {
-            const ts = std.os.linux.timespec{ .sec = 0, .nsec = PERIOD_NS };
-            _ = std.os.linux.nanosleep(&ts, null);
+            hostcall.sleepNs(PERIOD_NS);
             const now = seq.load(.acquire);
             if (depth.load(.acquire) == 0 or now != last) {
                 last = now;
@@ -252,9 +252,7 @@ fn scriptOf(L: ?*State) *Script {
 }
 
 fn nowNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return hostcall.monotonicNs();
 }
 
 /// The error object a tripped budget raises. Its address is its identity.
@@ -2613,8 +2611,7 @@ const Watchdog = struct {
         var left: u32 = secs * 10;
         while (left > 0) : (left -= 1) {
             if (self.done.load(.acquire)) return;
-            const ts = std.os.linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
-            _ = std.os.linux.nanosleep(&ts, null);
+            hostcall.sleepNs(100 * std.time.ns_per_ms);
         }
         std.debug.panic("a Lua containment test hung for {d} s: the watchdog failed it", .{secs});
     }

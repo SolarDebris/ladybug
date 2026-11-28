@@ -3,6 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // Release builds (tools/release.py, PLAN.md M28 PK-1): no debug info in
+    // the binary and libladybug. Default: as the optimize mode has it.
+    const strip = b.option(bool, "strip", "Strip debug info from ladybug and libladybug (release builds)");
 
     // Peripheral plugins: shared objects built from C against the public
     // header, installed to zig-out/lib.
@@ -71,6 +74,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/capi_lib.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{.{ .name = "ladybug", .module = mod }},
     });
@@ -106,6 +110,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .imports = &.{.{ .name = "ladybug", .module = mod }},
         }),

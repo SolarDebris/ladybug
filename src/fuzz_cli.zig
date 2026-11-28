@@ -25,7 +25,7 @@ const fuzz_triage = @import("fuzz_triage.zig");
 const FuzzTriage = fuzz_triage.Triage;
 
 // The libc bits the forkserver needs. libc is already linked for dlopen.
-const linux = std.os.linux;
+const host = ladybug.host;
 
 const c = struct {
     extern "c" fn fork() c_int;
@@ -39,19 +39,17 @@ const c = struct {
 
 /// Monotonic nanoseconds, for the exec-rate report.
 fn monoNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(linux.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return host.monotonicNs();
 }
 
 /// A best-effort write to a raw fd (the forkserver pipes). Returns false on
 /// error, which the caller treats as AFL going away.
 fn rawWrite(fd: i32, bytes: []const u8) bool {
-    return linux.write(fd, bytes.ptr, bytes.len) == bytes.len;
+    return (host.write(fd, bytes) orelse 0) == bytes.len;
 }
 
 fn rawRead(fd: i32, bytes: []u8) usize {
-    return linux.read(fd, bytes.ptr, bytes.len);
+    return host.read(fd, bytes);
 }
 
 const SIGABRT = 6;
@@ -671,7 +669,7 @@ fn runAfl(gpa: Allocator, io: Io, opts: cli.FuzzOptions, err: *Io.Writer) !u8 {
             //   hang  -> block so AFL's own timeout classifies it as a hang
             //   error -> logged, then a plain exit (not a false crash)
             const r = fz.exec(input) catch {
-                _ = linux.write(2, "ladybug: fuzz exec error\n", 25);
+                _ = host.write(2, "ladybug: fuzz exec error\n");
                 c._exit(2);
             };
             switch (r.outcome) {

@@ -45,6 +45,8 @@ pub const instrument = @import("instrument.zig");
 pub const lua_instr = @import("lua_instr.zig");
 pub const hle = @import("hle.zig");
 pub const capi = @import("capi.zig");
+/// Host calls outside the KVM layer, portable to a non-Linux build (PLAN.md M28 PK-1).
+pub const host = @import("host.zig");
 pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 /// `--json` output (PLAN.md M27 AG-1).
@@ -98,6 +100,7 @@ test {
     _ = lua_instr;
     _ = hle;
     _ = capi;
+    _ = host;
     _ = debugger;
     _ = cli;
     _ = agent_json;
