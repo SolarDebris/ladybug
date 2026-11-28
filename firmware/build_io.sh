@@ -76,9 +76,9 @@ NRFX_SHA=0f31fae4297f8307448f32ac19195df6a5e3b0c62ae5c123aa3895cc95dc8816
 G474BUS_SHA=a33ae341d9b02121c8072ca4efabd7809a0d3a71c22d7a6d2a32e99fa5c4577a
 AN385NET_SHA=5864159316a71e1247266cdf11d24836cccc5be2daa6d9425ca511094f374c73
 F407NET_SHA=75e991035881c29c6e32588eb5481b5c210c1baa2543407f3c10cdc85adc0186
-F407USB_SHA=c32ff44aa526cb6ea583dfedf96be3d40f1ce9445809991d0a16858fb44da04a
-F407TUSB_SHA=6b73ce294935a04719ff5e40727a6b5c34032f4b6f1835b3ef40fc0326dc263a
-N52USB_SHA=
+F407USB_SHA=758040d694e2379faed1206320ac974cdf66b47aa0496d4a3ceef4815bb1afa7
+F407TUSB_SHA=40bfa82c6b97e2ade670f2a25d0928a03aa3425aad9cc94dc1071a0fef9fbfe2
+N52USB_SHA=13635fd21c9fafd042b9ae08d07da14f04256ba0a633d3bd3a596befbddab419
 
 say() { printf '==> %s\n' "$*" >&2; }
 
@@ -273,7 +273,7 @@ build_f407usb() {
         "$hal/Inc/stm32f4xx_hal_conf_template.h" > "$b/stm32f4xx_hal_conf.h"
     local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
         -ffunction-sections -fdata-sections -Wall -DUSE_HAL_DRIVER -DSTM32F407xx
-        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
+        -ffile-prefix-map="$PWD"=. -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
         -I"$b" -I"$u" -I"$hal/Inc" -I"$dev/Include" -I"$core/Include"
         -I"$usbd/Core/Inc" -I"$usbd/Class/CDC/Inc")
     local objs=() f o
@@ -313,7 +313,7 @@ build_f407tusb() {
         "$hal/Inc/stm32f4xx_hal_conf_template.h" > "$b/stm32f4xx_hal_conf.h"
     local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
         -ffunction-sections -fdata-sections -Wall -DUSE_HAL_DRIVER -DSTM32F407xx
-        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
+        -ffile-prefix-map="$PWD"=. -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
         -I"$b" -I"$u" -I"$hal/Inc" -I"$dev/Include" -I"$core/Include" -I"$tusb/src")
     local objs=() f o
     for f in hal hal_cortex hal_dma hal_exti hal_flash hal_flash_ex hal_gpio hal_pwr hal_pwr_ex \
@@ -349,7 +349,7 @@ build_n52usb() {
     rm -rf "$b"; mkdir -p "$b"
     local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
         -ffunction-sections -fdata-sections -Wall -DNRF52840_XXAA -D__STARTUP_CLEAR_BSS -D__HEAP_SIZE=0 -D__START=main
-        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
+        -ffile-prefix-map="$PWD"=. -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
         -I"$u" -I"$tusb/src" -I"$tusb/hw/bsp/nrf/nrfx_config" -I"$nrfx" -I"$nrfx/mdk" -I"$nrfx/hal"
         -I"$nrfx/drivers/include" -I"$core/Include")
     local objs=() f o
