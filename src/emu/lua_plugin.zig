@@ -46,6 +46,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const hostio = @import("hostio.zig");
+const netdev = @import("netdev.zig");
 const device = @import("device.zig");
 const Instance = device.Instance;
 const space_mod = @import("space.zig");
@@ -1909,6 +1911,15 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "counter_read", devCounterRead },
     .{ "capture", devCapture },
     .{ "write_shadow", devWriteShadow },
+    // Host files and the packet port (PLAN.md M28 IO-1/IO-2).
+    .{ "file_read", devFileRead },
+    .{ "file_size", devFileSize },
+    .{ "file_write", devFileWrite },
+    .{ "file_set", devFileSet },
+    .{ "file_flush", devFileFlush },
+    .{ "net_send", devNetSend },
+    .{ "net_recv", devNetRecv },
+    .{ "net_pending", devNetPending },
 };
 
 /// One `dev`'s metatable. Its `__index` is a plain table -- the methods,
@@ -2246,6 +2257,117 @@ fn devFuzzActive(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
     c.lua_pushboolean(L, @intFromBool(d.inst.fuzzActive()));
+    return 1;
+}
+
+// -- host files and the packet port ---------------------------------------------
+
+/// The host file the machine file named `name` for this instance, or a Lua
+/// error saying which names it has.
+fn hostFile(L: *State, d: *LuaDev) *hostio.File {
+    var n: usize = 0;
+    const p = c.luaL_checklstring(L, 2, &n);
+    const name = p[0..n];
+    if (d.inst.host.files) |fs| if (fs.find(name)) |f| return f;
+    _ = c.luaL_error(L, "no host file '%s' (the machine file's \"files\" for this peripheral names it)", p);
+    unreachable;
+}
+
+/// dev:file_read(name [, offset [, len]]): bytes of a host file (to its end
+/// by default; clipped at the end).
+fn devFileRead(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const f = hostFile(L, d);
+    const off = c.luaL_optinteger(L, 3, 0);
+    const len = c.luaL_optinteger(L, 4, @intCast(hostio.MAX_FILE));
+    if (off < 0 or len < 0) return c.luaL_argerror(L, 3, "negative offset or length");
+    const bytes = hostio.Files.read(f, @intCast(off), @intCast(len));
+    _ = c.lua_pushlstring(L, bytes.ptr, bytes.len);
+    return 1;
+}
+
+fn devFileSize(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const f = hostFile(L, devOf(L));
+    c.lua_pushinteger(L, @intCast(f.data.items.len));
+    return 1;
+}
+
+/// dev:file_write(name, offset, bytes): store into a writable host file.
+fn devFileWrite(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const f = hostFile(L, d);
+    const off = c.luaL_checkinteger(L, 3);
+    if (off < 0) return c.luaL_argerror(L, 3, "negative offset");
+    hostio.Files.write(d.inst.gpa, f, @intCast(off), checkBytes(L, 4)) catch |e| return fileError(L, e);
+    return 0;
+}
+
+/// dev:file_set(name, bytes): replace a writable host file's contents.
+fn devFileSet(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const f = hostFile(L, d);
+    hostio.Files.set(d.inst.gpa, f, checkBytes(L, 3)) catch |e| return fileError(L, e);
+    return 0;
+}
+
+/// dev:file_flush(): write this instance's changed files back now.
+fn devFileFlush(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    if (d.inst.host.files) |fs| fs.flush() catch return c.luaL_error(L, "could not write a host file back");
+    return 0;
+}
+
+fn fileError(L: *State, e: hostio.Error) c_int {
+    return switch (e) {
+        error.NotWritable => c.luaL_error(L, "host file is read-only (give it \"write\": true in the machine file)"),
+        error.OutOfRange => c.luaL_error(L, "host file write past 256 MiB"),
+        else => c.luaL_error(L, "out of memory"),
+    };
+}
+
+fn netPort(L: *State, d: *LuaDev) *netdev.Port {
+    return d.inst.host.net orelse {
+        _ = c.luaL_error(L, "this peripheral has no network port (give it \"net\" in the machine file)");
+        unreachable;
+    };
+}
+
+/// dev:net_send(frame): one Ethernet frame out.
+fn devNetSend(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const frame = checkBytes(L, 2);
+    if (frame.len > netdev.MAX_FRAME) return c.luaL_argerror(L, 2, "frame longer than 16 KiB");
+    netPort(L, d).send(d.inst.icount(), frame);
+    return 0;
+}
+
+/// dev:net_recv(): the next received frame, or nil.
+fn devNetRecv(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const port = netPort(L, d);
+    if (port.recv(d.inst.icount(), d.inst.host.input)) |f| {
+        _ = c.lua_pushlstring(L, f.ptr, f.len);
+    } else c.lua_pushnil(L);
+    return 1;
+}
+
+/// dev:net_pending(): is a frame waiting? Consumes nothing. A model with no
+/// port gets false, so it can poll unconditionally.
+fn devNetPending(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const port = d.inst.host.net orelse {
+        c.lua_pushboolean(L, 0);
+        return 1;
+    };
+    c.lua_pushboolean(L, @intFromBool(port.pending(d.inst.icount(), d.inst.host.input)));
     return 1;
 }
 

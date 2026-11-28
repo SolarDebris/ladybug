@@ -26,6 +26,8 @@
 //! `"64K"`), since nobody reads a memory map in decimal.
 
 const std = @import("std");
+const hostio = @import("hostio.zig");
+const netdev = @import("netdev.zig");
 const Allocator = std.mem.Allocator;
 
 const UnmappedPolicy = @import("space.zig").UnmappedPolicy;
@@ -96,6 +98,11 @@ pub const Peripheral = struct {
     /// Lua plugins: the most memory the script's Lua state may use
     /// (`"memory_limit"`, e.g. "128M"). Null: the default (64 MiB).
     memory_limit: ?u64 = null,
+    /// Host files the model may read and write by name (`"files"`,
+    /// src/emu/hostio.zig). Empty: none.
+    files: []const hostio.Spec = &.{},
+    /// An Ethernet port (`"net"`, src/emu/netdev.zig). Null: none.
+    net: ?netdev.Spec = null,
 };
 
 pub const Machine = struct {
@@ -734,6 +741,23 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .args_json = args_json,
             .memory_limit = try optNumber(p, "memory_limit", diag),
         };
+        if (p.get("files")) |fv| {
+            var why: []const u8 = "";
+            out[i].files = hostio.parseSpecs(a, fv, &why) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.set("peripherals[{d}].files.{s}", .{ i, why });
+                    return Error.BadValue;
+                },
+            };
+        }
+        if (p.get("net")) |nv| {
+            var why: []const u8 = "";
+            out[i].net = netdev.parseSpec(nv, &why) catch {
+                diag.set("peripherals[{d}].net.{s}", .{ i, why });
+                return Error.BadValue;
+            };
+        }
     }
     m.peripherals = out;
     m.injections = try parseInjections(a, obj, diag);

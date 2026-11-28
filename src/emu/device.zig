@@ -26,6 +26,8 @@ const Device = space_mod.Device;
 const InputStream = space_mod.InputStream;
 const AddressSpace = space_mod.AddressSpace;
 const AccessError = space_mod.AccessError;
+const hostio = @import("hostio.zig");
+const netdev = @import("netdev.zig");
 
 /// How many independent keyed timers one device may hold.
 pub const MAX_TIMER_KEYS = 16;
@@ -103,6 +105,11 @@ pub const Host = struct {
     /// Where a script error is recorded to stop the run. Null: nowhere (the
     /// error is still logged).
     failure: ?*Failure = null,
+    /// Host files the machine file gave this instance (`"files"`). Owned by
+    /// the system.
+    files: ?*hostio.Files = null,
+    /// Its Ethernet port (`"net"`). Owned by the system.
+    net: ?*netdev.Port = null,
 };
 
 /// A device's pending timer deadlines: the plain one and the keyed ones.
@@ -302,13 +309,48 @@ pub const Instance = struct {
     // -- snapshots ------------------------------------------------------------
 
     pub fn save(self: *Instance, gpa: Allocator) SaveError!?[]u8 {
-        return self.backend.vtable.save(self.backend.ctx, gpa);
+        const own = try self.backend.vtable.save(self.backend.ctx, gpa);
+        if (!self.hasHostState()) return own;
+        // Writable host files and a pcap cursor are the device's state too:
+        // HOST_MAGIC, the backend's blob (u64 length, all ones for none),
+        // then the files (hostio) and the port (netdev).
+        defer if (own) |o| gpa.free(o);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var hdr: [12]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], HOST_MAGIC, .little);
+        std.mem.writeInt(u64, hdr[4..12], if (own) |o| o.len else std.math.maxInt(u64), .little);
+        try out.appendSlice(gpa, &hdr);
+        if (own) |o| try out.appendSlice(gpa, o);
+        if (self.host.files) |f| try f.saveInto(gpa, &out);
+        if (self.host.net) |n| try n.saveInto(gpa, &out);
+        return try out.toOwnedSlice(gpa);
+    }
+
+    const HOST_MAGIC: u32 = 0x4648424c; // "LBHF"
+
+    fn hasHostState(self: *const Instance) bool {
+        if (self.host.net != null) return true;
+        const f = self.host.files orelse return false;
+        return f.hasState();
     }
 
     /// Put a saved state back; null (nothing saved) means a cold reset.
     pub fn restore(self: *Instance, blob: ?[]const u8) RestoreError!void {
         const b = blob orelse return self.reset(.cold);
-        return self.backend.vtable.restore(self.backend.ctx, b);
+        if (!self.hasHostState()) return self.backend.vtable.restore(self.backend.ctx, b);
+        if (b.len < 12 or std.mem.readInt(u32, b[0..4], .little) != HOST_MAGIC) return RestoreError.RestoreRefused;
+        const own_len = std.mem.readInt(u64, b[4..12], .little);
+        var at: usize = 12;
+        if (own_len == std.math.maxInt(u64)) {
+            self.reset(.cold);
+        } else {
+            if (b.len - at < own_len) return RestoreError.RestoreRefused;
+            try self.backend.vtable.restore(self.backend.ctx, b[at..][0..@intCast(own_len)]);
+            at += @intCast(own_len);
+        }
+        if (self.host.files) |f| at += f.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
+        if (self.host.net) |n| at += n.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
     }
 
     // -- accesses -------------------------------------------------------------

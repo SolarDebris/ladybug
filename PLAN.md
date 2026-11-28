@@ -5656,6 +5656,106 @@ completion callbacks; floats in fmt.lua print `<float>`; the i386 cdecl
 convention is unit-tested only (the x86 suite runs in long mode); handler
 state in snapshots.
 
+**IO-1..IO-4 design (2026-11-28).** The target's world goes through two
+new host services a model reaches from `dev`, so every device model stays
+a sandboxed Lua script and every byte that crosses into the host is one a
+machine file named:
+
+- *Host files* (`src/emu/hostio.zig`). A peripheral entry's `"files":
+  {"image": "flash.bin", "fb": {"path": "fb.png", "write": true, "size":
+  "4M"}}` names files relative to the machine file. The host reads each
+  into a buffer at setup (`size` pads or creates it, with `fill`), the
+  model sees it as `dev:file_read(name, off, len)`, `dev:file_size(name)`,
+  `dev:file_write(name, off, bytes)` and `dev:file_set(name, bytes)`
+  (writes only to a `"write": true` file), and the host writes a changed
+  writable file back when the machine is torn down (`dev:file_flush`
+  sooner). The buffers are part of the device's snapshot when writable, so
+  a fuzzer's restore puts an EEPROM back. A script still cannot name a
+  path: the sandbox is unchanged.
+- *A packet port* (`src/emu/netdev.zig`). A peripheral entry's `"net":
+  {...}` gives the model one Ethernet port: `dev:net_send(frame)`,
+  `dev:net_recv()` (a frame or nil), `dev:net_pending()`. Backends, any
+  of which may be combined with `pcap` (every frame both ways written to a
+  pcap file): `"pcap_in": FILE` (frames from a pcap file, one per
+  `net_recv`, each no sooner than `gap` instructions after the last),
+  `"socket": PATH` (a Unix stream socket, QEMU's `-netdev stream` framing:
+  a 4-byte big-endian length then the frame -- the test's scripted peer,
+  or QEMU itself), `"tap": IFNAME` (Linux TAP; needs CAP_NET_ADMIN or a
+  persistent tap the user owns, refused with the reason otherwise) and
+  `"fuzz": true` (frames from the fuzz input, a 2-byte little-endian
+  length then that many bytes, once the input is active). A MAC model
+  polls with a host-poll timer (`dev:host_poll`), as a UART polls the
+  console. `emu --json` gains `net` (per port: frames and bytes each way).
+- *IO-2 bus devices*: the controllers are models in the library's family
+  files (STM32 I2C v1 -- F1/F2/F4 -- and v2 -- F0/F3/F7/L4/G4 --, STM32
+  SPI with a GPIO chip select named in args, read from the library's GPIO
+  model through the script's shared registry of instances) and the
+  devices are one shared module, `plugins/lib/busdev.lua`
+  (`require("busdev")`): a 24Cxx EEPROM (1 to 2 address bytes, page
+  writes, backed by a host file), a SPI NOR flash (JEDEC ID, READ/FAST
+  READ, page program, sector/block/chip erase, WEL/WIP status, SFDP-less;
+  backed by a host file: a FAT or LittleFS image built on the host is
+  "mounted" by being the flash), a scriptable sensor (a register map, per
+  register a sequence of values or a ramp over the clock) and an SSD1306
+  (I2C control bytes, horizontal/vertical/page addressing, the
+  framebuffer written as a PNG -- stored deflate, no dependency -- or PBM
+  to a host file at each display update). Attached in args:
+  `"devices": [{"type": "at24c", "addr": "0x50", "size": 4096, "file":
+  "eeprom"}]`. Every bus transaction is also an `emu --json` -visible
+  count and, with `"log": true`, a `dev:log` line (`i2c1: w 0x50 [00 10
+  ...]`), which is what IO-4's bus-level recordings compare against.
+- *IO-4 recorded hardware*: `ladybug.hw-trace/1`, JSON lines -- a header
+  `{"schema": "ladybug.hw-trace/1", "source": ..., "device": ...}`, then
+  `{"op": "r"|"w", "addr", "size", "value", "t"?, "pc"?}` per register
+  access, or `{"bus": "i2c", "op": "w"|"r", "addr7", "data": [...]}` per
+  bus transaction (docs/hw-trace.md). `ladybug hwtrace import --from
+  csv|openocd|gdb|itm|saleae-i2c|saleae-spi IN -o OUT` converts what a
+  user records (a generic CSV, an OpenOCD `mdw`/`mww` or GDB `x/` session
+  log, an ITM/DWT SWO capture's data-trace packets, Saleae Logic 2's I2C
+  and SPI analyser exports); `hwtrace info` summarises one. ladybug never
+  drives hardware. `ladybug diff --reference hw:FILE` runs ladybug with a
+  device-access log of the recording's windows (a new `--mmio-log FILE`,
+  JSON lines in the same schema) and aligns the two per register: the
+  first read whose value differs (the model answered differently), the
+  first write that differs (the firmware took a different path), and the
+  accesses one side has and the other does not. The replay model
+  (`plugins/lib/replay.lua`, `model = "replay"`) answers a device's reads
+  from a recording -- per register, the recorded values in order, then the
+  last one -- and checks its writes against it (a mismatch is a log line
+  and a count), M18's record/replay applied to one device.
+- *IO-1 networking*: MACs in the library -- the LAN9118 of QEMU's MPS2
+  boards (`hw/net/lan9118.c`: the PIO FIFOs, the MAC CSRs through
+  MAC_CSR_CMD, the PHY through MII_ACC, the EEPROM-less MAC address,
+  interrupts) so a firmware runs on ladybug and on QEMU alike, and the
+  STM32 ETH (F4/F7 Synopsys MAC with its DMA descriptor rings, normal and
+  enhanced descriptors, the MDIO with a LAN8742A PHY). Acceptance
+  firmware: lwIP 2.2.0 (BSD) in NO_SYS raw-API mode, an ICMP-answering
+  stack with a TCP echo on port 7 and a UDP command parser on port 7777
+  carrying a planted bug (a length byte trusted into a stack buffer),
+  built for the MPS2-AN385's LAN9118 (clang, as the arch suites) and for
+  an STM32F407 on ST's F4 HAL ETH driver (`firmware/build_io.sh`). The
+  check's peer is a Python script on the Unix socket answering ARP and
+  sending pings and a TCP echo session; the same firmware on QEMU (`-nic
+  socket` is not stream framing, so `-netdev stream,server=off,addr.type=
+  unix`) answers the same; packet fuzzing (`"fuzz": true`) finds the
+  planted bug from a valid UDP seed. The ESP32's EMAC and Wi-Fi are left
+  for later unless time allows (ESP-IDF's ethernet example needs a PHY
+  driver and the ESP32's EMAC DMA, a block QEMU's fork does not model).
+- *IO-3 USB*: an STM32 OTG_FS device controller model (the DWC2 core in
+  device mode: the FIFOs, endpoint 0 control transfers, bulk/interrupt IN
+  and OUT endpoints) behind a host-side USB/IP server
+  (`src/emu/usbip.zig`: OP_REQ_DEVLIST, OP_REQ_IMPORT, USBIP_CMD_SUBMIT/
+  UNLINK on a TCP or Unix socket) and `"usb": {"fuzz": true}` for setup
+  packets and descriptors from the fuzz input; tested with an in-process
+  USB/IP client (the check), not the kernel's vhci (root). Acceptance
+  firmware: TinyUSB's CDC example on the F4's OTG_FS, enumerated and
+  echoing through the client.
+- Each lands with `--json` fields and schemas, MCP tools (`hwtrace`,
+  `net`-status in `run`'s output, `framebuffer`), a rehost-skill line,
+  docs (docs/devices.md for IO-1/2/3, docs/hw-trace.md), unit tests and a
+  gate check (`io-bus`, `io-hw`, `io-net`, `io-usb`; exit 2 without the
+  images firmware/build_io.sh makes).
+
 ---
 
 ## 5. Lessons carried over

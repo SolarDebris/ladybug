@@ -29,6 +29,8 @@ pub const snapdiff = @import("emu/snapdiff.zig");
 pub const drcov = @import("emu/drcov.zig");
 pub const profile = @import("emu/profile.zig");
 pub const mmio_report = @import("emu/mmio_report.zig");
+pub const hostio = @import("emu/hostio.zig");
+pub const netdev = @import("emu/netdev.zig");
 
 pub const AddressSpace = space.AddressSpace;
 pub const Coverage = coverage.Coverage;
@@ -59,4 +61,6 @@ test {
     _ = mmio_model;
     _ = mmio_infer;
     _ = triage;
+    _ = hostio;
+    _ = netdev;
 }
