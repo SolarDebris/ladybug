@@ -27,7 +27,19 @@ networking and USB, each on real firmware built by firmware/build_io.sh.
         the console unchanged, and a recording with other sensor values
         changes what the firmware prints
   net   IO-1 (when its images exist)
-  usb   IO-3 (when its images exist)
+  usb   IO-3: ST's USB Device library CDC-ACM on an STM32F407's OTG_FS
+        (stm32_otg.lua, tests/firmware/io/f407-usb.json) exported over
+        USB/IP and enumerated by a user-mode client
+        (tests/firmware/io/usbipclient.py: DEVLIST, IMPORT, vhci's port
+        resets, GET_DESCRIPTOR at address 0, SET_ADDRESS, the device,
+        configuration and string descriptors, SET_CONFIGURATION, a STALLed
+        request) with the class traffic (line coding, control line state,
+        three echoes through the bulk endpoints, an unlinked IN); emu
+        --json's usb; the session recorded as a fuzz seed and replayed
+        through "usb": {"fuzz": true}; fuzzing from it finds the planted
+        overflow in SEND_ENCAPSULATED_COMMAND's handler, the same exec on
+        two runs with one seed, and the crash replays; scaffold wires
+        stm32.otg_fs; a socket in use is refused
 
 Exit 0 all passed, 1 a check failed, 2 skipped (an image is missing:
 firmware/build_io.sh; or mkfs.fat for none -- the image is prebuilt).
@@ -642,10 +654,199 @@ def t_net(lb, tmp):
           f"net: a TAP this user cannot open: exit {rt.returncode}, {rt.stderr.strip()[-160:]}")
 
 
+# -- IO-3 ---------------------------------------------------------------------------------
+
+USB_F407 = os.path.join(IMG, "stm32f407-usb", "app.elf")
+USB_MACHINE = os.path.join(HERE, "io", "f407-usb.json")
+
+
+def usb_machine(d, usb, args=None, name="machine.json"):
+    def ed(m):
+        for p in m["peripherals"]:
+            if p["name"] == "otg_fs":
+                p["usb"] = usb
+                p.setdefault("args", {}).update(args or {})
+    path = machine_in(d, USB_MACHINE, ed)
+    if name != "machine.json":
+        os.replace(path, os.path.join(d, name))
+        path = os.path.join(d, name)
+    return path
+
+
+def with_usb_client(cmd, sock, fn, timeout=120):
+    """Run ladybug (`cmd`, exporting on `sock`) and `fn(client)` against
+    it; fn's result, the run's stdout and stderr."""
+    import usbipclient
+    proc = subprocess.Popen(["timeout", "-s", "KILL", str(timeout + 30)] + cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace")
+    c = usbipclient.Client(sock, 30)
+    try:
+        res = fn(c)
+    except Exception as e:  # noqa: BLE001 - reported as the check's failure
+        res = {"error": f"{type(e).__name__}: {e}"}
+    finally:
+        c.close()
+    try:
+        o, e = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        o, e = proc.communicate()
+    return res, o, e
+
+
+def t_usb(lb, tmp):
+    import re
+    import usbipclient as U
+    d = os.path.join(tmp, "usb")
+    os.makedirs(d, exist_ok=True)
+    sock = f"@lbusb-{os.getpid()}"
+    m = usb_machine(d, {"usbip": sock, "exit_on_detach": True, "record": "session.bin"})
+
+    def session(c):
+        r = {"devlist": c.devlist()}
+        r["import"] = c.imp(r["devlist"][0]["busid"]) if r["devlist"] else None
+        r["enum"] = U.enumerate_device(c)
+        r["cdc"] = U.cdc_echo(c, r["enum"])
+        return r
+
+    r, o, e = with_usb_client([lb, "emu", "-M", m, USB_F407, "--max-insns", "4000000000", "--json"], sock, session)
+    try:
+        j = json.loads(o)
+    except ValueError:
+        j = {}
+    console = j.get("console") or ""
+    dl = (r.get("devlist") or [{}])[0]
+    check(r.get("error") is None and dl.get("vid") == 0x0483 and dl.get("pid") == 0x5740 and dl.get("class") == 2
+          and dl.get("interfaces") == [[2, 2, 1], [10, 0, 0]] and (r.get("import") or {}).get("busid") == "1-1",
+          f"usb: OP_REQ_DEVLIST from the device's own descriptors: {dl.get('vid', 0):04x}:{dl.get('pid', 0):04x} "
+          f"class {dl.get('class')}, interfaces {dl.get('interfaces')}; imported {(r.get('import') or {}).get('busid')}"
+          + (f" -- {r.get('error')}" if r.get("error") else ""))
+    en = r.get("enum") or {}
+    steps = en.get("steps") or []
+    bad = [s for s in steps if s[1] != 0 and not s[0].startswith("get descriptor 0x0f")]
+    strs = en.get("strings") or {}
+    cfg = en.get("configuration") or {}
+    check(steps and not bad and strs == {"manufacturer": "ladybug", "product": "ladybug CDC echo", "serial": "LB0001"}
+          and en.get("configured") and en.get("get_configuration") == 1 and en.get("status") == 1
+          and en.get("unsupported_stalls") and cfg.get("total_length") == 67 and len(cfg.get("endpoints", [])) == 3,
+          f"usb: enumerated over USB/IP: {len(steps)} control transfers ({', '.join(s[0] for s in steps[:6])}, ...), "
+          f"strings {strs}, configuration {en.get('get_configuration')} of {cfg.get('total_length')} bytes, "
+          f"endpoints {[hex(x['address']) for x in cfg.get('endpoints', [])]}, an unsupported request STALLs "
+          f"{en.get('unsupported_stalls')}" + (f"; failed {bad}" if bad else ""))
+    cdc = r.get("cdc") or {}
+    check(cdc.get("line_coding_ok") and cdc.get("echo_ok") and cdc.get("unlink_ok") and cdc.get("after_unlink")
+          and cdc.get("encapsulated_command") == 0 and "cdc: echoed" in console and "cdc: command 'ping'" in console
+          and "cdc: line coding 9600 8N1" in console,
+          f"usb: CDC-ACM class traffic: line coding {cdc.get('get_line_coding')}, echoes "
+          f"{[(x['sent'], x['back'], x['same']) for x in cdc.get('echoes', [])]}, an unlinked IN "
+          f"{cdc.get('unlink_status')}, the device answering after it {cdc.get('after_unlink')}; console "
+          f"{[ln for ln in console_lines(console) if ln.startswith('cdc:')][-1:]}")
+    uj = (j.get("usb") or [{}])[0]
+    check(uj.get("backend") == "usbip" and uj.get("imports") == 1 and uj.get("vid") == 0x0483 and uj.get("pid") == 0x5740
+          and uj.get("configuration") == 1 and uj.get("stalls", 0) >= 1 and uj.get("unlinks") == 1
+          and (j.get("stop") or {}).get("kind") == "input_exhausted",
+          f"usb: emu --json usb {uj}; the run ended when the client left: {(j.get('stop') or {}).get('text')}")
+
+    # The session as a seed: records in the fuzz input's format.
+    rec_path = os.path.join(d, "session.bin")
+    rec = open(rec_path, "rb").read() if os.path.exists(rec_path) else b""
+    recs = U.parse_records(rec)
+    kinds = [x["kind"] for x in recs]
+    enc = [x for x in recs if x["kind"] == "control" and x["setup"][:2] == b"\x21\x00"]
+    check(recs and kinds.count("control") == uj.get("setups", 0) - 3 and enc and enc[0]["data"] == b"\x04ping",
+          f"usb: the session recorded as a seed: {len(rec)} bytes, {kinds.count('control')} control, "
+          f"{kinds.count('out')} OUT, {kinds.count('in')} IN, {kinds.count('reset')} resets")
+
+    # The seed replayed through the fuzz input: the same console, deterministically.
+    fz = os.path.join(d, "fuzz")
+    os.makedirs(os.path.join(fz, "seeds"), exist_ok=True)
+    # The seed without its trailing IN (the one the client unlinked: in a
+    # fuzz run it would wait for its timeout every exec).
+    seed = rec
+    open(os.path.join(fz, "seeds", "session.bin"), "wb").write(seed)
+    mz = usb_machine(fz, {"fuzz": True}, {"log": False, "debounce": 5000})
+    outs = []
+    for _ in range(2):
+        rr = run([lb, "emu", "-M", mz, USB_F407, "--input", os.path.join(fz, "seeds", "session.bin"), "--start",
+                  "pc=usb_idle", "--max-insns", "20000000", "--json"], 300)
+        try:
+            outs.append(json.loads(rr.stdout))
+        except ValueError:
+            outs.append({})
+    c1 = outs[0].get("console") or ""
+    u1 = (outs[0].get("usb") or [{}])[0]
+    check("cdc: command 'ping'" in c1 and "usb: configured" in c1 and c1.count("cdc: echoed") >= 3
+          and outs[0].get("stop", {}).get("kind") == "input_exhausted" and c1 == (outs[1].get("console") or "")
+          and u1.get("backend") == "fuzz" and u1.get("urbs") == len([x for x in recs if x["kind"] != "reset"]),
+          f"usb: the seed through the fuzz input: {u1.get('urbs')} URBs, {u1.get('timeouts')} timed out, console "
+          f"{[ln for ln in console_lines(c1) if ln.startswith(('usb:', 'cdc: command'))]}, two runs the same "
+          f"{c1 == (outs[1].get('console') or '')}")
+
+    # Fuzzing finds the planted bug, deterministically by seed: a fixed
+    # campaign, its crashes deduplicated (stop kind and backtrace).
+    camps = []
+    for k in (1, 2):
+        out = os.path.join(fz, f"out{k}")
+        rf = run([lb, "fuzz", "--machine", mz, "--corpus", os.path.join(fz, "seeds"), "--out", out,
+                  "--start", "pc=usb_idle", "--iters", "3000", "--max-insns", "2000000", "--seed", "1",
+                  "--triage", "--json", USB_F407], 900)
+        try:
+            camps.append(json.loads(rf.stdout))
+        except ValueError:
+            camps.append({"error": (rf.stdout + rf.stderr)[-300:]})
+
+    def planted_of(c):
+        return [x for x in c.get("crashes", []) if any("run_command" in (b.get("symbol") or "") for b in x.get("backtrace", []))]
+
+    def null_of(c):
+        return [x for x in c.get("crashes", []) if (x.get("stop") or {}).get("symbol", "").startswith("USB_ReadPacket")]
+
+    p1, p2 = planted_of(camps[0]), planted_of(camps[1])
+    first = [min(x["first_exec"] for x in p) if p else None for p in (p1, p2)]
+    inp = p1[0].get("minimized") or p1[0].get("input") if p1 else None
+    inp = inp if inp and os.path.isabs(inp) else (os.path.join(fz, inp) if inp else None)
+    data = open(inp, "rb").read() if inp and os.path.exists(inp) else b""
+    if not data and p1:
+        inp = p1[0].get("input")
+        inp = inp if os.path.isabs(inp) else os.path.join(fz, inp)
+        data = open(inp, "rb").read() if os.path.exists(inp) else b""
+    rp = run([lb, "emu", "--machine", mz, "--input", inp, "--start", "pc=usb_idle", "--stop-on-fault",
+              "--max-insns", "20000000", "--json", USB_F407], 300) if data else None
+    try:
+        rj = json.loads(rp.stdout) if rp else {}
+    except ValueError:
+        rj = {}
+    bt = [b.get("symbol") for b in rj.get("backtrace", [])]
+    stop = (rj.get("stop") or {}).get("text")
+    check(first[0] is not None and first == [first[0]] * 2 and camps[0].get("execs") == camps[1].get("execs")
+          and [x["signature"] for x in camps[0].get("crashes", [])] == [x["signature"] for x in camps[1].get("crashes", [])]
+          and (rj.get("stop") or {}).get("fault") and any("run_command" in (b or "") for b in bt + [stop or ""]),
+          f"usb: fuzzing from the session ({camps[0].get('execs')} execs, seed 1) finds the planted overflow in "
+          f"run_command at exec {first[0]} (exec {first[1]} on a second run; the same {len(camps[0].get('crashes', []))} "
+          f"crash signatures); replayed: {stop}, backtrace {bt}"
+          + (f" -- {camps[0].get('error')}" if camps[0].get("error") else ""))
+    nl = null_of(camps[0])
+    check(nl and nl[0]["first_exec"] == min(x["first_exec"] for x in camps[0]["crashes"]),
+          f"usb: and a host-driven write through a NULL pointer in ST's stack (finding: EP0 OUT left armed with "
+          f"a NULL buffer -- USBD_LL_PrepareReceive(NULL, 0) -- takes an unexpected data stage) first, at exec "
+          f"{nl[0]['first_exec'] if nl else None}: {(nl[0]['stop'] or {}).get('text') if nl else None}")
+
+    # A socket in use: refused with the reason.
+    import socket as S
+    busy = S.socket(S.AF_UNIX, S.SOCK_STREAM)
+    busy.bind("\0" + sock[1:] + "-busy")
+    busy.listen(1)
+    mb = usb_machine(d, {"usbip": sock + "-busy"}, name="busy.json")
+    rb = run([lb, "emu", "-M", mb, USB_F407, "--max-insns", "1000"], 60)
+    busy.close()
+    check(rb.returncode == 3 and "usb" in rb.stderr.lower() and "ListenFailed" in rb.stderr,
+          f"usb: a socket in use: exit {rb.returncode}, {rb.stderr.strip()[-140:]}")
+
+
 # -- driver ---------------------------------------------------------------------------------
 
 PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH]),
-         "net": (t_net, [NET_AN385, NET_F407])}
+         "net": (t_net, [NET_AN385, NET_F407]), "usb": (t_usb, [USB_F407])}
 
 
 def main():

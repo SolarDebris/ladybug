@@ -205,11 +205,13 @@ pub const Port = struct {
     pub fn pending(self: *Port, now: u64, input: *InputStream) bool {
         self.service(now);
         if (self.ended) input.exhausted = true;
+        self.expire(now);
         if (self.events.items.len != 0) return true;
         if (!self.fuzz) return false;
         if (input.data.len == 0) return false;
-        if (!self.fuzz_started) return true;
-        return self.inflight.items.len == 0 and input.remaining() > 0;
+        // The next record, or (input used up) the grace period's end: next()
+        // decides which.
+        return self.inflight.items.len == 0;
     }
 
     /// The next event for the model, or null. An URB's data slice is the
@@ -863,6 +865,9 @@ test "usbdev: an URB the model never finishes times out" {
     input.reset("\x81\x40\x00\x81\x40\x00");
     const a = drainUrb(p, 0, &input).?;
     try std.testing.expect(p.next(50, &input) == null);
+    try std.testing.expect(!p.pending(60, &input));
+    // The model asks only when something is pending: the timeout is.
+    try std.testing.expect(p.pending(150, &input));
     const e = p.next(150, &input).?;
     try std.testing.expectEqual(a.id, e.unlink);
     try std.testing.expect(drainUrb(p, 151, &input) != null);

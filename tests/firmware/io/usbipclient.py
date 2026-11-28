@@ -262,6 +262,9 @@ def cdc_echo(c: Client, info: dict, messages=(b"hello, usb", b"x" * 64 + b"yz", 
     out["get_line_coding"] = got.hex() if st == 0 else st
     out["line_coding_ok"] = st == 0 and got == lc
     out["set_control_line_state"] = c.control(0x21, 0x22, 3, comm, 0)[0]
+    # SEND_ENCAPSULATED_COMMAND: the firmware's command (a length byte, then
+    # the text) -- the request whose handler carries the planted bug.
+    out["encapsulated_command"] = c.control(0x21, 0x00, 0, comm, 5, b"\x04ping")[0]
     echoes = []
     for m in messages:
         st, n = c.bulk_out(bout, m)
@@ -285,6 +288,47 @@ def cdc_echo(c: Client, info: dict, messages=(b"hello, usb", b"x" * 64 + b"yz", 
     st, d = get_descriptor(c, 1, 0, 18)
     out["after_unlink"] = st == 0 and len(d) == 18
     return out
+
+
+# -- the fuzz input's records (src/emu/usbdev.zig) ---------------------------------------
+
+def parse_records(data: bytes) -> list[dict]:
+    """A `"usb": {"fuzz": true}` input (or a `"record"` file) as records."""
+    out, at = [], 0
+    while at < len(data):
+        h = data[at]
+        at += 1
+        if h & 0x40:
+            out.append({"kind": "reset"})
+            continue
+        ep = h & 0x0f
+        if ep == 0:
+            if at + 8 > len(data):
+                break
+            setup = data[at:at + 8]
+            at += 8
+            wlen = struct.unpack("<H", setup[6:8])[0]
+            d = b""
+            if not setup[0] & 0x80 and wlen:
+                d = data[at:at + wlen]
+                at += len(d)
+            out.append({"kind": "control", "setup": setup, "data": d})
+        else:
+            if at + 2 > len(data):
+                break
+            n = struct.unpack("<H", data[at:at + 2])[0]
+            at += 2
+            if h & 0x80:
+                out.append({"kind": "in", "ep": ep, "len": n})
+            else:
+                out.append({"kind": "out", "ep": ep, "data": data[at:at + n]})
+                at += n
+    return out
+
+
+def control_record(req_type: int, req: int, value: int, index: int, length: int, data: bytes = b"") -> bytes:
+    return bytes([0x80 if req_type & 0x80 else 0]) + struct.pack("<BBHHH", req_type, req, value, index, length) + \
+        (b"" if req_type & 0x80 else data.ljust(length, b"\0")[:length])
 
 
 def main():

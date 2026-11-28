@@ -125,3 +125,87 @@ ping) against each, and against the same image on `qemu-system-arm -M
 mps2-an385 -netdev stream,...`; replays a pcap; and fuzzes frames from a
 valid UDP seed until the overflow crashes it (`ladybug fuzz --start
 pc=net_idle` with `"net": {"fuzz": true}`).
+
+## The USB port
+
+```json
+{ "name": "otg_fs", "plugin": "stm32_otg.lua", "model": "otg", "base": "0x50000000", "size": "0x40000", "irq": 67,
+  "usb": { "usbip": "@ladybug-usb", "exit_on_detach": true } }
+```
+
+gives a device controller model the host side of one USB link. The port
+moves URBs and nothing else; what a controller does with them -- SETUP
+into its receive FIFO, IN packets from its transmit FIFOs, NAKs, STALLs --
+is the model's. The model takes the host's events one at a time and hands
+back each URB's result:
+
+| | |
+|---|---|
+| `dev:usb_next()` | `"reset"`; or `"urb", id, ep, is_in, setup, data, length, flags` (`setup` the 8 bytes on endpoint 0, else nil; `data` the OUT bytes; `length` the IN length wanted; `flags` USB/IP's transfer_flags, 0x40 a zero-length packet after a full last one); or `"unlink", id` (drop it: cancelled, timed out, the client left); or nil |
+| `dev:usb_done(id, status, data \| actual)` | URB `id` is done: status 0 or a negative errno (-32 EPIPE for a STALL, -75 EOVERFLOW), the IN data or the count of OUT bytes taken |
+| `dev:usb_pending()` | is an event waiting (false with no port) |
+
+Where the host's URBs come from -- one of:
+
+| Key | |
+|---|---|
+| `"usbip": ADDR` | a USB/IP server (the protocol of Linux's usbip-host and vhci-hcd, Documentation/usb/usbip_protocol.rst) listening on a Unix socket (a path, or `@NAME` in the abstract namespace) or TCP (`HOST:PORT`, `PORT`: 127.0.0.1 unless a host is given). It exports one device, bus ID `1-1`; OP_REQ_DEVLIST and OP_REQ_IMPORT are answered from the device's own descriptors -- once the firmware connects, the port resets it and reads its device and configuration descriptors, as a hub driver would, before it answers. After an import each USBIP_CMD_SUBMIT is an URB and its RET_SUBMIT the model's result; CMD_UNLINK cancels one (RET_UNLINK -ECONNRESET, or 0 if it had finished); a SET_FEATURE(PORT_RESET) to the port, which is how vhci-hcd resets a device, is a bus reset. Clients may come and go. What arrives when is the host's: not reproducible |
+| `"fuzz": true` | the fuzz input, once the run has one: a bus reset, then one URB at a time, the next once the last is done or timed out. A record is a byte `h` -- bit 6 set: a bus reset; else the endpoint in bits 3:0 -- then for endpoint 0 an 8-byte setup packet and, for an OUT request, wLength bytes of data (fewer if the input ends: a short data stage); for another endpoint a 2-byte little-endian length and, unless bit 7 (IN) is set, that many bytes. When the input is used up and the last URB is done, the run ends `grace` instructions later (default 20000), so the firmware handles it |
+
+`"record": FILE` writes each URB a USB/IP client sends in the fuzz input's
+format: a session recorded against the real driver stack is a seed.
+`"timeout": N` ends an URB the model has not finished in N instructions
+with -ETIMEDOUT (default 50000 with `fuzz`: an IN the firmware never
+answers does not hang an exec; none with `usbip`, whose client unlinks).
+`"exit_on_detach": true` ends the run (stop `input-exhausted`) when the
+client that imported the device disconnects, so a scripted session gives
+`emu --json` a result. `emu --json` (and an MCP run's result) has `usb`:
+per port its `backend`, `urbs`, `setups`, `in_bytes`, `out_bytes`,
+`stalls`, `errors`, `resets`, `unlinks`, `timeouts`, `imports`, and the
+`vid`, `pid` and `configuration` the firmware's answers gave.
+
+With the kernel's USB/IP client (root: `modprobe vhci-hcd`, `usbip attach
+-r 127.0.0.1 -b 1-1` against a TCP `"usbip": "3240"`) the device would be
+a local USB device -- ladybug never loads a module or changes the host's
+configuration; tests/firmware/io/usbipclient.py is a user-mode client that
+does what vhci-hcd and the usb core do (port resets, GET_DESCRIPTOR at
+address 0, SET_ADDRESS, the descriptors and strings, SET_CONFIGURATION)
+and then a CDC-ACM session:
+
+    python3 tests/firmware/io/usbipclient.py @ladybug-usb --cdc
+
+## USB device controllers
+
+| Model | Covers | Leaves out |
+|---|---|---|
+| `plugins/lib/stm32_otg.lua` (`otg`; STM32F2/F4/F7/L4 OTG_FS at 0x50000000, IRQ 67) | the Synopsys DWC2 core in device mode, slave (FIFO) mode, as ST's HAL PCD/LL_USB and TinyUSB's dwc2 drive it: the shared receive FIFO's status entries (GRXSTSR/GRXSTSP; SETUP data then "setup done", OUT data then "transfer complete", STUP and XFRC raised as the "done" entry is popped; GRXFSIZ's depth: a full FIFO NAKs), a transmit FIFO per IN endpoint (its window, DIEPTXFx, DTXFSTSx, TXFE at half-empty or empty by TXFELVL, through DIEPEMPMSK), DxEPCTL (MPSIZ and EP0's MPS code, USBAEP, EPTYP, TXFNUM, STALL -- EP0's cleared by a SETUP --, CNAK/SNAK and NAKSTS, EPENA cleared at a transfer's end, EPDIS and EPDISD), DxEPTSIZ (XFRSIZ and PKTCNT counted down a packet at a time, STUPCNT), DxEPINT, DAINT/DAINTMSK, GINTSTS/GINTMSK and the interrupt, GRSTCTL's core reset and FIFO flushes (at once; AHBIDL always set), DCTL's soft connect and global NAKs, DSTS (full speed, the frame number from the clock), GSNPSID 0x4F54281A (the F4's 2.81a), GHWCFG1-4 (`args` override them) | DMA mode, host mode, isochronous endpoints, OTG (SRP/HNP), LPM, suspend and resume, remote wakeup, SOF interrupts but with SOFM unmasked (one per `args.sof` instructions), data toggles (no retries), timing |
+
+The model runs each URB as a host controller would: on endpoint 0 the
+SETUP (always ACKed), data packets of the endpoint's MPS in the request's
+direction, the status stage; on other endpoints IN tokens until a short
+packet or a full URB, OUT packets (and a ZLP for URB_ZERO_PACKET). A
+packet goes when the endpoint is enabled, not NAKing and (IN) its data is
+in the FIFO; otherwise it is NAKed and tried again at the next chance --
+after each host poll (`args.poll`, default 2000 instructions) and each
+register write that may let it move. A STALL ends the URB with -EPIPE.
+Host events are taken once the device has been soft-connected (PWRDWN
+set, SDIS clear) for `args.debounce` instructions (default 50000: a host's
+attach debounce, shortened, which also skips the moment between a HAL's
+core init and its device init); control transfers start `args.gap`
+instructions (default 5000) after the last ended, as a host's go in later
+frames -- ST's core stalls EP0 IN on the last data packet's interrupt, and
+a SETUP must come after that. `"log": true` writes a line per control
+transfer (`usb: setup 80 06 00 01 00 00 12 00 -> 18 bytes: 12 01 ...`).
+
+QEMU has no USB device controller to compare with: its hw/usb/hcd-dwc2.c
+is the same core in host mode (the Raspberry Pi's), and it has neither the
+STM32 OTG nor the nRF USBD.
+
+tests/firmware/io/f407-usb.json is a complete board; firmware/build_io.sh
+f407usb builds ST's STM32 USB Device library (v2.11.7) CDC-ACM on the F4
+HAL PCD, echoing what the host writes to it, with a planted bug: a length
+byte in SEND_ENCAPSULATED_COMMAND's data trusted into a 16-byte stack
+buffer. tests/firmware/io_check.py's `usb` part enumerates it over USB/IP
+with the client above, records the session, replays it through the fuzz
+input, and fuzzes from it (`ladybug fuzz --start pc=usb_idle` with
+`"usb": {"fuzz": true}`) until the overflow crashes it.

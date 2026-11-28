@@ -158,6 +158,11 @@
       "instances": [{ "name": "ETH", "base": "0x40028000", "irq": 61 }],
       "covers": "the Synopsys MAC and its DMA as ST's HAL_ETH drives them: enhanced or normal, chained or ring descriptors, poll demands, DMASR/DMAIER and the interrupt, the receive filter, CRC stripping, MDIO to a LAN8742A (the link up); frames through the machine file's \"net\" (docs/devices.md)",
       "leaves_out": "checksum offload, the MMC counters (storage), PTP, VLAN, flow control, timing" },
+    { "id": "stm32.otg_fs", "families": ["stm32f2", "stm32f4", "stm32f7", "stm32l4"], "svd": ["OTG_FS_GLOBAL", "USB_OTG_FS", "OTG_FS"],
+      "plugin": "stm32_otg.lua", "model": "otg", "args": { "eps": 4 }, "size": "0x40000",
+      "instances": [{ "name": "OTG_FS", "base": "0x50000000", "irq": 67 }],
+      "covers": "the DWC2 USB core in device mode, slave (FIFO) mode, as ST's HAL PCD and TinyUSB drive it: the RX FIFO's status entries (SETUP, OUT data, the done entries raising STUP/XFRC), a TX FIFO per IN endpoint with DTXFSTS and TXFE, DxEPCTL/DxEPTSIZ/DxEPINT a packet at a time, DAINT and the interrupt, the core reset and FIFO flushes, GSNPSID 2.81a; URBs from the machine file's \"usb\" (a USB/IP server or the fuzz input, docs/devices.md)",
+      "leaves_out": "DMA mode, host mode, isochronous endpoints, OTG (SRP/HNP), LPM, suspend/resume, data toggles, timing" },
 
     { "id": "nrf.clock", "families": ["nrf51", "nrf52"], "svd": ["CLOCK", "POWER"], "plugin": "nrf.lua", "model": "clock",
       "size": "0x1000", "instances": [{ "name": "CLOCK", "base": "0x40000000", "irq": 0 }],
