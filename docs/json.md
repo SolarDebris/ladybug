@@ -353,6 +353,49 @@ instruction where ladybug's trace and a reference's differ.
 | `exit_code` | 0 agree, 1 diverged, 3 a side produced no trace (2 is a bad command line, with no object) |
 | `error` | why there is nothing to compare, else `null` |
 
+## `ladybug.hw-diff/1`
+
+`ladybug diff --ref hw:FILE` and the MCP `diff` tool with `hw:FILE`: ladybug
+against device accesses recorded on real hardware (docs/hw-trace.md).
+
+```json
+{
+  "schema": "ladybug.hw-diff/1", "reference": "i2c1.jsonl", "device": "STM32G474RE", "source": "openocd",
+  "scope": "windows", "ladybug_exit": 0, "registers_compared": 9,
+  "accesses": {
+    "matched": 160, "polls_skipped": 0, "events": { "reference": 2584, "ladybug": 2584 },
+    "first_divergence": {
+      "kind": "read-value", "index": 160,
+      "reference": { "op": "r", "addr": "0x40005424", "size": 4, "value": "0x1a", "register": "i2c1+0x24" },
+      "ladybug":   { "op": "r", "addr": "0x40005424", "size": 4, "value": "0x19", "register": "i2c1+0x24",
+                     "t": 61237, "pc": "0x8000f3a" },
+      "context": [ { "op": "r", "addr": "0x40005418", "value": "0x8005", "register": "i2c1+0x18" } ]
+    },
+    "registers": [ { "addr": "0x40005424", "register": "i2c1+0x24",
+                     "reference": { "reads": 120, "writes": 0, "values": ["0x0", "0x1a"] },
+                     "ladybug":   { "reads": 120, "writes": 0, "values": ["0x0", "0x19"] } } ]
+  },
+  "bus": { "transactions": { "reference": 29, "ladybug": 29 }, "matched": 29, "first_divergence": null },
+  "diverged": true, "exit_code": 1
+}
+```
+
+| Field | |
+|---|---|
+| `scope` | the recording's: `windows` (ladybug's accesses in the 1 KiB windows it touched are compared) or `addresses` (only its addresses and directions) |
+| `accesses` | register accesses, polls collapsed (`repeat` on an event that was several). `first_divergence.kind`: `read-value`, `write-value`, `path`, `ladybug-short`; `index` the events matched before it; `context` the last matched events. `registers`: where the two sides' write counts or read values differ. Absent when the recording has no register accesses |
+| `bus` | bus transactions in order (I2C: direction, address, bytes, NACK; SPI: MOSI and MISO), against the controllers' `"log": true` lines. Absent when the recording has none |
+| `exit_code` | 0 agree, 1 diverged, 3 ladybug produced no log (`error` says why) |
+
+`ladybug hwtrace info FILE --json` and the MCP `hwtrace` tool's `info`
+give `ladybug.hw-trace-info/1`: `header`, `records`, `accesses`,
+`registers`, `windows` (hex bases), `bus` (`i2c`, `spi` counts),
+`i2c_addresses` (address -> transactions), `busiest` (per register:
+`addr`, `reads`, `writes`, up to 8 `values`). `hwtrace import` prints
+`ladybug.hw-trace-import/1`: `output`, `records` (exit 1 when there were
+none). The recording format itself, `ladybug.hw-trace/1`, is in
+docs/hw-trace.md.
+
 ## `ladybug.session/1`
 
 The MCP `open`, `status` and `reload` tools: what is open.

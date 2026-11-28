@@ -2314,11 +2314,18 @@ fn devFileSet(L0: ?*State) callconv(.c) c_int {
     return 0;
 }
 
-/// dev:file_flush(): write this instance's changed files back now.
+/// dev:file_flush([name]): write this instance's changed files (or the
+/// one named) back to the host now.
 fn devFileFlush(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
-    if (d.inst.host.files) |fs| fs.flush() catch return c.luaL_error(L, "could not write a host file back");
+    const fs = d.inst.host.files orelse return 0;
+    if (c.lua_type(L, 2) == c.LUA_TSTRING) {
+        const f = hostFile(L, d);
+        fs.flushOne(f) catch return c.luaL_error(L, "could not write a host file back");
+        return 0;
+    }
+    fs.flush() catch return c.luaL_error(L, "could not write a host file back");
     return 0;
 }
 

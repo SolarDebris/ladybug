@@ -28,6 +28,8 @@ names the part's family; `--library DIR` uses another library.
 | ESP32-C3 | UART, TIMG, SYSTIMER (`plugins/esp32c3.lua`'s) |
 | SiFive FE310 | PRCI, UART, AON/GPIO/QSPI as storage, the CLINT (ladybug's own, at the 32768 Hz RTC rate); the memory map (XIP flash, DTIM) |
 | QEMU boards (`--family` only) | 16550 (riscv virt), PL011 (versatilepb, arm virt), SP804 (versatilepb) |
+| STM32 buses (M28 IO-2) | I2C v1 (F1/F2/F4) and v2 (F7/L4/G4), SPI v1 and v2: masters with `plugins/lib/busdev.lua`'s devices in `args.devices` -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306 (docs/devices.md). Scaffold wires the controller with no devices: add them |
+| Any (M28 IO-4) | `replay.lua`: a device answered from a hardware recording (docs/hw-trace.md); not matched by scaffold |
 
 `plugins/lib/manifest.json` has each model's `covers` and `leaves_out`; the
 Lua files' headers say the same per register. The STM32 models are in

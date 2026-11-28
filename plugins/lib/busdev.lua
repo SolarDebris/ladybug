@@ -394,6 +394,7 @@ local function ssd_frame(d, dev)
   d.frames = d.frames + 1
   if d.file and d.file_rw then
     dev:file_set(d.file, d.format == "pbm" and M.ssd1306_pbm(d) or M.ssd1306_png(d))
+    dev:file_flush(d.file) -- on disk now, for whoever is watching the display
   end
 end
 

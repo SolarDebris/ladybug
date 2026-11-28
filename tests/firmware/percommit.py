@@ -119,6 +119,15 @@ tracecheck.json):
                  t_hello (and Thumb-to-ARM interworking), ESP-IDF's
                  hello_world to esp_restart, the error paths (skipped
                  without the images; ~20 s)
+  io             io_check.py: the target's world (PLAN.md M28 W4) on
+                 firmware/build_io.sh's images, as jobs on one line --
+                 io (bus: an STM32G474 HAL application with the library's
+                 I2C/SPI and busdev's EEPROM, sensor, SSD1306 and NOR
+                 flash holding FAT and LittleFS, host files written back,
+                 the display's PNG), io-hw (recorded hardware: every
+                 importer, diff --ref hw: agreeing and each divergence
+                 kind, bus-level compares, the replay model) (skipped
+                 without the images; ~60 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -306,6 +315,9 @@ CHECKS = [
     C("agent_trial", [f"{HERE}/agent_trial_check.py", "--ladybug", "{lb}"], est=60),
     C("library", [f"{HERE}/library_check.py", "--ladybug", "{lb}"], est=25),
     C("hle", [f"{HERE}/hle_check.py", "--ladybug", "{lb}"], est=20),
+    # PLAN.md M28 W4 (IO-1..IO-4): one line, a job per part.
+    C("io", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "bus"], group="io", est=30),
+    C("io-hw", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "hw"], group="io", est=60),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

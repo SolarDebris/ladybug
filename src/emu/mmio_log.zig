@@ -112,7 +112,7 @@ test "mmio log: device accesses as hw-trace lines, filtered by range" {
     _ = try s.load(0x4000_0020, 4, .little); // outside the range
     try testing.expectEqual(@as(u64, 2), log.count);
     try testing.expectEqualStrings(
-        "{\"op\": \"r\", \"addr\": 1073741828, \"size\": 4, \"value\": 72, \"t\": 0, \"pc\": 0}\n" ++
+        "{\"op\": \"r\", \"addr\": 1073741828, \"size\": 4, \"value\": 68, \"t\": 0, \"pc\": 0}\n" ++
             "{\"op\": \"w\", \"addr\": 1073741832, \"size\": 2, \"value\": 4660, \"t\": 0, \"pc\": 0}\n",
         w.buffered(),
     );

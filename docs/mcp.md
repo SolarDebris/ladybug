@@ -69,7 +69,8 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `reload` | rebuild the machine from its files after editing a model or the machine file; `keep_state` (default true) carries the CPU, memory and devices over | `ladybug.session/1` + `reloaded`, `state` |
 | `scaffold` | models for what the report saw unmodelled, extending the open machine, into `out`: the model library's where one matches the part's `family` (docs/model-library.md), Lua stubs for the rest; `library: false` for stubs only | `ladybug.scaffold/1` |
 | `hle` | replace functions with high-level handlers (docs/hle.md): `library`, `functions`, `args`, `symbols`; adds the entry to a copy of the session's machine and reloads it (`keep_state`, default true). A run's result then has `hle` | `ladybug.session/1` + `hle`, `machine_file` |
-| `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
+| `diff` | the open machine's image against `reference` (below); `hw:FILE` a recording made on real hardware ([hw-trace.md](hw-trace.md)), `strict` | `ladybug.diff/1`, `ladybug.hw-diff/1` |
+| `hwtrace` | `action` `import` (`input`, `format`: csv, openocd, gdb, itm, saleae-i2c, saleae-spi; `output`; `dwt` for itm) or `info` (`input`): recorded hardware ([hw-trace.md](hw-trace.md)) | `ladybug.hw-trace-import/1`, `ladybug.hw-trace-info/1` |
 | `close` | close the machine | |
 
 A typical round:
@@ -165,6 +166,7 @@ produced no trace (`error` says why).
 | `esp32c3`, `esp32` | Espressif's QEMU fork (`oracle_esp32c3.py`, `oracle_esp32.py`) |
 | `oracle:SCRIPT` | any `tests/firmware/oracle_*.py`, with `--oracle-args` |
 | `trace:FILE` | a recorded trace: text (`emu --trace`'s stderr, an oracle's `--trace-file`) or binary (`emu --trace-out`). The reference for a target only hardware runs |
+| `hw:FILE` | device accesses recorded on real hardware (`ladybug.hw-trace/1`; `ladybug hwtrace import` converts a debugger log, an ITM capture or a logic analyser's export): compared per register and per bus transaction, not per instruction (`ladybug.hw-diff/1`, [hw-trace.md](hw-trace.md)) |
 
 The traces are compared line by line in ladybug's text format
 ([trace-format.md](trace-format.md)): line *i* is instruction *i* with

@@ -126,6 +126,14 @@ pub const Files = struct {
         }
     }
 
+    /// Write one file back if it changed.
+    pub fn flushOne(self: *Files, f: *File) !void {
+        const io = self.io orelse return;
+        if (!f.write or !f.dirty) return;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.path, .data = f.data.items });
+        f.dirty = false;
+    }
+
     /// `len` bytes at `off` (clipped to the file's end).
     pub fn read(f: *const File, off: u64, len: u64) []const u8 {
         const n = f.data.items.len;
