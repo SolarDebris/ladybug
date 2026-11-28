@@ -275,6 +275,60 @@ The `done:` and `first crash:` lines' facts. Saved crash inputs are
 `crash_dir/id-000001`, ...; `first_crash` is `null` without a crash.
 `--afl` mode has no JSON (AFL++ owns the output).
 
+Added by PLAN.md M28 (new fields, the same schema version):
+
+- `cmplog` (with `--cmplog`): `input_to_state_execs`, the execs the
+  input-to-state stage ran (colorization, the logged runs, the
+  candidates), and `finds`, the candidates that reached new code.
+- `first_crash.sanitizer` (with `--sanitize`, when a sanitizer finding
+  ended the exec): the finding, below. The `stop` is then where the run
+  stopped for it (`requested`, at the next block boundary); the finding
+  has the access itself.
+- `triage_execs` and `crashes`: the campaign's crashes deduplicated,
+  minimised and classified (always under `--json`; `--triage` prints the
+  same as text). Triage runs after the campaign: `execs`, `edges` and
+  `crashing_execs` are the campaign's alone.
+
+```json
+"crashes":[{"signature":"0997af565da2df67","class":"heap-buffer-overflow",
+  "count":10,"first_exec":118,
+  "stop":{"kind":"requested","fault":false,"pc":"0x000002f2","symbol":"parse+0x8a",...},
+  "sanitizer":{"kind":"heap-buffer-overflow","pc":"0x000002ee","symbol":"parse+0x86",
+    "address":"0x2000003c","size":1,"access":"write",
+    "chunk":{"address":"0x20000030","size":12,
+      "allocated_by":[{"pc":"0x000002c8","symbol":"parse+0x60"},
+                      {"pc":"0x0000042a","symbol":"main+0x36"},...],
+      "freed_by":null}},
+  "backtrace":[{"pc":"0x000002ee","symbol":"parse+0x86"},{"pc":"0x0000042a","symbol":"main+0x36"},
+               {"pc":"0x0000044a","symbol":"Reset_Handler+0x6"}],
+  "input_controlled":null,
+  "input":"OUT/triage/0997af565da2df67/input","input_len":52,
+  "minimized":"OUT/triage/0997af565da2df67/minimized","minimized_len":52}]
+```
+
+One object per bucket, in the order first seen:
+
+| Field | |
+|---|---|
+| `signature` | 16 hex digits: the bucket. A hash of the kind (the stop's, or the sanitizer's), where (the pc; for a fetch from nowhere, the link register at the stop: where the wild pc came from) and the backtrace's return addresses |
+| `class` | `bad-pc` (a fetch from where no code is, an invalid state, an undefined instruction outside the image's code: a corrupted pointer or return address), `write-what-where` (a faulting write whose address the input decided, by taint), `write-out-of-bounds`, `read-out-of-bounds`, a sanitizer kind (`heap-buffer-overflow`, `use-after-free`, `double-free`, `invalid-free`, `null-deref`, `code-write`, `stack-overflow`), `crash-output`, or the stop's kind |
+| `count` | crashing execs in this bucket (of `crashing_execs`) |
+| `first_exec` | the first of them |
+| `stop`, `sanitizer` | as `first_crash`'s, from the bucket's replay |
+| `backtrace` | the crash's pc, then the return addresses of the calls open at the stop, innermost first: a shadow call stack kept in the replay (a link register that changed to just past a block that ran recently is a call; reaching an address on the stack its return). No unwinder or frame pointers needed, so a heuristic: a function that keeps its return address in a register and reuses the link register can add a frame |
+| `input_controlled` | was the faulting address (a data fault) or the pc (a bad pc) computed from the input, by a taint replay with the fuzz input as the source; `null` where it does not apply or the input is not the fuzz stream |
+| `input`, `minimized` | the files: the bucket's first input, and that input minimised (chunks removed, then bytes zeroed, while the replay still gives the same kind at the same place); `input_len`, `minimized_len` their sizes |
+
+A sanitizer finding:
+
+| Field | |
+|---|---|
+| `kind` | as `class` |
+| `pc`, `symbol` | the instruction that made the access (for a free, its call site) |
+| `address`, `size`, `access` | the access (`size` and `access` absent for a free) |
+| `chunk` | the heap's kinds: `address` and `size` as the program asked for them, `allocated_by` (the allocator's call site, then its callers when a backtrace was kept: in triage), `freed_by` (a held chunk's free call site, or `null`) |
+| `stack_bottom` | a stack overflow: the running task's `pxStack` |
+
 ## `ladybug.info/1`
 
 `version`, `kvm_api_version`, `max_vcpus`, `max_memslots`, and

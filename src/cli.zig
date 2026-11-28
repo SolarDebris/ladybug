@@ -319,6 +319,9 @@ pub const EmuOptions = struct {
     /// `--triage`: on a crash, run with taint tracking and report whether the
     /// input steered the fault (a wild pointer or a corrupted PC).
     triage: bool = false,
+    /// `--sanitize`: `fuzz --sanitize`'s checks on this run (PLAN.md M28
+    /// FZ-4), armed from the start point; a finding stops it, exit 1.
+    sanitize: bool = false,
     /// `--stop-on-reset`: stop at a SYSRESETREQ instead of warm-resetting.
     stop_on_reset: bool = false,
     /// `--start`: reach this point (without consuming --input) before running
@@ -502,6 +505,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.deliver_faults = true;
         } else if (std.mem.eql(u8, a, "--triage")) {
             opts.triage = true;
+        } else if (std.mem.eql(u8, a, "--sanitize")) {
+            opts.sanitize = true;
         } else if (std.mem.eql(u8, a, "--stop-on-reset")) {
             opts.stop_on_reset = true;
         } else if (std.mem.eql(u8, a, "--start")) {
@@ -693,6 +698,15 @@ pub const FuzzOptions = struct {
     /// `--json`: the campaign's result as one JSON object on stdout
     /// (`ladybug.fuzz/1`), in place of the `done:` lines.
     json: bool = false,
+    /// `--cmplog`: input-to-state mutation from logged compares (PLAN.md
+    /// M28 FZ-3). Off by default: a campaign without it is the one it was.
+    cmplog: bool = false,
+    /// `--sanitize`: heap, stack, null-page and code-write checks (PLAN.md
+    /// M28 FZ-4); a finding is a crash.
+    sanitize: bool = false,
+    /// `--triage`: deduplicate, minimise and classify the crashes after
+    /// the campaign (PLAN.md M28 FZ-5). On under `--json`.
+    triage: bool = false,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -748,6 +762,12 @@ pub fn parseFuzz(args: []const []const u8, diag: *Diagnostic) ParseError!FuzzOpt
             opts.seed = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--stop-on-crash")) {
             opts.stop_on_crash = true;
+        } else if (std.mem.eql(u8, a, "--cmplog")) {
+            opts.cmplog = true;
+        } else if (std.mem.eql(u8, a, "--sanitize")) {
+            opts.sanitize = true;
+        } else if (std.mem.eql(u8, a, "--triage")) {
+            opts.triage = true;
         } else if (std.mem.eql(u8, a, "--map-size")) {
             opts.map_size = try parseSize(usize, try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--semihosting")) {
@@ -1370,6 +1390,8 @@ test "emu parses the contract's options" {
     // The fault and diagnostic flags.
     const o2 = try parseEmu(&.{ "--machine", "m", "--stop-on-fault", "--mmio-stats", "--semihosting", "fw" }, &diag);
     try testing.expect(o2.stop_on_fault and o2.mmio_stats and o2.semihosting);
+    try testing.expect(!o2.sanitize);
+    try testing.expect((try parseEmu(&.{ "--machine", "m", "--sanitize", "fw" }, &diag)).sanitize);
     // --max-insns 0 means no limit.
     const o4 = try parseEmu(&.{ "--machine", "m", "--record-input", "a.log", "--replay-input", "b.log", "fw" }, &diag);
     try testing.expectEqualStrings("a.log", o4.record_input);
@@ -1442,6 +1464,9 @@ test "fuzz parses its modes and start points" {
     const seeded = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--seed", "7", "--stop-on-crash", "fw.elf" }, &diag);
     try testing.expectEqual(7, seeded.seed);
     try testing.expect(seeded.stop_on_crash);
+    try testing.expect(!seeded.cmplog and !seeded.sanitize and !seeded.triage);
+    const fz3 = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--cmplog", "--sanitize", "--triage", "fw.elf" }, &diag);
+    try testing.expect(fz3.cmplog and fz3.sanitize and fz3.triage);
     const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
     try testing.expect(b.afl);
     try testing.expectEqualStrings("uart0", b.start.mmio);

@@ -32,6 +32,7 @@ map onto tools:
 | 5 model | edit the `.lua`, `reload {}`, `snapshot {action: restore, name: reset}`, `run`; or `hle {library, functions}` to replace a driver call instead |
 | 6 verify | `diff {reference}`, `run {until_output}`, `console` |
 | 7 snapshot | `snapshot {action: save, name, file}` |
+| then fuzz | `fuzz {seeds, cmplog, sanitize}`: triaged crashes |
 
 Each result is the JSON the CLI's `--json` gives (docs/json.md). A tool
 that fails says why in its error text: fix the argument or the model and
@@ -251,6 +252,12 @@ its machine file, image and plugins by hash: one taken before a model
 changed is refused on restore (`--force` overrides, for a change that does
 not touch the saved state). A snapshot is also where `ladybug fuzz --start
 snapshot:FILE` begins.
+
+Once it runs, fuzz it: `fuzz {seeds, cmplog: true, sanitize: true}` (or
+`ladybug fuzz --json --cmplog --sanitize`) gets past magic values and
+reports heap bugs that do not crash; its `crashes` are already
+deduplicated, minimised and classified -- replay one with `emu --input
+MINIMIZED` (add `--sanitize` for a sanitizer's; PLAN.md M28 FZ-3..5).
 
 ## Done
 

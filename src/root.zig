@@ -49,6 +49,8 @@ pub const debugger = @import("debugger.zig");
 pub const cli = @import("cli.zig");
 /// `--json` output (PLAN.md M27 AG-1).
 pub const agent_json = @import("agent_json.zig");
+/// The calling conventions the fuzzer needs (PLAN.md M28 FZ-3..5).
+pub const fuzz_abi = @import("fuzz_abi.zig");
 /// CMSIS-SVD (PLAN.md M27 AG-2).
 pub const svd = @import("svd.zig");
 /// `ladybug scaffold` (PLAN.md M27 AG-3).

@@ -752,7 +752,7 @@ pub fn Engine(comptime Arch: type) type {
         /// exact? Tracing, taint, a breakpoint, the debugger, an
         /// instruction hook inside it, or a budget that ends inside it.
         pub fn needsExact(self: *Self, tb: *Tb) bool {
-            return self.env.taint != null or self.env.on_retire != null or
+            return self.env.taint != null or self.env.on_retire != null or self.env.cmplog != null or
                 self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
                 (if (self.env.budget) |left| left < tb.insns else false) or
                 self.deadlineInside(tb) != null;
@@ -1162,7 +1162,7 @@ pub fn Engine(comptime Arch: type) type {
             // nothing attached wants to see each boundary or instruction
             // (the test `needsExact` and `traceUsable` make per block).
             self.chain_quiet = self.jit_chain and self.chain and
-                self.env.on_retire == null and self.env.taint == null and self.env.breaks == null and
+                self.env.on_retire == null and self.env.taint == null and self.env.cmplog == null and self.env.breaks == null and
                 self.env.on_insn == null and !self.debug_exact and self.coverage == null and
                 self.on_block == null and self.on_pc == null and self.stop_at == null and
                 self.space.models == null;

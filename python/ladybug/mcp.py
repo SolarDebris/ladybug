@@ -241,6 +241,28 @@ TOOLS = [
            "window": {"type": "integer", "minimum": 0}, "last": {"type": "integer", "minimum": 0},
            "oracle_args": {"type": "string"}, "timeout": {"type": "number"}},
           required=["reference"], read_only=True),
+    # PLAN.md M28 FZ-3..5: a fuzzing campaign on the open machine's image.
+    _tool("fuzz", "Fuzz the firmware",
+          "Run a `ladybug fuzz` campaign on the open machine's image and machine file (a separate process; the "
+          "session's machine is not touched) and triage its crashes: deduplicated by stop kind and backtrace, each "
+          "minimised and classified (bad-pc, write-what-where, read-out-of-bounds, the sanitizer's "
+          "heap-buffer-overflow, use-after-free, double-free, ...). Returns the ladybug.fuzz/1 object: execs, "
+          "edges, first_crash, and `crashes` (one per bucket: class, count, stop, backtrace, sanitizer report, "
+          "the input and minimised input files). The input is the fuzz stream (unmapped reads under "
+          "\"unmapped\": \"fuzz\", UARTs with \"rx\": \"fuzz\").",
+          {"seeds": {"type": "array", "items": {"type": "string"},
+                     "description": "Seed inputs as hex strings (default: one zero byte)."},
+           "corpus": {"type": "string", "description": "A directory of seed files, instead of `seeds`."},
+           "iters": {"type": "integer", "minimum": 1, "description": "Execs (default 10000)."},
+           "seed": {"type": "integer", "description": "The mutator's seed: the same seed, corpus and budget find the same crashes."},
+           "max_insns": {"type": "integer", "minimum": 1, "description": "Instructions per input before a hang (default 100000)."},
+           "start": {"type": "string", "description": "entry (default), pc=ADDR or pc=SYMBOL, mmio=REGION, snapshot:FILE."},
+           "cmplog": {"type": "boolean", "description": "Input-to-state mutation from logged compares (gets past magic values)."},
+           "sanitize": {"type": "boolean", "description": "Heap redzones and quarantine (allocators by symbol), stack guards, null-page and code-write checks."},
+           "stop_on_crash": {"type": "boolean"},
+           "out": {"type": "string", "description": "The campaign's directory (default: a fresh one in the session's)."},
+           "timeout": {"type": "number", "description": "Seconds before the campaign is killed (default 900)."}},
+          read_only=True),
     _tool("close", "Close the machine", "Close the open machine.", destructive=True),
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
@@ -889,6 +911,56 @@ class Session:
                      symbolize=self.m.symbol_at)
         if obj.get("error"):
             raise ToolError(f"diff: {obj['error']}")
+        return obj
+
+    def t_fuzz(self, a):
+        """PLAN.md M28 FZ-5: `ladybug fuzz --json` (triage on) on the open
+        machine's image and machine file."""
+        self.live()
+        from .diff import DiffError, ladybug_binary
+
+        try:
+            lb = ladybug_binary()
+        except DiffError as e:
+            raise ToolError(str(e)) from None
+        machine = self.args.get("machine")
+        if machine is None:
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        self.fuzz_seq = getattr(self, "fuzz_seq", 0) + 1
+        out = a.get("out") or os.path.join(self.dir, f"fuzz-{self.fuzz_seq}")
+        corpus = a.get("corpus")
+        if corpus is None:
+            corpus = out + ".seeds"
+            os.makedirs(corpus, exist_ok=True)
+            for i, s in enumerate(a.get("seeds") or ["00"]):
+                with open(os.path.join(corpus, f"seed-{i:04d}"), "wb") as f:
+                    f.write(parse_hex_bytes(s))
+        cmd = [lb, "fuzz", "--json", "--machine", machine, "--corpus", corpus, "--out", out,
+               "--iters", str(parse_int(a.get("iters", 10_000), "iters")),
+               "--max-insns", str(parse_int(a.get("max_insns", 100_000), "max_insns"))]
+        for p in self.args.get("plugins") or ():
+            cmd += ["--plugin", p]
+        if "seed" in a:
+            cmd += ["--seed", str(parse_int(a["seed"], "seed"))]
+        if a.get("start"):
+            cmd += ["--start", str(a["start"])]
+        for flag in ("cmplog", "sanitize", "stop_on_crash"):
+            if a.get(flag):
+                cmd.append("--" + flag.replace("_", "-"))
+        cmd.append(self.args["image"])
+        limit = float(a.get("timeout", 900))
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"the campaign took more than {limit:g} s (give fewer iters, or a longer timeout)") from None
+        try:
+            obj = json.loads(r.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            obj = None
+        if r.returncode not in (0, 1) or obj is None:
+            raise ToolError(f"fuzz failed (exit {r.returncode}): {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
         return obj
 
     def call(self, name: str, args: dict) -> dict:

@@ -70,6 +70,7 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `scaffold` | models for what the report saw unmodelled, extending the open machine, into `out`: the model library's where one matches the part's `family` (docs/model-library.md), Lua stubs for the rest; `library: false` for stubs only | `ladybug.scaffold/1` |
 | `hle` | replace functions with high-level handlers (docs/hle.md): `library`, `functions`, `args`, `symbols`; adds the entry to a copy of the session's machine and reloads it (`keep_state`, default true). A run's result then has `hle` | `ladybug.session/1` + `hle`, `machine_file` |
 | `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
+| `fuzz` | a `ladybug fuzz` campaign on the open machine's image and machine file, in its own process (the session's machine is untouched): `seeds` (hex strings) or `corpus`, `iters` (default 10,000), `seed`, `max_insns` (default 100,000), `start`, `cmplog`, `sanitize`, `stop_on_crash`, `out`, `timeout` (default 900 s); the crashes deduplicated, minimised and classified (PLAN.md M28 FZ-3..5) | `ladybug.fuzz/1` with `crashes` |
 | `close` | close the machine | |
 
 A typical round:

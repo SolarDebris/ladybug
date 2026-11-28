@@ -17,6 +17,7 @@ pub const op = @import("ir/op.zig");
 pub const print = @import("ir/print.zig");
 pub const interp = @import("ir/interp.zig");
 pub const taint = @import("ir/taint.zig");
+pub const cmplog = @import("ir/cmplog.zig");
 pub const vec = @import("ir/vec.zig");
 pub const opt = @import("ir/opt.zig");
 pub const @"defer" = @import("ir/defer.zig");
@@ -59,4 +60,5 @@ test {
     _ = jit;
     _ = interp;
     _ = taint;
+    _ = cmplog;
 }
