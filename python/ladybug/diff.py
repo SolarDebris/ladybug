@@ -23,6 +23,11 @@ around the divergence), the reference's from
   trace:FILE       a recorded trace: a text trace (`emu --trace`'s stderr,
                    an oracle's --trace-file) or a binary one (`emu
                    --trace-out`), for a target only hardware runs
+  hw:FILE          device accesses recorded on real hardware
+                   (`ladybug.hw-trace/1`, docs/hw-trace.md; `ladybug
+                   hwtrace import` makes one): not instructions but the
+                   register accesses and bus transactions, aligned per
+                   register (`ladybug.hw-diff/1`, python/ladybug/hwtrace.py)
 
 The oracles are found in `$LADYBUG_SRC/tests/firmware` (`ladybug diff`
 sets it to the tree it was built from).
@@ -404,7 +409,7 @@ def summary(obj: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ladybug diff", description=__doc__.split("\n\n")[0],
-                                 epilog="REF: qemu:PRESET, qemu-m:BOARD, esp32c3, esp32, oracle:SCRIPT, trace:FILE "
+                                 epilog="REF: qemu:PRESET, qemu-m:BOARD, esp32c3, esp32, oracle:SCRIPT, trace:FILE, hw:FILE "
                                         "(docs/mcp.md, docs/json.md ladybug.diff/1)")
     ap.add_argument("image")
     ap.add_argument("--ref", required=True, help="the reference (above)")
@@ -420,10 +425,22 @@ def main(argv=None) -> int:
     ap.add_argument("--fold-fetch-faults", action="store_true", default=None,
                     help="fold a fetch fault's two ladybug lines into the oracle's one (default: for a32/v7a/a64)")
     ap.add_argument("--text", action="store_true", help="a summary for people instead of JSON")
+    ap.add_argument("--strict", action="store_true",
+                    help="hw: count a poll that saw a different number of values as a divergence")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return EXIT_USAGE if e.code else 0
+    if a.ref.startswith("hw:"):
+        from . import hwtrace
+        try:
+            obj = hwtrace.diff_reference(a.image, a.ref[3:], machine=a.machine, lb=ladybug_binary(a.ladybug),
+                                         max_insns=a.max_insns, emu_args=shlex.split(a.emu_args),
+                                         plugins=a.plugin, timeout=a.timeout, strict=a.strict)
+        except (hwtrace.TraceError, DiffError, OSError) as e:
+            obj = {"schema": hwtrace.DIFF_SCHEMA, "reference": a.ref[3:], "error": str(e), "exit_code": EXIT_SETUP}
+        print(hwtrace.summary(obj) if a.text else json.dumps(obj, indent=1))
+        return obj["exit_code"]
     machine = a.machine
     if machine is None:
         try:

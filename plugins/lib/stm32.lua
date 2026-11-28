@@ -654,7 +654,19 @@ local function spi_cs(self, dev)
     local on
     local letter, pin = pin_ref(d.cs)
     if letter then on = pin_level(letter, pin) == 0 else on = spi_enabled(self) end
-    if on ~= (d.selected or false) then busdev.spi_select(d, dev, on) end
+    if on ~= (d.selected or false) then
+      if not on and self.txn then
+        -- One chip-select period is one transaction, for args.log.
+        local t = self.txn
+        self.txn = nil
+        local m, s = {}, {}
+        for i, v in ipairs(t.mosi) do m[i] = tostring(v) end
+        for i, v in ipairs(t.miso) do s[i] = tostring(v) end
+        dev:log(string.format('hwtrace {"bus": "spi", "mosi": [%s], "miso": [%s], "t": %d}',
+          table.concat(m, ", "), table.concat(s, ", "), dev:icount()))
+      end
+      busdev.spi_select(d, dev, on)
+    end
   end
 end
 local function spi_frame_bytes(self)
@@ -675,6 +687,16 @@ local function spi_xfer(self, dev, value, nbytes)
       end
     end
     out = (out << 8) | r
+    if self.log then
+      local sel = false
+      for _, d in ipairs(self.devices) do sel = sel or d.selected end
+      if sel then
+        local t = self.txn
+        if not t then t = { mosi = {}, miso = {} }; self.txn = t end
+        t.mosi[#t.mosi + 1] = b
+        t.miso[#t.miso + 1] = r
+      end
+    end
   end
   self.frames = self.frames + 1
   return out

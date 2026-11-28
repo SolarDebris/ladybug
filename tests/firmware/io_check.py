@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""The target's world (PLAN.md M28 W4): bus devices, recorded hardware,
+networking and USB, each on real firmware built by firmware/build_io.sh.
+
+  io_check.py --ladybug L [--only bus,hw,net,usb] [--keep DIR]
+
+  bus   IO-2: AG-7's STM32G474 HAL board with the library's I2C1 and SPI1
+        (tests/firmware/io/g474-bus.json) running io/stm32g474-bus/app.elf:
+        the console line for line (a 24C32's boot counter, a page write
+        read back, the NACK of an absent address, the sensor's register
+        sequence, the SSD1306, the W25Q32's JEDEC ID, HELLO.TXT through the
+        FAT image, a LittleFS formatted and mounted); the EEPROM and flash
+        files written back, so a second run counts boot 2 on both; the
+        display's PNG decoded to the frame the firmware drew; every bus
+        transaction a hwtrace line; and scaffold's library rounds wiring
+        stm32.i2c_v2 and stm32.spi_v2 for the image's I2C1 and SPI1
+  hw    IO-4: recordings in each importer's format (OpenOCD, GDB, CSV,
+        Saleae I2C and SPI exports, an ITM/DWT SWO capture of the console
+        register), made from a run as a recorder would see it, imported and
+        compared with `ladybug diff --ref hw:FILE`: the same recording
+        agrees; a sensor byte the hardware read differently is a
+        read-value divergence at i2c1+0x24; an extra poll of a status
+        register is skipped (and a divergence with --strict); a missing
+        write is a path divergence; a changed console byte a write-value
+        divergence at lpuart1+0x28; I2C and SPI transactions compared at
+        the bus level; the replay model answers I2C1 from a recording with
+        the console unchanged, and a recording with other sensor values
+        changes what the firmware prints
+  net   IO-1 (when its images exist)
+  usb   IO-3 (when its images exist)
+
+Exit 0 all passed, 1 a check failed, 2 skipped (an image is missing:
+firmware/build_io.sh; or mkfs.fat for none -- the image is prebuilt).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "python"))
+from ladybug import hwtrace  # noqa: E402
+
+IMG = os.path.join(ROOT, "firmware", "images", "io")
+BUS_APP = os.path.join(IMG, "stm32g474-bus", "app.elf")
+BUS_FLASH = os.path.join(IMG, "stm32g474-bus", "flash.img")
+BUS_MACHINE = os.path.join(HERE, "io", "g474-bus.json")
+G474_SVD = os.path.join(ROOT, "firmware", "images", "agent-trial", "stm32g474", "STM32G474xx.svd")
+
+BUS_EXPECTED = """
+io-bus: STM32G474 I2C1 + SPI1
+eeprom[0..15]: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+eeprom boots {n}
+eeprom page ok
+i2c 0x51 absent
+tmp102 25.00 C
+tmp102 25.06 C
+tmp102 26.25 C
+tmp102 config: 60 a0
+ssd1306 drawn
+jedec: ef 40 16
+fat: FAT12   , 512-byte sectors, 4 per cluster, label LADYBUG
+fat: HELLO.TXT (36 bytes): hello from a FAT image on SPI flash
+{lfs}lfs boot_count {n}
+io-bus done
+"""
+
+results: list[tuple[bool, str]] = []
+
+
+def check(ok, line):
+    results.append((bool(ok), line))
+    return ok
+
+
+def run(cmd, timeout=600, **kw):
+    return subprocess.run(["timeout", "-s", "KILL", str(timeout)] + cmd, capture_output=True, text=True,
+                          errors="replace", **kw)
+
+
+def machine_in(d: str, src: str = BUS_MACHINE, edit=None) -> str:
+    """A copy of a test machine in `d`, its plugin paths made absolute."""
+    m = json.load(open(src))
+    for p in m["peripherals"]:
+        if p["plugin"].endswith(".lua") and not os.path.isabs(p["plugin"]):
+            p["plugin"] = os.path.normpath(os.path.join(os.path.dirname(src), p["plugin"]))
+    if edit:
+        edit(m)
+    path = os.path.join(d, "machine.json")
+    json.dump(m, open(path, "w"), indent=1)
+    return path
+
+
+def console_lines(text: str) -> list[str]:
+    return [l.rstrip() for l in text.replace("\r\n", "\n").split("\n") if l.strip()]
+
+
+def png_pixels(path: str):
+    d = open(path, "rb").read()
+    if d[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat, w, h = 8, b"", 0, 0
+    while pos < len(d):
+        n, = struct.unpack(">I", d[pos:pos + 4])
+        kind, body = d[pos + 4:pos + 8], d[pos + 8:pos + 8 + n]
+        if struct.unpack(">I", d[pos + 8 + n:pos + 12 + n])[0] != zlib.crc32(kind + body) & 0xffffffff:
+            return None
+        if kind == b"IHDR":
+            w, h = struct.unpack(">II", body[:8])
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw = zlib.decompress(idat)
+    stride = 1 + (w + 7) // 8
+    return [[raw[y * stride + 1 + x // 8] >> (7 - x % 8) & 1 for x in range(w)] for y in range(h)]
+
+
+def expected_frame():
+    """What main.c's display() draws, upright (0xa1/0xc8)."""
+    fb = [[0] * 128 for _ in range(8)]
+    for x in range(128):
+        fb[0][x] |= 0x01
+        fb[7][x] |= 0x80
+    for p in range(8):
+        fb[p][0] = 0xff
+        fb[p][127] = 0xff
+    for x in range(64):
+        fb[x // 8][32 + x] |= 1 << (x % 8)
+    for x in range(8):
+        fb[1][8 + x] = 0xaa if x & 1 else 0x55
+    return [[fb[y // 8][x] >> (y % 8) & 1 for x in range(128)] for y in range(64)]
+
+
+# -- IO-2 ----------------------------------------------------------------------------------
+
+
+def t_bus(lb, tmp):
+    d = os.path.join(tmp, "bus")
+    os.makedirs(d, exist_ok=True)
+    shutil.copy(BUS_FLASH, os.path.join(d, "flash.img"))
+    m = machine_in(d)
+    outs = []
+    for n in (1, 2):
+        r = run([lb, "emu", "-M", m, BUS_APP, "--max-insns", "30000000", "--end-output", "io-bus done"], 300)
+        outs.append(r)
+        want = BUS_EXPECTED.format(n=n, lfs="lfs: no filesystem (-84), formatting\n" if n == 1 else "")
+        got = console_lines(r.stdout)
+        ok = got == console_lines(want)
+        check(ok, f"bus run {n}: the console line for line ({len(got)} lines; exit {r.returncode})"
+              + ("" if ok else f" -- got {got!r}"))
+    ee = open(os.path.join(d, "eeprom.bin"), "rb").read() if os.path.exists(os.path.join(d, "eeprom.bin")) else b""
+    check(len(ee) == 4096 and ee[0x10:0x14] == struct.pack("<I", 2) and ee[0x40:0x60] == bytes(range(0xa0, 0xc0)),
+          f"bus: eeprom.bin written back: 4096 bytes, boot counter {ee[0x10:0x14].hex()}, the page at 0x40")
+    fl = open(os.path.join(d, "flash.img"), "rb").read()
+    check(len(fl) == 4 << 20 and fl[0x100000:0x100004] != b"\xff\xff\xff\xff" and fl[510:512] == b"\x55\xaa",
+          "bus: flash.img written back: the FAT volume kept, LittleFS's blocks at 1 MiB")
+    px = png_pixels(os.path.join(d, "oled.png")) if os.path.exists(os.path.join(d, "oled.png")) else None
+    want = expected_frame()
+    diff = None if px is None else sum(a != b for ra, rb in zip(px, want) for a, b in zip(ra, rb))
+    check(px is not None and len(px) == 64 and diff == 0,
+          f"bus: oled.png is the frame drawn (128x64, {diff} pixels differ)")
+    lines = hwtrace.ladybug_bus_lines(outs[0].stderr)
+    i2c = [x for x in lines if x["bus"] == "i2c"]
+    spi = [x for x in lines if x["bus"] == "spi"]
+    first = i2c[0] if i2c else {}
+    check(len(i2c) >= 25 and first.get("addr7") == 0x50 and first.get("op") == "w" and first.get("data") == [0, 0]
+          and any(x.get("nack") for x in i2c) is False and len(spi) >= 50 and spi[0]["mosi"][:1] == [0x9f]
+          and spi[0]["miso"][1:4] == [0xef, 0x40, 0x16],
+          f"bus: {len(i2c)} I2C and {len(spi)} SPI transactions logged (first I2C {first}, first SPI "
+          f"{spi[0] if spi else None})")
+    # Scaffold's rounds put the library's controllers on I2C1 and SPI1.
+    if os.path.exists(G474_SVD):
+        added = []
+        machine = None
+        for k in range(4):
+            out = os.path.join(d, f"s{k}")
+            args = [lb, "scaffold", BUS_APP, "--svd", G474_SVD, "--out", out, "--force", "--json"]
+            if machine:
+                rep = os.path.join(d, f"s{k - 1}", "report.json")
+                run([lb, "emu", "-M", machine, "--max-insns", "3000000", "--mmio-report", rep, "--svd", G474_SVD, BUS_APP])
+                args += ["--machine", machine, "--report", rep]
+            r = run(args)
+            try:
+                j = json.loads(r.stdout)
+            except ValueError:
+                break
+            added += [p.get("library") for p in j.get("plugins", []) if p.get("library")]
+            machine = os.path.join(out, "machine.json")
+        check("stm32.i2c_v2" in added and "stm32.spi_v2" in added,
+              f"bus: scaffold's library rounds wire {sorted(set(a for a in added if 'i2c' in a or 'spi' in a))}")
+
+
+# -- IO-4 ----------------------------------------------------------------------------------
+
+
+def recorded(lb, d, ranges, name):
+    """A run's device accesses, as a recorder on the hardware would have
+    them (the reference's stand-in: ladybug never drives hardware)."""
+    shutil.copy(BUS_FLASH, os.path.join(d, "flash.img"))
+    for f in ("eeprom.bin", "oled.png"):
+        if os.path.exists(os.path.join(d, f)):
+            os.remove(os.path.join(d, f))
+    m = machine_in(d)
+    log = os.path.join(d, name)
+    cmd = [lb, "emu", "-M", m, BUS_APP, "--max-insns", "30000000", "--end-output", "io-bus done", "--mmio-log", log]
+    for r in ranges:
+        cmd += ["--mmio-log-range", r]
+    r = run(cmd, 300)
+    _, recs = hwtrace.load(log)
+    return m, recs, r
+
+
+def to_openocd(recs):
+    out = ["Open On-Chip Debugger 0.12.0", "> halt"]
+    for r in recs:
+        if r["op"] == "r":
+            out += [f"> mdw 0x{r['addr']:08x}", f"0x{r['addr']:08x}: {r['value']:08x} "]
+        else:
+            out += [f"> mww 0x{r['addr']:08x} 0x{r['value']:x}"]
+    return "\n".join(out) + "\n"
+
+
+def to_gdb(recs):
+    out = []
+    for r in recs:
+        if r["op"] == "r":
+            out += [f"(gdb) x/1xw 0x{r['addr']:x}", f"0x{r['addr']:x}:\t0x{r['value']:08x}"]
+        else:
+            out += [f"(gdb) set {{unsigned int}}0x{r['addr']:x} = 0x{r['value']:x}"]
+    return "\n".join(out) + "\n"
+
+
+def to_csv(recs):
+    return "time,rw,address,data,width\n" + "".join(
+        f"{i * 1e-6:.6f},{'R' if r['op'] == 'r' else 'W'},0x{r['addr']:08x},0x{r['value']:x},{r['size']}\n"
+        for i, r in enumerate(recs))
+
+
+def to_saleae_i2c(txns):
+    rows = ['name,type,start_time,duration,"ack","address","read","data"']
+    t = 0.0
+    for x in txns:
+        rows.append(f'"I2C [1]","start",{t:.9f},2e-07,,,,')
+        rows.append(f'"I2C [1]","address",{t:.9f},9e-05,{"false" if x.get("nack") else "true"},'
+                    f'0x{x["addr7"]:02X},{"true" if x["op"] == "r" else "false"},')
+        for b in x["data"]:
+            rows.append(f'"I2C [1]","data",{t:.9f},9e-05,true,,,0x{b:02X}')
+        rows.append(f'"I2C [1]","stop",{t:.9f},2e-07,,,,')
+        t += 0.001
+    return "\n".join(rows) + "\n"
+
+
+def to_saleae_spi(txns):
+    rows = ['name,type,start_time,duration,"mosi","miso"']
+    for x in txns:
+        rows.append('"SPI [1]","enable",0,0,,')
+        for a, b in zip(x["mosi"], x["miso"]):
+            rows.append(f'"SPI [1]","result",0,8e-07,0x{a:02X},0x{b:02X}')
+        rows.append('"SPI [1]","disable",0,0,,')
+    return "\n".join(rows) + "\n"
+
+
+def to_itm(writes):
+    """An SWO capture: sync, then per write a PC value packet and a data
+    value packet of DWT comparator 0 (4 bytes, write), with local
+    timestamps and an instrumentation packet on port 0 between."""
+    b = bytearray(b"\x00\x00\x00\x00\x00\x80")
+    for k, r in enumerate(writes):
+        b += bytes([(8 << 3) | 4 | 3]) + struct.pack("<I", r.get("pc", 0))
+        b += bytes([(17 << 3) | 4 | 3]) + struct.pack("<I", r["value"])
+        b += b"\x30" if k % 2 else bytes([0xC0, 0x85, 0x01])  # format 2, and format 1 with continuation
+        if k % 7 == 0:
+            b += b"\x01" + bytes([r["value"] & 0xff])
+    return bytes(b)
+
+
+def hw_import(lb, d, fmt, text_or_bytes, name, extra=()):
+    src = os.path.join(d, name)
+    with open(src, "wb" if isinstance(text_or_bytes, bytes) else "w") as f:
+        f.write(text_or_bytes)
+    out = src + ".jsonl"
+    r = run([lb, "hwtrace", "import", "--from", fmt, src, "-o", out, "--device", "STM32G474RE"] + list(extra))
+    return out, r
+
+
+def fresh(d):
+    """The board's host files as the recording's run began."""
+    shutil.copy(BUS_FLASH, os.path.join(d, "flash.img"))
+    for f in ("eeprom.bin", "oled.png"):
+        if os.path.exists(os.path.join(d, f)):
+            os.remove(os.path.join(d, f))
+
+
+def hw_diff(lb, m, ref, extra=()):
+    fresh(os.path.dirname(m))
+    r = run([lb, "diff", "-M", m, BUS_APP, "--ref", "hw:" + ref, "--max-insns", "30000000",
+             "--emu-args", "--end-output 'io-bus done'"] + list(extra), 600)
+    try:
+        return json.loads(r.stdout), r
+    except ValueError:
+        return {"_bad": r.stdout[-300:], "_err": r.stderr[-300:]}, r
+
+
+def t_hw(lb, tmp):
+    d = os.path.join(tmp, "hw")
+    os.makedirs(d, exist_ok=True)
+    m, recs, r0 = recorded(lb, d, ["0x40005400+0x400"], "i2c1.jsonl")
+    i2c_txns = [x for x in hwtrace.ladybug_bus_lines(r0.stderr) if x["bus"] == "i2c"]
+    spi_txns = [x for x in hwtrace.ladybug_bus_lines(r0.stderr) if x["bus"] == "spi"]
+    # Importers: each format back to the same records.
+    for fmt, data in (("openocd", to_openocd(recs)), ("gdb", to_gdb(recs)), ("csv", to_csv(recs))):
+        out, r = hw_import(lb, d, fmt, data, f"rec.{fmt}")
+        ok = r.returncode == 0 and os.path.exists(out)
+        got = hwtrace.load(out)[1] if ok else []
+        same = [(x["op"], x["addr"], x["value"]) for x in got] == [(x["op"], x["addr"], x["value"]) for x in recs]
+        check(ok and same, f"hw: import --from {fmt}: {len(got)} records, the run's {len(recs)} accesses in order")
+    out, r = hw_import(lb, d, "saleae-i2c", to_saleae_i2c(i2c_txns), "i2c.csv")
+    got = hwtrace.load(out)[1] if r.returncode == 0 else []
+    check([(x["op"], x["addr7"], x["data"]) for x in got] == [(x["op"], x["addr7"], x["data"]) for x in i2c_txns],
+          f"hw: import --from saleae-i2c: {len(got)} transactions")
+    out_spi, r = hw_import(lb, d, "saleae-spi", to_saleae_spi(spi_txns), "spi.csv")
+    got = hwtrace.load(out_spi)[1] if r.returncode == 0 else []
+    check([(x["mosi"], x["miso"]) for x in got] == [(x["mosi"], x["miso"]) for x in spi_txns],
+          f"hw: import --from saleae-spi: {len(got)} transactions")
+    rinfo = run([lb, "hwtrace", "info", os.path.join(d, "rec.openocd.jsonl"), "--json"])
+    try:
+        inf = json.loads(rinfo.stdout)
+    except ValueError:
+        inf = {}
+    check(inf.get("schema") == hwtrace.INFO_SCHEMA and inf.get("windows") == ["0x40005400"],
+          f"hw: hwtrace info: {inf.get('accesses')} accesses, {inf.get('registers')} registers, windows {inf.get('windows')}")
+
+    ref = os.path.join(d, "rec.openocd.jsonl")
+    j, r = hw_diff(lb, m, ref)
+    acc = j.get("accesses") or {}
+    check(r.returncode == 0 and j.get("schema") == hwtrace.DIFF_SCHEMA and not j.get("diverged")
+          and acc.get("matched") == acc.get("events", {}).get("reference"),
+          f"hw: diff --ref hw: the same recording agrees ({acc.get('matched')} events matched, exit {r.returncode})")
+
+    def edited(name, fn):
+        h, rr = hwtrace.load(ref)
+        rr = fn([dict(x) for x in rr])
+        p = os.path.join(d, name)
+        with open(p, "w") as f:
+            hwtrace.dump(h, rr, f)
+        return p
+
+    def change_sensor(rr):
+        # The sensor's first byte (0x19 of 0x1900) as the hardware read it: 0x1a.
+        for x in rr:
+            if x["op"] == "r" and x["addr"] == 0x40005424 and x["value"] == 0x19:
+                x["value"] = 0x1a
+                break
+        return rr
+    j, r = hw_diff(lb, m, edited("sensor.jsonl", change_sensor))
+    fd = (j.get("accesses") or {}).get("first_divergence") or {}
+    check(r.returncode == 1 and fd.get("kind") == "read-value" and (fd.get("reference") or {}).get("register") == "i2c1+0x24"
+          and fd["reference"]["value"] == "0x1a" and fd["ladybug"]["value"] == "0x19",
+          f"hw: a sensor byte read differently: {fd.get('kind')} at {(fd.get('reference') or {}).get('register')} "
+          f"(hardware {(fd.get('reference') or {}).get('value')}, ladybug {(fd.get('ladybug') or {}).get('value')})")
+
+    def extra_poll(rr):
+        # The hardware polled ISR once more before TXIS: an ISR read without it.
+        for k, x in enumerate(rr):
+            if x["op"] == "r" and x["addr"] == 0x40005418 and x["value"] & 2:
+                rr.insert(k, dict(x, value=x["value"] & ~2))
+                break
+        return rr
+    poll = edited("poll.jsonl", extra_poll)
+    j, r = hw_diff(lb, m, poll)
+    j2, r2 = hw_diff(lb, m, poll, ["--strict"])
+    check(r.returncode == 0 and (j.get("accesses") or {}).get("polls_skipped") == 1 and r2.returncode == 1
+          and ((j2.get("accesses") or {}).get("first_divergence") or {}).get("kind") == "read-value",
+          f"hw: an extra poll is skipped ({(j.get('accesses') or {}).get('polls_skipped')} skipped, exit {r.returncode}); "
+          f"--strict: {((j2.get('accesses') or {}).get('first_divergence') or {}).get('kind')}")
+
+    def drop_write(rr):
+        ws = [k for k, x in enumerate(rr) if x["op"] == "w" and x["addr"] == 0x40005404]
+        del rr[ws[3]]
+        return rr
+    j, r = hw_diff(lb, m, edited("path.jsonl", drop_write))
+    fd = (j.get("accesses") or {}).get("first_divergence") or {}
+    check(r.returncode == 1 and fd.get("kind") == "path" and len(fd.get("context", [])) > 0,
+          f"hw: a write the hardware never saw: {fd.get('kind')} after {fd.get('index')} events "
+          f"(ladybug {(fd.get('ladybug') or {}).get('register')})")
+
+    # Bus level: the I2C recording against ladybug's controller log.
+    i2c_csv = os.path.join(d, "i2c.csv.jsonl")
+    j, r = hw_diff(lb, m, i2c_csv)
+    bus = j.get("bus") or {}
+    h, rr = hwtrace.load(i2c_csv)
+    for x in rr:
+        if x["addr7"] == 0x48 and x["op"] == "r":
+            x["data"][0] ^= 1
+            break
+    p = os.path.join(d, "i2c-bad.jsonl")
+    with open(p, "w") as f:
+        hwtrace.dump(h, rr, f)
+    jb, rb = hw_diff(lb, m, p)
+    fdb = (jb.get("bus") or {}).get("first_divergence") or {}
+    check(r.returncode == 0 and bus.get("matched") == len(i2c_txns) and rb.returncode == 1
+          and (fdb.get("reference") or {}).get("addr7") == 0x48,
+          f"hw: I2C at the bus level: {bus.get('matched')} of {len(i2c_txns)} transactions agree; a sensor byte "
+          f"changed diverges at transaction {fdb.get('index')}")
+    j, r = hw_diff(lb, m, out_spi)
+    check(r.returncode == 0 and (j.get("bus") or {}).get("matched") == len(spi_txns),
+          f"hw: SPI at the bus level: {(j.get('bus') or {}).get('matched')} of {len(spi_txns)} transactions agree")
+
+    # ITM: DWT comparator 0 on LPUART1's TDR -- the console, as SWO sees it.
+    _, urecs, _ = recorded(lb, d, ["0x40008028+4"], "tdr.jsonl")
+    writes = [x for x in urecs if x["op"] == "w"]
+    itm, r = hw_import(lb, d, "itm", to_itm(writes), "swo.bin", ["--dwt", "0=0x40008028"])
+    got = hwtrace.load(itm)[1] if r.returncode == 0 else []
+    text = bytes(x["value"] & 0xff for x in got).decode(errors="replace")
+    check(len(got) == len(writes) and "io-bus done" in text and all("pc" in x for x in got),
+          f"hw: import --from itm: {len(got)} TDR writes from DWT data-value packets (the console, {len(text)} chars)")
+    j, r = hw_diff(lb, m, itm)
+    h, rr = hwtrace.load(itm)
+    rr[5]["value"] ^= 0x20
+    p = os.path.join(d, "itm-bad.jsonl")
+    with open(p, "w") as f:
+        hwtrace.dump(h, rr, f)
+    jb, rb = hw_diff(lb, m, p)
+    fdb = (jb.get("accesses") or {}).get("first_divergence") or {}
+    check(r.returncode == 0 and j.get("scope") == "addresses" and rb.returncode == 1 and fdb.get("kind") == "write-value"
+          and (fdb.get("reference") or {}).get("register") == "lpuart1+0x28" and fdb.get("index") == 5,
+          f"hw: the ITM recording agrees (exit {r.returncode}); a console byte changed: {fdb.get('kind')} at "
+          f"{(fdb.get('reference') or {}).get('register')}, event {fdb.get('index')}")
+
+    # Replay: I2C1 answered from the recording.
+    def replay_edit(path):
+        def ed(mm):
+            for p in mm["peripherals"]:
+                if p["name"] == "i2c1":
+                    p.clear()
+                    p.update({"name": "i2c1", "plugin": os.path.join(ROOT, "plugins", "lib", "replay.lua"),
+                              "model": "replay", "base": "0x40005400", "size": "0x400", "files": {"trace": path}})
+        return ed
+    rd = os.path.join(d, "replay")
+    os.makedirs(rd, exist_ok=True)
+    shutil.copy(BUS_FLASH, os.path.join(rd, "flash.img"))
+    rm = machine_in(rd, edit=replay_edit(ref))
+    r = run([lb, "emu", "-M", rm, BUS_APP, "--max-insns", "30000000", "--end-output", "io-bus done"], 300)
+    check(console_lines(r.stdout) == console_lines(r0.stdout) and "write" not in r.stderr,
+          f"hw: replay.lua answers I2C1 from the recording: the console unchanged ({len(console_lines(r.stdout))} lines), "
+          "no write left the recording")
+
+    def hot(rr):
+        # The hardware's sensor said 0x1b40 (27.25 C) on the second read.
+        n = 0
+        for k, x in enumerate(rr):
+            if x["op"] == "r" and x["addr"] == 0x40005424 and x["value"] == 0x19:
+                n += 1
+                if n == 2:
+                    x["value"] = 0x1b
+                    rr[k + [i for i in range(1, 8) if rr[k + i]["addr"] == 0x40005424][0]]["value"] = 0x40
+                    break
+        return rr
+    shutil.copy(BUS_FLASH, os.path.join(rd, "flash.img"))
+    rm = machine_in(rd, edit=replay_edit(edited("hot.jsonl", hot)))
+    r = run([lb, "emu", "-M", rm, BUS_APP, "--max-insns", "30000000", "--end-output", "io-bus done"], 300)
+    check("tmp102 27.25 C" in r.stdout and "tmp102 25.00 C" in r.stdout,
+          f"hw: a recording with another sensor value: the firmware prints it "
+          f"({[l for l in console_lines(r.stdout) if l.startswith('tmp102 2')]})")
+
+
+# -- driver ---------------------------------------------------------------------------------
+
+PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH])}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--ladybug", required=True)
+    ap.add_argument("--only", default=",".join(PARTS))
+    ap.add_argument("--keep")
+    a = ap.parse_args()
+    lb = os.path.abspath(a.ladybug)
+    parts = [p for p in a.only.split(",") if p]
+    missing = sorted({f for p in parts if p in PARTS for f in PARTS[p][1] if not os.path.exists(f)})
+    if missing:
+        print("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
+              + " (firmware/build_io.sh)")
+        return 2
+    tmp = a.keep or tempfile.mkdtemp(prefix="io-check-")
+    os.makedirs(tmp, exist_ok=True)
+    for p in parts:
+        if p not in PARTS:
+            print(f"unknown part {p} (have {', '.join(PARTS)})")
+            return 2
+        try:
+            PARTS[p][0](lb, tmp)
+        except Exception as e:  # noqa: BLE001 - a crash is a failed check
+            import traceback
+            traceback.print_exc()
+            check(False, f"{p}: {type(e).__name__}: {e}")
+    for ok, line in results:
+        print(("PASS " if ok else "FAIL ") + line)
+    failed = sum(1 for ok, _ in results if not ok)
+    print(f"io: {len(results) - failed} of {len(results)} passed")
+    if not a.keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

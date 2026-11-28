@@ -28,7 +28,7 @@
         { "type": "ssd1306", "addr": "0x3c", "height": 64, "file": "fb" } ] } },
     { "name": "spi1", "plugin": "../../../plugins/lib/stm32.lua", "model": "spi", "base": "0x40013000", "size": "0x400", "irq": 35,
       "files": { "flash": { "path": "flash.img", "write": true } },
-      "args": { "layout": "v2", "devices": [
+      "args": { "layout": "v2", "log": true, "devices": [
         { "type": "spinor", "cs": "PA4", "size": "4M", "jedec": "0xef4016", "file": "flash" } ] } }
   ],
   "nvic_irqs": 102,
