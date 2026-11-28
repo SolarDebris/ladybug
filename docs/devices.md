@@ -93,8 +93,35 @@ received frames come from -- at most one of:
 | `"tap": IFNAME` | a Linux TAP interface. Needs CAP_NET_ADMIN, or a persistent tap you own (`ip tuntap add NAME mode tap user $USER`, once, as root); ladybug never changes the host's network configuration and says so when it cannot open one |
 | `"fuzz": true` | the fuzz input: a 2-byte little-endian length, then that many bytes, per frame, once the run has an input; running out ends the run as for any input |
 
+`"@NAME"` for the socket is Linux's abstract namespace (no file; QEMU's
+`addr.abstract=on`), which avoids the 108-byte limit on a socket's path.
+
 `"pcap": FILE` writes every frame both ways to a pcap file (Ethernet,
 timestamped with the machine clock as microseconds) -- open it in
 Wireshark. `"loopback": true` hands every transmitted frame back to the
 receiver. A MAC model polls for frames with a host-poll timer
-(`dev:host_poll`), as a UART polls the console.
+(`dev:host_poll`), as a UART polls the console. `emu --json` (and an MCP
+run's result) has `net`: per port, its `backend` and the frames and bytes
+each way.
+
+## Ethernet MACs
+
+| Model | Covers | Leaves out |
+|---|---|---|
+| `plugins/lib/lan9118.lua` (`lan9118`; QEMU's MPS2 boards at 0x40200000, IRQ 13) | QEMU's hw/net/lan9118.c register for register: the PIO data and status FIFOs, TX command A/B with offsets and padding, RX offset and end alignment with the CRC word, RX_DP_CTRL, the MAC CSRs through MAC_CSR_CMD, the PHY over MII (link up, autonegotiation done), the address filter, the EEPROM's MAC (`args.mac`), INT_STS/INT_EN/IRQ_CFG with the pin's polarity, PHY loopback, soft reset | as QEMU: FIFO level interrupts but RSFL/TSFF, the GP timer's ticks, 16-bit mode, flow control |
+| `plugins/lib/stm32_eth.lua` (`eth`; STM32F2/F4/F7 at 0x40028000, IRQ 61) | the Synopsys MAC and DMA as ST's HAL_ETH drives them: enhanced (8-word) or normal descriptors, chained or ring, poll demands, a frame over several buffers, DMASR/DMAIER and the interrupt, MACFFR's filter, CRC stripping (CSTF/APCS), MDIO to a LAN8742A at `args.phy_addr` | checksum offload (CIC ignored), MMC counters, PTP, VLAN, flow control, timing |
+
+Both take a received frame from the port one at a time, when the
+firmware is ready for it (the LAN9118's status FIFO empty, a free DMA
+descriptor), so a fuzz-fed port ends each run right after the firmware
+has handled the input's last frame.
+
+tests/firmware/io/an385-net.json and f407-net.json are complete boards;
+firmware/build_io.sh builds lwIP 2.2.1 for both -- ARP and ICMP, a TCP
+echo on port 7, a UDP command port 7777 with a planted stack overflow --
+and tests/firmware/io_check.py's `net` part runs a scripted peer
+(tests/firmware/io/netpeer.py: ARP, three pings, a TCP session, a UDP
+ping) against each, and against the same image on `qemu-system-arm -M
+mps2-an385 -netdev stream,...`; replays a pcap; and fuzzes frames from a
+valid UDP seed until the overflow crashes it (`ladybug fuzz --start
+pc=net_idle` with `"net": {"fuzz": true}`).
