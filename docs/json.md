@@ -220,10 +220,15 @@ Pattern kinds:
   `reads_after_write` returned the value last written: all of them means
   plain storage works; fewer means a status or read-only register.
 - `read_once`: a register read exactly once and never written: an ID,
-  calibration or reset-cause register read at init.
+  calibration or reset-cause register read at init -- or one the code
+  writes after the run stopped (a clock configuration register read
+  before it is set).
 
 `suggest` is what `ladybug scaffold` turns into a model: `model` `rw`
-(storage) or `ro` (a fixed value), `value` the value to read (the SVD's
+(storage) or `ro` (a fixed value: only a polled register nothing wrote,
+whose held bits must not be written away; a register read and not yet
+written is storage, since the run may simply have stopped before the
+write), `value` the value to read (the SVD's
 reset value, else the first value read, with `set_bits` set and
 `clear_bits` cleared -- the bits a poll waits for), and `why`. Every
 suggestion is a guess from one run.

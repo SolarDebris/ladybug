@@ -392,12 +392,12 @@ pub const Report = struct {
         if (r.writes > 0 and (r.rb_count == 0 or r.rb_match * 2 >= r.rb_count))
             return .{ .model = "rw", .value = value, .why = if (r.rb_count > 0) "reads back what was written: storage" else "written, never read back: storage" };
         if (r.reads == 1 and r.writes == 0)
-            return .{ .model = "ro", .value = value, .why = "read once: an ID, calibration or reset-cause register" };
+            return .{ .model = "rw", .value = value, .why = "read once, not written (yet): an ID, calibration or reset-cause register, or one the code writes later -- storage at its reset value serves both" };
         if (r.writes > 0 and unmodelled)
             return .{ .model = "rw", .value = value, .why = "written; nothing modelled it, so reads gave 0: storage first" };
         if (r.writes > 0)
             return .{ .model = "rw", .value = value, .why = "written, and reads back something else: a status or self-clearing register" };
-        return .{ .model = "ro", .value = value, .why = "read, never written" };
+        return .{ .model = "rw", .value = value, .why = "read, not written (yet): storage at its reset value" };
     }
 
     // -- output -----------------------------------------------------------------------
