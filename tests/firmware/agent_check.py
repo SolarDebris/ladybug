@@ -112,6 +112,9 @@ def t_json(lb, plc, tmp):
     rc3, j3, _ = jrun(lb, ["emu", "-M", plc, os.path.join(tmp, "no-such.elf")])
     check(rc3 == 3 and j3.get("exit_code") == 3 and "cannot load" in str(j3.get("error")),
           f"json: a setup failure is one object too: exit {rc3}, error {j3.get('error')!r}")
+    rc4, j4, _ = jrun(lb, ["emu", "-M", plc, "-o", "x.json", PLC])
+    check(rc4 == 2 and j4.get("exit_code") == 2 and "'-o'" in str(j4.get("error")),
+          f"json: a usage error names the option: exit {rc4}, error {j4.get('error')!r}")
     rc4, j4, _ = jrun(lb, ["emu", "-M", plc, "--stop-on", "sideways", PLC])
     check(rc4 == 2 and j4.get("exit_code") == 2, f"json: a usage error: exit {rc4}, {j4.get('error')!r}")
 
