@@ -69,6 +69,8 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `reload` | rebuild the machine from its files after editing a model or the machine file; `keep_state` (default true) carries the CPU, memory and devices over | `ladybug.session/1` + `reloaded`, `state` |
 | `scaffold` | Lua models for what the report saw unmodelled, extending the open machine, into `out` | `ladybug.scaffold/1` |
 | `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
+| `identify` | name a stripped image's library functions by signature (`ladybug identify`); `image` (default the open one's), `arch`, `base`, `sigs`. No machine needed | `ladybug.identify/1` |
+| `triage` | what an image is and which functions touch which device registers, statically (`ladybug triage`); `image`, `svd`, `arch`, `base`, `functions_limit` (default 60: the device map's per-function list trimmed, `functions_omitted` says how many; `peripherals` is a count). No machine needed | `ladybug.triage/1` |
 | `close` | close the machine | |
 
 A typical round:

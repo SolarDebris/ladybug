@@ -403,6 +403,10 @@ pub const EmuOptions = struct {
     /// `--stop-on unmodelled`: stop at the first access that no device
     /// or memory region claims (exit status 4).
     stop_on_unmodelled: bool = false,
+    /// `--names FILE`: `ladybug identify`/`triage` JSON whose function names
+    /// name pcs in `--json` and the report, beside the image's symbols
+    /// (PLAN.md M28 RH-3).
+    names: []const u8 = "",
 
     /// The analysis scripts (`--script`).
     pub fn scripts(self: *const EmuOptions) []const []const u8 {
@@ -569,6 +573,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.mmio_report = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--svd")) {
             opts.svd = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--names")) {
+            opts.names = try next(args, &i, diag);
         } else if (std.mem.eql(u8, a, "--stop-on")) {
             const v = try next(args, &i, diag);
             if (!std.mem.eql(u8, v, "unmodelled")) return ParseError.BadStopOn;

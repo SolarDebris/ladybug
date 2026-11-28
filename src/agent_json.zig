@@ -107,6 +107,26 @@ pub const Symbols = struct {
         self.* = undefined;
     }
 
+    /// Add names from elsewhere (`emu --names`: `ladybug identify`'s), the
+    /// caller keeping the strings alive. An address the image already
+    /// names keeps its own name.
+    pub fn addNames(self: *Symbols, extra: []const loader.Image.Symbol) !void {
+        var list: std.ArrayList(loader.Image.Symbol) = .fromOwnedSlice(self.items);
+        errdefer list.deinit(self.gpa);
+        for (extra) |e| {
+            var x = e;
+            if (self.thumb) x.addr &= ~@as(u64, 1);
+            if (self.lookup(x.addr)) |h| if (h.off == 0) continue;
+            try list.append(self.gpa, x);
+        }
+        std.mem.sort(loader.Image.Symbol, list.items, {}, struct {
+            fn lt(_: void, a: loader.Image.Symbol, b: loader.Image.Symbol) bool {
+                return a.addr < b.addr;
+            }
+        }.lt);
+        self.items = try list.toOwnedSlice(self.gpa);
+    }
+
     pub const Hit = struct { name: []const u8, off: u64 };
 
     /// The symbol `addr` falls in. A symbol of size 0 (an assembler label)

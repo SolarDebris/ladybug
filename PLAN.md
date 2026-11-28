@@ -5352,6 +5352,123 @@ Order: W1 and W3 first (RH-1+RH-2, RH-3+RH-4, FZ-3..5), then W2 and AN-1/2,
 then W4 and W5. Acceptance per item as above; all existing gate results
 unchanged.
 
+**RH-3, RH-4, PK-2 design (2026-11-28).** docs/static-analysis.md is the
+user's view.
+
+- *RH-3 signatures.* FLIRT's shape, in a text format of our own
+  (tools/sigs/gen_sigs.py's docstring): per function the size, a CRC-32
+  with every relocated byte zeroed, a 32-byte prefix with the masked bytes
+  `..`, the masked runs, and the call references (offset, encoding,
+  callee). Masks come from the objects' relocations, not from decoding
+  instructions; the matcher turns a reference back into a target with the
+  relocation's own arithmetic (Thumb BL/B.W, ARM BL, JAL, AUIPC+JALR, C.J,
+  a word). Scan: every aligned offset is looked up by four unmasked bytes
+  within a signature's first 20 (an index on (anchor offset, word)); the
+  prefix, then the CRC, decide. Short functions (fewer than 12 unmasked
+  bytes, swept: 8 gives 0.983/0.811, 12 0.990/0.802, 16 0.993/0.775, 24
+  0.996/0.748 over all images) are named only through the call graph;
+  equal bodies are told apart by what they call; ties and the call graph
+  iterate together. Database: compiled in (`@embedFile` of gzip, decoded by
+  M17's `gunzip`), `--sigs` for more. Sources pinned in
+  tools/sigs/build_sigs.sh: newlib/nano/libm/libgcc of GNU Arm Embedded
+  6-2017-q2-update (the P2IM firmware's: the PLC's newlib-nano matched 48
+  of 48 functions exactly, the CNC's newlib, libm and libgcc 110 of 110)
+  and Arm GNU 14.2.Rel1, four multilibs each; STM32F4 HAL v1.7.6 (the
+  oldest on ST's GitHub; P2IM used a 2017 one: at -Og, the PLC's flags, 52
+  of its 68 HAL functions match exactly anyway) and STM32G4 HAL v1.2.7,
+  each at -O0/-Og/-Os/-O2; ESP-IDF v5.5.6 linked into hello_world and
+  uart_echo with `-Wl,--emit-relocs` -- RISC-V signatures must be the
+  *linked* bytes, since relaxation rewrote 486 of hello_world's 846 library
+  functions (a JAL for AUIPC+JALR, GP-relative addressing). HAL's
+  stm32_hal_legacy.h and CMSIS's core_cm4.h `#define OLD NEW` lines become
+  aliases. 25k Thumb signatures in 1.0 MB, 1k RISC-V in 62 KB.
+- *RH-4 triage.* Image facts through `identify.open` (M17's detection and
+  base finder; scaffold's Cortex-M flash regions). The device map lifts
+  with the frontends' own lifters: `Session.liftAt` (new, additive) on a
+  session built from a machine made in memory (`Options.machine_text`,
+  additive: one RAM region per 1 MiB span of the segments, an alias region
+  for an image linked to run from its STM32 boot alias). Constant
+  propagation is an abstract interpreter over the lifted IR: constants,
+  `interp.evalScalar` for every `isFoldable` op, loads from constant bytes
+  (code -- a linker often makes the text segment RWX, so "not writable" is
+  no test -- read-only segments, a raw image), a forward dataflow over
+  each function's blocks (exits' register states, a meet where paths join;
+  inside a block, writes after a forward branch are forgotten at its
+  label, a helper call forgets the globals but the link register). A call
+  is an exit writing its own end to the link register: the target becomes a
+  function, the walk continues at the return with the callee-saved
+  registers. Interprocedural in passes: a callee is walked once per
+  distinct argument state its direct calls pass (up to 4, then their meet)
+  -- context-insensitive lost ESP-IDF's `systimer_hal_init`, called with
+  two contexts -- and a RAM word every constant-address store writes with
+  one value reads as it. Code pointers handed to a helper (Thumb's BLX/BX
+  through a register, CMSIS startup's `ldr r0, =SystemInit; blx r0`)
+  become functions. The M profile's FPU is switched on first (CPACR,
+  FPCCR.ASPEN through the address space) or FP code lifts as faults
+  (Espruino walked 24 functions before, 504 after). Device space: the
+  Cortex-M peripheral and system regions, the ESP32-C3's window, else
+  outside the image.
+- *`emu --names FILE`* (additive) feeds identify's/triage's names to the
+  `--json` stop and the report's symbols, so a stripped image's polls and
+  backtraces name HAL functions (and scaffold's models, through the
+  report). RH-2 resolves by the image's symbols; giving it these names is
+  an integration left to RH-2.
+- *PK-2.* A Java GhidraScript (no Python in Ghidra 12 without PyGhidra;
+  Gson ships with Ghidra) and an IDAPython script over the same JSON;
+  triage `--svd` emits `peripherals` for them. Coverage: M12.SI's drcov is
+  already Lighthouse's v2 format (module per segment, named by the file);
+  the Ghidra script bookmarks and colours the covered blocks, the IDA one
+  colours them.
+- MCP tools `identify` and `triage` (no machine needed; triage's lists
+  trimmed for an agent's context), a rehost skill step 1 line, docs/json.md
+  `ladybug.identify/1` and `ladybug.triage/1`, checks `identify`, `triage`,
+  `ghidra` in percommit.
+
+**RH-3, RH-4, PK-2 results (2026-11-28).**
+
+- identify, as if stripped (identify_check; truth: the images' own
+  symbols, any FUNC at the address; an alias counts): precision 0.990,
+  recall 0.802 over 15 images. PLC 0.97/0.70, CNC 0.99/0.53, Reflow Oven
+  0.96/0.51, Gateway 0.96/0.54, Console 1.00/0.85, Soldering Iron (LTO)
+  0.87/0.13, Drone 1.00/0.22, Robot (gcc 7) 0.97/0.21, Heat Press and
+  Steering (Arduino, gcc 4.8) 0.93/0.16 and 0.90/0.13, AG-7's G474 app
+  1.00/1.00 (78 of 78), ESP32-C3 hello_world and uart_echo (the RISC-V
+  signatures' sources) 1.00/0.96, crypto and fuzz (not) 0.98/0.92 and
+  1.00/0.96; MicroPython (no symbols) 78 named, all newlib. The PLC with
+  its symbol table zeroed and as a raw .bin (base found) gives the same
+  101 names. A run of identify takes 20-60 ms.
+- What is wrong is mostly version drift: v1.7.6's `SMBUS_Slave_ADDR` has
+  the bytes of the 2017 `I2C_Slave_ADDR`, `ETH_Delay` and `RCC_Delay` are
+  the same static helper, an app function at -O0 can look like a weak
+  callback. Recall is bounded by the compiler and flags: the P2IM images
+  built by other gccs, or with LTO, match only newlib's assembler routines.
+- triage: the facts on every image tried (P2IM, MicroPython v1.9.2-34,
+  Espruino 2v25, Zephyr's CVE build with GCC 9.2.0, ESP-IDF v5.5.6 from
+  the app descriptor with FreeRTOS, the FE310 trial's esp newlib, the
+  Xtensa ESP32 without a device map) in 0.05-0.3 s. The device map against
+  real runs' device access sites (triage_check): the PLC 29 of 29 (3M
+  instructions), MicroPython 7 of 7 (2M; before code pointers and the
+  system region it was 2), the ESP32-C3 hello_world's app 353 of 888 (0.40;
+  338 before argument contexts and RAM words) -- ESP-IDF's drivers reach
+  most register blocks through heap or context pointers the propagation
+  does not follow. The PLC's map has HAL_RCC_OscConfig on ten RCC
+  registers and HAL_PWREx_EnableOverDrive reading PWR.CSR (AG-2's stall)
+  before any run.
+- Ghidra 12.1.2 headless (ghidra_check): 101 of identify's 101 names are
+  Ghidra functions, 199 imported references for the 171 device accesses
+  (comments "reads RCC.CR"), 67 of 67 drcov blocks bookmarked, the nRF51
+  SVD's peripherals volatile blocks with register labels; 16 s for both
+  images. The IDA script is not run: no IDA here.
+
+Not done: device maps for MIPS, Xtensa, AArch64/A32 and x86 (their pc,
+link and delay-slot conventions; MIPS's `btarget`); a sound treatment of
+stores through unknown pointers (they are ignored, so a RAM word can be
+wrong where one aliases it); FreeRTOS and Zephyr signatures for ARM (no
+pinned build of either here: FreeRTOS is found by names and strings);
+signatures from a FreeRTOS/Zephyr/nRF SDK the repository does not build;
+Xtensa signatures (the ESP32 hello_world gets none); feeding identify's
+names into RH-2's handler resolution.
+
 ---
 
 ## 5. Lessons carried over

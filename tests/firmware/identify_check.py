@@ -191,6 +191,23 @@ def main():
         same = [(f["address"], f["name"]) for f in j1.get("functions", [])] == \
                [(f["address"], f["name"]) for f in j2.get("functions", [])]
         check(same and truth(bare) == {}, f"p2im-plc stripped (.symtab and .strtab zeroed): the same {len(j2.get('functions', []))} names")
+        # The names feed a run: emu --names on the stripped PLC names the
+        # report's PWR.CSR poll (PLAN.md M27 AG-2's stall) by HAL function.
+        names = os.path.join(tmp, "plc.identify.json")
+        open(names, "w").write(json.dumps(j2))
+        m = json.load(open(os.path.join(HERE, "fuzz", "machines", "p2im-plc.json")))
+        m["unmapped"] = "log"
+        mp = os.path.join(tmp, "plc.json")
+        json.dump(m, open(mp, "w"))
+        polls = {}
+        for tag, extra in (("bare", []), ("named", ["--names", names])):
+            rep = os.path.join(tmp, f"{tag}.report.json")
+            subprocess.run(["timeout", "-s", "KILL", "300", lb, "emu", "-M", mp, "--max-insns", "3000000",
+                            "--mmio-report", rep, *extra, bare], capture_output=True, text=True)
+            pats = json.load(open(rep)).get("patterns", [])
+            polls[tag] = next((p.get("symbol") for p in pats if p.get("kind") == "poll" and p.get("address") == "0x40007004"), "(no poll)")
+        check(polls["bare"] is None and (polls["named"] or "").startswith("HAL_PWREx_EnableOverDrive+"),
+              f"emu --names: the stripped PLC's PWR.CSR poll is at {polls['named']} (without names: {polls['bare']})")
         # A raw image: the PLC's flash as a .bin, the base from the finder.
         rc, j3, err = identify(lb, os.path.join(os.path.dirname(plc), "PLC.bin"))
         check(rc == 0 and j3.get("base") == "0x08000000" and len(j3.get("functions", [])) == len(j1.get("functions", [])),

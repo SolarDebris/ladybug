@@ -143,6 +143,9 @@ const usage =
     \\                         register, with poll loops, read-backs and
     \\                         read-once registers found (JSON, docs/json.md)
     \\      --svd FILE         a CMSIS-SVD file naming the report's registers
+    \\      --names FILE       `ladybug identify`/`triage` --json output: its
+    \\                         function names name pcs in --json and the
+    \\                         report, beside the image's own symbols
     \\      --stop-on unmodelled  stop (exit 4) at the first access that no
     \\                         device or memory region claims
     \\
@@ -821,6 +824,16 @@ fn emuRun(
     var syms: ?AgentJson.Symbols = null;
     defer if (syms) |*x| x.deinit();
     if (js != null or opts.mmio_report.len > 0) syms = try AgentJson.Symbols.init(gpa, &s.image, std.mem.eql(u8, s.traceArch().arch, "arm-m"));
+    // `--names`: identify's or triage's names, for a stripped image.
+    var names_arena = std.heap.ArenaAllocator.init(gpa);
+    defer names_arena.deinit();
+    if (opts.names.len > 0) if (syms) |*sy| {
+        const n = ladybug.identify.namesFromJson(names_arena.allocator(), io, opts.names) catch |e| {
+            try err.print("ladybug: --names {s}: {t}\n", .{ opts.names, e });
+            return 2;
+        };
+        try sy.addNames(n);
+    };
     var recent = AgentJson.Recent{};
     if (js != null) s.addBlockHook(.{ .ctx = &recent, .func = AgentJson.Recent.hook });
     watch.on_hit = .{ .ctx = s, .func = struct {

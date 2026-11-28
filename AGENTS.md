@@ -41,6 +41,8 @@ It runs `python3` (or `$LADYBUG_PYTHON`) with the build's own library.
 | `plugins/` | shipped peripheral models (Lua, C) |
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
 | `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`) and `ladybug diff` (`diff.py`) |
+| `src/identify.zig`, `src/triage.zig`, `src/sigs/`, `tools/sigs/` | static analysis: library functions by signature, triage and the static device map (docs/static-analysis.md) |
+| `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
 | `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |

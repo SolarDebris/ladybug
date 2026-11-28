@@ -1185,6 +1185,39 @@ pub fn writeJson(jw: *std.json.Stringify, path: []const u8, t: *const Target, db
     try jw.endObject();
 }
 
+/// The function names in `ladybug identify --json` or `ladybug triage
+/// --json` output (identify's, and the device map's walked functions), as
+/// symbols: what `emu --names` adds to a stripped image's.
+pub fn namesFromJson(a: Allocator, io: Io, path: []const u8) ![]loader.Image.Symbol {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+    if (v != .object) return error.NotIdentifyJson;
+    const sch = v.object.get("schema") orelse return error.NotIdentifyJson;
+    if (sch != .string or !(std.mem.startsWith(u8, sch.string, "ladybug.identify/") or std.mem.startsWith(u8, sch.string, "ladybug.triage/"))) return error.NotIdentifyJson;
+    var out: std.ArrayList(loader.Image.Symbol) = .empty;
+    var lists: [2]?std.json.Value = .{ v.object.get("functions"), null };
+    if (v.object.get("identify")) |idv| if (idv == .object) {
+        lists[0] = idv.object.get("functions");
+    };
+    if (v.object.get("device_map")) |dm| if (dm == .object) {
+        lists[1] = dm.object.get("functions");
+    };
+    for (lists) |lo| {
+        const l = lo orelse continue;
+        if (l != .array) continue;
+        for (l.array.items) |f| {
+            if (f != .object) continue;
+            const name = f.object.get("name") orelse continue;
+            const addr = f.object.get("address") orelse continue;
+            if (name != .string or addr != .string) continue;
+            const at = std.fmt.parseInt(u64, addr.string, 0) catch continue;
+            const size: u64 = if (f.object.get("size")) |s| (if (s == .integer and s.integer > 0) @intCast(s.integer) else 0) else 0;
+            try out.append(a, .{ .name = name.string, .addr = at, .size = size });
+        }
+    }
+    return out.items;
+}
+
 // -- tests --------------------------------------------------------------------
 
 const testing = std.testing;
