@@ -6098,6 +6098,69 @@ are the user's view.
   PLC with one conditional branch inverted, both stripped, aligned by
   identify's names -- gate check `bdiff`.
 
+**PK-1, PK-3 results (2026-11-28).**
+
+- *Release builds.* `tools/release.py build` made all four targets in 591
+  s on this host: stripped binaries of 5.7-6.6 MB, libladybug 3.5-4.1 MB,
+  tarballs 6.8-7.3 MB, wheels 5.1-5.6 MB; packing twice gives the same
+  bytes. In a clean `python:3.9-slim-buster` container (Debian 10, glibc
+  2.28 -- the oldest the manylinux_2_28 tag allows, no source tree, so no
+  src_root fallback) the x86-64 wheel installs with `pip --no-index` and
+  its CLI runs hello, the bindings run a machine, `ladybug mcp` lists 23
+  tools under Python 3.9; the tarball runs hello; `run` says KVM is
+  absent. The aarch64 and macOS builds are checked to compile and be
+  aarch64 ELF / Mach-O (the `package` check, ~1 min each in Debug) but
+  were not run: no aarch64 sysroot or binfmt here, no macOS.
+- *Docker.* Built here without root (the user is in the docker group;
+  the daemon has no buildx, so the legacy builder): 331 s, 3.1 GB, btrfs
+  metadata peak 7.93 GiB (7.81 before; the image and its layers removed
+  afterwards). Inside: QEMU 11.1.1, Zig 0.16.0, clang 23.1.1, as the gate
+  host; its smoke tests pass (version, hello, the MCP handshake, `ladybug
+  diff --ref qemu:riscv` on t_hello with no differences, the Python
+  suite). WITH_ESP=1 (the Espressif fork) is written but was not built.
+- *Setup.* `tools/setup.sh --from DIST` installs the wheel into a venv,
+  passes its three checks and registers or prints the MCP config; the
+  `package` gate check runs it end to end.
+- *bdiff, the app.* v1 against v2 on `S 1 5 / S 8 1 / G 1 / Q`: three
+  divergences -- v2's one-word-longer .bss clear in reset_handler, then
+  the fix (`cmd_set` calls pwm_write in v1, log_reject in v2; cmd_set is
+  at 0x10e/0x108, every function moved), then uart_puts printing a
+  different string; the CTRL write (0x40020020 = 1, by pwm_write) only v1
+  makes; output parting at byte 13 ("OK" against "ERR range 8");
+  cmd_set and print_uint in `code_changed`. On an input that misses the
+  bug, the same accesses and output, control flow parting only in
+  reset_handler. Each version against itself: no difference.
+- *bdiff, the PLC.* `ble` -> `bgt` at 0x08000b48 (Modbus::poll+0x14), on
+  a 4096-byte fuzz-stream input, 200k instructions: with symbols the first
+  divergence is `path` in `_ZN6Modbus4pollEPth` with `branch` at the
+  patched pc; both copies stripped (101 identify names), the same
+  divergence at the same pc, keyed `after:__udivmoddi4+0x56c`. ~1 min for
+  the whole check on a Debug build.
+- *Decisions.* Every divergence, not only the first, with
+  resynchronisation (the test app's first is a side effect of the fix's
+  extra variable); offsets compared only where instruction boundaries
+  agree; device and output compared as multisets plus a first difference
+  rather than by an O(n^2) alignment; the release wheel written by hand
+  (pip's isolation would fetch setuptools); the Docker base the gate's
+  own distribution pinned by the Arch Linux Archive, since the oracles'
+  QEMU version is part of what the gate proves.
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree, 2652
+s): 0 failed, 0 skipped -- trace 79 of 79 identical (and -opt1, -defer),
+snapshot 79 restore exactly, fuzz 17 and fuzz-bugs 16 (numbers
+unchanged), agent 15, mcp 19, identify 34, triage 17, ghidra 10, package
+(144 s), bdiff (124 s), python 85, run-c/run-lua pass=60, every kernel
+fingerprint, arch all.
+
+Not done: running the aarch64 and macOS builds (no hardware or emulated
+userland here); the JIT on aarch64 (it is x86-64 code: those builds run
+the compact interpreter); Windows; the Docker image for arm64 (Arch has
+none) and WITH_ESP=1 not built; signing or notarising the macOS
+binaries; bdiff on images without symbols *and* with different layouts
+(identify's library names align, the application code between them
+does not); bdiff across interrupts that land at different instruction
+counts (reported as divergences, then resynchronised).
+
 ---
 
 ## 5. Lessons carried over
