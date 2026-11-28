@@ -162,6 +162,19 @@ tracecheck.json):
                  and on scaffold's stubs (not), run.py's stream parser on a
                  recorded transcript, its prompts in both modes (skipped
                  without the images; ~25 s)
+  io             io_check.py: the target's world (PLAN.md M28 W4) on
+                 firmware/build_io.sh's images, as jobs on one line --
+                 io (bus: an STM32G474 HAL application with the library's
+                 I2C/SPI and busdev's EEPROM, sensor, SSD1306 and NOR
+                 flash holding FAT and LittleFS, host files written back,
+                 the display's PNG), io-hw (recorded hardware: every
+                 importer, diff --ref hw: agreeing and each divergence
+                 kind, bus-level compares, the replay model), io-net
+                 (lwIP on the MPS2-AN385's LAN9118: a scripted peer's
+                 ARP, pings, TCP echo and UDP over a socket on ladybug and
+                 on QEMU, a pcap replayed twice to the same bytes, packet
+                 fuzzing finding the planted overflow, TAP refused with the
+                 reason) (skipped without the images; ~2 min)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -357,6 +370,10 @@ CHECKS = [
     C("analysis", [f"{HERE}/analysis_check.py", "--ladybug", "{lb}"], est=35),
     C("fork", [f"{HERE}/fork_check.py", "--ladybug", "{lb}"], cpu=3, est=40),
     C("agent_bench", [f"{HERE}/agent_bench_check.py", "--ladybug", "{lb}"], est=25),
+    # PLAN.md M28 W4 (IO-1..IO-4): one line, a job per part.
+    C("io", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "bus"], group="io", est=30),
+    C("io-hw", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "hw"], group="io", est=60),
+    C("io-net", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "net"], group="io", est=40),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

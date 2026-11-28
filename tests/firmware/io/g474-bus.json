@@ -1,0 +1,37 @@
+{
+  "name": "nucleo-g474re-bus",
+  "description": "PLAN.md M28 IO-2: the STM32G474RE on the model library (plugins/lib/stm32.lua) with I2C1 carrying a 24C32 EEPROM, a TMP102-style sensor and an SSD1306, and SPI1 a W25Q32 NOR flash on chip select PA4. The EEPROM, the flash and the display's image are host files beside this machine file (io_check.py copies it into its scratch directory with them).",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x08000000", "size": "512K" },
+    { "name": "flash_alias", "kind": "alias", "base": "0x00000000", "size": "512K", "target": "0x08000000" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "128K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    { "name": "rcc", "plugin": "../../../plugins/lib/stm32.lua", "model": "rcc", "base": "0x40021000", "size": "0x400", "args": { "family": "g4" } },
+    { "name": "flash_if", "plugin": "../../../plugins/lib/stm32.lua", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "l4" } },
+    { "name": "pwr", "plugin": "../../../plugins/lib/stm32.lua", "model": "pwr", "base": "0x40007000", "size": "0x400", "args": { "family": "l4" } },
+    { "name": "syscfg", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x40010000", "size": "0x400" },
+    { "name": "lpuart1", "plugin": "../../../plugins/lib/stm32.lua", "model": "usart", "base": "0x40008000", "size": "0x400", "irq": 91, "args": { "layout": "v2" } },
+    { "name": "gpioa", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x48000000", "size": "0x400", "args": { "layout": "v2", "moder": "0xabffffff", "pupdr": "0x64000000" } },
+    { "name": "gpiob", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x48000400", "size": "0x400", "args": { "layout": "v2", "moder": "0xffffebff", "pupdr": "0x00000100" } },
+    { "name": "i2c1", "plugin": "../../../plugins/lib/stm32.lua", "model": "i2c", "base": "0x40005400", "size": "0x400", "irqs": [31, 32],
+      "files": { "eeprom": { "path": "eeprom.bin", "write": true, "size": "4K", "fill": "0xff" },
+                 "fb": { "path": "oled.png", "write": true, "size": 0 } },
+      "args": { "layout": "v2", "log": true, "devices": [
+        { "type": "at24c", "addr": "0x50", "size": 4096, "file": "eeprom" },
+        { "type": "sensor", "addr": "0x48", "width": 2,
+          "regs": { "0x01": "0x60a0" }, "seq": { "0x00": ["0x1900", "0x1910", "0x1a40"] } },
+        { "type": "ssd1306", "addr": "0x3c", "height": 64, "file": "fb" } ] } },
+    { "name": "spi1", "plugin": "../../../plugins/lib/stm32.lua", "model": "spi", "base": "0x40013000", "size": "0x400", "irq": 35,
+      "files": { "flash": { "path": "flash.img", "write": true } },
+      "args": { "layout": "v2", "log": true, "devices": [
+        { "type": "spinor", "cs": "PA4", "size": "4M", "jedec": "0xef4016", "file": "flash" } ] } }
+  ],
+  "nvic_irqs": 102,
+  "nvic_prio_bits": 4,
+  "unmapped": "log"
+}

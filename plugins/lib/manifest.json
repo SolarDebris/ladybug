@@ -21,7 +21,8 @@
     },
     "versatilepb": { "match": [], "description": "ARM Versatile PB (QEMU -M versatilepb): only with --family" },
     "qemu-virt-arm": { "match": [], "description": "QEMU's arm/aarch64 virt board: only with --family" },
-    "qemu-virt-riscv": { "match": [], "description": "QEMU's riscv virt board: only with --family" }
+    "qemu-virt-riscv": { "match": [], "description": "QEMU's riscv virt board: only with --family" },
+    "mps2": { "match": [], "description": "ARM MPS2 FPGA boards (QEMU -M mps2-an385/an386/an500/an511): only with --family" }
   },
   "models": [
     { "id": "stm32f1.rcc", "families": ["stm32f1"], "svd": ["RCC"], "plugin": "stm32.lua", "model": "rcc", "args": { "family": "f1" },
@@ -126,6 +127,37 @@
         { "name": "TIM6", "base": "0x40001000", "irq": 54 }, { "name": "TIM7", "base": "0x40001400", "irq": 55 } ],
       "covers": "an up-counter at the CPU clock / (PSC+1) (args.insns_per_tick per tick) to ARR, UIF and the update interrupt when it wraps, UG",
       "leaves_out": "compare and capture (storage), PWM outputs, one-pulse, down/centre-aligned modes, the slave controller, DMA, repetition counter" },
+    { "id": "stm32.i2c_v1", "families": ["stm32f1", "stm32f2", "stm32f4"], "svd": ["I2C*"], "plugin": "stm32.lua", "model": "i2c",
+      "args": { "layout": "v1", "devices": [] }, "size": "0x400", "instances": [
+        { "name": "I2C1", "base": "0x40005400", "irq": 31 }, { "name": "I2C2", "base": "0x40005800", "irq": 33 },
+        { "name": "I2C3", "base": "0x40005c00", "irq": 72, "families": ["stm32f2", "stm32f4"] } ],
+      "covers": "master transfers as HAL polls or takes them by interrupt: START/SB, the address (ACK, or AF for an absent device), ADDR cleared by SR1+SR2, TXE/BTF, RXNE/BTF with ACK/POS deciding the last byte, STOP; busdev.lua's devices in args.devices (24Cxx, sensor, SSD1306); args.log a hwtrace line per transaction (docs/hw-trace.md)",
+      "leaves_out": "slave mode, 10-bit addresses, SMBus/PEC, DMA, arbitration loss and bus errors, clock stretching timing; the error interrupt line (irq line 1) is not in the manifest" },
+    { "id": "stm32.i2c_v2", "families": ["stm32f7", "stm32l4", "stm32g4"], "svd": ["I2C*"], "plugin": "stm32.lua", "model": "i2c",
+      "args": { "layout": "v2", "devices": [] }, "size": "0x400", "instances": [
+        { "name": "I2C1", "base": "0x40005400", "irq": 31 }, { "name": "I2C2", "base": "0x40005800", "irq": 33 },
+        { "name": "I2C3", "base": "0x40005c00", "irq": 72, "families": ["stm32f7", "stm32l4"] },
+        { "name": "I2C3", "base": "0x40007800", "irq": 92, "families": ["stm32g4"] },
+        { "name": "I2C4", "base": "0x40008400", "irq": 82, "families": ["stm32g4"] } ],
+      "covers": "CR2 transfers -- SADD, RD_WRN, NBYTES, RELOAD (TCR), AUTOEND (STOPF) or software end (TC), START/STOP -- TXIS/TXDR, RXNE/RXDR, NACKF and the automatic STOP on a NACK, ICR, the interrupts; busdev.lua's devices; args.log",
+      "leaves_out": "slave mode, 10-bit addresses, SMBus, DMA, TIMINGR (accepted, not timed), wake-up" },
+    { "id": "stm32.spi_v1", "families": ["stm32f1", "stm32f2", "stm32f4"], "svd": ["SPI*"], "plugin": "stm32.lua", "model": "spi",
+      "args": { "layout": "v1", "devices": [] }, "size": "0x400", "instances": [
+        { "name": "SPI1", "base": "0x40013000", "irq": 35 }, { "name": "SPI2", "base": "0x40003800", "irq": 36 },
+        { "name": "SPI3", "base": "0x40003c00", "irq": 51 } ],
+      "covers": "full-duplex master transfers of 8- or 16-bit (DFF) frames at once (TXE set, RXNE, OVR), chip select from this script's GPIO pins (args.devices[].cs = \"PA4\") or SPE, the interrupt; busdev.lua's SPI NOR flash, sensor and SSD1306 (D/C pin)",
+      "leaves_out": "slave mode, I2S, CRC, DMA, hardware NSS output, bidirectional/receive-only modes, transfer timing (BSY never set)" },
+    { "id": "stm32.spi_v2", "families": ["stm32f7", "stm32l4", "stm32g4"], "svd": ["SPI*"], "plugin": "stm32.lua", "model": "spi",
+      "args": { "layout": "v2", "devices": [] }, "size": "0x400", "instances": [
+        { "name": "SPI1", "base": "0x40013000", "irq": 35 }, { "name": "SPI2", "base": "0x40003800", "irq": 36 },
+        { "name": "SPI3", "base": "0x40003c00", "irq": 51 } ],
+      "covers": "as spi_v1, with DS data sizes, the 32-bit RX FIFO (FRLVL, FRXTH, a 16-bit access taking two 8-bit frames) and overrun past four bytes",
+      "leaves_out": "as spi_v1; FTLVL is always empty" },
+    { "id": "stm32.eth", "families": ["stm32f2", "stm32f4", "stm32f7"], "svd": ["Ethernet_MAC", "ETH", "ETHERNET_MAC"],
+      "plugin": "stm32_eth.lua", "model": "eth", "args": { "phy_addr": 0 }, "size": "0x1400",
+      "instances": [{ "name": "ETH", "base": "0x40028000", "irq": 61 }],
+      "covers": "the Synopsys MAC and its DMA as ST's HAL_ETH drives them: enhanced or normal, chained or ring descriptors, poll demands, DMASR/DMAIER and the interrupt, the receive filter, CRC stripping, MDIO to a LAN8742A (the link up); frames through the machine file's \"net\" (docs/devices.md)",
+      "leaves_out": "checksum offload, the MMC counters (storage), PTP, VLAN, flow control, timing" },
 
     { "id": "nrf.clock", "families": ["nrf51", "nrf52"], "svd": ["CLOCK", "POWER"], "plugin": "nrf.lua", "model": "clock",
       "size": "0x1000", "instances": [{ "name": "CLOCK", "base": "0x40000000", "irq": 0 }],
@@ -216,6 +248,10 @@
       "covers": "plugins/uart.lua: the PL011 as QEMU models it", "leaves_out": "see plugins/uart.lua" },
     { "id": "sp804", "families": ["versatilepb"], "svd": ["TIMER*"], "plugin": "../sp804.lua", "model": "sp804",
       "size": "0x1000", "instances": [{ "name": "TIMER01", "base": "0x101e2000", "irq": 4 }, { "name": "TIMER23", "base": "0x101e3000", "irq": 5 }],
-      "covers": "plugins/sp804.lua: the dual timer as QEMU models it", "leaves_out": "see plugins/sp804.lua" }
+      "covers": "plugins/sp804.lua: the dual timer as QEMU models it", "leaves_out": "see plugins/sp804.lua" },
+    { "id": "lan9118", "families": ["mps2"], "svd": ["ETHERNET", "ETH*", "LAN9118"], "plugin": "lan9118.lua", "model": "lan9118",
+      "args": { "mac": "52:54:00:12:34:56" }, "size": "0x100", "instances": [{ "name": "ETHERNET", "base": "0x40200000", "irq": 13 }],
+      "covers": "QEMU's hw/net/lan9118.c register for register: the PIO data and status FIFOs, TX command A/B, RX offset and padding, MAC CSRs, the PHY over MII with the link up, the address filter, the EEPROM's MAC, interrupts; frames through the machine file's \"net\" (docs/devices.md)",
+      "leaves_out": "FIFO level interrupts but RSFL/TSFF (as QEMU), the GP timer's ticks, 16-bit mode, flow control, wake-up frames" }
   ]
 }

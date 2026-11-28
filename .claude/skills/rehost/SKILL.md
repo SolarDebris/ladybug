@@ -222,6 +222,14 @@ handler does; `emu --json`'s `hle` counts the calls. A HAL firmware gets to
 its console this way with no peripheral modelled: then model the devices
 whose behaviour you need, one at a time.
 
+**Off-chip devices** (docs/devices.md): the library's STM32 I2C and SPI
+controllers take an EEPROM, a SPI NOR flash, a register-map sensor or an
+SSD1306 in `args.devices`, backed by host files the machine file names in
+`"files"` (a FAT or LittleFS image is mounted by being the flash; the
+display is a PNG). A MAC gets frames through `"net"` (a socket peer, a
+pcap, TAP or the fuzz input). A device you have a hardware recording of
+can be `replay.lua` instead of a model (docs/hw-trace.md).
+
 A built-in model needs no Lua for a register you only need to stub:
 `"plugin": "builtin"`, model `constant`, `set`, `passthrough` or
 `regfile` (docs/machine-file.md, "Built-in models").
@@ -244,7 +252,12 @@ just when it stops stalling:
   QEMU models, `qemu:PRESET` for the arch suites' boards, `esp32c3`/`esp32`
   for Espressif's QEMU, or `trace:FILE` -- a trace recorded on hardware, or
   ladybug's own `--trace-out` from a model you trust, to catch a
-  regression while you change it (docs/mcp.md, "ladybug diff");
+  regression while you change it (docs/mcp.md, "ladybug diff"), or
+  `hw:FILE` -- register accesses the user recorded on the board (an
+  OpenOCD or GDB log, an ITM capture, a logic analyser's I2C/SPI export,
+  converted by `ladybug hwtrace import` / MCP `hwtrace`): the first
+  register read your model answers differently from the hardware
+  (`read-value`), and where the firmware's path left the recording;
 - QEMU on a board `diff` has no preset for (`qemu-system-riscv32 -M
   sifive_e -kernel IMAGE`, `-M b-l475e-iot01a`, ...): compare the
   consoles. A number the firmware measures from time (a CPU frequency

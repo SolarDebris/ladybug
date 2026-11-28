@@ -20,6 +20,8 @@ const Plugin = plugin_mod.Plugin;
 const device = @import("device.zig");
 const Instance = device.Instance;
 const IrqSink = device.IrqSink;
+const hostio = @import("hostio.zig");
+const netdev = @import("netdev.zig");
 
 pub const Options = struct {
     /// Plugins to load before looking at the machine file, in addition to
@@ -44,6 +46,11 @@ pub const Options = struct {
 pub const Error = error{
     /// A built-in MMIO model (`"plugin": "builtin"`) was misconfigured.
     BadBuiltin,
+    /// A peripheral's `"files"` could not be read (missing, too large).
+    HostFileFailed,
+    /// A peripheral's `"net"` port could not be set up (a pcap file that is
+    /// missing or not one, a socket nobody listens on, a TAP refused).
+    NetFailed,
     /// A plugin could not be loaded; see the diagnostic.
     PluginLoadFailed,
     /// A peripheral names a plugin that was not loaded and could not be found.
@@ -80,6 +87,12 @@ pub const Peripheral = struct {
     name: []const u8,
     base: u64,
     instance: *Instance,
+};
+
+/// A peripheral's Ethernet port, for `emu --json`'s `net`.
+pub const NetPort = struct {
+    name: []const u8,
+    port: *netdev.Port,
 };
 
 /// The machine's clock, as plugins see it through `icount`. Points at the
@@ -135,6 +148,10 @@ pub const System = struct {
     failure: device.Failure = .{},
     /// Owned copies of plugin paths, since `Plugin.path` borrows.
     paths: std.ArrayList([:0]u8) = .empty,
+    /// Peripherals' host files (`"files"`), written back at teardown.
+    host_files: std.ArrayList(*hostio.Files) = .empty,
+    /// Peripherals' Ethernet ports (`"net"`).
+    net_ports: std.ArrayList(NetPort) = .empty,
 
     pub fn create(
         gpa: Allocator,
@@ -203,6 +220,8 @@ pub const System = struct {
                 .base = p.base,
                 .size = p.size,
                 .failure = &self.failure,
+                .files = try self.openFiles(p, opts, diag),
+                .net = try self.openNet(p, opts, diag),
             };
             try self.peripherals.ensureUnusedCapacity(gpa, 1);
             const inst = switch (try self.resolve(p.plugin, opts, diag)) {
@@ -257,10 +276,58 @@ pub const System = struct {
         return self;
     }
 
+    fn openFiles(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*hostio.Files {
+        if (p.files.len == 0) return null;
+        try self.host_files.ensureUnusedCapacity(self.gpa, 1);
+        var failed: []const u8 = "";
+        const f = hostio.Files.open(self.gpa, opts.io, opts.machine_dir, p.files, &failed) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var w = std.Io.Writer.fixed(&diag.subject);
+                w.print("{s}: files.{s}: {s}", .{ p.name, failed, @errorName(e) }) catch {};
+                diag.subject_len = w.buffered().len;
+                return Error.HostFileFailed;
+            },
+        };
+        self.host_files.appendAssumeCapacity(f);
+        return f;
+    }
+
+    fn openNet(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*netdev.Port {
+        const spec = p.net orelse return null;
+        try self.net_ports.ensureUnusedCapacity(self.gpa, 1);
+        const port = netdev.Port.create(self.gpa, opts.io, opts.machine_dir, spec) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var w = std.Io.Writer.fixed(&diag.subject);
+                const hint: []const u8 = switch (e) {
+                    error.TapFailed => " (TAP needs CAP_NET_ADMIN, or a persistent tap you own: ip tuntap add NAME mode tap user $USER)",
+                    error.ConnectFailed => " (nothing listening on the socket)",
+                    else => "",
+                };
+                w.print("{s}: net: {s}{s}", .{ p.name, @errorName(e), hint }) catch {};
+                diag.subject_len = w.buffered().len;
+                return Error.NetFailed;
+            },
+        };
+        port.name = p.name;
+        self.net_ports.appendAssumeCapacity(.{ .name = p.name, .port = port });
+        return port;
+    }
+
+    /// Write every peripheral's changed host files back now.
+    pub fn flushFiles(self: *System) void {
+        for (self.host_files.items) |f| f.flush() catch {};
+    }
+
     pub fn destroy(self: *System) void {
         const gpa = self.gpa;
         for (self.peripherals.items) |p| p.instance.destroy(gpa);
         self.peripherals.deinit(gpa);
+        for (self.host_files.items) |f| f.destroy();
+        self.host_files.deinit(gpa);
+        for (self.net_ports.items) |n| n.port.destroy();
+        self.net_ports.deinit(gpa);
         for (self.natives.items) |n| n.destroy();
         self.natives.deinit(gpa);
         for (self.scripts.items) |sc| sc.destroy();
@@ -531,6 +598,12 @@ pub const System = struct {
             // Relative to the machine file, then in each search directory.
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const first = if (std.fs.path.isAbsolute(ref)) ref else std.fmt.bufPrint(&buf, "{s}/{s}", .{ opts.machine_dir, ref }) catch return Error.PluginNotFound;
+            // The same file named again by a path: one script, as a bare
+            // name is (its instances share the script's globals, which is
+            // how the library's SPI sees its GPIO's chip select).
+            for (self.scripts.items) |sc| {
+                if (std.mem.eql(u8, sc.path, first)) return .{ .script = sc };
+            }
             if (self.loadScript(first, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
             if (!std.fs.path.isAbsolute(ref)) for (opts.search_dirs) |dir| {
                 const cand = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, ref }) catch continue;

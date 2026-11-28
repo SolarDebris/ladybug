@@ -225,6 +225,8 @@ Each entry in `peripherals` maps a device into the address space:
 | `base`, `size` | Where the device is mapped. On x86, `"io": PORT` in place of `base` maps it on the port. |
 | `irq` / `irqs` | The machine interrupt(s) the device's lines 0, 1, ... map to. |
 | `args` | An object passed to the plugin's `create`. |
+| `files` | Host files the model may read and write by name: `{ "eeprom": "ee.bin", "fb": { "path": "fb.png", "write": true, "size": "4K", "fill": "0xff" } }`, relative to the machine file (PLAN.md M28 IO-2, [`docs/devices.md`](devices.md)). |
+| `net` | An Ethernet port for the model: `{ "socket": PATH \| "pcap_in": FILE \| "tap": IFNAME \| "fuzz": true, "pcap": FILE }` ([`docs/devices.md`](devices.md)). |
 
 ### Built-in models
 

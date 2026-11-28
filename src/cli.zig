@@ -25,6 +25,7 @@ pub const Command = enum {
     // PLAN.md M28 RH-3/RH-4.
     identify,
     triage,
+    hwtrace,
     help,
     version,
 
@@ -45,6 +46,7 @@ pub const Command = enum {
             .{ "diff", Command.diff },
             .{ "identify", Command.identify },
             .{ "triage", Command.triage },
+            .{ "hwtrace", Command.hwtrace },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },
@@ -306,6 +308,12 @@ pub const EmuOptions = struct {
     stop_on_fault: bool = false,
     /// `--mmio-stats`: record and print per-register MMIO access statistics.
     mmio_stats: bool = false,
+    /// `--mmio-log FILE`: every device access as hw-trace JSON lines
+    /// (PLAN.md M28 IO-4, docs/hw-trace.md).
+    mmio_log: []const u8 = "",
+    /// `--mmio-log-range LO-HI|LO+LEN` (repeatable): only these addresses.
+    mmio_log_range_buf: [16][]const u8 = undefined,
+    mmio_log_range_len: usize = 0,
     /// `--vector-table ADDR`: override the machine file's vector table base.
     vector_table: ?u64 = null,
     /// `--console-in FILE`: UART receive data, separate from the fuzz input.
@@ -431,6 +439,10 @@ pub const EmuOptions = struct {
         return self.taint_branch_buf[0..self.taint_branch_len];
     }
 
+    pub fn mmioLogRanges(self: *const EmuOptions) []const []const u8 {
+        return self.mmio_log_range_buf[0..self.mmio_log_range_len];
+    }
+
     pub fn hles(self: *const EmuOptions) []const []const u8 {
         return self.hle_buf[0..self.hle_len];
     }
@@ -514,6 +526,13 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.stop_on_fault = true;
         } else if (std.mem.eql(u8, a, "--mmio-stats")) {
             opts.mmio_stats = true;
+        } else if (std.mem.eql(u8, a, "--mmio-log")) {
+            opts.mmio_log = try next(args, &i, diag);
+        } else if (std.mem.eql(u8, a, "--mmio-log-range")) {
+            const r = try next(args, &i, diag);
+            if (opts.mmio_log_range_len == opts.mmio_log_range_buf.len) return ParseError.TooManyPlugins;
+            opts.mmio_log_range_buf[opts.mmio_log_range_len] = r;
+            opts.mmio_log_range_len += 1;
         } else if (std.mem.eql(u8, a, "--vector-table")) {
             opts.vector_table = try parseAddr(try next(args, &i, diag));
         } else if (std.mem.eql(u8, a, "--console-in")) {

@@ -57,7 +57,12 @@ const usage =
     \\  diff -M MACHINE IMAGE --ref REF
     \\                  run IMAGE on ladybug and on a reference (QEMU, an
     \\                  oracle, a recorded trace) and report the first
-    \\                  divergence as JSON (`ladybug diff --help`)
+    \\                  divergence as JSON (`ladybug diff --help`); --ref
+    \\                  hw:FILE against device accesses recorded on hardware
+    \\  hwtrace import --from FORMAT IN -o OUT | hwtrace info FILE
+    \\                  recorded hardware (docs/hw-trace.md): convert a
+    \\                  debugger log, an ITM/SWO capture or a logic
+    \\                  analyser's export, and summarise one
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -88,6 +93,9 @@ const usage =
     \\                         keyframes (default 100000)
     \\      --script FILE.lua  run an analysis script (docs/instrumentation.md);
     \\                         may be repeated
+    \\      --mmio-log FILE    every device access to FILE as hw-trace JSON lines
+    \\                         (docs/hw-trace.md); --mmio-log-range LO-HI (or
+    \\                         LO+LEN, repeatable) keeps only those addresses
     \\      --hle LIB[:FN,...] replace functions with high-level handlers
     \\                         (docs/hle.md): LIB a library in plugins/hle/ or
     \\                         a .lua file; FN a symbol, SYM=HANDLER or
@@ -324,6 +332,11 @@ fn dispatch(
         .diff => blk: {
             out.flush() catch {};
             break :blk ladybug.pylaunch.exec(gpa, io, env, .diff, rest, err);
+        },
+        // Recorded hardware (PLAN.md M28 IO-4): import and summarise.
+        .hwtrace => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .hwtrace, rest, err);
         },
     };
 }
@@ -1156,6 +1169,35 @@ fn emuRun(
     if (opts.mmio_stats) {
         stats = ladybug.emu.mmio_stats.MmioStats.init(gpa, &s.sys.space);
         try s.sys.space.addHook(stats.hook());
+    }
+
+    // --mmio-log: every device access as hw-trace lines (PLAN.md M28 IO-4).
+    var mlog_ranges: [16]ladybug.emu.mmio_log.Range = undefined;
+    var mlog_file: ?Io.File = null;
+    var mlog_buf: [1 << 16]u8 = undefined;
+    var mlog_writer: Io.File.Writer = undefined;
+    var mlog: ladybug.emu.mmio_log.MmioLog = undefined;
+    defer if (mlog_file) |f| {
+        mlog_writer.interface.flush() catch {};
+        f.close(io);
+    };
+    if (opts.mmio_log.len > 0) {
+        for (opts.mmioLogRanges(), 0..) |r, k| {
+            mlog_ranges[k] = ladybug.emu.mmio_log.parseRange(r) orelse {
+                try err.print("ladybug: --mmio-log-range {s}: give LO-HI or LO+LEN\n", .{r});
+                return EXIT_SETUP;
+            };
+        }
+        const f = Io.Dir.cwd().createFile(io, opts.mmio_log, .{}) catch |e| {
+            try err.print("ladybug: --mmio-log {s}: {t}\n", .{ opts.mmio_log, e });
+            return EXIT_SETUP;
+        };
+        mlog_file = f;
+        mlog_writer = .init(f, io, &mlog_buf);
+        mlog = ladybug.emu.mmio_log.MmioLog.init(&s.sys.space, &mlog_writer.interface, mlog_ranges[0..opts.mmio_log_range_len]);
+        mlog.clock = s.sys.clock.src;
+        try mlog.header();
+        try s.sys.space.addHook(mlog.hook());
     }
 
     // Crash triage: attach a taint tracker so the fault, if any, can be traced

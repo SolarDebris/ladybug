@@ -243,10 +243,12 @@ TOOLS = [
           "(ladybug.diff/1): the instruction index, pc, both register states, the device accesses before it, the "
           "instructions leading up to it. reference: qemu:PRESET (riscv, mips, a32, v7a, a64, v6m, x86, xtensa, "
           "...), qemu-m:BOARD (a Cortex-M QEMU board), esp32c3, esp32, oracle:SCRIPT, or trace:FILE (a recorded "
-          "text or binary trace).",
+          "text or binary trace); or hw:FILE, device accesses recorded on real hardware (docs/hw-trace.md: "
+          "`hwtrace` imports one), compared per register and per bus transaction (ladybug.hw-diff/1: the first "
+          "read-value, write-value or path divergence; strict=true also counts a poll that saw other values).",
           {"reference": {"type": "string"}, "max_insns": {"type": "integer", "minimum": 1},
            "window": {"type": "integer", "minimum": 0}, "last": {"type": "integer", "minimum": 0},
-           "oracle_args": {"type": "string"}, "timeout": {"type": "number"}},
+           "oracle_args": {"type": "string"}, "timeout": {"type": "number"}, "strict": {"type": "boolean"}},
           required=["reference"], read_only=True),
     # PLAN.md M28 FZ-3..5: a fuzzing campaign on the open machine's image.
     _tool("fuzz", "Fuzz the firmware",
@@ -290,6 +292,18 @@ TOOLS = [
           {"image": {"type": "string"}, "svd": {"type": "string"}, "arch": {"type": "string"},
            "base": {"type": "string"}, "functions_limit": {"type": "integer", "minimum": 0}},
           read_only=True),
+    # PLAN.md M28 IO-4: recorded hardware.
+    _tool("hwtrace", "Import or summarise a hardware recording",
+          "Device accesses the user recorded on real hardware (docs/hw-trace.md; ladybug never drives "
+          "hardware). action=import converts `input` (format: csv, openocd, gdb, itm, saleae-i2c, saleae-spi) "
+          "to a ladybug.hw-trace/1 file at `output` (itm: `dwt` maps comparator numbers to the addresses they "
+          "watched, {\"0\": \"0x40011004\"}); action=info summarises `input` (ladybug.hw-trace-info/1: the "
+          "registers, windows, the busiest, I2C addresses). Then `diff` with reference hw:FILE, or the replay "
+          "model (plugins/lib/replay.lua) answers a device from it.",
+          {"action": {"type": "string", "enum": ["import", "info"]}, "input": {"type": "string"},
+           "format": {"type": "string"}, "output": {"type": "string"}, "device": {"type": "string"},
+           "dwt": {"type": "object"}},
+          required=["action", "input"]),
     _tool("close", "Close the machine", "Close the open machine.", destructive=True),
     # M28 AN-1: data-flow queries over the taint tracker's labels.
     _tool("dataflow", "Data-flow query",
@@ -978,6 +992,18 @@ class Session:
             machine = os.path.join(self.dir, "machine_json.json")
             with open(machine, "w") as f:
                 f.write(self.args["machine_json"])
+        if a["reference"].startswith("hw:"):
+            from . import hwtrace
+            try:
+                obj = hwtrace.diff_reference(self.args["image"], a["reference"][3:], machine=machine,
+                                             lb=D.ladybug_binary(), plugins=self.args.get("plugins") or (),
+                                             max_insns=parse_int(a.get("max_insns", 100_000), "max_insns"),
+                                             timeout=float(a.get("timeout", 900)), strict=bool(a.get("strict")))
+            except (hwtrace.TraceError, D.DiffError, OSError) as e:
+                raise ToolError(f"diff: {e}") from None
+            if obj.get("error"):
+                raise ToolError(f"diff: {obj['error']}")
+            return obj
         obj = D.diff(self.args["image"], a["reference"], machine=machine, plugins=self.args.get("plugins") or (),
                      max_insns=parse_int(a.get("max_insns", 100_000), "max_insns"),
                      window=parse_int(a.get("window", 64), "window"), last=parse_int(a.get("last", 16), "last"),
@@ -1201,6 +1227,29 @@ class Session:
             return {"retired": m.retired, **self.where(m.pc), "timeline": m.timeline()}
         raise ToolError("action: start, status, stop, last_write, registers, memory, last_change or goto")
 
+    def t_hwtrace(self, a):
+        from . import hwtrace
+        try:
+            if a["action"] == "import":
+                if not a.get("format") or not a.get("output"):
+                    raise ToolError("hwtrace import: give format and output")
+                kw = {}
+                if a["format"] == "itm":
+                    kw["dwt"] = {int(k): hwtrace.num(v) for k, v in (a.get("dwt") or {}).items()}
+                recs = hwtrace.import_file(a["format"], a["input"], **kw)
+                header = {"source": a["format"], "input": os.path.basename(a["input"])}
+                if a["format"] == "itm":
+                    header["scope"] = "addresses"
+                if a.get("device"):
+                    header["device"] = a["device"]
+                with open(a["output"], "w") as f:
+                    hwtrace.dump(header, recs, f)
+                return {"schema": "ladybug.hw-trace-import/1", "output": a["output"], "records": len(recs)}
+            header, recs = hwtrace.load(a["input"])
+            return hwtrace.info(header, recs)
+        except (hwtrace.TraceError, OSError, KeyError, ValueError) as e:
+            raise ToolError(f"hwtrace: {e}") from None
+
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)
 
@@ -1220,6 +1269,17 @@ def absolutise_machine(m: dict, base: str):
         # machine file): absolute only when it is the machine file's.
         if isinstance(pl, str) and ("/" in pl or (pl.endswith((".lua", ".so")) and os.path.exists(fix(pl)))):
             p["plugin"] = fix(pl)
+        # Host files and a network port's files (PLAN.md M28 IO-1/IO-2).
+        for k, v in list((p.get("files") or {}).items()):
+            if isinstance(v, str):
+                p["files"][k] = fix(v)
+            elif isinstance(v, dict) and isinstance(v.get("path"), str):
+                v["path"] = fix(v["path"])
+        net = p.get("net")
+        if isinstance(net, dict):
+            for k in ("pcap_in", "pcap", "socket"):
+                if isinstance(net.get(k), str):
+                    net[k] = fix(net[k])
     for h in m.get("hle", []):
         lib = h.get("library")
         if isinstance(lib, str) and ("/" in lib or lib.endswith(".lua")):

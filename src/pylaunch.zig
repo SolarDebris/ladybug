@@ -20,7 +20,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 
-pub const Tool = enum { mcp, diff };
+pub const Tool = enum { mcp, diff, hwtrace };
 
 fn exists(io: Io, path: []const u8) bool {
     Io.Dir.accessAbsolute(io, path, .{}) catch return false;
@@ -73,6 +73,7 @@ pub fn exec(gpa: Allocator, io: Io, env: *std.process.Environ.Map, tool: Tool, a
     try argv.appendSlice(gpa, &.{ python, "-m", switch (tool) {
         .mcp => "ladybug.mcp",
         .diff => "ladybug.diff",
+        .hwtrace => "ladybug.hwtrace",
     } });
     try argv.appendSlice(gpa, args);
     try err.flush();

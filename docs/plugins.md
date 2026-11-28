@@ -190,6 +190,8 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:counter_read(offset, k)` | have the host answer reads of `offset` with counter `k` (nil for `k` removes it). |
 | `dev:capture(task, cc, k)` | a guest write to `task` with bit 0 set copies counter `k` into the shadowed register `cc`, on the host; no write to `task` calls `write`. For a capture task with no other effect (no interrupt, no reschedule). |
 | `dev:fuzz_input(n)` | the next `n` (1-8) bytes of the fuzz input as a little-endian integer, or `nil` once it is exhausted -- which ends the run |
+| `dev:file_read(name [, off [, len]])`, `dev:file_size(name)`, `dev:file_write(name, off, bytes)`, `dev:file_set(name, bytes)`, `dev:file_flush([name])` | the host files the machine file's `"files"` gives this peripheral, by name -- a script still names no path (docs/devices.md) |
+| `dev:net_send(frame)`, `dev:net_recv()`, `dev:net_pending()` | the Ethernet port the machine file's `"net"` gives it: a frame out, the next frame in (or nil), is one waiting (false with no port) (docs/devices.md) |
 | `dev:fuzz_active()` | has this run been given a fuzz input (a fuzzer's exec, `emu --input`)? False during the boot to a fuzzing start point, where the input is still empty: a device that feeds the guest from the input (the ESP32-C3 UART's `"rx": "fuzz"`) stays quiet until then. Consumes nothing |
 
 ## Timers
