@@ -274,6 +274,17 @@ pub const Instance = struct {
         if (deadline != 0) if (self.armed) |w| w.func(w.ctx, deadline);
     }
 
+    /// QEMU's qemu_notify_event from a device (a character front end's
+    /// accept_input, as a UART's receive register read does): it schedules
+    /// a bottom half, and under -icount aio_bh_enqueue then kicks the
+    /// running vCPU (icount_notify_exit), so its turn ends after this
+    /// instruction (PLAN.md M25 MC-3). To a scheduler of several cores it
+    /// is a deadline armed at clock 0, which no other comes before; with
+    /// one core nothing hears it.
+    pub fn notifyEvent(self: *Instance) void {
+        if (self.armed) |w| w.func(w.ctx, 0);
+    }
+
     /// Schedule keyed timer `key` (0 cancels). An out-of-range key is logged
     /// and ignored.
     pub fn scheduleKeyed(self: *Instance, key: u64, deadline: u64) void {

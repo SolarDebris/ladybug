@@ -1896,6 +1896,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "schedule", devSchedule },
     .{ "cancel", devCancel },
     .{ "host_poll", devHostPoll },
+    .{ "notify_event", devNotifyEvent },
     .{ "mem_read", devMemRead },
     .{ "mem_write", devMemWrite },
     .{ "mem_fill", devMemFill },
@@ -2014,6 +2015,15 @@ fn devHostPoll(L0: ?*State) callconv(.c) c_int {
     const key = c.luaL_checkinteger(L, 2);
     if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(L, 2, "timer key must be 0 to 15");
     d.inst.poll_keys |= @as(u32, 1) << @intCast(key);
+    return 0;
+}
+
+/// dev:notify_event(): QEMU's qemu_notify_event, as a UART's receive
+/// register read makes it -- with several cores the running core's turn
+/// ends after this instruction (`device.Instance.notifyEvent`).
+fn devNotifyEvent(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    devOf(L).inst.notifyEvent();
     return 0;
 }
 

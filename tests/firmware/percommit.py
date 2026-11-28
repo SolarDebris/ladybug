@@ -151,7 +151,7 @@ tracecheck.json):
                  a64-smp-kernel the two-core boots (PLAN.md M19), both
                  cores' trace by ladybug's own fingerprint
   snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
-                 GICv2, GICv3 and two CPUs, the secure chain, armv7, RV32
+                 GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
                  with two harts) snapshotted mid-way, restored and run on:
                  snapfile and console the straight run's byte for byte, and
                  two straight runs' the same (PLAN.md M22); skipped without
@@ -396,6 +396,11 @@ CHECKS = [
     C("a64-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-smp2.kernel.sha1",
                                   "--machine", f"{REPO}/machines/virt-a57-linux-smp2.json",
                                   f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
+      mem=1, est=230),
+    # ... and on the GICv3, a redistributor per core (PLAN.md M25 MC-1).
+    C("a64-smp-gicv3-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.kernel.sha1",
+                                        "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
+                                        f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree

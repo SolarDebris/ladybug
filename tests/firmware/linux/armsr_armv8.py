@@ -111,6 +111,27 @@ def configure_smp():
     COMMANDS = ["uname -a", "grep -c ^processor /proc/cpuinfo", "echo SHELL-OK $((2*3))"]
     MILESTONES = MILESTONES[:-1] + [r"^2$", r"SHELL-OK 6"]
     MILESTONES.insert(MILESTONES.index(r"Serial: AMBA PL011 UART driver"), r"SMP: Total of 2 processors activated")
+
+
+def configure_gicv3():
+    """The GICv3 (PLAN.md M25 MC-1, --gic 3): QEMU's virt,gic-version=3
+    with its tree for that (and -smp 2's, after configure_smp), ladybug's
+    machines/virt-a57-gicv3-linux[-smp2].json."""
+    global QEMU, LADYBUG_MACHINE
+    QEMU = [("virt,gic-version=3" if a == "virt" and QEMU[i - 1] == "-M" else a) for i, a in enumerate(QEMU)]
+    suffix = "-smp2" if SMP == 2 else ""
+    if "-dtb" in QEMU:
+        QEMU[QEMU.index("-dtb") + 1] = os.path.join(REPO, f"machines/virt-a57-gicv3-linux{suffix}.dtb")
+    else:
+        QEMU += ["-dtb", os.path.join(REPO, "machines/virt-a57-gicv3-linux.dtb")]
+    LADYBUG_MACHINE = os.path.join(REPO, f"machines/virt-a57-gicv3-linux{suffix}.json")
+    MILESTONES.insert(MILESTONES.index(r"Kernel command line: console=ttyAMA0") + 1,
+                      r"GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000")
+    if SMP == 2:
+        MILESTONES.insert(MILESTONES.index(r"SMP: Total of 2 processors activated"),
+                          r"GICv3: CPU1: found redistributor 1 region 0:0x00000000080c0000")
+
+
 PROMPT = rb"root@(OpenWrt|\(none\)):[^\n#]*# "
 
 
@@ -203,9 +224,12 @@ def main(argv=None) -> int:
     ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
     ap.add_argument("--machine", help="with --ladybug: the machine file")
     ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="CPUs (2: the M19 machine)")
+    ap.add_argument("--gic", type=int, choices=(2, 3), default=2, help="GIC version (3: the M25 machines)")
     a = ap.parse_args(argv)
     if a.smp == 2:
         configure_smp()
+    if a.gic == 3:
+        configure_gicv3()
     if a.dtb:
         subprocess.run([QEMU[0], "-M", "virt,highmem=off,dumpdtb=" + a.dtb] + QEMU[3:9] + ["-nic", "none", "-nographic", "-kernel", IMAGE, "-append", APPEND],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

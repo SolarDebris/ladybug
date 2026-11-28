@@ -43,6 +43,7 @@ MACHINES = [
     ("armv8", "virt-a57-linux.json", ARMV8),
     ("armv8-gicv3", "virt-a57-gicv3-linux.json", ARMV8),
     ("armv8-smp2", "virt-a57-linux-smp2.json", ARMV8),
+    ("armv8-gicv3-smp2", "virt-a57-gicv3-linux-smp2.json", ARMV8),
     ("armv8-secure", "virt-a57-secure-linux.json", os.path.join(IMG, "tfa", "Image")),
     ("armv7", "virt-a15-linux.json", os.path.join(IMG, "openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin")),
     ("rv32-smp2", "riscv-virt-linux-smp2.json", os.path.join(IMG, "riscv32", "Image")),

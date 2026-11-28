@@ -157,25 +157,69 @@ pub const Gic = struct {
         return self;
     }
 
-    /// A GICv3: the distributor at `dist_base` and this core's
-    /// redistributor at `redist_base`.
-    pub fn createV3(gpa: Allocator, space: *AddressSpace, dist_base: u32, redist_base: u32, notify: Notify) !*Gic {
+    /// A GICv3: the distributor at `dist_base` and the redistributors
+    /// from `redist_base`, one frame pair per core (PLAN.md M25 MC-1); this
+    /// one is CPU 0's and owns the rest (`createBanked`).
+    pub fn createV3(gpa: Allocator, space: *AddressSpace, dist_base: u32, redist_base: u32, notify: Notify, cpus: u8) !*Gic {
         const self = try gpa.create(Gic);
         errdefer gpa.destroy(self);
         self.* = .{ .version = .v3, .notify = notify };
+        if (cpus > 1) {
+            const p = try gpa.create(Peers);
+            p.* = .{ .n = cpus };
+            p.gics[0] = self;
+            self.peers = p;
+            self.space = space;
+        }
+        errdefer if (self.peers) |p| gpa.destroy(p);
         self.reset();
         try space.addMmio("gic_dist", dist_base, V3_DIST_SIZE, .{ .ctx = self, .read = distRead, .write = distWrite });
-        try space.addMmio("gic_redist", redist_base, V3_REDIST_SIZE, .{ .ctx = self, .read = redistRead, .write = redistWrite });
+        try space.addMmio("gic_redist", redist_base, V3_REDIST_SIZE * @as(u32, cpus), .{ .ctx = self, .read = redistRead, .write = redistWrite });
         return self;
     }
 
-    /// CPU `cpu`'s GIC, beside CPU 0's (`createFor`).
+    /// CPU `cpu`'s GIC, beside CPU 0's (`createFor`, `createV3`).
     pub fn createBanked(gpa: Allocator, first: *Gic, cpu: u8, notify: Notify) !*Gic {
         const self = try gpa.create(Gic);
-        self.* = .{ .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space };
+        self.* = .{ .version = first.version, .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space };
         first.peers.?.gics[cpu] = self;
         self.reset();
         return self;
+    }
+
+    /// The GICv2m MSI frame QEMU's virt has beside a GICv2 (hw/intc/
+    /// arm_gicv2m.c, PLAN.md M25 MC-4): MSI_TYPER names the SPIs (from
+    /// INTID 32 + 48, 64 of them), MSI_IIDR QEMU's product ID 'Q', the
+    /// identification words zero, and a write of an INTID in range to
+    /// MSI_SETSPI_NS pulses it.
+    pub fn addV2m(self: *Gic, space: *AddressSpace, base: u32) !void {
+        try space.addMmio("gic_v2m", base, 0x1000, .{ .ctx = self, .read = v2mRead, .write = v2mWrite });
+    }
+
+    pub const V2M_BASE_SPI: u32 = 32 + 48;
+    pub const V2M_NUM_SPI: u32 = 64;
+
+    fn v2mRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
+        _ = ctx;
+        if (size != 4) return 0;
+        return switch (offset) {
+            0x008 => (V2M_BASE_SPI << 16) | V2M_NUM_SPI,
+            0xfcc => 0x51 << 20,
+            else => 0,
+        };
+    }
+
+    fn v2mWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
+        if (size != 2 and size != 4) return;
+        if (offset != 0x040) return;
+        const id: u32 = @as(u32, @truncate(value)) & 0x3ff;
+        if (id < V2M_BASE_SPI or id >= V2M_BASE_SPI + V2M_NUM_SPI) return;
+        // qemu_irq_pulse: the line up and down, which latches the SPI as
+        // QEMU's GICv2 does a rising line -- edge-triggered, or enabled.
+        const g = view(ctx);
+        if (get(&g.edge, id) or get(&g.enabled, id)) put(&g.latch, id, true);
+        g.notify.func(g.notify.ctx);
+        g.share();
     }
 
     pub fn destroy(self: *Gic, gpa: Allocator) void {
@@ -191,9 +235,10 @@ pub const Gic = struct {
     }
 
     /// Several CPUs: what is not banked, from this GIC to every other, and
-    /// each told its outputs may have changed. An SPI's active state is
-    /// each CPU's own, as QEMU's GICv2 keeps it (one bit per CPU): active
-    /// on one, it can still be taken on another (`activeWord`).
+    /// each told its outputs may have changed. On a GICv2 an SPI's active
+    /// state is each CPU's own, as QEMU's GICv2 keeps it (one bit per CPU):
+    /// active on one, it can still be taken on another (`activeWord`). A
+    /// GICv3's distributor has one active bit per SPI, and GICD_IROUTER.
     fn share(self: *Gic) void {
         const p = self.peers orelse return;
         self.updateTmask();
@@ -207,6 +252,10 @@ pub const Gic = struct {
             @memcpy(g.prio[32..], self.prio[32..]);
             g.targets = self.targets;
             g.dist_ctlr = self.dist_ctlr;
+            if (self.version == .v3) {
+                @memcpy(g.active[1..], self.active[1..]);
+                @memcpy(g.irouter[32..], self.irouter[32..]);
+            }
             g.updateTmask();
             g.notify.func(g.notify.ctx);
         }
@@ -215,6 +264,7 @@ pub const Gic = struct {
     /// GICD_ISACTIVER/ICACTIVER's word `idx`: this CPU's own for the SGIs
     /// and PPIs, any CPU's for the SPIs.
     fn activeWord(self: *const Gic, idx: usize) u32 {
+        if (self.version == .v3) return self.active[idx];
         const p = self.peers orelse return self.active[idx];
         if (idx == 0) return self.active[0];
         var v: u32 = 0;
@@ -237,12 +287,19 @@ pub const Gic = struct {
         }
     }
 
-    /// The SPIs GICD_ITARGETSR sends this CPU.
+    /// The SPIs GICD_ITARGETSR sends this CPU -- on a GICv3, those whose
+    /// GICD_IROUTER names its affinity (Aff0 its number, the rest zero):
+    /// QEMU's gicv3_cache_target_cpustate, which ignores
+    /// Interrupt_Routing_Mode.
     fn updateTmask(self: *Gic) void {
         self.tmask = @splat(0);
         const me = @as(u8, 1) << @intCast(self.cpu_id);
         for (32..N) |id| {
-            if (self.targets[id] & me != 0) self.tmask[id / 32] |= @as(u32, 1) << @intCast(id % 32);
+            const to_me = if (self.version == .v3)
+                self.irouter[id] & 0xff_00ff_ffff == self.cpu_id
+            else
+                self.targets[id] & me != 0;
+            if (to_me) self.tmask[id / 32] |= @as(u32, 1) << @intCast(id % 32);
         }
     }
 
@@ -433,7 +490,7 @@ pub const Gic = struct {
         }
         put(&self.active, id, true);
         var src: u32 = 0;
-        if (self.peers != null and id < 16) {
+        if (self.peers != null and id < 16 and self.version == .v2) {
             // The lowest CPU that asked; pending still while others have.
             const from = self.sgi_src[id];
             src = if (from == 0) 0 else @ctz(from);
@@ -786,8 +843,9 @@ pub const Gic = struct {
         const word: u32 = if (v3Id(off, 0x92)) |v| v else switch (off & ~@as(u32, 3)) {
             // EnableGrp0/1, with ARE and DS reading as one.
             0x000 => self.dist_ctlr | (1 << 4) | (1 << 6),
-            // ITLinesNumber; IDbits 16; no LPIs, no Security Extensions.
-            0x004 => (N / 32 - 1) | (0xf << 19),
+            // ITLinesNumber; IDbits 16; A3V and No1N; no LPIs, no Security
+            // Extensions.
+            0x004 => (N / 32 - 1) | (0xf << 19) | (1 << 24) | (1 << 25),
             0x008 => 0x0300_043b,
             else => return self.v3Read(off, size, false),
         };
@@ -814,18 +872,36 @@ pub const Gic = struct {
         return if (size >= 8) ~@as(u64, 0) else (@as(u64, 1) << @intCast(8 * @as(u32, size))) - 1;
     }
 
-    /// The redistributor: its RD frame (CTLR, IIDR, TYPER -- the last
-    /// one, of the core with affinity 0 -- and WAKER), then its SGI frame.
+    /// The redistributor whose frames `offset` falls in (one RD and one
+    /// SGI frame per core, in core order), whichever core makes the access.
+    fn redistOf(ctx: *anyopaque, offset: u64) struct { *Gic, u32 } {
+        const g: *Gic = @ptrCast(@alignCast(ctx));
+        const i: usize = @intCast(offset / V3_REDIST_SIZE);
+        const off: u32 = @intCast(offset % V3_REDIST_SIZE);
+        const p = g.peers orelse return .{ g, off };
+        return .{ p.gics[@min(i, p.n - 1)], off };
+    }
+
+    /// GICR_TYPER as QEMU builds it: the core's affinity in [63:32],
+    /// CommonLPIAff 1, Processor_Number its index, Last on the last one (no
+    /// PLPIS: no LPIs).
+    fn redistTyper(self: *const Gic) u64 {
+        const n = if (self.peers) |p| p.n else 1;
+        const last: u64 = if (self.cpu_id + 1 == n) 1 << 4 else 0;
+        return (@as(u64, self.cpu_id) << 32) | (1 << 24) | (@as(u64, self.cpu_id) << 8) | last;
+    }
+
+    /// The redistributor: its RD frame (CTLR, IIDR, TYPER and WAKER),
+    /// then its SGI frame.
     fn redistRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
-        const self: *Gic = @ptrCast(@alignCast(ctx));
-        const off: u32 = @truncate(offset);
+        const self, const off = redistOf(ctx, offset);
         if (off >= 0x10000) {
             const o = off - 0x10000;
             if (v3Id(o, 0x93)) |v| return v;
             return self.v3Read(o, size, true);
         }
         if (v3Id(off, 0x93)) |v| return v;
-        const typer: u64 = 1 << 4; // Last
+        const typer = self.redistTyper();
         return switch (off) {
             0x0004 => 0x0300_043b,
             0x0008 => typer & sizeMask64(size),
@@ -836,8 +912,7 @@ pub const Gic = struct {
     }
 
     fn redistWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
-        const self: *Gic = @ptrCast(@alignCast(ctx));
-        const off: u32 = @truncate(offset);
+        const self, const off = redistOf(ctx, offset);
         defer self.notify.func(self.notify.ctx);
         if (off >= 0x10000) return self.v3Write(off - 0x10000, size, value, true);
         // GICR_WAKER: ProcessorSleep; ChildrenAsleep follows it at once.
@@ -881,6 +956,7 @@ pub const Gic = struct {
         const id: u32 = @truncate(v & 0xffffff);
         if (id < N) put(&self.active, id, false);
         self.notify.func(self.notify.ctx);
+        if (id >= 32) self.share();
     }
 
     /// ICC_RPR_EL1: the running priority, 0xff when idle.
@@ -932,13 +1008,24 @@ pub const Gic = struct {
         return v;
     }
 
-    /// ICC_SGI0R/SGI1R/ASGI1R_EL1: an SGI to the cores the affinity and
-    /// target list name -- this one only if IRM is clear, the affinity
-    /// levels are 0 and the list has bit 0.
-    pub fn iccSgi(self: *Gic, v: u64) void {
-        const to_me = (v >> 40) & 1 == 0 and v & 1 != 0 and (v >> 16) & 0xff == 0 and
-            (v >> 32) & 0xff == 0 and (v >> 48) & 0xff == 0;
-        if (to_me) put(&self.latch, @truncate((v >> 24) & 0xf), true);
+    /// ICC_SGI0R/SGI1R/ASGI1R_EL1, from this GIC's core: an SGI to the
+    /// cores the affinity and target list name (Aff3.Aff2.Aff1 zero, Aff0
+    /// a core's number), or with IRM to every core but this one -- set
+    /// pending on each only if the SGI is of the group the register makes
+    /// (`g1`: SGI1R; SGI0R and, with GICD_CTLR.DS, ASGI1R make group 0),
+    /// as QEMU's icc_generate_sgi and gicv3_redist_send_sgi.
+    pub fn iccSgi(self: *Gic, v: u64, g1: bool) void {
+        const irm = (v >> 40) & 1 != 0;
+        const aff_ok = (v >> 16) & 0xff == 0 and (v >> 32) & 0xff == 0 and (v >> 48) & 0xff == 0;
+        const id: u32 = @truncate((v >> 24) & 0xf);
+        var one = [1]*Gic{self};
+        const all: []const *Gic = if (self.peers) |p| p.gics[0..p.n] else &one;
+        for (all) |g| {
+            const hit = if (irm) g != self else aff_ok and g.cpu_id < 16 and (v >> @intCast(g.cpu_id)) & 1 != 0;
+            if (!hit or get(&g.group, id) != g1) continue;
+            put(&g.latch, id, true);
+            g.notify.func(g.notify.ctx);
+        }
         self.notify.func(self.notify.ctx);
     }
 
@@ -1190,12 +1277,12 @@ test "GICv3: SGIs through ICC_SGI1R_EL1, IROUTER, and the ID registers" {
     g.iccSetPmr(0xff);
     Gic.redistWrite(&g, 0x10080, 4, 0xffff);
     Gic.redistWrite(&g, 0x10100, 4, 1 << 3); // SGIs are enabled by hand on a GICv3
-    g.iccSgi((3 << 24) | 1); // INTID 3, target list {0}
+    g.iccSgi((3 << 24) | 1, true); // INTID 3, target list {0}
     try testing.expectEqual(3, g.iccAck(true));
     g.iccEoi(3);
     // Another core's affinity, or "everyone else": nobody here.
-    g.iccSgi((3 << 24) | (1 << 16) | 1);
-    g.iccSgi((3 << 24) | (1 << 40));
+    g.iccSgi((3 << 24) | (1 << 16) | 1, true);
+    g.iccSgi((3 << 24) | (1 << 40), true);
     try testing.expectEqual(SPURIOUS, g.iccAck(true));
     // IROUTER keeps what is written, for the SPIs only.
     Gic.distWrite(&g, 0x6000 + 8 * 40, 8, 0x8000_0000_01);
@@ -1205,7 +1292,7 @@ test "GICv3: SGIs through ICC_SGI1R_EL1, IROUTER, and the ID registers" {
     // PIDR2: architecture version 3; GICR_TYPER: the last redistributor.
     try testing.expectEqual(0x3b, Gic.distRead(&g, 0xffe8, 4));
     try testing.expectEqual(0x3b, rr(&g, 0xffe8));
-    try testing.expectEqual(1 << 4, Gic.redistRead(&g, 0x8, 8));
+    try testing.expectEqual((1 << 24) | (1 << 4), Gic.redistRead(&g, 0x8, 8));
 }
 
 test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITARGETSR says" {
@@ -1248,4 +1335,76 @@ test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITA
     try testing.expectEqual(@as(u64, 2), Gic.distRead(g0, 0x800 + 40, 1));
     // TYPER says two CPUs.
     try testing.expectEqual(@as(u32, 1), (@as(u32, @truncate(Gic.distRead(g0, 0x004, 4))) >> 5) & 7);
+}
+
+test "GICv3, two CPUs: a redistributor per core, SGI1R by target list and IRM, SPIs where IROUTER says" {
+    const gpa = testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.cores = 2;
+    const n: Notify = .{ .ctx = null, .func = nop };
+    const g0 = try Gic.createV3(gpa, &space, 0x0800_0000, 0x080a_0000, n, 2);
+    defer g0.destroy(gpa);
+    const g1 = try Gic.createBanked(gpa, g0, 1, n);
+    defer g1.destroy(gpa);
+    // GICR_TYPER: frame 0 is core 0's, frame 1 core 1's and the last --
+    // whichever core reads them.
+    space.core = 1;
+    try testing.expectEqual(@as(u64, 1 << 24), Gic.redistRead(g0, 0x8, 8));
+    try testing.expectEqual(@as(u64, (1 << 32) | (1 << 24) | (1 << 8) | (1 << 4)), Gic.redistRead(g0, 0x20008, 8));
+    // Each core's SGIs group 1 and enabled, through its own frame.
+    space.core = 0;
+    for ([_]u64{ 0, 0x20000 }) |f| {
+        Gic.redistWrite(g0, f + 0x10080, 4, 0xffff_ffff);
+        Gic.redistWrite(g0, f + 0x10100, 4, 0xffff);
+    }
+    try testing.expectEqual(@as(u32, 0xffff), g1.enabled[0]);
+    for ([_]*Gic{ g0, g1 }) |g| {
+        g.iccSetIgrpen(true, 1);
+        g.iccSetPmr(0xff);
+    }
+    Gic.distWrite(g0, 0x000, 4, 2);
+    // Core 0 to core 1 by the target list; core 1 to "everyone else".
+    g0.iccSgi((5 << 24) | 2, true);
+    try testing.expect(g1.irqOut() and !g0.irqOut());
+    try testing.expectEqual(@as(u64, 5), g1.iccAck(true)); // no source on a GICv3
+    g1.iccEoi(5);
+    g1.iccSgi((6 << 24) | (1 << 40), true);
+    try testing.expectEqual(@as(u64, 6), g0.iccAck(true));
+    g0.iccEoi(6);
+    try testing.expect(!g1.irqOut());
+    // SGI0R makes group 0, which these SGIs are not: nothing.
+    g0.iccSgi((7 << 24) | 2, false);
+    try testing.expect(!g1.irqOut());
+    // SPI 40 routed to core 1 (Aff0 1); its active bit is the distributor's.
+    Gic.distWrite(g0, 0x084, 4, 0xffff_ffff);
+    Gic.distWrite(g0, 0x104, 4, 1 << 8);
+    Gic.distWrite(g0, 0x6000 + 8 * 40, 8, 1);
+    g0.setLine(8, true);
+    try testing.expect(g1.irqOut() and g0.iccHppir(true) != 40);
+    try testing.expectEqual(@as(u64, 40), g1.iccAck(true));
+    space.core = 0;
+    try testing.expectEqual(@as(u64, 1 << 8), Gic.distRead(g0, 0x304, 4));
+}
+
+test "GICv2m: MSI_TYPER names SPIs 80-143, MSI_SETSPI_NS pulses one, out of range is ignored" {
+    var g = testGic();
+    try testing.expectEqual(@as(u64, (80 << 16) | 64), Gic.v2mRead(&g, 0x008, 4));
+    try testing.expectEqual(@as(u64, 0x51 << 20), Gic.v2mRead(&g, 0xfcc, 4));
+    try testing.expectEqual(@as(u64, 0), Gic.v2mRead(&g, 0xfe8, 4));
+    // SPI 100 edge-triggered (as Linux sets an MSI) and enabled.
+    dw(&g, 0x000, 1);
+    cw(&g, 0x00, 1);
+    cw(&g, 0x04, 0xff);
+    dw(&g, 0xc00 + 4 * (100 / 16), @as(u32, 2) << @intCast(2 * (100 % 16)));
+    dw(&g, 0x100 + 4 * (100 / 32), @as(u32, 1) << (100 % 32));
+    Gic.v2mWrite(&g, 0x040, 4, 100);
+    try testing.expect(g.irqOut());
+    try testing.expectEqual(@as(u32, 100), cr(&g, 0x0c));
+    cw(&g, 0x10, 100);
+    // The line went down again: nothing left pending.
+    try testing.expect(!g.irqOut());
+    Gic.v2mWrite(&g, 0x040, 4, 79);
+    Gic.v2mWrite(&g, 0x040, 4, 144);
+    try testing.expect(!g.irqOut());
 }

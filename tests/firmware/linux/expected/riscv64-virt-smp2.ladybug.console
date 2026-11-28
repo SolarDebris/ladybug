@@ -248,8 +248,8 @@ Boot HART MEDELEG           : 0x000000000004b109
 [    3.087831] PM: genpd: Disabling unused power domains
 [    3.088039] ALSA device list:
 [    3.088192]   No soundcards found.
-[    3.098903] Freeing unused kernel image (initmem) memory: 3296K
-[    3.099400] Run /init as init process
+[    3.098917] Freeing unused kernel image (initmem) memory: 3296K
+[    3.099458] Run /init as init process
 Saving 256 bits of non-creditable seed for next boot
 Starting syslogd: OK
 Starting klogd: OK

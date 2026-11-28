@@ -469,7 +469,7 @@ pub const Cpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
         if (cfg.cpus > 1) {
-            if (cfg.gic == null or cfg.gic.?.v3) return error.SmpNeedsGicv2;
+            if (cfg.gic == null) return error.SmpNeedsGic;
             const p = try gpa.create(Peers);
             p.* = .{ .n = cfg.cpus };
             p.cpus[0] = self;
@@ -481,7 +481,7 @@ pub const Cpu = struct {
             // QEMU's virt,secure=on: it asks whether an access is Secure.
             const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify, .secure = if (cfg.el_max == 3 and !g.v3) gicSecure else null };
             self.gic = if (g.v3)
-                try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n)
+                try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n, cfg.cpus)
             else
                 try gic_mod.Gic.createFor(gpa, space, g.dist, g.cpu, n, cfg.cpus);
         }
@@ -1988,7 +1988,8 @@ pub const Cpu = struct {
             sysreg(3, 0, 12, 8, 4), sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
             sysreg(3, 0, 12, 9, 0), sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
             sysreg(3, 0, 12, 11, 1) => g.iccDir(v),
-            sysreg(3, 0, 12, 11, 5), sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => g.iccSgi(v),
+            sysreg(3, 0, 12, 11, 5) => g.iccSgi(v, true),
+            sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => g.iccSgi(v, false),
             sysreg(3, 0, 12, 12, 4) => g.iccSetCtlr(v),
             sysreg(3, 0, 12, 12, 5) => {}, // SRE: RAO/WI
             sysreg(3, 0, 12, 12, 6) => g.iccSetIgrpen(false, v),
@@ -2108,7 +2109,7 @@ pub const Cpu = struct {
             // Security and Virtualization Extensions with EL3 and EL2,
             // ID_DFR0 the secure debug with EL3.
             sysreg(3, 0, 0, 1, 0) => 0x0000_0131, // ID_PFR0
-            sysreg(3, 0, 0, 1, 1) => 0x0001_0001 | (if (self.hasEl3()) @as(u64, 0x10) else 0) | (if (self.hasEl2()) @as(u64, 0x1000) else 0),
+            sysreg(3, 0, 0, 1, 1) => 0x0001_0001 | (if (self.hasEl3()) @as(u64, 0x10) else 0) | (if (self.hasEl2()) @as(u64, 0x1000) else 0) | (if (self.gicV3()) @as(u64, 1 << 28) else 0),
             sysreg(3, 0, 0, 1, 2) => 0x0300_0006 | (if (self.hasEl3()) @as(u64, 0x60) else 0), // ID_DFR0
             sysreg(3, 0, 0, 1, 4) => 0x1010_1105, // ID_MMFR0
             sysreg(3, 0, 0, 1, 5) => 0x4000_0000,
@@ -2287,12 +2288,21 @@ pub const Cpu = struct {
     }
 
     /// ID_AA64PFR0_EL1: the model's EL0/EL1 fields, and EL2's and EL3's
-    /// (AArch64 and AArch32, as QEMU's A53/A57) where the core has them.
+    /// (AArch64 and AArch32, as QEMU's A53/A57) where the core has them;
+    /// GIC 1 with a GICv3 (its system register interface), as QEMU's
+    /// id_aa64pfr0_read.
     fn pfr0(self: *const Cpu) u64 {
         var v = self.cfg.model.aa64pfr0;
         if (self.hasEl2()) v |= 0x200;
         if (self.hasEl3()) v |= 0x2000;
+        if (self.gicV3()) v |= 1 << 24;
         return v;
+    }
+
+    /// A GICv3, whose CPU interface is the ICC_* system registers.
+    fn gicV3(self: *const Cpu) bool {
+        const g = self.gic orelse return false;
+        return g.version == .v3;
     }
 
     /// MRS of an EL2 or EL3 register (op1 4-6), at an EL allowed it.

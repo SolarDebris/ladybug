@@ -175,6 +175,9 @@ function ns16550.read(self, dev, offset, size)
       u.lsr = u.lsr & ~(LSR_DR | LSR_BI)
     end
     update_irq(dev, u)
+    -- qemu_chr_fe_accept_input, outside loopback: qemu_notify_event, which
+    -- under -icount ends the running vCPU's turn (PLAN.md M25 MC-3).
+    if u.mcr & MCR_LOOP == 0 then dev:notify_event() end
     return ret
   elseif offset == 1 then
     if u.lcr & LCR_DLAB ~= 0 then return (u.divider >> 8) & 0xff end
