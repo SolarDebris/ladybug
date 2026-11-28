@@ -663,7 +663,10 @@ def prebuild():
     """Each arch suite's `make`, once, before any job starts: arch-mips and
     arch-mipsel share a directory (as do the v8m pair, and arch-v7a with
     a-fastmem), and two makes of one tree at once can each see the other's
-    half-written object. The jobs still run theirs, which are then no-ops."""
+    half-written object. The jobs still run theirs, which are then no-ops.
+    The firmware test programs too: run-c and run-lua each `make` them when
+    tests/firmware/build is missing, and in a fresh tree they did it at once."""
+    subprocess.run(["make", "-s", "-C", HERE], capture_output=True)
     sys.path.insert(0, os.path.join(HERE, "arch"))
     try:
         import run_arch
@@ -833,7 +836,8 @@ def main(argv=None) -> int:
     # The arch suites are built before the reference traces are recorded:
     # tracecheck.py runs their programs too, and a reference recorded on a
     # program `make` then rebuilds would disagree with every later run.
-    if any(c.group == "arch" or c.name == "a-fastmem" or "{ref}" in c.cmd for c in jobs):
+    if any(c.group == "arch" or c.name in ("a-fastmem", "run-c", "run-lua") or "{ref}" in c.cmd
+           for c in jobs):
         prebuild()
     ref_json = reference_record(ref) if ref and any("{ref}" in c.cmd for c in jobs) else None
     for c in jobs[:]:
