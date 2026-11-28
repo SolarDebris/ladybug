@@ -46,6 +46,14 @@ const usage =
     \\                  entry, and for a raw image the base finder's guesses
     \\  mcp             an MCP server on stdio: one machine per session, to
     \\                  open, run, inspect, model and diff (docs/mcp.md)
+    \\  identify IMAGE [--json]
+    \\                  name a stripped image's library functions (newlib,
+    \\                  libgcc, STM32 HAL, ESP-IDF, FreeRTOS) from
+    \\                  signatures (`ladybug identify --help`)
+    \\  triage IMAGE [--svd F] [--json]
+    \\                  what an image is: architecture, base, entry, vectors,
+    \\                  RTOS/SDK and version, compiler, strings, and which
+    \\                  functions touch which device registers (static)
     \\  diff -M MACHINE IMAGE --ref REF
     \\                  run IMAGE on ladybug and on a reference (QEMU, an
     \\                  oracle, a recorded trace) and report the first
@@ -287,6 +295,8 @@ fn dispatch(
         .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
+        .identify => ladybug.identify.run(gpa, io, rest, out, err),
+        .triage => ladybug.triage.run(gpa, io, rest, out, err),
         .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
         // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
         // and the first divergence from a reference.

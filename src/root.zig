@@ -54,6 +54,10 @@ pub const svd = @import("svd.zig");
 pub const scaffold = @import("scaffold.zig");
 /// `ladybug mcp` and `ladybug diff`: the Python package (PLAN.md M27 AG-4/5).
 pub const pylaunch = @import("pylaunch.zig");
+/// `ladybug identify`: library functions by signature (PLAN.md M28 RH-3).
+pub const identify = @import("identify.zig");
+/// `ladybug triage`: what an image is, statically (PLAN.md M28 RH-4).
+pub const triage = @import("triage.zig");
 
 pub const GuestMemory = mem.GuestMemory;
 pub const CpuMode = arch.CpuMode;
@@ -95,5 +99,7 @@ test {
     _ = svd;
     _ = scaffold;
     _ = pylaunch;
+    _ = identify;
+    _ = triage;
     std.testing.refAllDecls(@This());
 }

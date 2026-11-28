@@ -22,6 +22,9 @@ pub const Command = enum {
     kvmcheck,
     mcp,
     diff,
+    // PLAN.md M28 RH-3/RH-4.
+    identify,
+    triage,
     help,
     version,
 
@@ -40,6 +43,8 @@ pub const Command = enum {
             .{ "kvmcheck", Command.kvmcheck },
             .{ "mcp", Command.mcp },
             .{ "diff", Command.diff },
+            .{ "identify", Command.identify },
+            .{ "triage", Command.triage },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },
