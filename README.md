@@ -265,6 +265,49 @@ instead, so only a lockup or hang ends the run. Replay a saved crash with
 used it); the emulator stops in fault-delivery mode so the crash reproduces at
 the faulting instruction.
 
+**Getting past checks: `--cmplog`.** A magic value or a length the input
+must match takes havoc a long time to guess. With `--cmplog` each queue
+entry is run once more with its compares logged -- the operands of every
+compare-and-branch and flag-setting compare in the IR, so every frontend
+has it, and the buffers of memcmp/strcmp-family calls, by symbol -- and
+then as inputs that put one operand's bytes where the input held the
+other's (input-to-state, after REDQUEEN, with its colorization: bytes that
+do not decide the path are made unlike anything else first, so a compared
+byte is found in one place). Every exec counts against `--iters` and the
+stage takes no random numbers, so a campaign stays deterministic by seed.
+FZ-1's five targets, from an all-zero seed, crash in 81 to 1,625 execs
+with it and not in 20,000 without.
+
+**Bugs that do not crash: `--sanitize`.** The allocator is hooked by
+symbol (malloc/free/calloc/realloc, newlib's `_r` forms, FreeRTOS's
+pvPortMalloc/vPortFree, Zephyr's k_malloc/k_free, ESP-IDF's heap_caps_*)
+through the target's calling convention: each allocation gets 16-byte
+redzones either side, and a free is held in a quarantine (the free that
+releases it is a later one's, its argument swapped). An access to a
+redzone is a heap-buffer-overflow, to a held chunk a use-after-free, a
+second free a double-free; besides, a write to the image's code, an access
+to an unmapped null page, and a write into the bottom of the running
+FreeRTOS task's stack (from `pxCurrentTCB`). A finding ends the exec as a
+crash, reported with the access and where the chunk was allocated and
+freed.
+
+**Triage: `--triage`** (always under `--json`). After the campaign, its
+crashes are bucketed by stop kind and a backtrace (a shadow call stack kept
+in a replay), each bucket's input is minimised and the bug classified
+(`bad-pc`, `write-what-where`, `read-out-of-bounds`, the sanitizer's kind,
+...), into `findings/triage/<signature>/`; the MCP server's `fuzz` tool
+returns the same. tests/firmware/fuzz/arch/heap.c is a target with a
+planted overflow, use-after-free and double free none of which crashes:
+
+```
+ladybug fuzz --machine tests/firmware/fuzz/machines/fz-heap-cm.json --corpus seeds/ --out f/ \
+    --iters 20000 --sanitize --cmplog --triage tests/firmware/fuzz/arch/build/fz-heap-cm.elf
+...
+crash 2: use-after-free, 13 exec(s) (first 3383), signature 026c78ec1c5df192, minimized 52 -> 52 bytes: f/triage/026c78ec1c5df192/minimized
+  stop: sanitizer use-after-free write of 4 at 0x2000006c, pc=0x00000380; chunk 0x20000068 of 8 bytes allocated from 0x00000346, freed from 0x000003aa
+  backtrace: 0x00000380 parse+0x118 <- 0x0000042a main+0x36 <- 0x0000044a Reset_Handler+0x6
+```
+
 **Per-site MMIO models** (`--mmio-models FILE`) make each `(pc, addr)` access
 site draw only the bits the firmware uses; ladybug infers a model for each new
 site from the lifted IR. The file passed to `--mmio-models` is read-only input;

@@ -83,7 +83,14 @@ tracecheck.json):
                  to the same stop and instruction count (skipped without
                  firmware/build_riscv32.sh's and build_esp32c3.sh fuzz's
                  images)
-  agent          agent_check.py: the agent-facing tools (PLAN.md M27) on the
+  fuzz-bugs      fuzz_check.py --m28: CmpLog, the sanitizers and crash
+                 triage (PLAN.md M28 FZ-3..5) -- FZ-1's five targets from an
+                 all-zero seed with --cmplog crash at the recorded exec,
+                 twice, and replay; fuzz/arch/heap.c on a Cortex-M3 and
+                 RV32 with --sanitize --cmplog --json: its overflow,
+                 use-after-free and double free as the recorded buckets,
+                 twice, each minimised input clean without the sanitizer
+  agent         agent_check.py: the agent-facing tools (PLAN.md M27) on the
                  P2IM PLC, MicroPython (micro:bit, models removed) and the
                  ESP32-C3 hello_world (timers removed) -- emu --json and its
                  setup/usage failures, --stop-on unmodelled (exit 4), the
@@ -267,6 +274,7 @@ CHECKS = [
     C("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"], est=10),
     C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
+    C("fuzz-bugs", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}", "--m28"], cpu=6, est=60),
     C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
     C("mcp", [f"{HERE}/mcp_check.py", "--ladybug", "{lb}"], est=30),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),

@@ -209,6 +209,35 @@ pub const Impl = struct {
     }
 };
 
+/// The sanitizer for the session's image (PLAN.md M28 FZ-4): its
+/// allocators and FreeRTOS's `pxCurrentTCB` by symbol, its executable
+/// sections. `funcs` and `code` receive what it borrows (the caller
+/// frees them after it).
+pub fn sanitizer(gpa: std.mem.Allocator, s: *Session, abi: fuzz.Abi, funcs: *[]emu.sanitizer.Func, code: *[][2]u64) !*emu.sanitizer.Sanitizer {
+    const San = emu.sanitizer;
+    var list: std.ArrayList(San.Func) = .empty;
+    errdefer list.deinit(gpa);
+    for (San.Func.known) |k| if (s.symbol(k.name)) |addr| {
+        var f = k.func;
+        f.addr = abi.cleanPc(addr);
+        try list.append(gpa, f);
+    };
+    funcs.* = try list.toOwnedSlice(gpa);
+    code.* = try San.codeRanges(gpa, s.image.bytes);
+    const impl: *Impl = @ptrCast(@alignCast(abi.ctx));
+    const p = try gpa.create(San.Sanitizer);
+    p.* = San.Sanitizer.init(gpa, &s.sys.space, abi, .{
+        .funcs = funcs.*,
+        .code = code.*,
+        .current_tcb = s.symbol("pxCurrentTCB"),
+        .tcb_stack_offset = if (impl.width == 8) 96 else 48,
+        .ptr_size = impl.width,
+    }, null, noStop);
+    return p;
+}
+
+fn noStop(_: ?*anyopaque) void {}
+
 /// The compare functions the image has symbols for (FZ-3's function
 /// compares), into `out`.
 pub fn cmpFuncs(gpa: std.mem.Allocator, s: *Session, abi: fuzz.Abi) ![]fuzz.CmpFunc {

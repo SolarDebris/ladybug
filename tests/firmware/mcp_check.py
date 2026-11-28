@@ -23,6 +23,9 @@ to a `ladybug mcp` process over its stdin and stdout.
              0xe0 against 0x60, the read of 0x10000005 the last device
              access -- and the unplanted model agrees with QEMU; `ladybug
              diff` on the command line says the same (exit 1)
+  fuzz       the `fuzz` tool on FZ-4's Cortex-M heap target
+             (tests/firmware/fuzz/arch/heap.c), sanitized, with CmpLog:
+             the planted overflow as a triaged bucket (PLAN.md M28 FZ-5)
 
 Exit 2 (skipped) without the images (firmware/fetch.sh; `make` in
 tests/firmware/riscv) or qemu-system-riscv32.
@@ -261,6 +264,31 @@ def t_diff(c, lb, tmp):
           f"diff: `ladybug diff` exits {r.returncode} with the same divergence")
 
 
+HEAP_CM = os.path.join(HERE, "fuzz", "arch", "build", "fz-heap-cm.elf")
+
+
+def t_fuzz(c):
+    """PLAN.md M28 FZ-5: the `fuzz` tool on FZ-4's Cortex-M heap target,
+    sanitized, from a well-formed packet: the planted overflow, bucketed,
+    minimised, with its allocation's call site."""
+    seed = (b"\x01\0\0\0" + b"N\x04abcdO\x07V").ljust(52, b"\0").hex()
+    s, err = c.tool("open", machine=os.path.join(HERE, "fuzz", "machines", "fz-heap-cm.json"), image=HEAP_CM,
+                    report=False)
+    if not check(s, f"fuzz: open the heap target: {err or 'ok'}"):
+        return
+    f, err = c.tool("fuzz", seeds=[seed], iters=2000, seed=1, max_insns=20000, sanitize=True, cmplog=True)
+    crashes = (f or {}).get("crashes") or []
+    hbo = [b for b in crashes if b.get("class") == "heap-buffer-overflow"]
+    san = (hbo[0].get("sanitizer") or {}) if hbo else {}
+    chunk = san.get("chunk") or {}
+    check(f and f.get("schema") == "ladybug.fuzz/1" and hbo and chunk.get("size") == 12
+          and (chunk.get("allocated_by") or [{}])[0].get("symbol", "").startswith("parse")
+          and os.path.exists(hbo[0].get("minimized", "")),
+          f"fuzz: {err or ''}{len(crashes)} bucket(s) from {(f or {}).get('crashing_execs')} crashing execs; "
+          f"the overflow at {san.get('pc')} ({san.get('symbol')}) into a {chunk.get('size')}-byte chunk allocated "
+          f"by {(chunk.get('allocated_by') or [{}])[0].get('symbol')}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ladybug", required=True)
@@ -271,7 +299,9 @@ def main():
     if " mcp " not in r.stdout:
         print("mcp: this ladybug has no `mcp` (before PLAN.md M27 AG-4): skipped")
         return 2
-    missing = [p for p in (PLC, UPY, RV_ALU) if not os.path.exists(p)]
+    if not os.path.exists(HEAP_CM):
+        subprocess.run(["make", "-s", "-C", os.path.join(HERE, "fuzz", "arch"), "XT=0"], capture_output=True)
+    missing = [p for p in (PLC, UPY, RV_ALU, HEAP_CM) if not os.path.exists(p)]
     if missing:
         print(f"mcp: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
         return 2
@@ -287,6 +317,7 @@ def main():
         t_plc(c, tmp)
         t_upy(c, tmp)
         t_diff(c, lb, tmp)
+        t_fuzz(c)
     except (TimeoutError, EOFError, ValueError) as e:
         check(False, f"the session broke: {e}")
     finally:

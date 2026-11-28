@@ -30,6 +30,8 @@ const output_watch = @import("output_watch.zig");
 const OutputWatch = output_watch.OutputWatch;
 const cmplog = @import("../ir/cmplog.zig");
 pub const CmpLog = cmplog.Log;
+const sanitizer_mod = @import("sanitizer.zig");
+pub const Sanitizer = sanitizer_mod.Sanitizer;
 
 /// Where to snapshot the machine before the fuzzed part begins.
 pub const StartPoint = union(enum) {
@@ -82,6 +84,9 @@ pub const ExecResult = struct {
     pages_restored: usize,
     /// The console marker that ended this exec (`Options.watch`), if one did.
     marker: ?output_watch.Pattern = null,
+    /// What the sanitizer found (`Options.sanitizer`): the exec stopped
+    /// for it, a crash.
+    sanitizer: ?sanitizer_mod.Finding = null,
 };
 
 pub const Stats = struct {
@@ -123,6 +128,11 @@ pub const Options = struct {
     /// Function compares to log under CmpLog (memcmp, strcmp, ...), by
     /// entry address (PLAN.md M28 FZ-3).
     cmp_funcs: []const CmpFunc = &.{},
+    /// The sanitizer (PLAN.md M28 FZ-4), built over `abi`: attached at
+    /// `prime` (before the boot, so the boot's allocations are known), its
+    /// state part of the snapshot, armed for each exec; a finding stops the
+    /// exec as a crash. Owned by the caller.
+    sanitizer: ?*Sanitizer = null,
 };
 
 /// A function whose arguments CmpLog logs at its entry.
@@ -252,12 +262,15 @@ const Snapshot = struct {
     /// The passthrough `last_write` of each MMIO model site, so a restore is
     /// deterministic. Empty when there is no model registry.
     models: []u64,
+    /// The sanitizer's chunks and calls in progress.
+    san: ?Sanitizer.State = null,
 
     fn deinit(self: *Snapshot, gpa: Allocator) void {
         self.mem.deinit();
         self.devices.deinit();
         gpa.free(self.core);
         gpa.free(self.models);
+        if (self.san) |*s| s.deinit(gpa);
     }
 };
 
@@ -453,6 +466,9 @@ pub const Fuzzer = struct {
     /// The engine's `on_pc` before the fuzzer chained onto it (an
     /// injector's), called first.
     prev_on_pc: ?engine_mod.BlockHook = null,
+    /// How many of the fuzzer's uses want `onPc` chained (the sanitizer
+    /// for good, a logged or traced exec for its run).
+    chained: u8 = 0,
 
     /// Heap-allocated and never moved: the engine holds a pointer to
     /// `self.cov`, so the fuzzer's address has to stay put.
@@ -510,6 +526,12 @@ pub const Fuzzer = struct {
             w.armed = false;
             w.on_hit = .{ .ctx = self, .func = markerHit };
         }
+        if (self.opts.sanitizer) |san| {
+            // Before the boot: its allocations are the snapshot's chunks.
+            san.stop = .{ .ctx = self, .func = markerHit };
+            try self.sys.space.addHook(san.hook());
+            self.chainOnPc();
+        }
         if (self.opts.start != .current) {
             if (core.boot.func(core.boot.ctx)) |_| return Error.BootFailed;
         }
@@ -545,6 +567,7 @@ pub const Fuzzer = struct {
             .models = if (self.sys.space.models) |m| try m.saveState(self.gpa) else &.{},
         };
         errdefer snap.deinit(self.gpa);
+        if (self.opts.sanitizer) |san| snap.san = try san.save();
         self.snapshot = snap;
     }
 
@@ -588,18 +611,26 @@ pub const Fuzzer = struct {
         if (self.opts.abi == null) return self.exec(input);
         self.shadow = bt;
         defer self.shadow = null;
+        if (self.opts.sanitizer) |san| san.bt = bt;
+        defer if (self.opts.sanitizer) |san| {
+            san.bt = null;
+        };
         self.chainOnPc();
         defer self.unchainOnPc();
         return self.exec(input);
     }
 
     fn chainOnPc(self: *Fuzzer) void {
+        self.chained += 1;
+        if (self.chained > 1) return;
         const core = self.core;
         self.prev_on_pc = core.vt.getOnPc(core.engine);
         core.vt.setOnPc(core.engine, .{ .ctx = self, .func = onPc });
     }
 
     fn unchainOnPc(self: *Fuzzer) void {
+        self.chained -= 1;
+        if (self.chained > 0) return;
         const core = self.core;
         core.vt.setOnPc(core.engine, self.prev_on_pc);
         self.prev_on_pc = null;
@@ -613,6 +644,7 @@ pub const Fuzzer = struct {
         const pc = abi.cleanPc(raw_pc);
         if (self.log_funcs) for (self.opts.cmp_funcs) |f| if (f.addr == pc) self.logFuncCompare(abi, f);
         if (self.shadow) |bt| bt.step(abi, pc);
+        if (self.opts.sanitizer) |san| san.onPc(pc);
     }
 
     /// A compare function's entry: its two buffers, into the log.
@@ -661,17 +693,26 @@ pub const Fuzzer = struct {
         if (self.opts.reset_counter) |c| c.* = 0;
         if (self.sys.space.code_written) core.vt.flush(core.engine);
 
+        if (self.opts.sanitizer) |san| {
+            if (snap.san) |*st| try san.restore(st);
+            san.armed = true;
+        }
+
         self.cov.reset();
         const before = core.retiredNow();
         const stop = try core.runFor(self.opts.max_insns);
+        if (self.opts.sanitizer) |san| san.armed = false;
         if (stop == .plugin_error) return Error.PluginError;
         const retired = core.retiredNow() - before;
 
         const new_edges = if (self.skip_fold) 0 else self.foldCoverage();
+        // A sanitizer finding came first (it stopped the run, or the run
+        // went on to fault in the same block).
+        const finding: ?sanitizer_mod.Finding = if (self.opts.sanitizer) |san| san.finding else null;
         // A marker decides only a run it ended: a fault or a budget that
         // came first stands.
-        const marker: ?output_watch.Pattern = if (stop == .requested) if (self.opts.watch) |w| w.hitPattern() else null else null;
-        const outcome: Outcome = if (marker) |m| switch (m.action) {
+        const marker: ?output_watch.Pattern = if (finding == null and stop == .requested) if (self.opts.watch) |w| w.hitPattern() else null else null;
+        const outcome: Outcome = if (finding != null) .crash else if (marker) |m| switch (m.action) {
             .crash => .crash,
             .end, .stop => .ok,
         } else Outcome.of(stop);
@@ -688,6 +729,7 @@ pub const Fuzzer = struct {
             .new_edges = new_edges,
             .pages_restored = pages,
             .marker = marker,
+            .sanitizer = finding,
         };
     }
 

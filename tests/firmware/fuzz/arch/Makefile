@@ -33,7 +33,8 @@ ifeq ($(XT),1)
 TARGETS += xtensa
 endif
 
-all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin $(OUT)/fz-linux-rv32.cpio
+all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin $(OUT)/fz-linux-rv32.cpio \
+	$(OUT)/fz-heap-cm.elf $(OUT)/fz-heap-rv32.elf
 
 # AArch64 on virt (machines/virt-a53.json's board): the input at 0x0a000000.
 $(OUT)/a64/%.o: $(T)/arch/a64/src/%.S
@@ -116,6 +117,26 @@ $(OUT)/fz-linux-rv32.elf: $(OUT)/linux-rv32/target.o
 	$(LLD) -static -e _start -o $@ $<
 $(OUT)/fz-linux-rv32.cpio: $(OUT)/fz-linux-rv32.elf mkcpio.py
 	python3 mkcpio.py $< $@
+
+# FZ-4's sanitizer target (PLAN.md M28): heap.c on a Cortex-M3 (the
+# ground-truth parser's board, machines/fz-heap-cm.json: its own vectors,
+# the input at 0x40004000) and on RV32 virt as fz-rv32. At -O0, without
+# jump tables: the command dispatch stays a chain of compares, each of
+# which --cmplog sees (at -O1 clang makes it a binary search, and a byte
+# below one constant is never compared with the rest).
+
+CM_CFLAGS := --target=thumbv7m-none-eabi -mcpu=cortex-m3 -O0 -g -ffreestanding -fno-builtin \
+	-nostdlib -fno-jump-tables -Wall -Wextra
+$(OUT)/heap-cm/heap.o: heap.c
+	@mkdir -p $(@D)
+	$(CLANG) $(CM_CFLAGS) -DFZ_CM -c -o $@ $<
+$(OUT)/fz-heap-cm.elf: $(OUT)/heap-cm/heap.o
+	$(LLD) -T ../src/link.ld --gc-sections -e Reset_Handler -o $@ $^
+$(OUT)/heap-rv32/heap.o: heap.c
+	@mkdir -p $(@D)
+	$(CLANG) $(RV_CFLAGS) -O0 -fno-jump-tables -DFZ_MMIO=0x10010000u -c -o $@ $<
+$(OUT)/fz-heap-rv32.elf: $(OUT)/rv32/start.o $(OUT)/heap-rv32/heap.o $(OUT)/rv32/common.o heap-rv32.ld
+	$(LLD) -T heap-rv32.ld -o $@ $(filter %.o,$^)
 
 clean:
 	rm -rf $(OUT)

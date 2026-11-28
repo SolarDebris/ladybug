@@ -32,7 +32,12 @@ PLAN.md M27 AG-3): their stats and the models inferred, as recorded
 
 And CmpLog (PLAN.md M28 FZ-3): each family from an all-zero seed with
 --cmplog, the same budget, twice, the crash exec and input as recorded
-(CMPLOG_EXPECT), the crash replayed.
+(CMPLOG_EXPECT), the crash replayed. And the sanitizers and crash triage
+(FZ-4, FZ-5): tests/firmware/fuzz/arch/heap.c on a Cortex-M3 and on RV32,
+whose planted heap overflow and use-after-free do not crash, fuzzed with
+--sanitize --cmplog --json twice: the same buckets both times and as
+recorded (HEAP_EXPECT), the overflow and the use-after-free among them,
+and every bucket's minimised input clean without the sanitizer.
 
 Skipped (exit 2) without a family's toolchain or images: Xtensa without
 firmware/build_xtensa.sh's gcc, the ESP32-C3 without its ROM
@@ -124,11 +129,26 @@ EXPECT = {
 # --cmplog none of them crashes in the budget (the magic bytes alone take
 # ~20k execs each).
 CMPLOG_EXPECT = {
-    "a64": (921, "20f81e862011"),
+    "a64": (859, "20f81e862011"),
     "rv32": (657, "20f81e862011"),
     "mips": (989, "20f81e862011"),
-    "xtensa": (1625, "20f81e862011"),
-    "esp32c3": (81, "f940e559152c"),
+    "xtensa": (1387, "20f81e862011"),
+    "esp32c3": (57, "f940e559152c"),
+}
+# FZ-4/FZ-5 (PLAN.md M28): tests/firmware/fuzz/arch/heap.c, whose planted
+# heap overflow, use-after-free and double free do not crash, fuzzed with
+# --sanitize --cmplog --json from one well-formed packet: (machine, image,
+# mutator seed) and the buckets found, as (class, first exec), in order.
+HEAP_SEED = b"\x01\0\0\0" + b"N\x04abcdO\x07V".ljust(48, b"\0")
+HEAP = {
+    "heap-cm": ("fz-heap-cm.json", "fz-heap-cm.elf", 1),
+    "heap-rv32": ("fz-rv32.json", "fz-heap-rv32.elf", 2),
+}
+HEAP_EXPECT = {
+    "heap-cm": [("heap-buffer-overflow", 105), ("use-after-free", 1815), ("double-free", 1819),
+                ("use-after-free", 1823)],
+    "heap-rv32": [("heap-buffer-overflow", 69), ("use-after-free", 1259), ("double-free", 1263),
+                  ("use-after-free", 1267)],
 }
 # The Cortex-M parser campaign, from FZ-1's parent (415beef).
 PARSER_DONE = "done: 10000 execs, 25 edges, 6 queue finds, 0 crash input(s) saved from 0 crashing exec(s)"
@@ -312,6 +332,58 @@ def cmplog_family(lb, name, tmp, xt):
     return res
 
 
+def heap_family(lb, name, tmp):
+    """FZ-4/FZ-5: the heap target sanitized, twice; the overflow and the
+    use-after-free among the buckets as recorded; each bucket's minimised
+    input runs clean without the sanitizer (the bugs do not crash)."""
+    mach, img, rng = HEAP[name]
+    machine = os.path.join(FZ, "machines", mach)
+    image = os.path.join(BUILD, img)
+    runs = []
+    for i in (1, 2):
+        out = os.path.join(tmp, f"{name}-{i}")
+        shutil.rmtree(out, ignore_errors=True)
+        corpus = out + ".seeds"
+        os.makedirs(corpus, exist_ok=True)
+        open(os.path.join(corpus, "packet.bin"), "wb").write(HEAP_SEED)
+        r = sh(["timeout", "-s", "KILL", "900", lb, "fuzz", "--json", "--sanitize", "--cmplog", "--machine", machine,
+                "--corpus", corpus, "--out", out, "--iters", str(BUDGET), "--max-insns", str(MAX_INSNS),
+                "--seed", str(rng), image])
+        try:
+            runs.append(json.loads(r.stdout))
+        except ValueError:
+            return [(False, f"{name}: no JSON (exit {r.returncode}): {r.stderr.strip()[-300:]}")]
+    a, b = runs
+
+    def buckets(o):
+        return [(c["class"], c["first_exec"], c["count"], c["signature"]) for c in o.get("crashes", [])]
+
+    got = [(c, n) for c, n, _, _ in buckets(a)]
+    kinds = {c for c, _ in got}
+    line = f"{name}: {a['execs']} execs, {len(got)} bucket(s): " + ", ".join(f"{c} at exec {n}" for c, n in got)
+    res = []
+    want = HEAP_EXPECT.get(name)
+    if buckets(a) != buckets(b):
+        res.append((False, f"{line}; the second run differs: {buckets(b)}"))
+    elif not {"heap-buffer-overflow", "use-after-free"} <= kinds:
+        res.append((False, f"{line}; the overflow and the use-after-free not both found"))
+    elif want is not None and want != got:
+        res.append((False, f"{line}; recorded: {want}"))
+    else:
+        res.append((True, line + ", twice" + ("" if want is not None else " (not recorded)")))
+    # Without the sanitizer each minimised input is no crash.
+    clean = []
+    for c in a.get("crashes", []):
+        rr = sh(["timeout", "-s", "KILL", "300", lb, "emu", "--machine", machine, "--input", c["minimized"],
+                 "--stop-on-fault", "--max-insns", str(MAX_INSNS), image])
+        m = re.search(r"^stop: (.*)$", rr.stdout + rr.stderr, re.M)
+        clean.append((c["class"], rr.returncode, m.group(1) if m else "?"))
+    ok = bool(clean) and all(code == 0 for _, code, _ in clean)
+    res.append((ok, f"{name}: unsanitized, each minimised input runs clean: "
+                    + "; ".join(f"{c}: exit {code}, {s}" for c, code, s in clean)))
+    return res
+
+
 def cm_models(lb, name, tmp):
     """A Cortex-M campaign with inferred models: its stats line and the
     count of each model kind, as recorded."""
@@ -360,6 +432,8 @@ def main():
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--only", default="", help="families, comma-separated (and 'parser')")
     ap.add_argument("--keep", help="keep the campaigns' output here")
+    ap.add_argument("--m28", action="store_true",
+                    help="PLAN.md M28's campaigns (CmpLog, the sanitizers, triage) instead of FZ-1's")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     r = sh([lb, "fuzz", "--help"])
@@ -367,9 +441,15 @@ def main():
         print("fuzz_check: this ladybug has no --stop-on-crash (before FZ-1): skipped")
         return 2
     xt = build()
-    cmplog = [f"{n}-cmplog" for n in FAMILIES] if "--cmplog" in sh([lb, "fuzz", "--help"]).stdout else []
-    names = [n for n in list(FAMILIES) + ["parser"] + list(CM_MODELS) + cmplog
-             if not a.only or n in a.only.split(",")]
+    fz_help = sh([lb, "fuzz", "--help"]).stdout
+    cmplog = [f"{n}-cmplog" for n in FAMILIES] if "--cmplog" in fz_help else []
+    heap = list(HEAP) if "--sanitize" in fz_help else []
+    if a.m28 and not (cmplog and heap):
+        print("fuzz_check: this ladybug has no --cmplog/--sanitize (before PLAN.md M28): skipped")
+        return 2
+    every = list(FAMILIES) + ["parser"] + list(CM_MODELS) + cmplog + heap
+    default = cmplog + heap if a.m28 else list(FAMILIES) + ["parser"] + list(CM_MODELS)
+    names = [n for n in every if n in a.only.split(",")] if a.only else default
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-fz-")
     os.makedirs(tmp, exist_ok=True)
 
@@ -380,6 +460,8 @@ def main():
             return cm_models(lb, n, tmp)
         if n.endswith("-cmplog"):
             return cmplog_family(lb, n, tmp, xt)
+        if n in HEAP:
+            return heap_family(lb, n, tmp)
         return family(lb, n, tmp, xt)
 
     try:

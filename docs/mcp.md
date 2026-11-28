@@ -69,6 +69,7 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `reload` | rebuild the machine from its files after editing a model or the machine file; `keep_state` (default true) carries the CPU, memory and devices over | `ladybug.session/1` + `reloaded`, `state` |
 | `scaffold` | Lua models for what the report saw unmodelled, extending the open machine, into `out` | `ladybug.scaffold/1` |
 | `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
+| `fuzz` | a `ladybug fuzz` campaign on the open machine's image and machine file, in its own process (the session's machine is untouched): `seeds` (hex strings) or `corpus`, `iters` (default 10,000), `seed`, `max_insns` (default 100,000), `start`, `cmplog`, `sanitize`, `stop_on_crash`, `out`, `timeout` (default 900 s); the crashes deduplicated, minimised and classified (PLAN.md M28 FZ-3..5) | `ladybug.fuzz/1` with `crashes` |
 | `close` | close the machine | |
 
 A typical round:
