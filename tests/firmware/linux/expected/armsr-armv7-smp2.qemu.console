@@ -1,0 +1,162 @@
+[    0.000000] Booting Linux on physical CPU 0x0
+[    0.000000] Linux version 5.15.167 (builder@buildhost) (arm-openwrt-linux-muslgnueabi-gcc (OpenWrt GCC 12.3.0 r24106-10cc5fcd00) 12.3.0, GNU ld (GNU Binutils) 2.40.0) #0 SMP Mon Sep 23 12:34:46 2024
+[    0.000000] CPU: ARMv7 Processor [414fc0f0] revision 0 (ARMv7), cr=30c5387d
+[    0.000000] CPU: div instructions available: patching division code
+[    0.000000] CPU: PIPT / VIPT nonaliasing data cache, PIPT instruction cache
+[    0.000000] OF: fdt: Machine model: linux,dummy-virt
+[    0.000000] random: crng init done
+[    0.000000] Memory policy: Data cache writealloc
+[    0.000000] efi: UEFI not found.
+[    0.000000] Zone ranges:
+[    0.000000]   Normal   [mem 0x0000000040000000-0x000000004fffffff]
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000040000000-0x000000004fffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000040000000-0x000000004fffffff]
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.1 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: Trusted OS migration not required
+[    0.000000] psci: SMC Calling Convention v1.0
+[    0.000000] percpu: Embedded 12 pages/cpu s17164 r8192 d23796 u49152
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 64960
+[    0.000000] Kernel command line: console=ttyAMA0
+[    0.000000] Dentry cache hash table entries: 32768 (order: 5, 131072 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 16384 (order: 4, 65536 bytes, linear)
+[    0.000000] mem auto-init: stack:off, heap alloc:off, heap free:off
+[    0.000000] Memory: 240160K/262144K available (6824K kernel code, 624K rwdata, 960K rodata, 10240K init, 227K bss, 21984K reserved, 0K cma-reserved)
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    0.000000] rcu: Hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=4 to nr_cpu_ids=2.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 10 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+[    0.000000] NR_IRQS: 16, nr_irqs: 16, preallocated irqs: 16
+[    0.000000] GICv2m: range[mem 0x08020000-0x08020fff], SPI[80:143]
+[    0.000000] arch_timer: cp15 timer(s) running at 62.50MHz (virt).
+[    0.000000] clocksource: arch_sys_counter: mask: 0xffffffffffffff max_cycles: 0x1cd42e208c, max_idle_ns: 881590405314 ns
+[    0.000104] sched_clock: 56 bits at 62MHz, resolution 16ns, wraps every 4398046511096ns
+[    0.000231] Switching to timer-based delay loop, resolution 16ns
+[    0.002158] Console: colour dummy device 80x30
+[    0.003100] Calibrating delay loop (skipped), value calculated using timer frequency.. 125.00 BogoMIPS (lpj=625000)
+[    0.003291] CPU: Testing write buffer coherency: ok
+[    0.004338] CPU0: Spectre v2: firmware did not set auxiliary control register IBE bit, system vulnerable
+[    0.004450] CPU0: Spectre BHB: enabling loop workaround for all CPUs
+[    0.004516] pid_max: default: 32768 minimum: 301
+[    0.006292] Mount-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.006331] Mountpoint-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.023552] /cpus/cpu@0 missing clock-frequency property
+[    0.023755] /cpus/cpu@1 missing clock-frequency property
+[    0.023862] CPU0: thread -1, cpu 0, socket 0, mpidr 80000000
+[    0.027982] Setting up static identity map for 0x40200000 - 0x40200060
+[    0.028703] rcu: Hierarchical SRCU implementation.
+[    0.029906] EFI services will not be available.
+[    0.030896] smp: Bringing up secondary CPUs ...
+[    0.033148] CPU1: thread -1, cpu 1, socket 0, mpidr 80000001
+[    0.033213] CPU1: Spectre v2: firmware did not set auxiliary control register IBE bit, system vulnerable
+[    0.035879] smp: Brought up 1 node, 2 CPUs
+[    0.035944] SMP: Total of 2 processors activated (250.00 BogoMIPS).
+[    0.035996] CPU: All CPU(s) started in SVC mode.
+[    0.045319] VFP support v0.3: implementor 41 architecture 4 part 30 variant f rev 0
+[    0.055567] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[    0.057211] futex hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    0.065645] DMI not present or invalid.
+[    0.071446] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.074510] DMA: preallocated 256 KiB pool for atomic coherent allocations
+[    0.077404] thermal_sys: Registered thermal governor 'step_wise'
+[    0.084323] cpuidle: using governor ladder
+[    0.085278] Serial: AMBA PL011 UART driver
+[    0.105714] 9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 62, base_baud = 0) is a PL011 rev1
+[    0.111901] printk: console [ttyAMA0] enabled
+[    0.131801] SCSI subsystem initialized
+[    0.132625] usbcore: registered new interface driver usbfs
+[    0.132852] usbcore: registered new interface driver hub
+[    0.133041] usbcore: registered new device driver usb
+[    0.142966] clocksource: Switched to clocksource arch_sys_counter
+[    0.149630] NET: Registered PF_INET protocol family
+[    0.150728] IP idents hash table entries: 4096 (order: 3, 32768 bytes, linear)
+[    0.155325] tcp_listen_portaddr_hash hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    0.155490] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.155628] TCP established hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    0.155840] TCP bind hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.156023] TCP: Hash tables configured (established 2048 bind 2048)
+[    0.156793] UDP hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    0.157013] UDP-Lite hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    0.158256] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.158705] PCI: CLS 0 bytes, default 64
+[    0.161103] workingset: timestamp_bits=14 max_order=16 bucket_order=2
+[    0.167291] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[    0.167393] jffs2: version 2.2 (NAND) (SUMMARY) (LZMA) (RTIME) (CMODE_PRIORITY) (c) 2001-2006 Red Hat, Inc.
+[    0.169134] 9p: Installing v9fs 9p2000 file system support
+[    0.171075] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 251)
+[    0.175592] pl061_gpio 9030000.pl061: PL061 GPIO chip registered
+[    0.176324] pci-host-generic 3f000000.pcie: host bridge /pcie@10000000 ranges:
+[    0.176891] pci-host-generic 3f000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
+[    0.177437] pci-host-generic 3f000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
+[    0.178216] pci-host-generic 3f000000.pcie: ECAM at [mem 0x3f000000-0x3fffffff] for [bus 00-0f]
+[    0.179388] pci-host-generic 3f000000.pcie: PCI host bridge to bus 0000:00
+[    0.179608] pci_bus 0000:00: root bus resource [bus 00-0f]
+[    0.179729] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
+[    0.179847] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
+[    0.180722] pci 0000:00:00.0: [1b36:0008] type 00 class 0x060000
+[    0.183604] PCI: bus0: Fast back to back transfers disabled
+[    0.186970] Serial: 8250/16550 driver, 16 ports, IRQ sharing enabled
+[    0.200534] loop: module loaded
+[    0.200744] Loading iSCSI transport class v2.0-870.
+[    0.215840] usbcore: registered new interface driver usb-storage
+[    0.219167] rtc-pl031 9010000.pl031: registered as rtc0
+[    0.219842] rtc-pl031 9010000.pl031: setting system clock to 2026-11-28T12:53:44 UTC (1795870424)
+[    0.221350] hid: raw HID events driver (C) Jiri Kosina
+[    0.221752] usbcore: registered new interface driver usbhid
+[    0.221866] usbhid: USB HID core driver
+[    0.223164] NET: Registered PF_INET6 protocol family
+[    0.228401] Segment Routing with IPv6
+[    0.228568] In-situ OAM (IOAM) with IPv6
+[    0.228933] NET: Registered PF_PACKET protocol family
+[    0.229465] bridge: filtering via arp/ip/ip6tables is no longer available by default. Update your scripts to load br_netfilter if you need this.
+[    0.229998] 8021q: 802.1Q VLAN Support v1.8
+[    0.230632] 9pnet: Installing 9P2000 support
+[    0.230966] Registering SWP/SWPB emulation handler
+[    0.235492] clk: Disabling unused clocks
+[    0.330294] uart-pl011 9000000.pl011: no DMA platform data
+[    0.391668] Freeing unused kernel image (initmem) memory: 10240K
+[    0.407792] Run /init as init process
+[    0.842038] init: Console is alive
+[    0.857395] kmodloader: loading kernel modules from /etc/modules-boot.d/*
+[    0.870994] kmodloader: done loading kernel modules from /etc/modules-boot.d/*
+[    0.880095] init: - preinit -
+Press the [f] key and hit [enter] to enter failsafe mode
+Press the [1], [2], [3] or [4] key and hit [enter] to select the debug level
+[    3.499840] procd: - early -
+[    4.107593] procd: - ubus -
+[    4.171696] procd: - init -
+Please press Enter to activate this console.
+[    4.509151] kmodloader: loading kernel modules from /etc/modules.d/*
+[    4.572975] PPP generic driver version 2.4.2
+[    4.575222] NET: Registered PF_PPPOX protocol family
+[    4.714420] kmodloader: done loading kernel modules from /etc/modules.d/*
+
+
+
+BusyBox v1.36.1 (2024-09-23 12:34:46 UTC) built-in shell (ash)
+
+  _______                     ________        __
+ |       |.-----.-----.-----.|  |  |  |.----.|  |_
+ |   -   ||  _  |  -__|     ||  |  |  ||   _||   _|
+ |_______||   __|_____|__|__||________||__|  |____|
+          |__| W I R E L E S S   F R E E D O M
+ -----------------------------------------------------
+ OpenWrt 23.05.5, r24106-10cc5fcd00
+ -----------------------------------------------------
+=== WARNING! =====================================
+There is no root password defined on this device!
+Use the "passwd" command to set up a new password
+in order to prevent unauthorized SSH logins.
+--------------------------------------------------
+root@(none):/# uname -a
+Linux (none) 5.15.167 #0 SMP Mon Sep 23 12:34:46 2024 armv7l GNU/Linux
+root@(none):/# grep -c ^processor /proc/cpuinfo
+2
+root@(none):/# echo SHELL-OK $((2*3))
+SHELL-OK 6
+root@(none):/# 

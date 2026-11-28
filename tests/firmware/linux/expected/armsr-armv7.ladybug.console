@@ -5,7 +5,7 @@
 [    0.000000] CPU: PIPT / VIPT nonaliasing data cache, PIPT instruction cache
 [    0.000000] OF: fdt: Machine model: linux,dummy-virt
 [    0.000000] random: crng init done
-[    0.000000] Memory policy: Data cache writeback
+[    0.000000] Memory policy: Data cache writealloc
 [    0.000000] efi: UEFI not found.
 [    0.000000] Zone ranges:
 [    0.000000]   Normal   [mem 0x0000000040000000-0x000000004fffffff]
@@ -18,7 +18,6 @@
 [    0.000000] psci: Using standard PSCI v0.2 function IDs
 [    0.000000] psci: Trusted OS migration not required
 [    0.000000] psci: SMC Calling Convention v1.0
-[    0.000000] CPU: All CPU(s) started in SVC mode.
 [    0.000000] percpu: Embedded 12 pages/cpu s17164 r8192 d23796 u49152
 [    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 64960
 [    0.000000] Kernel command line: console=ttyAMA0
@@ -47,118 +46,118 @@
 [    0.004197] Mount-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
 [    0.004323] Mountpoint-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
 [    0.010445] /cpus/cpu@0 missing clock-frequency property
-[    0.010563] CPU0: thread -1, cpu 0, socket -1, mpidr 0
-[    0.013539] Setting up static identity map for 0x40200000 - 0x40200060
-[    0.014073] rcu: Hierarchical SRCU implementation.
-[    0.015437] EFI services will not be available.
-[    0.015859] smp: Bringing up secondary CPUs ...
-[    0.015919] smp: Brought up 1 node, 1 CPU
-[    0.016007] SMP: Total of 1 processors activated (125.00 BogoMIPS).
-[    0.016102] CPU: All CPU(s) started in SVC mode.
-[    0.030922] VFP support v0.3: implementor 41 architecture 4 part 30 variant f rev 0
-[    0.031507] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
-[    0.031644] futex hash table entries: 256 (order: 2, 16384 bytes, linear)
-[    0.033194] DMI not present or invalid.
-[    0.035285] NET: Registered PF_NETLINK/PF_ROUTE protocol family
-[    0.036485] DMA: preallocated 256 KiB pool for atomic coherent allocations
-[    0.042512] thermal_sys: Registered thermal governor 'step_wise'
-[    0.042843] cpuidle: using governor ladder
-[    0.043777] Serial: AMBA PL011 UART driver
-[    0.085429] OF: amba_device_add() failed (-19) for /pl061@9030000
-[    0.089687] 9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 62, base_baud = 0) is a PL011 rev1
-[    0.094318] printk: console [ttyAMA0] enabled
-[    0.150899] SCSI subsystem initialized
-[    0.152144] usbcore: registered new interface driver usbfs
-[    0.152501] usbcore: registered new interface driver hub
-[    0.152798] usbcore: registered new device driver usb
-[    0.159641] clocksource: Switched to clocksource arch_sys_counter
-[    0.183862] NET: Registered PF_INET protocol family
-[    0.184556] IP idents hash table entries: 4096 (order: 3, 32768 bytes, linear)
-[    0.189168] tcp_listen_portaddr_hash hash table entries: 512 (order: 0, 4096 bytes, linear)
-[    0.189459] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
-[    0.189699] TCP established hash table entries: 2048 (order: 1, 8192 bytes, linear)
-[    0.190130] TCP bind hash table entries: 2048 (order: 2, 16384 bytes, linear)
-[    0.190612] TCP: Hash tables configured (established 2048 bind 2048)
-[    0.190936] UDP hash table entries: 256 (order: 1, 8192 bytes, linear)
-[    0.191197] UDP-Lite hash table entries: 256 (order: 1, 8192 bytes, linear)
-[    0.192084] NET: Registered PF_UNIX/PF_LOCAL protocol family
-[    0.192285] PCI: CLS 0 bytes, default 64
-[    0.240371] workingset: timestamp_bits=14 max_order=16 bucket_order=2
-[    0.279720] squashfs: version 4.0 (2009/01/31) Phillip Lougher
-[    0.279820] jffs2: version 2.2 (NAND) (SUMMARY) (LZMA) (RTIME) (CMODE_PRIORITY) (c) 2001-2006 Red Hat, Inc.
-[    0.323921] 9p: Installing v9fs 9p2000 file system support
-[    0.328326] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 251)
-[    0.343601] pci-host-generic 3f000000.pcie: host bridge /pcie@10000000 ranges:
-[    0.343863] pci-host-generic 3f000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
-[    0.344101] pci-host-generic 3f000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
-[    0.344450] pci-host-generic 3f000000.pcie: ECAM at [mem 0x3f000000-0x3fffffff] for [bus 00-0f]
-[    0.345341] pci-host-generic 3f000000.pcie: PCI host bridge to bus 0000:00
-[    0.345491] pci_bus 0000:00: root bus resource [bus 00-0f]
-[    0.345643] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
-[    0.345806] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
-[    0.353370] PCI: bus0: Fast back to back transfers enabled
-[    0.355586] virtio-mmio a000000.virtio_mmio: Wrong magic value 0x00000000!
-[    0.370038] virtio-mmio a000200.virtio_mmio: Wrong magic value 0x00000000!
-[    0.370381] virtio-mmio a000400.virtio_mmio: Wrong magic value 0x00000000!
-[    0.370723] virtio-mmio a000600.virtio_mmio: Wrong magic value 0x00000000!
-[    0.371066] virtio-mmio a000800.virtio_mmio: Wrong magic value 0x00000000!
-[    0.371408] virtio-mmio a000a00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.371750] virtio-mmio a000c00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.372093] virtio-mmio a000e00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.372435] virtio-mmio a001000.virtio_mmio: Wrong magic value 0x00000000!
-[    0.372778] virtio-mmio a001200.virtio_mmio: Wrong magic value 0x00000000!
-[    0.373120] virtio-mmio a001400.virtio_mmio: Wrong magic value 0x00000000!
-[    0.373463] virtio-mmio a001600.virtio_mmio: Wrong magic value 0x00000000!
-[    0.373805] virtio-mmio a001800.virtio_mmio: Wrong magic value 0x00000000!
-[    0.374147] virtio-mmio a001a00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.374489] virtio-mmio a001c00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.374831] virtio-mmio a001e00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.375174] virtio-mmio a002000.virtio_mmio: Wrong magic value 0x00000000!
-[    0.375516] virtio-mmio a002200.virtio_mmio: Wrong magic value 0x00000000!
-[    0.375858] virtio-mmio a002400.virtio_mmio: Wrong magic value 0x00000000!
-[    0.376200] virtio-mmio a002600.virtio_mmio: Wrong magic value 0x00000000!
-[    0.376542] virtio-mmio a002800.virtio_mmio: Wrong magic value 0x00000000!
-[    0.376885] virtio-mmio a002a00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.377227] virtio-mmio a002c00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.377569] virtio-mmio a002e00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.377911] virtio-mmio a003000.virtio_mmio: Wrong magic value 0x00000000!
-[    0.378254] virtio-mmio a003200.virtio_mmio: Wrong magic value 0x00000000!
-[    0.378596] virtio-mmio a003400.virtio_mmio: Wrong magic value 0x00000000!
-[    0.378938] virtio-mmio a003600.virtio_mmio: Wrong magic value 0x00000000!
-[    0.379283] virtio-mmio a003800.virtio_mmio: Wrong magic value 0x00000000!
-[    0.379727] virtio-mmio a003a00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.390216] virtio-mmio a003c00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.390562] virtio-mmio a003e00.virtio_mmio: Wrong magic value 0x00000000!
-[    0.391823] Serial: 8250/16550 driver, 16 ports, IRQ sharing enabled
-[    0.472779] loop: module loaded
-[    0.473058] Loading iSCSI transport class v2.0-870.
-[    0.496981] usbcore: registered new interface driver usb-storage
-[    0.499027] rtc-pl031 9010000.pl031: registered as rtc0
-[    0.499188] rtc-pl031 9010000.pl031: setting system clock to 2026-09-27T19:01:40 UTC (1790535700)
-[    0.500719] hid: raw HID events driver (C) Jiri Kosina
-[    0.501293] usbcore: registered new interface driver usbhid
-[    0.501402] usbhid: USB HID core driver
-[    0.506225] NET: Registered PF_INET6 protocol family
-[    0.533848] Segment Routing with IPv6
-[    0.534066] In-situ OAM (IOAM) with IPv6
-[    0.534698] NET: Registered PF_PACKET protocol family
-[    0.534928] bridge: filtering via arp/ip/ip6tables is no longer available by default. Update your scripts to load br_netfilter if you need this.
-[    0.535547] 8021q: 802.1Q VLAN Support v1.8
-[    0.536445] 9pnet: Installing 9P2000 support
-[    0.536912] Registering SWP/SWPB emulation handler
-[    0.541074] clk: Disabling unused clocks
-[    0.859332] uart-pl011 9000000.pl011: no DMA platform data
-[    1.135134] Freeing unused kernel image (initmem) memory: 10240K
-[    1.135756] Run /init as init process
-[    2.748835] init: Console is alive
-[    2.780766] kmodloader: loading kernel modules from /etc/modules-boot.d/*
-[    2.817857] kmodloader: done loading kernel modules from /etc/modules-boot.d/*
-[    2.828161] init: - preinit -
+[    0.010564] CPU0: thread -1, cpu 0, socket 0, mpidr 80000000
+[    0.013545] Setting up static identity map for 0x40200000 - 0x40200060
+[    0.014079] rcu: Hierarchical SRCU implementation.
+[    0.015444] EFI services will not be available.
+[    0.015865] smp: Bringing up secondary CPUs ...
+[    0.015925] smp: Brought up 1 node, 1 CPU
+[    0.016014] SMP: Total of 1 processors activated (125.00 BogoMIPS).
+[    0.016108] CPU: All CPU(s) started in SVC mode.
+[    0.030928] VFP support v0.3: implementor 41 architecture 4 part 30 variant f rev 0
+[    0.031513] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[    0.031650] futex hash table entries: 256 (order: 2, 16384 bytes, linear)
+[    0.033200] DMI not present or invalid.
+[    0.035292] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.036493] DMA: preallocated 256 KiB pool for atomic coherent allocations
+[    0.042520] thermal_sys: Registered thermal governor 'step_wise'
+[    0.042851] cpuidle: using governor ladder
+[    0.043785] Serial: AMBA PL011 UART driver
+[    0.085437] OF: amba_device_add() failed (-19) for /pl061@9030000
+[    0.089695] 9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 62, base_baud = 0) is a PL011 rev1
+[    0.094275] printk: console [ttyAMA0] enabled
+[    0.150852] SCSI subsystem initialized
+[    0.152097] usbcore: registered new interface driver usbfs
+[    0.152454] usbcore: registered new interface driver hub
+[    0.152752] usbcore: registered new device driver usb
+[    0.159594] clocksource: Switched to clocksource arch_sys_counter
+[    0.183816] NET: Registered PF_INET protocol family
+[    0.184510] IP idents hash table entries: 4096 (order: 3, 32768 bytes, linear)
+[    0.189122] tcp_listen_portaddr_hash hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    0.189413] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.189653] TCP established hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    0.190084] TCP bind hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.190566] TCP: Hash tables configured (established 2048 bind 2048)
+[    0.190890] UDP hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    0.191151] UDP-Lite hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    0.192038] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.192239] PCI: CLS 0 bytes, default 64
+[    0.240325] workingset: timestamp_bits=14 max_order=16 bucket_order=2
+[    0.279675] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[    0.279776] jffs2: version 2.2 (NAND) (SUMMARY) (LZMA) (RTIME) (CMODE_PRIORITY) (c) 2001-2006 Red Hat, Inc.
+[    0.323877] 9p: Installing v9fs 9p2000 file system support
+[    0.328282] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 251)
+[    0.343557] pci-host-generic 3f000000.pcie: host bridge /pcie@10000000 ranges:
+[    0.343819] pci-host-generic 3f000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
+[    0.344057] pci-host-generic 3f000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
+[    0.344402] pci-host-generic 3f000000.pcie: ECAM at [mem 0x3f000000-0x3fffffff] for [bus 00-0f]
+[    0.345293] pci-host-generic 3f000000.pcie: PCI host bridge to bus 0000:00
+[    0.345442] pci_bus 0000:00: root bus resource [bus 00-0f]
+[    0.345595] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
+[    0.345758] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
+[    0.353322] PCI: bus0: Fast back to back transfers enabled
+[    0.355538] virtio-mmio a000000.virtio_mmio: Wrong magic value 0x00000000!
+[    0.369996] virtio-mmio a000200.virtio_mmio: Wrong magic value 0x00000000!
+[    0.370339] virtio-mmio a000400.virtio_mmio: Wrong magic value 0x00000000!
+[    0.370681] virtio-mmio a000600.virtio_mmio: Wrong magic value 0x00000000!
+[    0.371024] virtio-mmio a000800.virtio_mmio: Wrong magic value 0x00000000!
+[    0.371366] virtio-mmio a000a00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.371709] virtio-mmio a000c00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.372051] virtio-mmio a000e00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.372393] virtio-mmio a001000.virtio_mmio: Wrong magic value 0x00000000!
+[    0.372736] virtio-mmio a001200.virtio_mmio: Wrong magic value 0x00000000!
+[    0.373078] virtio-mmio a001400.virtio_mmio: Wrong magic value 0x00000000!
+[    0.373421] virtio-mmio a001600.virtio_mmio: Wrong magic value 0x00000000!
+[    0.373763] virtio-mmio a001800.virtio_mmio: Wrong magic value 0x00000000!
+[    0.374105] virtio-mmio a001a00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.374447] virtio-mmio a001c00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.374790] virtio-mmio a001e00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.375132] virtio-mmio a002000.virtio_mmio: Wrong magic value 0x00000000!
+[    0.375474] virtio-mmio a002200.virtio_mmio: Wrong magic value 0x00000000!
+[    0.375816] virtio-mmio a002400.virtio_mmio: Wrong magic value 0x00000000!
+[    0.376158] virtio-mmio a002600.virtio_mmio: Wrong magic value 0x00000000!
+[    0.376501] virtio-mmio a002800.virtio_mmio: Wrong magic value 0x00000000!
+[    0.376843] virtio-mmio a002a00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.377185] virtio-mmio a002c00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.377527] virtio-mmio a002e00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.377869] virtio-mmio a003000.virtio_mmio: Wrong magic value 0x00000000!
+[    0.378212] virtio-mmio a003200.virtio_mmio: Wrong magic value 0x00000000!
+[    0.378554] virtio-mmio a003400.virtio_mmio: Wrong magic value 0x00000000!
+[    0.378896] virtio-mmio a003600.virtio_mmio: Wrong magic value 0x00000000!
+[    0.379241] virtio-mmio a003800.virtio_mmio: Wrong magic value 0x00000000!
+[    0.379688] virtio-mmio a003a00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.390179] virtio-mmio a003c00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.390525] virtio-mmio a003e00.virtio_mmio: Wrong magic value 0x00000000!
+[    0.391785] Serial: 8250/16550 driver, 16 ports, IRQ sharing enabled
+[    0.472717] loop: module loaded
+[    0.472996] Loading iSCSI transport class v2.0-870.
+[    0.496934] usbcore: registered new interface driver usb-storage
+[    0.498980] rtc-pl031 9010000.pl031: registered as rtc0
+[    0.499141] rtc-pl031 9010000.pl031: setting system clock to 2026-09-27T19:01:40 UTC (1790535700)
+[    0.500674] hid: raw HID events driver (C) Jiri Kosina
+[    0.501248] usbcore: registered new interface driver usbhid
+[    0.501357] usbhid: USB HID core driver
+[    0.506180] NET: Registered PF_INET6 protocol family
+[    0.533805] Segment Routing with IPv6
+[    0.534023] In-situ OAM (IOAM) with IPv6
+[    0.534656] NET: Registered PF_PACKET protocol family
+[    0.534886] bridge: filtering via arp/ip/ip6tables is no longer available by default. Update your scripts to load br_netfilter if you need this.
+[    0.535504] 8021q: 802.1Q VLAN Support v1.8
+[    0.536403] 9pnet: Installing 9P2000 support
+[    0.536870] Registering SWP/SWPB emulation handler
+[    0.550958] clk: Disabling unused clocks
+[    0.859462] uart-pl011 9000000.pl011: no DMA platform data
+[    1.134932] Freeing unused kernel image (initmem) memory: 10240K
+[    1.135549] Run /init as init process
+[    2.749009] init: Console is alive
+[    2.781192] kmodloader: loading kernel modules from /etc/modules-boot.d/*
+[    2.818240] kmodloader: done loading kernel modules from /etc/modules-boot.d/*
+[    2.828539] init: - preinit -
 Press the [f] key and hit [enter] to enter failsafe mode
 Press the [1], [2], [3] or [4] key and hit [enter] to select the debug level
-[    6.960455] procd: - early -
-[    7.981323] procd: - ubus -
-[    8.041917] procd: - init -
+[    6.949499] procd: - early -
+[    7.971410] procd: - ubus -
+[    8.032011] procd: - init -
 Please press Enter to activate this console.
 
 
@@ -898,255 +897,7 @@ root@(none):/#
 root@(none):/# 
 root@(none):/# 
 root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# [   10.868328] kmodloader: loading kernel modules from /etc/modules.d/*
+root@(none):/# [   10.710649] kmodloader: loading kernel modules from /etc/modules.d/*
 
 root@(none):/# 
 root@(none):/# 
@@ -1373,23 +1124,8 @@ root@(none):/#
 root@(none):/# 
 root@(none):/# 
 root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# 
-root@(none):/# [   11.658094] PPP generic driver version 2.4.2
-[   11.664980] NET: Registered PF_PPPOX protocol family
+root@(none):/# [   11.459758] PPP generic driver version 2.4.2
+[   11.465986] NET: Registered PF_PPPOX protocol family
 
 root@(none):/# 
 root@(none):/# 
@@ -1417,8 +1153,71 @@ root@(none):/#
 root@(none):/# 
 root@(none):/# 
 root@(none):/# 
-root@(none):/# [   11.762889] kmodloader: done loading kernel modules from /etc/modules.d/*
+root@(none):/# 
+root@(none):/# [   11.555401] kmodloader: done loading kernel modules from /etc/modules.d/*
 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
+root@(none):/# 
 root@(none):/# 
 root@(none):/# 
 root@(none):/# 

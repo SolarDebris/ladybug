@@ -147,8 +147,9 @@ tracecheck.json):
                  fingerprint; skipped without the images (firmware/fetch.sh,
                  firmware/build_riscv32.sh, build_riscv64.sh, build_riscv64gc.sh,
                  build_x86_64.sh,
-                 build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp- and
-                 a64-smp-kernel the two-core boots (PLAN.md M19), both
+                 build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp-, a64-smp-,
+                 a64-smp-gicv3- and a32-smp-kernel the two-core boots
+                 (PLAN.md M19, M25), both
                  cores' trace by ladybug's own fingerprint
   snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
                  GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
@@ -396,6 +397,11 @@ CHECKS = [
     C("a64-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-smp2.kernel.sha1",
                                   "--machine", f"{REPO}/machines/virt-a57-linux-smp2.json",
                                   f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
+      mem=1, est=230),
+    # ... the armsr armv7 one on two Cortex-A15s (PLAN.md M25 MC-2) ...
+    C("a32-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv7-smp2.kernel.sha1",
+                                  "--machine", f"{REPO}/machines/virt-a15-linux-smp2.json",
+                                  f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin"],
       mem=1, est=230),
     # ... and on the GICv3, a redistributor per core (PLAN.md M25 MC-1).
     C("a64-smp-gicv3-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.kernel.sha1",

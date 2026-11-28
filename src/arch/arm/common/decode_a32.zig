@@ -117,6 +117,13 @@ fn unconditional(arch: Arch, x: u32) Insn {
         return i;
     }
     if (!arch.atLeast(.v7a)) return i;
+    // PLDW (the Multiprocessing Extensions'): 1111 01x1 U001 Rn 1111 ...,
+    // which Linux's SMP alternatives use on a core whose MPIDR says MP. A
+    // hint, as PLD is.
+    if (bits(x, 27, 26) == 0b01 and bits(x, 22, 20) == 0b001 and bits(x, 15, 12) == 0xf) {
+        i.op = .pld;
+        return i;
+    }
     // The ARMv7 memory hints and barriers, in the misc space
     // 1111 0101 0111 1111 1111 0000 op imm4 (DDI 0406, A5.7.1). Like the
     // Thumb forms, the barriers order nothing here -- one guest thread,
