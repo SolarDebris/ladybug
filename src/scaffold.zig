@@ -231,6 +231,95 @@ pub fn coverAll(segs: []const loader.Segment, mips: bool) ?Region {
     return .{ .base = base, .size = pow2Ceil(hi - base, 0x10_0000) };
 }
 
+/// Where an ELF's memory is at run time but not in its load image: a
+/// PT_LOAD whose virtual address is not its physical one (`.data`, copied
+/// from flash by the startup code: the FE310's `>ram AT>flash`), and the
+/// allocated sections no PT_LOAD covers (`.bss` and a stack, often in a
+/// PT_NULL). Clustered (16 MiB) into at most `out.len` regions, sizes at
+/// 16 KiB granularity: a firmware's RAM, which a load-address map misses.
+/// Not for MIPS, whose physical addresses are KSEG0's by design.
+pub fn runtimeRam(bytes: []const u8, out: []Region) usize {
+    if (bytes.len < 0x34 or !std.mem.eql(u8, bytes[0..4], "\x7fELF") or bytes[5] != 1) return 0;
+    const is64 = bytes[4] == 2;
+    const rd = struct {
+        fn u(b: []const u8, off: u64, n: u8) ?u64 {
+            if (off + n > b.len) return null;
+            return switch (n) {
+                2 => std.mem.readInt(u16, b[off..][0..2], .little),
+                4 => std.mem.readInt(u32, b[off..][0..4], .little),
+                else => std.mem.readInt(u64, b[off..][0..8], .little),
+            };
+        }
+    }.u;
+    const w: u8 = if (is64) 8 else 4;
+    const phoff = rd(bytes, if (is64) 0x20 else 0x1c, w) orelse return 0;
+    const shoff = rd(bytes, if (is64) 0x28 else 0x20, w) orelse return 0;
+    const phentsize = rd(bytes, if (is64) 0x36 else 0x2a, 2) orelse return 0;
+    const phnum = rd(bytes, if (is64) 0x38 else 0x2c, 2) orelse return 0;
+    const shentsize = rd(bytes, if (is64) 0x3a else 0x2e, 2) orelse return 0;
+    const shnum = rd(bytes, if (is64) 0x3c else 0x30, 2) orelse return 0;
+
+    var ranges: [64][2]u64 = undefined;
+    var n: usize = 0;
+    var loads: [32][2]u64 = undefined; // PT_LOADs by virtual address
+    var nl: usize = 0;
+    for (0..phnum) |k| {
+        const p = phoff + k * phentsize;
+        if ((rd(bytes, p, 4) orelse 0) != 1) continue; // PT_LOAD
+        const vaddr = rd(bytes, p + if (is64) @as(u64, 0x10) else 0x08, w) orelse continue;
+        const paddr = rd(bytes, p + if (is64) @as(u64, 0x18) else 0x0c, w) orelse continue;
+        const memsz = rd(bytes, p + if (is64) @as(u64, 0x28) else 0x14, w) orelse continue;
+        if (memsz == 0) continue;
+        if (nl < loads.len) {
+            loads[nl] = .{ vaddr, vaddr + memsz };
+            nl += 1;
+        }
+        if (vaddr != paddr and n < ranges.len) {
+            ranges[n] = .{ vaddr, vaddr + memsz };
+            n += 1;
+        }
+    }
+    for (0..shnum) |k| {
+        const s = shoff + k * shentsize;
+        const flags = rd(bytes, s + 8, w) orelse continue;
+        if (flags & 2 == 0) continue; // SHF_ALLOC
+        const addr = rd(bytes, s + if (is64) @as(u64, 0x10) else 0x0c, w) orelse continue;
+        const size = rd(bytes, s + if (is64) @as(u64, 0x20) else 0x14, w) orelse continue;
+        if (addr == 0 or size == 0) continue;
+        var covered = false;
+        for (loads[0..nl]) |l| covered = covered or (addr >= l[0] and addr + size <= l[1]);
+        if (!covered and n < ranges.len) {
+            ranges[n] = .{ addr, addr + size };
+            n += 1;
+        }
+    }
+    // Cluster.
+    var m: usize = 0;
+    for (ranges[0..n]) |r| {
+        var joined = false;
+        for (out[0..m]) |*o| {
+            const hi = o.base + o.size;
+            if (r[0] < hi + 0x100_0000 and o.base < r[1] + 0x100_0000) {
+                const lo = @min(o.base, r[0]);
+                o.size = @max(hi, r[1]) - lo;
+                o.base = lo;
+                joined = true;
+                break;
+            }
+        }
+        if (!joined and m < out.len) {
+            out[m] = .{ .base = r[0], .size = r[1] - r[0] };
+            m += 1;
+        }
+    }
+    for (out[0..m]) |*o| {
+        const base = o.base & ~@as(u64, 0x3fff);
+        o.size = pow2Ceil(o.base + o.size - base, 0x4000);
+        o.base = base;
+    }
+    return m;
+}
+
 /// A plugin and model name from a peripheral name: lower case, letters,
 /// digits and `_`.
 pub fn identifier(buf: []u8, name: []const u8) []const u8 {
@@ -338,6 +427,8 @@ const Plan = struct {
     cpu: []const u8 = "",
     flash: ?Region = null,
     ram: ?Region = null,
+    /// A second RAM cluster (a non-Cortex-M ELF's, from `runtimeRam`).
+    extra_ram: ?Region = null,
     extra: [4]?Region = @splat(null),
     vector_table: ?u64 = null,
     entry: ?u64 = null,
@@ -531,9 +622,29 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 try err.print("ladybug scaffold: a raw image for {s} needs a machine file to start from (--machine): only a Cortex-M one carries its own layout\n", .{plan.arch});
                 return 2;
             };
-            plan.ram = coverAll(im.segments, std.mem.startsWith(u8, plan.arch, "mips"));
+            const mips = std.mem.startsWith(u8, plan.arch, "mips");
+            var rt: [2]Region = undefined;
+            const nrt = if (mips) 0 else runtimeRam(bytes, &rt);
             plan.entry = im.entry;
-            try plan.note("memory: one RAM region over the ELF's segments ({s}); a real board's devices (a UART, a timer, an interrupt controller) are not here: start from a machine in machines/ if one is close", .{if (std.mem.startsWith(u8, plan.arch, "mips")) "physical addresses" else "1 MiB granularity"});
+            if (nrt > 0) {
+                // A firmware that runs from flash: its load image is
+                // ROM, its RAM is where .data, .bss and the stack go.
+                var lo: u64 = std.math.maxInt(u64);
+                var hi: u64 = 0;
+                for (im.segments) |s| {
+                    lo = @min(lo, s.addr);
+                    hi = @max(hi, s.addr + s.data.len);
+                }
+                const fb = lo & ~@as(u64, 0xffff);
+                plan.flash = .{ .base = fb, .size = pow2Ceil(hi - fb, 0x1_0000) };
+                plan.ram = rt[0];
+                if (nrt > 1) plan.extra_ram = rt[1];
+                try plan.note("memory: flash (ROM) 0x{x:0>8}, {d} KiB, from the segments' load addresses; RAM 0x{x:0>8}, {d} KiB, from where .data, .bss and the stack run (the ELF's sections){s}; sizes rounded up to a power of two: check them against the part's datasheet", .{ fb, plan.flash.?.size / 1024, rt[0].base, rt[0].size / 1024, if (nrt > 1) ", and a second RAM region (ram2)" else "" });
+            } else {
+                plan.ram = coverAll(im.segments, mips);
+                try plan.note("memory: one RAM region over the ELF's segments ({s})", .{if (mips) "physical addresses" else "1 MiB granularity"});
+            }
+            try plan.note("devices: a real board's UART, timer and interrupt controller are not here: start from a machine in machines/ if one is close (`grep -l` its UART's base address){s}", .{if (std.mem.startsWith(u8, plan.arch, "rv")) "; a RISC-V part's mtime and timer interrupt are its CLINT: \"interrupt_controller\": {\"kind\": \"clint\", \"base\": ...} and \"timebase\" (docs/machine-file.md, \"RISC-V\")" else ""});
         }
     }
 
@@ -606,6 +717,14 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         if (plan.ram) |rr| {
             var r: std.json.ObjectMap = .empty;
             try r.put(a, "name", .{ .string = "ram" });
+            try r.put(a, "kind", .{ .string = "ram" });
+            try r.put(a, "base", try hexStr(a, rr.base));
+            try r.put(a, "size", try hexStr(a, rr.size));
+            try mem.append(.{ .object = r });
+        }
+        if (plan.extra_ram) |rr| {
+            var r: std.json.ObjectMap = .empty;
+            try r.put(a, "name", .{ .string = "ram2" });
             try r.put(a, "kind", .{ .string = "ram" });
             try r.put(a, "base", try hexStr(a, rr.base));
             try r.put(a, "size", try hexStr(a, rr.size));
@@ -878,6 +997,52 @@ test "a Cortex-M memory map from segments and the stack pointer" {
     // MIPS KSEG0 to physical.
     const ms = [_]loader.Segment{.{ .addr = 0x8010_0000, .data = &vt }};
     try testing.expectEqual(0x10_0000, coverAll(&ms, true).?.base);
+}
+
+test "runtimeRam: .data copied from flash and a .bss no PT_LOAD covers are RAM" {
+    // An ELF32 shaped like freedom-e-sdk's FE310 link: text at 0x20400000,
+    // .data at 0x80000000 loaded at 0x2040c764, .bss/.stack at 0x80000178.
+    var b = [_]u8{0} ** 0x200;
+    @memcpy(b[0..4], "\x7fELF");
+    b[4] = 1;
+    b[5] = 1;
+    const put = struct {
+        fn f(buf: []u8, off: usize, v: u32) void {
+            std.mem.writeInt(u32, buf[off..][0..4], v, .little);
+        }
+        fn h(buf: []u8, off: usize, v: u16) void {
+            std.mem.writeInt(u16, buf[off..][0..2], v, .little);
+        }
+    };
+    put.f(&b, 0x1c, 0x40); // phoff
+    put.f(&b, 0x20, 0x100); // shoff
+    put.h(&b, 0x2a, 32);
+    put.h(&b, 0x2c, 2);
+    put.h(&b, 0x2e, 40);
+    put.h(&b, 0x30, 3);
+    // PT_LOAD text, PT_LOAD data (vaddr != paddr)
+    for ([_][3]u32{ .{ 0x2040_0000, 0x2040_0000, 0xc764 }, .{ 0x8000_0000, 0x2040_c764, 0x178 } }, 0..) |ph, k| {
+        const p = 0x40 + k * 32;
+        put.f(&b, p, 1);
+        put.f(&b, p + 8, ph[0]);
+        put.f(&b, p + 0xc, ph[1]);
+        put.f(&b, p + 0x14, ph[2]);
+    }
+    // sections: .text (covered), .data (covered by its PT_LOAD's vaddr), .bss (not)
+    for ([_][2]u32{ .{ 0x2040_0000, 0xc764 }, .{ 0x8000_0000, 0x178 }, .{ 0x8000_0178, 0xa00 } }, 0..) |sh, k| {
+        const s = 0x100 + k * 40;
+        put.f(&b, s + 8, 2); // SHF_ALLOC
+        put.f(&b, s + 0xc, sh[0]);
+        put.f(&b, s + 0x14, sh[1]);
+    }
+    var out: [2]Region = undefined;
+    try testing.expectEqual(1, runtimeRam(&b, &out));
+    try testing.expectEqual(0x8000_0000, out[0].base);
+    try testing.expectEqual(0x4000, out[0].size);
+    // A RAM-loaded image (vaddr == paddr, every section covered): none.
+    put.f(&b, 0x40 + 32 + 0xc, 0x8000_0000);
+    put.f(&b, 0x40 + 32 + 0x14, 0xb78);
+    try testing.expectEqual(0, runtimeRam(&b, &out));
 }
 
 test "the Lua model holds a poll's bits and keeps rw registers" {
