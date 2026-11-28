@@ -306,7 +306,7 @@ instruction where ladybug's trace and a reference's differ.
   "compared": 4159,
   "diverged": true,
   "divergence": {
-    "index": 4158, "pc": "0x80000920", "symbol": "uart_putc+0x8",
+    "index": 4158, "pc": "0x80000920", "symbol": "report+0x2a",
     "differing": ["x15"],
     "ladybug":   { "line": "pc=80000920 x1=... x15=000000e0 ...", "registers": { "pc": "0x80000920", "x15": "0x000000e0", "...": "..." } },
     "reference": { "line": "pc=80000920 x1=... x15=00000060 ...", "registers": { "pc": "0x80000920", "x15": "0x00000060", "...": "..." } },

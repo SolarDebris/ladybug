@@ -4990,6 +4990,92 @@ cluster, and enumerated values, in the SVD reader; regenerating a model
 scaffold wrote before (it extends, never edits). AG-6 is a first cut, to
 be revised after AG-7's trials.
 
+**AG-4, AG-5 design and results (2026-11-27).**
+
+- *Python over the bindings, not Zig in the binary -- decided.* What the
+  server needs splits three ways: the session (run, registers, memory,
+  hooks, snapshots), which the C API already wraps; the JSON objects of
+  AG-1/AG-2, which are Zig writers; and the references for `diff`, which
+  are all Python (qemu_oracle.py, the oracle_*.py, run_arch.py's presets).
+  Python reuses the first and third whole and reaches the second through
+  six new C API calls; Zig would reuse the second and have to drive the
+  oracles through subprocesses anyway, plus write JSON-RPC by hand. MCP's
+  framing is a few dozen lines of `json`, so no SDK (none is in .venv
+  either): standard library only. `ladybug mcp` and `ladybug diff` are the
+  binary replacing itself with `python3 -m ladybug.{mcp,diff}`
+  (src/pylaunch.zig), with `LADYBUG_LIB`/`LADYBUG_BIN` pointing at its own
+  build and `LADYBUG_SRC` at the tree it was built from (the oracles);
+  `zig build` also installs the package under `share/ladybug/python` for a
+  ladybug moved away from its source.
+- *C API version 2* (include/ladybug.h, "an agent's session"): host
+  breakpoints (`setDebug`, as the debugger's: before the instruction, not
+  the first of a run) and watchpoints (one ranged address-space hook over
+  their hull, `stopSoon` after the access, as the debugger's), console text
+  to stop at (an `OutputWatch` now always in front of the console sink:
+  passthrough when empty), console input appended live, the report per
+  machine with `--stop-on unmodelled` per run and `new_only` (do not stop
+  again at an address a run already stopped at -- else a firmware polling
+  an unmodelled register can never be run past it), and the JSON:
+  `lb_stop_json` is `ladybug.emu/1` through `agent_json.writeEmu`, which
+  `emu --json`'s writer moved into (its output unchanged: the agent check
+  compares it), `lb_report_json`, `lb_disas_json`, `lb_symbol_at`,
+  `lb_symbols_json`. Stop kinds 11-14 (breakpoint, watchpoint, unmodelled,
+  output); the JSON stop gains `pc_breakpoint` and `watchpoint`.
+- *Protocol.* MCP 2026-07-28 (per-request `_meta` version, `server/discover`,
+  -32022 for an unknown version, `resultType`) and the initialize-era
+  2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05, which Claude Code speaks
+  today. One machine per server process: 2026-07-28 suggests handles for
+  state across calls, but over stdio a process is its client's session, and
+  a handle would be one more argument on every call for nothing.
+- *Reload is a rebuild.* Swapping one Lua instance inside a live session
+  would mean new plumbing in the system's device list; instead `reload`
+  saves the state to a snapfile, writes the in-memory snapshots out to
+  files, builds the machine again from its files (every plugin and the
+  machine file re-read) and restores the state forced. Every plugin kind
+  and machine-file edits come for free. The cost, documented: a Lua
+  device's `self` comes back as saved, so a field a new `create` adds is
+  not there after the restore (module-level tables like scaffold's
+  `HOLD_SET` are code and take the edit).
+- *Diff.* Both sides as text trace lines; ladybug's device accesses from
+  its own binary trace (each `mem` record's instruction index is the count
+  of `insn`/`fault_insn` records before it), and the reference's too when
+  it is a binary trace. QEMU presets are run_arch.ARCHES with its
+  `oracle_trace`, `ladybug_machine` and `fold_fetch_faults` (imported, not
+  copied); tools/qemu_trace_diff.py is now the `qemu-m:BOARD` reference
+  with its old command line.
+- Symbols skip assembler-local `.L` labels (RISC-V's `.L0 ` named every
+  pc of the riscv suites).
+- Checks: tests/capi/test_capi.c (each v2 call on hello, with and without
+  its UART); python/tests/test_agent.py and test_mcp.py (protocol, tools,
+  edit-reload-restore, a planted divergence against a recorded trace);
+  tests/firmware/mcp_check.py (percommit `mcp`, 17 checks, a real `ladybug
+  mcp` over stdio): the PLC's loop from the RCC stop at SystemInit through
+  the PWR.CSR bit 16 poll, scaffold from the session's report, bit 17,
+  edit, reload, restore, rerun to `main`; MicroPython's
+  CLOCK.EVENTS_LFCLKSTARTED by SVD name; a 16550 whose LSR reads bit 7 set
+  found at riscv t_alu's instruction 4158 (x15 0xe0 against QEMU's 0x60,
+  the read of 0x10000005 the last access) against QEMU, a recorded trace
+  and `ladybug diff`. A headless Claude Code (`claude -p --mcp-config`)
+  connected and drove open/run/registers.
+
+The gate (Debug against this commit's ReleaseFast, a fresh worktree):
+0 failed, 0 skipped -- trace 79 of 79 identical (and -opt1, -defer),
+snapshot 79 restore exactly, fuzz 17 of 17, agent 14 of 14, `mcp` 17 of
+17 in 15 s, python 69 passed, run-c/run-lua pass=60, every kernel
+fingerprint, arch all. The first full run failed `mcp`'s four QEMU-diff
+checks: the gate's `LADYBUG_PYTHON` is the pytest venv, without the
+pyelftools the oracles need, and the diff ran them under its own
+interpreter; diff.py now picks one that imports elftools
+(`$LADYBUG_ORACLE_PYTHON`, its own, `python3`), and unit, agent, mcp and
+python were rerun against the rebuilt Debug binary (the change is Python
+only).
+
+Not done: wall-clock bounds on a run (runs are bounded by instructions
+only; the bindings are single-threaded); reloading one plugin without
+restoring every device's `self` as saved (a per-device fresh restore needs
+the system's restore to skip chosen devices); `diff` from a snapshot (both
+sides from reset); a second machine per server.
+
 ---
 
 ## 5. Lessons carried over

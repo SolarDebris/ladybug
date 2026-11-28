@@ -84,6 +84,25 @@ def oracle_dir() -> str:
     raise DiffError("the QEMU oracles (tests/firmware) are not here: set LADYBUG_SRC to a ladybug source tree")
 
 
+_oracle_python: str | None = None
+
+
+def oracle_python() -> str:
+    """The interpreter the oracles run under: they need pyelftools, which
+    the one running this may lack (`LADYBUG_PYTHON` can be a venv made for
+    pytest). `$LADYBUG_ORACLE_PYTHON`, else this one, else `python3`, the
+    first that imports elftools."""
+    global _oracle_python
+    if _oracle_python:
+        return _oracle_python
+    cands = [os.environ.get("LADYBUG_ORACLE_PYTHON"), sys.executable, shutil.which("python3")]
+    for c in cands:
+        if c and subprocess.run([c, "-c", "import elftools"], capture_output=True).returncode == 0:
+            _oracle_python = c
+            return c
+    raise DiffError("no Python with pyelftools for the QEMU oracles: set LADYBUG_ORACLE_PYTHON")
+
+
 def _run_arch():
     d = oracle_dir()
     for p in (d, os.path.join(d, "arch")):
@@ -199,7 +218,13 @@ def run_reference(ref: str, image: str, max_insns: int, workdir: str, *, lb: str
         a = dict(ra.ARCHES[arg])
         if oracle_args:
             a["oflags"] = list(a.get("oflags", [])) + shlex.split(oracle_args)
-        lines = [l for l in ra.oracle_trace(a, image, "qemu", max_insns, out) if l.startswith("pc=")]
+        # run_arch.oracle_trace runs the oracle under sys.executable.
+        py, saved = oracle_python(), sys.executable
+        sys.executable = py
+        try:
+            lines = [l for l in ra.oracle_trace(a, image, "qemu", max_insns, out) if l.startswith("pc=")]
+        finally:
+            sys.executable = saved
         cmd = [a["oracle"]] + a.get("oflags", [])
         return {"kind": "qemu", "preset": arg, "lines": lines, "command": cmd}
     if kind in ("qemu-m", "oracle") or kind in PRESET_ORACLES:
@@ -212,7 +237,7 @@ def run_reference(ref: str, image: str, max_insns: int, workdir: str, *, lb: str
         path = os.path.join(oracle_dir(), os.path.basename(script))
         if not os.path.exists(path):
             raise DiffError(f"no oracle {script!r} in {oracle_dir()}")
-        cmd = [sys.executable, path, "--trace-file", out, "--max-insns", str(max_insns)] + extra + \
+        cmd = [oracle_python(), path, "--trace-file", out, "--max-insns", str(max_insns)] + extra + \
             shlex.split(oracle_args) + [image]
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout + 60)
