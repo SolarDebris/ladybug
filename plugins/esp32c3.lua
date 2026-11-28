@@ -15,6 +15,10 @@
 --   uart      hw/char/esp32_uart.c with esp32c3_uart.c's changes: the TX
 --             FIFO drains at once to the console (UART0; UART1 has no
 --             backend and drops what it is sent), no receive.
+--             `"esp32": true` is the plain esp32_uart.c, as the ESP32
+--             (plugins/esp32.lua's machine) has it: CONF1 held as written
+--             (its thresholds 7 bits, TOUT_THRD in units of 8 bit times),
+--             AUTOBAUD a register of its own, 0x60 written as any register.
 --   system    SYSTEM's clock registers and the CPU-to-CPU interrupts.
 --   gpio      the boot strap.
 --   spi       SPI1, the flash controller and the gd25q32 flash chip on it.
@@ -120,6 +124,7 @@ end
 
 function uart.create(dev, args)
   local self = {
+    esp32 = args.esp32 == true,
     console = args.console == true,
     -- Console input (`"rx": "console"`): taken in, as much as the FIFO
     -- has room for, every `poll` instructions while the receive timeout
@@ -229,7 +234,7 @@ end
 
 function uart.read(self, dev, offset, size)
   if offset >= UART_REG_CNT * 4 then return 0 end
-  if offset == CONF1 then return self.conf1 end
+  if offset == CONF1 and not self.esp32 then return self.conf1 end
   if offset == FIFO then
     if self.rx_cnt == 0 and self.rx_rd == self.rx_wr then return 0xee end
     local r = self.rx_mem[self.rx_rd] or 0
@@ -249,7 +254,24 @@ end
 function uart.write(self, dev, offset, size, value)
   value = u32(value)
   if offset >= UART_REG_CNT * 4 then return end
-  if offset == CONF0 then
+  if self.esp32 and (offset == CONF0 or offset == CONF1) then
+    -- esp32_uart.c's own CONF0 and CONF1.
+    self.reg[offset // 4] = value
+    if offset == CONF0 then
+      if value & (1 << 17) ~= 0 then
+        rx_fifo_reset(self)
+        dev:cancel(U_TOUT)
+        self.tout_expire = -1
+      end
+    else
+      self.tx_empty_threshold = (value >> 8) & 0x7f
+      self.rx_full_threshold = value & 0x7f
+      self.rx_tout_thres = 8 * ((value >> 24) & 0x7f)
+      self.rx_tout_ena = (value >> 31) & 1 ~= 0
+      set_rx_timeout(self, dev)
+      uart_irq(self, dev)
+    end
+  elseif offset == CONF0 then
     -- AUTOBAUD_EN (bit 27) into the ESP32 layout's AUTOBAUD register.
     local ab = (value >> 27) & 1
     self.reg[RXD_CNT // 4] = (ab ~= 0) and 0x3ff or 0
@@ -261,7 +283,7 @@ function uart.write(self, dev, offset, size, value)
       dev:cancel(U_TOUT)
       self.tout_expire = -1
     end
-  elseif offset == C3_MEM_CONF then
+  elseif offset == C3_MEM_CONF and not self.esp32 then
     self.rx_tout_thres = (value >> 16) & 0x3ff
     return
   elseif offset == CONF1 then
@@ -763,6 +785,11 @@ function spi.write(self, dev, offset, size, value)
 end
 
 M.spi = spi
+
+-- The flash chip alone, for plugins/esp32.lua's SPI controller (its
+-- require("esp32c3").m25p80): `f` a chip's state as spi.create makes it, the
+-- functions' `self` a table with the storage's flash_base and flash_size.
+local M25P80 = { reset = flash_reset, transfer8 = transfer8, deselect = deselect, txrx = txrx }
 
 ---------------------------------------------------------------------------
 -- extmem: hw/misc/esp32c3_cache.c, the cache's registers and its MMU (128
@@ -2778,4 +2805,4 @@ end
 
 M.timg = timg
 
-return { name = "esp32c3", models = M }
+return { name = "esp32c3", models = M, m25p80 = M25P80 }
