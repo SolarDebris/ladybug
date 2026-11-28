@@ -5247,6 +5247,111 @@ restoring every device's `self` as saved (a per-device fresh restore needs
 the system's restore to skip chosen devices); `diff` from a snapshot (both
 sides from reset); a second machine per server.
 
+### M28 — Rehosting, bug finding and reach (proposed 2026-11-28)
+
+What M27's tools make possible next: agents that rehost faster than by
+modelling every register, a fuzzer that gets past checks and finds bugs
+that don't crash, the target's outside world, and ladybug usable outside
+this repo. Eighteen features in six workstreams; each lands with its own
+gate check, docs and (where it is an agent's tool) an MCP tool and a
+line in the rehost skill.
+
+**W1. Models without modelling every register.**
+- **RH-1. A peripheral model library.** plugins/lib/: reusable Lua models
+  of the common IP blocks -- STM32 RCC/PWR/FLASH/GPIO/USART/TIM/SysTick
+  (by IP version, F1/F4/L4/H7 families), nRF CLOCK/POWER/UARTE/RTC/GPIOTE,
+  Espressif UART/TIMG/SYSTIMER, 16550, PL011, SP804 -- each with a
+  manifest (SVD peripheral names and versions it matches, the registers
+  and behaviours it covers, what it leaves out). `scaffold` matches the
+  report's/SVD's peripherals against the manifests and wires the library
+  model in instead of a stub. Acceptance: the PLC/CNC/MicroPython images
+  and AG-7's trial firmware boot further on library models alone than on
+  scaffold's stubs, by the report's measure.
+- **RH-2. High-level emulation of functions (HALucinator-style).** A
+  machine file or MCP call replaces a function (by symbol or address) with
+  a Lua handler that reads arguments and sets the return value by the
+  target's calling convention (AAPCS, RISC-V, Xtensa windowed, MIPS o32,
+  SysV x86-64): HAL_UART_Transmit/Receive, HAL_Delay/HAL_GetTick,
+  esp_flash_read, printf-family to the console. A library of handlers for
+  STM32 HAL, nRF SDK/Zephyr and ESP-IDF. Traces mark replaced calls.
+- **RH-3. Library function recognition in stripped images.** Signatures
+  (FLIRT-like: masked byte patterns plus call-graph context) built from
+  the HAL/RTOS/libc objects the repo's toolchains compile; `ladybug
+  identify` names functions in a stripped image, feeding RH-2, the report
+  and scaffold. Acceptance: the repo's own images, stripped, get their HAL
+  and RTOS functions named with measured precision/recall.
+- **RH-4. Triage.** `ladybug triage --json`: architecture, base, entry,
+  vector table, RTOS (FreeRTOS/Zephyr/ThreadX/NuttX) and SDK with
+  version, compiler, interesting strings, and the static device map --
+  which functions touch which MMIO addresses, from constant propagation
+  over the lifted IR. The rehost skill's first step.
+
+**W2. Agents exploring in parallel, and measuring themselves.**
+- **AG-8. Forked sessions in MCP.** `fork` a session from a snapshot N
+  ways (copy-on-write over the dirty-page snapshots), run candidate models
+  in each, compare progress, keep the best; several machines per server.
+- **AG-9. A rehosting benchmark.** tests/agent-bench/: a fixed set of
+  firmware (from AG-7 and RH-1's targets) with goals (console text, main
+  loop, a function reached), a runner that gives fresh agents the skill
+  and tools and scores success, iterations and time. Regression for the
+  tooling and the skill.
+
+**W3. The fuzzer past checks, finding what doesn't crash.**
+- **FZ-3. Comparison logging (CmpLog / input-to-state).** Log the
+  operands of compares and of memcmp/strcmp-family calls (recognised by
+  RH-3 or symbols) per exec; mutate by replacing input bytes that match
+  one operand with the other. Acceptance: FZ-1's targets found from an
+  all-zero seed within the Debug gate's budget.
+- **FZ-4. Sanitizers.** Heap: hook the allocator (malloc/free, newlib,
+  pvPortMalloc/vPortFree, k_malloc, heap_caps_malloc) with redzones and
+  quarantine: overflow, use-after-free, double free. Stack: guard below
+  each task's stack (from the RTOS's TCBs) and a canary check. Null page
+  and code writes. Reported as crashes with the access and the
+  allocation's backtrace.
+- **FZ-5. Crash triage.** Deduplicate by stop kind and backtrace hash;
+  minimise each crash input; classify (bad PC, write-what-where, read
+  out of bounds, sanitizer kind); `fuzz --json` and an MCP tool list them.
+- **AN-1. Data-flow queries.** src/ir/taint.zig exposed: "where does the
+  input (UART, fuzz buffer, a memory range) reach", "what decides this
+  branch", as CLI and MCP tools.
+- **AN-2. Reverse watchpoints as a tool.** "When was this byte last
+  written, by which instruction", "what was this register N instructions
+  ago", over M12.SI's reverse execution, in MCP.
+
+**W4. The target's world.**
+- **IO-1. Networking.** An Ethernet MAC model (STM32 ETH, the ESP32's
+  EMAC, virtio-net/ smc91x where QEMU has one to compare) and the ESP
+  Wi-Fi as a packet interface, bridged to a host TAP device, a pcap file,
+  or a fuzz input. Acceptance: an lwIP/ESP-IDF example answers a ping and
+  a TCP echo; packet fuzzing finds a planted parser bug.
+- **IO-2. Bus devices.** I2C and SPI bus models with attachable device
+  models -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306
+  display (framebuffer dumped as an image) -- plus flash/NVS/FAT/LittleFS
+  images mounted from host files.
+- **IO-3. USB.** A USB device controller model (STM32 OTG_FS, nRF USBD)
+  exposed to the host over usbip, and USB descriptor/setup fuzzing.
+- **IO-4. Recorded hardware as a reference.** A trace format for device
+  accesses recorded on real hardware (from a logic analyser, a debugger
+  log or an ETM/ITM trace the user records -- ladybug never drives the
+  hardware); `ladybug diff --reference hw:FILE` and replay of recorded
+  register values as a model (ladybug's M18 replay, per device).
+
+**W5. Outside the repo.**
+- **PK-1. Packaging.** Release builds for Linux x86-64/aarch64 and macOS,
+  a Docker image with the toolchains, QEMU and the oracles, and the
+  Python bindings as a wheel (pyproject already exists) bundling
+  libladybug. A one-command setup for an agent on another machine.
+- **PK-2. Ghidra and IDA.** Coverage (drcov exists; Lighthouse format),
+  plus a Ghidra script / IDA plugin importing RH-3's names, RH-4's device
+  map and SVD peripherals as memory blocks and labels.
+- **PK-3. Behavioural diff of two firmware versions.** Run the same input
+  on both, align by function (RH-3 names or symbols), and report where
+  control flow, device accesses or output diverge -- for patch analysis.
+
+Order: W1 and W3 first (RH-1+RH-2, RH-3+RH-4, FZ-3..5), then W2 and AN-1/2,
+then W4 and W5. Acceptance per item as above; all existing gate results
+unchanged.
+
 ---
 
 ## 5. Lessons carried over
