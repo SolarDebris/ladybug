@@ -40,7 +40,9 @@
 -- again at the next chance); a STALL ends the URB with -EPIPE. The bus is
 -- run after each poll and after each register write that may let it move.
 -- A control transfer starts args.gap instructions (default 5000) after
--- the last one ended, as a host's go in later frames. `"log": true`
+-- the last one ended, as a host's go in later frames, and args.recovery
+-- (default 20000) after a bus reset (the reset recovery time); a SETUP the
+-- driver flushes from the RX FIFO before taking it is sent again. `"log": true`
 -- writes one line per control transfer.
 --
 -- Leaves out: DMA mode (GAHBCFG.DMAEN; the FS core has none), host mode,
@@ -123,11 +125,13 @@ function otg.create(dev, args)
               debounce = math.tointeger(args.debounce) or 50000, sof = math.tointeger(args.sof) or 168000,
               log = args.log and true or false,
               cid = math.tointeger(args.cid) or 0x00001200, snpsid = math.tointeger(args.snpsid) or 0x4F54281A,
-              -- GHWCFG2: 4 device endpoints, FS PHY, dedicated FIFOs; GHWCFG3:
-              -- a 320-word (1.25 KB) data FIFO; GHWCFG4: dedicated TX FIFOs.
-              hwcfg2 = math.tointeger(args.ghwcfg2) or 0x229DCD20, hwcfg3 = math.tointeger(args.ghwcfg3) or 0x014001E8,
+              -- An F407's OTG_FS as it reads (TinyUSB's dwc2_info.md): GHWCFG2
+              -- slave only, a dedicated FS PHY, 3+1 device endpoints; GHWCFG3
+              -- the data FIFO's depth (512 words, as the register says);
+              -- GHWCFG4 dedicated TX FIFOs.
+              hwcfg2 = math.tointeger(args.ghwcfg2) or 0x229DCD20, hwcfg3 = math.tointeger(args.ghwcfg3) or 0x020001E8,
               hwcfg4 = math.tointeger(args.ghwcfg4) or 0x0FF08030,
-              gap = math.tointeger(args.gap) or 5000,
+              gap = math.tointeger(args.gap) or 5000, recovery = math.tointeger(args.recovery) or 20000,
               urbs = 0, setups = 0, stalls = 0, next_sof = 0, ctrl_done_at = 0 }
   reset(s)
   dev:host_poll(0)
@@ -429,6 +433,9 @@ local function bus_reset(self, dev)
     done(self, dev, c, ESHUTDOWN, "")
   end
   self.gint = self.gint | G_USBRST | G_ENUMDNE
+  -- The reset recovery time (USB 2.0 7.1.7.3: 10 ms) before the next
+  -- SETUP: the driver resets its endpoints (TinyUSB flushes the RX FIFO).
+  self.ctrl_done_at = dev:icount() + self.recovery - self.gap
   if self.log then dev:log("usb: bus reset") end
 end
 
@@ -601,7 +608,12 @@ function otg.write(self, dev, offset, size, value)
     self.gint = self.gint & ~(v & G_W1C)
   elseif o == GRSTCTL then
     if v & 1 ~= 0 then core_reset(self) end
-    if v & 0x10 ~= 0 then self.rxq, self.rxcur, self.rxwords = {}, nil, 0 end
+    if v & 0x10 ~= 0 then
+      self.rxq, self.rxcur, self.rxwords = {}, nil, 0
+      -- A SETUP flushed before the driver took it: the host sends it again
+      -- (it saw no data or status stage).
+      if self.ctrl and self.ctrl.stage == "handover" and not self.ctrl.taken then self.ctrl.stage = "setup" end
+    end
     if v & 0x20 ~= 0 then
       local num = (v >> 6) & 0x1f
       for n = 0, self.neps - 1 do

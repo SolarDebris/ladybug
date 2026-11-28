@@ -39,7 +39,9 @@ networking and USB, each on real firmware built by firmware/build_io.sh.
         through "usb": {"fuzz": true}; fuzzing from it finds the planted
         overflow in SEND_ENCAPSULATED_COMMAND's handler, the same exec on
         two runs with one seed, and the crash replays; scaffold wires
-        stm32.otg_fs; a socket in use is refused
+        stm32.otg_fs; the same model under TinyUSB's dcd_dwc2 (the cross-
+        check: QEMU has no USB device controller); MCP usb; a socket in use
+        is refused
 
 Exit 0 all passed, 1 a check failed, 2 skipped (an image is missing:
 firmware/build_io.sh; or mkfs.fat for none -- the image is prebuilt).
@@ -657,6 +659,7 @@ def t_net(lb, tmp):
 # -- IO-3 ---------------------------------------------------------------------------------
 
 USB_F407 = os.path.join(IMG, "stm32f407-usb", "app.elf")
+USB_TUSB = os.path.join(IMG, "stm32f407-tinyusb", "app.elf")
 USB_MACHINE = os.path.join(HERE, "io", "f407-usb.json")
 
 
@@ -746,6 +749,38 @@ def t_usb(lb, tmp):
           and uj.get("configuration") == 1 and uj.get("stalls", 0) >= 1 and uj.get("unlinks") == 1
           and (j.get("stop") or {}).get("kind") == "input_exhausted",
           f"usb: emu --json usb {uj}; the run ended when the client left: {(j.get('stop') or {}).get('text')}")
+
+    # The cross-check (QEMU has no USB device controller): the same model
+    # under another driver stack, TinyUSB's dcd_dwc2 -- the same host
+    # session, the same results where the stacks agree.
+    if os.path.exists(USB_TUSB):
+        mt = usb_machine(d, {"usbip": sock + "-tu", "exit_on_detach": True}, name="tinyusb.json")
+
+        def tu_session(c):
+            r2 = {"devlist": c.devlist()}
+            r2["import"] = c.imp(r2["devlist"][0]["busid"])
+            r2["enum"] = U.enumerate_device(c)
+            r2["cdc"] = U.cdc_echo(c, r2["enum"])
+            return r2
+        rt, ot, _ = with_usb_client([lb, "emu", "-M", mt, USB_TUSB, "--max-insns", "4000000000", "--json"],
+                                    sock + "-tu", tu_session)
+        try:
+            jt = json.loads(ot)
+        except ValueError:
+            jt = {}
+        et, ct = rt.get("enum") or {}, rt.get("cdc") or {}
+        same = [a[1] == b[1] for a, b in zip(et.get("steps") or [], steps)]
+        check(not rt.get("error") and et.get("configured") and (et.get("device") or {}).get("vid") == 0xcafe
+              and (et.get("strings") or {}).get("product") == "ladybug TinyUSB CDC" and ct.get("echo_ok")
+              and ct.get("unlink_ok") and ct.get("encapsulated_command") == -32 and all(same) and len(same) == len(steps)
+              and "cdc: echoed 7 bytes (83 total)" in (jt.get("console") or ""),
+              f"usb: the same model under TinyUSB's dcd_dwc2: {(et.get('device') or {}).get('vid', 0):04x}:"
+              f"{(et.get('device') or {}).get('pid', 0):04x}, {len(et.get('steps') or [])} control transfers with "
+              f"the statuses ST's stack gave ({sum(same)} of {len(steps)}), echoes {ct.get('echo_ok')}, unlink "
+              f"{ct.get('unlink_status')}, SEND_ENCAPSULATED_COMMAND STALLed (TinyUSB has none) "
+              f"{ct.get('encapsulated_command') == -32}" + (f" -- {rt.get('error')}" if rt.get("error") else ""))
+    else:
+        check(False, f"usb: {os.path.relpath(USB_TUSB, ROOT)} missing (firmware/build_io.sh f407tusb)")
 
     # The session as a seed: records in the fuzz input's format.
     rec_path = os.path.join(d, "session.bin")
@@ -917,7 +952,7 @@ def t_usb(lb, tmp):
 # -- driver ---------------------------------------------------------------------------------
 
 PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH]),
-         "net": (t_net, [NET_AN385, NET_F407]), "usb": (t_usb, [USB_F407])}
+         "net": (t_net, [NET_AN385, NET_F407]), "usb": (t_usb, [USB_F407, USB_TUSB])}
 
 
 def main():
