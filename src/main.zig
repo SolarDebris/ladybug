@@ -63,6 +63,11 @@ const usage =
     \\                  recorded hardware (docs/hw-trace.md): convert a
     \\                  debugger log, an ITM/SWO capture or a logic
     \\                  analyser's export, and summarise one
+    \\  bdiff -M MACHINE OLD NEW [--console-in F] [--input F]
+    \\                  run two versions of a firmware on the same input,
+    \\                  align them by function, and report where control
+    \\                  flow, device accesses or output diverge as JSON
+    \\                  (`ladybug bdiff --help`)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -311,8 +316,10 @@ fn dispatch(
             try out.print("ladybug {s}\n", .{ladybug.version});
             break :blk 0;
         },
-        .run => cmdRun(gpa, io, rest, out, err),
-        .info => cmdInfo(gpa, rest, out, err),
+        // KVM is Linux's: a build for another host (PLAN.md M28 PK-1) says so
+        // rather than make Linux syscalls there.
+        .run => if (ladybug.host.is_linux) cmdRun(gpa, io, rest, out, err) else kvmOnly(err),
+        .info => if (ladybug.host.is_linux) cmdInfo(gpa, rest, out, err) else kvmOnly(err),
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
         .trace => cmdTrace(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
@@ -322,7 +329,7 @@ fn dispatch(
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .identify => ladybug.identify.run(gpa, io, rest, out, err),
         .triage => ladybug.triage.run(gpa, io, rest, out, err),
-        .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
+        .kvmcheck => if (ladybug.host.is_linux) cmdKvmcheck(gpa, io, rest, out, err) else kvmOnly(err),
         // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
         // and the first divergence from a reference.
         .mcp => blk: {
@@ -338,7 +345,16 @@ fn dispatch(
             out.flush() catch {};
             break :blk ladybug.pylaunch.exec(gpa, io, env, .hwtrace, rest, err);
         },
+        .bdiff => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .bdiff, rest, err);
+        },
     };
+}
+
+fn kvmOnly(err: *Io.Writer) !u8 {
+    try err.writeAll("ladybug: this command runs a guest under KVM, which needs a Linux host; `emu`, `fuzz` and the static tools work here\n");
+    return 3;
 }
 
 fn cmdRun(
@@ -1623,6 +1639,7 @@ fn cmdSnapshot(
         try err.writeAll("ladybug: usage: ladybug snapshot <file> | snapshot info FILE | snapshot diff A B\n");
         return 2;
     }
+    if (!ladybug.host.is_linux) return kvmOnly(err);
     const bytes = Io.Dir.cwd().readFileAlloc(io, args[0], gpa, .unlimited) catch |e| {
         try err.print("ladybug: cannot read '{s}': {t}\n", .{ args[0], e });
         return 1;

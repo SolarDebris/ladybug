@@ -35,6 +35,11 @@ goes back in time (`reverse`). `tests/agent-bench/` measures agents
 rehosting with these tools (it spends agent tokens: not in the gate).
 `ladybug diff` is the same divergence finder on the command line.
 
+On a machine without this checkout, `tools/setup.sh --from DIST/` (a
+release directory from `tools/release.py build`) or `tools/setup.sh
+--docker` installs ladybug, checks it and registers the MCP server
+(docs/packaging.md).
+
 ## Layout
 
 | Where | What |
@@ -47,7 +52,8 @@ rehosting with these tools (it spends agent tokens: not in the gate).
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
 | `plugins/` | shipped peripheral models (Lua, C); `plugins/lib/` the model library scaffold wires in (docs/model-library.md), `plugins/hle/` the high-level handler libraries (docs/hle.md) |
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
-| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`) and `ladybug diff` (`diff.py`) |
+| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`) and `ladybug bdiff` (`bdiff.py`, docs/bdiff.md) |
+| `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
 | `src/identify.zig`, `src/triage.zig`, `src/sigs/`, `tools/sigs/` | static analysis: library functions by signature, triage and the static device map (docs/static-analysis.md) |
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |

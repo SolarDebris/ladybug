@@ -20,6 +20,7 @@
 //!     rather than attempted.
 
 const std = @import("std");
+const host = @import("host.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const root = @import("root.zig");
@@ -352,7 +353,7 @@ fn writeTempJson(m: *Machine, json: []const u8) ![]const u8 {
     var i: u32 = 0;
     while (i < 64) : (i += 1) {
         const path = try std.fmt.allocPrint(m.arena.allocator(), "{s}/ladybug-capi-{d}-{x}.json", .{
-            dir, std.os.linux.getpid(), seed +% @as(u64, i) *% 0x9e37_79b9_7f4a_7c15,
+            dir, host.getpid(), seed +% @as(u64, i) *% 0x9e37_79b9_7f4a_7c15,
         });
         const f = Io.Dir.cwd().createFile(m.io, path, .{ .exclusive = true }) catch |e| switch (e) {
             error.PathAlreadyExists => continue,

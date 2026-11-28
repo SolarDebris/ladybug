@@ -435,6 +435,11 @@ class Machine:
     ):
         if (machine is None) == (machine_json is None):
             raise ArgumentError("give either a machine file or machine_json, not both")
+        # A wheel (PLAN.md M28 PK-1) bundles the install prefix: its lib/
+        # holds the shipped plugins (uart.lua, ...) a machine names bare.
+        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_prefix", "lib")
+        if os.path.isdir(bundled):
+            plugin_dirs = [*plugin_dirs, bundled]
         L = _capi.lib()
         self._handle = None
         self._hooks: dict[int, Hook] = {}

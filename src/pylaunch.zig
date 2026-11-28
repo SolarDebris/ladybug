@@ -1,5 +1,6 @@
-//! `ladybug mcp` and `ladybug diff` (PLAN.md M27 AG-4, AG-5): both are
-//! Python (python/ladybug/mcp.py, python/ladybug/diff.py) over the C API's
+//! `ladybug mcp`, `ladybug diff` and `ladybug bdiff` (PLAN.md M27 AG-4,
+//! AG-5, M28 PK-3): all are Python (python/ladybug/mcp.py, diff.py,
+//! bdiff.py) over the C API's
 //! bindings, so this command only finds them and replaces the process with
 //! the interpreter -- stdin and stdout pass straight through, which an MCP
 //! client on stdio needs.
@@ -10,9 +11,10 @@
 //!   - `LADYBUG_BIN`: this binary (the diff and `scaffold` run it);
 //!   - `LADYBUG_SRC`: the source tree it was built from (the QEMU oracles
 //!     in tests/firmware), unless already set;
-//!   - `PYTHONPATH`: the package -- the source tree's `python/` when it is
-//!     still there, else the copy `zig build` installs in
-//!     `share/ladybug/python`.
+//!   - `PYTHONPATH`: the package -- `$LADYBUG_PYTHONPATH` when it holds
+//!     one (the wheel's console script sets it, PLAN.md M28 PK-1), else
+//!     the source tree's `python/` when it is still there, else the copy
+//!     `zig build` installs in `share/ladybug/python`.
 //! The interpreter is `$LADYBUG_PYTHON`, else `python3` on the PATH.
 
 const std = @import("std");
@@ -20,7 +22,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 
-pub const Tool = enum { mcp, diff, hwtrace };
+pub const Tool = enum { mcp, diff, hwtrace, bdiff };
 
 fn exists(io: Io, path: []const u8) bool {
     Io.Dir.accessAbsolute(io, path, .{}) catch return false;
@@ -28,7 +30,12 @@ fn exists(io: Io, path: []const u8) bool {
 }
 
 /// Where the package is: the directory to put on PYTHONPATH, or null.
-pub fn packageDir(gpa: Allocator, io: Io, prefix: []const u8) !?[]u8 {
+pub fn packageDir(gpa: Allocator, io: Io, prefix: []const u8, given: ?[]const u8) !?[]u8 {
+    if (given) |dir| {
+        const init = try std.fs.path.join(gpa, &.{ dir, "ladybug", "__init__.py" });
+        defer gpa.free(init);
+        if (exists(io, init)) return try gpa.dupe(u8, dir);
+    }
     const src = try std.fs.path.join(gpa, &.{ build_options.src_root, "python" });
     const src_init = try std.fs.path.join(gpa, &.{ src, "ladybug", "__init__.py" });
     defer gpa.free(src_init);
@@ -52,13 +59,13 @@ pub fn exec(gpa: Allocator, io: Io, env: *std.process.Environ.Map, tool: Tool, a
     defer gpa.free(exe);
     const bin_dir = std.fs.path.dirname(exe) orelse ".";
     const prefix = std.fs.path.dirname(bin_dir) orelse ".";
-    const pkg = try packageDir(gpa, io, prefix) orelse {
+    const pkg = try packageDir(gpa, io, prefix, env.get("LADYBUG_PYTHONPATH")) orelse {
         try err.print("ladybug {t}: the Python package (python/ladybug) is neither in the source tree ({s}) nor installed under {s}/share/ladybug/python\n", .{ tool, build_options.src_root, prefix });
         return 3;
     };
     defer gpa.free(pkg);
 
-    const lib = try std.fs.path.join(gpa, &.{ prefix, "lib", "libladybug.so" });
+    const lib = try std.fs.path.join(gpa, &.{ prefix, "lib", if (@import("builtin").os.tag == .macos) "libladybug.dylib" else "libladybug.so" });
     defer gpa.free(lib);
     if (exists(io, lib)) try env.put("LADYBUG_LIB", lib);
     try env.put("LADYBUG_BIN", exe);
@@ -74,6 +81,7 @@ pub fn exec(gpa: Allocator, io: Io, env: *std.process.Environ.Map, tool: Tool, a
         .mcp => "ladybug.mcp",
         .diff => "ladybug.diff",
         .hwtrace => "ladybug.hwtrace",
+        .bdiff => "ladybug.bdiff",
     } });
     try argv.appendSlice(gpa, args);
     try err.flush();

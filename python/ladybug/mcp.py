@@ -304,6 +304,30 @@ TOOLS = [
            "format": {"type": "string"}, "output": {"type": "string"}, "device": {"type": "string"},
            "dwt": {"type": "object"}},
           required=["action", "input"]),
+    # PLAN.md M28 PK-3: two versions of a firmware on the same input.
+    _tool("bdiff", "Diff two firmware versions' behaviour",
+          "Patch analysis (`ladybug bdiff`, ladybug.bdiff/1): run two versions of a firmware under ladybug on the same "
+          "input and report where their behaviour parts -- aligned by function name (the images' symbols, else "
+          "`identify`'s for stripped images), never by address. control_flow.divergences: each place the runs part "
+          "(kind call: a different function next, with `in` the caller; path: a different branch inside one function, "
+          "with `branch` the instruction where; ended), then where they resynced; per-function call and instruction "
+          "counts that differ, and functions only one ran. device: the device accesses only one made, by function, "
+          "and the first that differs. output: the console's first differing byte and a line diff. "
+          "`old` defaults to the open machine's image and `machine` to its machine file. No machine needs to be open "
+          "if both are given.",
+          {"old": {"type": "string", "description": "The first version (default: the open machine's image)."},
+           "new": {"type": "string", "description": "The second version."},
+           "machine": {"type": "string", "description": "The machine file for both (default: the open machine's)."},
+           "machine_b": {"type": "string", "description": "A different machine file for the second version."},
+           "console_in": {"type": "string", "description": "The console input both runs receive (text)."},
+           "console_in_file": {"type": "string", "description": "... or a file of it."},
+           "input_hex": {"type": "string", "description": "The fuzz-stream input both read (hex), as emu --input."},
+           "input_file": {"type": "string", "description": "... or a file of it."},
+           "max_insns": {"type": "integer", "minimum": 1, "description": "Per run (default 1000000)."},
+           "align": {"type": "string", "enum": ["auto", "symbols", "identify"]},
+           "limit": {"type": "integer", "minimum": 1, "description": "Most rows per list (default 30)."},
+           "timeout": {"type": "number"}},
+          required=["new"], read_only=True),
     _tool("close", "Close the machine", "Close the open machine.", destructive=True),
     # M28 AN-1: data-flow queries over the taint tracker's labels.
     _tool("dataflow", "Data-flow query",
@@ -1249,6 +1273,45 @@ class Session:
             return hwtrace.info(header, recs)
         except (hwtrace.TraceError, OSError, KeyError, ValueError) as e:
             raise ToolError(f"hwtrace: {e}") from None
+
+    def t_bdiff(self, a):
+        """PLAN.md M28 PK-3: `ladybug bdiff` between two versions; the
+        open machine supplies the first version and the machine file by
+        default."""
+        from . import bdiff as BD
+
+        old = a.get("old") or self.args.get("image")
+        if not old:
+            raise ToolError("no first version: give `old`, or `open` a machine first")
+        machine = a.get("machine") or self.args.get("machine")
+        if machine is None and self.args.get("machine_json"):
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        if not machine:
+            raise ToolError("no machine file: give `machine`, or `open` a machine first")
+        if os.path.isdir(machine):
+            machine = os.path.join(machine, "machine.json")
+        self.bdiff_seq = getattr(self, "bdiff_seq", 0) + 1
+        stem = os.path.join(self.dir, f"bdiff-{self.bdiff_seq}")
+        console_in = a.get("console_in_file")
+        if console_in is None and a.get("console_in") is not None:
+            console_in = stem + ".console"
+            with open(console_in, "wb") as f:
+                f.write(str(a["console_in"]).encode("utf-8"))
+        input_file = a.get("input_file")
+        if input_file is None and a.get("input_hex") is not None:
+            input_file = stem + ".input"
+            with open(input_file, "wb") as f:
+                f.write(parse_hex_bytes(a["input_hex"]))
+        obj = BD.bdiff(old, a["new"], machine=machine, machine_b=a.get("machine_b"),
+                       plugins=self.args.get("plugins") or (), console_in=console_in, input_file=input_file,
+                       max_insns=parse_int(a.get("max_insns", 1_000_000), "max_insns"),
+                       align=a.get("align") or "auto", limit=parse_int(a.get("limit", 30), "limit"),
+                       timeout=float(a.get("timeout", 900)))
+        if obj.get("error"):
+            raise ToolError(f"bdiff: {obj['error']}")
+        return obj
 
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)

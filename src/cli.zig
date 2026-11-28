@@ -26,6 +26,8 @@ pub const Command = enum {
     identify,
     triage,
     hwtrace,
+    // PLAN.md M28 PK-3.
+    bdiff,
     help,
     version,
 
@@ -47,6 +49,7 @@ pub const Command = enum {
             .{ "identify", Command.identify },
             .{ "triage", Command.triage },
             .{ "hwtrace", Command.hwtrace },
+            .{ "bdiff", Command.bdiff },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },

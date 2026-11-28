@@ -106,7 +106,7 @@ pub const Cache = struct {
         if (std.os.linux.mprotect(self.mem.ptr + lo, hi - lo, .{ .READ = true, .EXEC = true }) != 0) @panic("jit: cannot make the code cache executable");
         // The next block starts 16-aligned.
         self.used = std.mem.alignForward(usize, at + n, 16);
-        code.jit = @ptrCast(self.mem.ptr + at);
+        code.jit = @ptrCast(@alignCast(self.mem.ptr + at)); // 16-aligned (above); x86-64 needs no cast, aarch64 does
         code.jit_gen = self.gen;
         self.blocks += 1;
     }

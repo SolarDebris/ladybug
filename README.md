@@ -8,6 +8,8 @@
 - [The trace format](/docs/trace-format.md)
 - [Machine files](/docs/machine-file.md) and [peripheral plugins](/docs/plugins.md)
 - [Machine-readable output (`--json`), the MMIO report, exit codes](/docs/json.md); rehosting a new image: [AGENTS.md](/AGENTS.md) and [the rehost skill](/.claude/skills/rehost/SKILL.md)
+- [Behavioural diff of two firmware versions](/docs/bdiff.md) (`ladybug bdiff`)
+- [Packaging: release builds, the wheel, the Docker image, one-command setup](/docs/packaging.md)
 
 A hypervisor for reverse engineering and security research, in Zig. Point it at
 a blob of x86 code and watch what it does: trace every instruction, break on
@@ -358,6 +360,12 @@ on PyPI:
 ```
 pip install ziglang && python -m ziglang version
 ```
+
+For another machine -- an agent's sandbox, CI -- `tools/release.py build`
+makes release tarballs and wheels for Linux x86-64/aarch64 and macOS,
+`tools/docker/build.sh` a Docker image with QEMU and the oracles, and
+`tools/setup.sh` installs any of them and registers the MCP server in one
+command ([docs/packaging.md](/docs/packaging.md)).
 
 To run anything, once there is something to run, you will need `/dev/kvm`:
 
