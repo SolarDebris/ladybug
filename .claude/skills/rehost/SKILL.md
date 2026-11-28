@@ -29,7 +29,7 @@ map onto tools:
 | 2 scaffold | `open {image, svd}` with no `machine` scaffolds one; later rounds: `scaffold {out}` from the session's report |
 | 3 run | `snapshot {action: save, name: reset}` once, then `run {until_unmodelled: true}` or `run {max_insns}` |
 | 4 read the report | `mmio_report {patterns_only: true}`; a run's `report_patterns` has the top five |
-| 5 model | edit the `.lua`, `reload {}`, `snapshot {action: restore, name: reset}`, `run` |
+| 5 model | edit the `.lua`, `reload {}`, `snapshot {action: restore, name: reset}`, `run`; or `hle {library, functions}` to replace a driver call instead |
 | 6 verify | `diff {reference}`, `run {until_output}`, `console` |
 | 7 snapshot | `snapshot {action: save, name, file}` |
 
@@ -67,7 +67,10 @@ ladybug scaffold IMAGE --svd PART.svd --out board/r1 --json
 
 Writes `board/r1/machine.json`. Read every entry of `notes`: each is a
 guess (the core, the sizes, an STM32's flash alias at 0) to confirm against
-the datasheet. `"unmapped": "log"` makes every access to a device nobody
+the datasheet. `family` (in the JSON) is the part's family as the model
+library sees it (from the SVD, else the image's strings): if it is wrong or
+`null`, pass `--family stm32f4` (or `stm32g4`, `nrf51`, `esp32c3`, `fe310`,
+...; docs/model-library.md) to every scaffold call. `"unmapped": "log"` makes every access to a device nobody
 models read 0 and print an `unmapped ...` line, which is what the next
 step needs.
 
@@ -123,9 +126,14 @@ ladybug scaffold IMAGE --svd PART.svd --machine board/r1/machine.json \
     --report board/r1/report.json --out board/r2
 ```
 
-Each `board/r2/periph_<name>.lua` holds a register table, the bits a poll
-waits for held set or clear (`HOLD_SET`, `HOLD_CLEAR`), and every guess as
-a comment. Edit them: a device already modelled by an earlier round is not
+Where the model library (plugins/lib, docs/model-library.md) has the
+part's block -- STM32 RCC/PWR/FLASH/GPIO/USART/TIM, nRF CLOCK/UART/RTC/
+TIMER/NVMC..., the FE310's, the ESP32-C3's UART/timers -- scaffold wires
+the library model in (`plugins[].library` in the JSON, with `covers` and
+`leaves_out`): a real model, not a guess, so prefer it and read what it
+leaves out. Everything else gets a stub: each `board/r2/periph_<name>.lua`
+holds a register table, the bits a poll waits for held set or clear
+(`HOLD_SET`, `HOLD_CLEAR`), and every guess as a comment. Edit them: a device already modelled by an earlier round is not
 regenerated, so a new stuck poll on it (`ODSWRDY` after `ODRDY`) is a
 line you add to its `HOLD_SET`. Write a real model where behaviour
 matters -- a UART that prints, a timer that interrupts. docs/plugins.md is
@@ -139,6 +147,18 @@ the API; worked examples:
   TIMER and UART with `dev:schedule` timers;
 - `plugins/uart.lua` (PL011), `plugins/ns16550.lua`,
   `plugins/esp32c3.lua` (a whole SoC).
+
+**Or skip the device: replace the driver call.** When the firmware has
+symbols (or you know a function's address) and a device only matters
+through one driver call -- `HAL_UART_Transmit`, `HAL_Delay`/`HAL_GetTick`,
+`printf`, `esp_rom_printf`, `vTaskDelay`, `nrfx_uarte_tx`, `printk` -- a
+high-level handler replaces the call and the device needs no model at all:
+`emu --hle stm32_hal:HAL_UART_Transmit,HAL_Delay,HAL_GetTick` (libraries
+`stm32_hal`, `nrf_sdk` (also Zephyr), `esp_idf`, `libc`; or your own
+`.lua`), the machine file's `"hle"`, MCP `hle`. docs/hle.md lists what each
+handler does; `emu --json`'s `hle` counts the calls. A HAL firmware gets to
+its console this way with no peripheral modelled: then model the devices
+whose behaviour you need, one at a time.
 
 A built-in model needs no Lua for a register you only need to stub:
 `"plugin": "builtin"`, model `constant`, `set`, `passthrough` or
@@ -164,6 +184,9 @@ just when it stops stalling:
   ladybug's own `--trace-out` from a model you trust, to catch a
   regression while you change it (docs/mcp.md, "ladybug diff");
 - the report again: no stuck poll, no unmodelled device at the stop.
+  Its `summary` (`sites`: distinct instructions that touched a device;
+  `stuck_polls`) is the number to compare two rounds or two machines by:
+  a boot that got further has more sites.
 
 ## 7. Snapshot past solved stages
 

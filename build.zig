@@ -89,6 +89,17 @@ pub fn build(b: *std.Build) void {
         .exclude_extensions = &.{".pyc"},
     }).step);
 
+    // The model library (plugins/lib, PLAN.md M28 RH-1) and the high-level
+    // handler libraries (plugins/hle, RH-2), with the shipped Lua models the
+    // library's manifest names: found there by a ladybug installed away from
+    // its source tree (src/modellib.zig, src/hle.zig).
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+        .source_dir = b.path("plugins"),
+        .install_dir = .{ .custom = "share/ladybug" },
+        .install_subdir = "plugins",
+        .include_extensions = &.{ ".lua", ".json" },
+    }).step);
+
     const exe = b.addExecutable(.{
         .name = "ladybug",
         .root_module = b.createModule(.{

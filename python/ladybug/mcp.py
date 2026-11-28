@@ -209,11 +209,28 @@ TOOLS = [
           "snapshot restore, run.",
           {"keep_state": {"type": "boolean"}, "plugins": {"type": "array", "items": {"type": "string"}}}),
     _tool("scaffold", "Scaffold models",
-          "Write starting Lua models for the devices the report saw unmodelled (`ladybug scaffold --report`), "
-          "extending the open machine file, into `out` (a new directory). Returns ladybug.scaffold/1; edit the "
-          "models, then `open` out/machine.json (or `reload` if you wrote into the machine's own plugins).",
-          {"out": {"type": "string"}, "svd": {"type": "string"}, "force": {"type": "boolean"}},
+          "Write models for the devices the report saw unmodelled (`ladybug scaffold --report`), extending the "
+          "open machine file, into `out` (a new directory): a model from the peripheral library (plugins/lib) "
+          "where one matches the part's family (`plugins[].library`, with what it covers and leaves out), a "
+          "starting Lua stub with the report's guesses for the rest. Returns ladybug.scaffold/1; edit the "
+          "stubs, then `open` out/machine.json (or `reload` if you wrote into the machine's own plugins). "
+          "library=false: stubs only. family: stm32f4, stm32g4, nrf51, esp32c3, fe310, ... (default: the "
+          "SVD's device, else the image's strings).",
+          {"out": {"type": "string"}, "svd": {"type": "string"}, "force": {"type": "boolean"},
+           "library": {"type": "boolean"}, "family": {"type": "string"}},
           required=["out"]),
+    _tool("hle", "Replace functions with handlers",
+          "High-level emulation (docs/hle.md): replace firmware functions with Lua handlers that read the "
+          "arguments and set the result by the calling convention, so the call returns without its body -- "
+          "and the devices it drives need no model. `library`: a shipped handler library (stm32_hal, nrf_sdk, "
+          "esp_idf, libc) or a .lua file; `functions`: symbols, SYMBOL=HANDLER or 0xADDR=HANDLER (default: "
+          "every handler whose symbol the image has); `args`: the library's args; `symbols`: an ELF to take "
+          "the addresses from (a raw image's app ELF). Adds the entry to the session's machine (a copy in the "
+          "session directory) and reloads it, keeping the state unless keep_state=false. A run's result then "
+          "has `hle`: each function's calls.",
+          {"library": {"type": "string"}, "functions": {"type": "array", "items": {"type": "string"}},
+           "args": {"type": "object"}, "symbols": {"type": "string"}, "keep_state": {"type": "boolean"}},
+          required=["library"]),
     _tool("diff", "Diff against a reference",
           "Run the open machine's image from reset on ladybug and on a reference and report the first divergence "
           "(ladybug.diff/1): the instruction index, pc, both register states, the device accesses before it, the "
@@ -811,7 +828,50 @@ class Session:
             with open(machine, "w") as f:
                 f.write(self.args["machine_json"])
         return run_scaffold(self.args["image"], out, svd=a.get("svd") or self.args.get("svd"), report=rep,
-                            machine=machine, force=bool(a.get("force")))
+                            machine=machine, force=bool(a.get("force")), library=a.get("library", True),
+                            family=a.get("family"))
+
+    def t_hle(self, a):
+        self.live()
+        lib = a["library"]
+        if "/" in lib or lib.endswith(".lua"):
+            lib = os.path.abspath(lib)
+            if not os.path.exists(lib):
+                raise ToolError(f"no handler library {lib!r}")
+        entry = {"library": lib}
+        if a.get("functions"):
+            entry["functions"] = [str(f) for f in a["functions"]]
+        if a.get("args"):
+            entry["args"] = a["args"]
+        if a.get("symbols"):
+            entry["symbols"] = os.path.abspath(a["symbols"])
+        old = dict(self.args)
+        if self.args.get("machine_json") is not None:
+            mach, base = json.loads(self.args["machine_json"]), os.getcwd()
+        else:
+            with open(self.args["machine"]) as f:
+                mach = json.load(f)
+            base = os.path.dirname(os.path.abspath(self.args["machine"]))
+        absolutise_machine(mach, base)
+        mach.setdefault("hle", []).append(entry)
+        self.snap_seq += 1
+        path = os.path.join(self.dir, f"machine-hle-{self.snap_seq}.json")
+        with open(path, "w") as f:
+            json.dump(mach, f, indent=1)
+        self.args["machine"], self.args["machine_json"] = path, None
+        try:
+            r = self.t_reload({"keep_state": a.get("keep_state", True)})
+        except ToolError as e:
+            # Put the machine back as it was, and say why.
+            self.args = old
+            try:
+                self.t_reload({"keep_state": False})
+            except ToolError:
+                pass
+            raise ToolError(f"hle: {e}") from None
+        r["hle"] = mach["hle"]
+        r["machine_file"] = path
+        return r
 
     def t_diff(self, a):
         self.live()
@@ -835,7 +895,31 @@ class Session:
         return getattr(self, "t_" + name)(args)
 
 
-def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False) -> dict:
+def absolutise_machine(m: dict, base: str):
+    """A machine file's relative paths (plugins named by a path, bios,
+    initrd, dtb, hle libraries and symbols) made absolute against `base`,
+    so a copy works from anywhere (as `ladybug scaffold --machine` does)."""
+    def fix(p):
+        return p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p))
+    for k in ("bios", "initrd", "dtb"):
+        if isinstance(m.get(k), str):
+            m[k] = fix(m[k])
+    for p in m.get("peripherals", []):
+        pl = p.get("plugin")
+        # A bare "uart.lua" is searched for (beside the binary, then the
+        # machine file): absolute only when it is the machine file's.
+        if isinstance(pl, str) and ("/" in pl or (pl.endswith((".lua", ".so")) and os.path.exists(fix(pl)))):
+            p["plugin"] = fix(pl)
+    for h in m.get("hle", []):
+        lib = h.get("library")
+        if isinstance(lib, str) and ("/" in lib or lib.endswith(".lua")):
+            h["library"] = fix(lib)
+        if isinstance(h.get("symbols"), str):
+            h["symbols"] = fix(h["symbols"])
+
+
+def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False, library=True,
+                 family=None) -> dict:
     from .diff import DiffError, ladybug_binary
 
     try:
@@ -848,6 +932,10 @@ def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False
             cmd += [flag, v]
     if force:
         cmd.append("--force")
+    if not library:
+        cmd.append("--no-library")
+    if family:
+        cmd += ["--family", family]
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:

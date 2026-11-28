@@ -38,6 +38,7 @@ const formats = @import("image_formats.zig");
 const basefind = @import("basefind.zig");
 const svd = @import("svd.zig");
 const agent_json = @import("agent_json.zig");
+const modellib = @import("modellib.zig");
 
 pub const usage =
     \\usage: ladybug scaffold IMAGE --out DIR [options]
@@ -55,6 +56,12 @@ pub const usage =
     \\      --arch ARCH        armv6m, armv7m, armv8m.main, rv32imac, mips32r2,
     \\                         ... (default: from the ELF or the vector table)
     \\      --cpu CPU          the core (default: from the SVD, or the arch's)
+    \\      --family F         the part's family for the model library
+    \\                         (stm32f4, stm32g4, nrf51, esp32c3, fe310, ...;
+    \\                         default: the SVD's device, else the image's
+    \\                         strings)
+    \\      --library DIR      the model library (default: plugins/lib)
+    \\      --no-library       a stub for every device, no library models
     \\      --force            overwrite files in DIR
     \\      --json             what was written, as JSON (ladybug.scaffold/1)
     \\
@@ -68,6 +75,9 @@ pub const Options = struct {
     machine: []const u8 = "",
     arch: []const u8 = "",
     cpu: []const u8 = "",
+    family: []const u8 = "",
+    library: []const u8 = "",
+    no_library: bool = false,
     force: bool = false,
     json: bool = false,
 };
@@ -80,7 +90,7 @@ pub fn parseArgs(args: []const []const u8, bad: *[]const u8) ParseError!Options 
     while (i < args.len) : (i += 1) {
         const a = args[i];
         bad.* = a;
-        const fields = .{ .{ "--out", "out" }, .{ "--report", "report" }, .{ "--svd", "svd" }, .{ "--machine", "machine" }, .{ "-M", "machine" }, .{ "--arch", "arch" }, .{ "--cpu", "cpu" } };
+        const fields = .{ .{ "--out", "out" }, .{ "--report", "report" }, .{ "--svd", "svd" }, .{ "--machine", "machine" }, .{ "-M", "machine" }, .{ "--arch", "arch" }, .{ "--cpu", "cpu" }, .{ "--family", "family" }, .{ "--library", "library" } };
         var matched = false;
         inline for (fields) |f| {
             if (!matched and std.mem.eql(u8, a, f[0])) {
@@ -93,6 +103,8 @@ pub fn parseArgs(args: []const []const u8, bad: *[]const u8) ParseError!Options 
         if (matched) continue;
         if (std.mem.eql(u8, a, "--force")) {
             o.force = true;
+        } else if (std.mem.eql(u8, a, "--no-library")) {
+            o.no_library = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             o.json = true;
         } else if (a.len > 1 and a[0] == '-') {
@@ -139,7 +151,9 @@ pub fn pow2Ceil(n: u64, min: u64) u64 {
 /// aligned) and an odd reset handler.
 pub fn vectorTable(bytes: []const u8) ?struct { sp: u32, reset: u32 } {
     if (bytes.len < 8) return null;
-    const sp = std.mem.readInt(u32, bytes[0..4], .little);
+    // The core loads SP with its low two bits clear (ARMv7-M B1.5.5): a
+    // table that gives 0x2001ffff (the P2IM CNC's) is still a vector table.
+    const sp = std.mem.readInt(u32, bytes[0..4], .little) & ~@as(u32, 3);
     const reset = std.mem.readInt(u32, bytes[4..8], .little);
     if (sp & 3 != 0 or reset & 1 == 0) return null;
     // SRAM (0x2...) or the code region's RAM some parts have (CCM, DTCM).
@@ -341,6 +355,9 @@ const Plan = struct {
     extra: [4]?Region = @splat(null),
     vector_table: ?u64 = null,
     entry: ?u64 = null,
+    /// A family's memory map from the library (an image whose segments do
+    /// not say where its RAM is: the FE310's DTIM).
+    family_memory: ?Value = null,
 
     fn note(self: *Plan, comptime fmt: []const u8, args: anytype) !void {
         try self.notes.append(self.arena, try std.fmt.allocPrint(self.arena, fmt, args));
@@ -370,6 +387,154 @@ fn readFile(gpa: Allocator, io: Io, path: []const u8, limit: usize, what: []cons
         try err.print("ladybug scaffold: cannot read {s} '{s}': {t}\n", .{ what, path, e });
         return null;
     };
+}
+
+const PluginOut = struct {
+    /// The Lua file written, or (a library model) the library's plugin; null
+    /// for machine-file keys (an interrupt controller).
+    file: ?[]const u8,
+    name: []const u8,
+    svd_name: ?[]const u8,
+    base: u64,
+    size: u64,
+    regs: usize,
+    /// A stub's text, to write; null for a library model.
+    text: ?[]const u8,
+    library: ?*const modellib.Model = null,
+    by: []const u8 = "",
+};
+
+/// What the report loop adds to the machine: a library model, or a stub.
+const Gen = struct {
+    a: Allocator,
+    machine: *std.json.ObjectMap,
+    plugins: *std.ArrayList(PluginOut),
+    plan: *Plan,
+    report: []const u8,
+    patterns: []const Value,
+    used: std.StringHashMapUnmanaged(void) = .empty,
+    placed: std.ArrayList(Region) = .empty,
+
+    fn peripherals(self: *Gen) !*std.json.Array {
+        const ps = self.machine.getPtr("peripherals") orelse blk: {
+            try self.machine.put(self.a, "peripherals", .{ .array = .init(self.a) });
+            break :blk self.machine.getPtr("peripherals").?;
+        };
+        return &ps.array;
+    }
+
+    fn uniqueName(self: *Gen, want: []const u8) ![]const u8 {
+        var name = want;
+        var k: u32 = 2;
+        while (self.used.contains(name)) : (k += 1) name = try std.fmt.allocPrint(self.a, "{s}_{d}", .{ want, k });
+        try self.used.put(self.a, name, {});
+        return name;
+    }
+
+    /// Wire a library model in. False if it is machine keys the machine
+    /// already has.
+    fn library(self: *Gen, mt: modellib.Match, svd_irq: ?u32) !bool {
+        const a = self.a;
+        const m = mt.model;
+        if (m.machine) |keys| {
+            if (keys != .object) return false;
+            var it = keys.object.iterator();
+            var any = false;
+            while (it.next()) |kv| {
+                if (self.machine.get(kv.key_ptr.*) != null) continue;
+                try self.machine.put(a, kv.key_ptr.*, kv.value_ptr.*);
+                any = true;
+            }
+            if (!any) return false;
+            try self.plugins.append(a, .{ .file = null, .name = m.id, .svd_name = mt.name, .base = mt.base, .size = mt.size, .regs = 0, .text = null, .library = m, .by = mt.by });
+            try self.plan.note("0x{x:0>8}: library {s} (by {s}): the machine's {s}; {s}", .{ mt.base, m.id, mt.by, keyList(a, keys) catch "keys", m.covers });
+            try self.placed.append(a, .{ .base = mt.base, .size = mt.size });
+            return true;
+        }
+        var nb: [64]u8 = undefined;
+        const ident = if (mt.name) |n| identifier(&nb, n) else try std.fmt.bufPrint(&nb, "dev_{x:0>8}", .{mt.base});
+        const name = try self.uniqueName(try a.dupe(u8, ident));
+        var p: std.json.ObjectMap = .empty;
+        try p.put(a, "name", .{ .string = name });
+        try p.put(a, "plugin", .{ .string = m.plugin.? });
+        try p.put(a, "model", .{ .string = m.model orelse name });
+        try p.put(a, "base", try hexStr(a, mt.base));
+        try p.put(a, "size", try hexStr(a, mt.size));
+        if (mt.irq orelse svd_irq) |n| try p.put(a, "irq", .{ .integer = n });
+        if (mt.args) |args| try p.put(a, "args", args);
+        try p.put(a, "comment", .{ .string = try std.fmt.allocPrint(a, "model library {s} (matched by {s}): {s}. Leaves out: {s}", .{ m.id, mt.by, m.covers, m.leaves_out }) });
+        try (try self.peripherals()).append(.{ .object = p });
+        if (m.rom_writes) if (self.machine.getPtr("memory")) |mem| if (mem.* == .array) {
+            // The flash controller: the image's ROM sends its stores here.
+            const flash_name = str(self.machine.get("flash"));
+            for (mem.array.items) |*r| {
+                if (r.* != .object) continue;
+                const kind = str(r.object.get("kind")) orelse continue;
+                const rn = str(r.object.get("name")) orelse continue;
+                if (!std.mem.eql(u8, kind, "rom")) continue;
+                if (flash_name) |fname| if (!std.mem.eql(u8, fname, rn)) continue;
+                if (r.object.get("writes") != null) break;
+                try r.object.put(a, "writes", .{ .string = name });
+                try self.plan.note("{s}: guest stores to the {s} region go to {s} (its flash controller)", .{ m.id, rn, name });
+                break;
+            }
+        };
+        try self.plugins.append(a, .{ .file = m.plugin.?, .name = name, .svd_name = mt.name, .base = mt.base, .size = mt.size, .regs = 0, .text = null, .library = m, .by = mt.by });
+        try self.plan.note("0x{x:0>8} {s}: library model {s} (by {s}); leaves out {s}", .{ mt.base, mt.name orelse "", m.id, mt.by, m.leaves_out });
+        try self.placed.append(a, .{ .base = mt.base, .size = mt.size });
+        return true;
+    }
+
+    /// A stub over `[base, base+size)` with the report's guesses.
+    fn stub(self: *Gen, svd_name: ?[]const u8, base: u64, size: u64, irq: ?u32, regs: []const RegPlan) !void {
+        if (regs.len == 0) return;
+        const a = self.a;
+        var nb: [64]u8 = undefined;
+        const ident0 = if (svd_name) |n| identifier(&nb, n) else try std.fmt.bufPrint(&nb, "dev_{x:0>8}", .{base});
+        const ident = try self.uniqueName(try std.fmt.allocPrint(a, "periph_{s}", .{ident0}));
+        // Two registers on one word (a byte access, a bit-band word)
+        // become one: the first wins.
+        var dedup: std.ArrayList(RegPlan) = .empty;
+        for (regs) |r| {
+            var dup = false;
+            for (dedup.items) |d| dup = dup or d.offset == r.offset;
+            if (!dup) try dedup.append(a, r);
+        }
+        var polls: std.ArrayList([]const u8) = .empty;
+        for (self.patterns) |pv| {
+            if (pv != .object) continue;
+            const pa = parseHex(pv.object.get("address")) orelse continue;
+            if (pa < base or pa >= base + size) continue;
+            if (str(pv.object.get("summary"))) |s| try polls.append(a, s);
+        }
+        var lua: Io.Writer.Allocating = .init(a);
+        const title = svd_name orelse "the device";
+        try writeLua(&lua.writer, ident, title, base, self.report, dedup.items, polls.items);
+        try self.plugins.append(a, .{ .file = try std.fmt.allocPrint(a, "{s}.lua", .{ident}), .name = ident, .svd_name = svd_name, .base = base, .size = size, .regs = dedup.items.len, .text = lua.written() });
+
+        var p: std.json.ObjectMap = .empty;
+        try p.put(a, "name", .{ .string = if (svd_name) |n| try a.dupe(u8, identifier(&nb, n)) else ident });
+        try p.put(a, "plugin", .{ .string = try std.fmt.allocPrint(a, "{s}.lua", .{ident}) });
+        try p.put(a, "model", .{ .string = ident });
+        try p.put(a, "base", try hexStr(a, base));
+        try p.put(a, "size", try hexStr(a, size));
+        if (irq) |n| try p.put(a, "irq", .{ .integer = n });
+        try (try self.peripherals()).append(.{ .object = p });
+        if (svd_name == null) try self.plan.note("0x{x:0>8}: no SVD name and no library model; a stub over 0x{x}", .{ base, size });
+        try self.placed.append(a, .{ .base = base, .size = size });
+    }
+};
+
+fn keyList(a: Allocator, keys: Value) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(a);
+    var it = keys.object.iterator();
+    var first = true;
+    while (it.next()) |kv| {
+        if (!first) try out.writer.writeAll(", ");
+        first = false;
+        try out.writer.print("\"{s}\"", .{kv.key_ptr.*});
+    }
+    return out.written();
 }
 
 pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -413,6 +578,38 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try err.print("ladybug scaffold: '{s}' is not a CMSIS-SVD file ladybug can read: {t}\n", .{ o.svd, e });
             return 3;
         };
+    }
+
+    // The model library (PLAN.md M28 RH-1) and the part's family.
+    var library: ?modellib.Library = null;
+    defer if (library) |*l| l.deinit();
+    var family: ?[]const u8 = null;
+    if (!o.no_library) {
+        if (modellib.findDir(a, io, o.library)) |dir| {
+            var why: []const u8 = "";
+            library = modellib.load(gpa, io, dir, &why) catch |e| blk: {
+                try plan.note("no model library: {s} ({t}); every device gets a stub", .{ why, e });
+                break :blk null;
+            };
+        } else try plan.note("no model library found (plugins/lib); every device gets a stub", .{});
+    }
+    if (library) |*lib| {
+        if (o.family.len > 0) {
+            if (lib.family(o.family) == null) {
+                try err.print("ladybug scaffold: --family {s}: the library has no such family\n", .{o.family});
+                return 2;
+            }
+            family = o.family;
+            try plan.note("family {s}: --family", .{o.family});
+        } else if (device) |*dv| if (lib.familyOfDevice(dv.name)) |f| {
+            family = f;
+            try plan.note("family {s}: the SVD's device {s}", .{ f, dv.name });
+        };
+        if (family == null) if (lib.familyOfImage(bytes)) |f| {
+            family = f.id;
+            try plan.note("family {s}: the image names it {d} times ('{s}'); give --family if that is wrong", .{ f.id, f.count, f.string });
+        };
+        if (family == null) try plan.note("family unknown: library models are matched by address only where one family claims it; give --family", .{});
     }
 
     // The architecture and the core: an existing machine's, else found.
@@ -531,9 +728,13 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 try err.print("ladybug scaffold: a raw image for {s} needs a machine file to start from (--machine): only a Cortex-M one carries its own layout\n", .{plan.arch});
                 return 2;
             };
-            plan.ram = coverAll(im.segments, std.mem.startsWith(u8, plan.arch, "mips"));
             plan.entry = im.entry;
-            try plan.note("memory: one RAM region over the ELF's segments ({s}); a real board's devices (a UART, a timer, an interrupt controller) are not here: start from a machine in machines/ if one is close", .{if (std.mem.startsWith(u8, plan.arch, "mips")) "physical addresses" else "1 MiB granularity"});
+            if (family) |f| if (library.?.family(f)) |fam| if (fam.memory) |mem| {
+                plan.family_memory = mem;
+                try plan.note("memory: the {s} family's map from the model library ({s})", .{ f, fam.description });
+            };
+            if (plan.family_memory == null) plan.ram = coverAll(im.segments, std.mem.startsWith(u8, plan.arch, "mips"));
+            if (plan.family_memory == null) try plan.note("memory: one RAM region over the ELF's segments ({s}); a real board's devices (a UART, a timer, an interrupt controller) are not here: start from a machine in machines/ if one is close", .{if (std.mem.startsWith(u8, plan.arch, "mips")) "physical addresses" else "1 MiB granularity"});
         }
     }
 
@@ -620,8 +821,19 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try mem.append(.{ .object = r });
             try plan.note("rom{d} at 0x{x:0>8}: a segment far from flash (configuration words, an nRF's UICR?): a small ROM of its own", .{ k + 1, e.base });
         };
-        try machine_obj.put(a, "memory", .{ .array = mem });
-        try machine_obj.put(a, "flash", .{ .string = if (plan.flash != null) "flash" else "ram" });
+        if (plan.family_memory) |fm| {
+            try machine_obj.put(a, "memory", fm);
+            // The image goes into the first ROM.
+            var first_rom: []const u8 = "ram";
+            if (fm == .array) for (fm.array.items) |r| if (r == .object) if (str(r.object.get("kind"))) |k| if (std.mem.eql(u8, k, "rom")) {
+                first_rom = str(r.object.get("name")) orelse "flash";
+                break;
+            };
+            try machine_obj.put(a, "flash", .{ .string = first_rom });
+        } else {
+            try machine_obj.put(a, "memory", .{ .array = mem });
+            try machine_obj.put(a, "flash", .{ .string = if (plan.flash != null) "flash" else "ram" });
+        }
         if (plan.vector_table) |vt| try machine_obj.put(a, "vector_table", try hexStr(a, vt));
         if (isMArch(plan.arch)) if (device) |*dv| if (dv.cpu) |c| if (c.nvic_prio_bits) |n| try machine_obj.put(a, "nvic_prio_bits", .{ .integer = n });
         try machine_obj.put(a, "peripherals", .{ .array = .init(a) });
@@ -629,14 +841,14 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try plan.note("\"unmapped\": \"log\": an access to nothing reads 0 and is logged; run `ladybug emu -M machine.json --mmio-report r.json IMAGE` to see them", .{});
     }
 
-    // The devices from the report.
-    const PluginOut = struct { file: []const u8, name: []const u8, svd_name: ?[]const u8, base: u64, size: u64, regs: usize, text: []const u8 };
+    // The devices from the report: a library model where one matches
+    // (PLAN.md M28 RH-1), a stub with the report's guesses for the rest.
     var plugins: std.ArrayList(PluginOut) = .empty;
     if (report_parsed) |rp| {
         const root = rp.value.object;
         const windows = if (root.get("windows")) |w| (if (w == .array) w.array.items else &.{}) else &.{};
         const patterns = if (root.get("patterns")) |p| (if (p == .array) p.array.items else &.{}) else &.{};
-        var used: std.StringHashMapUnmanaged(void) = .empty;
+        var gen = Gen{ .a = a, .machine = &machine_obj, .plugins = &plugins, .plan = &plan, .report = o.report, .patterns = patterns };
         for (windows) |wv| {
             if (wv != .object) continue;
             const w = wv.object;
@@ -659,68 +871,83 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 if (h.peripheral.base == base) size = h.peripheral.size;
                 if (h.peripheral.interrupts.len > 0) irq = h.peripheral.interrupts[0].value;
             };
-            var nb: [64]u8 = undefined;
-            const ident0 = if (svd_name) |n| identifier(&nb, n) else try std.fmt.bufPrint(&nb, "dev_{x:0>8}", .{base});
-            var ident = try std.fmt.allocPrint(a, "periph_{s}", .{ident0});
-            var k: u32 = 2;
-            while (used.contains(ident)) : (k += 1) ident = try std.fmt.allocPrint(a, "periph_{s}_{d}", .{ ident0, k });
-            try used.put(a, ident, {});
 
             var regs: std.ArrayList(RegPlan) = .empty;
+            var addrs: std.ArrayList(u64) = .empty;
             for (regs_v) |rv| {
                 if (rv != .object) continue;
                 const r = rv.object;
                 const addr = parseHex(r.get("address")) orelse continue;
-                const sg = if (r.get("suggest")) |s| (if (s == .object) s.object else null) else null;
-                const sites = if (r.get("sites")) |s| (if (s == .array) s.array.items else &.{}) else &.{};
+                const sg = if (r.get("suggest")) |sv| (if (sv == .object) sv.object else null) else null;
+                const sites = if (r.get("sites")) |sv| (if (sv == .array) sv.array.items else &.{}) else &.{};
                 const first_site = if (sites.len > 0 and sites[0] == .object) (str(sites[0].object.get("symbol")) orelse str(sites[0].object.get("pc"))) else null;
                 try regs.append(a, .{
                     .offset = (addr - base) & ~@as(u64, 3),
                     .name = str(r.get("name")),
-                    .rw = if (sg) |s| std.mem.eql(u8, str(s.get("model")) orelse "rw", "rw") else true,
-                    .value = if (sg) |s| parseHex(s.get("value")) orelse 0 else 0,
-                    .set_bits = if (sg) |s| parseHex(s.get("set_bits")) orelse 0 else 0,
-                    .clear_bits = if (sg) |s| parseHex(s.get("clear_bits")) orelse 0 else 0,
-                    .why = if (sg) |s| str(s.get("why")) orelse "" else "",
+                    .rw = if (sg) |sv| std.mem.eql(u8, str(sv.get("model")) orelse "rw", "rw") else true,
+                    .value = if (sg) |sv| parseHex(sv.get("value")) orelse 0 else 0,
+                    .set_bits = if (sg) |sv| parseHex(sv.get("set_bits")) orelse 0 else 0,
+                    .clear_bits = if (sg) |sv| parseHex(sv.get("clear_bits")) orelse 0 else 0,
+                    .why = if (sg) |sv| str(sv.get("why")) orelse "" else "",
                     .reads = if (r.get("reads")) |x| (if (x == .integer) @intCast(x.integer) else 0) else 0,
                     .writes = if (r.get("writes")) |x| (if (x == .integer) @intCast(x.integer) else 0) else 0,
                     .site = first_site,
                 });
+                try addrs.append(a, addr);
             }
-            // Two registers on one word (a byte access, a bit-band word)
-            // become one: the first wins.
-            var dedup: std.ArrayList(RegPlan) = .empty;
-            for (regs.items) |r| {
-                var dup = false;
-                for (dedup.items) |d| dup = dup or d.offset == r.offset;
-                if (!dup) try dedup.append(a, r);
-            }
-            var polls: std.ArrayList([]const u8) = .empty;
-            for (patterns) |pv| {
-                if (pv != .object) continue;
-                const pa = parseHex(pv.object.get("address")) orelse continue;
-                if (pa < base or pa >= base + size) continue;
-                if (str(pv.object.get("summary"))) |s| try polls.append(a, s);
-            }
-            var lua: Io.Writer.Allocating = .init(a);
-            var title_buf: [96]u8 = undefined;
-            const title = if (svd_name) |n| n else std.fmt.bufPrint(&title_buf, "the device", .{}) catch "the device";
-            try writeLua(&lua.writer, ident, title, base, o.report, dedup.items, polls.items);
-            try plugins.append(a, .{ .file = try std.fmt.allocPrint(a, "{s}.lua", .{ident}), .name = ident, .svd_name = svd_name, .base = base, .size = size, .regs = dedup.items.len, .text = lua.written() });
 
-            var p: std.json.ObjectMap = .empty;
-            try p.put(a, "name", .{ .string = if (svd_name) |n| try a.dupe(u8, identifier(&nb, n)) else ident });
-            try p.put(a, "plugin", .{ .string = try std.fmt.allocPrint(a, "{s}.lua", .{ident}) });
-            try p.put(a, "model", .{ .string = ident });
-            try p.put(a, "base", try hexStr(a, base));
-            try p.put(a, "size", try hexStr(a, size));
-            if (irq) |n| try p.put(a, "irq", .{ .integer = n });
-            const ps = machine_obj.getPtr("peripherals") orelse blk: {
-                try machine_obj.put(a, "peripherals", .{ .array = .init(a) });
-                break :blk machine_obj.getPtr("peripherals").?;
-            };
-            if (ps.* == .array) try ps.array.append(.{ .object = p });
-            if (svd_name == null) try plan.note("0x{x:0>8}: no SVD name; a 4 KiB window at its page", .{base});
+            // The library's models for the window, each at its own base.
+            var placed: std.ArrayList(Region) = .empty;
+            if (library) |*lib| {
+                var ambiguous = false;
+                const matches = try lib.match(a, family, svd_name, base, size, &ambiguous);
+                if (ambiguous) try plan.note("0x{x:0>8}: the library has models at this address for some family; give --family to use one (a stub for now)", .{base});
+                for (matches) |mt| {
+                    var clash = false;
+                    for (existing.items) |e| clash = clash or (mt.base < e.base + e.size and e.base < mt.base + mt.size);
+                    for (gen.placed.items) |e| clash = clash or (mt.base < e.base + e.size and e.base < mt.base + mt.size);
+                    if (clash) continue;
+                    if (try gen.library(mt, if (mt.irq == null) irq else null)) try placed.append(a, .{ .base = mt.base, .size = mt.size });
+                }
+            }
+
+            // What no library model covers: a stub per run of 1 KiB blocks
+            // (the whole window when nothing matched).
+            if (placed.items.len == 0) {
+                try gen.stub(svd_name, base, size, irq, regs.items);
+                continue;
+            }
+            var left: std.ArrayList(RegPlan) = .empty;
+            var blocks: std.ArrayList(u64) = .empty;
+            for (regs.items, addrs.items) |r, addr| {
+                var covered = false;
+                for (placed.items) |p| covered = covered or (addr >= p.base and addr < p.base + p.size);
+                if (covered) continue;
+                try left.append(a, r);
+                const blk = addr & ~@as(u64, 0x3ff);
+                var seen = false;
+                for (blocks.items) |b| seen = seen or b == blk;
+                if (!seen) try blocks.append(a, blk);
+            }
+            std.mem.sort(u64, blocks.items, {}, std.sort.asc(u64));
+            var i: usize = 0;
+            while (i < blocks.items.len) {
+                var j = i + 1;
+                while (j < blocks.items.len and blocks.items[j] == blocks.items[j - 1] + 0x400) j += 1;
+                const lo = blocks.items[i];
+                const hi = blocks.items[j - 1] + 0x400;
+                var in_run: std.ArrayList(RegPlan) = .empty;
+                for (left.items) |r| {
+                    const addr = base + r.offset;
+                    if (addr >= lo and addr < hi) {
+                        var rr = r;
+                        rr.offset = addr - lo;
+                        try in_run.append(a, rr);
+                    }
+                }
+                try gen.stub(null, lo, hi - lo, null, in_run.items);
+                i = j;
+            }
         }
         if (plugins.items.len == 0) try plan.note("the report has no unmodelled device the machine does not map", .{});
     } else try plan.note("no --report: no device models; run emu --mmio-report with this machine, then scaffold --machine {s}/machine.json --report", .{o.out});
@@ -735,10 +962,10 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     try Stringify.value(Value{ .object = machine_obj }, .{ .whitespace = .indent_2 }, &mtext.writer);
     try mtext.writer.writeByte('\n');
     if (!try writeNew(io, machine_path, mtext.written(), o.force, err)) return 3;
-    for (plugins.items) |p| {
-        const path = try std.fs.path.join(a, &.{ o.out, p.file });
-        if (!try writeNew(io, path, p.text, o.force, err)) return 3;
-    }
+    for (plugins.items) |p| if (p.text) |text| {
+        const path = try std.fs.path.join(a, &.{ o.out, p.file.? });
+        if (!try writeNew(io, path, text, o.force, err)) return 3;
+    };
 
     if (o.json) {
         var jw: Stringify = .{ .writer = out };
@@ -768,12 +995,16 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         }
         try jw.objectField("vector_table");
         try agent_json.hexOpt(&jw, plan.vector_table);
+        try jw.objectField("family");
+        try jw.write(family);
         try jw.objectField("plugins");
         try jw.beginArray();
         for (plugins.items) |p| {
             try jw.beginObject();
             try jw.objectField("file");
-            try jw.write(try std.fs.path.join(a, &.{ o.out, p.file }));
+            if (p.file) |f| {
+                try jw.write(if (p.text != null) try std.fs.path.join(a, &.{ o.out, f }) else f);
+            } else try jw.write(null);
             try jw.objectField("peripheral");
             try jw.write(p.svd_name);
             try jw.objectField("base");
@@ -782,6 +1013,18 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try agent_json.hex(&jw, p.size);
             try jw.objectField("registers");
             try jw.write(p.regs);
+            try jw.objectField("library");
+            if (p.library) |m| {
+                try jw.write(m.id);
+                try jw.objectField("matched_by");
+                try jw.write(p.by);
+                try jw.objectField("model");
+                try jw.write(m.model);
+                try jw.objectField("covers");
+                try jw.write(m.covers);
+                try jw.objectField("leaves_out");
+                try jw.write(m.leaves_out);
+            } else try jw.write(null);
             try jw.endObject();
         }
         try jw.endArray();
@@ -791,7 +1034,11 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try out.writeByte('\n');
     } else {
         try out.print("scaffold: {s} ({s}, {s})\n", .{ machine_path, plan.arch, plan.cpu });
-        for (plugins.items) |p| try out.print("  {s}/{s}: {s} at 0x{x:0>8}, {d} register(s)\n", .{ o.out, p.file, p.svd_name orelse "a device", p.base, p.regs });
+        for (plugins.items) |p| {
+            if (p.library) |m| {
+                try out.print("  library {s}: {s} at 0x{x:0>8} ({s})\n", .{ m.id, p.svd_name orelse p.name, p.base, p.file orelse "machine keys" });
+            } else try out.print("  {s}/{s}: {s} at 0x{x:0>8}, {d} register(s)\n", .{ o.out, p.file.?, p.svd_name orelse "a device", p.base, p.regs });
+        }
         for (plan.notes.items) |n| try out.print("note: {s}\n", .{n});
     }
     return 0;
@@ -821,13 +1068,34 @@ fn absolutise(a: Allocator, io: Io, m: *std.json.ObjectMap, machine_path: []cons
     inline for (.{ "bios", "initrd", "dtb" }) |f| if (m.getPtr(f)) |v| if (v.* == .string and !std.fs.path.isAbsolute(v.string)) {
         v.* = .{ .string = try std.fs.path.join(a, &.{ dir, v.string }) };
     };
+    // High-level handlers (M28 RH-2): a library given as a path, the
+    // symbols ELF.
+    if (m.get("hle")) |hs| if (hs == .array) for (hs.array.items) |*h| {
+        if (h.* != .object) continue;
+        if (h.object.getPtr("library")) |lv| if (lv.* == .string) {
+            const s = lv.string;
+            if ((std.mem.indexOfScalar(u8, s, '/') != null or std.mem.endsWith(u8, s, ".lua")) and !std.fs.path.isAbsolute(s))
+                lv.* = .{ .string = try std.fs.path.join(a, &.{ dir, s }) };
+        };
+        if (h.object.getPtr("symbols")) |sv| if (sv.* == .string and !std.fs.path.isAbsolute(sv.string)) {
+            sv.* = .{ .string = try std.fs.path.join(a, &.{ dir, sv.string }) };
+        };
+    };
     if (m.get("peripherals")) |ps| if (ps == .array) for (ps.array.items) |*p| {
         if (p.* != .object) continue;
         const pl = p.object.getPtr("plugin") orelse continue;
         if (pl.* != .string) continue;
         const s = pl.string;
-        const is_path = std.mem.indexOfScalar(u8, s, '/') != null or std.mem.endsWith(u8, s, ".lua") or std.mem.endsWith(u8, s, ".so");
-        if (is_path and !std.fs.path.isAbsolute(s)) pl.* = .{ .string = try std.fs.path.join(a, &.{ dir, s }) };
+        // A bare "uart.lua" is searched for (beside the binary, then the
+        // machine file's directory): made absolute only when it is the
+        // machine file's (M28 RH-2 found a copy losing the search).
+        const bare_file = std.mem.indexOfScalar(u8, s, '/') == null and (std.mem.endsWith(u8, s, ".lua") or std.mem.endsWith(u8, s, ".so"));
+        const is_path = std.mem.indexOfScalar(u8, s, '/') != null or bare_file;
+        if (is_path and !std.fs.path.isAbsolute(s)) {
+            const full = try std.fs.path.join(a, &.{ dir, s });
+            const there = if (Io.Dir.cwd().access(io, full, .{})) |_| true else |_| false;
+            if (!bare_file or there) pl.* = .{ .string = full };
+        }
     };
 }
 
@@ -894,4 +1162,74 @@ test "the Lua model holds a poll's bits and keeps rw registers" {
     try testing.expect(std.mem.indexOf(u8, t, "[0x008] = { name = \"CFGR\", reset = 0x00000000, rw = true },") != null);
     try testing.expect(std.mem.indexOf(u8, t, "return { name = \"periph_rcc\", models = { [\"periph_rcc\"] = m } }") != null);
     try testing.expect(std.mem.indexOf(u8, t, "--   waits for bit 17") != null);
+}
+
+test "library models for a report's windows, a stub for what they leave (M28 RH-1)" {
+    const build_options = @import("build_options");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base);
+    // An F4's RCC/FLASH page, read at RCC.CR, FLASH.ACR and a CRC register
+    // (0x40023000) no library model covers; and a page nothing is known at.
+    const report =
+        \\{ "schema": "ladybug.mmio-report/1", "patterns": [], "windows": [
+        \\  { "name": null, "modelled": false, "base": "0x40023000", "size": "0x00001000", "svd_peripheral": null,
+        \\    "registers": [ { "address": "0x40023800", "reads": 3, "writes": 1 },
+        \\                   { "address": "0x40023c00", "reads": 1, "writes": 1 },
+        \\                   { "address": "0x40023000", "reads": 1, "writes": 0 } ] },
+        \\  { "name": null, "modelled": false, "base": "0x50060000", "size": "0x00001000", "svd_peripheral": null,
+        \\    "registers": [ { "address": "0x50060004", "reads": 1, "writes": 0 } ] } ] }
+    ;
+    const rep_path = try std.fs.path.join(a, &.{ base, "r.json" });
+    defer a.free(rep_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = rep_path, .data = report });
+    const out_dir = try std.fs.path.join(a, &.{ base, "out" });
+    defer a.free(out_dir);
+    const lib_dir = try std.fs.path.join(a, &.{ build_options.src_root, "plugins", "lib" });
+    defer a.free(lib_dir);
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    const rc = try run(a, io, &.{ build_options.hello_elf, "--out", out_dir, "--report", rep_path, "--family", "stm32f4", "--library", lib_dir, "--json" }, &out.writer, &err.writer);
+    try testing.expectEqual(0, rc);
+    var parsed = try std.json.parseFromSlice(Value, a, out.written(), .{});
+    defer parsed.deinit();
+    const ps = parsed.value.object.get("plugins").?.array.items;
+    try testing.expectEqualStrings("stm32f4", parsed.value.object.get("family").?.string);
+    // RCC and FLASH from the library at their own bases, CRC's 1 KiB block
+    // and the unknown page as stubs.
+    try testing.expectEqual(4, ps.len);
+    try testing.expectEqualStrings("stm32f4.rcc", ps[0].object.get("library").?.string);
+    try testing.expectEqualStrings("0x40023800", ps[0].object.get("base").?.string);
+    try testing.expectEqualStrings("address", ps[0].object.get("matched_by").?.string);
+    try testing.expectEqualStrings("stm32f4.flash", ps[1].object.get("library").?.string);
+    try testing.expect(ps[2].object.get("library").? == .null);
+    try testing.expectEqualStrings("0x40023000", ps[2].object.get("base").?.string);
+    try testing.expectEqualStrings("0x00000400", ps[2].object.get("size").?.string);
+    try testing.expectEqualStrings("0x50060000", ps[3].object.get("base").?.string);
+    // The machine names the library's plugin, with the model's args.
+    const mpath = try std.fs.path.join(a, &.{ out_dir, "machine.json" });
+    defer a.free(mpath);
+    const mtext = try Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 20));
+    defer a.free(mtext);
+    try testing.expect(std.mem.indexOf(u8, mtext, "plugins/lib/stm32.lua") != null);
+    try testing.expect(std.mem.indexOf(u8, mtext, "\"family\": \"f4\"") != null);
+    // --no-library: the page is one stub, as before.
+    const out2 = try std.fs.path.join(a, &.{ base, "out2" });
+    defer a.free(out2);
+    out.clearRetainingCapacity();
+    _ = try run(a, io, &.{ build_options.hello_elf, "--out", out2, "--report", rep_path, "--no-library", "--json" }, &out.writer, &err.writer);
+    var p2 = try std.json.parseFromSlice(Value, a, out.written(), .{});
+    defer p2.deinit();
+    try testing.expectEqual(2, p2.value.object.get("plugins").?.array.items.len);
+}
+
+test "a vector table's stack pointer has its low bits cleared, as the core does" {
+    // The P2IM CNC's: 0x2001ffff.
+    const vt = vectorTable(&[_]u8{ 0xff, 0xff, 0x01, 0x20, 0x61, 0x92, 0x00, 0x08 }).?;
+    try testing.expectEqual(0x2001_fffc, vt.sp);
 }

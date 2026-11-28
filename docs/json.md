@@ -102,6 +102,7 @@ else stderr's last line; `null` when the run reached its stop.
 | `registers` | Every register of the trace schema (docs/trace-format.md's names) up to 8 bytes wide. |
 | `mmio_report` | The `--mmio-report` path, or `null`. |
 | `snapshot` | The `--snapshot-out` path, or `null`. |
+| `hle` | Only when functions are replaced by high-level handlers (docs/hle.md): one `{function, address, library, handler, calls}` per function, `calls` the calls its handler replaced, and `passed` (when nonzero) the calls it let the body run. |
 
 ### The stop
 
@@ -197,6 +198,7 @@ is for deciding what to model next (the rehosting loop in
 
 | Field | |
 |---|---|
+| `summary` | How far the run got, in numbers -- the measure two machines for one image are compared by (PLAN.md M28 RH-1): `windows` and `unmodelled_windows` (as below), `registers`, `sites` (distinct instructions that touched a device: it only grows as a boot gets further), `stuck_polls`, and `first_stuck` (the first stuck poll's summary, or `null`). |
 | `inference` | Whether M10f's IR inference ran for the report's read sites. It does under `"unmapped": "log"` and `"fault"`, and under `"fuzz"` with `--mmio-models` (sharing that registry); not under `"fuzz"` without models, where it would change what reads return. |
 | `unmodelled_stop` | With `--stop-on unmodelled`, the access that stopped the run (`pc`, `symbol`, `access`, `address`, `size`), else `null`. |
 | `patterns` | What the accesses say, most useful first: stuck polls, then polls the firmware left, then read-backs and read-once registers. `summary` is a sentence for a reader. |
@@ -280,15 +282,31 @@ What `ladybug scaffold` wrote and why; see [scaffold](#scaffold) below.
 ```json
 {"schema":"ladybug.scaffold/1","exit_code":0,"out":"board","machine":"board/machine.json",
  "arch":"armv7m","cpu":"cortex-m4","flash":{"base":"0x08000000","size":"0x00008000"},
- "ram":{"base":"0x20000000","size":"0x00040000"},"vector_table":"0x08000000",
- "plugins":[{"file":"board/rcc.lua","peripheral":"RCC","base":"0x40023800","registers":5}],
+ "ram":{"base":"0x20000000","size":"0x00040000"},"vector_table":"0x08000000","family":"stm32f4",
+ "plugins":[{"file":"/src/ladybug/plugins/lib/stm32.lua","peripheral":"RCC","base":"0x40023800",
+             "size":"0x00000400","registers":0,"library":"stm32f4.rcc","matched_by":"address",
+             "model":"rcc","covers":"...","leaves_out":"..."},
+            {"file":"board/periph_dev_40023000.lua","peripheral":null,"base":"0x40023000",
+             "size":"0x00000400","registers":1,"library":null}],
  "notes":["..."]}
 ```
 
 ### scaffold
 
 `notes` are the guesses scaffold made that a person (or agent) should
-check: where a base or a size came from, a peripheral with no SVD name.
+check: where a base or a size came from, a peripheral with no SVD name,
+which family the model library took the part for and why, each library
+model wired in and what it leaves out.
+
+`family` is the part's family for the model library (docs/model-library.md;
+`null`: unknown, or `--no-library`). In `plugins`, an entry with a
+`library` id is a library model: `file` is the library's plugin (nothing is
+written for it), `matched_by` is `svd` (the SVD's peripheral name) or
+`address` (an instance's base in the family), `covers` and `leaves_out` say
+what it models. A library entry that sets machine-file keys (the FE310's
+CLINT: `interrupt_controller`, `timebase`) has `file` `null`. An entry with
+`library` `null` is a stub scaffold wrote, with `registers` the report's
+registers in it.
 
 ## `ladybug.diff/1`
 

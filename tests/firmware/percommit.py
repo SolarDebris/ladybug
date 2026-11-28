@@ -97,6 +97,21 @@ tracecheck.json):
                  the stall); `diff` finding a planted 16550 LSR bug against
                  QEMU, a recorded trace and on the command line (skipped
                  without the images or qemu-system-riscv32; ~15 s)
+  library        library_check.py: the peripheral model library (PLAN.md
+                 M28 RH-1) against scaffold's stubs -- the same rehosting
+                 loop from the same first machine on the P2IM PLC and CNC,
+                 MicroPython, AG-7's STM32G474 and FE310 firmware; the
+                 library's boots get further by the report's summary and
+                 reach each firmware's console or main loop (skipped
+                 without the images; ~25 s)
+  hle            hle_check.py: high-level emulation of functions (PLAN.md
+                 M28 RH-2) -- the STM32G474 HAL firmware to its ticks with
+                 no peripheral modelled, the library's machine without its
+                 UART and timers plus three replaced HAL calls, trace
+                 marking, every frontend's calling convention on its
+                 t_hello (and Thumb-to-ARM interworking), ESP-IDF's
+                 hello_world to esp_restart, the error paths (skipped
+                 without the images; ~20 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -269,6 +284,8 @@ CHECKS = [
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
     C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
     C("mcp", [f"{HERE}/mcp_check.py", "--ladybug", "{lb}"], est=30),
+    C("library", [f"{HERE}/library_check.py", "--ladybug", "{lb}"], est=25),
+    C("hle", [f"{HERE}/hle_check.py", "--ladybug", "{lb}"], est=20),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),

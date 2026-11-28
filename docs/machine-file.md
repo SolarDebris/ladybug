@@ -203,6 +203,24 @@ so a register you only need to stub needs no plugin:
   "args": { "reset": { "0x0": "0x83", "0x4": "0x0f" }, "readonly": ["0x0"] } }
 ```
 
+## High-level emulation of functions
+
+`"hle"` replaces firmware functions with Lua handlers that read the call's
+arguments and set its result by the calling convention, returning to the
+caller without the body running (docs/hle.md):
+
+```json
+"hle": [ { "library": "stm32_hal", "functions": ["HAL_UART_Transmit", "HAL_Delay", "HAL_GetTick"],
+           "args": { "sysclk": 170000000 } },
+         { "library": "esp_idf", "symbols": "hello_world.elf" } ]
+```
+
+`library` is a handler library's name (`plugins/hle/`) or a `.lua` path
+relative to the machine file; `functions` are symbols, `SYMBOL=HANDLER` or
+`0xADDR=HANDLER` (none: every handler whose symbol the image has); `args`
+is the library's `args`; `symbols` an ELF to take addresses from.
+`emu --hle` adds entries on the command line.
+
 ## Fuzzing the unmapped space
 
 With `"unmapped": "fuzz"`, a read of an address nothing maps returns bytes from

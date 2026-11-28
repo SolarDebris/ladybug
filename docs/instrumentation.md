@@ -66,7 +66,16 @@ reach.
 `cpu` reads and writes the guest's registers by name, as the architecture
 calls them -- `r0`..`r15`, and `sp`, `lr`, `pc` for `r13`..`r15`, plus
 everything else in the CPU state (`nf`, `zf`, `cf`, `vf`, `control`,
-`s0`..`s31` on an FPU core).
+`s0`..`s31` on an FPU core). The conventional names are each
+architecture's own: `sp`/`lr` are `x2`/`x1` on RISC-V (also `ra`),
+`r29`/`r31` on MIPS, `a1`/`a0` on Xtensa, `x30` (`lr`) on AArch64, and on
+x86 `sp` is `r4` and `pc` is `rip`; `pc` is the state's own on RISC-V, MIPS,
+Xtensa and AArch64. (Before PLAN.md M28 they were ARM's everywhere, so
+`cpu.pc = x` on RISC-V set nothing.)
+
+To replace a function wholesale -- its arguments read and its result set by
+the calling convention, on every frontend -- use a high-level handler
+(docs/hle.md) rather than an `on_pc` that sets the pc by hand.
 
 Two names are composed rather than stored, and so are readable but not
 writable: `cpu.xpsr` on Cortex-M (and `cpu.cpsr` on the A profile), which
