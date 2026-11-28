@@ -22,6 +22,7 @@ const Instance = device.Instance;
 const IrqSink = device.IrqSink;
 const hostio = @import("hostio.zig");
 const netdev = @import("netdev.zig");
+const usbdev = @import("usbdev.zig");
 
 pub const Options = struct {
     /// Plugins to load before looking at the machine file, in addition to
@@ -51,6 +52,7 @@ pub const Error = error{
     /// A peripheral's `"net"` port could not be set up (a pcap file that is
     /// missing or not one, a socket nobody listens on, a TAP refused).
     NetFailed,
+    UsbFailed,
     /// A plugin could not be loaded; see the diagnostic.
     PluginLoadFailed,
     /// A peripheral names a plugin that was not loaded and could not be found.
@@ -93,6 +95,12 @@ pub const Peripheral = struct {
 pub const NetPort = struct {
     name: []const u8,
     port: *netdev.Port,
+};
+
+/// A peripheral's USB port, for `emu --json`'s `usb`.
+pub const UsbPort = struct {
+    name: []const u8,
+    port: *usbdev.Port,
 };
 
 /// The machine's clock, as plugins see it through `icount`. Points at the
@@ -152,6 +160,8 @@ pub const System = struct {
     host_files: std.ArrayList(*hostio.Files) = .empty,
     /// Peripherals' Ethernet ports (`"net"`).
     net_ports: std.ArrayList(NetPort) = .empty,
+    /// Peripherals' USB ports (`"usb"`).
+    usb_ports: std.ArrayList(UsbPort) = .empty,
 
     pub fn create(
         gpa: Allocator,
@@ -222,6 +232,7 @@ pub const System = struct {
                 .failure = &self.failure,
                 .files = try self.openFiles(p, opts, diag),
                 .net = try self.openNet(p, opts, diag),
+                .usb = try self.openUsb(p, opts, diag),
             };
             try self.peripherals.ensureUnusedCapacity(gpa, 1);
             const inst = switch (try self.resolve(p.plugin, opts, diag)) {
@@ -315,6 +326,27 @@ pub const System = struct {
         return port;
     }
 
+    fn openUsb(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*usbdev.Port {
+        const spec = p.usb orelse return null;
+        try self.usb_ports.ensureUnusedCapacity(self.gpa, 1);
+        const port = usbdev.Port.create(self.gpa, opts.machine_dir, spec) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var w = std.Io.Writer.fixed(&diag.subject);
+                const hint: []const u8 = switch (e) {
+                    error.ListenFailed => " (cannot listen there: in use, or not a socket address)",
+                    else => "",
+                };
+                w.print("{s}: usb: {s}{s}", .{ p.name, @errorName(e), hint }) catch {};
+                diag.subject_len = w.buffered().len;
+                return Error.UsbFailed;
+            },
+        };
+        port.name = p.name;
+        self.usb_ports.appendAssumeCapacity(.{ .name = p.name, .port = port });
+        return port;
+    }
+
     /// Write every peripheral's changed host files back now.
     pub fn flushFiles(self: *System) void {
         for (self.host_files.items) |f| f.flush() catch {};
@@ -328,6 +360,8 @@ pub const System = struct {
         self.host_files.deinit(gpa);
         for (self.net_ports.items) |n| n.port.destroy();
         self.net_ports.deinit(gpa);
+        for (self.usb_ports.items) |u| u.port.destroy();
+        self.usb_ports.deinit(gpa);
         for (self.natives.items) |n| n.destroy();
         self.natives.deinit(gpa);
         for (self.scripts.items) |sc| sc.destroy();

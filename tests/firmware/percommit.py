@@ -174,7 +174,13 @@ tracecheck.json):
                  ARP, pings, TCP echo and UDP over a socket on ladybug and
                  on QEMU, a pcap replayed twice to the same bytes, packet
                  fuzzing finding the planted overflow, TAP refused with the
-                 reason) (skipped without the images; ~2 min)
+                 reason), io-usb (PLAN.md M28 IO-3: ST's USB Device
+                 library CDC-ACM on the F407's OTG_FS, stm32_otg.lua,
+                 exported over USB/IP and enumerated by a user-mode client
+                 with CDC echoes and an unlink; the session recorded as a
+                 seed; fuzzing it finds the planted overflow at the same
+                 exec twice and the crash replays) (skipped without the
+                 images; ~2 min)
   package        package_check.py: the release packaging (PLAN.md M28
                  PK-1) -- tools/release.py packs this build's prefix as a
                  tarball and a wheel; the tarball's ladybug runs hello,
@@ -387,6 +393,7 @@ CHECKS = [
     C("io", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "bus"], group="io", est=30),
     C("io-hw", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "hw"], group="io", est=60),
     C("io-net", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "net"], group="io", est=40),
+    C("io-usb", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "usb"], group="io", est=150),
     # PLAN.md M28 PK-1/PK-3.
     C("package", [f"{HERE}/package_check.py", "--ladybug", "{lb}"], cpu=4, mem=2, est=120),
     C("bdiff", [f"{HERE}/bdiff_check.py", "--ladybug", "{lb}"], est=60),

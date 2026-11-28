@@ -27,7 +27,22 @@ networking and USB, each on real firmware built by firmware/build_io.sh.
         the console unchanged, and a recording with other sensor values
         changes what the firmware prints
   net   IO-1 (when its images exist)
-  usb   IO-3 (when its images exist)
+  usb   IO-3: ST's USB Device library CDC-ACM on an STM32F407's OTG_FS
+        (stm32_otg.lua, tests/firmware/io/f407-usb.json) exported over
+        USB/IP and enumerated by a user-mode client
+        (python/ladybug/usbip.py: DEVLIST, IMPORT, vhci's port
+        resets, GET_DESCRIPTOR at address 0, SET_ADDRESS, the device,
+        configuration and string descriptors, SET_CONFIGURATION, a STALLed
+        request) with the class traffic (line coding, control line state,
+        three echoes through the bulk endpoints, an unlinked IN); emu
+        --json's usb; the session recorded as a fuzz seed and replayed
+        through "usb": {"fuzz": true}; fuzzing from it finds the planted
+        overflow in SEND_ENCAPSULATED_COMMAND's handler, the same exec on
+        two runs with one seed, and the crash replays; scaffold wires
+        stm32.otg_fs; the same model under TinyUSB's dcd_dwc2 (the cross-
+        check: QEMU has no USB device controller); the nRF52840's USBD
+        (nrf_usbd.lua) under TinyUSB's dcd_nrf5x; MCP usb; a socket in use
+        is refused
 
 Exit 0 all passed, 1 a check failed, 2 skipped (an image is missing:
 firmware/build_io.sh; or mkfs.fat for none -- the image is prebuilt).
@@ -642,10 +657,337 @@ def t_net(lb, tmp):
           f"net: a TAP this user cannot open: exit {rt.returncode}, {rt.stderr.strip()[-160:]}")
 
 
+# -- IO-3 ---------------------------------------------------------------------------------
+
+USB_F407 = os.path.join(IMG, "stm32f407-usb", "app.elf")
+USB_TUSB = os.path.join(IMG, "stm32f407-tinyusb", "app.elf")
+USB_NRF = os.path.join(IMG, "nrf52840-usb", "app.elf")
+USB_NRF_MACHINE = os.path.join(HERE, "io", "nrf52840-usb.json")
+USB_MACHINE = os.path.join(HERE, "io", "f407-usb.json")
+
+
+def usb_machine(d, usb, args=None, name="machine.json", src=None, periph="otg_fs"):
+    def ed(m):
+        for p in m["peripherals"]:
+            if p["name"] == periph:
+                p["usb"] = usb
+                p.setdefault("args", {}).update(args or {})
+    path = machine_in(d, src or USB_MACHINE, ed)
+    if name != "machine.json":
+        os.replace(path, os.path.join(d, name))
+        path = os.path.join(d, name)
+    return path
+
+
+def with_usb_client(cmd, sock, fn, timeout=120):
+    """Run ladybug (`cmd`, exporting on `sock`) and `fn(client)` against
+    it; fn's result, the run's stdout and stderr."""
+    from ladybug import usbip as usbipclient
+    proc = subprocess.Popen(["timeout", "-s", "KILL", str(timeout + 30)] + cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace")
+    c = usbipclient.Client(sock, 30)
+    try:
+        res = fn(c)
+    except Exception as e:  # noqa: BLE001 - reported as the check's failure
+        res = {"error": f"{type(e).__name__}: {e}"}
+    finally:
+        c.close()
+    try:
+        o, e = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        o, e = proc.communicate()
+    return res, o, e
+
+
+def t_usb(lb, tmp):
+    import re
+    from ladybug import usbip as U
+    d = os.path.join(tmp, "usb")
+    os.makedirs(d, exist_ok=True)
+    sock = f"@lbusb-{os.getpid()}"
+    m = usb_machine(d, {"usbip": sock, "exit_on_detach": True, "record": "session.bin"})
+
+    def session(c):
+        r = {"devlist": c.devlist()}
+        r["import"] = c.imp(r["devlist"][0]["busid"]) if r["devlist"] else None
+        r["enum"] = U.enumerate_device(c)
+        r["cdc"] = U.cdc_echo(c, r["enum"])
+        return r
+
+    r, o, e = with_usb_client([lb, "emu", "-M", m, USB_F407, "--max-insns", "4000000000", "--json"], sock, session)
+    try:
+        j = json.loads(o)
+    except ValueError:
+        j = {}
+    console = j.get("console") or ""
+    dl = (r.get("devlist") or [{}])[0]
+    check(r.get("error") is None and dl.get("vid") == 0x0483 and dl.get("pid") == 0x5740 and dl.get("class") == 2
+          and dl.get("interfaces") == [[2, 2, 1], [10, 0, 0]] and (r.get("import") or {}).get("busid") == "1-1",
+          f"usb: OP_REQ_DEVLIST from the device's own descriptors: {dl.get('vid', 0):04x}:{dl.get('pid', 0):04x} "
+          f"class {dl.get('class')}, interfaces {dl.get('interfaces')}; imported {(r.get('import') or {}).get('busid')}"
+          + (f" -- {r.get('error')}" if r.get("error") else ""))
+    en = r.get("enum") or {}
+    steps = en.get("steps") or []
+    bad = [s for s in steps if s[1] != 0 and not s[0].startswith("get descriptor 0x0f")]
+    strs = en.get("strings") or {}
+    cfg = en.get("configuration") or {}
+    check(steps and not bad and strs == {"manufacturer": "ladybug", "product": "ladybug CDC echo", "serial": "LB0001"}
+          and en.get("configured") and en.get("get_configuration") == 1 and en.get("status") == 1
+          and en.get("unsupported_stalls") and cfg.get("total_length") == 67 and len(cfg.get("endpoints", [])) == 3,
+          f"usb: enumerated over USB/IP: {len(steps)} control transfers ({', '.join(s[0] for s in steps[:6])}, ...), "
+          f"strings {strs}, configuration {en.get('get_configuration')} of {cfg.get('total_length')} bytes, "
+          f"endpoints {[hex(x['address']) for x in cfg.get('endpoints', [])]}, an unsupported request STALLs "
+          f"{en.get('unsupported_stalls')}" + (f"; failed {bad}" if bad else ""))
+    cdc = r.get("cdc") or {}
+    check(cdc.get("line_coding_ok") and cdc.get("echo_ok") and cdc.get("unlink_ok") and cdc.get("after_unlink")
+          and cdc.get("encapsulated_command") == 0 and "cdc: echoed" in console and "cdc: command 'ping'" in console
+          and "cdc: line coding 9600 8N1" in console,
+          f"usb: CDC-ACM class traffic: line coding {cdc.get('get_line_coding')}, echoes "
+          f"{[(x['sent'], x['back'], x['same']) for x in cdc.get('echoes', [])]}, an unlinked IN "
+          f"{cdc.get('unlink_status')}, the device answering after it {cdc.get('after_unlink')}; console "
+          f"{[ln for ln in console_lines(console) if ln.startswith('cdc:')][-1:]}")
+    uj = (j.get("usb") or [{}])[0]
+    check(uj.get("backend") == "usbip" and uj.get("imports") == 1 and uj.get("vid") == 0x0483 and uj.get("pid") == 0x5740
+          and uj.get("configuration") == 1 and uj.get("stalls", 0) >= 1 and uj.get("unlinks") == 1
+          and (j.get("stop") or {}).get("kind") == "input_exhausted",
+          f"usb: emu --json usb {uj}; the run ended when the client left: {(j.get('stop') or {}).get('text')}")
+
+    # The cross-check (QEMU has no USB device controller): the same model
+    # under another driver stack, TinyUSB's dcd_dwc2 -- the same host
+    # session, the same results where the stacks agree.
+    if os.path.exists(USB_TUSB):
+        mt = usb_machine(d, {"usbip": sock + "-tu", "exit_on_detach": True}, name="tinyusb.json")
+
+        def tu_session(c):
+            r2 = {"devlist": c.devlist()}
+            r2["import"] = c.imp(r2["devlist"][0]["busid"])
+            r2["enum"] = U.enumerate_device(c)
+            r2["cdc"] = U.cdc_echo(c, r2["enum"])
+            return r2
+        rt, ot, _ = with_usb_client([lb, "emu", "-M", mt, USB_TUSB, "--max-insns", "4000000000", "--json"],
+                                    sock + "-tu", tu_session)
+        try:
+            jt = json.loads(ot)
+        except ValueError:
+            jt = {}
+        et, ct = rt.get("enum") or {}, rt.get("cdc") or {}
+        same = [a[1] == b[1] for a, b in zip(et.get("steps") or [], steps)]
+        check(not rt.get("error") and et.get("configured") and (et.get("device") or {}).get("vid") == 0xcafe
+              and (et.get("strings") or {}).get("product") == "ladybug TinyUSB CDC" and ct.get("echo_ok")
+              and ct.get("unlink_ok") and ct.get("encapsulated_command") == -32 and all(same) and len(same) == len(steps)
+              and "cdc: echoed 7 bytes (83 total)" in (jt.get("console") or ""),
+              f"usb: the same model under TinyUSB's dcd_dwc2: {(et.get('device') or {}).get('vid', 0):04x}:"
+              f"{(et.get('device') or {}).get('pid', 0):04x}, {len(et.get('steps') or [])} control transfers with "
+              f"the statuses ST's stack gave ({sum(same)} of {len(steps)}), echoes {ct.get('echo_ok')}, unlink "
+              f"{ct.get('unlink_status')}, SEND_ENCAPSULATED_COMMAND STALLed (TinyUSB has none) "
+              f"{ct.get('encapsulated_command') == -32}" + (f" -- {rt.get('error')}" if rt.get("error") else ""))
+    else:
+        check(False, f"usb: {os.path.relpath(USB_TUSB, ROOT)} missing (firmware/build_io.sh f407tusb)")
+
+    # Nordic's USBD (nrf_usbd.lua) under TinyUSB's dcd_nrf5x on an nRF52840.
+    if os.path.exists(USB_NRF):
+        mn = usb_machine(d, {"usbip": sock + "-nrf", "exit_on_detach": True}, name="nrf.json", src=USB_NRF_MACHINE,
+                         periph="usbd")
+
+        def nrf_session(c):
+            r3 = {"devlist": c.devlist()}
+            r3["import"] = c.imp(r3["devlist"][0]["busid"])
+            r3["enum"] = U.enumerate_device(c)
+            r3["cdc"] = U.cdc_echo(c, r3["enum"])
+            return r3
+        rn, on, _ = with_usb_client([lb, "emu", "-M", mn, USB_NRF, "--max-insns", "4000000000", "--json"],
+                                    sock + "-nrf", nrf_session)
+        try:
+            jn = json.loads(on)
+        except ValueError:
+            jn = {}
+        en, cn = rn.get("enum") or {}, rn.get("cdc") or {}
+        sn = [a[1] == b[1] for a, b in zip(en.get("steps") or [], steps)]
+        nu = (jn.get("usb") or [{}])[0]
+        check(not rn.get("error") and en.get("configured") and (en.get("device") or {}).get("pid") == 0x4002
+              and (en.get("strings") or {}).get("product") == "ladybug nRF52840 CDC" and cn.get("echo_ok")
+              and cn.get("unlink_ok") and all(sn) and len(sn) == len(steps) and nu.get("configuration") == 1
+              and "cdc: echoed 7 bytes (83 total)" in (jn.get("console") or ""),
+              f"usb: the nRF52840's USBD under TinyUSB's dcd_nrf5x: {(en.get('device') or {}).get('vid', 0):04x}:"
+              f"{(en.get('device') or {}).get('pid', 0):04x}, {len(en.get('steps') or [])} control transfers with "
+              f"the same statuses ({sum(sn)} of {len(steps)}; SET_ADDRESS in the USBD), echoes {cn.get('echo_ok')}, "
+              f"unlink {cn.get('unlink_status')}, emu --json usb configuration {nu.get('configuration')}"
+              + (f" -- {rn.get('error')}" if rn.get("error") else ""))
+    else:
+        check(False, f"usb: {os.path.relpath(USB_NRF, ROOT)} missing (firmware/build_io.sh n52usb)")
+
+    # The session as a seed: records in the fuzz input's format.
+    rec_path = os.path.join(d, "session.bin")
+    rec = open(rec_path, "rb").read() if os.path.exists(rec_path) else b""
+    recs = U.parse_records(rec)
+    kinds = [x["kind"] for x in recs]
+    enc = [x for x in recs if x["kind"] == "control" and x["setup"][:2] == b"\x21\x00"]
+    check(recs and kinds.count("control") == uj.get("setups", 0) - 3 and enc and enc[0]["data"] == b"\x04ping",
+          f"usb: the session recorded as a seed: {len(rec)} bytes, {kinds.count('control')} control, "
+          f"{kinds.count('out')} OUT, {kinds.count('in')} IN, {kinds.count('reset')} resets")
+
+    # The seed replayed through the fuzz input: the same console, deterministically.
+    fz = os.path.join(d, "fuzz")
+    os.makedirs(os.path.join(fz, "seeds"), exist_ok=True)
+    # The seed without its trailing IN (the one the client unlinked: in a
+    # fuzz run it would wait for its timeout every exec).
+    seed = rec
+    open(os.path.join(fz, "seeds", "session.bin"), "wb").write(seed)
+    mz = usb_machine(fz, {"fuzz": True}, {"log": False, "debounce": 5000})
+    outs = []
+    for _ in range(2):
+        rr = run([lb, "emu", "-M", mz, USB_F407, "--input", os.path.join(fz, "seeds", "session.bin"), "--start",
+                  "pc=usb_idle", "--max-insns", "20000000", "--json"], 300)
+        try:
+            outs.append(json.loads(rr.stdout))
+        except ValueError:
+            outs.append({})
+    c1 = outs[0].get("console") or ""
+    u1 = (outs[0].get("usb") or [{}])[0]
+    check("cdc: command 'ping'" in c1 and "usb: configured" in c1 and c1.count("cdc: echoed") >= 3
+          and outs[0].get("stop", {}).get("kind") == "input_exhausted" and c1 == (outs[1].get("console") or "")
+          and u1.get("backend") == "fuzz" and u1.get("urbs") == len([x for x in recs if x["kind"] != "reset"]),
+          f"usb: the seed through the fuzz input: {u1.get('urbs')} URBs, {u1.get('timeouts')} timed out, console "
+          f"{[ln for ln in console_lines(c1) if ln.startswith(('usb:', 'cdc: command'))]}, two runs the same "
+          f"{c1 == (outs[1].get('console') or '')}")
+
+    # Fuzzing finds the planted bug, deterministically by seed: a fixed
+    # campaign, its crashes deduplicated (stop kind and backtrace).
+    camps = []
+
+    def planted_of(c):
+        return [x for x in c.get("crashes", []) if any("run_command" in (b.get("symbol") or "") for b in x.get("backtrace", []))]
+
+    for k in (1, 2):
+        # The second campaign only as far as the first found the bug.
+        p0 = planted_of(camps[0]) if camps else []
+        iters = 2000 if k == 1 else (min(x["first_exec"] for x in p0) if p0 else 2000)
+        out = os.path.join(fz, f"out{k}")
+        rf = run([lb, "fuzz", "--machine", mz, "--corpus", os.path.join(fz, "seeds"), "--out", out,
+                  "--start", "pc=usb_idle", "--iters", str(iters), "--max-insns", "2000000", "--seed", "1",
+                  "--triage", "--json", USB_F407], 900)
+        try:
+            camps.append(json.loads(rf.stdout))
+        except ValueError:
+            camps.append({"error": (rf.stdout + rf.stderr)[-300:]})
+
+    def null_of(c):
+        return [x for x in c.get("crashes", []) if (x.get("stop") or {}).get("symbol", "").startswith("USB_ReadPacket")]
+
+    p1, p2 = planted_of(camps[0]), planted_of(camps[1])
+    first = [min(x["first_exec"] for x in p) if p else None for p in (p1, p2)]
+    inp = p1[0].get("minimized") or p1[0].get("input") if p1 else None
+    inp = inp if inp and os.path.isabs(inp) else (os.path.join(fz, inp) if inp else None)
+    data = open(inp, "rb").read() if inp and os.path.exists(inp) else b""
+    if not data and p1:
+        inp = p1[0].get("input")
+        inp = inp if os.path.isabs(inp) else os.path.join(fz, inp)
+        data = open(inp, "rb").read() if os.path.exists(inp) else b""
+    rp = run([lb, "emu", "--machine", mz, "--input", inp, "--start", "pc=usb_idle", "--stop-on-fault",
+              "--max-insns", "20000000", "--json", USB_F407], 300) if data else None
+    try:
+        rj = json.loads(rp.stdout) if rp else {}
+    except ValueError:
+        rj = {}
+    bt = [b.get("symbol") for b in rj.get("backtrace", [])]
+    stop = (rj.get("stop") or {}).get("text")
+    sig = lambda c: sorted(x["signature"] for x in c.get("crashes", []))  # noqa: E731
+    check(first[0] is not None and first == [first[0]] * 2 and sig(camps[1]) and set(sig(camps[1])) <= set(sig(camps[0]))
+          and (rj.get("stop") or {}).get("fault") and any("run_command" in (b or "") for b in bt + [stop or ""]),
+          f"usb: fuzzing from the session ({camps[0].get('execs')} execs, seed 1) finds the planted overflow in "
+          f"run_command at exec {first[0]} (exec {first[1]} on a second run of {camps[1].get('execs')} execs, its "
+          f"{len(sig(camps[1]))} crash signatures among the first's {len(sig(camps[0]))}); replayed: {stop}, backtrace {bt}"
+          + (f" -- {camps[0].get('error')}" if camps[0].get("error") else ""))
+    nl = null_of(camps[0])
+    check(nl and nl[0]["first_exec"] == min(x["first_exec"] for x in camps[0]["crashes"]),
+          f"usb: and a host-driven write through a NULL pointer in ST's stack (finding: EP0 OUT left armed with "
+          f"a NULL buffer -- USBD_LL_PrepareReceive(NULL, 0) -- takes an unexpected data stage) first, at exec "
+          f"{nl[0]['first_exec'] if nl else None}: {(nl[0]['stop'] or {}).get('text') if nl else None}")
+
+    # Scaffold's library rounds wire the OTG_FS (by address: no SVD), and
+    # the machine they make enumerates once given a USB port.
+    added, machine = [], None
+    sd = os.path.join(d, "scaffold")
+    for k in range(5):
+        out = os.path.join(sd, f"s{k}")
+        args = [lb, "scaffold", USB_F407, "--out", out, "--force", "--json"]
+        if machine:
+            rep = os.path.join(sd, f"s{k - 1}", "report.json")
+            run([lb, "emu", "-M", machine, "--max-insns", "3000000", "--mmio-report", rep, USB_F407])
+            args += ["--machine", machine, "--report", rep]
+        rs = run(args)
+        try:
+            js = json.loads(rs.stdout)
+        except ValueError:
+            break
+        added += [x.get("library") for x in js.get("plugins", []) if x.get("library")]
+        machine = os.path.join(out, "machine.json")
+        if "stm32.otg_fs" in added:
+            break
+    enum = {}
+    if machine and "stm32.otg_fs" in added:
+        mm = json.load(open(machine))
+        for x in mm["peripherals"]:
+            if x.get("model") == "otg":
+                x["usb"] = {"usbip": sock + "-sc", "exit_on_detach": True}
+        msc = os.path.join(sd, "usb.json")
+        json.dump(mm, open(msc, "w"), indent=1)
+
+        def short(c):
+            dv = c.devlist()
+            c.imp(dv[0]["busid"])
+            return U.enumerate_device(c)
+        enum, _, _ = with_usb_client([lb, "emu", "-M", msc, USB_F407, "--max-insns", "4000000000"], sock + "-sc", short)
+    check("stm32.otg_fs" in added and enum.get("configured") and (enum.get("strings") or {}).get("product") == "ladybug CDC echo",
+          f"usb: scaffold's library rounds wire {[a for a in added if 'otg' in a]} (by address, no SVD); its machine "
+          f"with a USB port enumerates: configured {enum.get('configured')}, product "
+          f"{(enum.get('strings') or {}).get('product')}" + (f" -- {enum.get('error')}" if enum.get("error") else ""))
+
+    # MCP's `usb`: the same session from an agent's side, recorded as a seed.
+    import mcp_check
+    errlog = open(os.path.join(d, "mcp.stderr"), "wb")
+    os.environ.setdefault("LADYBUG_BIN", lb)
+    mc = mcp_check.Client(lb, errlog)
+    mres, merr = {}, None
+    try:
+        mc.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                  "clientInfo": {"name": "io_check", "version": "0"}})
+        _, merr = mc.tool("open", machine=USB_MACHINE, image=USB_F407)
+        if not merr:
+            mres, merr = mc.tool("usb", cdc=True, messages=["agent says hi"], record=os.path.join(d, "mcp-seed.bin"),
+                                 timeout=120)
+    except (TimeoutError, EOFError, ValueError) as ex:
+        merr = f"{type(ex).__name__}: {ex}"
+    finally:
+        mc.close()
+        errlog.close()
+    mres = mres or {}
+    me = mres.get("enumeration") or {}
+    mcdc = mres.get("cdc") or {}
+    mu = (mres.get("usb") or [{}])[0]
+    check(not merr and me.get("configured") and mcdc.get("echo_ok") and (mcdc.get("echoes") or [{}])[0].get("sent") == 13
+          and mu.get("configuration") == 1 and os.path.getsize(os.path.join(d, "mcp-seed.bin")) > 100,
+          f"usb: MCP usb (open, then usb cdc=true): {(me.get('strings') or {}).get('product')}, "
+          f"{len(me.get('steps') or [])} control transfers, echo {mcdc.get('echo_ok')}, emu --json usb "
+          f"configuration {mu.get('configuration')}, the seed recorded" + (f" -- {merr}" if merr else ""))
+
+    # A socket in use: refused with the reason.
+    import socket as S
+    busy = S.socket(S.AF_UNIX, S.SOCK_STREAM)
+    busy.bind("\0" + sock[1:] + "-busy")
+    busy.listen(1)
+    mb = usb_machine(d, {"usbip": sock + "-busy"}, name="busy.json")
+    rb = run([lb, "emu", "-M", mb, USB_F407, "--max-insns", "1000"], 60)
+    busy.close()
+    check(rb.returncode == 3 and "usb" in rb.stderr.lower() and "ListenFailed" in rb.stderr,
+          f"usb: a socket in use: exit {rb.returncode}, {rb.stderr.strip()[-140:]}")
+
+
 # -- driver ---------------------------------------------------------------------------------
 
 PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH]),
-         "net": (t_net, [NET_AN385, NET_F407])}
+         "net": (t_net, [NET_AN385, NET_F407]), "usb": (t_usb, [USB_F407, USB_TUSB, USB_NRF])}
 
 
 def main():

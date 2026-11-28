@@ -34,6 +34,8 @@ pub const profile = @import("emu/profile.zig");
 pub const mmio_report = @import("emu/mmio_report.zig");
 pub const hostio = @import("emu/hostio.zig");
 pub const netdev = @import("emu/netdev.zig");
+pub const usbdev = @import("emu/usbdev.zig");
+pub const usbip = @import("emu/usbip.zig");
 pub const mmio_log = @import("emu/mmio_log.zig");
 
 pub const AddressSpace = space.AddressSpace;
@@ -70,5 +72,7 @@ test {
     _ = triage;
     _ = hostio;
     _ = netdev;
+    _ = usbdev;
+    _ = usbip;
     _ = mmio_log;
 }

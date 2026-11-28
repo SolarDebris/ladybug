@@ -491,6 +491,7 @@ pub const Session = struct {
                 error.BadBuiltin => diag.set("built-in model '{s}' is misconfigured", .{subject}),
                 error.HostFileFailed => diag.set("host file: {s}", .{subject}),
                 error.NetFailed => diag.set("network port: {s}", .{subject}),
+                error.UsbFailed => diag.set("USB port: {s}", .{subject}),
                 error.FlashControllerNotFound => diag.set("a rom region's \"writes\" names '{s}', which is not a plugin peripheral with a rom_write callback", .{subject}),
                 else => diag.set("{t} ({s})", .{ e, subject }),
             }

@@ -304,6 +304,20 @@ TOOLS = [
            "format": {"type": "string"}, "output": {"type": "string"}, "device": {"type": "string"},
            "dwt": {"type": "object"}},
           required=["action", "input"]),
+    # PLAN.md M28 IO-3: a USB device controller over USB/IP.
+    _tool("usb", "Enumerate the firmware's USB device",
+          "Run the open machine's image with its USB device controller (a peripheral with a \"usb\" port, or "
+          "the library's stm32_otg.lua) exported over USB/IP, and enumerate it as a host does (docs/devices.md): "
+          "devlist (what OP_REQ_DEVLIST says), enumeration (each control transfer and its status, the device "
+          "descriptor, the configuration's interfaces and endpoints, the strings, SET_CONFIGURATION, a request "
+          "the device should STALL), with cdc=true a CDC-ACM session (line coding, echoes of `messages` through "
+          "the bulk endpoints, an unlinked IN), then the run's emu --json usb, stop and console. `record` writes "
+          "the session's URBs as a fuzz seed for \"usb\": {\"fuzz\": true}.",
+          {"peripheral": {"type": "string", "description": "The controller's peripheral name (default: found)."},
+           "cdc": {"type": "boolean"},
+           "messages": {"type": "array", "items": {"type": "string"}, "description": "Texts to echo (cdc)."},
+           "record": {"type": "string", "description": "Write the session as a fuzz seed here."},
+           "timeout": {"type": "number", "description": "Seconds per USB/IP request (default 60)."}}),
     # PLAN.md M28 PK-3: two versions of a firmware on the same input.
     _tool("bdiff", "Diff two firmware versions' behaviour",
           "Patch analysis (`ladybug bdiff`, ladybug.bdiff/1): run two versions of a firmware under ladybug on the same "
@@ -1313,6 +1327,34 @@ class Session:
             raise ToolError(f"bdiff: {obj['error']}")
         return obj
 
+    def t_usb(self, a):
+        """PLAN.md M28 IO-3: the open machine's USB device over USB/IP."""
+        from . import usbip as U
+        from .diff import DiffError, ladybug_binary
+
+        image = self.args.get("image")
+        machine = self.args.get("machine")
+        if machine is None and self.args.get("machine_json"):
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        if not image or not machine:
+            raise ToolError("`open` a machine (an image and a machine file) first")
+        if os.path.isdir(machine):
+            machine = os.path.join(machine, "machine.json")
+        try:
+            lb = ladybug_binary()
+        except DiffError as e:
+            raise ToolError(str(e)) from None
+        msgs = [m.encode("utf-8") for m in a.get("messages") or []] or None
+        obj = U.session(lb, image, machine, peripheral=a.get("peripheral"), cdc=bool(a.get("cdc")),
+                        messages=msgs, record=a.get("record"), timeout=float(a.get("timeout", 60)),
+                        workdir=self.dir, plugins=self.args.get("plugins") or ())
+        if obj.get("error") and not obj.get("devlist"):
+            raise ToolError(f"usb: {obj['error']}")
+        obj["schema"] = "ladybug.usb-session/1"
+        return obj
+
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)
 
@@ -1343,6 +1385,15 @@ def absolutise_machine(m: dict, base: str):
             for k in ("pcap_in", "pcap", "socket"):
                 if isinstance(net.get(k), str):
                     net[k] = fix(net[k])
+        # A USB port's recording and Unix socket (not "@NAME", not TCP).
+        usb = p.get("usb")
+        if isinstance(usb, dict):
+            if isinstance(usb.get("record"), str):
+                usb["record"] = fix(usb["record"])
+            ad = usb.get("usbip")
+            if isinstance(ad, str) and ad[:1] not in ("@", "") and (ad.startswith((".", "/")) or ":" not in ad) \
+                    and not ad.isdigit():
+                usb["usbip"] = fix(ad)
     for h in m.get("hle", []):
         lib = h.get("library")
         if isinstance(lib, str) and ("/" in lib or lib.endswith(".lua")):

@@ -106,6 +106,8 @@ else stderr's last line; `null` when the run reached its stop.
 | `mmio_report` | The `--mmio-report` path, or `null`. |
 | `snapshot` | The `--snapshot-out` path, or `null`. |
 | `hle` | Only when functions are replaced by high-level handlers (docs/hle.md): one `{function, address, library, handler, calls}` per function, `calls` the calls its handler replaced, and `passed` (when nonzero) the calls it let the body run. |
+| `net` | Only when a peripheral has an Ethernet port (`"net"`, docs/devices.md): one `{peripheral, backend, tx_frames, tx_bytes, rx_frames, rx_bytes}` per port, `backend` `pcap`, `socket`, `tap`, `fuzz` or `none`. |
+| `usb` | Only when a peripheral has a USB port (`"usb"`, docs/devices.md): one object per port -- `peripheral`; `backend` (`usbip`, `fuzz` or `none`); `urbs` (given to the model, the port's own descriptor reads included), `setups`, `in_bytes`, `out_bytes`; `stalls` (URBs ended -EPIPE), `errors` (other non-zero statuses), `resets`, `unlinks` (USBIP_CMD_UNLINKs), `timeouts`, `imports` (OP_REQ_IMPORTs answered); `vid`, `pid` (from the last device descriptor the firmware returned) and `configuration` (the last SET_CONFIGURATION that completed), each `null` until seen. |
 
 ### The stop
 
@@ -452,6 +454,21 @@ give `ladybug.hw-trace-info/1`: `header`, `records`, `accesses`,
 `ladybug.hw-trace-import/1`: `output`, `records` (exit 1 when there were
 none). The recording format itself, `ladybug.hw-trace/1`, is in
 docs/hw-trace.md.
+
+## `ladybug.usb-session/1`
+
+The MCP `usb` tool and `python3 -m ladybug.usbip --run` (PLAN.md M28
+IO-3; docs/devices.md): a USB/IP session with the open machine's device.
+
+| Field | |
+|---|---|
+| `peripheral` | the controller exported |
+| `devlist` | OP_REP_DEVLIST's devices: `path`, `busid`, `busnum`, `devnum`, `speed` (2 full), `vid`, `pid`, `bcd_device`, `class`, `subclass`, `protocol`, `configuration`, `num_configurations`, `num_interfaces`, `interfaces` (`[class, subclass, protocol]` each) |
+| `import` | OP_REP_IMPORT's device (the same fields, no interfaces) |
+| `enumeration` | `steps` (`[name, status, bytes]` per control transfer, in order: status 0, or -32 for a STALL), `device` (the device descriptor's fields), `config_raw` (hex), `configuration` (`value`, `interfaces` with `number`/`class`/`subclass`/`protocol`/`endpoints`, `endpoints` with `address`/`attributes`/`mps`, `total_length`), `strings` (`manufacturer`, `product`, `serial`), `configured`, `get_configuration`, `status`, `unsupported_stalls` (a BOS request STALLed) |
+| `cdc` | with `cdc`: `set_line_coding`, `get_line_coding` (hex), `line_coding_ok`, `set_control_line_state`, `encapsulated_command` (statuses), `echoes` (`sent`, `out_status`, `back`, `same` per message), `echo_ok`, `unlink_status` (-104 ECONNRESET), `unlink_ok`, `after_unlink` |
+| `usb`, `stop`, `console` | the run's emu --json `usb` (above), its stop's text and the console's last 4 KiB |
+| `error` | what went wrong, when something did |
 
 ## `ladybug.session/1`
 

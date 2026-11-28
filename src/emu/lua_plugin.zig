@@ -49,6 +49,7 @@ const Allocator = std.mem.Allocator;
 
 const hostio = @import("hostio.zig");
 const netdev = @import("netdev.zig");
+const usbdev = @import("usbdev.zig");
 const device = @import("device.zig");
 const Instance = device.Instance;
 const space_mod = @import("space.zig");
@@ -1918,6 +1919,10 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "net_send", devNetSend },
     .{ "net_recv", devNetRecv },
     .{ "net_pending", devNetPending },
+    // The USB port (PLAN.md M28 IO-3).
+    .{ "usb_next", devUsbNext },
+    .{ "usb_done", devUsbDone },
+    .{ "usb_pending", devUsbPending },
 };
 
 /// One `dev`'s metatable. Its `__index` is a plain table -- the methods,
@@ -2369,6 +2374,85 @@ fn devNetPending(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
     const port = d.inst.host.net orelse {
+        c.lua_pushboolean(L, 0);
+        return 1;
+    };
+    c.lua_pushboolean(L, @intFromBool(port.pending(d.inst.icount(), d.inst.host.input)));
+    return 1;
+}
+
+fn usbPort(L: *State, d: *LuaDev) *usbdev.Port {
+    return d.inst.host.usb orelse {
+        _ = c.luaL_error(L, "this peripheral has no USB port (give it \"usb\" in the machine file)");
+        unreachable;
+    };
+}
+
+/// dev:usb_next(): the host's next event, or nil --
+///   "reset"
+///   "urb", id, ep, is_in, setup (8 bytes, endpoint 0; else nil), data
+///          (the OUT bytes; "" for IN), length (wanted, or the OUT length),
+///          flags (USB/IP transfer_flags: 0x40 a zero-length packet after)
+///   "unlink", id (drop that URB: cancelled, timed out, the host left)
+fn devUsbNext(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const port = usbPort(L, d);
+    const e = port.next(d.inst.icount(), d.inst.host.input) orelse {
+        c.lua_pushnil(L);
+        return 1;
+    };
+    switch (e) {
+        .reset => {
+            _ = c.lua_pushstring(L, "reset");
+            return 1;
+        },
+        .unlink => |id| {
+            _ = c.lua_pushstring(L, "unlink");
+            c.lua_pushinteger(L, id);
+            return 2;
+        },
+        .urb => |u| {
+            _ = c.lua_pushstring(L, "urb");
+            c.lua_pushinteger(L, u.id);
+            c.lua_pushinteger(L, u.ep);
+            c.lua_pushboolean(L, @intFromBool(u.in));
+            if (u.setup) |s| {
+                _ = c.lua_pushlstring(L, &s, 8);
+            } else c.lua_pushnil(L);
+            _ = c.lua_pushlstring(L, u.data.ptr, u.data.len);
+            c.lua_pushinteger(L, u.len);
+            c.lua_pushinteger(L, u.flags);
+            return 8;
+        },
+    }
+}
+
+/// dev:usb_done(id, status, data | actual): URB `id` is done -- status 0,
+/// or a negative errno (-32 EPIPE for a STALL) -- with its IN data (a
+/// string) or the count of OUT bytes taken (an integer).
+fn devUsbDone(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const port = usbPort(L, d);
+    const id = c.luaL_checkinteger(L, 2);
+    const status = c.luaL_checkinteger(L, 3);
+    if (c.lua_type(L, 4) == c.LUA_TSTRING) {
+        const data = checkBytes(L, 4);
+        if (data.len > usbdev.MAX_URB) return c.luaL_argerror(L, 4, "IN data longer than 1 MiB");
+        port.complete(d.inst.icount(), @truncate(@as(u64, @bitCast(id))), @truncate(status), data, @intCast(data.len));
+    } else {
+        const actual = c.luaL_optinteger(L, 4, 0);
+        port.complete(d.inst.icount(), @truncate(@as(u64, @bitCast(id))), @truncate(status), "", @truncate(@as(u64, @bitCast(actual))));
+    }
+    return 0;
+}
+
+/// dev:usb_pending(): is a host event waiting? False with no port.
+fn devUsbPending(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const port = d.inst.host.usb orelse {
         c.lua_pushboolean(L, 0);
         return 1;
     };
