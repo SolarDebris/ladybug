@@ -287,12 +287,15 @@ pub const Report = struct {
     /// The bits a site's IR tests, from the inferred model.
     pub fn testedMask(self: *const Report, key: Key) ?u64 {
         const m = self.registry orelse return null;
-        const site = m.sites.get(key) orelse return null;
-        return switch (site.model) {
-            .bitextract => |b| (if (b.bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(b.bits)) - 1) << b.shift,
-            .masked => |mask| mask,
-            else => null,
+        if (m.sites.get(key)) |site| switch (site.model) {
+            .bitextract => |b| return (if (b.bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(b.bits)) - 1) << b.shift,
+            .masked => |mask| return mask,
+            else => {},
         };
+        // A shape only the report's analysis follows (`lsls #21; bpl`,
+        // `bgez`): the bits its branch tests. It overrides a `set` of {0}
+        // (a zero compare of what is left after the shift).
+        return m.tested.get(key);
     }
 
     pub fn inferred(self: *const Report, key: Key) ?Model {
@@ -756,6 +759,10 @@ pub const Report = struct {
                 try jw.objectField("inferred");
                 try writeModel(jw, m);
             }
+            if (self.registry) |reg| if (reg.tested.get(.{ .pc = s.pc, .addr = s.addr })) |t| {
+                try jw.objectField("tested");
+                try agent_json.hex(jw, t);
+            };
             try jw.endObject();
         }
         try jw.endArray();

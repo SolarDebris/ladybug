@@ -202,13 +202,13 @@ is for deciding what to model next (the rehosting loop in
 | `patterns` | What the accesses say, most useful first: stuck polls, then polls the firmware left, then read-backs and read-once registers. `summary` is a sentence for a reader. |
 | `windows` | By base address. A *modelled* window is a machine-file device (`name` is its name). An unmodelled one is the SVD peripheral the address falls in, or else its 4 KiB page (`name` null). |
 | `registers` | By address. `address` is where the accesses land (a bit-band or alias access counts against the word it changes; `aliased` counts them, and their values are not kept). `values_read`/`values_written`: up to 8 distinct values each, `values_*_more: true` when there were more. `name` and `reset` come from the SVD. |
-| `sites` | The 8 busiest `(pc, register)` pairs, with `more_sites` counting the rest; `inferred` is M10f's model for a read site (`bitextract` `bits`/`shift`, `masked` `mask`, `set` `values`, `constant` `value`, `passthrough`), when inference found one. |
+| `sites` | The 8 busiest `(pc, register)` pairs, with `more_sites` counting the rest; `inferred` is M10f's model for a read site (`bitextract` `bits`/`shift`, `masked` `mask`, `set` `values`, `constant` `value`, `passthrough`), when inference found one; `tested` is the bits a branch tests, where the report's own analysis follows a shape M10f's does not (Thumb's `lsls #k` into N, a sign test like RISC-V's `bgez`). |
 
 Pattern kinds:
 
 - `poll`: one pc read one register at least 8 times in a row with no other
   device access between. `mask` is the bits it tests: from the inferred
-  model, or, if the loop was left, the bits that changed (`null` if
+  model or the site's `tested` bits, or, if the loop was left, the bits that changed (`null` if
   neither). `seen` is the value it kept reading. `stuck` is true when the
   run stopped inside the loop. `left_with` is the value that ended it.
   When the loop compares the whole value with constants (an inferred

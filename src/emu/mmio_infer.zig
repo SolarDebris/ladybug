@@ -310,9 +310,216 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
     return out[0..n];
 }
 
+/// The bits of the loaded value a branch in the block tests, followed through
+/// shifts and constant masks: Thumb's single-bit test `lsls r3, r3, #21; bpl`
+/// (bit 10 into N), a sign test (`bgez a5` on RISC-V, `bmi`: bit 31), `tst` /
+/// `andi` + a zero compare. For the MMIO report only (PLAN.md M27 AG-7): it
+/// names the bit a poll waits for where `infer`, whose models drive fuzzing,
+/// does not follow the shape. Null when no branch tests the value, when one
+/// tests it through anything else (an add, a compare with a non-zero
+/// constant), or when the test covers the whole value (`beqz`: no bit to
+/// name).
+pub fn inferTested(block: *const ir.Block, ld_index: usize) ?u64 {
+    const insts = block.insts.items;
+    if (ld_index >= insts.len) return null;
+    const ld = insts[ld_index];
+    if (ld.op != .guest_ld or ld.dst.isNone()) return null;
+    const width: u32 = @min(64, @as(u32, ld.mem.size.bytes()) * 8);
+    const full: u64 = if (width >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1;
+
+    // Per temp derived from the value: which of its bits are still there
+    // (`mask`, in the loaded value's numbering) and where (`shift`: the
+    // temp's bit b+shift is the value's bit b). `flag`: a 0/1 result of a
+    // compare that tested `mask`.
+    const Track = struct { mask: u64, shift: i32, flag: bool };
+    var track: [512]?Track = @splat(null);
+    if (block.temps.items.len > track.len) return null;
+    track[ld.dst.index()] = .{ .mask = full, .shift = 0, .flag = false };
+
+    var tested: u64 = 0;
+    var i = ld_index + 1;
+    while (i < insts.len) : (i += 1) {
+        const inst = insts[i];
+        const shape = ir.op.shapeOf(inst.op);
+        var t: ?Track = null;
+        var other: ?ir.TempRef = null;
+        var other_tracked = false;
+        for (inst.args[0..shape.args]) |a| {
+            if (a.isNone()) continue;
+            if (track[a.index()]) |x| {
+                if (t != null) other_tracked = true else t = x;
+            } else other = a;
+        }
+        const d = inst.dst;
+        if (t == null) {
+            // Overwritten from something else: no longer the value.
+            if (!d.isNone()) track[d.index()] = null;
+            if (!inst.dst2.isNone()) track[inst.dst2.index()] = null;
+            continue;
+        }
+        const x = t.?;
+        const k: ?u64 = if (other) |o| valueOf(block, o, i) else null;
+        const bits: i32 = @intCast(@min(64, inst.ty.bits()));
+        var out: ?Track = null;
+        switch (inst.op) {
+            .mov, .ext32u, .extu_i32_i64, .extrl_i64_i32 => out = x,
+            // The value shifted by a constant (not a constant shifted by it).
+            .shl, .shr => if (!other_tracked and k != null and track[inst.args[0].index()] != null) {
+                const n: i32 = @intCast(@min(64, k.?));
+                const s = if (inst.op == .shl) x.shift + n else x.shift - n;
+                var m = x.mask;
+                var b: u6 = 0;
+                while (true) : (b += 1) {
+                    const at = @as(i32, b) + s;
+                    if (at < 0 or at >= bits) m &= ~(@as(u64, 1) << b);
+                    if (b == 63) break;
+                }
+                out = .{ .mask = m, .shift = s, .flag = false };
+            },
+            .bit_and => if (k) |c| {
+                var m = x.mask;
+                var b: u6 = 0;
+                while (true) : (b += 1) {
+                    const at = @as(i32, b) + x.shift;
+                    if (at < 0 or at >= 64 or (c >> @intCast(at)) & 1 == 0) m &= ~(@as(u64, 1) << b);
+                    if (b == 63) break;
+                }
+                out = .{ .mask = m, .shift = x.shift, .flag = false };
+            },
+            // A constant xor'ed in (`bpl` is `NF ^ 1`) leaves which bits
+            // decide the value; one or'ed in forces its bits.
+            .bit_xor => if (k != null and !other_tracked) {
+                out = x;
+            },
+            .bit_or => if (k) |c| if (!other_tracked) {
+                var m = x.mask;
+                var b: u6 = 0;
+                while (true) : (b += 1) {
+                    const at = @as(i32, b) + x.shift;
+                    if (at >= 0 and at < 64 and (c >> @intCast(at)) & 1 != 0) m &= ~(@as(u64, 1) << b);
+                    if (b == 63) break;
+                }
+                out = .{ .mask = m, .shift = x.shift, .flag = x.flag };
+            },
+            .extract => {
+                const pos: i32 = inst.field.pos;
+                const len: i32 = inst.field.len;
+                const s = x.shift - pos;
+                var m = x.mask;
+                var b: u6 = 0;
+                while (true) : (b += 1) {
+                    const at = @as(i32, b) + s;
+                    if (at < 0 or at >= len) m &= ~(@as(u64, 1) << b);
+                    if (b == 63) break;
+                }
+                out = .{ .mask = m, .shift = s, .flag = false };
+            },
+            .setcond, .brcond => {
+                // Against zero only: eq/ne test every bit left, lt/ge
+                // the sign bit (of the op's width), a flag's eq/ne the
+                // bits it was computed from.
+                const vs_zero = !other_tracked and k != null and k.? == 0 and inst.args[1] == (other orelse ir.TempRef.none);
+                var m: ?u64 = null;
+                if (vs_zero) switch (inst.cond) {
+                    .eq, .ne => m = x.mask,
+                    .lt, .ge => if (!x.flag) {
+                        const sb = bits - 1 - x.shift;
+                        if (sb >= 0 and sb < 64 and (x.mask >> @intCast(sb)) & 1 != 0) m = @as(u64, 1) << @intCast(sb);
+                    },
+                    else => {},
+                };
+                if (inst.op == .brcond) {
+                    if (m) |mm| tested |= mm else return null;
+                } else if (m) |mm| out = .{ .mask = mm, .shift = 0, .flag = true };
+            },
+            else => {},
+        }
+        if (!d.isNone()) track[d.index()] = out;
+        if (!inst.dst2.isNone()) track[inst.dst2.index()] = null;
+    }
+    if (tested == 0 or tested == full) return null;
+    return tested;
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "inferTested: Thumb's lsls #21 into N, then bpl, tests bit 10" {
+    var block = ir.Block.init(testing.allocator);
+    defer block.deinit();
+    const v = try B.read(&block);
+    const res = try block.newTemp(.i32);
+    const nf = try block.newTemp(.i32);
+    const zf = try block.newTemp(.i32);
+    const zero = try block.constant(.i32, 0);
+    const l = try block.newLabel();
+    // As the Thumb lifter gives `ldr r3, [r5]; lsls r3, r3, #21; bpl`.
+    const cf = try block.newTemp(.i32);
+    const pl = try block.newTemp(.i32);
+    try block.binop(.shl, .i32, res, v, try block.constant(.i32, 21));
+    try block.extract(.i32, cf, v, 11, 1, false); // C: computed, not branched on
+    try block.binop(.shr, .i32, nf, res, try block.constant(.i32, 31));
+    try block.setcond(.i32, .eq, zf, res, zero); // Z: likewise
+    try block.binop(.bit_xor, .i32, pl, nf, try block.constant(.i32, 1));
+    try block.brcond(.i32, .ne, pl, zero, l);
+    try block.setLabel(l);
+    try block.exitTb(0);
+    try testing.expectEqual(@as(?u64, 1 << 10), inferTested(&block, B.ldIndex(&block)));
+    // infer itself (fuzzing's model) is unchanged by it.
+    try testing.expect(infer(&block, B.ldIndex(&block)) == null);
+}
+
+test "inferTested: a sign test (bgez) tests bit 31; a mask then a flag tests the mask" {
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const l = try block.newLabel();
+        try block.brcond(.i32, .ge, v, try block.constant(.i32, 0), l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        try testing.expectEqual(@as(?u64, 0x8000_0000), inferTested(&block, B.ldIndex(&block)));
+    }
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const masked = try block.newTemp(.i32);
+        const zf = try block.newTemp(.i32);
+        const zero = try block.constant(.i32, 0);
+        const l = try block.newLabel();
+        try block.binop(.bit_and, .i32, masked, v, try block.constant(.i32, 0x400));
+        try block.setcond(.i32, .eq, zf, masked, zero);
+        try block.brcond(.i32, .ne, zf, zero, l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        try testing.expectEqual(@as(?u64, 0x400), inferTested(&block, B.ldIndex(&block)));
+    }
+}
+
+test "inferTested: a whole-value zero test or a compare with a constant names no bit" {
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const l = try block.newLabel();
+        try block.brcond(.i32, .eq, v, try block.constant(.i32, 0), l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        try testing.expectEqual(@as(?u64, null), inferTested(&block, B.ldIndex(&block)));
+    }
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const l = try block.newLabel();
+        try block.brcond(.i32, .eq, v, try block.constant(.i32, 5), l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        try testing.expectEqual(@as(?u64, null), inferTested(&block, B.ldIndex(&block)));
+    }
+}
 
 /// Build a block that reads MMIO and then does `body`, returning the ld index.
 const B = struct {
