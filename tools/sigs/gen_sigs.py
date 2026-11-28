@@ -304,6 +304,8 @@ def main():
         p.add_argument("--exclude", action="append", default=[], help="a function name prefix to leave out")
         if c == "linked":
             p.add_argument("--archives", nargs="+", required=True)
+            p.add_argument("--label", action="append", default=[], metavar="ARCHIVE=LIB",
+                           help="the @lib line for an archive's functions (default: --lib and the archive's name)")
         p.add_argument("--aliases", nargs="+", default=[],
                        help="C headers whose `#define OLD NEW` lines rename a function (a HAL's "
                             "stm32_hal_legacy.h, CMSIS's core_cm*.h): written as @alias NEW OLD")
@@ -359,11 +361,12 @@ def main():
         groups = {a.lib: lines}
     else:
         defs = archive_defs(a.archives)
+        labels = dict(x.split("=", 1) for x in a.label)
         groups = {}
         for path in a.files:
             for _, f, lib in from_linked(path, defs, defs.get):
                 if keep(f):
-                    groups.setdefault(f"{a.lib} {lib}", []).append(f.line())
+                    groups.setdefault(labels.get(lib, f"{a.lib} {lib}"), []).append(f.line())
     names = {ln.split(" ", 1)[0].lstrip("*") for ls in groups.values() for ln in ls}
     aliases = header_aliases(a.aliases, names)
     w = open(a.out, "w") if a.out else sys.stdout

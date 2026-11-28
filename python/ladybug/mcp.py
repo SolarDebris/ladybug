@@ -224,6 +224,26 @@ TOOLS = [
            "window": {"type": "integer", "minimum": 0}, "last": {"type": "integer", "minimum": 0},
            "oracle_args": {"type": "string"}, "timeout": {"type": "number"}},
           required=["reference"], read_only=True),
+    # PLAN.md M28 RH-3/RH-4: static analysis, no machine needed.
+    _tool("identify", "Identify library functions",
+          "Name the library functions of a (stripped) image by signature: newlib, libgcc, STM32 HAL, ESP-IDF and its "
+          "FreeRTOS (`ladybug identify --json`, ladybug.identify/1): address, name, library, how each was found, "
+          "with precision about 0.99 on this repository's images. `image` defaults to the open machine's. "
+          "No machine needs to be open.",
+          {"image": {"type": "string"}, "arch": {"type": "string", "description": "thumb, arm, riscv32, ... (default: from the image)"},
+           "base": {"type": "string", "description": "A raw image's base (default: the base finder)."},
+           "sigs": {"type": "array", "items": {"type": "string"}, "description": "More signature files (tools/sigs/gen_sigs.py)."}},
+          read_only=True),
+    _tool("triage", "Triage an image",
+          "What a firmware image is, without running it (`ladybug triage --json`, ladybug.triage/1): architecture, "
+          "base, entry, vector table, RTOS/SDK and their versions, compiler, interesting strings, identify's names, and "
+          "the static device map -- which functions read or write which device registers (Cortex-M, RISC-V). The "
+          "rehosting loop's first step: it says which devices the firmware will need before the first run. "
+          "`image` defaults to the open machine's; `svd` names registers. No machine needs to be open. "
+          "functions_limit (default 60) trims the device map's per-function list (the totals stay).",
+          {"image": {"type": "string"}, "svd": {"type": "string"}, "arch": {"type": "string"},
+           "base": {"type": "string"}, "functions_limit": {"type": "integer", "minimum": 0}},
+          read_only=True),
     _tool("close", "Close the machine", "Close the open machine.", destructive=True),
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
@@ -831,8 +851,66 @@ class Session:
             raise ToolError(f"diff: {obj['error']}")
         return obj
 
+    def _static_image(self, a):
+        image = a.get("image") or self.args.get("image")
+        if not image:
+            raise ToolError("no image: give `image`, or `open` a machine first")
+        return image
+
+    def t_identify(self, a):
+        cmd = ["identify", self._static_image(a), "--json"]
+        for flag, v in (("--arch", a.get("arch")), ("--base", a.get("base"))):
+            if v:
+                cmd += [flag, str(v)]
+        for s in a.get("sigs") or ():
+            cmd += ["--sigs", s]
+        return run_cli(cmd)
+
+    def t_triage(self, a):
+        cmd = ["triage", self._static_image(a), "--json"]
+        for flag, v in (("--svd", a.get("svd") or self.args.get("svd")), ("--arch", a.get("arch")), ("--base", a.get("base"))):
+            if v:
+                cmd += [flag, str(v)]
+        obj = run_cli(cmd)
+        # An agent's context: the per-function list trimmed, the device
+        # table and the totals kept; peripherals (the importers' input) out.
+        lim = parse_int(a.get("functions_limit", 60), "functions_limit")
+        dm = obj.get("device_map") or {}
+        if isinstance(dm.get("functions"), list) and len(dm["functions"]) > lim:
+            dm["functions_omitted"] = len(dm["functions"]) - lim
+            dm["functions"] = dm["functions"][:lim]
+        ident = obj.get("identify") or {}
+        if isinstance(ident.get("functions"), list) and len(ident["functions"]) > 4 * lim:
+            ident["functions_omitted"] = len(ident["functions"]) - 4 * lim
+            ident["functions"] = ident["functions"][:4 * lim]
+        if "peripherals" in obj:
+            obj["peripherals"] = len(obj["peripherals"])
+        return obj
+
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)
+
+
+def run_cli(args, timeout=600) -> dict:
+    """`ladybug ARGS` whose stdout is one JSON object; its error as a tool error."""
+    from .diff import DiffError, ladybug_binary
+
+    try:
+        lb = ladybug_binary()
+    except DiffError as e:
+        raise ToolError(str(e)) from None
+    try:
+        r = subprocess.run([lb, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"{args[0]} took more than {timeout} s") from None
+    try:
+        obj = json.loads(r.stdout.decode("utf-8", "replace"))
+    except ValueError:
+        obj = None
+    if r.returncode != 0 or obj is None:
+        why = (obj or {}).get("error") or r.stderr.decode("utf-8", "replace").strip()[-500:]
+        raise ToolError(f"{args[0]} failed (exit {r.returncode}): {why}")
+    return obj
 
 
 def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False) -> dict:

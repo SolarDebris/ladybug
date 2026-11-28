@@ -118,6 +118,10 @@ pub const Options = struct {
     image_entry: ?u64 = null,
     /// The image's format, instead of detecting it (`--format`).
     image_format: ?loader.Format = null,
+    /// The machine file's text, instead of reading `machine_path` (which
+    /// then only names it): a machine made in memory, as `ladybug triage`
+    /// makes one to lift code with (PLAN.md M28 RH-4).
+    machine_text: ?[]const u8 = null,
 };
 
 /// Why setup failed, as one line for the user.
@@ -395,7 +399,7 @@ pub const Session = struct {
         self.io = io;
         self.image_path = opts.image_path;
 
-        self.text = Io.Dir.cwd().readFileAlloc(io, opts.machine_path, gpa, .limited(1 << 20)) catch |e| {
+        self.text = if (opts.machine_text) |t| try gpa.dupe(u8, t) else Io.Dir.cwd().readFileAlloc(io, opts.machine_path, gpa, .limited(1 << 20)) catch |e| {
             diag.set("cannot read machine file '{s}': {t}", .{ opts.machine_path, e });
             return Error.SetupFailed;
         };
@@ -779,6 +783,15 @@ pub const Session = struct {
         while (lines.next()) |l| : (k += 1) {
             if (k == n or l.len == 0) break;
             try w.print("{s}\n", .{l});
+        }
+    }
+
+    /// Lift the block at `pc` into `out` (an empty block) without running
+    /// it: core 0's lifter, in its current instruction set. Static analysis
+    /// over the frontends' own lifters (`ladybug triage`, PLAN.md M28 RH-4).
+    pub fn liftAt(self: *Session, pc: u64, max_insns: u32, out: *@import("ir.zig").Block) emu.engine.TranslateError!void {
+        switch (self.coreAt(0).*) {
+            inline else => |c| try c.cpu.translate(&self.sys.space, pc, c.cpu.mode(), max_insns, out),
         }
     }
 

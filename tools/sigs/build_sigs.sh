@@ -183,7 +183,10 @@ riscv32() {
         archives+=("$lib")
     done
     archives+=("$tcl/libc.a" "$tcl/libm.a" "$(echo "$IMG"/_tools/espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/lib/gcc/riscv32-esp-elf/*/rv32imc_zicsr_zifencei/ilp32/no-rtti/libgcc.a)")
+    local tcv; tcv="$(basename "$(echo "$IMG"/_tools/espressif/tools/riscv32-esp-elf/*)")"
     "${GEN[@]}" linked --arch riscv32 --lib "esp-idf $IDF_TAG esp32c3" --archives "${archives[@]}" \
+        --label "libc.a=newlib 4.3.0 riscv32-esp-elf-$tcv rv32imc" --label "libm.a=newlib-libm 4.3.0 riscv32-esp-elf-$tcv rv32imc" \
+        --label "libgcc.a=libgcc 14.2.0 riscv32-esp-elf-$tcv rv32imc" \
         --out "$WORK/sig/idf" "$WORK/idf/hello_world/build/hello_world.elf" "$WORK/idf/uart_echo/build/uart_echo.elf"
     "${GEN[@]}" merge --out "$OUT/riscv32.sig" "$WORK/sig/idf"
 }
