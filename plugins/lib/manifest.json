@@ -153,6 +153,11 @@
         { "name": "SPI3", "base": "0x40003c00", "irq": 51 } ],
       "covers": "as spi_v1, with DS data sizes, the 32-bit RX FIFO (FRLVL, FRXTH, a 16-bit access taking two 8-bit frames) and overrun past four bytes",
       "leaves_out": "as spi_v1; FTLVL is always empty" },
+    { "id": "stm32.eth", "families": ["stm32f2", "stm32f4", "stm32f7"], "svd": ["Ethernet_MAC", "ETH", "ETHERNET_MAC"],
+      "plugin": "stm32_eth.lua", "model": "eth", "args": { "phy_addr": 0 }, "size": "0x1400",
+      "instances": [{ "name": "ETH", "base": "0x40028000", "irq": 61 }],
+      "covers": "the Synopsys MAC and its DMA as ST's HAL_ETH drives them: enhanced or normal, chained or ring descriptors, poll demands, DMASR/DMAIER and the interrupt, the receive filter, CRC stripping, MDIO to a LAN8742A (the link up); frames through the machine file's \"net\" (docs/devices.md)",
+      "leaves_out": "checksum offload, the MMC counters (storage), PTP, VLAN, flow control, timing" },
 
     { "id": "nrf.clock", "families": ["nrf51", "nrf52"], "svd": ["CLOCK", "POWER"], "plugin": "nrf.lua", "model": "clock",
       "size": "0x1000", "instances": [{ "name": "CLOCK", "base": "0x40000000", "irq": 0 }],

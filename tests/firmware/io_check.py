@@ -476,6 +476,8 @@ def t_hw(lb, tmp):
 
 NET_AN385 = os.path.join(IMG, "an385-net", "app.elf")
 NET_MACHINE = os.path.join(HERE, "io", "an385-net.json")
+NET_F407 = os.path.join(IMG, "stm32f407-net", "app.elf")
+NET_F407_MACHINE = os.path.join(HERE, "io", "f407-net.json")
 sys.path.insert(0, os.path.join(HERE, "io"))
 
 
@@ -532,6 +534,32 @@ def t_net(lb, tmp):
         if os.path.exists(os.path.join(d, "peer.pcap")) else []
     check(len(frames) == r.get("frames", {}).get("in", -1) + r.get("frames", {}).get("out", -1),
           f"net: the pcap has every frame both ways ({len(frames)})")
+    # The STM32F407 on ST's HAL ETH: the MAC from the I2C EEPROM, the DMA.
+    if os.path.exists(NET_F407):
+        fd = os.path.join(d, "f407")
+        os.makedirs(fd, exist_ok=True)
+        ee = bytearray(b"\xff" * 256)
+        ee[0xfa:0x100] = bytes.fromhex("525400123456")
+        open(os.path.join(fd, "eeprom.bin"), "wb").write(ee)
+        mf = net_machine(fd, {"socket": sock}, NET_F407_MACHINE)
+        rf, of, _ = with_peer([lb, "emu", "-M", mf, NET_F407, "--max-insns", "4000000000"], sock)
+        check(peer_ok(rf) and "eeprom: mac 52:54:00:12:34:56" in of and "phy 0007c131, link up" in of,
+              f"net (STM32F407, HAL ETH): the MAC from the I2C1 EEPROM, the peer: {peer_line(rf)}")
+        # Packet fuzzing through the DMA descriptors too.
+        ff = os.path.join(fd, "fuzz")
+        os.makedirs(os.path.join(ff, "seeds"), exist_ok=True)
+        open(os.path.join(ff, "seeds", "udp.bin"), "wb").write(netframes.seed())
+        shutil.copy(os.path.join(fd, "eeprom.bin"), ff)
+        mz = net_machine(ff, {"fuzz": True}, NET_F407_MACHINE)
+        rz = run([lb, "fuzz", "--machine", mz, "--corpus", os.path.join(ff, "seeds"), "--out", os.path.join(ff, "out"),
+                  "--start", "pc=net_idle", "--iters", "20000", "--max-insns", "400000", "--seed", "1",
+                  "--stop-on-crash", NET_F407], 600)
+        import re
+        mz2 = re.search(r"first crash: exec (\d+)[^\n]*", rz.stdout + rz.stderr)
+        check(mz2 is not None, f"net (STM32F407): packet fuzzing finds the overflow: "
+              f"{mz2.group(0) if mz2 else (rz.stdout + rz.stderr)[-200:]}")
+    else:
+        check(False, f"net: {os.path.relpath(NET_F407, ROOT)} missing (firmware/build_io.sh f407net)")
     # The same firmware and peer on QEMU's mps2-an385.
     if shutil.which("qemu-system-arm"):
         qc = os.path.join(d, "qemu.console")
@@ -617,7 +645,7 @@ def t_net(lb, tmp):
 # -- driver ---------------------------------------------------------------------------------
 
 PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH]),
-         "net": (t_net, [NET_AN385])}
+         "net": (t_net, [NET_AN385, NET_F407])}
 
 
 def main():

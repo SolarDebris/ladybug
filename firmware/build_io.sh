@@ -45,18 +45,18 @@ G4DEV_SHA=29f1c6a51740012cb6fec5c75ec175b1aac1f1a98adc2989eff4f5f5dbb4c6b5
 CORE_COMMIT=b7487de1303e2eb77c402432e368691e9dcfb5f0    # cmsis_core v5.9.0_20250520
 CORE_SHA=ea3e2439d1f1c8ed54c4f7f86cb24af9d93ccceb2971d1e9eac12edf7e12f204
 F4HAL_COMMIT=6ef30cf0ef6cc29ad518f37b9e6de89b6b815f90   # stm32f4xx_hal_driver v1.8.6
-F4HAL_SHA=
+F4HAL_SHA=a5259615ec1e2041e2eda26ca7063fe747aa1bddce0f56e257cfb18688ff60ec
 F4DEV_COMMIT=8c79dcf2f1d866d139a5d66240083ae6194b6dd1   # cmsis_device_f4 v2.6.12
-F4DEV_SHA=
+F4DEV_SHA=8ce38285fbfb7ec9c4936c0b23a0c8f9e4e67ae7729e0b7d10f2aef9f4f9ae25
 LFS_COMMIT=6cb4e86540eca0d9ba62500a298385c9d863c8be     # littlefs v2.11.3
 LFS_SHA=4803faf6db6c60093558a315a10c50926d2cfa5668a3f03fa2523fd09b10b747
 LWIP_COMMIT=77dcd25a72509eb83f72b033d219b1d40cd8eb95    # lwip STABLE-2_2_1_RELEASE
 LWIP_SHA=85a09ebe68c260d4876e800220588e5a0b624266c994cc25da978210c2813f14
 
 # What the builds give (two clean builds, the same bytes).
-G474BUS_SHA=
-AN385NET_SHA=
-F407NET_SHA=
+G474BUS_SHA=a33ae341d9b02121c8072ca4efabd7809a0d3a71c22d7a6d2a32e99fa5c4577a
+AN385NET_SHA=5864159316a71e1247266cdf11d24836cccc5be2daa6d9425ca511094f374c73
+F407NET_SHA=75e991035881c29c6e32588eb5481b5c210c1baa2543407f3c10cdc85adc0186
 
 say() { printf '==> %s\n' "$*" >&2; }
 
@@ -197,9 +197,50 @@ build_an385net() {
     "$bin/arm-none-eabi-size" "$DEST/an385-net/app.elf"
 }
 
+build_f407net() {
+    local bin; bin="$(arm_toolchain)"
+    local hal dev core lwip
+    hal="$(gh STMicroelectronics/stm32f4xx_hal_driver "$F4HAL_COMMIT" "$F4HAL_SHA" f4hal)"
+    dev="$(gh STMicroelectronics/cmsis_device_f4 "$F4DEV_COMMIT" "$F4DEV_SHA" f4dev)"
+    core="$(gh STMicroelectronics/cmsis_core "$CORE_COMMIT" "$CORE_SHA" core)"
+    lwip="$(gh lwip-tcpip/lwip "$LWIP_COMMIT" "$LWIP_SHA" lwip)"
+    local b="$WORK/build/stm32f407-net" n="$SRCDIR/net"
+    rm -rf "$b"; mkdir -p "$b"
+    sed -E -e 's#^(\#define HAL_[A-Z0-9]+_MODULE_ENABLED)#// \1#' \
+        -e 's#^// (\#define HAL_((CORTEX|DMA|EXTI|FLASH|GPIO|PWR|RCC|UART|I2C|ETH)_)?MODULE_ENABLED)#\1#' \
+        "$hal/Inc/stm32f4xx_hal_conf_template.h" > "$b/stm32f4xx_hal_conf.h"
+    local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
+        -ffunction-sections -fdata-sections -Wall -DUSE_HAL_DRIVER -DSTM32F407xx
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -I"$b" -I"$n" -I"$hal/Inc" -I"$dev/Include" -I"$core/Include" -I"$lwip/src/include")
+    local objs=() f o
+    for f in hal hal_cortex hal_dma hal_exti hal_flash hal_flash_ex hal_gpio hal_pwr hal_pwr_ex \
+             hal_rcc hal_rcc_ex hal_uart hal_i2c hal_eth; do
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$hal/Src/stm32f4xx_$f.c" -o "$b/$f.o"
+        objs+=("$b/$f.o")
+    done
+    for f in $(lwip_sources "$lwip") "$n/app.c" "$n/main_f407.c" "$dev/Source/Templates/system_stm32f4xx.c"; do
+        o="$b/$(basename "$(dirname "$f")")_$(basename "$f" .c).o"
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+        objs+=("$o")
+    done
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$dev/Source/Templates/gcc/startup_stm32f407xx.s" -o "$b/startup.o"
+    objs+=("$b/startup.o")
+    "$bin/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
+        -T "$n/f407.ld" --specs=nano.specs --specs=nosys.specs \
+        -Wl,--gc-sections -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
+    mkdir -p "$DEST/stm32f407-net"
+    cp "$b/app.elf" "$DEST/stm32f407-net/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/stm32f407-net/app.elf"
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; build_an385net; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_an385net; build_f407net; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    f407net) build_f407net ;;
+    f407src)  # only fetch and unpack the F4 sources (for reading)
+        gh STMicroelectronics/stm32f4xx_hal_driver "$F4HAL_COMMIT" "$F4HAL_SHA" f4hal
+        gh STMicroelectronics/cmsis_device_f4 "$F4DEV_COMMIT" "$F4DEV_SHA" f4dev ;;
     g474bus) build_g474bus ;;
     an385net) build_an385net ;;
     *) echo "usage: $0 [--verify|g474bus|an385net|f407net]" >&2; exit 2 ;;

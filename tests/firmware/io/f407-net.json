@@ -1,0 +1,32 @@
+{
+  "name": "stm32f407-net",
+  "description": "PLAN.md M28 IO-1: an STM32F407 on the model library: RCC/PWR/FLASH (F4), GPIO, USART2 (the console), I2C1 (v1) with a 24C02 holding the MAC address at 0xfa (eeprom.bin beside this file, made by io_check.py), and the Ethernet MAC with its DMA (stm32_eth.lua) and a LAN8742A. The port's \"net\" is filled in by io_check.py.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x08000000", "size": "1M" },
+    { "name": "flash_alias", "kind": "alias", "base": "0x00000000", "size": "1M", "target": "0x08000000" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "128K" },
+    { "name": "ccm", "kind": "ram", "base": "0x10000000", "size": "64K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    { "name": "rcc", "plugin": "../../../plugins/lib/stm32.lua", "model": "rcc", "base": "0x40023800", "size": "0x400", "args": { "family": "f4" } },
+    { "name": "flash_if", "plugin": "../../../plugins/lib/stm32.lua", "model": "flash", "base": "0x40023c00", "size": "0x400", "args": { "family": "f4" } },
+    { "name": "pwr", "plugin": "../../../plugins/lib/stm32.lua", "model": "pwr", "base": "0x40007000", "size": "0x400", "args": { "family": "f4" } },
+    { "name": "syscfg", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x40013800", "size": "0x400" },
+    { "name": "gpioa", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x40020000", "size": "0x400", "args": { "layout": "v2", "moder": "0xa8000000", "pupdr": "0x64000000" } },
+    { "name": "gpiob", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x40020400", "size": "0x400", "args": { "layout": "v2", "moder": "0x00000280", "pupdr": "0x00000100" } },
+    { "name": "gpioc", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x40020800", "size": "0x400", "args": { "layout": "v2" } },
+    { "name": "usart2", "plugin": "../../../plugins/lib/stm32.lua", "model": "usart", "base": "0x40004400", "size": "0x400", "irq": 38, "args": { "layout": "v1" } },
+    { "name": "i2c1", "plugin": "../../../plugins/lib/stm32.lua", "model": "i2c", "base": "0x40005400", "size": "0x400", "irqs": [31, 32],
+      "files": { "eeprom": "eeprom.bin" },
+      "args": { "layout": "v1", "devices": [ { "type": "at24c", "addr": "0x50", "size": 256, "file": "eeprom" } ] } },
+    { "name": "eth", "plugin": "../../../plugins/lib/stm32_eth.lua", "model": "eth", "base": "0x40028000", "size": "0x1400", "irq": 61,
+      "net": { "loopback": false }, "args": { "phy_addr": 0 } }
+  ],
+  "nvic_irqs": 82,
+  "nvic_prio_bits": 4,
+  "unmapped": "log"
+}
