@@ -5539,6 +5539,13 @@ line in the rehost skill.
   Not done: AFL mode has no triage (AFL owns its crashes); the shadow
   stack is a heuristic (a function reusing the link register as a
   scratch register can add a frame).
+
+  **FZ-3..5 gate (2026-11-28)**, Debug against this branch's ReleaseFast,
+  a fresh worktree: 0 failed, 0 skipped. `fuzz` 17 of 17 (FZ-1's numbers
+  and the Cortex-M campaigns unchanged), `fuzz-bugs` 16 of 16 in 116 s,
+  `fuzz-boot` 3 of 3 (with esp32c3-cmplog), `mcp` 19 passed (the `fuzz`
+  tool), trace/trace-opt1/trace-defer 120 identical each, snapshot 120
+  restore exactly, python 69 passed.
 - **AN-1. Data-flow queries.** src/ir/taint.zig exposed: "where does the
   input (UART, fuzz buffer, a memory range) reach", "what decides this
   branch", as CLI and MCP tools.
