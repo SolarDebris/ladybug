@@ -6472,7 +6472,7 @@ design bullet above), and the nRF USBD too. Every image is built by
 firmware/build_io.sh from pinned sources with pinned image hashes
 (reproducible wherever the toolchain is unpacked: its path is mapped out
 of the debug info as WORK's is) and checked by io_check.py's `usb` part,
-the gate's `io-usb` job (13 checks, ~25 s on ReleaseFast, ~2 min Debug).
+the gate's `io-usb` job (13 checks, ~30 s on ReleaseFast, ~2 min Debug).
 
 - *Enumeration over USB/IP.* ST's STM32 USB Device library v2.11.7
   CDC-ACM on the F4 HAL PCD v1.8.6 (firmware/io/usb/, an STM32F407 board,
@@ -6510,7 +6510,7 @@ the gate's `io-usb` job (13 checks, ~25 s on ReleaseFast, ~2 min Debug).
   and events, SET_ADDRESS done by the hardware as the USBD does it) under
   TinyUSB's dcd_nrf5x on an nRF52840 (firmware/io/usb/nrf52840/, nrfx
   3.4.0's MDK; tests/firmware/io/nrf52840-usb.json): the same enumeration,
-  line coding, echoes and unlink.
+  line coding, echoes and unlink; scaffold wires nrf52.usbd by address.
 - *Fuzzing.* `"record": FILE` wrote the client's session as a 286-byte
   seed in the fuzz input's format (18 control, 3 OUT, 6 IN records, 2
   resets); through `"usb": {"fuzz": true}` it replays to the same console
@@ -6564,6 +6564,18 @@ and the POWER block's USB events (the firmware calls TinyUSB's power-event
 hook itself, as its BSP does from USBREGSTATUS); a fuzz campaign on the
 nRF and TinyUSB images (they enumerate and echo; the planted bug is in the
 ST image); the native C plugin ABI's dev:usb_* (Lua only, as dev:net_*).
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree with
+AGENTS.md's prerequisites, at 900b406): 1 failed, 0 skipped -- run-c, whose
+test-program build raced run-lua's in tests/firmware (t_bitfield.elf
+missing mid-make); rerun alone: pass=60, 0 failed. Everything else as
+before W4's: unit, trace/-opt1/-defer 79 of 79, snapshot 79, tracejoin
+120, jit 160, fuzz 17, fuzz-bugs 16, fuzz-boot 3, agent 15, mcp 19,
+agent_trial 7, library 16, hle 19, python 102 passed, run-lua pass=60,
+every kernel fingerprint, arch all; io 7, io-hw 16, io-net 8, io-usb 12
+of 12 (the planted bug at exec 501 on Debug as on ReleaseFast). After it,
+the nRF check made io-usb 13 of 13 (ReleaseFast) and library 16 of 16 with
+the nrf52.usbd manifest entry.
 
 **PK-1, PK-3 design (2026-11-28).** docs/packaging.md and docs/bdiff.md
 are the user's view.

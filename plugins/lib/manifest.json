@@ -163,6 +163,10 @@
       "instances": [{ "name": "OTG_FS", "base": "0x50000000", "irq": 67 }],
       "covers": "the DWC2 USB core in device mode, slave (FIFO) mode, as ST's HAL PCD and TinyUSB drive it: the RX FIFO's status entries (SETUP, OUT data, the done entries raising STUP/XFRC), a TX FIFO per IN endpoint with DTXFSTS and TXFE, DxEPCTL/DxEPTSIZ/DxEPINT a packet at a time, DAINT and the interrupt, the core reset and FIFO flushes, GSNPSID 2.81a; URBs from the machine file's \"usb\" (a USB/IP server or the fuzz input, docs/devices.md)",
       "leaves_out": "DMA mode, host mode, isochronous endpoints, OTG (SRP/HNP), LPM, suspend/resume, data toggles, timing" },
+    { "id": "nrf52.usbd", "families": ["nrf52"], "svd": ["USBD"], "plugin": "nrf_usbd.lua", "model": "usbd",
+      "size": "0x1000", "instances": [{ "name": "USBD", "base": "0x40027000", "irq": 39 }],
+      "covers": "the nRF52840/52833/52820 USBD: ENABLE/USBPULLUP, the events and interrupt, EasyDMA for control, bulk and interrupt endpoints (STARTEPIN/STARTEPOUT, ENDEPIN/ENDEPOUT, EP0DATADONE, EPDATA/EPDATASTATUS, SIZE.EPOUT), SETUP and EP0SETUP, EP0RCVOUT/EP0STATUS/EP0STALL, SET_ADDRESS in hardware, EPSTALL; URBs from the machine file's \"usb\" (docs/devices.md)",
+      "leaves_out": "isochronous endpoints, SHORTS, suspend/resume, POWER's USB events, data toggles, timing" },
 
     { "id": "nrf.clock", "families": ["nrf51", "nrf52"], "svd": ["CLOCK", "POWER"], "plugin": "nrf.lua", "model": "clock",
       "size": "0x1000", "instances": [{ "name": "CLOCK", "base": "0x40000000", "irq": 0 }],

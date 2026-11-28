@@ -455,6 +455,21 @@ give `ladybug.hw-trace-info/1`: `header`, `records`, `accesses`,
 none). The recording format itself, `ladybug.hw-trace/1`, is in
 docs/hw-trace.md.
 
+## `ladybug.usb-session/1`
+
+The MCP `usb` tool and `python3 -m ladybug.usbip --run` (PLAN.md M28
+IO-3; docs/devices.md): a USB/IP session with the open machine's device.
+
+| Field | |
+|---|---|
+| `peripheral` | the controller exported |
+| `devlist` | OP_REP_DEVLIST's devices: `path`, `busid`, `busnum`, `devnum`, `speed` (2 full), `vid`, `pid`, `bcd_device`, `class`, `subclass`, `protocol`, `configuration`, `num_configurations`, `num_interfaces`, `interfaces` (`[class, subclass, protocol]` each) |
+| `import` | OP_REP_IMPORT's device (the same fields, no interfaces) |
+| `enumeration` | `steps` (`[name, status, bytes]` per control transfer, in order: status 0, or -32 for a STALL), `device` (the device descriptor's fields), `config_raw` (hex), `configuration` (`value`, `interfaces` with `number`/`class`/`subclass`/`protocol`/`endpoints`, `endpoints` with `address`/`attributes`/`mps`, `total_length`), `strings` (`manufacturer`, `product`, `serial`), `configured`, `get_configuration`, `status`, `unsupported_stalls` (a BOS request STALLed) |
+| `cdc` | with `cdc`: `set_line_coding`, `get_line_coding` (hex), `line_coding_ok`, `set_control_line_state`, `encapsulated_command` (statuses), `echoes` (`sent`, `out_status`, `back`, `same` per message), `echo_ok`, `unlink_status` (-104 ECONNRESET), `unlink_ok`, `after_unlink` |
+| `usb`, `stop`, `console` | the run's emu --json `usb` (above), its stop's text and the console's last 4 KiB |
+| `error` | what went wrong, when something did |
+
 ## `ladybug.session/1`
 
 The MCP `open`, `status` and `reload` tools: what is open.

@@ -40,7 +40,8 @@ networking and USB, each on real firmware built by firmware/build_io.sh.
         overflow in SEND_ENCAPSULATED_COMMAND's handler, the same exec on
         two runs with one seed, and the crash replays; scaffold wires
         stm32.otg_fs; the same model under TinyUSB's dcd_dwc2 (the cross-
-        check: QEMU has no USB device controller); MCP usb; a socket in use
+        check: QEMU has no USB device controller); the nRF52840's USBD
+        (nrf_usbd.lua) under TinyUSB's dcd_nrf5x; MCP usb; a socket in use
         is refused
 
 Exit 0 all passed, 1 a check failed, 2 skipped (an image is missing:
@@ -660,16 +661,18 @@ def t_net(lb, tmp):
 
 USB_F407 = os.path.join(IMG, "stm32f407-usb", "app.elf")
 USB_TUSB = os.path.join(IMG, "stm32f407-tinyusb", "app.elf")
+USB_NRF = os.path.join(IMG, "nrf52840-usb", "app.elf")
+USB_NRF_MACHINE = os.path.join(HERE, "io", "nrf52840-usb.json")
 USB_MACHINE = os.path.join(HERE, "io", "f407-usb.json")
 
 
-def usb_machine(d, usb, args=None, name="machine.json"):
+def usb_machine(d, usb, args=None, name="machine.json", src=None, periph="otg_fs"):
     def ed(m):
         for p in m["peripherals"]:
-            if p["name"] == "otg_fs":
+            if p["name"] == periph:
                 p["usb"] = usb
                 p.setdefault("args", {}).update(args or {})
-    path = machine_in(d, USB_MACHINE, ed)
+    path = machine_in(d, src or USB_MACHINE, ed)
     if name != "machine.json":
         os.replace(path, os.path.join(d, name))
         path = os.path.join(d, name)
@@ -781,6 +784,38 @@ def t_usb(lb, tmp):
               f"{ct.get('encapsulated_command') == -32}" + (f" -- {rt.get('error')}" if rt.get("error") else ""))
     else:
         check(False, f"usb: {os.path.relpath(USB_TUSB, ROOT)} missing (firmware/build_io.sh f407tusb)")
+
+    # Nordic's USBD (nrf_usbd.lua) under TinyUSB's dcd_nrf5x on an nRF52840.
+    if os.path.exists(USB_NRF):
+        mn = usb_machine(d, {"usbip": sock + "-nrf", "exit_on_detach": True}, name="nrf.json", src=USB_NRF_MACHINE,
+                         periph="usbd")
+
+        def nrf_session(c):
+            r3 = {"devlist": c.devlist()}
+            r3["import"] = c.imp(r3["devlist"][0]["busid"])
+            r3["enum"] = U.enumerate_device(c)
+            r3["cdc"] = U.cdc_echo(c, r3["enum"])
+            return r3
+        rn, on, _ = with_usb_client([lb, "emu", "-M", mn, USB_NRF, "--max-insns", "4000000000", "--json"],
+                                    sock + "-nrf", nrf_session)
+        try:
+            jn = json.loads(on)
+        except ValueError:
+            jn = {}
+        en, cn = rn.get("enum") or {}, rn.get("cdc") or {}
+        sn = [a[1] == b[1] for a, b in zip(en.get("steps") or [], steps)]
+        nu = (jn.get("usb") or [{}])[0]
+        check(not rn.get("error") and en.get("configured") and (en.get("device") or {}).get("pid") == 0x4002
+              and (en.get("strings") or {}).get("product") == "ladybug nRF52840 CDC" and cn.get("echo_ok")
+              and cn.get("unlink_ok") and all(sn) and len(sn) == len(steps) and nu.get("configuration") == 1
+              and "cdc: echoed 7 bytes (83 total)" in (jn.get("console") or ""),
+              f"usb: the nRF52840's USBD under TinyUSB's dcd_nrf5x: {(en.get('device') or {}).get('vid', 0):04x}:"
+              f"{(en.get('device') or {}).get('pid', 0):04x}, {len(en.get('steps') or [])} control transfers with "
+              f"the same statuses ({sum(sn)} of {len(steps)}; SET_ADDRESS in the USBD), echoes {cn.get('echo_ok')}, "
+              f"unlink {cn.get('unlink_status')}, emu --json usb configuration {nu.get('configuration')}"
+              + (f" -- {rn.get('error')}" if rn.get("error") else ""))
+    else:
+        check(False, f"usb: {os.path.relpath(USB_NRF, ROOT)} missing (firmware/build_io.sh n52usb)")
 
     # The session as a seed: records in the fuzz input's format.
     rec_path = os.path.join(d, "session.bin")
@@ -952,7 +987,7 @@ def t_usb(lb, tmp):
 # -- driver ---------------------------------------------------------------------------------
 
 PARTS = {"bus": (t_bus, [BUS_APP, BUS_FLASH]), "hw": (t_hw, [BUS_APP, BUS_FLASH]),
-         "net": (t_net, [NET_AN385, NET_F407]), "usb": (t_usb, [USB_F407, USB_TUSB])}
+         "net": (t_net, [NET_AN385, NET_F407]), "usb": (t_usb, [USB_F407, USB_TUSB, USB_NRF])}
 
 
 def main():

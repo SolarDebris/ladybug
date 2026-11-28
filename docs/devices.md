@@ -180,6 +180,7 @@ and then a CDC-ACM session:
 | Model | Covers | Leaves out |
 |---|---|---|
 | `plugins/lib/stm32_otg.lua` (`otg`; STM32F2/F4/F7/L4 OTG_FS at 0x50000000, IRQ 67) | the Synopsys DWC2 core in device mode, slave (FIFO) mode, as ST's HAL PCD/LL_USB and TinyUSB's dwc2 drive it: the shared receive FIFO's status entries (GRXSTSR/GRXSTSP; SETUP data then "setup done", OUT data then "transfer complete", STUP and XFRC raised as the "done" entry is popped; GRXFSIZ's depth: a full FIFO NAKs), a transmit FIFO per IN endpoint (its window, DIEPTXFx, DTXFSTSx, TXFE at half-empty or empty by TXFELVL, through DIEPEMPMSK), DxEPCTL (MPSIZ and EP0's MPS code, USBAEP, EPTYP, TXFNUM, STALL -- EP0's cleared by a SETUP --, CNAK/SNAK and NAKSTS, EPENA cleared at a transfer's end, EPDIS and EPDISD), DxEPTSIZ (XFRSIZ and PKTCNT counted down a packet at a time, STUPCNT), DxEPINT, DAINT/DAINTMSK, GINTSTS/GINTMSK and the interrupt, GRSTCTL's core reset and FIFO flushes (at once; AHBIDL always set), DCTL's soft connect and global NAKs, DSTS (full speed, the frame number from the clock), GSNPSID 0x4F54281A (the F4's 2.81a), GHWCFG1-4 (`args` override them) | DMA mode, host mode, isochronous endpoints, OTG (SRP/HNP), LPM, suspend and resume, remote wakeup, SOF interrupts but with SOFM unmasked (one per `args.sof` instructions), data toggles (no retries), timing |
+| `plugins/lib/nrf_usbd.lua` (`usbd`; nRF52840/52833/52820 USBD at 0x40027000, IRQ 39) | ENABLE (EVENTCAUSE.READY at once) and USBPULLUP; the events, INTEN/INTENSET/INTENCLR and the interrupt; EasyDMA for the control, bulk and interrupt endpoints -- TASKS_STARTEPIN[n] copies EPIN[n].PTR/MAXCNT into the endpoint (STARTED, ENDEPIN[n], AMOUNT) for the host's next IN token (EP0DATADONE, or EPDATA and EPDATASTATUS), an OUT packet is ACKed into a free endpoint buffer (EP0 after TASKS_EP0RCVOUT; others by EPOUTEN; SIZE.EPOUT[n], EP0DATADONE or EPDATA) and TASKS_STARTEPOUT[n] copies it out (ENDEPOUT[n]); SETUP (BMREQUESTTYPE..WLENGTHH, EP0SETUP); TASKS_EP0STATUS lets the status stage end, TASKS_EP0STALL stalls; SET_ADDRESS done by the hardware (USBADDR); EPSTALL/HALTED; bus reset; FRAMECNTR | isochronous endpoints, SHORTS, suspend/resume, SOF events but with INTEN.SOF, DPDM driving, data toggles, POWER's USB events (the firmware is told by its board code, as TinyUSB's BSP does from USBREGSTATUS), timing |
 
 The model runs each URB as a host controller would: on endpoint 0 the
 SETUP (always ACKed), data packets of the endpoint's MPS in the request's
@@ -198,9 +199,14 @@ frames -- ST's core stalls EP0 IN on the last data packet's interrupt, and
 a SETUP must come after that. `"log": true` writes a line per control
 transfer (`usb: setup 80 06 00 01 00 00 12 00 -> 18 bytes: 12 01 ...`).
 
-QEMU has no USB device controller to compare with: its hw/usb/hcd-dwc2.c
-is the same core in host mode (the Raspberry Pi's), and it has neither the
-STM32 OTG nor the nRF USBD.
+Both run the host side the same way (`args.poll`, `debounce`, `gap`,
+`recovery`, `log`). QEMU has no USB device controller to compare with:
+its hw/usb/hcd-dwc2.c is the same core in host mode (the Raspberry Pi's),
+and it has neither the STM32 OTG nor the nRF USBD. The cross-check is a
+second driver: firmware/build_io.sh f407tusb builds TinyUSB's dcd_dwc2
+for the same F407 board, and n52usb TinyUSB's dcd_nrf5x for an nRF52840
+(tests/firmware/io/nrf52840-usb.json); both enumerate and echo through the
+same session as ST's stack.
 
 tests/firmware/io/f407-usb.json is a complete board; firmware/build_io.sh
 f407usb builds ST's STM32 USB Device library (v2.11.7) CDC-ACM on the F4

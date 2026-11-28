@@ -228,7 +228,8 @@ SSD1306 in `args.devices`, backed by host files the machine file names in
 `"files"` (a FAT or LittleFS image is mounted by being the flash; the
 display is a PNG). A MAC gets frames through `"net"` (a socket peer, a
 pcap, TAP or the fuzz input). A USB device controller (the STM32 OTG_FS:
-`stm32_otg.lua`, scaffold wires it) gets URBs through `"usb"`: `"usbip":
+`stm32_otg.lua`; the nRF52 USBD: `nrf_usbd.lua`; scaffold wires both)
+gets URBs through `"usb"`: `"usbip":
 "@NAME"` exports the device over USB/IP -- enumerate it with
 `python3 -m ladybug.usbip @NAME --cdc` or MCP `usb` (descriptors, strings,
 class traffic), `"record"` the session -- or `"fuzz": true` fuzzes setup
