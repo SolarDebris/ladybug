@@ -4768,8 +4768,8 @@ float_status RISC-V sets up; read from its source, confirmed by tests.
   fingerprint of the first 20M instructions and the console to the
   shell prompt, against QEMU.
 
-**Results (2026-11-27).** RVF-1, RVF-2 and RVF-3 done; RVF-4 (H) not
-done -- left for a milestone of its own (two-stage translation, VS/VU,
+**Results (2026-11-27).** RVF-1, RVF-2 and RVF-3 done (RVF-4 since: see
+its results below); RVF-4 (H) not done then -- left for a milestone of its own (two-stage translation, VS/VU,
 the h* CSRs and a nested kernel are bigger than what remained), and V
 stays out.
 
@@ -4856,8 +4856,96 @@ the device tree's ISA string gains only `h`, no Smstateen, no AIA).
   with VTSR/VTW/VTVM; HLV/HLVX/HSV at SPVP through both stages (HLVX a
   fetch), misaligned ones as two translations.
 - **Checks.** tests/firmware/riscv's t_hyp (CSRs, swap, VS/VU, virtual
-  instructions, delegation, VS interrupts) and t_hyp2 (the two stages)
-  in the riscv64 suite against QEMU; tools/riscv_fuzz_diff.py `--hyp`.
+  instructions, delegation, VS interrupts), t_hyp2 (the two stages) and
+  t_hyp3 (F in V, WFI in VS, delegation chains, a guest's SSIP, Sv48x4)
+  in the riscv64 suite against QEMU; tools/riscv_fuzz_diff.py `--hyp`;
+  the KVM boot (linux/riscv_virt.py --h).
+
+**RVF-4 results (2026-11-28).** Done: the H extension on the rv64gch hart,
+phase 1 and phase 2.
+
+- **The arch suite.** t_hyp, t_hyp2 and t_hyp3: UART QEMU's and every
+  traced instruction QEMU's to the end -- 79974, 185258 and 57097 -- on
+  riscv64-virt-bare-h.json against `-cpu H_CPU64`; the riscv64 suite
+  22/22 (the other 19 unchanged).
+- **The fuzz differ.** riscv_fuzz_diff.py --oracle qemu --hyp: programs
+  of 80 random instructions/gadgets starting in M, HS, U, VS or VU, with
+  delegation to HS and VS, both of the guest's stages, pages that fault
+  in either; 0 programs differing in the gate's 30 (seed 1, 10570
+  instructions compared) and seed 5's 30 once the findings below were in. A
+  program whose vector the mode cannot fetch ends in a trap loop no
+  instruction retires in: QEMU's log stops, ladybug says lockup, and the
+  trace is compared to there.
+- **KVM in the guest (phase 2).** firmware/build_riscv64h.sh (~15 min on
+  tmpfs; pinned: OpenSBI is build_riscv64.sh's byte for byte, Image
+  a9209091...) -- Linux 6.12.47 with KVM built in, kvmtool, and the
+  kernel itself as the guest. The host finds H ("kvm [1]: hypervisor
+  extension available", Sv48x4, 14 VMID bits), init boots the guest under
+  lkvm (1 vCPU, 64 MiB, kvmtool's 8250), the guest prints its banner
+  through earlycon and boots to its panic (no root file system), lkvm
+  exits, the shell answers. The whole session -- 26049 bytes, every
+  timestamp of host and guest -- is QEMU's byte for byte
+  (linux/expected/riscv64h-virt.{qemu,ladybug}.console): 39 s on the
+  ReleaseFast build, 5 s on QEMU.
+- **QEMU's ways, confirmed by tests:** MPV and GVA are not writable
+  through mstatus (QEMU 11's write_mstatus mask), so V is entered only by
+  SRET with hstatus.SPV or a return from a trap that left V; GVA is set,
+  never cleared, by any trap from V to M with a nonzero tval -- illegal and
+  virtual-instruction traps included; hstatus keeps every bit written but
+  HUKTE and HUPMM (VSXL reads 2), vsstatus every bit (OR-ed into mstatus
+  on the swap), htinst ignores writes; hvip reads all of mip (QEMU's
+  alias mask with hvien 0); htval/htinst are written by every trap to HS,
+  a VS one too (htval 0); a guest's VS stage cannot set A or D (henvcfg.
+  ADUE reads 0 without Svadu) -- a page fault -- while HS's HLV walk sets
+  them; HLVX's G-stage fault outside V is an instruction page fault (12);
+  riscv_transformed_insn shifts HLV's size twice. The interrupts of an H
+  hart are taken lowest-numbered first (QEMU without AIA: ctz).
+- **Found by the fuzz differ:** (1) the counters only agree on -icount
+  time (the oracle runs QEMU with it); (2) htval and mtval2 report
+  QEMU's guest_phys_fault_addr, which only tlb_fill clears -- so whether a
+  trap reports a stale G-stage fault address depends on QEMU's softmmu TLB
+  missing. The H hart models that TLB (`QTlb`: per mmu_idx, 256 entries
+  direct-mapped, an 8-entry victim TLB, each page's prot with QEMU's
+  write-after-D rule and PMP's; flushed where QEMU flushes: V changes,
+  satp/vsatp/hgatp, the fences, PMP, MXR) and clears the field only on
+  what would be a miss -- and a satp/vsatp/hgatp write that changes
+  nothing flushes nothing (QEMU's legalize_xatp); (3) a random HLV address landing where QEMU's virt
+  has a device (flash, PCIe, virtio) and the bare machine nothing: the
+  differ now draws HLV/HSV bases from its own pages.
+- **Gate:** arch-riscv64 22/22; riscv64-h-fuzz (30 programs, 0
+  differing); riscv64h-kvm (the console, ReleaseFast); riscv64h-kernel
+  (the first 20M instructions by fingerprint, recorded from QEMU's stream:
+  ladybug agreed line for line). Full gate (Debug vs a ReleaseFast
+  reference, 89 checks): 0 failed, 0 skipped after the last fix -- the
+  first full run's two failures were riscv64-h-fuzz (the unchanged-satp
+  flush, fixed) and esp32-isa's t_smp (an ESP32 two-core timing flake,
+  untouched code; 4/4 alone), its skip riscv64h-kernel before its
+  fingerprint; those and the RISC-V checks rerun: all pass.
+- **Findings, other harts (not changed: their traces must stay):**
+  without AIA QEMU 11 takes the lowest-numbered pending interrupt of a
+  level (riscv_cpu_pending_to_irq's ctz), where the rv32/rv64/gc harts'
+  IP.order takes MEIP before MSIP/MTIP and SEIP before SSIP/STIP -- the
+  same only while one is pending at a time; QEMU's write_mstatus takes
+  SXL and UXL from any value with the field nonzero (3 as 2), the other
+  harts keep UXL for 3 and never write SXL; check_ret_from_m_mode's
+  instruction access fault for an MRET below M with no PMP rule is every
+  QEMU 11 hart's, not only the ESP32-C3's; a CSRRS/CSRRC whose rs1 holds 0
+  writes nothing in QEMU (its write mask is the value), so e.g. `csrrs x0,
+  fcsr, t0` with t0 = 0 leaves FS as it is, where the other harts write
+  (and dirty); sie/sip of a non-H hart with VS bits in mideleg show them,
+  QEMU's mask them with S|LOCAL.
+- **Not done:** RV32 H (mstatush's MPV/GVA, htimedeltah, hedelegh; the
+  hart is RV64's only); AIA (hvien, hvictl, hviprio, IMSIC guest files:
+  GEILEN is 0, hgeie/hgeip read 0), Sstc's vstimecmp, Svadu's ADUE,
+  Ssdbltrp, Smstateen -- all off in QEMU's rv64 with h=on as pinned; the
+  model of QEMU's TLB is its default size (QEMU resizes it on real time,
+  which no emulator can follow -- a long guest whose trap reads htval or
+  mtval2 after a TLB-size-dependent miss may differ); HLV goes through the
+  tables every time where QEMU's softmmu TLB may hold a stale entry until
+  HFENCE (a guest that skips the fence sees different data); the GDB stub
+  has no H CSRs; the guest Image in the initramfs is Buildroot's first
+  kernel build (with the placeholder initramfs it boots far enough to
+  panic on).
 
 ### M25 — Multiple cores and ARM, finished (proposed 2026-11-24)
 

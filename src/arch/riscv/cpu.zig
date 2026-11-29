@@ -2632,10 +2632,10 @@ pub fn Hart(comptime xlen: u8) type {
                     0x241 => h.vsepc = v,
                     0x242 => h.vscause = v,
                     0x243 => h.vstval = v,
-                    0x280 => {
-                        h.vsatp = legalAtp(h.vsatp, v);
-                        self.mappingChanged();
-                    },
+                    // satp, vsatp, hgatp: QEMU's legalize_xatp flushes its TLB
+                    // only when the value changes.
+                    0x180 => self.writeAtpH(&c.satp, v),
+                    0x280 => self.writeAtpH(&h.vsatp, v),
                     0x600 => h.hstatus = (h.hstatus & HS.fixed) | (v & ~HS.fixed),
                     0x602 => h.hedeleg = v & vs_delegable_excps,
                     0x605 => h.htimedelta = v,
@@ -2644,10 +2644,7 @@ pub fn Hart(comptime xlen: u8) type {
                     0x60a => h.henvcfg = v & 0xf1,
                     0x643 => h.htval = v,
                     0x64a => {}, // htinst: writes ignored
-                    0x680 => {
-                        h.hgatp = legalAtp(h.hgatp, v);
-                        self.mappingChanged();
-                    },
+                    0x680 => self.writeAtpH(&h.hgatp, v),
                     0x34a => h.mtinst = v,
                     0x34b => h.mtval2 = v,
                     0x7a8 => c.mcontext = v & 0x3fff,
@@ -2656,6 +2653,13 @@ pub fn Hart(comptime xlen: u8) type {
                     else => return false,
                 }
                 return true;
+            }
+
+            fn writeAtpH(self: *Cpu, r: *W, v: W) void {
+                const nv = legalAtp(r.*, v);
+                if (nv == r.*) return;
+                r.* = nv;
+                self.mappingChanged();
             }
 
             /// legalize_xatp: Bare, Sv39 or Sv48 (Sv39x4, Sv48x4 for hgatp);
