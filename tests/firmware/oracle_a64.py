@@ -21,6 +21,9 @@ lowercase %016x):
   - nzcv is bits[31:28] of PSTATE (0/1 each), packed as one nibble value here.
   - el is the current exception level (CurrentEL>>2), daif the 4 mask bits,
     spsel 0 (SP_EL0) or 1 (SP_ELx).
+  - After an instruction that leaves the core in AArch32 at EL0 (PLAN.md
+    M25 EL-2), what QEMU's AArch32 dump has instead, in %08x:
+    pc=… r0=… … r12=… sp=… lr=… cpsr=…
 
 Boot convention (machine file `"boot"`):
   - bare:  all registers zero at entry.
@@ -48,7 +51,21 @@ PSTATE_RE = re.compile(r"PSTATE=([0-9a-f]{8,16})")
 EL_RE = re.compile(r"\bEL([0-3])([ht])")
 
 
-def fmt(pc, xs, sp, pstate, el, spsel):
+# QEMU's AArch32 dump (an AArch32 EL0 under an AArch64 EL1, PLAN.md M25
+# EL-2): R00=.. R15=.., then PSR=.. with the flags and the mode.
+RRE = re.compile(r"R(\d\d)=([0-9a-f]{8})")
+PSR_RE = re.compile(r"\bPSR=([0-9a-f]{8})")
+A32 = "a32"
+
+
+def fmt(pc, xs, sp=None, pstate=None, el=None, spsel=None):
+    """The pinned line for the instruction at `pc` and the state after it.
+    After one that leaves the core in AArch32 (xs is then (A32, r0-r15,
+    psr)): `r0-r12 sp lr cpsr` in %08x, as ladybug's A64 core writes it."""
+    if isinstance(xs, tuple) and xs and xs[0] == A32:
+        _, rs, psr = xs
+        body = " ".join("r%d=%08x" % (i, rs[i]) for i in range(13))
+        return "pc=%016x %s sp=%08x lr=%08x cpsr=%08x" % (pc, body, rs[13], rs[14], psr)
     nzcv = (pstate >> 28) & 0xF
     daif = (pstate >> 6) & 0xF
     daif = (pstate >> 6) & 0xF
@@ -65,7 +82,7 @@ def parse_states(text, limit=None):
     may then not run it ("Stopped execution of TB chain before ..."); such an
     entry is dropped, exactly as the A32 and M-profile oracles do."""
     starts = []
-    for m in re.finditer(r" PC=[0-9a-f]{16}", text):
+    for m in re.finditer(r" PC=[0-9a-f]{16}|^R00=[0-9a-f]{8}", text, re.M):
         starts.append(m.start())
         if limit is not None and len(starts) > limit + 64:
             text = text[:m.start()]          # enough states; drop the rest
@@ -83,6 +100,13 @@ def parse_states(text, limit=None):
             continue
         i = starts.index(ev[0])
         block = text[bounds[i]:bounds[i + 1]]
+        if block.startswith("R00="):
+            rs = {int(a): int(b, 16) for a, b in RRE.findall(block)}
+            psr = PSR_RE.search(block)
+            if len(rs) < 16 or not psr:
+                continue
+            out.append((rs[15], (A32, [rs[k] for k in range(16)], int(psr.group(1), 16))))
+            continue
         pc = PC_RE.search(block)
         xs = {int(a): int(b, 16) for a, b in XRE.findall(block)}
         sp = SP_RE.search(block)

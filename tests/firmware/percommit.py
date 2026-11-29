@@ -257,6 +257,10 @@ tracecheck.json):
                  a64-smp-gicv3- and a32-smp-kernel the two-core boots
                  (PLAN.md M19, M25), both
                  cores' trace by ladybug's own fingerprint
+  a64-aa32-linux linux/arm64_aa32.py: a 32-bit static program under an arm64
+                 Linux with COMPAT (PLAN.md M25 EL-2), its console and its
+                 AArch32 instruction trace against QEMU's (the reference
+                 build); skipped without firmware/build_arm64.sh's image
   snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
                  GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
                  with two harts) snapshotted mid-way, restored and run on:
@@ -561,6 +565,11 @@ CHECKS = [
                                         "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
                                         f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
+    # A 32-bit process under an arm64 Linux with COMPAT (PLAN.md M25 EL-2):
+    # its console and its AArch32 instructions against QEMU's; skipped
+    # without firmware/build_arm64.sh's image.
+    C("a64-aa32-linux", [f"{HERE}/linux/arm64_aa32.py", "--ladybug", "{ref}", "--work", "{scratch}/aa32"],
+      mem=1, est=120),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree
     # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure

@@ -32,6 +32,9 @@ const crypto = @import("crypto.zig");
 const gic_mod = @import("../a/gic.zig");
 const timer_mod = @import("../a/timer.zig");
 const sysreg = lift.sysreg;
+// AArch32 at EL0: the 32-bit profiles' lifter, run on this core's state.
+const a32_lift = @import("../common/lift.zig");
+const a32_neon = @import("../common/neon.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -57,6 +60,38 @@ pub const State = extern struct {
     fpcr: u32 = 0,
     fpsr: u32 = 0,
     v: [64]u64 = @splat(0),
+    // AArch32 at EL0 (PLAN.md M25 EL-2). r0-r14 are the low words of
+    // x0-x14 and r15 the low word of `pc` (`aa32_layout`), NZCV the flags
+    // above, D0-D31 the halves of V0-V15; what AArch64 has no place for is
+    // here, meaningful only while `aa32` is set.
+    /// PSTATE.nRW: 1 while the core runs AArch32 at EL0.
+    aa32: u32 = 0,
+    /// The rest of the CPSR: M[4:0] (0x10, User), T (5), E (9), IL (20).
+    /// NZCV, Q, GE, IT and A/I/F live in their own fields.
+    cpsr_ctl: u32 = 0,
+    /// Thumb-2 ITSTATE, Q, GE[3:0] and FPSCR (FPSR and FPCR's AArch32
+    /// view: split into them on the way out to AArch64).
+    itstate: u32 = 0,
+    qf: u32 = 0,
+    ge: u32 = 0,
+    fpscr: u32 = 0,
+};
+
+/// The shared A32/T32 lifter's view of the same state, for AArch32 at EL0.
+const aa32_layout = a32_lift.Layout{
+    .r = @offsetOf(State, "x"),
+    .stride = 8,
+    .pc = @offsetOf(State, "pc"),
+    .nf = @offsetOf(State, "nf"),
+    .zf = @offsetOf(State, "zf"),
+    .cf = @offsetOf(State, "cf"),
+    .vf = @offsetOf(State, "vf"),
+    .itstate = @offsetOf(State, "itstate"),
+    .qf = @offsetOf(State, "qf"),
+    .ge = @offsetOf(State, "ge"),
+    .fp = @offsetOf(State, "v"),
+    .fpscr = @offsetOf(State, "fpscr"),
+    .sp_align = false,
 };
 
 const layout = lift.Layout{
@@ -666,17 +701,35 @@ pub const Cpu = struct {
     pub const engine_state: []const [2]u32 = &.{
         .{ @offsetOf(State, "pc"), 8 },
         .{ @offsetOf(State, "el"), 4 },
+        .{ @offsetOf(State, "aa32"), 4 },
+        .{ @offsetOf(State, "cpsr_ctl"), 4 },
+        .{ @offsetOf(State, "itstate"), 4 },
     };
 
+    /// Back to the start of the instruction at `at`; for AArch32, with
+    /// its ITSTATE (the `insn_start` word the A32/T32 lifter gives it).
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
-        _ = extra;
         self.state.pc = at;
+        if (self.state.aa32 != 0) self.state.itstate = @truncate(extra);
     }
 
     pub fn mode(self: *Cpu) u64 {
+        if (self.state.aa32 != 0) return self.aa32Mode();
         var m: u64 = self.state.el & lift.MODE_EL_MASK;
         if (self.fpTrapEl() == null) m |= lift.MODE_FP;
         if (self.il) m |= lift.MODE_IL;
+        return m;
+    }
+
+    /// AArch32's key: the A32/T32 lifter's mode word (ITSTATE, Thumb,
+    /// FP-ready, big-endian data) under `MODE_AA32`.
+    fn aa32Mode(self: *Cpu) u64 {
+        const s = &self.state;
+        var m: u64 = lift.MODE_AA32 | (s.itstate & 0xff);
+        if (s.cpsr_ctl & CPSR_T != 0) m |= a32_lift.MODE_THUMB;
+        if (s.cpsr_ctl & CPSR_E != 0) m |= a32_lift.MODE_BE;
+        if (self.fpTrapEl() == null) m |= a32_lift.MODE_FP_READY;
+        if (self.il) m |= lift.MODE_AA32_IL;
         return m;
     }
 
@@ -790,7 +843,47 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, layout, .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.cfg.cpus > 1 }, at, m, max_insns, b);
+        const target: lift.Target = .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.cfg.cpus > 1 };
+        if (m & lift.MODE_AA32 == 0) return lift.translate(space, layout, target, at, m, max_insns, b);
+        // AArch32 with PSTATE.IL: the Illegal State exception, as A64's.
+        if (m & lift.MODE_AA32_IL != 0) return lift.translate(space, layout, target, at, lift.MODE_IL, 1, b);
+        try a32_lift.translate(space, .{
+            .profile = .a_v7a,
+            .layout = aa32_layout,
+            .a_arch = .v7a,
+            .idiv = true,
+            .fpu = .{ .double = true, .d32 = true, .neon = true },
+            .smp = self.cfg.cpus > 1,
+        }, @truncate(at), m & ~(lift.MODE_AA32 | lift.MODE_AA32_IL), max_insns, b);
+        try aa32Calls(b);
+    }
+
+    /// An A32/T32 block's helper calls go to this core's AArch32 table
+    /// (after A64's), and those that may raise an exception at the
+    /// instruction get what they need for its ELR and SPSR: the
+    /// instruction's address where they have none, then its ITSTATE before
+    /// it (`aa32Extra`) -- the state holds ITSTATE after it by then.
+    fn aa32Calls(b: *ir.Block) !void {
+        var at: u64 = 0;
+        var it: u64 = 0;
+        for (b.insts.items) |*inst| switch (inst.op) {
+            .insn_start => {
+                at = inst.imm;
+                it = inst.extra;
+            },
+            .call => {
+                const id: a32_lift.HelperId = @enumFromInt(inst.imm);
+                inst.imm += aa32_helper_base;
+                const add = aa32Extra(id);
+                var n = inst.argCount();
+                if (add.pc) {
+                    inst.args[n] = try b.constant(.i32, at);
+                    n += 1;
+                }
+                if (add.it) inst.args[n] = try b.constant(.i32, it);
+            },
+            else => {},
+        };
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -1241,12 +1334,27 @@ pub const Cpu = struct {
         const n = @min(bytes.len, @sizeOf(State));
         @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
         try w.print("pc={x:0>16}", .{at});
+        if (st.aa32 != 0) return formatTrace32(&st, flags, w);
         for (0..31) |i| try w.print(" x{d}={x:0>16}", .{ i, st.x[i] });
         const nzcv: u64 = (@as(u64, st.nf) << 3) | (@as(u64, st.zf) << 2) | (@as(u64, st.cf) << 1) | st.vf;
         try w.print(" sp={x:0>16} nzcv={x} el={x} daif={x} spsel={x}", .{ st.sp, nzcv, st.el, st.daif, st.spsel });
         if (flags & emu.trace.FLAG_FP != 0) {
             for (0..32) |i| try w.print(" q{d}={x:0>16}{x:0>16}", .{ i, st.v[2 * i + 1], st.v[2 * i] });
             try w.print(" fpcr={x:0>8} fpsr={x:0>8}", .{ st.fpcr, st.fpsr });
+        }
+        try w.writeByte('\n');
+    }
+
+    /// After an instruction that leaves the core in AArch32 (PLAN.md M25
+    /// EL-2): what QEMU's AArch32 register dump has -- `r0-r12 sp lr` (the
+    /// low words of x0-x14) and `cpsr` in %08x; with FLAG_FP, `d0..d31`
+    /// (%016x) and `fpscr`.
+    fn formatTrace32(st: *const State, flags: u32, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, @as(u32, @truncate(st.x[i])) });
+        try w.print(" sp={x:0>8} lr={x:0>8} cpsr={x:0>8}", .{ @as(u32, @truncate(st.x[13])), @as(u32, @truncate(st.x[14])), Cpu.cpsr32Of(st) });
+        if (flags & emu.trace.FLAG_FP != 0) {
+            for (0..32) |i| try w.print(" d{d}={x:0>16}", .{ i, st.v[i] });
+            try w.print(" fpscr={x:0>8}", .{st.fpscr});
         }
         try w.writeByte('\n');
     }
@@ -1349,12 +1457,24 @@ pub const Cpu = struct {
     fn takeExceptionTo(self: *Cpu, target: u2, v: Vector, ret: u64, esr: ?u64, far: ?u64) void {
         const s = &self.state;
         const from_el = s.el;
-        const group: u64 = if (target > from_el) 0x400 else if (s.spsel == 0) 0x000 else 0x200;
+        const from_aa32 = s.aa32 != 0;
+        // From a lower EL: the group for a lower EL in AArch64 (0x400) or
+        // AArch32 (0x600) -- the EL just below the target's state, as
+        // QEMU's arm_cpu_do_interrupt_aarch64 decides it: the current one
+        // for EL1, HCR_EL2.RW for EL2, SCR_EL3.RW for EL3 (only looked at
+        // coming from AArch32, which an AArch64 EL1 or EL2 never is).
+        const lower: u64 = if (!from_aa32) 0x400 else switch (target) {
+            1 => 0x600,
+            2 => if (self.hcrEff() & HCR.RW != 0) 0x400 else 0x600,
+            else => if (self.sys.scr & SCR.RW != 0) 0x400 else 0x600,
+        };
+        const group: u64 = if (target > from_el) lower else if (s.spsel == 0) 0x000 else 0x200;
         const x = self.excRegs(target);
-        x.spsr.* = self.pstate();
+        x.spsr.* = if (from_aa32) cpsr32Of(s) else self.pstate();
         x.elr.* = ret;
         if (esr) |e| x.esr.* = e;
         if (far) |a| x.far.* = a;
+        if (from_aa32) self.leaveAa32();
         self.spStash();
         s.el = target;
         s.spsel = 1;
@@ -1609,7 +1729,8 @@ pub const Cpu = struct {
 
     /// ERET: PSTATE from the current EL's SPSR, PC from its ELR.
     /// UNDEFINED at EL0. A return the architecture calls illegal (QEMU's
-    /// exception_return) -- to AArch32, which this core does not have, or
+    /// exception_return) -- to AArch32 anywhere but EL0's User mode (an
+    /// AArch32 EL1 or EL2 is a state this core does not have), or
     /// with a reserved M, to a higher EL, to EL2 where it is not enabled
     /// (Secure, or absent), to an EL whose SCR_EL3.RW or HCR_EL2.RW say
     /// AArch32, to EL1 under HCR_EL2.TGE -- keeps the EL and stack pointer,
@@ -1624,25 +1745,36 @@ pub const Cpu = struct {
         const x = self.excRegs(cur);
         const spsr = x.spsr.*;
         const m = spsr & 0x1f;
-        const new: u2 = @truncate(m >> 2);
-        const illegal = m & 0x10 != 0 or m & 2 != 0 or m == 1 or new > cur or
-            (new == 2 and !self.el2Enabled()) or (new != 0 and !self.isAa64(new)) or
-            (new == 1 and self.hcrEff() & HCR.TGE != 0);
+        // M[4] (nRW): a return to AArch32 (PLAN.md M25 EL-2), legal to EL0
+        // in User mode on a core whose EL0 has AArch32 (ID_AA64PFR0.EL0 2)
+        // and not to an AArch32 EL1 or EL2, which this core has not.
+        const to_aa32 = m & 0x10 != 0;
+        const new: u2 = if (to_aa32) (if (m == 0x10) 0 else 1) else @truncate(m >> 2);
+        const illegal = if (to_aa32)
+            m != 0x10 or self.cfg.model.aa64pfr0 & 0xf != 2
+        else
+            m & 2 != 0 or m == 1 or new > cur or
+                (new == 2 and !self.el2Enabled()) or (new != 0 and !self.isAa64(new)) or
+                (new == 1 and self.hcrEff() & HCR.TGE != 0);
         s.nf = @truncate((spsr >> 31) & 1);
         s.zf = @truncate((spsr >> 30) & 1);
         s.cf = @truncate((spsr >> 29) & 1);
         s.vf = @truncate((spsr >> 28) & 1);
-        s.daif = @truncate((spsr >> 6) & 0xf);
         if (illegal) {
+            s.daif = @truncate((spsr >> 6) & 0xf);
             self.il = true;
+            s.pc = x.elr.*;
+        } else if (to_aa32) {
+            self.enterAa32(@truncate(spsr), x.elr.*);
         } else {
+            s.daif = @truncate((spsr >> 6) & 0xf);
             self.spStash();
             s.el = new;
             s.spsel = @truncate(m & 1);
             self.spLoad();
             self.il = (spsr >> 20) & 1 != 0;
+            s.pc = x.elr.*;
         }
-        s.pc = x.elr.*;
         self.monitor.clear();
         self.regimeChanged();
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = 0, .from = at, .to = s.pc });
@@ -2544,6 +2676,449 @@ pub const Cpu = struct {
         };
     }
 
+    // -- AArch32 at EL0 (PLAN.md M25 EL-2) ------------------------------------
+    //
+    // An AArch64 EL1 (or EL2) may ERET to AArch32 at EL0: SPSR.M[4] set,
+    // M[3:0] User. The core then runs the 32-bit profiles' A32/T32 lifter
+    // over its own state (`aa32_layout`: r0-r14 the low words of x0-x14,
+    // r15 of the PC), keyed by `lift.MODE_AA32`, and its helpers are these
+    // (`aa32_helper_table`, after A64's). Exceptions go back to AArch64 at
+    // the 0x600 group with the AArch32 syndromes QEMU gives them.
+
+    /// CPSR.T, CPSR.E and PSTATE.IL's bit in an AArch32 PSR.
+    const CPSR_T: u32 = 1 << 5;
+    const CPSR_E: u32 = 1 << 9;
+    const CPSR_IL: u32 = 1 << 20;
+
+    /// The AArch32 exception classes (ESR_ELx.EC) beside A64's.
+    const EC32 = struct {
+        const cp15_rt: u6 = 0x03;
+        const cp15_rrt: u6 = 0x04;
+        const svc: u6 = 0x11;
+        const bkpt: u6 = 0x38;
+    };
+
+    /// FPSCR's AArch32 view of FPCR (AHP, DN, FZ, RMode, Stride, Len) and of
+    /// FPSR (NZCV, QC, the cumulative flags).
+    const FPSCR_FPCR: u32 = 0x07f7_0000;
+    const FPSCR_FPSR: u32 = 0xf800_009f;
+
+    /// The CPSR an AArch32 state has (QEMU's cpsr_read): the flags, Q, IT,
+    /// GE, A/I/F from DAIF, and M, T, E and IL.
+    pub fn cpsr32Of(st: *const State) u32 {
+        return (st.nf << 31) | (st.zf << 30) | (st.cf << 29) | (st.vf << 28) | (st.qf << 27) |
+            ((st.itstate & 3) << 25) | (st.ge << 16) | ((st.itstate & 0xfc) << 8) | ((st.daif & 7) << 6) | st.cpsr_ctl;
+    }
+
+    /// ERET to AArch32 EL0 (QEMU's exception_return, cpsr_write_from_spsr_elx
+    /// and aarch64_sync_64_to_32): SP_ELx put away and SP_EL0 current (no
+    /// AArch32 register reaches it), the CPSR from SPSR -- A, I and F into
+    /// DAIF, D left as it is -- FPSCR made from FPCR and FPSR, PC from ELR
+    /// with its low bit (Thumb) or two (A32) clear.
+    fn enterAa32(self: *Cpu, spsr: u32, elr: u64) void {
+        const s = &self.state;
+        self.spStash();
+        s.el = 0;
+        s.spsel = 0;
+        self.spLoad();
+        s.aa32 = 1;
+        s.cpsr_ctl = spsr & (0x1f | CPSR_T | CPSR_E | CPSR_IL);
+        self.il = spsr & CPSR_IL != 0;
+        s.qf = (spsr >> 27) & 1;
+        s.ge = (spsr >> 16) & 0xf;
+        s.itstate = ((spsr >> 25) & 3) | ((spsr >> 8) & 0xfc);
+        s.daif = (s.daif & 8) | ((spsr >> 6) & 7);
+        s.fpscr = (s.fpcr & FPSCR_FPCR) | (s.fpsr & FPSCR_FPSR);
+        const pc32: u32 = @truncate(elr);
+        s.pc = pc32 & ~@as(u32, if (spsr & CPSR_T != 0) 1 else 3);
+    }
+
+    /// An exception from AArch32 EL0 (QEMU's aarch64_sync_32_to_64): the X
+    /// registers are the AArch32 ones zero-extended -- x0-x14 r0-r14, x15-x30
+    /// the other modes' banked registers, which EL0 cannot change, so what
+    /// they held truncated -- FPSCR goes back into FPSR and FPCR, and the
+    /// AArch32-only state is cleared.
+    fn leaveAa32(self: *Cpu) void {
+        const s = &self.state;
+        for (&s.x) |*r| r.* &= 0xffff_ffff;
+        s.fpsr = s.fpscr & FPSCR_FPSR;
+        s.fpcr = (s.fpcr & ~FPSCR_FPCR) | (s.fpscr & FPSCR_FPCR);
+        s.aa32 = 0;
+        s.cpsr_ctl = 0;
+        s.itstate = 0;
+        s.qf = 0;
+        s.ge = 0;
+        s.fpscr = 0;
+    }
+
+    fn thumb32(self: *const Cpu) bool {
+        return self.state.cpsr_ctl & CPSR_T != 0;
+    }
+
+    /// An ESR with its IL bit as given (a 16-bit Thumb instruction has it
+    /// clear).
+    fn esr32(ec: u6, wide: bool, iss: u64) u64 {
+        return (@as(u64, ec) << 26) | (if (wide) @as(u64, 1 << 25) else 0) | (iss & 0x1ff_ffff);
+    }
+
+    /// The A32 or T32 instruction at `at`, as one word (T32: hw1 high).
+    fn insn32(self: *Cpu, at: u64) u32 {
+        if (!self.thumb32()) return @truncate(self.space.fetch(at, 4, .little) catch 0);
+        const hw1: u32 = @truncate(self.space.fetch(at, 2, .little) catch 0);
+        if (hw1 >> 11 < 0b11101) return hw1;
+        const hw2: u32 = @truncate(self.space.fetch(at +% 2, 2, .little) catch 0);
+        return (hw1 << 16) | hw2;
+    }
+
+    /// An exception at the AArch32 instruction `at` (its ELR), SPSR with
+    /// the ITSTATE `it` it had before it.
+    fn raise32(self: *Cpu, at: u64, it: u64, target: ?u2, esr: u64, why: Stop) interp.HelperError!u64 {
+        self.state.itstate = @truncate(it);
+        return self.raiseTo(target orelse self.syncTarget(), at, at, esr, null, why);
+    }
+
+    /// UNDEFINED: EC 0, IL set (QEMU's syn_uncategorized).
+    fn undef32(self: *Cpu, at: u64, it: u64) interp.HelperError!u64 {
+        return self.raise32(at, it, null, esrOf(EC.unknown, 0), .{ .undefined_instruction = .{ .pc = at, .insn = self.insn32(at) } });
+    }
+
+    /// SIMD&FP trapped (`fpTrapEl`): EC 0x07 with QEMU's AArch32 syndrome
+    /// squashed to AArch64's (CV, COND 0xe), uncategorized when HCR_EL2.TGE
+    /// sends EL1's trap to EL2 -- as `hFpTrap`.
+    fn fpTrap32(self: *Cpu, at: u64, it: u64) interp.HelperError!u64 {
+        var target = self.fpTrapEl() orelse 1;
+        var esr = esrOf(EC.fp, (1 << 24) | (0xe << 20));
+        if (target == 1 and self.hcrEff() & HCR.TGE != 0) {
+            target = 2;
+            esr = esrOf(EC.unknown, 0);
+        }
+        return self.raise32(at, it, target, esr, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// What `aa32Calls` appends to a helper call: the instruction's
+    /// address (for those not given it) and its ITSTATE before it (for
+    /// those that may raise an exception at the instruction, which QEMU
+    /// takes with the instruction's own ITSTATE; SVC's and a trapped WFI's
+    /// are the state after it, as QEMU's are, so they need none).
+    fn aa32Extra(id: a32_lift.HelperId) struct { pc: bool = false, it: bool = false } {
+        return switch (id) {
+            .undefined_insn, .bkpt, .cp_read, .cp_write, .cp_read64, .cp_write64, .fp_check, .vmrs, .vmsr, .hvc, .exc_return, .banked_sp => .{ .it = true },
+            .neon, .user_get, .user_set, .rfe, .setend, .psr_read => .{ .pc = true, .it = true },
+            else => .{},
+        };
+    }
+
+    /// The helpers of the shared lifter's table that only the M profile
+    /// calls: a stop.
+    fn h32NotHere(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.pc });
+    }
+
+    fn h32Nop(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = ctx;
+        _ = args;
+        return 0;
+    }
+
+    /// BXWritePC as QEMU's gen_bx has it: bit 0 the Thumb bit, cleared from
+    /// the PC (bit 1 of an A32 target is left for the fetch to fault on).
+    fn h32BxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const s = &from(ctx).state;
+        const t: u32 = @truncate(args[0]);
+        if (t & 1 != 0) s.cpsr_ctl |= CPSR_T else s.cpsr_ctl &= ~CPSR_T;
+        s.pc = t & ~@as(u32, 1);
+        return 0;
+    }
+
+    /// (pc, encoding, it).
+    fn h32Undefined(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.cfg.fault_log) |w| {
+            w.print("fault: undef at pc=0x{x:0>16} (AArch32 insn 0x{x:0>8})\n", .{ args[0], @as(u32, @truncate(args[1])) }) catch {};
+            w.flush() catch {};
+        }
+        return self.undef32(args[0], args[2]);
+    }
+
+    /// SVC (pc, imm): EC 0x11, the immediate's low 16 bits, IL clear for
+    /// Thumb's (QEMU's syn_aa32_svc); ELR the next instruction, which PC
+    /// already is.
+    fn h32Svc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.takeException(.sync, self.state.pc, esr32(EC32.svc, !self.thumb32(), args[1] & 0xffff), null);
+        return 0;
+    }
+
+    /// WFI, trapped as `hWfi` traps it, with the AArch32 syndrome (QEMU's
+    /// syn_wfx(1, 0xe, 0, false, WFI, 16-bit)) and ITSTATE after it.
+    fn h32Wfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        const wide = !self.thumb32() or self.insn32(at) > 0xffff;
+        const esr = esr32(EC.wfx, wide, (1 << 24) | (0xe << 20));
+        const why: Stop = .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+        if (self.sys.sctlr & (1 << 16) == 0) return self.raise(at, at, esr, null, why);
+        if (self.hcrEff() & HCR.TWI != 0) return self.raiseTo(2, at, at, esr, null, why);
+        if (self.hasEl3() and self.sys.scr & SCR.TWI != 0) return self.raiseTo(3, at, at, esr, null, why);
+        self.sleeping = .wfi;
+        self.sleep_pc = at;
+        return 0;
+    }
+
+    /// BKPT (pc, imm, it): EC 0x38 (QEMU's syn_aa32_bkpt), or a stop with
+    /// --stop-on-fault, as A64's BRK.
+    fn h32Bkpt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        if (self.cfg.stop_on_fault) return self.stopWith(.{ .bkpt = .{ .pc = at, .imm = @truncate(args[1]) } });
+        return self.raise32(at, args[2], null, esr32(EC32.bkpt, !self.thumb32(), args[1] & 0xffff), .{ .bkpt = .{ .pc = at, .imm = @truncate(args[1]) } });
+    }
+
+    /// HVC (pc, imm, it): UNDEFINED at EL0.
+    fn h32Hvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[0], args[2]);
+    }
+
+    /// (target, pc, it): an exception return (MOVS PC, LR; LDM with PC
+    /// and ^), UNDEFINED in User mode as QEMU chooses.
+    fn h32ExcReturn(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[1], args[2]);
+    }
+
+    /// LDM/STM of the User registers (r, [v,] pc, it): UNDEFINED in User
+    /// mode (QEMU).
+    fn h32UserGet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[1], args[2]);
+    }
+
+    fn h32UserSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[2], args[3]);
+    }
+
+    /// SRS (mode, pc, next, it) and RFE (cpsr, target, pc, it): UNDEFINED
+    /// in User mode.
+    fn h32BankedSp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[1], args[3]);
+    }
+
+    fn h32Rfe(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[2], args[3]);
+    }
+
+    /// SETEND (e, pc, it): CPSR.E (QEMU has no SCTLR_EL1.SED trap).
+    fn h32Setend(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const s = &from(ctx).state;
+        if (args[0] != 0) s.cpsr_ctl |= CPSR_E else s.cpsr_ctl &= ~CPSR_E;
+        return 0;
+    }
+
+    /// MRS (spsr, pc, it): the CPSR less its execution-state bits (T, IT,
+    /// J, IL: QEMU's helper_cpsr_read); SPSR is UNDEFINED in User mode.
+    fn h32PsrRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] == 1) return self.undef32(args[1], args[2]);
+        return cpsr32Of(&self.state) & ~@as(u32, 0x0710_fc20);
+    }
+
+    /// MSR (spsr, mask, value, pc): User mode writes only NZCV, Q and GE
+    /// (QEMU's msr_mask, CPSR_USER); SPSR is UNDEFINED (with the ITSTATE
+    /// the state holds: this call has no room for the one before it).
+    fn h32PsrWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const s = &self.state;
+        if (args[0] == 1) return self.undef32(args[3], s.itstate);
+        const mask: u4 = @truncate(args[1]);
+        const v: u32 = @truncate(args[2]);
+        if (mask & 8 != 0) {
+            s.nf = v >> 31;
+            s.zf = (v >> 30) & 1;
+            s.cf = (v >> 29) & 1;
+            s.vf = (v >> 28) & 1;
+            s.qf = (v >> 27) & 1;
+        }
+        if (mask & 4 != 0) s.ge = (v >> 16) & 0xf;
+        return 0;
+    }
+
+    /// The AArch64 register a CP15 access at EL0 reaches, as its MRS/MSR
+    /// encoding: the thread ID registers and the generic timer's, the ones
+    /// User mode can name at all. `wide` is MRRC/MCRR's (opc1, CRm).
+    fn cp15Reg(enc: u32, wide: bool) ?u32 {
+        if (wide) {
+            const op1 = (enc >> 12) & 0xf;
+            if (enc & 0xf != 14) return null;
+            return switch (op1) {
+                0 => sysreg(3, 3, 14, 0, 1), // CNTPCT
+                1 => sysreg(3, 3, 14, 0, 2), // CNTVCT
+                2 => sysreg(3, 3, 14, 2, 2), // CNTP_CVAL
+                3 => sysreg(3, 3, 14, 3, 2), // CNTV_CVAL
+                else => null,
+            };
+        }
+        const op1 = (enc >> 12) & 7;
+        const crn = (enc >> 8) & 0xf;
+        const crm = (enc >> 4) & 0xf;
+        const op2 = enc & 7;
+        if (op1 != 0) return null;
+        if (crn == 13 and crm == 0 and (op2 == 2 or op2 == 3)) return sysreg(3, 3, 13, 0, @intCast(op2));
+        if (crn == 14 and ((crm == 0 and op2 == 0) or ((crm == 2 or crm == 3) and op2 <= 1))) return sysreg(3, 3, 14, @intCast(crm), @intCast(op2));
+        return null;
+    }
+
+    /// A CP15 access at EL0, before it is made: UNDEFINED for a register
+    /// User mode has none of (or may not write: TPIDRURO, the counters,
+    /// CNTFRQ), a trap where CNTKCTL_EL1 or CNTHCTL_EL2 close a timer
+    /// register (EC 0x03, or 0x04 for MRRC/MCRR, with QEMU's syndrome:
+    /// CV 1, COND 0xe, the fields and AArch64's numbers of Rt and Rt2), or
+    /// the AArch64 encoding to read or write.
+    fn cp15Access(self: *Cpu, enc: u32, wide: bool, read: bool, at: u64, it: u64) interp.HelperError!u32 {
+        if ((enc >> 16) & 0xf != 15) return @intCast(try self.undef32(at, it));
+        const a64 = cp15Reg(enc, wide) orelse return @intCast(try self.undef32(at, it));
+        if (!read) switch (a64) {
+            sysreg(3, 3, 13, 0, 3), sysreg(3, 3, 14, 0, 0), sysreg(3, 3, 14, 0, 1), sysreg(3, 3, 14, 0, 2) => return @intCast(try self.undef32(at, it)),
+            else => {},
+        };
+        if (self.timerReg(a64)) |which| if (self.timerTrap(which)) |target| {
+            const raw = self.insn32(at);
+            const rt: u64 = (raw >> 12) & 0xf;
+            const dir: u64 = @intFromBool(read);
+            const iss = if (wide)
+                (1 << 24) | (0xe << 20) | (@as(u64, (enc >> 12) & 0xf) << 16) | (@as(u64, (raw >> 16) & 0xf) << 10) | (rt << 5) | (@as(u64, enc & 0xf) << 1) | dir
+            else
+                (1 << 24) | (0xe << 20) | (@as(u64, enc & 7) << 17) | (@as(u64, (enc >> 12) & 7) << 14) | (@as(u64, (enc >> 8) & 0xf) << 10) | (rt << 5) | (@as(u64, (enc >> 4) & 0xf) << 1) | dir;
+            return @intCast(try self.raise32(at, it, target, esrOf(if (wide) EC32.cp15_rrt else EC32.cp15_rt, iss), .{ .undefined_instruction = .{ .pc = at, .insn = raw } }));
+        };
+        return a64;
+    }
+
+    /// MRC (enc, pc, it): TPIDRURW and TPIDRURO are TPIDR_EL0's and
+    /// TPIDRRO_EL0's low words; the timer's 32-bit registers.
+    fn h32CpRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const a64 = try self.cp15Access(enc, false, true, args[1], args[2]);
+        const v = self.readSys(a64) orelse return self.undef32(args[1], args[2]);
+        return v & 0xffff_ffff;
+    }
+
+    /// MCR (enc, value, pc, it): the CP15 barriers (CP15ISB, CP15DSB,
+    /// CP15DMB: QEMU's v6_cp_reginfo, writable at EL0, no CP15BEN check);
+    /// TPIDRURW's low word.
+    fn h32CpWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const v: u32 = @truncate(args[1]);
+        if ((enc >> 16) & 0xf == 15 and (enc >> 12) & 7 == 0 and (enc >> 8) & 0xf == 7) {
+            const crm = (enc >> 4) & 0xf;
+            const op2 = enc & 7;
+            if ((crm == 5 and op2 == 4) or (crm == 10 and (op2 == 4 or op2 == 5))) return 0;
+        }
+        const a64 = try self.cp15Access(enc, false, false, args[2], args[3]);
+        if (a64 == sysreg(3, 3, 13, 0, 2)) {
+            self.sys.tpidr_el0 = (self.sys.tpidr_el0 & ~@as(u64, 0xffff_ffff)) | v;
+            return 0;
+        }
+        if (!self.writeSys(a64, v)) return self.undef32(args[2], args[3]);
+        return 0;
+    }
+
+    /// MRRC (enc, pc, it) and MCRR (enc, value, pc, it): the timer's 64-bit
+    /// registers.
+    fn h32CpRead64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const a64 = try self.cp15Access(@truncate(args[0]), true, true, args[1], args[2]);
+        return self.readSys(a64) orelse self.undef32(args[1], args[2]);
+    }
+
+    fn h32CpWrite64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const a64 = try self.cp15Access(@truncate(args[0]), true, false, args[2], args[3]);
+        if (!self.writeSys(a64, args[1])) return self.undef32(args[2], args[3]);
+        return 0;
+    }
+
+    /// (pc, it): before an FP instruction of a block not keyed FP-ready.
+    fn h32FpCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.fpTrapEl() == null) return 0;
+        return self.fpTrap32(args[0], args[1]);
+    }
+
+    /// VMRS (reg, pc, it) and VMSR (reg, value, pc, it): only FPSCR at EL0
+    /// (QEMU: FPSID, FPEXC and the MVFRs are UNDEFINED there, before the
+    /// FP access check); a write keeps what VFPv4 has (as the A profile's).
+    fn h32Vmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] != 1) return self.undef32(args[1], args[2]);
+        if (self.fpTrapEl() != null) return self.fpTrap32(args[1], args[2]);
+        return self.state.fpscr;
+    }
+
+    fn h32Vmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] != 1) return self.undef32(args[2], args[3]);
+        if (self.fpTrapEl() != null) return self.fpTrap32(args[2], args[3]);
+        self.state.fpscr = @as(u32, @truncate(args[1])) & 0xffc0_009f;
+        return 0;
+    }
+
+    /// Advanced SIMD (enc, core, pc, it), on D0-D31: V0-V15's halves.
+    fn h32Neon(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const d: *[64]u32 = @ptrCast(&self.state.v);
+        return a32_neon.exec(@truncate(args[0]), d, &self.state.fpscr, @truncate(args[1])) catch self.undef32(args[2], args[3]);
+    }
+
+    const aa32_helper_base: u64 = std.enums.values(HelperId).len;
+
+    const aa32_helper_table = blk: {
+        const impl = .{
+            .bx_write_pc = h32BxWritePc,
+            .undefined_insn = h32Undefined,
+            .svc = h32Svc,
+            .wfi = h32Wfi,
+            .idle = h32Nop,
+            .bkpt = h32Bkpt,
+            .mrs = h32NotHere,
+            .msr = h32NotHere,
+            .cps = h32Nop,
+            .div0 = h32Nop,
+            .fp_check = h32FpCheck,
+            .vmrs = h32Vmrs,
+            .vmsr = h32Vmsr,
+            .tt = h32NotHere,
+            .sg = h32NotHere,
+            .bxns = h32NotHere,
+            .blxns = h32NotHere,
+            .stack_limit = h32NotHere,
+            .sec_fetch = h32NotHere,
+            .vlsm = h32NotHere,
+            .exc_return = h32ExcReturn,
+            .user_get = h32UserGet,
+            .user_set = h32UserSet,
+            .cp_read = h32CpRead,
+            .cp_write = h32CpWrite,
+            .cp_read64 = h32CpRead64,
+            .cp_write64 = h32CpWrite64,
+            .clock_sync = hClockSync,
+            .psr_read = h32PsrRead,
+            .psr_write = h32PsrWrite,
+            .hvc = h32Hvc,
+            .neon = h32Neon,
+            .setend = h32Setend,
+            .banked_sp = h32BankedSp,
+            .banked_sp_set = h32Nop,
+            .rfe = h32Rfe,
+            .yield = hYield,
+        };
+        const ids = std.enums.values(a32_lift.HelperId);
+        var t: [ids.len]interp.Helper = undefined;
+        for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
+        break :blk t;
+    };
+
     const helper_table = blk: {
         const impl = .{
             .undefined_insn = hUndefined,
@@ -2569,7 +3144,7 @@ pub const Cpu = struct {
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
         for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
-        break :blk t;
+        break :blk t ++ aa32_helper_table;
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -2577,3 +3152,107 @@ pub const Cpu = struct {
         return &helper_table;
     }
 };
+
+// -- tests -----------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A Cortex-A53 at EL1 with RAM at 0x40000000, `code` words written at
+/// their addresses; with `stop_on_fault`, BRK stops.
+const TestCore = struct {
+    space: AddressSpace,
+    cpu: *Cpu,
+
+    fn init(self: *TestCore, code: []const struct { u64, u32 }, stop_on_fault: bool) !void {
+        self.space = AddressSpace.init(testing.allocator);
+        errdefer self.space.deinit();
+        try self.space.addRam("ram", 0x4000_0000, 0x10000);
+        for (code) |c| {
+            var w: [4]u8 = undefined;
+            std.mem.writeInt(u32, &w, c[1], .little);
+            try self.space.writeBytes(c[0], &w);
+        }
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .model = Model.named("cortex-a53").?, .stop_on_fault = stop_on_fault });
+        _ = self.cpu.resetAt(0x4000_0000);
+    }
+
+    fn run(self: *TestCore, max: u64) !Stop {
+        var e = emu.engine.Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
+        defer e.deinit();
+        return e.run(max);
+    }
+
+    fn deinit(self: *TestCore) void {
+        self.cpu.destroy(testing.allocator);
+        self.space.deinit();
+    }
+};
+
+test "ERET to AArch32 EL0 and an SVC back: registers, ESR, ELR and SPSR as QEMU has them" {
+    // EL1: ERET to A32 at 0x40002000 (SPSR 0x10: User, A32); the A32
+    // program adds 1 to r0 and SVCs; the lower-EL AArch32 group's
+    // synchronous vector (VBAR + 0x600) is a BRK.
+    var t: TestCore = undefined;
+    try t.init(&.{
+        .{ 0x4000_0000, 0xd69f03e0 }, // eret
+        .{ 0x4000_2000, 0xe2900001 }, // adds r0, r0, #1
+        .{ 0x4000_2004, 0xef123456 }, // svc #0x123456
+        .{ 0x4000_1600, 0xd4200000 }, // brk #0
+    }, true);
+    defer t.deinit();
+    const c = t.cpu;
+    c.sys.vbar = 0x4000_1000;
+    c.sys.elr = 0x4000_2000;
+    c.sys.spsr = 0x10;
+    c.state.x[0] = 0xffff_ffff_ffff_ffff;
+    c.state.x[20] = 0xaaaa_0000_0000_0014;
+    const stop = try t.run(100);
+    try testing.expect(stop == .bkpt);
+    const s = &c.state;
+    try testing.expectEqual(@as(u32, 1), s.el);
+    try testing.expectEqual(@as(u32, 0), s.aa32);
+    // r0 wrapped to 0 (Z and C set); x0 and x20 zero-extended.
+    try testing.expectEqual(@as(u64, 0), s.x[0]);
+    try testing.expectEqual(@as(u64, 0x14), s.x[20]);
+    try testing.expectEqual(@as(u64, 0x4600_3456), c.sys.esr); // EC 0x11, IL, imm16
+    try testing.expectEqual(@as(u64, 0x4000_2008), c.sys.elr);
+    try testing.expectEqual(@as(u64, 0x6000_0010), c.sys.spsr); // Z C, User
+    try testing.expectEqual(@as(u64, 0x4000_1600), s.pc);
+}
+
+test "an UNDEFINED T32 instruction in an IT block: SPSR has its own ITSTATE, ELR the instruction" {
+    // Thumb at EL0: ITE EQ; MRCEQ p15 (SCTLR, EL1's: UNDEFINED); MOVNE.
+    var t: TestCore = undefined;
+    try t.init(&.{
+        .{ 0x4000_0000, 0xd69f03e0 }, // eret
+        .{ 0x4000_2000, 0xee11_bf0c }, // ite eq; mrceq (first half)
+        .{ 0x4000_2004, 0x22072f10 }, // (second half); movne r2, #7
+    }, false);
+    defer t.deinit();
+    const c = t.cpu;
+    c.sys.vbar = 0x4000_1000;
+    c.sys.elr = 0x4000_2000;
+    c.sys.spsr = 0x4000_0030; // Z, Thumb, User
+    // ERET, ITE, and the MRC that takes the exception.
+    _ = try t.run(3);
+    try testing.expectEqual(@as(u64, 0x4000_1600), c.state.pc);
+    try testing.expectEqual(@as(u64, 0x0200_0000), c.sys.esr); // EC 0, IL
+    try testing.expectEqual(@as(u64, 0x4000_2002), c.sys.elr);
+    // ITSTATE 0x0c (EQ, then one more): IT[1:0] in 26:25, IT[7:2] in 15:10.
+    try testing.expectEqual(@as(u64, 0x4000_0c30), c.sys.spsr);
+}
+
+test "an AArch32 state's trace line is QEMU's AArch32 dump" {
+    var st: State = .{};
+    st.aa32 = 1;
+    st.cpsr_ctl = 0x10 | Cpu.CPSR_T;
+    st.nf = 1;
+    st.itstate = 0x0c;
+    st.daif = 0;
+    st.x[0] = 0xdead_0000_0000_0001;
+    st.x[13] = 0x4000_8000;
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try Cpu.formatTrace(std.mem.asBytes(&st), 0, &w, 0x4000_2002);
+    try testing.expectEqualStrings("pc=0000000040002002 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=40008000 lr=00000000 cpsr=80000c30\n", w.buffered());
+}

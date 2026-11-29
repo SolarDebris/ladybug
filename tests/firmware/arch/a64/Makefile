@@ -3,7 +3,7 @@
 CC := clang
 CFLAGS := --target=aarch64-none-elf -mcpu=cortex-a53 -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -mgeneral-regs-only -Wall -Wextra -Wno-unused-parameter
-TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3 t_el0 t_mmu t_gran t_timer t_simd t_crypto t_fp16 t_el3 t_el2 t_el2b t_el3b t_smp3 t_cnthctl t_excl
+TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3 t_el0 t_mmu t_gran t_timer t_simd t_crypto t_fp16 t_el3 t_el2 t_el2b t_el3b t_smp3 t_cnthctl t_excl t_aa32
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
@@ -42,6 +42,16 @@ build/%.o: src/%.c src/rt.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 build/%.elf: build/%.o build/rt.o build/start.o build/vectors.o src/link.ld
 	ld.lld -T src/link.ld -o $@ build/start.o build/vectors.o $< build/rt.o
+# t_aa32's EL0 program is A32/T32 (PLAN.md M25 EL-2): assembled for
+# ARMv7-A, its text included into the AArch64 image as a blob.
+build/aa32_user.bin: src/aa32_user.S
+	@mkdir -p build
+	$(CC) --target=armv7a-none-eabi -march=armv7-a -mfpu=neon-vfpv4 -c -o build/aa32_user.o $<
+	llvm-objcopy -O binary -j .text build/aa32_user.o $@
+build/aa32_blob.o: src/aa32_blob.S build/aa32_user.bin
+	$(CC) $(CFLAGS) -c -o $@ src/aa32_blob.S
+build/t_aa32.elf: build/t_aa32.o build/aa32_blob.o build/rt.o build/start.o build/vectors.o src/link.ld
+	ld.lld -T src/link.ld -o $@ build/start.o build/vectors.o $< build/aa32_blob.o build/rt.o
 clean:
 	rm -rf build
 .PHONY: all clean

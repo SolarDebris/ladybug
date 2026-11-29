@@ -5001,6 +5001,91 @@ targets each SPI at one CPU, so the per-CPU pending bit should not show
 in its boots; the PLIC one was not chased with the RV32 difference
 unexplained), so both stay open.
 
+**EL-2, design (2026-11-28).** Read from QEMU 11.1.1 (target/arm/
+helper.c's arm_cpu_do_interrupt_aarch64, aarch64_sync_32_to_64/64_to_32,
+cpsr_read/cpsr_write; tcg/helper-a64.c's exception_return; tcg/
+translate.c's do_coproc_insn and the User-mode UNDEFs; syndrome.h).
+
+- *State.* The A64 core's `State` grows, at its end (A64's offsets stay
+  put): `aa32` (PSTATE.nRW), `cpsr_ctl` (M, T, E, IL), `itstate`, `qf`,
+  `ge` and `fpscr`. The shared A32/T32 lifter runs on it through a
+  `Layout` with two new fields: `stride` 8 (r0-r14 are the low words of
+  x0-x14) and `pc` (r15 is the low word of the PC). D0-D31 are V0-V15's
+  halves already (S<n> at v + 4n). No copy on the way in: QEMU's
+  sync_64_to_32 is what the layout is; on the way out (any exception from
+  AArch32) x0-x30 are truncated to 32 bits -- QEMU's sync_32_to_64 gives
+  x15-x30 from the banked registers, which are what sync_64_to_32 left,
+  truncated, and EL0 cannot change -- and FPSCR goes back into FPSR/FPCR.
+- *Key.* `lift.MODE_AA32` (bit 16) over the A32/T32 lifter's own mode
+  word (ITSTATE, Thumb, FP-ready, BE); `MODE_AA32_IL` for PSTATE.IL. The
+  engine's live state at every exit gains the three words `mode` reads.
+- *Helpers.* The A32 lifter's calls are moved past A64's table (one
+  combined table), and the core's AArch32 helpers implement them: SVC (EC
+  0x11, imm16, IL clear for 16-bit), BKPT (EC 0x38), UNDEFINED (EC 0,
+  syn_uncategorized: IL always set) for what User mode may not do (SPSR,
+  exception returns, LDM/STM ^, SRS/RFE, HVC, CP15 registers EL0 has no
+  access to), WFI trapped by nTWI/HCR/SCR (EC 0x01, AArch32 syndrome),
+  CP15 at EL0 mapped onto the AArch64 registers (TPIDRURW/URO, the timer's,
+  the CP15 barriers) with the timer traps as EC 0x03/0x04, VFP/NEON with
+  the EC 0x07 trap, FPSCR only at EL0 (VMRS/VMSR of anything else
+  UNDEFINED, as QEMU). An exception at the instruction must have the
+  instruction's own ITSTATE in SPSR, which the state no longer holds (the
+  lifter writes the next one right after `insn_start`): a post-pass
+  appends it (and the pc, where the call has none) to the calls that can
+  raise one. SVC's and a trapped WFI's SPSR take ITSTATE after the
+  instruction, as QEMU's do.
+- *Exceptions.* From AArch32 EL0 to EL1 at VBAR + 0x600 (EL2: HCR_EL2.RW
+  picks 0x400/0x600; EL3 SCR_EL3.RW); SPSR is the CPSR (QEMU's
+  cpsr_read_for_spsr_elx). ERET with SPSR.M = 0x10: legal on a core whose
+  ID_AA64PFR0.EL0 is 2; the CPSR from SPSR (A/I/F into DAIF, D kept), PC
+  from ELR with bit 0 (T) or bits 1:0 cleared, SP_EL0 current. Aborts:
+  taken to EL1 they carry no ISV (QEMU's merge_syn_data_abort), so the
+  AArch32 abort syndrome is A64's.
+- *Trace.* After an instruction that leaves the core in AArch32 the line
+  is QEMU's AArch32 dump: `pc r0..r12 sp lr cpsr` (oracle_a64.py parses
+  QEMU's R00=..PSR= dumps into the same).
+- *Checks.* arch/a64 t_aa32: an AArch64 EL1 harness ERETs to an A32/T32
+  program (aa32_user.S, assembled for ARMv7-A and included as a blob)
+  that runs ALU, multiply/divide, MSR/MRS APSR, SVC from both states, the
+  thread ID registers, a Data Abort, UNDEFINEDs (one in an IT block),
+  VFP, NEON, SETEND, the exclusives, an SVC in an IT block, BKPT, a
+  trapped WFI and Thumb-2; run_arch compares it with QEMU, trace and UART.
+  Linux: the armsr armv8 OpenWrt Image has no CONFIG_COMPAT (no [vectors],
+  [sigpage] or armv8l; a 32-bit program gets ENOEXEC), so
+  firmware/build_arm64.sh builds one -- Buildroot 2025.11.3 (pinned),
+  Linux 6.12.47, build_tfa.sh's small virt configuration less OP-TEE,
+  with COMPAT (and KVM, for EL-1) -- booted on virt-a57-linux.json as
+  armsr_armv8.py boots OpenWrt's; linux/arm64_aa32.py types a 32-bit
+  static program (linux/compat32/hello32.S) into its shell and compares
+  console and the process's AArch32 instructions with QEMU's (gate
+  `a64-aa32-linux`).
+
+**Done (2026-11-28): EL-2**, as designed. t_aa32 matches QEMU, UART and
+trace (19038 instructions, 105 of them AArch32 lines; nine exceptions
+from AArch32 with ESR/ELR/SPSR/FAR as QEMU's, x15-x30 truncated). Under
+Linux (firmware/build_arm64.sh's Image, sha256 f0f695d1...): hello32
+prints the same (its uname machine is `aarch64`, QEMU's too: this
+configuration has no COMPAT_UTS_MACHINE_OVERRIDE) and exits 42; its 1837
+AArch32 instructions -- A32, Thumb, nine SVCs, set_tls, VFP, NEON, the
+exclusives -- agree with QEMU's line for line. The A64 suite (fingerprints
+of its traces unchanged: no A64 line changes) and the v7a, a32, v6m,
+dspvfp, v8m, v8m23 and v81m suites still match QEMU. The shared lifter's
+SVC call now passes the immediate (the A and M profiles ignore it).
+
+Not done in EL-2: ARMv8's AArch32 additions (LDA/STL and the acquire
+exclusives, CRC32, the crypto instructions, VSEL/VRINT/VCVTA and VMAXNM
+in A32) are UNDEFINED -- the A32/T32 decoders know ARMv7-A, which is what
+the tests and an armv7 userland use; an AArch32 EL1 or EL2 (HCR_EL2.RW or
+SCR_EL3.RW clear) is still an illegal return; the data-abort ISS to EL2
+for an AArch32 instruction (stage 2 under KVM) is A64's decoder's, so an
+AArch32 guest's MMIO abort has none; MSR SPSR at EL0 (UNDEFINED) reports
+ITSTATE after the instruction (its call has no argument slot free).
+Finding (instrumentation): in an `on_pc` hook `cpu.pc` is the block's
+start when the block is AArch32 code on the A64 core (the A32/T32 lifter
+writes r15 only at exits; the hook does not restore it per instruction) --
+arm64_aa32.py uses the hook's address; whether the A-profile core's hooks
+read the same stale pc was not checked.
+
 ### M26 — Speed (proposed 2026-11-24)
 
 M12.P made ladybug fast enough; M14-M25 added architectures without

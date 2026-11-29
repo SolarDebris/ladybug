@@ -397,6 +397,17 @@ userland (the hart has no F/D, so no distribution's lp64d one runs), into
 | `riscv64/fw_dynamic.bin` (sha256 `214706904d648b3ef895ad9f17d894aed5d2a7baa4967eb656e8ae4c330bc02d`) | RV64IMAC | raw binary, loaded at 0x80000000 | OpenSBI v1.6, generic platform, fw_dynamic | `-bios` for the kernel below |
 | `riscv64/Image` (sha256 `81c86c168dd23e951ab7192996dcbf34e9ff6fdefcbcd6e5b9f7e089882b5cb2`) | RV64IMAC, lp64 (soft-float) | raw Linux Image (31 MB with its initramfs), loaded at 0x80200000 | Linux 6.12.47 defconfig without modules, built by GCC 15.2.0; musl 1.2.5 + BusyBox 1.37.0 initramfs; hostname `ladybug` | `qemu-system-riscv64 -M virt -cpu <oracle_riscv.CPU64> -m 256 -bios fw_dynamic.bin -kernel Image -dtb machines/riscv64-virt-linux.dtb -serial stdio` (and tests/firmware/linux/riscv_virt.py --xlen 64's -icount options): `ladybug login:`, and `root` gives the shell |
 
+## arm64 Linux with 32-bit user processes (built, not downloaded)
+
+`firmware/build_arm64.sh` (PLAN.md M25 EL-2): the same Buildroot release
+and download cache as build_tfa.sh's, Bootlin's aarch64 glibc toolchain,
+Linux 6.12.47 with CONFIG_COMPAT (and KVM), into `images/linux/arm64/`.
+GPL-2.0 kernel and BusyBox, LGPL glibc, as the others.
+
+| Image | Arch | Format | Facts | Expected behaviour (QEMU) |
+|---|---|---|---|---|
+| `arm64/Image` (sha256 `f0f695d1bade3efea47e741cd38045cda44689d2c18b00722e556191b550ed54`) | AArch64, AArch32 EL0 | arm64 Linux Image (14 MB with its initramfs) | Linux 6.12.47, build_tfa.sh's small virt configuration less OP-TEE, plus COMPAT, VIRTUALIZATION, KVM; glibc + BusyBox initramfs; hostname `ladybug` | `qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -nographic -kernel Image -append console=ttyAMA0`: `ladybug login:`, `root` gives the shell; tests/firmware/linux/arm64_aa32.py runs a 32-bit program there |
+
 ## ESP32-C3 (built, not downloaded)
 
 `firmware/build_esp32c3.sh` (PLAN.md M20, ESP32-C3) builds Espressif's QEMU

@@ -119,6 +119,15 @@ pub const MODE_FP: u64 = 1 << 2;
 /// first instruction is an Illegal State exception instead.
 pub const MODE_IL: u64 = 1 << 3;
 
+/// PSTATE.nRW (PLAN.md M25 EL-2): AArch32 at EL0. The block is the shared
+/// A32/T32 lifter's, and the rest of the word is that lifter's mode word
+/// (ITSTATE in bits 7:0, Thumb, FP-ready, big-endian) -- none of A64's bits
+/// above apply.
+pub const MODE_AA32: u64 = 1 << 16;
+
+/// AArch32 with PSTATE.IL set: the block is the Illegal State exception.
+pub const MODE_AA32_IL: u64 = 1 << 17;
+
 const G = struct {
     x: [31]TempRef,
     sp: TempRef,
