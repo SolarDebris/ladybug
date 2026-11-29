@@ -1030,6 +1030,23 @@ pub fn Hart(comptime xlen: u8) type {
                 return null;
             }
 
+            /// Would `beforeBlock` at `now` do anything but note the time
+            /// (PLAN.md M26)? Not with a stop or an ESP32-C3 reset owed, the
+            /// timer due, an interrupt to take, the hart asleep, translation
+            /// to check again (`remap`), or a device or another hart having
+            /// asked to be looked at (`exit_request`): then machine code may
+            /// jump straight on into the next block. The same tests, in the
+            /// same order, as beforeBlock's.
+            pub fn quietBoundary(self: *Cpu, now: u64) bool {
+                if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return false;
+                if (self.deferred_stop != null or self.esp.reset_pending != 0) return false;
+                const c = &self.csr;
+                if (now >= c.timer_due) return false;
+                if (self.mip() & c.mie != 0 and self.pendingInterrupt() != null) return false;
+                self.last_retired = now;
+                return true;
+            }
+
             pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
                 return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
             }
