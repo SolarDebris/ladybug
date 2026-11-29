@@ -5063,7 +5063,7 @@ translate.c's do_coproc_insn and the User-mode UNDEFs; syndrome.h).
 **Done (2026-11-28): EL-2**, as designed. t_aa32 matches QEMU, UART and
 trace (19038 instructions, 105 of them AArch32 lines; nine exceptions
 from AArch32 with ESR/ELR/SPSR/FAR as QEMU's, x15-x30 truncated). Under
-Linux (firmware/build_arm64.sh's Image, sha256 f0f695d1...): hello32
+Linux (firmware/build_arm64.sh's Image, sha256 dcd049e8...): hello32
 prints the same (its uname machine is `aarch64`, QEMU's too: this
 configuration has no COMPAT_UTS_MACHINE_OVERRIDE) and exits 42; its 1837
 AArch32 instructions -- A32, Thumb, nine SVCs, set_tls, VFP, NEON, the
@@ -5085,6 +5085,56 @@ start when the block is AArch32 code on the A64 core (the A32/T32 lifter
 writes r15 only at exits; the hook does not restore it per instruction) --
 arm64_aa32.py uses the hook's address; whether the A-profile core's hooks
 read the same stale pc was not checked.
+
+**EL-1, design and done (2026-11-28).** From QEMU 11.1.1 (hw/intc/
+arm_gic.c's virtualization extension, hw/arm/virt.c, target/arm/helper.c's
+access functions, cpu.c's VIRQ/VFIQ inputs). Phases, each checked against
+QEMU before the next:
+
+- *HCR_EL2's traps* (cpu.zig `hcrSysregTrap`, `hcrSysTrap`): TID1
+  (REVIDR, AIDR), TID2 (CTR_EL0 -- at EL0 too, once SCTLR_EL1.UCT lets
+  EL0 read it -- CCSIDR, CLIDR, CSSELR), TID3 (all of op0 3, op1 0, CRn 0,
+  CRm 1-7), TVM/TRVM (SCTLR, TTBR0/1, TCR, ESR, FAR, AFSR0/1, MAIR, AMAIR,
+  CONTEXTIDR; not PAR), TACR (ACTLR), TIDCP (CRn 11 or 15, existing or
+  not, before the UNDEFINED), TSW, TPCP and TPU (DC/IC; at EL0 where UCI
+  allows) -- EC 0x18 to EL2, QEMU's syn_aa64_sysregtrap ISS. REVIDR_EL1 is
+  the model's (QEMU's A53: 0x100). TTLB (TLBI) and TID0 (AArch32 only)
+  are not done. Check: arch/a64 t_el2c.
+- *GICH/GICV* (gic.zig `Virt`, `addVirt`; machine-file `hyp_base`,
+  `vcpu_base`): four list registers (and QEMU's spare fifth cell), VTR
+  0x90000003, VMCR, MISR, EISR, ELRSR, APR; GICV's CTLR, PMR, BPR, IAR
+  (the pending LR of the lowest priority value, its group priority into
+  APR), EOIR (drop; with EOImode 0 deactivate, or EOICount), RPR, HPPIR,
+  ABPR, APR, IIDR, DIR; HW list registers deactivating the physical
+  interrupt (without a physical update, as QEMU). The virtual IRQ/FIQ
+  feed the A64 core beside HCR_EL2.VI/VF; MISR drives PPI 25. As in QEMU,
+  only GICH/GICV accesses recompute them. Check: arch/a64 t_vgic (list
+  registers, priorities, SGI source, EOImode 1 with DIR, EOICount, the
+  maintenance interrupt taken at EL2).
+- *KVM in the guest.* firmware/build_arm64.sh builds, beside EL-2's Image,
+  kvm/Image: the same kernel (now with an 8250 for kvmtool's console) with
+  Buildroot's kvmtool and Image as /root/guest.Image. machines/
+  virt-a57-el2-linux.json is QEMU's virt,virtualization=on -m 512 (its
+  tree dumped: machines/virt-a57-el2-linux.dtb, source tests/firmware/
+  linux/expected/arm64-virt-el2.dts), entered at EL2, PSCI over SMC.
+  linux/arm64_kvm.py boots it on QEMU and ladybug, logs in, runs `lkvm run
+  -k /root/guest.Image -m 128 -c 1 --console serial`, and compares the
+  console up to the guest's first line ("Booting Linux on physical CPU
+  0x0000000000 ...") with timestamps taken out: 115 lines, the same
+  (KVM: "Hyp nVHE mode initialized successfully", "vgic interrupt IRQ9").
+  ladybug gets there in 22 s (ReleaseFast), QEMU in 2 s. Gate
+  `a64-kvm-linux`. Nothing beyond the traps and the GIC was needed: M20's
+  EL2, stage 2 and its abort syndromes carried KVM's world switch and
+  kvmtool's MMIO.
+
+Not done in EL-1: "in step" is the console's text, not its timestamps or
+a trace (QEMU runs this on host time; under -icount the nested boot was
+not tried); the guest past its first line (how far it gets on either was
+not followed); QEMU given the dumped tree back with -dtb prints nothing
+(not chased; it makes its own, differing only in its random seeds); a
+GIC reset does not keep GICH_APR as QEMU's does; ISR_EL1 does not show
+the GIC's virtual IRQ; the GICv3's virtualization (ICH_* registers) is
+not modelled; HCR_EL2.TTLB.
 
 ### M26 — Speed (proposed 2026-11-24)
 

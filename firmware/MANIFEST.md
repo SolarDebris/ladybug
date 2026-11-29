@@ -401,12 +401,15 @@ userland (the hart has no F/D, so no distribution's lp64d one runs), into
 
 `firmware/build_arm64.sh` (PLAN.md M25 EL-2): the same Buildroot release
 and download cache as build_tfa.sh's, Bootlin's aarch64 glibc toolchain,
-Linux 6.12.47 with CONFIG_COMPAT (and KVM), into `images/linux/arm64/`.
+Linux 6.12.47 with CONFIG_COMPAT and KVM, into `images/linux/arm64/`, and the
+same kernel as KVM's host with kvmtool and that image as its guest
+(PLAN.md M25 EL-1).
 GPL-2.0 kernel and BusyBox, LGPL glibc, as the others.
 
 | Image | Arch | Format | Facts | Expected behaviour (QEMU) |
 |---|---|---|---|---|
-| `arm64/Image` (sha256 `f0f695d1bade3efea47e741cd38045cda44689d2c18b00722e556191b550ed54`) | AArch64, AArch32 EL0 | arm64 Linux Image (14 MB with its initramfs) | Linux 6.12.47, build_tfa.sh's small virt configuration less OP-TEE, plus COMPAT, VIRTUALIZATION, KVM; glibc + BusyBox initramfs; hostname `ladybug` | `qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -nographic -kernel Image -append console=ttyAMA0`: `ladybug login:`, `root` gives the shell; tests/firmware/linux/arm64_aa32.py runs a 32-bit program there |
+| `arm64/Image` (sha256 `dcd049e8864a157bb49454d5e2af47d09c53609481f5080d9f69647a9b7819c4`) | AArch64, AArch32 EL0 | arm64 Linux Image (14 MB with its initramfs) | Linux 6.12.47, build_tfa.sh's small virt configuration less OP-TEE, plus COMPAT, VIRTUALIZATION, KVM and an 8250; glibc + BusyBox initramfs; hostname `ladybug` | `qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -nographic -kernel Image -append console=ttyAMA0`: `ladybug login:`, `root` gives the shell; tests/firmware/linux/arm64_aa32.py runs a 32-bit program there |
+| `arm64/kvm/Image` (sha256 `c99ccef869fa6315b08af487f6a781a7d7ce9528a8df71f058abd04b3a024ef3`) | AArch64 | arm64 Linux Image with its initramfs | the same kernel; the initramfs adds kvmtool (Buildroot's, GPL-2.0) and `arm64/Image` as /root/guest.Image | `qemu-system-aarch64 -M virt,virtualization=on -cpu cortex-a57 -m 512 -nographic -kernel kvm/Image -append console=ttyAMA0`: entered at EL2, "kvm [1]: Hyp nVHE mode initialized successfully"; at the shell, `lkvm run -k /root/guest.Image -m 128 -c 1 --console serial` boots the guest (tests/firmware/linux/arm64_kvm.py) |
 
 ## ESP32-C3 (built, not downloaded)
 

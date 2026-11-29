@@ -27,8 +27,11 @@
 # Image is the same each build, and its hash is checked below.
 #
 # The results land in firmware/images/linux/arm64/ (not in git):
-#   Image     Linux with its initramfs
-#   vmlinux   its ELF, for symbols
+#   Image       Linux with its initramfs
+#   vmlinux     its ELF, for symbols
+#   kvm/Image   the same kernel with kvmtool and Image in its initramfs:
+#               KVM's host, booted at EL2 (virt,virtualization=on), runs
+#               Image as its guest (PLAN.md M25 EL-1)
 
 set -euo pipefail
 
@@ -45,7 +48,8 @@ BR_VER=2025.11.3
 BR_SHA=de145eae6b7757504ce39f3e3d3626a2e7379a8acbf1077f1d5a911a56831860
 
 # What the build gave (one build, 2026-11-28).
-IMAGE_SHA=f0f695d1bade3efea47e741cd38045cda44689d2c18b00722e556191b550ed54
+IMAGE_SHA=dcd049e8864a157bb49454d5e2af47d09c53609481f5080d9f69647a9b7819c4
+KVM_IMAGE_SHA=c99ccef869fa6315b08af487f6a781a7d7ce9528a8df71f058abd04b3a024ef3
 
 say() { printf '==> %s\n' "$*"; }
 
@@ -71,6 +75,7 @@ check() {
 
 if [[ "${1:-}" == "--verify" ]]; then
     check "$IMAGE_SHA" "$DEST/Image"
+    check "$KVM_IMAGE_SHA" "$DEST/kvm/Image"
     exit 0
 fi
 
@@ -84,7 +89,8 @@ TOOLS="$IMG/_build/hosttools"
 [[ -d "$TOOLS/bin" ]] && export PATH="$TOOLS/bin:$PATH"   # the RISC-V builds' bc
 
 # The kernel: build_tfa.sh's small configuration (what it does not name
-# takes Kconfig's default) less OP-TEE, plus COMPAT and KVM: no KASLR, no
+# takes Kconfig's default) less OP-TEE, plus COMPAT and KVM and an 8250
+# (kvmtool's console, for this kernel as KVM's guest): no KASLR, no
 # modules, no PCI, ACPI or virtio, the console on the command line.
 cat > "$OUT/linux.config" <<'EOF'
 # CONFIG_LOCALVERSION_AUTO is not set
@@ -126,6 +132,9 @@ CONFIG_DEVTMPFS_MOUNT=y
 # CONFIG_LEGACY_PTYS is not set
 CONFIG_SERIAL_AMBA_PL011=y
 CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_SERIAL_OF_PLATFORM=y
 # CONFIG_HW_RANDOM is not set
 # CONFIG_HWMON is not set
 # CONFIG_USB_SUPPORT is not set
@@ -136,7 +145,13 @@ CONFIG_RTC_DRV_PL031=y
 CONFIG_TMPFS=y
 EOF
 
-cat > "$OUT/ladybug_arm64_defconfig" <<EOF
+# One Buildroot tree per image: $1 the output directory, $2 more
+# defconfig lines.
+build_tree() {
+    local out="$1" extra="$2"
+    mkdir -p "$out"
+    cp "$OUT/linux.config" "$out/linux.config"
+    cat > "$out/ladybug_arm64_defconfig" <<EOF
 BR2_aarch64=y
 BR2_cortex_a57=y
 BR2_TOOLCHAIN_EXTERNAL=y
@@ -154,19 +169,33 @@ BR2_LINUX_KERNEL=y
 BR2_LINUX_KERNEL_CUSTOM_VERSION=y
 BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.47"
 BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
-BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$OUT/linux.config"
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$out/linux.config"
 BR2_TARGET_ROOTFS_CPIO=y
 BR2_TARGET_ROOTFS_INITRAMFS=y
 # BR2_TARGET_ROOTFS_TAR is not set
+$extra
 EOF
+    say "configure $(basename "$out")"
+    make -C "$BR" O="$out" BR2_DEFCONFIG="$out/ladybug_arm64_defconfig" defconfig >/dev/null
+    say "build (log: $out/build.log)"
+    make -C "$BR" O="$out" -j"$(nproc)" > "$out/build.log" 2>&1 || { tail -40 "$out/build.log" >&2; exit 1; }
+}
 
-say "configure"
-make -C "$BR" O="$OUT" BR2_DEFCONFIG="$OUT/ladybug_arm64_defconfig" defconfig >/dev/null
-say "build (log: $OUT/build.log)"
-make -C "$BR" O="$OUT" -j"$(nproc)" > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log" >&2; exit 1; }
-
-cp "$OUT/images/Image" "$DEST/"
-cp "$OUT"/build/linux-6.12.47/vmlinux "$DEST/"
+# The first image: the kernel and a BusyBox userland.
+build_tree "$OUT/base" ""
+cp "$OUT/base/images/Image" "$DEST/"
+cp "$OUT"/base/build/linux-6.12.47/vmlinux "$DEST/"
 check "$IMAGE_SHA" "$DEST/Image"
-[[ -n "${KEEP_BUILD:-}" ]] || rm -rf "$OUT/build"
+
+# The second (PLAN.md M25 EL-1): the same kernel as KVM's host, with
+# kvmtool and the first image (as its guest, /root/guest.Image) in its
+# userland.
+mkdir -p "$OUT/overlay/root"
+cp "$DEST/Image" "$OUT/overlay/root/guest.Image"
+build_tree "$OUT/kvm" "BR2_PACKAGE_KVMTOOL=y
+BR2_ROOTFS_OVERLAY=\"$OUT/overlay\""
+mkdir -p "$DEST/kvm"
+cp "$OUT/kvm/images/Image" "$DEST/kvm/"
+check "$KVM_IMAGE_SHA" "$DEST/kvm/Image"
+[[ -n "${KEEP_BUILD:-}" ]] || rm -rf "$OUT/base/build" "$OUT/kvm/build"
 say "done: $DEST"

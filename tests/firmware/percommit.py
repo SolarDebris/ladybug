@@ -260,7 +260,11 @@ tracecheck.json):
   a64-aa32-linux linux/arm64_aa32.py: a 32-bit static program under an arm64
                  Linux with COMPAT (PLAN.md M25 EL-2), its console and its
                  AArch32 instruction trace against QEMU's (the reference
-                 build); skipped without firmware/build_arm64.sh's image
+                 build); skipped without firmware/build_arm64.sh's image;
+                 a64-kvm-linux, linux/arm64_kvm.py: that kernel at EL2 with
+                 KVM runs a nested Linux under kvmtool to its first console
+                 line (PLAN.md M25 EL-1), the console QEMU's but for the
+                 timestamps
   snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
                  GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
                  with two harts) snapshotted mid-way, restored and run on:
@@ -570,6 +574,11 @@ CHECKS = [
     # without firmware/build_arm64.sh's image.
     C("a64-aa32-linux", [f"{HERE}/linux/arm64_aa32.py", "--ladybug", "{ref}", "--work", "{scratch}/aa32"],
       mem=1, est=120),
+    # ... and KVM in it (PLAN.md M25 EL-1): at EL2 it runs a nested Linux
+    # to its first console line, the console QEMU's; skipped without
+    # firmware/build_arm64.sh's kvm/Image.
+    C("a64-kvm-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--work", "{scratch}/kvm"],
+      mem=1.5, est=90),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree
     # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure
