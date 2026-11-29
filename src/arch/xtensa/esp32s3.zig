@@ -415,12 +415,12 @@ pub const Soc = struct {
     }
 
     /// esp32s3_soc_reset, for core `c` (the session goes through the cores
-    /// in order): the peripherals' bus (the matrix) if asked, the cores
-    /// asked for; any hold ends, and each core runs or stays stalled as
-    /// RTC_CNTL says. RTC_CNTL keeps its state.
+    /// from the last to core 0): the peripherals' bus (the matrix) if asked,
+    /// the cores asked for; any hold ends, and each core runs or stays
+    /// stalled as RTC_CNTL says. RTC_CNTL keeps its state.
     pub fn systemReset(self: *Soc, c: usize) void {
         const s = &self.st;
-        if (c == 0) {
+        if (c == NCPU - 1) {
             if (s.requested & 4 != 0) self.matrixReset();
             s.hold_until = @splat(0);
         }
@@ -428,6 +428,6 @@ pub const Soc = struct {
             if (self.cores[c]) |cpu| cpu.cpuReset(s.stat_vector_sel[c] != 0);
         }
         self.updateStall(c);
-        if (c == NCPU - 1) s.requested = 0;
+        if (c == 0) s.requested = 0;
     }
 };

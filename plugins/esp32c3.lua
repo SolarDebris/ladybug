@@ -2579,7 +2579,9 @@ M.systimer = systimer
 
 ---------------------------------------------------------------------------
 -- timg: hw/timer/esp_timg.c as the ESP32-C3's (one general timer, T0, and
--- the watchdog; lines 0 and 1: T0 and WDT, sources 32/33 and 34/35). The
+-- the watchdog; lines 0 and 1: T0 and WDT, sources 32/33 and 34/35), or
+-- with `t1` as the ESP32-S3's (m_has_t1: T1's registers at 0x24-0x44, key 2
+-- and line 2, and the interrupt registers' bits WDT | T1 | T0). The
 -- RTC calibration answers at once, from the oscillator's nominal
 -- frequency. T0 is the fork's virtual counter (key 0). The watchdog's
 -- (key 1) counts as the fork's does, with its wdt_disable (idf.py qemu sets
@@ -2630,13 +2632,13 @@ local function t0_update_counter(self, t, now)
 end
 
 local function t0_fire(self, dev, t, now)
-  dev:cancel(0)
+  dev:cancel(t.key)
   t.counter.base = now
   t.value_rel = t.alarm
   if (t.config >> 29) & 1 ~= 0 then t.value_rel = t.value_toload end
   t.config = t.config & ~(1 << 10)
   t.raw_st = 1
-  if t.int_enabled then dev:irq(0, true) end
+  if t.int_enabled then dev:irq(t.line, true) end
 end
 
 local function t0_alarm_update(self, dev, t, now)
@@ -2655,10 +2657,10 @@ local function t0_alarm_update(self, dev, t, now)
   if (increase and (s1 or s3)) or (not increase and (s5 or s7)) then
     t0_fire(self, dev, t, now)
   elseif (increase and s2) or (not increase and s6) then
-    vc_alarm_in(self, dev, t.counter, diff, now)
+    vc_alarm_in(self, dev, t.counter, diff, now, t.key)
   else
     local high, low = math.max(alarm, value), math.min(alarm, value)
-    vc_alarm_in(self, dev, t.counter, (T0_MAX + 1 - high) + low, now)
+    vc_alarm_in(self, dev, t.counter, (T0_MAX + 1 - high) + low, now, t.key)
   end
 end
 
@@ -2712,11 +2714,12 @@ local function timg_reset(self)
   w.prescaler = 1
   w.counter = { base = 0, value = 0, freq = APB }
   w.counter.freq = wdt_ext_freq(w)
-  local t = self.t0
-  t.counter = { base = 0, value = 0, freq = APB }
-  t.raw_st, t.int_enabled, t.value_rel = 0, false, 0
-  t.config = (1 << 30) | (1 << 29) | (1 << 13)
-  t.counter.freq = t0_freq(t.config)
+  for _, t in ipairs({ self.t0, self.t1 }) do
+    t.counter = { base = 0, value = 0, freq = APB }
+    t.raw_st, t.int_enabled, t.value_rel = 0, false, 0
+    t.config = (1 << 30) | (1 << 29) | (1 << 13)
+    t.counter.freq = t0_freq(t.config)
+  end
 end
 
 function timg.create(dev, args)
@@ -2724,8 +2727,15 @@ function timg.create(dev, args)
     tick = math.tointeger(args.tick_ns) or 8,
     cali_cfg = (1 << 16) | (1 << 13) | (1 << 12), cali_result = 0, cali_timeout = 0,
     wdt = { prescaler_mirror = 0, stage_mirror = { [0] = 0, 0, 0, 0 } },
-    t0 = { alarm = 0, value_toload = 0, value_flushed = 0 },
+    t0 = { alarm = 0, value_toload = 0, value_flushed = 0, key = 0, line = 0 },
   }
+  -- The interrupt registers' bit for each of T0, T1 and the watchdog.
+  if args.t1 then
+    self.t1 = { alarm = 0, value_toload = 0, value_flushed = 0, key = 2, line = 2 }
+    self.bit = { t0 = 0, t1 = 1, wdt = 2 }
+  else
+    self.bit = { t0 = 0, wdt = 1 }
+  end
   timg_reset(self)
   return self
 end
@@ -2733,19 +2743,31 @@ end
 function timg.reset(self, dev, kind)
   dev:cancel(0)
   dev:cancel(1)
+  if self.t1 then dev:cancel(2) end
   timg_reset(self)
 end
 
 function timg.tick(self, dev, key, clock)
   -- The watchdog's alarm: wdt_disable, nothing happens and nothing is re-armed.
   if key == 1 then return end
-  t0_fire(self, dev, self.t0, clock * self.tick)
+  t0_fire(self, dev, key == 2 and self.t1 or self.t0, clock * self.tick)
 end
 
 local CALI_FREQ = { [0] = 136000, [1] = 17500000 // 256, [2] = 32768 }
 
+-- The interrupt registers' value from each source's flag.
+local function int_bits(self, f)
+  local b = self.bit
+  local v = (f(self.t0) and 1 or 0) << b.t0 | (f(self.wdt) and 1 or 0) << b.wdt
+  if self.t1 then v = v | (f(self.t1) and 1 or 0) << b.t1 end
+  return v
+end
+
 function timg.read(self, dev, offset, size)
   local t, w = self.t0, self.wdt
+  if self.t1 and offset >= 0x24 and offset <= 0x44 then
+    offset, t = offset - 0x24, self.t1
+  end
   if offset == 0x68 then return self.cali_cfg
   elseif offset == 0x6c then return self.cali_result
   elseif offset == 0x80 then return self.cali_timeout
@@ -2760,11 +2782,9 @@ function timg.read(self, dev, offset, size)
   elseif offset == 0x4c then return w.prescaler_mirror & ~1
   elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then return w.stage_mirror[(offset - 0x50) // 4]
   elseif offset == 0x64 then return w.wkey
-  elseif offset == 0x70 then
-    return ((w.int_enabled and 1 or 0) << 1) | (t.int_enabled and 1 or 0)
-  elseif offset == 0x74 then return (w.raw_st << 1) | t.raw_st
-  elseif offset == 0x78 then
-    return (((w.int_enabled and w.raw_st == 1) and 1 or 0) << 1) | ((t.int_enabled and t.raw_st == 1) and 1 or 0)
+  elseif offset == 0x70 then return int_bits(self, function(x) return x.int_enabled end)
+  elseif offset == 0x74 then return int_bits(self, function(x) return x.raw_st == 1 end)
+  elseif offset == 0x78 then return int_bits(self, function(x) return x.int_enabled and x.raw_st == 1 end)
   end
   return 0
 end
@@ -2776,6 +2796,9 @@ function timg.write(self, dev, offset, size, value)
   value = u32(value)
   local now = ns_now(self, dev)
   local t, w = self.t0, self.wdt
+  if self.t1 and offset >= 0x24 and offset <= 0x44 then
+    offset, t = offset - 0x24, self.t1
+  end
   if offset == 0x68 then
     value = value & ~(1 << 15)
     if value & ((1 << 31) | (1 << 12)) ~= 0 then
@@ -2804,7 +2827,7 @@ function timg.write(self, dev, offset, size, value)
     end
     local changed = former ~ value
     if changed & (1 << 10) ~= 0 then
-      if value & (1 << 10) ~= 0 then t0_alarm_update(self, dev, t, now) else dev:cancel(0) end
+      if value & (1 << 10) ~= 0 then t0_alarm_update(self, dev, t, now) else dev:cancel(t.key) end
     end
     if changed & (1 << 30) ~= 0 then t0_alarm_update(self, dev, t, now) end
     if changed & (1 << 31) ~= 0 then
@@ -2812,7 +2835,7 @@ function timg.write(self, dev, offset, size, value)
         t.counter.base = now
         t0_alarm_update(self, dev, t, now)
       else
-        dev:cancel(0)
+        dev:cancel(t.key)
       end
     end
   elseif offset == 0x0c then
@@ -2838,15 +2861,20 @@ function timg.write(self, dev, offset, size, value)
   elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then w.stage_mirror[(offset - 0x50) // 4] = value
   elseif offset == 0x64 then w.wkey = value
   elseif offset == 0x70 then
-    local former = t.int_enabled
-    t.int_enabled = value & 1 ~= 0
-    if t.int_enabled ~= former then dev:irq(0, t.raw_st == 1 and t.int_enabled) end
-    former = w.int_enabled
-    w.int_enabled = value & 2 ~= 0
-    if w.int_enabled ~= former then dev:irq(1, w.raw_st == 1 and w.int_enabled) end
+    -- T0, T1, the watchdog, in that order (esp_timg_write).
+    for _, x in ipairs({ { self.t0, self.bit.t0, 0 }, { self.t1, self.bit.t1, 2 }, { w, self.bit.wdt, 1 } }) do
+      local src, bit, line = x[1], x[2], x[3]
+      if src then
+        local former = src.int_enabled
+        src.int_enabled = (value >> bit) & 1 ~= 0
+        if src.int_enabled ~= former then dev:irq(line, src.raw_st == 1 and src.int_enabled) end
+      end
+    end
   elseif offset == 0x7c then
-    if value & 1 ~= 0 then t.raw_st = 0; dev:irq(0, false) end
-    if value & 2 ~= 0 then w.raw_st = 0; dev:irq(1, false) end
+    for _, x in ipairs({ { self.t0, self.bit.t0, 0 }, { self.t1, self.bit.t1, 2 }, { w, self.bit.wdt, 1 } }) do
+      local src, bit, line = x[1], x[2], x[3]
+      if src and (value >> bit) & 1 ~= 0 then src.raw_st = 0; dev:irq(line, false) end
+    end
   end
 end
 
