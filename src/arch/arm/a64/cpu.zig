@@ -112,6 +112,8 @@ const layout = lift.Layout{
 /// of ID_AA64PFR0 cleared as QEMU clears them on `virt` without either.
 pub const Model = struct {
     midr: u64,
+    /// REVIDR_EL1 (QEMU's cpu->revidr: 0x100 on the A53, 0 on the A57).
+    revidr: u64 = 0,
     ctr: u64,
     sctlr_reset: u64,
     aa64pfr0: u64 = 0x0000_0022,
@@ -128,6 +130,7 @@ pub const Model = struct {
     pub fn named(name: []const u8) ?Model {
         const eql = std.mem.eql;
         if (eql(u8, name, "cortex-a53")) return .{
+            .revidr = 0x100,
             .midr = 0x410f_d034,
             .ctr = 0x8444_8004,
             .sctlr_reset = 0x00c5_0838,
@@ -290,7 +293,17 @@ const HCR = struct {
     const DC: u64 = 1 << 12;
     const TWI: u64 = 1 << 13;
     const TWE: u64 = 1 << 14;
+    const TID1: u64 = 1 << 16;
+    const TID2: u64 = 1 << 17;
+    const TID3: u64 = 1 << 18;
     const TSC: u64 = 1 << 19;
+    const TIDCP: u64 = 1 << 20;
+    const TACR: u64 = 1 << 21;
+    const TSW: u64 = 1 << 22;
+    const TPCP: u64 = 1 << 23;
+    const TPU: u64 = 1 << 24;
+    const TVM: u64 = 1 << 26;
+    const TRVM: u64 = 1 << 30;
     const TGE: u64 = 1 << 27;
     const RW: u64 = 1 << 31;
     const HCD: u64 = 1 << 29;
@@ -1844,6 +1857,7 @@ pub const Cpu = struct {
     /// op1, CRn, Rt, CRm and the direction (1 a read). Returns when nothing
     /// traps it; UNDEFINED is readSys/writeSys's to say.
     fn sysAccessTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
+        try self.hcrSysregTrap(enc, rt, read, at);
         const which = self.timerReg(enc) orelse return;
         // The counters are read-only, and CNTFRQ is at EL0: a
         // write is UNDEFINED before any trap is looked at.
@@ -1856,6 +1870,85 @@ pub const Cpu = struct {
         const op2: u64 = enc & 7;
         const iss = (op0 << 20) | (op2 << 17) | (op1 << 14) | (crn << 10) | (@as(u64, rt) << 5) | (crm << 1) | @intFromBool(read);
         _ = try self.raiseTo(target, at, at, esrOf(EC.sysreg_trap, iss), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// HCR_EL2's traps of EL1's system registers (PLAN.md M25 EL-1; QEMU's
+    /// access_aa64_tid1, access_tid4/ctr_el0_access, access_aa64_tid3,
+    /// access_tvm_trvm, access_tacr and helper_tidcp_el1): to EL2 with EC
+    /// 0x18 and the access in the syndrome. All of them apply at EL1 only
+    /// (EL0 cannot name these registers, but CTR_EL0, which TID2 traps only
+    /// once SCTLR_EL1.UCT let EL0 read it). TIDCP (CRn 11 or 15) traps
+    /// whether or not the register exists; TID3 takes all of op0 3, op1 0,
+    /// CRn 0, CRm 1-7, every one of which QEMU defines.
+    fn hcrSysregTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
+        const el = self.state.el;
+        if (el >= 2) return;
+        const h = self.hcrEff();
+        if (h == 0) return;
+        const crn = (enc >> 7) & 0xf;
+        const crm = (enc >> 3) & 0xf;
+        const top = enc & ~@as(u32, 0x7f); // op0, op1, CRn
+        const trap = if (el == 0)
+            h & HCR.TID2 != 0 and enc == sysreg(3, 3, 0, 0, 1) and self.sys.sctlr & (1 << 15) != 0
+        else if (h & HCR.TIDCP != 0 and (crn == 11 or crn == 15))
+            true
+        else if (h & HCR.TID1 != 0 and (enc == sysreg(3, 0, 0, 0, 6) or enc == sysreg(3, 1, 0, 0, 7)))
+            true
+        else if (h & HCR.TID2 != 0 and (enc == sysreg(3, 1, 0, 0, 0) or enc == sysreg(3, 1, 0, 0, 1) or enc == sysreg(3, 2, 0, 0, 0) or enc == sysreg(3, 3, 0, 0, 1)))
+            true
+        else if (h & HCR.TID3 != 0 and top == sysreg(3, 0, 0, 0, 0) and crm >= 1 and crm <= 7)
+            true
+        else if (h & (if (read) HCR.TRVM else HCR.TVM) != 0 and tvmReg(enc))
+            true
+        else
+            h & HCR.TACR != 0 and enc == sysreg(3, 0, 1, 0, 1);
+        if (!trap) return;
+        _ = try self.raiseTo(2, at, at, esrOf(EC.sysreg_trap, sysregIss(enc, rt, read)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// HCR_EL2's traps of EL1's cache maintenance (QEMU's access_tsw,
+    /// access_tpcp, access_tpu): DC ISW/CSW/CISW by TSW at EL1; DC IVAC,
+    /// CVAC, CIVAC by TPCP and IC IVAU, DC CVAU, IC IALLU(IS) by TPU, at
+    /// EL1 and at EL0 where EL0 may issue them at all (SCTLR_EL1.UCI). EC
+    /// 0x18, op0 1, a write.
+    fn hcrSysTrap(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, rt: u5, at: u64) interp.HelperError!void {
+        const el = self.state.el;
+        if (el >= 2 or crn != 7) return;
+        const h = self.hcrEff();
+        if (h == 0) return;
+        const k = (op1 << 8) | (crm << 4) | op2;
+        const el0_ok = self.sys.sctlr & (1 << 26) != 0;
+        const trap = switch (k) {
+            0x062, 0x0a2, 0x0e2 => el == 1 and h & HCR.TSW != 0,
+            0x061 => el == 1 and h & HCR.TPCP != 0,
+            0x3a1, 0x3e1 => (el == 1 or el0_ok) and h & HCR.TPCP != 0,
+            0x351, 0x3b1 => (el == 1 or el0_ok) and h & HCR.TPU != 0,
+            0x050, 0x010 => el == 1 and h & HCR.TPU != 0,
+            else => false,
+        };
+        if (!trap) return;
+        const enc = sysreg(1, op1, crn, crm, op2);
+        _ = try self.raiseTo(2, at, at, esrOf(EC.sysreg_trap, sysregIss(enc, rt, false)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// The stage 1 controls HCR_EL2.TVM and TRVM trap (PAR_EL1 not among
+    /// them).
+    fn tvmReg(enc: u32) bool {
+        return switch (enc) {
+            sysreg(3, 0, 1, 0, 0), sysreg(3, 0, 2, 0, 0), sysreg(3, 0, 2, 0, 1), sysreg(3, 0, 2, 0, 2), sysreg(3, 0, 5, 2, 0), sysreg(3, 0, 6, 0, 0), sysreg(3, 0, 5, 1, 0), sysreg(3, 0, 5, 1, 1), sysreg(3, 0, 10, 2, 0), sysreg(3, 0, 10, 3, 0), sysreg(3, 0, 13, 0, 1) => true,
+            else => false,
+        };
+    }
+
+    /// EC 0x18's ISS (QEMU's syn_aa64_sysregtrap): op0, op2, op1, CRn, Rt,
+    /// CRm, and the direction (1 a read).
+    fn sysregIss(enc: u32, rt: u5, read: bool) u64 {
+        const op0: u64 = enc >> 14;
+        const op1: u64 = (enc >> 11) & 7;
+        const crn: u64 = (enc >> 7) & 0xf;
+        const crm: u64 = (enc >> 3) & 0xf;
+        const op2: u64 = enc & 7;
+        return (op0 << 20) | (op2 << 17) | (op1 << 14) | (crn << 10) | (@as(u64, rt) << 5) | (crm << 1) | @intFromBool(read);
     }
 
     /// Where an access to a generic-timer register from here traps, if it
@@ -1901,6 +1994,7 @@ pub const Cpu = struct {
         const crn = (x >> 12) & 0xf;
         const crm = (x >> 8) & 0xf;
         const op2 = (x >> 5) & 7;
+        try self.hcrSysTrap(op1, crn, crm, op2, @truncate(x & 0x1f), at);
         if (crn == 7 and crm == 8 and (op1 == 0 or op1 == 4 or op1 == 6)) {
             // AT: translate, and say how in PAR_EL1. S1E1R/W and S1E0R/W
             // (op1 0) from EL1; S1E2R/W and S12E1R/W/S12E0R/W (op1 4) from
@@ -2210,7 +2304,7 @@ pub const Cpu = struct {
             // Identification.
             sysreg(3, 0, 0, 0, 0) => if (virt_id) r.vpidr else m.midr,
             sysreg(3, 0, 0, 0, 5) => if (virt_id) r.vmpidr else self.mpidr(),
-            sysreg(3, 0, 0, 0, 6) => 0, // REVIDR
+            sysreg(3, 0, 0, 0, 6) => m.revidr, // REVIDR
             sysreg(3, 0, 0, 4, 0) => self.pfr0(),
             sysreg(3, 0, 0, 5, 0) => m.aa64dfr0,
             sysreg(3, 0, 0, 6, 0) => m.aa64isar0,
