@@ -109,13 +109,15 @@ class Interleave:
         return self.done
 
 
-def command(flash, efuse, serial, icount, extra=()):
-    return [QEMU, "-M", "esp32", "-display", "none", "-monitor", "none",
+def command(flash, efuse, serial, icount, extra=(), machine="esp32"):
+    """The fork's command line; `machine` esp32 or esp32s3 (ESP-3: the same
+    options, its own device names)."""
+    return [QEMU, "-M", machine, "-display", "none", "-monitor", "none",
             "-serial", f"file:{serial}", "-nic", "none",
             "-drive", f"file={flash},if=mtd,format=raw,snapshot=on",
             "-drive", f"file={efuse},if=none,format=raw,id=efuse",
-            "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse",
-            "-global", "driver=timer.esp32.timg,property=wdt_disable,value=true",
+            "-global", f"driver=nvram.{machine}.efuse,property=drive,value=efuse",
+            "-global", f"driver=timer.{machine}.timg,property=wdt_disable,value=true",
             "-icount", icount, "-seed", "1"] + list(extra)
 
 
@@ -130,6 +132,8 @@ def main(argv=None):
     ap.add_argument("--qemu-args", default="")
     ap.add_argument("--print-cmd", action="store_true")
     ap.add_argument("--workdir")
+    ap.add_argument("--machine", default="esp32", choices=["esp32", "esp32s3"],
+                    help="the fork's machine (ESP-3: esp32s3, its two LX7 cores)")
     ap.add_argument("flash")
     a = ap.parse_args(argv)
     wd = Q.workdir(a.workdir, "lb-esp32-")
@@ -141,12 +145,13 @@ def main(argv=None):
     os.environ["LD_PRELOAD"] = C3.rand_shim(wd)
     if a.print_cmd:
         print("LD_PRELOAD=" + shlex.quote(os.environ["LD_PRELOAD"]) + " " +
-              shlex.join(command(flash, efuse, serial, a.icount, extra)))
+              shlex.join(command(flash, efuse, serial, a.icount, extra, a.machine)))
         return 0
     if a.trace_file:
         with Q.Stream(wd, serial, a.timeout, a.done_regex) as s, open(a.trace_file, "w") as o:
             s.start(command(flash, efuse, serial, a.icount,
-                            extra + ["-accel", "tcg,one-insn-per-tb=on"] + Q.trace_args("cpu,exec,nochain,int", s.fifo)))
+                            extra + ["-accel", "tcg,one-insn-per-tb=on"] + Q.trace_args("cpu,exec,nochain,int", s.fifo),
+                            a.machine))
             t = Interleave(lambda l: o.write(l + "\n"), a.max_insns)
             buf = ""
             for chunk in s.chunks(lambda: t.done):
@@ -165,7 +170,7 @@ def main(argv=None):
         print(f"oracle: {t.n} instructions traced", file=sys.stderr)
         return 0
     Q.unlink(serial)
-    uart, reason = Q.run_until_done(command(flash, efuse, serial, a.icount, extra), serial, a.timeout,
+    uart, reason = Q.run_until_done(command(flash, efuse, serial, a.icount, extra, a.machine), serial, a.timeout,
                                     a.done_regex, stop="kill")
     sys.stdout.write(uart)
     print(f"stop: {reason}", file=sys.stderr)

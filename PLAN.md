@@ -4427,6 +4427,127 @@ Cortex-M only.
   the per-core regions and the scheduler carry over. Not started.
 - **ESP-3. ESP32-S3** (LX7, two cores) if the fork's model exists in the
   pinned version and ESP-2 carried over cheaply; otherwise listed here.
+
+  **ESP-3 design (2026-11-28).** The oracle is ESP-2's: the pinned fork's
+  xtensa-softmmu build already has `-M esp32s3` (hw/xtensa/esp32s3.c,
+  target/xtensa/core-esp32s3, its ROM pc-bios/esp32s3_rev0_rom.bin), so
+  nothing is rebuilt; oracle_esp32.py gains `--machine esp32s3` (the same
+  options, the S3's eFuse and timer-group device names). Phases:
+  - **S3-1. The LX7 core.** config.zig's `esp32s3` from core-esp32s3's
+    core-isa.h: the ESP32's options (the diff of the two headers) but no
+    DFP accelerator (its F64 user registers and ops) and no EXPSTATE, plus
+    LX7's SALT/SALTU and ERACCESS, its CONFIGIDs; 4-byte instructions
+    (format_32, op0 14/15).
+  - **S3-2. The TIE.** The decoder is generated, not written:
+    tools/gen_xtensa_tie.py reads the fork's libisa tables
+    (core-esp32s3/xtensa-modules.inc.c, Tensilica's generated decoder) and
+    writes src/arch/xtensa/tie_esp32s3.zig -- the format decoder, the x24
+    and format_32 slots' opcode decoders translated test for test from the
+    C (so the first opcode libisa finds is the one found), every opcode's
+    name, and for the 258 opcodes translate_tie_esp32s3.c gives semantics
+    their visible operands (field, register file, in/out, an immediate's
+    decoded value for each field value -- the operand decode functions
+    compiled with the host's cc and tabulated) and their translator and
+    parameters (tie_ops[]'s .translate and .par). On the S3 the decoder asks
+    libisa first: what it does not decode is illegal, a TIE opcode is the
+    TIE's, the rest goes to the hand-written core decoder. The semantics,
+    src/arch/xtensa/tie.zig, are the fork's 66 helpers ported (their C
+    integer arithmetic kept: truncations, signedness, the host's shift
+    counts modulo the width) on a state laid out as CPUXtensaEsp32s3State,
+    and lift.zig's `tieOp` follows the fork's 65 translators: the address
+    arithmetic and the loads and stores as IR in the fork's order, the
+    helpers as calls. Checked by tests/firmware/xtensa/esp32s3 (gen_tie_tests.py:
+    every TIE opcode, three random cases each, the vector unit's state read
+    back into a4 after each, against the fork's -M esp32s3 -kernel trace
+    for trace) and the disassembler against ESP-IDF's xtensa-esp32s3-elf
+    objdump.
+  - **S3-3. The SoC.** src/arch/xtensa/esp32s3.zig (the interrupt matrix,
+    RTC_CNTL, the resets and the fork's 20 ms hold of a core reset by the
+    other), machines/esp32s3.json (per-core ROM copies, the fork's SRAM
+    split, the cache windows), plugins/esp32s3.lua for what differs from
+    the C3's IP (the cache's MMU, SYSTEM's offsets, the catch-all I/O) and
+    plugins/esp32c3.lua's models where the S3's are the same.
+  - **S3-4. hello_world.** firmware/build_esp32s3.sh (pinned), its console
+    on both cores against the fork's, and both cores' trace by fingerprint
+    (linux/esp32s3_hello.py, esp32s3-hello, esp32s3-kernel).
+
+  **ESP-3 status (2026-11-28).**
+  - *S3-1, S3-2 done.* config.esp32s3 and the TIE as designed. The
+    generator's output is 4.6k lines (753 opcodes, 258 of them the TIE's,
+    12 immediate tables); tie.zig is ~1.4k lines of helpers, lift.zig's
+    tieOp ~450. tests/firmware/xtensa/esp32s3: t_smoke and t_tie0-4
+    (774 cases, every TIE opcode three times, random Q registers with
+    aliasing, immediates from each operand's own encodings, SAR 0-63,
+    SAR_BYTE 0-15) agree with the fork's -M esp32s3 -kernel trace for all
+    of them (5 x 200k instructions; each case reads Q0-Q7, both QACCs,
+    ACCX, UA_STATE, SAR_BYTE, FFT_BIT_WIDTH, GPIO_OUT, the FR registers and
+    the buffer words it may have stored back into a4). The disassembler
+    agrees with xtensa-esp32s3-elf-objdump on 94k random instructions
+    (182 TIE opcodes among them; the one line objdump decodes and ladybug
+    does not is lddr32.p, which QEMU has no translator for either). Gate:
+    esp32s3-isa, xtensa-esp32s3-disas (quick tier).
+  - *S3-3.* machines/esp32s3.json, plugins/esp32s3.lua (io, regs,
+    system, extmem, spi) and the C3's uart/gpio/efuse/timg/systimer/sha,
+    esp32.lua's rng; esp32s3.zig (matrix, RTC_CNTL, resets, hold).
+    hello_world boots on both cores, prints the fork's lines, counts down
+    and restarts.
+  - *S3-4.* What the fork's schedule turned out to be, found with gdb on
+    its rr loop (icount_prepare_for_run, cpu_exit, qemu_cpu_kick: the
+    budget of each turn, and what ended it): every qemu_cpu_kick on
+    round-robin TCG is rr_kick_vcpu_thread, cpu_exit on all the vCPUs --
+    for a bottom half scheduled under -icount (icount_notify_exit: the
+    UARTs' qemu_chr_fe_accept_input on an RX FIFO reset, the cache MMU's
+    blk_pread completing through the block layer's thread pool), for a timer
+    armed as the new head (qemu_timer_notify_cb) and for a deadline due at
+    the top of rr's loop (icount_handle_deadline's qemu_clock_notify). The
+    running core takes its own exit request; every other core's stays set,
+    so the round ends when it reaches the next, which starts a new round
+    with a budget worked out afresh. That is `Smp.kick_all` (the S3
+    frontend's `rr_kick_all`), Instance.notifyEventAll and Lua's
+    `dev:notify_event("all")`. With it the two schedules (the fork's turns
+    logged under gdb, ladybug's from a build printing them) are the same
+    for the first 77 turns, 76.6M instructions. Then two more: a timer
+    moved by timer_mod_ns kicks only when it becomes the list's head, and
+    one armed for a time another already holds goes behind it (the
+    systimer reprograms both comparators to one deadline on an INT_ENA
+    write: Timers.dueBy, for kick_all machines); and the S3's timer groups
+    have T1 (m_has_t1: the interrupt bits WDT | T1 | T0, `t1` on the C3's
+    timg model). And esp32s3.zig's systemReset assumed core 0 was reset
+    first: the session resets the secondaries first, so core 0's software
+    reset was lost and the second boot never came.
+  - *Result.* Both cores' trace is the fork's line for line for the whole
+    first boot, 79.75M lines to the restart (esp32s3-kernel: 79M by
+    fingerprint, tests/firmware/xtensa/expected/esp32s3-hello.kernel.sha1);
+    the two-boot console is the fork's byte for byte, 6442 bytes with every
+    timestamp (esp32s3-hello, no masking). The schedule after the restart
+    is the fork's too (gdb: the same turns and budgets, and CCOUNT on core 0
+    484930544 at 11623258608 ns on both), but the fork's recorded trace is
+    not: it was recorded while the gate ran, and in that run QEMU's main
+    loop carried the reset out before the vCPU thread went idle, so the
+    9.89 ms warp to the next timer (icount sleep=off) never happened and
+    core 0's first CCOUNT read differs by exactly that. So the fingerprint
+    ends at the restart: past it the fork has two outcomes, and ladybug
+    takes the usual one (the console's five of six).
+  - *The fork's own repeatability.* Five of six recordings of the console
+    are the same; the sixth, made while the host was loaded, has the second
+    boot's first timestamp 5 ms earlier (6062 against 6067): QEMU's
+    handling of the reset request on its main loop races the vCPU thread.
+    tests/firmware/linux/expected/esp32s3-hello.qemu.console is the five's.
+  - *Not done.* GDMA, AES, RSA, HMAC, DS and XTS-AES are not modelled
+    (hello_world does not use them; their windows are the io model's
+    registers), nor the S3's SHA modes beyond the C3's, PSRAM, or writes
+    through the cache window. The TIE generator reads the fork's GPL-2.0+
+    sources (core-esp32s3/xtensa-modules.inc.c, translate_tie_esp32s3.c)
+    at build time of tie_esp32s3.zig, which is generated from them and
+    carries their licence note; nothing of QEMU's is otherwise copied.
+  - *Findings, outside ESP-3.* The ESP32's machine (ESP-2) has neither the
+    UART kick nor kick-all scheduling, and its open trace difference at
+    55M is a turn ending in the wrong place: plausibly the same family. Its
+    traces are left as they are (the brief: the ESP32's and the C3's must
+    not change); M25 MC-3's RISC-V and Arm SMP machines model
+    qemu_cpu_kick as the running core's exit request alone, which the
+    fork's rr loop contradicts -- worth rechecking against their timestamp
+    drift (MC-3's "not found: what QEMU does differently next").
 - **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
   any frontend: the harness, coverage and MMIO models are made
   frontend-generic, with a target per family (A64 bare-metal, RV32,

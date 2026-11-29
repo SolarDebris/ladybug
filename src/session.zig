@@ -59,6 +59,7 @@ pub const frontends = [_]type{
     xtensa.FrontendDc233c,
     xtensa.FrontendLx106,
     xtensa.FrontendEsp32,
+    xtensa.FrontendEsp32s3,
     x86.Frontend,
 };
 
@@ -528,7 +529,7 @@ pub const Session = struct {
         } else {
             const gpa = self.gpa;
             self.smp = try gpa.create(Smp);
-            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1 };
+            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1, .kick_all = comptime @hasDecl(F, "rr_kick_all") };
             self.smp.?.resetSchedule();
             self.extra = try gpa.alloc(Core, n - 1);
             var made: usize = 0;
@@ -1589,6 +1590,13 @@ pub const Session = struct {
         fresh: [max_cores]bool = @splat(false),
         /// The turn under way is such a first one.
         fresh_turn: bool = false,
+        /// Every kick is round-robin TCG's kick of all the vCPUs
+        /// (rr_kick_vcpu_thread: qemu_cpu_kick, qemu_timer_notify_cb, the due
+        /// deadline icount_handle_deadline notifies at the top of rr's loop),
+        /// as a frontend declaring `rr_kick_all` has it (the ESP32-S3,
+        /// PLAN.md M23 ESP-3): the running core takes its own exit request,
+        /// every other core's is left set.
+        kick_all: bool = false,
 
         pub const max_cores = emu.machine_file.max_cpus;
 
@@ -1661,9 +1669,18 @@ pub const Session = struct {
         fn resetSchedule(self: *Smp) void {
             const n = self.n;
             const tick = self.tick_ns;
-            self.* = .{ .n = n, .tick_ns = tick };
+            const ka = self.kick_all;
+            // A machine reset under way (`kick_all`'s machines: the ESP32-S3)
+            // keeps the virtual clock, which QEMU's system reset does not
+            // touch; the vCPUs paused for it, rr's kick timer starts afresh.
+            const clock = if (ka) self.clock else 0;
+            const warped = if (ka) self.warped else 0;
+            // ... and the turn the reset came in goes on (the engine carries
+            // the reset out in the middle of its run).
+            const slice = if (ka) self.slice_left else null;
+            self.* = .{ .n = n, .tick_ns = tick, .kick_all = ka, .clock = clock, .warped = warped, .slice_left = slice };
             // rr_start_kick_timer, as the vCPU thread starts.
-            self.kick_at = self.kickPeriod();
+            self.kick_at = self.clock + self.kickPeriod();
         }
     };
 
@@ -1701,6 +1718,27 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const sm = self.smp orelse return;
         if (sm.slice_left == null) return; // between turns: no core runs
+        if (at == emu.device.NOTIFY_ALL or (sm.kick_all and at == 0)) return self.kickAll();
+        if (sm.kick_all and core == null) {
+            // timer_mod_ns's rearm: the device's new timer heads QEMU's list
+            // only when no other timer is due before it or with it (one
+            // armed for the same time stays ahead), a core's or the kick
+            // timer's included.
+            var n: usize = 0;
+            for (self.sys.peripherals.items) |p| {
+                const by = p.instance.machineDeadlinesBy(at);
+                if (by.earlier) return;
+                n += by.n;
+            }
+            if (n > 1) return;
+            for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
+                    if (c.cpu.nextDue() <= at) return;
+                },
+            };
+            if (sm.kick_at) |k| if (k <= at) return;
+            return self.kickAll();
+        }
         var head: ?u64 = self.sys.nextMachineDeadline();
         for (0..self.coreCount()) |i| {
             if (core) |k| if (k == i) continue;
@@ -1717,8 +1755,27 @@ pub const Session = struct {
             // others must be later.
             if (head) |h| if (h < at) return;
         } else if (head) |h| if (h <= at) return;
+        if (sm.kick_all) return self.kickAll();
         const i = sm.next orelse return;
         sm.kicked = true;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                c.engine.kicked = true;
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
+            },
+        }
+    }
+
+    /// rr_kick_vcpu_thread (cpu_exit on every vCPU), from the running one:
+    /// its turn ends after the instruction (its own exit request it takes
+    /// itself), and every other core's is left set -- the round ends when it
+    /// reaches the next, which starts a new one (`Instance.notifyEventAll`).
+    fn kickAll(self: *Session) void {
+        const sm = self.smp.?;
+        const i = sm.next orelse return;
+        for (0..self.coreCount()) |k| {
+            if (k != i) sm.exit_req[k] = true;
+        }
         switch (self.coreAt(i).*) {
             inline else => |*c| {
                 c.engine.kicked = true;
@@ -1847,7 +1904,13 @@ pub const Session = struct {
             inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "runQueuedWork")) c.cpu.runQueuedWork(),
         };
         // icount_handle_deadline: what is due now fires (the kick timer
-        // too, with no core running to kick).
+        // too, with no core running to kick). Its qemu_clock_notify kicks
+        // every vCPU (rr_kick_vcpu_thread): with `kick_all`, every exit
+        // request set -- this round ends before the first core runs, and the
+        // next at the second.
+        if (sm.kick_all) if (self.soonest(true)) |d| if (d <= sm.clock) {
+            for (0..sm.n) |k| sm.exit_req[k] = true;
+        };
         self.serviceAt(sm.clock);
         if (sm.kick_at.? <= sm.clock) sm.kick_at = sm.clock + sm.kickPeriod();
         const limit = self.limitNow();

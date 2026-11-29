@@ -2035,9 +2035,21 @@ fn devHostPoll(L0: ?*State) callconv(.c) c_int {
 /// dev:notify_event(): QEMU's qemu_notify_event, as a UART's receive
 /// register read makes it -- with several cores the running core's turn
 /// ends after this instruction (`device.Instance.notifyEvent`).
+/// dev:notify_event("all"): with every core's exit request set, as rr's
+/// kick of all vCPUs leaves it (`device.Instance.notifyEventAll`).
 fn devNotifyEvent(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
-    devOf(L).inst.notifyEvent();
+    const d = devOf(L);
+    if (c.lua_type(L, 2) == c.LUA_TSTRING) {
+        var len: usize = 0;
+        const p = c.lua_tolstring(L, 2, &len);
+        if (std.mem.eql(u8, p[0..len], "all")) {
+            d.inst.notifyEventAll();
+            return 0;
+        }
+        return c.luaL_argerror(L, 2, "notify_event takes nothing or \"all\"");
+    }
+    d.inst.notifyEvent();
     return 0;
 }
 

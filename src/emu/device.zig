@@ -32,6 +32,8 @@ const usbdev = @import("usbdev.zig");
 
 /// How many independent keyed timers one device may hold.
 pub const MAX_TIMER_KEYS = 16;
+/// `Instance.notifyEventAll`'s deadline: no clock, a kick of every core.
+pub const NOTIFY_ALL: u64 = std.math.maxInt(u64);
 
 /// Deliver only aligned 4-byte accesses to the backend.
 pub const ALIGNED32: u32 = 1 << 0;
@@ -141,7 +143,44 @@ pub const Timers = struct {
         }
         return best;
     }
+
+    pub const DueBy = struct { n: usize, earlier: bool };
+
+    /// How many timers (but the keys set in `skip`) are due at or before
+    /// `at`, and whether one is due before it: QEMU's timer list keeps a
+    /// timer armed for `at` after those already there for `at`, so the one
+    /// just armed heads it only when it is the one such.
+    pub fn dueBy(self: *const Timers, at: u64, skip: u64) DueBy {
+        var r: DueBy = .{ .n = 0, .earlier = false };
+        if (self.plain) |d| if (d <= at) {
+            r.n += 1;
+            r.earlier = r.earlier or d < at;
+        };
+        for (self.keyed, 0..) |k, i| {
+            const d = k orelse continue;
+            if (skip >> @intCast(i) & 1 != 0) continue;
+            if (d <= at) {
+                r.n += 1;
+                r.earlier = r.earlier or d < at;
+            }
+        }
+        return r;
+    }
 };
+
+test "Timers.dueBy counts the timers due by a time, a skipped key's left out" {
+    var t: Timers = .{};
+    try std.testing.expectEqual(Timers.DueBy{ .n = 0, .earlier = false }, t.dueBy(100, 0));
+    t.set(0, 100);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 1, .earlier = false }, t.dueBy(100, 0));
+    t.set(1, 100);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 2, .earlier = false }, t.dueBy(100, 0));
+    try std.testing.expectEqual(Timers.DueBy{ .n = 1, .earlier = false }, t.dueBy(100, 0b10));
+    t.set(null, 50);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 3, .earlier = true }, t.dueBy(100, 0));
+    t.set(2, 200);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 1, .earlier = false }, t.dueBy(50, 0));
+}
 
 /// What a peripheral implementation provides.
 pub const Backend = struct {
@@ -259,6 +298,12 @@ pub const Instance = struct {
         return best;
     }
 
+    /// `Timers.dueBy` for the machine's own timers (as `nextMachineDeadline`
+    /// has them, a host poll's left out).
+    pub fn machineDeadlinesBy(self: *const Instance, at: u64) Timers.DueBy {
+        return self.timers.dueBy(at, self.poll_keys);
+    }
+
     /// Deliver every timer due at `now`, clearing each before its callback so
     /// the model can schedule the next one from inside it.
     pub fn service(self: *Instance, now: u64) void {
@@ -293,6 +338,15 @@ pub const Instance = struct {
     /// one core nothing hears it.
     pub fn notifyEvent(self: *Instance) void {
         if (self.armed) |w| w.func(w.ctx, 0);
+    }
+
+    /// The same as rr's kick_vcpu_thread does it (rr_kick_vcpu_thread:
+    /// cpu_exit on every vCPU, PLAN.md M23 ESP-3): the running core's turn
+    /// ends after this instruction and every other core's exit request is
+    /// set, so the round ends at the next one, which starts the next round
+    /// with a budget worked out afresh.
+    pub fn notifyEventAll(self: *Instance) void {
+        if (self.armed) |w| w.func(w.ctx, NOTIFY_ALL);
     }
 
     /// Schedule keyed timer `key` (0 cancels). An out-of-range key is logged

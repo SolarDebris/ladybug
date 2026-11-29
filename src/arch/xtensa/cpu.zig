@@ -25,6 +25,8 @@ const mmu_mod = @import("mmu.zig");
 const dec = @import("decode.zig");
 const sf = @import("../../ir/softfloat.zig");
 const esp32 = @import("esp32.zig");
+const tie = @import("tie.zig");
+const esp32s3 = @import("esp32s3.zig");
 
 pub const State = lift.State;
 
@@ -77,6 +79,8 @@ pub fn Core(comptime cfg: Config) type {
         const L = lift.Lifter(cfg);
         const Mmu = mmu_mod.Mmu(cfg);
         const nframes = cfg.nareg / 4;
+        /// The SoC blocks the cores share: the ESP32-S3's or the ESP32's.
+        const SocMod = if (cfg.tie) esp32s3 else esp32;
 
         /// What the CPU keeps outside the IR's state.
         pub const Regs = extern struct {
@@ -106,6 +110,8 @@ pub fn Core(comptime cfg: Config) type {
             /// nothing to wait for (`releaseReset`).
             reset_wait: bool = false,
             reset_go: bool = false,
+            /// The ESP32-S3's TIE state (tie.zig), on a core that has it.
+            tie: [if (cfg.tie) 1 else 0]tie.State = @splat(.{}),
         };
 
         pub const Cpu = struct {
@@ -128,7 +134,7 @@ pub fn Core(comptime cfg: Config) type {
             last_retired: u64 = 0,
             remap: u2 = 0,
             /// The ESP32's SoC blocks the cores share (core 0 owns it).
-            soc: ?*esp32.Soc = null,
+            soc: ?*SocMod.Soc = null,
             /// Several cores: the one whose `adj` is the machine's (the
             /// virtual time offset is one for all, QEMU's icount bias).
             primary: ?*Cpu = null,
@@ -139,7 +145,7 @@ pub fn Core(comptime cfg: Config) type {
                 state: State,
                 regs: Regs,
                 mmu: Mmu,
-                soc: esp32.State,
+                soc: SocMod.State,
                 deferred_stop: ?Stop,
                 sleeping: bool,
                 sleep_pc: u64,
@@ -544,6 +550,11 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             /// The first machine clock at or past virtual time `ns`.
+            /// The machine clock at which virtual time `ns` falls.
+            pub fn clockAtNs(self: *const Cpu, ns: u64) u64 {
+                return self.clockFor(ns);
+            }
+
             fn clockFor(self: *const Cpu, ns: u64) u64 {
                 const tick = self.opts.tick_ns;
                 const rel = @as(i64, @intCast(ns)) - self.adjOf();
@@ -694,6 +705,7 @@ pub fn Core(comptime cfg: Config) type {
 
             pub fn wakeDeadline(self: *Cpu, t: u64) ?u64 {
                 _ = t;
+                if (cfg.tie) if (self.holdDue()) |h| return @min(h, self.regs.timer_due);
                 if (self.regs.timer_due == std.math.maxInt(u64)) {
                     // A reset waiting with no timer of the core's: the next
                     // clock, unless a device's deadline comes first.
@@ -704,7 +716,15 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             pub fn nextDue(self: *const Cpu) u64 {
+                if (cfg.tie) if (self.holdDue()) |h| return @min(h, self.regs.timer_due);
                 return self.regs.timer_due;
+            }
+
+            /// The ESP32-S3's hold of this core after a reset by the other
+            /// (esp32s3.zig): its end, a deadline of the machine's.
+            fn holdDue(self: *const Cpu) ?u64 {
+                const sc = self.soc orelse return null;
+                return sc.holdClock(self.opts.index);
             }
 
             pub fn exceptionTimed(self: *Cpu) bool {
@@ -762,6 +782,8 @@ pub fn Core(comptime cfg: Config) type {
                     self.sleeping = self.regs.stalled;
                     if (self.soc) |sc| if (sc.takeResets()) return .{ .reset_request = self.state.pc };
                 }
+                // The ESP32-S3: a hold after a reset by the other core ends.
+                if (cfg.tie and self.regs.stalled) if (self.soc) |sc| sc.tickHolds(t);
                 if (self.regs.stalled) {
                     self.sleeping = true;
                     return null;
@@ -830,6 +852,7 @@ pub fn Core(comptime cfg: Config) type {
             /// stalled, and awake or with an interrupt that wakes it).
             pub fn hasWork(self: *Cpu, at: u64) bool {
                 if (self.regs.reset_wait) return at > self.regs.sleep_at or self.regs.reset_go;
+                if (cfg.tie and self.regs.stalled) if (self.soc) |sc| sc.tickHolds(at);
                 if (self.regs.stalled) return false;
                 if (!self.sleeping) return true;
                 if (at >= self.regs.timer_due) return true;
@@ -1405,6 +1428,17 @@ pub fn Core(comptime cfg: Config) type {
             }
 
 
+            fn hTie(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                if (!cfg.tie) unreachable;
+                const self = from(ctx);
+                const a = struct {
+                    fn at(v: []const u64, n: usize) u64 {
+                        return if (v.len > n) v[n] else 0;
+                    }
+                };
+                return tie.helper(&self.regs.tie[0], args[0], a.at(args, 1), a.at(args, 2), a.at(args, 3));
+            }
+
             fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
                 _ = ctx;
                 _ = args;
@@ -1431,6 +1465,7 @@ pub fn Core(comptime cfg: Config) type {
                     .tlb = hTlb,
                     .clock_sync = hClockSync,
                     .fp = hFp,
+                    .tie = hTie,
                 };
                 const ids = std.enums.values(HelperId);
                 var t: [ids.len]interp.Helper = undefined;

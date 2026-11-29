@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The ESP32-S3 material (PLAN.md M23, ESP-3): Espressif's QEMU fork for Xtensa
+# (-M esp32s3, the same xtensa-softmmu build as the ESP32's: build_esp32.sh),
+# the oracle; ESP-IDF's xtensa-esp-elf toolchain (its xtensa-esp32s3-elf
+# compilers); and ESP-IDF's hello_world for the esp32s3, as the flash image
+# both run.
+#
+#   firmware/build_esp32s3.sh            all three
+#   firmware/build_esp32s3.sh qemu       only the QEMU fork's xtensa-softmmu
+#   firmware/build_esp32s3.sh idf        only the Xtensa toolchain (and ESP-IDF)
+#   firmware/build_esp32s3.sh app        only hello_world (needs idf)
+#   firmware/build_esp32s3.sh --verify   check what is present
+#
+# Results (git-ignored):
+#   firmware/images/_tools/qemu-esp/bin/qemu-system-xtensa    the fork
+#   firmware/images/esp32s3/esp32s3_rev0_rom.bin  the ROM (a copy of QEMU's;
+#       the fork loads the same image for both cores)
+#   firmware/images/esp32s3/hello_world/flash.bin  the 4 MiB flash image
+#       (bootloader at 0, partition table at 0x8000, the app at 0x10000)
+#   firmware/images/esp32s3/hello_world/{bootloader,hello_world}.elf  symbols
+#   firmware/images/esp32s3/hello_world/efuse.bin  idf.py qemu's eFuse image
+#
+# The pins (QEMU release, ESP-IDF tag) are build_esp32c3.sh's; WORK as there.
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=build_esp32c3.sh
+source "$HERE/build_esp32c3.sh"
+DEST="$IMG/esp32s3"
+mkdir -p "$DEST"
+
+# pc-bios/esp32s3_rev0_rom.bin in the QEMU release: the ESP32-S3 mask ROM.
+ROMS3_SHA=b5c7090cc22efce51c1323cef31ca96fcd673a5b1d1b1017e219d393f2659913
+# What the app build gives (two builds, the same bytes).
+FLASHS3_SHA=b30e2f630d994bdc620a531a45ffc534c6517748d34927310c0670debde28573
+
+build_qemu_s3() {
+    if [[ -x "$QEMU_PREFIX/bin/qemu-system-xtensa" ]]; then
+        say "QEMU fork (xtensa) already installed"
+    else
+        build_qemu_target xtensa-softmmu
+    fi
+    check "$ROMS3_SHA" "$QEMU_PREFIX/share/qemu/esp32s3_rev0_rom.bin"
+    cp "$QEMU_PREFIX/share/qemu/esp32s3_rev0_rom.bin" "$DEST/esp32s3_rev0_rom.bin"
+}
+
+build_idf_s3() {
+    build_idf
+    python3 "$IDF_DIR/tools/idf_tools.py" --non-interactive install xtensa-esp-elf
+    rm -rf "$IDF_TOOLS_PATH/dist"
+}
+
+# idf.py qemu's eFuse image for the esp32s3 (qemu_ext.py's default_efuse:
+# all zero but chip revision 0.3).
+write_efuse_s3() {
+    python3 -I -c '
+import re, sys
+src = open(sys.argv[1]).read()
+blk = src[src.index("\x27esp32s3\x27: QemuTarget("):]
+blk = blk[:blk.index("strap_mode")]
+hexs = "".join(re.findall(r"\x27([0-9a-f]{8,})\x27", blk))
+open(sys.argv[2], "wb").write(bytes.fromhex(hexs))' "$IDF_DIR/tools/idf_py_actions/qemu_ext.py" "$1"
+}
+
+build_app_s3() {
+    build_project esp32s3 xtensa-esp-elf "$IDF_DIR/examples/get-started/hello_world" hello_world "$DEST/hello_world"
+    write_efuse_s3 "$DEST/hello_world/efuse.bin"
+    check "$FLASHS3_SHA" "$DEST/hello_world/flash.bin"
+}
+
+case "${1:-all}" in
+    --verify)
+        check "$ROMS3_SHA" "$DEST/esp32s3_rev0_rom.bin"
+        check "$FLASHS3_SHA" "$DEST/hello_world/flash.bin"
+        ;;
+    qemu) build_qemu_s3 ;;
+    idf) build_idf_s3 ;;
+    app) build_app_s3 ;;
+    all) build_qemu_s3; build_idf_s3; build_app_s3 ;;
+    *) echo "usage: $0 [qemu|idf|app|--verify]" >&2; exit 2 ;;
+esac
+say "done"

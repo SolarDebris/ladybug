@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const Config = @import("config.zig").Config;
+pub const tie_isa = @import("tie_esp32s3.zig");
 
 pub const Op = enum {
     invalid,
@@ -96,6 +97,10 @@ pub const Op = enum {
     quos,
     remu,
     rems,
+    salt,
+    saltu,
+    /// A TIE instruction (the ESP32-S3's): `Insn.tie` holds it.
+    tie,
     // RST3
     rsr,
     wsr,
@@ -304,6 +309,8 @@ pub const Insn = struct {
     mx: u8 = 0,
     my: u8 = 0,
     mw: u8 = 0,
+    /// A TIE instruction (`op` .tie): libisa's opcode and its operands.
+    tie: tie_isa.Decoded = .{ .opc = 0, .fmt = .x24 },
 };
 
 pub const b4const = [16]u32{ 0xffffffff, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256 };
@@ -318,7 +325,9 @@ fn sext(v: u32, comptime bits: u5) u32 {
 /// density forms (op0 8-13), 3 for the rest, 0 for op0 14-15 (no length:
 /// QEMU raises an illegal instruction and moves on by a byte).
 pub fn length(comptime cfg: Config, b0: u8) u8 {
-    _ = cfg;
+    // The ESP32-S3: format_32 (op0 14, 15) is 4 bytes (libisa's length
+    // table).
+    if (cfg.tie) return tie_isa.length(b0);
     const op0 = b0 & 0xf;
     if (op0 < 8) return 3;
     if (op0 < 14) return 2;
@@ -336,6 +345,25 @@ pub fn decode(comptime cfg: Config, w: u32, pc: u32) Insn {
     const op2: u8 = @truncate((w >> 20) & 0xf);
     const imm8: u32 = (w >> 16) & 0xff;
     var i = Insn{ .op = .invalid, .len = 3, .r = r, .s = s, .t = t };
+    if (cfg.tie) {
+        // libisa first: what its tables do not decode is illegal (QEMU's
+        // "unrecognized opcode"), a TIE opcode is the TIE's, the rest the
+        // core's below. format_32's only core opcode is its NOP.
+        const fmt = tie_isa.format(w);
+        if (fmt == .x24 or fmt == .format_32) {
+            i.len = if (fmt == .x24) 3 else 4;
+            const d = tie_isa.decode(if (fmt == .x24) w & 0xffffff else w) orelse return i;
+            if (d.tie() != null) {
+                i.op = .tie;
+                i.tie = d;
+                return i;
+            }
+            if (fmt == .format_32) {
+                i.op = .nop;
+                return i;
+            }
+        }
+    }
     if (op0 >= 8) {
         i.len = 2;
         if (op0 >= 14) {
@@ -630,6 +658,8 @@ fn decodeQrst(comptime cfg: Config, i: *Insn, w: u32, op1: u8, op2: u8) void {
             2 => if (cfg.booleans) .orb else .invalid,
             3 => if (cfg.booleans) .orbc else .invalid,
             4 => if (cfg.booleans) .xorb else .invalid,
+            6 => if (cfg.salt) .saltu else .invalid,
+            7 => if (cfg.salt) .salt else .invalid,
             8 => if (cfg.mul32) .mull else .invalid,
             10 => if (cfg.mul32_high) .muluh else .invalid,
             11 => if (cfg.mul32_high) .mulsh else .invalid,
@@ -1005,4 +1035,28 @@ fn decodeMac16(i: *Insn, w: u32, op1: u8, op2: u8) void {
         },
         else => {},
     }
+}
+
+test "esp32s3: libisa's decode, the TIE's operands, what the S3 lacks" {
+    const cfg = @import("config.zig");
+    const t = std.testing;
+    // ee.vld.128.ip q1, a2, 16 (24-bit, op0 4: MAC16's space on the ESP32).
+    var i = decode(cfg.esp32s3, 0x838124, 0);
+    try t.expectEqual(Op.tie, i.op);
+    try t.expectEqual(@as(u8, 3), i.len);
+    try t.expectEqualStrings("ee.vld.128.ip", tie_isa.names[i.tie.opc]);
+    try t.expectEqualSlices(u32, &.{ 1, 2, 16 }, i.tie.v[0..i.tie.n]);
+    // ee.vmulas.s16.accx.ld.ip.qup q2, a3, -128, q4, q5, q6, q7 (format_32).
+    try t.expectEqual(@as(u8, 4), length(cfg.esp32s3, 0x3f));
+    i = decode(cfg.esp32s3, 0x0de7283f, 0);
+    try t.expectEqualStrings("ee.vmulas.s16.accx.ld.ip.qup", tie_isa.names[i.tie.opc]);
+    try t.expectEqualSlices(u32, &.{ 2, 3, @bitCast(@as(i32, -128)), 4, 5, 6, 7 }, i.tie.v[0..i.tie.n]);
+    // SALT a1, a2, a3: the S3's, not the ESP32's.
+    try t.expectEqual(Op.salt, decode(cfg.esp32s3, 0x721230, 0).op);
+    try t.expectEqual(Op.invalid, decode(cfg.esp32, 0x721230, 0).op);
+    // RUR a2, F64R_LO (234): the ESP32's DFPU accelerator, not the S3's.
+    try t.expectEqual(Op.rur, decode(cfg.esp32, 0xe32ea0, 0).op);
+    try t.expectEqual(Op.invalid, decode(cfg.esp32s3, 0xe32ea0, 0).op);
+    // op0 14 on the ESP32 has no length; on the S3 it is format_32.
+    try t.expectEqual(@as(u8, 0), length(cfg.esp32, 0x0e));
 }
