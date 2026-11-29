@@ -4470,6 +4470,56 @@ Cortex-M only.
   - **S3-4. hello_world.** firmware/build_esp32s3.sh (pinned), its console
     on both cores against the fork's, and both cores' trace by fingerprint
     (linux/esp32s3_hello.py, esp32s3-hello, esp32s3-kernel).
+
+  **ESP-3 status (2026-11-28).**
+  - *S3-1, S3-2 done.* config.esp32s3 and the TIE as designed. The
+    generator's output is 4.6k lines (753 opcodes, 258 of them the TIE's,
+    12 immediate tables); tie.zig is ~1.4k lines of helpers, lift.zig's
+    tieOp ~450. tests/firmware/xtensa/esp32s3: t_smoke and t_tie0-4
+    (774 cases, every TIE opcode three times, random Q registers with
+    aliasing, immediates from each operand's own encodings, SAR 0-63,
+    SAR_BYTE 0-15) agree with the fork's -M esp32s3 -kernel trace for all
+    of them (5 x 200k instructions; each case reads Q0-Q7, both QACCs,
+    ACCX, UA_STATE, SAR_BYTE, FFT_BIT_WIDTH, GPIO_OUT, the FR registers and
+    the buffer words it may have stored back into a4). The disassembler
+    agrees with xtensa-esp32s3-elf-objdump on 94k random instructions
+    (182 TIE opcodes among them; the one line objdump decodes and ladybug
+    does not is lddr32.p, which QEMU has no translator for either). Gate:
+    esp32s3-isa, xtensa-esp32s3-disas (quick tier).
+  - *S3-3.* machines/esp32s3.json, plugins/esp32s3.lua (io, regs,
+    system, extmem, spi) and the C3's uart/gpio/efuse/timg/systimer/sha,
+    esp32.lua's rng; esp32s3.zig (matrix, RTC_CNTL, resets, hold).
+    hello_world boots on both cores, prints the fork's lines, counts down
+    and restarts.
+  - *S3-4.* What the fork's schedule turned out to be, found with gdb on
+    its rr loop (icount_prepare_for_run, cpu_exit, qemu_cpu_kick: the
+    budget of each turn, and what ended it): every qemu_cpu_kick on
+    round-robin TCG is rr_kick_vcpu_thread, cpu_exit on all the vCPUs --
+    for a bottom half scheduled under -icount (icount_notify_exit: the
+    UARTs' qemu_chr_fe_accept_input on an RX FIFO reset, the cache MMU's
+    blk_pread completing through the block layer's thread pool), for a timer
+    armed as the new head (qemu_timer_notify_cb) and for a deadline due at
+    the top of rr's loop (icount_handle_deadline's qemu_clock_notify). The
+    running core takes its own exit request; every other core's stays set,
+    so the round ends when it reaches the next, which starts a new round
+    with a budget worked out afresh. That is `Smp.kick_all` (the S3
+    frontend's `rr_kick_all`), Instance.notifyEventAll and Lua's
+    `dev:notify_event("all")`. With it the two schedules (the fork's turns
+    logged under gdb, ladybug's from a build printing them) are the same
+    for the first 77 turns, 76.6M instructions.
+  - *The fork's own repeatability.* Five of six recordings of the console
+    are the same; the sixth, made while the host was loaded, has the second
+    boot's first timestamp 5 ms earlier (6062 against 6067): QEMU's
+    handling of the reset request on its main loop races the vCPU thread.
+    tests/firmware/linux/expected/esp32s3-hello.qemu.console is the five's.
+  - *Findings, outside ESP-3.* The ESP32's machine (ESP-2) has neither the
+    UART kick nor kick-all scheduling, and its open trace difference at
+    55M is a turn ending in the wrong place: plausibly the same family. Its
+    traces are left as they are (the brief: the ESP32's and the C3's must
+    not change); M25 MC-3's RISC-V and Arm SMP machines model
+    qemu_cpu_kick as the running core's exit request alone, which the
+    fork's rr loop contradicts -- worth rechecking against their timestamp
+    drift (MC-3's "not found: what QEMU does differently next").
 - **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
   any frontend: the harness, coverage and MMIO models are made
   frontend-generic, with a target per family (A64 bare-metal, RV32,

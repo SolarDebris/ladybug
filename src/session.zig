@@ -1670,9 +1670,17 @@ pub const Session = struct {
             const n = self.n;
             const tick = self.tick_ns;
             const ka = self.kick_all;
-            self.* = .{ .n = n, .tick_ns = tick, .kick_all = ka };
+            // A machine reset under way (`kick_all`'s machines: the ESP32-S3)
+            // keeps the virtual clock, which QEMU's system reset does not
+            // touch; the vCPUs paused for it, rr's kick timer starts afresh.
+            const clock = if (ka) self.clock else 0;
+            const warped = if (ka) self.warped else 0;
+            // ... and the turn the reset came in goes on (the engine carries
+            // the reset out in the middle of its run).
+            const slice = if (ka) self.slice_left else null;
+            self.* = .{ .n = n, .tick_ns = tick, .kick_all = ka, .clock = clock, .warped = warped, .slice_left = slice };
             // rr_start_kick_timer, as the vCPU thread starts.
-            self.kick_at = self.kickPeriod();
+            self.kick_at = self.clock + self.kickPeriod();
         }
     };
 
