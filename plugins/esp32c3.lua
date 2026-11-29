@@ -127,6 +127,11 @@ function uart.create(dev, args)
   local self = {
     esp32 = args.esp32 == true,
     console = args.console == true,
+    -- `"kick": true` (the ESP32-S3's machine, PLAN.md M23 ESP-3): where the
+    -- fork calls qemu_chr_fe_accept_input (an RX FIFO reset, a byte read
+    -- from the FIFO, the throttle's end) its qemu_notify_event kicks the
+    -- running vCPU, which ends its turn with several cores.
+    kick = args.kick == true,
     -- Console input (`"rx": "console"`): taken in, as much as the FIFO
     -- has room for, every `poll` instructions while the receive timeout
     -- interrupt is enabled (QEMU's chardev hands what has come in whenever its
@@ -237,6 +242,7 @@ function uart.tick(self, dev, key, now)
   elseif key == U_THROTTLE then
     self.throttle_rx = false
     self.throttle_expire = -1
+    if self.kick then dev:notify_event() end
   end
 end
 
@@ -254,6 +260,7 @@ function uart.read(self, dev, offset, size)
     self.rx_rd = (self.rx_rd + 1) % UART_FIFO_LEN
     if self.rx_cnt > 0 then self.rx_cnt = self.rx_cnt - 1 end
     uart_irq(self, dev)
+    if self.kick then dev:notify_event() end
     return r
   end
   if offset == STATUS then return self.rx_cnt end
@@ -275,6 +282,7 @@ function uart.write(self, dev, offset, size, value)
         rx_fifo_reset(self)
         dev:cancel(U_TOUT)
         self.tout_expire = -1
+        if self.kick then dev:notify_event() end
       end
     else
       self.tx_empty_threshold = (value >> 8) & 0x7f
@@ -295,6 +303,7 @@ function uart.write(self, dev, offset, size, value)
       rx_fifo_reset(self)
       dev:cancel(U_TOUT)
       self.tout_expire = -1
+      if self.kick then dev:notify_event() end
     end
   elseif offset == C3_MEM_CONF and not self.esp32 then
     self.rx_tout_thres = (value >> 16) & 0x3ff
@@ -2317,7 +2326,10 @@ end
 -- counters at 16 MHz, brought up to date (and their fraction of a tick
 -- dropped) whenever the fork does it; three comparators, each a QEMU timer
 -- (keys 0-2 here) raising its interrupt line (sources 37-39). The counters
--- outlive a reset; the comparators do not.
+-- outlive a reset; the comparators do not. `"s3": true` is esp32s3_systimer.c
+-- instead (PLAN.md M23, ESP-3): CONF read as written, the REAL_TARGET
+-- registers there, and an INT_ENA write reprogramming every enabled
+-- comparator.
 
 local systimer = {}
 local MASK52 = (1 << 52) - 1
@@ -2379,7 +2391,7 @@ local function st_new_cmp()
 end
 
 function systimer.create(dev, args)
-  local self = { tick = math.tointeger(args.tick_ns) or 8, counter = {}, cmp = {} }
+  local self = { tick = math.tointeger(args.tick_ns) or 8, counter = {}, cmp = {}, s3 = args.s3 == true }
   for i = 0, 1 do
     self.counter[i] = { value = 0, base = 0, flushed = 0, toload = 0, enabled = false,
                         core0_stall = false, core1_stall = false }
@@ -2435,7 +2447,9 @@ local function hi20(v) return (v >> 32) & 0xfffff end
 
 function systimer.read(self, dev, offset, size)
   local c0, c1, k = self.counter[0], self.counter[1], self.cmp
-  if offset == 0x00 then return (self.conf & ~(1 << 27)) | (1 << 25)
+  if offset == 0x00 then
+    if self.s3 then return self.conf end
+    return (self.conf & ~(1 << 27)) | (1 << 25)
   elseif offset == 0x04 or offset == 0x08 then return 1 << 29
   elseif offset == 0x40 then return hi20(c0.flushed)
   elseif offset == 0x44 then return lo32(c0.flushed)
@@ -2459,6 +2473,10 @@ function systimer.read(self, dev, offset, size)
   elseif offset == 0x70 then
     return (k[0].raw_st & k[0].int_enabled) | ((k[1].raw_st & k[1].int_enabled) << 1) |
            ((k[2].raw_st & k[2].int_enabled) << 2)
+  elseif self.s3 and offset >= 0x74 and offset <= 0x88 then
+    local m = k[(offset - 0x74) // 8]
+    if (offset - 0x74) % 8 == 0 then return lo32(m.value) end
+    return hi20(m.value)
   end
   return 0 -- the REAL_TARGET registers too: the C3 has none
 end
@@ -2533,6 +2551,11 @@ function systimer.write(self, dev, offset, size, value)
   elseif offset == 0x64 then
     for i = 0, 2 do k[i].int_enabled = (value >> i) & 1 end
     st_set_irqs(self, dev)
+    if self.s3 then
+      for i = 0, 2 do
+        if k[i].enabled then st_reprogram(self, dev, i, now) end
+      end
+    end
   elseif offset == 0x6c then
     for i = 0, 2 do
       if (value >> i) & 1 ~= 0 then k[i].raw_st = 0 end
