@@ -5416,7 +5416,9 @@ measuring them. OP-TEE's xtest took 59 min on ladybug against 9 on QEMU.
   the JIT's coverage of each frontend's common ops, the soft TLB fast
   path for frontends without one, and chaining across exception levels.
 - Acceptance: SP-1's table recorded; the three worst ratios improved,
-  each with its before and after; the gate's traces unchanged.
+  each with its before and after; the gate's traces unchanged. *(Done
+  2026-11-29: the table and SP-2's fixes are in "M26 results" below; the
+  worst four, all SMP or nested KVM, from 12-32x to 3-6x.)*
 
 **Order (2026-11-24):** M22; M23 (ESP-1, ESP-2, FZ-1, FZ-2, ESP-3);
 M24; M25; M26. **(2026-11-27):** M27 alongside ESP-2 and M24, ahead of
@@ -5437,6 +5439,111 @@ The secure chain is timed to its login, not through xtest (59 min).
 *SP-2's order:* profile (src/hostprof.zig; no perf on this host) the
 worst ratios, fix what dominates, re-time those boots with the same
 harness, and run the gate (traces, snapshots, fingerprints) for each.
+
+**M26 results (2026-11-29).** *SP-1's table*, `bench.py --boots --runs
+3` on this 24-core host with nothing else running, ReleaseFast: seconds
+from launch to the end point, medians, ladybug/QEMU. *Before* is 66bda2d
+(the start of M26), *after* is SP-2's last commit; QEMU timed in both
+runs (the medians agree to 0.1 s).
+
+| boot (end point) | QEMU | before | ratio | after | ratio |
+|---|---|---|---|---|---|
+| armv7 (press Enter) | 5.27 | 18.45 | 3.50x | 18.44 | 3.50x |
+| armv7-smp2 | 5.52 | 37.34 | 6.76x | 26.50 | 4.85x |
+| armv8 | 6.24 | 9.34 | 1.50x | 9.07 | 1.46x |
+| armv8-smp2 | 4.11 | 49.44 | 12.02x | 12.88 | 3.10x |
+| armv8-gicv3 | 6.23 | 9.32 | 1.50x | 9.17 | 1.46x |
+| armv8-gicv3-smp2 | 4.10 | 49.48 | 12.06x | 12.97 | 3.16x |
+| arm64-compat (login) | 0.68 | 3.38 | 4.96x | 3.47 | 4.97x |
+| arm64-kvm (host login) | 0.75 | 3.70 | 4.95x | 3.76 | 5.14x |
+| arm64-kvm (nested guest's first line) | 1.35 | 19.78 | 14.67x | 5.93 | 4.45x |
+| malta-be (press Enter) | 3.62 | 16.66 | 4.60x | 16.41 | 4.69x |
+| malta-le | 3.81 | 17.06 | 4.48x | 17.12 | 4.33x |
+| rv32 (login) | 1.71 | 9.36 | 5.46x | 7.10 | 4.13x |
+| rv32-smp2 | 2.04 | 42.83 | 20.96x | 10.59 | 5.17x |
+| rv64 | 1.21 | 7.34 | 6.08x | 5.97 | 5.07x |
+| rv64-smp2 | 1.55 | 49.80 | 32.12x | 9.84 | 6.35x |
+| rv64gc | 1.31 | 8.08 | 6.19x | 6.52 | 5.11x |
+| rv64h (host to lkvm) | 1.94 | 13.67 | 7.05x | 9.26 | 4.84x |
+| rv64h (nested guest's end) | 4.76 | 29.52 | 6.20x | 20.05 | 4.21x |
+| rv64h (login) | 4.82 | 30.09 | 6.25x | 20.42 | 4.24x |
+| x86 microvm (login) | 1.53 | 6.12 | 4.00x | 5.96 | 3.95x |
+| xtensa lx60 (login) | 3.64 | 14.46 | 3.97x | 12.22 | 3.35x |
+| secure chain (login) | 0.81 | 5.36 | 6.64x | 4.54 | 5.66x |
+| esp32 (second reset) | 9.53 | 10.83 | 1.14x | 8.94 | 0.93x |
+| esp32c3 | 0.24 | 0.55 | 2.32x | 0.57 | 2.24x |
+| esp32s3 | 3.95 | 4.68 | 1.19x | 3.20 | 0.81x |
+
+QEMU here is the gate's reference command, mostly `-icount
+shift=N,sleep=off` (plain TCG would be faster still); the ESP fork's
+times include its 10-second countdowns at icount speed, which is why
+ladybug is level with it there. The secure chain is to its login (xtest
+not run).
+
+*SP-2, what each fix was and what it bought* (each its own commit, timed
+against its parent on the boots it could move, 3 runs, medians; the
+rest within noise):
+
+- *Two cores' code writes bounced forever* (89ce282). The worst four
+  ratios were all SMP: a code write on one core was passed to the
+  other's engine, which passed it back at its next turn, and so on --
+  every turn of both cores dropped and retranslated those pages' blocks,
+  each drop a scan of the whole block cache (99,484 invalidations in
+  300M instructions of rv64-smp2, against 14 on one hart; half the time
+  in `invalidateWritten`/`unlinkFrom`). Only a core's own writes are
+  passed on now. rv64-smp2 49.1 to 11.7 s, armv8-smp2 49.5 to 13.3 s.
+- *KVM's world switch flushed every block* (b54435c): CPACR_EL1,
+  CPTR_EL2 and CPTR_EL3 writes set `tb_flush`, and nVHE KVM writes
+  CPTR_EL2 on every guest entry and exit. SIMD&FP's availability is
+  already in the block key and an MSR ends its block, so nothing needed
+  dropping. The nested guest's first line 19.4 to 5.95 s.
+- *RISC-V never chained* (55412e0): no `quietBoundary`, so every block
+  went back to the loop. rv32 1.19x, rv64gc 1.15x, rv64 1.06x.
+- *RISC-V's PMP check* (fc6638f) decoded all 16 entries on every PTE
+  read and slow access (12-15% of rv64); it walks the entries that are
+  on, gathered where the PMP changes, Debug builds checking each answer
+  against the CSRs. rv64 1.15x, rv32 1.10x, rv64gc 1.09x.
+- *Per-privilege soft-TLB sets* (7e2d923), QEMU's mmu_idx: a trap and
+  its return switch sets instead of emptying the one. Xtensa (which
+  flushed at every exception entry and return) 1.04x; nothing else
+  measurable -- the refills were not where the time went. Kept, because
+  it is also a fix: A64's EL0 and EL1 share a regime, nothing emptied
+  the fast path between them, and an entry an EL1 access filled for a
+  kernel-only page would have let EL0 through.
+- *Dropping blocks by a flag* (e01c5bb), not a hash set of the dead:
+  Xtensa 1.13x.
+
+Acceptance: the three (four) worst ratios -- rv64-smp2 32.1x, rv32-smp2
+21.0x, the KVM guest 14.7x, armv8-smp2 12.0x -- are now 6.4x, 5.2x,
+4.5x and 3.1x. The gate (Debug build, ReleaseFast reference) is 0
+failed, 0 skipped, and its trace, trace-opt1, trace-defer and
+determinism checks against 66bda2d's ReleaseFast build as the reference
+are 120 identical of 120: traces, snapshots, fingerprints and fuzz
+numbers unchanged.
+
+*Tried and dropped:* refilling a TLB entry the MMU kept read-only (a PTE
+not yet dirty) after a store the slow way succeeds -- no measurable
+change on any boot, so not committed.
+
+*Not done, what is left.* After SP-2 the ratios are 3-6x everywhere
+but armv8/armv8-gicv3 (1.5x) and the ESP boards (level). The profiles
+(hostprof) of what remains: on RISC-V, `chainStep`'s per-block tests
+(10%, two indirect calls each: the device timer's `dueBy` and the
+health check), block lookups that walk the page table for the fetch
+(`lookup` translates the pc every time; the walk sets A bits, so a cache
+in front of it would change what the guest sees unless it is QEMU's
+cputlb, as `QTlb` models it for the H hart -- an exception to "speed
+never changes what executes", so not done), and the JIT's own code;
+armv7 is 3.5x with neither flushes nor translation in its profile, and
+the remaining SMP gap (armv7-smp2 4.9x against 3.5x on one core) is the
+round-robin's turn changes, each of which still flushes the fast TLB.
+
+*Findings outside SP-2 (not fixed):* `clearCodePages` (every full
+flush) unsets the code bit of every page for every core, so after one
+core flushes, the other cores' blocks on those pages no longer see
+writes to them; and `invalidateWritten`/`dropStale` still scan the whole
+block cache per call (cheap now with the flag, but O(cache)) -- a
+page-to-blocks index would make them O(blocks on the page).
 
 ### M27 — Agent-driven rehosting (proposed 2026-11-27)
 
