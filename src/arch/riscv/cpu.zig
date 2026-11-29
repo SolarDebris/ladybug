@@ -382,6 +382,13 @@ pub fn Hart(comptime xlen: u8) type {
             mmu_fault: enum { page, access } = .access,
             /// ... on an H hart: QEMU's raise_mmu_exception inputs.
             hfault: HFault = .{},
+            /// An H hart's model of which pages QEMU's softmmu TLB holds:
+            /// its tlb_fill, which clears guest_phys_fault_addr, runs only on
+            /// a miss -- and what htval and mtval2 then report depends on it.
+            qtlb: QTlb = .{},
+            /// The permissions (QEMU's prot: 1 read, 2 write, 4 execute) of
+            /// the last stage walkH translated.
+            walk_prot: u3 = 0,
             sleeping: enum { awake, wfi } = .awake,
             sleep_pc: u64 = 0,
             clock_hook: ?emu.engine.ClockHook = null,
@@ -452,6 +459,7 @@ pub fn Hart(comptime xlen: u8) type {
             }
 
             pub fn restoreCore(self: *Cpu, c: Core) void {
+                if (self.hasH()) self.qtlb.flush();
                 self.state = c.state;
                 self.csr = c.csr;
                 self.plic = c.plic;
@@ -624,6 +632,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// fast path forgets, and blocks are checked again before they run.
             fn mappingChanged(self: *Cpu) void {
                 self.space.tlb.flush();
+                if (self.hasH()) self.qtlb.flush();
                 self.remap = 3;
             }
 
@@ -1839,6 +1848,61 @@ pub fn Hart(comptime xlen: u8) type {
             /// sstatus's view (sstatus_v1_10_mask; with UXL).
             const sstatus_mask: W = 0xde733 | MS.uxl;
 
+            /// QEMU's softmmu TLB as far as when it misses goes: per mmu_idx
+            /// (QEMU's: U, S, S with SUM, M; | 4 for two stages) 256 entries,
+            /// direct-mapped by page, and an 8-entry victim TLB (accel/tcg
+            /// cputlb.c at its default size), each page with the access kinds
+            /// it allows.
+            pub const QTlb = struct {
+                tag: [8][256]u64 = @splat(@splat(0)),
+                prot: [8][256]u3 = @splat(@splat(0)),
+                vtag: [8][8]u64 = @splat(@splat(0)),
+                vprot: [8][8]u3 = @splat(@splat(0)),
+                vnext: [8]u3 = @splat(0),
+
+                fn flush(self: *QTlb) void {
+                    self.* = .{};
+                }
+
+                fn bit(kind: emu.space.AccessKind) u3 {
+                    return switch (kind) {
+                        .read => 1,
+                        .write => 2,
+                        .fetch => 4,
+                    };
+                }
+
+                /// Would QEMU's lookup of `vpage` for `kind` hit (the victim
+                /// TLB's entry swapped in, as QEMU does)?
+                fn hit(self: *QTlb, idx: u3, vpage: u64, kind: emu.space.AccessKind) bool {
+                    const slot: u8 = @truncate(vpage);
+                    const tag = vpage + 1;
+                    if (self.tag[idx][slot] == tag and self.prot[idx][slot] & bit(kind) != 0) return true;
+                    for (0..8) |v| {
+                        if (self.vtag[idx][v] != tag or self.vprot[idx][v] & bit(kind) == 0) continue;
+                        std.mem.swap(u64, &self.vtag[idx][v], &self.tag[idx][slot]);
+                        std.mem.swap(u3, &self.vprot[idx][v], &self.prot[idx][slot]);
+                        return true;
+                    }
+                    return false;
+                }
+
+                /// tlb_set_page: the entry, the one it replaces to the victims.
+                fn insert(self: *QTlb, idx: u3, vpage: u64, prot: u3) void {
+                    const slot: u8 = @truncate(vpage);
+                    const tag = vpage + 1;
+                    const old = self.tag[idx][slot];
+                    if (old != 0 and old != tag) {
+                        const v = self.vnext[idx];
+                        self.vtag[idx][v] = old;
+                        self.vprot[idx][v] = self.prot[idx][slot];
+                        self.vnext[idx] = v +% 1;
+                    }
+                    self.tag[idx][slot] = tag;
+                    self.prot[idx][slot] = prot;
+                }
+            };
+
             pub const HFault = struct {
                 kind: enum { page, guest, access } = .access,
                 two_stage: bool = false,
@@ -1893,6 +1957,7 @@ pub fn Hart(comptime xlen: u8) type {
             fn setModeH(self: *Cpu, p: Priv, virt: bool) void {
                 const c = &self.csr;
                 if (p != c.priv or virt != c.h.virt) self.space.tlb.flush();
+                if (virt != c.h.virt) self.qtlb.flush();
                 c.priv = p;
                 c.h.virt = virt;
                 self.state.res_addr = ~@as(W, 0);
@@ -1931,6 +1996,7 @@ pub fn Hart(comptime xlen: u8) type {
             fn walkH(self: *Cpu, addr: u64, kind: emu.space.AccessKind, mode_: Priv, sum: bool, first: bool, two: bool, update: bool) HWalk {
                 const c = &self.csr;
                 const h = &c.h;
+                self.walk_prot = 7;
                 if (mode_ == .machine) return .{ .pa = addr };
                 // A two-stage first stage outside V (HLV, MPRV with MPV) is
                 // vsatp's, which is then not in satp.
@@ -2012,6 +2078,9 @@ pub fn Hart(comptime xlen: u8) type {
                         self.space.writeBytesHooked(pte_addr, &out) catch return .fail;
                     }
                     const low = (@as(u64, 1) << ptshift) - 1;
+                    // QEMU's prot: no write before a store or D (so the first
+                    // store misses again).
+                    self.walk_prot = @as(u3, @intFromBool(r)) | @as(u3, @intFromBool(w and (kind == .write or pte & 0x80 != 0))) << 1 | @as(u3, @intFromBool(x)) << 2;
                     return .{ .pa = ((ppn | ((addr >> 12) & low)) << 12) | (addr & 0xfff) };
                 }
                 return .fail;
@@ -2022,7 +2091,13 @@ pub fn Hart(comptime xlen: u8) type {
             /// first `size` bytes; or the fault, with guest_phys_fault_addr set.
             fn translateH(self: *Cpu, va: u64, kind: emu.space.AccessKind, mode_: Priv, virt: bool, sum: bool, size: u64, update: bool) HResult {
                 const h = &self.csr.h;
-                if (update) h.gpa_fault = 0;
+                // QEMU's mmu_idx: the mode (S with SUM its own), | 4 for two stages.
+                const idx: u3 = (if (mode_ == .supervisor and sum) @as(u3, 2) else @as(u3, @truncate(@intFromEnum(mode_)))) | (if (virt) @as(u3, 4) else 0);
+                const vpage = va >> 12;
+                // A miss in QEMU's TLB: its tlb_fill, which starts by clearing
+                // guest_phys_fault_addr.
+                if (update and !self.qtlb.hit(idx, vpage, kind)) h.gpa_fault = 0;
+                var prot: u3 = 7;
                 var first_err = true;
                 var indirect = false;
                 var res: HWalk = undefined;
@@ -2035,7 +2110,9 @@ pub fn Hart(comptime xlen: u8) type {
                             indirect = true;
                         },
                         .pa => |im| {
+                            prot = self.walk_prot;
                             const r2 = self.walkH(im, kind, .user, false, false, true, update);
+                            prot &= self.walk_prot;
                             switch (r2) {
                                 .pa => |pa| res = if (self.pmpCheck(pa, pa + size, kind, mode_) == .allow) .{ .pa = pa } else .pmp,
                                 .none => return .none,
@@ -2050,7 +2127,23 @@ pub fn Hart(comptime xlen: u8) type {
                     }
                 } else {
                     res = self.walkH(va, kind, mode_, sum, true, false, update);
+                    prot = self.walk_prot;
                     if (res == .pa and self.pmpCheck(res.pa, res.pa + size, kind, mode_) != .allow) res = .pmp;
+                }
+                if (update and res == .pa) {
+                    // The entry QEMU fills, with PMP's permissions for the page
+                    // (none when an entry covers only part of it: QEMU's
+                    // smaller-than-a-page entries miss every time).
+                    const page = res.pa & ~@as(u64, 0xfff);
+                    var whole = true;
+                    inline for (.{ .read, .write, .fetch }) |k| {
+                        switch (self.pmpCheck(page, page + 0x1000, k, mode_)) {
+                            .allow => {},
+                            .deny => prot &= ~QTlb.bit(k),
+                            .partial => whole = false,
+                        }
+                    }
+                    if (whole) self.qtlb.insert(idx, vpage, prot);
                 }
                 return switch (res) {
                     .pa => |pa| .{ .pa = pa },
@@ -2596,8 +2689,10 @@ pub fn Hart(comptime xlen: u8) type {
                     mask |= MS.uxl;
                     v = uxlWrite(v, 32);
                 }
+                const old = c.mstatus;
                 c.mstatus = (c.mstatus & ~mask) | (v & mask);
                 self.space.tlb.flush();
+                if ((old ^ c.mstatus) & MS.mxr != 0) self.qtlb.flush();
             }
 
             fn mie64H(self: *Cpu, new: W, mask: W) W {
@@ -3145,3 +3240,54 @@ pub const Rv32 = Hart(32);
 /// RV64's.
 pub const Rv64 = Hart(64);
 
+
+test "an H hart: CSR access from V, the swap, a VS interrupt, the transformed instruction (PLAN.md M24 RVF-4)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const H = Rv64.Cpu;
+    const cpu = try H.create(testing.allocator, &space, .{ .model = Model.named(64, "rv64gch").? });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x8000_0000);
+    const c = &cpu.csr;
+    // mideleg's VS and SGEI bits read one from reset.
+    try testing.expectEqual(@as(u32, 0x1444), c.mideleg);
+    // From VS: H and VS CSRs are a virtual instruction, M's illegal, S's fine.
+    c.priv = .supervisor;
+    c.h.virt = true;
+    try testing.expectEqual(H.CsrExc.virtual, cpu.csrCheckH(0x600, false));
+    try testing.expectEqual(H.CsrExc.virtual, cpu.csrCheckH(0x200, false));
+    try testing.expectEqual(H.CsrExc.illegal, cpu.csrCheckH(0x300, false));
+    try testing.expectEqual(H.CsrExc.none, cpu.csrCheckH(0x100, false));
+    // ... a read-only one written is illegal first.
+    try testing.expectEqual(H.CsrExc.illegal, cpu.csrCheckH(0xe12, true));
+    // From HS the H CSRs are there.
+    c.h.virt = false;
+    try testing.expectEqual(H.CsrExc.none, cpu.csrCheckH(0x600, true));
+    // The swap: entering V brings the guest's S registers in.
+    c.sscratch = 1;
+    c.h.vsscratch = 2;
+    cpu.swapHyp();
+    try testing.expectEqual(@as(u64, 2), c.sscratch);
+    try testing.expectEqual(@as(u64, 1), c.h.sscratch_hs);
+    // VSSIP in hideleg, taken in VS with SIE as cause 2 (the trap reports SSIP).
+    c.h.virt = true;
+    c.h.hideleg = 0x4;
+    c.mie = 0x4;
+    c.mip_sw = 0x4;
+    c.mstatus |= MsOf(u64).sie;
+    try testing.expectEqual(@as(?u32, 2), cpu.pendingInterruptH());
+    c.h.hideleg = 0;
+    // Not delegated to VS: HS's, which V does not mask.
+    c.mstatus &= ~MsOf(u64).sie;
+    try testing.expectEqual(@as(?u32, 2), cpu.pendingInterruptH());
+    // ld a0, 8(a1) faulting at a1+8, and three bytes on: its offset field
+    // zero, rs1 the misalignment.
+    cpu.state.x[11] = 0x1000;
+    try testing.expectEqual(@as(u64, 0x3503), cpu.transformedInsn(0x0085b503, 0x1008));
+    try testing.expectEqual(@as(u64, 0x1b503), cpu.transformedInsn(0x0085b503, 0x100b));
+    // c.ld a4, 8(a5): the 32-bit LD with bit 1 clear.
+    cpu.state.x[15] = 0x2000;
+    try testing.expectEqual(@as(u64, 0x3701), cpu.transformedInsn(0x6798, 0x2008));
+}
