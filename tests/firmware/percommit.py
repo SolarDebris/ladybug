@@ -540,7 +540,7 @@ CHECKS = [
     # for trace; skipped without the images (firmware/build_esp32s3.sh).
     C("esp32s3-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}", "--core", "esp32s3"], mem=1, est=240),
     C("esp32s3-hello", [f"{HERE}/linux/esp32s3_hello.py", "--ladybug", "{ref}"], mem=1, est=30),
-    C("esp32s3-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "200000000",
+    C("esp32s3-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "79000000",
                          "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-hello.kernel.sha1",
                          "--machine", f"{REPO}/machines/esp32s3.json",
                          f"{REPO}/firmware/images/esp32s3/hello_world/flash.bin"], mem=1, est=200),

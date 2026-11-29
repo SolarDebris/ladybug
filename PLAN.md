@@ -4506,12 +4506,40 @@ Cortex-M only.
     frontend's `rr_kick_all`), Instance.notifyEventAll and Lua's
     `dev:notify_event("all")`. With it the two schedules (the fork's turns
     logged under gdb, ladybug's from a build printing them) are the same
-    for the first 77 turns, 76.6M instructions.
+    for the first 77 turns, 76.6M instructions. Then two more: a timer
+    moved by timer_mod_ns kicks only when it becomes the list's head, and
+    one armed for a time another already holds goes behind it (the
+    systimer reprograms both comparators to one deadline on an INT_ENA
+    write: Timers.dueBy, for kick_all machines); and the S3's timer groups
+    have T1 (m_has_t1: the interrupt bits WDT | T1 | T0, `t1` on the C3's
+    timg model). And esp32s3.zig's systemReset assumed core 0 was reset
+    first: the session resets the secondaries first, so core 0's software
+    reset was lost and the second boot never came.
+  - *Result.* Both cores' trace is the fork's line for line for the whole
+    first boot, 79.75M lines to the restart (esp32s3-kernel: 79M by
+    fingerprint, tests/firmware/xtensa/expected/esp32s3-hello.kernel.sha1);
+    the two-boot console is the fork's byte for byte, 6442 bytes with every
+    timestamp (esp32s3-hello, no masking). The schedule after the restart
+    is the fork's too (gdb: the same turns and budgets, and CCOUNT on core 0
+    484930544 at 11623258608 ns on both), but the fork's recorded trace is
+    not: it was recorded while the gate ran, and in that run QEMU's main
+    loop carried the reset out before the vCPU thread went idle, so the
+    9.89 ms warp to the next timer (icount sleep=off) never happened and
+    core 0's first CCOUNT read differs by exactly that. So the fingerprint
+    ends at the restart: past it the fork has two outcomes, and ladybug
+    takes the usual one (the console's five of six).
   - *The fork's own repeatability.* Five of six recordings of the console
     are the same; the sixth, made while the host was loaded, has the second
     boot's first timestamp 5 ms earlier (6062 against 6067): QEMU's
     handling of the reset request on its main loop races the vCPU thread.
     tests/firmware/linux/expected/esp32s3-hello.qemu.console is the five's.
+  - *Not done.* GDMA, AES, RSA, HMAC, DS and XTS-AES are not modelled
+    (hello_world does not use them; their windows are the io model's
+    registers), nor the S3's SHA modes beyond the C3's, PSRAM, or writes
+    through the cache window. The TIE generator reads the fork's GPL-2.0+
+    sources (core-esp32s3/xtensa-modules.inc.c, translate_tie_esp32s3.c)
+    at build time of tie_esp32s3.zig, which is generated from them and
+    carries their licence note; nothing of QEMU's is otherwise copied.
   - *Findings, outside ESP-3.* The ESP32's machine (ESP-2) has neither the
     UART kick nor kick-all scheduling, and its open trace difference at
     55M is a turn ending in the wrong place: plausibly the same family. Its
