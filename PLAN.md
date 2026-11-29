@@ -5136,6 +5136,10 @@ GIC reset does not keep GICH_APR as QEMU's does; ISR_EL1 does not show
 the GIC's virtual IRQ; the GICv3's virtualization (ICH_* registers) is
 not modelled; HCR_EL2.TTLB.
 
+Gate (2026-11-28, after EL-1): 0 failed, 0 skipped; the arch line a64
+23/23 (t_aa32, t_el2c, t_vgic new), every other suite and every kernel
+fingerprint as before; a64-aa32-linux and a64-kvm-linux PASS.
+
 ### M26 — Speed (proposed 2026-11-24)
 
 M12.P made ladybug fast enough; M14-M25 added architectures without
