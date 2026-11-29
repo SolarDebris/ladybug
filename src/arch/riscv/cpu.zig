@@ -628,6 +628,15 @@ pub fn Hart(comptime xlen: u8) type {
 
             // -- address translation and PMP -------------------------------------------
 
+            /// The privilege changed: the fast path keeps a set of entries per
+            /// privilege (QEMU's mmu_idx), so the old one's wait for its return
+            /// -- unless MPRV was set, when M-mode's entries were filled with
+            /// MPP's permissions and a trap or a return changes MPP (and MRET
+            /// and SRET clear MPRV): then every set goes, as before.
+            fn privSwitched(self: *Cpu, mprv_before: bool) void {
+                if (mprv_before) self.space.tlb.flush() else self.space.tlb.select(@intFromEnum(self.csr.priv));
+            }
+
             /// What translation depends on changed (PMP, and with RV-3 satp): the
             /// fast path forgets, and blocks are checked again before they run.
             fn mappingChanged(self: *Cpu) void {
@@ -1204,7 +1213,7 @@ pub fn Hart(comptime xlen: u8) type {
                         self.state.pc = vector(c.mtvec, line, true);
                     }
                 }
-                if (was != c.priv) self.space.tlb.flush();
+                if (was != c.priv) self.privSwitched(c.mstatus & MS.mprv != 0);
                 // QEMU's riscv_cpu_set_mode, on every trap, MRET and SRET:
                 // the LR reservation goes.
                 self.state.res_addr = ~@as(W, 0);
@@ -1954,9 +1963,14 @@ pub fn Hart(comptime xlen: u8) type {
             /// riscv_cpu_set_mode: the privilege and V; the TLB goes on a change
             /// (QEMU's flushes on V's, its mmu_idx has the privilege), and the
             /// LR reservation always.
-            fn setModeH(self: *Cpu, p: Priv, virt: bool) void {
+            fn setModeH(self: *Cpu, p: Priv, virt: bool, mprv_before: bool) void {
                 const c = &self.csr;
-                if (p != c.priv or virt != c.h.virt) self.space.tlb.flush();
+                if (virt != c.h.virt) {
+                    self.space.tlb.flush();
+                } else if (p != c.priv) {
+                    c.priv = p;
+                    self.privSwitched(mprv_before);
+                }
                 if (virt != c.h.virt) self.qtlb.flush();
                 c.priv = p;
                 c.h.virt = virt;
@@ -2460,7 +2474,7 @@ pub fn Hart(comptime xlen: u8) type {
                     h.htval = htval;
                     h.htinst = x.tinst;
                     self.state.pc = vector(c.stvec, cause, int);
-                    self.setModeH(.supervisor, virt);
+                    self.setModeH(.supervisor, virt, c.mstatus & MS.mprv != 0);
                 } else {
                     const virt = h.virt;
                     if (virt) self.swapHyp();
@@ -2476,7 +2490,7 @@ pub fn Hart(comptime xlen: u8) type {
                     c.mtval = tval;
                     h.mtinst = x.tinst;
                     self.state.pc = vector(c.mtvec, cause, int);
-                    self.setModeH(.machine, false);
+                    self.setModeH(.machine, false, c.mstatus & MS.mprv != 0);
                 }
                 self.wake(self.last_retired);
                 if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = cause | (if (int) @as(u32, 1) << 31 else 0), .from = at, .to = self.state.pc });
@@ -2818,6 +2832,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const c = &self.csr;
                 const h = &c.h;
                 const virt = h.virt;
+                const mprv0 = c.mstatus & MS.mprv != 0;
                 switch (op) {
                     lift.Sys.mret => {
                         if (c.priv != .machine) return self.raiseH(lift.Cause.illegal, at, word, .{});
@@ -2832,7 +2847,7 @@ pub fn Hart(comptime xlen: u8) type {
                         if (to != .machine) st &= ~MS.mprv;
                         c.mstatus = st;
                         if (to_v) self.swapHyp();
-                        self.setModeH(to, to_v);
+                        self.setModeH(to, to_v, mprv0);
                         self.state.pc = ret;
                     },
                     lift.Sys.sret => {
@@ -2851,7 +2866,7 @@ pub fn Hart(comptime xlen: u8) type {
                             h.hstatus &= ~HS.spv;
                             if (to_v) self.swapHyp();
                         }
-                        self.setModeH(to, to_v);
+                        self.setModeH(to, to_v, mprv0);
                         self.state.pc = ret;
                     },
                     lift.Sys.wfi => {
@@ -3079,6 +3094,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const word: u32 = @truncate(args[2]);
                 if (self.hasH()) return self.systemH(op, at, word);
                 const c = &self.csr;
+                const mprv0 = c.mstatus & MS.mprv != 0;
                 switch (op) {
                     lift.Sys.mret => {
                         if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
@@ -3129,7 +3145,10 @@ pub fn Hart(comptime xlen: u8) type {
                     },
                     else => unreachable,
                 }
-                self.space.tlb.flush();
+                // MRET and SRET: what their mstatus write changes is MPRV's
+                // standing, which privSwitched sees, and bits that decide
+                // nothing a fill caches (xIE, xPIE, xPP).
+                self.privSwitched(mprv0);
                 return 0;
             }
 

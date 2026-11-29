@@ -831,7 +831,13 @@ pub const Cpu = struct {
     /// new regime's.
     fn regimeChanged(self: *Cpu) void {
         const k = self.regimeKey();
-        if (k == self.regime) return;
+        if (k == self.regime) {
+            // EL0 and EL1 share a regime but not permissions (a fill asks
+            // whether the EL is 0): each has its set of the fast path's
+            // entries, as each has its mmu_idx in QEMU.
+            self.space.tlb.select(@intFromBool(self.state.el == 0));
+            return;
+        }
         self.regime = k;
         self.flushTranslation();
         self.syncMmu();
