@@ -5422,6 +5422,22 @@ measuring them. OP-TEE's xtest took 59 min on ladybug against 9 on QEMU.
 M24; M25; M26. **(2026-11-27):** M27 alongside ESP-2 and M24, ahead of
 ESP-3, M25 and M26.
 
+**M26 design (2026-11-29).** *SP-1's harness* is `bench.py --boots`
+(`--list-boots` names them): each boot is built from the gate's own
+linux/*.py module or ESP oracle -- its machine file, image and QEMU
+command line, `-icount` and all, so the reference is the run the gate
+compares against -- and timed from launch to console text both reach
+without help (OpenWrt's "Please press Enter", Buildroot's login, the
+ESP-IDF app's second software reset), the arm64 KVM boot typing its
+login and `lkvm run` as arm64_kvm.py does. A boot with several end
+points (RV64H's host, its nested guest, the login) is timed to each in
+one run. Release (ReleaseFast) builds, runs alternating ladybug and
+QEMU, each ladybug run a fresh copy of the binary, 3 runs, medians.
+The secure chain is timed to its login, not through xtest (59 min).
+*SP-2's order:* profile (src/hostprof.zig; no perf on this host) the
+worst ratios, fix what dominates, re-time those boots with the same
+harness, and run the gate (traces, snapshots, fingerprints) for each.
+
 ### M27 — Agent-driven rehosting (proposed 2026-11-27)
 
 The user wants to hand an agent a firmware image and have it build the

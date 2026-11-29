@@ -81,6 +81,18 @@ launch (the snapfile's load and the prime included) to the end:
                 (FUZZ_ITERS["linux"] execs)
   fuzz-esp32c3  the ESP-IDF app on the ESP32-C3, input on UART0
                 (FUZZ_ITERS["esp32c3"] execs)
+
+Boots (--boots; PLAN.md M26 SP-1), wall time to a console line rather than
+MIPS: every Linux boot and ESP firmware the gate has, ladybug's and QEMU's
+(or Espressif's fork's) the same boot as the gate's own linux/*.py and
+oracles run it -- the same machine files, images and QEMU command lines,
+-icount and all -- timed from launch to the same console text, then
+killed. Runs alternate (ladybug, QEMU, ladybug, ...), each ladybug run on
+a fresh copy of the binary; the medians and their ratio are reported, one
+line per end point (a boot with several, such as RV64H's host and its
+nested guest, is timed once to each):
+  bench.py --ladybug L --boots [--only armv8,rv32] [--runs 3] [--no-qemu]
+  bench.py --list-boots             the boots and their end points
 """
 from __future__ import annotations
 
@@ -346,6 +358,238 @@ def bench_fuzz(builds, a, only, copies, results):
                 shutil.rmtree(work, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Boots (--boots): wall time to the same console text, ladybug against QEMU.
+
+def _linux(name, alias=None):
+    """A fresh copy of linux/NAME.py (each configure_* mutates its module)."""
+    import importlib.util
+    sys.path.insert(0, os.path.join(HERE, "linux"))
+    sys.path.insert(0, HERE)
+    spec = importlib.util.spec_from_file_location(alias or name, os.path.join(HERE, "linux", name + ".py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def Boot(name, lb, qemu, marks, image, qemu_env=None, files=(), what=""):
+    """`lb`: ladybug's arguments after `emu`; `qemu`: the reference's argv,
+    where "{serial}" (a file the console goes to, else stdout) and
+    "{efuse}" (a scratch copy of files[0]) are filled in per run; `marks`:
+    [(label, regex, count, send)] -- the time at the count'th match of
+    regex after the previous mark, then `send` (bytes or None) typed in."""
+    return dict(name=name, lb=lb, qemu=qemu, marks=marks, image=image, qemu_env=qemu_env or {},
+                files=list(files), what=what)
+
+
+OPENWRT_ENTER = rb"Please press Enter to activate this console\."
+LOGIN = rb"login: $"
+
+
+def boots():
+    out = []
+    ow = [("enter", OPENWRT_ENTER, 1, None)]
+    br = [("login", LOGIN, 1, None)]
+    for smp in (1, 2):
+        A = _linux("armsr_armv7", f"armv7_{smp}")
+        if smp == 2:
+            A.configure_smp()
+        out.append(Boot(f"armv7{'-smp2' if smp == 2 else ''}", ["-M", A.LADYBUG_MACHINE, "--console-in", "-", A.IMAGE],
+                        A.QEMU + ["-kernel", A.IMAGE, "-append", A.APPEND], ow, A.IMAGE,
+                        what=f"OpenWrt armsr armv7, Cortex-A15 x{smp}, to procd's 'press Enter'"))
+    for gic in (2, 3):
+        for smp in (1, 2):
+            A = _linux("armsr_armv8", f"armv8_{gic}_{smp}")
+            if smp == 2:
+                A.configure_smp()
+            if gic == 3:
+                A.configure_gicv3()
+            n = "armv8" + ("-gicv3" if gic == 3 else "") + ("-smp2" if smp == 2 else "")
+            out.append(Boot(n, ["-M", A.LADYBUG_MACHINE, "--console-in", "-", A.IMAGE],
+                            A.QEMU + ["-kernel", A.IMAGE, "-append", A.APPEND], ow, A.IMAGE,
+                            what=f"OpenWrt armsr armv8, Cortex-A57 x{smp}, GICv{gic}, to 'press Enter'"))
+    T = _linux("arm64_aa32")
+    out.append(Boot("arm64-compat", ["-M", T.MACHINE, "--console-in", "-", T.IMAGE],
+                    T.A.QEMU + ["-kernel", T.IMAGE, "-append", T.A.APPEND],
+                    [("login", rb"ladybug login: $", 1, None)], T.IMAGE,
+                    what="Buildroot arm64 (Linux 6.12, COMPAT) at EL1, to the login"))
+    K = _linux("arm64_kvm")
+    out.append(Boot("arm64-kvm", ["-M", K.MACHINE, "--console-in", "-", K.IMAGE], K.QEMU,
+                    [("login", rb"ladybug login: $", 1, b"root\n"),
+                     ("shell", rb"\n# $", 1, K.RUN.encode() + b"\n"),
+                     ("guest", K.GUEST + rb"[^\n]*\n", 1, None)], K.IMAGE,
+                    what="arm64 at EL2 with KVM: the login, then lkvm to the nested guest's first line"))
+    M = _linux("malta")
+    for e in ("be", "le"):
+        b = M.BOARDS[e]
+        out.append(Boot(f"malta-{e}", ["-M", os.path.join(REPO, b["machine"]), "--console-in", "-", M.image(b)],
+                        [b["qemu"]] + M.QEMU_ARGS + ["-kernel", M.image(b)], ow, M.image(b),
+                        what=f"OpenWrt malta {e.upper()} (24Kc), to 'press Enter'"))
+    for n, kw in (("rv32", dict(xlen=32)), ("rv32-smp2", dict(xlen=32, smp=2)), ("rv64", dict(xlen=64)),
+                  ("rv64-smp2", dict(xlen=64, smp=2)), ("rv64gc", dict(xlen=64, gc=True)),
+                  ("rv64h", dict(xlen=64, h=True))):
+        R = _linux("riscv_virt", "rv_" + n.replace("-", "_"))
+        R.configure(**kw)
+        marks = br
+        what = f"Buildroot {n}, to the login"
+        if n == "rv64h":
+            marks = [("host", rb"kvm: starting the guest", 1, None),
+                     ("guest", rb"Info: KVM session ended normally\.", 1, None),
+                     ("login", LOGIN, 1, None)]
+            what = "RV64 H: the host to init's lkvm, the nested guest to its panic and lkvm's end, the login"
+        out.append(Boot(n, ["-M", R.MACHINE, "--console-in", "-", R.image()],
+                        [R.QEMU] + R.QEMU_ARGS + ["-kernel", R.image()], marks, R.image(), what=what))
+    X = _linux("x86_microvm")
+    out.append(Boot("x86", ["-M", X.MACHINE, "--console-in", "-", X.image()],
+                    ["qemu-system-x86_64"] + X.QEMU_ARGS + ["-kernel", X.image()], br, X.image(),
+                    what="Buildroot x86-64 on microvm through qboot, to the login"))
+    XT = _linux("xtensa_lx60")
+    out.append(Boot("xtensa", ["-M", XT.MACHINE, "--console-in", "-", XT.IMAGE],
+                    [XT.QEMU] + XT.QEMU_ARGS + ["-kernel", XT.IMAGE], br, XT.IMAGE,
+                    what="Buildroot Xtensa dc233c on lx60, to the login"))
+    S = _linux("tfa_virt")
+    out.append(Boot("secure", ["-M", S.MACHINE, "--console-in", "-", os.path.join(S.IMG, "Image")],
+                    S.qemu_cmd("{serial2}"), [("login", rb"ladybug login: $", 1, None)],
+                    os.path.join(S.IMG, "Image"),
+                    what="TF-A BL1/BL2/BL31, OP-TEE and Linux 6.12, to the login"))
+    import oracle_esp32 as E  # noqa: E402
+    import oracle_esp32c3 as C3  # noqa: E402
+    for n, mod, machine, flash_dir in (("esp32", "esp32_hello", "esp32", "esp32"),
+                                       ("esp32c3", "esp32c3_hello", None, "esp32c3"),
+                                       ("esp32s3", "esp32s3_hello", "esp32s3", "esp32s3")):
+        H = _linux(mod)
+        efuse = os.path.join(os.path.dirname(H.FLASH), "efuse.bin")
+        if machine:
+            q = E.command(H.FLASH, "{efuse}", "{serial}", E.ICOUNT, (), machine)
+        else:
+            q = C3.command(H.FLASH, "{efuse}", "{serial}", C3.ICOUNT)
+        out.append(Boot(n, ["--machine", H.MACHINE, "--max-insns", "400000000", H.FLASH], q,
+                        [("reset2", re.escape(H.MARK), 2, None)], H.FLASH, qemu_env={"LD_PRELOAD": "{shim}"},
+                        files=[efuse, H.ROM],
+                        what="ESP-IDF hello_world, two boots to the second software reset's ROM banner"))
+    return out
+
+
+def time_boot(argv, b, timeout, env=None, serial=None):
+    """Launch argv, follow its console (stdout, or the file `serial`) through
+    b's marks, typing each one's input; the seconds from launch to each mark,
+    or None from the first that never came."""
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL if serial else subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=env)
+    import select
+    buf, start, times = b"", 0, []
+    t0 = time.perf_counter()
+    try:
+        for label, rx, count, send in b["marks"]:
+            rxc = re.compile(rx, re.M)
+            while len(rxc.findall(buf[start:])) < count:
+                dead = p.poll() is not None
+                if time.perf_counter() - t0 > timeout:
+                    return times + [None] * (len(b["marks"]) - len(times)), buf
+                if serial:
+                    time.sleep(0.002)
+                    try:
+                        with open(serial, "rb") as f:
+                            buf = f.read()
+                    except FileNotFoundError:
+                        pass
+                else:
+                    r, _, _ = select.select([p.stdout], [], [], 0.05)
+                    if r:
+                        chunk = os.read(p.stdout.fileno(), 65536)
+                        buf += chunk
+                        dead = dead and not chunk
+                if dead and len(rxc.findall(buf[start:])) < count:
+                    return times + [None] * (len(b["marks"]) - len(times)), buf
+            times.append(time.perf_counter() - t0)
+            ms = list(rxc.finditer(buf, start))
+            start = ms[count - 1].end()
+            if send:
+                p.stdin.write(send)
+                p.stdin.flush()
+        return times, buf
+    finally:
+        p.kill()
+        p.wait()
+
+
+def qemu_run(b, work, timeout):
+    """One run of b's reference, its {serial}/{efuse}/{shim} filled in."""
+    serial = os.path.join(work, "serial.txt")
+    for f in (serial, os.path.join(work, "serial2.txt")):
+        if os.path.exists(f):
+            os.unlink(f)
+    subst = {"{serial}": serial, "{serial2}": os.path.join(work, "serial2.txt"),
+             "{efuse}": os.path.join(work, "efuse.bin")}
+    if b["files"]:
+        shutil.copyfile(b["files"][0], subst["{efuse}"])
+    env = None
+    if b["qemu_env"]:
+        import oracle_esp32c3 as C3  # noqa: E402
+        subst["{shim}"] = C3.rand_shim(work)
+        env = dict(os.environ)
+        for k, v in b["qemu_env"].items():
+            env[k] = subst.get(v, v)
+
+    def fill(a):
+        for k, v in subst.items():
+            a = a.replace(k, v)
+        return a
+    argv = [fill(a) for a in b["qemu"]]
+    uses_file = any("{serial}" in a for a in b["qemu"])
+    return time_boot(argv, b, timeout, env=env, serial=serial if uses_file else None)
+
+
+def bench_boots(builds, a, only, copies, results):
+    work = tempfile.mkdtemp(prefix="ladybug-bench-boot-")
+    rows = []
+    try:
+        for b in boots():
+            if only and b["name"] not in only:
+                continue
+            missing = [f for f in [b["image"]] + b["files"] if not os.path.exists(f)]
+            if missing or not shutil.which(b["qemu"][0]) and not os.path.exists(b["qemu"][0]):
+                print(f"{b['name']:<14} missing {missing[0] if missing else b['qemu'][0]}")
+                continue
+            lt = {label: [] for label, _, _ in builds}
+            qt = []
+            for _ in range(a.runs):
+                for label, exe, _inc in builds:
+                    cp = fresh_copy(exe, copies)
+                    try:
+                        t, buf = time_boot([cp, "emu"] + b["lb"], b, a.boot_timeout)
+                    finally:
+                        os.unlink(cp)
+                    lt[label].append(t)
+                    if a.keep:
+                        open(os.path.join(a.keep, f"{b['name']}.{label.replace('/', '_').replace(':', '_')}.console"),
+                             "wb").write(buf)
+                if not a.no_qemu:
+                    t, buf = qemu_run(b, work, a.boot_timeout)
+                    qt.append(t)
+                    if a.keep:
+                        open(os.path.join(a.keep, f"{b['name']}.qemu.console"), "wb").write(buf)
+            for i, (mark, _, _, _) in enumerate(b["marks"]):
+                qs = [t[i] for t in qt if t[i] is not None]
+                q = statistics.median(qs) if qs else None
+                for label, _exe, _inc in builds:
+                    ls = [t[i] for t in lt[label] if t[i] is not None]
+                    med = statistics.median(ls) if ls else None
+                    r = dict(median_s=med, runs_s=[t[i] for t in lt[label]], qemu_s=q,
+                             qemu_runs_s=[t[i] for t in qt], ratio=(med / q) if med and q else None)
+                    results[label][f"boot:{b['name']}:{mark}"] = r
+                    rows.append((b["name"], mark, label, r))
+                    short = os.path.basename(os.path.dirname(os.path.dirname(label))) if os.sep in label else label
+                    fmt = lambda v: f"{v:9.2f}" if v is not None else "        -"
+                    print(f"{b['name']:<14} {mark:<7} {short[:16]:<16} {fmt(med)} {fmt(q)} "
+                          f"{(format(r['ratio'], '.2f') + 'x') if r['ratio'] else '-':>8}"
+                          f"   runs {' '.join(f'{x:.1f}' if x else '-' for x in r['runs_s'])}"
+                          f" | qemu {' '.join(f'{x:.1f}' if x else '-' for x in r['qemu_runs_s'])}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return rows
+
+
 def build_commit(rev: str, cache: str) -> tuple[str, str]:
     sha = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=10", rev], check=True,
                          capture_output=True, text=True).stdout.strip()
@@ -457,6 +701,7 @@ def main(argv=None) -> int:
     global FLAGS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--list-boots", action="store_true")
     g.add_argument("--commit", nargs="+")
     g.add_argument("--ladybug", nargs="+")
     ap.add_argument("--runs", type=int, default=3)
@@ -467,8 +712,17 @@ def main(argv=None) -> int:
     ap.add_argument("--flags", default="")
     ap.add_argument("--fuzz", action="store_true")
     ap.add_argument("--cache", default=os.path.join(tempfile.gettempdir(), "ladybug-bench"))
+    ap.add_argument("--boots", action="store_true", help="the Linux and ESP boots instead (PLAN.md M26)")
+    ap.add_argument("--no-qemu", action="store_true", help="with --boots: ladybug's times alone")
+    ap.add_argument("--boot-timeout", type=float, default=3600)
+    ap.add_argument("--keep", help="with --boots: write each run's console into this directory")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
+    if a.list_boots:
+        for b in boots():
+            print(f"{b['name']:<14} {b['what']}")
+            print(f"{'':<14} marks: {', '.join(m[0] for m in b['marks'])}")
+        return 0
     FLAGS = a.flags.split()
 
     builds = []   # (label, exe, include_dir)
@@ -486,7 +740,7 @@ def main(argv=None) -> int:
 
     results = {label: {} for label, _, _ in builds}
     print(f"builds: {' '.join(l for l, _, _ in builds)}   runs={a.runs}" + (f"   flags: {a.flags}" if a.flags else ""))
-    for w in workloads():
+    for w in ([] if a.boots else workloads()):
         if only and w["name"] not in only:
             continue
         image = w["image"]
@@ -560,7 +814,13 @@ def main(argv=None) -> int:
             note = f"{per[label]['bad']} runs failed the output check" if per[label]["bad"] else ""
             print(f"{w['name']:<10} {label:<12} {r['insns']:>12} {med:>9.3f} {min(t):>8.3f} {r['mips']:>8.1f} "
                   f"{(f'{q:.3f}' if q else '-'):>8} {vs:>8}  {note}")
-    bench_fuzz(builds, a, only, copies, results)
+    if a.boots:
+        if a.keep:
+            os.makedirs(a.keep, exist_ok=True)
+        print(f"{'boot':<14} {'mark':<7} {'build':<16} {'ladybug':>9} {'qemu':>9} {'ratio':>8}")
+        bench_boots(builds, a, only, copies, results)
+    else:
+        bench_fuzz(builds, a, only, copies, results)
     shutil.rmtree(copies, ignore_errors=True)
     if a.json:
         with open(a.json, "w") as f:
