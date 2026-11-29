@@ -2455,7 +2455,10 @@ pub const Cpu = struct {
             sysreg(3, 0, 1, 0, 1) => r.actlr = v,
             sysreg(3, 0, 1, 0, 2) => {
                 r.cpacr = v & (3 << 20);
-                self.tb_flush = true;
+                // Whether SIMD&FP may run is in the block key (MODE_FP,
+                // `mode`), and an MSR ends its block with exit_tb, so the next
+                // lookup sees it: the blocks stay. (They all went here once;
+                // KVM writes CPTR_EL2 on every guest entry and exit.)
             },
             // A new table base or ASID changes what a VA means: the fast
             // path's TLB and the translated blocks (keyed by VA) go. The
@@ -2627,7 +2630,10 @@ pub const Cpu = struct {
             sysreg(3, 4, 1, 1, 1) => r.mdcr2 = v,
             sysreg(3, 4, 1, 1, 2) => {
                 r.cptr2 = v;
-                self.tb_flush = true;
+                // Whether SIMD&FP may run is in the block key (MODE_FP,
+                // `mode`), and an MSR ends its block with exit_tb, so the next
+                // lookup sees it: the blocks stay. (They all went here once;
+                // KVM writes CPTR_EL2 on every guest entry and exit.)
             },
             sysreg(3, 4, 1, 1, 3) => r.hstr = v,
             sysreg(3, 4, 1, 1, 7) => r.hacr = v,
@@ -2685,7 +2691,10 @@ pub const Cpu = struct {
             sysreg(3, 6, 1, 1, 1) => r.sder32 = v,
             sysreg(3, 6, 1, 1, 2) => {
                 r.cptr3 = v;
-                self.tb_flush = true;
+                // Whether SIMD&FP may run is in the block key (MODE_FP,
+                // `mode`), and an MSR ends its block with exit_tb, so the next
+                // lookup sees it: the blocks stay. (They all went here once;
+                // KVM writes CPTR_EL2 on every guest entry and exit.)
             },
             sysreg(3, 6, 1, 3, 1) => r.mdcr3 = v,
             sysreg(3, 6, 2, 0, 0) => {
