@@ -378,6 +378,11 @@ pub fn Hart(comptime xlen: u8) type {
             /// Halves of the address space whose translations may have changed
             /// since the engine last asked (bit 0 below 0x80000000, bit 1 above).
             remap: u2 = 0,
+            /// The PMP entries that are on, in order, with their ranges
+            /// (`pmpSync`, wherever pmpcfg or pmpaddr can change): what
+            /// pmpCheck walks. A cache of the CSRs, not state of its own.
+            pmp_on: [16]PmpOn = undefined,
+            pmp_n: u8 = 0,
             /// Why the last translation failed, for the exception it becomes.
             mmu_fault: enum { page, access } = .access,
             /// ... on an H hart: QEMU's raise_mmu_exception inputs.
@@ -473,6 +478,7 @@ pub fn Hart(comptime xlen: u8) type {
                 self.stop = null;
                 self.redirect = false;
                 self.remap = 3;
+                self.pmpSync();
                 self.space.tlb.flush();
             }
 
@@ -640,6 +646,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// What translation depends on changed (PMP, and with RV-3 satp): the
             /// fast path forgets, and blocks are checked again before they run.
             fn mappingChanged(self: *Cpu) void {
+                self.pmpSync();
                 self.space.tlb.flush();
                 if (self.hasH()) self.qtlb.flush();
                 self.remap = 3;
@@ -688,7 +695,39 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// The PMP's answer for [lo, hi) at privilege `p`: allowed, denied, or
             /// (`partial`) an entry covers only some of it.
-            fn pmpCheck(self: *const Cpu, lo: u64, hi: u64, kind: emu.space.AccessKind, p: Priv) enum { allow, deny, partial } {
+            const PmpOn = struct { lo: u64, hi: u64, cfg: u8 };
+            const PmpAnswer = enum { allow, deny, partial };
+
+            fn pmpSync(self: *Cpu) void {
+                var n: u8 = 0;
+                for (0..16) |i| {
+                    const r = self.pmpRange(i) orelse continue;
+                    self.pmp_on[n] = .{ .lo = r.lo, .hi = r.hi, .cfg = self.pmpCfg(i) };
+                    n += 1;
+                }
+                self.pmp_n = n;
+            }
+
+            /// As `pmpCheckCsr`, from the entries `pmpSync` gathered.
+            fn pmpCheck(self: *const Cpu, lo: u64, hi: u64, kind: emu.space.AccessKind, p: Priv) PmpAnswer {
+                const got: PmpAnswer = for (self.pmp_on[0..self.pmp_n]) |e| {
+                    if (e.hi <= lo or e.lo >= hi) continue;
+                    if (e.lo > lo or e.hi < hi) break .partial;
+                    if (p == .machine and e.cfg & 0x80 == 0) break .allow;
+                    const need: u8 = switch (kind) {
+                        .read => 1,
+                        .write => 2,
+                        .fetch => 4,
+                    };
+                    break if (e.cfg & need != 0) .allow else .deny;
+                } else if (p == .machine) .allow else .deny;
+                // A site that changes the PMP without pmpSync shows here.
+                if (std.debug.runtime_safety) std.debug.assert(got == self.pmpCheckCsr(lo, hi, kind, p));
+                return got;
+            }
+
+            /// The PMP's answer read from the CSRs themselves.
+            fn pmpCheckCsr(self: *const Cpu, lo: u64, hi: u64, kind: emu.space.AccessKind, p: Priv) PmpAnswer {
                 for (0..16) |i| {
                     const r = self.pmpRange(i) orelse continue;
                     if (r.hi <= lo or r.lo >= hi) continue;
