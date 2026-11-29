@@ -5538,10 +5538,15 @@ armv7 is 3.5x with neither flushes nor translation in its profile, and
 the remaining SMP gap (armv7-smp2 4.9x against 3.5x on one core) is the
 round-robin's turn changes, each of which still flushes the fast TLB.
 
-*Findings outside SP-2 (not fixed):* `clearCodePages` (every full
-flush) unsets the code bit of every page for every core, so after one
-core flushes, the other cores' blocks on those pages no longer see
-writes to them; and `invalidateWritten`/`dropStale` still scan the whole
+*Findings outside SP-2:* `clearCodePages` (every full
+flush) unset the code bit of every page for every core, so after one
+core flushed, the other cores' blocks on those pages no longer saw
+writes to them -- and `takeWrittenCode` did the same for one page, when
+another core had translated it again since. *(Fixed 2026-11-29: each
+region keeps a code-page bitset per core, `code` is their union, and a
+flush or a drop clears only the running core's; single-core spaces are
+unchanged. Unit test "one core's flush or drop leaves marked the pages
+another core runs code from".)* Not fixed: `invalidateWritten`/`dropStale` still scan the whole
 block cache per call (cheap now with the flag, but O(cache)) -- a
 page-to-blocks index would make them O(blocks on the page).
 

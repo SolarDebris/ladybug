@@ -547,7 +547,7 @@ pub const Session = struct {
                 slot.* = @unionInit(Core, F.name, .{ .cpu = cpu, .engine = undefined });
                 made += 1;
             }
-            self.sys.space.cores = n;
+            try self.sys.space.setCores(n);
         }
     }
 
