@@ -205,14 +205,97 @@ pub const Tlb = struct {
         first_write: bool = true,
     };
 
+    /// The privilege sets `select` keeps (QEMU's MMU indexes): an
+    /// architecture whose permissions depend on the privilege it runs at
+    /// keeps one set of entries per privilege, so a trap and its return
+    /// switch sets rather than empty the one.
+    pub const sets = 4;
+    const Saved = struct {
+        valid: bool = false,
+        /// Slots that may hold a tag (a bit per 64): only those are copied.
+        used: u64 = 0,
+        entries: [size]Entry = @splat(.{}),
+    };
+
     entries: [size]Entry = @splat(.{}),
     /// Fills an entry for the page holding `addr`, or returns null: the
     /// slow path only, this time and next.
     fill: *const fn (ctx: *anyopaque, addr: u64) ?Entry,
     ctx: *anyopaque,
+    /// The set `entries` is (`select`; `unknown` after a flush, until the
+    /// next select says which), and which groups of it (a bit per
+    /// `size / 64` slots) a miss has written since it was last empty.
+    cur: u8 = unknown,
+    used: u64 = 0,
+    saved: [sets]Saved = @splat(.{}),
 
+    /// Forget every entry of every set: whatever a translation, a
+    /// permission or a page's standing gave them may have changed.
     pub fn flush(self: *Tlb) void {
-        self.entries = @splat(.{});
+        self.clearGroups(&self.entries, self.used);
+        self.used = 0;
+        self.cur = unknown;
+        for (&self.saved) |*s| s.valid = false;
+    }
+
+    const unknown: u8 = 0xff;
+
+    fn clearGroups(_: *Tlb, e: *[size]Entry, used: u64) void {
+        if (used == 0) return;
+        if (used == ~@as(u64, 0)) {
+            e.* = @splat(.{});
+            return;
+        }
+        var u = used;
+        while (u != 0) : (u &= u - 1) {
+            const g: usize = @ctz(u);
+            @memset(e[g * group ..][0..group], .{});
+        }
+    }
+
+    const group = size / 64;
+    comptime {
+        std.debug.assert(size % 64 == 0);
+    }
+
+    /// Run at privilege set `key` (< `sets`) from now on: the entries the
+    /// current one holds are kept for its return, and `key`'s come back
+    /// as they were if nothing flushed them meanwhile. Exact as a flush
+    /// is: what an entry says depends only on the translation and the
+    /// privilege it was filled under, every change of the translation (or
+    /// of anything else an entry caches) flushes every set, so an entry
+    /// that comes back is what a fill would give now.
+    pub fn select(self: *Tlb, key: u8) void {
+        std.debug.assert(key < sets);
+        if (key == self.cur) return;
+        var u: u64 = undefined;
+        // The set leaving: copy what it holds (only its used groups). Since
+        // a flush nobody said which privilege filled the entries (several
+        // cores share one space; each switch flushes): they are dropped.
+        if (self.cur != unknown) {
+            const out = &self.saved[self.cur];
+            self.clearGroups(&out.entries, out.used);
+            u = self.used;
+            while (u != 0) : (u &= u - 1) {
+                const g: usize = @ctz(u);
+                @memcpy(out.entries[g * group ..][0..group], self.entries[g * group ..][0..group]);
+            }
+            out.used = self.used;
+            out.valid = true;
+        }
+        // The set arriving: its entries, or none.
+        self.clearGroups(&self.entries, self.used);
+        self.used = 0;
+        const in = &self.saved[key];
+        if (in.valid) {
+            u = in.used;
+            while (u != 0) : (u &= u - 1) {
+                const g: usize = @ctz(u);
+                @memcpy(self.entries[g * group ..][0..group], in.entries[g * group ..][0..group]);
+            }
+            self.used = in.used;
+        }
+        self.cur = key;
     }
 
     /// The page's slot. The low bits of the page number alone would put
@@ -232,12 +315,15 @@ pub const Tlb = struct {
     pub fn miss(self: *Tlb, addr: u64) void {
         const s = self.slot(addr);
         if (s.tag == addr >> page_shift) return;
+        const i = (@intFromPtr(s) - @intFromPtr(&self.entries)) / @sizeOf(Entry);
         if (self.fill(self.ctx, addr)) |e| {
             s.* = e;
+            self.used |= @as(u64, 1) << @intCast(i / group);
         } else if (!s.read) {
             // Never evict a mapped page for the memory of a miss: a device
             // page sharing a slot with a busy RAM page would thrash it.
             s.* = .{ .tag = addr >> page_shift };
+            self.used |= @as(u64, 1) << @intCast(i / group);
         }
     }
 };
@@ -1224,6 +1310,54 @@ fn globals(b: *Block) ![4]TempRef {
         try b.addGlobal("r2", .i32, @offsetOf(TestState, "r2")),
         try b.addGlobal("r3", .i32, @offsetOf(TestState, "r3")),
     };
+}
+
+test "the soft TLB keeps a set of entries per privilege, and a flush drops them all" {
+    const T = struct {
+        var fills: usize = 0;
+        var byte: [Tlb.page_size]u8 = undefined;
+        fn fill(_: *anyopaque, addr: u64) ?Tlb.Entry {
+            fills += 1;
+            return .{ .tag = addr >> Tlb.page_shift, .host = &byte, .read = true, .write = (addr >> 20) & 1 == 0 };
+        }
+    };
+    var dummy: u8 = 0;
+    var tlb = Tlb{ .fill = T.fill, .ctx = &dummy };
+    // Unknown after creation: the first select drops what was filled.
+    tlb.miss(0x1000);
+    tlb.select(1);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    tlb.miss(0x1000);
+    tlb.miss(0x20_8000);
+    try testing.expect(tlb.slot(0x1000).tag == 1);
+    // Set 0 starts empty; set 1's entries come back.
+    tlb.select(0);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    try testing.expect(tlb.slot(0x20_8000).tag == Tlb.no_tag);
+    tlb.miss(0x5000);
+    tlb.select(1);
+    try testing.expect(tlb.slot(0x1000).tag == 1);
+    try testing.expect(tlb.slot(0x20_8000).tag == 0x208);
+    try testing.expect(tlb.slot(0x5000).tag == Tlb.no_tag);
+    tlb.select(0);
+    try testing.expect(tlb.slot(0x5000).tag == 5);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    // A flush forgets every set, and the next select keeps nothing.
+    tlb.flush();
+    tlb.miss(0x7000);
+    tlb.select(1);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    try testing.expect(tlb.slot(0x7000).tag == Tlb.no_tag);
+    tlb.select(0);
+    try testing.expect(tlb.slot(0x5000).tag == Tlb.no_tag);
+    try testing.expect(tlb.slot(0x7000).tag == Tlb.no_tag);
+    // Every slot used: the whole set moves.
+    var i: u64 = 0;
+    while (i < Tlb.size) : (i += 1) tlb.miss(i << Tlb.page_shift);
+    tlb.select(2);
+    tlb.select(0);
+    i = 0;
+    while (i < Tlb.size) : (i += 1) try testing.expect(tlb.slot(i << Tlb.page_shift).tag == i);
 }
 
 test "arithmetic leaves the right values in the globals" {

@@ -612,8 +612,11 @@ pub const Cpu = struct {
     fn setCpl(self: *Cpu, c: u2) void {
         if (self.sys.cpl == c) return;
         self.sys.cpl = c;
-        // The U/S checks the fast path cached were the old CPL's.
-        self.space.tlb.flush();
+        // The U/S checks the fast path cached were the old CPL's: CPL 3
+        // and the rest have a set of entries each (QEMU's mmu_idx; a fill
+        // asks only whether the CPL is 3), so a change between them
+        // switches sets.
+        self.space.tlb.select(@intFromBool(c == 3));
     }
 
     fn pagingRegs(self: *const Cpu) paging.Regs {

@@ -709,8 +709,9 @@ pub const Cpu = struct {
         }
         s.ctl = (s.ctl & ~@as(u32, 0x1f)) | new;
         // Privilege decides what the fast path may cache under the MMU:
-        // crossing into or out of User mode drops it.
-        if ((old == MODE_USR) != (new == MODE_USR) and self.space.mmu != null) self.space.tlb.flush();
+        // User mode and the rest have a set of entries each (QEMU's
+        // mmu_idx), so crossing between them switches sets.
+        if ((old == MODE_USR) != (new == MODE_USR)) self.space.tlb.select(@intFromBool(new == MODE_USR));
     }
 
     /// Write the CPSR (an exception return, or MSR with `mask` per byte:

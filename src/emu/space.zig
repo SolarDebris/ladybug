@@ -426,6 +426,13 @@ pub const AddressSpace = struct {
     written: [written_max]u64 = undefined,
     written_n: u8 = 0,
     written_all: bool = false,
+    /// With several cores: the code pages the running core itself wrote
+    /// since its engine last looked -- what the other cores' engines are
+    /// told (`takeWrittenCode`). Not `written`, which also holds what the
+    /// others told this one: passing those back made every code write
+    /// bounce between two cores' engines at every turn for the rest of
+    /// the run, each dropping and retranslating the page's blocks.
+    own_written: PeerWritten = .{},
     /// With several cores (PLAN.md M19): the core making the accesses now
     /// (`switchCore`), how many there are, and per core the code pages
     /// another core's engine took (`takeWrittenCode`) that this core's
@@ -1106,8 +1113,12 @@ pub const AddressSpace = struct {
     fn noteCodeWrite(self: *AddressSpace, r: *const Region, page: usize) void {
         self.code_written = true;
         if (self.smc_exit) |p| p.* = true;
-        if (self.written_all) return;
+        if (self.written_all) {
+            if (self.cores > 1) self.own_written.add(codeKey(self.regionIndex(r), page));
+            return;
+        }
         const key = codeKey(self.regionIndex(r), page);
+        if (self.cores > 1) self.own_written.add(key);
         for (self.written[0..self.written_n]) |k| if (k == key) return;
         if (self.written_n == written_max) {
             self.written_all = true;
@@ -1127,12 +1138,17 @@ pub const AddressSpace = struct {
             self.written_n = 0;
             self.written_all = false;
         }
-        // Every other core's engine has blocks of its own to drop.
-        if (self.cores > 1) for (0..self.cores) |c| {
-            if (c == self.core) continue;
-            const p = &self.peer_written[c];
-            if (self.written_all) p.all = true else for (self.written[0..self.written_n]) |k| p.add(k);
-        };
+        // Every other core's engine has blocks of its own to drop on the
+        // pages this core wrote (what the others wrote, they were told).
+        if (self.cores > 1) {
+            const own = &self.own_written;
+            defer own.* = .{};
+            for (0..self.cores) |c| {
+                if (c == self.core) continue;
+                const p = &self.peer_written[c];
+                if (own.all) p.all = true else for (own.keys[0..own.n]) |k| p.add(k);
+            }
+        }
         if (self.written_all) return null;
         for (self.written[0..self.written_n]) |k| {
             const ri: usize = @intCast(k >> 32);
@@ -1833,6 +1849,32 @@ test "writes mark pages dirty, and a write to code is noticed" {
     try testing.expect(s.code_written);
     s.clearCodePages();
     try testing.expect(!s.code_written);
+}
+
+test "a code write reaches the other core's engine once, and does not come back" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    s.cores = 2;
+    try s.addRam("sram", 0x2000_0000, 0x4000);
+    _ = try s.fetch(0x2000_3000, 2, .little);
+    // Core 0 writes the code page: its engine drops it, core 1's is told.
+    s.switchCore(0);
+    try s.store(0x2000_3004, 4, .little, 0);
+    try testing.expectEqual(1, s.takeWrittenCode().?.len);
+    try testing.expectEqual(1, s.peer_written[1].n);
+    // Core 1's engine drops it at its turn, and tells core 0 nothing.
+    s.switchCore(1);
+    try testing.expect(s.code_written);
+    try testing.expectEqual(1, s.takeWrittenCode().?.len);
+    try testing.expectEqual(0, s.peer_written[0].n);
+    s.switchCore(0);
+    try testing.expect(!s.code_written);
+    // A write of core 1's own (the page translated again) does go to core 0.
+    _ = try s.fetch(0x2000_3000, 2, .little);
+    s.switchCore(1);
+    try s.store(0x2000_3008, 4, .little, 0);
+    _ = s.takeWrittenCode();
+    try testing.expectEqual(1, s.peer_written[0].n);
 }
 
 test "a host write dirties every page it covers, and notices code" {

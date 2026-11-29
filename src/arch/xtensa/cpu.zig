@@ -469,7 +469,9 @@ pub fn Core(comptime cfg: Config) type {
 
             fn enter(self: *Cpu, src: u32, off: u32, number: u32) void {
                 self.state.pc = self.vector(off);
-                self.space.tlb.flush();
+                // PS.EXCM is set: ring 0's set of the fast path's entries
+                // (QEMU's mmu_idx is the ring).
+                self.space.tlb.select(self.cringOf());
                 if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = number, .from = src, .to = self.state.pc });
             }
 
@@ -1109,6 +1111,12 @@ pub fn Core(comptime cfg: Config) type {
                     SR.INTSET => sr[SR.INTSET] |= v & comptime cfg.typeMask(.software),
                     SR.IBREAKENABLE => sr[n] = v & ((@as(u32, 1) << @intCast(cfg.nibreak)) - 1),
                     SR.INTCLEAR => sr[SR.INTSET] &= ~(v & comptime (cfg.typeMask(.software) | cfg.typeMask(.edge))),
+                    // What a translation reads besides RASID: the fast path's
+                    // sets outlive exceptions, so they go here too.
+                    SR.DTLBCFG, SR.ITLBCFG, SR.PTEVADDR => {
+                        sr[n] = v;
+                        self.space.tlb.flush();
+                    },
                     else => sr[n] = v,
                 }
                 self.exit_request = true;
@@ -1120,7 +1128,8 @@ pub fn Core(comptime cfg: Config) type {
                 const o: u32 = @truncate(args[0]);
                 const level: u32 = @truncate(args[1]);
                 const sr = &self.state.sr;
-                self.space.tlb.flush();
+                // The ring PS gives after the return: its set of entries.
+                defer self.space.tlb.select(self.cringOf());
                 switch (o) {
                     lift.Rfx.rfe => {
                         sr[SR.PS] &= ~PS.excm;
@@ -1215,7 +1224,7 @@ pub fn Core(comptime cfg: Config) type {
                 const self = from(ctx);
                 const old: u32 = @truncate(args[0]);
                 const old_cring: u32 = if (old & PS.excm != 0) 0 else (old & PS.ring) >> PS.ring_shift;
-                if (old_cring != self.cringOf()) self.space.tlb.flush();
+                if (old_cring != self.cringOf()) self.space.tlb.select(self.cringOf());
                 return 0;
             }
 

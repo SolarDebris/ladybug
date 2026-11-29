@@ -105,6 +105,10 @@ pub const Tb = struct {
     halves: u2 = 0,
     seen: [2]u32 = .{ 0, 0 },
 
+    /// Being dropped (`invalidateWritten`, `evict`, `dropStale`): the
+    /// survivors' links to it are cut by looking here, not up in a set.
+    dying: bool = false,
+
     pub const pages_unknown: u8 = 0xff;
 
     pub fn onPage(self: *const Tb, key: u64) bool {
@@ -212,7 +216,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             self.settle();
             self.last_exit = .none;
             self.jump_cache = @splat(null);
-            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            var dead: std.ArrayList(*Tb) = .empty;
             defer dead.deinit(self.gpa);
             var dead_keys: std.ArrayList(Key) = .empty;
             defer dead_keys.deinit(self.gpa);
@@ -220,22 +224,15 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             while (it.next()) |e| {
                 const tb = e.value_ptr.*;
                 if (self.current(tb)) continue;
-                try dead.put(self.gpa, tb, {});
+                try dead.append(self.gpa, tb);
                 try dead_keys.append(self.gpa, e.key_ptr.*);
             }
-            if (self.cache.count() - dead.count() > self.max_blocks / 4 * 3) {
+            if (self.cache.count() - dead.items.len > self.max_blocks / 4 * 3) {
                 self.flush();
                 return;
             }
             for (dead_keys.items) |k| _ = self.cache.remove(k);
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                const tb = p.*;
-                self.unlinkFrom(tb, &dead);
-                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
-            }
-            var di = dead.keyIterator();
-            while (di.next()) |p| self.freeTb(p.*);
+            self.dropDead(dead.items);
             self.stats.evictions += 1;
         }
 
@@ -265,7 +262,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
             }
 
-            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
+            var dead: std.ArrayList(*Tb) = .empty;
             defer dead.deinit(self.gpa);
             var dead_keys: std.ArrayList(Key) = .empty;
             defer dead_keys.deinit(self.gpa);
@@ -276,7 +273,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                     if (tb.onPage(k)) break true;
                 } else false;
                 if (hit) {
-                    try dead.put(self.gpa, tb, {});
+                    try dead.append(self.gpa, tb);
                     try dead_keys.append(self.gpa, e.key_ptr.*);
                     continue;
                 }
@@ -292,27 +289,30 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                     }
                 }
             }
-            if (dead.count() == 0) return;
+            if (dead.items.len == 0) return;
             for (dead_keys.items) |k| _ = self.cache.remove(k);
-
-            // Unlink the survivors from the dead, then free the dead.
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                const tb = p.*;
-                self.unlinkFrom(tb, &dead);
-                if (tb.trace) |tr| self.unlinkFrom(tr, &dead);
-            }
-            var di = dead.keyIterator();
-            while (di.next()) |p| self.freeTb(p.*);
+            self.dropDead(dead.items);
             self.stats.invalidations += 1;
         }
 
-        pub fn unlinkFrom(self: *Self, tb: *Tb, dead: *const std.AutoHashMapUnmanaged(*Tb, void)) void {
-            _ = self;
-            for (&tb.next) |*n| if (n.*) |t| if (dead.contains(t)) {
+        /// Free `dead` (already out of the cache), first cutting every
+        /// survivor's link to one of them.
+        pub fn dropDead(self: *Self, dead: []const *Tb) void {
+            for (dead) |tb| tb.dying = true;
+            var live = self.cache.valueIterator();
+            while (live.next()) |p| {
+                const tb = p.*;
+                unlinkFrom(tb);
+                if (tb.trace) |tr| unlinkFrom(tr);
+            }
+            for (dead) |tb| self.freeTb(tb);
+        }
+
+        pub fn unlinkFrom(tb: *Tb) void {
+            for (&tb.next) |*n| if (n.*) |t| if (t.dying) {
                 n.* = null;
             };
-            if (tb.opt) |o| for (&o.exit_succ) |*n| if (n.*) |t| if (dead.contains(t)) {
+            if (tb.opt) |o| for (&o.exit_succ) |*n| if (n.*) |t| if (t.dying) {
                 n.* = null;
             };
         }
@@ -406,15 +406,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             self.last_exit = .none;
             self.jump_cache = @splat(null);
             _ = self.cache.remove(key);
-            var dead: std.AutoHashMapUnmanaged(*Tb, void) = .empty;
-            defer dead.deinit(self.gpa);
-            try dead.put(self.gpa, tb, {});
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                self.unlinkFrom(p.*, &dead);
-                if (p.*.trace) |tr| self.unlinkFrom(tr, &dead);
-            }
-            self.freeTb(tb);
+            self.dropDead(&.{tb});
         }
 
         pub fn lookup(self: *Self, pc: u64, mode: u64) (TranslateError || Allocator.Error)!*Tb {
