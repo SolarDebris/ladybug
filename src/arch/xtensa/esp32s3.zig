@@ -75,7 +75,9 @@ pub const State = extern struct {
     stat_vector_sel: [NCPU]u32 = @splat(1),
     scratch: [8]u32 = @splat(0),
     soc_clk: u32 = 0,
-    rtc_fastclk: u32 = 0,
+    // esp32s3_rtc_cntl_init: the slow clock RC, the fast clock 8 MHz, the
+    // SoC on the crystal.
+    rtc_fastclk: u32 = 1,
     rtc_slowclk: u32 = 0,
     slowclk_freq: u32 = 150000,
     sw_cpu_stall: u32 = 0,

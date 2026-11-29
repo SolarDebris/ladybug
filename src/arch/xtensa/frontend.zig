@@ -273,6 +273,9 @@ pub const Esp32s3 = struct {
 
     pub const name = "xtensa_esp32s3";
     pub const arch_names = "xtensa (cpu esp32s3)";
+    /// Every kick ends the round (session.zig's `Smp.kick_all`): the fork's
+    /// round-robin as -M esp32s3's traces show it.
+    pub const rr_kick_all = {};
     pub const Cpu = C.Cpu;
     pub const State = cpu_mod.State;
     pub const status_reg = "ps";

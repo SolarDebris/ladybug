@@ -529,7 +529,7 @@ pub const Session = struct {
         } else {
             const gpa = self.gpa;
             self.smp = try gpa.create(Smp);
-            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1 };
+            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1, .kick_all = comptime @hasDecl(F, "rr_kick_all") };
             self.smp.?.resetSchedule();
             self.extra = try gpa.alloc(Core, n - 1);
             var made: usize = 0;
@@ -1590,6 +1590,13 @@ pub const Session = struct {
         fresh: [max_cores]bool = @splat(false),
         /// The turn under way is such a first one.
         fresh_turn: bool = false,
+        /// Every kick is round-robin TCG's kick of all the vCPUs
+        /// (rr_kick_vcpu_thread: qemu_cpu_kick, qemu_timer_notify_cb, the due
+        /// deadline icount_handle_deadline notifies at the top of rr's loop),
+        /// as a frontend declaring `rr_kick_all` has it (the ESP32-S3,
+        /// PLAN.md M23 ESP-3): the running core takes its own exit request,
+        /// every other core's is left set.
+        kick_all: bool = false,
 
         pub const max_cores = emu.machine_file.max_cpus;
 
@@ -1662,7 +1669,8 @@ pub const Session = struct {
         fn resetSchedule(self: *Smp) void {
             const n = self.n;
             const tick = self.tick_ns;
-            self.* = .{ .n = n, .tick_ns = tick };
+            const ka = self.kick_all;
+            self.* = .{ .n = n, .tick_ns = tick, .kick_all = ka };
             // rr_start_kick_timer, as the vCPU thread starts.
             self.kick_at = self.kickPeriod();
         }
@@ -1702,7 +1710,7 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const sm = self.smp orelse return;
         if (sm.slice_left == null) return; // between turns: no core runs
-        if (at == emu.device.NOTIFY_ALL) return self.kickAll();
+        if (at == emu.device.NOTIFY_ALL or (sm.kick_all and at == 0)) return self.kickAll();
         var head: ?u64 = self.sys.nextMachineDeadline();
         for (0..self.coreCount()) |i| {
             if (core) |k| if (k == i) continue;
@@ -1719,6 +1727,7 @@ pub const Session = struct {
             // others must be later.
             if (head) |h| if (h < at) return;
         } else if (head) |h| if (h <= at) return;
+        if (sm.kick_all) return self.kickAll();
         const i = sm.next orelse return;
         sm.kicked = true;
         switch (self.coreAt(i).*) {
@@ -1867,7 +1876,13 @@ pub const Session = struct {
             inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "runQueuedWork")) c.cpu.runQueuedWork(),
         };
         // icount_handle_deadline: what is due now fires (the kick timer
-        // too, with no core running to kick).
+        // too, with no core running to kick). Its qemu_clock_notify kicks
+        // every vCPU (rr_kick_vcpu_thread): with `kick_all`, every exit
+        // request set -- this round ends before the first core runs, and the
+        // next at the second.
+        if (sm.kick_all) if (self.soonest(true)) |d| if (d <= sm.clock) {
+            for (0..sm.n) |k| sm.exit_req[k] = true;
+        };
         self.serviceAt(sm.clock);
         if (sm.kick_at.? <= sm.clock) sm.kick_at = sm.clock + sm.kickPeriod();
         const limit = self.limitNow();
