@@ -58,7 +58,9 @@ fn reg(w: *Writer, n: u32) Error!void {
 }
 
 /// Capstone's name for CSR `n`, or its number in decimal.
-fn csr(w: *Writer, n: u32) Error!void {
+fn csr(w: *Writer, n: u32, h: bool) Error!void {
+    // An H hart's (PLAN.md M24 RVF-4): LLVM's names, capstone 5 has none.
+    if (h) if (hCsrName(n)) |s| return w.writeAll(s);
     const name: ?[]const u8 = switch (n) {
         0x000 => "ustatus",
         0x001 => "fflags",
@@ -134,6 +136,84 @@ fn csr(w: *Writer, n: u32) Error!void {
     }
 }
 
+/// The H CSRs' names (LLVM's).
+fn hCsrName(n: u32) ?[]const u8 {
+    return switch (n) {
+        0x200 => "vsstatus",
+        0x204 => "vsie",
+        0x205 => "vstvec",
+        0x240 => "vsscratch",
+        0x241 => "vsepc",
+        0x242 => "vscause",
+        0x243 => "vstval",
+        0x244 => "vsip",
+        0x280 => "vsatp",
+        0x34a => "mtinst",
+        0x34b => "mtval2",
+        0x600 => "hstatus",
+        0x602 => "hedeleg",
+        0x603 => "hideleg",
+        0x604 => "hie",
+        0x605 => "htimedelta",
+        0x606 => "hcounteren",
+        0x607 => "hgeie",
+        0x60a => "henvcfg",
+        0x643 => "htval",
+        0x644 => "hip",
+        0x645 => "hvip",
+        0x64a => "htinst",
+        0x680 => "hgatp",
+        0xe12 => "hgeip",
+        else => null,
+    };
+}
+
+/// HLV/HLVX/HSV and HFENCE (an H hart's), as LLVM prints them; null for
+/// any other SYSTEM instruction.
+fn hypInsn(comptime xlen: u8, w: *Writer, x: u32) Error!?bool {
+    const rd = bits(x, 11, 7);
+    const rs1 = bits(x, 19, 15);
+    const rs2 = bits(x, 24, 20);
+    const f3 = bits(x, 14, 12);
+    const f7 = x >> 25;
+    if (f3 == 0) {
+        if (rd != 0 or (f7 != 0x11 and f7 != 0x31)) return null;
+        try w.writeAll(if (f7 == 0x11) "hfence.vvma" else "hfence.gvma");
+        if (rs1 != 0 or rs2 != 0) try w.print(" {s}", .{reg_names[rs1]});
+        if (rs2 != 0) try w.print(", {s}", .{reg_names[rs2]});
+        return true;
+    }
+    if (f3 != 4) return null;
+    const rv64 = xlen == 64;
+    const store: ?[]const u8 = switch (f7) {
+        0x31 => "hsv.b",
+        0x33 => "hsv.h",
+        0x35 => "hsv.w",
+        0x37 => if (rv64) "hsv.d" else null,
+        else => null,
+    };
+    if (store) |mn| {
+        if (rd != 0) return false;
+        try w.print("{s} {s}, ({s})", .{ mn, reg_names[rs2], reg_names[rs1] });
+        return true;
+    }
+    const mn: ?[]const u8 = switch (f7 << 5 | rs2) {
+        0x30 << 5 | 0 => "hlv.b",
+        0x30 << 5 | 1 => "hlv.bu",
+        0x32 << 5 | 0 => "hlv.h",
+        0x32 << 5 | 1 => "hlv.hu",
+        0x32 << 5 | 3 => "hlvx.hu",
+        0x34 << 5 | 0 => "hlv.w",
+        0x34 << 5 | 1 => if (rv64) "hlv.wu" else null,
+        0x34 << 5 | 3 => "hlvx.wu",
+        0x36 << 5 | 0 => if (rv64) "hlv.d" else null,
+        else => null,
+    };
+    const m = mn orelse return false;
+    try w.print("{s} {s}, ({s})", .{ m, reg_names[rd], reg_names[rs1] });
+    return true;
+}
+
 /// A fence's predecessor or successor set: some of `iorw`, or capstone's
 /// "unknown" for none.
 fn fenceSet(w: *Writer, s: u32) Error!void {
@@ -160,7 +240,7 @@ pub fn formatExt(comptime xlen: u8, ext: Ext, w: *Writer, x: u32, pc: u64) Error
     _ = pc;
     if (x & 3 != 3) return compressed(xlen, ext, w, x & 0xffff);
     if (try extra(xlen, ext, w, x)) |done| return done;
-    return full(xlen, w, x);
+    return full(xlen, ext.h, w, x);
 }
 
 /// A listing of `code` at `at`: a line per instruction, 2 or 4 bytes; what
@@ -211,7 +291,7 @@ fn listingE(comptime xlen: u8, ext: Ext, w: *Writer, code: []const u8, at: if (x
 
 // -- 32-bit instructions --------------------------------------------------
 
-fn full(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
+fn full(comptime xlen: u8, h: bool, w: *Writer, x: u32) Error!bool {
     const rv64 = xlen == 64;
     const rd = bits(x, 11, 7);
     const rs1 = bits(x, 19, 15);
@@ -441,7 +521,7 @@ fn full(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
                 try fenceSet(w, succ);
             }
         },
-        0x73 => return system(xlen, w, x),
+        0x73 => return system(xlen, h, w, x),
         0x2f => {
             if (f3 != 2 and !(rv64 and f3 == 3)) return false;
             const f5 = x >> 27;
@@ -477,11 +557,12 @@ fn full(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
     return true;
 }
 
-fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
+fn system(comptime xlen: u8, h: bool, w: *Writer, x: u32) Error!bool {
     const rd = bits(x, 11, 7);
     const rs1 = bits(x, 19, 15);
     const f3 = bits(x, 14, 12);
     const n = x >> 20;
+    if (h) if (try hypInsn(xlen, w, x)) |done| return done;
     if (f3 == 0) {
         switch (x) {
             0x0000_0073 => try w.writeAll("ecall"),
@@ -502,7 +583,7 @@ fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
     if (f3 == 4) return false;
     const fp: ?u2 = if (n >= 1 and n <= 3) @intCast(n) else null;
     const counter = (n >= 0xc00 and n <= 0xc02) or (n >= 0xc80 and n <= 0xc82);
-    _ = xlen; // capstone names RV32's rd*h on RV64 too
+    // (capstone names RV32's rd*h on RV64 too: xlen does not matter here)
     switch (f3) {
         1 => {
             if (fp) |f| {
@@ -514,12 +595,12 @@ fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
                     try w.writeAll("unimp");
                 } else {
                     try w.writeAll("csrw ");
-                    try csr(w, n);
+                    try csr(w, n, h);
                     try w.print(", {s}", .{reg_names[rs1]});
                 }
             } else {
                 try w.print("csrrw {s}, ", .{reg_names[rd]});
-                try csr(w, n);
+                try csr(w, n, h);
                 try w.print(", {s}", .{reg_names[rs1]});
             }
         },
@@ -532,15 +613,15 @@ fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
                     try w.print("rd{s}{s} {s}", .{ which, if (n >= 0xc80) "h" else "", reg_names[rd] });
                 } else {
                     try w.print("csrr {s}, ", .{reg_names[rd]});
-                    try csr(w, n);
+                    try csr(w, n, h);
                 }
             } else if (rd == 0) {
                 try w.writeAll("csrs ");
-                try csr(w, n);
+                try csr(w, n, h);
                 try w.print(", {s}", .{reg_names[rs1]});
             } else {
                 try w.print("csrrs {s}, ", .{reg_names[rd]});
-                try csr(w, n);
+                try csr(w, n, h);
                 try w.print(", {s}", .{reg_names[rs1]});
             }
         },
@@ -548,7 +629,7 @@ fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
             if (rd == 0) {
                 try w.writeAll("csrc ");
             } else try w.print("csrrc {s}, ", .{reg_names[rd]});
-            try csr(w, n);
+            try csr(w, n, h);
             try w.print(", {s}", .{reg_names[rs1]});
         },
         5, 6, 7 => {
@@ -558,7 +639,7 @@ fn system(comptime xlen: u8, w: *Writer, x: u32) Error!bool {
                 if (rd != 0) try w.print("{s}, ", .{reg_names[rd]});
             } else {
                 if (rd == 0) try w.print("csr{s}i ", .{base}) else try w.print("csrr{s}i {s}, ", .{ base, reg_names[rd] });
-                try csr(w, n);
+                try csr(w, n, h);
                 try w.writeAll(", ");
             }
             try imm(w, rs1);
@@ -1090,4 +1171,34 @@ test "RV64 lines as capstone's RISCV64 prints them" {
         try std.testing.expect(try formatX(64, &w, c.x, 0x1000));
         try std.testing.expectEqualStrings(c.s, w.buffered());
     }
+}
+
+test "an H hart's instructions and CSRs as LLVM prints them (PLAN.md M24 RVF-4)" {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { x: u32, s: ?[]const u8 }{
+        .{ .x = 0x6c05c573, .s = "hlv.d a0, (a1)" },
+        .{ .x = 0x6815c573, .s = "hlv.wu a0, (a1)" },
+        .{ .x = 0x6435c573, .s = "hlvx.hu a0, (a1)" },
+        .{ .x = 0x6ea5c073, .s = "hsv.d a0, (a1)" },
+        .{ .x = 0x62000073, .s = "hfence.gvma" },
+        .{ .x = 0x22b50073, .s = "hfence.vvma a0, a1" },
+        .{ .x = 0x60002573, .s = "csrr a0, hstatus" },
+        .{ .x = 0x28059073, .s = "csrw vsatp, a1" },
+        .{ .x = 0x6ea5c0f3, .s = null }, // HSV with rd != 0
+        .{ .x = 0x6425c573, .s = null }, // HLV.H with rs2 2
+    };
+    for (cases) |c| {
+        var w: Writer = .fixed(&buf);
+        const ok = try formatExt(64, .{ .h = true }, &w, c.x, 0x1000);
+        if (c.s) |want| {
+            try std.testing.expect(ok);
+            try std.testing.expectEqualStrings(want, w.buffered());
+        } else try std.testing.expect(!ok);
+    }
+    // Without H they are not instructions, and the CSRs are numbers.
+    var w: Writer = .fixed(&buf);
+    try std.testing.expect(!try formatExt(64, .{}, &w, 0x6c05c573, 0x1000));
+    w = .fixed(&buf);
+    try std.testing.expect(try formatExt(64, .{}, &w, 0x60002573, 0x1000));
+    try std.testing.expectEqualStrings("csrr a0, 1536", w.buffered());
 }

@@ -240,6 +240,14 @@ tracecheck.json):
                  tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
                  programs per XLEN against QEMU 11's gc hart, every
                  instruction's x, f and fcsr (PLAN.md M24)
+  riscv64-h-fuzz tools/riscv_fuzz_diff.py --oracle qemu --hyp: 30 random
+                 programs of H/VS/S/M CSR instructions, HLV/HSV, fences and
+                 mode changes into VS/VU against QEMU 11's rv64 with h=on,
+                 every instruction's x (PLAN.md M24 RVF-4)
+  riscv64h-kvm   linux/riscv_virt.py --h: Linux with KVM on the H hart boots
+                 a nested kernel under kvmtool to its panic, then the shell;
+                 the whole console QEMU's byte for byte (the ReleaseFast
+                 build; skipped without firmware/build_riscv64h.sh's images)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -247,11 +255,11 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
-                 the RISC-V32, RISC-V64 and RV64GC (M24) ones, the x86-64 one (from
+                 the RISC-V32, RISC-V64, RV64GC (M24) and RV64 H (RVF-4) ones, the x86-64 one (from
                  reset, through qboot), the Xtensa lx60 one and the AArch64
                  secure chain (TF-A, OP-TEE, Linux) against QEMU's trace, by
                  fingerprint; skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh, build_riscv64gc.sh,
+                 firmware/build_riscv32.sh, build_riscv64.sh, build_riscv64gc.sh, build_riscv64h.sh,
                  build_x86_64.sh,
                  build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp-, a64-smp-,
                  a64-smp-gicv3- and a32-smp-kernel the two-core boots
@@ -424,6 +432,10 @@ CHECKS = [
                         "--bitmanip", "--programs", "30", "--length", "60"], est=60),
     C("riscv64-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
                           "--bitmanip", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
+    # The H extension (PLAN.md M24 RVF-4): random programs in every mode,
+    # VS and VU included, against QEMU 11's rv64 with h=on.
+    C("riscv64-h-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--hyp",
+                         "--programs", "30", "--length", "80", "--xlen", "64"], est=120),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     # Xtensa's reference is binutils' objdump (capstone 5 has none), from
     # firmware/build_xtensa.sh's toolchain: skipped without it.
@@ -478,6 +490,18 @@ CHECKS = [
                                     "--machine", f"{REPO}/machines/riscv64gc-virt-linux.json",
                                     f"{REPO}/firmware/images/linux/riscv64gc/Image"],
       mem=1, est=230),
+    # The H hart's (M24, RVF-4: KVM built in; OpenSBI with H); skipped
+    # without the image (firmware/build_riscv64h.sh).
+    C("riscv64h-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64h-virt.kernel.sha1",
+                                   "--machine", f"{REPO}/machines/riscv64h-virt-linux.json",
+                                   f"{REPO}/firmware/images/linux/riscv64h/Image"],
+      mem=1, est=230),
+    # ... and that image's whole boot -- KVM, the nested guest under lkvm, the
+    # shell -- its console QEMU's byte for byte (on the reference build: ~2.5G
+    # instructions).
+    C("riscv64h-kvm", [f"{HERE}/linux/riscv_virt.py", "--h", "--timeout", "900", "--ladybug", "{ref}",
+                       "--record", "{scratch}/riscv64h.console",
+                       "--compare", f"{HERE}/linux/expected/riscv64h-virt.qemu.console"], mem=1, est=60),
     # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
     # X86-6); skipped without the image (firmware/build_x86_64.sh).
     C("x86-kernel", KERNEL + [f"{HERE}/x86/expected/x86-microvm.kernel.sha1",

@@ -116,6 +116,16 @@ An ELF is entered at its entry in M-mode with the registers QEMU's reset ROM
 leaves; a part whose flash is executed in place (a SiFive FE310's QSPI at
 0x20000000) is a `rom` memory region named by `"flash"`.
 
+`"cpu": "rv64gch"` (with `"arch": "rv64gc"`) is the RV64 gc hart with the
+hypervisor extension, QEMU's `-cpu rv64,h=on` as
+`tests/firmware/oracle_riscv.py`'s `H_CPU64` pins it (PLAN.md M24 RVF-4):
+VS and VU modes, the h*/vs* CSRs, two-stage translation (Sv39x4/Sv48x4),
+HLV/HLVX/HSV and HFENCE, the guest-page and virtual-instruction
+exceptions. `machines/riscv64-virt-bare-h.json` is the bare-metal board
+with it, `machines/riscv64h-virt-linux.json` the Linux one (KVM boots a
+nested guest on it). Without `rv64gch` the H instructions are illegal and
+the H CSRs do not exist, as on QEMU's harts with h=off.
+
 | Field | Meaning |
 |---|---|
 | `interrupt_controller` | `{ "kind": "clint", "base": "0x2000000" }`: a CLINT (ACLINT) in the core at `base` -- `msip` at +0, `mtimecmp` at +0x4000, `mtime` at +0xbff8 -- the machine timer interrupt from it. `{ "kind": "plic", "base": "0xc000000", "clint_base": "0x2000000" }`: also a PLIC (QEMU virt's layout), a peripheral's `"irq": n` its source n; `clint_base` defaults to 0x2000000. Without one there is no `mtime` and no timer interrupt: a firmware that waits for `mtime` to move (a delay, a clock measured against the RTC) spins. |

@@ -1,0 +1,15 @@
+#!/bin/sh
+# ladybug's RV64 KVM image (firmware/build_riscv64h.sh, PLAN.md M24 RVF-4):
+# before the shell, the same kernel (without an initramfs) boots as a KVM
+# guest under kvmtool -- one vCPU, 64 MiB, its console the 8250 kvmtool
+# emulates, which lkvm writes to this console. Without a root file system
+# the guest's boot ends in a panic, and lkvm then exits (panic=-1 reboots
+# at once: the guest stops).
+case "$1" in
+start)
+	echo "kvm: starting the guest"
+	HOME=/root lkvm run -k /guest/Image -m 64 -c 1 --console serial \
+		-p "console=ttyS0 earlycon panic=-1" --network mode=none
+	echo "kvm: lkvm exited ($?)"
+	;;
+esac
