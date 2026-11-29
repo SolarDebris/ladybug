@@ -15,6 +15,9 @@ const frontend = @import("xtensa/frontend.zig");
 pub const FrontendDc233c = frontend.Dc233c;
 pub const FrontendLx106 = frontend.Lx106;
 pub const FrontendEsp32 = frontend.Esp32;
+pub const FrontendEsp32s3 = frontend.Esp32s3;
+pub const esp32s3 = @import("xtensa/esp32s3.zig");
+pub const tie = @import("xtensa/tie.zig");
 pub const esp32 = @import("xtensa/esp32.zig");
 
 test {
@@ -25,4 +28,6 @@ test {
     _ = lift;
     _ = mmu;
     _ = esp32;
+    _ = esp32s3;
+    _ = tie;
 }

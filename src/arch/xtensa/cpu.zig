@@ -25,6 +25,8 @@ const mmu_mod = @import("mmu.zig");
 const dec = @import("decode.zig");
 const sf = @import("../../ir/softfloat.zig");
 const esp32 = @import("esp32.zig");
+const tie = @import("tie.zig");
+const esp32s3 = @import("esp32s3.zig");
 
 pub const State = lift.State;
 
@@ -77,6 +79,8 @@ pub fn Core(comptime cfg: Config) type {
         const L = lift.Lifter(cfg);
         const Mmu = mmu_mod.Mmu(cfg);
         const nframes = cfg.nareg / 4;
+        /// The SoC blocks the cores share: the ESP32-S3's or the ESP32's.
+        const SocMod = if (cfg.tie) esp32s3 else esp32;
 
         /// What the CPU keeps outside the IR's state.
         pub const Regs = extern struct {
@@ -106,6 +110,8 @@ pub fn Core(comptime cfg: Config) type {
             /// nothing to wait for (`releaseReset`).
             reset_wait: bool = false,
             reset_go: bool = false,
+            /// The ESP32-S3's TIE state (tie.zig), on a core that has it.
+            tie: [if (cfg.tie) 1 else 0]tie.State = @splat(.{}),
         };
 
         pub const Cpu = struct {
@@ -128,7 +134,7 @@ pub fn Core(comptime cfg: Config) type {
             last_retired: u64 = 0,
             remap: u2 = 0,
             /// The ESP32's SoC blocks the cores share (core 0 owns it).
-            soc: ?*esp32.Soc = null,
+            soc: ?*SocMod.Soc = null,
             /// Several cores: the one whose `adj` is the machine's (the
             /// virtual time offset is one for all, QEMU's icount bias).
             primary: ?*Cpu = null,
@@ -139,7 +145,7 @@ pub fn Core(comptime cfg: Config) type {
                 state: State,
                 regs: Regs,
                 mmu: Mmu,
-                soc: esp32.State,
+                soc: SocMod.State,
                 deferred_stop: ?Stop,
                 sleeping: bool,
                 sleep_pc: u64,
@@ -1405,6 +1411,17 @@ pub fn Core(comptime cfg: Config) type {
             }
 
 
+            fn hTie(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                if (!cfg.tie) unreachable;
+                const self = from(ctx);
+                const a = struct {
+                    fn at(v: []const u64, n: usize) u64 {
+                        return if (v.len > n) v[n] else 0;
+                    }
+                };
+                return tie.helper(&self.regs.tie[0], args[0], a.at(args, 1), a.at(args, 2), a.at(args, 3));
+            }
+
             fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
                 _ = ctx;
                 _ = args;
@@ -1431,6 +1448,7 @@ pub fn Core(comptime cfg: Config) type {
                     .tlb = hTlb,
                     .clock_sync = hClockSync,
                     .fp = hFp,
+                    .tie = hTie,
                 };
                 const ids = std.enums.values(HelperId);
                 var t: [ids.len]interp.Helper = undefined;

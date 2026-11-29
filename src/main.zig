@@ -186,7 +186,8 @@ const usage =
     \\                         rv32imac/rv64imac (RV32IMAC, RV64IMAC),
     \\                         rv32gc/rv64gc (plus F, D, Zba, Zbb, Zbc, Zbs,
     \\                         Zicond),
-    \\                         xtensa-dc233c/xtensa-lx106/xtensa-esp32 (Xtensa) or
+    \\                         xtensa-dc233c/xtensa-lx106/xtensa-esp32/
+    \\                         xtensa-esp32s3 (Xtensa) or
     \\                         x86-16/x86-32/x86-64 (real, protected and
     \\                         long mode code); what the profile lacks
     \\                         shows as undefined [default: armv7m]
@@ -578,7 +579,7 @@ fn disasTo(
         .mips32r2el => .mipsel,
         .rv32imac, .rv32gc => .riscv32,
         .rv64imac, .rv64gc => .riscv64,
-        .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32 => .xtensa,
+        .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32, .xtensa_esp32s3 => .xtensa,
         .x86_16, .x86_32, .x86_64 => .x86,
         else => .arm,
     };
@@ -628,6 +629,10 @@ fn disasTo(
             try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32, out, seg.data, @truncate(seg.addr));
             continue;
         }
+        if (opts.arch == .xtensa_esp32s3) {
+            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32s3, out, seg.data, @truncate(seg.addr));
+            continue;
+        }
         if (opts.arch == .x86_16 or opts.arch == .x86_32 or opts.arch == .x86_64) {
             const x86 = ladybug.x86;
             const mode: x86.decode.Mode = switch (opts.arch) {
@@ -647,7 +652,7 @@ fn disasTo(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32 => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32, .xtensa_esp32s3 => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }

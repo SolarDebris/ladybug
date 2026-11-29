@@ -1,0 +1,42 @@
+{
+  "name": "esp32s3",
+  "description": "Espressif's ESP32-S3 as its QEMU fork's esp32s3 machine has it (firmware/build_esp32s3.sh; qemu-system-xtensa -M esp32s3 -nic none -icount shift=3,sleep=off, the timer groups' watchdogs off, as tests/firmware/oracle_esp32.py --machine esp32s3 runs it, without idf.py qemu's -m 32M of PSRAM): two LX7 cores (\"cpus\": 2, the PRO_CPU and the APP_CPU, PRID 0xcdcd and 0xabab, both running from power-on), each with its own copy of the mask ROM at 0x40000000 (\"bios\") and its DROM alias at 0x3ff00000; internal SRAM as the fork splits it (DRAM 0x3fc80000, IRAM 0x40370000, not aliased); RTC slow and fast memory; the flash cache windows (DCACHE 0x3c000000, ICACHE 0x42000000) filled by EXTMEM's MMU from the flash. The interrupt matrix and RTC_CNTL are in the core (src/arch/xtensa/esp32s3.zig), the other peripherals in plugins/esp32s3.lua and, where they are the same IP as the ESP32-C3's, plugins/esp32c3.lua. The image is the 4 MiB SPI flash (idf.py's merged flash image), held at 0x70000000 where only the flash and cache models read it. Time is the fork's under that -icount: 8 ns an instruction.",
+  "arch": "xtensa",
+  "cpu": "esp32s3",
+  "cpus": 2,
+  "memory": [
+    { "name": "irom-pro", "kind": "rom", "base": "0x72000000", "size": "0x60000", "fill": 0 },
+    { "name": "irom-app", "kind": "rom", "base": "0x72100000", "size": "0x60000", "fill": 0 },
+    { "name": "irom", "kind": "alias", "base": "0x40000000", "size": "0x60000", "target": "0x72000000", "cores": [0] },
+    { "name": "irom1", "kind": "alias", "base": "0x40000000", "size": "0x60000", "target": "0x72100000", "cores": [1] },
+    { "name": "drom", "kind": "alias", "base": "0x3ff00000", "size": "0x20000", "target": "0x72040000", "cores": [0] },
+    { "name": "drom1", "kind": "alias", "base": "0x3ff00000", "size": "0x20000", "target": "0x72140000", "cores": [1] },
+    { "name": "dram", "kind": "ram", "base": "0x3fc80000", "size": "0x170000" },
+    { "name": "iram", "kind": "ram", "base": "0x40370000", "size": "0x80000" },
+    { "name": "dcache", "kind": "rom", "base": "0x3c000000", "size": "0x2000000", "fill": 0 },
+    { "name": "icache", "kind": "rom", "base": "0x42000000", "size": "0x2000000", "fill": 0 },
+    { "name": "rtcslow", "kind": "ram", "base": "0x50000000", "size": "0x2000" },
+    { "name": "rtcfast", "kind": "ram", "base": "0x600fe000", "size": "0x2000" },
+    { "name": "spiflash", "kind": "rom", "base": "0x70000000", "size": "4M" }
+  ],
+  "flash": "spiflash",
+  "bios": "../firmware/images/esp32s3/esp32s3_rev0_rom.bin",
+  "peripherals": [
+    {"name": "uart0", "plugin": "../plugins/esp32c3.lua", "model": "uart", "base": "0x60000000", "size": "0x84", "irq": 27, "args": {"tick_ns": 8, "console": true, "rx": "console"}},
+    {"name": "io0", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x60000084", "size": "0x1f7c", "args": {"offset": "0x84", "s3": true}},
+    {"name": "io1", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x60002000", "size": "0x6000", "args": {"offset": "0x2000", "s3": true}},
+    {"name": "io2", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x60008200", "size": "0x7e00", "args": {"offset": "0x8200", "s3": true}},
+    {"name": "uart1", "plugin": "../plugins/esp32c3.lua", "model": "uart", "base": "0x60010000", "size": "0x84", "irq": 28, "args": {"tick_ns": 8}},
+    {"name": "io3", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x60010084", "size": "0x1df7c", "args": {"offset": "0x10084", "s3": true}},
+    {"name": "uart2", "plugin": "../plugins/esp32c3.lua", "model": "uart", "base": "0x6002e000", "size": "0x84", "irq": 29, "args": {"tick_ns": 8}},
+    {"name": "io4", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x6002e084", "size": "0x91f7c", "args": {"offset": "0x2e084", "s3": true}},
+    {"name": "io5", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x600c0000", "size": "0x2000", "args": {"offset": "0xc0000", "s3": true}},
+    {"name": "io6", "plugin": "../plugins/esp32c3.lua", "model": "io", "base": "0x600c3000", "size": "0xe000", "args": {"offset": "0xc3000", "s3": true}}
+  ],
+  "unmapped": "fault",
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 10000000,
+    "boot_ticks": 0
+  }
+}

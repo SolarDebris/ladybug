@@ -4427,6 +4427,49 @@ Cortex-M only.
   the per-core regions and the scheduler carry over. Not started.
 - **ESP-3. ESP32-S3** (LX7, two cores) if the fork's model exists in the
   pinned version and ESP-2 carried over cheaply; otherwise listed here.
+
+  **ESP-3 design (2026-11-28).** The oracle is ESP-2's: the pinned fork's
+  xtensa-softmmu build already has `-M esp32s3` (hw/xtensa/esp32s3.c,
+  target/xtensa/core-esp32s3, its ROM pc-bios/esp32s3_rev0_rom.bin), so
+  nothing is rebuilt; oracle_esp32.py gains `--machine esp32s3` (the same
+  options, the S3's eFuse and timer-group device names). Phases:
+  - **S3-1. The LX7 core.** config.zig's `esp32s3` from core-esp32s3's
+    core-isa.h: the ESP32's options (the diff of the two headers) but no
+    DFP accelerator (its F64 user registers and ops) and no EXPSTATE, plus
+    LX7's SALT/SALTU and ERACCESS, its CONFIGIDs; 4-byte instructions
+    (format_32, op0 14/15).
+  - **S3-2. The TIE.** The decoder is generated, not written:
+    tools/gen_xtensa_tie.py reads the fork's libisa tables
+    (core-esp32s3/xtensa-modules.inc.c, Tensilica's generated decoder) and
+    writes src/arch/xtensa/tie_esp32s3.zig -- the format decoder, the x24
+    and format_32 slots' opcode decoders translated test for test from the
+    C (so the first opcode libisa finds is the one found), every opcode's
+    name, and for the 258 opcodes translate_tie_esp32s3.c gives semantics
+    their visible operands (field, register file, in/out, an immediate's
+    decoded value for each field value -- the operand decode functions
+    compiled with the host's cc and tabulated) and their translator and
+    parameters (tie_ops[]'s .translate and .par). On the S3 the decoder asks
+    libisa first: what it does not decode is illegal, a TIE opcode is the
+    TIE's, the rest goes to the hand-written core decoder. The semantics,
+    src/arch/xtensa/tie.zig, are the fork's 66 helpers ported (their C
+    integer arithmetic kept: truncations, signedness, the host's shift
+    counts modulo the width) on a state laid out as CPUXtensaEsp32s3State,
+    and lift.zig's `tieOp` follows the fork's 65 translators: the address
+    arithmetic and the loads and stores as IR in the fork's order, the
+    helpers as calls. Checked by tests/firmware/xtensa/esp32s3 (gen_tie_tests.py:
+    every TIE opcode, three random cases each, the vector unit's state read
+    back into a4 after each, against the fork's -M esp32s3 -kernel trace
+    for trace) and the disassembler against ESP-IDF's xtensa-esp32s3-elf
+    objdump.
+  - **S3-3. The SoC.** src/arch/xtensa/esp32s3.zig (the interrupt matrix,
+    RTC_CNTL, the resets and the fork's 20 ms hold of a core reset by the
+    other), machines/esp32s3.json (per-core ROM copies, the fork's SRAM
+    split, the cache windows), plugins/esp32s3.lua for what differs from
+    the C3's IP (the cache's MMU, SYSTEM's offsets, the catch-all I/O) and
+    plugins/esp32c3.lua's models where the S3's are the same.
+  - **S3-4. hello_world.** firmware/build_esp32s3.sh (pinned), its console
+    on both cores against the fork's, and both cores' trace by fingerprint
+    (linux/esp32s3_hello.py, esp32s3-hello, esp32s3-kernel).
 - **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
   any frontend: the harness, coverage and MMIO models are made
   frontend-generic, with a target per family (A64 bare-metal, RV32,

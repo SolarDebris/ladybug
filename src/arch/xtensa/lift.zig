@@ -27,6 +27,8 @@ const SR = config.SR;
 const UR = config.UR;
 const dec = @import("decode.zig");
 const Insn = dec.Insn;
+const tie = @import("tie.zig");
+const tie_isa = dec.tie_isa;
 
 /// The state the IR sees: the current window, the pc, the special
 /// registers by number (`sr[n]`), the two user registers, and S32EX's
@@ -95,6 +97,9 @@ pub const HelperId = enum(u32) {
     /// (op, x, y, z) -> result: an FPU operation (`Fp`) on raw float32
     /// bits, rounding by FCR, its flags into `State.fflags`.
     fp,
+    /// (ctl, x, y, z) -> result: one of the ESP32-S3 TIE's helpers
+    /// (tie.zig's `helper`; `ctl` names it and its constants).
+    tie,
 };
 
 /// `HelperId.fp`'s operations.
@@ -484,6 +489,16 @@ pub fn Lifter(comptime cfg: Config) type {
                     .call12 => 1 << 12,
                     .entry => s | (@as(u32, 1) << (@as(u5, self.callinc) * 4)),
                     .s32nb, .lsx, .lsxp, .ssx, .ssxp => s | t,
+                    .salt, .saltu => r | s | t,
+                    // Every AR operand of a TIE instruction.
+                    .tie => blk: {
+                        var m: u32 = 0;
+                        const ops = tie_isa.operands(i.tie.tie().?);
+                        for (ops, 0..) |o, n| {
+                            if (o.kind == .ar) m |= @as(u32, 1) << @intCast(i.tie.v[n]);
+                        }
+                        break :blk m;
+                    },
                     .lsi, .ssi, .lsip, .ssip, .wfr, .float_s, .ufloat_s => s,
                     .rfr, .round_s, .trunc_s, .floor_s, .ceil_s, .utrunc_s => r,
                     .moveqz_s, .movnez_s, .movltz_s, .movgez_s => t,
@@ -678,6 +693,448 @@ pub fn Lifter(comptime cfg: Config) type {
                 const r = try self.tmp();
                 try b.unop(.extrl_i64_i32, T, r, r64);
                 try self.setAr(i.r, r);
+                return .next;
+            }
+
+            // -- the ESP32-S3's TIE (translate_tie_esp32s3.c) ----------------
+
+            /// Visible operand `n`'s value: a register's number, an immediate.
+            fn tv(self: *L, n: usize) u32 {
+                return self.in.tie.v[n];
+            }
+            /// AR operand `n`.
+            fn ta(self: *L, n: usize) TempRef {
+                return self.ar(self.in.tie.v[n]);
+            }
+            fn tcall(self: *L, f: tie.Fn, consts: []const u32, args: []const TempRef, ty: ir.Type) !TempRef {
+                var a: [4]TempRef = undefined;
+                a[0] = try self.b.constant(.i64, tie.ctl(f, consts));
+                for (args, 1..) |x, n| a[n] = x;
+                const d = try self.b.newTemp(ty);
+                try self.b.callHelper(@intFromEnum(HelperId.tie), ty, d, a[0 .. args.len + 1], .{});
+                return d;
+            }
+            fn tdo(self: *L, f: tie.Fn, consts: []const u32, args: []const TempRef) !void {
+                _ = try self.tcall(f, consts, args, T);
+            }
+            /// (AR operand `n` & mask) + off: the fork's aligned addresses.
+            fn taddr(self: *L, n: usize, mask: u32, off: u32) !TempRef {
+                const a = try self.bin(.bit_and, self.ta(n), try self.k(mask));
+                return if (off == 0) a else self.bin(.add, a, try self.k(off));
+            }
+            fn tld(self: *L, ty: ir.Type, size: MemOp.Size, a: TempRef) !TempRef {
+                const d = try self.b.newTemp(ty);
+                try self.b.guestLoad(ty, d, a, mo(size, false, false));
+                return d;
+            }
+            fn tst(self: *L, ty: ir.Type, size: MemOp.Size, a: TempRef, v: TempRef) !void {
+                try self.b.guestStore(ty, a, v, mo(size, false, false));
+            }
+            /// AR operand `n` += `by` (an immediate operand's value).
+            fn tinc(self: *L, n: usize, by: u32) !void {
+                try self.setAr(self.tv(n), try self.bin(.add, self.ta(n), try self.k(by)));
+            }
+            /// AR operand `n` += AR operand `m`.
+            fn tincr(self: *L, n: usize, m: usize) !void {
+                try self.setAr(self.tv(n), try self.bin(.add, self.ta(n), self.ta(m)));
+            }
+            /// The fork's ip/xp address updates: operand 1 by operand 2.
+            fn tupd(self: *L, mode: u32, n: usize, m: usize) !void {
+                switch (mode) {
+                    tie.Addr.ip => try self.tinc(n, self.tv(m)),
+                    tie.Addr.xp => try self.tincr(n, m),
+                    else => {},
+                }
+            }
+            /// store_qreg_to_memory: Q operand 0 at AR operand 1, 16-aligned.
+            fn tstoreQ(self: *L) !void {
+                for (0..2) |h| {
+                    const a = try self.taddr(1, 0xfffffff0, @intCast(h * 8));
+                    const d = try self.tcall(.vst_64, &.{ self.tv(0), @intCast(h) }, &.{}, .i64);
+                    try self.tst(.i64, .q, a, d);
+                }
+            }
+            /// load_qreg_from_memory: Q operand 0 from AR operand 1.
+            fn tloadQ(self: *L) !void {
+                for (0..2) |h| {
+                    const a = try self.taddr(1, 0xfffffff0, @intCast(h * 8));
+                    const d = try self.tld(.i64, .q, a);
+                    try self.tdo(.vld_64, &.{ self.tv(0), @intCast(h) }, &.{d});
+                }
+            }
+            fn tsar(self: *L) !TempRef {
+                return self.sr(SR.SAR);
+            }
+
+            /// translate_vldbc_s3 with parameters (mode, bits).
+            fn tvldbc(self: *L, mode: u32, bits: u32) !void {
+                const mask: u32, const size: MemOp.Size = switch (bits) {
+                    tie.Vldbc.b8 => .{ 0xffffffff, .b },
+                    tie.Vldbc.b16 => .{ 0xfffffffe, .w },
+                    else => .{ 0xfffffffc, .l },
+                };
+                const a = try self.taddr(1, mask, 0);
+                const d = try self.tld(T, size, a);
+                try self.tdo(.vldbc, &.{ self.tv(0), bits }, &.{d});
+                switch (mode) {
+                    tie.Addr.ip => try self.tinc(1, self.tv(2)),
+                    tie.Addr.xp => try self.tincr(1, 2),
+                    tie.Addr.ldbc_inc1 => switch (bits) {
+                        tie.Vldbc.b8 => try self.tinc(1, 1),
+                        tie.Vldbc.b16 => try self.tinc(1, 2),
+                        else => {},
+                    },
+                    else => {},
+                }
+            }
+
+            /// A TIE instruction, as the fork's translator for it emits it.
+            fn tieOp(self: *L) !Flow {
+                const top = self.in.tie.tie().?;
+                const sem = tie_isa.semantics(top);
+                const p = sem.par;
+                switch (sem.xl) {
+                    .vld_64_s3 => {
+                        const a = try self.taddr(1, 0xfffffff8, 0);
+                        const d = try self.tld(.i64, .q, a);
+                        try self.tdo(.vld_64, &.{ self.tv(0), p[1] }, &.{d});
+                        try self.tupd(p[0], 1, 2);
+                    },
+                    .vld_128_s3, .ld_usar_128_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(1, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tld(.i64, .q, a);
+                            try self.tdo(.vld_64, &.{ self.tv(0), @intCast(h) }, &.{d});
+                        }
+                        if (sem.xl == .ld_usar_128_s3) {
+                            const s = try self.bin(.bit_and, self.ta(1), try self.k(0xf));
+                            try self.tdo(.set_sar_byte, &.{}, &.{s});
+                        }
+                        try self.tupd(p[0], 1, 2);
+                    },
+                    .ld_qr_s3, .st_qr_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(1, 0xfffffff0, self.tv(2) +% @as(u32, @intCast(h * 8)));
+                            if (sem.xl == .ld_qr_s3) {
+                                const d = try self.tld(.i64, .q, a);
+                                try self.tdo(.vld_64, &.{ self.tv(0), @intCast(h) }, &.{d});
+                            } else {
+                                const d = try self.tcall(.vst_64, &.{ self.tv(0), @intCast(h) }, &.{}, .i64);
+                                try self.tst(.i64, .q, a, d);
+                            }
+                        }
+                    },
+                    .ldqa_128_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(0, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tld(.i64, .q, a);
+                            try self.tdo(.ldqa_64, &.{ p[1], @intCast(h) }, &.{d});
+                        }
+                        try self.tupd(p[0], 0, 1);
+                    },
+                    .vldbc_s3 => try self.tvldbc(p[0], p[1]),
+                    .vldhbc_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(2, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tld(.i64, .q, a);
+                            try self.tdo(.vldhbc_16, &.{self.tv(h)}, &.{d});
+                        }
+                        try self.tinc(2, 16);
+                    },
+                    .vst_64_s3 => {
+                        const a = try self.taddr(1, 0xfffffff8, 0);
+                        const d = try self.tcall(.vst_64, &.{ self.tv(0), p[1] }, &.{}, .i64);
+                        try self.tst(.i64, .q, a, d);
+                        try self.tupd(p[0], 1, 2);
+                    },
+                    .vst_128_s3 => {
+                        try self.tstoreQ();
+                        try self.tupd(p[0], 1, 2);
+                    },
+                    .mv_qr_s3 => try self.tdo(.mv_qr, &.{ self.tv(0), self.tv(1) }, &.{}),
+                    .fft_vst_decp_s3 => {
+                        const lo = try self.taddr(1, 0xfffffff0, 0);
+                        const hi = try self.taddr(1, 0xfffffff0, 8);
+                        const dl = try self.tcall(.fft_vst_64, &.{ self.tv(0), self.tv(2), 0 }, &.{}, .i64);
+                        const dh = try self.tcall(.fft_vst_64, &.{ self.tv(0), self.tv(2), 1 }, &.{}, .i64);
+                        try self.tst(.i64, .q, lo, dl);
+                        try self.tst(.i64, .q, hi, dh);
+                        try self.setAr(self.tv(1), try self.bin(.sub, self.ta(1), try self.k(16)));
+                    },
+                    .ldf_128_ip, .ldf_128_xp, .stf_128_ip, .stf_128_xp, .ldf_64_ip, .ldf_64_xp, .stf_64_ip, .stf_64_xp => {
+                        const wide = switch (sem.xl) {
+                            .ldf_128_ip, .ldf_128_xp, .stf_128_ip, .stf_128_xp => true,
+                            else => false,
+                        };
+                        const is_load = switch (sem.xl) {
+                            .ldf_128_ip, .ldf_128_xp, .ldf_64_ip, .ldf_64_xp => true,
+                            else => false,
+                        };
+                        const xp = switch (sem.xl) {
+                            .ldf_128_xp, .stf_128_xp, .ldf_64_xp, .stf_64_xp => true,
+                            else => false,
+                        };
+                        const n: usize = if (wide) 4 else 2;
+                        for (0..n) |w| {
+                            const a = try self.taddr(n, if (wide) 0xfffffff0 else 0xfffffff8, @intCast(w * 4));
+                            const f = try self.g.f(self.tv(n - 1 - w));
+                            if (is_load) {
+                                try self.b.guestLoad(T, f, a, mo(.l, false, false));
+                            } else {
+                                try self.b.guestStore(T, a, f, mo(.l, false, false));
+                            }
+                        }
+                        if (xp) try self.tincr(n, n + 1) else try self.tinc(n, self.tv(n + 1));
+                    },
+                    .mov_qacc_s3 => try self.tdo(.mov_qacc, &.{ p[0], self.tv(0) }, &.{}),
+                    .movi_s3 => if (p[0] == tie.Movi.a) {
+                        const d = try self.tcall(.movi_a, &.{ self.tv(0), self.tv(2) }, &.{}, T);
+                        try self.setAr(self.tv(1), d);
+                    } else {
+                        try self.tdo(.movi_q, &.{ self.tv(0), self.tv(2) }, &.{self.ta(1)});
+                    },
+                    .zip_s3 => try self.tdo(if (p[0] == 0) .vzip else .vunzip, &.{ self.tv(0), self.tv(1), p[1] }, &.{}),
+                    .vadds_s3, .vmul_s3, .vmax_s3, .vmin_s3 => {
+                        const inc = p[1] == tie.Addr.inc16;
+                        const s: usize = if (inc) 2 else 0;
+                        if (inc and p[2] == tie.Ldst.store) try self.tstoreQ();
+                        const q = [3]u32{ self.tv(s), self.tv(s + 1), self.tv(s + 2) };
+                        switch (sem.xl) {
+                            .vadds_s3 => try self.tdo(if (p[3] == tie.Arith.add) .vadds else .vsubs, &.{ q[0], q[1], q[2], p[0] }, &.{}),
+                            .vmul_s3 => try self.tdo(.vmul, &.{ q[0], q[1], q[2], p[0] }, &.{try self.tsar()}),
+                            .vmax_s3 => try self.tdo(.vmax, &.{ q[0], q[1], q[2], p[0] }, &.{}),
+                            else => try self.tdo(.vmin, &.{ q[0], q[1], q[2], p[0] }, &.{}),
+                        }
+                        if (inc) {
+                            if (p[2] == tie.Ldst.load) try self.tloadQ();
+                            try self.tinc(1, 16);
+                        }
+                    },
+                    .cmul_s3 => {
+                        const inc = p[0] == tie.Addr.inc16;
+                        if (inc and p[1] == tie.Ldst.store) try self.tstoreQ();
+                        const s: usize = if (p[0] == tie.Addr.nop) 0 else 2;
+                        try self.tdo(.cmul, &.{ self.tv(s), self.tv(s + 1), self.tv(s + 2), self.tv(s + 3) }, &.{try self.tsar()});
+                        if (inc and p[1] == tie.Ldst.load) try self.tloadQ();
+                        if (inc) try self.tinc(1, 16);
+                    },
+                    .vmulas_accx_s3 => {
+                        const s: usize = if (p[1] == tie.Addr.nop) 0 else 3;
+                        try self.tdo(.vmulas_accx, &.{ self.tv(s), self.tv(s + 1), p[0] }, &.{});
+                        if (p[1] != tie.Addr.nop) try self.tloadQ();
+                        try self.tupd(p[1], 1, 2);
+                        if (p[2] == tie.Vmul.qup) try self.tdo(.vmulas_qup, &.{ self.tv(s + 2), self.tv(s + 3) }, &.{});
+                    },
+                    .vmulas_qacc_s3 => {
+                        const s: usize = switch (p[1]) {
+                            tie.Addr.nop => 0,
+                            tie.Addr.ldbc_inc1 => 2,
+                            else => 3,
+                        };
+                        try self.tdo(.vmulas_qacc, &.{ self.tv(s), self.tv(s + 1), p[0] }, &.{});
+                        if (p[1] == tie.Addr.ldbc_inc1) {
+                            if (p[0] == tie.Vmul.s8 or p[0] == tie.Vmul.u8_) try self.tvldbc(tie.Addr.ldbc_inc1, tie.Vldbc.b8);
+                            if (p[0] == tie.Vmul.s16 or p[0] == tie.Vmul.u16_) try self.tvldbc(tie.Addr.ldbc_inc1, tie.Vldbc.b16);
+                        }
+                        if (p[1] == tie.Addr.ip or p[1] == tie.Addr.xp) {
+                            try self.tloadQ();
+                            try self.tupd(p[1], 1, 2);
+                        }
+                        if (p[2] == tie.Vmul.qup) try self.tdo(.vmulas_qup, &.{ self.tv(s + 2), self.tv(s + 3) }, &.{});
+                    },
+                    .vsmulas_qacc_s3 => {
+                        const s: usize = if (p[1] == tie.Addr.inc16) 2 else 0;
+                        try self.tdo(.vsmulas, &.{ self.tv(s), self.tv(s + 1), p[0], self.tv(s + 2) }, &.{});
+                        if (p[1] == tie.Addr.inc16) {
+                            try self.tloadQ();
+                            try self.tinc(1, 16);
+                        }
+                    },
+                    .srcmb_qacc_s3 => try self.tdo(.srcmb_qacc, &.{ self.tv(0), p[0], self.tv(2) }, &.{self.ta(1)}),
+                    .vrelu_s3 => try self.tdo(.vrelu, &.{ self.tv(0), p[0] }, &.{ self.ta(1), self.ta(2) }),
+                    .vprelu_s3 => try self.tdo(.vprelu, &.{ self.tv(0), self.tv(1), self.tv(2), p[0] }, &.{self.ta(3)}),
+                    .vcmp_s3 => try self.tdo(.vcmp, &.{ self.tv(0), self.tv(1), self.tv(2), p[0], p[1] }, &.{}),
+                    .bw_logic_s3 => {
+                        const y: usize = if (p[0] == tie.Bw.not) 1 else 2;
+                        try self.tdo(.bw_logic, &.{ self.tv(0), self.tv(1), self.tv(y), p[0] }, &.{});
+                    },
+                    // The fork's qs0 is operand 1, qs1 operand 0.
+                    .sxci_2q_s3 => try self.tdo(.sxci_2q, &.{ self.tv(1), self.tv(0), p[0] }, &.{try self.k(self.tv(2))}),
+                    .sxcxxp_2q_s3 => {
+                        try self.tdo(.sxci_2q, &.{ self.tv(1), self.tv(0), p[0] }, &.{self.ta(2)});
+                        try self.tincr(2, 3);
+                    },
+                    .srcq_128_st_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(2, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tcall(.srcq_64_rd, &.{ self.tv(0), self.tv(1), @intCast(h) }, &.{}, .i64);
+                            try self.tst(.i64, .q, a, d);
+                        }
+                        try self.tinc(2, 16);
+                    },
+                    .vsx32_s3 => try self.tdo(.vsx32, &.{ self.tv(0), self.tv(1), p[0] }, &.{try self.tsar()}),
+                    .src_q_s3 => if (p[0] == tie.Addr.nop) {
+                        try self.tdo(.src_q, &.{ self.tv(0), self.tv(1), self.tv(2), p[1] }, &.{});
+                    } else {
+                        try self.tdo(.vmulas_qup, &.{ self.tv(3), self.tv(4) }, &.{});
+                        try self.tloadQ();
+                        try self.tupd(p[0], 1, 2);
+                    },
+                    .r2bf_st_s3 => {
+                        const lo = try self.taddr(3, 0xfffffff0, 0);
+                        const hi = try self.taddr(3, 0xfffffff0, 8);
+                        const c = [_]u32{ self.tv(0), self.tv(1), self.tv(2), self.tv(4) };
+                        const dl = try self.tcall(.r2bf_st_low, &c, &.{}, .i64);
+                        try self.tst(.i64, .q, lo, dl);
+                        const dh = try self.tcall(.r2bf_st_high, &c, &.{}, .i64);
+                        try self.tst(.i64, .q, hi, dh);
+                        try self.tinc(3, 16);
+                    },
+                    .r2bf_s3 => try self.tdo(.r2bf, &.{ self.tv(0), self.tv(1), self.tv(2), self.tv(3), self.tv(4) }, &.{}),
+                    .fft_cmul_ld_s3 => {
+                        try self.tdo(.fft_cmul_ld, &.{ self.tv(3), self.tv(4), self.tv(5), self.tv(6) }, &.{try self.tsar()});
+                        try self.tloadQ();
+                        try self.tincr(1, 2);
+                    },
+                    .fft_cmul_st_s3 => {
+                        const lo = try self.taddr(3, 0xfffffff0, 0);
+                        const hi = try self.taddr(3, 0xfffffff0, 8);
+                        const c = [_]u32{ self.tv(0), self.tv(1), self.tv(2), self.tv(5), self.tv(6), self.tv(7) };
+                        const dl = try self.tcall(.fft_cmul_st_low, &c, &.{try self.tsar()}, .i64);
+                        try self.tst(.i64, .q, lo, dl);
+                        const dh = try self.tcall(.fft_cmul_st_high, &c, &.{try self.tsar()}, .i64);
+                        try self.tst(.i64, .q, hi, dh);
+                        try self.tincr(3, 4);
+                    },
+                    .bitrev_s3 => {
+                        try self.tdo(.bitrev, &.{self.tv(0)}, &.{self.ta(1)});
+                        try self.tinc(1, 8);
+                    },
+                    .fft_ams_s16_ld_incp, .fft_ams_s16_ld_decp => {
+                        const c = [_]u32{ self.tv(2), self.tv(3), self.tv(4), self.tv(5), self.tv(6), self.tv(7) };
+                        const decp = sem.xl == .fft_ams_s16_ld_decp;
+                        try self.tdo(if (decp) .fft_ams_s16_decp else .fft_ams_s16, &c, &.{try self.tsar()});
+                        try self.tloadQ();
+                        if (decp) {
+                            try self.tdo(.fft_ams_exchange_q, &.{self.tv(0)}, &.{});
+                            try self.setAr(self.tv(1), try self.bin(.sub, self.ta(1), try self.k(16)));
+                        } else {
+                            try self.tinc(1, 16);
+                        }
+                    },
+                    .fft_ams_s16_ld_incp_uaup => {
+                        const c = [_]u32{ self.tv(2), self.tv(3), self.tv(4), self.tv(5), self.tv(6), self.tv(7) };
+                        try self.tdo(.fft_ams_s16_uqup, &c, &.{try self.tsar()});
+                        const lo = try self.taddr(1, 0xfffffff0, 0);
+                        const hi = try self.taddr(1, 0xfffffff0, 8);
+                        const dl = try self.tld(.i64, .q, lo);
+                        const dh = try self.tld(.i64, .q, hi);
+                        try self.tdo(.fft_ams_ld_uaup, &.{self.tv(0)}, &.{ dl, dh });
+                        try self.tinc(1, 16);
+                    },
+                    .fft_ams_s16_st_incp => {
+                        const c = [_]u32{ self.tv(0), self.tv(1), self.tv(4), self.tv(5), self.tv(6) };
+                        const one = self.tv(7) != 0;
+                        const sar = try self.tsar();
+                        const dl = try self.tcall(if (one) .fft_ams_st_1_low else .fft_ams_st_0_low, &c, &.{ self.ta(2), sar }, .i64);
+                        const dh = try self.tcall(if (one) .fft_ams_st_1_high else .fft_ams_st_0_high, &c, &.{ self.ta(2), sar }, .i64);
+                        const lo = try self.taddr(3, 0xfffffff0, 0);
+                        const hi = try self.taddr(3, 0xfffffff0, 8);
+                        try self.tst(.i64, .q, lo, dl);
+                        try self.tst(.i64, .q, hi, dh);
+                        const at = try self.tcall(.fft_ams_st_at, &.{}, &.{}, T);
+                        try self.setAr(self.tv(2), at);
+                        try self.tinc(3, 16);
+                    },
+                    .wr_mask_gpio_out_s3 => switch (p[0]) {
+                        tie.Gpio.mask => try self.tdo(.wr_mask_gpio, &.{p[0]}, &.{ self.ta(0), self.ta(1) }),
+                        tie.Gpio.set, tie.Gpio.clr => try self.tdo(.wr_mask_gpio, &.{p[0]}, &.{ try self.k(self.tv(0)), try self.k(p[0]) }),
+                        else => {
+                            const d = try self.tcall(.wr_mask_gpio, &.{p[0]}, &.{ try self.k(p[0]), try self.k(p[0]) }, T);
+                            try self.setAr(self.tv(0), d);
+                        },
+                    },
+                    .ld_accx_ip_s3 => {
+                        const a = try self.taddr(0, 0xfffffff8, 0);
+                        const d = try self.tld(.i64, .q, a);
+                        try self.tdo(.ld_accx, &.{}, &.{d});
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .srs_accx_s3 => {
+                        const sh = try self.bin(.bit_and, self.ta(1), try self.k(0x3f));
+                        const d = try self.tcall(.srs_accx, &.{}, &.{sh}, T);
+                        try self.setAr(self.tv(0), d);
+                    },
+                    .ld_qacc_x_h_32_ip_s3 => {
+                        const a = try self.taddr(0, 0xfffffffc, 0);
+                        const d = try self.tld(T, .l, a);
+                        try self.tdo(.ld_qacc_h_32, &.{p[0]}, &.{d});
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .ld_qacc_x_l_128_ip_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(0, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tld(.i64, .q, a);
+                            try self.tdo(.ld_qacc_l_128, &.{ p[0], @intCast(h) }, &.{d});
+                        }
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .st_qacc_x_h_32_ip_s3 => {
+                        const a = try self.taddr(0, 0xfffffffc, 0);
+                        const d = try self.tcall(.st_qacc_h_32, &.{p[0]}, &.{}, T);
+                        try self.tst(T, .l, a, d);
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .st_qacc_x_l_128_ip_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(0, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tcall(.st_qacc_l_128, &.{ p[0], @intCast(h) }, &.{}, .i64);
+                            try self.tst(.i64, .q, a, d);
+                        }
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .st_accx_ip_s3 => {
+                        const a = try self.taddr(0, 0xfffffff8, 0);
+                        const d = try self.tcall(.st_accx, &.{}, &.{}, .i64);
+                        try self.tst(.i64, .q, a, d);
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .ld_ua_state_ip_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(0, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tld(.i64, .q, a);
+                            try self.tdo(.ld_ua_state, &.{@intCast(h)}, &.{d});
+                        }
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .st_ua_state_ip_s3 => {
+                        for (0..2) |h| {
+                            const a = try self.taddr(0, 0xfffffff0, @intCast(h * 8));
+                            const d = try self.tcall(.st_ua_state, &.{@intCast(h)}, &.{}, .i64);
+                            try self.tst(.i64, .q, a, d);
+                        }
+                        try self.tinc(0, self.tv(1));
+                    },
+                    .ldxq_32_s3, .stxq_32_s3 => {
+                        const ld = sem.xl == .ldxq_32_s3;
+                        const data = if (ld) .none else try self.tcall(.stxq_32, &.{ self.tv(0), self.tv(3) }, &.{}, T);
+                        const off = try self.tcall(.ldstxq_addr, &.{ self.tv(1), self.tv(4) }, &.{}, T);
+                        const a = try self.bin(.bit_and, try self.bin(.add, self.ta(2), off), try self.k(0xfffffffc));
+                        if (ld) {
+                            const d = try self.tld(T, .l, a);
+                            try self.tdo(.ldxq_32, &.{ self.tv(0), self.tv(3) }, &.{d});
+                        } else {
+                            try self.tst(T, .l, a, data);
+                        }
+                    },
+                    .zero => if (p[0] == tie.Zero.qx) {
+                        try self.tdo(.zero, &.{ p[0], self.tv(0) }, &.{});
+                    } else {
+                        try self.tdo(.zero, &.{ p[0], 0 }, &.{});
+                    },
+                    .wur => try self.tdo(.wur, &.{p[0]}, &.{self.ta(0)}),
+                    .rur => try self.setAr(self.tv(0), try self.tcall(.rur, &.{p[0]}, &.{}, T)),
+                }
                 return .next;
             }
 
@@ -964,6 +1421,12 @@ pub fn Lifter(comptime cfg: Config) type {
                         try self.setAr(i.r, try self.bin(.mul, try self.un(o, self.ar(i.s)), try self.un(o, self.ar(i.t))));
                     },
                     .mull => try self.setAr(i.r, try self.bin(.mul, self.ar(i.s), self.ar(i.t))),
+                    .salt, .saltu => {
+                        const d = try self.tmp();
+                        try b.setcond(T, if (i.op == .salt) .lt else .ltu, d, self.ar(i.s), self.ar(i.t));
+                        try self.setAr(i.r, d);
+                    },
+                    .tie => return self.tieOp(),
                     .muluh, .mulsh => {
                         const lo = try self.tmp();
                         const hi = try self.tmp();

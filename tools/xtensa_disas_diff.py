@@ -33,6 +33,8 @@ TOOLS = os.path.join(ROOT, "firmware", "images", "_build", "xtensa", "host", "bi
 OBJDUMP = os.path.join(TOOLS, "xtensa-buildroot-linux-uclibc-objdump")
 ESP32_OBJDUMP = os.path.join(ROOT, "firmware", "images", "_tools", "espressif", "tools", "xtensa-esp-elf",
                              "esp-14.2.0_20260121", "xtensa-esp-elf", "bin", "xtensa-esp32-elf-objdump")
+# The ESP32-S3's (PLAN.md M23, ESP-3): its TIE and format_32.
+ESP32S3_OBJDUMP = ESP32_OBJDUMP.replace("xtensa-esp32-elf-", "xtensa-esp32s3-elf-")
 
 
 
@@ -74,14 +76,19 @@ def ladybug_lines(ladybug, core, path, base):
     return res
 
 
-def random_stream(rng, n):
+def random_stream(rng, n, s3=False):
+    """Random instructions; for the esp32s3 also format_32's 4-byte ones (op0
+    14, 15) and, as often as the rest, op0 4 (MAC16's and most of the TIE's
+    24-bit encodings), so the vector unit's opcodes come up."""
     out = bytearray()
     while n:
         b0 = rng.randrange(256)
+        if s3 and rng.randrange(3) == 0:
+            b0 = (b0 & 0xf0) | 4
         op0 = b0 & 15
-        if op0 >= 14:
+        if op0 >= 14 and not s3:
             continue
-        ln = 3 if op0 < 8 else 2
+        ln = 4 if op0 >= 14 else 3 if op0 < 8 else 2
         out.append(b0)
         out += bytes(rng.randrange(256) for _ in range(ln - 1))
         n -= 1
@@ -103,7 +110,7 @@ def elf_lines(objdump, path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--core", default="dc233c", choices=("dc233c", "lx106", "esp32"))
+    ap.add_argument("--core", default="dc233c", choices=("dc233c", "lx106", "esp32", "esp32s3"))
     ap.add_argument("--n", type=int, default=100000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--ladybug", default=os.path.join(ROOT, "zig-out", "bin", "ladybug"))
@@ -114,7 +121,7 @@ def main(argv=None):
     if a.objdump is None:
         # The esp32 core's ISA (booleans, the FPU) is in ESP-IDF's toolchain's
         # objdump (firmware/build_esp32.sh), not Buildroot's.
-        a.objdump = ESP32_OBJDUMP if a.core == "esp32" else OBJDUMP
+        a.objdump = {"esp32": ESP32_OBJDUMP, "esp32s3": ESP32S3_OBJDUMP}.get(a.core, OBJDUMP)
     if not os.path.exists(a.objdump):
         print(f"xtensa_disas_diff: no {a.objdump} (firmware/build_xtensa.sh)")
         return 2
@@ -123,7 +130,7 @@ def main(argv=None):
         if a.elf:
             chunks = elf_lines(a.objdump, a.elf)
         else:
-            chunks = [(0x1000, random_stream(random.Random(a.seed), a.n))]
+            chunks = [(0x1000, random_stream(random.Random(a.seed), a.n, a.core == "esp32s3"))]
         ref = {}
         if a.elf:
             ref = objdump_lines(a.objdump, a.elf, 0, True)

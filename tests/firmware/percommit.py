@@ -434,6 +434,10 @@ CHECKS = [
     # (firmware/build_esp32.sh): skipped without it.
     C("xtensa-esp32-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
                              "--core", "esp32"], est=5),
+    # The ESP32-S3's core and TIE against ESP-IDF's xtensa-esp32s3-elf
+    # objdump (PLAN.md M23, ESP-3): skipped without it.
+    C("xtensa-esp32s3-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "200000",
+                               "--core", "esp32s3"], est=10),
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
       est=30),
@@ -524,6 +528,11 @@ CHECKS = [
                        "--machine", f"{REPO}/machines/esp32.json",
                        f"{REPO}/firmware/images/esp32/hello_world/flash.bin"], mem=1, est=200),
     C("esp32-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}"], mem=1, est=240),
+    # The ESP32-S3 (PLAN.md M23, ESP-3): its LX7 core and the TIE (every
+    # opcode the fork translates, three random cases each, the vector
+    # unit's state read back) against the fork's -M esp32s3 -kernel, trace
+    # for trace; skipped without the images (firmware/build_esp32s3.sh).
+    C("esp32s3-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}", "--core", "esp32s3"], mem=1, est=240),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
@@ -578,7 +587,7 @@ STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
               "riscv-disas", "riscv64-disas", "riscv-gc-disas", "riscv64-gc-disas", "x86-disas", "xtensa-disas",
-              "xtensa-lx106-disas", "xtensa-esp32-disas", "arch")
+              "xtensa-lx106-disas", "xtensa-esp32-disas", "xtensa-esp32s3-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in
