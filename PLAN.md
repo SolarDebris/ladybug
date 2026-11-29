@@ -4806,6 +4806,59 @@ stays out.
   Linux image -- the RV32 gc hart is covered by the arch suite, the disas
   check and the fuzz differ only.
 
+**RVF-4 design (2026-11-28).** The oracle is QEMU 11.1.1's target/riscv
+with `-cpu rv64,h=on` (oracle_riscv.py's `H_CPU64`: GC_CPU64 with h=on;
+the device tree's ISA string gains only `h`, no Smstateen, no AIA).
+
+- **A new hart, the others untouched.** Model `rv64gch` (misa A C D F H I
+  M S U, 0x80000000001411ad): `lift.Options.h` decodes HLV/HLVX/HSV and
+  HFENCE (illegal without it, as before); every H path in cpu.zig is behind
+  `hasH()`, comptime false on RV32 (H is RV64-only here: no mstatush/
+  htimedeltah/hedelegh), so the rv32/rv64/gc/ESP32-C3 harts run the code
+  they ran. machines/riscv64-virt-bare-h.json names it.
+- **State as QEMU keeps it** (`Csr.h`, `Hyp`): the h*/vs* CSRs, mtval2,
+  mtinst, V, and riscv_cpu_swap_hypervisor_regs' model -- while V=1 the
+  S-level registers (sstatus's bits of mstatus, stvec, sscratch, sepc,
+  scause, stval, satp) hold the guest's and `*_hs` the hypervisor's;
+  swapped on every change of V (traps, MRET with MPV, SRET with SPV).
+  QEMU's guest_phys_fault_addr is a field too: cleared by each slow-path
+  translation (its tlb_fill), set by a G-stage fault, and written to
+  htval/mtval2 by *every* trap to HS/M, as QEMU does.
+- **The block key** gains V (bit 7), and FS in it is min(mstatus.FS,
+  mstatus_hs.FS) in V (QEMU's TB flags); fs_dirty marks both in V.
+- **Translation** (walkH/translateH, a port of get_physical_address and
+  riscv_cpu_tlb_fill): the VS stage (vsatp, or satp while V=1) with each
+  table address through the G stage (Sv39x4/Sv48x4 from hgatp, every
+  access a U-mode one, the root index two bits wider); MXR from the
+  stage's status, vsstatus for MPRV+MPV, mstatus_hs over both in V; SUM
+  from vsstatus for MPRV+MPV and HLV; A/D set by the walk except in a
+  guest's VS stage, where henvcfg.ADUE (read-only 0 without Svadu) makes a
+  clear A/D a page fault. Faults as raise_mmu_exception: guest-page faults
+  20/21/23 (an instruction one only with V=1 -- HLVX's G-stage fault is a
+  12), htval/mtval2 the GPA >> 2, a G-stage fault on a VS PTE `indirect`
+  (htinst 0x3000), htinst/mtinst otherwise riscv_transformed_insn (its
+  double shift of HLV's size included). The fast path's probe uses the same
+  walk without writing.
+- **Traps** (trapH: riscv_cpu_do_interrupt): M, HS or VS by medeleg/
+  mideleg and hedeleg/hideleg; hstatus.SPV/SPVP/GVA; mstatus.MPV, and GVA
+  set (never cleared) when V and tval != 0 -- illegal and virtual
+  instruction traps included; VS interrupts as S ones. Interrupts without
+  AIA (pendingInterruptH): M, then HS, then VS, each the lowest-numbered
+  pending (riscv_cpu_pending_to_irq's ctz).
+- **CSRs** (csrCheckH: riscv_csrrw_check): predicate then privilege; HS
+  one above S; from V, S/H-level CSRs a virtual instruction (22), M's
+  illegal; counters through hcounteren, satp through VTVM. QEMU's rmw CSRs
+  (mie, mip, mideleg, sie, sip, hideleg, hie, hip, hvip, vsie, vsip) take
+  (value, mask) as its `op`s do; the rest read-modify-write with the mask,
+  none when it is zero. MPV/GVA are not writable through mstatus (QEMU 11's
+  write_mstatus mask): V is entered by SRET with hstatus.SPV.
+- **Instructions** (systemH, hHlv/hHsv): MRET/SRET/WFI/SFENCE.VMA/HFENCE
+  with VTSR/VTW/VTVM; HLV/HLVX/HSV at SPVP through both stages (HLVX a
+  fetch), misaligned ones as two translations.
+- **Checks.** tests/firmware/riscv's t_hyp (CSRs, swap, VS/VU, virtual
+  instructions, delegation, VS interrupts) and t_hyp2 (the two stages)
+  in the riscv64 suite against QEMU; tools/riscv_fuzz_diff.py `--hyp`.
+
 ### M25 — Multiple cores and ARM, finished (proposed 2026-11-24)
 
 M19's and M20's EL2/EL3 not-done lists.

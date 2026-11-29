@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from oracle_riscv import CPU as RISCV_CPU, CPU64 as RISCV_CPU64  # noqa: E402
 from oracle_riscv import GC_CPU as RISCV_GC_CPU, GC_CPU64 as RISCV_GC_CPU64  # noqa: E402
+from oracle_riscv import H_CPU64 as RISCV_H_CPU64  # noqa: E402
 import oracle_x86  # noqa: E402
 import oracle_xtensa  # noqa: E402
 import qemu_oracle  # noqa: E402
@@ -34,6 +35,8 @@ MALTA_ICOUNT = "-icount shift=3,sleep=off"
 
 # The RISC-V tests of the gc hart (PLAN.md M24).
 RISCV_GC_TESTS = ("t_fp", "t_bitmanip")
+# ... and of the RV64 hart with H (M24 RVF-4).
+RISCV_H_TESTS = ("t_hyp",)
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
 ARCHES = {
@@ -151,9 +154,10 @@ ARCHES = {
         oflags=["--xlen", "64", "--qemu-args", "-icount shift=3,sleep=off"],
         exact_time=True,
         lmachine="../../../machines/riscv64-virt-bare.json",
-        cpus={t: RISCV_GC_CPU64 for t in RISCV_GC_TESTS},
-        otest_flags={t: ["--gc", "--fpu"] for t in RISCV_GC_TESTS},
-        lmachines={t: "../../../machines/riscv64-virt-bare-gc.json" for t in RISCV_GC_TESTS}),
+        cpus={**{t: RISCV_GC_CPU64 for t in RISCV_GC_TESTS}, **{t: RISCV_H_CPU64 for t in RISCV_H_TESTS}},
+        otest_flags={**{t: ["--gc", "--fpu"] for t in RISCV_GC_TESTS}, **{t: ["--h"] for t in RISCV_H_TESTS}},
+        lmachines={**{t: "../../../machines/riscv64-virt-bare-gc.json" for t in RISCV_GC_TESTS},
+                   **{t: "../../../machines/riscv64-virt-bare-h.json" for t in RISCV_H_TESTS}}),
     # Xtensa (PLAN.md M20): dc233c on QEMU's lx60 (windowed ABI) and lx106
     # on lx60-nommu (CALL0), as oracle_xtensa.py runs them; under -icount,
     # so the timer tests are traced too.

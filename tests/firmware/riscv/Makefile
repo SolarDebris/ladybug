@@ -10,11 +10,13 @@ LD  := ld.lld
 COMMON := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_plic t_lrtrap t_seip
 # The gc hart's tests (PLAN.md M24): F, D, the B parts and Zicond.
 GC := t_fp t_bitmanip
+# The H hart's (PLAN.md M24 RVF-4; RV64 only).
+HYP := t_hyp
 ifeq ($(XLEN),64)
 # RAM at 0x80000000 is above medlow's +-2 GiB: medany.
 CFLAGS := --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mcmodel=medany
 GC_MARCH := -march=rv64gc_zba_zbb_zbc_zbs_zicond
-TESTS := $(COMMON) t_rv64 t_sv39 t_sv48 $(GC)
+TESTS := $(COMMON) t_rv64 t_sv39 t_sv48 $(GC) $(HYP)
 OUT := build/rv64
 else
 CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32
@@ -24,6 +26,7 @@ OUT := build
 endif
 CFLAGS += -mno-relax -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
 $(GC:%=$(OUT)/%.o): CFLAGS += $(GC_MARCH)
+$(HYP:%=$(OUT)/%.o): CFLAGS += -march=rv64imac_h
 
 all: $(TESTS:%=$(OUT)/%.elf)
 

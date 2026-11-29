@@ -62,6 +62,15 @@ pub const Model = struct {
             .mimpid = 0,
             .ext = .{ .f = true, .d = true, .zba = true, .zbb = true, .zbc = true, .zbs = true, .zicond = true },
         };
+        // rv64gc with H (PLAN.md M24 RVF-4): oracle_riscv.py's H_CPU64, QEMU's
+        // `-cpu rv64,h=on` less the same; misa reads A C D F H I M S U.
+        if (xlen == 64 and std.mem.eql(u8, name, "rv64gch")) return .{
+            .misa = 0x8000_0000_0014_11ad,
+            .mvendorid = 0,
+            .marchid = 0x2a,
+            .mimpid = 0,
+            .ext = .{ .f = true, .d = true, .zba = true, .zbb = true, .zbc = true, .zbs = true, .zicond = true, .h = true },
+        };
         // The fork's EspRISCVCPU. It sets misa to I M C, but QEMU 9.2's
         // defaults win: misa reads A C D F H I M S U, and the hart has S and U
         // (A, F and D are there, but mstatus's WARL mask keeps FS off).
@@ -76,7 +85,7 @@ pub const Model = struct {
     }
 
     pub fn known(comptime xlen: u8) []const u8 {
-        return if (xlen == 64) "rv64, rv64gc" else "rv32, rv32gc, esp32c3";
+        return if (xlen == 64) "rv64, rv64gc, rv64gch" else "rv32, rv32gc, esp32c3";
     }
 };
 
@@ -147,6 +156,13 @@ pub fn MsOf(comptime T: type) type {
         pub const fs: T = 3 << 13;
         /// FS (or XS, VS) is Dirty: read-only, computed (QEMU's add_status_sd).
         pub const sd: T = 1 << (@bitSizeOf(T) - 1);
+        /// The vector state (never on, but a guest's vsstatus can carry it in).
+        pub const vs: T = 3 << 9;
+        /// ... and XS.
+        pub const xs: T = 3 << 15;
+        /// RV64's MPV and GVA (the H extension's; PLAN.md M24 RVF-4).
+        pub const mpv: T = if (@bitSizeOf(T) == 64) 1 << 39 else 0;
+        pub const gva: T = if (@bitSizeOf(T) == 64) 1 << 38 else 0;
         /// RV64's UXL and SXL (2: 64-bit), none on RV32.
         pub const uxl: T = if (@bitSizeOf(T) == 64) 3 << 32 else 0;
         pub const sxl: T = if (@bitSizeOf(T) == 64) 3 << 34 else 0;
@@ -229,6 +245,48 @@ pub fn Hart(comptime xlen: u8) type {
             .fflags = @offsetOf(State, "fflags"),
         };
 
+        /// The hypervisor extension's state (an `h` model's; PLAN.md M24
+        /// RVF-4), kept as QEMU keeps it (riscv_cpu_swap_hypervisor_regs):
+        /// while V=1 the S-level registers -- sstatus's bits of mstatus,
+        /// stvec, sscratch, sepc, scause, stval, satp -- are the guest's and
+        /// the `*_hs` fields the hypervisor's; while V=0 the `vs*` fields
+        /// hold the guest's.
+        pub const Hyp = extern struct {
+            virt: bool = false,
+            hstatus: W = 0,
+            hedeleg: W = 0,
+            hideleg: W = 0,
+            hcounteren: u32 = 0,
+            henvcfg: W = 0,
+            htval: W = 0,
+            htinst: W = 0,
+            hgatp: W = 0,
+            htimedelta: u64 = 0,
+            vsstatus: W = MS.reset,
+            vstvec: W = 0,
+            vsscratch: W = 0,
+            vsepc: W = 0,
+            vscause: W = 0,
+            vstval: W = 0,
+            vsatp: W = 0,
+            mstatus_hs: W = MS.reset,
+            stvec_hs: W = 0,
+            sscratch_hs: W = 0,
+            sepc_hs: W = 0,
+            scause_hs: W = 0,
+            stval_hs: W = 0,
+            satp_hs: W = 0,
+            mtval2: W = 0,
+            mtinst: W = 0,
+            /// QEMU's guest_phys_fault_addr: cleared by each translation
+            /// (tlb_fill), set (>> 2) by a G-stage fault; what htval and
+            /// mtval2 get on a trap, whichever trap.
+            gpa_fault: W = 0,
+            /// QEMU's badaddr: the address of the last fault (an instruction
+            /// access fault raised by MRET reports it, stale).
+            badaddr: W = 0,
+        };
+
         /// The CSRs that hold state.
         pub const Csr = extern struct {
             mstatus: W = MS.reset,
@@ -298,6 +356,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// exception takes its instruction's time (`exceptionTimed`).
             instret_lost: u64 = 0,
             priv: Priv = .machine,
+            h: Hyp = .{},
         };
 
         pub const Cpu = struct {
@@ -321,6 +380,8 @@ pub fn Hart(comptime xlen: u8) type {
             remap: u2 = 0,
             /// Why the last translation failed, for the exception it becomes.
             mmu_fault: enum { page, access } = .access,
+            /// ... on an H hart: QEMU's raise_mmu_exception inputs.
+            hfault: HFault = .{},
             sleeping: enum { awake, wfi } = .awake,
             sleep_pc: u64 = 0,
             clock_hook: ?emu.engine.ClockHook = null,
@@ -457,6 +518,12 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// Its turn (several harts): the address space translates as this
             /// hart does.
+            /// Has the hart H (PLAN.md M24 RVF-4)? Only an RV64 one can: on RV32
+            /// this is comptime false, and none of the H code is compiled.
+            inline fn hasH(self: *const Cpu) bool {
+                return xlen == 64 and self.cfg.model.ext.h;
+            }
+
             pub fn bindSpace(self: *Cpu) void {
                 self.space.mmu = .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe, .check = mmuCheck };
             }
@@ -511,6 +578,8 @@ pub fn Hart(comptime xlen: u8) type {
                     self.csr = .{ .ip_hw = self.csr.ip_hw & ~(IP.msi | IP.mti | IP.mei | IP.sei) };
                     self.plic = .{};
                 }
+                // QEMU's reset: mideleg's VS and SGEI bits read one with H.
+                if (self.hasH()) self.csr.mideleg |= hs_ints;
                 self.stop = null;
                 self.deferred_stop = null;
                 self.sleeping = .awake;
@@ -696,6 +765,7 @@ pub fn Hart(comptime xlen: u8) type {
             fn mmuTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
                 _ = unpriv;
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
+                if (self.hasH()) return self.mmuTranslateH(va, kind);
                 const p = self.accessPriv(kind);
                 const pa = switch (self.mapVa(va, kind, p, true)) {
                     .pa => |pa| pa,
@@ -720,6 +790,14 @@ pub fn Hart(comptime xlen: u8) type {
             fn mmuCheck(ctx: *anyopaque, pa: u64, size: u8, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!void {
                 _ = unpriv;
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
+                if (self.hasH()) {
+                    const m = self.accessModeH(kind);
+                    if (self.pmpCheck(pa, pa + size, kind, m.p) != .allow) {
+                        self.hfault = .{ .kind = .access, .two_stage = m.v };
+                        return error.Translation;
+                    }
+                    return;
+                }
                 if (self.pmpCheck(pa, pa + size, kind, self.accessPriv(kind)) != .allow) {
                     self.mmu_fault = .access;
                     return error.Translation;
@@ -730,6 +808,14 @@ pub fn Hart(comptime xlen: u8) type {
             /// allows `kind`.
             fn mmuProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
                 const self: *Cpu = @ptrCast(@alignCast(ctx));
+                if (self.hasH()) {
+                    const m = self.accessModeH(kind);
+                    const pa = switch (self.translateH(page, kind, m.p, m.v, m.sum, 1, false)) {
+                        .pa => |pa| pa,
+                        else => return null,
+                    };
+                    return if (self.pmpCheck(pa, pa + 0x1000, kind, m.p) == .allow) pa else null;
+                }
                 const p = self.accessPriv(kind);
                 const pa = switch (self.mapVa(page, kind, p, false)) {
                     .pa => |pa| pa,
@@ -769,9 +855,14 @@ pub fn Hart(comptime xlen: u8) type {
             /// The block key's mode: the privilege, and on an F hart mstatus.FS
             /// and frm (lift.MODE_FS_SHIFT, MODE_FRM_SHIFT).
             pub fn mode(self: *Cpu) u64 {
-                const p: u64 = @intFromEnum(self.csr.priv);
+                var p: u64 = @intFromEnum(self.csr.priv);
+                const virt = self.hasH() and self.csr.h.virt;
+                if (virt) p |= @as(u64, 1) << lift.MODE_V_SHIFT;
                 if (!self.cfg.model.ext.f) return p;
-                const fs: u64 = @truncate((self.csr.mstatus & MS.fs) >> 13);
+                var fs: u64 = @truncate((self.csr.mstatus & MS.fs) >> 13);
+                // A guest's FS is the lesser of its own and the hypervisor's
+                // (QEMU's TB flags: Off stays Off, Dirty needs both).
+                if (virt) fs = @min(fs, @as(u64, @truncate((self.csr.h.mstatus_hs & MS.fs) >> 13)));
                 return p | fs << lift.MODE_FS_SHIFT | @as(u64, self.state.frm & 7) << lift.MODE_FRM_SHIFT;
             }
 
@@ -854,6 +945,7 @@ pub fn Hart(comptime xlen: u8) type {
                 if (self.cfg.stop_on_fault) {
                     return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
                 }
+                if (self.hasH()) return self.onMemFaultH(f);
                 const store = f.kind == .write or (f.kind == .read and self.isAmo(@truncate(f.pc)));
                 const misaligned = f.err == error.Unaligned;
                 const page = f.err == error.Translation and self.mmu_fault == .page;
@@ -959,16 +1051,31 @@ pub fn Hart(comptime xlen: u8) type {
             /// is in (null: no such CSR).
             pub fn debugCsr(self: *Cpu, n: u32) ?W {
                 const saved = self.csr.priv;
+                const saved_v = self.csr.h.virt;
                 self.csr.priv = .machine;
-                defer self.csr.priv = saved;
+                self.csr.h.virt = false;
+                defer {
+                    self.csr.priv = saved;
+                    self.csr.h.virt = saved_v;
+                }
+                if (self.hasH() and isRmwH(n)) return self.rmwH(n, 0, 0) catch null;
                 return self.csrRead(n);
             }
 
             /// ... and written so (false: it may not be).
             pub fn debugCsrWrite(self: *Cpu, n: u32, v: W) bool {
                 const saved = self.csr.priv;
+                const saved_v = self.csr.h.virt;
                 self.csr.priv = .machine;
-                defer self.csr.priv = saved;
+                self.csr.h.virt = false;
+                defer {
+                    self.csr.priv = saved;
+                    self.csr.h.virt = saved_v;
+                }
+                if (self.hasH() and isRmwH(n)) {
+                    _ = self.rmwH(n, v, ~@as(W, 0)) catch return false;
+                    return true;
+                }
                 if (self.csrRead(n) == null) return false;
                 return self.csrWrite(n, v);
             }
@@ -1019,6 +1126,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// delegated is taken below M-mode or in M-mode with MIE; a delegated
             /// one below S-mode or in S-mode with SIE.
             fn pendingInterrupt(self: *const Cpu) ?u32 {
+                if (self.hasH()) return self.pendingInterruptH();
                 const c = &self.csr;
                 const pend = self.mip() & c.mie;
                 if (pend == 0) return null;
@@ -1052,6 +1160,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// Take trap `cause` (an interrupt if `int`) at `at`: to S-mode if it
             /// is delegated and the hart is not in M-mode, else to M-mode.
             fn trap(self: *Cpu, cause: u32, int: bool, at: W, tval: W) void {
+                if (self.hasH()) return self.trapH(cause, int, at, tval, .{});
                 const c = &self.csr;
                 const deleg = if (int) c.mideleg else c.medeleg;
                 const to_s = c.priv != .machine and deleg & (@as(u32, 1) << @intCast(cause)) != 0;
@@ -1419,21 +1528,25 @@ pub fn Hart(comptime xlen: u8) type {
                     if (esp.isCsr(n)) return esp.readCsr(&self.esp, n, self.cycles());
                     if (!espHas(n)) return null;
                 }
-                if (@intFromEnum(c.priv) < (n >> 8) & 3) return null;
+                // An H hart's privilege and state checks are csrCheckH's, as
+                // QEMU makes them (this answers what the CSR holds).
+                const h = self.hasH();
+                if (!h and @intFromEnum(c.priv) < (n >> 8) & 3) return null;
                 if (xlen == 64 and rv32Only(n)) return null;
+                if (h) if (self.csrReadH(n)) |v| return v;
                 return switch (n) {
                     // The user counters, as mcounteren/scounteren allow them.
                     0xc00...0xc12, 0xc80...0xc92 => {
                         const i = n & 0x1f;
                         const b = @as(u32, 1) << @intCast(i);
-                        if (c.priv != .machine and c.mcounteren & b == 0) return null;
-                        if (c.priv == .user and c.scounteren & b == 0) return null;
+                        if (!h and c.priv != .machine and c.mcounteren & b == 0) return null;
+                        if (!h and c.priv == .user and c.scounteren & b == 0) return null;
                         if (i >= 3) return if (n >= 0xc80) c.hpmh[i - 3] else c.hpm[i - 3];
                         return self.counterHalf(i, @intFromBool(n >= 0xc80));
                     },
                     0x001, 0x002, 0x003 => {
                         // fflags, frm, fcsr: an F hart's, while FS is not Off.
-                        if (!self.cfg.model.ext.f or c.mstatus & MS.fs == 0) return null;
+                        if (!self.cfg.model.ext.f or (!h and c.mstatus & MS.fs == 0)) return null;
                         const st = &self.state;
                         return switch (n) {
                             1 => st.fflags & 0x1f,
@@ -1451,7 +1564,7 @@ pub fn Hart(comptime xlen: u8) type {
                     0x142 => c.scause,
                     0x143 => c.stval,
                     0x144 => self.mip() & c.mideleg,
-                    0x180 => if (c.priv == .supervisor and c.mstatus & MS.tvm != 0) null else c.satp,
+                    0x180 => if (!h and c.priv == .supervisor and c.mstatus & MS.tvm != 0) null else c.satp,
                     0x300 => self.withSd(c.mstatus),
                     0x301 => @truncate(self.cfg.model.misa),
                     0x302 => c.medeleg,
@@ -1509,6 +1622,7 @@ pub fn Hart(comptime xlen: u8) type {
                     }
                 }
                 if ((n >> 10) & 3 == 3) return false;
+                if (self.hasH() and self.csrWriteH(n, v)) return true;
                 switch (n) {
                     0x001, 0x002, 0x003 => {
                         // QEMU's write_fflags/frm/fcsr: FS goes Dirty.
@@ -1684,6 +1798,1089 @@ pub fn Hart(comptime xlen: u8) type {
                 self.space.tlb.flush();
             }
 
+            // -- the hypervisor extension (PLAN.md M24 RVF-4) -----------------------
+            //
+            // An `h` model's: QEMU 11's target/riscv as it has H (cpu_helper.c's
+            // get_physical_address, riscv_cpu_tlb_fill, riscv_cpu_do_interrupt
+            // and riscv_cpu_local_irq_pending; csr.c; op_helper.c's MRET, SRET,
+            // WFI, the fences and HLV/HSV), quirks and all. The other harts never
+            // come here.
+
+            /// hstatus's bits the trap model and the instructions use.
+            const HS = struct {
+                const gva: W = 1 << 6;
+                const spv: W = 1 << 7;
+                const spvp: W = 1 << 8;
+                const hu: W = 1 << 9;
+                const vtvm: W = 1 << 20;
+                const vtw: W = 1 << 21;
+                const vtsr: W = 1 << 22;
+                /// Not writable: HUKTE (no Svukte) and HUPMM (no Ssnpm).
+                const fixed: W = (1 << 24) | (3 << 48);
+                /// VSXL reads 2, VSBE 0.
+                const vsxl: W = 3 << 32;
+                const vsbe: W = 1 << 5;
+            };
+            /// The VS-level interrupts, and with SGEI the ones mideleg holds as one.
+            const vs_ints: W = 0x444;
+            const hs_ints: W = 0x1444;
+            /// The S-level interrupts, and the local ones (16 and up).
+            const s_ints: W = 0x222;
+            const local_ints: W = ~@as(W, 0xffff);
+            /// What mie holds on an H hart (QEMU's all_ints).
+            const all_ints: W = 0x888 | s_ints | hs_ints | local_ints;
+            /// What mideleg and mip can be written with (delegable_ints).
+            const delegable_ints: W = s_ints | vs_ints | (1 << 13);
+            /// What hideleg can (vs_delegable_ints).
+            const vs_delegable_ints: W = (vs_ints | local_ints) & ~@as(W, 1 << 13);
+            /// What hedeleg can (vs_delegable_excps): medeleg's less the ECALLs
+            /// from S, VS and M and the H extension's own causes.
+            const vs_delegable_excps: W = Exc.delegable & ~@as(W, (1 << 9) | (1 << 10) | (1 << 11) | (0xf << 20));
+            /// sstatus's view (sstatus_v1_10_mask; with UXL).
+            const sstatus_mask: W = 0xde733 | MS.uxl;
+
+            pub const HFault = struct {
+                kind: enum { page, guest, access } = .access,
+                two_stage: bool = false,
+                indirect: bool = false,
+            };
+
+            const HWalk = union(enum) { pa: u64, fail, pmp, pma, gstage: u64, none };
+            const HResult = union(enum) { pa: u64, fault: HFault, none };
+
+            /// What the S-level registers swap with on a change of V.
+            fn swapMaskH(self: *const Cpu) W {
+                const m = MS.mxr | MS.sum | MS.spp | MS.spie | MS.sie | MS.uxl | MS.vs;
+                return if (self.cfg.model.ext.f) m | MS.fs else m;
+            }
+
+            /// riscv_cpu_swap_hypervisor_regs: the guest's S-level registers in or
+            /// out, by the V the hart has now (about to change).
+            fn swapHyp(self: *Cpu) void {
+                const c = &self.csr;
+                const h = &c.h;
+                const mask = self.swapMaskH();
+                if (h.virt) {
+                    h.vsstatus = c.mstatus & mask;
+                    c.mstatus = (c.mstatus & ~mask) | h.mstatus_hs;
+                } else {
+                    h.mstatus_hs = c.mstatus & mask;
+                    c.mstatus = (c.mstatus & ~mask) | h.vsstatus;
+                }
+                const pairs = [_]struct { *W, *W, *W }{
+                    .{ &c.stvec, &h.vstvec, &h.stvec_hs },
+                    .{ &c.sscratch, &h.vsscratch, &h.sscratch_hs },
+                    .{ &c.sepc, &h.vsepc, &h.sepc_hs },
+                    .{ &c.scause, &h.vscause, &h.scause_hs },
+                    .{ &c.stval, &h.vstval, &h.stval_hs },
+                    .{ &c.satp, &h.vsatp, &h.satp_hs },
+                };
+                for (pairs) |p| {
+                    const live, const guest, const host = p;
+                    if (h.virt) {
+                        guest.* = live.*;
+                        live.* = host.*;
+                    } else {
+                        host.* = live.*;
+                        live.* = guest.*;
+                    }
+                }
+            }
+
+            /// riscv_cpu_set_mode: the privilege and V; the TLB goes on a change
+            /// (QEMU's flushes on V's, its mmu_idx has the privilege), and the
+            /// LR reservation always.
+            fn setModeH(self: *Cpu, p: Priv, virt: bool) void {
+                const c = &self.csr;
+                if (p != c.priv or virt != c.h.virt) self.space.tlb.flush();
+                c.priv = p;
+                c.h.virt = virt;
+                self.state.res_addr = ~@as(W, 0);
+            }
+
+            /// The privilege, V and SUM an access of `kind` is made with
+            /// (riscv_cpu_eff_priv, riscv_env_mmu_index): M-mode's loads and
+            /// stores with MPRV are MPP's and MPV's, and SUM is then vsstatus's
+            /// for a guest.
+            fn accessModeH(self: *const Cpu, kind: emu.space.AccessKind) struct { p: Priv, v: bool, sum: bool } {
+                const c = &self.csr;
+                var p = c.priv;
+                var v = c.h.virt;
+                var modified = false;
+                if (kind != .fetch and p == .machine and c.mstatus & MS.mprv != 0) {
+                    p = @enumFromInt((c.mstatus & MS.mpp) >> 11);
+                    v = c.mstatus & MS.mpv != 0 and p != .machine;
+                    modified = true;
+                }
+                var sum = false;
+                if (kind != .fetch and p == .supervisor) {
+                    const st = if (modified and v) c.h.vsstatus else c.mstatus;
+                    sum = st & MS.sum != 0;
+                }
+                return .{ .p = p, .v = v, .sum = sum };
+            }
+
+            /// QEMU's get_physical_address: one stage -- the VS (or S) stage
+            /// (`first`), with its table walk through the G stage when `two`; or
+            /// the G stage (Sv39x4/Sv48x4 by hgatp, every access a U-mode one).
+            /// Without Svade, Svadu, Svpbmt or Svnapot: the walk sets A, and D
+            /// for a store -- except in a guest's VS stage, where henvcfg.ADUE
+            /// (which this hart cannot set) makes a clear A or D a page fault.
+            /// `update` false: the fast path's probe, which writes nothing (`none`
+            /// where it would).
+            fn walkH(self: *Cpu, addr: u64, kind: emu.space.AccessKind, mode_: Priv, sum: bool, first: bool, two: bool, update: bool) HWalk {
+                const c = &self.csr;
+                const h = &c.h;
+                if (mode_ == .machine) return .{ .pa = addr };
+                // A two-stage first stage outside V (HLV, MPRV with MPV) is
+                // vsatp's, which is then not in satp.
+                const atp: u64 = if (!first) h.hgatp else if (!h.virt and two) h.vsatp else c.satp;
+                const vm: u4 = @truncate(atp >> 60);
+                if (vm == 0) return .{ .pa = addr };
+                const levels: u6 = if (vm == 8) 3 else 4;
+                const widened: u6 = if (first) 0 else 2;
+                const va_bits: u6 = 12 + levels * 9 + widened;
+                if (first) {
+                    const hi = @as(i64, @bitCast(addr)) >> (va_bits - 1);
+                    if (hi != 0 and hi != -1) return .fail;
+                } else if (addr >> va_bits != 0) return .fail;
+                const adue = !(first and two and h.virt);
+                var base = (atp & 0xfff_ffff_ffff) << 12;
+                var i: u6 = 0;
+                while (i < levels) : (i += 1) {
+                    const ptshift: u6 = (levels - 1 - i) * 9;
+                    const idx_bits: u6 = if (i == 0) 9 + widened else 9;
+                    const idx = (addr >> (12 + ptshift)) & ((@as(u64, 1) << idx_bits) - 1);
+                    var pte_addr: u64 = base + idx * 8;
+                    if (two and first) {
+                        // The table's guest-physical address through the G stage.
+                        switch (self.walkH(base, .read, .user, false, false, true, update)) {
+                            .pa => |pa| pte_addr = pa + idx * 8,
+                            .none => return .none,
+                            else => return .{ .gstage = (base + idx * 8) >> 2 },
+                        }
+                    }
+                    if (self.pmpCheck(pte_addr, pte_addr + 8, .read, .supervisor) != .allow) return .pmp;
+                    var buf: [8]u8 = undefined;
+                    self.space.readBytes(pte_addr, &buf) catch return .pma;
+                    var pte = std.mem.readInt(u64, &buf, .little);
+                    // Bits 63-54: N, PBMT and reserved, none of which this hart has.
+                    if (pte >> 54 != 0) return .fail;
+                    const ppn = (pte & 0x3f_ffff_ffff_fc00) >> 10;
+                    if (pte & 1 == 0) return .fail;
+                    if (pte & 0xe == 0) {
+                        // A pointer: D, A and U are reserved in one.
+                        if (pte & 0xd0 != 0) return .fail;
+                        base = ppn << 12;
+                        continue;
+                    }
+                    if (ppn & ((@as(u64, 1) << ptshift) - 1) != 0) return .fail;
+                    const rwx = pte & 0xe;
+                    if (rwx == 0xc or rwx == 0x4) return .fail;
+                    var r = rwx & 2 != 0;
+                    const w = rwx & 4 != 0;
+                    var x = rwx & 8 != 0;
+                    if (x) {
+                        // MXR: the stage's own status, the guest's too for a
+                        // two-stage access outside V, and HS's over both in V.
+                        var mxr = false;
+                        if (first or !h.virt) mxr = c.mstatus & MS.mxr != 0;
+                        if (first and two and !h.virt) mxr = mxr or h.vsstatus & MS.mxr != 0;
+                        if (h.virt) mxr = mxr or h.mstatus_hs & MS.mxr != 0;
+                        if (mxr) r = true;
+                    }
+                    if (pte & 0x10 != 0) {
+                        if (mode_ != .user) {
+                            if (!sum) return .fail;
+                            x = false;
+                        }
+                    } else if (mode_ != .supervisor) return .fail;
+                    const ok = switch (kind) {
+                        .read => r,
+                        .write => w,
+                        .fetch => x,
+                    };
+                    if (!ok) return .fail;
+                    const ad: u64 = if (kind == .write) 0xc0 else 0x40;
+                    if (pte & ad != ad) {
+                        if (!adue) return .fail;
+                        if (!update) return .none;
+                        if (self.pmpCheck(pte_addr, pte_addr + 8, .write, .supervisor) != .allow) return .pmp;
+                        pte |= ad;
+                        var out: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &out, pte, .little);
+                        self.space.writeBytesHooked(pte_addr, &out) catch return .fail;
+                    }
+                    const low = (@as(u64, 1) << ptshift) - 1;
+                    return .{ .pa = ((ppn | ((addr >> 12) & low)) << 12) | (addr & 0xfff) };
+                }
+                return .fail;
+            }
+
+            /// riscv_cpu_tlb_fill: `va` to a physical address for an access of
+            /// `kind` at `mode_` (two stages if `virt`), and PMP's word on the
+            /// first `size` bytes; or the fault, with guest_phys_fault_addr set.
+            fn translateH(self: *Cpu, va: u64, kind: emu.space.AccessKind, mode_: Priv, virt: bool, sum: bool, size: u64, update: bool) HResult {
+                const h = &self.csr.h;
+                if (update) h.gpa_fault = 0;
+                var first_err = true;
+                var indirect = false;
+                var res: HWalk = undefined;
+                if (virt) {
+                    res = self.walkH(va, kind, mode_, sum, true, true, update);
+                    switch (res) {
+                        .gstage => |g| {
+                            if (update) h.gpa_fault = @truncate(g);
+                            first_err = false;
+                            indirect = true;
+                        },
+                        .pa => |im| {
+                            const r2 = self.walkH(im, kind, .user, false, false, true, update);
+                            switch (r2) {
+                                .pa => |pa| res = if (self.pmpCheck(pa, pa + size, kind, mode_) == .allow) .{ .pa = pa } else .pmp,
+                                .none => return .none,
+                                else => {
+                                    first_err = false;
+                                    if (r2 != .pmp and update) h.gpa_fault = @truncate((im | (va & 0xfff)) >> 2);
+                                    res = r2;
+                                },
+                            }
+                        },
+                        else => {},
+                    }
+                } else {
+                    res = self.walkH(va, kind, mode_, sum, true, false, update);
+                    if (res == .pa and self.pmpCheck(res.pa, res.pa + size, kind, mode_) != .allow) res = .pmp;
+                }
+                return switch (res) {
+                    .pa => |pa| .{ .pa = pa },
+                    .none => .none,
+                    .pmp, .pma => .{ .fault = .{ .kind = .access, .two_stage = virt, .indirect = indirect } },
+                    else => .{ .fault = .{ .kind = if (first_err) .page else .guest, .two_stage = virt, .indirect = indirect } },
+                };
+            }
+
+            fn mmuTranslateH(self: *Cpu, va: u64, kind: emu.space.AccessKind) emu.space.AccessError!u64 {
+                const m = self.accessModeH(kind);
+                switch (self.translateH(va, kind, m.p, m.v, m.sum, 1, true)) {
+                    .pa => |pa| return pa,
+                    .fault => |f| {
+                        self.hfault = f;
+                        return error.Translation;
+                    },
+                    .none => unreachable,
+                }
+            }
+
+            /// raise_mmu_exception's cause for a fault of `f` on an access of
+            /// `kind` (a store's for an AMO), or a bus error's (`f` null).
+            fn faultCauseH(self: *const Cpu, f: ?HFault, kind: emu.space.AccessKind, store: bool, misaligned: bool) u32 {
+                const k = if (f) |x| x.kind else .access;
+                if (kind == .fetch) {
+                    if (misaligned) return 0;
+                    return switch (k) {
+                        .access => Exc.fetch_access,
+                        // Only in V: an HLVX's is an instruction page fault.
+                        .guest => if (self.csr.h.virt) 20 else Exc.fetch_page,
+                        .page => Exc.fetch_page,
+                    };
+                }
+                if (store) {
+                    if (misaligned) return Exc.store_misaligned;
+                    return switch (k) {
+                        .access => Exc.store_access,
+                        .guest => 23,
+                        .page => Exc.store_page,
+                    };
+                }
+                if (misaligned) return Exc.load_misaligned;
+                return switch (k) {
+                    .access => Exc.load_access,
+                    .guest => 21,
+                    .page => Exc.load_page,
+                };
+            }
+
+            /// The instruction at `at` as fetched (16 or 32 bits), or 0. The fetch
+            /// is a translation like any: what the trap reports of the one that
+            /// failed is saved around it.
+            fn insnAt(self: *Cpu, at: W) u32 {
+                const saved = self.csr.h.gpa_fault;
+                defer self.csr.h.gpa_fault = saved;
+                const lo: u32 = @truncate(self.space.fetch(at, 2, .little) catch return 0);
+                if (lo & 3 != 3) return lo;
+                const hi: u32 = @truncate(self.space.fetch(at +% 2, 2, .little) catch return lo);
+                return hi << 16 | lo;
+            }
+
+            /// riscv_transformed_insn: what htinst/mtinst say of a load, store or
+            /// AMO (or HLV/HSV) `insn` that faulted at `taddr` -- the
+            /// instruction with its offset field zero, a compressed one as the
+            /// 32-bit one with bit 1 clear, and rs1 the misalignment
+            /// (QEMU's sizes, HLV's shifted twice, included).
+            fn transformedInsn(self: *const Cpu, insn: u32, taddr: W) W {
+                var x: u32 = 0;
+                var rs1: u32 = 0;
+                var imm: W = 0;
+                var size: u64 = 0;
+                const f3 = (insn >> 12) & 7;
+                if (insn & 3 != 3) {
+                    const rs2s = 8 + ((insn >> 2) & 7);
+                    const rs1s = 8 + ((insn >> 7) & 7);
+                    const crd = (insn >> 7) & 31;
+                    const crs2 = (insn >> 2) & 31;
+                    const ld_imm: W = ((insn >> 10) & 7) << 3 | ((insn >> 5) & 3) << 6;
+                    const lw_imm: W = ((insn >> 6) & 1) << 2 | ((insn >> 10) & 7) << 3 | ((insn >> 5) & 1) << 6;
+                    const lwsp: W = ((insn >> 4) & 7) << 2 | ((insn >> 12) & 1) << 5 | ((insn >> 2) & 3) << 6;
+                    const ldsp: W = ((insn >> 5) & 3) << 3 | ((insn >> 12) & 1) << 5 | ((insn >> 2) & 7) << 6;
+                    const swsp: W = ((insn >> 9) & 15) << 2 | ((insn >> 7) & 3) << 6;
+                    const sdsp: W = ((insn >> 10) & 7) << 3 | ((insn >> 7) & 7) << 6;
+                    const func = (insn >> 13) & 7;
+                    const rv32 = xlen == 32;
+                    switch (insn & 3) {
+                        0 => switch (func) {
+                            1 => {
+                                x = 0x3007 | rs2s << 7;
+                                rs1 = rs1s;
+                                imm = ld_imm;
+                                size = 8;
+                            },
+                            2 => {
+                                x = 0x2003 | rs2s << 7;
+                                rs1 = rs1s;
+                                imm = lw_imm;
+                                size = 4;
+                            },
+                            3 => {
+                                x = (if (rv32) @as(u32, 0x2007) else 0x3003) | rs2s << 7;
+                                rs1 = rs1s;
+                                imm = if (rv32) lw_imm else ld_imm;
+                                size = if (rv32) 4 else 8;
+                            },
+                            5 => {
+                                x = 0x3027 | rs2s << 20;
+                                rs1 = rs1s;
+                                imm = ld_imm;
+                                size = 8;
+                            },
+                            6 => {
+                                x = 0x2023 | rs2s << 20;
+                                rs1 = rs1s;
+                                imm = lw_imm;
+                                size = 4;
+                            },
+                            7 => {
+                                x = (if (rv32) @as(u32, 0x2027) else 0x3023) | rs2s << 20;
+                                rs1 = rs1s;
+                                imm = if (rv32) lw_imm else ld_imm;
+                                size = if (rv32) 4 else 8;
+                            },
+                            else => {},
+                        },
+                        2 => switch (func) {
+                            1 => {
+                                x = 0x3007 | crd << 7;
+                                rs1 = 2;
+                                imm = ldsp;
+                                size = 8;
+                            },
+                            2 => {
+                                x = 0x2003 | crd << 7;
+                                rs1 = 2;
+                                imm = lwsp;
+                                size = 4;
+                            },
+                            3 => {
+                                x = (if (rv32) @as(u32, 0x2007) else 0x3003) | crd << 7;
+                                rs1 = 2;
+                                imm = if (rv32) lwsp else ldsp;
+                                size = if (rv32) 4 else 8;
+                            },
+                            5 => {
+                                x = 0x3027 | crs2 << 20;
+                                rs1 = 2;
+                                imm = sdsp;
+                                size = 8;
+                            },
+                            6 => {
+                                x = 0x2023 | crs2 << 20;
+                                rs1 = 2;
+                                imm = swsp;
+                                size = 4;
+                            },
+                            7 => {
+                                x = (if (rv32) @as(u32, 0x2027) else 0x3023) | crs2 << 20;
+                                rs1 = 2;
+                                imm = if (rv32) swsp else sdsp;
+                                size = if (rv32) 4 else 8;
+                            },
+                            else => {},
+                        },
+                        else => {},
+                    }
+                    x &= ~@as(u32, 2);
+                } else switch (insn & 0x7f) {
+                    0x2f => {
+                        x = insn;
+                        rs1 = (insn >> 15) & 31;
+                        size = @as(u64, 1) << @intCast(f3);
+                    },
+                    0x03, 0x07 => {
+                        x = insn & 0xfffff;
+                        rs1 = (insn >> 15) & 31;
+                        imm = @bitCast(@as(std.meta.Int(.signed, xlen), @as(i32, @bitCast(insn)) >> 20));
+                        size = @as(u64, 1) << @intCast(f3);
+                    },
+                    0x23, 0x27 => {
+                        x = insn & 0x01fff07f;
+                        rs1 = (insn >> 15) & 31;
+                        const s: i32 = (@as(i32, @bitCast(insn)) >> 25) << 5 | @as(i32, @intCast((insn >> 7) & 31));
+                        imm = @bitCast(@as(std.meta.Int(.signed, xlen), s));
+                        size = @as(u64, 1) << @intCast(f3);
+                    },
+                    0x73 => if (f3 == 4) {
+                        x = insn;
+                        rs1 = (insn >> 15) & 31;
+                        size = @as(u64, 1) << @intCast((insn >> 26) & 3);
+                        size = @as(u64, 1) << @intCast(size);
+                    },
+                    else => {},
+                }
+                if (size != 0) {
+                    const off: u64 = (taddr -% (self.state.x[rs1] +% imm)) & (size - 1);
+                    x = (x & ~@as(u32, 31 << 15)) | (@as(u32, @truncate(off)) & 31) << 15;
+                }
+                return x;
+            }
+
+            fn onMemFaultH(self: *Cpu, f: emu.engine.MemFault) ?Stop {
+                const hf = self.hfault;
+                self.hfault = .{};
+                const translation = f.err == error.Translation;
+                const misaligned = f.err == error.Unaligned;
+                const insn: u32 = if (f.kind == .fetch) 0 else self.insnAt(@truncate(f.pc));
+                // An AMO's fault is a store's (RISCV_UW2_ALWAYS_STORE_AMO); LR's a load's.
+                const store = f.kind == .write or (f.kind == .read and insn & 0x7f == 0x2f and insn >> 27 != 2);
+                const two = if (translation) hf.two_stage else self.accessModeH(f.kind).v;
+                const indirect = translation and hf.indirect;
+                const cause = self.faultCauseH(if (translation) hf else null, f.kind, store, misaligned);
+                const tinst: W = if (indirect) (if (xlen == 32) 0x2000 else 0x3000) else if (f.kind == .fetch) 0 else self.transformedInsn(insn, @truncate(f.va));
+                self.logFault(faultName(cause), f.pc, 0);
+                self.csr.h.badaddr = @truncate(f.va);
+                self.trapH(cause, false, @truncate(f.pc), @truncate(f.va), .{ .tinst = tinst, .gva = two });
+                return null;
+            }
+
+            fn faultName(cause: u32) []const u8 {
+                return switch (cause) {
+                    Exc.fetch_access => "instruction access fault",
+                    Exc.load_misaligned => "load address misaligned",
+                    Exc.load_access => "load access fault",
+                    Exc.store_misaligned => "store/AMO address misaligned",
+                    Exc.fetch_page => "instruction page fault",
+                    Exc.load_page => "load page fault",
+                    Exc.store_page => "store/AMO page fault",
+                    20 => "instruction guest-page fault",
+                    21 => "load guest-page fault",
+                    23 => "store/AMO guest-page fault",
+                    else => "store/AMO access fault",
+                };
+            }
+
+            /// riscv_cpu_local_irq_pending without AIA: the lowest-numbered
+            /// pending interrupt of the first level that may take one -- M (not
+            /// delegated), HS (delegated, not to VS), VS (in hideleg; VSSIP,
+            /// VSTIP and VSEIP taken as SSIP, STIP and SEIP, one below).
+            fn pendingInterruptH(self: *const Cpu) ?u32 {
+                const c = &self.csr;
+                const h = &c.h;
+                const pend: W = self.mip() & c.mie;
+                if (pend == 0) return null;
+                var m_on: bool = true;
+                var hs_on: bool = true;
+                var vs_on: bool = false;
+                if (h.virt) {
+                    vs_on = c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.sie != 0);
+                } else {
+                    m_on = c.priv != .machine or c.mstatus & MS.mie != 0;
+                    hs_on = c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.sie != 0);
+                }
+                const m = pend & ~@as(W, c.mideleg);
+                if (m_on and m != 0) return @ctz(m);
+                const s = pend & c.mideleg & ~h.hideleg;
+                if (hs_on and s != 0) return @ctz(s);
+                var v = pend & c.mideleg & h.hideleg;
+                v = (v & ~vs_ints) | ((v & vs_ints) >> 1);
+                if (vs_on and v != 0) {
+                    const q: u32 = @ctz(v);
+                    return if (q == 0 or q > 12) q else q + 1;
+                }
+                return null;
+            }
+
+            pub const TrapExtra = struct {
+                /// htinst/mtinst.
+                tinst: W = 0,
+                /// A fault on a two-stage access with an address (hstatus.GVA).
+                gva: bool = false,
+            };
+
+            /// riscv_cpu_do_interrupt with H: to M, HS or VS by medeleg/mideleg
+            /// and hedeleg/hideleg, the S-level registers swapped on a change of
+            /// V, hstatus's SPV, SPVP and GVA, mstatus's MPV and GVA, htval and
+            /// mtval2 from guest_phys_fault_addr (whatever trap), htinst/mtinst.
+            fn trapH(self: *Cpu, cause_in: u32, int: bool, at: W, tval: W, x: TrapExtra) void {
+                const c = &self.csr;
+                const h = &c.h;
+                var cause = cause_in;
+                const bit = @as(u64, 1) << @intCast(cause);
+                const deleg: u64 = if (int) c.mideleg else c.medeleg;
+                const hdeleg: u64 = if (int) h.hideleg else h.hedeleg;
+                const was = c.priv;
+                const to_s = c.priv != .machine and deleg & bit != 0;
+                const to_vs = h.virt and hdeleg & bit != 0;
+                if (to_s) {
+                    var virt = h.virt;
+                    var htval: W = 0;
+                    var gva = x.gva;
+                    if (to_vs) {
+                        if (int and (cause == 2 or cause == 6 or cause == 10)) cause -= 1;
+                        gva = false;
+                    } else if (h.virt) {
+                        self.swapHyp();
+                        h.hstatus = (h.hstatus & ~HS.spvp) | (if (was == .supervisor) HS.spvp else 0);
+                        h.hstatus |= HS.spv;
+                        htval = h.gpa_fault;
+                        virt = false;
+                    } else {
+                        h.hstatus &= ~HS.spv;
+                        htval = h.gpa_fault;
+                    }
+                    h.hstatus = (h.hstatus & ~HS.gva) | (if (gva) HS.gva else 0);
+                    var st = c.mstatus & ~(MS.spie | MS.sie | MS.spp);
+                    if (c.mstatus & MS.sie != 0) st |= MS.spie;
+                    if (was != .user) st |= MS.spp;
+                    c.mstatus = st;
+                    c.scause = @as(W, cause) | (if (int) @as(W, 1) << (xlen - 1) else 0);
+                    c.sepc = at;
+                    c.stval = tval;
+                    h.htval = htval;
+                    h.htinst = x.tinst;
+                    self.state.pc = vector(c.stvec, cause, int);
+                    self.setModeH(.supervisor, virt);
+                } else {
+                    const virt = h.virt;
+                    if (virt) self.swapHyp();
+                    c.mstatus = (c.mstatus & ~MS.mpv) | (if (virt) MS.mpv else 0);
+                    if (virt and tval != 0) c.mstatus |= MS.gva;
+                    var st = c.mstatus & ~(MS.mpie | MS.mie | MS.mpp);
+                    if (c.mstatus & MS.mie != 0) st |= MS.mpie;
+                    st |= @as(W, @intFromEnum(was)) << 11;
+                    c.mstatus = st;
+                    c.mcause = @as(W, cause) | (if (int) @as(W, 1) << (xlen - 1) else 0);
+                    h.mtval2 = h.gpa_fault;
+                    c.mepc = at;
+                    c.mtval = tval;
+                    h.mtinst = x.tinst;
+                    self.state.pc = vector(c.mtvec, cause, int);
+                    self.setModeH(.machine, false);
+                }
+                self.wake(self.last_retired);
+                if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = cause | (if (int) @as(u32, 1) << 31 else 0), .from = at, .to = self.state.pc });
+            }
+
+            /// Raise exception `cause` from a helper on an H hart, with what the
+            /// trap reports beyond tval.
+            fn raiseH(self: *Cpu, cause: u32, at: W, tval: W, x: TrapExtra) interp.HelperError {
+                if (cause == lift.Cause.illegal or cause == 22) self.logFault(if (cause == 22) "virtual instruction" else "illegal instruction", at, @truncate(tval));
+                if (self.cfg.stop_on_fault and cause == lift.Cause.illegal) return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = @truncate(tval) } });
+                self.trapH(cause, false, at, tval, x);
+                self.redirect = true;
+                return interp.HelperError.Stop;
+            }
+
+            const CsrExc = enum { none, illegal, virtual };
+
+            /// riscv_csrrw_check on an H hart: the CSR's predicate (does it
+            /// exist; the counters by mcounteren, hcounteren and scounteren;
+            /// the F CSRs by FS; satp by TVM and VTVM; hgatp by TVM), then the
+            /// privilege -- HS counts as one above S, and from V what is S's or
+            /// H's to read is a virtual instruction, what is M's illegal.
+            fn csrCheckH(self: *Cpu, n: u32, write: bool) CsrExc {
+                const c = &self.csr;
+                const h = &c.h;
+                if (write and (n >> 10) & 3 == 3) return .illegal;
+                if (self.csrExistsH(n) == false) return .illegal;
+                switch (n) {
+                    0xc00...0xc12 => {
+                        const b = @as(u32, 1) << @intCast(n & 0x1f);
+                        if (c.priv != .machine and c.mcounteren & b == 0) return .illegal;
+                        if (h.virt and (h.hcounteren & b == 0 or (c.priv == .user and c.scounteren & b == 0))) return .virtual;
+                        if (c.priv == .user and c.scounteren & b == 0) return .illegal;
+                    },
+                    0x001, 0x002, 0x003 => {
+                        if (c.mstatus & MS.fs == 0 or (h.virt and h.mstatus_hs & MS.fs == 0)) return .illegal;
+                    },
+                    0x180 => {
+                        if (c.priv == .supervisor and !h.virt and c.mstatus & MS.tvm != 0) return .illegal;
+                        if (c.priv == .supervisor and h.virt and h.hstatus & HS.vtvm != 0) return .virtual;
+                    },
+                    0x680 => if (c.priv == .supervisor and !h.virt and c.mstatus & MS.tvm != 0) return .illegal,
+                    else => {},
+                }
+                var eff: u32 = @intFromEnum(c.priv);
+                if (c.priv == .supervisor and !h.virt) eff += 1;
+                const need = (n >> 8) & 3;
+                if (eff < need) return if (need <= 2 and h.virt) .virtual else .illegal;
+                return .none;
+            }
+
+            /// Is `n` a CSR of this H hart (QEMU's predicate not NULL, and the
+            /// extension there)?
+            fn csrExistsH(self: *Cpu, n: u32) bool {
+                if (isRmwH(n) or hOnly(n)) return true;
+                const saved = self.csr.priv;
+                const saved_v = self.csr.h.virt;
+                self.csr.priv = .machine;
+                self.csr.h.virt = false;
+                defer {
+                    self.csr.priv = saved;
+                    self.csr.h.virt = saved_v;
+                }
+                return self.csrRead(n) != null;
+            }
+
+            /// The CSRs only an H hart has (RV64's: no hedelegh, htimedeltah).
+            fn hOnly(n: u32) bool {
+                return switch (n) {
+                    0x200, 0x205, 0x240...0x243, 0x280 => true,
+                    0x600, 0x602, 0x605, 0x606, 0x607, 0x60a, 0x643, 0x64a, 0x680, 0xe12 => true,
+                    0x34a, 0x34b => true,
+                    else => false,
+                };
+            }
+
+            /// The CSRs QEMU reads and writes in one (their `op`): written with a
+            /// mask, not a value.
+            fn isRmwH(n: u32) bool {
+                return switch (n) {
+                    0x104, 0x144, 0x204, 0x244, 0x303, 0x304, 0x344, 0x603, 0x604, 0x644, 0x645 => true,
+                    else => false,
+                };
+            }
+
+            /// The H hart's reading of `n` where it differs from the others' (or
+            /// null: csrRead's).
+            fn csrReadH(self: *Cpu, n: u32) ?W {
+                const c = &self.csr;
+                const h = &c.h;
+                return switch (n) {
+                    0x100 => self.sdH(c.mstatus & sstatus_mask),
+                    0x300 => self.sdH(c.mstatus),
+                    0x141 => c.sepc & ~@as(W, 1),
+                    0x341 => c.mepc & ~@as(W, 1),
+                    // In V the guest's time: htimedelta added.
+                    0xc01 => self.mtime() +% (if (h.virt) h.htimedelta else 0),
+                    0x200 => h.vsstatus,
+                    0x205 => h.vstvec,
+                    0x240 => h.vsscratch,
+                    0x241 => h.vsepc,
+                    0x242 => h.vscause,
+                    0x243 => h.vstval,
+                    0x280 => h.vsatp,
+                    0x600 => (h.hstatus & ~(HS.vsxl | HS.vsbe)) | (@as(W, 2) << 32),
+                    0x602 => h.hedeleg,
+                    0x605 => h.htimedelta,
+                    0x606 => h.hcounteren,
+                    0x607 => 0, // hgeie: GEILEN is 0
+                    0x60a => h.henvcfg,
+                    0x643 => h.htval,
+                    0x64a => h.htinst,
+                    0x680 => h.hgatp,
+                    0xe12 => 0, // hgeip
+                    0x34a => h.mtinst,
+                    0x34b => h.mtval2,
+                    else => if (isRmwH(n)) self.rmwH(n, 0, 0) catch null else null,
+                };
+            }
+
+            /// mstatus or sstatus as read: SD for FS, VS or XS Dirty.
+            fn sdH(self: *const Cpu, v: W) W {
+                _ = self;
+                if (v & MS.fs == MS.fs or v & MS.vs == MS.vs or v & MS.xs == MS.xs) return v | MS.sd;
+                return v;
+            }
+
+            /// The H hart's writing of `n` with `v` where it differs (false:
+            /// csrWrite's).
+            fn csrWriteH(self: *Cpu, n: u32, v: W) bool {
+                const c = &self.csr;
+                const h = &c.h;
+                switch (n) {
+                    0x100 => {
+                        // write_sstatus: UXL only when the value has one.
+                        var mask = sstatus_mask & ~MS.uxl;
+                        if (v & MS.uxl != 0) mask |= MS.uxl;
+                        self.writeMstatusH((c.mstatus & ~mask) | (v & mask));
+                    },
+                    0x300 => self.writeMstatusH(v),
+                    0x200 => {
+                        // write_vsstatus: every bit (UXL as mstatus's), SDT none.
+                        var val = v & ~@as(W, 1 << 24);
+                        var mask = ~@as(W, 0);
+                        if (val & MS.uxl == 0) mask &= ~MS.uxl else val = uxlWrite(val, 32);
+                        h.vsstatus = (h.vsstatus & ~mask) | val;
+                        self.space.tlb.flush();
+                    },
+                    0x205 => if (v & 3 < 2) {
+                        h.vstvec = v;
+                    },
+                    0x240 => h.vsscratch = v,
+                    0x241 => h.vsepc = v,
+                    0x242 => h.vscause = v,
+                    0x243 => h.vstval = v,
+                    0x280 => {
+                        h.vsatp = legalAtp(h.vsatp, v);
+                        self.mappingChanged();
+                    },
+                    0x600 => h.hstatus = (h.hstatus & HS.fixed) | (v & ~HS.fixed),
+                    0x602 => h.hedeleg = v & vs_delegable_excps,
+                    0x605 => h.htimedelta = v,
+                    0x606 => h.hcounteren = @truncate(v & 0x7ffff),
+                    0x607 => {},
+                    0x60a => h.henvcfg = v & 0xf1,
+                    0x643 => h.htval = v,
+                    0x64a => {}, // htinst: writes ignored
+                    0x680 => {
+                        h.hgatp = legalAtp(h.hgatp, v);
+                        self.mappingChanged();
+                    },
+                    0x34a => h.mtinst = v,
+                    0x34b => h.mtval2 = v,
+                    0x7a8 => c.mcontext = v & 0x3fff,
+                    // mhpmevent: VSINH and VUINH are there with H.
+                    0x323...0x33f => c.hpmevent[n - 0x323] = v,
+                    else => return false,
+                }
+                return true;
+            }
+
+            /// legalize_xatp: Bare, Sv39 or Sv48 (Sv39x4, Sv48x4 for hgatp);
+            /// another mode leaves the register as it was.
+            fn legalAtp(old: W, v: W) W {
+                return switch (v >> 60) {
+                    0, 8, 9 => v,
+                    else => old,
+                };
+            }
+
+            /// riscv_write_uxl: a UXL (or SXL) field at `at` of 3 is 2.
+            fn uxlWrite(v: W, comptime at: u6) W {
+                const f = (v >> at) & 3;
+                return if (f == 3) (v & ~(@as(W, 3) << at)) | (@as(W, 2) << at) else v;
+            }
+
+            /// write_mstatus: MPP legalized, SXL and UXL when the value has them
+            /// (3 as 2), FS on an F hart; never MPV or GVA.
+            fn writeMstatusH(self: *Cpu, v_in: W) void {
+                const c = &self.csr;
+                var v = v_in;
+                if ((v & MS.mpp) >> 11 == 2) v = (v & ~MS.mpp) | (c.mstatus & MS.mpp);
+                var mask = MS.writable;
+                if (self.cfg.model.ext.f) mask |= MS.fs;
+                if (v & MS.sxl != 0) {
+                    mask |= MS.sxl;
+                    v = uxlWrite(v, 34);
+                }
+                if (v & MS.uxl != 0) {
+                    mask |= MS.uxl;
+                    v = uxlWrite(v, 32);
+                }
+                c.mstatus = (c.mstatus & ~mask) | (v & mask);
+                self.space.tlb.flush();
+            }
+
+            fn mie64H(self: *Cpu, new: W, mask: W) W {
+                const c = &self.csr;
+                const old = c.mie;
+                const m = mask & all_ints;
+                c.mie = (c.mie & ~m) | (new & m);
+                return old;
+            }
+
+            /// rmw_mip64: the software's bits (and SEIP's software half).
+            fn mip64H(self: *Cpu, new: W, mask: W) W {
+                const c = &self.csr;
+                const old = self.mip();
+                const m = mask & delegable_ints;
+                c.mip_sw = (c.mip_sw & ~m) | (new & m);
+                if (m != 0) self.exit_request = true;
+                return old;
+            }
+
+            /// Move VS-level bits from the S-level positions up (vsie, vsip).
+            fn vsUp(v: W) W {
+                return (v & ~(vs_ints >> 1)) | ((v & (vs_ints >> 1)) << 1);
+            }
+
+            fn rmwH(self: *Cpu, n: u32, new: W, mask: W) error{Illegal}!W {
+                const c = &self.csr;
+                const h = &c.h;
+                const mideleg: W = c.mideleg;
+                return switch (n) {
+                    0x304 => self.mie64H(new, mask),
+                    0x344 => self.mip64H(new, mask),
+                    0x303 => blk: {
+                        const old = mideleg;
+                        const m = mask & delegable_ints;
+                        c.mideleg = @truncate((mideleg & ~m) | (new & m) | hs_ints);
+                        break :blk old;
+                    },
+                    0x104 => blk: {
+                        const alias = (s_ints | local_ints) & mideleg;
+                        if (h.virt) break :blk self.vsie64H(new, mask) & alias;
+                        break :blk self.mie64H(new, mask & alias) & alias;
+                    },
+                    0x144 => blk: {
+                        const keep = mideleg & (s_ints | local_ints);
+                        if (h.virt) break :blk self.vsip64H(new, mask) & keep;
+                        break :blk self.mip64H(new, mask & mideleg & ((1 << 1) | local_ints)) & keep;
+                    },
+                    0x204 => self.vsie64H(new, mask),
+                    0x244 => self.vsip64H(new, mask),
+                    0x603 => blk: {
+                        const old = h.hideleg & vs_delegable_ints;
+                        const m = mask & vs_delegable_ints;
+                        h.hideleg = (h.hideleg & ~m) | (new & m);
+                        break :blk old;
+                    },
+                    0x604 => self.mie64H(new, mask & hs_ints) & hs_ints,
+                    0x644 => self.mip64H(new, mask & (1 << 2)) & hs_ints,
+                    // hvip writes mip's VS bits and reads all of mip (QEMU's
+                    // alias mask, with hvien 0).
+                    0x645 => self.mip64H(new, mask & (vs_ints | local_ints)),
+                    else => error.Illegal,
+                };
+            }
+
+            /// rmw_vsie64: mie's VS-level bits as S-level ones, those hideleg
+            /// gives the guest (and the local interrupts it gives).
+            fn vsie64H(self: *Cpu, new: W, mask: W) W {
+                const alias = (local_ints | vs_ints) & self.csr.h.hideleg;
+                const rval = self.mie64H(vsUp(new), vsUp(mask) & alias) & alias;
+                return (rval & ~vs_ints) | ((rval & vs_ints) >> 1);
+            }
+
+            /// rmw_vsip64: mip's VS-level bits hideleg gives, as S-level ones;
+            /// VSSIP the one written.
+            fn vsip64H(self: *Cpu, new: W, mask: W) W {
+                const h = &self.csr.h;
+                const m = h.hideleg & vs_ints;
+                const rval = self.mip64H(vsUp(new), vsUp(mask) & m & ((1 << 2) | local_ints) & h.hideleg) & h.hideleg & m;
+                return (rval & ~vs_ints) | ((rval & vs_ints) >> 1);
+            }
+
+            /// A CSR instruction on an H hart: the check, then QEMU's
+            /// riscv_csrrw_do64 -- read, and write (old & ~mask) | (new & mask)
+            /// when the mask is not zero; CSRRS/CSRRC write all ones/zeros
+            /// under rs1's mask.
+            fn csrInsnH(self: *Cpu, at: W, w: u32, v: W) interp.HelperError!u64 {
+                const n = w >> 20;
+                const f3 = (w >> 12) & 3;
+                const src = (w >> 15) & 0x1f;
+                const writes = f3 == 1 or src != 0;
+                switch (n) {
+                    0xb00, 0xb02, 0xb80, 0xb82, 0xc00...0xc02, 0xc80...0xc82 => self.syncClock(),
+                    else => {},
+                }
+                switch (self.csrCheckH(n, writes)) {
+                    .none => {},
+                    .illegal => return self.raiseH(lift.Cause.illegal, at, w, .{}),
+                    .virtual => return self.raiseH(22, at, w, .{}),
+                }
+                const new: W = switch (f3) {
+                    1 => v,
+                    2 => ~@as(W, 0),
+                    else => 0,
+                };
+                const mask: W = if (!writes) 0 else if (f3 == 1) ~@as(W, 0) else v;
+                if (isRmwH(n)) return self.rmwH(n, new, mask) catch self.raiseH(lift.Cause.illegal, at, w, .{});
+                const old = self.csrRead(n) orelse return self.raiseH(lift.Cause.illegal, at, w, .{});
+                if (mask != 0) {
+                    self.csr_wmask = mask;
+                    defer self.csr_wmask = ~@as(W, 0);
+                    if (!self.csrWrite(n, (old & ~mask) | (new & mask))) return self.raiseH(lift.Cause.illegal, at, w, .{});
+                }
+                return old;
+            }
+
+            /// MRET, SRET, WFI and the fences on an H hart.
+            fn systemH(self: *Cpu, op: u32, at: W, word: u32) interp.HelperError!u64 {
+                const c = &self.csr;
+                const h = &c.h;
+                const virt = h.virt;
+                switch (op) {
+                    lift.Sys.mret => {
+                        if (c.priv != .machine) return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        const ret = c.mepc & ~@as(W, 1);
+                        const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
+                        // check_ret_from_m_mode: no PMP rule and leaving M-mode.
+                        if (to != .machine and !self.pmpAnySet()) return self.raiseH(Exc.fetch_access, at, h.badaddr, .{});
+                        const to_v = c.mstatus & MS.mpv != 0 and to != .machine;
+                        var st = c.mstatus & ~(MS.mie | MS.mpp | MS.mpv);
+                        if (c.mstatus & MS.mpie != 0) st |= MS.mie;
+                        st |= MS.mpie;
+                        if (to != .machine) st &= ~MS.mprv;
+                        c.mstatus = st;
+                        if (to_v) self.swapHyp();
+                        self.setModeH(to, to_v);
+                        self.state.pc = ret;
+                    },
+                    lift.Sys.sret => {
+                        if (virt and (c.priv == .user or h.hstatus & HS.vtsr != 0)) return self.raiseH(22, at, word, .{});
+                        if (c.priv == .user) return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        const ret = c.sepc & ~@as(W, 1);
+                        if (c.mstatus & MS.tsr != 0 and c.priv != .machine) return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        const to: Priv = if (c.mstatus & MS.spp != 0) .supervisor else .user;
+                        var st = c.mstatus & ~(MS.sie | MS.spp | MS.mprv);
+                        if (c.mstatus & MS.spie != 0) st |= MS.sie;
+                        st |= MS.spie;
+                        c.mstatus = st;
+                        var to_v = virt;
+                        if (!virt) {
+                            to_v = h.hstatus & HS.spv != 0;
+                            h.hstatus &= ~HS.spv;
+                            if (to_v) self.swapHyp();
+                        }
+                        self.setModeH(to, to_v);
+                        self.state.pc = ret;
+                    },
+                    lift.Sys.wfi => {
+                        const u = c.priv == .user;
+                        const s = c.priv == .supervisor;
+                        if ((s and c.mstatus & MS.tw != 0) or (u and !virt)) return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        if (virt and (u or (s and h.hstatus & HS.vtw != 0))) return self.raiseH(22, at, word, .{});
+                        if (self.mip() & c.mie == 0) {
+                            self.syncClock();
+                            self.sleeping = .wfi;
+                            self.sleep_pc = at;
+                            c.sleep_at = self.last_retired + 1;
+                        }
+                        return 0;
+                    },
+                    lift.Sys.sfence_vma => {
+                        if (!virt and (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tvm != 0)))
+                            return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        if (virt and (c.priv == .user or h.hstatus & HS.vtvm != 0)) return self.raiseH(22, at, word, .{});
+                        self.mappingChanged();
+                        return 0;
+                    },
+                    lift.Sys.hfence_vvma, lift.Sys.hfence_gvma => {
+                        if (op == lift.Sys.hfence_gvma and c.priv == .supervisor and !virt and c.mstatus & MS.tvm != 0)
+                            return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        if (virt) return self.raiseH(22, at, word, .{});
+                        if (c.priv == .user) return self.raiseH(lift.Cause.illegal, at, word, .{});
+                        self.mappingChanged();
+                        return 0;
+                    },
+                    else => unreachable,
+                }
+                return 0;
+            }
+
+            /// check_access_hlsv: HLV/HLVX/HSV from M-mode, HS-mode, or U-mode
+            /// with hstatus.HU; at hstatus.SPVP's privilege, through both of the
+            /// guest's stages, SUM vsstatus's (not for HLVX).
+            fn hlsvMode(self: *Cpu, at: W, word: u32, x: bool) interp.HelperError!struct { p: Priv, sum: bool } {
+                const c = &self.csr;
+                const h = &c.h;
+                if (c.priv != .machine) {
+                    if (h.virt) return self.raiseH(22, at, word, .{});
+                    if (c.priv == .user and h.hstatus & HS.hu == 0) return self.raiseH(lift.Cause.illegal, at, word, .{});
+                }
+                const p: Priv = if (h.hstatus & HS.spvp != 0) .supervisor else .user;
+                return .{ .p = p, .sum = !x and p == .supervisor and h.vsstatus & MS.sum != 0 };
+            }
+
+            /// One byte-run of an HLV/HSV access that a page holds: translate
+            /// `va` as the guest would, or take the fault.
+            fn hlsvTranslate(self: *Cpu, at: W, word: u32, va: W, kind: emu.space.AccessKind, m: anytype) interp.HelperError!u64 {
+                switch (self.translateH(va, kind, m.p, true, m.sum, 1, true)) {
+                    .pa => |pa| return pa,
+                    .fault => |f| {
+                        const cause = self.faultCauseH(f, kind, kind == .write, false);
+                        const tinst: W = if (f.indirect) (if (xlen == 32) 0x2000 else 0x3000) else if (kind == .fetch) 0 else self.transformedInsn(word, va);
+                        self.csr.h.badaddr = va;
+                        return self.raiseH(cause, at, va, .{ .tinst = tinst, .gva = f.two_stage });
+                    },
+                    .none => unreachable,
+                }
+            }
+
+            /// The physical addresses of an HLV/HSV of `size` bytes at `va`: the
+            /// first page's, and the next one's if the access crosses into it
+            /// (QEMU's are not aligned: two translations then).
+            fn hlsvAccess(self: *Cpu, at: W, word: u32, va: W, size: u32, kind: emu.space.AccessKind, m: anytype) interp.HelperError![2]u64 {
+                const first = try self.hlsvTranslate(at, word, va, kind, m);
+                const page_left = 0x1000 - (va & 0xfff);
+                if (page_left >= size) return .{ first, first + page_left };
+                const second = try self.hlsvTranslate(at, word, va +% @as(W, @truncate(page_left)), kind, m);
+                return .{ first, second };
+            }
+
+            fn hHlv(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                const at: W = @truncate(args[0]);
+                const word: u32 = @truncate(args[1]);
+                const va: W = @truncate(args[2]);
+                const f7 = word >> 25;
+                const r2 = (word >> 20) & 31;
+                const x = r2 == 3;
+                const m = try self.hlsvMode(at, word, x);
+                const size: u32 = @as(u32, 1) << @intCast((f7 >> 1) & 3);
+                const kind: emu.space.AccessKind = if (x) .fetch else .read;
+                const pas = try self.hlsvAccess(at, word, va, size, kind, m);
+                var buf: [8]u8 = @splat(0);
+                const page_left: u32 = @intCast(0x1000 - (va & 0xfff));
+                const n1 = @min(size, page_left);
+                self.space.readBytes(pas[0], buf[0..n1]) catch return self.hlsvBus(at, word, va, kind);
+                if (n1 < size) self.space.readBytes(pas[1], buf[n1..size]) catch return self.hlsvBus(at, word, va +% n1, kind);
+                const raw = std.mem.readInt(u64, &buf, .little);
+                // The signed forms (rs2 0) sign-extend; .D is the register.
+                if (r2 == 0 and size < 8) {
+                    const sh: u6 = @intCast(64 - 8 * size);
+                    return @bitCast(@as(i64, @bitCast(raw << sh)) >> sh);
+                }
+                return raw;
+            }
+
+            fn hHsv(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+                const self = from(ctx);
+                const at: W = @truncate(args[0]);
+                const word: u32 = @truncate(args[1]);
+                const va: W = @truncate(args[2]);
+                const val: u64 = args[3];
+                const f7 = word >> 25;
+                const m = try self.hlsvMode(at, word, false);
+                const size: u32 = @as(u32, 1) << @intCast((f7 >> 1) & 3);
+                const pas = try self.hlsvAccess(at, word, va, size, .write, m);
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, val, .little);
+                const page_left: u32 = @intCast(0x1000 - (va & 0xfff));
+                const n1 = @min(size, page_left);
+                self.space.writeBytesHooked(pas[0], buf[0..n1]) catch return self.hlsvBus(at, word, va, .write);
+                if (n1 < size) self.space.writeBytesHooked(pas[1], buf[n1..size]) catch return self.hlsvBus(at, word, va +% n1, .write);
+                return 0;
+            }
+
+            /// An HLV/HSV whose physical address answers with a bus error:
+            /// riscv_cpu_do_transaction_failed's access fault.
+            fn hlsvBus(self: *Cpu, at: W, word: u32, va: W, kind: emu.space.AccessKind) interp.HelperError {
+                const cause = self.faultCauseH(null, kind, kind == .write, false);
+                self.csr.h.badaddr = va;
+                return self.raiseH(cause, at, va, .{ .tinst = if (kind == .fetch) 0 else self.transformedInsn(word, va), .gva = true });
+            }
+
             // -- helpers ---------------------------------------------------------------
 
             fn from(ctx: ?*anyopaque) *Cpu {
@@ -1730,6 +2927,10 @@ pub fn Hart(comptime xlen: u8) type {
                 var cause: u32 = @truncate(args[1]);
                 const tval: W = @truncate(args[2]);
                 if (cause == lift.Cause.ecall_u) cause += @intFromEnum(self.csr.priv);
+                // ECALL from VS-mode (the H extension's cause 10).
+                if (cause == lift.Cause.ecall_u + 1 and self.hasH() and self.csr.h.virt) cause += 1;
+                // EBREAK sets QEMU's badaddr.
+                if (cause == lift.Cause.breakpoint and self.hasH()) self.csr.h.badaddr = tval;
                 return self.raise(cause, at, tval, @truncate(tval), true);
             }
 
@@ -1741,6 +2942,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const at: W = @truncate(args[0]);
                 const w: u32 = @truncate(args[1]);
                 const v: W = @truncate(args[2]);
+                if (self.hasH()) return self.csrInsnH(at, w, v);
                 const n = w >> 20;
                 const f3 = (w >> 12) & 3;
                 const src = (w >> 15) & 0x1f;
@@ -1776,6 +2978,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const op: u32 = @truncate(args[0]);
                 const at: W = @truncate(args[1]);
                 const word: u32 = @truncate(args[2]);
+                if (self.hasH()) return self.systemH(op, at, word);
                 const c = &self.csr;
                 switch (op) {
                     lift.Sys.mret => {
@@ -1840,7 +3043,11 @@ pub fn Hart(comptime xlen: u8) type {
             /// mstatus.FS = Dirty (QEMU's mark_fs_dirty, riscv_cpu_check_fflags).
             fn hFsDirty(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
                 const self = from(ctx);
-                if (args[0] != 0) self.csr.mstatus |= MS.fs;
+                if (args[0] != 0) {
+                    self.csr.mstatus |= MS.fs;
+                    // A guest's marks the hypervisor's copy too (mark_fs_dirty).
+                    if (self.hasH() and self.csr.h.virt) self.csr.h.mstatus_hs |= MS.fs;
+                }
                 return 0;
             }
 
@@ -1896,6 +3103,8 @@ pub fn Hart(comptime xlen: u8) type {
                     .fclass = hFclass,
                     .orc_b = hOrcB,
                     .clmul = hClmul,
+                    .hlv = hHlv,
+                    .hsv = hHsv,
                 };
                 const ids = std.enums.values(HelperId);
                 var t: [ids.len]interp.Helper = undefined;
