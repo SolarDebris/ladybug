@@ -1719,6 +1719,26 @@ pub const Session = struct {
         const sm = self.smp orelse return;
         if (sm.slice_left == null) return; // between turns: no core runs
         if (at == emu.device.NOTIFY_ALL or (sm.kick_all and at == 0)) return self.kickAll();
+        if (sm.kick_all and core == null) {
+            // timer_mod_ns's rearm: the device's new timer heads QEMU's list
+            // only when no other timer is due before it or with it (one
+            // armed for the same time stays ahead), a core's or the kick
+            // timer's included.
+            var n: usize = 0;
+            for (self.sys.peripherals.items) |p| {
+                const by = p.instance.machineDeadlinesBy(at);
+                if (by.earlier) return;
+                n += by.n;
+            }
+            if (n > 1) return;
+            for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextDue")) {
+                    if (c.cpu.nextDue() <= at) return;
+                },
+            };
+            if (sm.kick_at) |k| if (k <= at) return;
+            return self.kickAll();
+        }
         var head: ?u64 = self.sys.nextMachineDeadline();
         for (0..self.coreCount()) |i| {
             if (core) |k| if (k == i) continue;

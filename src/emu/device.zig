@@ -143,7 +143,44 @@ pub const Timers = struct {
         }
         return best;
     }
+
+    pub const DueBy = struct { n: usize, earlier: bool };
+
+    /// How many timers (but the keys set in `skip`) are due at or before
+    /// `at`, and whether one is due before it: QEMU's timer list keeps a
+    /// timer armed for `at` after those already there for `at`, so the one
+    /// just armed heads it only when it is the one such.
+    pub fn dueBy(self: *const Timers, at: u64, skip: u64) DueBy {
+        var r: DueBy = .{ .n = 0, .earlier = false };
+        if (self.plain) |d| if (d <= at) {
+            r.n += 1;
+            r.earlier = r.earlier or d < at;
+        };
+        for (self.keyed, 0..) |k, i| {
+            const d = k orelse continue;
+            if (skip >> @intCast(i) & 1 != 0) continue;
+            if (d <= at) {
+                r.n += 1;
+                r.earlier = r.earlier or d < at;
+            }
+        }
+        return r;
+    }
 };
+
+test "Timers.dueBy counts the timers due by a time, a skipped key's left out" {
+    var t: Timers = .{};
+    try std.testing.expectEqual(Timers.DueBy{ .n = 0, .earlier = false }, t.dueBy(100, 0));
+    t.set(0, 100);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 1, .earlier = false }, t.dueBy(100, 0));
+    t.set(1, 100);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 2, .earlier = false }, t.dueBy(100, 0));
+    try std.testing.expectEqual(Timers.DueBy{ .n = 1, .earlier = false }, t.dueBy(100, 0b10));
+    t.set(null, 50);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 3, .earlier = true }, t.dueBy(100, 0));
+    t.set(2, 200);
+    try std.testing.expectEqual(Timers.DueBy{ .n = 1, .earlier = false }, t.dueBy(50, 0));
+}
 
 /// What a peripheral implementation provides.
 pub const Backend = struct {
@@ -259,6 +296,12 @@ pub const Instance = struct {
             if (best == null or d < best.?) best = d;
         }
         return best;
+    }
+
+    /// `Timers.dueBy` for the machine's own timers (as `nextMachineDeadline`
+    /// has them, a host poll's left out).
+    pub fn machineDeadlinesBy(self: *const Instance, at: u64) Timers.DueBy {
+        return self.timers.dueBy(at, self.poll_keys);
     }
 
     /// Deliver every timer due at `now`, clearing each before its callback so
