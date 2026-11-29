@@ -25,7 +25,9 @@
 --           RAM copy of the flash: a valid entry that changes reloads its
 --           page there from the flash, an invalidated one fills the page it
 --           pointed at with 0xdeadbeef, and every entry reads what its page
---           holds -- the window is kept as that view.
+--           holds -- the window is kept as that view. A page loaded from
+--           the flash (the fork's blk_pread) kicks every core, as the block
+--           layer's completion does under -icount.
 --   spi     hw/ssi/esp32s3_spi.c: plugins/esp32c3.lua's SPI1 and flash chip
 --           with the S3's differences (no write-buffer mode byte; MISC,
 --           CACHE_FCTRL, FSM, DDR_CTRL, CLOCK_GATE kept as written).
@@ -281,6 +283,10 @@ function extmem.write(self, dev, offset, size, value)
     self.mmu[v] = e
     for p in pairs(touched) do refresh(self, dev, p) end
     dev:mem_write(self.window + v * PAGE, page_bytes(self, dev, e & PAGE_MASK))
+    -- The page's blk_pread completes through the block layer's thread pool,
+    -- whose bottom half kicks every vCPU (icount_notify_exit): the running
+    -- core's turn, and the round, end after this store.
+    if e & INVALID == 0 and e & PSRAM == 0 then dev:notify_event("all") end
   end
 end
 

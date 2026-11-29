@@ -32,6 +32,8 @@ const usbdev = @import("usbdev.zig");
 
 /// How many independent keyed timers one device may hold.
 pub const MAX_TIMER_KEYS = 16;
+/// `Instance.notifyEventAll`'s deadline: no clock, a kick of every core.
+pub const NOTIFY_ALL: u64 = std.math.maxInt(u64);
 
 /// Deliver only aligned 4-byte accesses to the backend.
 pub const ALIGNED32: u32 = 1 << 0;
@@ -293,6 +295,15 @@ pub const Instance = struct {
     /// one core nothing hears it.
     pub fn notifyEvent(self: *Instance) void {
         if (self.armed) |w| w.func(w.ctx, 0);
+    }
+
+    /// The same as rr's kick_vcpu_thread does it (rr_kick_vcpu_thread:
+    /// cpu_exit on every vCPU, PLAN.md M23 ESP-3): the running core's turn
+    /// ends after this instruction and every other core's exit request is
+    /// set, so the round ends at the next one, which starts the next round
+    /// with a budget worked out afresh.
+    pub fn notifyEventAll(self: *Instance) void {
+        if (self.armed) |w| w.func(w.ctx, NOTIFY_ALL);
     }
 
     /// Schedule keyed timer `key` (0 cancels). An out-of-range key is logged

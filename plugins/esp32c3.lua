@@ -129,9 +129,14 @@ function uart.create(dev, args)
     console = args.console == true,
     -- `"kick": true` (the ESP32-S3's machine, PLAN.md M23 ESP-3): where the
     -- fork calls qemu_chr_fe_accept_input (an RX FIFO reset, a byte read
-    -- from the FIFO, the throttle's end) its qemu_notify_event kicks the
-    -- running vCPU, which ends its turn with several cores.
+    -- from the FIFO, the throttle's end) its qemu_notify_event kicks every
+    -- vCPU (icount_notify_exit's qemu_cpu_kick is rr's kick of them all):
+    -- the running core's turn ends, and so does the round.
     kick = args.kick == true,
+    -- `"scope": ADDR` (the ESP32-S3's): a UART on the SoC's own bus, which
+    -- a machine reset leaves alone unless the word at ADDR is 1
+    -- (src/arch/xtensa/esp32s3.zig's RESET_SCOPE).
+    scope = math.tointeger(args.scope),
     -- Console input (`"rx": "console"`): taken in, as much as the FIFO
     -- has room for, every `poll` instructions while the receive timeout
     -- interrupt is enabled (QEMU's chardev hands what has come in whenever its
@@ -153,7 +158,13 @@ function uart.create(dev, args)
   return self
 end
 
-function uart.reset(self, dev, kind) uart_reset(self, dev) end
+function uart.reset(self, dev, kind)
+  if self.scope and kind == "warm" then
+    local w = dev:mem_read(self.scope, 4)
+    if w and string.unpack("<I4", w) == 0 then return end
+  end
+  uart_reset(self, dev)
+end
 
 -- esp32_uart_update_irq: the TX FIFO is always empty (it drains at once),
 -- so TXFIFO_EMPTY (0 <= threshold) and TX_DONE are raised.
@@ -242,7 +253,7 @@ function uart.tick(self, dev, key, now)
   elseif key == U_THROTTLE then
     self.throttle_rx = false
     self.throttle_expire = -1
-    if self.kick then dev:notify_event() end
+    if self.kick then dev:notify_event("all") end
   end
 end
 
@@ -260,7 +271,7 @@ function uart.read(self, dev, offset, size)
     self.rx_rd = (self.rx_rd + 1) % UART_FIFO_LEN
     if self.rx_cnt > 0 then self.rx_cnt = self.rx_cnt - 1 end
     uart_irq(self, dev)
-    if self.kick then dev:notify_event() end
+    if self.kick then dev:notify_event("all") end
     return r
   end
   if offset == STATUS then return self.rx_cnt end
@@ -282,7 +293,7 @@ function uart.write(self, dev, offset, size, value)
         rx_fifo_reset(self)
         dev:cancel(U_TOUT)
         self.tout_expire = -1
-        if self.kick then dev:notify_event() end
+        if self.kick then dev:notify_event("all") end
       end
     else
       self.tx_empty_threshold = (value >> 8) & 0x7f
@@ -303,7 +314,7 @@ function uart.write(self, dev, offset, size, value)
       rx_fifo_reset(self)
       dev:cancel(U_TOUT)
       self.tout_expire = -1
-      if self.kick then dev:notify_event() end
+      if self.kick then dev:notify_event("all") end
     end
   elseif offset == C3_MEM_CONF and not self.esp32 then
     self.rx_tout_thres = (value >> 16) & 0x3ff

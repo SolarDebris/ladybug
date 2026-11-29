@@ -550,6 +550,11 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             /// The first machine clock at or past virtual time `ns`.
+            /// The machine clock at which virtual time `ns` falls.
+            pub fn clockAtNs(self: *const Cpu, ns: u64) u64 {
+                return self.clockFor(ns);
+            }
+
             fn clockFor(self: *const Cpu, ns: u64) u64 {
                 const tick = self.opts.tick_ns;
                 const rel = @as(i64, @intCast(ns)) - self.adjOf();
@@ -700,6 +705,7 @@ pub fn Core(comptime cfg: Config) type {
 
             pub fn wakeDeadline(self: *Cpu, t: u64) ?u64 {
                 _ = t;
+                if (cfg.tie) if (self.holdDue()) |h| return @min(h, self.regs.timer_due);
                 if (self.regs.timer_due == std.math.maxInt(u64)) {
                     // A reset waiting with no timer of the core's: the next
                     // clock, unless a device's deadline comes first.
@@ -710,7 +716,15 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             pub fn nextDue(self: *const Cpu) u64 {
+                if (cfg.tie) if (self.holdDue()) |h| return @min(h, self.regs.timer_due);
                 return self.regs.timer_due;
+            }
+
+            /// The ESP32-S3's hold of this core after a reset by the other
+            /// (esp32s3.zig): its end, a deadline of the machine's.
+            fn holdDue(self: *const Cpu) ?u64 {
+                const sc = self.soc orelse return null;
+                return sc.holdClock(self.opts.index);
             }
 
             pub fn exceptionTimed(self: *Cpu) bool {
@@ -768,6 +782,8 @@ pub fn Core(comptime cfg: Config) type {
                     self.sleeping = self.regs.stalled;
                     if (self.soc) |sc| if (sc.takeResets()) return .{ .reset_request = self.state.pc };
                 }
+                // The ESP32-S3: a hold after a reset by the other core ends.
+                if (cfg.tie and self.regs.stalled) if (self.soc) |sc| sc.tickHolds(t);
                 if (self.regs.stalled) {
                     self.sleeping = true;
                     return null;
@@ -836,6 +852,7 @@ pub fn Core(comptime cfg: Config) type {
             /// stalled, and awake or with an interrupt that wakes it).
             pub fn hasWork(self: *Cpu, at: u64) bool {
                 if (self.regs.reset_wait) return at > self.regs.sleep_at or self.regs.reset_go;
+                if (cfg.tie and self.regs.stalled) if (self.soc) |sc| sc.tickHolds(at);
                 if (self.regs.stalled) return false;
                 if (!self.sleeping) return true;
                 if (at >= self.regs.timer_due) return true;

@@ -12,7 +12,12 @@
 //!   - the resets as hw/xtensa/esp32s3.c carries them out: a core resetting
 //!     the other resets that core alone, at once, and holds it 20 ms (the
 //!     fork's cpu_reset_hold timer); a core resetting itself, or the
-//!     digital system's reset, resets the machine.
+//!     digital system's reset, resets the machine -- QEMU's
+//!     qemu_system_reset, which resets every device on the system bus
+//!     whatever was asked for, while esp32s3_soc_reset resets the cores
+//!     asked for and, for the digital system, the interrupt matrix and the
+//!     UARTs (on the SoC's own bus). The word at `RESET_SCOPE` tells the
+//!     plugins which (1: the peripherals' bus too, 0: not).
 //!
 //! The CPU-to-CPU interrupts are SYSTEM's (plugins/esp32c3.lua's `system`
 //! with `"s3": true`), its lines mapped to sources 79-82 by the machine
@@ -40,6 +45,9 @@ pub const INTC_BASE: u64 = 0x600c_2000;
 const INTC_SIZE: u64 = SOURCES * NCPU * 4;
 const STATUS_OFF: u64 = 0x18c;
 pub const RTC_BASE: u64 = 0x6000_8000;
+/// The machine file's word where a reset of the machine says whether the
+/// SoC's peripheral bus (the UARTs) is reset as well.
+pub const RESET_SCOPE: u64 = 0x7230_0000;
 const RTC_SIZE: u64 = 0x200;
 /// A matrix entry routing nowhere (INTMATRIX_UNINT_VALUE).
 const UNINT = 6;
@@ -72,12 +80,16 @@ pub const State = extern struct {
     slowclk_freq: u32 = 150000,
     sw_cpu_stall: u32 = 0,
     cpu_stall: [NCPU]u32 = @splat(0),
-    /// A core reset by the other is held until this (virtual ns; 0 none).
+    /// A core reset by the other is held until this clock (the machine's
+    /// instruction count; 0 none): the fork's cpu_reset_hold timer.
     hold_until: [NCPU]u64 = @splat(0),
     /// A reset asked for (bit n: CPU n; bit 2: the digital system),
     /// carried out by the core that asked once the clock has moved on.
     reset_req: u32 = 0,
     reset_by: u32 = 0,
+    /// The machine reset under way: what it resets (the fork's
+    /// requested_reset: bit n CPU n, bit 2 the peripherals' bus).
+    requested: u32 = 0,
 };
 
 pub const Soc = struct {
@@ -223,12 +235,7 @@ pub const Soc = struct {
 
     fn held(self: *Soc, c: usize) bool {
         const s = &self.st;
-        if (s.cpu_stall[c] != 0) return true;
-        if (s.hold_until[c] != 0) {
-            if (self.nowNs() < s.hold_until[c]) return true;
-            s.hold_until[c] = 0;
-        }
-        return false;
+        return s.cpu_stall[c] != 0 or s.hold_until[c] != 0;
     }
 
     /// Whether core `c` starts stalled.
@@ -236,19 +243,22 @@ pub const Soc = struct {
         return self.st.cpu_stall[c] != 0;
     }
 
-    /// The earliest end of a hold (for the scheduler), if any.
-    pub fn holdDeadline(self: *const Soc) ?u64 {
-        var d: ?u64 = null;
-        for (self.st.hold_until) |h| {
-            if (h != 0) d = if (d) |x| @min(x, h) else h;
-        }
-        return d;
+    /// The clock at which core `c`'s hold ends (a deadline of the
+    /// machine's), if it is held.
+    pub fn holdClock(self: *const Soc, c: usize) ?u64 {
+        const h = self.st.hold_until[c];
+        return if (h != 0) h else null;
     }
 
-    /// A hold that has run out lets its core go.
-    pub fn tickHolds(self: *Soc) void {
+    /// esp32s3_cpu_reset_hold_end at clock `t`: a hold that has run out
+    /// lets its core go (unless RTC_CNTL stalls it).
+    pub fn tickHolds(self: *Soc, t: u64) void {
         for (0..NCPU) |c| {
-            if (self.st.hold_until[c] != 0) self.updateStall(c);
+            const h = self.st.hold_until[c];
+            if (h != 0 and t >= h) {
+                self.st.hold_until[c] = 0;
+                self.updateStall(c);
+            }
         }
     }
 
@@ -294,7 +304,7 @@ pub const Soc = struct {
             R.options0 => {
                 if (v & (1 << 31) != 0) {
                     s.reset_cause = @splat(Reset.sw_sys);
-                    self.requestReset(4);
+                    self.requestReset(7);
                     v &= ~@as(u32, 1 << 31);
                 }
                 if (v & (1 << 4) != 0) {
@@ -364,11 +374,15 @@ pub const Soc = struct {
     fn cpuResetLine(self: *Soc, n: u32) void {
         const c = self.space.core;
         if (c < NCPU and c != n) {
-            self.st.hold_until[n] = self.nowNs() + RESET_HOLD_NS;
+            const by = self.cores[c] orelse return;
+            const at = by.clockAtNs(self.nowNs() + RESET_HOLD_NS);
+            self.st.hold_until[n] = at;
             if (self.cores[n]) |cpu| {
-                cpu.cpuReset(self.st.stat_vector_sel[n] != 0);
                 cpu.setStall(true);
+                cpu.cpuReset(self.st.stat_vector_sel[n] != 0);
             }
+            // timer_mod: a new head of the timers kicks the running core.
+            self.space.deadlineArmed(at, null);
             return;
         }
         self.requestReset(@as(u32, 1) << @intCast(n));
@@ -383,35 +397,35 @@ pub const Soc = struct {
         if (self.cores[if (c < NCPU) c else 0]) |cpu| cpu.waitForReset();
     }
 
-    /// The resets asked for, carried out: true if the digital system is to
-    /// be reset as well, which the session does (the peripherals' plugins,
-    /// then each core).
+    /// The resets asked for, carried out: true when the machine is reset,
+    /// which the session does (every plugin's warm reset, then each core's
+    /// `systemReset`) -- every reset that is not one core's of the other.
     pub fn takeResets(self: *Soc) bool {
         const s = &self.st;
         const req = s.reset_req;
         s.reset_req = 0;
-        if (req & 4 != 0) return true;
-        for (0..NCPU) |c| {
-            if (req & (@as(u32, 1) << @intCast(c)) == 0) continue;
-            if (self.cores[c]) |cpu| cpu.cpuReset(s.stat_vector_sel[c] != 0);
-        }
-        // esp32s3_soc_reset: a machine reset ends any hold.
-        s.hold_until = @splat(0);
-        self.updateStall(0);
-        self.updateStall(1);
-        return false;
+        if (req == 0) return false;
+        s.requested = req;
+        var w: [4]u8 = undefined;
+        std.mem.writeInt(u32, &w, @intFromBool(req & 4 != 0), .little);
+        self.space.writeBytes(RESET_SCOPE, &w) catch {};
+        return true;
     }
 
-    /// The session's reset of the machine as a digital reset asked for it:
-    /// the matrix and the cores; RTC_CNTL keeps its state.
+    /// esp32s3_soc_reset, for core `c` (the session goes through the cores
+    /// in order): the peripherals' bus (the matrix) if asked, the cores
+    /// asked for; any hold ends, and each core runs or stays stalled as
+    /// RTC_CNTL says. RTC_CNTL keeps its state.
     pub fn systemReset(self: *Soc, c: usize) void {
+        const s = &self.st;
         if (c == 0) {
-            self.matrixReset();
-            self.st.hold_until = @splat(0);
+            if (s.requested & 4 != 0) self.matrixReset();
+            s.hold_until = @splat(0);
         }
-        if (self.cores[c]) |cpu| {
-            cpu.cpuReset(self.st.stat_vector_sel[c] != 0);
-            cpu.setStall(self.stalledAtReset(c));
+        if (s.requested & (@as(u32, 1) << @intCast(c)) != 0) {
+            if (self.cores[c]) |cpu| cpu.cpuReset(s.stat_vector_sel[c] != 0);
         }
+        self.updateStall(c);
+        if (c == NCPU - 1) s.requested = 0;
     }
 };

@@ -182,6 +182,32 @@ read at 0x72300000 (the APB rate, then the CPU's).
 | `bios` | The PRO_CPU's ROM (the fork's `esp32-v3-rom.bin`); the APP_CPU's is the same name with `-app` before `.bin`. Required. |
 | `timebase` | `{ "tick_ns": 8, ... }`: the fork's `-icount shift=3`. |
 
+## ESP32-S3
+
+`"arch": "xtensa"`, `"cpu": "esp32s3"`, `"cpus": 2`: Espressif's ESP32-S3 as
+its QEMU fork's `-M esp32s3` models it (PLAN.md M23, ESP-3;
+`machines/esp32s3.json`). Both cores are the fork's `esp32s3` LX7: the ESP32's
+options less the DFP accelerator, plus SALT/SALTU, ERACCESS and the TIE (the
+vector unit's Q0-Q7, accumulators and GPIO_OUT; its instructions decoded from
+the fork's libisa tables, `src/arch/xtensa/tie_esp32s3.zig`). Both run from
+power-on (the APP_CPU's ROM polls SYSTEM_CORE_1_CONTROL_1 for its entry). The
+core maps the interrupt matrix at 0x600c2000 and RTC_CNTL at 0x60008000
+(`src/arch/xtensa/esp32s3.zig`: the software resets and stalls, a core reset
+by the other held 20 ms as the fork holds it); the peripherals are
+`plugins/esp32s3.lua`'s and, where they are the same IP, `plugins/esp32c3.lua`'s.
+Each CPU has its own copy of the ROM at 0x40000000 (the image at 0x72000000
+and 0x72100000, `"cores"` aliases) and its DROM alias at 0x3ff00000; the
+flash cache's window is a ROM region at 0x3c000000 that EXTMEM's model keeps
+(ICACHE at 0x42000000 an alias of it), the flash image at 0x70000000. The word
+at 0x72300000 is the reset scope a machine reset leaves for the UARTs'
+plugins (`"scope"`): 1 when the SoC's peripheral bus is reset too (the
+digital system's reset), 0 when only a core is (a core resetting itself).
+
+| Field | Meaning |
+|---|---|
+| `bios` | The ROM (the fork's `esp32s3_rev0_rom.bin`), copied for both CPUs. Required. |
+| `timebase` | `{ "tick_ns": 8, ... }`: the fork's `-icount shift=3`. |
+
 ## Memory regions
 
 Each entry in `memory`:

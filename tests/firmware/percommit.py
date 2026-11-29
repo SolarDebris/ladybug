@@ -279,6 +279,12 @@ tracecheck.json):
                  esp32-isa, xtensa/esp32_isa.py: the ESP32 core's FPU,
                  booleans, options, run-time clock and two cores against the
                  fork's -M esp32 -kernel, trace for trace
+  esp32s3-hello  linux/esp32s3_hello.py: hello_world on the ESP32-S3 (two
+                 LX7 cores), two boots' console against the fork's
+                 (firmware/build_esp32s3.sh's images); esp32s3-kernel, both
+                 cores' trace from reset by fingerprint (the reference
+                 build); esp32s3-isa, the LX7 core and every TIE opcode
+                 against -M esp32s3 -kernel, trace for trace
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -533,6 +539,11 @@ CHECKS = [
     # unit's state read back) against the fork's -M esp32s3 -kernel, trace
     # for trace; skipped without the images (firmware/build_esp32s3.sh).
     C("esp32s3-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}", "--core", "esp32s3"], mem=1, est=240),
+    C("esp32s3-hello", [f"{HERE}/linux/esp32s3_hello.py", "--ladybug", "{ref}"], mem=1, est=30),
+    C("esp32s3-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "200000000",
+                         "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-hello.kernel.sha1",
+                         "--machine", f"{REPO}/machines/esp32s3.json",
+                         f"{REPO}/firmware/images/esp32s3/hello_world/flash.bin"], mem=1, est=200),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.

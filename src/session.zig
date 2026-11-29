@@ -1702,6 +1702,7 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const sm = self.smp orelse return;
         if (sm.slice_left == null) return; // between turns: no core runs
+        if (at == emu.device.NOTIFY_ALL) return self.kickAll();
         var head: ?u64 = self.sys.nextMachineDeadline();
         for (0..self.coreCount()) |i| {
             if (core) |k| if (k == i) continue;
@@ -1720,6 +1721,24 @@ pub const Session = struct {
         } else if (head) |h| if (h <= at) return;
         const i = sm.next orelse return;
         sm.kicked = true;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                c.engine.kicked = true;
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
+            },
+        }
+    }
+
+    /// rr_kick_vcpu_thread (cpu_exit on every vCPU), from the running one:
+    /// its turn ends after the instruction (its own exit request it takes
+    /// itself), and every other core's is left set -- the round ends when it
+    /// reaches the next, which starts a new one (`Instance.notifyEventAll`).
+    fn kickAll(self: *Session) void {
+        const sm = self.smp.?;
+        const i = sm.next orelse return;
+        for (0..self.coreCount()) |k| {
+            if (k != i) sm.exit_req[k] = true;
+        }
         switch (self.coreAt(i).*) {
             inline else => |*c| {
                 c.engine.kicked = true;
