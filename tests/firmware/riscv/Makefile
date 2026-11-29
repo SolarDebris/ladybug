@@ -11,7 +11,7 @@ COMMON := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_t
 # The gc hart's tests (PLAN.md M24): F, D, the B parts and Zicond.
 GC := t_fp t_bitmanip
 # The H hart's (PLAN.md M24 RVF-4; RV64 only).
-HYP := t_hyp t_hyp2
+HYP := t_hyp t_hyp2 t_hyp3
 ifeq ($(XLEN),64)
 # RAM at 0x80000000 is above medlow's +-2 GiB: medany.
 CFLAGS := --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mcmodel=medany
