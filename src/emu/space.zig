@@ -234,7 +234,9 @@ pub const Region = struct {
     /// union, so one engine forgetting its blocks on a page -- a flush, or
     /// dropping the page after a write -- leaves the page marked while
     /// another core still runs blocks from it.
-    code_core: [AddressSpace.max_cores]std.DynamicBitSetUnmanaged = @splat(.{}),
+    /// Out of line: `resolve` walks the regions, and eight bitsets inline
+    /// made every Region two cache lines longer.
+    code_core: ?*[AddressSpace.max_cores]std.DynamicBitSetUnmanaged = null,
     /// RAM and ROM: one bit per page written since `clearTouched` (the
     /// session calls it once the image is loaded). Never cleared by a
     /// snapshot or restore: a snapshot file holds exactly these pages.
@@ -432,6 +434,11 @@ pub const AddressSpace = struct {
     written: [written_max]u64 = undefined,
     written_n: u8 = 0,
     written_all: bool = false,
+    /// Set by `takeWrittenCode`: whether the running core's engine had
+    /// blocks on any page it returned (with several cores, from the
+    /// per-core code bits; otherwise always). False lets the engine skip
+    /// scanning its cache for blocks it cannot have.
+    written_mine: bool = true,
     /// With several cores: the code pages the running core itself wrote
     /// since its engine last looked -- what the other cores' engines are
     /// told (`takeWrittenCode`). Not `written`, which also holds what the
@@ -563,7 +570,10 @@ pub const AddressSpace = struct {
             }
             r.dirty.deinit(self.gpa);
             r.code.deinit(self.gpa);
-            for (&r.code_core) |*c| c.deinit(self.gpa);
+            if (r.code_core) |cc| {
+                for (cc) |*c| c.deinit(self.gpa);
+                self.gpa.destroy(cc);
+            }
             r.touched.deinit(self.gpa);
             r.filled.deinit(self.gpa);
         }
@@ -1018,7 +1028,7 @@ pub const AddressSpace = struct {
                     // any, was writable.
                     if (!r.code.isSet(p)) self.tlb.flush();
                     r.code.set(p);
-                    if (self.cores > 1 and r.code_core[self.core].bit_length != 0) r.code_core[self.core].set(p);
+                    if (r.code_core) |cc| if (cc[self.core].bit_length != 0) cc[self.core].set(p);
                     self.recordFetchPage(r, p);
                 }
             }
@@ -1084,7 +1094,13 @@ pub const AddressSpace = struct {
     }
 
     fn allocCodeCores(self: *AddressSpace, r: *Region) Allocator.Error!void {
-        for (r.code_core[0..self.cores]) |*c| {
+        const cc = r.code_core orelse blk: {
+            const n = try self.gpa.create([max_cores]std.DynamicBitSetUnmanaged);
+            n.* = @splat(.{});
+            r.code_core = n;
+            break :blk n;
+        };
+        for (cc[0..self.cores]) |*c| {
             if (c.bit_length == 0) c.* = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, r.code.bit_length);
         }
     }
@@ -1172,6 +1188,16 @@ pub const AddressSpace = struct {
             }
         }
         if (self.written_all) return null;
+        self.written_mine = false;
+        for (self.written[0..self.written_n]) |k| {
+            const ri: usize = @intCast(k >> 32);
+            if (ri >= self.regions.items.len) {
+                self.written_mine = true;
+                continue;
+            }
+            const own = if (self.regions.items[ri].code_core) |cc| &cc[self.core] else null;
+            if (own == null or own.?.bit_length == 0 or own.?.isSet(@intCast(k & 0xffff_ffff))) self.written_mine = true;
+        }
         for (self.written[0..self.written_n]) |k| {
             const ri: usize = @intCast(k >> 32);
             if (ri < self.regions.items.len) self.unsetCode(&self.regions.items[ri], @intCast(k & 0xffff_ffff));
@@ -1182,10 +1208,10 @@ pub const AddressSpace = struct {
     /// The running core's engine no longer has blocks from page `p` of `r`:
     /// unmarked unless another core's engine still has.
     fn unsetCode(self: *AddressSpace, r: *Region, p: usize) void {
-        if (self.cores > 1) {
-            const own = &r.code_core[self.core];
+        if (r.code_core) |cc| {
+            const own = &cc[self.core];
             if (own.bit_length != 0) own.unset(p);
-            for (&r.code_core) |*c| if (c.bit_length != 0 and c.isSet(p)) return;
+            for (cc) |*c| if (c.bit_length != 0 and c.isSet(p)) return;
         }
         r.code.unset(p);
     }
@@ -1338,11 +1364,11 @@ pub const AddressSpace = struct {
     /// the other engines still have blocks from stay marked.
     pub fn clearCodePages(self: *AddressSpace) void {
         for (self.regions.items) |*r| {
-            if (self.cores > 1) {
-                const own = &r.code_core[self.core];
+            if (r.code_core) |cc| {
+                const own = &cc[self.core];
                 if (own.bit_length != 0) own.unsetAll();
                 r.code.unsetAll();
-                for (&r.code_core) |*c| if (c.bit_length != 0) r.code.setUnion(c.*);
+                for (cc) |*c| if (c.bit_length != 0) r.code.setUnion(c.*);
             } else r.code.unsetAll();
         }
         self.code_written = false;
@@ -1935,8 +1961,9 @@ test "one core's flush or drop leaves marked the pages another core runs code fr
     s.switchCore(0);
     try s.store(0x2000_3004, 4, .little, 0);
     try testing.expect(s.code_written);
-    // Core 0's engine drops page 3 -- core 1 no longer has it either now.
+    // Core 0's engine drops page 3 (it had blocks there).
     try testing.expectEqual(1, s.takeWrittenCode().?.len);
+    try testing.expect(s.written_mine);
     const r = s.regionNamed("sram").?;
     try testing.expect(!r.code.isSet(3));
     try testing.expect(r.code.isSet(2));
@@ -1949,6 +1976,10 @@ test "one core's flush or drop leaves marked the pages another core runs code fr
     s.switchCore(0);
     try s.store(0x2000_2000, 4, .little, 0);
     try testing.expect(s.code_written);
+    // Core 0 flushed, so page 2's blocks are core 1's alone: core 0's
+    // engine has nothing to scan for.
+    _ = s.takeWrittenCode();
+    try testing.expect(!s.written_mine);
 }
 
 test "a host write dirties every page it covers, and notices code" {

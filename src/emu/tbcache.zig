@@ -261,6 +261,9 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 const gop = try self.smc_counts.getOrPut(self.gpa, k);
                 gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
             }
+            // None of this core's blocks are on those pages (another core's
+            // write, to pages only the others run code from).
+            if (!self.space.written_mine) return;
 
             var dead: std.ArrayList(*Tb) = .empty;
             defer dead.deinit(self.gpa);

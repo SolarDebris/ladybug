@@ -5546,7 +5546,14 @@ another core had translated it again since. *(Fixed 2026-11-29: each
 region keeps a code-page bitset per core, `code` is their union, and a
 flush or a drop clears only the running core's; single-core spaces are
 unchanged. Unit test "one core's flush or drop leaves marked the pages
-another core runs code from".)* Not fixed: `invalidateWritten`/`dropStale` still scan the whole
+another core runs code from". Keeping those pages marked made
+armv8-smp2 13.2 -> 22.2 s at first: the other core's data writes to them
+each scanned the whole block cache (39% of host samples in
+`invalidateWritten`); `takeWrittenCode` now says whether the running
+core had blocks on any page it returns (`written_mine`, from its own
+bits) and the engine skips the scan when not. armv8-smp2 13.35 s,
+rv32-smp2 10.69, rv64-smp2 9.59, arm64-kvm's guest 6.03 -- within 3% of
+before the fix.)* Not fixed: `invalidateWritten`/`dropStale` still scan the whole
 block cache per call (cheap now with the flag, but O(cache)) -- a
 page-to-blocks index would make them O(blocks on the page).
 
