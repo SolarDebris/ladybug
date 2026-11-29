@@ -204,6 +204,46 @@ Coverage is written when the machine is closed, or by
 `m.write_coverage()`. A Lua script's `print` goes to `log=`, with
 ladybug's other notes.
 
+## An agent's session
+
+What `ladybug mcp` ([mcp.md](mcp.md)) is built from, C API version 2
+(`lb_api_version() >= 2`; against an older library these raise
+`Unsupported`):
+
+```python
+m.add_breakpoint(m.symbol("main"))      # stop before it: StopKind.BREAKPOINT
+wid = m.add_watchpoint(0x40011004, 4, writes=True)   # after: WATCHPOINT
+m.stop_on_output("login: ")             # OUTPUT, at the block boundary after
+m.console_input(b"root\n")              # more bytes for the UART
+
+m.report_enable("part.svd")             # the peripheral report from now on
+m.stop_on_unmodelled(True)              # UNMODELLED: an access no model owns
+stop = m.run(5_000_000)
+obj = m.stop_json()                     # the run as ladybug.emu/1 (docs/json.md)
+rep = m.report()                        # ladybug.mmio-report/1
+
+m.history()                             # keep recent_blocks for stop_json()
+m.disassemble(m.pc, 8)                  # ladybug.disas/1 objects
+m.symbol_at(0x08000412)                 # "main+0x12", or None
+m.symbols("uart", limit=20)             # [{"name", "addr", "size"}, ...]
+```
+
+| | |
+|---|---|
+| `add_breakpoint(pc)`, `remove_breakpoint(pc)` | a run stops before the instruction at `pc` (not the first of a run, so a run resumed there gets past it) |
+| `add_watchpoint(addr, size, reads=, writes=)` -> id, `remove_watchpoint(id)` | a run stops after the instruction whose access touched the range, where it was issued or where it landed; `stop.addr` is the address |
+| `stop_on_output(text)` | runs end once the console has printed `text` (None: off) |
+| `console_input(data)` | appended to what the UART has still to deliver |
+| `report_enable(svd=None)`, `report()` | `emu --mmio-report` for a live machine: every access outside RAM and ROM from now on |
+| `stop_on_unmodelled(on, new_only=True)` | `--stop-on unmodelled` per run; with `new_only`, not again at an address a run already stopped at |
+| `stop_json()` | the last run as the `ladybug.emu/1` object `emu --json` writes, `console` empty |
+| `history()` | from now on keep the last blocks entered, for `recent_blocks` |
+| `disassemble(addr, n)`, `symbol_at(addr)`, `symbols(filter, limit)` | the disassembler and the image's symbols |
+
+The stop kinds these add are `StopKind.BREAKPOINT`, `WATCHPOINT`,
+`UNMODELLED` and `OUTPUT`; in `stop_json()` they are `pc_breakpoint`,
+`watchpoint`, `unmodelled` and `end_output`.
+
 ## Errors
 
 Every failure raises a subclass of `LadybugError`, which carries the C

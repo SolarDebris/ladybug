@@ -55,7 +55,7 @@
 extern "C" {
 #endif
 
-#define LB_API_VERSION 1u
+#define LB_API_VERSION 2u
 
 /* The version of the library actually linked. */
 uint32_t lb_api_version(void);
@@ -147,6 +147,12 @@ typedef enum {
     LB_STOP_INPUT = 8,       /* the fuzz input ran out */
     LB_STOP_PLUGIN = 9,      /* a peripheral script failed */
     LB_STOP_OTHER = 10,
+    /* API version 2: what lb_* of "an agent's session" below ended a run
+     * with. The pc and `addr` say where; `text` says it in words. */
+    LB_STOP_BREAKPOINT = 11, /* before the instruction at a breakpoint */
+    LB_STOP_WATCHPOINT = 12, /* after an access a watchpoint covers */
+    LB_STOP_UNMODELLED = 13, /* after an access no model owns */
+    LB_STOP_OUTPUT = 14,     /* the console printed lb_stop_on_output's text */
 } lb_stop_kind;
 
 typedef struct {
@@ -323,6 +329,62 @@ lb_status lb_coverage(lb_machine *m, const char *path);
 lb_status lb_coverage_write(lb_machine *m);
 /* Run a Lua analysis script (docs/instrumentation.md). */
 lb_status lb_script(lb_machine *m, const char *path);
+
+/* -- an agent's session (API version 2) ------------------------------------
+ *
+ * What `ladybug mcp` drives (docs/mcp.md), for any program: breakpoints
+ * and watchpoints that stop a run where they say, console text to stop
+ * at, console input given as the run goes, the peripheral report, and the
+ * JSON objects of docs/json.md, written by the same code as `--json`.
+ *
+ * A JSON string handed out by an `lb_*_json` call is owned by ladybug and
+ * valid until the next `lb_*_json` call on the same machine. */
+
+/* Keep the last blocks entered from now on, for `recent_blocks` in
+ * lb_stop_json (a block hook: runs get a little slower; it stays on). */
+lb_status lb_history_enable(lb_machine *m);
+
+/* Stop before the instruction at `pc` (LB_STOP_BREAKPOINT) -- except the
+ * first instruction of a run, so a run resumed there gets past it. */
+lb_status lb_breakpoint_add(lb_machine *m, uint64_t pc);
+lb_status lb_breakpoint_remove(lb_machine *m, uint64_t pc);
+
+/* Stop after the instruction that reads (`reads`) or writes (`writes`)
+ * any byte of [addr, addr+len), where it was issued or where it landed
+ * (LB_STOP_WATCHPOINT; `addr` in the stop is the address accessed). */
+lb_status lb_watchpoint_add(lb_machine *m, uint64_t addr, uint64_t len, int reads, int writes,
+                            uint32_t *id);
+lb_status lb_watchpoint_remove(lb_machine *m, uint32_t id);
+
+/* End runs at the block boundary after the console printed `text` (at
+ * most 128 bytes; LB_STOP_OUTPUT). NULL or "" turns it off. */
+lb_status lb_stop_on_output(lb_machine *m, const char *text);
+
+/* Append bytes to what the console's receive side has still to deliver. */
+lb_status lb_console_input(lb_machine *m, const void *bytes, size_t len);
+
+/* The peripheral report (`emu --mmio-report`): every access outside RAM
+ * and ROM from now on, grouped by device and register, with the patterns
+ * (polls, read-backs) of docs/json.md. `svd_path` may be NULL. */
+lb_status lb_report_enable(lb_machine *m, const char *svd_path);
+/* Make the next runs stop after an access no model owns
+ * (LB_STOP_UNMODELLED), or not; with `new_only`, only at an address no
+ * run has stopped at before. */
+lb_status lb_report_stop_on_unmodelled(lb_machine *m, int on, int new_only);
+/* The report so far: a `ladybug.mmio-report/1` object. */
+lb_status lb_report_json(lb_machine *m, const char **json);
+
+/* The last run as a `ladybug.emu/1` object (`console` empty: the caller
+ * has it). */
+lb_status lb_stop_json(lb_machine *m, const char **json);
+/* `n` instructions from `addr`: `ladybug.disas/1` JSON lines. */
+lb_status lb_disas_json(lb_machine *m, uint64_t addr, uint32_t n, const char **json);
+/* The symbol `addr` is in, as "name" or "name+0x1c" (LB_ERR_ARG: none).
+ * Valid until the next call. */
+lb_status lb_symbol_at(lb_machine *m, uint64_t addr, const char **name);
+/* The symbols whose names contain `filter` (any case; NULL: all), at most
+ * `max` (0: all), by address: [{"name", "addr", "size"}, ...]. */
+lb_status lb_symbols_json(lb_machine *m, const char *filter, size_t max, const char **json);
 
 #ifdef __cplusplus
 }

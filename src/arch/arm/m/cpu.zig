@@ -858,6 +858,7 @@ pub const Cpu = struct {
             .banked_sp = hNotM,
             .banked_sp_set = hNotM,
             .rfe = hNotM,
+            .yield = hNotM,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

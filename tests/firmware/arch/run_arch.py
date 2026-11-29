@@ -24,12 +24,16 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from oracle_riscv import CPU as RISCV_CPU, CPU64 as RISCV_CPU64  # noqa: E402
+from oracle_riscv import GC_CPU as RISCV_GC_CPU, GC_CPU64 as RISCV_GC_CPU64  # noqa: E402
 import oracle_x86  # noqa: E402
 import oracle_xtensa  # noqa: E402
 import qemu_oracle  # noqa: E402
 
 # The Malta oracle's clock (see "mips" below).
 MALTA_ICOUNT = "-icount shift=3,sleep=off"
+
+# The RISC-V tests of the gc hart (PLAN.md M24).
+RISCV_GC_TESTS = ("t_fp", "t_bitmanip")
 
 # arch -> (subdir, build cmd, qemu cmd template, cpu, trace-format proposal)
 ARCHES = {
@@ -129,7 +133,12 @@ ARCHES = {
         # Under -icount QEMU's time is the instruction count's, which
         # ladybug keeps: its timer tests are traced too.
         exact_time=True,
-        lmachine="../../../machines/riscv-virt-bare.json"),
+        lmachine="../../../machines/riscv-virt-bare.json",
+        # The gc hart's tests (PLAN.md M24): F, D, B, Zicond, the trace with
+        # the F state.
+        cpus={t: RISCV_GC_CPU for t in RISCV_GC_TESTS},
+        otest_flags={t: ["--gc", "--fpu"] for t in RISCV_GC_TESTS},
+        lmachines={t: "../../../machines/riscv-virt-bare-gc.json" for t in RISCV_GC_TESTS}),
     # The same sources as RV64IMAC (PLAN.md M20, RV64-1): `make XLEN=64`,
     # their own expectations (XLEN-wide values print in 16 digits).
     "riscv64": dict(
@@ -141,7 +150,10 @@ ARCHES = {
         oracle="oracle_riscv.py", omachine=None, unicorn=False,
         oflags=["--xlen", "64", "--qemu-args", "-icount shift=3,sleep=off"],
         exact_time=True,
-        lmachine="../../../machines/riscv64-virt-bare.json"),
+        lmachine="../../../machines/riscv64-virt-bare.json",
+        cpus={t: RISCV_GC_CPU64 for t in RISCV_GC_TESTS},
+        otest_flags={t: ["--gc", "--fpu"] for t in RISCV_GC_TESTS},
+        lmachines={t: "../../../machines/riscv64-virt-bare-gc.json" for t in RISCV_GC_TESTS}),
     # Xtensa (PLAN.md M20): dc233c on QEMU's lx60 (windowed ABI) and lx106
     # on lx60-nommu (CALL0), as oracle_xtensa.py runs them; under -icount,
     # so the timer tests are traced too.
@@ -235,7 +247,8 @@ def run_qemu(a, elf, timeout=25):
         ser = os.path.join(d, "s")
         # A flat ROM (x86) is the .bin beside the ELF, given as -bios.
         image = ["-bios", elf[:-4] + ".bin"] if a.get("image") == "bios" else ["-kernel", elf]
-        cmd = [a["qemu"], "-M", board, "-cpu", a["cpu"], "-m", a.get("mem", "256"),
+        cpu = a.get("cpus", {}).get(os.path.splitext(os.path.basename(elf))[0], a["cpu"])
+        cmd = [a["qemu"], "-M", board, "-cpu", cpu, "-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}"] + image + \
             a.get("qemu_extra", []) + a.get("qemu_test_extra", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
         uart, _ = qemu_oracle.run_until_done(cmd, ser, timeout, r"DONE |UNHANDLED|FAULT",

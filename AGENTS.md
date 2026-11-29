@@ -1,0 +1,101 @@
+# AGENTS.md
+
+ladybug is a multi-architecture firmware emulator in Zig (and an x86 KVM
+hypervisor). Its standard is **QEMU-exactness**: every frontend executes
+what QEMU executes, instruction for instruction, and the gate proves it on
+every merge. A change that makes a trace differ from QEMU's is a bug, even
+when the guest still "works".
+
+To rehost a firmware image (build a machine file and peripheral models for
+it), follow `.claude/skills/rehost/SKILL.md`. M27 AG-7's trial (PLAN.md)
+measured it: fresh agents with the skill and the CLI took an STM32G4 HAL
+application and a SiFive FE310 bare-metal hello to their consoles in two
+rounds each; `tests/firmware/agent-trial/` is what they wrote.
+
+## The MCP server
+
+`ladybug mcp` is an MCP server on stdio: one emulated machine per session,
+with tools to run, inspect, snapshot, reload models and diff against QEMU
+(docs/mcp.md). After `zig build`, register it with Claude Code:
+
+```sh
+claude mcp add ladybug -- "$PWD/zig-out/bin/ladybug" mcp
+```
+
+or as a project `.mcp.json`:
+
+```json
+{ "mcpServers": { "ladybug": { "command": "/abs/path/zig-out/bin/ladybug", "args": ["mcp"] } } }
+```
+
+It runs `python3` (or `$LADYBUG_PYTHON`) with the build's own library.
+`ladybug diff` is the same divergence finder on the command line.
+
+## Layout
+
+| Where | What |
+|---|---|
+| `src/main.zig`, `src/cli.zig` | the `ladybug` command and its option parsing |
+| `src/session.zig` | one emulated machine: build it from a machine file, run, snapshot |
+| `src/emu/` | the emulator core: address space (`space.zig`), engine and block cache, machine files, Lua and native plugins, fuzzing, traces, snapshots, the MMIO report |
+| `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86` |
+| `src/ir/` | the IR, its optimiser, interpreter and JIT (docs/ir.md) |
+| `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
+| `plugins/` | shipped peripheral models (Lua, C) |
+| `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
+| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`) and `ladybug diff` (`diff.py`) |
+| `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
+| `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
+| `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |
+
+## Build and test
+
+```sh
+zig build                          # zig-out/bin/ladybug (Debug)
+zig build -Doptimize=ReleaseFast   # what benchmarks and the reference build use
+zig build test                     # every unit test; must pass on every commit
+```
+
+Zig 0.16. Each module carries its unit tests beside the code (`test "..."`
+blocks); new behaviour gets one there. `--prefix DIR --cache-dir DIR`
+keeps two builds apart.
+
+## The gate
+
+`tests/firmware/percommit.py` runs every check (traces against a reference
+build, every architecture against QEMU, snapshots, fuzzing, the
+disassemblers against their references, ...): `--list` says what each
+does, `--quick` is the per-commit tier, the full run is for a milestone or
+a merge.
+
+```sh
+python3 tests/firmware/percommit.py --out G --ladybug DEBUG/bin/ladybug --ref-ladybug RELEASE/bin/ladybug
+```
+
+Done means 0 failed **and 0 skipped**: a skip is a missing prerequisite,
+not a pass. A fresh checkout or worktree needs, before its first run:
+
+- `firmware/images/` populated (in a worktree, a symlink to the main
+  checkout's; `firmware/build_*.sh` and `fetch.sh` make it, the
+  `agent_trial` check's from `build_agent_trial.sh`);
+- the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
+  (reference traces recorded without them differ);
+- `make` in each of `tests/firmware/arch/*`, `mips`, `riscv`, `xtensa`,
+  `x86` and `tests/firmware/fuzz/arch`;
+- `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
+  repository's `.venv`) for the python check.
+
+Run every ladybug and QEMU process under `timeout -s KILL N`: a guest that
+spins forever is an ordinary outcome. `emu --json` writes its one object
+to stdout (redirect it; there is no output-file option), and with
+`"unmapped": "log"` stderr gets a line per unmodelled access -- send it to
+a file, not to your context.
+
+## Conventions
+
+- Commit messages: `M<n> <item>: what changed` (see `git log`), the body
+  saying why. Commit the source and its tests together.
+- A finding outside the task in hand goes into PLAN.md under the milestone
+  that found it, not into a silent fix.
+- Text output is for people and stays stable; programs read `--json`
+  (docs/json.md, versioned schemas, documented exit codes).

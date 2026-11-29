@@ -58,6 +58,7 @@ pub const frontends = [_]type{
     riscv.Frontend64,
     xtensa.FrontendDc233c,
     xtensa.FrontendLx106,
+    xtensa.FrontendEsp32,
     x86.Frontend,
 };
 
@@ -595,6 +596,7 @@ pub const Session = struct {
                 // (`runSmp`), and the clock is the scheduler's.
                 c.engine.smp = self.extra.len > 0;
                 c.engine.core_index = @intCast(ci);
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "smp_trace_by_arrival")) c.engine.hold_trace = c.engine.smp;
                 if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
                     if (c.cpu.exactTime()) {
                         const h = c.engine.clockHook();
@@ -616,11 +618,20 @@ pub const Session = struct {
         };
         if (self.smp != null) {
             self.sys.space.deadline_hook = .{ .ctx = self, .func = deadlineArmed };
+            self.sys.space.kick_hook = .{ .ctx = self, .func = kickRunning };
             self.bindCore(0);
         }
         // The machine is built and the image loaded: a snapshot holds what
         // is written from here on.
         self.markLoaded();
+    }
+
+    /// The trace lines the cores hold (`Engine.hold_trace`), out: the end
+    /// of a run.
+    pub fn releaseTraces(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.releaseHeldTrace(),
+        };
     }
 
     /// Trace every retired instruction to `w` (null: off).
@@ -1515,6 +1526,16 @@ pub const Session = struct {
         turns: u64 = 0,
         /// The running core was kicked (`deadlineArmed`).
         kicked: bool = false,
+        /// A core asked for a reset (`resetAsked`) while another ran, which
+        /// gets a short turn first (`reset_cut`); see `endTurn`.
+        reset_req: bool = false,
+        reset_cut: bool = false,
+        /// A core just let run (out of RunStall, out of a reset): its exit
+        /// request starts a round at it, whose first turn the fork's traces
+        /// give one instruction less than the round's budget.
+        fresh: [max_cores]bool = @splat(false),
+        /// The turn under way is such a first one.
+        fresh_turn: bool = false,
 
         pub const max_cores = emu.machine_file.max_cpus;
 
@@ -1548,7 +1569,7 @@ pub const Session = struct {
             // after the instruction that kicked, before the engine ends the
             // turn; the restored run must end it there too (PLAN.md M22).
             w.writeByte(@intFromBool(self.kicked)) catch unreachable;
-            w.writeByte(0) catch unreachable;
+            w.writeByte(@as(u8, @intFromBool(self.reset_req)) | @as(u8, @intFromBool(self.reset_cut)) << 1) catch unreachable;
             for (self.exit_req) |x| w.writeByte(@intFromBool(x)) catch unreachable;
             for (self.mon_ok) |x| w.writeByte(@intFromBool(x)) catch unreachable;
             for (self.mon_bytes) |m| w.writeAll(&m) catch unreachable;
@@ -1576,7 +1597,9 @@ pub const Session = struct {
             const b = r.takeByte() catch unreachable;
             self.bound = if (b == 0xff) null else b;
             self.kicked = (r.takeByte() catch unreachable) != 0;
-            _ = r.takeByte() catch unreachable;
+            const rr = r.takeByte() catch unreachable;
+            self.reset_req = rr & 1 != 0;
+            self.reset_cut = rr & 2 != 0;
             for (&self.exit_req) |*x| x.* = (r.takeByte() catch unreachable) != 0;
             for (&self.mon_ok) |*x| x.* = (r.takeByte() catch unreachable) != 0;
             for (&self.mon_bytes) |*m| r.readSliceAll(m) catch unreachable;
@@ -1651,6 +1674,37 @@ pub const Session = struct {
         }
     }
 
+    /// QEMU's qemu_cpu_kick from the vCPU thread in round-robin mode (a core
+    /// released from RunStall, say): the running core's turn ends after the
+    /// instruction, as a timer's kick does (`deadlineArmed`).
+    ///
+    /// The core released (`core`) does not run the rest of the round: the
+    /// fork's trace has its first turn begin a new one (its budget the time
+    /// to the next deadline, halved), as an exit request of its own would.
+    fn kickRunning(ctx: *anyopaque, at: u64, core: ?u8) void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const sm = self.smp orelse return;
+        // at 1: a reset asked for (qemu_system_reset_request: the core that
+        // asked stops, its turn ending as it sleeps).
+        if (at == 1) {
+            sm.reset_req = true;
+            return;
+        }
+        if (sm.slice_left == null) return;
+        const i = sm.next orelse return;
+        if (core) |k| if (k != i) {
+            sm.exit_req[k] = true;
+            sm.fresh[k] = true;
+        };
+        sm.kicked = true;
+        switch (self.coreAt(i).*) {
+            inline else => |*c| {
+                c.engine.kicked = true;
+                if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) c.cpu.exitRequestPtr().* = true;
+            },
+        }
+    }
+
     /// The soonest virtual-clock deadline: a device timer's, a core's own
     /// timer's, and (unless left out) rr's kick timer.
     fn soonest(self: *Session, kick: bool) ?u64 {
@@ -1704,7 +1758,21 @@ pub const Session = struct {
         while (self.allIdle()) {
             if (self.stopAsked()) |s| return s;
             sm.kick_at = null; // rr_stop_kick_timer
-            const d = self.soonest(false) orelse return self.idleStop();
+            // Every core idle: a reset asked for waits for the warp (the
+            // core that asked has work once the clock has moved).
+            sm.reset_req = false;
+            const d = self.soonest(false) orelse {
+                // A reset some core asked for (QEMU's qemu_system_reset_request
+                // stops it) is carried out with nothing to warp to first.
+                var released = false;
+                for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "releaseReset")) {
+                        if (c.cpu.releaseReset()) released = true;
+                    },
+                };
+                if (released) continue;
+                return self.idleStop();
+            };
             if (d > sm.clock) {
                 const by = d - sm.clock;
                 sm.clock = d;
@@ -1770,6 +1838,31 @@ pub const Session = struct {
         const sm = self.smp.?;
         sm.slice_left = null;
         sm.turns += 1;
+        if (sm.reset_cut) {
+            // The paused machine resumes: the reset goes ahead, rr's kick
+            // timer starts afresh (stopped while every vCPU was paused), and a
+            // new round begins at the first core.
+            sm.reset_cut = false;
+            sm.reset_req = false;
+            // The paused core had entered its next block: that dump pairs
+            // its last line, before the reset.
+            switch (self.coreAt(i).*) {
+                inline else => |*c| c.engine.releaseHeldTrace(),
+            }
+            for (0..self.coreCount()) |k| switch (self.coreAt(k).*) {
+                inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "releaseReset")) {
+                    _ = c.cpu.releaseReset();
+                },
+            };
+            // The core that ran is the one reset (the fork's ESP32: the
+            // APP_CPU by the PRO_CPU): its first turn after starts a round.
+            sm.exit_req[i] = true;
+            sm.fresh[i] = true;
+            sm.kick_at = sm.clock + sm.kickPeriod();
+            sm.next = 0;
+            sm.in_round = false;
+            return;
+        }
         if (i + 1 < sm.n) {
             sm.next = i + 1;
         } else {
@@ -1800,7 +1893,20 @@ pub const Session = struct {
                     sm.in_round = false;
                     continue;
                 }
-                const slice = @min(self.limitNow(), sm.budget);
+                var slice = @min(self.limitNow(), sm.budget);
+                // A reset asked for while this core runs: QEMU's main loop
+                // pauses every vCPU to carry it out, which in the fork's
+                // traces lets the running one do two more instructions; then
+                // the reset, with no clock warp (not every core was idle).
+                if (sm.reset_req and self.coreHasWork(i)) {
+                    slice = @min(slice, 2);
+                    sm.reset_cut = true;
+                }
+                sm.fresh_turn = sm.fresh[i];
+                if (sm.fresh[i]) {
+                    sm.fresh[i] = false;
+                    slice -|= 1;
+                }
                 // With no time left the timers due fire as the core is
                 // prepared, and the kick timer kicks it.
                 if (slice == 0) if (sm.kick_at) |k| if (k <= sm.clock) {
@@ -1857,6 +1963,21 @@ pub const Session = struct {
             switch (stop) {
                 .max_insns => {
                     if (sm.slice_left.? == 0) {
+                        // A fresh first turn out of budget: the fork's trace has
+                        // the next block's dump come (pairing the turn's last
+                        // line, `Engine.hold_trace`) and its instruction not
+                        // run -- the turn's instruction short of the budget.
+                        // That instruction's time passes all the same, but where
+                        // it is an I/O access (whose count QEMU rewinds).
+                        if (sm.fresh_turn) switch (self.coreAt(i).*) {
+                            inline else => |*c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "nextIsIo")) {
+                                if (c.engine.hold_trace) c.engine.releaseHeldTrace();
+                                if (!c.cpu.nextIsIo()) {
+                                    c.engine.sleep_offset +%= 1;
+                                    sm.clock +%= 1;
+                                }
+                            },
+                        };
                         self.endTurn(i);
                         continue;
                     }

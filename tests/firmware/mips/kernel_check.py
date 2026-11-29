@@ -174,8 +174,11 @@ def write_fingerprint(reference, out):
 def check_fingerprint(a):
     want = [l.strip() for l in open(a.fingerprint) if l.strip() and not l.startswith("#")]
     limit = min(a.max_insns, len(want) * CHUNK)
+    # A little further than the lines compared: on a machine whose trace
+    # pairs a core's line with its next instruction (the ESP32's), the last
+    # lines of a run come out at its end.
     lb = subprocess.Popen([a.ladybug, "emu", "--machine", a.machine, "--trace", "--max-insns",
-                           str(limit), a.image],
+                           str(limit + 1000), a.image],
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, bufsize=1 << 20)
     ours = (l.rstrip("\n") for l in lb.stderr if l.startswith("pc="))
     status, done = 0, 0

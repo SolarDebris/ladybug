@@ -87,11 +87,26 @@ MILESTONES = [
     r"BusyBox v1\.36\.1 .* built-in shell \(ash\)",
     r"OpenWrt 23\.05\.5, r24106-10cc5fcd00",
     r"root@(OpenWrt|\(none\)):(/|~)#",
-    r"Linux OpenWrt 5\.15\.167 #0 SMP .* armv7l GNU/Linux",
+    r"Linux (OpenWrt|\(none\)) 5\.15\.167 #0 SMP .* armv7l GNU/Linux",
     r"SHELL-OK 6",
 ]
 
 COMMANDS = ["uname -a", "echo SHELL-OK $((2*3))"]
+
+
+def configure_smp():
+    """Two CPUs (PLAN.md M25 MC-2, --smp 2): QEMU's -smp 2 with
+    machines/virt-a15-linux-smp2.dtb, ladybug's
+    machines/virt-a15-linux-smp2.json; /proc/cpuinfo must list both."""
+    global QEMU, LADYBUG_MACHINE, COMMANDS, MILESTONES
+    QEMU = [("2" if a == "1" and QEMU[i - 1] == "-smp" else a) for i, a in enumerate(QEMU)] + [
+        "-dtb", os.path.join(REPO, "machines/virt-a15-linux-smp2.dtb")]
+    LADYBUG_MACHINE = os.path.join(REPO, "machines/virt-a15-linux-smp2.json")
+    COMMANDS = ["uname -a", "grep -c ^processor /proc/cpuinfo", "echo SHELL-OK $((2*3))"]
+    MILESTONES = MILESTONES[:-1] + [r"^2$", r"SHELL-OK 6"]
+    MILESTONES.insert(MILESTONES.index(r"Serial: AMBA PL011 UART driver"), r"SMP: Total of 2 processors activated")
+
+
 PROMPT = rb"root@(OpenWrt|\(none\)):[^\n#]*# "
 
 
@@ -184,7 +199,10 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
     ap.add_argument("--machine", help="with --ladybug: the machine file")
+    ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="CPUs (2: the M25 machine)")
     a = ap.parse_args(argv)
+    if a.smp == 2:
+        configure_smp()
     if a.dtb:
         subprocess.run([QEMU[0], "-M", "virt,highmem=off,dumpdtb=" + a.dtb] + QEMU[3:9] + ["-nic", "none", "-nographic", "-kernel", IMAGE, "-append", APPEND],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

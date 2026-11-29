@@ -107,6 +107,20 @@ IN and OUT reach it.
 | `timebase` | `{ "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": N }`: the TSC is QEMU's `-icount shift=0` clock, one tick an instruction, with `N` instructions before the entry. |
 | `interrupt_controller` | `{ "kind": "microvm", "base": "0xfee00000" }`: QEMU's i8259 pair, PIT, IOAPIC and local APIC in the core, a peripheral's `"irq": n` its ISA line n (`machines/x86-microvm-linux.json`). `"kind": "pc"`: the same, plus QEMU's pc chipset in the core -- the PCI configuration of the i440FX, the PIIX3 and its IDE (no drives), PAM over 0xc0000-0xfffff with the `flash` ROM's top 128 KiB behind it, the i8042 with a PS/2 keyboard and mouse, ports 0x61 and 0x92 -- and fw_cfg with the pc's items; the image is the BIOS, in a `flash` ROM ending at 4 GiB, and RAM must be 128 MiB (`machines/x86-pc-seabios.json`, SeaBIOS). |
 
+## RISC-V
+
+`"arch": "rv32imac"` / `"rv64imac"` (or the `gc` harts, `rv32gc` /
+`rv64gc`), `"cpu": "rv32"` / `"rv64"`: a hart as QEMU's TCG runs it
+(`machines/riscv-virt-bare.json` is QEMU's virt for bare-metal firmware).
+An ELF is entered at its entry in M-mode with the registers QEMU's reset ROM
+leaves; a part whose flash is executed in place (a SiFive FE310's QSPI at
+0x20000000) is a `rom` memory region named by `"flash"`.
+
+| Field | Meaning |
+|---|---|
+| `interrupt_controller` | `{ "kind": "clint", "base": "0x2000000" }`: a CLINT (ACLINT) in the core at `base` -- `msip` at +0, `mtimecmp` at +0x4000, `mtime` at +0xbff8 -- the machine timer interrupt from it. `{ "kind": "plic", "base": "0xc000000", "clint_base": "0x2000000" }`: also a PLIC (QEMU virt's layout), a peripheral's `"irq": n` its source n; `clint_base` defaults to 0x2000000. Without one there is no `mtime` and no timer interrupt: a firmware that waits for `mtime` to move (a delay, a clock measured against the RTC) spins. |
+| `timebase` | `{ "tick_ns": 8, "count_hz": 10000000, "boot_ticks": 6 }`: time to the instruction (QEMU's `-icount shift=3` on virt: 8 ns an instruction), `mtime` at `count_hz` (a SiFive part's 32768 Hz RTC: `"count_hz": 32768`), `boot_ticks` instructions of reset ROM before the entry. `mcycle` counts the virtual nanoseconds and `minstret` the instructions, as QEMU's under `-icount`: firmware that measures its clock with `mcycle` against `mtime` finds 1 GHz (a nanosecond a cycle), whatever `tick_ns` is. Without `timebase`, 1 ns an instruction and `mtime` at 10 MHz. |
+
 ## ESP32-C3
 
 `"arch": "rv32imac"`, `"cpu": "esp32c3"`: Espressif's ESP32-C3 as its QEMU
@@ -137,6 +151,37 @@ has an input, and the input running out ends the run (PLAN.md M23 FZ-1).
 | `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |
 | `timebase` | `{ "tick_ns": 8, "count_hz": 10000000 }`: the fork's `-icount shift=3`. The plugins' `tick_ns` must agree. |
 
+## ESP32
+
+`"arch": "xtensa"`, `"cpu": "esp32"`, `"cpus": 2`: Espressif's ESP32 as its
+QEMU fork's `-M esp32` models it (PLAN.md M23, ESP-2; `machines/esp32.json`).
+Both cores are the fork's `esp32` LX6 (64 physical registers, booleans, the
+single-precision FPU as coprocessor 0, region protection; PRID 0xcdcd for the
+PRO_CPU and 0xabab for the APP_CPU), taking turns as M19's scheduler runs
+them. The core maps what is wired to the CPUs themselves
+(`src/arch/xtensa/esp32.zig`): DPORT at 0x3ff00000 (the APP_CPU's reset,
+clock gate, stall and boot address, the CPU period select, each CPU's flash
+cache MMU), the interrupt matrix for both CPUs and the cross-core interrupts
+inside it (a peripheral's `"irq": n` is matrix source n), and RTC_CNTL at
+0x3ff48000 (the CPUs' software resets and stalls, reset causes, scratch
+registers, the clock selects, from which the CPUs' clock and the APB clock
+follow at run time). The other peripherals are `plugins/esp32.lua`'s.
+
+Each CPU sees its own memory where the fork has `cpu_specific_mem`: its own
+mask ROM at 0x40000000 and its DROM alias at 0x3ff90000, RTC fast memory
+(the PRO_CPU only), and its flash cache windows (DROM0 at 0x3f400000, IRAM0
+under 0x40400000) -- memory regions with `"cores"`. The machine file places
+what the core reads and writes at fixed addresses: the flash image at
+0x70000000, each window's pages at 0x71000000 + 8 MiB per CPU + 4 MiB for
+IRAM0, the trap a disabled window reads at 0x74000000 (the core maps it), the
+ROMs at 0x72000000 and 0x72100000, and the clock word the timers' plugins
+read at 0x72300000 (the APB rate, then the CPU's).
+
+| Field | Meaning |
+|---|---|
+| `bios` | The PRO_CPU's ROM (the fork's `esp32-v3-rom.bin`); the APP_CPU's is the same name with `-app` before `.bin`. Required. |
+| `timebase` | `{ "tick_ns": 8, ... }`: the fork's `-icount shift=3`. |
+
 ## Memory regions
 
 Each entry in `memory`:
@@ -152,6 +197,9 @@ Each entry in `memory`:
 - `base`, `size` and (for an alias) `target` are addresses.
 - `fill` (ram/rom, optional): the byte the region starts filled with. Default
   0x00 for RAM, 0xff for ROM.
+- `cores` (optional): the cores that see the region, as a list of core
+  numbers (all by default). Regions seen by different cores may share
+  addresses: per-CPU memory, such as the ESP32's ROMs and cache windows.
 - `writes` (rom only, optional): the name of a plugin peripheral acting as the
   flash controller. Guest stores to the region are then passed to its
   `rom_write` callback instead of faulting -- see
@@ -212,8 +260,10 @@ consumes its access width, little-endian (a 4-byte read takes 4 bytes). With
 model and consumes the *model's* width, not the access width -- so a status
 register modelled as one tested bit consumes one byte, keeping a mutation
 local to one register. Newly seen sites are appended to the file, and ladybug
-infers a model for each from the lifted IR (a masked bit-test, a value stored
-straight back, a compare against constants). The model kinds are:
+infers a model for each from the lifted IR (a masked bit-test; a value stored
+back to its own register, or kept whole elsewhere -- passthrough -- while a
+byte or halfword of it stored into memory is data, fuzzed in full; a compare
+against constants). The model kinds are:
 
 - `constant` — always returns `value`; consumes nothing.
 - `passthrough` — returns the last value written to that address; consumes

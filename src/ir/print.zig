@@ -163,6 +163,7 @@ pub fn writeInst(w: *std.Io.Writer, b: Block, inst: Inst) !void {
         if (a.frac != 0) try w.print(" frac={d}", .{a.frac});
         if (a.exact) try w.writeAll(" exact");
         if (a.signal) try w.writeAll(" signal");
+        if (a.rv) try w.writeAll(" rv");
     }
 }
 

@@ -1,0 +1,5 @@
+core freq at N Hz
+hello world!
+
+Progam has exited with code:0x00000000
+

@@ -125,6 +125,100 @@ static void console(const char *bytes, size_t len, void *user) {
     console_tail[keep] = 0;
 }
 
+/* API version 2: an agent's session (PLAN.md M27 AG-4). The same image
+ * with its UART modelled (machine) and with none ("unmapped": "log" makes
+ * every access to it read 0 and be reported). */
+static void agent_session(const char *machine, const char *image, const char *plugin_dir) {
+    lb_open_options o = {0};
+    o.struct_size = sizeof o;
+    o.machine_file = machine;
+    o.image = image;
+    o.console = console;
+    if (plugin_dir) {
+        o.plugin_dirs = &plugin_dir;
+        o.plugin_dir_count = 1;
+    }
+    lb_machine *m = NULL;
+    CHECK(lb_open(&o, &m) == LB_OK, "lb_open: %s", lb_error(NULL));
+    if (!m) return;
+    CHECK(lb_history_enable(m) == LB_OK, "lb_history_enable");
+    uint64_t putc_addr = 0;
+    CHECK(lb_symbol(m, "uart_putc", &putc_addr) == LB_OK, "no uart_putc");
+    const char *js = NULL;
+
+    /* A breakpoint stops before the instruction, and a run resumed there
+     * gets past it to the next time. */
+    lb_stop stop = {0};
+    stop.struct_size = sizeof stop;
+    CHECK(lb_breakpoint_add(m, putc_addr) == LB_OK, "lb_breakpoint_add");
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run to the breakpoint");
+    CHECK(stop.kind == LB_STOP_BREAKPOINT && stop.pc == putc_addr && lb_pc(m) == putc_addr,
+          "stopped with kind %d at 0x%" PRIx64 " (%s)", (int)stop.kind, lb_pc(m), stop.text);
+    uint64_t first = lb_retired(m);
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run to it again");
+    CHECK(stop.kind == LB_STOP_BREAKPOINT && lb_retired(m) > first, "did not get past the breakpoint");
+    CHECK(lb_stop_json(m, &js) == LB_OK && js, "lb_stop_json: %s", lb_error(m));
+    CHECK(js && strstr(js, "\"schema\":\"ladybug.emu/1\"") && strstr(js, "\"kind\":\"pc_breakpoint\"") &&
+              strstr(js, "\"symbol\":\"uart_putc\"") && strstr(js, "\"recent_blocks\":[{"),
+          "the stop's JSON: %.300s", js ? js : "(null)");
+    CHECK(lb_breakpoint_remove(m, putc_addr) == LB_OK, "lb_breakpoint_remove");
+    CHECK(lb_breakpoint_remove(m, putc_addr) == LB_ERR_ARG, "removed a breakpoint twice");
+
+    /* A watchpoint on the UART's data register: after the store. */
+    uint32_t wid = 0;
+    CHECK(lb_watchpoint_add(m, 0x4000c000, 4, 0, 1, &wid) == LB_OK, "lb_watchpoint_add: %s", lb_error(m));
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run to the watchpoint");
+    CHECK(stop.kind == LB_STOP_WATCHPOINT && stop.addr == 0x4000c000,
+          "watchpoint: kind %d addr 0x%" PRIx64 " (%s)", (int)stop.kind, stop.addr, stop.text);
+    CHECK(lb_watchpoint_remove(m, wid) == LB_OK, "lb_watchpoint_remove");
+    CHECK(lb_watchpoint_add(m, 0, 0, 1, 1, &wid) == LB_ERR_ARG, "an empty watchpoint was accepted");
+
+    /* The console's text ends a run. */
+    CHECK(lb_stop_on_output(m, "llo") == LB_OK, "lb_stop_on_output");
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run to the text");
+    CHECK(stop.kind == LB_STOP_OUTPUT, "output: kind %d (%s)", (int)stop.kind, stop.text);
+    CHECK(lb_stop_on_output(m, NULL) == LB_OK, "lb_stop_on_output off");
+    CHECK(lb_console_input(m, "ab", 2) == LB_OK, "lb_console_input: %s", lb_error(m));
+
+    /* Disassembly and symbols, as JSON. */
+    CHECK(lb_disas_json(m, putc_addr, 3, &js) == LB_OK && js && strstr(js, "\"schema\":\"ladybug.disas/1\""),
+          "lb_disas_json: %s", js ? js : lb_error(m));
+    CHECK(lb_symbol_at(m, putc_addr + 2, &js) == LB_OK && js && !strcmp(js, "uart_putc+0x2"),
+          "lb_symbol_at: %s", js ? js : lb_error(m));
+    CHECK(lb_symbols_json(m, "UART_PUT", 0, &js) == LB_OK && js && strstr(js, "\"uart_puts\"") &&
+              strstr(js, "\"uart_putc\""),
+          "lb_symbols_json: %s", js ? js : lb_error(m));
+    lb_close(m);
+
+    /* No UART at all: the report, and runs that stop at each new access
+     * nothing models. */
+    o.machine_file = NULL;
+    o.machine_json =
+        "{\"arch\": \"armv7m\", \"cpu\": \"cortex-m3\", \"memory\": ["
+        "{\"name\": \"flash\", \"kind\": \"rom\", \"base\": \"0x0\", \"size\": \"1M\"},"
+        "{\"name\": \"sram\", \"kind\": \"ram\", \"base\": \"0x20000000\", \"size\": \"256K\"}],"
+        "\"flash\": \"flash\", \"vector_table\": \"0x0\", \"unmapped\": \"log\"}";
+    m = NULL;
+    CHECK(lb_open(&o, &m) == LB_OK, "lb_open (no UART): %s", lb_error(NULL));
+    if (!m) return;
+    CHECK(lb_report_json(m, &js) == LB_ERR_ARG, "a report before lb_report_enable");
+    CHECK(lb_report_enable(m, NULL) == LB_OK, "lb_report_enable: %s", lb_error(m));
+    CHECK(lb_report_stop_on_unmodelled(m, 1, 1) == LB_OK, "lb_report_stop_on_unmodelled");
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run to unmodelled");
+    CHECK(stop.kind == LB_STOP_UNMODELLED && stop.addr == 0x4000c018,
+          "first unmodelled: kind %d at 0x%" PRIx64 " (%s)", (int)stop.kind, stop.addr, stop.text);
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run to the next unmodelled");
+    CHECK(stop.kind == LB_STOP_UNMODELLED && stop.addr == 0x4000c000,
+          "second unmodelled: kind %d at 0x%" PRIx64 " (%s)", (int)stop.kind, stop.addr, stop.text);
+    CHECK(lb_stop_json(m, &js) == LB_OK && js && strstr(js, "\"kind\":\"unmodelled\"") && strstr(js, "\"exit_code\":4"),
+          "the unmodelled stop's JSON: %.300s", js ? js : "(null)");
+    CHECK(lb_run(m, 100000, &stop) == LB_OK, "run past them");
+    CHECK(stop.kind != LB_STOP_UNMODELLED, "stopped again at an address seen before (%s)", stop.text);
+    CHECK(lb_report_json(m, &js) == LB_OK && js && strstr(js, "ladybug.mmio-report/1") && strstr(js, "0x4000c018"),
+          "lb_report_json: %.300s", js ? js : lb_error(m));
+    lb_close(m);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: test_capi <machine.json> <firmware.elf> [plugin-dir]\n");
@@ -361,6 +455,7 @@ int main(int argc, char **argv) {
     CHECK(strlen(lb_error(NULL)) > 0, "a failed open left no message");
 
     lb_close(m);
+    agent_session(machine, image, plugin_dir);
     /* Leave nothing behind, here or in the source tree. */
     remove(snap_path);
     remove(trace_path);

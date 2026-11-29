@@ -1,0 +1,51 @@
+{
+  "name": "virt-a15-linux-smp2",
+  "description": "virt-a15-linux with two Cortex-A15s (PLAN.md M25 MC-2), as qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 256 -smp 2 -dtb machines/virt-a15-linux-smp2.dtb -kernel <zImage> (tests/firmware/linux/armsr_armv7.py --smp 2): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv7-virt-smp2.dts, its seeds virt-a15-linux's). Core 0 enters in SVC mode with r0=0, r1=0xffffffff, r2=the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does; the GICv2 has both CPUs' banked parts and the GICv2m frame. No timebase: the A32 core has no exact time, so the consoles' timestamps are not QEMU's.",
+  "arch": "armv7a",
+  "cpu": "cortex-a15",
+  "cpus": 2,
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "256M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000",
+    "msi_base": "0x08020000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm",
+        "rx": "console"
+      }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/pl031.lua",
+      "model": "pl031",
+      "base": "0x09010000",
+      "size": "0x1000",
+      "irq": 2,
+      "args": {
+        "epoch": 1790535667
+      }
+    }
+  ],
+  "unmapped": "log",
+  "boot": "linux",
+  "dtb": "virt-a15-linux-smp2.dtb",
+  "psci": true
+}

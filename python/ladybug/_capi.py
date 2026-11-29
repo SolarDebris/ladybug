@@ -1,9 +1,11 @@
 """The ctypes declarations of include/ladybug.h, and finding the library.
 
 Nothing here is part of the public interface: `ladybug/__init__.py` is.
-Everything is declared against LB_API_VERSION 1, and every struct carries
+Everything is declared against LB_API_VERSION 2, and every struct carries
 its own `struct_size`, so this module keeps working against a newer
-library that only appends.
+library that only appends. Version 2's functions are declared only where
+the library has them: against a version-1 library they are missing, and
+the methods that need them raise `Unsupported`.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import ctypes.util
 import os
 import sys
 
-LB_API_VERSION = 1
+LB_API_VERSION = 2
 
 # -- the enums, as plain ints (ladybug/__init__.py wraps them) --------------
 
@@ -224,5 +226,30 @@ def _declare(L: ctypes.CDLL) -> None:
     }
     for name, (ret, args) in sig.items():
         fn = getattr(L, name)
+        fn.restype = ret
+        fn.argtypes = args
+    # API version 2 (an agent's session): only where the library has them.
+    ccp = ctypes.POINTER(ctypes.c_char_p)
+    sig2 = {
+        "lb_history_enable": (i, [p]),
+        "lb_breakpoint_add": (i, [p, u64]),
+        "lb_breakpoint_remove": (i, [p, u64]),
+        "lb_watchpoint_add": (i, [p, u64, u64, i, i, ctypes.POINTER(u32)]),
+        "lb_watchpoint_remove": (i, [p, u32]),
+        "lb_stop_on_output": (i, [p, cp]),
+        "lb_console_input": (i, [p, p, sz]),
+        "lb_report_enable": (i, [p, cp]),
+        "lb_report_stop_on_unmodelled": (i, [p, i, i]),
+        "lb_report_json": (i, [p, ccp]),
+        "lb_stop_json": (i, [p, ccp]),
+        "lb_disas_json": (i, [p, u64, u32, ccp]),
+        "lb_symbol_at": (i, [p, u64, ccp]),
+        "lb_symbols_json": (i, [p, cp, sz, ccp]),
+    }
+    for name, (ret, args) in sig2.items():
+        try:
+            fn = getattr(L, name)
+        except AttributeError:
+            continue
         fn.restype = ret
         fn.argtypes = args

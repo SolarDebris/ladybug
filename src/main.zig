@@ -20,7 +20,7 @@ const usage =
     \\  run <image>     boot an x86 image under KVM and run it
     \\  emu <firmware>  emulate firmware on a machine described in JSON
     \\  fuzz <firmware> fuzz firmware (standalone, or an AFL++ forkserver)
-    \\  info            report what this host's KVM supports
+    \\  info [--json]   report what this host's KVM supports
     \\  disas <file>    disassemble a file without running it
     \\  snapshot <file> describe a snapshot (a KVM one, or an emu one)
     \\  snapshot info FILE      an emu snapshot: machine, registers, memory, devices
@@ -35,10 +35,21 @@ const usage =
     \\                  snapshot, start the interpreter from it, and compare
     \\                  every register after every step to the halt
     \\                  (--snapshot-out: write the first one and stop)
-    \\  inspect FILE [--machine M]
+    \\  scaffold IMAGE --out DIR [--report R.json] [--svd F] [--machine M]
+    \\                  a starting machine file for IMAGE and, from an
+    \\                  emu --mmio-report file, a Lua model per device the
+    \\                  firmware touched, every guess commented
+    \\                  (`ladybug scaffold --help`)
+    \\  inspect FILE [--machine M] [--json]
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
     \\                  entry, and for a raw image the base finder's guesses
+    \\  mcp             an MCP server on stdio: one machine per session, to
+    \\                  open, run, inspect, model and diff (docs/mcp.md)
+    \\  diff -M MACHINE IMAGE --ref REF
+    \\                  run IMAGE on ladybug and on a reference (QEMU, an
+    \\                  oracle, a recorded trace) and report the first
+    \\                  divergence as JSON (`ladybug diff --help`)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -118,6 +129,14 @@ const usage =
     \\      --entry ADDR       start here instead of the image's entry point
     \\      --format F         elf, bin, ihex, srec, uimage, fit or android
     \\                         (default: detected from the contents)
+    \\      --json             stdout is one JSON object: the stop, the console,
+    \\                         registers, backtrace (docs/json.md)
+    \\      --mmio-report FILE every access outside RAM/ROM by device and
+    \\                         register, with poll loops, read-backs and
+    \\                         read-once registers found (JSON, docs/json.md)
+    \\      --svd FILE         a CMSIS-SVD file naming the report's registers
+    \\      --stop-on unmodelled  stop (exit 4) at the first access that no
+    \\                         device or memory region claims
     \\
     \\disas options:
     \\      --arch ARCH        armv7m (Thumb-2, Cortex-M3), armv7em (plus DSP,
@@ -127,7 +146,9 @@ const usage =
     \\                         MVE), armv8a (AArch64 A64, Cortex-A53/A57),
     \\                         mips32r2/mips32r2el (MIPS32r2, 24Kc; no MIPS16)
     \\                         rv32imac/rv64imac (RV32IMAC, RV64IMAC),
-    \\                         xtensa-dc233c/xtensa-lx106 (Xtensa) or
+    \\                         rv32gc/rv64gc (plus F, D, Zba, Zbb, Zbc, Zbs,
+    \\                         Zicond),
+    \\                         xtensa-dc233c/xtensa-lx106/xtensa-esp32 (Xtensa) or
     \\                         x86-16/x86-32/x86-64 (real, protected and
     \\                         long mode code); what the profile lacks
     \\                         shows as undefined [default: armv7m]
@@ -171,7 +192,8 @@ const usage =
     \\image goes to the physical addresses in its program headers.
     \\
     \\emu exit status: 0 clean stop, 1 guest fault, 2 usage, 3 setup error
-    \\(or a peripheral script error: stop: plugin-error).
+    \\(or a peripheral script error: stop: plugin-error), 4 an unmodelled
+    \\access with --stop-on unmodelled (docs/json.md).
     \\
     \\The guest's own output goes to stdout, everything else to stderr, so
     \\`ladybug run ... > guest.log` keeps them apart.
@@ -213,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
     var err_file: Io.File.Writer = .init(.stderr(), io, &err_buf);
     const err = &err_file.interface;
 
-    const code = dispatch(gpa, io, args, out, err) catch |e| blk: {
+    const code = dispatch(gpa, io, init.environ_map, args, out, err) catch |e| blk: {
         err.print("ladybug: {t}\n", .{e}) catch {};
         break :blk @as(u8, 1);
     };
@@ -227,6 +249,7 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(
     gpa: std.mem.Allocator,
     io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const [:0]const u8,
     out: *Io.Writer,
     err: *Io.Writer,
@@ -256,14 +279,25 @@ fn dispatch(
             break :blk 0;
         },
         .run => cmdRun(gpa, io, rest, out, err),
-        .info => cmdInfo(gpa, out, err),
+        .info => cmdInfo(gpa, rest, out, err),
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
         .trace => cmdTrace(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
         .emu => cmdEmu(gpa, io, rest, out, err),
         .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
+        .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
+        // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
+        // and the first divergence from a reference.
+        .mcp => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .mcp, rest, err);
+        },
+        .diff => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .diff, rest, err);
+        },
     };
 }
 
@@ -463,14 +497,32 @@ fn cmdDisas(
 ) !u8 {
     var diag = cli.Diagnostic{};
     const opts = cli.parseDisas(args, &diag) catch |e| return usageError(err, e, diag);
+    if (!opts.json) return disasTo(gpa, io, opts, out, err);
+    // `--json`: JSON lines, one per instruction (`ladybug.disas/1`), from
+    // the listing the disassemblers print.
+    var listing: Io.Writer.Allocating = .init(gpa);
+    defer listing.deinit();
+    const code = try disasTo(gpa, io, opts, &listing.writer, err);
+    var lines = std.mem.splitScalar(u8, listing.written(), '\n');
+    while (lines.next()) |l| try AgentJson.writeListingLine(out, l);
+    return code;
+}
+
+fn disasTo(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    opts: cli.DisasOptions,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
 
     const elf_arch: loader.ElfArch = switch (opts.arch) {
         .armv8a => .aarch64,
         .mips32r2 => .mips,
         .mips32r2el => .mipsel,
-        .rv32imac => .riscv32,
-        .rv64imac => .riscv64,
-        .xtensa_dc233c, .xtensa_lx106 => .xtensa,
+        .rv32imac, .rv32gc => .riscv32,
+        .rv64imac, .rv64gc => .riscv64,
+        .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32 => .xtensa,
         .x86_16, .x86_32, .x86_64 => .x86,
         else => .arm,
     };
@@ -500,12 +552,24 @@ fn cmdDisas(
             try ladybug.riscv.disas.listing64(out, seg.data, seg.addr);
             continue;
         }
+        if (opts.arch == .rv32gc or opts.arch == .rv64gc) {
+            const d = ladybug.riscv.disas;
+            const ext: d.Ext = .{ .f = true, .d = true, .zba = true, .zbb = true, .zbc = true, .zbs = true, .zicond = true };
+            if (opts.arch == .rv32gc) {
+                try d.listingExt(32, ext, out, seg.data, seg.addr);
+            } else try d.listingExt(64, ext, out, seg.data, seg.addr);
+            continue;
+        }
         if (opts.arch == .xtensa_dc233c) {
             try ladybug.xtensa.disas.listing(ladybug.xtensa.config.dc233c, out, seg.data, @truncate(seg.addr));
             continue;
         }
         if (opts.arch == .xtensa_lx106) {
             try ladybug.xtensa.disas.listing(ladybug.xtensa.config.lx106, out, seg.data, @truncate(seg.addr));
+            continue;
+        }
+        if (opts.arch == .xtensa_esp32) {
+            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32, out, seg.data, @truncate(seg.addr));
             continue;
         }
         if (opts.arch == .x86_16 or opts.arch == .x86_32 or opts.arch == .x86_64) {
@@ -527,7 +591,7 @@ fn cmdDisas(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106 => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32 => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }
@@ -542,8 +606,105 @@ fn cmdEmu(
     err_raw: *Io.Writer,
 ) !u8 {
     var diag = cli.Diagnostic{};
-    const opts = cli.parseEmu(args, &diag) catch |e| return usageError(err_raw, e, diag);
+    const opts = cli.parseEmu(args, &diag) catch |e| {
+        const code = try usageError(err_raw, e, diag);
+        for (args) |a| if (std.mem.eql(u8, a, "--json")) {
+            // Name the argument (AG-7: both trial agents tried an output
+            // file option, `-o`, and got a bare "unknown option").
+            var mb: [600]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "{s}{s}{s}{s}{s}{s}{s}", .{
+                cli.explain(e),
+                if (diag.arg.len > 0) ": '" else "",
+                diag.arg[0..@min(diag.arg.len, 200)],
+                if (diag.arg.len > 0) "'" else "",
+                if (diag.value.len > 0) " '" else "",
+                diag.value[0..@min(diag.value.len, 200)],
+                if (diag.value.len > 0) "'" else "",
+            }) catch cli.explain(e);
+            try AgentJson.writeFailure(out, AgentJson.schema.emu, code, msg);
+            break;
+        };
+        return code;
+    };
+    if (!opts.json) return emuRun(gpa, io, opts, out, err_raw, null);
 
+    // `--json` (PLAN.md M27 AG-1): stdout is one JSON object. The guest's
+    // console is kept for it rather than printed, and stderr's last words
+    // are kept too, for a run that ends before it has a stop to report.
+    if (opts.debug or opts.break_len > 0 or opts.gdb.len > 0) {
+        try err_raw.writeAll("ladybug: --json is for a run, not a debugging session (-i, --break, --gdb)\n");
+        try AgentJson.writeFailure(out, AgentJson.schema.emu, AgentJson.Exit.usage, "--json is for a run, not a debugging session (-i, --break, --gdb)");
+        return AgentJson.Exit.usage;
+    }
+    var con_buf: [4096]u8 = undefined;
+    var con = AgentJson.Keep.init(gpa, null, .head, 1 << 20, &con_buf);
+    defer con.deinit();
+    var tail_buf: [1024]u8 = undefined;
+    var tail = AgentJson.Keep.init(gpa, err_raw, .tail, 4096, &tail_buf);
+    defer tail.deinit();
+    var js = EmuJson{ .out = out, .console = &con };
+    const code = try emuRun(gpa, io, opts, &con.interface, &tail.interface, &js);
+    tail.interface.flush() catch {};
+    if (!js.written) {
+        con.interface.flush() catch {};
+        var it = std.mem.splitBackwardsScalar(u8, tail.bytes(), '\n');
+        var last: ?[]const u8 = null;
+        while (it.next()) |l| if (l.len > 0) {
+            last = l;
+            break;
+        };
+        try AgentJson.writeFailure(out, AgentJson.schema.emu, code, tail.lastError() orelse last);
+    }
+    return code;
+}
+
+const AgentJson = ladybug.agent_json;
+
+/// Where `emu --json` writes, and what it has kept.
+const EmuJson = struct {
+    out: *Io.Writer,
+    console: *AgentJson.Keep,
+    written: bool = false,
+};
+
+/// The `ladybug.emu/1` object (docs/json.md), through the writer the C
+/// API's `lb_stop_json` shares.
+fn writeEmuJson(
+    js: *EmuJson,
+    s: *ladybug.session.Session,
+    opts: cli.EmuOptions,
+    image_path: []const u8,
+    stop: ladybug.session.Stop,
+    cause: AgentJson.Cause,
+    code: u8,
+    syms: ?*const AgentJson.Symbols,
+    recent: *const AgentJson.Recent,
+) !void {
+    js.console.interface.flush() catch {};
+    try AgentJson.writeEmu(js.out, s, .{
+        .image = image_path,
+        .machine = opts.machine,
+        .stop = stop,
+        .cause = cause,
+        .code = code,
+        .syms = syms,
+        .recent = recent,
+        .console = js.console.bytes(),
+        .console_dropped = js.console.dropped,
+        .mmio_report = if (opts.mmio_report.len > 0) opts.mmio_report else null,
+        .snapshot = if (opts.snapshot_out.len > 0) opts.snapshot_out else null,
+    });
+    js.written = true;
+}
+
+fn emuRun(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    opts: cli.EmuOptions,
+    out: *Io.Writer,
+    err_raw: *Io.Writer,
+    js: ?*EmuJson,
+) !u8 {
     // The binary trace: everything the run writes to stderr goes through a
     // tee into it, so `trace render` reproduces stderr exactly.
     var err = err_raw;
@@ -661,6 +822,13 @@ fn cmdEmu(
         else => return e,
     };
     defer s.destroy();
+    // `--json` and the report name pcs by symbol; `--json` keeps the last
+    // blocks entered for the stop's history.
+    var syms: ?AgentJson.Symbols = null;
+    defer if (syms) |*x| x.deinit();
+    if (js != null or opts.mmio_report.len > 0) syms = try AgentJson.Symbols.init(gpa, &s.image, std.mem.eql(u8, s.traceArch().arch, "arm-m"));
+    var recent = AgentJson.Recent{};
+    if (js != null) s.addBlockHook(.{ .ctx = &recent, .func = AgentJson.Recent.hook });
     watch.on_hit = .{ .ctx = s, .func = struct {
         fn f(ctx: ?*anyopaque) void {
             const sess: *ladybug.session.Session = @ptrCast(@alignCast(ctx.?));
@@ -841,7 +1009,8 @@ fn cmdEmu(
     // hook nobody asked for.
     var instr = ladybug.instrument.Core.init(gpa, s);
     defer instr.deinit();
-    instr.out = out;
+    // Under --json stdout is the JSON object: a script prints to stderr.
+    instr.out = if (js != null) err else out;
     var cov = ladybug.emu.drcov.Coverage.init(gpa);
     defer cov.deinit();
     var prof = ladybug.emu.profile.Profile.init(gpa);
@@ -875,6 +1044,36 @@ fn cmdEmu(
         };
     }
     try instr.attach();
+
+    // The peripheral report and `--stop-on unmodelled` (PLAN.md M27 AG-2):
+    // one address-space hook.
+    var device: ?ladybug.svd.Device = null;
+    defer if (device) |*d| d.deinit();
+    if (opts.svd.len > 0) {
+        const text = Io.Dir.cwd().readFileAlloc(io, opts.svd, gpa, .limited(64 << 20)) catch |e| {
+            try err.print("ladybug: cannot read SVD '{s}': {t}\n", .{ opts.svd, e });
+            return EXIT_SETUP;
+        };
+        defer gpa.free(text);
+        device = ladybug.svd.parse(gpa, text) catch |e| {
+            try err.print("ladybug: '{s}' is not a CMSIS-SVD file ladybug can read: {t}\n", .{ opts.svd, e });
+            return EXIT_SETUP;
+        };
+    }
+    var report: ?ladybug.emu.mmio_report.Report = null;
+    defer if (report) |*r| r.deinit();
+    if (opts.mmio_report.len > 0 or opts.stop_on_unmodelled) {
+        report = ladybug.emu.mmio_report.Report.init(gpa, &s.sys.space);
+        const r = &report.?;
+        r.device = if (device) |*d| d else null;
+        if (opts.stop_on_unmodelled) r.on_unmodelled = .{ .ctx = s, .func = struct {
+            fn f(ctx: ?*anyopaque) void {
+                const sess: *ladybug.session.Session = @ptrCast(@alignCast(ctx.?));
+                sess.stopSoon();
+            }
+        }.f };
+        try r.install();
+    }
 
     var stats: ladybug.emu.mmio_stats.MmioStats = undefined;
     if (opts.mmio_stats) {
@@ -951,6 +1150,7 @@ fn cmdEmu(
         try err.print("ladybug: internal error while running: {t}\n", .{e});
         return EXIT_SETUP;
     };
+    s.releaseTraces();
 
     // Guest output first, so it cannot land after the summary.
     out.flush() catch {};
@@ -979,6 +1179,27 @@ fn cmdEmu(
     }
     s.saveModels(io) catch {};
     if (opts.mmio_stats) try stats.report(err);
+    // What ended the run, beyond the engine's stop.
+    const cause: AgentJson.Cause = if (report) |*r| (if (r.unmodelled) |u| .{ .unmodelled = u } else .none) else .none;
+    const cause_all: AgentJson.Cause = if (cause != .none) cause else if (marker) |m| .{ .marker = .{ .action = @tagName(m.action), .text = m.text } } else .none;
+    if (report) |*r| if (opts.mmio_report.len > 0) {
+        const rctx = ladybug.emu.mmio_report.Report.Context{
+            .syms = if (syms) |*x| x else null,
+            .device = if (device) |*d| d else null,
+            .image = image_path,
+            .machine = opts.machine,
+            .svd_path = if (opts.svd.len > 0) opts.svd else null,
+            .retired = s.retired(),
+        };
+        var rbytes: Io.Writer.Allocating = .init(gpa);
+        defer rbytes.deinit();
+        try r.writeJson(&rbytes.writer, rctx);
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.mmio_report, .data = rbytes.written() }) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.mmio_report, e });
+            return EXIT_SETUP;
+        };
+        try r.summary(err, rctx, opts.mmio_report);
+    };
     if (opts.engine_stats) {
         const t = s.traceStats();
         try err.print("engine: {d} instructions in {d} block run(s), {d} translation(s); {d} trace(s) built, {d} trace run(s); {d} flush(es), {d} code-page invalidation(s)\n", .{ t.insns, t.blocks, t.translations, t.built, t.runs, t.flushes, t.invalidations });
@@ -994,7 +1215,12 @@ fn cmdEmu(
         .end => "end-output",
         .stop => "snapshot-output",
     }, std.zig.fmtString(m.text) });
-    try stop.describe(err);
+    switch (cause) {
+        // `--stop-on unmodelled` stopped it: the access, not the budget
+        // the stop spent to end the run.
+        .unmodelled => |u| try err.print("unmodelled {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }),
+        else => try stop.describe(err),
+    }
     try err.writeByte('\n');
     if (timeline.write_failed) try err_raw.print("ladybug: could not write all of the input log '{s}'\n", .{opts.record_input});
     if (trace_file != null) {
@@ -1032,8 +1258,11 @@ fn cmdEmu(
             try err.writeByte('\n');
         }
     }
-    if (marker) |m| if (m.action == .crash) return EXIT_GUEST_FAULT;
-    return exitFor(stop);
+    // AgentJson.exitFor is exitFor plus the markers and the unmodelled
+    // stop (exit 4): the same statuses the text run always gave.
+    const code = AgentJson.exitFor(stop, cause_all);
+    if (js) |j| try writeEmuJson(j, s, opts, image_path, stop, cause_all, code, if (syms) |*x| x else null, &recent);
+    return code;
 }
 
 /// A `ladybug emu` stop as an exit status: a guest fault is 1, a peripheral
@@ -1274,12 +1503,56 @@ fn reportDevices(m: *machine.Machine, err: *Io.Writer) !void {
     }
 }
 
-fn cmdInfo(gpa: std.mem.Allocator, out: *Io.Writer, err: *Io.Writer) !u8 {
+fn cmdInfo(gpa: std.mem.Allocator, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    var json = false;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--json")) json = true else {
+            try err.print("ladybug info: unknown option '{s}' (it takes --json)\n", .{a});
+            return 2;
+        }
+    }
     var sys = kvm.Kvm.open() catch |e| {
         try explainMachineError(err, e);
+        if (json) try AgentJson.writeFailure(out, AgentJson.schema.info, 1, @errorName(e));
         return 1;
     };
     defer sys.deinit();
+    if (json) {
+        // `ladybug.info/1` (docs/json.md).
+        var jw: std.json.Stringify = .{ .writer = out };
+        try jw.beginObject();
+        try jw.objectField("schema");
+        try jw.write(AgentJson.schema.info);
+        try jw.objectField("exit_code");
+        try jw.write(0);
+        try jw.objectField("version");
+        try jw.write(ladybug.version);
+        try jw.objectField("kvm_api_version");
+        try jw.write(try sys.apiVersion());
+        try jw.objectField("max_vcpus");
+        try jw.write(sys.checkExtension(abi.CAP.MAX_VCPUS));
+        try jw.objectField("max_memslots");
+        try jw.write(sys.checkExtension(abi.CAP.NR_MEMSLOTS));
+        try jw.objectField("capabilities");
+        try jw.beginObject();
+        const jcaps = [_]struct { []const u8, u32 }{
+            .{ "user_memory", abi.CAP.USER_MEMORY },
+            .{ "set_tss_address", abi.CAP.SET_TSS_ADDR },
+            .{ "extended_cpuid", abi.CAP.EXT_CPUID },
+            .{ "guest_debug", abi.CAP.SET_GUEST_DEBUG },
+            .{ "irqchip", abi.CAP.IRQCHIP },
+            .{ "xsave", abi.CAP.XSAVE },
+            .{ "immediate_exit", abi.CAP.IMMEDIATE_EXIT },
+        };
+        for (jcaps) |c| {
+            try jw.objectField(c[0]);
+            try jw.write(sys.checkExtension(c[1]) != 0);
+        }
+        try jw.endObject();
+        try jw.endObject();
+        try out.writeByte('\n');
+        return 0;
+    }
 
     try out.print("KVM API version:      {d}\n", .{try sys.apiVersion()});
     try out.print("vCPU mmap size:       {d} bytes\n", .{sys.vcpu_mmap_size});

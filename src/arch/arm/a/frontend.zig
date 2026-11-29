@@ -71,15 +71,32 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .console = opts.console,
         .psci = desc.psci,
         .linux_dtb = dtb_at,
+        .cpus = desc.cpus,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
     errdefer cpu.destroy(b.gpa);
     b.adopt(@This(), cpu);
+    // A GICv2m MSI frame beside the GICv2 (PLAN.md M25 MC-4).
+    if (desc.interrupt_controller) |ic| if (ic.msi_base) |m| {
+        const g = if (ic.kind == .gicv2) cpu.gic else null;
+        (g orelse return b.fail("{s}: \"msi_base\" needs a GICv2", .{opts.machine_path})).addV2m(&b.s.sys.space, @truncate(m)) catch |e| {
+            return b.fail("cannot map the GICv2m frame: {t}", .{e});
+        };
+    };
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(at);
     return cpu;
+}
+
+/// Core `index` of a machine with several (PLAN.md M25 MC-2): powered off
+/// until core 0 asks PSCI's CPU_ON for it, with its own banked GICv2.
+pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
+    if (!b.s.desc.psci or primary.gic == null) return b.fail("{s}: several A-profile cores need a GICv2 and PSCI (\"psci\": true)", .{b.opts.machine_path});
+    return Cpu.createSecondary(b.gpa, primary, index) catch |e| {
+        return b.fail("cannot create core {d}: {t}", .{ index, e });
+    };
 }
 
 pub fn elfArch(_: *const Cpu) loader.ElfArch {

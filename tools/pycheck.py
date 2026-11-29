@@ -68,7 +68,8 @@ def main(argv: list[str]) -> int:
     if python is None:
         print("no interpreter with pytest: set LADYBUG_PYTHON, or make a .venv (see tools/pycheck.py)")
         return 2
-    env = dict(os.environ, LADYBUG_LIB=lib, LADYBUG_IMAGE=image)
+    # LADYBUG_BIN: the MCP server's scaffold and diff run this build.
+    env = dict(os.environ, LADYBUG_LIB=lib, LADYBUG_IMAGE=image, LADYBUG_BIN=lb)
     # No .pytest_cache: it would be written into the tree, by every run at once
     # when the gate runs checks side by side.
     r = subprocess.run([python, "-m", "pytest", TESTS, "-q", "-p", "no:cacheprovider"] + argv[1:], env=env)

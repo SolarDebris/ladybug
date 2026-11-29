@@ -248,6 +248,11 @@ pub const Region = struct {
     /// mapping is).
     lazy_fill: ?u8 = null,
     filled: std.DynamicBitSetUnmanaged = .{},
+    /// The cores that see it (bit n: core n): a region seen by some cores
+    /// only (the ESP32's per-CPU ROM, RTC fast memory and cache windows,
+    /// QEMU's cpu-specific memory) may share its addresses with another
+    /// that the other cores see.
+    cores: u8 = 0xff,
 
     /// Make `[off, off+len)` (region-relative) hold its fill if nothing has
     /// yet. Every path to the bytes goes through here first: guest
@@ -427,11 +432,17 @@ pub const AddressSpace = struct {
     /// engine has yet to drop -- every engine has its own block cache.
     core: u8 = 0,
     cores: u8 = 1,
+    /// The core mask the next region added gets (`forCores`).
+    next_cores: u8 = 0xff,
     /// Several cores: told when a timer of the machine's is armed (a core's
     /// own, `core` its number, or a device's, null), so the scheduler can
     /// do what QEMU's qemu_timer_notify_cb does when a new deadline comes
     /// first (`Session.Smp`).
     deadline_hook: ?DeadlineHook = null,
+    /// Several cores: kick the core running now (QEMU's qemu_cpu_kick in
+    /// round-robin mode: rr_kick_vcpu_thread exits whichever runs), as a
+    /// core released from RunStall does.
+    kick_hook: ?DeadlineHook = null,
     peer_written: [max_cores]PeerWritten = @splat(.{}),
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush
@@ -560,8 +571,19 @@ pub const AddressSpace = struct {
         if (size == 0) return MapError.BadRange;
         const top = std.math.add(u64, base, size) catch return MapError.BadRange;
         for (self.regions.items) |r| {
+            if (r.cores & self.next_cores == 0) continue;
             if (base < r.end() and r.base < top) return MapError.Overlap;
         }
+    }
+
+    /// The next region added is seen by the cores of `mask` only.
+    pub fn forCores(self: *AddressSpace, mask: u8) void {
+        self.next_cores = mask;
+    }
+
+    fn takeCores(self: *AddressSpace) u8 {
+        defer self.next_cores = 0xff;
+        return self.next_cores;
     }
 
     fn addBacked(self: *AddressSpace, name: []const u8, base: u64, size: u64, fill: u8, rom: bool) MapError!void {
@@ -598,6 +620,7 @@ pub const AddressSpace = struct {
             .mapped = mapped_b != null,
             .lazy_fill = if (lazy) fill else null,
             .filled = filled,
+            .cores = self.takeCores(),
         });
     }
 
@@ -653,7 +676,7 @@ pub const AddressSpace = struct {
     pub fn addMmio(self: *AddressSpace, name: []const u8, base: u64, size: u64, dev: Device) MapError!void {
         try self.checkRange(base, size);
         self.tlb.flush();
-        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .mmio = dev } });
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .mmio = dev }, .cores = self.takeCores() });
     }
 
     pub fn addAlias(self: *AddressSpace, name: []const u8, base: u64, size: u64, target: u64) MapError!void {
@@ -662,7 +685,7 @@ pub const AddressSpace = struct {
         // The whole aliased range must be addressable, or resolving an
         // address near its top would overflow.
         _ = std.math.add(u64, target, size) catch return MapError.BadRange;
-        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .alias = target } });
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .alias = target }, .cores = self.takeCores() });
     }
 
     /// A bit-band alias: `size` bytes at `base` (32 MiB for the 1 MiB
@@ -670,7 +693,7 @@ pub const AddressSpace = struct {
     pub fn addBitband(self: *AddressSpace, name: []const u8, base: u64, size: u64, target: u64) MapError!void {
         self.tlb.flush();
         try self.checkRange(base, size);
-        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .bitband = target } });
+        try self.regions.append(self.gpa, .{ .name = name, .base = base, .size = size, .kind = .{ .bitband = target }, .cores = self.takeCores() });
     }
 
     pub fn addHook(self: *AddressSpace, hook: Hook) Allocator.Error!void {
@@ -696,9 +719,10 @@ pub const AddressSpace = struct {
 
     fn find(self: *AddressSpace, addr: u64) ?*Region {
         const items = self.regions.items;
-        if (self.last < items.len and items[self.last].contains(addr)) return &items[self.last];
+        const me = @as(u8, 1) << @intCast(self.core & 7);
+        if (self.last < items.len and items[self.last].contains(addr) and items[self.last].cores & me != 0) return &items[self.last];
         for (items, 0..) |*r, i| {
-            if (r.contains(addr)) {
+            if (r.contains(addr) and r.cores & me != 0) {
                 self.last = i;
                 return r;
             }
@@ -1000,6 +1024,17 @@ pub const AddressSpace = struct {
     /// `deadline_hook`).
     pub fn deadlineArmed(self: *AddressSpace, at: u64, core: ?u8) void {
         if (self.deadline_hook) |h| h.func(h.ctx, at, core);
+    }
+
+    /// The running core's turn ends after this instruction (`kick_hook`);
+    /// `released`, a core just let run, starts the round after.
+    pub fn kickRunning(self: *AddressSpace, released: ?u8) void {
+        if (self.kick_hook) |h| h.func(h.ctx, 0, released);
+    }
+
+    /// Core `core` asked for a reset (`kick_hook` with 1).
+    pub fn resetAsked(self: *AddressSpace, core: u8) void {
+        if (self.kick_hook) |h| h.func(h.ctx, 1, core);
     }
 
     /// Code pages written that one core's engine still has to drop.

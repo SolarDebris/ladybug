@@ -194,6 +194,9 @@ pub const Config = struct {
     /// A Linux boot: at reset r0 = 0, r1 = ~0 (no machine number: the
     /// device tree describes the board) and r2 = the device tree's address.
     linux_dtb: ?u32 = null,
+    /// This core's number (MPIDR's Aff0), of `cpus` (PLAN.md M25 MC-2).
+    index: u8 = 0,
+    cpus: u8 = 1,
 };
 
 /// Bank indices: User/System share one.
@@ -247,8 +250,15 @@ pub const Cpu = struct {
     redirect: bool = false,
     /// Exception entry and return, for the binary trace (`emu.trace`).
     trace_events: ?emu.trace.EventSink = null,
-    sleeping: enum { awake, wfi, idle } = .awake,
+    /// `off`: powered off, for PSCI's CPU_ON (a secondary core).
+    sleeping: enum { awake, wfi, idle, off } = .awake,
     sleep_pc: u32 = 0,
+    /// Several cores: a CPU_ON waiting to be carried out (QEMU's queued
+    /// work), and WFE or YIELD having ended the turn (`takeYield`).
+    pending_on: ?PowerOn = null,
+    yielded: bool = false,
+    /// Several cores: every core, from any of them.
+    peers: ?*Peers = null,
     /// The local exclusive monitor (LDREX/STREX), which the interpreter's
     /// exclusive ops use; taking or returning from an exception clears it.
     monitor: interp.Monitor = .{},
@@ -264,7 +274,16 @@ pub const Cpu = struct {
     /// inside one `run` -- a helper raises them and the engine reads them
     /// before the next block -- so a snapshot, which is taken between
     /// blocks, never has one pending. `restoreCore` clears them.
+    pub const PowerOn = struct { entry: u32, context: u32 };
+
+    pub const Peers = struct {
+        cpus: [AddressSpace.max_cores]*Cpu = undefined,
+        n: u8 = 1,
+    };
+
     pub const Core = struct {
+        pending_on: ?PowerOn,
+        yielded: bool,
         state: State,
         bank: Banks,
         sctlr: u32,
@@ -283,6 +302,8 @@ pub const Cpu = struct {
 
     pub fn saveCore(self: *const Cpu) Core {
         var c = Core{
+            .pending_on = self.pending_on,
+            .yielded = self.yielded,
             .state = self.state,
             .bank = self.bank,
             .sctlr = self.sctlr,
@@ -331,6 +352,8 @@ pub const Cpu = struct {
         self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
+        self.pending_on = c.pending_on;
+        self.yielded = c.yielded;
         if (self.vic) |v| if (c.vic) |bytes| {
             const notify = v.notify;
             v.* = std.mem.bytesToValue(vic_mod.Vic, &bytes);
@@ -359,24 +382,130 @@ pub const Cpu = struct {
         const self = try gpa.create(Cpu);
         errdefer gpa.destroy(self);
         self.* = .{ .space = space, .cfg = cfg };
+        if (cfg.cpus > 1) {
+            if (cfg.gic == null) return error.SmpNeedsGic;
+            const p = try gpa.create(Peers);
+            p.* = .{ .n = cfg.cpus };
+            p.cpus[0] = self;
+            self.peers = p;
+        }
+        errdefer if (self.peers) |p| gpa.destroy(p);
         if (cfg.vic_base) |base| {
             self.vic = try vic_mod.Vic.create(gpa, space, base, .{ .ctx = self, .func = vicLines });
         }
         if (cfg.gic) |g| {
-            self.gic = try gic_mod.Gic.create(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = vicLines });
+            self.gic = try gic_mod.Gic.createFor(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = vicLines }, cfg.cpus);
         }
+        return self;
+    }
+
+    /// Core `index` of the machine core 0 (`primary`) leads (PLAN.md M25
+    /// MC-2): its own banked GIC (`Gic.createBanked`), the rest shared.
+    pub fn createSecondary(gpa: Allocator, primary: *Cpu, index: u8) !*Cpu {
+        const self = try gpa.create(Cpu);
+        errdefer gpa.destroy(self);
+        var cfg = primary.cfg;
+        cfg.index = index;
+        // The tree describes the machine to core 0 only.
+        cfg.linux_dtb = null;
+        self.* = .{ .space = primary.space, .cfg = cfg, .peers = primary.peers };
+        self.gic = try gic_mod.Gic.createBanked(gpa, primary.gic.?, index, .{ .ctx = self, .func = vicLines });
+        primary.peers.?.cpus[index] = self;
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
         if (self.vic) |v| v.destroy(gpa);
         if (self.gic) |g| g.destroy(gpa);
+        if (self.cfg.index == 0) if (self.peers) |p| gpa.destroy(p);
         gpa.destroy(self);
+    }
+
+    /// MPIDR: the multiprocessing extensions' format (bit 31) with this
+    /// core's number in Aff0, as QEMU's Cortex-A15 on virt reads it (one
+    /// cluster of up to eight; the U bit clear, as QEMU leaves it).
+    fn mpidr(self: *const Cpu) u32 {
+        if (self.cfg.model.arch != .v7a) return 0;
+        return 0x8000_0000 | @as(u32, self.cfg.index);
+    }
+
+    /// Its turn (several cores): the address space translates as this core
+    /// does.
+    pub fn bindSpace(self: *Cpu) void {
+        const on = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        self.space.mmu = if (on) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
+    }
+
+    /// WFE or YIELD ran on one of several cores: its turn is over.
+    pub fn takeYield(self: *Cpu) bool {
+        defer self.yielded = false;
+        return self.yielded;
+    }
+
+    fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        from(ctx).yielded = true;
+        return 0;
+    }
+
+    /// Something to do at clock `now` (QEMU's cpu_has_work): awake, a
+    /// CPU_ON to carry out, or asleep with an interrupt that wakes it.
+    pub fn hasWork(self: *Cpu, now: u64) bool {
+        if (self.pending_on != null) return true;
+        switch (self.sleeping) {
+            .awake => return true,
+            .off => return false,
+            .wfi, .idle => {
+                self.updateTimer(now);
+                const g = self.gic orelse return false;
+                return g.irqOut() or g.fiqOut();
+            },
+        }
+    }
+
+    /// A PSCI CPU_ON waits (QEMU's queued work, which the round-robin loop
+    /// runs at its top).
+    pub fn hasQueuedWork(self: *const Cpu) bool {
+        return self.pending_on != null;
+    }
+
+    /// Carry out the CPU_ON: the core reset (its GIC's banked state is not
+    /// the core's) and entered in SVC mode at the entry point -- Thumb if
+    /// its bit 0 is set -- with r0 the context ID (QEMU's
+    /// arm_set_cpu_on_async_work).
+    pub fn runQueuedWork(self: *Cpu) void {
+        const on = self.pending_on orelse return;
+        self.pending_on = null;
+        self.resetRegs(on.entry);
+        self.state.r[0] = on.context;
+        self.sleeping = .awake;
+        // The MMU is off again, and what was translated means nothing.
+        self.bindSpace();
+        self.space.tlb.flush();
+        self.remap = 3;
+        self.tb_flush = true;
     }
 
     /// Reset into SVC mode with IRQ, FIQ and aborts masked, at `entry` (the
     /// image's entry point for a bare-metal boot) -- QEMU's -kernel ELF.
     pub fn resetAt(self: *Cpu, entry: u32) ?Stop {
+        self.resetRegs(entry);
+        if (self.vic) |v| v.reset();
+        if (self.gic) |g| {
+            g.reset();
+            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
+            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+        }
+        // Several cores: all but core 0 start powered off, for PSCI's
+        // CPU_ON.
+        if (self.cfg.index != 0 and self.cfg.psci) self.sleeping = .off;
+        self.pending_on = null;
+        self.yielded = false;
+        return null;
+    }
+
+    /// The core's own reset, at `entry`.
+    fn resetRegs(self: *Cpu, entry: u32) void {
         self.state = .{};
         self.bank = .{};
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
@@ -405,13 +534,6 @@ pub const Cpu = struct {
             self.state.r[2] = dtb;
         }
         self.syncUnalign();
-        if (self.vic) |v| v.reset();
-        if (self.gic) |g| {
-            g.reset();
-            g.setInput(gic_mod.PPI_PHYS_TIMER, false);
-            g.setInput(gic_mod.PPI_VIRT_TIMER, false);
-        }
-        return null;
     }
 
     // -- engine interface --------------------------------------------------
@@ -480,7 +602,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.cfg.cpus > 1 }, @truncate(at), m, max_insns, b);
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -742,7 +864,7 @@ pub const Cpu = struct {
         } else if (irq and s.ctl & CTL_I == 0) {
             settle.run();
             self.takeException(.irq, s.r[15] +% 4);
-        } else if (self.sleeping != .awake and (irq or fiq)) {
+        } else if ((self.sleeping == .wfi or self.sleeping == .idle) and (irq or fiq)) {
             self.sleeping = .awake; // masked, but WFI still wakes
         }
         return null;
@@ -936,6 +1058,7 @@ pub const Cpu = struct {
                 return m & 0x00ff_ffff == 0; // affinity 0.0.0: the only CPU
             }
         }.f;
+        if (self.peers) |p| if (self.psciSmp(p, at)) return 0;
         r[0] = switch (r[0]) {
             0x8400_0000 => 0x0001_0001, // PSCI_VERSION: 1.1
             0x8400_0006 => 2, // MIGRATE_INFO_TYPE: no Trusted OS to migrate
@@ -959,6 +1082,51 @@ pub const Cpu = struct {
             else => unreachable,
         };
         return 0;
+    }
+
+    /// PSCI with several cores (target/arm/psci.c, arm-powerctl.c): CPU_ON
+    /// queues the target's power-on (`runQueuedWork`) and answers at once,
+    /// AFFINITY_INFO reports ON, OFF or ON_PENDING, CPU_OFF powers the
+    /// calling core off. False: a function answered as with one core.
+    fn psciSmp(self: *Cpu, p: *Peers, at: u32) bool {
+        const r = &self.state.r;
+        const INVALID: u32 = @bitCast(@as(i32, -2));
+        const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
+        const ON_PENDING: u32 = @bitCast(@as(i32, -5));
+        // The core an MPIDR names: Aff0 its number, the rest zero.
+        const target: ?*Cpu = if (r[1] & 0x00ff_ff00 == 0 and r[1] & 0xff < p.n) p.cpus[@intCast(r[1] & 0xff)] else null;
+        switch (r[0]) {
+            0x8400_0003 => { // CPU_ON
+                const t = target orelse {
+                    r[0] = INVALID;
+                    return true;
+                };
+                if (t.pending_on != null) {
+                    r[0] = ON_PENDING;
+                } else if (t.sleeping != .off) {
+                    r[0] = ALREADY_ON;
+                } else {
+                    t.pending_on = .{ .entry = r[2], .context = r[3] };
+                    r[0] = 0;
+                }
+                return true;
+            },
+            0x8400_0004 => { // AFFINITY_INFO
+                const t = target orelse {
+                    r[0] = INVALID;
+                    return true;
+                };
+                r[0] = if (r[2] != 0) INVALID else if (t.pending_on != null) 2 else if (t.sleeping == .off) 1 else 0;
+                return true;
+            },
+            0x8400_0002 => { // CPU_OFF
+                self.sleeping = .off;
+                self.sleep_pc = at;
+                r[0] = 0;
+                return true;
+            },
+            else => return false,
+        }
     }
 
     fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -1093,7 +1261,7 @@ pub const Cpu = struct {
                         1 => self.cfg.model.ctr,
                         2 => 0, // TCMTR: no tightly coupled memory
                         3 => 0, // TLBTR: unified, not separate
-                        5 => 0, // MPIDR: one processor, affinity 0
+                        5 => self.mpidr(),
                         6 => 0x0f0f_0f0f, // REVIDR
                         else => self.cfg.model.midr,
                     },
@@ -1452,19 +1620,14 @@ pub const Cpu = struct {
             // a write to the code is noticed by the engine itself.
             8 => {
                 // TLB maintenance (DDI 0406, B4.2.2). The unified and the
-                // instruction/data forms are the same here, and so are the
-                // inner-shareable variants (one processor).
-                switch (op2) {
-                    1 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVA
-                    2 => self.mmu_tlb.flushAsid(@truncate(v)), // TLBIASID
-                    3 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVAA
-                    else => self.mmu_tlb.flush(), // TLBIALL and the rest
-                }
-                // The block cache and the fast path follow whatever the
-                // TLB just forgot: a block translated through a mapping
-                // that is gone must not run again.
-                self.remap = 3;
-                self.space.tlb.flush();
+                // instruction/data forms are the same here. With several
+                // cores the Inner Shareable forms (CRm 3: TLBIALLIS,
+                // TLBIMVAIS, TLBIASIDIS, TLBIMVAAIS) reach every core's TLB,
+                // as QEMU's *_all_cpus do; with one they are the local ones.
+                if (self.peers) |p| if (crm == 3) {
+                    for (p.cpus[0..p.n]) |o| if (o != self) o.tlbMaint(op2, v);
+                };
+                self.tlbMaint(op2, v);
             },
             10 => switch (crm) {
                 2 => switch (op2) {
@@ -1503,6 +1666,20 @@ pub const Cpu = struct {
             },
             else => {},
         }
+    }
+
+    fn tlbMaint(self: *Cpu, op2: u32, v: u32) void {
+        switch (op2) {
+            1 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVA
+            2 => self.mmu_tlb.flushAsid(@truncate(v)), // TLBIASID
+            3 => self.mmu_tlb.flushVa(v & ~@as(u32, 0xfff)), // TLBIMVAA
+            else => self.mmu_tlb.flush(), // TLBIALL and the rest
+        }
+        // The block cache and the fast path follow whatever the TLB just
+        // forgot: a block translated through a mapping that is gone must
+        // not run again.
+        self.remap = 3;
+        self.space.tlb.flush();
     }
 
     /// Everything translated so far may now mean something else: the
@@ -1685,6 +1862,7 @@ pub const Cpu = struct {
             .banked_sp = hBankedSp,
             .banked_sp_set = hBankedSpSet,
             .rfe = hRfe,
+            .yield = hYield,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

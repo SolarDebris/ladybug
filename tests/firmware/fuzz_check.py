@@ -25,7 +25,10 @@ machines/esp32c3.json, from `main` after the ROM's boot.
 
 And the Cortex-M ground truth (tests/firmware/fuzz/parser.elf, from
 fuzz/build.sh): 10000 execs from fuzz/seeds with the default seed, whose
-stats line and queue are the ones FZ-1's parent commit gives.
+stats line and queue are the ones FZ-1's parent commit gives. And two
+Cortex-M campaigns with inferred MMIO models (the P2IM PLC and CNC,
+PLAN.md M27 AG-3): their stats and the models inferred, as recorded
+(CM_MODELS says what M10f's passthrough fix changed in them).
 
 Skipped (exit 2) without a family's toolchain or images: Xtensa without
 firmware/build_xtensa.sh's gcc, the ESP32-C3 without its ROM
@@ -66,12 +69,42 @@ FAMILIES = {
 # The MMIO-model campaigns: a short discovery run, whose models file must
 # have the status poll (`while (!(STATUS & 1))`, a load, a mask and a
 # branch in one block) as a one-bit bitextract, inferred from the
-# frontend's IR. The data register's site is inferred too, as M10f's
-# heuristic has it: passthrough, because the byte is stored (to the packet
-# buffer) in the block that loads it -- which then reads back 0 and starves
-# the parser, so these runs find no crash (PLAN.md FZ-1's findings).
+# frontend's IR, and the data register's site as full-width `fuzz`: its
+# byte is stored into the packet buffer, which is data. Before PLAN.md M27
+# AG-3, M10f inferred passthrough for any value stored in the block that
+# loads it, so the data register read back 0 and starved the parser
+# (FZ-1's finding); now only a value stored back to its own register, or
+# kept whole (a word: a register value), is passthrough.
 MODEL_SEED = b"\x01" + PACKET
 MODEL_ITERS = 50
+
+# Cortex-M campaigns with inferred models (PLAN.md M27 AG-3): the P2IM PLC
+# and CNC from the Fuzzware set on "unmapped": "fuzz" machines, from one
+# 64-byte zero seed, 10000 execs, --mmio-models-out. The stats line and the
+# count of each inferred model kind are recorded. Before AG-3 (M10f's rule,
+# any store of the value: passthrough):
+#   plc: 601 edges, 78 queue finds; bitextract 20, fuzz 8, passthrough 82
+#   cnc: 366 edges, 94 queue finds; bitextract 18, fuzz 7, passthrough 199
+# What changed, site by site:
+#   - plc 0x0800258a, 0x080025d0 (HAL_RCC_GetPCLK1/2Freq: `ubfx` of
+#     RCC_CFGR, then a table lookup into the same register): an 8-bit
+#     bitextract at bit 0, from a stale taint (the analysis kept r3 tainted
+#     after the table load overwrote it); now full-width fuzz.
+#   - cnc 0x08006516, 0x08006550 (HAL_RCC_GetSysClockFreq, -O0, RCC_PLLCFGR):
+#     passthrough only because a register overwritten since (`movw r1, ...;
+#     str r1, [r7, #36]`) still counted as the value; now the 1-bit
+#     bitextract the masks give.
+#   - cnc 0x080065e6 (RCC_CFGR, the same shape): passthrough -> fuzz.
+#   - every FZ-1 family's data register (above): passthrough -> fuzz.
+# The parser ground truth (below) has one site, full-width fuzz, either way.
+CM_MODELS = {
+    "plc-models": ("p2im-plc.json", "fuzzware/02-comparison-with-state-of-the-art/P2IM/PLC/PLC.elf",
+                   "done: 10000 execs, 616 edges, 75 queue finds, 0 crash input(s) saved from 0 crashing exec(s)",
+                   {"bitextract": 18, "fuzz": 10, "passthrough": 82}),
+    "cnc-models": ("p2im-cnc.json", "fuzzware/02-comparison-with-state-of-the-art/P2IM/CNC/CNC.elf",
+                   "done: 10000 execs, 426 edges, 108 queue finds, 0 crash input(s) saved from 0 crashing exec(s)",
+                   {"bitextract": 20, "fuzz": 8, "passthrough": 196}),
+}
 
 # (first-crash exec, crash input's SHA-1 prefix), as recorded.
 EXPECT = {
@@ -204,15 +237,50 @@ def family(lb, name, tmp, xt):
         status = int(re.search(r"FZ_MMIO=(0x[0-9a-f]+)", open(os.path.join(ARCH, "Makefile")).read().split(
             f"$(OUT)/{name}/target.o")[1]).group(1), 16) + 4
         inferred = []
+        data = []
         if os.path.exists(models):
+            sites = json.load(open(models)).get("sites", [])
             # MIPS's site may name KSEG1's address or the physical one.
-            inferred = [s for s in json.load(open(models)).get("sites", [])
+            inferred = [s for s in sites
                         if int(str(s.get("addr")), 0) in (status, status & 0x1fffffff)
                         and s.get("model") == "bitextract" and s.get("bits") == 1 and s.get("shift") == 0]
-        ok = done.startswith(f"done: {MODEL_ITERS} execs") and bool(inferred)
-        res.append((ok, f"{name}: MMIO models: the status poll at pc {inferred[0]['pc']} inferred as a "
-                        "1-bit bitextract" if inferred else f"{name}: MMIO models: the status poll not inferred ({done})"))
+            data = [s for s in sites if int(str(s.get("addr")), 0) in (status - 4, (status - 4) & 0x1fffffff)
+                    and s.get("reads", 0) > 0]
+        data_fuzz = bool(data) and all(s.get("model") == "fuzz" for s in data)
+        ok = done.startswith(f"done: {MODEL_ITERS} execs") and bool(inferred) and data_fuzz
+        line = (f"{name}: MMIO models: the status poll at pc {inferred[0]['pc']} inferred as a 1-bit bitextract"
+                if inferred else f"{name}: MMIO models: the status poll not inferred ({done})")
+        line += ", the data register full-width fuzz" if data_fuzz else \
+            f"; the data register's site is {[s.get('model') for s in data]}, not fuzz"
+        res.append((ok, line))
     return res
+
+
+def cm_models(lb, name, tmp):
+    """A Cortex-M campaign with inferred models: its stats line and the
+    count of each model kind, as recorded."""
+    mach, img, want_done, want_kinds = CM_MODELS[name]
+    image = os.path.join(ROOT, "firmware", "images", img)
+    if not os.path.exists(image):
+        return [(None, f"{name}: skipped (no {os.path.relpath(image, ROOT)}: firmware/fetch.sh)")]
+    out = os.path.join(tmp, name)
+    seeds = out + ".seeds"
+    os.makedirs(seeds, exist_ok=True)
+    open(os.path.join(seeds, "z"), "wb").write(bytes(64))
+    models = out + ".models.json"
+    r = sh(["timeout", "-s", "KILL", "900", lb, "fuzz", "--machine", os.path.join(FZ, "machines", mach),
+            "--corpus", seeds, "--out", out, "--iters", "10000", "--max-insns", "20000",
+            "--mmio-models-out", models, image])
+    done = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("done:")), "(no done line)")
+    kinds = {}
+    if os.path.exists(models):
+        for s in json.load(open(models)).get("sites", []):
+            kinds[s.get("model")] = kinds.get(s.get("model"), 0) + 1
+    ok = done == want_done and kinds == want_kinds
+    line = f"{name}: {done[6:]}; models {dict(sorted(kinds.items()))}"
+    if not ok:
+        line += f" [want: {want_done[6:]}; {want_kinds}]"
+    return [(ok, line)]
 
 
 def parser(lb, tmp):
@@ -243,13 +311,20 @@ def main():
         print("fuzz_check: this ladybug has no --stop-on-crash (before FZ-1): skipped")
         return 2
     xt = build()
-    names = [n for n in list(FAMILIES) + ["parser"] if not a.only or n in a.only.split(",")]
+    names = [n for n in list(FAMILIES) + ["parser"] + list(CM_MODELS) if not a.only or n in a.only.split(",")]
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-fz-")
     os.makedirs(tmp, exist_ok=True)
+
+    def job(n):
+        if n == "parser":
+            return parser(lb, tmp)
+        if n in CM_MODELS:
+            return cm_models(lb, n, tmp)
+        return family(lb, n, tmp, xt)
+
     try:
         with concurrent.futures.ThreadPoolExecutor(len(names)) as ex:
-            futs = {n: ex.submit(parser if n == "parser" else family, lb, *((tmp,) if n == "parser" else (n, tmp, xt)))
-                    for n in names}
+            futs = {n: ex.submit(job, n) for n in names}
             results = [x for n in names for x in futs[n].result()]
     finally:
         if not a.keep:

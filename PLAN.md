@@ -4366,30 +4366,65 @@ Cortex-M only.
   little-endian byte strings, for RSA and DS, which libgcrypt does in the
   fork and Lua could not within a callback's budget).
 
-  **ESP-2 status (2026-11-24): E2-1 only.** firmware/build_esp32.sh builds
-  the fork's xtensa-softmmu (minutes, on a tmpfs; the build tree deleted),
-  installs xtensa-esp-elf and builds hello_world for the esp32 (pinned);
-  the fork prints hello_world's two boots ("ets Jul 29 2019", the
-  bootloader, "Multicore app", the countdown, SW_CPU_RESET and the second
-  boot). tests/firmware/oracle_esp32.py runs it and interleaves both
-  cores' dumps into one trace (` cpu=N`), each instruction's line at its
-  core's next dump, in the order the instructions ran; two runs give the
-  same 2M-instruction trace (the APP_CPU is still stalled there). What
-  the rest needs, as read from the fork: the cores see different ROMs
-  (esp32-v3-rom.bin for the PRO_CPU, esp32-v3-rom-app.bin -- the same code
-  with 102 bytes of data pointers moved -- for the APP_CPU) and different
-  memory (RTC fast memory and each CPU's flash-cache windows are
-  per-CPU regions in the fork's `cpu_specific_mem`), so the address space
-  needs per-core regions switched with the running core; the core config
-  has 64 physical registers, booleans, the DFPU (single precision, with
-  DIV/SQRT/RECIP/RSQRT: its .S ops, FCR/FSR) and MUL32_HIGH, none of which
-  the Xtensa frontend has yet; PS reads 0x1f, CPENABLE 0xff (the SoC's
-  reset), ATOMCTL 0x28 and MEMCTL 1 out of reset, PRID 0xcdcd/0xabab; the
-  CPU clock (CCOUNT's rate) follows RTC_CNTL and DPORT's CPU period at run
-  time; and the SoC's devices are the ESP32's own (esp32_uart's base
-  layout, esp32_spi, esp32_timg with timg0's watchdog enabled out of reset,
-  FRC timers, esp32_sha, esp32_efuse, DPORT's cache MMU, the interrupt
-  matrix for two CPUs, cross-core interrupts). ESP-3 not started.
+  **ESP-2 status (2026-11-28): E2-1..E2-5 in, acceptance not yet.**
+  firmware/build_esp32.sh builds the fork's xtensa-softmmu and hello_world
+  for the esp32 (pinned). The core is `config.esp32` (src/arch/xtensa:
+  64 physical registers, booleans, the single-precision FPU with the
+  DIV/SQRT/RECIP/RSQRT sequence ops and FCR/FSR, MUL32_HIGH, S32NB, the
+  fork's reset values and PRIDs, ER operands); the address space has
+  per-core regions (`"cores"` in the machine file: each CPU's ROM, RTC fast
+  memory and flash-cache windows); the SoC blocks the cores need are in
+  src/arch/xtensa/esp32.zig (DPORT with the cache MMU, RunStall and the
+  APP_CPU's reset, the interrupt matrix for two CPUs, cross-core
+  interrupts, RTC_CNTL with the CPU clock following it at run time,
+  CCOUNT rebased); the devices are plugins/esp32.lua (SPI0-3 and the
+  gd25q32, FRC, TIMG, eFuse, SHA, RNG, flash encryption, the unimplemented
+  devices) with the UARTs and GPIO strap from plugins/esp32c3.lua; the two
+  cores run on M19's round-robin scheduler, traced in the fork's arrival
+  order. tests/firmware/oracle_esp32.py runs the fork with -seed 1 (its
+  RNG is otherwise host entropy) and the fork's console is deterministic.
+
+  What passes: xtensa/esp32_isa.py's t_fpu, t_core, t_clk and t_smp agree
+  with the fork's -M esp32 -kernel trace for trace (200,000 instructions
+  each); tools/xtensa_disas_diff.py --core esp32 agrees with ESP-IDF's
+  objdump; hello_world boots twice on ladybug (through SW_CPU_RESET, both
+  cores, 200M instructions, ~15 s ReleaseFast) and the console is the
+  fork's 6313 bytes but for ten lines' timestamps (five per boot,
+  spi_flash's three and main_task's two: ladybug ~100 ms ahead, e.g.
+  "I (453) spi_flash" against the fork's "I (551)"); both cores' trace
+  agrees with the fork's through line 55,068,609 (the APP_CPU's DPORT
+  reset by the PRO_CPU and the turns after it included). The gate:
+  esp32-hello (console, timestamps masked: --mask-times), esp32-kernel
+  (fingerprint, 55M of the 100M recorded), esp32-isa, xtensa-esp32-disas.
+
+  Not done: the byte-identical console and the trace through both boots.
+  The first difference, at line 55,068,610, is one tick: the PRO_CPU's
+  `wsr.ccount` at 0x400d1558 (the first instruction of its block) yields,
+  and in the fork that yield costs no instruction's time there, where
+  every other yield so far (t_clk, t_smp: CCOMPARE writes mid-block) costs
+  one. The likely cause, from the fork's source: the yield is a TB of its
+  own that runs after the write (XTENSA_TBFLAG_YIELD, counted by -icount),
+  and something ends the turn before it runs, so its time lands in the
+  core's next turn -- a kick from timer_mod finding a new head of the
+  virtual clock is the candidate, but the CCOUNT write's new CCOMPARE
+  deadlines are seconds away, so that is unconfirmed. Treating "first in
+  its block" as the rule breaks t_smp; next is the fork's trace with
+  timer events (-d or a gdb breakpoint on qemu_timer_notify_cb) at that
+  point. Past it, the ~100 ms console drift is the schedule's, likely the
+  same family (one rr kick period is 100 ms). Fork quirks found and kept:
+  DPORT's CPU_PER_CONF is stored without reaching the clock; ATOMCTL 0x28
+  out of reset makes S32C1I to DRAM a load/store error; FTOUI of a negative
+  replaces the flags with invalid; SCALBN overflow raises OFC|IXC; the
+  eFuse op timer is 100 ms (its comment says 10 ms); cache ops are illegal
+  on the ESP32; a reset request lets the running core do two more
+  instructions; a core let run starts a round whose first turn is one
+  instruction short of the budget.
+
+  ESP-3: the fork has -M esp32s3 (hw/xtensa/esp32s3.c, core-esp32s3, LX7)
+  but the core needs the S3's TIE (translate_tie_esp32s3.c, ~6200 lines
+  of vector ops) and its devices are closer to the C3's (GDMA, SYSTIMER,
+  EXTMEM-style cache) than the ESP32's: not cheap, though config.esp32,
+  the per-core regions and the scheduler carry over. Not started.
 - **ESP-3. ESP32-S3** (LX7, two cores) if the fork's model exists in the
   pinned version and ESP-2 carried over cheaply; otherwise listed here.
 - **FZ-1. Fuzzing beyond Cortex-M.** `ladybug fuzz` (M10/M10f) runs on
@@ -4509,7 +4544,10 @@ Cortex-M only.
     (0): the parser sees zeros and the models campaigns find nothing.
     Requiring the store to go back to the load's own address would fix it,
     but changes what Cortex-M campaigns discover; it is a decision for
-    M10f's owner, with a Cortex-M rerun.
+    M10f's owner, with a Cortex-M rerun. *(Fixed in M27 AG-3: passthrough
+    is a value stored back to its own register or kept whole; a byte or
+    halfword stored elsewhere is data. Cortex-M reruns in
+    tests/firmware/fuzz_check.py's CM_MODELS.)*
   - Multi-core machines are refused (`fuzz drives one core`): the fuzz
     snapshot holds one core, not M19's scheduler. FZ-2's ESP32 and SMP
     Linux need it.
@@ -4658,6 +4696,116 @@ and distributions ship.
 Acceptance: RVF-1..3 -- the RV64 suite and fuzz differ cover F/D/B with
 0 differing; the RV64GC Linux console identical to QEMU's.
 
+**Design (2026-11-24).** The oracle is QEMU 11.1.1's target/riscv
+(trans_rvf/rvd/rvb.c.inc, fpu_helper.c, csr.c) and fpu/softfloat on the
+float_status RISC-V sets up; read from its source, confirmed by tests.
+
+- **New harts, the old ones untouched.** The pinned `rv32`/`rv64` harts
+  (oracle_riscv.py's CPU strings with F, D and B off) stay as they are,
+  so every existing trace, console and fingerprint stays. New models
+  `rv32gc` and `rv64gc` are QEMU's default rv32/rv64 less what ladybug
+  does not model (H, Zfa, Zicbo*, Zawrs, Sstc, Svadu, Sv57) plus
+  Zicond (not a QEMU default; turned on): misa ACDFIMSU, F, D, Zba,
+  Zbb, Zbc, Zbs, Zicond, Zicntr, Zihpm. oracle_riscv.py gets `GC_CPU`
+  and `GC_CPU64` for them. A machine file names one with `"cpu"`; its
+  `"arch"` may say `rv32gc`/`rv64gc`. The ESP32-C3 stays RV32IMC: F/D
+  encodings illegal, as the fork's FS-off mstatus makes them.
+- **State.** f0-f31 are 64-bit IR globals (FLEN 64 on both XLENs, as
+  QEMU's virt harts have D); fflags is an i32 global in RISC-V's bit
+  layout; frm lives with the CSRs. mstatus.FS is writable on an F hart;
+  SD reads as FS == Dirty (QEMU's add_status_sd); sstatus shows both.
+- **The block key.** As QEMU's TB flags carry FS and its translator
+  caches frm: the mode word gains FS (bits 3:2) and frm (6:4). FS Off
+  makes every F/D instruction (and fflags/frm/fcsr) illegal at decode;
+  frm is known at translation, so a dynamic rounding mode is a constant
+  -- an invalid one (5-7), or a static rm of 5 or 6, raises the illegal
+  instruction QEMU's set_rounding_mode helper raises, at run time (so
+  the clock does not count it, as a CSR's refusal). frm and FS change
+  only through CSR writes, which end the block, and through FP
+  instructions marking FS dirty, which the next block's key sees.
+- **Dirty tracking** as QEMU's: an instruction that writes an FP
+  register marks FS dirty after it (once per block while the key says
+  not dirty, `HelperId.fs_dirty`); FEQ/FLT/FLE and FCVT to an integer
+  mark it only when they raise a flag fflags did not have
+  (riscv_cpu_check_fflags); writes to fflags/frm/fcsr mark it.
+- **The arithmetic** through the IR's FP ops, as A64 lifts them, with
+  `FpAttr.rv` asking for the RISC-V flavour of the softfloat (additive:
+  ARM's paths unchanged): the default-NaN mode (QEMU's
+  set_default_nan_mode(1): every NaN result is canonical), tininess
+  after rounding, the rounding mode from `FpAttr.round` (RMM = ties
+  away, for arithmetic too), FCVT to an integer giving the largest value
+  for a NaN (QEMU's parts_float_to_sint/uint), and FMIN/FMAX as IEEE
+  754-2019 minimumNumber/maximumNumber (priv 1.11+). The flags come back
+  in FPSCR's layout and are turned around into fflags' (rbit, shift).
+  FMSUB/FNMSUB/FNMADD negate operands before the fused op, as QEMU's
+  negate_c/negate_product flags do. NaN boxing: a single operand that
+  is not boxed reads as the canonical NaN (check_nanbox_s); results are
+  boxed; FSGNJ* keep the box of rs1/rs2 as QEMU's deposit does; FMV.X.W
+  and FSW take the low word as it is. FCLASS is a pure helper.
+- **B and Zicond** as IR integer ops (clz/ctz/ctpop, rotl/rotr, bswap,
+  andc/orc, movcond); ORC.B and CLMUL/CLMULH/CLMULR as pure helpers.
+- **Trace.** A machine file's `"fpu"` adds the F state to each trace
+  line (`fflags frm fcsr f0-f31`, QEMU's `-d cpu,fpu` dump);
+  oracle_riscv.py --fpu converts QEMU's. Without it the line is as
+  before.
+- **Checks.** tools/riscv_disas_diff.py: F/D against capstone; what
+  capstone 5 does not decode (B, Zicond, some rm forms) against LLVM's
+  llvm-objdump. tools/riscv_fuzz_diff.py can only use unicorn (QEMU
+  5.0) for the integer ISA; it gains `--oracle qemu` (QEMU 11 with the
+  gc hart, `-d cpu,fpu`), and `--fp` and `--bitmanip` program kinds
+  (random F/D/B words over edge-value registers, FS on, every rounding
+  mode), compared after every instruction, FP state included.
+- **Tests.** tests/firmware/riscv's t_fp (F and D at both XLENs: every
+  op, flags, rounding modes, NaN boxing, FS Off and dirty, invalid rm)
+  and t_bitmanip (Zba/Zbb/Zbc/Zbs/Zicond), built -march=..gc_zb.., run
+  on riscv(64)-virt-bare-gc.json against QEMU with the gc CPU, the trace
+  with the F state.
+- **RVF-3.** firmware/build_riscv64gc.sh: build_riscv64.sh's Buildroot
+  for rv64gc/lp64d (the tree on a tmpfs), an overlay init script doing
+  double arithmetic in busybox awk; machines/riscv64gc-virt-linux.json
+  with QEMU's DTB for the gc hart (riscv,isa lists F, D, Zb*: the
+  kernel patches in its Zbb string functions); the kernel check's
+  fingerprint of the first 20M instructions and the console to the
+  shell prompt, against QEMU.
+
+**Results (2026-11-27).** RVF-1, RVF-2 and RVF-3 done; RVF-4 (H) not
+done -- left for a milestone of its own (two-stage translation, VS/VU,
+the h* CSRs and a nested kernel are bigger than what remained), and V
+stays out.
+
+- **RVF-1/2.** t_fp and t_bitmanip at both XLENs: UART QEMU's, and the
+  trace with the F state identical for 300000 instructions (t_bitmanip on
+  RV32 runs 138467 to its end) -- arch-riscv and arch-riscv64 run them.
+  riscv_disas_diff.py --gc, 60000 words: RV32 39902 match, 0 differ (831
+  capstone-only words: RV32's shifts by 32-63, the x0 hints, as before);
+  RV64 39916 match, 0 differ; ~5200 a run judged by llvm-objdump. The
+  plain RV32/RV64 checks unchanged (0 differ). riscv_fuzz_diff.py
+  --oracle qemu --fp --bitmanip: 0 programs differing (first runs: 20 x
+  60 instructions at each XLEN; the gate's 30 per XLEN).
+- **RVF-3.** firmware/build_riscv64gc.sh builds in ~35 min on tmpfs;
+  OpenSBI comes out byte for byte build_riscv64.sh's (the ABI does not
+  reach it). The console to the shell -- the awk lines, every timestamp
+  -- is QEMU's byte for byte on the first boot (riscv64gc-virt.*.console);
+  the first 20M instructions agree with QEMU's streamed trace line for
+  line (percommit riscv64gc-kernel by fingerprint).
+- **QEMU's ways, confirmed by tests:** FS goes Dirty after FEQ/FLT/FLE or
+  FCVT-to-int only when a flag new to fflags is raised, so an inexact
+  FCVT with NX already set leaves Clean; FSFLAGS/FSRM/CSRW to the F CSRs
+  dirty; FSW, FMV.X.W, FCLASS do not. A refused rounding mode is raised
+  by a run-time helper (the clock does not count it). Exact conversions
+  (FCVT.D.S/W/WU) still check rm. Capstone 5 decodes FCVT.D.S/W/WU only
+  with rm 000 and none of B or Zicond; LLVM 23 prints the others with
+  `, dyn` etc. Buildroot's busybox awk has no libm (the init script's
+  roots and series are by hand).
+- **Gate** (Debug vs a ReleaseFast reference, fc85e14+): 0 failed, 0
+  skipped; arch riscv 17/17, riscv64 19/19; riscv(64)-gc-fuzz 30
+  programs each, 0 differing; riscv64gc-kernel 20M agree; every existing
+  trace, fingerprint and console unchanged.
+- **Not done:** H (RVF-4); Zfa, Zfh, Zicbo*, Zawrs, Sstc, Svadu stay off
+  on the gc harts; the GDB stub has no F registers; no 32-bit (rv32gc)
+  Linux image -- the RV32 gc hart is covered by the arch suite, the disas
+  check and the fuzz differ only.
+
 ### M25 — Multiple cores and ARM, finished (proposed 2026-11-24)
 
 M19's and M20's EL2/EL3 not-done lists.
@@ -4682,6 +4830,177 @@ M19's and M20's EL2/EL3 not-done lists.
   Secure EL2 and separate Secure/Non-secure physical address spaces
   stay out unless asked.
 
+**Design (2026-11-27).** Read from QEMU 11.1.1's source (hw/intc/
+arm_gicv3*.c, arm_gicv2m.c, accel/tcg/tcg-accel-ops-rr.c, util/async.c,
+chardev/char-fe.c, hw/char/serial.c and pl011.c). The phases in the
+order they are done:
+
+- **MC-1.** The GICv3 grows the GICv2's per-CPU shape (M19): one `Gic`
+  per core with the redistributor (SGI/PPI state, ICC_* interface) its
+  own and the distributor's SPI state kept the same in all (`share`,
+  which on a GICv3 carries the SPIs' active bits and GICD_IROUTER as
+  well -- QEMU's GICv3 keeps one active bit per SPI, unlike its GICv2).
+  The redistributor region is one frame pair per core (0x20000 each, as
+  `virt` lays them out), an access going to the frame's core, not the
+  accessing one. GICR_TYPER is QEMU's: affinity in [63:32], CommonLPIAff
+  1, Processor_Number the core's index, Last on the last frame (no PLPIS:
+  ladybug has no ITS/LPIs, as on one core). An SPI goes to the core whose
+  affinity GICD_IROUTER names (Interrupt_Routing_Mode ignored, as QEMU's
+  gicv3_cache_target_cpustate does; no such core: to none); ICC_SGI1R/
+  SGI0R/ASGI1R reach the cores the affinity and target list name, or all
+  but the writer with IRM, and only when the SGI's group is the one the
+  register generates (QEMU's gicv3_redist_send_sgi under DS=1: SGI1R
+  group 1, SGI0R and ASGI1R group 0). machines/virt-a57-gicv3-linux-smp2
+  .json with QEMU's `-M virt,gic-version=3 -smp 2` tree;
+  armsr_armv8.py `--gic 3`; gate `a64-smp-gicv3-kernel` (20M lines'
+  fingerprint, as a64-smp-kernel).
+- **MC-4.** The GICv2m frame (`interrupt_controller.msi_base`, virt's
+  0x08020000): MSI_TYPER (base SPI 80 = 32 + virt's 48, 64 SPIs),
+  MSI_IIDR ('Q' << 20), the ID words zero, MSI_SETSPI_NS pulsing the SPI
+  it names (qemu_irq_pulse). Every armsr armv8/armv7 virt machine file
+  with a GICv2 gets it (QEMU's virt always has the frame with a GICv2).
+- **MC-3.** QEMU ends the running vCPU's turn whenever a bottom half is
+  scheduled under -icount: aio_bh_enqueue calls icount_notify_exit, which
+  is qemu_cpu_kick(current_cpu) -- rr's cpu_exit, the TB ends after the
+  instruction and rr moves to the next CPU with the exit request left set.
+  qemu_notify_event schedules such a bottom half, and
+  qemu_chr_fe_accept_input calls qemu_notify_event: every 16550 RBR read
+  (FIFO on or off, outside loopback, DLAB clear) and every PL011 DR read
+  does it. So OpenSBI's first RBR read ends hart 0's turn. Modelled as a
+  device's `dev:notify_event()` (Lua; plugins' Instance.notifyEvent):
+  the kick deadlineArmed already gives (M19), unconditional. Nothing in
+  session.zig's scheduler changes.
+- **MC-2.** SMP on the A32 (ARMv7-A) core as on A64: MPIDR, the banked
+  GICv2, PSCI CPU_ON over HVC, WFE/YIELD ending the turn, TLBI's IS
+  forms; machines/virt-a15-linux-smp2.json, armsr_armv7.py `--smp 2`.
+  Xtensa: QEMU 11.1.1's xtfpga boards (lx60, lx200, ml605, kc705) take
+  `-smp N` (max 32) with the MX interrupt distributor (hw/xtensa/
+  mx_pic.c, on each core's ERI) and RunStall for the secondaries; sim
+  and virt too, without the MX. Linux cannot use it on dc233c (Xtensa
+  SMP needs XTENSA_VARIANT_CUSTOM with MX), so the comparison would be
+  a bare-metal suite on lx60 -smp 2: the MX model, PRID per core, the
+  static vector select. It waits for ESP-2, which brings the Xtensa
+  cores to M19's scheduler (src/arch/xtensa, session.zig).
+- **EL-2.** AArch32 at EL0 under an A64 EL1: PSTATE.nRW, SPSR.M[4],
+  exceptions from AArch32 EL0 to AArch64 EL1 (ESR's AArch32 classes, the
+  register mapping x0-x14 = r0-r14 for EL0's view), ERET to AArch32,
+  the A32/T32 decoders driven from the A64 core. Checked with a 32-bit
+  static binary on armsr armv8 against QEMU.
+- **EL-1.** GICH/GICV (the GICv2 virtualization extensions: list
+  registers, maintenance interrupt PPI 25, the virtual CPU interface),
+  HCR_EL2.TVM/TRVM/TID* traps with EC 0x18's ISS; acceptance a nested
+  kernel's first console line under KVM in the guest, in step with
+  QEMU. Last; if time runs out, left here as not done.
+
+**Done (2026-11-28): MC-1, MC-4, MC-3, MC-2.** EL-2 and EL-1 not done
+(below). Consoles are compared with tests/firmware/linux/expected's QEMU
+transcripts, timestamps stripped for the text and then line by line for
+the timestamps of the lines both have.
+
+- *MC-1* as designed (a/gic.zig `createV3(.., cpus)`, `redistOf`,
+  `redistTyper`, `iccSgi(v, g1)`). Found on the way: QEMU's
+  id_aa64pfr0_read sets ID_AA64PFR0.GIC (and ID_PFR1.GIC) with a GICv3,
+  which ladybug did not: Linux's "CPU features: detected: GIC system
+  register CPU interface" now prints, single core too; GICD_TYPER gains
+  A3V and No1N (QEMU's). machines/virt-a57-gicv3-linux-smp2.json (QEMU's
+  `virt,gic-version=3 -smp 2` tree, expected/
+  armsr-armv8-virt-gicv3-smp2.dts) boots to a shell: "GICv3: CPU1: found
+  redistributor 1 region 0:0x00000000080c0000", /proc/cpuinfo 2. Against
+  QEMU's -icount shift=4 console (expected/armsr-armv8-gicv3-smp2.*):
+  timestamps equal on 56 of 160 common lines, the first different at
+  QEMU's line 63 (Mount-cache, 2 us). What remains is the ITS: QEMU's
+  virt,gic-version=3 has one (GICD_TYPER.LPIS, its own MMIO frame and
+  command queue, the LPI property and pending tables in guest memory),
+  and Linux allocates its tables and creates the MSI domains; ladybug has
+  no ITS, so Linux says "its@8080000: unable to locate ITS domain" three
+  times instead, and the 28K Memory-line difference all armsr boots have.
+  Gate: a64-smp-gicv3-kernel (20M lines, ladybug's own as M19's), snapboot
+  armv8-gicv3-smp2.
+- *MC-4* as designed (a/gic.zig `addV2m`, `"msi_base"` on all nine virt
+  GICv2 machine files). "GICv2m: range[mem 0x08020000-0x08020fff],
+  SPI[80:143]" is QEMU's line now, on armv8 and armv7, one core or two.
+  armsr armv8 with two CPUs (the -icount shift=4 machine): timestamps
+  equal on 53 of 154 common lines (50 before), the first different moves
+  from QEMU's line 53 (Mount-cache) to 55 ("/cpus/cpu-map: empty cluster",
+  1 us early). The remaining differences, all the same on one core: the
+  Memory line (28K more reserved on QEMU), the PL061 GPIO at 0x09030000,
+  the PCIe host (gpex: ECAM, "pci 0000:00:00.0: [1b36:0008]"), the 32
+  empty virtio-mmio slots (QEMU's answer magic "virt", version 2, device
+  0; ladybug's read 0: "Wrong magic value"), none of which ladybug models;
+  past the shell prompt the consoles part on kmodloader timing.
+- *MC-3* as designed: `dev:notify_event()` (device.zig
+  `Instance.notifyEvent`), called by ns16550.lua's RBR read and uart.lua's
+  PL011 DR read. No scheduler change: a notify is `deadlineArmed` at
+  clock 0, the kick M19 already had. ladybug's hart 0 now ends its first
+  turn after instruction 905532 (OpenSBI's first RBR read), and hart 1
+  runs its reset ROM and 416 instructions of OpenSBI before hart 0 goes on
+  at 905948 (pc 80012838) -- what M19's -d exec trace showed QEMU doing.
+  The consoles' first timestamp difference does not move: RV32 still at
+  QEMU's line 120 (ASID allocator, 1 us; 59 of 151 timestamps equal, 61
+  before), RV64 at line 133 (72 of 189, unchanged). Not found: what QEMU
+  does differently next. QEMU's own -smp 2 boot is not repeatable either:
+  of three runs of riscv_virt.py --smp 2 on QEMU 11.1.1 two reproduced the
+  reference console exactly and one differed from line 129. A turn-list
+  TCG plugin (an insn callback logging vCPU changes) was tried and given
+  up: under rr its vCPU index flips inside one core's code (OpenSBI's
+  function at 80004684, which ladybug shows hart 0 calling), and its own
+  slowness changes QEMU's start-up race (resume_all_vcpus's qemu_cpu_kick
+  from the main thread landing after 3 of hart 0's instructions in half
+  the runs).
+- *MC-2*: the A32 core (a/cpu.zig) on M19's scheduler: `Config.index/
+  cpus`, `Peers`, `createSecondary` with a banked GICv2, MPIDR
+  0x80000000 | index (QEMU's Cortex-A15: the MP format bit, U clear --
+  single core too, where ladybug read 0 and Linux's SMP_ON_UP patched the
+  kernel to uniprocessor; QEMU's does not), PSCI CPU_ON (queued, carried
+  out at the round's top: SVC mode, Thumb by bit 0, r0 the context),
+  CPU_OFF, AFFINITY_INFO, a powered-off state no interrupt wakes,
+  `hasWork`, `bindSpace`, the TLB maintenance's Inner Shareable forms
+  (c8, CRm 3) on every core, WFE and YIELD ending the turn (the shared
+  lifter's `Target.smp` and `HelperId.yield`). Found on the way: PLDW (the
+  Multiprocessing Extensions' A32 preload for write), which Linux's SMP
+  alternatives use once MPIDR says MP, was UNDEFINED in the A32 decoder;
+  it is a PLD now. machines/virt-a15-linux-smp2.json (QEMU's -smp 2 tree,
+  expected/armsr-armv7-virt-smp2.dts); armsr_armv7.py `--smp 2`.
+  It boots to a shell: "CPU1: thread -1, cpu 1, socket 0, mpidr
+  80000001", "SMP: Total of 2 processors activated (250.00 BogoMIPS)",
+  /proc/cpuinfo 2. Its text against QEMU's -smp 2 boot (expected/
+  armsr-armv7-smp2.*) differs only where the one-core boot's does (the
+  Memory line, PL061, PCIe, virtio-mmio, kmodloader); the timestamps are
+  not comparable (no exact time on A32, and QEMU's armv7 runs on host
+  time). The one-core armv7 console with QEMU's MPIDR: 11 of QEMU's lines
+  missing from ladybug's (14 before). The v7a, a32, v6m and v8m suites
+  still match QEMU's traces (18/18, 6/6, 4/4, 4/4). Gate: a32-smp-kernel
+  (20M lines, ladybug's own), snapboot armv7-smp2.
+  Xtensa: see the design above; not done here.
+
+*Not done.* **EL-2** (AArch32 at EL0 under an A64 kernel) and **EL-1**
+(GICH/GICV, HCR_EL2.TVM/TRVM/TID traps, KVM in the guest): not started,
+each larger than the four phases above together. What EL-2 needs, as
+read: the A64 core running the shared A32/T32 lifter with a `Layout` over
+its own state (r0-r14 as x0-x14, NZCV, D0-D31 over V0-V15's halves),
+PSTATE.nRW in the block key, the helpers an A32 EL0 calls (SVC as EC
+0x11, the CP15 user registers TPIDRURW/TPIDRURO and their EC 0x03/0x04
+traps, UNDEFINED as EC 0), exceptions from AArch32 EL0 to AArch64 EL1
+(ELR the A32 pc, SPSR with M[4], T and IT) and ERET back, aborts with the
+AArch32 ISS, the AArch64 EL1&0 regime translating 32-bit VAs; acceptance
+needs a 32-bit static binary typed into the armsr armv8 shell (the
+initramfs is in the Image). EL-1 needs, beyond M20's EL2: the GICv2
+virtualization extension (GICH list registers, the maintenance interrupt,
+GICV as a CPU interface over them, the virtual timer's EL2 view), the
+TVM/TRVM/TID* traps with EC 0x18's ISS (the lifter's helpers are not
+given the register number), and a kernel built with KVM plus a nested
+guest image. Also not done: the GICv3 ITS (MC-1's remaining difference),
+QEMU's virt devices ladybug lacks (PL061, gpex, virtio-mmio's empty
+slots), exact time on the A32 core (so armsr armv7 two-CPU timestamps
+are not comparable with QEMU's -icount), Xtensa SMP (after ESP-2), and
+D3's two findings: QEMU's GICv2 keeps an SPI's pending bit per target
+CPU and ladybug's is shared, and QEMU's PLIC leaves a claimed source with
+its line high un-pended until completion while ladybug re-pends it at
+the claim. Neither was needed by these phases (Linux's GIC driver
+targets each SPI at one CPU, so the per-CPU pending bit should not show
+in its boots; the PLIC one was not chased with the RV32 difference
+unexplained), so both stay open.
+
 ### M26 — Speed (proposed 2026-11-24)
 
 M12.P made ladybug fast enough; M14-M25 added architectures without
@@ -4699,7 +5018,475 @@ measuring them. OP-TEE's xtest took 59 min on ladybug against 9 on QEMU.
   each with its before and after; the gate's traces unchanged.
 
 **Order (2026-11-24):** M22; M23 (ESP-1, ESP-2, FZ-1, FZ-2, ESP-3);
-M24; M25; M26.
+M24; M25; M26. **(2026-11-27):** M27 alongside ESP-2 and M24, ahead of
+ESP-3, M25 and M26.
+
+### M27 — Agent-driven rehosting (proposed 2026-11-27)
+
+The user wants to hand an agent a firmware image and have it build the
+emulation: the machine file, the peripheral models, the checks. Today
+every piece exists (the base finder, mmio_infer, Lua plugins, snapshots,
+the Python bindings, the QEMU trace diff), but they are driven by a human
+reading text output. M27 makes them an agent's tools: structured output,
+a session it can poke, a loop that is cheap to iterate, and instructions.
+
+- **AG-1. Machine-readable output.** `--json` on `emu`, `info`,
+  `inspect`, `disas` and `fuzz`: one JSON object per run (or JSON lines
+  for streams) with a documented, versioned schema (docs/json.md). A stop
+  says why in fields, not prose: kind (unmapped read/write/fetch,
+  undefined instruction, fault loop, breakpoint, budget, guest exit),
+  pc, symbol, address, size, value, the last N instructions and a
+  backtrace where the frontend can give one. Exit codes documented and
+  stable. The text output stays the default and unchanged.
+- **AG-2. The peripheral report.** `emu --mmio-report FILE`: every
+  access outside RAM/ROM grouped by device window (or by 0x1000 page
+  when unmodelled) and register: reads/writes, values seen, PCs and
+  symbols, and the patterns that tell an agent what to model -- a poll
+  loop (one PC reading one register until a bit changes: "waits for
+  bit 5 of 0x40011000"), write-then-read-back, a register read once at
+  init. `--svd FILE` names peripherals and registers/fields from a CMSIS
+  SVD. `--stop-on unmodelled` stops at the first access no model owns.
+- **AG-3. Stubs from the report.** `ladybug scaffold`: from an image
+  (and optional SVD) write a starting machine file (architecture and
+  base from M17's detection and base finder, memory map from the ELF or
+  the SVD, the vector table's reset/stack) and, from a report, a Lua
+  plugin per peripheral with a register table and the inferred models
+  (M10f's bitextract/constant/set) filled in, every guess commented as
+  one. Fix M10f's passthrough misinference of receive-data registers
+  (FZ-1's finding) here, with the Cortex-M fuzz numbers re-recorded.
+- **AG-4. A session an agent can drive.** `ladybug mcp`: an MCP server
+  (stdio) over the Python bindings' machinery, one machine per session:
+  open, run (count / until pc / until output / until unmodelled), step,
+  registers, memory, disas, symbols, breakpoints and watchpoints,
+  snapshot save/restore/list, the MMIO report so far, console in/out,
+  reload a Lua plugin in place and rerun from a snapshot, and diff
+  against an oracle (AG-5). The same operations as a Python API where
+  they are missing there. Tests drive it with a scripted MCP client.
+- **AG-5. Divergence as a tool.** `ladybug diff`: run ladybug and a
+  reference (QEMU, Espressif's fork, or a recorded trace) on the same
+  image and report the first divergence as JSON -- the instruction,
+  both register states, the MMIO accesses in the preceding window --
+  generalising tests/firmware/qemu_trace_diff.py and the oracles of M15
+  R2. For hardware-only targets the reference is a recorded trace.
+- **AG-6. Instructions.** AGENTS.md (how the repo is laid out, how to
+  build, test and gate) and a rehosting skill
+  (`.claude/skills/rehost/SKILL.md`, plain Markdown any agent can read):
+  the loop -- identify, scaffold, run, read the report, model, verify
+  against a reference or the firmware's own output, snapshot past
+  solved boot stages -- with worked examples from this repo's
+  plugins.
+- **AG-7. Acceptance trial.** Fresh agents, given only the skill, the
+  tools and an image ladybug has no machine file for, each reach the
+  firmware's console output / main loop: at least one Cortex-M HAL
+  firmware (STM32 or nRF, an SVD available), and one non-ARM bare-metal
+  image. Record iterations, wall time and what the agent got stuck on;
+  fix the tools for each recurring stall and rerun. *(Done 2026-11-28:
+  an STM32G474 HAL app and an FE310 hello, 3 and 4 rounds, then 2 and 2
+  after the fixes; AG-7 results below.)*
+
+Order: AG-1, AG-2, AG-6 (a first cut), AG-3, AG-4, AG-5, AG-7; AG-6
+revised after AG-7. Acceptance: AG-7's trials succeed; the JSON schemas,
+the MCP tools and scaffold covered by unit tests and a gate check; text
+output and all existing gate results unchanged.
+
+**M27 design (2026-11-27), AG-1/2/3/6.** Where things live, and what is
+reused rather than rebuilt:
+
+- *JSON.* `src/agent_json.zig`: the schema versions, the exit codes, and
+  the writers every command shares (a stop, a symbolised address, the
+  registers from the trace schema `Session.traceArch()` already gives the
+  debugger). Written with `std.json.Stringify`; addresses are `"0x..."`
+  strings (a 64-bit address does not survive a JSON double), counts are
+  integers. `--json` is parsed in src/cli.zig (additive fields) and acted
+  on in src/main.zig's `cmdEmu`, `cmdDisas`, `cmdInfo`, src/inspect.zig and
+  src/fuzz_cli.zig. With `emu --json` stdout is one JSON object and the
+  guest's console goes into it (`console`), so the two cannot interleave;
+  stderr keeps its lines. The stop's history is the last blocks entered (a
+  block hook, only under `--json`), the instruction at the stop
+  disassembled with `Session.disassemble`, and a backtrace of the link
+  register (and on the M profile the exception frame). docs/json.md is
+  the schema.
+- *The report.* `src/emu/mmio_report.zig`, an address-space hook like
+  `mmio_stats` (which it does not replace): per register and per access
+  site, grouped by the machine's device windows (the space's MMIO regions)
+  or by 4 KiB page when nothing models the address. Which bits a poll loop
+  tests comes from M10f's own IR inference (`mmio_infer` via the
+  engine's `inferPending`): the report queues each new read site on an
+  `mmio_model.Registry` of its own (or the session's under `"unmapped":
+  "fuzz"` with models) and reads back the inferred model. `--stop-on
+  unmodelled` is the same hook stopping the run (`Session.stopSoon`) at
+  the first access no region claims. `--svd FILE` is `src/svd.zig`, a
+  small purpose-built XML reader (no dependency) for CMSIS-SVD's
+  peripherals, registers (with `dim` arrays and `derivedFrom`), fields and
+  interrupts.
+- *Scaffold.* `src/scaffold.zig`, `ladybug scaffold`: the image through
+  M17's `image_formats.detect`, the loader and `basefind` (src/inspect.zig's
+  `autoBase` helpers), the ELF's segments or the Cortex-M vector table for
+  the memory map, the SVD's CPU and peripherals, and a report's registers
+  and inferred models into one Lua plugin per peripheral (the layer of
+  docs/plugins.md), every guess a comment. The `passthrough` fix is in
+  `mmio_infer.infer`: a value stored back to the address it was loaded
+  from is passthrough; stored anywhere else it is data, and the site keeps
+  full-width fuzzing.
+- *Instructions.* AGENTS.md at the root and `.claude/skills/rehost/SKILL.md`:
+  the build, the tests and gate, and the rehosting loop with the commands
+  as they exist after AG-1..3.
+- Checks: unit tests beside each module; tests/firmware/agent_check.py
+  (percommit `agent`) runs `--json`, the report and scaffold on the P2IM
+  PLC, MicroPython and the ESP32-C3 hello_world (exit 2 without them).
+
+**AG-1, AG-2, AG-3, AG-6 results (2026-11-27).** Done as designed, with
+these decisions an agent-user should know:
+
+- `emu --json`: stdout is the object, the console inside it (first MiB);
+  a run that fails at setup or on its command line still prints one
+  object (`exit_code`, `error`). The stop's `kind` is a fixed vocabulary
+  (docs/json.md); `--stop-on unmodelled` is a new kind and exit status 4.
+  The history is the last 16 blocks entered, not instructions (a block
+  hook, only under `--json`); the backtrace is one level (the link
+  register, or the M profile's exception frame) -- there is no unwinder.
+- The report keys registers by where the access lands (a bit-band write
+  counts against its word, its value not kept); with an SVD an unmodelled
+  window is the SVD's peripheral, else its 4 KiB page. Under `"unmapped":
+  "fault"` an unmodelled access is recorded as issued (it never
+  completes). A poll's bits come from M10f's inference where it runs (not
+  under `"fuzz"` without models); Thumb's `cmp reg, #0; beq` loop is not
+  inferred (the flag arithmetic hides the compare from `inferSet`), and
+  the report then guesses "anything but what it reads", marked
+  `guess: true`. A site that read more than two values with nothing
+  inferred is not a poll (counters, an RNG).
+- On real firmware: the PLC stuck on PWR.CSR ODRDY (bit 16, from the IR)
+  after an HSERDY timeout; scaffold's models from that report move it to
+  ODSWRDY (bit 17). MicroPython with no models spins on
+  CLOCK.EVENTS_LFCLKSTARTED, then (models from the report) on
+  EVENTS_HFCLKSTARTED. The ESP32-C3 without its timers stops (exit 4) at
+  the 2nd-stage bootloader's TIMG0 write-protect key; the scaffolded stub
+  lets it load the app.
+- Scaffold: Cortex-M from an ELF (segments, the vector table's SP,
+  segments 16 MiB or more from flash as small ROMs -- the nRF51's UICR) or
+  a raw image (M17's base finder over the usual flash bases); other
+  architectures get one RAM region over the segments (a raw one needs
+  `--machine`). The default core for `armv7m` is the Cortex-M4. Models are
+  `periph_<name>.lua` (never a shipped plugin's name), with `aligned32`,
+  and a device modelled in an earlier round is not regenerated: the next
+  poll on it is a line the agent adds.
+- M10f's passthrough (FZ-1's finding): passthrough is now a value stored
+  back to the address it came from (also through a literal-pool address
+  loaded twice) or a whole word kept elsewhere (HAL's `tmpreg`, -O0
+  frame slots); a byte or halfword stored elsewhere is data (full-width
+  fuzz). Also a register overwritten after the read no longer carries it
+  (a stale taint gave bogus masks and passthroughs). A rule by store
+  address alone (only a store back) made the P2IM CNC lose half its
+  coverage (366 -> 174 edges) to HAL's dummy reads costing input; the
+  width rule keeps them free. Recorded in fuzz_check.py's CM_MODELS: PLC
+  601 -> 616 edges, CNC 366 -> 426, every FZ-1 family's data register
+  fuzz, every FZ-1 crash exec and input unchanged.
+- SVD: tested on cmsis-svd-data's STM32F429 and nRF51 files (field
+  names: `PWR.CSR [ODRDY]`); a trimmed nRF51 file (Nordic's BSD-3) is
+  committed for the check; ST's are not (their license).
+
+The gate (Debug against this commit's ReleaseFast, a fresh worktree with
+the prerequisites AGENTS.md lists): 0 failed, 0 skipped -- trace 78 of
+78 identical (and -opt1, -defer), snapshot 78 restore exactly, `fuzz` 17
+of 17 (FZ-1's crash execs and inputs unchanged, the new Cortex-M model
+campaigns as recorded), `agent` 14 of 14 in 5 s, run-c/run-lua pass=60,
+every kernel fingerprint, arch all.
+
+Not done (left for AG-4/5/7 and later): the MCP server and `ladybug diff`;
+`--json` on `snapshot info`/`trace info`; `derivedFrom` on a register or
+cluster, and enumerated values, in the SVD reader; regenerating a model
+scaffold wrote before (it extends, never edits). AG-6 is a first cut, to
+be revised after AG-7's trials.
+
+**AG-4, AG-5 design and results (2026-11-27).**
+
+- *Python over the bindings, not Zig in the binary -- decided.* What the
+  server needs splits three ways: the session (run, registers, memory,
+  hooks, snapshots), which the C API already wraps; the JSON objects of
+  AG-1/AG-2, which are Zig writers; and the references for `diff`, which
+  are all Python (qemu_oracle.py, the oracle_*.py, run_arch.py's presets).
+  Python reuses the first and third whole and reaches the second through
+  six new C API calls; Zig would reuse the second and have to drive the
+  oracles through subprocesses anyway, plus write JSON-RPC by hand. MCP's
+  framing is a few dozen lines of `json`, so no SDK (none is in .venv
+  either): standard library only. `ladybug mcp` and `ladybug diff` are the
+  binary replacing itself with `python3 -m ladybug.{mcp,diff}`
+  (src/pylaunch.zig), with `LADYBUG_LIB`/`LADYBUG_BIN` pointing at its own
+  build and `LADYBUG_SRC` at the tree it was built from (the oracles);
+  `zig build` also installs the package under `share/ladybug/python` for a
+  ladybug moved away from its source.
+- *C API version 2* (include/ladybug.h, "an agent's session"): host
+  breakpoints (`setDebug`, as the debugger's: before the instruction, not
+  the first of a run) and watchpoints (one ranged address-space hook over
+  their hull, `stopSoon` after the access, as the debugger's), console text
+  to stop at (an `OutputWatch` now always in front of the console sink:
+  passthrough when empty), console input appended live, the report per
+  machine with `--stop-on unmodelled` per run and `new_only` (do not stop
+  again at an address a run already stopped at -- else a firmware polling
+  an unmodelled register can never be run past it), and the JSON:
+  `lb_stop_json` is `ladybug.emu/1` through `agent_json.writeEmu`, which
+  `emu --json`'s writer moved into (its output unchanged: the agent check
+  compares it), `lb_report_json`, `lb_disas_json`, `lb_symbol_at`,
+  `lb_symbols_json`. Stop kinds 11-14 (breakpoint, watchpoint, unmodelled,
+  output); the JSON stop gains `pc_breakpoint` and `watchpoint`.
+- *Protocol.* MCP 2026-07-28 (per-request `_meta` version, `server/discover`,
+  -32022 for an unknown version, `resultType`) and the initialize-era
+  2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05, which Claude Code speaks
+  today. One machine per server process: 2026-07-28 suggests handles for
+  state across calls, but over stdio a process is its client's session, and
+  a handle would be one more argument on every call for nothing.
+- *Reload is a rebuild.* Swapping one Lua instance inside a live session
+  would mean new plumbing in the system's device list; instead `reload`
+  saves the state to a snapfile, writes the in-memory snapshots out to
+  files, builds the machine again from its files (every plugin and the
+  machine file re-read) and restores the state forced. Every plugin kind
+  and machine-file edits come for free. The cost, documented: a Lua
+  device's `self` comes back as saved, so a field a new `create` adds is
+  not there after the restore (module-level tables like scaffold's
+  `HOLD_SET` are code and take the edit).
+- *Diff.* Both sides as text trace lines; ladybug's device accesses from
+  its own binary trace (each `mem` record's instruction index is the count
+  of `insn`/`fault_insn` records before it), and the reference's too when
+  it is a binary trace. QEMU presets are run_arch.ARCHES with its
+  `oracle_trace`, `ladybug_machine` and `fold_fetch_faults` (imported, not
+  copied); tools/qemu_trace_diff.py is now the `qemu-m:BOARD` reference
+  with its old command line.
+- Symbols skip assembler-local `.L` labels (RISC-V's `.L0 ` named every
+  pc of the riscv suites).
+- Checks: tests/capi/test_capi.c (each v2 call on hello, with and without
+  its UART); python/tests/test_agent.py and test_mcp.py (protocol, tools,
+  edit-reload-restore, a planted divergence against a recorded trace);
+  tests/firmware/mcp_check.py (percommit `mcp`, 17 checks, a real `ladybug
+  mcp` over stdio): the PLC's loop from the RCC stop at SystemInit through
+  the PWR.CSR bit 16 poll, scaffold from the session's report, bit 17,
+  edit, reload, restore, rerun to `main`; MicroPython's
+  CLOCK.EVENTS_LFCLKSTARTED by SVD name; a 16550 whose LSR reads bit 7 set
+  found at riscv t_alu's instruction 4158 (x15 0xe0 against QEMU's 0x60,
+  the read of 0x10000005 the last access) against QEMU, a recorded trace
+  and `ladybug diff`. A headless Claude Code (`claude -p --mcp-config`)
+  connected and drove open/run/registers.
+
+The gate (Debug against this commit's ReleaseFast, a fresh worktree):
+0 failed, 0 skipped -- trace 79 of 79 identical (and -opt1, -defer),
+snapshot 79 restore exactly, fuzz 17 of 17, agent 14 of 14, `mcp` 17 of
+17 in 15 s, python 69 passed, run-c/run-lua pass=60, every kernel
+fingerprint, arch all. The first full run failed `mcp`'s four QEMU-diff
+checks: the gate's `LADYBUG_PYTHON` is the pytest venv, without the
+pyelftools the oracles need, and the diff ran them under its own
+interpreter; diff.py now picks one that imports elftools
+(`$LADYBUG_ORACLE_PYTHON`, its own, `python3`), and unit, agent, mcp and
+python were rerun against the rebuilt Debug binary (the change is Python
+only).
+
+Not done: wall-clock bounds on a run (runs are bounded by instructions
+only; the bindings are single-threaded); reloading one plugin without
+restoring every device's `self` as saved (a per-device fresh restore needs
+the system's restore to skip chosen devices); `diff` from a snapshot (both
+sides from reset); a second machine per server.
+
+**AG-7 results (2026-11-28): both trials succeed, twice.**
+
+*The images* (`firmware/build_agent_trial.sh`, pinned, two clean builds the
+same bytes, firmware/MANIFEST.md): (a) a NUCLEO-G474RE application on ST's
+STM32G4 HAL (v1.2.7) -- CubeMX's 170 MHz HSI/PLL tree with voltage scale 1
+boost, LPUART1 at 115200, printf, a `HAL_Delay(100)` main loop printing
+`tick N` -- with cmsis-svd-data's STM32G474xx.svd; QEMU has no G4 board, so
+the reference is its fixed output (`expected.txt`). The first pick, an
+STM32L475, was dropped: tests/firmware/machines has one. (b) SiFive's legacy
+freedom-e-sdk `hello` for the FE310 (RV32IMAC), its BSP's `_init` measuring
+the core clock with `mcycle` against the 32 kHz `mtime` before `main`;
+QEMU's `sifive_e` is the reference (`core freq at N Hz`, `hello world!`,
+`Progam has exited ...`; N is each emulator's own). Espressif's newlib
+(the RISC-V toolchain at hand) needed two lines the SDK's stock newlib
+does not: `__getreent` and `_init` from `__libc_init_array`
+(`firmware/agent-trial/fe310/newlib_esp.c`) -- without the second QEMU sat
+on a TX FIFO no one enabled.
+
+*The trials.* Each a fresh general-purpose agent given only the image (and
+SVD), "use the rehost skill and the ladybug tools", an output directory, a
+90-minute budget and the environment rules. Every result checked here by
+running the agent's machine file (G474: byte for byte `expected.txt`;
+FE310: QEMU's console). Wall time is the agent's run as the harness timed
+it.
+
+| Trial | Tools | Rounds | Wall | Tool calls | Outcome |
+|---|---|---|---|---|---|
+| 1a G474 | cf90baa | 3 | 3.2 min | 30 | banner, clocks at 170 MHz, ticks |
+| 2a FE310 | cf90baa | 4 | 4.8 min | 39 | QEMU's console |
+| 1b G474 | after the fixes | 2 | 2.8 min | 26 | the same |
+| 2b FE310 | after the fixes | 2 | 3.3 min | 31 | the same |
+
+No agent used the MCP server: a subagent cannot register one with itself,
+and for boots this short the CLI was enough (the MCP loop is covered by
+`mcp`). None used `diff` (no preset for either board).
+
+*The stalls, and what fixed them* (one commit each):
+
+- *A poll's bit through a shift or a sign test* -- both agents. HAL's
+  `while (!(RCC->CR & RCC_CR_HSIRDY))` is `ldr; lsls r3, r3, #21; bpl` (bit
+  10 into N) and the FE310 BSP's PRCI wait a `bgez` (bit 31); M10f's
+  inference follows neither, the report said "other than 0x0" and scaffold
+  held bit 0 -- a model that never ends the loop. Both agents found the bit
+  in the disassembly. Fix: `mmio_infer.inferTested`, the loaded value
+  followed through shifts, `extract`, constant and/xor/or and 0/1 compares
+  to the branches, kept in the Registry apart from the models (`tested`),
+  so fuzzing is unchanged; the report's poll and the JSON use it. Round b:
+  both reports named the bit (`bit 10 of RCC.RCC_CR [HSIRDY]`).
+- *A non-Cortex-M ELF's RAM* -- 2a's first round locked up at pc 0: scaffold
+  covered the load image (0x20400000) and missed the RAM at 0x80000000
+  where `.data` (a PT_LOAD whose virtual address is not its physical one)
+  and `.bss`/stack (a PT_NULL) run. Fix: `runtimeRam` from the program and
+  section headers; the load image becomes a flash ROM. 2b's first round
+  went straight to the PRCI poll.
+- *Read once, so read-only* -- 1a: CFGR and PLLCFGR, read once before the run
+  stopped, were suggested `ro`; HAL_RCC_ClockConfig writes both. Fix: a
+  register read and not yet written is `rw` at its reset value.
+- *An output-file option* -- both a-agents (and 1b) tried `-o`/`--output`;
+  the JSON error said "unknown option" without naming it. Fix: it names it;
+  the skill and AGENTS.md say stdout is the object.
+- *The CLINT* -- 2a read src/arch/riscv/frontend.zig to give the FE310 an
+  `mtime`. Fix: docs/machine-file.md's RISC-V section (and scaffold's note).
+- *The skill* (revised): reuse a model family (stm32.lua's rcc/usart --
+  1a's quickest step, and both 1a and 1b took it); SVD reset values can be
+  another part's (cmsis-svd-data's G474 RCC_CR is the L4's 0x63, RM0440
+  says 0x500); time is instructions (1a saw one tick in 5M: a 100 ms delay
+  at 170 MHz is 17M) -- a large budget and `--end-output`; the `halt` stop
+  (HAL's Error_Handler after a timeout, 1a's first stop) and that a
+  self-loop with a timer interrupt runs to the budget instead (2b's
+  `_exit`); a guessed bit is a guess; scaffold models only what one run
+  reached; compare consoles with QEMU where `diff` has no preset.
+- *AIRCR* -- 1b: VECTKEY's inverted read-back ranked second in the report.
+  Fix: not a pattern.
+
+Kept as a regression: `tests/firmware/agent-trial/` (round b's machine
+files and models: stm32.lua with a g4 RCC family, an fe310.lua with PRCI
+and UART) and `agent_trial_check.py` (percommit `agent_trial`, 6 checks):
+both consoles, and scaffold's first round on both images -- the named
+bits, the FE310's map, no AIRCR.
+
+The gate (Debug against this branch's ReleaseFast, a fresh worktree with
+AGENTS.md's prerequisites): 0 failed, 0 skipped, 69 checks -- unit, trace
+120 of 120 identical (tracejoin 120), snapshot 120 restore exactly, fuzz 17
+of 17 (inferTested leaves fuzzing's models alone), agent 15 of 15 (a usage
+error names its option), mcp 17 of 17, `agent_trial` 6 of 6, python 69
+passed, run-c/run-lua pass=60, every kernel fingerprint, arch all. The
+first run lost its `--out` directory under it near the end (percommit could
+not write its last result files; every check had passed); the rerun into a
+fresh directory is the one recorded.
+
+Not done: a shipped FE310/`sifive_e` machine and models, and a g4 family in
+tests/firmware/plugins/stm32.lua/.c (both are in agent-trial/ as the
+agents wrote them; promoting them means a QEMU-checked machine, M15
+style); a `diff` reference for QEMU boards without a run_arch preset
+(sifive_e: oracle_riscv.py pins virt); scaffold's flash size from the part
+(an SVD has none; it rounds the image up); emu's text usage error still
+prints the whole help; the sandbox's own refusals (compound commands, a
+`!` in an argument) cost the agents more retries than any ladybug tool.
+
+### M28 — Rehosting, bug finding and reach (proposed 2026-11-28)
+
+What M27's tools make possible next: agents that rehost faster than by
+modelling every register, a fuzzer that gets past checks and finds bugs
+that don't crash, the target's outside world, and ladybug usable outside
+this repo. Eighteen features in six workstreams; each lands with its own
+gate check, docs and (where it is an agent's tool) an MCP tool and a
+line in the rehost skill.
+
+**W1. Models without modelling every register.**
+- **RH-1. A peripheral model library.** plugins/lib/: reusable Lua models
+  of the common IP blocks -- STM32 RCC/PWR/FLASH/GPIO/USART/TIM/SysTick
+  (by IP version, F1/F4/L4/H7 families), nRF CLOCK/POWER/UARTE/RTC/GPIOTE,
+  Espressif UART/TIMG/SYSTIMER, 16550, PL011, SP804 -- each with a
+  manifest (SVD peripheral names and versions it matches, the registers
+  and behaviours it covers, what it leaves out). `scaffold` matches the
+  report's/SVD's peripherals against the manifests and wires the library
+  model in instead of a stub. Acceptance: the PLC/CNC/MicroPython images
+  and AG-7's trial firmware boot further on library models alone than on
+  scaffold's stubs, by the report's measure.
+- **RH-2. High-level emulation of functions (HALucinator-style).** A
+  machine file or MCP call replaces a function (by symbol or address) with
+  a Lua handler that reads arguments and sets the return value by the
+  target's calling convention (AAPCS, RISC-V, Xtensa windowed, MIPS o32,
+  SysV x86-64): HAL_UART_Transmit/Receive, HAL_Delay/HAL_GetTick,
+  esp_flash_read, printf-family to the console. A library of handlers for
+  STM32 HAL, nRF SDK/Zephyr and ESP-IDF. Traces mark replaced calls.
+- **RH-3. Library function recognition in stripped images.** Signatures
+  (FLIRT-like: masked byte patterns plus call-graph context) built from
+  the HAL/RTOS/libc objects the repo's toolchains compile; `ladybug
+  identify` names functions in a stripped image, feeding RH-2, the report
+  and scaffold. Acceptance: the repo's own images, stripped, get their HAL
+  and RTOS functions named with measured precision/recall.
+- **RH-4. Triage.** `ladybug triage --json`: architecture, base, entry,
+  vector table, RTOS (FreeRTOS/Zephyr/ThreadX/NuttX) and SDK with
+  version, compiler, interesting strings, and the static device map --
+  which functions touch which MMIO addresses, from constant propagation
+  over the lifted IR. The rehost skill's first step.
+
+**W2. Agents exploring in parallel, and measuring themselves.**
+- **AG-8. Forked sessions in MCP.** `fork` a session from a snapshot N
+  ways (copy-on-write over the dirty-page snapshots), run candidate models
+  in each, compare progress, keep the best; several machines per server.
+- **AG-9. A rehosting benchmark.** tests/agent-bench/: a fixed set of
+  firmware (from AG-7 and RH-1's targets) with goals (console text, main
+  loop, a function reached), a runner that gives fresh agents the skill
+  and tools and scores success, iterations and time. Regression for the
+  tooling and the skill.
+
+**W3. The fuzzer past checks, finding what doesn't crash.**
+- **FZ-3. Comparison logging (CmpLog / input-to-state).** Log the
+  operands of compares and of memcmp/strcmp-family calls (recognised by
+  RH-3 or symbols) per exec; mutate by replacing input bytes that match
+  one operand with the other. Acceptance: FZ-1's targets found from an
+  all-zero seed within the Debug gate's budget.
+- **FZ-4. Sanitizers.** Heap: hook the allocator (malloc/free, newlib,
+  pvPortMalloc/vPortFree, k_malloc, heap_caps_malloc) with redzones and
+  quarantine: overflow, use-after-free, double free. Stack: guard below
+  each task's stack (from the RTOS's TCBs) and a canary check. Null page
+  and code writes. Reported as crashes with the access and the
+  allocation's backtrace.
+- **FZ-5. Crash triage.** Deduplicate by stop kind and backtrace hash;
+  minimise each crash input; classify (bad PC, write-what-where, read
+  out of bounds, sanitizer kind); `fuzz --json` and an MCP tool list them.
+- **AN-1. Data-flow queries.** src/ir/taint.zig exposed: "where does the
+  input (UART, fuzz buffer, a memory range) reach", "what decides this
+  branch", as CLI and MCP tools.
+- **AN-2. Reverse watchpoints as a tool.** "When was this byte last
+  written, by which instruction", "what was this register N instructions
+  ago", over M12.SI's reverse execution, in MCP.
+
+**W4. The target's world.**
+- **IO-1. Networking.** An Ethernet MAC model (STM32 ETH, the ESP32's
+  EMAC, virtio-net/ smc91x where QEMU has one to compare) and the ESP
+  Wi-Fi as a packet interface, bridged to a host TAP device, a pcap file,
+  or a fuzz input. Acceptance: an lwIP/ESP-IDF example answers a ping and
+  a TCP echo; packet fuzzing finds a planted parser bug.
+- **IO-2. Bus devices.** I2C and SPI bus models with attachable device
+  models -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306
+  display (framebuffer dumped as an image) -- plus flash/NVS/FAT/LittleFS
+  images mounted from host files.
+- **IO-3. USB.** A USB device controller model (STM32 OTG_FS, nRF USBD)
+  exposed to the host over usbip, and USB descriptor/setup fuzzing.
+- **IO-4. Recorded hardware as a reference.** A trace format for device
+  accesses recorded on real hardware (from a logic analyser, a debugger
+  log or an ETM/ITM trace the user records -- ladybug never drives the
+  hardware); `ladybug diff --reference hw:FILE` and replay of recorded
+  register values as a model (ladybug's M18 replay, per device).
+
+**W5. Outside the repo.**
+- **PK-1. Packaging.** Release builds for Linux x86-64/aarch64 and macOS,
+  a Docker image with the toolchains, QEMU and the oracles, and the
+  Python bindings as a wheel (pyproject already exists) bundling
+  libladybug. A one-command setup for an agent on another machine.
+- **PK-2. Ghidra and IDA.** Coverage (drcov exists; Lighthouse format),
+  plus a Ghidra script / IDA plugin importing RH-3's names, RH-4's device
+  map and SVD peripherals as memory blocks and labels.
+- **PK-3. Behavioural diff of two firmware versions.** Run the same input
+  on both, align by function (RH-3 names or symbols), and report where
+  control flow, device accesses or output diverge -- for patch analysis.
+
+Order: W1 and W3 first (RH-1+RH-2, RH-3+RH-4, FZ-3..5), then W2 and AN-1/2,
+then W4 and W5. Acceptance per item as above; all existing gate results
+unchanged.
 
 ---
 

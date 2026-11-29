@@ -71,8 +71,9 @@ tracecheck.json):
                  the recorded input, twice, and it replays under emu
                  --input; with MMIO models the status poll is inferred; and
                  the Cortex-M parser campaign's stats and queue are FZ-1's
-                 parent's (Xtensa and the C3 skipped without their
-                 toolchain and ROM)
+                 parent's; the P2IM PLC and CNC with inferred models give
+                 their recorded stats and models (M27 AG-3) (Xtensa and
+                 the C3 skipped without their toolchain and ROM)
   fuzz-boot      fuzz_boot_check.py: snapshot fuzzing of a booted system
                  (PLAN.md M23 FZ-2) -- RV32 Linux booted to a user program's
                  prompt, and an ESP-IDF app on the ESP32-C3 to its own,
@@ -82,6 +83,27 @@ tracecheck.json):
                  to the same stop and instruction count (skipped without
                  firmware/build_riscv32.sh's and build_esp32c3.sh fuzz's
                  images)
+  agent          agent_check.py: the agent-facing tools (PLAN.md M27) on the
+                 P2IM PLC, MicroPython (micro:bit, models removed) and the
+                 ESP32-C3 hello_world (timers removed) -- emu --json and its
+                 setup/usage failures, --stop-on unmodelled (exit 4), the
+                 MMIO report's polls (inferred bits, SVD names), scaffold's
+                 machines and models moving each boot on, inspect/disas
+                 --json (skipped without the images; ~5 s)
+  mcp            mcp_check.py: `ladybug mcp` driven by a scripted MCP client
+                 (PLAN.md M27 AG-4/5) -- both protocol eras, tool errors;
+                 the PLC's rehosting loop (run until unmodelled, the report,
+                 scaffold from it, edit a model, reload, restore, rerun past
+                 the stall); `diff` finding a planted 16550 LSR bug against
+                 QEMU, a recorded trace and on the command line (skipped
+                 without the images or qemu-system-riscv32; ~15 s)
+  agent_trial    agent_trial_check.py: M27 AG-7's acceptance trial as a
+                 regression -- the machine files and models fresh agents wrote
+                 for the STM32G474 HAL application and the FE310 hello
+                 (tests/firmware/agent-trial/) reach their consoles
+                 (expected.txt, QEMU sifive_e's), and scaffold's first round
+                 names each one's first poll bit (skipped without
+                 firmware/build_agent_trial.sh's images; ~60 s)
   memwatch      memwatch_check.py: a write through a bit-band window is
                  reported where the byte changed, by the trace, an
                  on_write hook and the debugger's lw
@@ -118,8 +140,16 @@ tracecheck.json):
                  (skipped without /dev/kvm)
   *-disas        tools/{a64,mips,riscv,x86,xtensa}_disas_diff.py: each
                  disassembler against its reference on 60000 random words
-                 (RISC-V's at both XLENs; Xtensa's, objdump, for dc233c and
-                 lx106, skipped without firmware/build_xtensa.sh's toolchain)
+                 (RISC-V's at both XLENs, and riscv(64)-gc-disas the gc
+                 harts' F/D/B/Zicond, llvm-objdump where capstone 5 has
+                 nothing; Xtensa's, objdump, for dc233c and lx106, skipped
+                 without firmware/build_xtensa.sh's toolchain, and the
+                 ESP32's against ESP-IDF's objdump, skipped without
+                 firmware/build_esp32.sh's)
+  riscv-gc-fuzz, riscv64-gc-fuzz
+                 tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
+                 programs per XLEN against QEMU 11's gc hart, every
+                 instruction's x, f and fcsr (PLAN.md M24)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -127,16 +157,18 @@ tracecheck.json):
                  own answers for the same runs
   run-c, run-lua run.py: the firmware tests, C and Lua plugins
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
-                 the RISC-V32 and RISC-V64 ones, the x86-64 one (from
+                 the RISC-V32, RISC-V64 and RV64GC (M24) ones, the x86-64 one (from
                  reset, through qboot), the Xtensa lx60 one and the AArch64
                  secure chain (TF-A, OP-TEE, Linux) against QEMU's trace, by
                  fingerprint; skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh, build_x86_64.sh,
-                 build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp- and
-                 a64-smp-kernel the two-core boots (PLAN.md M19), both
+                 firmware/build_riscv32.sh, build_riscv64.sh, build_riscv64gc.sh,
+                 build_x86_64.sh,
+                 build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp-, a64-smp-,
+                 a64-smp-gicv3- and a32-smp-kernel the two-core boots
+                 (PLAN.md M19, M25), both
                  cores' trace by ladybug's own fingerprint
   snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
-                 GICv2, GICv3 and two CPUs, the secure chain, armv7, RV32
+                 GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
                  with two harts) snapshotted mid-way, restored and run on:
                  snapfile and console the straight run's byte for byte, and
                  two straight runs' the same (PLAN.md M22); skipped without
@@ -147,6 +179,16 @@ tracecheck.json):
                  esp32c3-kernel, its trace from reset by fingerprint;
                  esp32c3-crypto (the reference build) and esp32c3-echo, M23's
                  crypto app and uart_echo (linux/esp32c3_crypto.py, _echo.py)
+  esp32-hello    linux/esp32_hello.py: ESP-IDF's hello_world on the ESP32 (two
+                 LX6 cores), two boots' console -- through the software reset
+                 -- against Espressif's QEMU fork's, ESP-IDF's log timestamps
+                 masked for now (skipped without firmware/build_esp32.sh's
+                 images); esp32-kernel, both cores' trace from reset by
+                 fingerprint, its first 55M instructions (the reference
+                 build); and
+                 esp32-isa, xtensa/esp32_isa.py: the ESP32 core's FPU,
+                 booleans, options, run-time clock and two cores against the
+                 fork's -M esp32 -kernel, trace for trace
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -244,6 +286,9 @@ CHECKS = [
     C("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"], est=10),
     C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
+    C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
+    C("mcp", [f"{HERE}/mcp_check.py", "--ladybug", "{lb}"], est=30),
+    C("agent_trial", [f"{HERE}/agent_trial_check.py", "--ladybug", "{lb}"], est=60),
     C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
     C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
@@ -259,12 +304,28 @@ CHECKS = [
     C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
     C("riscv64-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
                         "--xlen", "64"], est=2),
+    # The gc harts' F, D, B and Zicond (PLAN.md M24): capstone, and LLVM's
+    # llvm-objdump where capstone 5 has nothing.
+    C("riscv-gc-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--gc"],
+      est=4),
+    C("riscv64-gc-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--gc",
+                           "--xlen", "64"], est=4),
+    # ... and random F/D/B programs against QEMU 11 itself, every
+    # instruction's x, f and fcsr compared.
+    C("riscv-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
+                        "--bitmanip", "--programs", "30", "--length", "60"], est=60),
+    C("riscv64-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
+                          "--bitmanip", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     # Xtensa's reference is binutils' objdump (capstone 5 has none), from
     # firmware/build_xtensa.sh's toolchain: skipped without it.
     C("xtensa-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000"], est=5),
     C("xtensa-lx106-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
                              "--core", "lx106"], est=5),
+    # The ESP32's core against ESP-IDF's xtensa-esp32-elf objdump
+    # (firmware/build_esp32.sh): skipped without it.
+    C("xtensa-esp32-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
+                             "--core", "esp32"], est=5),
     C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
     C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
       est=30),
@@ -303,6 +364,12 @@ CHECKS = [
                                   "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
       mem=1, est=230),
+    # The RV64GC one (M24, RVF-3: F, D and the B parts, a hard-float
+    # userland); skipped without the image (firmware/build_riscv64gc.sh).
+    C("riscv64gc-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64gc-virt.kernel.sha1",
+                                    "--machine", f"{REPO}/machines/riscv64gc-virt-linux.json",
+                                    f"{REPO}/firmware/images/linux/riscv64gc/Image"],
+      mem=1, est=230),
     # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
     # X86-6); skipped without the image (firmware/build_x86_64.sh).
     C("x86-kernel", KERNEL + [f"{HERE}/x86/expected/x86-microvm.kernel.sha1",
@@ -336,6 +403,19 @@ CHECKS = [
                                 "--fingerprint", f"{HERE}/riscv/expected/esp32c3-crypto.kernel.sha1",
                                 "--machine", f"{REPO}/machines/esp32c3.json",
                                 f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
+    # ESP-IDF's hello_world on the ESP32 against Espressif's QEMU fork (PLAN.md
+    # M23, ESP-2): two boots' console (200M instructions, the reference
+    # build; ESP-IDF's log timestamps masked until the two-core schedule after
+    # the APP_CPU starts is the fork's -- PLAN.md's ESP-2 entry), both cores'
+    # trace from reset by fingerprint as far as it agrees (55M), and the ESP32
+    # core's own tests against the fork's -M esp32 -kernel; skipped without
+    # the images (firmware/build_esp32.sh).
+    C("esp32-hello", [f"{HERE}/linux/esp32_hello.py", "--ladybug", "{ref}", "--mask-times"], mem=1, est=30),
+    C("esp32-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "55000000",
+                       "--fingerprint", f"{HERE}/xtensa/expected/esp32-hello.kernel.sha1",
+                       "--machine", f"{REPO}/machines/esp32.json",
+                       f"{REPO}/firmware/images/esp32/hello_world/flash.bin"], mem=1, est=200),
+    C("esp32-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}"], mem=1, est=240),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
@@ -363,6 +443,16 @@ CHECKS = [
                                   "--machine", f"{REPO}/machines/virt-a57-linux-smp2.json",
                                   f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
+    # ... the armsr armv7 one on two Cortex-A15s (PLAN.md M25 MC-2) ...
+    C("a32-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv7-smp2.kernel.sha1",
+                                  "--machine", f"{REPO}/machines/virt-a15-linux-smp2.json",
+                                  f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin"],
+      mem=1, est=230),
+    # ... and on the GICv3, a redistributor per core (PLAN.md M25 MC-1).
+    C("a64-smp-gicv3-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.kernel.sha1",
+                                        "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
+                                        f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
+      mem=1, est=230),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree
     # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure
@@ -379,7 +469,8 @@ CHECKS = [
 STARVE = 60
 
 QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
-              "riscv-disas", "riscv64-disas", "x86-disas", "xtensa-disas", "xtensa-lx106-disas", "arch")
+              "riscv-disas", "riscv64-disas", "riscv-gc-disas", "riscv64-gc-disas", "x86-disas", "xtensa-disas",
+              "xtensa-lx106-disas", "xtensa-esp32-disas", "arch")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

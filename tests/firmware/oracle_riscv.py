@@ -34,6 +34,10 @@ the image's entry as usual -- or at --start-pc.
 --xlen 64 (PLAN.md M20, RV64): qemu-system-riscv64 with the same hart at
 RV64 (`CPU64`: rv64, the same extensions off, and Sv57 -- so the MMU is
 Sv39/Sv48), every value %016x.
+
+--gc (PLAN.md M24): the rv32gc/rv64gc hart instead (`GC_CPU`, `GC_CPU64`:
+F, D, Zba, Zbb, Zbc, Zbs and Zicond on). --fpu: each line also has the F
+state, from QEMU's `-d cpu,fpu`: ` fcsr=XX f0=X{16} ... f31=X{16}`.
 """
 from __future__ import annotations
 
@@ -55,9 +59,19 @@ CPU = ("rv32,f=off,d=off,h=off,zfa=off,zba=off,zbb=off,zbc=off,zbs=off,"
 # RV64: the same, less Sv57 (QEMU's rv64 defaults to it), which leaves
 # Sv39 and Sv48; misa reads 0x8000000000141105.
 CPU64 = "rv64" + CPU[len("rv32"):] + ",sv57=off"
+# The gc harts (PLAN.md M24): QEMU 11's rv32/rv64 defaults -- F, D, C, Zba,
+# Zbb, Zbc, Zbs, Zicntr, Zihpm -- less what ladybug does not model (H, Zfa,
+# the cache-block ops, Zawrs, Sstc, Svadu; Sv57), with Zicond turned on;
+# misa reads A C D F I M S U (0x4014112d, 0x800000000014112d).
+GC_CPU = ("rv32,h=off,zfa=off,zicbom=off,zicbop=off,zicboz=off,zawrs=off,sstc=off,svadu=off,"
+          "zicond=on")
+GC_CPU64 = "rv64" + GC_CPU[len("rv32"):] + ",sv57=off"
 
-# The width the trace is in (--xlen): 32 or 64.
+# The width the trace is in (--xlen): 32 or 64; the gc hart (--gc); the F
+# state in each line (--fpu).
 XLEN = 32
+GC = False
+FPU = False
 
 
 def qemu():
@@ -65,31 +79,51 @@ def qemu():
 
 
 def cpu():
+    if GC:
+        return GC_CPU64 if XLEN == 64 else GC_CPU
     return CPU64 if XLEN == 64 else CPU
+
+
+def dflags(base):
+    """`-d` flags: `fpu` added for --fpu."""
+    return base.replace("cpu,", "cpu,fpu,", 1) if FPU else base
 
 
 def mask():
     return (1 << XLEN) - 1
 
 _X = r"\s+x\d+/\w+\s+([0-9a-f]+)"
-STATE_RE = re.compile(
-    r"^ priv\s+(\w)\s*\n pc\s+([0-9a-f]+)\s*\n(?:.*\n)*?"
-    r" x0/zero\s+[0-9a-f]+" + _X * 3 + r"\s*\n" + (r"" + _X * 4 + r"\s*\n") * 7,
-    re.M)
+_STATE = (r"^ priv\s+(\w)\s*\n pc\s+([0-9a-f]+)\s*\n(?:.*\n)*?"
+          r" x0/zero\s+[0-9a-f]+" + _X * 3 + r"\s*\n" + (r"" + _X * 4 + r"\s*\n") * 7)
+STATE_RE = re.compile(_STATE, re.M)
+# ... with -d fpu: fflags, frm, fcsr, then f0-f31 four to a line.
+_F = r"\s+f\d+/\w+\s+([0-9a-f]+)"
+STATE_FPU_RE = re.compile(_STATE + r" fflags\s+[0-9a-f]+\s*\n frm\s+[0-9a-f]+\s*\n fcsr\s+([0-9a-f]+)\s*\n"
+                          + (_F * 4 + r"\s*\n") * 8, re.M)
+
+
+def state_re():
+    return STATE_FPU_RE if FPU else STATE_RE
 
 
 def parse_states(text):
     def state(m):
         pc = int(m.group(2), 16)
-        gpr = [0] + [int(x, 16) for x in m.groups()[2:]]
-        return (pc, gpr, m.group(1))
-    return Q.states_of(text, STATE_RE, state, mask=mask())
+        g = m.groups()
+        gpr = [0] + [int(x, 16) for x in g[2:33]]
+        fpu = [int(x, 16) for x in g[33:]] if FPU else None
+        return (pc, gpr, m.group(1), fpu)
+    return Q.states_of(text, state_re(), state, mask=mask())
 
 
-def fmt(pc, gpr):
+def fmt(pc, gpr, fpu=None):
     if XLEN == 64:
-        return "pc=%016x " % pc + " ".join("x%d=%016x" % (i, gpr[i]) for i in range(1, 32))
-    return "pc=%08x " % pc + " ".join("x%d=%08x" % (i, gpr[i]) for i in range(1, 32))
+        line = "pc=%016x " % pc + " ".join("x%d=%016x" % (i, gpr[i]) for i in range(1, 32))
+    else:
+        line = "pc=%08x " % pc + " ".join("x%d=%08x" % (i, gpr[i]) for i in range(1, 32))
+    if fpu is not None:
+        line += " fcsr=%02x " % (fpu[0] & 0xff) + " ".join("f%d=%016x" % (i, fpu[1 + i]) for i in range(32))
+    return line
 
 
 def entry_of(image):
@@ -97,11 +131,11 @@ def entry_of(image):
 
 
 def _line(pc, st):
-    return fmt(pc, st[1])
+    return fmt(pc, st[1], st[3] if len(st) > 3 else None)
 
 
 def _head(st):
-    return "# boot state at entry: " + fmt(st[0], st[1])
+    return "# boot state at entry: " + fmt(st[0], st[1], st[3] if len(st) > 3 else None)
 
 
 def run_qemu(image, timeout, done_regex, dflags, workdir, mem="128", extra=()):
@@ -123,14 +157,14 @@ def stream_trace(image, bios, max_insns, stop_pc, timeout, mem, append, extra, o
     with Q.Stream(workdir, serial, timeout, done_regex) as s, open(out, "w") as o:
         cmd = [qemu(), "-M", MACHINE, "-cpu", cpu(), "-m", mem, "-bios", bios,
                "-display", "none", "-monitor", "none", "-serial", f"file:{serial}", "-nic", "none",
-               "-kernel", os.path.basename(image)] + Q.trace_args("cpu,exec,nochain,int", s.fifo)
+               "-kernel", os.path.basename(image)] + Q.trace_args(dflags("cpu,exec,nochain,int"), s.fifo)
         if append is not None:
             cmd += ["-append", append]
         cmd += extra
         s.start(cmd, cwd=os.path.dirname(os.path.abspath(image)))
         entry = start_pc if start_pc is not None else entry_of(image)
         t = Q.Tracer(lambda l: o.write(l + "\n"), _line, _head, entry, max_insns, stop_pc)
-        n = Q.stream_regex_trace(s, STATE_RE, parse_states, t, mask())
+        n = Q.stream_regex_trace(s, state_re(), parse_states, t, mask())
     return s.uart, n
 
 
@@ -151,10 +185,14 @@ def main(argv=None):
     ap.add_argument("--qemu-args", default="", help="more QEMU options, e.g. \"-icount shift=9,sleep=off\"")
     ap.add_argument("--workdir")
     ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
+    ap.add_argument("--gc", action="store_true", help="the rv32gc/rv64gc hart (GC_CPU, GC_CPU64)")
+    ap.add_argument("--fpu", action="store_true", help="the F state in each line (-d cpu,fpu)")
     ap.add_argument("image")
     a = ap.parse_args(argv)
-    global XLEN
+    global XLEN, GC, FPU
     XLEN = a.xlen
+    GC = a.gc
+    FPU = a.fpu
     wd = Q.workdir(a.workdir, "lb-riscv-")
     if a.stream:
         if not a.trace_file:
@@ -166,7 +204,7 @@ def main(argv=None):
         print(f"oracle: {n} instructions traced", file=sys.stderr)
         return 0
     uart, log, reason = run_qemu(a.image, a.timeout, a.done_regex,
-                                 "cpu,exec,nochain,int" if a.trace_file else None, wd, a.mem,
+                                 dflags("cpu,exec,nochain,int") if a.trace_file else None, wd, a.mem,
                                  shlex.split(a.qemu_args))
     sys.stdout.write(uart)
     if a.trace_file:

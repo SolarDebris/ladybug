@@ -37,9 +37,16 @@ pub const State = extern struct {
     sr: [256]u32 = @splat(0),
     threadptr: u32 = 0,
     expstate: u32 = 0,
+    /// The FPU (coprocessor 0): f0-f15, FCR, and the exception flags QEMU
+    /// keeps in its float_status (softfloat's, as `softfloat.zig` gives
+    /// them), which RUR FSR reads and WUR FSR sets.
+    f: [16]u32 = @splat(0),
+    fcr: u32 = 0,
+    fflags: u32 = 0,
 };
 
 pub const off_a: u32 = @offsetOf(State, "a");
+pub const off_f: u32 = @offsetOf(State, "f");
 pub const off_pc: u32 = @offsetOf(State, "pc");
 pub fn offSr(n: u32) u32 {
     return @offsetOf(State, "sr") + n * 4;
@@ -85,6 +92,40 @@ pub const HelperId = enum(u32) {
     tlb,
     /// (): a block boundary a superblock trace swallowed.
     clock_sync,
+    /// (op, x, y, z) -> result: an FPU operation (`Fp`) on raw float32
+    /// bits, rounding by FCR, its flags into `State.fflags`.
+    fp,
+};
+
+/// `HelperId.fp`'s operations.
+pub const Fp = enum(u32) {
+    add,
+    sub,
+    mul,
+    /// x + y * z.
+    madd,
+    /// x - y * z.
+    msub,
+    /// y / x (MKDADJ.S: fr = fs / fr).
+    div_rev,
+    sqrt,
+    /// (x, mode, scale) -> int: ROUND/TRUNC/FLOOR/CEIL.S, UTRUNC.S.
+    ftoi,
+    ftoui,
+    /// (x, scale): FLOAT.S, UFLOAT.S.
+    itof,
+    uitof,
+    un,
+    oeq,
+    ueq,
+    olt,
+    ult,
+    ole,
+    ule,
+    /// (v): WUR FCR, WUR FSR; RUR FSR.
+    wfcr,
+    wfsr,
+    rfsr,
 };
 
 /// `HelperId.rfx`'s operations.
@@ -118,6 +159,7 @@ pub const Cause = struct {
     pub const privileged: u32 = 8;
     pub const alignment: u32 = 9;
     pub const instr_pif_addr: u32 = 14;
+    pub const coprocessor0_disabled: u32 = 32;
     pub const load_store_pif_addr: u32 = 15;
 };
 
@@ -211,6 +253,7 @@ pub fn Lifter(comptime cfg: Config) type {
                 .callinc = @truncate((mode >> Mode.callinc_shift) & 3),
                 .lend = if (lend_dist != 0) page +% lend_dist else 0,
                 .lbeg_off = @truncate((mode >> Mode.lbeg_off_shift) & 0xff),
+                .cpenable = @truncate((mode >> Mode.cpenable_shift) & 0xff),
                 .pc = first,
                 .next = first,
                 .in = undefined,
@@ -276,10 +319,17 @@ pub fn Lifter(comptime cfg: Config) type {
             srs: [256]TempRef = @splat(.none),
             threadptr: TempRef = .none,
             expstate: TempRef = .none,
+            fs: [16]TempRef = @splat(.none),
+            fcr: TempRef = .none,
 
             fn sr(self: *G, n: u32) !TempRef {
                 if (self.srs[n] == .none) self.srs[n] = try self.b.addGlobal("sr", T, offSr(n));
                 return self.srs[n];
+            }
+
+            fn f(self: *G, n: u32) !TempRef {
+                if (self.fs[n] == .none) self.fs[n] = try self.b.addGlobal(freg_names[n], T, off_f + n * 4);
+                return self.fs[n];
             }
         };
 
@@ -295,6 +345,7 @@ pub fn Lifter(comptime cfg: Config) type {
             callinc: u2,
             lend: u32,
             lbeg_off: u8,
+            cpenable: u8 = 0xff,
             pc: u32,
             next: u32,
             in: Insn,
@@ -432,6 +483,11 @@ pub fn Lifter(comptime cfg: Config) type {
                     .call8 => 1 << 8,
                     .call12 => 1 << 12,
                     .entry => s | (@as(u32, 1) << (@as(u5, self.callinc) * 4)),
+                    .s32nb, .lsx, .lsxp, .ssx, .ssxp => s | t,
+                    .lsi, .ssi, .lsip, .ssip, .wfr, .float_s, .ufloat_s => s,
+                    .rfr, .round_s, .trunc_s, .floor_s, .ceil_s, .utrunc_s => r,
+                    .moveqz_s, .movnez_s, .movltz_s, .movgez_s => t,
+                    .movf, .movt => r | s,
                     .mac16 => switch (i.mac.src) {
                         .aa => s | t,
                         .ad => s,
@@ -489,6 +545,8 @@ pub fn Lifter(comptime cfg: Config) type {
                     .rur => if (!urOk(i.imm)) return self.illegal(),
                     .wur => if (!urOk(i.imm)) return self.illegal(),
                     .ill, .ill_n => return self.illegal(),
+                    // In the ISA, but QEMU has no translator for them.
+                    .recip0_s, .rsqrt0_s => return self.illegal(),
                     .ritlb0, .ritlb1, .iitlb, .pitlb, .witlb, .rdtlb0, .rdtlb1, .idtlb, .pdtlb, .wdtlb,
                     => {},
                     else => {},
@@ -518,6 +576,8 @@ pub fn Lifter(comptime cfg: Config) type {
                         }
                     }
                 }
+                // gen_check_cpenable: coprocessor 0 (the FPU) disabled.
+                if (cfg.fpu and self.cpenable & 1 == 0 and self.isCp0()) return self.exception(Cause.coprocessor0_disabled);
                 switch (i.op) {
                     .quou, .quos, .remu, .rems => {
                         const ok = try self.b.newLabel();
@@ -535,15 +595,33 @@ pub fn Lifter(comptime cfg: Config) type {
             fn urOk(n: u32) bool {
                 return switch (n) {
                     UR.THREADPTR => cfg.threadptr,
-                    UR.EXPSTATE => cfg.name.len == 6, // dc233c lists EXPSTATE
+                    UR.EXPSTATE => cfg.expstate,
+                    UR.FCR, UR.FSR, UR.F64R_LO, UR.F64R_HI, UR.F64S => cfg.fpu,
                     else => false,
                 };
+            }
+
+            /// An FPU instruction (QEMU's `.coprocessor = 0x1`): the FP ops and
+            /// RUR/WUR of FCR and FSR.
+            fn isCp0(self: *L) bool {
+                const i = self.in;
+                if (i.op.isFpu()) return true;
+                return (i.op == .rur or i.op == .wur) and (i.imm == UR.FCR or i.imm == UR.FSR);
             }
 
             // -- the instructions ---------------------------------------------
 
             fn mo(size: MemOp.Size, signed: bool, aligned: bool) MemOp {
-                return .{ .size = size, .signed = signed, .endian = .little, .align_required = aligned and size != .b };
+                // A core whose hardware does unaligned accesses (and has no
+                // alignment exception) needs none (gen_load_store_alignment).
+                return .{ .size = size, .signed = signed, .endian = .little, .align_required = aligned and size != .b and !cfg.unaligned_hw };
+            }
+
+            /// An address QEMU accesses MO_ALIGN: on a core with no alignment
+            /// exception it is rounded down to the access's size instead.
+            fn alignedAddr(self: *L, a: TempRef) !TempRef {
+                if (!cfg.unaligned_hw) return a;
+                return self.local(try self.bin(.bit_and, a, try self.k(0xfffffffc)));
             }
 
             fn addr(self: *L, reg: u32, off: u32) !TempRef {
@@ -701,6 +779,14 @@ pub fn Lifter(comptime cfg: Config) type {
                     },
                     SR.ACCHI => {
                         try b.unop(.ext8s, T, try self.sr(n), v);
+                        return .next;
+                    },
+                    SR.BR => {
+                        try b.binop(.bit_and, T, try self.sr(n), v, try self.k(0xffff));
+                        return .next;
+                    },
+                    SR.MEMCTL => {
+                        try b.binop(.bit_and, T, try self.sr(n), v, try self.k(cfg.memctl_mask orelse 0));
                         return .next;
                     },
                     SR.ATOMCTL => {
@@ -903,10 +989,16 @@ pub fn Lifter(comptime cfg: Config) type {
                     .l8ui => return self.load(.b, false),
                     .l16ui => return self.load(.w, false),
                     .l16si => return self.load(.w, true),
-                    .l32i, .l32i_n, .l32ai => return self.load(.l, false),
+                    .l32i, .l32i_n => return self.load(.l, false),
+                    .l32ai => {
+                        const d = try self.tmp();
+                        try b.guestLoad(T, d, try self.alignedAddr(try self.addr(i.s, i.imm)), mo(.l, false, true));
+                        try self.setAr(i.t, d);
+                    },
                     .s8i => return self.store(.b),
                     .s16i => return self.store(.w),
-                    .s32i, .s32i_n, .s32ri => return self.store(.l),
+                    .s32i, .s32i_n, .s32nb => return self.store(.l),
+                    .s32ri => try b.guestStore(T, try self.alignedAddr(try self.addr(i.s, i.imm)), self.ar(i.t), mo(.l, false, true)),
                     .l32e, .s32e => {
                         const a = try self.addr(i.s, i.imm);
                         var m = mo(.l, false, true);
@@ -930,7 +1022,7 @@ pub fn Lifter(comptime cfg: Config) type {
                         try self.setAr(i.t, d);
                     },
                     .s32c1i => {
-                        const a = try self.local(try self.bin(.add, self.ar(i.s), try self.k(i.imm)));
+                        const a = try self.alignedAddr(try self.local(try self.bin(.add, self.ar(i.s), try self.k(i.imm))));
                         const v = try self.local(self.ar(i.t));
                         try self.call(.check_atomctl, null, &.{ try self.k(self.pc), a });
                         const old = try self.tmp();
@@ -1062,8 +1154,19 @@ pub fn Lifter(comptime cfg: Config) type {
                         try self.setAr(i.t, old);
                         return self.writeSr(i.imm, nv);
                     },
-                    .rur => try self.setAr(i.r, try self.local(try self.urReg(i.imm))),
-                    .wur => try b.mov(T, try self.urReg(i.imm), self.ar(i.t)),
+                    .rur => switch (i.imm) {
+                        // QEMU's translate_xur_f64: nothing, not even aR.
+                        UR.F64R_LO, UR.F64R_HI, UR.F64S => {},
+                        UR.FCR => try self.setAr(i.r, try self.local(try self.fcrReg())),
+                        UR.FSR => try self.setAr(i.r, try self.fp(.rfsr, &.{})),
+                        else => try self.setAr(i.r, try self.local(try self.urReg(i.imm))),
+                    },
+                    .wur => switch (i.imm) {
+                        UR.F64R_LO, UR.F64R_HI, UR.F64S => {},
+                        UR.FCR => _ = try self.fp(.wfcr, &.{self.ar(i.t)}),
+                        UR.FSR => _ = try self.fp(.wfsr, &.{self.ar(i.t)}),
+                        else => try b.mov(T, try self.urReg(i.imm), self.ar(i.t)),
+                    },
                     .rsil => {
                         const old = try self.tmp();
                         try self.call(.rsil, old, &.{try self.k(i.imm)});
@@ -1114,10 +1217,153 @@ pub fn Lifter(comptime cfg: Config) type {
                         return .end;
                     },
                     .mac16 => return self.mac16(),
+                    .andb, .andbc, .orb, .orbc, .xorb => {
+                        const br = try self.sr(SR.BR);
+                        const x = try self.bin(.shr, br, try self.k(i.s));
+                        const y = try self.bin(.shr, br, try self.k(i.t));
+                        const v = try self.bin(switch (i.op) {
+                            .andb => .bit_and,
+                            .andbc => .bit_andc,
+                            .orb => .bit_or,
+                            .orbc => .bit_orc,
+                            else => .bit_xor,
+                        }, x, y);
+                        try b.deposit(T, br, br, v, @intCast(i.r), 1);
+                    },
+                    .any4, .all4, .any8, .all8 => {
+                        // QEMU's translate_all: a carry out of the group.
+                        // The group is bs's aligned one (the operand's low
+                        // bits are not decoded).
+                        const n: u5 = if (i.op == .any4 or i.op == .all4) 4 else 8;
+                        const all = i.op == .all4 or i.op == .all8;
+                        const bs: u32 = i.s & ~@as(u32, n - 1);
+                        const br = try self.sr(SR.BR);
+                        const mask: u32 = ((@as(u32, 1) << n) - 1) << @intCast(bs);
+                        const m = try self.bin(.bit_and, br, try self.k(mask));
+                        const sum = try self.bin(.add, m, try self.k(if (all) @as(u32, 1) << @intCast(bs) else mask));
+                        const v = try self.bin(.shr, sum, try self.k(bs + n));
+                        try b.deposit(T, br, br, v, @intCast(i.t), 1);
+                    },
+                    .bf, .bt => {
+                        const v = try self.bin(.bit_and, try self.sr(SR.BR), try self.k(@as(u32, 1) << @intCast(i.s)));
+                        return self.brcond(if (i.op == .bf) .eq else .ne, v, try self.k(0), i.imm);
+                    },
+                    .movf, .movt => {
+                        const v = try self.bin(.bit_and, try self.sr(SR.BR), try self.k(@as(u32, 1) << @intCast(i.t)));
+                        const d = try self.tmp();
+                        try b.movcond(T, if (i.op == .movf) .eq else .ne, d, v, try self.k(0), self.ar(i.s), self.ar(i.r));
+                        try self.setAr(i.r, d);
+                    },
+                    // The FPU.
+                    .lsi, .lsip, .ssi, .ssip, .lsx, .lsxp, .ssx, .ssxp => {
+                        const post = i.op == .lsip or i.op == .ssip or i.op == .lsxp or i.op == .ssxp;
+                        const indexed = i.op == .lsx or i.op == .lsxp or i.op == .ssx or i.op == .ssxp;
+                        const off = if (indexed) self.ar(i.t) else try self.k(i.imm);
+                        const a = if (post) try self.local(self.ar(i.s)) else try self.local(try self.bin(.add, self.ar(i.s), off));
+                        const fr = try self.g.f(if (indexed) i.r else i.t);
+                        if (i.op == .lsi or i.op == .lsip or i.op == .lsx or i.op == .lsxp) {
+                            const d = try self.tmp();
+                            try b.guestLoad(T, d, a, mo(.l, false, true));
+                            try b.mov(T, fr, d);
+                        } else {
+                            try b.guestStore(T, a, fr, mo(.l, false, true));
+                        }
+                        if (post) try self.setAr(i.s, try self.bin(.add, a, off));
+                    },
+                    .add_s, .sub_s, .mul_s => {
+                        const o: Fp = switch (i.op) {
+                            .add_s => .add,
+                            .sub_s => .sub,
+                            else => .mul,
+                        };
+                        try b.mov(T, try self.g.f(i.r), try self.fp(o, &.{ try self.g.f(i.s), try self.g.f(i.t) }));
+                    },
+                    .madd_s, .msub_s => {
+                        const fr = try self.g.f(i.r);
+                        try b.mov(T, fr, try self.fp(if (i.op == .madd_s) .madd else .msub, &.{ fr, try self.g.f(i.s), try self.g.f(i.t) }));
+                    },
+                    .mkdadj_s => {
+                        const fr = try self.g.f(i.r);
+                        try b.mov(T, fr, try self.fp(.div_rev, &.{ fr, try self.g.f(i.s) }));
+                    },
+                    .mksadj_s => try b.mov(T, try self.g.f(i.r), try self.fp(.sqrt, &.{try self.g.f(i.s)})),
+                    // The divide and square root sequences' steps QEMU leaves
+                    // undone (MKDADJ.S and MKSADJ.S compute the whole result).
+                    .maddn_s, .divn_s, .div0_s, .sqrt0_s, .nexp01_s, .addexp_s => {},
+                    .round_s, .trunc_s, .floor_s, .ceil_s, .utrunc_s => {
+                        // QEMU's rounding mode, FCR's encoding: nearest, to
+                        // zero, up, down.
+                        const rm: u32 = switch (i.op) {
+                            .round_s => 0,
+                            .trunc_s, .utrunc_s => 1,
+                            .ceil_s => 2,
+                            else => 3,
+                        };
+                        try self.setAr(i.r, try self.fp(if (i.op == .utrunc_s) .ftoui else .ftoi, &.{ try self.g.f(i.s), try self.k(rm), try self.k(i.imm) }));
+                    },
+                    .float_s, .ufloat_s => try b.mov(T, try self.g.f(i.r), try self.fp(if (i.op == .float_s) .itof else .uitof, &.{ self.ar(i.s), try self.k(i.imm) })),
+                    .mov_s, .addexpm_s => try b.mov(T, try self.g.f(i.r), try self.g.f(i.s)),
+                    .abs_s => try b.binop(.bit_and, T, try self.g.f(i.r), try self.g.f(i.s), try self.k(0x7fffffff)),
+                    .neg_s => try b.binop(.bit_xor, T, try self.g.f(i.r), try self.g.f(i.s), try self.k(0x80000000)),
+                    .const_s => {
+                        const v = [4]u32{ 0x00000000, 0x3f800000, 0x40000000, 0x3f000000 };
+                        try b.movi(T, try self.g.f(i.r), v[i.imm % 4]);
+                    },
+                    .rfr => try self.setAr(i.r, try self.local(try self.g.f(i.s))),
+                    .wfr => try b.mov(T, try self.g.f(i.r), self.ar(i.s)),
+                    .un_s, .oeq_s, .ueq_s, .olt_s, .ult_s, .ole_s, .ule_s => {
+                        const o: Fp = switch (i.op) {
+                            .un_s => .un,
+                            .oeq_s => .oeq,
+                            .ueq_s => .ueq,
+                            .olt_s => .olt,
+                            .ult_s => .ult,
+                            .ole_s => .ole,
+                            else => .ule,
+                        };
+                        const res = try self.fp(o, &.{ try self.g.f(i.s), try self.g.f(i.t) });
+                        const br = try self.sr(SR.BR);
+                        try b.deposit(T, br, br, res, @intCast(i.r), 1);
+                    },
+                    .moveqz_s, .movnez_s, .movltz_s, .movgez_s => {
+                        const cc: ir.Cond = switch (i.op) {
+                            .moveqz_s => .eq,
+                            .movnez_s => .ne,
+                            .movltz_s => .lt,
+                            else => .ge,
+                        };
+                        const fr = try self.g.f(i.r);
+                        const d = try self.tmp();
+                        try b.movcond(T, cc, d, self.ar(i.t), try self.k(0), try self.g.f(i.s), fr);
+                        try b.mov(T, fr, d);
+                    },
+                    .movf_s, .movt_s => {
+                        const v = try self.bin(.bit_and, try self.sr(SR.BR), try self.k(@as(u32, 1) << @intCast(i.t)));
+                        const fr = try self.g.f(i.r);
+                        const d = try self.tmp();
+                        try b.movcond(T, if (i.op == .movf_s) .eq else .ne, d, v, try self.k(0), try self.g.f(i.s), fr);
+                        try b.mov(T, fr, d);
+                    },
                     else => return self.illegal(),
                 }
                 return .next;
             }
+
+            /// `HelperId.fp`: the operation `o` on up to three operands.
+            fn fp(self: *L, o: Fp, args: []const TempRef) !TempRef {
+                var all: [4]TempRef = undefined;
+                all[0] = try self.k(@intFromEnum(o));
+                for (args, 0..) |a, j| all[j + 1] = a;
+                const d = try self.tmp();
+                try self.call(.fp, d, all[0 .. args.len + 1]);
+                return d;
+            }
+
+            fn fcrReg(self: *L) !TempRef {
+                if (self.g.fcr == .none) self.g.fcr = try self.b.addGlobal("fcr", T, @offsetOf(State, "fcr"));
+                return self.g.fcr;
+            }
+
 
             fn urReg(self: *L, n: u32) !TempRef {
                 const field = if (n == UR.THREADPTR) "threadptr" else "expstate";
@@ -1138,6 +1384,11 @@ pub fn Lifter(comptime cfg: Config) type {
         };
     };
 }
+
+pub const freg_names = [16][]const u8{
+    "f0", "f1", "f2",  "f3",  "f4",  "f5",  "f6",  "f7",
+    "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
+};
 
 pub const areg_names = [16][]const u8{
     "a0", "a1", "a2",  "a3",  "a4",  "a5",  "a6",  "a7",

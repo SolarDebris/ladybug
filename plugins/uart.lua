@@ -135,6 +135,9 @@ function pl011.read(self, dev, offset, size)
     return ids[self.id][(offset - ID) // 4 + 1]
   end
   if offset == DR then
+    -- pl011_read_rxdata's qemu_chr_fe_accept_input: qemu_notify_event,
+    -- which under -icount ends the running vCPU's turn (PLAN.md M25 MC-3).
+    dev:notify_event()
     if self.rx == "fuzz" then
       local v = dev:fuzz_input(1)
       return v and (v & 0xff) or 0
