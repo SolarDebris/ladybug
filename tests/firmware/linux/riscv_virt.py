@@ -16,6 +16,13 @@ oracle_riscv.GC_CPU64 (F, D, Zba, Zbb, Zbc, Zbs, Zicond), and
 machines/riscv64gc-virt-linux.json / .dtb; its transcript is
 linux/expected/riscv64gc-virt.qemu.console.
 
+--h is the hypervisor extension's (PLAN.md M24, RVF-4): firmware/
+build_riscv64h.sh's images (the gc userland with kvmtool, a kernel with
+KVM, and that kernel without an initramfs as the guest, which init boots
+under lkvm to its panic before the shell), qemu-system-riscv64 with
+oracle_riscv.H_CPU64 and machines/riscv64h-virt-linux.json / .dtb; its
+transcript is linux/expected/riscv64h-virt.qemu.console.
+
 The images come from firmware/build_riscv32.sh (Buildroot 2025.11.3: an
 RV32IMAC soft-float musl userland as the initramfs of Linux 6.12.47's
 rv32_defconfig, and OpenSBI 1.6's fw_dynamic), in
@@ -47,6 +54,9 @@ Modes:
                    (its stderr, the fault log, goes to OUT.stderr)
   --check FILE     check a console transcript (from QEMU or ladybug) against
                    the boot milestones below, in order; exit 0 if all are there
+  --record OUT --compare FILE
+                   ... and the transcript must be FILE's byte for byte (the
+                   QEMU one recorded: every timestamp too)
 """
 from __future__ import annotations
 
@@ -61,7 +71,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tests", "firmware"))
-from oracle_riscv import CPU, CPU64, GC_CPU64  # noqa: E402
+from oracle_riscv import CPU, CPU64, GC_CPU64, H_CPU64  # noqa: E402
 
 IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv32")
 MACHINE = os.path.join(REPO, "machines", "riscv-virt-linux.json")
@@ -76,15 +86,17 @@ QEMU = "qemu-system-riscv32"
 XLEN = 32
 
 
-def configure(xlen, smp=1, gc=False):
+def configure(xlen, smp=1, gc=False, h=False):
     """Point the module at RV64's images, machine and QEMU, at the
     two-hart machine (PLAN.md M19) for --smp 2, at RV64GC's (M24) for
-    --gc."""
+    --gc, at the KVM boot (M24 RVF-4) for --h."""
     global IMAGES, MACHINE, DTB, QEMU_ARGS, QEMU, XLEN, MILESTONES
-    if xlen == 64 or gc:
+    if xlen == 64 or gc or h:
         configure64()
-    if gc:
+    if gc or h:
         configure_gc()
+    if h:
+        configure_h()
     if smp == 2:
         configure_smp(xlen)
 
@@ -106,6 +118,34 @@ def configure_gc():
     MILESTONES[i:i] = [r"^fp: 1469\.77\d+ 4\.27854\d+ 1\.41421356\d+$",
                        r"^fp: 2\.71828\d+ 3\.14\d+ -7 142857142$",
                        r"^fp: inf -inf 3\.333333e-01 0\.667 0$"]
+
+
+def configure_h():
+    """The KVM boot (PLAN.md M24, RVF-4): the H hart, its images, machine
+    and tree (on configure_gc's); KVM finds H, and the guest's boot under
+    lkvm -- its kernel's banner, its panic, lkvm's goodbye -- comes before
+    the login."""
+    global IMAGES, MACHINE, DTB, QEMU_ARGS, MILESTONES
+    old_images, old_dtb = IMAGES, DTB
+    IMAGES = os.path.join(REPO, "firmware", "images", "linux", "riscv64h")
+    MACHINE = os.path.join(REPO, "machines", "riscv64h-virt-linux.json")
+    DTB = os.path.join(REPO, "machines", "riscv64h-virt-linux.dtb")
+    QEMU_ARGS = [H_CPU64 if a == GC_CPU64 else DTB if a == old_dtb else
+                 os.path.join(IMAGES, "fw_dynamic.bin") if a == os.path.join(old_images, "fw_dynamic.bin") else a
+                 for a in QEMU_ARGS]
+    MILESTONES = [m.replace("rv64imafdc", "rv64imafdch").replace("acdfim", "acdfhim")
+                  .replace("ladybug riscv64gc", "ladybug riscv64h") for m in MILESTONES
+                  if not m.startswith("^fp: ")]
+    i = MILESTONES.index(r"Serial: 8250/16550 driver")
+    MILESTONES[i:i] = [r"kvm \[1\]: hypervisor extension available",
+                       r"kvm \[1\]: using Sv48x4 G-stage page table format"]
+    i = MILESTONES.index(r"Welcome to Buildroot|ladybug riscv64h")
+    MILESTONES[i:i] = [r"^kvm: starting the guest$",
+                       r"Linux version 6\.12\.47 ",
+                       r"Machine model: linux,dummy-virt",
+                       r"Kernel panic - not syncing",
+                       r"Info: KVM session ended normally\.",
+                       r"^kvm: lkvm exited \(0\)$"]
 
 
 def configure64():
@@ -242,19 +282,33 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--record")
     ap.add_argument("--check")
+    ap.add_argument("--compare", help="with --record: the transcript must be this one's")
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
     ap.add_argument("--machine", help="with --ladybug: the machine file")
     ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="harts (2: the M19 machine)")
     ap.add_argument("--gc", action="store_true", help="RV64GC's boot (PLAN.md M24)")
+    ap.add_argument("--h", action="store_true", help="the KVM boot on the H hart (PLAN.md M24 RVF-4)")
     a = ap.parse_args(argv)
-    configure(a.xlen, a.smp, a.gc)
+    configure(a.xlen, a.smp, a.gc, a.h)
     if a.record:
         if not os.path.exists(image()):
-            print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}{'gc' if a.gc else ''}.sh)")
+            print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}{'h' if a.h else 'gc' if a.gc else ''}.sh)")
             return 2
-        return record(a.record, a.timeout, a.ladybug, a.machine)
+        rc = record(a.record, a.timeout, a.ladybug, a.machine)
+        if rc == 0 and a.compare:
+            got = open(a.record, encoding="latin-1").read()
+            want = open(a.compare, encoding="latin-1").read()
+            if got != want:
+                gl, wl = got.split("\n"), want.split("\n")
+                at = next((i for i, (x, y) in enumerate(zip(gl, wl)) if x != y), min(len(gl), len(wl)))
+                print(f"differs from {a.compare} at line {at + 1}:")
+                print("  want:", wl[at] if at < len(wl) else "(end)")
+                print("  got: ", gl[at] if at < len(gl) else "(end)")
+                return 1
+            print(f"identical to {a.compare}")
+        return rc
     if a.check:
         missing = check(open(a.check, encoding="latin-1").read())
         for m in missing:

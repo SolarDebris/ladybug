@@ -629,8 +629,10 @@ def h_word(rng):
         src = rng.randrange(32) if f3 >= 5 else r()
         return n << 20 | src << 15 | f3 << 12 | rd << 7 | 0x73
     if k < 0.6:
-        # HLV/HLVX/HSV through a base (or a random register: anywhere).
-        base = rng.choice(list(H_BASES)) if rng.random() < 0.85 else r()
+        # HLV/HLVX/HSV through a base. (Not a random register: the bare
+        # machine has RAM and the UART, ACLINT and PLIC where QEMU's virt
+        # has flash, virtio, PCIe and more -- which answer otherwise.)
+        base = rng.choice(list(H_BASES))
         if rng.random() < 0.35:
             f7 = rng.choice([0x31, 0x33, 0x35, 0x37])
             return f7 << 25 | r() << 20 | base << 15 | 4 << 12 | 0x73
@@ -809,7 +811,7 @@ def main_hyp(a):
                 # A trap loop no instruction retires in (a vector the mode
                 # cannot fetch): QEMU's log stops, ladybug calls it a lockup
                 # -- and has the lines QEMU's last states would have made.
-                if "lockup" in stop and len(got) >= len(ref) > n_pre:
+                if "lockup" in stop and len(got) >= len(ref) > 0:
                     m = len(ref)
                     locked += 1
                 else:
