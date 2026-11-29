@@ -603,7 +603,8 @@ pub const Cpu = struct {
                 const g = self.gic orelse return false;
                 const hcr = self.hcrEff();
                 const virt = self.state.el <= 1 and hcr & HCR.TGE == 0 and
-                    (hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI or hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF);
+                    ((hcr & HCR.IMO != 0 and (hcr & HCR.VI != 0 or g.virqOut())) or
+                        (hcr & HCR.FMO != 0 and (hcr & HCR.VF != 0 or g.vfiqOut())));
                 return g.irqOut() or g.fiqOut() or virt;
             },
         }
@@ -1291,8 +1292,11 @@ pub const Cpu = struct {
         // EL1, masked by PSTATE.I/F (QEMU's order: VIRQ before VFIQ).
         const hcr = self.hcrEff();
         const virt_ok = s.el <= 1 and hcr & HCR.TGE == 0;
-        const virq = virt_ok and hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI;
-        const vfiq = virt_ok and hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF;
+        // ... or the GIC's virtual CPU interface signals (PLAN.md M25 EL-1).
+        const gv = if (g) |x| x.virqOut() else false;
+        const gf = if (g) |x| x.vfiqOut() else false;
+        const virq = virt_ok and hcr & HCR.IMO != 0 and (hcr & HCR.VI != 0 or gv);
+        const vfiq = virt_ok and hcr & HCR.FMO != 0 and (hcr & HCR.VF != 0 or gf);
         if (virq and s.daif & 2 == 0) {
             settle.run();
             self.takeExceptionTo(1, .irq, s.pc, null, null);
