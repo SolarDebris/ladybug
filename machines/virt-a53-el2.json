@@ -16,7 +16,9 @@
     "kind": "gicv2",
     "base": "0x08000000",
     "cpu_base": "0x08010000",
-    "msi_base": "0x08020000"
+    "msi_base": "0x08020000",
+    "hyp_base": "0x08030000",
+    "vcpu_base": "0x08040000"
   },
   "peripherals": [
     {

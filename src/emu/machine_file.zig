@@ -156,7 +156,10 @@ pub const Machine = struct {
     /// "base": <distributor>, "redist_base": <redistributor> }` (AArch64
     /// only; the redistributor defaulting to base + 0xa0000, QEMU's virt
     /// layout); a GICv2 may have `"msi_base"`, a GICv2m MSI frame there
-    /// (QEMU's virt: 0x08020000, SPIs 80-143); RISC-V: `{ "kind": "clint", "base": <ACLINT> }`, or `{
+    /// (QEMU's virt: 0x08020000, SPIs 80-143), and on a core with EL2
+    /// `"hyp_base"` and `"vcpu_base"`, the virtualization extension's GICH
+    /// and GICV (QEMU's virt,virtualization=on: 0x08030000, 0x08040000; the
+    /// maintenance interrupt PPI 25; PLAN.md M25 EL-1); RISC-V: `{ "kind": "clint", "base": <ACLINT> }`, or `{
     /// "kind": "plic", "base": <PLIC>, "clint_base": <ACLINT> }` -- with a
     /// PLIC a peripheral's `"irq": n` is its source n), the boot convention ("bare"
     /// or "linux"), and whether the vectors start high (SCTLR.V at reset).
@@ -212,7 +215,7 @@ pub const Machine = struct {
 
     pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
-    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null, msi_base: ?u64 = null };
+    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null, msi_base: ?u64 = null, hyp_base: ?u64 = null, vcpu_base: ?u64 = null };
     /// `microvm`: x86, QEMU's microvm board's interrupt controllers in
     /// the core -- the i8259 pair, the IOAPIC (0xfec00000) and the local
     /// APIC at `base` (0xfee00000) -- with a peripheral's `"irq": n` its
@@ -548,6 +551,8 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .redist_base = try optNumber(o, "redist_base", diag),
             .clint_base = try optNumber(o, "clint_base", diag),
             .msi_base = try optNumber(o, "msi_base", diag),
+            .hyp_base = try optNumber(o, "hyp_base", diag),
+            .vcpu_base = try optNumber(o, "vcpu_base", diag),
         };
     }
     if (try optString(obj, "boot", diag)) |v| m.boot = std.meta.stringToEnum(Machine.Boot, v) orelse {

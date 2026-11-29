@@ -85,6 +85,7 @@ ARCHES = {
         boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt",
                 "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on",
                 "t_el3b": "virt,secure=on,virtualization=on", "t_el2b": "virt,virtualization=on",
+                "t_el2c": "virt,virtualization=on", "t_vgic": "virt,virtualization=on",
                 "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on"},
         # t_smp3 has two cores.
         qemu_test_extra={"t_smp3": ["-smp", "2"]},
@@ -95,12 +96,16 @@ ARCHES = {
                    "t_el2": "../../../machines/virt-a53-el2.json",
                    "t_el3b": "../../../machines/virt-a53-secure.json",
                    "t_el2b": "../../../machines/virt-a53-el2.json",
+                   "t_el2c": "../../../machines/virt-a53-el2.json",
+                   "t_vgic": "../../../machines/virt-a53-el2.json",
                    "t_cnthctl": "../../../machines/virt-a53-el2.json",
                    "t_smp3": "../../../machines/virt-a53-secure-smp2.json"},
         otest_flags={"t_el3": ["--board", "virt,secure=on,virtualization=on"],
                      "t_el2": ["--board", "virt,virtualization=on"],
                      "t_el3b": ["--board", "virt,secure=on,virtualization=on"],
                      "t_el2b": ["--board", "virt,virtualization=on"],
+                     "t_el2c": ["--board", "virt,virtualization=on"],
+                     "t_vgic": ["--board", "virt,virtualization=on"],
                      "t_cnthctl": ["--board", "virt,virtualization=on"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(

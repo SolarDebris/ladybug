@@ -84,6 +84,13 @@ The flags (`nf`, `zf`, `cf`, `vf`, `qf`) are separate fields holding 0 or
   tests/firmware/oracle_a64.py pins: `pc x0..x30 sp` in %016x, then
   `nzcv` (N<<3 | Z<<2 | C<<1 | V), `el`, `daif` and `spsel` in %x. The
   SIMD&FP registers are `v0..v63`: Q<n> is v<2n> (low half) and v<2n+1>.
+  With `aa32` set the core is in AArch32 at EL0 (PLAN.md M25 EL-2): r0-r14
+  are the low words of `x0..x14` and r15 of `pc`, D<n> is v<n>, and the
+  CPSR is N<<31 | Z<<30 | C<<29 | V<<28 | Q<<27 | (itstate & 3)<<25 |
+  (ge & 0xf)<<16 | ((itstate & 0xff)>>2)<<10 | (daif & 7)<<6 | cpsr_ctl
+  (M, T, E and IL); the line after an instruction that leaves the core
+  there is QEMU's AArch32 dump instead: `pc` in %016x, then `r0..r12 sp lr
+  cpsr` in %08x (with FLAG_FP, `d0..d31` and `fpscr`).
 - MIPS32 (`mips32`), `status`: CP0 Status (not in the state words). Its
   text line is the one tests/firmware/oracle_mips.py pins: `pc r1..r31 hi
   lo` in %08x. A branch and its delay slot are two lines, the branch's

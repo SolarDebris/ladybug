@@ -127,6 +127,8 @@ pub const Gic = struct {
     sgi_src: [16]u8 = @splat(0),
     peers: ?*Peers = null,
     space: ?*AddressSpace = null,
+    /// The virtualization extension's state, this CPU's (`addVirt`).
+    virt: Virt = .{},
 
     pub const Peers = struct {
         gics: [AddressSpace.max_cores]*Gic = undefined,
@@ -1110,6 +1112,301 @@ pub const Gic = struct {
         }
         self.notify.func(self.notify.ctx);
     }
+
+    // -- the virtualization extension (PLAN.md M25 EL-1) ---------------------
+    //
+    // QEMU's (hw/intc/arm_gic.c, has-virtualization-extensions): GICH, the
+    // hypervisor's view of four list registers per CPU, and GICV, a GICv2
+    // CPU interface over them for the guest (Secure, no Security
+    // Extensions, five priority bits). Its outputs are the CPU's virtual
+    // IRQ and FIQ (`virqOut`, `vfiqOut`) and the maintenance interrupt,
+    // PPI 25. As in QEMU they are recomputed (`updateVirt`) only by GICH and
+    // GICV accesses, never by the distributor.
+
+    pub const PPI_MAINT: u32 = 25;
+    pub const HYP_SIZE: u32 = 0x1000;
+    pub const VCPU_SIZE: u32 = 0x2000;
+    const NUM_LRS = 4;
+
+    pub const Virt = struct {
+        hcr: u32 = 0,
+        /// LR0-LR3, and the cell QEMU's bound check (`> num_lrs`) leaves
+        /// at 0x110: kept, never used.
+        lr: [NUM_LRS + 1]u32 = @splat(0),
+        apr: u32 = 0,
+        misr: u32 = 0,
+        ctlr: u32 = 0,
+        pmr: u32 = 0,
+        bpr: u32 = 2,
+        abpr: u32 = 3,
+        running: u32 = 0x100,
+        pending: u32 = SPURIOUS,
+        irq: bool = false,
+        fiq: bool = false,
+    };
+
+    /// Map GICH and GICV (QEMU's virt: 0x08030000, 0x08040000).
+    pub fn addVirt(self: *Gic, space: *AddressSpace, hyp_base: u32, vcpu_base: u32) !void {
+        try space.addMmio("gic_hyp", hyp_base, HYP_SIZE, .{ .ctx = self, .read = hypRead, .write = hypWrite });
+        try space.addMmio("gic_vcpu", vcpu_base, VCPU_SIZE, .{ .ctx = self, .read = vcpuRead, .write = vcpuWrite });
+    }
+
+    pub fn virqOut(self: *const Gic) bool {
+        return self.virt.irq;
+    }
+
+    pub fn vfiqOut(self: *const Gic) bool {
+        return self.virt.fiq;
+    }
+
+    fn lrState(e: u32) u32 {
+        return (e >> 28) & 3;
+    }
+
+    fn lrPrio(e: u32) u32 {
+        return ((e >> 23) & 0x1f) << 3;
+    }
+
+    fn lrGrp1(e: u32) bool {
+        return e & (1 << 30) != 0;
+    }
+
+    fn lrHw(e: u32) bool {
+        return e & (1 << 31) != 0;
+    }
+
+    /// Invalid with EOI set and not a hardware interrupt: an EISR bit.
+    fn lrIsEoi(e: u32) bool {
+        return lrState(e) == 0 and !lrHw(e) and e & (1 << 19) != 0;
+    }
+
+    /// Invalid and not waiting to report an EOI: an ELRSR bit.
+    fn lrIsFree(e: u32) bool {
+        return lrState(e) == 0 and (lrHw(e) or e & (1 << 19) == 0);
+    }
+
+    /// The first list register holding `id` in any state but invalid.
+    fn lrOf(self: *Gic, id: u32) ?*u32 {
+        for (self.virt.lr[0..NUM_LRS]) |*e| {
+            if (e.* & 0x3ff == id and lrState(e.*) != 0) return e;
+        }
+        return null;
+    }
+
+    /// The running priority from GICH_APR (one bit per group priority).
+    fn virtRunning(apr: u32) u32 {
+        return if (apr == 0) 0x100 else @as(u32, @ctz(apr)) << 3;
+    }
+
+    /// QEMU's gic_update_virt: the highest-priority pending list register
+    /// (State pending, not active and pending; the lowest index of the
+    /// lowest priority), what IAR would return, the virtual IRQ/FIQ, then
+    /// MISR and the maintenance interrupt.
+    fn updateVirt(self: *Gic) void {
+        const v = &self.virt;
+        v.pending = SPURIOUS;
+        v.irq = false;
+        v.fiq = false;
+        if (v.hcr & 1 != 0 and v.ctlr & 3 != 0) {
+            var top: ?u32 = null;
+            var bp: u32 = 0x100;
+            for (v.lr[0..NUM_LRS]) |e| {
+                if (lrState(e) != 1) continue;
+                if (lrPrio(e) < bp) {
+                    bp = lrPrio(e);
+                    top = e;
+                }
+            }
+            if (top) |e| if (bp < v.pmr) {
+                v.pending = e & 0x3ff;
+                const g1 = lrGrp1(e);
+                if (bp < v.running and v.ctlr & (if (g1) @as(u32, 2) else 1) != 0) {
+                    if (!g1 and v.ctlr & 8 != 0) v.fiq = true else v.irq = true;
+                }
+            };
+        }
+        var eoi: u32 = 0;
+        var valid: u32 = 0;
+        var pend: u32 = 0;
+        for (v.lr[0..NUM_LRS]) |e| {
+            if (lrIsEoi(e)) eoi += 1;
+            if (lrState(e) != 0) valid += 1;
+            if (lrState(e) == 1) pend += 1;
+        }
+        const h = v.hcr;
+        var m: u32 = 0;
+        if (eoi != 0) m |= 1;
+        if (h & 2 != 0 and valid < 2) m |= 2;
+        if (h & 4 != 0 and h >> 27 != 0) m |= 4;
+        if (h & 8 != 0 and pend == 0) m |= 8;
+        if (h & 0x10 != 0 and v.ctlr & 1 != 0) m |= 0x10;
+        if (h & 0x20 != 0 and v.ctlr & 1 == 0) m |= 0x20;
+        if (h & 0x40 != 0 and v.ctlr & 2 != 0) m |= 0x40;
+        if (h & 0x80 != 0 and v.ctlr & 2 == 0) m |= 0x80;
+        v.misr = m;
+        self.setInput(PPI_MAINT, h & 1 != 0 and m != 0);
+        self.notify.func(self.notify.ctx);
+    }
+
+    fn hypRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
+        _ = size;
+        const self = view(ctx);
+        const v = &self.virt;
+        const a: u32 = @truncate(offset);
+        return switch (a) {
+            0x00 => v.hcr,
+            0x04 => 0x9000_0003, // VTR: four LRs, five priority and preemption bits
+            0x08 => (v.ctlr & 0x3ff) | (v.abpr << 18) | (v.bpr << 21) | ((v.pmr >> 3) << 27),
+            0x10 => v.misr,
+            0x20 => blk: {
+                var r: u32 = 0;
+                for (v.lr[0..NUM_LRS], 0..) |e, i| {
+                    if (lrIsEoi(e)) r |= @as(u32, 1) << @intCast(i);
+                }
+                break :blk r;
+            },
+            0x30 => blk: {
+                var r: u32 = 0;
+                for (v.lr[0..NUM_LRS], 0..) |e, i| {
+                    if (lrIsFree(e)) r |= @as(u32, 1) << @intCast(i);
+                }
+                break :blk r;
+            },
+            0xf0 => v.apr,
+            0x100...0x110 => if (a & 3 == 0) v.lr[(a - 0x100) / 4] else 0,
+            else => 0,
+        };
+    }
+
+    fn hypWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
+        _ = size;
+        const self = view(ctx);
+        const v = &self.virt;
+        const a: u32 = @truncate(offset);
+        const x: u32 = @truncate(value);
+        switch (a) {
+            0x00 => v.hcr = x & 0xf800_00ff,
+            0x08 => {
+                v.ctlr = x & 0x21f;
+                v.abpr = @max((x >> 18) & 7, 3);
+                v.bpr = @max((x >> 21) & 7, 2);
+                v.pmr = ((x >> 27) << 3) & 0xf8;
+            },
+            0xf0 => {
+                v.apr = x;
+                v.running = virtRunning(x);
+            },
+            0x100...0x110 => {
+                if (a & 3 != 0) return;
+                v.lr[(a - 0x100) / 4] = x & 0xff8f_ffff;
+            },
+            else => return,
+        }
+        self.updateVirt();
+    }
+
+    /// GICV_IAR: the pending list register QEMU would pick, active (its
+    /// group priority set in APR, the running priority), not pending.
+    fn virtAcknowledge(self: *Gic) u32 {
+        const v = &self.virt;
+        const id = v.pending;
+        if (id >= 1020) return id;
+        const e = self.lrOf(id) orelse return SPURIOUS;
+        if (lrGrp1(e.*) and v.ctlr & 4 == 0) return 1022;
+        const p = lrPrio(e.*);
+        if (p >= v.running) return SPURIOUS;
+        const b: u5 = @intCast(if (lrGrp1(e.*) and v.ctlr & 0x10 == 0) v.abpr - 1 else v.bpr);
+        const gp = p & (@as(u32, 0xffff_ffff) << (b + 1));
+        v.apr |= @as(u32, 1) << @intCast((gp >> 3) & 31);
+        v.running = gp;
+        e.* = (e.* | (2 << 28)) & ~@as(u32, 1 << 28);
+        const r = if (id < 16) id | (((e.* >> 10) & 7) << 10) else id;
+        self.updateVirt();
+        return r;
+    }
+
+    /// A list register's interrupt deactivated: with HW its physical one
+    /// in the distributor (no update of the physical side, as QEMU); with
+    /// EOI set, the register now reports it (EISR, MISR.EOI).
+    fn virtClearActive(self: *Gic, e: *u32) void {
+        e.* &= ~@as(u32, 2 << 28);
+        if (!lrHw(e.*)) return;
+        const phys = (e.* >> 10) & 0x3ff;
+        if (phys < 16 or phys >= 1020) return;
+        if (self.hasSecurity() and !get(&self.group, phys)) return;
+        if (phys < 32) put(&self.active, phys, false) else self.setActiveWord(phys / 32, @as(u32, 1) << @intCast(phys % 32), false);
+    }
+
+    fn vcpuRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
+        _ = size;
+        const self = view(ctx);
+        const v = &self.virt;
+        const a: u32 = @truncate(offset & ~@as(u64, 3));
+        return switch (a) {
+            0x00 => v.ctlr,
+            0x04 => v.pmr,
+            0x08 => v.bpr,
+            0x0c => self.virtAcknowledge(),
+            0x14 => @min(v.running, 0xff),
+            0x18 => blk: {
+                const id = v.pending;
+                if (id >= 1020) break :blk id;
+                const e = self.lrOf(id) orelse break :blk SPURIOUS;
+                break :blk if (lrGrp1(e.*) and v.ctlr & 4 == 0) 1022 else id;
+            },
+            0x1c => v.abpr,
+            0xd0 => v.apr,
+            0xfc => 0x0002_043b,
+            else => 0,
+        };
+    }
+
+    fn vcpuWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
+        _ = size;
+        const self = view(ctx);
+        const v = &self.virt;
+        const a: u32 = @truncate(offset & ~@as(u64, 3));
+        const x: u32 = @truncate(value);
+        switch (a) {
+            0x00 => v.ctlr = x & (if (self.hasSecurity()) @as(u32, 0x61f) else 0x21f),
+            0x04 => v.pmr = x & 0xf8,
+            0x08 => v.bpr = @max(x & 7, 2),
+            0x10 => {
+                // EOIR: the priority drop always; with EOImode 0 the
+                // deactivation too -- or, naming nothing active, EOICount.
+                const id = x & 0x3ff;
+                if (id >= 1020) return;
+                const dropped = v.running < 0x100;
+                if (v.apr != 0) v.apr &= v.apr - 1;
+                v.running = virtRunning(v.apr);
+                if (v.ctlr & (1 << 9) == 0) {
+                    const e = self.lrActive(id);
+                    if (e) |lr| self.virtClearActive(lr) else if (dropped) v.hcr +%= 1 << 27;
+                }
+            },
+            0x1c => v.abpr = @max(x & 7, 1),
+            0xd0 => {
+                v.apr = x;
+                v.running = virtRunning(x);
+            },
+            0x1000 => {
+                // DIR: with EOImode 1 only.
+                const id = x & 0x3ff;
+                if (id >= 1020 or v.ctlr & (1 << 9) == 0) return;
+                if (self.lrActive(id)) |lr| self.virtClearActive(lr) else v.hcr +%= 1 << 27;
+            },
+            else => return,
+        }
+        self.updateVirt();
+    }
+
+    /// The first list register holding `id` active (or active and pending).
+    fn lrActive(self: *Gic, id: u32) ?*u32 {
+        for (self.virt.lr[0..NUM_LRS]) |*e| {
+            if (e.* & 0x3ff == id and lrState(e.*) & 2 != 0) return e;
+        }
+        return null;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1407,4 +1704,29 @@ test "GICv2m: MSI_TYPER names SPIs 80-143, MSI_SETSPI_NS pulses one, out of rang
     Gic.v2mWrite(&g, 0x040, 4, 79);
     Gic.v2mWrite(&g, 0x040, 4, 144);
     try testing.expect(!g.irqOut());
+}
+
+test "the virtual CPU interface: a list register signalled, acknowledged, EOI maintenance" {
+    var g = testGic();
+    const hw = Gic.hypWrite;
+    const hr = Gic.hypRead;
+    // LR0: virtual INTID 40, pending, priority 0x50, EOI maintenance.
+    hw(&g, 0x100, 4, 40 | (1 << 19) | ((0x50 >> 3) << 23) | (1 << 28));
+    try testing.expect(!g.virqOut()); // GICH_HCR.En clear
+    hw(&g, 0x08, 4, 1 | (0x1f << 27)); // VMCR: EnGrp0, PMR 0xf8
+    hw(&g, 0x00, 4, 1);
+    try testing.expect(g.virqOut());
+    try testing.expectEqual(@as(u64, 0xe), hr(&g, 0x30, 4)); // ELRSR: LR0 in use
+    try testing.expectEqual(@as(u64, 40), Gic.vcpuRead(&g, 0x0c, 4));
+    try testing.expect(!g.virqOut());
+    try testing.expectEqual(@as(u64, 0x50), Gic.vcpuRead(&g, 0x14, 4)); // RPR
+    try testing.expect(!g.inputLevel(Gic.PPI_MAINT));
+    Gic.vcpuWrite(&g, 0x10, 4, 40);
+    // Deactivated with EOI set: EISR, MISR.EOI, and the maintenance PPI.
+    try testing.expectEqual(@as(u64, 1), hr(&g, 0x20, 4));
+    try testing.expectEqual(@as(u64, 1), hr(&g, 0x10, 4));
+    try testing.expect(g.inputLevel(Gic.PPI_MAINT));
+    hw(&g, 0x100, 4, 0);
+    try testing.expect(!g.inputLevel(Gic.PPI_MAINT));
+    try testing.expectEqual(@as(u64, 0x9000_0003), hr(&g, 0x04, 4));
 }

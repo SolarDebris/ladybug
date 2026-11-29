@@ -50,6 +50,12 @@ const ShiftType = decode.ShiftType;
 /// its helpers work on. Fields a profile does not have are null.
 pub const Layout = struct {
     r: u32,
+    /// Bytes from one of r0-r14 to the next: 4, or 8 where they are the
+    /// low words of 64-bit registers (AArch32 at EL0 on an AArch64 core,
+    /// r0-r14 over x0-x14: PLAN.md M25 EL-2).
+    stride: u32 = 4,
+    /// Where r15 lives, if not after r14 (the AArch64 core's PC).
+    pc: ?u32 = null,
     nf: u32,
     zf: u32,
     cf: u32,
@@ -142,7 +148,8 @@ pub const HelperId = enum(u32) {
     bx_write_pc,
     /// (pc, encoding): stop on an instruction ladybug cannot run.
     undefined_insn,
-    /// (pc): SVC. The lifter has already pointed PC at the next instruction.
+    /// (pc, imm): SVC. The lifter has already pointed PC at the next
+    /// instruction.
     svc,
     /// (pc): WFI. Likewise.
     wfi,
@@ -250,7 +257,8 @@ const reg_names = [16][]const u8{ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"
 fn globals(b: *Block, l: Layout) !G {
     var g: G = undefined;
     for (0..16) |i| {
-        g.r[i] = try b.addGlobal(reg_names[i], .i32, l.r + @as(u32, @intCast(i)) * 4);
+        const at = if (i == 15 and l.pc != null) l.pc.? else l.r + @as(u32, @intCast(i)) * l.stride;
+        g.r[i] = try b.addGlobal(reg_names[i], .i32, at);
     }
     g.nf = try b.addGlobal("NF", .i32, l.nf);
     g.zf = try b.addGlobal("ZF", .i32, l.zf);
@@ -1172,7 +1180,7 @@ const L = struct {
             .svc => blk: {
                 // The exception returns to the next instruction.
                 try self.b.movi(.i32, self.g.r[15], self.next);
-                try self.call(.svc, null, &.{try self.c(self.pc)}, .{});
+                try self.call(.svc, null, &.{ try self.c(self.pc), try self.c(i.imm) }, .{});
                 try self.b.exitTb(0);
                 break :blk .jumped;
             },

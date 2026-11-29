@@ -89,6 +89,13 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             return b.fail("cannot map the GICv2m frame: {t}", .{e});
         };
     };
+    // The GICv2's virtualization extension (PLAN.md M25 EL-1).
+    if (desc.interrupt_controller) |ic| if (ic.hyp_base) |h| {
+        const g = if (ic.kind == .gicv2 and desc.el_max >= 2) cpu.gic else null;
+        (g orelse return b.fail("{s}: \"hyp_base\" needs a GICv2 and EL2", .{opts.machine_path})).addVirt(&b.s.sys.space, @truncate(h), @truncate(ic.vcpu_base orelse h + 0x10000)) catch |e| {
+            return b.fail("cannot map the GIC's virtual interface: {t}", .{e});
+        };
+    };
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(@intCast(at));
