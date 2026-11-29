@@ -313,6 +313,7 @@ pub fn Engine(comptime Arch: type) type {
         pub const evict = cache_ops.evict;
         pub const invalidateWritten = cache_ops.invalidateWritten;
         pub const unlinkFrom = cache_ops.unlinkFrom;
+        pub const dropDead = cache_ops.dropDead;
         pub const freeTb = cache_ops.freeTb;
         pub const freeDeferred = cache_ops.freeDeferred;
         pub const codeHalf = cache_ops.codeHalf;
