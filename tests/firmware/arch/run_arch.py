@@ -86,9 +86,10 @@ ARCHES = {
                 "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on",
                 "t_el3b": "virt,secure=on,virtualization=on", "t_el2b": "virt,virtualization=on",
                 "t_el2c": "virt,virtualization=on", "t_vgic": "virt,virtualization=on",
-                "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on"},
-        # t_smp3 has two cores.
-        qemu_test_extra={"t_smp3": ["-smp", "2"]},
+                "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on",
+                "t_smp4": "virt,secure=on,virtualization=on"},
+        # t_smp3 and t_smp4 have two cores.
+        qemu_test_extra={"t_smp3": ["-smp", "2"], "t_smp4": ["-smp", "2"]},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
         # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
@@ -99,7 +100,8 @@ ARCHES = {
                    "t_el2c": "../../../machines/virt-a53-el2.json",
                    "t_vgic": "../../../machines/virt-a53-el2.json",
                    "t_cnthctl": "../../../machines/virt-a53-el2.json",
-                   "t_smp3": "../../../machines/virt-a53-secure-smp2.json"},
+                   "t_smp3": "../../../machines/virt-a53-secure-smp2.json",
+                   "t_smp4": "../../../machines/virt-a53-secure-smp2.json"},
         otest_flags={"t_el3": ["--board", "virt,secure=on,virtualization=on"],
                      "t_el2": ["--board", "virt,virtualization=on"],
                      "t_el3b": ["--board", "virt,secure=on,virtualization=on"],
@@ -283,7 +285,7 @@ ORACLE_RETRIES = 2
 
 # t_cnthctl reads the counters (QEMU's real time); t_smp3's two cores
 # interleave as each scheduler has them.
-TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3", "t_cnthctl", "t_smp3"}
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3", "t_cnthctl", "t_smp3", "t_smp4"}
 FIRMWARE = os.path.dirname(HERE)
 
 

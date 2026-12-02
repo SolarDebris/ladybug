@@ -7408,6 +7408,20 @@ the fork's 9.2 sources beside them.
      `timebase.boot_ticks` 6 starts the scheduler's clock there
      (`smp_boot_ticks`; the single-core machines' traces are QEMU's from
      the Image's entry and keep 0).
+- *EX-2.* GICv2 (a/gic.zig `pendSpi`, `pendingWordAll`, `retarget`): an
+  SPI's pending latch per CPU as designed, and -- found by the test, as
+  QEMU's arm_gic.c has it -- a GICD_ITARGETSR write moves a pending SPI to
+  the new targets. tests/firmware/arch/a64 t_smp4 (virt,secure=on -smp 2,
+  both cores at EL3): an SPI set pending for both is taken by both (IAR 33
+  on core 1 after core 0's EOI; before, 1023), ISPENDR reads the OR, a
+  retarget moves it, ICPENDR clears all -- QEMU's UART line for line. The
+  PLIC (riscv/plic.zig): a claim leaves the pending bit clear whatever the
+  line, a device's raise pends it again (the RISC-V machines forward a
+  raise of a line already high, `System.repeat_raises`, as QEMU's
+  qemu_set_irq calls sifive_plic_irq_request each time). tests/firmware/
+  riscv t_plic2 (RV32 and RV64): pending 0 between claim and completion,
+  the source idle after completion until the UART raises THRE again --
+  QEMU's; before, pending stayed 0x400 and the source was claimable again.
 
 ---
 

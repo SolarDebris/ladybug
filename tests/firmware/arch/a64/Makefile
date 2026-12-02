@@ -3,7 +3,7 @@
 CC := clang
 CFLAGS := --target=aarch64-none-elf -mcpu=cortex-a53 -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -mgeneral-regs-only -Wall -Wextra -Wno-unused-parameter
-TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3 t_el0 t_mmu t_gran t_timer t_simd t_crypto t_fp16 t_el3 t_el2 t_el2b t_el3b t_smp3 t_cnthctl t_excl t_aa32 t_el2c t_vgic
+TESTS := t_hello t_alu t_ldst t_exc t_sys t_gicv3 t_el0 t_mmu t_gran t_timer t_simd t_crypto t_fp16 t_el3 t_el2 t_el2b t_el3b t_smp3 t_cnthctl t_excl t_aa32 t_el2c t_vgic t_smp4
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
@@ -43,6 +43,10 @@ build/t_cnthctl.o: src/el3rt.h
 build/t_smp3.elf: build/t_smp3.o build/rt.o build/vectors.o build/el3rt.o src/link.ld
 	ld.lld -T src/link.ld -o $@ $< build/vectors.o build/el3rt.o build/rt.o
 build/t_smp3.o: src/el3rt.h
+# t_smp4 too (PLAN.md M29 EX-2).
+build/t_smp4.elf: build/t_smp4.o build/rt.o build/vectors.o build/el3rt.o src/link.ld
+	ld.lld -T src/link.ld -o $@ $< build/vectors.o build/el3rt.o build/rt.o
+build/t_smp4.o: src/el3rt.h
 build/%.o: src/%.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
