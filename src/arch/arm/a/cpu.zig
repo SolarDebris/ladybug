@@ -1650,12 +1650,19 @@ pub const Cpu = struct {
                 // cores the Inner Shareable forms (CRm 3: TLBIALLIS,
                 // TLBIMVAIS, TLBIASIDIS, TLBIMVAAIS) reach every core's TLB,
                 // as QEMU's *_all_cpus do; with one they are the local ones.
+                // QEMU 11 does this through async_run_on_cpu on the others
+                // and async_safe_run_on_cpu on this one, whose cpu_exit kicks
+                // every vCPU; the A64 core models that kick (PLAN.md M29
+                // EX-1, judged against QEMU's -icount turn lists). This core
+                // does not: it has no exact time (its reference runs without
+                // -icount, its turns bounded by host time), and a kick per
+                // page made each page of a range flush -- Linux's
+                // flush_tlb_kernel_range over 10 MiB of initmem, inside
+                // stop_machine -- cost the other core a whole budget of
+                // spinning: armv7-smp2 took 600 s to its prompt and stalled
+                // RCU for 680 guest seconds (PLAN.md M29 SP-3).
                 if (self.peers) |p| if (crm == 3) {
                     for (p.cpus[0..p.n]) |o| if (o != self) o.tlbMaint(op2, v);
-                    // ... through async_run_on_cpu on the others and
-                    // async_safe_run_on_cpu on this one, whose cpu_exit
-                    // kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1).
-                    self.space.kickRunning(null);
                 };
                 self.tlbMaint(op2, v);
             },
@@ -1947,3 +1954,30 @@ pub const Cpu = struct {
         return &helper_table;
     }
 };
+
+test "two cores: an Inner Shareable TLBI reaches the other core's TLB and kicks no core" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2 };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    const Kicks = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = at;
+            _ = core;
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            k.n += 1;
+        }
+    };
+    var kicks: Kicks = .{};
+    space.kick_hook = .{ .ctx = &kicks, .func = Kicks.f };
+    c1.remap = 0;
+    // TLBIMVAAIS (c8, c3, 3), as v7wbi_flush_kern_tlb_range issues per page.
+    c0.cp15Write(0, 8, 3, 3, 0xc000_1000, 0);
+    try std.testing.expectEqual(@as(u2, 3), c1.remap);
+    try std.testing.expectEqual(@as(u32, 0), kicks.n);
+}
