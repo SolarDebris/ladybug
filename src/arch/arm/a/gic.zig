@@ -129,6 +129,8 @@ pub const Gic = struct {
     space: ?*AddressSpace = null,
     /// The virtualization extension's state, this CPU's (`addVirt`).
     virt: Virt = .{},
+    /// A GICv3's virtual CPU interface, this CPU's (PLAN.md M29 CV-1).
+    vcpu3: Vcpu3 = .{},
 
     pub const Peers = struct {
         gics: [AddressSpace.max_cores]*Gic = undefined,
@@ -1152,10 +1154,12 @@ pub const Gic = struct {
     }
 
     pub fn virqOut(self: *const Gic) bool {
+        if (self.version == .v3) return self.vcpu3.irq;
         return self.virt.irq;
     }
 
     pub fn vfiqOut(self: *const Gic) bool {
+        if (self.version == .v3) return self.vcpu3.fiq;
         return self.virt.fiq;
     }
 
@@ -1406,6 +1410,420 @@ pub const Gic = struct {
             if (e.* & 0x3ff == id and lrState(e.*) & 2 != 0) return e;
         }
         return null;
+    }
+
+    // -- the GICv3 virtual CPU interface (PLAN.md M29 CV-1) -------------------
+    //
+    // QEMU's (hw/intc/arm_gicv3_cpuif.c) for a Cortex-A53/A57 with EL2:
+    // four list registers, five bits of virtual priority and preemption
+    // (one AP0R and one AP1R), no NMIs, no virtual LPIs (GICv3, not v4).
+    // The hypervisor's view is the ICH_*_EL2 registers; EL1, while
+    // HCR_EL2.IMO/FMO route the physical interrupts to EL2, reaches the ICV_*
+    // registers through the ICC_* encodings. Its outputs are the core's
+    // virtual IRQ and FIQ (`virqOut`, `vfiqOut`; group 0 always FIQ, VFIQEn
+    // reading as one) and the maintenance interrupt, PPI 25. As in QEMU,
+    // ICH/ICV accesses recompute them, and only those change what they
+    // depend on.
+
+    pub const V3_NUM_LRS = 4;
+    const V3_VPRIBITS = 5;
+    const V3_VPREBITS = 5;
+    const V3_MIN_VBPR: u32 = 7 - V3_VPREBITS;
+
+    pub const ICH_HCR = struct {
+        pub const EN: u64 = 1 << 0;
+        pub const UIE: u64 = 1 << 1;
+        pub const LRENPIE: u64 = 1 << 2;
+        pub const NPIE: u64 = 1 << 3;
+        pub const VGRP0EIE: u64 = 1 << 4;
+        pub const VGRP0DIE: u64 = 1 << 5;
+        pub const VGRP1EIE: u64 = 1 << 6;
+        pub const VGRP1DIE: u64 = 1 << 7;
+        pub const TC: u64 = 1 << 10;
+        pub const TALL0: u64 = 1 << 11;
+        pub const TALL1: u64 = 1 << 12;
+        pub const TSEI: u64 = 1 << 13;
+        pub const TDIR: u64 = 1 << 14;
+        pub const EOICOUNT: u64 = 0x1f << 27;
+    };
+
+    const VMCR_VENG0: u64 = 1 << 0;
+    const VMCR_VENG1: u64 = 1 << 1;
+    const VMCR_VFIQEN: u64 = 1 << 3;
+    const VMCR_VCBPR: u64 = 1 << 4;
+    const VMCR_VEOIM: u64 = 1 << 9;
+    const VMCR_VBPR1_SHIFT = 18;
+    const VMCR_VBPR0_SHIFT = 21;
+    const VMCR_VPMR_SHIFT = 24;
+
+    const LR_EOI: u64 = 1 << 41;
+    const LR_GROUP: u64 = 1 << 60;
+    const LR_HW: u64 = 1 << 61;
+    const LR_PENDING: u64 = 1 << 62;
+    const LR_ACTIVE: u64 = 2 << 62;
+    const LR_STATE: u64 = 3 << 62;
+
+    pub const Vcpu3 = struct {
+        hcr: u64 = 0,
+        vmcr: u64 = VMCR_VFIQEN | ((V3_MIN_VBPR + 1) << VMCR_VBPR1_SHIFT) | (V3_MIN_VBPR << VMCR_VBPR0_SHIFT),
+        lr: [V3_NUM_LRS]u64 = @splat(0),
+        /// ICH_AP0R0_EL2 and ICH_AP1R0_EL2 (ICV_AP0R0/AP1R0).
+        apr: [2]u64 = @splat(0),
+        irq: bool = false,
+        fiq: bool = false,
+    };
+
+    fn lr3State(lr: u64) u64 {
+        return lr >> 62;
+    }
+
+    fn lr3Prio(lr: u64) u32 {
+        return @truncate((lr >> 48) & 0xff);
+    }
+
+    fn lr3Group(lr: u64) usize {
+        return if (lr & LR_GROUP != 0) 1 else 0;
+    }
+
+    fn readVbpr(self: *const Gic, g1: bool) u32 {
+        return @truncate((self.vcpu3.vmcr >> (if (g1) VMCR_VBPR1_SHIFT else VMCR_VBPR0_SHIFT)) & 7);
+    }
+
+    /// QEMU's write_vbpr: at least the minimum (one more for group 1),
+    /// then its low three bits.
+    fn writeVbpr(self: *Gic, g1: bool, value: u64) void {
+        const min: u64 = V3_MIN_VBPR + @intFromBool(g1);
+        const v = @max(value, min) & 7;
+        const sh: u6 = if (g1) VMCR_VBPR1_SHIFT else VMCR_VBPR0_SHIFT;
+        self.vcpu3.vmcr = (self.vcpu3.vmcr & ~(@as(u64, 7) << sh)) | (v << sh);
+    }
+
+    /// The running virtual priority, 0xff when nothing is active.
+    fn virtRprio(self: *const Gic) u32 {
+        const apr: u32 = @truncate(self.vcpu3.apr[0] | self.vcpu3.apr[1]);
+        if (apr == 0) return 0xff;
+        return @as(u32, @ctz(apr)) << (V3_MIN_VBPR + 1);
+    }
+
+    /// The group priority mask of group `g1` (VCBPR: group 1 uses BPR0).
+    fn virtGprioMask(self: *const Gic, g1_in: bool) u32 {
+        var g1 = g1_in;
+        if (g1 and self.vcpu3.vmcr & VMCR_VCBPR != 0) g1 = false;
+        var bpr = self.readVbpr(g1);
+        if (g1) bpr -= 1;
+        return @as(u32, 0xffff_ffff) << @intCast(bpr + 1);
+    }
+
+    /// The highest-priority pending list register of an enabled group
+    /// (the lowest index of the lowest priority), or null.
+    fn hppvi(self: *const Gic) ?usize {
+        const v = &self.vcpu3;
+        if (v.vmcr & (VMCR_VENG0 | VMCR_VENG1) == 0) return null;
+        var idx: ?usize = null;
+        var prio: u32 = 0xff;
+        for (v.lr, 0..) |lr, i| {
+            if (lr3State(lr) != 1) continue;
+            const en = if (lr & LR_GROUP != 0) VMCR_VENG1 else VMCR_VENG0;
+            if (v.vmcr & en == 0) continue;
+            if (lr3Prio(lr) < prio) {
+                prio = lr3Prio(lr);
+                idx = i;
+            }
+        }
+        return idx;
+    }
+
+    fn virtCanPreempt(self: *const Gic, lr: u64) bool {
+        const v = &self.vcpu3;
+        if (v.hcr & ICH_HCR.EN == 0) return false;
+        const prio = lr3Prio(lr);
+        const vpmr: u32 = @truncate((v.vmcr >> VMCR_VPMR_SHIFT) & 0xff);
+        if (prio >= vpmr) return false;
+        const rprio = self.virtRprio();
+        if (rprio == 0xff) return true;
+        const mask = self.virtGprioMask(lr & LR_GROUP != 0);
+        return prio & mask < rprio & mask;
+    }
+
+    /// ICH_EISR_EL2: the list registers invalid, not HW, with EOI set.
+    fn virtEoiState(self: *const Gic) u32 {
+        var r: u32 = 0;
+        for (self.vcpu3.lr, 0..) |lr, i| {
+            if (lr & (LR_STATE | LR_HW | LR_EOI) == LR_EOI) r |= @as(u32, 1) << @intCast(i);
+        }
+        return r;
+    }
+
+    /// ICH_MISR_EL2, as QEMU's maintenance_interrupt_state (whose VGRP0D
+    /// condition looks at VENG1).
+    fn virtMisr(self: *const Gic) u32 {
+        const v = &self.vcpu3;
+        var valid: u32 = 0;
+        var pending = false;
+        for (v.lr) |lr| {
+            if (lr & LR_STATE != 0) valid += 1;
+            if (lr3State(lr) == 1) pending = true;
+        }
+        const h = v.hcr;
+        var m: u32 = 0;
+        if (valid < 2 and h & ICH_HCR.UIE != 0) m |= 1 << 1;
+        if (!pending and h & ICH_HCR.NPIE != 0) m |= 1 << 3;
+        if (self.virtEoiState() != 0) m |= 1 << 0;
+        if (h & ICH_HCR.LRENPIE != 0 and h & ICH_HCR.EOICOUNT != 0) m |= 1 << 2;
+        if (h & ICH_HCR.VGRP0EIE != 0 and v.vmcr & VMCR_VENG0 != 0) m |= 1 << 4;
+        if (h & ICH_HCR.VGRP0DIE != 0 and v.vmcr & VMCR_VENG1 == 0) m |= 1 << 5;
+        if (h & ICH_HCR.VGRP1EIE != 0 and v.vmcr & VMCR_VENG1 != 0) m |= 1 << 6;
+        if (h & ICH_HCR.VGRP1DIE != 0 and v.vmcr & VMCR_VENG1 == 0) m |= 1 << 7;
+        return m;
+    }
+
+    /// QEMU's gicv3_cpuif_virt_irq_fiq_update.
+    fn virt3IrqFiq(self: *Gic) void {
+        const v = &self.vcpu3;
+        v.irq = false;
+        v.fiq = false;
+        if (self.hppvi()) |i| {
+            const lr = v.lr[i];
+            if (self.virtCanPreempt(lr)) {
+                if (lr & LR_GROUP != 0) v.irq = true else v.fiq = true;
+            }
+        }
+        self.notify.func(self.notify.ctx);
+    }
+
+    /// QEMU's gicv3_cpuif_virt_update: the outputs and the maintenance
+    /// interrupt.
+    fn virt3Update(self: *Gic) void {
+        self.virt3IrqFiq();
+        const maint = self.vcpu3.hcr & ICH_HCR.EN != 0 and self.virtMisr() != 0;
+        self.setInput(PPI_MAINT, maint);
+    }
+
+    // The hypervisor's registers, ICH_*_EL2.
+
+    pub fn ichHcr(self: *const Gic) u64 {
+        return self.vcpu3.hcr;
+    }
+
+    pub fn ichSetHcr(self: *Gic, value: u64) void {
+        const H = ICH_HCR;
+        self.vcpu3.hcr = value & (H.EN | H.UIE | H.LRENPIE | H.NPIE | H.VGRP0EIE | H.VGRP0DIE | H.VGRP1EIE | H.VGRP1DIE | H.TC | H.TALL0 | H.TALL1 | H.TSEI | H.TDIR | H.EOICOUNT);
+        self.virt3Update();
+    }
+
+    /// ICH_VTR_EL2: four list registers, TDS, A3V, 16 bits of INTID, five
+    /// preemption and priority bits; nV4 (QEMU's virt GIC is revision 3).
+    pub fn ichVtr(self: *const Gic) u64 {
+        _ = self;
+        return (V3_NUM_LRS - 1) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 23) | ((V3_VPREBITS - 1) << 26) | ((V3_VPRIBITS - 1) << 29);
+    }
+
+    pub fn ichVmcr(self: *const Gic) u64 {
+        return self.vcpu3.vmcr;
+    }
+
+    pub fn ichSetVmcr(self: *Gic, value: u64) void {
+        const keep = VMCR_VENG0 | VMCR_VENG1 | VMCR_VCBPR | VMCR_VEOIM | (@as(u64, 7) << VMCR_VBPR1_SHIFT) | (@as(u64, 7) << VMCR_VBPR0_SHIFT) | (@as(u64, 0xff) << VMCR_VPMR_SHIFT);
+        self.vcpu3.vmcr = (value & keep) | VMCR_VFIQEN;
+        self.writeVbpr(false, self.readVbpr(false));
+        self.writeVbpr(true, self.readVbpr(true));
+        self.virt3Update();
+    }
+
+    pub fn ichLr(self: *const Gic, n: usize) u64 {
+        return self.vcpu3.lr[n];
+    }
+
+    /// The priority's bits below the five implemented, and NMI, read as
+    /// zero.
+    pub fn ichSetLr(self: *Gic, n: usize, value: u64) void {
+        self.vcpu3.lr[n] = value & ~(@as(u64, (1 << (8 - V3_VPRIBITS)) - 1) << 48) & ~(@as(u64, 1) << 59);
+        self.virt3Update();
+    }
+
+    pub fn ichMisr(self: *const Gic) u64 {
+        return self.virtMisr();
+    }
+
+    pub fn ichEisr(self: *const Gic) u64 {
+        return self.virtEoiState();
+    }
+
+    pub fn ichElrsr(self: *const Gic) u64 {
+        var r: u64 = 0;
+        for (self.vcpu3.lr, 0..) |lr, i| {
+            if (lr & LR_STATE == 0 and (lr & LR_HW != 0 or lr & LR_EOI == 0)) r |= @as(u64, 1) << @intCast(i);
+        }
+        return r;
+    }
+
+    /// ICH_AP0R0/AP1R0_EL2, and ICV_AP0R0/AP1R0_EL1 (the same state).
+    pub fn ichApr(self: *const Gic, g1: bool) u64 {
+        return self.vcpu3.apr[@intFromBool(g1)];
+    }
+
+    pub fn ichSetApr(self: *Gic, g1: bool, value: u64) void {
+        self.vcpu3.apr[@intFromBool(g1)] = value & 0xffff_ffff;
+        self.virt3IrqFiq();
+    }
+
+    // The guest's registers, ICV_*_EL1.
+
+    pub fn icvPmr(self: *const Gic) u64 {
+        return (self.vcpu3.vmcr >> VMCR_VPMR_SHIFT) & 0xff;
+    }
+
+    pub fn icvSetPmr(self: *Gic, value: u64) void {
+        const p = value & ((0xff << (8 - V3_VPRIBITS)) & 0xff);
+        self.vcpu3.vmcr = (self.vcpu3.vmcr & ~(@as(u64, 0xff) << VMCR_VPMR_SHIFT)) | (p << VMCR_VPMR_SHIFT);
+        self.virt3IrqFiq();
+    }
+
+    pub fn icvBpr(self: *const Gic, g1: bool) u64 {
+        if (g1 and self.vcpu3.vmcr & VMCR_VCBPR != 0) return @min(self.readVbpr(false) + 1, 7);
+        return self.readVbpr(g1);
+    }
+
+    pub fn icvSetBpr(self: *Gic, g1: bool, value: u64) void {
+        if (g1 and self.vcpu3.vmcr & VMCR_VCBPR != 0) return;
+        self.writeVbpr(g1, value);
+        self.virt3IrqFiq();
+    }
+
+    pub fn icvIgrpen(self: *const Gic, g1: bool) u64 {
+        return (self.vcpu3.vmcr >> @intFromBool(g1)) & 1;
+    }
+
+    pub fn icvSetIgrpen(self: *Gic, g1: bool, value: u64) void {
+        const b: u64 = if (g1) VMCR_VENG1 else VMCR_VENG0;
+        self.vcpu3.vmcr = if (value & 1 != 0) self.vcpu3.vmcr | b else self.vcpu3.vmcr & ~b;
+        self.virt3Update();
+    }
+
+    /// ICV_CTLR_EL1: A3V, 16 bits of INTID, the priority bits; EOImode
+    /// and CBPR are VMCR's VEOIM and VCBPR.
+    pub fn icvCtlr(self: *const Gic) u64 {
+        var v: u64 = (1 << 15) | (1 << 11) | ((V3_VPRIBITS - 1) << 8);
+        if (self.vcpu3.vmcr & VMCR_VEOIM != 0) v |= 2;
+        if (self.vcpu3.vmcr & VMCR_VCBPR != 0) v |= 1;
+        return v;
+    }
+
+    pub fn icvSetCtlr(self: *Gic, value: u64) void {
+        var m = self.vcpu3.vmcr & ~(VMCR_VCBPR | VMCR_VEOIM);
+        if (value & 1 != 0) m |= VMCR_VCBPR;
+        if (value & 2 != 0) m |= VMCR_VEOIM;
+        self.vcpu3.vmcr = m;
+        self.virt3IrqFiq();
+    }
+
+    pub fn icvRpr(self: *const Gic) u64 {
+        return self.virtRprio();
+    }
+
+    pub fn icvHppir(self: *const Gic, g1: bool) u64 {
+        const i = self.hppvi() orelse return SPURIOUS;
+        const lr = self.vcpu3.lr[i];
+        if ((lr & LR_GROUP != 0) != g1) return SPURIOUS;
+        return lr & 0xffff_ffff;
+    }
+
+    /// ICV_IAR0/1_EL1: the highest-priority pending list register of the
+    /// group, if it can preempt, made active (its group priority set in
+    /// the APR); a special INTID in it only loses its pending state.
+    pub fn icvAck(self: *Gic, g1: bool) u64 {
+        var intid: u64 = SPURIOUS;
+        if (self.hppvi()) |i| {
+            const lr = self.vcpu3.lr[i];
+            if ((lr & LR_GROUP != 0) == g1 and self.virtCanPreempt(lr)) {
+                intid = lr & 0xffff_ffff;
+                if (intid >= 1020 and intid <= 1023) {
+                    self.vcpu3.lr[i] &= ~LR_PENDING;
+                } else {
+                    const prio = lr3Prio(lr) & self.virtGprioMask(g1);
+                    const bitn: u5 = @intCast((prio >> (8 - V3_VPREBITS)) % 32);
+                    self.vcpu3.lr[i] = (lr & ~LR_PENDING) | LR_ACTIVE;
+                    self.vcpu3.apr[@intFromBool(g1)] |= @as(u64, 1) << bitn;
+                }
+            }
+        }
+        self.virt3Update();
+        return intid;
+    }
+
+    /// The first list register with `irq` active.
+    fn virtFindActive(self: *const Gic, irq: u64) ?usize {
+        for (self.vcpu3.lr, 0..) |lr, i| {
+            if (lr & LR_ACTIVE != 0 and lr & 0xffff_ffff == irq) return i;
+        }
+        return null;
+    }
+
+    /// A list register's interrupt deactivated: with HW its physical
+    /// interrupt too (QEMU's icc_deactivate_irq).
+    fn virtDeactivate(self: *Gic, i: usize) void {
+        const lr = self.vcpu3.lr[i];
+        if (lr & LR_HW != 0) {
+            const pirq: u32 = @truncate((lr >> 32) & 0x3ff);
+            if (pirq < 1020) {
+                if (pirq < 32) {
+                    put(&self.active, pirq, false);
+                } else if (pirq < N) {
+                    self.setActiveWord(pirq / 32, @as(u32, 1) << @intCast(pirq % 32), false);
+                    self.share();
+                }
+                self.notify.func(self.notify.ctx);
+            }
+        }
+        self.vcpu3.lr[i] = lr & ~LR_ACTIVE;
+    }
+
+    fn virtEoiCountUp(self: *Gic) void {
+        const c = ((self.vcpu3.hcr >> 27) + 1) & 0x1f;
+        self.vcpu3.hcr = (self.vcpu3.hcr & ~ICH_HCR.EOICOUNT) | (c << 27);
+    }
+
+    /// The lowest set bit of the active priorities, cleared; its priority
+    /// (or 0xff, none).
+    fn virtDropPrio(self: *Gic) u32 {
+        const a0: u32 = @truncate(self.vcpu3.apr[0]);
+        const a1: u32 = @truncate(self.vcpu3.apr[1]);
+        if (a0 == 0 and a1 == 0) return 0xff;
+        const c0: u32 = @ctz(a0);
+        const c1: u32 = @ctz(a1);
+        if (c0 <= c1) {
+            self.vcpu3.apr[0] = a0 & (a0 -% 1);
+            return c0 << (V3_MIN_VBPR + 1);
+        }
+        self.vcpu3.apr[1] = a1 & (a1 -% 1);
+        return c1 << (V3_MIN_VBPR + 1);
+    }
+
+    /// ICV_EOIR0/1_EL1: the priority drop, and -- with EOImode 0, of an
+    /// active list register of the group at that priority -- the
+    /// deactivation; naming nothing active, EOIcount.
+    pub fn icvEoi(self: *Gic, g1: bool, value: u64) void {
+        const irq = value & 0xffffff;
+        if (irq >= 1020 and irq <= 1023) return;
+        const drop = self.virtDropPrio();
+        if (drop == 0xff) return;
+        if (self.virtFindActive(irq)) |i| {
+            const lr = self.vcpu3.lr[i];
+            const gp = lr3Prio(lr) & self.virtGprioMask(g1);
+            if ((lr & LR_GROUP != 0) == g1 and gp == drop) {
+                if (self.vcpu3.vmcr & VMCR_VEOIM == 0 or irq >= 8192) self.virtDeactivate(i);
+            }
+        } else if (irq < 8192) self.virtEoiCountUp();
+        self.virt3Update();
+    }
+
+    /// ICV_DIR_EL1: with EOImode 1 only.
+    pub fn icvDir(self: *Gic, value: u64) void {
+        const irq = value & 0xffffff;
+        if (irq >= 1020) return;
+        if (self.vcpu3.vmcr & VMCR_VEOIM == 0) return;
+        if (self.virtFindActive(irq)) |i| self.virtDeactivate(i) else self.virtEoiCountUp();
+        self.virt3Update();
     }
 };
 

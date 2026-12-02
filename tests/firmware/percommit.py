@@ -361,7 +361,7 @@ def C(name, cmd, **kw):
 TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "--ref-ladybug", "{ref}"]
 KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
 # run_arch.py's names, in report order (the arch line).
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "a64", "mips", "mipsel", "riscv", "riscv64",
+ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "v8a32", "a64", "mips", "mipsel", "riscv", "riscv64",
           "xtensa", "xtensa-lx106", "x86")
 # ... and their seconds on a Debug build where it is more than a few.
 ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "riscv64": 200, "a32": 50, "dspvfp": 25, "mips": 20,

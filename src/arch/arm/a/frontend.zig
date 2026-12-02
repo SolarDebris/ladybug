@@ -40,7 +40,9 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .v7a => .v7a,
         .v8a => unreachable, // the AArch64 frontend's
     };
-    if (model.arch != want) {
+    // "armv7a" names the A profile's AArch32 instruction sets; an ARMv8-A
+    // core running only those (QEMU's 32-bit `max`) is one of its cores.
+    if (model.arch != want and !(want == .v7a and model.arch == .v8a)) {
         return b.fail("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, desc.arch });
     }
     // A Linux boot puts the kernel and the device tree where QEMU's

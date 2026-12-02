@@ -185,6 +185,14 @@ pub const Op = enum {
     stlex,
     stlexb,
     stlexh,
+    /// ARMv8-A LDAEXD/STLEXD: LDREXD/STREXD's operands (`ra` Rt, `rm`
+    /// Rt2, a store's status in `rd`).
+    ldaexd,
+    stlexd,
+    /// ARMv8-A CRC32{B,H,W} and CRC32C{B,H,W} Rd, Rn, Rm: `imm` bits 1:0
+    /// the size (0 byte, 1 halfword, 2 word), bit 2 the Castagnoli
+    /// polynomial (the C forms).
+    crc32,
     clrex,
     ldm,
     ldmdb,
@@ -441,6 +449,11 @@ pub const Profile = enum {
     /// decoded yet: a machine built for them stops at the instruction
     /// rather than running something else.
     a_v7a,
+    /// Thumb-2 on ARMv8-A's AArch32 (PLAN.md M29 CV-1): ARMv7-A's plus
+    /// load-acquire/store-release and their exclusives (LDAEXD/STLEXD
+    /// too), CRC32, and with the FPU's `v8` the FPv5-style data processing
+    /// and the Advanced SIMD v8 forms.
+    a_v8a,
 
     /// ARMv8-M, any variant.
     pub fn isV8m(self: Profile) bool {
@@ -450,18 +463,18 @@ pub const Profile = enum {
     /// The A profile, where Thumb is a second instruction set beside A32
     /// rather than the only one.
     pub fn isA(self: Profile) bool {
-        return self == .a_v4t or self == .a_v5te or self == .a_v7a;
+        return self == .a_v4t or self == .a_v5te or self == .a_v7a or self == .a_v8a;
     }
 
     /// The DSP extension.
     pub fn hasDsp(self: Profile) bool {
-        return self == .v7em or self == .v8m_main or self == .v81m_main or self == .a_v7a;
+        return self == .v7em or self == .v8m_main or self == .v81m_main or self == .a_v7a or self == .a_v8a;
     }
 
     /// Thumb-2 as ARMv7-M has it (IT, the 32-bit data-processing forms):
     /// the Main Extension, as ARMv8-M calls it. ARMv7-A has all of it.
     pub fn hasMain(self: Profile) bool {
-        return self == .v7m or self == .v7em or self == .v8m_main or self == .v81m_main or self == .a_v7a;
+        return self == .v7m or self == .v7em or self == .v8m_main or self == .v81m_main or self == .a_v7a or self == .a_v8a;
     }
 };
 
@@ -485,7 +498,7 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     }
     // The A profile's own meanings of encodings the M profile reads
     // otherwise, before any M-profile check sees them.
-    if (profile == .a_v7a and i.len == 4) {
+    if ((profile == .a_v7a or profile == .a_v8a) and i.len == 4) {
         if (systemCoprocessor(hw1, hw2)) |c| return c;
         if (systemA(hw1, hw2)) |s| return s;
     }
@@ -493,7 +506,12 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     // has it an E bit for SETEND.
     if ((i.op == .blx_i or i.op == .setend or i.op == .ldrexd or i.op == .strexd) and !profile.isA()) return undef(i.raw, i.len);
     if (!profile.hasDsp() and isDsp(i)) return undef(i.raw, i.len);
-    if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
+    if (profile == .a_v8a) {
+        if (isV8mSecurity(i)) return undef(i.raw, i.len);
+    } else {
+        if (!profile.isV8m() and isV8mOnly(i)) return undef(i.raw, i.len);
+        if (isV8aOnly(i)) return undef(i.raw, i.len);
+    }
     if (profile != .v81m_main and isV81mOnly(i)) return undef(i.raw, i.len);
     if (i.op == .mrs or i.op == .msr) {
         if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
@@ -502,7 +520,7 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
         // Advanced SIMD in T32: data processing and loads/stores map onto
         // their A32 forms; transfers are in the coprocessor space below.
         if (neon.fromT32(i.raw)) |a| {
-            if (neon.isDataProcessing(a) and neon.valid(a)) return .{ .op = .neon, .len = 4, .raw = i.raw, .imm = a };
+            if (neon.isDataProcessing(a) and neon.validFor(a, profile == .a_v8a)) return .{ .op = .neon, .len = 4, .raw = i.raw, .imm = a };
             if (!neon.isDataProcessing(a) and neon.decodeLoadStore(a) != null) return .{ .op = .neon_ls, .len = 4, .raw = i.raw, .imm = a };
             return undef(i.raw, 4);
         }
@@ -619,7 +637,9 @@ const all_fp = vfp.Features{ .double = true, .v8 = true, .d32 = true };
 /// The VFP encodings of an A32 word: coprocessors 10 and 11 in the
 /// coprocessor space, which are the T32 encodings in the low 28 bits.
 pub fn coprocessorA32(x: u32, f: vfp.Features) Insn {
-    var i = coprocessor(0xe000 | ((x >> 16) & 0x0fff), x & 0xffff, x, f);
+    // The unconditional space (ARMv8's VSEL and friends) is T32's 1111 1110.
+    const top: u32 = if (x >> 28 == 0xf) 0xf000 else 0xe000;
+    var i = coprocessor(top | ((x >> 16) & 0x0fff), x & 0xffff, x, f);
     i.raw = x;
     return i;
 }
@@ -707,6 +727,24 @@ fn isV8mOnly(i: Insn) bool {
     return switch (i.op) {
         .lda, .ldab, .ldah, .stl, .stlb, .stlh, .ldaex, .ldaexb, .ldaexh, .stlex, .stlexb, .stlexh, .tt, .sg, .bxns, .blxns, .vlstm, .vlldm => true,
         else => isV81mOnly(i),
+    };
+}
+
+/// What ARMv8-M has and ARMv8-A's T32 does not: the Security
+/// Extension's instructions (the acquire/release forms the two share).
+fn isV8mSecurity(i: Insn) bool {
+    return switch (i.op) {
+        .tt, .sg, .bxns, .blxns, .vlstm, .vlldm => true,
+        else => isV81mOnly(i),
+    };
+}
+
+/// The ARMv8-A additions no M profile has: CRC32 and the doubleword
+/// acquire/release exclusives.
+fn isV8aOnly(i: Insn) bool {
+    return switch (i.op) {
+        .crc32, .ldaexd, .stlexd => true,
+        else => false,
     };
 }
 
@@ -1268,6 +1306,15 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         if (i.ra >= SP or i.rm >= SP or i.ra == i.rm or rn == PC) return undef(raw, 4);
                         i.mem = .{ .rn = rn, .size = 8 };
                     },
+                    0b1111 => {
+                        // LDAEXD Rt, Rt2, [Rn] (ARMv8-A): Rt Rt2 1111 1111.
+                        if (bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
+                        i.op = .ldaexd;
+                        i.ra = reg(hw2, 12);
+                        i.rm = reg(hw2, 8);
+                        if (i.ra == PC or i.rm == PC or i.ra == i.rm or rn == PC) return undef(raw, 4);
+                        i.mem = .{ .rn = rn, .size = 8 };
+                    },
                     0b1000, 0b1001, 0b1010, 0b1100, 0b1101, 0b1110 => {
                         // LDA{B,H}, LDAEX{B,H}: Rt 1111 1 ex sz 1111.
                         if (bits(hw2, 11, 8) != 0xf or bits(hw2, 3, 0) != 0xf) return undef(raw, 4);
@@ -1304,6 +1351,16 @@ fn dualExclusiveTable(hw1: u32, hw2: u32, raw: u32) Insn {
                         i.op = ops[op3 - 0b1000];
                         i.ra = reg(hw2, 12);
                         i.mem = .{ .rn = rn, .size = acqRelSize(op3) };
+                    },
+                    0b1111 => {
+                        // STLEXD Rd, Rt, Rt2, [Rn] (ARMv8-A): Rt Rt2 1111 Rd.
+                        i.op = .stlexd;
+                        i.ra = reg(hw2, 12);
+                        i.rm = reg(hw2, 8);
+                        i.rd = reg(hw2, 0);
+                        if (i.ra == PC or i.rm == PC or i.rd == PC or rn == PC) return undef(raw, 4);
+                        if (i.rd == rn or i.rd == i.ra or i.rd == i.rm) return undef(raw, 4);
+                        i.mem = .{ .rn = rn, .size = 8 };
                     },
                     0b1100, 0b1101, 0b1110 => {
                         // STLEX{B,H} Rd, Rt, [Rn]: Rt 1111 11 sz Rd.
@@ -1604,7 +1661,7 @@ pub fn validSysm(profile: Profile, sysm: u32) bool {
     return switch (profile) {
         // The A profile's MRS/MSR name CPSR, SPSR and the banked
         // registers, not the M profile's numbered specials.
-        .a_v4t, .a_v5te, .a_v7a => false,
+        .a_v4t, .a_v5te, .a_v7a, .a_v8a => false,
         .v6m, .v7m, .v7em => sysm < 10 or (sysm >= 16 and sysm <= 20),
         .v8m_main, .v81m_main => true,
         .v8m_base => switch (sysm) {
@@ -1731,6 +1788,13 @@ fn dpRegister(hw1: u32, hw2: u32, raw: u32) Insn {
         const kind: u8 = @intCast(k + 3 * bits(op2, 2, 2));
         i.op = .dsp;
         i.dsp = @enumFromInt(kind * 6 + shape);
+        return i;
+    }
+    if (bits(op1, 3, 1) == 0b110 and bits(op2, 3, 2) == 0b10) {
+        // CRC32{,C}{B,H,W} Rd, Rn, Rm (ARMv8-A): op1 110C, op2 10 sz.
+        if (bits(op2, 1, 0) == 3) return undef(raw, 4);
+        i.op = .crc32;
+        i.imm = bits(op2, 1, 0) | (@as(u32, bit(op1, 0)) << 2);
         return i;
     }
     if (bits(op1, 3, 2) == 0b10 and bits(op2, 3, 2) == 0b10) {

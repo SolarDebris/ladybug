@@ -63,12 +63,14 @@ def parse_states(text):
     return Q.states_of(text, STATE_RE, state, mask=0xFFFFFFFF)
 
 
-def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128"):
+def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128", cpu=None):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     Q.unlink(serial, log)
     cmd = ["qemu-system-arm", "-M", machine, "-m", mem, "-display", "none",
            "-monitor", "none", "-serial", f"file:{serial}", "-kernel", image]
+    if cpu:
+        cmd += ["-cpu", cpu]
     if trace:
         cmd += Q.trace_args("cpu,exec,nochain", log)
     uart, reason = Q.run_until_done(cmd, serial, timeout, done_regex)
@@ -163,6 +165,9 @@ def main(argv=None):
     # sizes it: past the end, QEMU takes an external abort where ladybug
     # reads RAM (virt-a15.json has 256).
     ap.add_argument("--mem", default="128")
+    # The CPU, where not the board's default (`max`: ARMv8-A's AArch32,
+    # PLAN.md M29 CV-1).
+    ap.add_argument("--cpu")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     uart = a.uart if a.uart is not None else BOARD_UART.get(a.machine, 0x101F1000)
@@ -171,7 +176,7 @@ def main(argv=None):
         return 0
     wd = Q.workdir(a.workdir, "lb-a32-")
     text, log, reason = run_qemu(a.machine, a.image, a.timeout, a.done_regex,
-                                 bool(a.trace_file), wd, a.mem)
+                                 bool(a.trace_file), wd, a.mem, a.cpu)
     sys.stdout.write(text)
     if a.trace_file:
         with open(log, errors="replace") as f:

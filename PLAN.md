@@ -7310,6 +7310,39 @@ CV-1 and CV-2 alongside it; SP-3 after EX merges, alone on the machine.
 Acceptance: each item's checks in the gate, 0 failed 0 skipped; every
 re-recorded reference explained in this entry.
 
+**CV-1, design (2026-12-02).** Read from QEMU 11.1.1 (target/arm/tcg/
+a32.decode, t32.decode, neon-dp.decode, vfp-uncond.decode, translate.c,
+translate-neon.c, vec_helper.c; target/arm/cpu-max.c; hw/intc/
+arm_gicv3_cpuif.c, arm_gicv3_redist.c, arm_gicv3_its.c). Two halves, in
+this order:
+
+- *ARMv8's AArch32 additions.* `decode_a32.Arch.v8a` and the T32
+  decoder's `Profile.a_v8a` (ARMv7-A's, plus): LDA/STL{,B,H}, LDAEX/STLEX
+  {,B,H,D} (A32's exclusive space by bits 9:8; T32's LDAEXD/STLEXD new
+  ops `ldaexd`/`stlexd`, LDREXD/STREXD's lowering), CRC32{,C}{B,H,W} (a new
+  op and a pure helper `crc32`, every core's table, a64/crypto.zig's
+  function), and with the FPU's `v8` the unconditional VFP space (VSEL,
+  VMAXNM/VMINNM, VRINTA/N/P/M, VCVTA/N/P/M -- vfp.zig had them for FPv5,
+  A32 now reaches them through 1111 1110) and VRINTR/Z/X, VCVTB/T with
+  doubles; Advanced SIMD's ARMv8 forms (`neon.isV8`, executed by
+  `v8Ops`, UNDEFINED on ARMv7 through `validFor`): AESE/AESD/AESMC/
+  AESIMC, SHA1C/P/M/SU0/H/SU1, SHA256H/H2/SU0/SU1, VMULL.P64 (a64/
+  crypto.zig's functions), VMAXNM/VMINNM, VRINT{N,X,A,Z,M,P} and VCVT
+  {A,N,P,M} on single precision (FP16 is not modelled: UNDEFINED). The
+  A64 core's AArch32 EL0 lifts for `a_v8a`/`v8a`; the A32 frontend gets a
+  v8 core, `max` (QEMU's qemu-system-arm `-cpu max`: an AArch32-only
+  Cortex-A57 -- MIDR 0x411fd070, MVFR2, ID_ISAR5 the A57's; QEMU's max
+  adds FP16, RDM, DotProd... on top, not modelled), on
+  machines/virt-max.json. Checks: a disassembler table against capstone
+  (tools/gen_a32v8_disas_tests.py, 463 random encodings of the additions
+  in A32 and T32, a unit test that ARMv8 decodes and prints each as
+  capstone and ARMv7 leaves it UNDEFINED); arch suite `v8a32` (t_v8,
+  t_v8_t: every addition, results hashed, on `-cpu max` against QEMU,
+  trace and UART); a64's t_aa32v8 (the additions at AArch32 EL0 under the
+  AArch64 EL1 of t_aa32's harness).
+- *The GICv3 virtual interface and its ITS.* (Design below, with the
+  results.)
+
 ---
 
 ## 5. Lessons carried over

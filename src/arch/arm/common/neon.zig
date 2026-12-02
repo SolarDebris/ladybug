@@ -18,6 +18,7 @@
 const std = @import("std");
 const sf = @import("../../../ir/softfloat.zig");
 const F32 = sf.F32;
+const crypto = @import("../a64/crypto.zig");
 
 pub const Error = error{Undefined};
 
@@ -52,8 +53,15 @@ pub fn isTransfer(x: u32) bool {
     return bits(x, 27, 24) == 0b1110 and bits(x, 11, 8) == 0b1011 and bit(x, 4) == 1;
 }
 
-/// Does `exec` define this encoding?
+/// Does `exec` define this encoding, on an ARMv7-A core?
 pub fn valid(x: u32) bool {
+    return validFor(x, false);
+}
+
+/// Does `exec` define this encoding, on an ARMv7-A core or (`v8`) on
+/// ARMv8-A's AArch32, which adds the `isV8` forms?
+pub fn validFor(x: u32, v8: bool) bool {
+    if (!v8 and isV8(x)) return false;
     var r: [64]u32 = @splat(0);
     var f: u32 = 0;
     _ = exec(x, &r, &f, 0) catch return false;
@@ -152,6 +160,245 @@ fn vm(x: u32) u32 {
 /// Q-register operands must be even.
 fn evens(regs: []const u32) Error!void {
     for (regs) |n| if (n & 1 != 0) return error.Undefined;
+}
+
+// -- ARMv8's additions ------------------------------------------------------
+
+/// The ARMv8-A AArch32 Advanced SIMD data-processing encodings (PLAN.md
+/// M29 CV-1), all UNDEFINED on ARMv7-A: the Cryptographic Extension
+/// (AESE/AESD/AESMC/AESIMC, SHA1C/P/M/SU0/H/SU1, SHA256H/H2/SU0/SU1,
+/// VMULL.P64), VMAXNM/VMINNM, VRINT{N,X,A,Z,M,P} and VCVT{A,N,P,M}. An
+/// encoding in these slots with a reserved size or a Q bit it may not
+/// have is still classed here (and is UNDEFINED on both).
+pub fn isV8(x: u32) bool {
+    if (!isDataProcessing(x)) return false;
+    const a = bits(x, 11, 8);
+    if (bit(x, 23) == 0) {
+        // Three registers of the same length.
+        if (a == 0b1100 and bit(x, 4) == 0 and bit(x, 6) == 1) return true; // SHA 3-same
+        if (a == 0b1111 and bit(x, 4) == 1 and bit(x, 24) == 1) return true; // VMAXNM/VMINNM
+        return false;
+    }
+    if (bit(x, 4) == 1) return false;
+    if (bits(x, 21, 20) != 0b11) {
+        // Three registers of different lengths: VMULL.P64 (size 2).
+        return bit(x, 6) == 0 and a == 0b1110 and bit(x, 24) == 0 and bits(x, 21, 20) == 0b10;
+    }
+    if (bit(x, 24) == 0 or bit(x, 11) == 1) return false;
+    // Two registers, miscellaneous: opc in 10:7.
+    const opc = bits(x, 10, 7);
+    return switch (bits(x, 17, 16)) {
+        0b00 => opc == 0b0110 or opc == 0b0111, // AES
+        0b01 => opc == 0b0101 and bit(x, 6) == 1, // SHA1H
+        0b10 => opc == 0b0111 or (opc >= 0b1000 and opc != 0b1100 and opc != 0b1110), // SHA1SU1, SHA256SU0, VRINT
+        else => opc <= 0b0111, // VCVTA/N/P/M
+    };
+}
+
+fn v8Ops(x: u32, r: *[64]u32, fp: *Fp) Error!void {
+    const d = vd(x);
+    const n = vn(x);
+    const m = vm(x);
+    const a = bits(x, 11, 8);
+    if (bit(x, 23) == 0 and a == 0b1100) {
+        // SHA1C/P/M/SU0 (U 0), SHA256H/H2/SU1 (U 1): Q registers.
+        try evens(&.{ d, n, m });
+        const D = get(r, d, true);
+        const N = get(r, n, true);
+        const M = get(r, m, true);
+        const size = bits(x, 21, 20);
+        const res: u128 = if (bit(x, 24) == 0) switch (size) {
+            0 => crypto.sha1Hash(D, @truncate(N), M, .c),
+            1 => crypto.sha1Hash(D, @truncate(N), M, .p),
+            2 => crypto.sha1Hash(D, @truncate(N), M, .m),
+            else => crypto.sha1su0(D, N, M),
+        } else switch (size) {
+            0 => crypto.sha256h(D, N, M),
+            1 => crypto.sha256h2(D, N, M),
+            2 => crypto.sha256su1(D, N, M),
+            else => return error.Undefined,
+        };
+        set(r, d, true, res);
+        return;
+    }
+    if (bit(x, 23) == 0) {
+        // VMAXNM/VMINNM (bit 21), single precision only (bit 20 is half:
+        // FEAT_FP16, which these cores do not have).
+        if (bit(x, 20) != 0) return error.Undefined;
+        const q = bit(x, 6) == 1;
+        if (q) try evens(&.{ d, n, m });
+        const N = get(r, n, q);
+        const M = get(r, m, q);
+        var res: u128 = 0;
+        const lanes: u32 = if (q) 4 else 2;
+        for (0..lanes) |k| {
+            const i: u32 = @intCast(k);
+            const e1: u32 = @truncate(elem(N, i, 32));
+            const e2: u32 = @truncate(elem(M, i, 32));
+            const v = if (bit(x, 21) == 0) fp.take(sf.maxNum(F32, e1, e2, standard)) else fp.take(sf.minNum(F32, e1, e2, standard));
+            put(&res, i, 32, v);
+        }
+        set(r, d, q, res);
+        return;
+    }
+    if (bits(x, 21, 20) != 0b11) {
+        // VMULL.P64 Qd, Dn, Dm.
+        try evens(&.{d});
+        set(r, d, true, crypto.pmull64(getD(r, n), getD(r, m)));
+        return;
+    }
+    const size = bits(x, 19, 18);
+    const opc = bits(x, 10, 7);
+    const op = bit(x, 6);
+    switch (bits(x, 17, 16)) {
+        0b00, 0b01 => {
+            // AESE/AESD (opc 0110), AESMC/AESIMC (0111), op in bit 6; SHA1H.
+            if (bits(x, 17, 16) == 0b00 and size != 0) return error.Undefined;
+            if (bits(x, 17, 16) == 0b01 and size != 2) return error.Undefined;
+            try evens(&.{ d, m });
+            const D = get(r, d, true);
+            const M = get(r, m, true);
+            const res: u128 = if (bits(x, 17, 16) == 0b01)
+                crypto.sha1h(@truncate(M))
+            else if (opc == 0b0110)
+                (if (op == 0) crypto.aese(D, M) else crypto.aesd(D, M))
+            else
+                (if (op == 0) crypto.aesmc(M) else crypto.aesimc(M));
+            set(r, d, true, res);
+            return;
+        },
+        0b10 => {
+            if (opc == 0b0111) {
+                // SHA1SU1 (op 0), SHA256SU0 (op 1).
+                if (size != 2) return error.Undefined;
+                try evens(&.{ d, m });
+                const D = get(r, d, true);
+                const M = get(r, m, true);
+                set(r, d, true, if (op == 0) crypto.sha1su1(D, M) else crypto.sha256su0(D, M));
+                return;
+            }
+            // VRINT{N,X,A,Z,M,P}: opc 1000, 1001, 1010, 1011, 1101, 1111.
+            if (size != 2) return error.Undefined;
+            const q = op == 1;
+            if (q) try evens(&.{ d, m });
+            const M = get(r, m, q);
+            var res: u128 = 0;
+            const rm: sf.RMode = switch (opc) {
+                0b1000, 0b1001, 0b1010 => .nearest,
+                0b1011 => .zero,
+                0b1101 => .minus,
+                else => .plus,
+            };
+            const lanes: u32 = if (q) 4 else 2;
+            for (0..lanes) |k| {
+                const i: u32 = @intCast(k);
+                const e: u32 = @truncate(elem(M, i, 32));
+                put(&res, i, 32, fp.take(sf.roundInt(F32, e, rm, opc == 0b1010, opc == 0b1001, standard)));
+            }
+            set(r, d, q, res);
+            return;
+        },
+        else => {
+            // VCVT{A,N,P,M}{S,U}.F32: opc 00 rm U.
+            if (size != 2) return error.Undefined;
+            const q = op == 1;
+            if (q) try evens(&.{ d, m });
+            const M = get(r, m, q);
+            var res: u128 = 0;
+            const rm: sf.RMode = switch (bits(x, 9, 8)) {
+                0, 1 => .nearest,
+                2 => .plus,
+                else => .minus,
+            };
+            const signed = bit(x, 7) == 0;
+            const lanes: u32 = if (q) 4 else 2;
+            for (0..lanes) |k| {
+                const i: u32 = @intCast(k);
+                const e: u32 = @truncate(elem(M, i, 32));
+                const c = sf.toIntRounded(F32, e, 32, signed, 0, rm, bits(x, 9, 8) == 0, standard);
+                fp.flags |= c.flags;
+                put(&res, i, 32, c.value);
+            }
+            set(r, d, q, res);
+            return;
+        },
+    }
+}
+
+/// An `isV8` encoding as capstone and objdump write it (PLAN.md M29
+/// CV-1's disassembler check); one with a reserved field as `.word`.
+pub fn formatV8(w: *std.Io.Writer, x: u32) !void {
+    const d = vd(x);
+    const n = vn(x);
+    const m = vm(x);
+    const a = bits(x, 11, 8);
+    const q = bit(x, 6) == 1;
+    if (bit(x, 23) == 0 and a == 0b1100) {
+        const size = bits(x, 21, 20);
+        if ((d | n | m) & 1 != 0) return badV8(w, x);
+        const names = [2][4][]const u8{
+            .{ "sha1c.32", "sha1p.32", "sha1m.32", "sha1su0.32" },
+            .{ "sha256h.32", "sha256h2.32", "sha256su1.32", "" },
+        };
+        const name = names[bit(x, 24)][size];
+        if (name.len == 0) return badV8(w, x);
+        return w.print("{s} q{d}, q{d}, q{d}", .{ name, d / 2, n / 2, m / 2 });
+    }
+    if (bit(x, 23) == 0) {
+        if (bit(x, 20) != 0 or (q and (d | n | m) & 1 != 0)) return badV8(w, x);
+        try w.print("{s}.f32 ", .{if (bit(x, 21) == 0) "vmaxnm" else "vminnm"});
+        return regsV8(w, q, &.{ d, n, m });
+    }
+    if (bits(x, 21, 20) != 0b11) {
+        if (d & 1 != 0) return badV8(w, x);
+        return w.print("vmull.p64 q{d}, d{d}, d{d}", .{ d / 2, n, m });
+    }
+    const size = bits(x, 19, 18);
+    const opc = bits(x, 10, 7);
+    const op = bit(x, 6);
+    switch (bits(x, 17, 16)) {
+        0b00, 0b01 => {
+            const sha = bits(x, 17, 16) == 0b01;
+            if (size != (if (sha) @as(u32, 2) else 0) or (d | m) & 1 != 0) return badV8(w, x);
+            const name = if (sha) "sha1h.32" else if (opc == 0b0110) (if (op == 0) "aese.8" else "aesd.8") else (if (op == 0) "aesmc.8" else "aesimc.8");
+            return w.print("{s} q{d}, q{d}", .{ name, d / 2, m / 2 });
+        },
+        0b10 => {
+            if (size != 2) return badV8(w, x);
+            if (opc == 0b0111) {
+                if ((d | m) & 1 != 0) return badV8(w, x);
+                return w.print("{s} q{d}, q{d}", .{ if (op == 0) "sha1su1.32" else "sha256su0.32", d / 2, m / 2 });
+            }
+            if (q and (d | m) & 1 != 0) return badV8(w, x);
+            const name = switch (opc) {
+                0b1000 => "vrintn",
+                0b1001 => "vrintx",
+                0b1010 => "vrinta",
+                0b1011 => "vrintz",
+                0b1101 => "vrintm",
+                else => "vrintp",
+            };
+            try w.print("{s}.f32 ", .{name});
+            return regsV8(w, q, &.{ d, m });
+        },
+        else => {
+            if (size != 2 or (q and (d | m) & 1 != 0)) return badV8(w, x);
+            const rm = "anpm"[bits(x, 9, 8)];
+            try w.print("vcvt{c}.{s}32.f32 ", .{ rm, if (bit(x, 7) == 0) "s" else "u" });
+            return regsV8(w, q, &.{ d, m });
+        },
+    }
+}
+
+fn badV8(w: *std.Io.Writer, x: u32) !void {
+    return w.print(".word 0x{x:0>8}", .{x});
+}
+
+fn regsV8(w: *std.Io.Writer, q: bool, regs: []const u32) !void {
+    for (regs, 0..) |r, k| {
+        if (k != 0) try w.writeAll(", ");
+        if (q) try w.print("q{d}", .{r / 2}) else try w.print("d{d}", .{r});
+    }
 }
 
 // -- floating point lanes ---------------------------------------------------
@@ -333,6 +580,7 @@ fn dataProcessing(x: u32, r: *[64]u32, fpscr: *u32) Error!void {
         if (qc) fpscr.* |= QC;
         fpscr.* |= fp.flags;
     }
+    if (isV8(x)) return v8Ops(x, r, &fp);
     if (bit(x, 23) == 0) return threeSame(x, r, &qc, &fp);
     if (bit(x, 4) == 1) {
         if (bits(x, 21, 19) == 0 and bit(x, 7) == 0) return modifiedImmediate(x, r);

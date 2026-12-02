@@ -868,11 +868,11 @@ pub const Cpu = struct {
         // AArch32 with PSTATE.IL: the Illegal State exception, as A64's.
         if (m & lift.MODE_AA32_IL != 0) return lift.translate(space, layout, target, at, lift.MODE_IL, 1, b);
         try a32_lift.translate(space, .{
-            .profile = .a_v7a,
+            .profile = .a_v8a,
             .layout = aa32_layout,
-            .a_arch = .v7a,
+            .a_arch = .v8a,
             .idiv = true,
-            .fpu = .{ .double = true, .d32 = true, .neon = true },
+            .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true },
             .smp = self.cfg.cpus > 1,
         }, @truncate(at), m & ~(lift.MODE_AA32 | lift.MODE_AA32_IL), max_insns, b);
         try aa32Calls(b);
@@ -1868,6 +1868,7 @@ pub const Cpu = struct {
     /// traps it; UNDEFINED is readSys/writeSys's to say.
     fn sysAccessTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
         try self.hcrSysregTrap(enc, rt, read, at);
+        try self.gicSysTrap(enc, rt, read, at);
         const which = self.timerReg(enc) orelse return;
         // The counters are read-only, and CNTFRQ is at EL0: a
         // write is UNDEFINED before any trap is looked at.
@@ -2185,28 +2186,36 @@ pub const Cpu = struct {
     /// MRS: the value, or null when the register does not exist here or
     /// this EL may not read it.
     /// A GICv3's CPU interface: the ICC_*_EL1 registers (op0 3, op1 0, CRn
-    /// 4 or 12), EL1 only. ICC_SRE_EL1 reads SRE, DFB and DIB as one: there
-    /// is no memory-mapped interface to fall back on.
+    /// 4 or 12), at EL1 and up. ICC_SRE_EL1 reads SRE, DFB and DIB as one
+    /// (ICC_SRE_EL2 those and Enable): there is no memory-mapped interface
+    /// to fall back on. At EL1 while HCR_EL2.FMO/IMO route group 0/1 to
+    /// EL2, the ICC encodings are the virtual interface's ICV_* (PLAN.md
+    /// M29 CV-1, QEMU's icv_access); the ICH_*_EL2 registers are EL2's.
     fn iccRead(self: *Cpu, enc: u32) ?u64 {
         const g = self.gic orelse return null;
         if (g.version != .v3 or self.state.el == 0) return null;
+        if (self.ichRead(g, enc)) |v| return v;
+        if (enc == sysreg(3, 4, 12, 9, 5)) return if (self.state.el >= 2 and self.hasEl2()) 0xf else null; // ICC_SRE_EL2
+        const both = self.icvRoute(HCR.IMO | HCR.FMO);
+        const v0 = self.icvRoute(HCR.FMO);
+        const v1 = self.icvRoute(HCR.IMO);
         return switch (enc) {
-            sysreg(3, 0, 4, 6, 0) => g.iccPmr(),
-            sysreg(3, 0, 12, 8, 0) => g.iccAck(false),
-            sysreg(3, 0, 12, 8, 2) => g.iccHppir(false),
-            sysreg(3, 0, 12, 8, 3) => g.iccBpr(false),
-            sysreg(3, 0, 12, 8, 4) => g.iccApr(false),
+            sysreg(3, 0, 4, 6, 0) => if (both) g.icvPmr() else g.iccPmr(),
+            sysreg(3, 0, 12, 8, 0) => if (v0) g.icvAck(false) else g.iccAck(false),
+            sysreg(3, 0, 12, 8, 2) => if (v0) g.icvHppir(false) else g.iccHppir(false),
+            sysreg(3, 0, 12, 8, 3) => if (v0) g.icvBpr(false) else g.iccBpr(false),
+            sysreg(3, 0, 12, 8, 4) => if (v0) g.ichApr(false) else g.iccApr(false),
             sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => 0,
-            sysreg(3, 0, 12, 9, 0) => g.iccApr(true),
+            sysreg(3, 0, 12, 9, 0) => if (v1) g.ichApr(true) else g.iccApr(true),
             sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => 0,
-            sysreg(3, 0, 12, 11, 3) => g.iccRpr(),
-            sysreg(3, 0, 12, 12, 0) => g.iccAck(true),
-            sysreg(3, 0, 12, 12, 2) => g.iccHppir(true),
-            sysreg(3, 0, 12, 12, 3) => g.iccBpr(true),
-            sysreg(3, 0, 12, 12, 4) => g.iccCtlr(),
+            sysreg(3, 0, 12, 11, 3) => if (both) g.icvRpr() else g.iccRpr(),
+            sysreg(3, 0, 12, 12, 0) => if (v1) g.icvAck(true) else g.iccAck(true),
+            sysreg(3, 0, 12, 12, 2) => if (v1) g.icvHppir(true) else g.iccHppir(true),
+            sysreg(3, 0, 12, 12, 3) => if (v1) g.icvBpr(true) else g.iccBpr(true),
+            sysreg(3, 0, 12, 12, 4) => if (both) g.icvCtlr() else g.iccCtlr(),
             sysreg(3, 0, 12, 12, 5) => 7,
-            sysreg(3, 0, 12, 12, 6) => g.iccIgrpen(false),
-            sysreg(3, 0, 12, 12, 7) => g.iccIgrpen(true),
+            sysreg(3, 0, 12, 12, 6) => if (v0) g.icvIgrpen(false) else g.iccIgrpen(false),
+            sysreg(3, 0, 12, 12, 7) => if (v1) g.icvIgrpen(true) else g.iccIgrpen(true),
             else => null,
         };
     }
@@ -2214,25 +2223,114 @@ pub const Cpu = struct {
     fn iccWrite(self: *Cpu, enc: u32, v: u64) bool {
         const g = self.gic orelse return false;
         if (g.version != .v3 or self.state.el == 0) return false;
+        if (self.ichWrite(g, enc, v)) |ok| return ok;
+        if (enc == sysreg(3, 4, 12, 9, 5)) return self.state.el >= 2 and self.hasEl2(); // ICC_SRE_EL2: RAO/WI
+        const both = self.icvRoute(HCR.IMO | HCR.FMO);
+        const v0 = self.icvRoute(HCR.FMO);
+        const v1 = self.icvRoute(HCR.IMO);
         switch (enc) {
-            sysreg(3, 0, 4, 6, 0) => g.iccSetPmr(v),
-            sysreg(3, 0, 12, 8, 1), sysreg(3, 0, 12, 12, 1) => g.iccEoi(v),
-            sysreg(3, 0, 12, 8, 3) => g.iccSetBpr(false, v),
-            sysreg(3, 0, 12, 12, 3) => g.iccSetBpr(true, v),
+            sysreg(3, 0, 4, 6, 0) => if (both) g.icvSetPmr(v) else g.iccSetPmr(v),
+            sysreg(3, 0, 12, 8, 1) => if (v0) g.icvEoi(false, v) else g.iccEoi(v),
+            sysreg(3, 0, 12, 12, 1) => if (v1) g.icvEoi(true, v) else g.iccEoi(v),
+            sysreg(3, 0, 12, 8, 3) => if (v0) g.icvSetBpr(false, v) else g.iccSetBpr(false, v),
+            sysreg(3, 0, 12, 12, 3) => if (v1) g.icvSetBpr(true, v) else g.iccSetBpr(true, v),
             // The active priorities: Linux clears them at start; there is
-            // nothing to clear that an EOI would not.
-            sysreg(3, 0, 12, 8, 4), sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
-            sysreg(3, 0, 12, 9, 0), sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
-            sysreg(3, 0, 12, 11, 1) => g.iccDir(v),
+            // nothing to clear that an EOI would not. The virtual ones are
+            // ICH_AP0R0/AP1R0.
+            sysreg(3, 0, 12, 8, 4) => if (v0) g.ichSetApr(false, v),
+            sysreg(3, 0, 12, 9, 0) => if (v1) g.ichSetApr(true, v),
+            sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
+            sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
+            sysreg(3, 0, 12, 11, 1) => if (both) g.icvDir(v) else g.iccDir(v),
             sysreg(3, 0, 12, 11, 5) => g.iccSgi(v, true),
             sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => g.iccSgi(v, false),
-            sysreg(3, 0, 12, 12, 4) => g.iccSetCtlr(v),
+            sysreg(3, 0, 12, 12, 4) => if (both) g.icvSetCtlr(v) else g.iccSetCtlr(v),
             sysreg(3, 0, 12, 12, 5) => {}, // SRE: RAO/WI
-            sysreg(3, 0, 12, 12, 6) => g.iccSetIgrpen(false, v),
-            sysreg(3, 0, 12, 12, 7) => g.iccSetIgrpen(true, v),
+            sysreg(3, 0, 12, 12, 6) => if (v0) g.icvSetIgrpen(false, v) else g.iccSetIgrpen(false, v),
+            sysreg(3, 0, 12, 12, 7) => if (v1) g.icvSetIgrpen(true, v) else g.iccSetIgrpen(true, v),
             else => return false,
         }
         return true;
+    }
+
+    /// An ICC access at EL1 goes to the virtual interface: HCR_EL2 routes
+    /// the group (`flags`, IMO and/or FMO) to EL2, Non-secure (QEMU's
+    /// icv_access).
+    fn icvRoute(self: *const Cpu, flags: u64) bool {
+        return self.state.el == 1 and !self.secureBelowEl3() and self.hcrEff() & flags & (HCR.IMO | HCR.FMO) != 0;
+    }
+
+    /// The ICH_*_EL2 registers (op0 3, op1 4, CRn 12, CRm 8-12): EL2's
+    /// and EL3's, on a core with EL2. Null: not one of them.
+    fn ichRead(self: *Cpu, g: *gic_mod.Gic, enc: u32) ??u64 {
+        if (!isIch(enc)) return null;
+        if (self.state.el < 2 or !self.hasEl2()) return @as(?u64, null);
+        return @as(?u64, switch (enc) {
+            sysreg(3, 4, 12, 8, 0) => g.ichApr(false),
+            sysreg(3, 4, 12, 9, 0) => g.ichApr(true),
+            sysreg(3, 4, 12, 11, 0) => g.ichHcr(),
+            sysreg(3, 4, 12, 11, 1) => g.ichVtr(),
+            sysreg(3, 4, 12, 11, 2) => g.ichMisr(),
+            sysreg(3, 4, 12, 11, 3) => g.ichEisr(),
+            sysreg(3, 4, 12, 11, 5) => g.ichElrsr(),
+            sysreg(3, 4, 12, 11, 7) => g.ichVmcr(),
+            sysreg(3, 4, 12, 12, 0), sysreg(3, 4, 12, 12, 1), sysreg(3, 4, 12, 12, 2), sysreg(3, 4, 12, 12, 3) => g.ichLr(enc & 7),
+            else => null,
+        });
+    }
+
+    /// And their writes: null when not one of them, else whether the
+    /// write was allowed.
+    fn ichWrite(self: *Cpu, g: *gic_mod.Gic, enc: u32, v: u64) ?bool {
+        if (!isIch(enc)) return null;
+        if (self.state.el < 2 or !self.hasEl2()) return false;
+        switch (enc) {
+            sysreg(3, 4, 12, 8, 0) => g.ichSetApr(false, v),
+            sysreg(3, 4, 12, 9, 0) => g.ichSetApr(true, v),
+            sysreg(3, 4, 12, 11, 0) => g.ichSetHcr(v),
+            sysreg(3, 4, 12, 11, 7) => g.ichSetVmcr(v),
+            sysreg(3, 4, 12, 12, 0), sysreg(3, 4, 12, 12, 1), sysreg(3, 4, 12, 12, 2), sysreg(3, 4, 12, 12, 3) => g.ichSetLr(enc & 7, v),
+            else => return false,
+        }
+        return true;
+    }
+
+    fn isIch(enc: u32) bool {
+        const crm = (enc >> 3) & 0xf;
+        return enc & ~@as(u32, 0x7f) == sysreg(3, 4, 12, 0, 0) and crm >= 8 and crm <= 13 and enc != sysreg(3, 4, 12, 9, 5);
+    }
+
+    /// The GICv3 CPU interface's traps of EL1 (Non-secure) to EL2, EC
+    /// 0x18 (QEMU's gicv3_sgi_access, gicv3_dir_access,
+    /// gicv3_irqfiq_access, gicv3_fiq_access, gicv3_irq_access): the
+    /// SGI registers while HCR_EL2.IMO or FMO is set; ICH_HCR_EL2.TDIR
+    /// for DIR; TC for the registers of both groups (PMR, RPR, CTLR, DIR,
+    /// the SGI registers); TALL0 and TALL1 for each group's.
+    fn gicSysTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
+        if (self.state.el != 1 or self.secureBelowEl3()) return;
+        const g = self.gic orelse return;
+        if (g.version != .v3) return;
+        const h = g.ichHcr();
+        const H = gic_mod.Gic.ICH_HCR;
+        const Kind = enum { none, both, dir, sgi, g0, g1 };
+        const kind: Kind = switch (enc) {
+            sysreg(3, 0, 4, 6, 0), sysreg(3, 0, 12, 11, 3), sysreg(3, 0, 12, 12, 4) => .both,
+            sysreg(3, 0, 12, 11, 1) => .dir,
+            sysreg(3, 0, 12, 11, 5), sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => .sgi,
+            sysreg(3, 0, 12, 8, 0), sysreg(3, 0, 12, 8, 1), sysreg(3, 0, 12, 8, 2), sysreg(3, 0, 12, 8, 3), sysreg(3, 0, 12, 8, 4), sysreg(3, 0, 12, 12, 6) => .g0,
+            sysreg(3, 0, 12, 9, 0), sysreg(3, 0, 12, 12, 0), sysreg(3, 0, 12, 12, 1), sysreg(3, 0, 12, 12, 2), sysreg(3, 0, 12, 12, 3), sysreg(3, 0, 12, 12, 7) => .g1,
+            else => .none,
+        };
+        const trap = switch (kind) {
+            .none => false,
+            .both => h & H.TC != 0,
+            .dir => h & (H.TDIR | H.TC) != 0,
+            .sgi => self.hcrEff() & (HCR.IMO | HCR.FMO) != 0 or h & H.TC != 0,
+            .g0 => h & H.TALL0 != 0,
+            .g1 => h & H.TALL1 != 0,
+        };
+        if (!trap) return;
+        _ = try self.raiseTo(2, at, at, esrOf(EC.sysreg_trap, sysregIss(enc, rt, read)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     fn readSys(self: *Cpu, enc: u32) ?u64 {
@@ -3225,6 +3323,7 @@ pub const Cpu = struct {
             .banked_sp_set = h32Nop,
             .rfe = h32Rfe,
             .yield = hYield,
+            .crc32 = a32_lift.crc32Helper,
         };
         const ids = std.enums.values(a32_lift.HelperId);
         var t: [ids.len]interp.Helper = undefined;

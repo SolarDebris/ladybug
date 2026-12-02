@@ -34,6 +34,8 @@ const TranslateError = emu.engine.TranslateError;
 const decode = @import("decode.zig");
 const decode_a32 = @import("decode_a32.zig");
 const neon = @import("neon.zig");
+const crypto = @import("../a64/crypto.zig");
+const interp = ir.interp;
 const dsp_lift = @import("dsp_lift.zig");
 const vfp_lift = @import("vfp_lift.zig");
 const Insn = decode.Insn;
@@ -238,7 +240,16 @@ pub const HelperId = enum(u32) {
     /// (pc): WFE or YIELD on one of several cores: its turn ends (A
     /// profile, `Target.smp`).
     yield,
+    /// (accumulator, data, bytes | castagnoli << 8) -> value: ARMv8-A's
+    /// CRC32 and CRC32C (`crc32Helper`, the same for every core). Pure.
+    crc32,
 };
+
+/// `HelperId.crc32`, which needs nothing of the core.
+pub fn crc32Helper(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+    _ = ctx;
+    return crypto.crc32(@truncate(args[0]), args[1], @truncate(args[2] & 0xf), args[2] >> 8 & 1 != 0);
+}
 
 const G = struct {
     r: [16]TempRef,
@@ -577,7 +588,7 @@ const L = struct {
     fn writeReg(self: *L, r: u4, v: TempRef) !Flow {
         if (r == 15) {
             // ARMv7 A32 data processing interworks (ALUWritePC).
-            if (self.arm and self.a_arch == .v7a) return self.bxTo(v);
+            if (self.arm and self.a_arch != null and self.a_arch.?.atLeast(.v7a)) return self.bxTo(v);
             return self.branchTo(v);
         }
         try self.setReg(r, v);
@@ -1001,9 +1012,18 @@ const L = struct {
             .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
             .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
             .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh => self.load(),
-            .ldrex, .ldrexb, .ldrexh, .ldrexd, .ldaex, .ldaexb, .ldaexh => self.loadExclusive(),
+            .ldrex, .ldrexb, .ldrexh, .ldrexd, .ldaex, .ldaexb, .ldaexh, .ldaexd => self.loadExclusive(),
             .str, .strb, .strh => self.store(),
-            .strex, .strexb, .strexh, .strexd, .stlex, .stlexb, .stlexh => self.storeExclusive(),
+            .strex, .strexb, .strexh, .strexd, .stlex, .stlexb, .stlexh, .stlexd => self.storeExclusive(),
+            .crc32 => blk: {
+                // Rd = CRC32(Rn, Rm's low 1, 2 or 4 bytes).
+                const sz = i.imm & 3;
+                const how = (@as(u32, 1) << @intCast(sz)) | ((i.imm >> 2) << 8);
+                const data = try self.reg(i.rm);
+                const r = try self.tmp();
+                try self.call(.crc32, r, &.{ try self.reg(i.rn), data, try self.c(how) }, .{ .pure = true, .reads_globals = false, .writes_globals = false });
+                break :blk self.writeReg(i.rd, r);
+            },
             .lda, .ldab, .ldah, .stl, .stlb, .stlh => self.acquireRelease(),
             .tt => self.testTarget(),
             .sg => blk: {

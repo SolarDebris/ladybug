@@ -1,0 +1,10 @@
+v8: mvfr2 00000043
+v8: acqrel 8db83daa
+v8: crc32 724749b1
+v8: vsel 0071f901
+v8: maxnm 606df579
+v8: vrint aa90b405
+v8: vcvt fda4fcff
+v8: crypto 11fe993d
+v8: simdfp ada897de
+DONE 65158a84

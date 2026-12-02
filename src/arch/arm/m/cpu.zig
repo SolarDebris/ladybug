@@ -859,6 +859,7 @@ pub const Cpu = struct {
             .banked_sp_set = hNotM,
             .rfe = hNotM,
             .yield = hNotM,
+            .crc32 = lift.crc32Helper,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
