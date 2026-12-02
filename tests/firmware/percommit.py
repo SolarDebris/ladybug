@@ -301,6 +301,10 @@ tracecheck.json):
                  cores' trace from reset by fingerprint (the reference
                  build); esp32s3-isa, the LX7 core and every TIE opcode
                  against -M esp32s3 -kernel, trace for trace
+  esp32s3-crypto linux/esp32s3_apps.py crypto: M29 CV-2's crypto app on the
+                 S3's AES, SHA (the SHA-512 family), RSA, HMAC, DS and GDMA,
+                 its console the fork's byte for byte (the reference build);
+                 esp32s3-crypto-kernel, both cores' trace by fingerprint
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -576,6 +580,11 @@ CHECKS = [
                          "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-hello.kernel.sha1",
                          "--machine", f"{REPO}/machines/esp32s3.json",
                          f"{REPO}/firmware/images/esp32s3/hello_world/flash.bin"], mem=1, est=200),
+    # M29 CV-2's ESP32-S3 apps (PLAN.md): the crypto blocks and GDMA, the
+    # console the fork's byte for byte (455M instructions: the reference
+    # build), and both cores' trace from reset by fingerprint; skipped
+    # without the images (firmware/build_esp32s3.sh apps).
+    C("esp32s3-crypto", [f"{HERE}/linux/esp32s3_apps.py", "crypto", "--ladybug", "{ref}"], mem=1, est=40),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.

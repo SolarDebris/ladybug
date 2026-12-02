@@ -7305,6 +7305,56 @@ allowed here, and only with the cause written beside it.
   fork (ESP) or by its own echo/register check (nRF), with pinned
   builds.
 
+**CV-2 design (2026-12-02).** The oracle for the ESP devices is ESP-2's
+fork (esp-develop-9.2.2-20261109, xtensa-softmmu, `-M esp32s3`), which
+models the S3's crypto blocks as thin subclasses of the C3's shared ones
+(hw/misc/esp_{aes,sha,rsa,hmac,ds}.c: only the SHA message length, the RSA
+and DS block sizes -- 512 bytes, 4096 bits -- and the date registers
+differ) and its GDMA as esp_gdma.c behind another register map
+(esp32s3_gdma.c). So the S3's blocks are plugins/esp32c3.lua's models with
+args, not new code; PEERS (the blocks finding each other) works because
+the S3 machine names them all from the same script file. Where the fork has
+no model -- the nRF52's TWIM/SPIM (no nRF at all), the C3's and S3's I2C and
+general-purpose SPI controllers (the fork models only the ESP32's I2C), and
+the ESP32's EMAC (the fork's ESP32 has no Ethernet; its C3 and S3 have
+OpenCores' ethoc instead, which ESP-IDF drives only under CONFIG_ETH_USE_OPENETH)
+-- the check is the device's own: a firmware that reads back what it wrote
+through busdev.lua's devices, or answers netpeer.py, with no QEMU oracle.
+Phases, in the brief's order:
+- *CV2-1. S3 GDMA, AES, SHA, RSA.* esp32c3.lua's `gdma` with `"s3": true`
+  (five channels, each direction's registers at channel * 0xc0 + dir *
+  0x60 with its own INT_RAW/ST/ENA/CLR in the generic bits and its own
+  matrix source, MISC_CONF at 0x3c8, the DMA view DRAM plus the data cache
+  window); `sha` gains the SHA-512 family (384, 512, 512/224, 512/256,
+  512/t: the fork's for every chip, 128-byte blocks, the state as 16 H_MEM
+  words); `rsa` and `ds` take `blk`, `rsa`/`hmac`/`ds` `date`. Material:
+  firmware/esp32s3/crypto (build_esp32s3.sh apps, pinned): the C3 crypto
+  app's mbedTLS self-tests, plus the SHA-512 modes over one and several
+  blocks, esp_async_memcpy on GDMA's memory-to-memory channel, HMAC and DS
+  on the 4096-bit vectors. Checked: the console against the fork's byte for
+  byte (linux/esp32s3_apps.py crypto), both cores' trace by fingerprint.
+- *CV2-2. HMAC/DS (in CV2-1's app) and PSRAM.* The fork's PSRAM is
+  hw/misc/ssi_psram.c on SPI1's CS1 (octal or quad, `-m` sizes it) and the
+  cache's MMU mapping 64 KiB pages of it into the data window with
+  read/write permission. ladybug: the PSRAM chip on the S3's spi model's
+  CS1, its storage in the extmem model, the window's PSRAM pages kept as
+  RAM that is saved back to the chip's storage when its MMU entry changes
+  (a separate machine file, esp32s3-psram.json, so the PSRAM-less
+  machine's window is unchanged). Material: firmware/esp32s3/psram (heap in
+  PSRAM, a pattern through the window, GDMA into and out of it) against the
+  fork with -m.
+- *CV2-3. Buses.* nRF52 TWIM and SPIM (EasyDMA, the shortcuts the nrfx
+  drivers use) in plugins/lib/nrf.lua over busdev.lua's devices; the
+  ESP32-C3/S3 I2C controller (the command list, the FIFO, the interrupt
+  bits ESP-IDF's i2c_master polls) and GP-SPI2 (user-defined transactions,
+  CPU-driven) in a new plugins/lib/esp_bus.lua; manifest entries for
+  scaffold. Material: an nrfx app (build_io.sh, pinned) and ESP-IDF apps
+  (the C3's and S3's i2c/spi masters on a 24C32, a sensor and a W25Q32),
+  each printing what it read back; checked by its console.
+- *CV2-4. The ESP32 EMAC* (the Synopsys GMAC, the IP of stm32_eth.lua at
+  the ESP32's offsets, with EMAC_EXT's clock registers) on IO-1's packet
+  port; ESP-IDF's ethernet example with an IP101 PHY against netpeer.py.
+
 Order: EX (one coder: EX-1..3 all re-record multi-core fingerprints),
 CV-1 and CV-2 alongside it; SP-3 after EX merges, alone on the machine.
 Acceptance: each item's checks in the gate, 0 failed 0 skipped; every

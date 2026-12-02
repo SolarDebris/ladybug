@@ -35,8 +35,12 @@
 -- From plugins/esp32c3.lua (the same IP): uart (esp32s3_uart.c is
 -- esp32c3_uart.c's changes to esp32_uart.c), gpio (the strap: SPI boot,
 -- 0x4), efuse (esp_efuse.c), timg (esp_timg.c; the S3's T1 is not
--- modelled), systimer (`"s3": true`). From plugins/esp32.lua: rng (QEMU's
--- guest random source under -seed 1, at WDEV_RND_REG).
+-- modelled), systimer (`"s3": true`); and the crypto blocks (PLAN.md M29,
+-- CV-2), the C3's with the S3's sizes: sha (the SHA-512 family too), aes,
+-- rsa and ds (`"blk": 512`), hmac, gdma (`"s3": true`, esp32s3_gdma.c's
+-- map) -- named from that one script file in the machine, so that they
+-- find each other. From plugins/esp32.lua: rng (QEMU's guest random source
+-- under -seed 1, at WDEV_RND_REG).
 
 local M = {}
 local C3 = require("esp32c3").models
