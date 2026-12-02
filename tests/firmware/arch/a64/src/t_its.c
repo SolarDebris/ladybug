@@ -154,7 +154,7 @@ int main(void) {
     drain("discard");
     /* Device 1's table in unmapped memory: MAPTI cannot write it, and the
      * queue stalls there. */
-    MAPD(1, 1, 0x50000000ull);   /* past the 128 MiB of RAM */
+    MAPD(1, 1, 0x70000000ull);   /* past RAM, on ladybug (128M) and the oracle (512M) */
     MAPTI(1, 0, 8195, 0);
     INT(0, 0);
     kick("creadr_stall");

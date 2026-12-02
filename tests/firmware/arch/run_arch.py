@@ -119,6 +119,7 @@ ARCHES = {
                      "t_el2c": ["--board", "virt,virtualization=on"],
                      "t_vgic": ["--board", "virt,virtualization=on"],
                      "t_vgic3": ["--board", "virt,gic-version=3,virtualization=on"],
+                     "t_its": ["--board", "virt,gic-version=3"],
                      "t_cnthctl": ["--board", "virt,virtualization=on"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(

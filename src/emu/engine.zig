@@ -1395,6 +1395,11 @@ pub fn Engine(comptime Arch: type) type {
                 // and the run is long enough to repay a join.
                 if (self.trace_opt and found.runs >= self.hot and self.stats.blocks_run >= self.trace_warmup) {
                     self.noteChain(came_from, found) catch {};
+                    // A join that replaced a trace freed it, and the exit
+                    // that led here may have been the old trace's own (a
+                    // trace looping to its head): not to be linked from
+                    // (PLAN.md M29 CV-1's finding).
+                    if (self.link_gen != gen_before) came_from = .none;
                 }
 
                 if (self.coverage) |c| c.visit(pc);

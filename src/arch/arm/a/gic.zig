@@ -1941,15 +1941,12 @@ pub const Gic = struct {
     const BASER_RO: u64 = (0x1f << 48) | (0x7 << 56);
 
     /// Map the ITS (QEMU's virt: 0x08080000, a control and a translation
-    /// frame) and give every redistributor LPIs.
+    /// frame) and give every redistributor LPIs. Called on CPU 0's GIC
+    /// before the other CPUs' exist: `createBanked` copies `lpis` to them.
     pub fn addIts(self: *Gic, space: *AddressSpace, base: u32) !void {
-        var one = [1]*Gic{self};
-        const all: []const *Gic = if (self.peers) |p| p.gics[0..p.n] else &one;
-        for (all) |g| {
-            g.lpis = true;
-            g.space = space;
-            g.lpi.ctlr = LPI_CES;
-        }
+        self.lpis = true;
+        self.space = space;
+        self.lpi.ctlr = LPI_CES;
         self.itsReset();
         try space.addMmio("gic_its", base, ITS_SIZE, .{ .ctx = self, .read = itsRead, .write = itsWrite });
     }
@@ -2121,7 +2118,9 @@ pub const Gic = struct {
             };
             td.* = .{};
             if (v >> 63 == 0) continue;
-            const idbits: u6 = if (td == &s.dt) 16 else 16; // DEVBITS + 1; CIDBITS + 1 (CIL)
+            // 16 bits of DeviceID (DEVBITS + 1) and of CollectionID
+            // (CIDBITS + 1, CIL set).
+            const idbits: u6 = 16;
             td.page_sz = page_sz;
             td.indirect = (v >> 62) & 1 != 0;
             td.entry_sz = ((v >> 48) & 0x1f) + 1;

@@ -7391,7 +7391,8 @@ this order:
   [,virtualization=on], UART and trace. t_its's first draft found two
   register values (GITS_IIDR QEMU's 0x43b; GICR_CTLR.CES with LPIs) and
   a QEMU fact worth knowing: an ITT in QEMU's PCIe MMIO window (0x20000000)
-  takes the writes and does not stall -- the stall test uses RAM's end.
+  takes the writes and does not stall -- the stall test uses 0x70000000,
+  past RAM on ladybug (128M) and on the trace oracle (512M).
 - *KVM nested on the GICv3*: arm64_kvm.py --gic 3 -- QEMU reaches the
   guest's first line in 2 s, ladybug (ReleaseFast) in 9 s; the consoles
   agree, 129 lines, the host's ITS lines among them. Before the ITS (the
@@ -7410,7 +7411,21 @@ this order:
 - *Re-recorded*: a64-smp-gicv3-kernel's fingerprint (expected/
   armsr-armv8-gicv3-smp2.kernel.sha1): the boot now finds an ITS and
   LPIs (QEMU's); expected/armsr-armv8-gicv3[-smp2].ladybug.console, the
-  transcripts, likewise.
+  transcripts, likewise. The first gate run caught `addIts` writing to
+  the not-yet-created CPUs' GICs (a Debug abort on the two-CPU GICv3
+  machine; ReleaseFast wrote through garbage): it now sets CPU 0's and
+  `createBanked` copies `lpis` -- the fingerprint, re-recorded after the
+  fix, is the same.
+- *Finding (engine, fixed)*: the two-CPU GICv3 boot restored from a
+  snapshot crashed the Debug build in `linkExit` -- a use-after-free of
+  the exit the dispatcher came from: `noteChain` joining a new trace
+  frees the block's old trace (chain.zig's `joinTrace`, whose comment
+  says nothing can hold a pointer to it), and when the previous block
+  run was that trace, looping back to its head, `came_from` still named
+  it. The dispatcher now forgets `came_from` when `link_gen` moved under
+  `noteChain`, as it already did after `find`. Not ITS-specific: the ITS
+  boot's block layout happened to hit it; traces unchanged (a link not
+  made).
 
 Not done in CV-1: FP16 (QEMU's `max` has it; ladybug's ARMv8 AArch32
 leaves the half-precision VMAXNM/VRINT/VCVT forms and VMOVX/VINS
