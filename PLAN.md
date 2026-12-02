@@ -7427,6 +7427,12 @@ this order:
   boot's block layout happened to hit it; traces unchanged (a link not
   made).
 
+Gate (2026-12-02, after CV-1): 0 failed, 0 skipped; the arch line v8a32
+2/2 (new) and a64 26/26 (t_aa32v8, t_vgic3, t_its new), every other
+suite as before; trace 120/120; a64-kvm-gicv3-linux PASS (new);
+a64-smp-gicv3-kernel against its re-recorded fingerprint; every other
+kernel fingerprint unchanged.
+
 Not done in CV-1: FP16 (QEMU's `max` has it; ladybug's ARMv8 AArch32
 leaves the half-precision VMAXNM/VRINT/VCVT forms and VMOVX/VINS
 UNDEFINED) and the other v8.x AArch32 additions QEMU's max carries (RDM,
