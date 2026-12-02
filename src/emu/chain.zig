@@ -140,8 +140,9 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot, clock_helper);
             errdefer joined.deinit();
             try joined.verify();
-            const tr = try self.gpa.create(Tb);
-            errdefer self.gpa.destroy(tr);
+            const tr = try self.newTb(.{ .raw = undefined });
+            errdefer self.releaseTb(tr);
+            const serial = tr.serial;
             var pages: [4]u64 = undefined;
             var np: u8 = 0;
             if (head.npages == Tb.pages_unknown or tail.npages == Tb.pages_unknown) {
@@ -198,8 +199,11 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 // Hot from the start: it exists because the chain is hot.
                 .runs = self.hot,
                 .trace_owner = owner,
+                .serial = serial,
             };
             if (self.optimize) try self.optimizeTb(tr, false);
+            errdefer self.unindexTb(tr);
+            try self.indexTb(tr);
             // Replacing a trace: nothing may still owe it an epilogue, and
             // nothing else can be holding a pointer -- a trace is never in
             // the cache, never a chain target, and never a recorded

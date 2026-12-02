@@ -22,6 +22,29 @@ const Link = @import("chain.zig").Link;
 /// stay cached across the switches between them.
 pub const Key = struct { pc: u64, mode: u64, pa: u64 };
 
+/// A reference to a block that may since have been dropped: good while the
+/// block still has the serial it had when the reference was taken. Blocks
+/// are never given back to the allocator while the engine lives (a dropped
+/// one goes on the engine's free list, `Engine.tb_free`), so a dropped
+/// block's serial (0) can still be read, and one reused has a new one.
+/// What a chain (`next`) and an optimised exit (`Opt.exit_succ`) hold:
+/// dropping a block need not look for them (PLAN.md M29 SP-3; it scanned
+/// the whole cache).
+pub const TbRef = struct {
+    tb: ?*Tb = null,
+    serial: u64 = 0,
+
+    pub fn of(t: *Tb) TbRef {
+        return .{ .tb = t, .serial = t.serial };
+    }
+
+    /// The block, if it is still the one referred to.
+    pub fn get(r: TbRef) ?*Tb {
+        const t = r.tb orelse return null;
+        return if (t.serial == r.serial) t else null;
+    }
+};
+
 /// A translated block: the lifter's IR, and the optimiser's.
 pub const Tb = struct {
     /// As lifted and verified. Run when every instruction boundary
@@ -49,12 +72,13 @@ pub const Tb = struct {
     /// so code that runs a few times does not pay for it.
     runs: u8 = 0,
     key: Key = .{ .pc = 0, .mode = 0, .pa = 0 },
+    /// This block's identity while it lives (`TbRef`); 0 once dropped.
+    serial: u64 = 0,
     /// Chaining: the block each direct exit (`goto_tb n`) last led
     /// to. Used only if its key matches the PC and mode at the next
     /// block, so a changed mode (Thumb/ARM, IT, Security state, an
-    /// exception) simply misses. Never outlives a flush: every Tb
-    /// goes at once.
-    next: [2]?*Tb = .{ null, null },
+    /// exception) simply misses.
+    next: [2]TbRef = .{ .{}, .{} },
     /// A superblock trace starting here (M12.P S1): this block's
     /// lifted IR joined with what it runs into, optimised as one
     /// unit, so the engine's per-block work happens once for the
@@ -105,8 +129,8 @@ pub const Tb = struct {
     halves: u2 = 0,
     seen: [2]u32 = .{ 0, 0 },
 
-    /// Being dropped (`invalidateWritten`, `evict`, `dropStale`): the
-    /// survivors' links to it are cut by looking here, not up in a set.
+    /// Being dropped (`invalidateWritten`): found once, however many of
+    /// the written pages it is on.
     dying: bool = false,
 
     pub const pages_unknown: u8 = 0xff;
@@ -132,7 +156,7 @@ pub const Opt = struct {
     /// successor (the exit's epilogue is applied, masked, when
     /// anything else sees the state). Null: the exit was optimised
     /// for everything live.
-    exit_succ: [2]?*Tb = .{ null, null },
+    exit_succ: [2]TbRef = .{ .{}, .{} },
     /// The epilogues and stop masks (`ir.defer`).
     deferred: Deferred,
 };
@@ -193,6 +217,8 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
         /// Forget every translated block.
         pub fn flush(self: *Self) void {
             self.settle();
+            // Every block goes: the index with them, all at once.
+            self.clearIndex();
             var it = self.cache.valueIterator();
             while (it.next()) |tb| {
                 self.freeTb(tb.*);
@@ -233,6 +259,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             }
             for (dead_keys.items) |k| _ = self.cache.remove(k);
             self.dropDead(dead.items);
+            self.drops +%= 1;
             self.stats.evictions += 1;
         }
 
@@ -265,59 +292,108 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             // write, to pages only the others run code from).
             if (!self.space.written_mine) return;
 
+            // The blocks and traces on the written pages, from the page
+            // index (a scan of the whole cache before PLAN.md M29 SP-3).
             var dead: std.ArrayList(*Tb) = .empty;
             defer dead.deinit(self.gpa);
-            var dead_keys: std.ArrayList(Key) = .empty;
-            defer dead_keys.deinit(self.gpa);
-            var it = self.cache.iterator();
-            while (it.next()) |e| {
-                const tb = e.value_ptr.*;
-                const hit = for (written) |k| {
-                    if (tb.onPage(k)) break true;
-                } else false;
-                if (hit) {
-                    try dead.append(self.gpa, tb);
-                    try dead_keys.append(self.gpa, e.key_ptr.*);
-                    continue;
-                }
-                // The block survives, but a trace through it may not.
-                if (tb.trace) |tr| {
-                    const thit = for (written) |k| {
-                        if (tr.onPage(k)) break true;
-                    } else false;
-                    if (thit) {
-                        self.freeTb(tr);
-                        tb.trace = null;
-                        tb.chain_runs = 0;
-                    }
-                }
+            var dead_traces: std.ArrayList(*Tb) = .empty;
+            defer dead_traces.deinit(self.gpa);
+            for (written) |k| {
+                const list = self.page_tbs.get(k) orelse continue;
+                for (list.items) |tb| try self.doomed(tb, &dead, &dead_traces);
+            }
+            for (self.unknown_tbs.items) |tb| try self.doomed(tb, &dead, &dead_traces);
+            // A trace through a written page goes; its block, if not on
+            // one itself, stays.
+            for (dead_traces.items) |tr| {
+                const owner = tr.trace_owner.?;
+                if (owner.dying) continue; // goes with its block
+                self.freeTb(tr);
+                owner.trace = null;
+                owner.chain_runs = 0;
             }
             if (dead.items.len == 0) return;
-            for (dead_keys.items) |k| _ = self.cache.remove(k);
+            for (dead.items) |tb| _ = self.cache.remove(tb.key);
             self.dropDead(dead.items);
             self.stats.invalidations += 1;
         }
 
-        /// Free `dead` (already out of the cache), first cutting every
-        /// survivor's link to one of them.
-        pub fn dropDead(self: *Self, dead: []const *Tb) void {
-            for (dead) |tb| tb.dying = true;
-            var live = self.cache.valueIterator();
-            while (live.next()) |p| {
-                const tb = p.*;
-                unlinkFrom(tb);
-                if (tb.trace) |tr| unlinkFrom(tr);
+        /// `tb`, indexed under a written page: a cached block to drop, or
+        /// a trace to free -- each listed once.
+        pub fn doomed(self: *Self, tb: *Tb, dead: *std.ArrayList(*Tb), dead_traces: *std.ArrayList(*Tb)) Allocator.Error!void {
+            if (tb.dying) return;
+            tb.dying = true;
+            if (tb.trace_blocks != 0) {
+                try dead_traces.append(self.gpa, tb);
+            } else {
+                try dead.append(self.gpa, tb);
             }
+        }
+
+        /// Free `dead` (already out of the cache). What the survivors
+        /// hold of them (`next`, `exit_succ`) are `TbRef`s, which see the
+        /// serial gone; the direct links (`links`) go with `link_gen`.
+        pub fn dropDead(self: *Self, dead: []const *Tb) void {
             for (dead) |tb| self.freeTb(tb);
         }
 
-        pub fn unlinkFrom(tb: *Tb) void {
-            for (&tb.next) |*n| if (n.*) |t| if (t.dying) {
-                n.* = null;
+        /// A block to fill in (`init`), with a serial of its own: one off
+        /// the free list, or a new one.
+        pub fn newTb(self: *Self, init: Tb) Allocator.Error!*Tb {
+            const tb = self.tb_free.pop() orelse blk: {
+                // Room on the free list for every block there is, so
+                // giving one back (`releaseTb`) cannot fail.
+                try self.tb_free.ensureTotalCapacity(self.gpa, self.tb_count + 1);
+                const t = try self.gpa.create(Tb);
+                self.tb_count += 1;
+                break :blk t;
             };
-            if (tb.opt) |o| for (&o.exit_succ) |*n| if (n.*) |t| if (t.dying) {
-                n.* = null;
-            };
+            tb.* = init;
+            self.tb_serial += 1;
+            tb.serial = self.tb_serial;
+            return tb;
+        }
+
+        /// Put `tb` (its contents already freed) on the free list.
+        pub fn releaseTb(self: *Self, tb: *Tb) void {
+            tb.serial = 0;
+            tb.dying = false;
+            self.tb_free.appendAssumeCapacity(tb);
+        }
+
+        pub fn clearIndex(self: *Self) void {
+            var pit = self.page_tbs.valueIterator();
+            while (pit.next()) |l| l.deinit(self.gpa);
+            self.page_tbs.clearRetainingCapacity();
+            self.unknown_tbs.clearRetainingCapacity();
+        }
+
+        /// List `tb` (a cached block or a trace) under each of its code
+        /// pages, for `invalidateWritten`.
+        pub fn indexTb(self: *Self, tb: *Tb) Allocator.Error!void {
+            if (tb.npages == Tb.pages_unknown) return self.unknown_tbs.append(self.gpa, tb);
+            for (tb.pages[0..tb.npages], 0..) |k, i| {
+                if (std.mem.indexOfScalar(u64, tb.pages[0..i], k) != null) continue;
+                const gop = try self.page_tbs.getOrPut(self.gpa, k);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(self.gpa, tb);
+            }
+        }
+
+        pub fn unindexTb(self: *Self, tb: *Tb) void {
+            if (tb.npages == Tb.pages_unknown) {
+                if (std.mem.indexOfScalar(*Tb, self.unknown_tbs.items, tb)) |i| _ = self.unknown_tbs.swapRemove(i);
+                return;
+            }
+            for (tb.pages[0..tb.npages]) |k| {
+                const list = self.page_tbs.getPtr(k) orelse continue;
+                const i = std.mem.indexOfScalar(*Tb, list.items, tb) orelse continue;
+                _ = list.swapRemove(i);
+                if (list.items.len == 0) {
+                    list.deinit(self.gpa);
+                    _ = self.page_tbs.remove(k);
+                }
+            }
         }
 
         pub fn freeTb(self: *Self, tb: *Tb) void {
@@ -336,7 +412,8 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             }
             // The trace hanging off it is a Tb of its own.
             if (tb.trace) |tr| self.freeTb(tr);
-            self.gpa.destroy(tb);
+            self.unindexTb(tb);
+            self.releaseTb(tb);
             self.link_gen +%= 1;
         }
 
@@ -423,9 +500,8 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             }
             if (self.cache.count() >= self.max_blocks) try self.evict();
 
-            const tb = try self.gpa.create(Tb);
-            errdefer self.gpa.destroy(tb);
-            tb.* = .{ .raw = ir.Block.init(self.gpa), .key = key };
+            const tb = try self.newTb(.{ .raw = ir.Block.init(self.gpa), .key = key });
+            errdefer self.releaseTb(tb);
             errdefer tb.raw.deinit();
             const b = &tb.raw;
             b.pc = pc;
@@ -459,6 +535,8 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 ir.writeBlock(w, b.*) catch {};
             };
             if (self.on_translate) |h| h.func(h.ctx, pc, b.pc_end, tb.insns);
+            errdefer self.unindexTb(tb);
+            try self.indexTb(tb);
             try self.cache.put(self.gpa, key, tb);
             if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
             self.stats.translations += 1;
@@ -477,12 +555,12 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             const slot = &self.jump_cache[jumpSlot(pc)];
             switch (last) {
                 .direct => |d| {
-                    if (d.tb.next[d.slot]) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t;
+                    if (d.tb.next[d.slot].get()) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t;
                     const drops = self.drops;
                     const t = try self.lookup(pc, mode);
                     // The lookup may have freed the block that exited (a
                     // flush, or a stale block dropped -- the one itself).
-                    if (self.drops == drops) d.tb.next[d.slot] = t;
+                    if (self.drops == drops) d.tb.next[d.slot] = TbRef.of(t);
                     return t;
                 },
                 .computed => if (slot.*) |t| if (t.key.pc == pc and t.key.mode == mode and self.current(t)) return t,

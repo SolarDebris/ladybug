@@ -301,6 +301,7 @@ pub fn Engine(comptime Arch: type) type {
         // methods, written there. Pub, so that the three files can call
         // one another's.
         const Key = tbcache.Key;
+        const TbRef = tbcache.TbRef;
         pub const Tb = tbcache.Tb;
         pub const Opt = tbcache.Opt;
         pub const Epi = tbcache.Epi;
@@ -312,8 +313,13 @@ pub fn Engine(comptime Arch: type) type {
         pub const flush = cache_ops.flush;
         pub const evict = cache_ops.evict;
         pub const invalidateWritten = cache_ops.invalidateWritten;
-        pub const unlinkFrom = cache_ops.unlinkFrom;
         pub const dropDead = cache_ops.dropDead;
+        pub const doomed = cache_ops.doomed;
+        pub const newTb = cache_ops.newTb;
+        pub const releaseTb = cache_ops.releaseTb;
+        pub const indexTb = cache_ops.indexTb;
+        pub const unindexTb = cache_ops.unindexTb;
+        pub const clearIndex = cache_ops.clearIndex;
         pub const freeTb = cache_ops.freeTb;
         pub const freeDeferred = cache_ops.freeDeferred;
         pub const codeHalf = cache_ops.codeHalf;
@@ -365,6 +371,18 @@ pub fn Engine(comptime Arch: type) type {
         arch: *Arch,
         space: *AddressSpace,
         cache: std.AutoHashMapUnmanaged(Key, *Tb) = .empty,
+        /// Blocks dropped, for reuse (`newTb`): never given back to the
+        /// allocator while the engine lives, so a `TbRef` can always read
+        /// a serial. `tb_count` blocks exist in all.
+        tb_free: std.ArrayList(*Tb) = .empty,
+        tb_count: usize = 0,
+        tb_serial: u64 = 0,
+        /// The page index: per code page (`AddressSpace.codeKey`), the
+        /// cached blocks and traces fetched from it, and those whose pages
+        /// were more than fit (`Tb.pages_unknown`), which every code write
+        /// drops -- so a code write finds its blocks without a scan.
+        page_tbs: std.AutoHashMapUnmanaged(u64, std.ArrayList(*Tb)) = .empty,
+        unknown_tbs: std.ArrayList(*Tb) = .empty,
         jump_cache: [jump_cache_size]?*Tb = @splat(null),
         /// How the last block ended, for the next lookup: its direct exit
         /// (to fill or follow `Tb.next`), or a computed branch.
@@ -579,6 +597,11 @@ pub fn Engine(comptime Arch: type) type {
         pub fn deinit(self: *Self) void {
             self.flush();
             self.cache.deinit(self.gpa);
+            self.clearIndex();
+            self.page_tbs.deinit(self.gpa);
+            self.unknown_tbs.deinit(self.gpa);
+            for (self.tb_free.items) |tb| self.gpa.destroy(tb);
+            self.tb_free.deinit(self.gpa);
             self.scratch.deinit(self.gpa);
             self.smc_counts.deinit(self.gpa);
             if (self.jit) |*j| j.deinit(self.gpa);
@@ -701,7 +724,7 @@ pub fn Engine(comptime Arch: type) type {
         fn worthDeferring(self: *Self, tb: *Tb) Allocator.Error!bool {
             var el: [2]?*const ir.opt.StateBits = .{ null, null };
             if (self.exit_live) for (0..2) |n| {
-                const s = tb.next[n] orelse continue;
+                const s = tb.next[n].get() orelse continue;
                 el[n] = try self.liveInOf(s);
             };
             return ir.@"defer".hasCandidates(self.gpa, &tb.raw, el);
@@ -858,7 +881,7 @@ pub fn Engine(comptime Arch: type) type {
             var succ: [2]?*Tb = .{ null, null };
             var self_succ: [2]bool = .{ false, false };
             if (self.exit_live and deferral) for (0..2) |n| {
-                const s = tb.next[n] orelse continue;
+                const s = tb.next[n].get() orelse continue;
                 el[n] = try self.liveInOf(s);
                 succ[n] = s;
                 self_succ[n] = s == tb;
@@ -942,7 +965,9 @@ pub fn Engine(comptime Arch: type) type {
             if (epis.len != 0) {
                 try self.buildStops(ob, opt_block);
                 for (0..2) |n| {
-                    if (d.exit_epi[n] != null) ob.exit_succ[n] = succ[n];
+                    if (d.exit_epi[n] != null) if (succ[n]) |t| {
+                        ob.exit_succ[n] = TbRef.of(t);
+                    };
                 }
             }
             o.deinit(self.gpa);
@@ -1479,7 +1504,7 @@ pub fn Engine(comptime Arch: type) type {
                 // successor it was optimised for, run in the optimised
                 // form, which then carries it to its own stops and exit.
                 if (self.pending) |p| {
-                    if (!use_opt or p.tb.opt.?.exit_succ[p.n] != tb) self.settle();
+                    if (!use_opt or p.tb.opt.?.exit_succ[p.n].get() != tb) self.settle();
                 }
                 // The exit that led here may now jump straight into this
                 // block's machine code next time (M12.P S4 step 5).
@@ -2153,4 +2178,63 @@ test "a code write on a trace's page drops the trace and the blocks there" {
     _ = try e.run(40);
     // 10 iterations of A (+1) and the new B (+5).
     try testing.expectEqual(r0 + 60, toy.state.r0);
+}
+
+/// Every block and trace the page index lists is alive and on that page,
+/// and every cached block (and its trace) is listed under each of its pages.
+fn checkIndex(e: anytype) !void {
+    var it = e.page_tbs.iterator();
+    while (it.next()) |en| for (en.value_ptr.items) |tb| {
+        try testing.expect(tb.serial != 0);
+        try testing.expect(tb.onPage(en.key_ptr.*));
+    };
+    var c = e.cache.valueIterator();
+    while (c.next()) |p| for ([_]?*Engine(Toy).Tb{ p.*, p.*.trace }) |m| {
+        const tb = m orelse continue;
+        try testing.expect(tb.npages != Engine(Toy).Tb.pages_unknown);
+        for (tb.pages[0..tb.npages]) |k| {
+            const list = e.page_tbs.get(k) orelse return error.NotIndexed;
+            try testing.expect(std.mem.indexOfScalar(*Engine(Toy).Tb, list.items, tb) != null);
+        }
+    };
+}
+
+test "the page index: a code write finds its blocks there, and a chain into a dropped one is not followed" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    // Page 0: A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; jump A.
+    try toyProgram(&s, &.{ 0x0101, 0x0202, 0x0102, 0x0200 });
+    // Page 1: C (0x1000): r0 += 7 ; jump A.
+    try s.writeBytes(0x1000, &.{ 0x07, 0x01, 0x00, 0x02 });
+    var toy = Toy{};
+    toy.state.pc = 0x1000;
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    e.trace_warmup = 0;
+    _ = try e.run(400);
+    try checkIndex(&e);
+    const c = e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }).?;
+    const a = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    try testing.expectEqual(a, c.next[0].get().?);
+    try testing.expect(e.page_tbs.get(0).?.items.len >= 2); // A, B (and the trace)
+
+    // Rewrite A to add 3: A, B and the trace go, C stays -- and its chain
+    // to the old A no longer leads anywhere, though the new A may well
+    // have the old one's memory.
+    try s.store(0, 2, .little, 0x0103);
+    toy.state.pc = 0x1000;
+    const r0 = toy.state.r0;
+    _ = try e.run(4); // C, then the new A (two instructions each)
+    try testing.expectEqual(r0 + 7 + 3, toy.state.r0);
+    try testing.expectEqual(c, e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }).?);
+    const a2 = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    try testing.expect(a2.serial != c.next[0].serial or c.next[0].get() == a2);
+    try checkIndex(&e);
+
+    // A flush empties it.
+    e.flush();
+    try testing.expectEqual(0, e.page_tbs.count());
+    try testing.expectEqual(0, e.unknown_tbs.items.len);
 }
