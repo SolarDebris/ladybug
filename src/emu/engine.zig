@@ -117,6 +117,15 @@ pub const MemFault = struct {
 pub const Health = struct {
     ctx: *anyopaque,
     func: *const fn (ctx: *anyopaque) ?[]const u8,
+    /// Nonzero exactly when `func` has a message (the length of it): what
+    /// a chained boundary reads instead of calling `func` (PLAN.md M29
+    /// SP-3). Null: call `func`.
+    failed: ?*const usize = null,
+
+    pub inline fn ok(h: Health) bool {
+        if (h.failed) |p| return p.* == 0;
+        return h.func(h.ctx) == null;
+    }
 };
 
 pub const Stop = union(enum) {
@@ -290,6 +299,14 @@ pub const TimerSource = struct {
     /// from the cached figure -- so this is a load, not a walk, and can be
     /// asked on every dispatch (`traceUsable`).
     dueBy: *const fn (ctx: *anyopaque) u64,
+    /// Where `dueBy`'s figure is kept, to read it without the call (a
+    /// chained boundary asks every time; PLAN.md M29 SP-3). Null: call it.
+    due: ?*const u64 = null,
+
+    pub inline fn dueNow(t: TimerSource) u64 {
+        if (t.due) |p| return p.*;
+        return t.dueBy(t.ctx);
+    }
 };
 
 pub fn Engine(comptime Arch: type) type {
@@ -384,6 +401,11 @@ pub fn Engine(comptime Arch: type) type {
         page_tbs: std.AutoHashMapUnmanaged(u64, std.ArrayList(*Tb)) = .empty,
         unknown_tbs: std.ArrayList(*Tb) = .empty,
         jump_cache: [jump_cache_size]?*Tb = @splat(null),
+        /// Per jump-cache slot, the link a computed exit takes into the
+        /// block there (`chainStep`), made the first time and kept while
+        /// that slot holds that block and `link_gen` stands -- so a
+        /// computed exit need not read the block it goes on into.
+        jump_links: [jump_cache_size]chain_mod.Link = @splat(.{}),
         /// How the last block ended, for the next lookup: its direct exit
         /// (to fill or follow `Tb.next`), or a computed branch.
         last_exit: Exited = .none,
@@ -797,7 +819,7 @@ pub fn Engine(comptime Arch: type) type {
             const now = self.env.retired +% self.sleep_offset;
             var d: u64 = std.math.maxInt(u64);
             if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
-            if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
+            if (self.timer) |t| d = @min(d, t.dueNow());
             if (d <= now or d - now >= tb.insns) return null;
             return self.env.retired + (d - now);
         }

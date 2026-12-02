@@ -548,7 +548,7 @@ pub const System = struct {
     /// The engine's health check for this system: a script error stops the
     /// run.
     pub fn health(self: *System) engine_mod.Health {
-        return .{ .ctx = self, .func = healthCheck };
+        return .{ .ctx = self, .func = healthCheck, .failed = &self.failure.len };
     }
 
     fn healthCheck(ctx: *anyopaque) ?[]const u8 {
@@ -558,7 +558,7 @@ pub const System = struct {
 
     /// The engine's timer source for this system.
     pub fn timerSource(self: *System) engine_mod.TimerSource {
-        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext, .dueBy = timerDueBy };
+        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext, .dueBy = timerDueBy, .due = &self.next_due };
     }
 
     fn timerService(ctx: *anyopaque, now: u64) void {
