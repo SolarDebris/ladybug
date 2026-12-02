@@ -72,8 +72,8 @@ pub const HelperId = enum(u32) {
     /// (pc): the instruction after an illegal exception return, with
     /// PSTATE.IL set: the Illegal State exception (EC 0x0e).
     illegal_state,
-    /// (pc): YIELD or WFE on one of several cores. PC is the next
-    /// instruction.
+    /// (pc, hint): YIELD (1), WFE (2), SEV (4) or SEVL (5) on one of
+    /// several cores. PC is the next instruction's.
     yield,
     /// (value): the second doubleword LDXP of two X registers read, kept
     /// beside the exclusive monitor (which holds the first).
@@ -756,11 +756,17 @@ pub const L = struct {
                 // Hints. WFI waits; the rest (NOP, YIELD, WFE, SEV, SEVL,
                 // and those this core does not have) do nothing here.
                 const hint = (crm << 3) | op2;
+                // Several cores (PLAN.md M29 EX-1): YIELD and WFE end the
+                // block (QEMU's DISAS_YIELD, DISAS_WFE), SEV and SEVL do not.
                 if ((hint == 1 or hint == 2) and self.target.smp) {
                     try self.b.movi(.i64, self.g.pc, self.next);
-                    try self.call(.yield, .i64, null, &.{try self.k(.i64, self.pc)}, .{});
+                    try self.call(.yield, .i64, null, &.{ try self.k(.i64, self.next), try self.k(.i64, hint) }, .{});
                     try self.b.exitTb(0);
                     return .jumped;
+                }
+                if ((hint == 4 or hint == 5) and self.target.smp) {
+                    try self.call(.yield, .i64, null, &.{ try self.k(.i64, self.next), try self.k(.i64, hint) }, .{});
+                    return .next;
                 }
                 if (hint == 3) {
                     try self.b.movi(.i64, self.g.pc, self.next);

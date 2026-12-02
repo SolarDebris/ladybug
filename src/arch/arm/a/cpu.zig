@@ -647,6 +647,17 @@ pub const Cpu = struct {
         return self.cp15.timer.nextDue(now);
     }
 
+    /// QEMU fires the timers due at `now` at the top of rr's loop and as a
+    /// core with no budget is prepared (several cores; PLAN.md M29 EX-1):
+    /// the timer PPIs follow the counter at `now`, and what was due is gone.
+    pub fn fireTimers(self: *Cpu, now: u64) void {
+        if (self.gic == null) return;
+        const due = self.cp15.timer.nextDue(self.last_retired) orelse return;
+        if (due > now) return;
+        self.last_retired = now;
+        self.updateTimer(now);
+    }
+
     /// The soonest clock at which the core has something to do by itself
     /// (the generic timer firing), so a superblock trace is not run past
     /// the boundary where it would have been taken.
@@ -1109,6 +1120,8 @@ pub const Cpu = struct {
                 } else {
                     t.pending_on = .{ .entry = r[2], .context = r[3] };
                     r[0] = 0;
+                    // async_run_on_cpu's cpu_exit: QEMU 11's kicks every vCPU.
+                    self.space.kickRunning(null);
                 }
                 return true;
             },
@@ -1124,6 +1137,8 @@ pub const Cpu = struct {
                 self.sleeping = .off;
                 self.sleep_pc = at;
                 r[0] = 0;
+                // arm_set_cpu_off's async_run_on_cpu: every vCPU kicked.
+                self.space.kickRunning(null);
                 return true;
             },
             else => return false,
@@ -1627,6 +1642,10 @@ pub const Cpu = struct {
                 // as QEMU's *_all_cpus do; with one they are the local ones.
                 if (self.peers) |p| if (crm == 3) {
                     for (p.cpus[0..p.n]) |o| if (o != self) o.tlbMaint(op2, v);
+                    // ... through async_run_on_cpu on the others and
+                    // async_safe_run_on_cpu on this one, whose cpu_exit
+                    // kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1).
+                    self.space.kickRunning(null);
                 };
                 self.tlbMaint(op2, v);
             },

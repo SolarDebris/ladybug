@@ -109,6 +109,12 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     return cpu;
 }
 
+/// With several cores the machine clock starts at the timebase's
+/// `boot_ticks`: QEMU's `-kernel` boot stub (write_bootloader's six
+/// instructions at the bottom of RAM: x0-x3, the entry, the branch) runs
+/// before the Image, on icount (PLAN.md M29 EX-1).
+pub const smp_boot_ticks = {};
+
 /// Core `index` of a machine with several (PLAN.md M19): powered off until
 /// core 0 asks PSCI's CPU_ON for it, with its own banked GICv2 -- or, on
 /// cores with EL3 and no PSCI (QEMU's virt booting a bare ELF at EL3),

@@ -406,6 +406,9 @@ pub fn Hart(comptime xlen: u8) type {
             unalign_trap: bool = false,
             exit_request: bool = false,
             last_retired: u64 = 0,
+            /// Instructions QEMU's icount counted that did not run (a WFI's
+            /// TB's tail, `wfiTail`), for the engine to add to the clock.
+            extra_ticks: u64 = 0,
             /// Every hart of a machine with several, hart 0's to own.
             peers: ?*Peers = null,
             /// This hart, as the one-element `harts()` of a machine with one.
@@ -949,6 +952,66 @@ pub fn Hart(comptime xlen: u8) type {
                 return self.redirect;
             }
 
+            /// When the hart's timer fires in ns (QEMU's timer list is ordered by
+            /// them): mtimecmp's deadline need not be on a tick.
+            pub fn nextDueNs(self: *const Cpu) ?u64 {
+                if (self.csr.timer_due == std.math.maxInt(u64)) return null;
+                return self.csr.timer_deadline;
+            }
+
+            /// QEMU fires the timers due at `now` at the top of rr's loop and
+            /// as a core with no budget is prepared, its timer callbacks
+            /// raising the interrupt line (several harts; PLAN.md M29 EX-1):
+            /// MTIP up, the deadline gone, though the hart has not run yet.
+            pub fn fireTimers(self: *Cpu, now: u64) void {
+                const c = &self.csr;
+                if (now < c.timer_due) return;
+                c.timer_due = std.math.maxInt(u64);
+                c.ip_hw |= IP.mti;
+                self.exit_request = true;
+            }
+
+            /// The time of instructions counted and not run, once (the engine
+            /// adds it to the machine clock).
+            pub fn takeExtraTicks(self: *Cpu) u64 {
+                const k = self.extra_ticks;
+                self.extra_ticks = 0;
+                return k;
+            }
+
+            /// QEMU's WFI does not end its TB (trans_wfi), and helper_wfi
+            /// leaves by cpu_loop_exit, which gives icount none of the TB back:
+            /// the instructions after the WFI to the TB's end are counted
+            /// though they do not run (they run, and count again, when the hart
+            /// goes on). With several harts that is time the others see
+            /// (PLAN.md M29 EX-1). The TB ends at a jump or branch, a CSR or
+            /// other SYSTEM instruction, FENCE.I, one that does not decode, or
+            /// the page's end (TCG_MAX_INSNS and a short icount budget aside).
+            fn wfiTail(self: *Cpu, at: W) u64 {
+                const page = at & ~@as(W, 0xfff);
+                var p = at +% 4;
+                var n: u64 = 0;
+                while (n < 511 and p & ~@as(W, 0xfff) == page) {
+                    const lo: u32 = @truncate(self.space.fetch(p, 2, .little) catch break);
+                    var w: u32 = undefined;
+                    var size: W = 4;
+                    if (lo & 3 != 3) {
+                        size = 2;
+                        n += 1;
+                        w = lift.expandExt(xlen, lo, self.cfg.model.ext) orelse break;
+                    } else {
+                        const hi: u32 = @truncate(self.space.fetch(p +% 2, 2, .little) catch break);
+                        n += 1;
+                        w = hi << 16 | lo;
+                    }
+                    const op = w & 0x7f;
+                    if (op == 0x63 or op == 0x6f or op == 0x67 or op == 0x73) break;
+                    if (op == 0x0f and (w >> 12) & 7 == 1) break;
+                    p +%= size;
+                }
+                return n;
+            }
+
             pub fn isSleeping(self: *Cpu) bool {
                 return self.sleeping != .awake;
             }
@@ -1336,9 +1399,10 @@ pub fn Hart(comptime xlen: u8) type {
                 const diff = v - r;
                 if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
                 c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz));
-                // Several harts: the scheduler hears first (QEMU's timer_mod).
-                if (self.peers != null) self.space.deadlineArmed(self.clockFor(c.timer_deadline), self.cfg.hart);
                 c.timer_due = self.clockFor(c.timer_deadline);
+                // Several harts: the scheduler hears (QEMU's timer_mod), the
+                // deadline in place (`nextDueNs`).
+                if (self.peers != null) self.space.deadlineArmed(c.timer_due, self.cfg.hart);
             }
 
             // -- the ACLINT and the PLIC, as devices ---------------------------------
@@ -2930,6 +2994,10 @@ pub fn Hart(comptime xlen: u8) type {
                         const s = c.priv == .supervisor;
                         if ((s and c.mstatus & MS.tw != 0) or (u and !virt)) return self.raiseH(lift.Cause.illegal, at, word, .{});
                         if (virt and (u or (s and h.hstatus & HS.vtw != 0))) return self.raiseH(22, at, word, .{});
+                        if (self.peers != null) {
+                            self.extra_ticks = self.wfiTail(at);
+                            self.exit_request = true;
+                        }
                         if (self.mip() & c.mie == 0) {
                             self.syncClock();
                             self.sleeping = .wfi;
@@ -3185,6 +3253,11 @@ pub fn Hart(comptime xlen: u8) type {
                         // Below M-mode it is illegal with TW, and always in U-mode.
                         if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tw != 0))
                             return self.raise(lift.Cause.illegal, at, word, word, false);
+                        // With several harts, the time of QEMU's TB's tail.
+                        if (self.peers != null) {
+                            self.extra_ticks = self.wfiTail(at);
+                            self.exit_request = true;
+                        }
                         if (self.mip() & c.mie == 0) {
                             self.syncClock();
                             self.sleeping = .wfi;
@@ -3370,3 +3443,21 @@ test "an H hart: CSR access from V, the swap, a VS interrupt, the transformed in
     cpu.state.x[15] = 0x2000;
     try testing.expectEqual(@as(u64, 0x3701), cpu.transformedInsn(0x6798, 0x2008));
 }
+
+test "a WFI's TB tail: the instructions after it to QEMU's TB end (PLAN.md M29 EX-1)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const C = Rv32.Cpu;
+    const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").? });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x8000_0000);
+    // wfi; c.mv a0, s1; jal ra, .: QEMU's TB goes on to the JAL.
+    try space.writeBytes(0x8000_0100, &.{ 0x73, 0x00, 0x50, 0x10, 0x26, 0x85, 0xef, 0x00, 0x00, 0x00 });
+    try testing.expectEqual(@as(u64, 2), cpu.wfiTail(0x8000_0100));
+    // ... and a CSR instruction ends it too: wfi; csrr a0, mie.
+    try space.writeBytes(0x8000_0200, &.{ 0x73, 0x00, 0x50, 0x10, 0x73, 0x25, 0x40, 0x30 });
+    try testing.expectEqual(@as(u64, 1), cpu.wfiTail(0x8000_0200));
+}
+

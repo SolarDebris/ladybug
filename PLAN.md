@@ -7310,6 +7310,105 @@ CV-1 and CV-2 alongside it; SP-3 after EX merges, alone on the machine.
 Acceptance: each item's checks in the gate, 0 failed 0 skipped; every
 re-recorded reference explained in this entry.
 
+**EX design (2026-12-02).** Read from QEMU 11.1.1 (accel/tcg/
+tcg-accel-ops-rr.c, -icount.c, cpu-exec.c, hw/core/cpu-common.c,
+system/cpus.c and cpu-timers.c, util/qemu-timer.c, cpu-common.c's
+async_run_on_cpu, target/arm/arm-powerctl.c and helper.c's
+gt_recalc_timer, hw/intc/arm_gic.c and sifive_plic.c, target/riscv) and
+the fork's 9.2 sources beside them.
+
+- **EX-1.** QEMU 11.1.1's round-robin kicks as the fork's does -- every
+  qemu_cpu_kick is rr_kick_vcpu_thread, an exit request on every vCPU
+  -- but differs from the fork (QEMU 9.2) in three places that change
+  the schedule: (1) cpu_handle_interrupt no longer clears the exit
+  request it takes, so the kicked core keeps its own and skips its next
+  turn as well (the top of rr's loop clears only the one it stopped at);
+  (2) cpu_exit is now qemu_cpu_kick, so rr's kick timer
+  (rr_kick_next_cpu's cpu_exit) and qemu_timer_notify_cb's kick every
+  vCPU; (3) queue_work_on_cpu's cpu_exit (PSCI CPU_ON and CPU_OFF through
+  async_run_on_cpu) kicks every vCPU. A turn prepared with no budget
+  (icount_prepare_for_run) fires the timers through
+  icount_notify_aio_contexts, whose qemu_clock_notify kicks all of them.
+  So `Smp.kick_all` becomes every machine's, and a frontend's `rr_fork`
+  (the ESP32 and ESP32-S3) keeps the fork's three differences; the ARM
+  cores' PSCI CPU_ON/CPU_OFF kick (`kickRunning`, which on QEMU 11 is
+  `kickAll`); the A64 core's timer write tells the scheduler of the one
+  channel gt_recalc_timer re-arms, compared with its other channels
+  (timer_mod's head test; IMASK does not disarm QEMU's timer), not its
+  soonest deadline. Judged by the consoles' timestamps against QEMU's
+  (the ESP32's ten, the two-hart RISC-V ones, armsr armv8's on GICv2
+  and GICv3: before, RV32 59 of 151 equal, RV64 72 of 189, armv8 53 of
+  155, GICv3 56 of 160, the ESP32 10 lines different).
+- **EX-2.** The GICv2's SPI pending state per CPU (arm_gic.c's
+  irq_state.pending is a CPU mask): a rising edge or GICD_ISPENDR sets it
+  for the targets of the time, an acknowledge clears the acknowledging
+  CPU's, GICD_ICPENDR every CPU's, GICD_ISPENDR/ICPENDR read the OR; a
+  CPU sees as pending only its own (and a level-sensitive line high); a
+  GICD_ITARGETSR write moves a pending SPI to its new targets. The
+  PLIC's claim clears the pending bit without the line setting it again
+  (sifive_plic.c: a source is pended only by sifive_plic_irq_request, a
+  device's qemu_set_irq with level 1, which ladybug's devices call where
+  QEMU's would). A bare-metal suite test each, against QEMU: t_smp-style
+  on virt -smp 2 for the GIC (an SPI targeted at both CPUs taken by
+  both), riscv t_plic2 for the PLIC (the pending register between claim
+  and completion).
+- **EX-3.** The rv32/rv64/gc harts: interrupts taken lowest-numbered
+  first within a level (riscv_cpu_pending_to_irq's ctz without AIA:
+  M, then S), mstatus SXL/UXL as QEMU's write_mstatus writes them,
+  MRET below M with no PMP rule an instruction access fault
+  (check_ret_from_m_mode), CSRRS/CSRRC with rs1 = x0... holding 0 writing
+  nothing, sie/sip masked with S|LOCAL. A suite test for each against
+  QEMU first, then the fix; riscv_fuzz_diff.py extended to reach them.
+
+**EX results (2026-12-02).**
+
+- *EX-1, how it was judged.* QEMU 11.1.1 built from its release tarball
+  (sha256 079ffbff...12482) for riscv32/riscv64/aarch64 with a turn log
+  added to accel/tcg's rr loop (each turn's vCPU, icount, budget,
+  instructions run, exit reason; every kick with its caller; the
+  aclint's mtimecmp writes and timer callbacks) -- a scratch build, not
+  in the tree -- and ladybug's schedule printed the same way from a debug
+  build. The two lists are compared turn by turn. QEMU itself is not
+  repeatable: the main thread's resume_all_vcpus kick (and a queued work
+  item's cpu_exit) races the vCPU thread's first turn, so a boot starts
+  with hart 0 run to its first kick or kicked after 0, 1 or 3
+  instructions; of four rv32 boots three were the reference console
+  byte for byte, and the rv64 reference is one where hart 0 was kicked
+  at icount 0 (hart 1 runs first). ladybug models the outcome where the
+  start-up kick lands before the vCPU thread runs.
+- *EX-1, what QEMU 11 does that ladybug did not* (each found as the
+  first difference of the turn lists, fixed, and the lists compared
+  again):
+  1. kick-all as designed (above);
+  2. a RISC-V WFI does not end its TB and halts by cpu_loop_exit, so the
+     instructions after it to the TB's end are counted though they do
+     not run (`wfiTail`, the engine's `takeExtraTicks`): OpenSBI's
+     sbi_hsm_init wait (wfi; mv; jal) is two -- MC-3's "hart 1 runs 416
+     instructions" was 418 on icount, and every timestamp after drifted;
+  3. a turn whose budget ran out after a block ends there: cpu_exec has
+     returned, and the timers and interrupts due are looked at as the
+     next core is prepared (the engine no longer services them first,
+     which made the next core's budget miss the deadline);
+  4. the timers QEMU fires at the top of the loop and as a core with no
+     budget is prepared are every virtual-clock timer due, a core's own
+     included (`fireTimers` on the RISC-V harts and the ARM cores);
+  5. QEMU's timer list is ordered in ns: two harts' mtimecmp deadlines in
+     the same 8 ns tick are not a tie (`nextDueNs`, `deadlineArmed`);
+  6. ARM: a TLB maintenance broadcast (the IS forms:
+     tlb_flush_*_all_cpus_synced, async_run_on_cpu) kicks every vCPU --
+     31,000 of the armsr boot's kicks; PSCI CPU_ON/CPU_OFF too;
+  7. ARM: QEMU 11's WFE is not a yield: an event pending (SEV, SEVL, the
+     event stream) is taken and WFE goes on, with the exclusive monitor
+     set it goes on, else the core halts (EXCP_HLT) until an event or an
+     interrupt; the event stream's timer is armed at a deadline QEMU
+     computes as counter ticks plus CNTVOFF taken as ns (in the past:
+     due at once);
+  8. ARM: QEMU's `-kernel` boot stub (six instructions at the bottom of
+     RAM) runs on icount before the Image: the two-CPU armsr machines'
+     `timebase.boot_ticks` 6 starts the scheduler's clock there
+     (`smp_boot_ticks`; the single-core machines' traces are QEMU's from
+     the Image's entry and keep 0).
+
 ---
 
 ## 5. Lessons carried over
