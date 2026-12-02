@@ -662,8 +662,13 @@ local function bytes_of(v, n)
   return t
 end
 
--- One transaction; `data` is "regs" (W0-W15) or "rd_st" (RD_STATUS).
+-- One transaction; `data` is "regs" (W0-W15) or "rd_st" (RD_STATUS). A
+-- controller with more than the flash on its bus (plugins/esp32s3.lua's
+-- SPI1 with PSRAM on CS1, `self.bus`) does it its own way: HOOKS.bus_perform,
+-- which that script sets (a function cannot be in a snapshot's `self`).
+local HOOKS = {}
 local function perform(self, dev, t)
+  if self.bus and HOOKS.bus_perform then return HOOKS.bus_perform(self, dev, t) end
   local f = self.flash
   -- chip select low: no effect on the chip
   txrx(self, dev, f, bytes_of(t.cmd, 4), t.cmd_bytes, 0)
@@ -3102,4 +3107,4 @@ end
 
 M.timg = timg
 
-return { name = "esp32c3", models = M, m25p80 = M25P80 }
+return { name = "esp32c3", models = M, m25p80 = M25P80, hooks = HOOKS }

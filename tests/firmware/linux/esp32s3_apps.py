@@ -13,11 +13,11 @@ APP is one of:
           RSA blocks and GDMA, the SHA-512 modes, GDMA's memory-to-memory
           channel (esp_async_memcpy), HMAC and DS (4096 bits) on ESP-IDF's
           test vectors. About 455M instructions to "crypto: done".
-  psram   firmware/esp32s3/psram: ESP-IDF with 8 MiB of octal PSRAM on the
+  psram   firmware/esp32s3/psram: ESP-IDF with 2 MiB of quad PSRAM on the
           cache: heap_caps in it, a pattern written through the data cache
           window and read back, GDMA copies into and out of it. The fork runs
-          with -m 8M (its SPI1 PSRAM on CS1); ladybug with machines/esp32s3.json
-          and "psram" set on the cache's model (machines/esp32s3-psram.json).
+          with -m 2M (its SPI1 PSRAM on CS1); ladybug with
+          machines/esp32s3-psram.json.
 
 The images are firmware/build_esp32s3.sh apps'; the fork runs as
 ../oracle_esp32.py --machine esp32s3 runs it (-icount shift=3,sleep=off, the
@@ -42,7 +42,7 @@ APPS = {
     # mark: the last line's start; end: its end, where ladybug stops.
     "crypto": dict(mark=b"crypto: done", end="failed\r\n", machine="esp32s3.json", qemu="",
                    max_insns=600_000_000),
-    "psram": dict(mark=b"psram: done", end="failed\r\n", machine="esp32s3-psram.json", qemu="-m 8M",
+    "psram": dict(mark=b"psram: done", end="failed\r\n", machine="esp32s3-psram.json", qemu="-m 2M",
                   max_insns=600_000_000),
 }
 

@@ -304,7 +304,8 @@ tracecheck.json):
   esp32s3-crypto linux/esp32s3_apps.py crypto: M29 CV-2's crypto app on the
                  S3's AES, SHA (the SHA-512 family), RSA, HMAC, DS and GDMA,
                  its console the fork's byte for byte (the reference build);
-                 esp32s3-crypto-kernel, both cores' trace by fingerprint
+                 esp32s3-crypto-kernel, both cores' trace by fingerprint;
+                 esp32s3-psram, the PSRAM app's console (the fork's -m 2M)
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -585,6 +586,9 @@ CHECKS = [
     # build), and both cores' trace from reset by fingerprint; skipped
     # without the images (firmware/build_esp32s3.sh apps).
     C("esp32s3-crypto", [f"{HERE}/linux/esp32s3_apps.py", "crypto", "--ladybug", "{ref}"], mem=1, est=40),
+    # ... and PSRAM (machines/esp32s3-psram.json against the fork's -m 2M):
+    # the chip on SPI1's CS1, its pages in the cache window, GDMA to them.
+    C("esp32s3-psram", [f"{HERE}/linux/esp32s3_apps.py", "psram", "--ladybug", "{lb}"], mem=1, est=40),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
