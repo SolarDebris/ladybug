@@ -105,6 +105,9 @@ pub const Model = struct {
     fpsid: u32 = 0,
     mvfr0: u32 = 0,
     mvfr1: u32 = 0,
+    /// ARMv8: MVFR2 (VMRS reg 5) and ID_ISAR5 (CRC32, AES, SHA1, SHA2).
+    mvfr2: u32 = 0,
+    isar5: u32 = 0,
     /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
     /// has them; without, neither (0).
     idiv: bool = false,
@@ -120,10 +123,16 @@ pub const Model = struct {
         // maintenance from the CTR.
         if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4103_3090, .mvfr0 = 0x1111_0222, .mvfr1 = 0x0111_1111 };
         if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111 };
+        // QEMU's qemu-system-arm `-cpu max`: its Cortex-A57 in AArch32
+        // only (aarch64_aa32_a57_init) -- ARMv8-A's AArch32 with the
+        // Cryptographic Extension and CRC32. QEMU's max adds later
+        // features on top (aa32_max_features: FP16, RDM, DotProd, ...)
+        // which ladybug does not run, so the ID registers are the A57's.
+        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1211_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x0001_1121 };
         return null;
     }
 
-    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15";
+    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15, max";
 };
 
 /// The CP15 system registers an ARMv7-A core keeps. Not part of `State`:
@@ -425,14 +434,14 @@ pub const Cpu = struct {
     /// core's number in Aff0, as QEMU's Cortex-A15 on virt reads it (one
     /// cluster of up to eight; the U bit clear, as QEMU leaves it).
     fn mpidr(self: *const Cpu) u32 {
-        if (self.cfg.model.arch != .v7a) return 0;
+        if (!self.cfg.model.arch.atLeast(.v7a)) return 0;
         return 0x8000_0000 | @as(u32, self.cfg.index);
     }
 
     /// Its turn (several cores): the address space translates as this core
     /// does.
     pub fn bindSpace(self: *Cpu) void {
-        const on = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        const on = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 != 0;
         self.space.mmu = if (on) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
     }
 
@@ -511,7 +520,7 @@ pub const Cpu = struct {
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
         self.cp15 = .{};
         self.mmu_tlb.flush();
-        if (self.cfg.model.arch == .v7a) {
+        if (self.cfg.model.arch.atLeast(.v7a)) {
             // Out of reset an ARMv7-A core has the MMU and caches off and
             // unaligned access allowed (SCTLR.A clear); the read-as-one
             // bits are already one, which is the 0x00c50078 a guest reads
@@ -570,7 +579,7 @@ pub const Cpu = struct {
         // privileged-only page must not be reused in User mode, where the
         // fetch aborts. Keyed rather than flushed, so switching mode does
         // not throw away the blocks of the mode being left.
-        if (self.cfg.model.arch == .v7a and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
+        if (self.cfg.model.arch.atLeast(.v7a) and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
         if (self.fpReady()) m |= lift.MODE_FP_READY;
         if (self.state.ctl & CTL_E != 0) m |= lift.MODE_BE;
         return m;
@@ -598,6 +607,7 @@ pub const Cpu = struct {
             .v4t => .a_v4t,
             .v5te => .a_v5te,
             .v7a => .a_v7a,
+            .v8a => .a_v8a,
         };
     }
 
@@ -622,7 +632,7 @@ pub const Cpu = struct {
     /// Strongly-ordered memory, where an unaligned one faults whatever A
     /// says (DDI 0406C A3.5.1, B3.2.1). QEMU does the same.
     fn syncUnalign(self: *Cpu) void {
-        const mmu_off = self.cfg.model.arch == .v7a and self.sctlr & 1 == 0;
+        const mmu_off = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 == 0;
         self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
     }
 
@@ -740,12 +750,12 @@ pub const Cpu = struct {
         }
         // E may be written at any privilege (DDI 0406C B1.3.3), as SETEND
         // can; the rest of that byte only at PL1.
-        if (mask & 2 != 0 and self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (v & CTL_E);
+        if (mask & 2 != 0 and self.cfg.model.arch.atLeast(.v7a)) s.ctl = (s.ctl & ~CTL_E) | (v & CTL_E);
         if (!privileged) return;
-        if (mask & 4 != 0 and self.cfg.model.arch == .v7a) s.ge = (v >> 16) & 0xf;
+        if (mask & 4 != 0 and self.cfg.model.arch.atLeast(.v7a)) s.ge = (v >> 16) & 0xf;
         if (mask & 2 != 0) {
             if (allow_t) s.itstate = (s.itstate & 3) | (((v >> 10) & 0x3f) << 2);
-            if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~@as(u32, 0x300)) | (v & 0x300);
+            if (self.cfg.model.arch.atLeast(.v7a)) s.ctl = (s.ctl & ~@as(u32, 0x300)) | (v & 0x300);
         }
         if (mask & 1 != 0) {
             const t_bit = if (allow_t) v & CTL_T else s.ctl & CTL_T;
@@ -777,15 +787,15 @@ pub const Cpu = struct {
         s.ctl |= CTL_I;
         if (e == .fiq or e == .reset) s.ctl |= CTL_F;
         // Exceptions are taken in the endianness SCTLR.EE names.
-        if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (if (self.sctlr & (1 << 25) != 0) CTL_E else 0);
-        if (self.cfg.model.arch == .v7a and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
+        if (self.cfg.model.arch.atLeast(.v7a)) s.ctl = (s.ctl & ~CTL_E) | (if (self.sctlr & (1 << 25) != 0) CTL_E else 0);
+        if (self.cfg.model.arch.atLeast(.v7a) and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
         s.itstate = 0;
         self.monitor.clear();
         // SCTLR.V picks the high vectors; otherwise ARMv7-A takes the base
         // from VBAR, where earlier architectures always used 0.
         const base: u32 = if (self.sctlr & (1 << 13) != 0)
             0xffff_0000
-        else if (self.cfg.model.arch == .v7a)
+        else if (self.cfg.model.arch.atLeast(.v7a))
             self.cp15.vbar & ~@as(u32, 0x1f)
         else
             0;
@@ -821,7 +831,7 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
-        if (self.cfg.model.arch == .v7a) self.setFaultRegs(f);
+        if (self.cfg.model.arch.atLeast(.v7a)) self.setFaultRegs(f);
         if (f.kind == .fetch) {
             self.logFault(.pabt, at);
             self.takeException(.pabt, at +% 4);
@@ -1242,7 +1252,7 @@ pub const Cpu = struct {
         const crn = (enc >> 8) & 0xf;
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
-        if (self.cfg.model.arch == .v7a) {
+        if (self.cfg.model.arch.atLeast(.v7a)) {
             // User mode may read the two thread-ID registers meant for it
             // and nothing else; everything else is UNDEFINED there.
             const priv = self.curMode() != MODE_USR;
@@ -1300,7 +1310,7 @@ pub const Cpu = struct {
                         2 => 0x2111_2041, // ID_ISAR2
                         3 => 0x1111_2131, // ID_ISAR3
                         4 => 0x0010_1142, // ID_ISAR4
-                        5 => 0, // ID_ISAR5
+                        5 => self.cfg.model.isar5, // ID_ISAR5
                         else => 0,
                     },
                     else => 0,
@@ -1372,7 +1382,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
-        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, false)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -1400,7 +1410,7 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const v = args[1];
         const at: u32 = @truncate(args[2]);
-        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, true)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -1435,7 +1445,7 @@ pub const Cpu = struct {
     /// use TEEHBR unless TEECR.XED says not.
     fn thumbEeReg(self: *Cpu, enc: u32, write: bool) ?*u32 {
         _ = write;
-        if (self.cfg.model.arch != .v7a or (enc >> 16) & 0xf != 14) return null;
+        if (!self.cfg.model.arch.atLeast(.v7a) or (enc >> 16) & 0xf != 14) return null;
         if ((enc >> 12) & 7 != 6 or (enc >> 4) & 0xf != 0 or enc & 7 != 0) return null;
         const user = self.curMode() == MODE_USR;
         return switch ((enc >> 8) & 0xf) {
@@ -1523,7 +1533,7 @@ pub const Cpu = struct {
 
     /// Is the long-descriptor (LPAE) format selected? TTBCR.EAE.
     pub fn lpae(self: *const Cpu) bool {
-        return self.cfg.model.arch == .v7a and self.cp15.ttbcr & (1 << 31) != 0;
+        return self.cfg.model.arch.atLeast(.v7a) and self.cp15.ttbcr & (1 << 31) != 0;
     }
 
     fn hCpWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -1540,7 +1550,7 @@ pub const Cpu = struct {
         const crn = (enc >> 8) & 0xf;
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
-        if (self.cfg.model.arch == .v7a) {
+        if (self.cfg.model.arch.atLeast(.v7a)) {
             // Writing any of these from User mode is UNDEFINED, including
             // the thread-ID register User mode may read -- but for the
             // timers CNTKCTL hands it.
@@ -1715,7 +1725,7 @@ pub const Cpu = struct {
     /// address space translates nothing and keeps its fast path, which is
     /// what a bootloader (and every v4T/v5TE machine) runs with.
     fn syncMmu(self: *Cpu) void {
-        const want = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        const want = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 != 0;
         const have = self.space.mmu != null;
         if (want == have) return;
         self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
@@ -1804,6 +1814,7 @@ pub const Cpu = struct {
         if (self.curMode() == MODE_USR) return false;
         return switch (reg) {
             0, 6, 7, 8 => true,
+            5 => self.cfg.model.arch == .v8a, // MVFR2
             else => false,
         };
     }
@@ -1816,6 +1827,7 @@ pub const Cpu = struct {
         return switch (args[0]) {
             0 => m.fpsid,
             1 => self.state.fpscr,
+            5 => m.mvfr2,
             6 => m.mvfr1,
             7 => m.mvfr0,
             8 => self.state.fpexc,
@@ -1883,6 +1895,7 @@ pub const Cpu = struct {
             .banked_sp_set = hBankedSpSet,
             .rfe = hRfe,
             .yield = hYield,
+            .crc32 = lift.crc32Helper,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;

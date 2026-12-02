@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|v8a32|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -72,6 +72,15 @@ ARCHES = {
         oracle="oracle_a32.py", omachine="virt", oflags=["--mem", "256"],
         qemu_extra=["-icount", "shift=3,sleep=off"],   # as a32's
         lmachine="../../../machines/virt-a15.json"),
+    # ARMv8-A's AArch32 on QEMU's 32-bit `max` (PLAN.md M29 CV-1).
+    "v8a32": dict(
+        dir="v8a32", make=["make", "-s"],
+        board="virt", qemu="qemu-system-arm", cpu="max",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr cpsr  (as A32)",
+        oracle="oracle_a32.py", omachine="virt", oflags=["--mem", "256", "--cpu", "max"],
+        qemu_extra=["-icount", "shift=3,sleep=off"],   # as v7a's
+        lmachine="../../../machines/virt-max.json"),
     "a64": dict(
         dir="a64", make=["make", "-s"],
         board="virt,gic-version=3", qemu="qemu-system-aarch64", cpu="cortex-a53",
@@ -86,6 +95,7 @@ ARCHES = {
                 "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on",
                 "t_el3b": "virt,secure=on,virtualization=on", "t_el2b": "virt,virtualization=on",
                 "t_el2c": "virt,virtualization=on", "t_vgic": "virt,virtualization=on",
+                "t_vgic3": "virt,gic-version=3,virtualization=on",
                 "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on",
                 "t_smp4": "virt,secure=on,virtualization=on"},
         # t_smp3 and t_smp4 have two cores.
@@ -93,12 +103,14 @@ ARCHES = {
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
         # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
+                   "t_its": "../../../machines/virt-a53-gicv3.json",
                    "t_el3": "../../../machines/virt-a53-secure.json",
                    "t_el2": "../../../machines/virt-a53-el2.json",
                    "t_el3b": "../../../machines/virt-a53-secure.json",
                    "t_el2b": "../../../machines/virt-a53-el2.json",
                    "t_el2c": "../../../machines/virt-a53-el2.json",
                    "t_vgic": "../../../machines/virt-a53-el2.json",
+                   "t_vgic3": "../../../machines/virt-a53-el2-gicv3.json",
                    "t_cnthctl": "../../../machines/virt-a53-el2.json",
                    "t_smp3": "../../../machines/virt-a53-secure-smp2.json",
                    "t_smp4": "../../../machines/virt-a53-secure-smp2.json"},
@@ -108,6 +120,8 @@ ARCHES = {
                      "t_el2b": ["--board", "virt,virtualization=on"],
                      "t_el2c": ["--board", "virt,virtualization=on"],
                      "t_vgic": ["--board", "virt,virtualization=on"],
+                     "t_vgic3": ["--board", "virt,gic-version=3,virtualization=on"],
+                     "t_its": ["--board", "virt,gic-version=3"],
                      "t_cnthctl": ["--board", "virt,virtualization=on"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(

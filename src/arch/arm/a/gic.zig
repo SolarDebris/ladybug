@@ -129,6 +129,15 @@ pub const Gic = struct {
     space: ?*AddressSpace = null,
     /// The virtualization extension's state, this CPU's (`addVirt`).
     virt: Virt = .{},
+    /// A GICv3's virtual CPU interface, this CPU's (PLAN.md M29 CV-1).
+    vcpu3: Vcpu3 = .{},
+    /// A GICv3 with an ITS (`addIts`): LPIs, this redistributor's; the
+    /// priority each acknowledged LPI ran at (by `stack` slot); the ITS
+    /// itself (CPU 0's GIC's).
+    lpis: bool = false,
+    lpi: Lpi = .{},
+    stack_prio: [128]u8 = @splat(0),
+    its: Its = .{},
 
     pub const Peers = struct {
         gics: [AddressSpace.max_cores]*Gic = undefined,
@@ -165,7 +174,7 @@ pub const Gic = struct {
     pub fn createV3(gpa: Allocator, space: *AddressSpace, dist_base: u32, redist_base: u32, notify: Notify, cpus: u8) !*Gic {
         const self = try gpa.create(Gic);
         errdefer gpa.destroy(self);
-        self.* = .{ .version = .v3, .notify = notify };
+        self.* = .{ .version = .v3, .notify = notify, .space = space };
         if (cpus > 1) {
             const p = try gpa.create(Peers);
             p.* = .{ .n = cpus };
@@ -183,7 +192,7 @@ pub const Gic = struct {
     /// CPU `cpu`'s GIC, beside CPU 0's (`createFor`, `createV3`).
     pub fn createBanked(gpa: Allocator, first: *Gic, cpu: u8, notify: Notify) !*Gic {
         const self = try gpa.create(Gic);
-        self.* = .{ .version = first.version, .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space };
+        self.* = .{ .version = first.version, .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space, .lpis = first.lpis };
         first.peers.?.gics[cpu] = self;
         self.reset();
         return self;
@@ -359,7 +368,11 @@ pub const Gic = struct {
         const n = self.notify;
         const lv = self.level;
         const ver = self.version;
-        self.* = .{ .version = ver, .notify = n, .level = lv, .cpu_id = self.cpu_id, .peers = self.peers, .space = self.space };
+        self.* = .{ .version = ver, .notify = n, .level = lv, .cpu_id = self.cpu_id, .peers = self.peers, .space = self.space, .lpis = self.lpis };
+        if (self.lpis) {
+            self.itsReset();
+            self.lpi.ctlr = LPI_CES;
+        }
         // SGIs are edge-triggered, and on a GICv2 always enabled.
         self.edge[0] = 0xffff;
         if (ver == .v2) {
@@ -409,7 +422,24 @@ pub const Gic = struct {
     /// acknowledged and not yet dropped, or 0x100 when idle.
     pub fn running(self: *const Gic) u32 {
         if (self.depth == 0) return 0x100;
-        return self.prio[self.stack[self.depth - 1]];
+        return self.stackPrio(self.depth - 1);
+    }
+
+    /// An interrupt's priority: an LPI's from its configuration (the one
+    /// `best` can name is the cached highest).
+    fn prioOf(self: *const Gic, id: u32) u32 {
+        return if (id >= LPI_START) self.lpi.hpp_prio else self.prio[id];
+    }
+
+    /// The priority of the interrupt in acknowledged slot `i`.
+    fn stackPrio(self: *const Gic, i: usize) u32 {
+        const id = self.stack[i];
+        return if (id >= LPI_START) self.stack_prio[i] else self.prio[id];
+    }
+
+    /// Group 1? LPIs always are.
+    fn isG1(self: *const Gic, id: u32) bool {
+        return id >= LPI_START or get(&self.group, id);
     }
 
     /// The highest-priority interrupt that could be signalled, before the
@@ -434,6 +464,12 @@ pub const Gic = struct {
                 }
             }
         }
+        // The redistributor's best LPI (group 1), after the others: an
+        // equal priority goes to the lower INTID.
+        if (self.lpiCandidate()) |id| {
+            const p = self.lpi.hpp_prio;
+            if (self.cpu_ctlr & 2 != 0 and p < self.pmr and p < p_best) id_best = id;
+        }
         return id_best;
     }
 
@@ -454,15 +490,15 @@ pub const Gic = struct {
         const id = self.best();
         if (id == SPURIOUS) return id;
         const run = self.running();
-        const g1 = get(&self.group, id);
-        if (run != 0x100 and self.groupPrio(self.prio[id], g1) >= self.groupPrio(run, g1)) return SPURIOUS;
+        const g1 = self.isG1(id);
+        if (run != 0x100 and self.groupPrio(self.prioOf(id), g1) >= self.groupPrio(run, g1)) return SPURIOUS;
         return id;
     }
 
     /// Group 0 goes to FIQ: always on a GICv3 with one Security state, on
     /// a GICv2 when GICC_CTLR.FIQEn says so.
     fn fiqGroup0(self: *const Gic, id: u32) bool {
-        if (get(&self.group, id)) return false;
+        if (self.isG1(id)) return false;
         return self.version == .v3 or self.cpu_ctlr & 8 != 0;
     }
 
@@ -532,6 +568,16 @@ pub const Gic = struct {
             if (ns and !g1) return SPURIOUS;
             if (!ns and g1 and self.cpu_ctlr & (1 << 2) == 0) return 1022;
         }
+        if (id >= LPI_START) {
+            // An LPI: no active state; its priority kept for the drop.
+            if (self.depth < self.stack.len) {
+                self.stack[self.depth] = @intCast(id);
+                self.stack_prio[self.depth] = @intCast(self.lpi.hpp_prio);
+                self.depth += 1;
+            }
+            self.lpiPending(id, false);
+            return id;
+        }
         put(&self.active, id, true);
         var src: u32 = 0;
         if (self.peers != null and id < 16 and self.version == .v2) {
@@ -553,7 +599,7 @@ pub const Gic = struct {
     /// GICC_EOIR: drop the running priority of `id`, and deactivate it
     /// unless EOImode splits that off to GICC_DIR.
     fn endOfInterrupt(self: *Gic, id: u32) void {
-        if (id >= N) return;
+        if (id >= N and !(self.lpis and id >= LPI_START)) return;
         // The architecture says the EOI should name the running interrupt;
         // QEMU drops the named one wherever it is, and so do we.
         var i: usize = self.depth;
@@ -565,7 +611,7 @@ pub const Gic = struct {
                 break;
             }
         }
-        if (!self.eoiMode()) put(&self.active, id, false);
+        if (!self.eoiMode() and id < N) put(&self.active, id, false);
         self.share();
     }
 
@@ -900,7 +946,7 @@ pub const Gic = struct {
             0x000 => self.dist_ctlr | (1 << 4) | (1 << 6),
             // ITLinesNumber; IDbits 16; A3V and No1N; no LPIs, no Security
             // Extensions.
-            0x004 => (N / 32 - 1) | (0xf << 19) | (1 << 24) | (1 << 25),
+            0x004 => (N / 32 - 1) | (0xf << 19) | (1 << 24) | (1 << 25) | (@as(u32, @intFromBool(self.lpis)) << 17),
             0x008 => 0x0300_043b,
             else => return self.v3Read(off, size, false),
         };
@@ -943,7 +989,7 @@ pub const Gic = struct {
     fn redistTyper(self: *const Gic) u64 {
         const n = if (self.peers) |p| p.n else 1;
         const last: u64 = if (self.cpu_id + 1 == n) 1 << 4 else 0;
-        return (@as(u64, self.cpu_id) << 32) | (1 << 24) | (@as(u64, self.cpu_id) << 8) | last;
+        return (@as(u64, self.cpu_id) << 32) | (1 << 24) | (@as(u64, self.cpu_id) << 8) | last | @intFromBool(self.lpis);
     }
 
     /// The redistributor: its RD frame (CTLR, IIDR, TYPER and WAKER),
@@ -956,6 +1002,7 @@ pub const Gic = struct {
             return self.v3Read(o, size, true);
         }
         if (v3Id(off, 0x93)) |v| return v;
+        if (self.redistLpiRead(off, size)) |v| return v;
         const typer = self.redistTyper();
         return switch (off) {
             0x0004 => 0x0300_043b,
@@ -970,6 +1017,7 @@ pub const Gic = struct {
         const self, const off = redistOf(ctx, offset);
         defer self.notify.func(self.notify.ctx);
         if (off >= 0x10000) return self.v3Write(off - 0x10000, size, value, true);
+        if (self.redistLpiWrite(off, size, value)) return;
         // GICR_WAKER: ProcessorSleep; ChildrenAsleep follows it at once.
         if (off == 0x0014) self.waker = if (value & 2 != 0) 0b110 else 0;
     }
@@ -988,7 +1036,7 @@ pub const Gic = struct {
     /// that group.
     pub fn iccAck(self: *Gic, g1: bool) u64 {
         const id = self.signalled();
-        if (id == SPURIOUS or get(&self.group, id) != g1) return SPURIOUS;
+        if (id == SPURIOUS or self.isG1(id) != g1) return SPURIOUS;
         defer self.notify.func(self.notify.ctx);
         return self.acknowledge();
     }
@@ -996,7 +1044,7 @@ pub const Gic = struct {
     /// ICC_HPPIR0/1_EL1.
     pub fn iccHppir(self: *const Gic, g1: bool) u64 {
         const id = self.best();
-        if (id == SPURIOUS or get(&self.group, id) != g1) return SPURIOUS;
+        if (id == SPURIOUS or self.isG1(id) != g1) return SPURIOUS;
         return id;
     }
 
@@ -1056,9 +1104,9 @@ pub const Gic = struct {
     /// group (32 of them with five priority bits).
     pub fn iccApr(self: *const Gic, g1: bool) u64 {
         var v: u32 = 0;
-        for (self.stack[0..self.depth]) |id| {
-            if (get(&self.group, id) != g1) continue;
-            v |= @as(u32, 1) << @intCast(self.groupPrio(self.prio[id], g1) >> (8 - V3_PRIBITS));
+        for (self.stack[0..self.depth], 0..) |id, i| {
+            if (self.isG1(id) != g1) continue;
+            v |= @as(u32, 1) << @intCast(self.groupPrio(self.stackPrio(i), g1) >> (8 - V3_PRIBITS));
         }
         return v;
     }
@@ -1205,10 +1253,12 @@ pub const Gic = struct {
     }
 
     pub fn virqOut(self: *const Gic) bool {
+        if (self.version == .v3) return self.vcpu3.irq;
         return self.virt.irq;
     }
 
     pub fn vfiqOut(self: *const Gic) bool {
+        if (self.version == .v3) return self.vcpu3.fiq;
         return self.virt.fiq;
     }
 
@@ -1459,6 +1509,1032 @@ pub const Gic = struct {
             if (e.* & 0x3ff == id and lrState(e.*) & 2 != 0) return e;
         }
         return null;
+    }
+
+    // -- the GICv3 virtual CPU interface (PLAN.md M29 CV-1) -------------------
+    //
+    // QEMU's (hw/intc/arm_gicv3_cpuif.c) for a Cortex-A53/A57 with EL2:
+    // four list registers, five bits of virtual priority and preemption
+    // (one AP0R and one AP1R), no NMIs, no virtual LPIs (GICv3, not v4).
+    // The hypervisor's view is the ICH_*_EL2 registers; EL1, while
+    // HCR_EL2.IMO/FMO route the physical interrupts to EL2, reaches the ICV_*
+    // registers through the ICC_* encodings. Its outputs are the core's
+    // virtual IRQ and FIQ (`virqOut`, `vfiqOut`; group 0 always FIQ, VFIQEn
+    // reading as one) and the maintenance interrupt, PPI 25. As in QEMU,
+    // ICH/ICV accesses recompute them, and only those change what they
+    // depend on.
+
+    pub const V3_NUM_LRS = 4;
+    const V3_VPRIBITS = 5;
+    const V3_VPREBITS = 5;
+    const V3_MIN_VBPR: u32 = 7 - V3_VPREBITS;
+
+    pub const ICH_HCR = struct {
+        pub const EN: u64 = 1 << 0;
+        pub const UIE: u64 = 1 << 1;
+        pub const LRENPIE: u64 = 1 << 2;
+        pub const NPIE: u64 = 1 << 3;
+        pub const VGRP0EIE: u64 = 1 << 4;
+        pub const VGRP0DIE: u64 = 1 << 5;
+        pub const VGRP1EIE: u64 = 1 << 6;
+        pub const VGRP1DIE: u64 = 1 << 7;
+        pub const TC: u64 = 1 << 10;
+        pub const TALL0: u64 = 1 << 11;
+        pub const TALL1: u64 = 1 << 12;
+        pub const TSEI: u64 = 1 << 13;
+        pub const TDIR: u64 = 1 << 14;
+        pub const EOICOUNT: u64 = 0x1f << 27;
+    };
+
+    const VMCR_VENG0: u64 = 1 << 0;
+    const VMCR_VENG1: u64 = 1 << 1;
+    const VMCR_VFIQEN: u64 = 1 << 3;
+    const VMCR_VCBPR: u64 = 1 << 4;
+    const VMCR_VEOIM: u64 = 1 << 9;
+    const VMCR_VBPR1_SHIFT = 18;
+    const VMCR_VBPR0_SHIFT = 21;
+    const VMCR_VPMR_SHIFT = 24;
+
+    const LR_EOI: u64 = 1 << 41;
+    const LR_GROUP: u64 = 1 << 60;
+    const LR_HW: u64 = 1 << 61;
+    const LR_PENDING: u64 = 1 << 62;
+    const LR_ACTIVE: u64 = 2 << 62;
+    const LR_STATE: u64 = 3 << 62;
+
+    pub const Vcpu3 = struct {
+        hcr: u64 = 0,
+        vmcr: u64 = VMCR_VFIQEN | ((V3_MIN_VBPR + 1) << VMCR_VBPR1_SHIFT) | (V3_MIN_VBPR << VMCR_VBPR0_SHIFT),
+        lr: [V3_NUM_LRS]u64 = @splat(0),
+        /// ICH_AP0R0_EL2 and ICH_AP1R0_EL2 (ICV_AP0R0/AP1R0).
+        apr: [2]u64 = @splat(0),
+        irq: bool = false,
+        fiq: bool = false,
+    };
+
+    fn lr3State(lr: u64) u64 {
+        return lr >> 62;
+    }
+
+    fn lr3Prio(lr: u64) u32 {
+        return @truncate((lr >> 48) & 0xff);
+    }
+
+    fn lr3Group(lr: u64) usize {
+        return if (lr & LR_GROUP != 0) 1 else 0;
+    }
+
+    fn readVbpr(self: *const Gic, g1: bool) u32 {
+        return @truncate((self.vcpu3.vmcr >> (if (g1) VMCR_VBPR1_SHIFT else VMCR_VBPR0_SHIFT)) & 7);
+    }
+
+    /// QEMU's write_vbpr: at least the minimum (one more for group 1),
+    /// then its low three bits.
+    fn writeVbpr(self: *Gic, g1: bool, value: u64) void {
+        const min: u64 = V3_MIN_VBPR + @intFromBool(g1);
+        const v = @max(value, min) & 7;
+        const sh: u6 = if (g1) VMCR_VBPR1_SHIFT else VMCR_VBPR0_SHIFT;
+        self.vcpu3.vmcr = (self.vcpu3.vmcr & ~(@as(u64, 7) << sh)) | (v << sh);
+    }
+
+    /// The running virtual priority, 0xff when nothing is active.
+    fn virtRprio(self: *const Gic) u32 {
+        const apr: u32 = @truncate(self.vcpu3.apr[0] | self.vcpu3.apr[1]);
+        if (apr == 0) return 0xff;
+        return @as(u32, @ctz(apr)) << (V3_MIN_VBPR + 1);
+    }
+
+    /// The group priority mask of group `g1` (VCBPR: group 1 uses BPR0).
+    fn virtGprioMask(self: *const Gic, g1_in: bool) u32 {
+        var g1 = g1_in;
+        if (g1 and self.vcpu3.vmcr & VMCR_VCBPR != 0) g1 = false;
+        var bpr = self.readVbpr(g1);
+        if (g1) bpr -= 1;
+        return @as(u32, 0xffff_ffff) << @intCast(bpr + 1);
+    }
+
+    /// The highest-priority pending list register of an enabled group
+    /// (the lowest index of the lowest priority), or null.
+    fn hppvi(self: *const Gic) ?usize {
+        const v = &self.vcpu3;
+        if (v.vmcr & (VMCR_VENG0 | VMCR_VENG1) == 0) return null;
+        var idx: ?usize = null;
+        var prio: u32 = 0xff;
+        for (v.lr, 0..) |lr, i| {
+            if (lr3State(lr) != 1) continue;
+            const en = if (lr & LR_GROUP != 0) VMCR_VENG1 else VMCR_VENG0;
+            if (v.vmcr & en == 0) continue;
+            if (lr3Prio(lr) < prio) {
+                prio = lr3Prio(lr);
+                idx = i;
+            }
+        }
+        return idx;
+    }
+
+    fn virtCanPreempt(self: *const Gic, lr: u64) bool {
+        const v = &self.vcpu3;
+        if (v.hcr & ICH_HCR.EN == 0) return false;
+        const prio = lr3Prio(lr);
+        const vpmr: u32 = @truncate((v.vmcr >> VMCR_VPMR_SHIFT) & 0xff);
+        if (prio >= vpmr) return false;
+        const rprio = self.virtRprio();
+        if (rprio == 0xff) return true;
+        const mask = self.virtGprioMask(lr & LR_GROUP != 0);
+        return prio & mask < rprio & mask;
+    }
+
+    /// ICH_EISR_EL2: the list registers invalid, not HW, with EOI set.
+    fn virtEoiState(self: *const Gic) u32 {
+        var r: u32 = 0;
+        for (self.vcpu3.lr, 0..) |lr, i| {
+            if (lr & (LR_STATE | LR_HW | LR_EOI) == LR_EOI) r |= @as(u32, 1) << @intCast(i);
+        }
+        return r;
+    }
+
+    /// ICH_MISR_EL2, as QEMU's maintenance_interrupt_state (whose VGRP0D
+    /// condition looks at VENG1).
+    fn virtMisr(self: *const Gic) u32 {
+        const v = &self.vcpu3;
+        var valid: u32 = 0;
+        var pending = false;
+        for (v.lr) |lr| {
+            if (lr & LR_STATE != 0) valid += 1;
+            if (lr3State(lr) == 1) pending = true;
+        }
+        const h = v.hcr;
+        var m: u32 = 0;
+        if (valid < 2 and h & ICH_HCR.UIE != 0) m |= 1 << 1;
+        if (!pending and h & ICH_HCR.NPIE != 0) m |= 1 << 3;
+        if (self.virtEoiState() != 0) m |= 1 << 0;
+        if (h & ICH_HCR.LRENPIE != 0 and h & ICH_HCR.EOICOUNT != 0) m |= 1 << 2;
+        if (h & ICH_HCR.VGRP0EIE != 0 and v.vmcr & VMCR_VENG0 != 0) m |= 1 << 4;
+        if (h & ICH_HCR.VGRP0DIE != 0 and v.vmcr & VMCR_VENG1 == 0) m |= 1 << 5;
+        if (h & ICH_HCR.VGRP1EIE != 0 and v.vmcr & VMCR_VENG1 != 0) m |= 1 << 6;
+        if (h & ICH_HCR.VGRP1DIE != 0 and v.vmcr & VMCR_VENG1 == 0) m |= 1 << 7;
+        return m;
+    }
+
+    /// QEMU's gicv3_cpuif_virt_irq_fiq_update.
+    fn virt3IrqFiq(self: *Gic) void {
+        const v = &self.vcpu3;
+        v.irq = false;
+        v.fiq = false;
+        if (self.hppvi()) |i| {
+            const lr = v.lr[i];
+            if (self.virtCanPreempt(lr)) {
+                if (lr & LR_GROUP != 0) v.irq = true else v.fiq = true;
+            }
+        }
+        self.notify.func(self.notify.ctx);
+    }
+
+    /// QEMU's gicv3_cpuif_virt_update: the outputs and the maintenance
+    /// interrupt.
+    fn virt3Update(self: *Gic) void {
+        self.virt3IrqFiq();
+        const maint = self.vcpu3.hcr & ICH_HCR.EN != 0 and self.virtMisr() != 0;
+        self.setInput(PPI_MAINT, maint);
+    }
+
+    // The hypervisor's registers, ICH_*_EL2.
+
+    pub fn ichHcr(self: *const Gic) u64 {
+        return self.vcpu3.hcr;
+    }
+
+    pub fn ichSetHcr(self: *Gic, value: u64) void {
+        const H = ICH_HCR;
+        self.vcpu3.hcr = value & (H.EN | H.UIE | H.LRENPIE | H.NPIE | H.VGRP0EIE | H.VGRP0DIE | H.VGRP1EIE | H.VGRP1DIE | H.TC | H.TALL0 | H.TALL1 | H.TSEI | H.TDIR | H.EOICOUNT);
+        self.virt3Update();
+    }
+
+    /// ICH_VTR_EL2: four list registers, TDS, A3V, 16 bits of INTID, five
+    /// preemption and priority bits; nV4 (QEMU's virt GIC is revision 3).
+    pub fn ichVtr(self: *const Gic) u64 {
+        _ = self;
+        return (V3_NUM_LRS - 1) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 23) | ((V3_VPREBITS - 1) << 26) | ((V3_VPRIBITS - 1) << 29);
+    }
+
+    pub fn ichVmcr(self: *const Gic) u64 {
+        return self.vcpu3.vmcr;
+    }
+
+    pub fn ichSetVmcr(self: *Gic, value: u64) void {
+        const keep = VMCR_VENG0 | VMCR_VENG1 | VMCR_VCBPR | VMCR_VEOIM | (@as(u64, 7) << VMCR_VBPR1_SHIFT) | (@as(u64, 7) << VMCR_VBPR0_SHIFT) | (@as(u64, 0xff) << VMCR_VPMR_SHIFT);
+        self.vcpu3.vmcr = (value & keep) | VMCR_VFIQEN;
+        self.writeVbpr(false, self.readVbpr(false));
+        self.writeVbpr(true, self.readVbpr(true));
+        self.virt3Update();
+    }
+
+    pub fn ichLr(self: *const Gic, n: usize) u64 {
+        return self.vcpu3.lr[n];
+    }
+
+    /// The priority's bits below the five implemented, and NMI, read as
+    /// zero.
+    pub fn ichSetLr(self: *Gic, n: usize, value: u64) void {
+        self.vcpu3.lr[n] = value & ~(@as(u64, (1 << (8 - V3_VPRIBITS)) - 1) << 48) & ~(@as(u64, 1) << 59);
+        self.virt3Update();
+    }
+
+    pub fn ichMisr(self: *const Gic) u64 {
+        return self.virtMisr();
+    }
+
+    pub fn ichEisr(self: *const Gic) u64 {
+        return self.virtEoiState();
+    }
+
+    pub fn ichElrsr(self: *const Gic) u64 {
+        var r: u64 = 0;
+        for (self.vcpu3.lr, 0..) |lr, i| {
+            if (lr & LR_STATE == 0 and (lr & LR_HW != 0 or lr & LR_EOI == 0)) r |= @as(u64, 1) << @intCast(i);
+        }
+        return r;
+    }
+
+    /// ICH_AP0R0/AP1R0_EL2, and ICV_AP0R0/AP1R0_EL1 (the same state).
+    pub fn ichApr(self: *const Gic, g1: bool) u64 {
+        return self.vcpu3.apr[@intFromBool(g1)];
+    }
+
+    pub fn ichSetApr(self: *Gic, g1: bool, value: u64) void {
+        self.vcpu3.apr[@intFromBool(g1)] = value & 0xffff_ffff;
+        self.virt3IrqFiq();
+    }
+
+    // The guest's registers, ICV_*_EL1.
+
+    pub fn icvPmr(self: *const Gic) u64 {
+        return (self.vcpu3.vmcr >> VMCR_VPMR_SHIFT) & 0xff;
+    }
+
+    pub fn icvSetPmr(self: *Gic, value: u64) void {
+        const p = value & ((0xff << (8 - V3_VPRIBITS)) & 0xff);
+        self.vcpu3.vmcr = (self.vcpu3.vmcr & ~(@as(u64, 0xff) << VMCR_VPMR_SHIFT)) | (p << VMCR_VPMR_SHIFT);
+        self.virt3IrqFiq();
+    }
+
+    pub fn icvBpr(self: *const Gic, g1: bool) u64 {
+        if (g1 and self.vcpu3.vmcr & VMCR_VCBPR != 0) return @min(self.readVbpr(false) + 1, 7);
+        return self.readVbpr(g1);
+    }
+
+    pub fn icvSetBpr(self: *Gic, g1: bool, value: u64) void {
+        if (g1 and self.vcpu3.vmcr & VMCR_VCBPR != 0) return;
+        self.writeVbpr(g1, value);
+        self.virt3IrqFiq();
+    }
+
+    pub fn icvIgrpen(self: *const Gic, g1: bool) u64 {
+        return (self.vcpu3.vmcr >> @intFromBool(g1)) & 1;
+    }
+
+    pub fn icvSetIgrpen(self: *Gic, g1: bool, value: u64) void {
+        const b: u64 = if (g1) VMCR_VENG1 else VMCR_VENG0;
+        self.vcpu3.vmcr = if (value & 1 != 0) self.vcpu3.vmcr | b else self.vcpu3.vmcr & ~b;
+        self.virt3Update();
+    }
+
+    /// ICV_CTLR_EL1: A3V, 16 bits of INTID, the priority bits; EOImode
+    /// and CBPR are VMCR's VEOIM and VCBPR.
+    pub fn icvCtlr(self: *const Gic) u64 {
+        var v: u64 = (1 << 15) | (1 << 11) | ((V3_VPRIBITS - 1) << 8);
+        if (self.vcpu3.vmcr & VMCR_VEOIM != 0) v |= 2;
+        if (self.vcpu3.vmcr & VMCR_VCBPR != 0) v |= 1;
+        return v;
+    }
+
+    pub fn icvSetCtlr(self: *Gic, value: u64) void {
+        var m = self.vcpu3.vmcr & ~(VMCR_VCBPR | VMCR_VEOIM);
+        if (value & 1 != 0) m |= VMCR_VCBPR;
+        if (value & 2 != 0) m |= VMCR_VEOIM;
+        self.vcpu3.vmcr = m;
+        self.virt3IrqFiq();
+    }
+
+    pub fn icvRpr(self: *const Gic) u64 {
+        return self.virtRprio();
+    }
+
+    pub fn icvHppir(self: *const Gic, g1: bool) u64 {
+        const i = self.hppvi() orelse return SPURIOUS;
+        const lr = self.vcpu3.lr[i];
+        if ((lr & LR_GROUP != 0) != g1) return SPURIOUS;
+        return lr & 0xffff_ffff;
+    }
+
+    /// ICV_IAR0/1_EL1: the highest-priority pending list register of the
+    /// group, if it can preempt, made active (its group priority set in
+    /// the APR); a special INTID in it only loses its pending state.
+    pub fn icvAck(self: *Gic, g1: bool) u64 {
+        var intid: u64 = SPURIOUS;
+        if (self.hppvi()) |i| {
+            const lr = self.vcpu3.lr[i];
+            if ((lr & LR_GROUP != 0) == g1 and self.virtCanPreempt(lr)) {
+                intid = lr & 0xffff_ffff;
+                if (intid >= 1020 and intid <= 1023) {
+                    self.vcpu3.lr[i] &= ~LR_PENDING;
+                } else {
+                    const prio = lr3Prio(lr) & self.virtGprioMask(g1);
+                    const bitn: u5 = @intCast((prio >> (8 - V3_VPREBITS)) % 32);
+                    self.vcpu3.lr[i] = (lr & ~LR_PENDING) | LR_ACTIVE;
+                    self.vcpu3.apr[@intFromBool(g1)] |= @as(u64, 1) << bitn;
+                }
+            }
+        }
+        self.virt3Update();
+        return intid;
+    }
+
+    /// The first list register with `irq` active.
+    fn virtFindActive(self: *const Gic, irq: u64) ?usize {
+        for (self.vcpu3.lr, 0..) |lr, i| {
+            if (lr & LR_ACTIVE != 0 and lr & 0xffff_ffff == irq) return i;
+        }
+        return null;
+    }
+
+    /// A list register's interrupt deactivated: with HW its physical
+    /// interrupt too (QEMU's icc_deactivate_irq).
+    fn virtDeactivate(self: *Gic, i: usize) void {
+        const lr = self.vcpu3.lr[i];
+        if (lr & LR_HW != 0) {
+            const pirq: u32 = @truncate((lr >> 32) & 0x3ff);
+            if (pirq < 1020) {
+                if (pirq < 32) {
+                    put(&self.active, pirq, false);
+                } else if (pirq < N) {
+                    self.setActiveWord(pirq / 32, @as(u32, 1) << @intCast(pirq % 32), false);
+                    self.share();
+                }
+                self.notify.func(self.notify.ctx);
+            }
+        }
+        self.vcpu3.lr[i] = lr & ~LR_ACTIVE;
+    }
+
+    fn virtEoiCountUp(self: *Gic) void {
+        const c = ((self.vcpu3.hcr >> 27) + 1) & 0x1f;
+        self.vcpu3.hcr = (self.vcpu3.hcr & ~ICH_HCR.EOICOUNT) | (c << 27);
+    }
+
+    /// The lowest set bit of the active priorities, cleared; its priority
+    /// (or 0xff, none).
+    fn virtDropPrio(self: *Gic) u32 {
+        const a0: u32 = @truncate(self.vcpu3.apr[0]);
+        const a1: u32 = @truncate(self.vcpu3.apr[1]);
+        if (a0 == 0 and a1 == 0) return 0xff;
+        const c0: u32 = @ctz(a0);
+        const c1: u32 = @ctz(a1);
+        if (c0 <= c1) {
+            self.vcpu3.apr[0] = a0 & (a0 -% 1);
+            return c0 << (V3_MIN_VBPR + 1);
+        }
+        self.vcpu3.apr[1] = a1 & (a1 -% 1);
+        return c1 << (V3_MIN_VBPR + 1);
+    }
+
+    /// ICV_EOIR0/1_EL1: the priority drop, and -- with EOImode 0, of an
+    /// active list register of the group at that priority -- the
+    /// deactivation; naming nothing active, EOIcount.
+    pub fn icvEoi(self: *Gic, g1: bool, value: u64) void {
+        const irq = value & 0xffffff;
+        if (irq >= 1020 and irq <= 1023) return;
+        const drop = self.virtDropPrio();
+        if (drop == 0xff) return;
+        if (self.virtFindActive(irq)) |i| {
+            const lr = self.vcpu3.lr[i];
+            const gp = lr3Prio(lr) & self.virtGprioMask(g1);
+            if ((lr & LR_GROUP != 0) == g1 and gp == drop) {
+                if (self.vcpu3.vmcr & VMCR_VEOIM == 0 or irq >= 8192) self.virtDeactivate(i);
+            }
+        } else if (irq < 8192) self.virtEoiCountUp();
+        self.virt3Update();
+    }
+
+    /// ICV_DIR_EL1: with EOImode 1 only.
+    pub fn icvDir(self: *Gic, value: u64) void {
+        const irq = value & 0xffffff;
+        if (irq >= 1020) return;
+        if (self.vcpu3.vmcr & VMCR_VEOIM == 0) return;
+        if (self.virtFindActive(irq)) |i| self.virtDeactivate(i) else self.virtEoiCountUp();
+        self.virt3Update();
+    }
+
+    // -- LPIs and the ITS (PLAN.md M29 CV-1) ----------------------------------
+    //
+    // QEMU's (hw/intc/arm_gicv3_redist.c, arm_gicv3_its.c) for virt's GICv3
+    // with an ITS: GICD_TYPER.LPIS and GICR_TYPER.PLPIS, 16 bits of INTID.
+    // A redistributor's LPIs live in guest memory -- the configuration table
+    // at GICR_PROPBASER (a byte per LPI: enable in bit 0, the priority in
+    // 7:2), the pending table at GICR_PENDBASER (a bit per INTID) -- and
+    // the redistributor caches only the highest-priority pending one
+    // (`hpp_irq`, `hpp_prio`), rescanning the tables when QEMU does. An
+    // acknowledged LPI is not pending and has no active state; its
+    // priority is the running one until the EOI drops it.
+    //
+    // The ITS translates (DeviceID, EventID) to an LPI and a collection
+    // (a redistributor) through tables in guest memory in QEMU's layout:
+    // the device table (8-byte entries: valid, ITT size, ITT address) and
+    // the collection table (8-byte: valid, the target's processor number)
+    // at GITS_BASER0/1, flat or two-level, and each device's interrupt
+    // translation table (12-byte entries). Its command queue at
+    // GITS_CBASER is processed, to the end, on every GITS_CWRITER write
+    // (and when the ITS is enabled): MAPD, MAPC, MAPTI, MAPI, INT, CLEAR,
+    // DISCARD, INV, INVALL, MOVI, MOVALL, SYNC; a command that cannot read
+    // or write its table stalls the queue (GITS_CREADR.Stalled). A write to
+    // GITS_TRANSLATER is device 0's event: a CPU's store has no requester
+    // ID. No virtual LPIs (a GICv3, not a v4).
+
+    pub const LPI_START: u32 = 8192;
+    /// GICR_CTLR.CES: EnableLPIs can be cleared (QEMU's, with LPIs).
+    const LPI_CES: u32 = 1 << 1;
+    /// GICD_TYPER.IDbits (16 bits of INTID).
+    const LPI_IDBITS: u64 = 15;
+    pub const ITS_SIZE: u32 = 0x20000;
+
+    pub const Lpi = struct {
+        /// GICR_CTLR (EnableLPIs, CES), GICR_PROPBASER and GICR_PENDBASER.
+        ctlr: u32 = 0,
+        propbaser: u64 = 0,
+        pendbaser: u64 = 0,
+        hpp_irq: u32 = SPURIOUS,
+        hpp_prio: u32 = 0xff,
+    };
+
+    pub const TableDesc = struct {
+        indirect: bool = false,
+        page_sz: u64 = 0,
+        entry_sz: u64 = 0,
+        base: u64 = 0,
+        entries: u64 = 0,
+    };
+
+    pub const Its = struct {
+        /// GITS_CTLR: Enabled (0) and Quiescent (31, set at reset).
+        ctlr: u32 = 1 << 31,
+        cbaser: u64 = 0,
+        cwriter: u64 = 0,
+        creadr: u64 = 0,
+        baser: [8]u64 = @splat(0),
+        /// What GITS_BASER0/1 and CBASER said when the ITS was enabled.
+        dt: TableDesc = .{},
+        ct: TableDesc = .{},
+        cq_base: u64 = 0,
+        cq_entries: u64 = 0,
+    };
+
+    /// GITS_TYPER: physical LPIs, 12-byte ITT entries, 16 bits of EventID,
+    /// DeviceID and CollectionID (CIL).
+    const GITS_TYPER: u64 = 1 | (0xb << 4) | (LPI_IDBITS << 8) | (0xf << 13) | (0xf << 32) | (1 << 36);
+    const BASER_RO: u64 = (0x1f << 48) | (0x7 << 56);
+
+    /// Map the ITS (QEMU's virt: 0x08080000, a control and a translation
+    /// frame) and give every redistributor LPIs. Called on CPU 0's GIC
+    /// before the other CPUs' exist: `createBanked` copies `lpis` to them.
+    pub fn addIts(self: *Gic, space: *AddressSpace, base: u32) !void {
+        self.lpis = true;
+        self.space = space;
+        self.lpi.ctlr = LPI_CES;
+        self.itsReset();
+        try space.addMmio("gic_its", base, ITS_SIZE, .{ .ctx = self, .read = itsRead, .write = itsWrite });
+    }
+
+    fn itsReset(self: *Gic) void {
+        self.its = .{};
+        // GITS_BASER0: the device table, BASER1 the collections; 64K
+        // pages, 8-byte entries.
+        self.its.baser[0] = (1 << 56) | (2 << 8) | (7 << 48);
+        self.its.baser[1] = (4 << 56) | (2 << 8) | (7 << 48);
+    }
+
+    fn memRead(self: *Gic, addr: u64, comptime T: type) ?T {
+        var b: [@sizeOf(T)]u8 = undefined;
+        self.space.?.readBytes(addr, &b) catch return null;
+        return std.mem.readInt(T, &b, .little);
+    }
+
+    fn memWrite(self: *Gic, addr: u64, comptime T: type, v: T) bool {
+        var b: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &b, v, .little);
+        self.space.?.writeBytesHooked(addr, &b) catch return false;
+        return true;
+    }
+
+    fn lpiIdbits(self: *const Gic) u64 {
+        return @min(self.lpi.propbaser & 0x1f, LPI_IDBITS);
+    }
+
+    fn propBase(self: *const Gic) u64 {
+        return self.lpi.propbaser & (((@as(u64, 1) << 40) - 1) << 12);
+    }
+
+    fn pendBase(self: *const Gic) u64 {
+        return self.lpi.pendbaser & (((@as(u64, 1) << 36) - 1) << 16);
+    }
+
+    /// QEMU's update_for_one_lpi (GICD_CTLR.DS is one: the priority as
+    /// the table has it).
+    fn lpiConsider(self: *Gic, irq: u32) void {
+        const b = self.memRead(self.propBase() + (irq - LPI_START), u8) orelse 0;
+        if (b & 1 == 0) return;
+        const prio: u32 = b & 0xfc;
+        if (prio < self.lpi.hpp_prio or (prio == self.lpi.hpp_prio and irq <= self.lpi.hpp_irq)) {
+            self.lpi.hpp_irq = irq;
+            self.lpi.hpp_prio = prio;
+        }
+    }
+
+    /// QEMU's gicv3_redist_update_lpi_only: the pending table scanned
+    /// (the cached INTID left as it was when nothing is pending).
+    fn lpiRescan(self: *Gic) void {
+        if (self.lpi.ctlr & 1 == 0) return;
+        const size = @as(u64, 1) << @intCast(self.lpiIdbits() + 1);
+        const base = self.pendBase();
+        self.lpi.hpp_prio = 0xff;
+        var i: u64 = LPI_START / 8;
+        while (i < size / 8) : (i += 1) {
+            var pend = self.memRead(base + i, u8) orelse 0;
+            while (pend != 0) {
+                const bitn: u3 = @intCast(@ctz(pend));
+                pend &= pend - 1;
+                self.lpiConsider(@intCast(i * 8 + bitn));
+            }
+        }
+    }
+
+    fn lpiUpdate(self: *Gic) void {
+        self.lpiRescan();
+        self.notify.func(self.notify.ctx);
+    }
+
+    /// QEMU's gicv3_redist_lpi_pending: the pending table's bit, and the
+    /// cache.
+    fn lpiPending(self: *Gic, irq: u32, level: bool) void {
+        const addr = self.pendBase() + irq / 8;
+        const old = self.memRead(addr, u8) orelse 0;
+        const bitm: u8 = @as(u8, 1) << @intCast(irq % 8);
+        if ((old & bitm != 0) == level) return;
+        _ = self.memWrite(addr, u8, if (level) old | bitm else old & ~bitm);
+        if (level) {
+            self.lpiConsider(irq);
+            self.notify.func(self.notify.ctx);
+        } else if (irq == self.lpi.hpp_irq) {
+            self.lpiUpdate();
+        }
+    }
+
+    /// QEMU's gicv3_redist_process_lpi.
+    fn lpiProcess(self: *Gic, irq: u32, level: bool) void {
+        if (self.lpi.ctlr & 1 == 0 or irq > (@as(u64, 1) << @intCast(self.lpiIdbits() + 1)) - 1 or irq < LPI_START) return;
+        self.lpiPending(irq, level);
+    }
+
+    /// The pending LPI this redistributor would signal, if any, as `best`
+    /// weighs it: LPIs enabled, group 1 enabled in the distributor.
+    fn lpiCandidate(self: *const Gic) ?u32 {
+        if (!self.lpis or self.lpi.ctlr & 1 == 0 or self.dist_ctlr & 2 == 0 or self.lpi.hpp_prio == 0xff) return null;
+        return self.lpi.hpp_irq;
+    }
+
+    fn redistLpiRead(self: *const Gic, off: u32, size: u8) ?u64 {
+        if (!self.lpis) return null;
+        return switch (off) {
+            0x0000 => self.lpi.ctlr,
+            0x0070 => self.lpi.propbaser & sizeMask64(size),
+            0x0074 => self.lpi.propbaser >> 32,
+            0x0078 => self.lpi.pendbaser & sizeMask64(size),
+            0x007c => self.lpi.pendbaser >> 32,
+            else => null,
+        };
+    }
+
+    fn redistLpiWrite(self: *Gic, off: u32, size: u8, value: u64) bool {
+        if (!self.lpis) return false;
+        switch (off) {
+            0x0000 => {
+                if (value & 1 != 0) {
+                    self.lpi.ctlr |= 1;
+                    self.lpiUpdate();
+                } else {
+                    self.lpi.ctlr &= ~@as(u32, 1);
+                    self.notify.func(self.notify.ctx);
+                }
+            },
+            0x0070 => self.lpi.propbaser = put64(self.lpi.propbaser, 0, size, value),
+            0x0074 => self.lpi.propbaser = put64(self.lpi.propbaser, 32, 4, value),
+            0x0078 => self.lpi.pendbaser = put64(self.lpi.pendbaser, 0, size, value),
+            0x007c => self.lpi.pendbaser = put64(self.lpi.pendbaser, 32, 4, value),
+            else => return false,
+        }
+        return true;
+    }
+
+    /// `old` with `size` bytes of `value` at bit `at` (a 32- or 64-bit
+    /// register half or whole).
+    fn put64(old: u64, comptime at: u6, size: u8, value: u64) u64 {
+        const m = sizeMask64(@min(size, 8 - at / 8)) << at;
+        return (old & ~m) | ((value << at) & m);
+    }
+
+    /// The redistributor the ITS names by processor number.
+    fn rdOf(self: *Gic, n: u64) ?*Gic {
+        const p = self.peers orelse return if (n == 0) self else null;
+        return if (n < p.n) p.gics[n] else null;
+    }
+
+    fn cpuCount(self: *const Gic) u64 {
+        return if (self.peers) |p| p.n else 1;
+    }
+
+    /// QEMU's extract_table_params and extract_cmdq_params.
+    fn itsTables(self: *Gic) void {
+        const s = &self.its;
+        s.dt = .{};
+        s.ct = .{};
+        for (s.baser) |v| {
+            if (v == 0) continue;
+            const page_sz: u64 = switch ((v >> 8) & 3) {
+                0 => 0x1000,
+                1 => 0x4000,
+                else => 0x10000,
+            };
+            const pages = (v & 0xff) + 1;
+            const td = switch ((v >> 56) & 7) {
+                1 => &s.dt,
+                4 => &s.ct,
+                else => continue,
+            };
+            td.* = .{};
+            if (v >> 63 == 0) continue;
+            // 16 bits of DeviceID (DEVBITS + 1) and of CollectionID
+            // (CIDBITS + 1, CIL set).
+            const idbits: u6 = 16;
+            td.page_sz = page_sz;
+            td.indirect = (v >> 62) & 1 != 0;
+            td.entry_sz = ((v >> 48) & 0x1f) + 1;
+            td.base = if (page_sz == 0x10000)
+                (((v >> 16) & 0xffff_ffff) << 16) | (((v >> 12) & 0xf) << 48)
+            else
+                ((v >> 12) & ((@as(u64, 1) << 36) - 1)) << 12;
+            td.entries = if (!td.indirect) (pages * page_sz) / td.entry_sz else ((pages * page_sz) / 8) * (page_sz / td.entry_sz);
+            td.entries = @min(td.entries, @as(u64, 1) << idbits);
+        }
+        s.cq_base = 0;
+        s.cq_entries = 0;
+        if (s.cbaser >> 63 != 0) {
+            s.cq_entries = (((s.cbaser & 0xff) + 1) * 0x1000) / 32;
+            s.cq_base = ((s.cbaser >> 12) & ((@as(u64, 1) << 40) - 1)) << 12;
+        }
+    }
+
+    /// QEMU's table_entry_addr: null for an invalid level-2 table, error
+    /// when the level-1 entry cannot be read.
+    fn itsEntryAddr(self: *Gic, td: *const TableDesc, idx: u64) error{Mem}!?u64 {
+        if (!td.indirect) return td.base + idx * td.entry_sz;
+        const l2idx = idx / (td.page_sz / 8);
+        const l2 = self.memRead(td.base + l2idx * 8, u64) orelse return error.Mem;
+        if (l2 >> 63 == 0) return null;
+        const per = td.page_sz / td.entry_sz;
+        return (l2 & ((@as(u64, 1) << 51) - 1)) + (idx % per) * td.entry_sz;
+    }
+
+    const Dte = struct { valid: bool = false, size: u64 = 0, itt: u64 = 0 };
+    const Cte = struct { valid: bool = false, rdbase: u64 = 0 };
+    const Ite = struct { valid: bool = false, physical: bool = false, intid: u32 = 0, icid: u32 = 0, doorbell: u32 = 0 };
+
+    const Res = enum { ok, cont, stall };
+
+    fn getDte(self: *Gic, devid: u64) error{Mem}!Dte {
+        const a = (try self.itsEntryAddr(&self.its.dt, devid)) orelse return .{};
+        const v = self.memRead(a, u64) orelse return error.Mem;
+        return .{ .valid = v & 1 != 0, .size = (v >> 1) & 0x1f, .itt = ((v >> 6) & ((@as(u64, 1) << 44) - 1)) << 8 };
+    }
+
+    fn getCte(self: *Gic, icid: u64) error{Mem}!Cte {
+        const a = (try self.itsEntryAddr(&self.its.ct, icid)) orelse return .{};
+        const v = self.memRead(a, u64) orelse return error.Mem;
+        return .{ .valid = v & 1 != 0, .rdbase = (v >> 1) & 0xffff };
+    }
+
+    fn getIte(self: *Gic, eventid: u64, dte: Dte) error{Mem}!Ite {
+        const a = dte.itt + eventid * 12;
+        const l = self.memRead(a, u64) orelse return error.Mem;
+        const h = self.memRead(a + 8, u32) orelse return error.Mem;
+        return .{ .valid = l & 1 != 0, .physical = (l >> 1) & 1 != 0, .intid = @truncate((l >> 2) & 0xff_ffff), .icid = @truncate((l >> 32) & 0xffff), .doorbell = h & 0xff_ffff };
+    }
+
+    fn putIte(self: *Gic, eventid: u64, dte: Dte, ite: Ite) bool {
+        var l: u64 = 0;
+        var h: u32 = 0;
+        if (ite.valid) {
+            l = 1 | (@as(u64, @intFromBool(ite.physical)) << 1) | (@as(u64, ite.intid & 0xff_ffff) << 2) | (@as(u64, ite.icid & 0xffff) << 32);
+            h = ite.doorbell & 0xff_ffff;
+        }
+        const a = dte.itt + eventid * 12;
+        return self.memWrite(a, u64, l) and self.memWrite(a + 8, u32, h);
+    }
+
+    fn putEntry(self: *Gic, td: *const TableDesc, idx: u64, v: u64) bool {
+        const a = (self.itsEntryAddr(td, idx) catch return false) orelse return true;
+        return self.memWrite(a, u64, v);
+    }
+
+    /// QEMU's lookup_ite.
+    fn lookupIte(self: *Gic, devid: u64, eventid: u64, ite: *Ite, dte: *Dte) Res {
+        if (devid >= self.its.dt.entries) return .cont;
+        dte.* = self.getDte(devid) catch return .stall;
+        if (!dte.valid) return .cont;
+        if (eventid >= @as(u64, 1) << @intCast(dte.size + 1)) return .cont;
+        ite.* = self.getIte(eventid, dte.*) catch return .stall;
+        if (!ite.valid) return .cont;
+        return .ok;
+    }
+
+    /// QEMU's lookup_cte.
+    fn lookupCte(self: *Gic, icid: u64, cte: *Cte) Res {
+        if (icid >= self.its.ct.entries) return .cont;
+        cte.* = self.getCte(icid) catch return .stall;
+        if (!cte.valid) return .cont;
+        if (cte.rdbase >= self.cpuCount()) return .cont;
+        return .ok;
+    }
+
+    const ItsOp = enum { interrupt, clear, discard };
+
+    /// QEMU's do_process_its_cmd: INT, CLEAR, DISCARD, and a
+    /// GITS_TRANSLATER write.
+    fn itsTranslate(self: *Gic, devid: u64, eventid: u64, op: ItsOp) Res {
+        var dte: Dte = .{};
+        var ite: Ite = .{};
+        const r = self.lookupIte(devid, eventid, &ite, &dte);
+        if (r != .ok) return r;
+        if (!ite.physical) return .cont;
+        var cte: Cte = .{};
+        const rc = self.lookupCte(ite.icid, &cte);
+        if (rc != .ok) return rc;
+        self.rdOf(cte.rdbase).?.lpiProcess(ite.intid, op == .interrupt);
+        if (op == .discard) return if (self.putIte(eventid, dte, .{})) .ok else .stall;
+        return .ok;
+    }
+
+    fn lpiInRange(id: u64) bool {
+        return id >= LPI_START and id < @as(u64, 1) << (LPI_IDBITS + 1);
+    }
+
+    /// One command; QEMU's process_cmdq's switch.
+    fn itsCommand(self: *Gic, pkt: *const [4]u64) Res {
+        const devid = pkt[0] >> 32;
+        const eventid = pkt[1] & 0xffff_ffff;
+        switch (pkt[0] & 0xff) {
+            0x03 => return self.itsTranslate(devid, eventid, .interrupt),
+            0x04 => return self.itsTranslate(devid, eventid, .clear),
+            0x0f => return self.itsTranslate(devid, eventid, .discard),
+            0x05 => return .ok, // SYNC: everything is done already
+            0x08 => {
+                // MAPD
+                const size = pkt[1] & 0x1f;
+                const itt = (pkt[2] & (((@as(u64, 1) << 44) - 1) << 8)) >> 8;
+                const valid = pkt[2] >> 63 != 0;
+                if (devid >= self.its.dt.entries) return .cont;
+                if (size > LPI_IDBITS) return .cont;
+                const v: u64 = if (valid) 1 | (size << 1) | (itt << 6) else 0;
+                return if (self.putEntry(&self.its.dt, devid, v)) .ok else .stall;
+            },
+            0x09 => {
+                // MAPC
+                const icid = pkt[2] & 0xffff;
+                const valid = pkt[2] >> 63 != 0;
+                const rdbase = if (valid) ((pkt[2] >> 16) & 0xffff_ffff) & 0xffff else 0;
+                if (icid >= self.its.ct.entries) return .cont;
+                if (valid and rdbase >= self.cpuCount()) return .cont;
+                const v: u64 = if (valid) 1 | (rdbase << 1) else 0;
+                return if (self.putEntry(&self.its.ct, icid, v)) .ok else .stall;
+            },
+            0x0a, 0x0b => {
+                // MAPTI, MAPI
+                const icid = pkt[2] & 0xffff;
+                const pintid = if (pkt[0] & 0xff == 0x0b) eventid else pkt[1] >> 32;
+                if (devid >= self.its.dt.entries) return .cont;
+                const dte = self.getDte(devid) catch return .stall;
+                if (icid >= self.its.ct.entries) return .cont;
+                if (!dte.valid) return .cont;
+                if (eventid >= @as(u64, 1) << @intCast(dte.size + 1)) return .cont;
+                if (!lpiInRange(pintid)) return .cont;
+                const ite = Ite{ .valid = true, .physical = true, .intid = @truncate(pintid), .icid = @truncate(icid), .doorbell = SPURIOUS };
+                return if (self.putIte(eventid, dte, ite)) .ok else .stall;
+            },
+            0x0c => {
+                // INV
+                var dte: Dte = .{};
+                var ite: Ite = .{};
+                const r = self.lookupIte(devid, eventid, &ite, &dte);
+                if (r != .ok) return r;
+                if (!ite.physical) return .cont;
+                var cte: Cte = .{};
+                const rc = self.lookupCte(ite.icid, &cte);
+                if (rc != .ok) return rc;
+                self.rdOf(cte.rdbase).?.lpiUpdate();
+                return .ok;
+            },
+            0x0d => {
+                // INVALL: every redistributor's cache.
+                var i: u64 = 0;
+                while (i < self.cpuCount()) : (i += 1) self.rdOf(i).?.lpiUpdate();
+                return .ok;
+            },
+            0x01 => {
+                // MOVI
+                const new_icid = pkt[2] & 0xffff;
+                var dte: Dte = .{};
+                var ite: Ite = .{};
+                const r = self.lookupIte(devid, eventid, &ite, &dte);
+                if (r != .ok) return r;
+                if (!ite.physical) return .cont;
+                var old: Cte = .{};
+                var new: Cte = .{};
+                const r1 = self.lookupCte(ite.icid, &old);
+                if (r1 != .ok) return r1;
+                const r2 = self.lookupCte(new_icid, &new);
+                if (r2 != .ok) return r2;
+                if (old.rdbase != new.rdbase) lpiMove(self.rdOf(old.rdbase).?, self.rdOf(new.rdbase).?, ite.intid);
+                ite.icid = @truncate(new_icid);
+                return if (self.putIte(eventid, dte, ite)) .ok else .stall;
+            },
+            0x0e => {
+                // MOVALL
+                const rd1 = (pkt[2] >> 16) & ((@as(u64, 1) << 36) - 1);
+                const rd2 = (pkt[3] >> 16) & ((@as(u64, 1) << 36) - 1);
+                if (rd1 >= self.cpuCount() or rd2 >= self.cpuCount()) return .cont;
+                if (rd1 == rd2) return .ok;
+                lpiMoveAll(self.rdOf(rd1).?, self.rdOf(rd2).?);
+                return .ok;
+            },
+            else => return .ok, // unknown (and the GICv4 commands): skipped
+        }
+    }
+
+    /// QEMU's gicv3_redist_mov_lpi.
+    fn lpiMove(src: *Gic, dest: *Gic, irq: u32) void {
+        if (src.lpi.ctlr & 1 == 0 or dest.lpi.ctlr & 1 == 0) return;
+        const idbits = @min(src.lpiIdbits(), dest.lpiIdbits());
+        if (irq / 8 >= @as(u64, 1) << @intCast(idbits + 1)) return;
+        const addr = src.pendBase() + irq / 8;
+        const old = src.memRead(addr, u8) orelse 0;
+        const bitm: u8 = @as(u8, 1) << @intCast(irq % 8);
+        if (old & bitm == 0) return;
+        _ = src.memWrite(addr, u8, old & ~bitm);
+        if (irq == src.lpi.hpp_irq) src.lpiUpdate();
+        dest.lpiPending(irq, true);
+    }
+
+    /// QEMU's gicv3_redist_movall_lpis.
+    fn lpiMoveAll(src: *Gic, dest: *Gic) void {
+        if (src.lpi.ctlr & 1 == 0 or dest.lpi.ctlr & 1 == 0) return;
+        const idbits = @min(src.lpiIdbits(), dest.lpiIdbits());
+        const size = @as(u64, 1) << @intCast(idbits + 1);
+        var i: u64 = LPI_START / 8;
+        while (i < size / 8) : (i += 1) {
+            const sp = src.memRead(src.pendBase() + i, u8) orelse 0;
+            if (sp == 0) continue;
+            const dp = dest.memRead(dest.pendBase() + i, u8) orelse 0;
+            _ = src.memWrite(src.pendBase() + i, u8, 0);
+            _ = dest.memWrite(dest.pendBase() + i, u8, dp | sp);
+        }
+        src.lpiUpdate();
+        dest.lpiUpdate();
+    }
+
+    /// QEMU's process_cmdq: from GITS_CREADR to GITS_CWRITER.
+    fn itsProcessQueue(self: *Gic) void {
+        const s = &self.its;
+        if (s.ctlr & 1 == 0) return;
+        const wr = (s.cwriter >> 5) & 0x7fff;
+        if (wr >= s.cq_entries) return;
+        var rd = (s.creadr >> 5) & 0x7fff;
+        if (rd >= s.cq_entries) return;
+        while (wr != rd) {
+            var pkt: [4]u64 = undefined;
+            var ok = true;
+            for (&pkt, 0..) |*w, k| {
+                w.* = self.memRead(s.cq_base + rd * 32 + k * 8, u64) orelse blk: {
+                    ok = false;
+                    break :blk 0;
+                };
+            }
+            if (!ok or self.itsCommand(&pkt) == .stall) {
+                s.creadr |= 1;
+                break;
+            }
+            rd = (rd + 1) % s.cq_entries;
+            s.creadr = (s.creadr & ~(@as(u64, 0x7fff) << 5)) | (rd << 5);
+        }
+    }
+
+    fn itsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
+        const self: *Gic = @ptrCast(@alignCast(ctx));
+        const s = &self.its;
+        if (offset >= 0x10000) return 0; // the translation frame: GITS_TRANSLATER is write-only
+        const off: u32 = @truncate(offset);
+        if (v3Id(off, 0x94)) |v| return v;
+        if (size == 8) return switch (off) {
+            0x08 => GITS_TYPER,
+            0x80 => s.cbaser,
+            0x88 => s.cwriter,
+            0x90 => s.creadr,
+            0x100...0x13f => if (off & 7 == 0) s.baser[(off - 0x100) / 8] else 0,
+            else => 0,
+        };
+        return switch (off) {
+            0x00 => s.ctlr,
+            0x04 => 0x43b, // QEMU's gicv3_iidr
+            0x08 => GITS_TYPER & 0xffff_ffff,
+            0x0c => GITS_TYPER >> 32,
+            0x80 => s.cbaser & 0xffff_ffff,
+            0x84 => s.cbaser >> 32,
+            0x88 => s.cwriter & 0xffff_ffff,
+            0x8c => s.cwriter >> 32,
+            0x90 => s.creadr & 0xffff_ffff,
+            0x94 => s.creadr >> 32,
+            0x100...0x13f => blk: {
+                const v = s.baser[(off - 0x100) / 8];
+                break :blk if (off & 4 != 0) v >> 32 else v & 0xffff_ffff;
+            },
+            else => 0,
+        };
+    }
+
+    fn itsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
+        const self: *Gic = @ptrCast(@alignCast(ctx));
+        const s = &self.its;
+        if (offset >= 0x10000) {
+            // GITS_TRANSLATER: device 0 (a CPU's store has no requester ID).
+            if (offset == 0x10040 and s.ctlr & 1 != 0) _ = self.itsTranslate(0, value & 0xffff_ffff, .interrupt);
+            return;
+        }
+        const off: u32 = @truncate(offset);
+        const enabled = s.ctlr & 1 != 0;
+        if (size == 8) {
+            switch (off) {
+                0x80 => if (!enabled) {
+                    s.cbaser = value;
+                    s.creadr = 0;
+                },
+                0x88 => {
+                    s.cwriter = value & ~@as(u64, 1);
+                    if (s.cwriter != s.creadr) self.itsProcessQueue();
+                },
+                0x90 => s.creadr = value & ~@as(u64, 1), // DS: writable
+                0x100...0x13f => if (!enabled and off & 7 == 0) {
+                    const i = (off - 0x100) / 8;
+                    if (s.baser[i] != 0) s.baser[i] = (s.baser[i] & BASER_RO) | (value & ~BASER_RO);
+                },
+                else => {},
+            }
+            return;
+        }
+        const v = value & 0xffff_ffff;
+        switch (off) {
+            0x00 => {
+                if (v & 1 != 0) {
+                    s.ctlr |= 1;
+                    self.itsTables();
+                    self.itsProcessQueue();
+                } else s.ctlr &= ~@as(u32, 1);
+            },
+            0x80 => if (!enabled) {
+                s.cbaser = (s.cbaser & ~@as(u64, 0xffff_ffff)) | v;
+                s.creadr = 0;
+            },
+            0x84 => if (!enabled) {
+                s.cbaser = (s.cbaser & 0xffff_ffff) | (v << 32);
+                s.creadr = 0;
+            },
+            0x88 => {
+                s.cwriter = (s.cwriter & ~@as(u64, 0xffff_ffff)) | (v & ~@as(u64, 1));
+                if (s.cwriter != s.creadr) self.itsProcessQueue();
+            },
+            0x8c => s.cwriter = (s.cwriter & 0xffff_ffff) | (v << 32),
+            0x90 => s.creadr = (s.creadr & ~@as(u64, 0xffff_ffff)) | (v & ~@as(u64, 1)),
+            0x94 => s.creadr = (s.creadr & 0xffff_ffff) | (v << 32),
+            0x100...0x13f => if (!enabled) {
+                const i = (off - 0x100) / 8;
+                if (s.baser[i] != 0) {
+                    if (off & 4 != 0) {
+                        const hi = (v << 32) & ~BASER_RO;
+                        s.baser[i] = (s.baser[i] & (BASER_RO | 0xffff_ffff)) | hi;
+                    } else {
+                        const lo = v & ~BASER_RO;
+                        s.baser[i] = (s.baser[i] & (BASER_RO | 0xffff_ffff_0000_0000)) | lo;
+                    }
+                }
+            },
+            else => {},
+        }
     }
 };
 
@@ -1826,4 +2902,113 @@ test "the virtual CPU interface: a list register signalled, acknowledged, EOI ma
     hw(&g, 0x100, 4, 0);
     try testing.expect(!g.inputLevel(Gic.PPI_MAINT));
     try testing.expectEqual(@as(u64, 0x9000_0003), hr(&g, 0x04, 4));
+}
+
+test "GICv3 virtual interface: list registers by priority, the APRs, EOIcount, a HW deactivation, maintenance" {
+    var g = testGicV3();
+    // Out of reset: VFIQEn, VBPR0 2, VBPR1 3; four free list registers.
+    try testing.expectEqual(@as(u64, 0x004c_0008), g.ichVmcr());
+    try testing.expectEqual(@as(u64, 0xf), g.ichElrsr());
+    try testing.expectEqual(@as(u64, 0x90b8_0003), g.ichVtr());
+    const lr = struct {
+        fn f(vid: u64, pid: u64, prio: u64, grp1: bool, hw: bool, eoi: bool) u64 {
+            return vid | (pid << 32) | (@as(u64, @intFromBool(eoi)) << 41) | (prio << 48) |
+                (@as(u64, @intFromBool(grp1)) << 60) | (@as(u64, @intFromBool(hw)) << 61) | (1 << 62);
+        }
+    }.f;
+    g.ichSetLr(0, lr(40, 0, 0x50, true, false, true));
+    g.ichSetLr(1, lr(41, 0, 0x2f, true, false, false)); // priority's low bits dropped
+    try testing.expectEqual(@as(u64, 0x28), (g.ichLr(1) >> 48) & 0xff);
+    g.ichSetVmcr(2 | (0xf8 << 24)); // VENG1, VPMR 0xf8
+    try testing.expect(!g.virqOut()); // ICH_HCR_EL2.En clear
+    g.ichSetHcr(1);
+    try testing.expect(g.virqOut() and !g.vfiqOut());
+    try testing.expectEqual(@as(u64, 41), g.icvHppir(true));
+    try testing.expectEqual(@as(u64, 1023), g.icvHppir(false));
+    try testing.expectEqual(@as(u64, 41), g.icvAck(true));
+    try testing.expectEqual(@as(u64, 0x28), g.icvRpr());
+    try testing.expectEqual(@as(u64, 1 << 5), g.ichApr(true));
+    // 40 cannot preempt 41.
+    try testing.expect(!g.virqOut());
+    try testing.expectEqual(@as(u64, 1023), g.icvAck(true));
+    g.icvEoi(true, 41);
+    try testing.expectEqual(@as(u64, 0), g.ichApr(true));
+    try testing.expectEqual(@as(u64, 40), g.icvAck(true));
+    try testing.expect(!g.inputLevel(Gic.PPI_MAINT));
+    g.icvEoi(true, 40);
+    // LR0 now invalid with EOI: EISR, MISR.EOI, and the maintenance PPI.
+    try testing.expectEqual(@as(u64, 1), g.ichEisr());
+    try testing.expectEqual(@as(u64, 1), g.ichMisr());
+    try testing.expect(g.inputLevel(Gic.PPI_MAINT));
+    // An EOI naming nothing active, a priority dropped: EOIcount.
+    g.ichSetApr(true, 1);
+    g.icvEoi(true, 77);
+    try testing.expectEqual(@as(u64, 1), g.ichHcr() >> 27);
+    // A HW list register deactivates its physical interrupt.
+    g.ichSetLr(0, 0);
+    Gic.put(&g.active, 27, true);
+    g.ichSetLr(2, lr(27, 27, 0x60, true, true, false));
+    try testing.expectEqual(@as(u64, 27), g.icvAck(true));
+    g.icvEoi(true, 27);
+    try testing.expect(!Gic.get(&g.active, 27));
+    // Group 0 is a virtual FIQ.
+    g.ichSetVmcr(3 | (0xf8 << 24));
+    g.ichSetLr(3, lr(60, 0, 0x10, false, false, false));
+    try testing.expect(g.vfiqOut());
+    try testing.expectEqual(@as(u64, 60), g.icvAck(false));
+}
+
+test "ITS: MAPC, MAPD, MAPTI and INT make an LPI pending in the redistributor's table; IAR1 takes it" {
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x4000_0000, 0x10_0000);
+    var g = testGicV3();
+    try g.addIts(&space, 0x0808_0000);
+    try testing.expectEqual(@as(u64, 1), Gic.redistRead(&g, 0x8, 4) & 1); // PLPIS
+    try testing.expectEqual(@as(u64, 1 << 17), Gic.distRead(&g, 0x4, 4) & (1 << 17)); // LPIS
+    Gic.redistWrite(&g, 0x14, 4, 0);
+    dw(&g, 0x000, (1 << 4) | 2);
+    g.iccSetPmr(0xf0);
+    g.iccSetIgrpen(true, 1);
+    const prop: u64 = 0x4001_0000;
+    const pend: u64 = 0x4002_0000;
+    const devt: u64 = 0x4003_0000;
+    const colt: u64 = 0x4004_0000;
+    const cmdq: u64 = 0x4005_0000;
+    const itt: u64 = 0x4006_0000;
+    try space.writeBytes(prop + 1, &.{0x81}); // LPI 8193: enabled, priority 0x80
+    Gic.redistWrite(&g, 0x70, 8, prop | 13);
+    Gic.redistWrite(&g, 0x78, 8, pend);
+    Gic.redistWrite(&g, 0x0, 4, 1);
+    Gic.itsWrite(&g, 0x100, 8, devt | (2 << 8) | (1 << 63));
+    Gic.itsWrite(&g, 0x108, 8, colt | (2 << 8) | (1 << 63));
+    Gic.itsWrite(&g, 0x80, 8, cmdq | (1 << 63));
+    Gic.itsWrite(&g, 0x0, 4, 1);
+    const cmds = [_][4]u64{
+        .{ 0x09, 0, (1 << 63), 0 }, // MAPC 0 -> RD 0
+        .{ 0x08, 2, itt | (1 << 63), 0 }, // MAPD device 0, eight events
+        .{ 0x0a, 3 | (8193 << 32), 0, 0 }, // MAPTI event 3 -> 8193, collection 0
+        .{ 0x03, 3, 0, 0 }, // INT
+    };
+    for (cmds, 0..) |c, i| {
+        for (c, 0..) |w, k| {
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, w, .little);
+            try space.writeBytes(cmdq + i * 32 + k * 8, &b);
+        }
+    }
+    Gic.itsWrite(&g, 0x88, 8, cmds.len << 5);
+    try testing.expectEqual(@as(u64, cmds.len << 5), Gic.itsRead(&g, 0x90, 8)); // all done
+    var b: [1]u8 = undefined;
+    try space.readBytes(pend + 8193 / 8, &b);
+    try testing.expectEqual(@as(u8, 2), b[0]);
+    try testing.expect(g.irqOut());
+    try testing.expectEqual(@as(u64, 8193), g.iccHppir(true));
+    try testing.expectEqual(@as(u64, 8193), g.iccAck(true));
+    try testing.expectEqual(@as(u64, 0x80), g.iccRpr());
+    try space.readBytes(pend + 8193 / 8, &b);
+    try testing.expectEqual(@as(u8, 0), b[0]);
+    g.iccEoi(8193);
+    try testing.expectEqual(@as(u64, 0xff), g.iccRpr());
+    try testing.expect(!g.irqOut());
 }

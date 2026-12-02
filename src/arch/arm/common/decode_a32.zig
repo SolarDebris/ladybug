@@ -27,8 +27,14 @@ pub const Arch = enum {
     v4t,
     v5te,
     v7a,
+    /// ARMv8-A's AArch32 (PLAN.md M29 CV-1): ARMv7-A plus load-acquire/
+    /// store-release (and their exclusives, LDAEXD/STLEXD among them),
+    /// CRC32, and -- with the FPU's `v8` -- VSEL, VMAXNM/VMINNM, VRINT,
+    /// VCVTA/N/P/M and the Advanced SIMD crypto, VMAXNM, VRINT and VCVT
+    /// forms.
+    v8a,
 
-    fn atLeast(self: Arch, other: Arch) bool {
+    pub fn atLeast(self: Arch, other: Arch) bool {
         return @intFromEnum(self) >= @intFromEnum(other);
     }
 };
@@ -76,8 +82,14 @@ pub fn decodeA32With(arch: Arch, fpu: ?decode.vfp.Features, x: u32) Insn {
     const cond = bits(x, 31, 28);
     if (cond == 0xf) {
         if (fpu) |f| if (f.neon) {
-            if (neon.isDataProcessing(x)) return if (neon.valid(x)) .{ .op = .neon, .len = 4, .raw = x, .imm = x } else undef(x);
+            if (neon.isDataProcessing(x)) return if (neon.validFor(x, arch == .v8a)) .{ .op = .neon, .len = 4, .raw = x, .imm = x } else undef(x);
             if (bits(x, 27, 24) == 0b0100 and bit(x, 20) == 0) return if (neon.decodeLoadStore(x) != null) .{ .op = .neon_ls, .len = 4, .raw = x, .imm = x } else undef(x);
+        };
+        // ARMv8's unconditional VFP data processing (VSEL, VMAXNM/VMINNM,
+        // VRINTA/N/P/M, VCVTA/N/P/M): 1111 1110 ... 101x ...0 ...., the
+        // FPv5 encodings the T32 decoder knows.
+        if (fpu) |f| if (arch == .v8a and f.v8 and bits(x, 27, 24) == 0b1110 and bits(x, 11, 9) == 0b101 and bit(x, 4) == 0) {
+            return decode.coprocessorA32(x, f);
         };
         return unconditional(arch, x);
     }
@@ -363,7 +375,63 @@ fn hint(x: u32) Insn {
 /// forms take an even Rt (not LR) and Rt+1.
 fn exclusive(arch: Arch, x: u32) Insn {
     var i = Insn{ .op = .undefined, .len = 4, .raw = x };
-    if (!arch.atLeast(.v7a) or bits(x, 11, 8) != 0xf) return i;
+    if (!arch.atLeast(.v7a) or bits(x, 11, 10) != 0b11) return i;
+    // ARMv8: bits 9:8 are 11 for the plain exclusives, 10 for the
+    // acquire/release exclusives (LDAEX/STLEX), 00 for the non-exclusive
+    // LDA/STL; 01 is unallocated.
+    switch (bits(x, 9, 8)) {
+        0b11 => {},
+        0b10 => {
+            if (arch != .v8a) return i;
+            var e = exclusive(arch, x | 0x100);
+            if (e.op == .undefined) return undef(x);
+            e.raw = x;
+            e.op = switch (e.op) {
+                .ldrex => .ldaex,
+                .ldrexb => .ldaexb,
+                .ldrexh => .ldaexh,
+                .ldrexd => .ldaexd,
+                .strex => .stlex,
+                .strexb => .stlexb,
+                .strexh => .stlexh,
+                else => .stlexd,
+            };
+            return e;
+        },
+        0b00 => {
+            if (arch != .v8a) return i;
+            // LDA{,B,H} Rt, [Rn]: Rt in 15:12, 3:0 all ones; STL{,B,H}
+            // Rt, [Rn]: 15:12 all ones, Rt in 3:0. No doubleword form.
+            const load = bit(x, 20) == 1;
+            const size: u8 = switch (bits(x, 22, 21)) {
+                0 => 4,
+                2 => 1,
+                3 => 2,
+                else => return undef(x),
+            };
+            i.mem = .{ .rn = reg(x, 16), .size = size };
+            if (load) {
+                if (bits(x, 3, 0) != 0xf) return undef(x);
+                i.ra = reg(x, 12);
+                i.op = switch (size) {
+                    4 => .lda,
+                    1 => .ldab,
+                    else => .ldah,
+                };
+            } else {
+                if (bits(x, 15, 12) != 0xf) return undef(x);
+                i.ra = reg(x, 0);
+                i.op = switch (size) {
+                    4 => .stl,
+                    1 => .stlb,
+                    else => .stlh,
+                };
+            }
+            if (i.mem.rn == PC or i.ra == PC) return undef(x);
+            return i;
+        },
+        else => return i,
+    }
     const load = bit(x, 20) == 1;
     const size: u8 = switch (bits(x, 22, 21)) {
         0 => 4,
@@ -573,6 +641,16 @@ fn misc(arch: Arch, x: u32) Insn {
             i.op = .blx;
             i.rm = reg(x, 0);
             if (i.rm == PC) return undef(x);
+        },
+        0b100 => {
+            // CRC32{,C}{B,H,W} Rd, Rn, Rm (ARMv8): cond 0001 0 sz 0 Rn Rd
+            // 00 C 0 0100 Rm; sz 3 is unallocated.
+            if (arch != .v8a or op == 0b11 or bits(x, 11, 10) != 0 or bit(x, 8) != 0) return i;
+            i.op = .crc32;
+            i.rd = reg(x, 12);
+            i.rn = reg(x, 16);
+            i.rm = reg(x, 0);
+            i.imm = op | (@as(u32, bit(x, 9)) << 2);
         },
         0b101 => {
             // QADD, QSUB, QDADD, QDSUB: Rd, Rm, Rn.
@@ -1139,4 +1217,27 @@ test "SRS and RFE: T32 forms decode as their A32 twins" {
         try testing.expect(decode.decodeWith(.v7em, null, @intCast(p[1]), @intCast(p[2]), false).op != a.op);
         try testing.expectEqual(Op.undefined, decodeA32(.v5te, p[0]).op);
     }
+}
+
+test "ARMv8-A's AArch32 additions decode on ARMv8 alone and print as capstone does" {
+    const cases = @import("v8_disas_tests.zig").cases;
+    const disas = @import("disas.zig");
+    const v8fp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true, .v8 = true };
+    const v7fp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true };
+    var bad: usize = 0;
+    for (cases) |c| {
+        const hw1: u16 = @truncate(c.word >> 16);
+        const hw2: u16 = @truncate(c.word);
+        const i = if (c.t32) decode.decodeWith(.a_v8a, v8fp, hw1, hw2, false) else decodeA32With(.v8a, v8fp, c.word);
+        const old = if (c.t32) decode.decodeWith(.a_v7a, v7fp, hw1, hw2, false) else decodeA32With(.v7a, v7fp, c.word);
+        var buf: [96]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try disas.format(&w, i, 0);
+        const ok = std.mem.eql(u8, w.buffered(), c.text) and old.op == .undefined;
+        if (!ok) {
+            bad += 1;
+            std.debug.print("{s} {x:0>8}: ladybug '{s}' (v7: {s}), capstone '{s}'\n", .{ if (c.t32) "t32" else "a32", c.word, w.buffered(), @tagName(old.op), c.text });
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
 }

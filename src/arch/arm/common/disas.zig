@@ -8,6 +8,7 @@
 const std = @import("std");
 const decode = @import("decode.zig");
 const vfp = decode.vfp;
+const neon = decode.neon;
 const Insn = decode.Insn;
 const Op = decode.Op;
 const Shift = decode.Shift;
@@ -44,6 +45,7 @@ pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
             2 => "csinv",
             else => "csneg",
         },
+        .crc32 => ([_][]const u8{ "crc32b", "crc32h", "crc32w", "crc32w", "crc32cb", "crc32ch", "crc32cw", "crc32cw" })[i.imm & 7],
         .tt => switch (i.imm & 3) {
             0 => "tt",
             1 => "ttt",
@@ -129,6 +131,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .xfer => |x| return formatFpXfer(w, x),
         .none => {},
     }
+    if (i.op == .neon and neon.isV8(i.imm)) return neon.formatV8(w, i.imm);
     var mbuf: [16]u8 = undefined;
     const mn = mnemonic(i, &mbuf);
     try w.writeAll(mn);
@@ -179,7 +182,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.print(" {s}, ", .{reg_names[i.rn]});
             try writeOp2(w, i.op2);
         },
-        .mul, .udiv, .sdiv => try w.print(" {s}, {s}, {s}", .{ reg_names[i.rd], reg_names[i.rn], reg_names[i.rm] }),
+        .mul, .udiv, .sdiv, .crc32 => try w.print(" {s}, {s}, {s}", .{ reg_names[i.rd], reg_names[i.rn], reg_names[i.rm] }),
         .mla, .mls => try w.print(" {s}, {s}, {s}, {s}", .{ reg_names[i.rd], reg_names[i.rn], reg_names[i.rm], reg_names[i.ra] }),
         .umull, .smull, .umlal, .smlal => try w.print(" {s}, {s}, {s}, {s}", .{ reg_names[i.rd], reg_names[i.ra], reg_names[i.rn], reg_names[i.rm] }),
         .clz, .rbit, .rev, .rev16, .revsh => try w.print(" {s}, {s}", .{ reg_names[i.rd], reg_names[i.rm] }),
@@ -204,11 +207,11 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.writeByte(' ');
             try writeMem(w, i, pc);
         },
-        .ldrd, .strd, .ldrexd => {
+        .ldrd, .strd, .ldrexd, .ldaexd => {
             try w.print(" {s}, {s}, ", .{ reg_names[i.ra], reg_names[i.rm] });
             try writeMem(w, i, pc);
         },
-        .strexd => {
+        .strexd, .stlexd => {
             try w.print(" {s}, {s}, {s}, ", .{ reg_names[i.rd], reg_names[i.ra], reg_names[i.rm] });
             try writeMem(w, i, pc);
         },
@@ -278,8 +281,10 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.print(" {s}", .{@tagName(c)});
         },
         .svc, .bkpt, .udf, .hvc => try w.print(" #{d}", .{i.imm}),
-        // Advanced SIMD has no listing of its own yet: the A32 encoding.
-        .neon, .neon_ls => try w.print(" 0x{x:0>8}", .{i.imm}),
+        // Advanced SIMD has no listing of its own yet, but for ARMv8's
+        // additions (`neon.formatV8`): the A32 encoding.
+        .neon => try w.print(" 0x{x:0>8}", .{i.imm}),
+        .neon_ls => try w.print(" 0x{x:0>8}", .{i.imm}),
         .mrs => try w.print(" {s}, {s}", .{ reg_names[i.rd], sysmName(i.imm) }),
         .msr => try w.print(" {s}, {s}", .{ sysmName(i.imm), reg_names[i.rn] }),
         .setend => try w.writeAll(if (i.imm != 0) " be" else " le"),

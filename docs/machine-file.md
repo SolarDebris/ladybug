@@ -73,6 +73,28 @@ ARMv8-M Baseline (Cortex-M23) is the same small system, plus CBZ/CBNZ,
 MOVW/MOVT, SDIV/UDIV, B.W, the exclusives, load-acquire/store-release and
 the Security Extension's instructions.
 
+The A-profile 32-bit cores (`"arch"` `"armv4t"`, `"armv5te"` or
+`"armv7a"`) are `arm7tdmi`, `arm926`, `arm946`, `cortex-a9`, `cortex-a15`
+and `max`. `max` is QEMU's `qemu-system-arm -cpu max`: ARMv8-A running
+AArch32 only (`"arch": "armv7a"`, MIDR 0x411FD070, `machines/virt-max.json`),
+which adds to ARMv7-A load-acquire/store-release and the acquire/release
+exclusives, CRC32, VSEL, VMAXNM/VMINNM, VRINT, VCVTA/N/P/M, VCVTB/T with
+doubles, and the Advanced SIMD crypto (AES, SHA-1, SHA-256, VMULL.P64),
+VMAXNM, VRINT and VCVT forms. QEMU's `max` has later features too (FP16,
+RDM, DotProd, BF16, ...) which ladybug does not: its ID registers are the
+Cortex-A57's. The AArch32 EL0 of the `"armv8a"` cores runs the same ARMv8
+instruction sets.
+
+An `"armv8a"` machine's `interrupt_controller` of kind `"gicv3"` (`base`
+the distributor, `redist_base` the first redistributor) may name an ITS
+with `"its_base"` (QEMU's virt: `0x08080000`): every redistributor then has
+LPIs (GICR_PROPBASER/PENDBASER tables in guest memory) and the ITS its
+command queue and device, collection and translation tables, as QEMU's
+does. On a core with EL2 the GICv3 has its virtual CPU interface (the
+ICH_*_EL2 registers, ICV_* for EL1 under HCR_EL2.IMO/FMO, the maintenance
+interrupt on PPI 25) -- `machines/virt-a57-gicv3-el2-linux.json` runs KVM
+on it.
+
 ## MIPS
 
 `"arch": "mips32r2"` (big-endian) or `"mips32r2el"`, `"cpu": "24kc"`: a

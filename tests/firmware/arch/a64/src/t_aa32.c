@@ -21,7 +21,12 @@ static u64 user_stack[64] __attribute__((aligned(16)));
 /* x0-x30 as the exception found them. */
 u64 aa32_frame[32];
 
-extern char aa32_user[];
+/* t_aa32v8.c runs another program (AA32_PROG) through the same harness. */
+#ifndef AA32_PROG
+#define AA32_PROG aa32_user
+#define AA32_RESULTS 26
+#endif
+extern char AA32_PROG[];
 
 __asm__(
     "    .section .text\n"
@@ -138,12 +143,12 @@ int main(void) {
         "movz x30, #0xaaaa, lsl #48\n\tadd x30, x30, #30\n\t"
         "eret\n"
         "1:\n\t"
-        :: "r"(aa32_user), "r"(results), "r"(user_stack + 64)
+        :: "r"(AA32_PROG), "r"(results), "r"(user_stack + 64)
         : "x0", "x9", "x10", "x13", "x14", "x15", "x16", "x20", "x28", "x30", "memory");
 
     __asm__ volatile("mrs %0, CurrentEL" : "=r"(v));
     report("aa32", "back_el", v >> 2);
-    for (u64 i = 0; i < 26; i++) report("aa32", "result", results[i]);
+    for (u64 i = 0; i < AA32_RESULTS; i++) report("aa32", "result", results[i]);
     report("aa32", "x14", first_x14);
     report("aa32", "x15", first_x15);
     report("aa32", "x30", first_x30);
@@ -152,7 +157,7 @@ int main(void) {
     report("aa32", "exceptions", nlog);
     for (u64 i = 0; i < nlog && i < NLOG; i++) {
         report("aa32", "esr", log_esr[i]);
-        report("aa32", "elr", log_elr[i] - (u64)aa32_user);
+        report("aa32", "elr", log_elr[i] - (u64)AA32_PROG);
         report("aa32", "spsr", log_spsr[i]);
         report("aa32", "far", log_far[i] ? log_far[i] - (u64)results : 0);
     }

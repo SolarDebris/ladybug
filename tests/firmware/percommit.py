@@ -277,8 +277,9 @@ tracecheck.json):
                  a64-kvm-linux, linux/arm64_kvm.py: that kernel at EL2 with
                  KVM runs a nested Linux under kvmtool to its first console
                  line (PLAN.md M25 EL-1), the console QEMU's but for the
-                 timestamps
-  snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
+                 timestamps; a64-kvm-gicv3-linux the same on the GICv3
+                 (ICH/ICV, the ITS; PLAN.md M29 CV-1)
+  snapboot      linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
                  GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
                  with two harts) snapshotted mid-way, restored and run on:
                  snapfile and console the straight run's byte for byte, and
@@ -366,7 +367,7 @@ def C(name, cmd, **kw):
 TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "--ref-ladybug", "{ref}"]
 KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
 # run_arch.py's names, in report order (the arch line).
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "a64", "mips", "mipsel", "riscv", "riscv64",
+ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "v8a32", "a64", "mips", "mipsel", "riscv", "riscv64",
           "xtensa", "xtensa-lx106", "x86")
 # ... and their seconds on a Debug build where it is more than a few.
 ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "riscv64": 200, "a32": 50, "dspvfp": 25, "mips": 20,
@@ -634,6 +635,10 @@ CHECKS = [
     # firmware/build_arm64.sh's kvm/Image.
     C("a64-kvm-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--work", "{scratch}/kvm"],
       mem=1.5, est=90),
+    # ... and on the GICv3 (PLAN.md M29 CV-1): KVM over ICH/ICV, the
+    # host's ITS and LPIs.
+    C("a64-kvm-gicv3-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--gic", "3",
+                              "--work", "{scratch}/kvm3"], mem=1.5, est=60),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree
     # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure

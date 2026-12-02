@@ -89,6 +89,13 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             return b.fail("cannot map the GICv2m frame: {t}", .{e});
         };
     };
+    // A GICv3's ITS, and LPIs (PLAN.md M29 CV-1).
+    if (desc.interrupt_controller) |ic| if (ic.its_base) |its| {
+        const g = if (ic.kind == .gicv3) cpu.gic else null;
+        (g orelse return b.fail("{s}: \"its_base\" needs a GICv3", .{opts.machine_path})).addIts(&b.s.sys.space, @truncate(its)) catch |e| {
+            return b.fail("cannot map the ITS: {t}", .{e});
+        };
+    };
     // The GICv2's virtualization extension (PLAN.md M25 EL-1).
     if (desc.interrupt_controller) |ic| if (ic.hyp_base) |h| {
         const g = if (ic.kind == .gicv2 and desc.el_max >= 2) cpu.gic else null;
