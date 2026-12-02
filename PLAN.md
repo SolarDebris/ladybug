@@ -7408,6 +7408,45 @@ the fork's 9.2 sources beside them.
      `timebase.boot_ticks` 6 starts the scheduler's clock there
      (`smp_boot_ticks`; the single-core machines' traces are QEMU's from
      the Image's entry and keep 0).
+- *EX-1, what it closes.* The RV32 two-hart boot's schedule is QEMU's
+  turn for turn for 13,662 turns, 319.5M instructions (before: the first
+  turn's end, 0.9M; with kick-all alone, 34M); its console's timestamps
+  equal QEMU's on 149 of 151 lines (59 before), the first different at
+  QEMU's line 213 (Freeing unused kernel image, 4.17 s, 75 us). Where
+  the lists part next: hart 0's turn at 319,517,851 halts in WFI after
+  342 instructions on QEMU and does not on ladybug (not found yet). RV64:
+  81 of 189 (72 before), the first different moving from line 133 to
+  145 -- but its reference console is the run where QEMU's start-up race
+  kicked hart 0 at icount 0 (hart 1 ran its first 6.25M instructions
+  first), which ladybug does not model. armsr armv8 on two CPUs: 54 of 154
+  (53), first different line 56 (55); its turn list is QEMU's through the
+  boot stub, then parts at cpu 0's instruction 38,136, a branch in the
+  kernel's FDT walk (fdt_next_tag) going the other way -- the tree QEMU
+  hands the kernel is not the bytes of machines/virt-a57-linux-smp2.dtb
+  (QEMU rewrites /chosen; not chased). GICv3: 56 of 160, unchanged (its
+  first difference is the ITS's, MC-1). The ESP32 keeps its old schedule
+  (`rr_kick_one`): with the S3's kick-all its console had 27 lines'
+  timestamps unlike the fork's instead of 10 -- the fork's turn list
+  (gdb, as ESP-3 did) is the next step there; its 55M fingerprint and the
+  S3's 79M one and console are unchanged either way.
+- *EX-1, re-recorded and changed.* The ladybug-own fingerprints of the
+  two-core boots whose first 20M instructions changed: riscv-virt-smp2
+  (chunk 2 only: hart 1's first WFI's two uncounted instructions move
+  the clock the Linux boot reads -- the turn list shows the new schedule
+  is QEMU's), armsr-armv8-smp2 and -gicv3-smp2 (from chunk 0: the boot
+  stub's six instructions move every counter read, and the TLB-broadcast
+  kicks and WFE end turns where QEMU's end them; the turn lists agree
+  through instruction 38,136, as above); riscv64-virt-smp2 and
+  armsr-armv7-smp2 are unchanged in their first 20M. machines/
+  virt-a53-secure-smp2.json (t_smp3, t_smp4) gets a timebase (tick 16,
+  QEMU -icount shift=4's): with WFE no longer a yield, t_smp3's core 1
+  waits in an LDXR/WFE loop (the monitor set, so WFE goes on, as QEMU's)
+  until rr's kick timer ends its turn -- 100M instructions away at 1 ns
+  an instruction, 6.25M at 16 ns. fuzz_boot_check's Linux crash run
+  (RV32, one hart) takes 184,355 instructions instead of 189,519 from EX-2
+  on (bisected: the EX-2 commit's build gives it, EX-1's changes are all
+  behind several cores): the PLIC pends the console's source on each of
+  the 16550's raises and not at a claim, as QEMU's does (t_plic2).
 - *EX-2.* GICv2 (a/gic.zig `pendSpi`, `pendingWordAll`, `retarget`): an
   SPI's pending latch per CPU as designed, and -- found by the test, as
   QEMU's arm_gic.c has it -- a GICD_ITARGETSR write moves a pending SPI to
@@ -7440,6 +7479,32 @@ the fork's 9.2 sources beside them.
   trap handler cannot take them); CSRRS/CSRRC of a read-only CSR from a
   zero register is illegal on QEMU 11 too (riscv_csrrw_check looks at the
   instruction, not the value), as ladybug had it.
+
+The gate (Debug against ReleaseFast, a fresh worktree, the three
+commits and the re-recordings and machine timebase above): 1 failed, 0
+skipped -- fuzz-boot, its Linux crash run moved by
+EX-2 (re-recorded above; then 3 of 3 alone). Every kernel fingerprint
+(the QEMU-recorded RISC-V ones -- rv32, rv64, gc, h -- unchanged and
+agreeing after EX-2's PLIC and EX-3's interrupt order), the two-core ones
+as re-recorded, snapboot 8 identical, arch all (a64 24/24 with t_smp4,
+riscv 20/20 and riscv64 25/25 with t_plic2, t_qemu11, t_fszero),
+riscv-csr-fuzz and riscv64-csr-fuzz 0 of 30, the ESP32/S3/C3 checks
+unchanged, trace/snapshot 122 of 122.
+
+Not done: the RV32 schedule's next difference (hart 0 halting in WFI
+after 342 instructions of its turn at 319,517,851 on QEMU; ladybug's runs
+on); armsr armv8's FDT walk taking another branch at cpu 0's instruction
+38,136 (the tree QEMU passes is not the machine's .dtb byte for byte:
+QEMU rewrites /chosen -- dumpdtb of QEMU's to compare); the RV64
+reference console being a run of QEMU's start-up race ladybug does not
+model; the ESP32 on kick-all (the fork's own turn list first); the
+A32 core's generic timer telling the scheduler when it is armed and its
+WFE as QEMU 11's (armv7 two-CPU timestamps are not comparable with
+QEMU's anyway); a single core's WFE (still a no-op there, where QEMU 11's
+halts: single-core traces unchanged); QEMU's -kernel boot stub on the
+single-core ARM machines (their fingerprints are QEMU's from the Image's
+entry); the interrupt order and MRET in riscv_fuzz_diff.py (its programs
+have no trap handler: the suite has them).
 
 ---
 

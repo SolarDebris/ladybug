@@ -93,7 +93,10 @@ TARGETS["esp32c3-cmplog"] = dict(TARGETS["esp32c3"], packet=bytes(48), extra=["-
 # or the target moves them, and they are then re-recorded deliberately
 # (--record prints them).
 EXPECT = {
-    "linux": (530533350, 215, 189519, 'crash-output "unhandled signal", requested at pc=0xc055e1a0', "15cfbf4d6e0d"),
+    # linux's crash run re-recorded for PLAN.md M29 EX-2: the PLIC pends a
+    # source on each raise and not at a claim, as QEMU's (t_plic2), so the
+    # console's receive interrupts come as on QEMU (189519 before).
+    "linux": (530533350, 215, 184355, 'crash-output "unhandled signal", requested at pc=0xc055e1a0', "15cfbf4d6e0d"),
     "esp32c3": (2592807, 440, 4034, "unmapped-fetch 0x00000000", "4a2c46681202"),
     "esp32c3-cmplog": (2592807, 1369, 4105, "unmapped-fetch 0x5f1ce198", "f940e559152c"),
 }
