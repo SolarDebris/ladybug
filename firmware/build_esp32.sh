@@ -8,6 +8,7 @@
 #   firmware/build_esp32.sh qemu       only the QEMU fork's xtensa-softmmu
 #   firmware/build_esp32.sh idf        only the Xtensa toolchain (and ESP-IDF)
 #   firmware/build_esp32.sh app        only hello_world (needs idf)
+#   firmware/build_esp32.sh eth        only M29 CV-2's Ethernet app (firmware/esp32/eth)
 #   firmware/build_esp32.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -34,6 +35,8 @@ ROM32_SHA=9115bbcd03da9f54d3baca5ad94d588a43da54ed332347137ba3dc9010df258b
 ROM32_APP_SHA=6d3240e7cdb1ec9c1d683515e0a8578e9fb8ece3e7736cb9a996512c656e8442
 # What the app build gives (two builds, the same bytes).
 FLASH32_SHA=1f1405e8feba74b1c21c923b926bc81f60fe2d67b861adede76cce5b0d3a2850
+# M29 CV-2's Ethernet app (build_eth32).
+ETH32_SHA=ffffb40b1ef6639f97f64f49383788db8194973c6dbf4f347961702626068a1f
 
 build_qemu_xtensa() {
     if [[ -x "$QEMU_PREFIX/bin/qemu-system-xtensa" ]]; then
@@ -70,16 +73,28 @@ build_app32() {
     check "$FLASH32_SHA" "$DEST/hello_world/flash.bin"
 }
 
+# M29 CV-2 (PLAN.md): esp_eth on the internal EMAC and a LAN87xx PHY, lwIP
+# with a static address, a TCP echo and a UDP pong (firmware/esp32/eth).
+build_eth32() {
+    # lwIP: a submodule hello_world's build does not read.
+    git -C "$IDF_DIR" submodule update --quiet --init --depth 1 components/lwip/lwip
+    build_project esp32 xtensa-esp-elf "$HERE/esp32/eth" eth "$DEST/eth" CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse32 "$DEST/eth/efuse.bin"
+    check "$ETH32_SHA" "$DEST/eth/flash.bin"
+}
+
 case "${1:-all}" in
     --verify)
         check "$ROM32_SHA" "$DEST/esp32-v3-rom.bin"
         check "$ROM32_APP_SHA" "$DEST/esp32-v3-rom-app.bin"
         check "$FLASH32_SHA" "$DEST/hello_world/flash.bin"
+        check "$ETH32_SHA" "$DEST/eth/flash.bin"
         ;;
     qemu) build_qemu_xtensa ;;
     idf) build_idf_xtensa ;;
     app) build_app32 ;;
-    all) build_qemu_xtensa; build_idf_xtensa; build_app32 ;;
-    *) echo "usage: $0 [qemu|idf|app|--verify]" >&2; exit 2 ;;
+    eth) build_eth32 ;;
+    all) build_qemu_xtensa; build_idf_xtensa; build_app32; build_eth32 ;;
+    *) echo "usage: $0 [qemu|idf|app|eth|--verify]" >&2; exit 2 ;;
 esac
 say "done"

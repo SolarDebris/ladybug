@@ -309,6 +309,9 @@ tracecheck.json):
   cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
                  S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
                  app's console and hwtrace lines (no QEMU models them)
+  esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
+                 (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
+                 echo and UDP (the reference build)
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -596,6 +599,9 @@ CHECKS = [
     # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
     # on busdev.lua's devices; skipped without the images.
     C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}"], mem=1, est=60),
+    # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
+    # io/netpeer.py (no QEMU has it); skipped without the image.
+    C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
