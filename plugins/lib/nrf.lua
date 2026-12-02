@@ -8,7 +8,8 @@
 -- trigger), EVENTS 0x100-0x1fc (set by hw, cleared by writing 0), SHORTS 0x200,
 -- INTEN/INTENSET/INTENCLR 0x300/304/308, else a plain register file.
 -- Models: clock, uart (nRF51 UART + nRF52 UARTE by ENABLE), rng, rtc, timer,
--- twi, instant, nvmc (ABI-style flash controller via rom_write). irq line 0.
+-- twi, instant, nvmc (ABI-style flash controller via rom_write), and (M29
+-- CV-2, at the end) twim and spim with busdev.lua's devices, gpio. irq line 0.
 local NREGS = 0x400   -- words
 -- TIMER BITMODE -> counter mask. One table for the module: a table
 -- constructor in a function that runs on every access is an allocation
@@ -336,7 +337,320 @@ local function model(kind)
   return t
 end
 
+-- ---------------- twim, spim: EasyDMA bus masters (PLAN.md M29, CV-2) ----
+-- The nRF52's TWIM and SPIM over busdev.lua's devices (args.devices, as
+-- stm32.lua's i2c and spi take them), a transfer done at once when its task
+-- is triggered: TWIM's STARTTX/STARTRX move TXD.MAXCNT/RXD.MAXCNT bytes
+-- between RAM and the addressed device (a repeated start between them),
+-- LASTTX/LASTRX and the shortcuts nrfx uses (LASTTX_STARTRX,
+-- LASTTX_SUSPEND, LASTTX_STOP, LASTRX_STARTTX, LASTRX_SUSPEND, LASTRX_STOP),
+-- STOP ending the bus transaction with STOPPED, an address or data NACK an
+-- ERROR with ERRORSRC (ANACK, DNACK) and the transfer cut there; SPIM's
+-- START clocks max(TXD.MAXCNT, RXD.MAXCNT) bytes full-duplex (ORC past the
+-- TX buffer), ENDTX/ENDRX/END. A SPIM device's chip select is its "cs" pin
+-- ("P0.13") on nrf.lua's gpio model in the same machine (low: selected), or
+-- with none the transfer (START to END). args.log: a hwtrace line per
+-- transaction (docs/hw-trace.md). irq line 0.
+local busdev = require("busdev")
+
+-- gpio instances by port number, for SPIM chip selects; SPIMs watching them.
+local GPIO = {}
+local CS_WATCH = {}
+
+local function pin_ref(s)
+  if type(s) ~= "string" then return nil end
+  local port, pin = s:upper():match("^P(%d)%.(%d+)$")
+  if not port then return nil end
+  return tonumber(port), tonumber(pin)
+end
+local function pin_level(port, pin)
+  local g = GPIO[port]
+  if not g then return 1 end
+  return (g.out >> pin) & 1
+end
+
+local function bus_new(dev, args, kind)
+  local s = { kind = kind, regs = {}, inten = 0, devices = {}, log = args.log and true or false,
+              transactions = 0, nacks = 0 }
+  for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  for i = 0, NREGS - 1 do s.regs[i] = 0 end
+  return s
+end
+
+local function bus_fire(self, ev) setR(self, ev, 1) end
+
+-- TWIM ------------------------------------------------------------------
+local TW_STOPPED, TW_ERROR, TW_SUSPENDED, TW_RXSTARTED, TW_TXSTARTED = 0x104, 0x124, 0x148, 0x14c, 0x150
+local TW_LASTRX, TW_LASTTX = 0x15c, 0x160
+
+local function tw_txn_flush(self, dev)
+  local t = self.txn
+  if not t then return end
+  self.txn = nil
+  if self.log then dev:log(busdev.trace_line("i2c", t.op, t.addr, t.data, dev:icount())) end
+end
+local function tw_find(self, a)
+  for i, d in ipairs(self.devices) do if busdev.i2c_match(d, a) then return i end end
+  return nil
+end
+-- A START (or repeated START) to ADDRESS: true if the device answered.
+local function tw_begin(self, dev, read)
+  tw_txn_flush(self, dev)
+  local a = R(self, 0x588) & 0x7f
+  self.transactions = self.transactions + 1
+  self.txn = { addr = a, op = read and "r" or "w", data = {} }
+  local idx = tw_find(self, a)
+  if self.cur and self.cur ~= idx then busdev.i2c_stop(self.devices[self.cur], dev) end
+  self.cur = nil
+  if idx and busdev.i2c_start(self.devices[idx], dev, read, a) then
+    self.cur = idx
+    return true
+  end
+  self.nacks = self.nacks + 1
+  self.txn.nack = true
+  return false
+end
+local function tw_error(self, src)
+  setR(self, 0x4c4, R(self, 0x4c4) | src)
+  bus_fire(self, TW_ERROR)
+end
+
+local tw_task
+local function tw_shorts(self, dev, last)
+  local sh = R(self, 0x200)
+  if last == "tx" then
+    if sh & (1 << 7) ~= 0 then tw_task(self, dev, 0x000) end
+    if sh & (1 << 8) ~= 0 then tw_task(self, dev, 0x01c) end
+    if sh & (1 << 9) ~= 0 then tw_task(self, dev, 0x014) end
+  else
+    if sh & (1 << 10) ~= 0 then tw_task(self, dev, 0x008) end
+    if sh & (1 << 11) ~= 0 then tw_task(self, dev, 0x01c) end
+    if sh & (1 << 12) ~= 0 then tw_task(self, dev, 0x014) end
+  end
+end
+
+tw_task = function(self, dev, off)
+  if R(self, 0x500) ~= 6 then return end
+  if off == 0x008 then                                 -- STARTTX
+    bus_fire(self, TW_TXSTARTED)
+    local ptr, n = R(self, 0x544), R(self, 0x548) & 0xffff
+    local done = 0
+    if not tw_begin(self, dev, false) then
+      setR(self, 0x54c, 0)
+      return tw_error(self, 2)                         -- ANACK
+    end
+    local data = n > 0 and (dev:mem_read(ptr, n) or "") or ""
+    for i = 1, #data do
+      local b = data:byte(i)
+      self.txn.data[#self.txn.data + 1] = b
+      done = done + 1
+      if not busdev.i2c_write(self.devices[self.cur], dev, b) then
+        setR(self, 0x54c, done)
+        return tw_error(self, 4)                       -- DNACK
+      end
+    end
+    setR(self, 0x54c, done)
+    bus_fire(self, TW_LASTTX)
+    tw_shorts(self, dev, "tx")
+  elseif off == 0x000 then                             -- STARTRX
+    bus_fire(self, TW_RXSTARTED)
+    local ptr, n = R(self, 0x534), R(self, 0x538) & 0xffff
+    if not tw_begin(self, dev, true) then
+      setR(self, 0x53c, 0)
+      return tw_error(self, 2)
+    end
+    local t = {}
+    for i = 1, n do
+      local v = busdev.i2c_read(self.devices[self.cur], dev)
+      t[i] = string.char(v & 0xff)
+      self.txn.data[#self.txn.data + 1] = v
+    end
+    if n > 0 then dev:mem_write(ptr, table.concat(t)) end
+    setR(self, 0x53c, n)
+    bus_fire(self, TW_LASTRX)
+    tw_shorts(self, dev, "rx")
+  elseif off == 0x014 then                             -- STOP
+    if self.cur then busdev.i2c_stop(self.devices[self.cur], dev) end
+    self.cur = nil
+    tw_txn_flush(self, dev)
+    bus_fire(self, TW_STOPPED)
+  elseif off == 0x01c then                             -- SUSPEND
+    bus_fire(self, TW_SUSPENDED)
+  end
+end
+
+-- SPIM ------------------------------------------------------------------
+local SP_STOPPED, SP_ENDRX, SP_END, SP_ENDTX, SP_STARTED = 0x104, 0x110, 0x118, 0x120, 0x14c
+
+local function sp_txn_flush(self, dev)
+  local t = self.txn
+  if not t then return end
+  self.txn = nil
+  if not self.log then return end
+  local m, s = {}, {}
+  for i, v in ipairs(t.mosi) do m[i] = tostring(v) end
+  for i, v in ipairs(t.miso) do s[i] = tostring(v) end
+  dev:log(string.format('hwtrace {"bus": "spi", "mosi": [%s], "miso": [%s], "t": %d}',
+    table.concat(m, ", "), table.concat(s, ", "), dev:icount()))
+end
+-- Each device's select: its cs pin's level, or `during` (a transfer).
+local function sp_cs(self, dev, during)
+  for _, d in ipairs(self.devices) do
+    local on
+    local port, pin = pin_ref(d.cs)
+    if port then on = pin_level(port, pin) == 0 else on = during end
+    if on ~= (d.selected or false) then
+      if not on then sp_txn_flush(self, dev) end
+      busdev.spi_select(d, dev, on)
+    end
+  end
+end
+
+local function sp_task(self, dev, off)
+  if R(self, 0x500) ~= 7 then return end
+  if off == 0x010 then                                 -- START
+    bus_fire(self, SP_STARTED)
+    sp_cs(self, dev, true)
+    local txp, txn = R(self, 0x544), R(self, 0x548) & 0xffff
+    local rxp, rxn = R(self, 0x534), R(self, 0x538) & 0xffff
+    local tx = txn > 0 and (dev:mem_read(txp, txn) or "") or ""
+    local orc = R(self, 0x5c0) & 0xff
+    local rx = {}
+    for i = 1, math.max(txn, rxn) do
+      local b = (i <= #tx) and tx:byte(i) or orc
+      local r = 0xff
+      for _, d in ipairs(self.devices) do
+        if d.selected then r = r & busdev.spi_xfer(d, dev, b, nil) end
+      end
+      if i <= rxn then rx[i] = string.char(r) end
+      if self.log then
+        local t = self.txn
+        if not t then t = { mosi = {}, miso = {} }; self.txn = t end
+        t.mosi[#t.mosi + 1] = b
+        t.miso[#t.miso + 1] = r
+      end
+    end
+    if rxn > 0 then dev:mem_write(rxp, table.concat(rx)) end
+    self.transactions = self.transactions + 1
+    setR(self, 0x54c, txn)
+    setR(self, 0x53c, rxn)
+    sp_cs(self, dev, false)
+    bus_fire(self, SP_ENDTX)
+    bus_fire(self, SP_ENDRX)
+    bus_fire(self, SP_END)
+  elseif off == 0x014 then
+    bus_fire(self, SP_STOPPED)
+  end
+end
+
+local function bus_irq(self, dev)
+  local pend = false
+  for i = 0, 31 do
+    if (self.inten >> i & 1) ~= 0 and self.regs[64 + i] ~= 0 then pend = true; break end
+  end
+  dev:irq(0, pend)
+end
+
+local function bus_model(kind)
+  local t = {}
+  function t.create(dev, args)
+    local s = bus_new(dev, args, kind)
+    if kind == "spim" then
+      for _, d in ipairs(s.devices) do
+        local port = pin_ref(d.cs)
+        if port then CS_WATCH[port] = CS_WATCH[port] or {}; table.insert(CS_WATCH[port], { s = s, dev = dev }) end
+      end
+    end
+    return s
+  end
+  function t.reset(self, dev, k)
+    for i = 0, NREGS - 1 do self.regs[i] = 0 end
+    self.inten = 0
+    if kind == "twim" and self.cur then busdev.i2c_stop(self.devices[self.cur], dev) end
+    self.cur = nil
+    self.txn = nil
+    for _, d in ipairs(self.devices) do if d.selected then busdev.spi_select(d, dev, false) end end
+    dev:irq(0, false)
+  end
+  function t.read(self, dev, offset, size)
+    local w = offset & ~3
+    if w >= NREGS * 4 then return 0 end
+    local v = R(self, w)
+    if w == 0x304 or w == 0x308 then v = self.inten end
+    if size < 4 then v = (v >> ((offset & 3) * 8)) & ((1 << (size * 8)) - 1) end
+    return v
+  end
+  function t.write(self, dev, offset, size, value)
+    local w = offset & ~3
+    if w >= NREGS * 4 then return end
+    local v = value & 0xffffffff
+    if w < 0x100 then
+      if (v & 1) ~= 0 then
+        if kind == "twim" then tw_task(self, dev, w) else sp_task(self, dev, w) end
+      end
+    elseif w == 0x300 then self.inten = v
+    elseif w == 0x304 then self.inten = self.inten | v
+    elseif w == 0x308 then self.inten = self.inten & ~v
+    elseif kind == "twim" and w == 0x4c4 then setR(self, w, R(self, w) & ~v)  -- ERRORSRC: write 1 to clear
+    else setR(self, w, v) end
+    bus_irq(self, dev)
+  end
+  return t
+end
+
+-- gpio: an nRF GPIO port (args.port: 0 for P0 at 0x50000000; P1's block is
+-- at 0x50000300) -- OUT with OUTSET/OUTCLR, IN (an output pin reads OUT, an
+-- input args.inputs' level, default 0), DIR with DIRSET/DIRCLR, PIN_CNF[n]
+-- (its DIR bit is DIR's), LATCH and DETECTMODE. A SPIM device's "cs" pin
+-- follows OUT.
+local gpio = {}
+function gpio.create(dev, args)
+  local s = { port = math.tointeger(args.port) or 0, out = 0, dir = 0, inputs = busdev.num(args.inputs) or 0,
+              cnf = {}, latch = 0, detect = 0 }
+  for i = 0, 31 do s.cnf[i] = 2 end                    -- input, buffer disconnected
+  GPIO[s.port] = s
+  return s
+end
+function gpio.reset(self, dev, kind)
+  self.out, self.dir, self.latch, self.detect = 0, 0, 0, 0
+  for i = 0, 31 do self.cnf[i] = 2 end
+end
+function gpio.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w == 0x504 or w == 0x508 or w == 0x50c then v = self.out
+  elseif w == 0x510 then v = (self.out & self.dir) | (self.inputs & ~self.dir)
+  elseif w == 0x514 or w == 0x518 or w == 0x51c then v = self.dir
+  elseif w == 0x520 then v = self.latch
+  elseif w == 0x524 then v = self.detect
+  elseif w >= 0x700 and w < 0x780 then v = self.cnf[(w - 0x700) // 4] end
+  if size < 4 then v = (v >> ((offset & 3) * 8)) & ((1 << (size * 8)) - 1) end
+  return v & 0xffffffff
+end
+function gpio.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local v = value & 0xffffffff
+  local before = self.out
+  if w == 0x504 then self.out = v
+  elseif w == 0x508 then self.out = self.out | v
+  elseif w == 0x50c then self.out = self.out & ~v
+  elseif w == 0x514 then self.dir = v
+  elseif w == 0x518 then self.dir = self.dir | v
+  elseif w == 0x51c then self.dir = self.dir & ~v
+  elseif w == 0x520 then self.latch = self.latch & ~v
+  elseif w == 0x524 then self.detect = v
+  elseif w >= 0x700 and w < 0x780 then
+    local i = (w - 0x700) // 4
+    self.cnf[i] = v
+    if v & 1 ~= 0 then self.dir = self.dir | (1 << i) else self.dir = self.dir & ~(1 << i) end
+  end
+  if self.out ~= before then
+    for _, c in ipairs(CS_WATCH[self.port] or {}) do sp_cs(c.s, c.dev, false) end
+  end
+end
+
 return { name = "lib-nrf", models = {
   clock = model("clock"), uart = model("uart"), rng = model("rng"),
   rtc = model("rtc"), timer = model("timer"), twi = model("twi"),
-  instant = model("instant"), nvmc = model("nvmc") } }
+  instant = model("instant"), nvmc = model("nvmc"),
+  twim = bus_model("twim"), spim = bus_model("spim"), gpio = gpio } }

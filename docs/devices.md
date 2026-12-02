@@ -63,7 +63,24 @@ F1/F2/F4, v2 for F0/F3/F7/L4/G4/H7) and SPI (v1, v2 with the RX FIFO) in
 
 A SPI device's `cs` is a pin of the library's GPIO model in the same
 script (`PA4`: port A pin 4, selected while low); with none it is
-selected while the SPI is enabled. `"log": true` on a controller writes
+selected while the SPI is enabled.
+
+The same devices hang off the other library controllers (PLAN.md M29
+CV-2), each a transfer done at once when the firmware starts it:
+
+| Controller | Covers | Leaves out |
+|---|---|---|
+| nRF52 TWIM (`plugins/lib/nrf.lua`, `twim`) | EasyDMA STARTTX/STARTRX (a repeated start between them), LASTTX/LASTRX and the shortcuts nrfx uses, STOP/STOPPED, SUSPEND, ANACK/DNACK in ERRORSRC with ERROR, the AMOUNT registers, the interrupt -- as nrfx 3.4's driver uses it, blocking or by its event handler | list mode, timing, the frequency |
+| nRF52 SPIM (`nrf.lua`, `spim`) | EasyDMA full duplex (ORC past the TX buffer), ENDTX/ENDRX/END, the interrupt; a device's `cs` is a pin (`P0.25`) of `nrf.lua`'s `gpio` model in the same machine, or with none the transfer | SPIM3's hardware CSN/DCX, list mode, END_START |
+| ESP32-C3/S3 I2C (`plugins/lib/esp_bus.lua`, `i2c`) | the command list (RSTART, WRITE, READ, STOP, END) run on TRANS_START, the FIFOs through DATA, TRANS_COMPLETE/END_DETECT/NACK and the interrupt, SR's counts and BUS_BUSY -- as ESP-IDF's i2c_master drives it | slave mode, the non-FIFO RAM, timing, timeouts, arbitration, 10-bit addresses |
+| ESP32-C3/S3 GP-SPI2 (`esp_bus.lua`, `spi`) | a user transaction on CMD.USR: command, address, dummy and data phases out of and into W0-W15, full or half duplex; a device's `cs` is its CS line number (0-5), selected while MISC's CSn_DIS is clear (or held with CS_KEEP_ACTIVE); TRANS_DONE and the interrupt -- ESP-IDF's spi_master in CPU mode | DMA, multi-line modes, LSB-first, slave mode |
+
+No QEMU models these (Espressif's fork has the ESP32's I2C only, and no
+nRF at all), so tests/firmware/bus_check.py checks them on real driver
+stacks by what the devices give back: tests/firmware/io/nrf52840-bus.json
+with firmware/io/nrf52-bus (nrfx), and machines/esp32c3.json and
+esp32s3.json with I2C0 and SPI2 added, running firmware/esp-bus (ESP-IDF).
+ `"log": true` on a controller writes
 each transaction as a `hwtrace {...}` line on stderr -- the bus-level
 records of docs/hw-trace.md, which `diff --ref hw:` compares against a
 logic analyser's export.
@@ -110,6 +127,7 @@ each way.
 |---|---|---|
 | `plugins/lib/lan9118.lua` (`lan9118`; QEMU's MPS2 boards at 0x40200000, IRQ 13) | QEMU's hw/net/lan9118.c register for register: the PIO data and status FIFOs, TX command A/B with offsets and padding, RX offset and end alignment with the CRC word, RX_DP_CTRL, the MAC CSRs through MAC_CSR_CMD, the PHY over MII (link up, autonegotiation done), the address filter, the EEPROM's MAC (`args.mac`), INT_STS/INT_EN/IRQ_CFG with the pin's polarity, PHY loopback, soft reset | as QEMU: FIFO level interrupts but RSFL/TSFF, the GP timer's ticks, 16-bit mode, flow control |
 | `plugins/lib/stm32_eth.lua` (`eth`; STM32F2/F4/F7 at 0x40028000, IRQ 61) | the Synopsys MAC and DMA as ST's HAL_ETH drives them: enhanced (8-word) or normal descriptors, chained or ring, poll demands, a frame over several buffers, DMASR/DMAIER and the interrupt, MACFFR's filter, CRC stripping (CSTF/APCS), MDIO to a LAN8742A at `args.phy_addr` | checksum offload (CIC ignored), MMC counters, PTP, VLAN, flow control, timing |
+| `plugins/lib/esp32_emac.lua` (`emac`; the ESP32 at 0x3ff69000, interrupt source 38; M29 CV-2) | stm32_eth.lua's MAC and DMA at the ESP32's offsets (DMA registers at 0x000, EMAC_EXT at 0x800 kept as written, the MAC at 0x1000), the LAN8742A at `args.phy_addr` -- ESP-IDF's esp_eth with its LAN87xx driver runs on it (tests/firmware/emac_check.py: lwIP's ARP, pings, a TCP echo and a UDP reply to io/netpeer.py) | as stm32_eth.lua; EMAC_EXT's clock gating |
 
 Both take a received frame from the port one at a time, when the
 firmware is ready for it (the LAN9118's status FIFO empty, a free DMA

@@ -235,6 +235,13 @@ at 0x72300000 is the reset scope a machine reset leaves for the UARTs'
 plugins (`"scope"`): 1 when the SoC's peripheral bus is reset too (the
 digital system's reset), 0 when only a core is (a core resetting itself).
 
+`machines/esp32s3-psram.json` is the same machine with the fork's `-m 2M`
+of quad PSRAM (PLAN.md M29, CV-2): `"psram"` (a size) on the `spi` model
+puts hw/misc/ssi_psram.c's chip on SPI1's CS1 (`"octal": true` for its octal
+mode), and on the `extmem` model maps the chip's 64 KiB pages into the cache
+window, which is RAM there (a PSRAM page is read and written; a flash page
+written by the CPU keeps the write, where the fork ignores it).
+
 | Field | Meaning |
 |---|---|
 | `bios` | The ROM (the fork's `esp32s3_rev0_rom.bin`), copied for both CPUs. Required. |

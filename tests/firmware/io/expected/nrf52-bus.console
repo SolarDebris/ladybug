@@ -1,0 +1,16 @@
+bus: start
+twim init: ok
+eeprom: read done, boot 1
+eeprom counter written: ok
+eeprom page written: ok
+eeprom page read back: ok
+absent 0x51: address nack
+sensor: done, 25.00 C
+sensor: done, 25.06 C
+sensor: done, 26.25 C
+spim init: ok
+flash: jedec ef 40 16
+flash: status 02 after WREN
+flash: read "hello from spim!" then ff
+flash page read back: ok
+bus: done, 0 failed

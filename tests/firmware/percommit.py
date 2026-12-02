@@ -307,6 +307,17 @@ tracecheck.json):
                  cores' trace from reset by fingerprint (the reference
                  build); esp32s3-isa, the LX7 core and every TIE opcode
                  against -M esp32s3 -kernel, trace for trace
+  esp32s3-crypto linux/esp32s3_apps.py crypto: M29 CV-2's crypto app on the
+                 S3's AES, SHA (the SHA-512 family), RSA, HMAC, DS and GDMA,
+                 its console the fork's byte for byte (the reference build);
+                 esp32s3-crypto-kernel, both cores' trace by fingerprint;
+                 esp32s3-psram, the PSRAM app's console (the fork's -m 2M)
+  cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
+                 S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
+                 app's console and hwtrace lines (no QEMU models them)
+  esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
+                 (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
+                 echo and UDP (the reference build)
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -588,6 +599,31 @@ CHECKS = [
                          "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-hello.kernel.sha1",
                          "--machine", f"{REPO}/machines/esp32s3.json",
                          f"{REPO}/firmware/images/esp32s3/hello_world/flash.bin"], mem=1, est=200),
+    # M29 CV-2's ESP32-S3 apps (PLAN.md): the crypto blocks and GDMA, the
+    # console the fork's byte for byte (455M instructions: the reference
+    # build), and both cores' trace from reset by fingerprint; skipped
+    # without the images (firmware/build_esp32s3.sh apps).
+    C("esp32s3-crypto", [f"{HERE}/linux/esp32s3_apps.py", "crypto", "--ladybug", "{ref}"], mem=1, est=40),
+    C("esp32s3-crypto-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "90000000",
+                                "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-crypto.kernel.sha1",
+                                "--machine", f"{REPO}/machines/esp32s3.json",
+                                f"{REPO}/firmware/images/esp32s3/crypto/flash.bin"], mem=1, est=220),
+    # ... and PSRAM (machines/esp32s3-psram.json against the fork's -m 2M):
+    # the chip on SPI1's CS1, its pages in the cache window, GDMA to them.
+    C("esp32s3-psram", [f"{HERE}/linux/esp32s3_apps.py", "psram", "--ladybug", "{lb}"], mem=1, est=40),
+    # Its trace from reset, both cores, by the fork's fingerprint: the first
+    # 77M of 81.8M (ladybug's agrees through 77,897,413; PLAN.md M29 CV-2).
+    C("esp32s3-psram-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "77000000",
+                               "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-psram.kernel.sha1",
+                               "--machine", f"{REPO}/machines/esp32s3-psram.json",
+                               f"{REPO}/firmware/images/esp32s3/psram/flash.bin"], mem=1, est=200),
+    # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
+    # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
+    # on busdev.lua's devices; skipped without the images.
+    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}"], mem=1, est=60),
+    # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
+    # io/netpeer.py (no QEMU has it); skipped without the image.
+    C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
