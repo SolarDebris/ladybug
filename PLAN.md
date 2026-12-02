@@ -7255,6 +7255,61 @@ binaries; bdiff on images without symbols *and* with different layouts
 does not); bdiff across interrupts that land at different instruction
 counts (reported as divergences, then resynchronised).
 
+### M29 — Exactness debts, speed second pass, coverage real firmware hits (proposed 2026-12-02)
+
+Every gate check is green, but the milestones before this one left known
+differences from QEMU recorded and unfixed (each to keep a trace or a
+fingerprint fixed), a 3-6x speed gap on the multi-core boots, and
+instructions and devices real firmware reaches that hello-world images
+did not. M29 pays these down. Re-recording a fingerprint or reference is
+allowed here, and only with the cause written beside it.
+
+- **EX-1. Kick-all scheduling everywhere.** ESP-3 found by gdb on the
+  fork's round-robin loop that every `qemu_cpu_kick` stops every vCPU
+  (and that a timer kicks only when it becomes the list's head). The
+  S3 has it (`rr_kick_all`); the ESP32, the RISC-V and the ARM
+  multi-core machines stop only the running core. Read QEMU 11.1.1's
+  tcg-accel-ops-rr.c for the non-fork machines, apply what it does, and
+  check the open differences it should close: the ESP32's 10 console
+  timestamps (ESP-2), the two-hart RISC-V timestamps (MC-3), armsr's
+  two-CPU timestamps.
+- **EX-2. The interrupt controllers' recorded differences.** QEMU's
+  GICv2 keeps an SPI's pending bit per target CPU (ladybug's is
+  shared); QEMU's PLIC leaves a claimed source with its line high
+  un-pended until completion (ladybug re-pends at the claim). Each
+  gets a bare-metal suite test that tells the two apart, against QEMU.
+- **EX-3. RVF-4's findings in the older harts.** Interrupt order
+  (QEMU without AIA takes the lowest-numbered pending: ladybug's
+  `IP.order` puts MEIP before MSIP/MTIP), mstatus SXL/UXL writes, MRET
+  with no PMP rule on every hart, CSRRS/CSRRC with rs1 holding 0
+  writing nothing, sie/sip masking VS bits. Each a suite test against
+  QEMU, then the fix; the fuzz differ extended to reach each.
+- **SP-3. Speed, second pass** (after EX-1..3, which change the
+  multi-core schedule it measures). The block-cache invalidation by a
+  page-to-blocks index (M26: O(cache) per call); the per-block cost in
+  `chainStep`; the TLB flush on every core switch (a TLB per core);
+  armv7's 3.5x and the secure chain's 5.7x by profile. Target: every
+  Linux boot at 3x QEMU or better, traces unchanged.
+- **CV-1. ARM coverage.** ARMv8's AArch32 additions (LDA/STL and the
+  exclusives' acquire/release forms, CRC32, AES/SHA, VSEL, VMAXNM,
+  VRINT, VCVTA...) on the A64 core's AArch32 EL0 and on the v8 A32
+  cores; the GICv3 virtual interface (ICH_* system registers, the
+  maintenance interrupt) and its ITS, so KVM runs nested on the GICv3
+  machine as EL-1 does on GICv2. Checked against QEMU per suite and by
+  a nested boot on virt-a57-gicv3.
+- **CV-2. ESP and nRF devices real applications use.** The S3's GDMA,
+  AES, RSA, SHA modes and HMAC/DS, PSRAM (and writes through the cache
+  window); I2C and SPI controllers for the nRF52 (TWIM/SPIM) and the
+  ESP32-C3/S3 into IO-2's bus devices; the ESP32 EMAC into IO-1's
+  packet port. Each checked by an ESP-IDF / nRF SDK example against the
+  fork (ESP) or by its own echo/register check (nRF), with pinned
+  builds.
+
+Order: EX (one coder: EX-1..3 all re-record multi-core fingerprints),
+CV-1 and CV-2 alongside it; SP-3 after EX merges, alone on the machine.
+Acceptance: each item's checks in the gate, 0 failed 0 skipped; every
+re-recorded reference explained in this entry.
+
 ---
 
 ## 5. Lessons carried over
