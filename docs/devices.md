@@ -63,7 +63,24 @@ F1/F2/F4, v2 for F0/F3/F7/L4/G4/H7) and SPI (v1, v2 with the RX FIFO) in
 
 A SPI device's `cs` is a pin of the library's GPIO model in the same
 script (`PA4`: port A pin 4, selected while low); with none it is
-selected while the SPI is enabled. `"log": true` on a controller writes
+selected while the SPI is enabled.
+
+The same devices hang off the other library controllers (PLAN.md M29
+CV-2), each a transfer done at once when the firmware starts it:
+
+| Controller | Covers | Leaves out |
+|---|---|---|
+| nRF52 TWIM (`plugins/lib/nrf.lua`, `twim`) | EasyDMA STARTTX/STARTRX (a repeated start between them), LASTTX/LASTRX and the shortcuts nrfx uses, STOP/STOPPED, SUSPEND, ANACK/DNACK in ERRORSRC with ERROR, the AMOUNT registers, the interrupt -- as nrfx 3.4's driver uses it, blocking or by its event handler | list mode, timing, the frequency |
+| nRF52 SPIM (`nrf.lua`, `spim`) | EasyDMA full duplex (ORC past the TX buffer), ENDTX/ENDRX/END, the interrupt; a device's `cs` is a pin (`P0.25`) of `nrf.lua`'s `gpio` model in the same machine, or with none the transfer | SPIM3's hardware CSN/DCX, list mode, END_START |
+| ESP32-C3/S3 I2C (`plugins/lib/esp_bus.lua`, `i2c`) | the command list (RSTART, WRITE, READ, STOP, END) run on TRANS_START, the FIFOs through DATA, TRANS_COMPLETE/END_DETECT/NACK and the interrupt, SR's counts and BUS_BUSY -- as ESP-IDF's i2c_master drives it | slave mode, the non-FIFO RAM, timing, timeouts, arbitration, 10-bit addresses |
+| ESP32-C3/S3 GP-SPI2 (`esp_bus.lua`, `spi`) | a user transaction on CMD.USR: command, address, dummy and data phases out of and into W0-W15, full or half duplex; a device's `cs` is its CS line number (0-5), selected while MISC's CSn_DIS is clear (or held with CS_KEEP_ACTIVE); TRANS_DONE and the interrupt -- ESP-IDF's spi_master in CPU mode | DMA, multi-line modes, LSB-first, slave mode |
+
+No QEMU models these (Espressif's fork has the ESP32's I2C only, and no
+nRF at all), so tests/firmware/bus_check.py checks them on real driver
+stacks by what the devices give back: tests/firmware/io/nrf52840-bus.json
+with firmware/io/nrf52-bus (nrfx), and machines/esp32c3.json and
+esp32s3.json with I2C0 and SPI2 added, running firmware/esp-bus (ESP-IDF).
+ `"log": true` on a controller writes
 each transaction as a `hwtrace {...}` line on stderr -- the bus-level
 records of docs/hw-trace.md, which `diff --ref hw:` compares against a
 logic analyser's export.

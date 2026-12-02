@@ -1,0 +1,26 @@
+{
+  "name": "nrf52840-bus",
+  "description": "PLAN.md M29 CV-2: an nRF52840 on the model library with I2C and SPI devices: CLOCK/POWER, UARTE0 (the console), TWIM0 (nrf.lua's twim, interrupt 3) with busdev.lua's 24C32 at 0x50 and a TMP102-style sensor at 0x48, SPIM1 (spim, interrupt 4) with a W25Q32 selected by P0.25, and P0 (nrf.lua's gpio). No QEMU has an nRF52: firmware/io/nrf52-bus prints what it reads back.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "1M" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "256K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    { "name": "clock", "plugin": "../../../plugins/lib/nrf.lua", "model": "clock", "base": "0x40000000", "size": "0x1000", "irq": 0 },
+    { "name": "uart0", "plugin": "../../../plugins/lib/nrf.lua", "model": "uart", "base": "0x40002000", "size": "0x1000", "irq": 2, "args": { "rx": "none" } },
+    { "name": "twim0", "plugin": "../../../plugins/lib/nrf.lua", "model": "twim", "base": "0x40003000", "size": "0x1000", "irq": 3,
+      "args": { "log": true, "devices": [
+        { "type": "at24c", "addr": "0x50", "size": 4096 },
+        { "type": "sensor", "addr": "0x48", "width": 2, "seq": { "0x00": ["0x1900", "0x1910", "0x1a40"] } } ] } },
+    { "name": "spim1", "plugin": "../../../plugins/lib/nrf.lua", "model": "spim", "base": "0x40004000", "size": "0x1000", "irq": 4,
+      "args": { "log": true, "devices": [ { "type": "spinor", "cs": "P0.25", "size": "4M", "jedec": "0xef4016" } ] } },
+    { "name": "p0", "plugin": "../../../plugins/lib/nrf.lua", "model": "gpio", "base": "0x50000000", "size": "0x1000", "args": { "port": 0 } }
+  ],
+  "nvic_irqs": 48,
+  "nvic_prio_bits": 3,
+  "unmapped": "log"
+}

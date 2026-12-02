@@ -10,6 +10,8 @@
 #   firmware/build_esp32s3.sh idf        only the Xtensa toolchain (and ESP-IDF)
 #   firmware/build_esp32s3.sh app        only hello_world (needs idf)
 #   firmware/build_esp32s3.sh apps       only M29 CV-2's crypto and psram apps
+#   firmware/build_esp32s3.sh bus        only M29 CV-2's bus app, for the esp32c3
+#                                        and the esp32s3 (firmware/esp-bus)
 #   firmware/build_esp32s3.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -40,6 +42,8 @@ FLASHS3_SHA=b30e2f630d994bdc620a531a45ffc534c6517748d34927310c0670debde28573
 # M29 CV-2's apps (build_apps_s3).
 CRYPTOS3_SHA=d1db2092175e1788a49cfb45cbb13e68f4b89ff1b36c3fee64dc83fb9b1441c8
 PSRAMS3_SHA=02e56e0ee632df6dcccf38706f4f5470baf452b54fb362ec045bc7442b923147
+BUSC3_SHA=e1d8a5038abf7c9b8496e81bfe8df3858b93e51b8f693e75c513368a25ac2133
+BUSS3_SHA=bc70052b9ef313292116abcbf9f5bc674fede92a3d82644f0dc2939da908272a
 
 build_qemu_s3() {
     if [[ -x "$QEMU_PREFIX/bin/qemu-system-xtensa" ]]; then
@@ -96,19 +100,33 @@ build_psram_s3() {
     check "$PSRAMS3_SHA" "$DEST/psram/flash.bin"
 }
 
+# M29 CV-2: ESP-IDF's i2c_master and spi_master on I2C0 and SPI2, which the
+# fork does not model on these chips (firmware/esp-bus), for both.
+build_bus() {
+    build_project esp32c3 riscv32-esp-elf "$HERE/esp-bus" bus "$IMG/esp32c3/bus" CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse "$IMG/esp32c3/bus/efuse.bin"
+    check "$BUSC3_SHA" "$IMG/esp32c3/bus/flash.bin"
+    build_project esp32s3 xtensa-esp-elf "$HERE/esp-bus" bus "$DEST/bus" CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse_s3 "$DEST/bus/efuse.bin"
+    check "$BUSS3_SHA" "$DEST/bus/flash.bin"
+}
+
 case "${1:-all}" in
     --verify)
         check "$ROMS3_SHA" "$DEST/esp32s3_rev0_rom.bin"
         check "$FLASHS3_SHA" "$DEST/hello_world/flash.bin"
         check "$CRYPTOS3_SHA" "$DEST/crypto/flash.bin"
         check "$PSRAMS3_SHA" "$DEST/psram/flash.bin"
+        check "$BUSC3_SHA" "$IMG/esp32c3/bus/flash.bin"
+        check "$BUSS3_SHA" "$DEST/bus/flash.bin"
         ;;
     qemu) build_qemu_s3 ;;
     idf) build_idf_s3 ;;
     app) build_app_s3 ;;
     apps) build_apps_s3 ;;
     psram) build_psram_s3 ;;
-    all) build_qemu_s3; build_idf_s3; build_app_s3; build_apps_s3 ;;
-    *) echo "usage: $0 [qemu|idf|app|apps|--verify]" >&2; exit 2 ;;
+    bus) build_bus ;;
+    all) build_qemu_s3; build_idf_s3; build_app_s3; build_apps_s3; build_bus ;;
+    *) echo "usage: $0 [qemu|idf|app|apps|psram|bus|--verify]" >&2; exit 2 ;;
 esac
 say "done"

@@ -306,6 +306,9 @@ tracecheck.json):
                  its console the fork's byte for byte (the reference build);
                  esp32s3-crypto-kernel, both cores' trace by fingerprint;
                  esp32s3-psram, the PSRAM app's console (the fork's -m 2M)
+  cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
+                 S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
+                 app's console and hwtrace lines (no QEMU models them)
   x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
                  pc from reset past its boot prompt, its console QEMU's byte
                  for byte and 10M instructions by fingerprint; skipped
@@ -589,6 +592,10 @@ CHECKS = [
     # ... and PSRAM (machines/esp32s3-psram.json against the fork's -m 2M):
     # the chip on SPI1's CS1, its pages in the cache window, GDMA to them.
     C("esp32s3-psram", [f"{HERE}/linux/esp32s3_apps.py", "psram", "--ladybug", "{lb}"], mem=1, est=40),
+    # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
+    # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
+    # on busdev.lua's devices; skipped without the images.
+    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}"], mem=1, est=60),
     # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
     # X86-7): the console and a 10M-instruction fingerprint; skipped
     # without QEMU's bios-256k.bin of the pinned build.
