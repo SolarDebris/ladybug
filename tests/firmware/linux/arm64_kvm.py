@@ -20,7 +20,12 @@ appears on both, and that the console up to it -- the host's boot, the
 login, kvmtool's banner, the guest's line -- is the same text on both once
 timestamps are taken out.
 
-  arm64_kvm.py --ladybug BIN [--work DIR]
+  arm64_kvm.py --ladybug BIN [--work DIR] [--gic 3]
+
+With --gic 3 (PLAN.md M29 CV-1) the same session runs on QEMU's
+virt,gic-version=3,virtualization=on and machines/virt-a57-gicv3-el2-linux
+.json: KVM over the GICv3's virtual CPU interface (the ICH_*_EL2
+registers, ICV_* for the guest), the host's ITS and LPIs.
 
 Exit 0 when both reach the guest's first line and agree, 1 otherwise, 2
 when the image or QEMU is absent.
@@ -53,6 +58,14 @@ RUN = "lkvm run -k /root/guest.Image -m 128 -c 1 --console serial"
 # The guest's first console line (the 8250 console replays the log from
 # its start when it registers).
 GUEST = rb"Booting Linux on physical CPU"
+
+
+def gicv3():
+    """The --gic 3 machine: QEMU's virt,gic-version=3,virtualization=on
+    and its ladybug machine file."""
+    global MACHINE, QEMU
+    MACHINE = os.path.join(REPO, "machines/virt-a57-gicv3-el2-linux.json")
+    QEMU = [("virt,gic-version=3,virtualization=on" if a == "virt,virtualization=on" else a) for a in QEMU]
 
 
 def run(cmd, limit, step, err=None):
@@ -88,7 +101,11 @@ def main(argv=None):
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--work", help="keep the consoles here")
     ap.add_argument("--timeout", type=float, default=3600)
+    ap.add_argument("--gic", type=int, choices=(2, 3), default=2,
+                    help="the GIC: 2 (GICH/GICV, M25 EL-1) or 3 (ICH/ICV and the ITS, M29 CV-1)")
     a = ap.parse_args(argv)
+    if a.gic == 3:
+        gicv3()
     if not os.path.exists(IMAGE):
         print(f"skipped: no {IMAGE} (firmware/build_arm64.sh)")
         return 2

@@ -15,7 +15,8 @@
   "interrupt_controller": {
     "kind": "gicv3",
     "base": "0x08000000",
-    "redist_base": "0x080a0000"
+    "redist_base": "0x080a0000",
+    "its_base": "0x08080000"
   },
   "peripherals": [
     {

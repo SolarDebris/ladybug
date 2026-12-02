@@ -7340,8 +7340,87 @@ this order:
   t_v8_t: every addition, results hashed, on `-cpu max` against QEMU,
   trace and UART); a64's t_aa32v8 (the additions at AArch32 EL0 under the
   AArch64 EL1 of t_aa32's harness).
-- *The GICv3 virtual interface and its ITS.* (Design below, with the
-  results.)
+- *The GICv3 virtual interface.* QEMU's arm_gicv3_cpuif.c for a
+  Cortex-A53/A57 with EL2: four list registers, five bits of virtual
+  priority and preemption (ICH_AP0R0/AP1R0 only), no NMI, no vLPIs. The
+  hypervisor's ICH_HCR/VTR/VMCR/MISR/EISR/ELRSR/LRn/AP0R0/AP1R0_EL2
+  (EL2 and up, on a core with EL2); EL1 reaches ICV_* through the ICC_*
+  encodings while HCR_EL2.FMO (group 0's) or IMO (group 1's) routes to
+  EL2 (QEMU's icv_access). The virtual IRQ/FIQ (group 0 always FIQ) and
+  the maintenance interrupt on PPI 25 recomputed on each ICH/ICV access
+  as QEMU's gicv3_cpuif_virt_update -- whose MISR.VGRP0D looks at VENG1,
+  copied as it is. A HW list register's deactivation clears the physical
+  interrupt's active bit. Traps of EL1 to EL2 (EC 0x18): the SGI registers
+  under IMO/FMO, ICH_HCR_EL2.TC/TALL0/TALL1/TDIR. ICC_SRE_EL2 (RAO 0xf),
+  which an EL2 Linux needs and was missing.
+- *LPIs and the ITS.* QEMU's arm_gicv3_redist.c and arm_gicv3_its.c, on a
+  machine-file `"its_base"`: GICD_TYPER.LPIS, GICR_TYPER.PLPIS, GICR_CTLR
+  (EnableLPIs, CES), PROPBASER/PENDBASER; the LPI tables in guest memory
+  and the redistributor caching only the highest-priority pending LPI,
+  rescanning where QEMU does; an acknowledged LPI unpended, its priority
+  kept for the drop (the `stack`'s priority, by slot). The ITS's registers
+  (BASER0 devices, BASER1 collections, 64K pages, 8-byte entries; TYPER
+  QEMU's), and its queue processed to the end on each CWRITER write and
+  at enable: MAPD, MAPC, MAPTI, MAPI, INT, CLEAR, DISCARD, INV, INVALL,
+  MOVI, MOVALL, SYNC, with QEMU's table layouts (DTE, CTE, 12-byte ITE;
+  flat or two-level) and its stall on a table it cannot write;
+  GITS_TRANSLATER as device 0's (a CPU's store has no requester ID).
+  Every virt GICv3 machine file gets it (QEMU's virt,gic-version=3 always
+  has an ITS).
+- *KVM on the GICv3.* machines/virt-a57-gicv3-el2-linux.json, QEMU's
+  virt,gic-version=3,virtualization=on -m 512 (its tree dumped with
+  virt-a57-el2-linux.dtb's seeds and bootargs: tests/firmware/linux/
+  expected/arm64-virt-gicv3-el2.dts); linux/arm64_kvm.py `--gic 3`; gate
+  `a64-kvm-gicv3-linux`.
+
+**Done (2026-12-02): CV-1**, as designed. Results:
+
+- *Disassembler*: 463 random encodings of the additions (A32 and T32)
+  print as capstone 5.0.7 prints them (r9 for its `sb`, `cs`/`cc` for
+  `hs`/`lo`; A32's conditional VFP forms drawn at AL, as ladybug lists
+  A32 VFP without its condition), and every one is UNDEFINED to the
+  ARMv7-A decoders. Advanced SIMD outside the v8 forms still lists as its
+  word.
+- *v8a32* (new arch suite, `-cpu max`): t_v8 and t_v8_t match QEMU, UART
+  and trace (108433 and 110204 instructions). One difference found and
+  left: QEMU's max sets ID_ISAR5.RDM and VCMA (0x11011121), features
+  ladybug does not run; its ID_ISAR5 is the A57's (0x00011121) and the
+  test does not read it.
+- *a64*: t_aa32v8 (the additions at AArch32 EL0: 8735 instructions),
+  t_vgic3 (27351) and t_its match QEMU's virt,gic-version=3
+  [,virtualization=on], UART and trace. t_its's first draft found two
+  register values (GITS_IIDR QEMU's 0x43b; GICR_CTLR.CES with LPIs) and
+  a QEMU fact worth knowing: an ITT in QEMU's PCIe MMIO window (0x20000000)
+  takes the writes and does not stall -- the stall test uses RAM's end.
+- *KVM nested on the GICv3*: arm64_kvm.py --gic 3 -- QEMU reaches the
+  guest's first line in 2 s, ladybug (ReleaseFast) in 9 s; the consoles
+  agree, 129 lines, the host's ITS lines among them. Before the ITS (the
+  virtual interface alone) the guest already ran; the only differences
+  were the five ITS/LPI lines and the Memory line (320K the ITS's
+  tables).
+- *MC-1's remaining difference*: with the ITS, armsr armv8 on two CPUs
+  on the GICv3 prints QEMU's ITS lines ("ITS@0x...: allocated 8192
+  Devices", "Platform MSI: its@8080000 domain created", CPU1's LPI
+  pending table) instead of "unable to locate ITS domain" three times;
+  against QEMU's -icount console (expected/armsr-armv8-gicv3-smp2.qemu
+  .console) 169 lines in common (160 before), timestamps equal on 61 (56
+  before), the first different still at QEMU's line 63 (Mount-cache, 1
+  us). What remains is what the GICv2 boots have too: the Memory line's
+  28K, PL061, the PCIe host, virtio-mmio's empty slots.
+- *Re-recorded*: a64-smp-gicv3-kernel's fingerprint (expected/
+  armsr-armv8-gicv3-smp2.kernel.sha1): the boot now finds an ITS and
+  LPIs (QEMU's); expected/armsr-armv8-gicv3[-smp2].ladybug.console, the
+  transcripts, likewise.
+
+Not done in CV-1: FP16 (QEMU's `max` has it; ladybug's ARMv8 AArch32
+leaves the half-precision VMAXNM/VRINT/VCVT forms and VMOVX/VINS
+UNDEFINED) and the other v8.x AArch32 additions QEMU's max carries (RDM,
+DotProd, FHM, BF16, I8MM, FCMA, JSCVT, SB, the Debug v8.x registers);
+the Advanced SIMD disassembly outside the v8 forms; an AArch32 EL1 on
+the A64 core; GICv4 (virtual LPIs, VMAPP...) -- QEMU's virt GIC is v3 by
+default; the ICC_*_EL3 registers on a GICv3 with EL3 (no such machine);
+the physical ICC_AP0R1-3/AP1R1-3 still read as zero where QEMU (five
+priority bits) has no such registers.
 
 ---
 

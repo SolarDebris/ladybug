@@ -85,6 +85,16 @@ RDM, DotProd, BF16, ...) which ladybug does not: its ID registers are the
 Cortex-A57's. The AArch32 EL0 of the `"armv8a"` cores runs the same ARMv8
 instruction sets.
 
+An `"armv8a"` machine's `interrupt_controller` of kind `"gicv3"` (`base`
+the distributor, `redist_base` the first redistributor) may name an ITS
+with `"its_base"` (QEMU's virt: `0x08080000`): every redistributor then has
+LPIs (GICR_PROPBASER/PENDBASER tables in guest memory) and the ITS its
+command queue and device, collection and translation tables, as QEMU's
+does. On a core with EL2 the GICv3 has its virtual CPU interface (the
+ICH_*_EL2 registers, ICV_* for EL1 under HCR_EL2.IMO/FMO, the maintenance
+interrupt on PPI 25) -- `machines/virt-a57-gicv3-el2-linux.json` runs KVM
+on it.
+
 ## MIPS
 
 `"arch": "mips32r2"` (big-endian) or `"mips32r2el"`, `"cpu": "24kc"`: a

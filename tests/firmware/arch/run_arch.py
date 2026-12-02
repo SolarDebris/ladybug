@@ -102,6 +102,7 @@ ARCHES = {
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
         # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
         lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
+                   "t_its": "../../../machines/virt-a53-gicv3.json",
                    "t_el3": "../../../machines/virt-a53-secure.json",
                    "t_el2": "../../../machines/virt-a53-el2.json",
                    "t_el3b": "../../../machines/virt-a53-secure.json",

@@ -272,8 +272,9 @@ tracecheck.json):
                  a64-kvm-linux, linux/arm64_kvm.py: that kernel at EL2 with
                  KVM runs a nested Linux under kvmtool to its first console
                  line (PLAN.md M25 EL-1), the console QEMU's but for the
-                 timestamps
-  snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
+                 timestamps; a64-kvm-gicv3-linux the same on the GICv3
+                 (ICH/ICV, the ITS; PLAN.md M29 CV-1)
+  snapboot      linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
                  GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
                  with two harts) snapshotted mid-way, restored and run on:
                  snapfile and console the straight run's byte for byte, and
@@ -623,6 +624,10 @@ CHECKS = [
     # firmware/build_arm64.sh's kvm/Image.
     C("a64-kvm-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--work", "{scratch}/kvm"],
       mem=1.5, est=90),
+    # ... and on the GICv3 (PLAN.md M29 CV-1): KVM over ICH/ICV, the
+    # host's ITS and LPIs.
+    C("a64-kvm-gicv3-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--gic", "3",
+                              "--work", "{scratch}/kvm3"], mem=1.5, est=60),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree
     # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure
