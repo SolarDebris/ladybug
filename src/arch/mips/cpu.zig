@@ -601,6 +601,21 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Would `beforeBlock` at `now` do anything but note the time (PLAN.md
+    /// M26, M29 SP-3)? Not with the timer due, an interrupt it would take,
+    /// an ERET's clock still to forget, the core asleep, translation to
+    /// check again (`remap`), or a device having asked to be looked at
+    /// (`exit_request`): then machine code may jump straight on into the
+    /// next block. The same tests as beforeBlock's.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return false;
+        if (self.eret_clock != std.math.maxInt(u64)) return false;
+        if (now >= self.cp0.timer_due) return false;
+        if (self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled()) return false;
+        self.last_retired = now;
+        return true;
+    }
+
     /// Would fetching the instruction at the pc fault (a misaligned
     /// MIPS32 pc, a segment the mode may not use, a TLB miss)?
     fn fetchFaults(self: *const Cpu) bool {
