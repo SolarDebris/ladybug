@@ -219,7 +219,7 @@ pub const Gic = struct {
         // qemu_irq_pulse: the line up and down, which latches the SPI as
         // QEMU's GICv2 does a rising line -- edge-triggered, or enabled.
         const g = view(ctx);
-        if (get(&g.edge, id) or get(&g.enabled, id)) put(&g.latch, id, true);
+        if (get(&g.edge, id) or get(&g.enabled, id)) g.pendSpi(id);
         g.notify.func(g.notify.ctx);
         g.share();
     }
@@ -239,15 +239,17 @@ pub const Gic = struct {
     /// Several CPUs: what is not banked, from this GIC to every other, and
     /// each told its outputs may have changed. On a GICv2 an SPI's active
     /// state is each CPU's own, as QEMU's GICv2 keeps it (one bit per CPU):
-    /// active on one, it can still be taken on another (`activeWord`). A
-    /// GICv3's distributor has one active bit per SPI, and GICD_IROUTER.
+    /// active on one, it can still be taken on another (`activeWord`) --
+    /// and so is its pending latch (`pendSpi`, `pendingWordAll`: PLAN.md M29
+    /// EX-2). A GICv3's distributor has one active and one pending bit per
+    /// SPI, and GICD_IROUTER.
     fn share(self: *Gic) void {
         const p = self.peers orelse return;
         self.updateTmask();
         for (p.gics[0..p.n]) |g| {
             if (g == self) continue;
             @memcpy(g.enabled[1..], self.enabled[1..]);
-            @memcpy(g.latch[1..], self.latch[1..]);
+            if (self.version == .v3) @memcpy(g.latch[1..], self.latch[1..]);
             @memcpy(g.level[1..], self.level[1..]);
             @memcpy(g.edge[1..], self.edge[1..]);
             @memcpy(g.group[1..], self.group[1..]);
@@ -287,6 +289,46 @@ pub const Gic = struct {
         for (p.gics[0..p.n]) |g| {
             if (set) g.active[idx] |= v else g.active[idx] &= ~v;
         }
+    }
+
+    /// A GICv2 with several CPUs keeps an SPI's pending latch per CPU (QEMU's
+    /// irq_state.pending, a CPU mask: GIC_DIST_SET_PENDING(irq,
+    /// GIC_DIST_TARGET(irq))): set, it is set on the CPUs GICD_ITARGETSR
+    /// names now, and stays with them if the targets change. Otherwise (an
+    /// SGI or PPI, a GICv3, one CPU) the one latch. A change of targets
+    /// moves it (`retarget`).
+    fn pendSpi(self: *Gic, id: u32) void {
+        if (self.peers) |p| if (self.version == .v2 and id >= 32) {
+            for (p.gics[0..p.n], 0..) |g, t| {
+                if (self.targets[id] >> @intCast(t) & 1 != 0) put(&g.latch, id, true);
+            }
+            return;
+        };
+        put(&self.latch, id, true);
+    }
+
+    /// GICD_ITARGETSR written for SPI `id` (a GICv2 with several CPUs): one
+    /// pending on some CPU is now pending on the new targets instead (QEMU's
+    /// "changing the target of an interrupt that is currently pending
+    /// updates the set of CPUs it is pending on").
+    fn retarget(self: *Gic, id: u32) void {
+        const p = self.peers orelse return;
+        if (self.version != .v2) return;
+        var any = false;
+        for (p.gics[0..p.n]) |g| any = any or get(&g.latch, id);
+        if (!any) return;
+        for (p.gics[0..p.n], 0..) |g, t| put(&g.latch, id, self.targets[id] >> @intCast(t) & 1 != 0);
+    }
+
+    /// GICD_ISPENDR/ICPENDR's word `idx` as read: the SPIs pending on any
+    /// CPU (QEMU's gic_test_pending with ALL_CPU_MASK), this CPU's own SGIs
+    /// and PPIs.
+    fn pendingWordAll(self: *const Gic, idx: usize) u32 {
+        var v = self.pendingWord(idx);
+        if (idx == 0 or self.version != .v2) return v;
+        const p = self.peers orelse return v;
+        for (p.gics[0..p.n]) |g| v |= g.latch[idx];
+        return v;
     }
 
     /// The SPIs GICD_ITARGETSR sends this CPU -- on a GICv3, those whose
@@ -467,7 +509,7 @@ pub const Gic = struct {
         const was = get(&self.level, id);
         if (was == high) return;
         put(&self.level, id, high);
-        if (high and get(&self.edge, id)) put(&self.latch, id, true);
+        if (high and get(&self.edge, id)) self.pendSpi(id);
         self.notify.func(self.notify.ctx);
     }
 
@@ -592,7 +634,7 @@ pub const Gic = struct {
             0x008 => 0x0000_043b, // GICD_IIDR, as QEMU 11.1.1 reads it
             0x080...0x0fc => if (idx < W) self.group[idx] else 0,
             0x100...0x17c, 0x180...0x1fc => if (idx < W) self.enabled[idx] else 0,
-            0x200...0x27c, 0x280...0x2fc => if (idx < W) self.pendingWord(idx) else 0,
+            0x200...0x27c, 0x280...0x2fc => if (idx < W) self.pendingWordAll(idx) else 0,
             0x300...0x37c, 0x380...0x3fc => if (idx < W) self.activeWord(idx) else 0,
             0xc00...0xcfc => blk: {
                 // Two bits per interrupt, the high one edge (1) or level.
@@ -642,6 +684,7 @@ pub const Gic = struct {
                 const o = off + @as(u32, @intCast(k));
                 if (self.peers != null and o >= 0x800 and o - 0x800 < N and o - 0x800 >= 32) {
                     self.targets[o - 0x800] = @as(u8, @truncate(value >> @intCast(8 * k))) & self.allCpus();
+                    self.retarget(o - 0x800);
                 } else if (o < 0x800 and o - 0x400 < N) {
                     const b: u8 = @truncate(value >> @intCast(8 * k));
                     if (!ns) {
@@ -674,10 +717,20 @@ pub const Gic = struct {
             },
             // SGIs are set pending only through GICD_SGIR and SPENDSGIR.
             0x200...0x27c => if (idx < W) {
-                self.latch[idx] |= if (idx == 0) v & 0xffff_0000 else v;
+                if (idx == 0) {
+                    self.latch[0] |= v & 0xffff_0000;
+                } else {
+                    var bits = v;
+                    while (bits != 0) : (bits &= bits - 1) self.pendSpi(@as(u32, @intCast(idx)) * 32 + @ctz(bits));
+                }
             },
+            // ICPENDR: an SPI's latch on every CPU (QEMU: ALL_CPU_MASK).
             0x280...0x2fc => if (idx < W) {
-                self.latch[idx] &= if (idx == 0) ~(v & 0xffff_0000) else ~v;
+                if (idx == 0) {
+                    self.latch[0] &= ~(v & 0xffff_0000);
+                } else if (self.peers) |p| {
+                    for (p.gics[0..p.n]) |g| g.latch[idx] &= ~v;
+                } else self.latch[idx] &= ~v;
             },
             0x300...0x37c => if (idx < W) {
                 self.setActiveWord(idx, v, true);
@@ -1632,6 +1685,50 @@ test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITA
     try testing.expectEqual(@as(u64, 2), Gic.distRead(g0, 0x800 + 40, 1));
     // TYPER says two CPUs.
     try testing.expectEqual(@as(u32, 1), (@as(u32, @truncate(Gic.distRead(g0, 0x004, 4))) >> 5) & 7);
+}
+
+test "two CPUs: a GICv2 SPI's pending latch is each CPU's, set for the targets of the time" {
+    const gpa = testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.cores = 2;
+    const n: Notify = .{ .ctx = null, .func = nop };
+    const g0 = try Gic.createFor(gpa, &space, 0x0800_0000, 0x0801_0000, n, 2);
+    defer g0.destroy(gpa);
+    const g1 = try Gic.createBanked(gpa, g0, 1, n);
+    defer g1.destroy(gpa);
+    for ([_]u8{ 0, 1 }) |c| {
+        space.core = c;
+        dw(g0, 0x000, 1);
+        Gic.cpuWrite(g0, 0x00, 4, 1);
+        Gic.cpuWrite(g0, 0x04, 4, 0xff);
+    }
+    space.core = 0;
+    // SPI 33 enabled, targeted at both, set pending: CPU 0 takes it, and
+    // it is still pending on CPU 1, which takes it too.
+    dw(g0, 0x104, 1 << 1);
+    Gic.distWrite(g0, 0x800 + 33, 1, 3);
+    dw(g0, 0x204, 1 << 1);
+    try testing.expectEqual(@as(u32, 33), cr(g0, 0x0c));
+    Gic.cpuWrite(g0, 0x10, 4, 33);
+    try testing.expect(!g0.irqOut());
+    try testing.expect(g1.irqOut());
+    try testing.expectEqual(@as(u64, 1 << 1), Gic.distRead(g0, 0x204, 4));
+    space.core = 1;
+    try testing.expectEqual(@as(u32, 33), cr(g0, 0x0c));
+    Gic.cpuWrite(g0, 0x10, 4, 33);
+    try testing.expectEqual(@as(u64, 0), Gic.distRead(g0, 0x204, 4));
+    // Pending set while it targets CPU 1 moves to CPU 0 with the targets;
+    // ICPENDR clears it everywhere.
+    Gic.distWrite(g0, 0x800 + 33, 1, 2);
+    dw(g0, 0x204, 1 << 1);
+    try testing.expect(g1.irqOut());
+    Gic.distWrite(g0, 0x800 + 33, 1, 1);
+    try testing.expect(g0.irqOut());
+    try testing.expect(!g1.irqOut());
+    try testing.expectEqual(@as(u64, 1 << 1), Gic.distRead(g0, 0x204, 4));
+    dw(g0, 0x284, 1 << 1);
+    try testing.expectEqual(@as(u64, 0), Gic.distRead(g0, 0x204, 4));
 }
 
 test "GICv3, two CPUs: a redistributor per core, SGI1R by target list and IRM, SPIs where IROUTER says" {

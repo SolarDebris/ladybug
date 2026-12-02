@@ -48,5 +48,5 @@
   "boot": "linux",
   "dtb": "virt-a57-linux-smp2.dtb",
   "psci": true,
-  "timebase": { "tick_ns": 16, "count_hz": 62500000, "boot_ticks": 0 }
+  "timebase": { "tick_ns": 16, "count_hz": 62500000, "boot_ticks": 6 }
 }

@@ -34,5 +34,6 @@
   ],
   "unmapped": "log",
   "psci": false,
-  "exception_levels": 3
+  "exception_levels": 3,
+  "timebase": { "tick_ns": 16, "count_hz": 62500000 }
 }

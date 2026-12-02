@@ -1186,7 +1186,11 @@ pub fn Engine(comptime Arch: type) type {
             // spin the loop forever.
             var idle_wakes: u32 = 0;
             self.turn_over = false;
+            var first_iter = true;
             while (true) {
+                // Instructions the frontend's model of QEMU counts without
+                // running them (a RISC-V WFI's TB tail): their time.
+                if (comptime @hasDecl(Arch, "takeExtraTicks")) self.sleep_offset +%= self.arch.takeExtraTicks();
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
@@ -1203,6 +1207,14 @@ pub fn Engine(comptime Arch: type) type {
                     self.turn_over = true;
                     return .max_insns;
                 }
+                // One of several cores whose turn's budget ran out after a
+                // block: QEMU's cpu_exec has returned, and what is due now (a
+                // timer, an interrupt) is looked at as the core next runs --
+                // QEMU fires the timers at the top of rr's loop or as the next
+                // core is prepared, whose budget sees the deadline still
+                // there (PLAN.md M29 EX-1).
+                if (self.smp and !first_iter and self.resume_at == .fresh) if (self.env.budget) |left| if (left == 0) return .max_insns;
+                first_iter = false;
                 // One machine clock: instructions retired plus time skipped
                 // while asleep. Everything -- SysTick, plugin icount, plugin
                 // deadlines -- is measured against it.

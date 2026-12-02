@@ -37,6 +37,14 @@ the registers from edge values -- singles boxed and not) and/or
 --bitmanip (Zba, Zbb, Zbc, Zbs, Zicond); every instruction's x1-x31,
 fcsr and f0-f31 compared.
 
+--csr (PLAN.md M29 EX-3, --oracle qemu): CSR instructions mixed in --
+CSRRS/CSRRC/CSRRSI/CSRRCI on fcsr, fflags, frm, mscratch, mie, mip,
+mideleg, sie, sip and sstatus from random registers (zero ones among them:
+no write, FS left as it is) with mstatus read back after each; and
+mstatus written with random SXL/UXL (RV64), MPRV, MXR, SUM and TW, FS
+Initial, Clean or Dirty, MPP M; all in M-mode with MIE clear, so nothing
+is taken.
+
 --hyp (PLAN.md M24 RVF-4, --oracle qemu --xlen 64): the hypervisor
 extension, on the rv64gch hart against QEMU's rv64 with h=on. Random CSR
 instructions on the M, S, H and VS CSRs (and unknown numbers), HLV/HLVX/
@@ -484,6 +492,45 @@ def b_word(rng):
     return sel << 27 | sh << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x13
 
 
+CSR_RMW = [0x001, 0x002, 0x003, 0x340, 0x304, 0x344, 0x303, 0x104, 0x144, 0x100]
+
+
+def csr_words(rng):
+    """A CSR gadget (a list of words), never writing s0: a CSRRS/CSRRC (or
+    the immediate forms) of a CSR from a random register -- a zero one
+    writes nothing on QEMU 11 -- then mstatus read into t2; or mstatus
+    written with random SXL/UXL, MPRV, MXR, SUM and TW (FS on but not
+    always Dirty, MPP M, MIE clear) and read back."""
+    rd = rng.choice([0, 6, 7, 9, 18, 19])
+    if rng.random() < 0.3:
+        v = rng.choice([0x2000, 0x4000, 0x6000]) | 0x1800   # FS on (Initial, Clean or Dirty), MPP M
+        for b in (17, 19, 18, 21):   # MPRV, MXR, SUM, TW
+            if rng.random() < 0.3:
+                v |= 1 << b
+        ws = li(28, v)
+        if XLEN == 64:
+            ws = li64(28, v | rng.randrange(4) << 32 | rng.randrange(4) << 34)
+        ws.append(0x300 << 20 | 28 << 15 | 1 << 12 | 0x73)          # csrw mstatus, t3
+        ws.append(0x300 << 20 | 2 << 12 | 7 << 7 | 0x73)            # csrr t2, mstatus
+        if rng.random() < 0.5:
+            # An F CSR set or cleared by a register holding zero.
+            ws.append(28 << 7 | 0x13)                                 # li t3, 0
+            ws.append(rng.choice([1, 2, 3]) << 20 | 28 << 15 | rng.choice([2, 3]) << 12 | 0x73)
+            ws.append(0x300 << 20 | 2 << 12 | 7 << 7 | 0x73)        # csrr t2, mstatus
+        return ws
+    csr = rng.choice(CSR_RMW)
+    f3 = rng.choice([2, 3, 6, 7])
+    # Nothing that could turn FP off or make frm a mode QEMU refuses: the
+    # F CSRs only cleared, sstatus only set.
+    if csr in (0x001, 0x002, 0x003):
+        f3 = rng.choice([3, 7])
+    elif csr == 0x100:
+        f3 = rng.choice([2, 6])
+    src = rng.choice([0, 0, rng.randrange(32)]) if f3 >= 6 else rng.randrange(32)
+    return [csr << 20 | src << 15 | f3 << 12 | rd << 7 | 0x73,
+            0x300 << 20 | 2 << 12 | 7 << 7 | 0x73]                  # csrr t2, mstatus
+
+
 def auipc_addi(r, delta):
     """r = pc + delta (two words; delta from the auipc)."""
     hi = ((delta + 0x800) >> 12) & 0xFFFFF
@@ -498,7 +545,9 @@ def qemu_program(rng, args):
     n = args.length
     body = []
     for _ in range(n):
-        if args.bitmanip and (not args.fp or rng.random() < 0.5):
+        if args.csr and rng.random() < 0.3:
+            body.extend(csr_words(rng))
+        elif args.bitmanip and (not args.fp or rng.random() < 0.5):
             body.append(b_word(rng))
         elif rng.random() < 0.12:
             body.append(fp_mem_word(rng))
@@ -913,6 +962,7 @@ def main():
     ap.add_argument("--fp", action="store_true", help="--oracle qemu: F and D")
     ap.add_argument("--bitmanip", action="store_true", help="--oracle qemu: Zba, Zbb, Zbc, Zbs, Zicond")
     ap.add_argument("--hyp", action="store_true", help="--oracle qemu --xlen 64: the H extension")
+    ap.add_argument("--csr", action="store_true", help="--oracle qemu: CSR instructions and mstatus writes mixed in")
     a = ap.parse_args()
     if a.oracle == "qemu":
         global XLEN

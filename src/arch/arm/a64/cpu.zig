@@ -376,8 +376,13 @@ pub const Cpu = struct {
     stop: ?Stop = null,
     redirect: bool = false,
     trace_events: ?emu.trace.EventSink = null,
-    /// Awake, in WFI, or (one of several cores) powered off.
-    sleeping: enum { awake, wfi, off } = .awake,
+    /// Awake, in WFI, (one of several cores) in WFE, or powered off.
+    sleeping: enum { awake, wfi, off, wfe } = .awake,
+    /// Several cores (PLAN.md M29 EX-1): the event register (SEV, SEVL, the
+    /// event stream) and, while in WFE with the event stream on, when its
+    /// timer fires (QEMU's wfxt_timer), on the machine clock.
+    event_reg: bool = false,
+    wfe_due: ?u64 = null,
     sleep_pc: u64 = 0,
     monitor: interp.Monitor = .{},
     /// The second doubleword LDXP of two X registers read (`hExclHi`).
@@ -441,6 +446,8 @@ pub const Cpu = struct {
         il: bool,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u64,
+        event_reg: bool,
+        wfe_due: ?u64,
         monitor: interp.Monitor,
         unalign_trap: bool,
         exit_request: bool,
@@ -471,6 +478,8 @@ pub const Cpu = struct {
             .il = self.il,
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
+            .event_reg = self.event_reg,
+            .wfe_due = self.wfe_due,
             .monitor = self.monitor,
             .unalign_trap = self.unalign_trap,
             .exit_request = self.exit_request,
@@ -488,6 +497,8 @@ pub const Cpu = struct {
         self.il = c.il;
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
+        self.event_reg = c.event_reg;
+        self.wfe_due = c.wfe_due;
         self.monitor = c.monitor;
         self.unalign_trap = c.unalign_trap;
         self.exit_request = c.exit_request;
@@ -584,11 +595,87 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// The hints on one of several cores (args: pc of the next instruction,
+    /// the hint): YIELD ends the turn (QEMU's EXCP_YIELD); WFE, SEV and SEVL
+    /// as QEMU 11 has them (PLAN.md M29 EX-1).
     fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
         const self = from(ctx);
-        self.yielded = true;
+        const hint = if (args.len > 1) args[1] else 1;
+        switch (hint) {
+            2 => return self.wfe(args[0] -% 4),
+            4 => {
+                // helper_sev: every core's event register (qemu_cpu_kick of
+                // the others is a no-op on round-robin's one thread).
+                if (self.peers) |p| {
+                    for (p.cpus[0..p.n]) |c| c.event_reg = true;
+                } else self.event_reg = true;
+                return 0;
+            },
+            5 => {
+                self.event_reg = true;
+                return 0;
+            },
+            else => {
+                self.yielded = true;
+                return 0;
+            },
+        }
+    }
+
+    /// helper_wfe (QEMU 11): an event pending is taken and WFE goes on; the
+    /// WFx traps; with the exclusive monitor set it goes on (QEMU does not
+    /// model the global monitor's event); else the core halts until an
+    /// event or an interrupt -- with the event stream on, its timer armed
+    /// first (gt_calc_next_event_stream, whose "absolute" tick is the
+    /// counter delta plus the offset, taken as ns: due at once, here as in
+    /// QEMU).
+    fn wfe(self: *Cpu, at: u64) interp.HelperError!u64 {
+        if (self.event_reg) {
+            self.event_reg = false;
+            return 0;
+        }
+        const el = self.state.el;
+        const esr = esrOf(EC.wfx, (1 << 24) | (0xe << 20) | 1);
+        const why: Stop = .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+        if (el == 0 and self.sys.sctlr & (1 << 18) == 0) return self.raise(at, at, esr, null, why);
+        if (el < 2 and self.hcrEff() & (1 << 14) != 0) return self.raiseTo(2, at, at, esr, null, why);
+        if (el < 3 and self.hasEl3() and self.sys.scr & (1 << 13) != 0) return self.raiseTo(3, at, at, esr, null, why);
+        if (self.monitor.valid) return 0;
+        // The deadline QEMU arms is a few counter ticks plus CNTVOFF, as ns:
+        // long past by any clock a booted machine has (at most this many
+        // instructions), so due at once.
+        if (self.eventStreamNs()) |ns| {
+            self.wfe_due = ns;
+            if (self.peers != null) self.space.deadlineArmed(ns, self.cfg.index);
+        }
+        self.sleeping = .wfe;
+        self.sleep_pc = at +% 4;
         return 0;
+    }
+
+    /// gt_calc_next_event_stream, as QEMU 11 computes it: the next event of
+    /// CNTHCTL_EL2's stream (with EL2) or CNTKCTL_EL1's, or null.
+    fn eventStreamNs(self: *const Cpu) ?u64 {
+        const now = self.last_retired + 1;
+        var next: ?u64 = null;
+        if (self.hasEl2()) next = evtOne(@truncate(self.sys.cnthctl), now, 0);
+        if (evtOne(self.sys.timer.kctl, now, self.sys.timer.voff)) |v| {
+            if (next == null or v < next.?) next = v;
+        }
+        return next;
+    }
+
+    /// gt_recalc_one_evt: EVNTEN (bit 2), EVNTDIR (3), EVNTI (7:4); EVNTIS
+    /// is not there on this core.
+    fn evtOne(control: u32, count_now: u64, offset: u64) ?u64 {
+        if (control & (1 << 2) == 0) return null;
+        const bit: u6 = @intCast((control >> 4) & 0xf);
+        const count = count_now -% offset;
+        const target: u64 = @as(u64, 1) << bit;
+        const lower: u64 = if (bit == 0) 0 else (@as(u64, 1) << (bit - 1)) - 1;
+        var next = target - (count & lower);
+        if ((count & target != 0) != (control & (1 << 3) != 0)) next += target;
+        return next +% offset;
     }
 
     /// Something to do at clock `now` (QEMU's cpu_has_work): awake, a
@@ -598,7 +685,9 @@ pub const Cpu = struct {
         switch (self.sleeping) {
             .awake => return true,
             .off => return false,
-            .wfi => {
+            .wfi, .wfe => {
+                // arm_cpu_has_work: in WFE, an event wakes it too.
+                if (self.sleeping == .wfe and self.event_reg) return true;
                 self.updateTimer(now);
                 const g = self.gic orelse return false;
                 const hcr = self.hcrEff();
@@ -1058,11 +1147,58 @@ pub const Cpu = struct {
         return d;
     }
 
+    /// The timer channel a timer register is of: 0 the physical, 1 the
+    /// virtual, 2 EL2's, 3 the secure physical.
+    fn channelOf(which: TimerReg) ?usize {
+        return switch (which) {
+            .p_tval, .p_ctl, .p_cval => 0,
+            .v_tval, .v_ctl, .v_cval => 1,
+            .hp_tval, .hp_ctl, .hp_cval => 2,
+            .ps_tval, .ps_ctl, .ps_cval => 3,
+            .frq, .pct, .vct => null,
+        };
+    }
+
+    /// When channel `ch`'s QEMU timer is armed for, on the machine clock, as
+    /// gt_recalc_timer arms it: enabled and its condition not met yet --
+    /// IMASK or not -- or null (timer_del; met, it is armed for the
+    /// counter's wrap, which no deadline here reaches).
+    fn channelArmed(self: *const Cpu, ch: usize, now: u64) ?u64 {
+        const t = &self.sys.timer;
+        const c = switch (ch) {
+            0 => t.phys,
+            1 => t.virt,
+            2 => self.sys.cnthp,
+            else => self.sys.cntps,
+        };
+        if (c.ctl & timer_mod.CTL_ENABLE == 0) return null;
+        const count = if (ch == 1) t.virtCount(now) else now;
+        if (count >= c.cval) return null;
+        return if (ch == 1) c.cval +% t.voff else c.cval;
+    }
+
+    /// QEMU fires the timers due at `now` at the top of rr's loop and as a
+    /// core with no budget is prepared (several cores; PLAN.md M29 EX-1):
+    /// the timer PPIs follow the counter at `now`, and what was due is gone.
+    pub fn fireTimers(self: *Cpu, now: u64) void {
+        if (self.gic == null or self.sleeping == .off) return;
+        // arm_wfxt_timer_cb: a core in WFE gets the event.
+        if (self.wfe_due) |d| if (d <= now) {
+            self.wfe_due = null;
+            if (self.sleeping == .wfe) self.event_reg = true;
+        };
+        const due = self.timerDue(self.last_retired) orelse return;
+        if (due > now) return;
+        self.last_retired = now;
+        self.updateTimer(now);
+    }
+
     /// The soonest clock at which the core has something to do by itself,
     /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        return self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
+        const t = self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
+        return @min(t, self.wfe_due orelse std.math.maxInt(u64));
     }
 
     /// Drive the timer PPIs from the counter at `now`.
@@ -1278,6 +1414,10 @@ pub const Cpu = struct {
         self.last_retired = now;
         // Powered off (one of several cores): nothing to take.
         if (self.sleeping == .off) return null;
+        if (self.wfe_due) |d| if (d <= now) {
+            self.wfe_due = null;
+            if (self.sleeping == .wfe) self.event_reg = true;
+        };
         self.updateTimer(now);
         const g = self.gic;
         const irq = if (g) |x| x.irqOut() else false;
@@ -1314,6 +1454,7 @@ pub const Cpu = struct {
             return null;
         }
         if (self.sleeping != .awake and (irq or fiq or virq or vfiq)) self.sleeping = .awake;
+        if (self.sleeping == .wfe and self.event_reg) self.sleeping = .awake;
         return null;
     }
 
@@ -1706,6 +1847,8 @@ pub const Cpu = struct {
                     const context = if (fid == 0x8400_0003) x[3] & 0xffff_ffff else x[3];
                     t.pending_on = .{ .entry = entry, .context = context };
                     x[0] = 0;
+                    // async_run_on_cpu's cpu_exit: QEMU 11's kicks every vCPU.
+                    self.space.kickRunning(null);
                 }
                 return 0;
             },
@@ -1721,6 +1864,8 @@ pub const Cpu = struct {
                 self.sleeping = .off;
                 self.sleep_pc = at;
                 x[0] = 0;
+                // arm_set_cpu_off's async_run_on_cpu: every vCPU kicked.
+                self.space.kickRunning(null);
                 return 0;
             },
             else => {
@@ -2061,6 +2206,10 @@ pub const Cpu = struct {
         // VAE1IS, ...) reaches every core's TLB, as QEMU's *_all_cpus does.
         if (self.peers) |p| if (crm == 3) {
             for (p.cpus[0..p.n]) |c| if (c != self) c.tlbiLocal(op1, crm, op2, xt);
+            // ... through async_run_on_cpu on the others and
+            // async_safe_run_on_cpu on this one (tlb_flush_*_all_cpus_synced),
+            // whose cpu_exit kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1).
+            self.space.kickRunning(null);
         };
         self.tlbiLocal(op1, crm, op2, xt);
     }
@@ -2429,8 +2578,17 @@ pub const Cpu = struct {
             }
             self.updateTimer(self.last_retired);
             // Several cores: the scheduler hears of the timer armed (QEMU's
-            // gt_recalc_timer, timer_mod).
-            if (self.peers != null) if (self.timerDue(self.last_retired)) |due| self.space.deadlineArmed(due, self.cfg.index);
+            // gt_recalc_timer: timer_mod of that channel's timer, any write
+            // to it) when it comes before this core's other channels -- the
+            // scheduler counts every other deadline (PLAN.md M29 EX-1).
+            if (self.peers != null) if (channelOf(which)) |ch| if (self.channelArmed(ch, self.last_retired)) |at| {
+                var others: u64 = std.math.maxInt(u64);
+                for (0..4) |k| {
+                    if (k == ch) continue;
+                    if (self.channelArmed(k, self.last_retired)) |d| others = @min(others, d);
+                }
+                if (at < others) self.space.deadlineArmed(at, self.cfg.index);
+            };
             return true;
         }
         if (el0) return false;
@@ -3368,4 +3526,17 @@ test "an AArch32 state's trace line is QEMU's AArch32 dump" {
     var w = std.Io.Writer.fixed(&buf);
     try Cpu.formatTrace(std.mem.asBytes(&st), 0, &w, 0x4000_2002);
     try testing.expectEqualStrings("pc=0000000040002002 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=40008000 lr=00000000 cpsr=80000c30\n", w.buffered());
+}
+
+test "the event stream's next event as QEMU 11's gt_recalc_one_evt computes it (PLAN.md M29 EX-1)" {
+    // EVNTEN, EVNTI 4, rising edge (EVNTDIR 0): bit 4 next rises at 16 from
+    // 0, after the low bits QEMU's mask keeps (three of them) at 0x13.
+    try std.testing.expectEqual(@as(?u64, 16), Cpu.evtOne(0x44, 0, 0));
+    try std.testing.expectEqual(@as(?u64, 13), Cpu.evtOne(0x44, 3, 0));
+    // The bit set already: twice round.
+    try std.testing.expectEqual(@as(?u64, 32), Cpu.evtOne(0x44, 0x10, 0));
+    // EVNTDIR: the falling edge.
+    try std.testing.expectEqual(@as(?u64, 16), Cpu.evtOne(0x4c, 0x10, 0));
+    // Off without EVNTEN.
+    try std.testing.expectEqual(@as(?u64, null), Cpu.evtOne(0x40, 0, 0));
 }

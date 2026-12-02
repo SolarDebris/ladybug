@@ -406,6 +406,9 @@ pub fn Hart(comptime xlen: u8) type {
             unalign_trap: bool = false,
             exit_request: bool = false,
             last_retired: u64 = 0,
+            /// Instructions QEMU's icount counted that did not run (a WFI's
+            /// TB's tail, `wfiTail`), for the engine to add to the clock.
+            extra_ticks: u64 = 0,
             /// Every hart of a machine with several, hart 0's to own.
             peers: ?*Peers = null,
             /// This hart, as the one-element `harts()` of a machine with one.
@@ -949,6 +952,66 @@ pub fn Hart(comptime xlen: u8) type {
                 return self.redirect;
             }
 
+            /// When the hart's timer fires in ns (QEMU's timer list is ordered by
+            /// them): mtimecmp's deadline need not be on a tick.
+            pub fn nextDueNs(self: *const Cpu) ?u64 {
+                if (self.csr.timer_due == std.math.maxInt(u64)) return null;
+                return self.csr.timer_deadline;
+            }
+
+            /// QEMU fires the timers due at `now` at the top of rr's loop and
+            /// as a core with no budget is prepared, its timer callbacks
+            /// raising the interrupt line (several harts; PLAN.md M29 EX-1):
+            /// MTIP up, the deadline gone, though the hart has not run yet.
+            pub fn fireTimers(self: *Cpu, now: u64) void {
+                const c = &self.csr;
+                if (now < c.timer_due) return;
+                c.timer_due = std.math.maxInt(u64);
+                c.ip_hw |= IP.mti;
+                self.exit_request = true;
+            }
+
+            /// The time of instructions counted and not run, once (the engine
+            /// adds it to the machine clock).
+            pub fn takeExtraTicks(self: *Cpu) u64 {
+                const k = self.extra_ticks;
+                self.extra_ticks = 0;
+                return k;
+            }
+
+            /// QEMU's WFI does not end its TB (trans_wfi), and helper_wfi
+            /// leaves by cpu_loop_exit, which gives icount none of the TB back:
+            /// the instructions after the WFI to the TB's end are counted
+            /// though they do not run (they run, and count again, when the hart
+            /// goes on). With several harts that is time the others see
+            /// (PLAN.md M29 EX-1). The TB ends at a jump or branch, a CSR or
+            /// other SYSTEM instruction, FENCE.I, one that does not decode, or
+            /// the page's end (TCG_MAX_INSNS and a short icount budget aside).
+            fn wfiTail(self: *Cpu, at: W) u64 {
+                const page = at & ~@as(W, 0xfff);
+                var p = at +% 4;
+                var n: u64 = 0;
+                while (n < 511 and p & ~@as(W, 0xfff) == page) {
+                    const lo: u32 = @truncate(self.space.fetch(p, 2, .little) catch break);
+                    var w: u32 = undefined;
+                    var size: W = 4;
+                    if (lo & 3 != 3) {
+                        size = 2;
+                        n += 1;
+                        w = lift.expandExt(xlen, lo, self.cfg.model.ext) orelse break;
+                    } else {
+                        const hi: u32 = @truncate(self.space.fetch(p +% 2, 2, .little) catch break);
+                        n += 1;
+                        w = hi << 16 | lo;
+                    }
+                    const op = w & 0x7f;
+                    if (op == 0x63 or op == 0x6f or op == 0x67 or op == 0x73) break;
+                    if (op == 0x0f and (w >> 12) & 7 == 1) break;
+                    p +%= size;
+                }
+                return n;
+            }
+
             pub fn isSleeping(self: *Cpu) bool {
                 return self.sleeping != .awake;
             }
@@ -1215,10 +1278,9 @@ pub fn Hart(comptime xlen: u8) type {
                 if (!s_on or c.priv == .machine) s_pend = 0;
                 const take = if (m_pend != 0) m_pend else s_pend;
                 if (take == 0) return null;
-                for (IP.order) |n| {
-                    if (take & (@as(W, 1) << n) != 0) return n;
-                }
-                return null;
+                // QEMU 11 without AIA (riscv_cpu_pending_to_irq): the
+                // lowest-numbered of the level's (PLAN.md M29 EX-3).
+                return @ctz(take);
             }
 
             /// Leave WFI at clock `now`: minstret did not count the time asleep.
@@ -1336,9 +1398,10 @@ pub fn Hart(comptime xlen: u8) type {
                 const diff = v - r;
                 if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
                 c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz));
-                // Several harts: the scheduler hears first (QEMU's timer_mod).
-                if (self.peers != null) self.space.deadlineArmed(self.clockFor(c.timer_deadline), self.cfg.hart);
                 c.timer_due = self.clockFor(c.timer_deadline);
+                // Several harts: the scheduler hears (QEMU's timer_mod), the
+                // deadline in place (`nextDueNs`).
+                if (self.peers != null) self.space.deadlineArmed(c.timer_due, self.cfg.hart);
             }
 
             // -- the ACLINT and the PLIC, as devices ---------------------------------
@@ -1628,8 +1691,11 @@ pub fn Hart(comptime xlen: u8) type {
                             else => (st.fflags & 0x1f) | (st.frm & 7) << 5,
                         };
                     },
-                    0x100 => self.withSd(c.mstatus & self.sview()),
-                    0x104 => c.mie & c.mideleg,
+                    0x100 => self.sstatusSd(self.withSd(c.mstatus & self.sview())),
+                    // rmw_sie64/rmw_sip64: what mideleg delegates, of the S
+                    // and local interrupts only -- the VS bits and LCOFIP
+                    // mideleg can hold are not there (PLAN.md M29 EX-3).
+                    0x104 => c.mie & c.mideleg & (s_ints | local_ints),
                     0x105 => c.stvec,
                     0x106 => c.scounteren,
                     0x10a => c.senvcfg,
@@ -1637,7 +1703,7 @@ pub fn Hart(comptime xlen: u8) type {
                     0x141 => c.sepc,
                     0x142 => c.scause,
                     0x143 => c.stval,
-                    0x144 => self.mip() & c.mideleg,
+                    0x144 => self.mip() & c.mideleg & (s_ints | local_ints),
                     0x180 => if (!h and c.priv == .supervisor and c.mstatus & MS.tvm != 0) null else c.satp,
                     0x300 => self.withSd(c.mstatus),
                     0x301 => @truncate(self.cfg.model.misa),
@@ -1839,6 +1905,15 @@ pub fn Hart(comptime xlen: u8) type {
                 return if (v & MS.fs == MS.fs) v | MS.sd else v;
             }
 
+            /// sstatus as read: QEMU's read_sstatus puts SD where SXL says
+            /// (add_status_sd with riscv_cpu_sxl): bit 31 when an RV64 hart's
+            /// mstatus.SXL was written 1 (PLAN.md M29 EX-3).
+            fn sstatusSd(self: *const Cpu, v: W) W {
+                if (xlen != 64 or v & MS.sd == 0) return v;
+                if ((self.csr.mstatus >> 34) & 3 != 1) return v;
+                return (v & ~MS.sd) | (1 << 31);
+            }
+
             /// Does any PMP entry have an address-matching mode?
             fn pmpAnySet(self: *const Cpu) bool {
                 for (0..16) |i| if (self.pmpCfg(i) & 0x18 != 0) return true;
@@ -1853,21 +1928,29 @@ pub fn Hart(comptime xlen: u8) type {
             const hpmevent_mask: W = if (xlen == 64) 0xf3ff_ffff_ffff_ffff else 0xffff_ffff;
 
             /// mstatus written with `v`: the writable bits, MPP = 2 (reserved)
-            /// keeping the old value. RV64's UXL takes 1 (32-bit) or 2 from
-            /// a value, as QEMU's does -- Linux's compat_mode_detect writes 1
-            /// and reads it back -- and keeps what it had for 0 or 3. (U-mode
-            /// with UXL 1 still runs as RV64: nothing in the corpus runs
-            /// 32-bit user code.)
+            /// keeping the old value. RV64's SXL and UXL take what a value
+            /// has in them when it is not 0, 3 as 2 (QEMU 11's write_mstatus
+            /// and riscv_write_uxl; PLAN.md M29 EX-3) -- Linux's
+            /// compat_mode_detect writes UXL 1 and reads it back. (U-mode with
+            /// UXL 1 still runs as RV64: nothing in the corpus runs 32-bit user
+            /// code.)
             fn writeMstatus(self: *Cpu, v: W) void {
                 const c = &self.csr;
                 // The ESP32-C3's WARL mask (MIE, MPIE, MPP, TW); FS on an F hart.
-                const mask = if (self.cfg.model.esp32c3) MS.mie | MS.mpie | MS.mpp | MS.tw else if (self.cfg.model.ext.f) MS.writable | MS.fs else MS.writable;
-                var nv = (c.mstatus & ~mask) | (v & mask);
-                if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
-                if (xlen == 64) {
-                    const uxl = (v & MS.uxl) >> 32;
-                    if (uxl == 1 or uxl == 2) nv = (nv & ~MS.uxl) | (v & MS.uxl);
+                var mask = if (self.cfg.model.esp32c3) MS.mie | MS.mpie | MS.mpp | MS.tw else if (self.cfg.model.ext.f) MS.writable | MS.fs else MS.writable;
+                var val = v;
+                if (xlen == 64 and !self.cfg.model.esp32c3) {
+                    if (val & MS.sxl != 0) {
+                        mask |= MS.sxl;
+                        val = uxlWrite(val, 34);
+                    }
+                    if (val & MS.uxl != 0) {
+                        mask |= MS.uxl;
+                        val = uxlWrite(val, 32);
+                    }
                 }
+                var nv = (c.mstatus & ~mask) | (val & mask);
+                if ((nv & MS.mpp) >> 11 == 2) nv = (nv & ~MS.mpp) | (c.mstatus & MS.mpp);
                 c.mstatus = nv;
                 self.space.tlb.flush();
             }
@@ -2638,7 +2721,7 @@ pub fn Hart(comptime xlen: u8) type {
                 const c = &self.csr;
                 const h = &c.h;
                 return switch (n) {
-                    0x100 => self.sdH(c.mstatus & sstatus_mask),
+                    0x100 => self.sstatusSd(self.sdH(c.mstatus & sstatus_mask)),
                     0x300 => self.sdH(c.mstatus),
                     0x141 => c.sepc & ~@as(W, 1),
                     0x341 => c.mepc & ~@as(W, 1),
@@ -2930,6 +3013,10 @@ pub fn Hart(comptime xlen: u8) type {
                         const s = c.priv == .supervisor;
                         if ((s and c.mstatus & MS.tw != 0) or (u and !virt)) return self.raiseH(lift.Cause.illegal, at, word, .{});
                         if (virt and (u or (s and h.hstatus & HS.vtw != 0))) return self.raiseH(22, at, word, .{});
+                        if (self.peers != null) {
+                            self.extra_ticks = self.wfiTail(at);
+                            self.exit_request = true;
+                        }
                         if (self.mip() & c.mie == 0) {
                             self.syncClock();
                             self.sleeping = .wfi;
@@ -3128,6 +3215,14 @@ pub fn Hart(comptime xlen: u8) type {
                 // counter's read has a side effect (esp32c3.zig).
                 const no_read = self.cfg.model.esp32c3 and f3 == 1 and (w >> 7) & 0x1f == 0 and esp.isCsr(n);
                 const old = if (no_read) 0 else self.csrRead(n) orelse return self.raise(lift.Cause.illegal, at, w, w, false);
+                // CSRRS/CSRRC with a source register holding 0: QEMU's
+                // riscv_csrrw_check refuses a read-only CSR all the same, and
+                // riscv_csrrw_do64 then writes nothing (no write mask) -- an F
+                // CSR leaves FS as it was (PLAN.md M29 EX-3).
+                if (writes and f3 != 1 and v == 0) {
+                    if ((n >> 10) & 3 == 3) return self.raise(lift.Cause.illegal, at, w, w, false);
+                    return old;
+                }
                 if (writes) {
                     const nv = switch (f3) {
                         1 => v,
@@ -3155,9 +3250,10 @@ pub fn Hart(comptime xlen: u8) type {
                     lift.Sys.mret => {
                         if (c.priv != .machine) return self.raise(lift.Cause.illegal, at, word, word, false);
                         const to: Priv = @enumFromInt((c.mstatus & MS.mpp) >> 11);
-                        // The fork's QEMU 9.2 (helper_mret): leaving M-mode with PMP
-                        // and no PMP entry set is an instruction access fault.
-                        if (self.cfg.model.esp32c3 and to != .machine and !self.pmpAnySet())
+                        // check_ret_from_m_mode (QEMU 11's, and the fork's 9.2):
+                        // leaving M-mode with PMP and no PMP entry set is an
+                        // instruction access fault (PLAN.md M29 EX-3).
+                        if (to != .machine and !self.pmpAnySet())
                             return self.raise(Exc.fetch_access, at, 0, word, false);
                         var st = c.mstatus & ~(MS.mie | MS.mpp);
                         if (c.mstatus & MS.mpie != 0) st |= MS.mie;
@@ -3185,6 +3281,11 @@ pub fn Hart(comptime xlen: u8) type {
                         // Below M-mode it is illegal with TW, and always in U-mode.
                         if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tw != 0))
                             return self.raise(lift.Cause.illegal, at, word, word, false);
+                        // With several harts, the time of QEMU's TB's tail.
+                        if (self.peers != null) {
+                            self.extra_ticks = self.wfiTail(at);
+                            self.exit_request = true;
+                        }
                         if (self.mip() & c.mie == 0) {
                             self.syncClock();
                             self.sleeping = .wfi;
@@ -3369,4 +3470,40 @@ test "an H hart: CSR access from V, the swap, a VS interrupt, the transformed in
     // c.ld a4, 8(a5): the 32-bit LD with bit 1 clear.
     cpu.state.x[15] = 0x2000;
     try testing.expectEqual(@as(u64, 0x3701), cpu.transformedInsn(0x6798, 0x2008));
+}
+
+test "a WFI's TB tail: the instructions after it to QEMU's TB end (PLAN.md M29 EX-1)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const C = Rv32.Cpu;
+    const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").? });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x8000_0000);
+    // wfi; c.mv a0, s1; jal ra, .: QEMU's TB goes on to the JAL.
+    try space.writeBytes(0x8000_0100, &.{ 0x73, 0x00, 0x50, 0x10, 0x26, 0x85, 0xef, 0x00, 0x00, 0x00 });
+    try testing.expectEqual(@as(u64, 2), cpu.wfiTail(0x8000_0100));
+    // ... and a CSR instruction ends it too: wfi; csrr a0, mie.
+    try space.writeBytes(0x8000_0200, &.{ 0x73, 0x00, 0x50, 0x10, 0x73, 0x25, 0x40, 0x30 });
+    try testing.expectEqual(@as(u64, 1), cpu.wfiTail(0x8000_0200));
+}
+
+test "the lowest-numbered interrupt of a level first (PLAN.md M29 EX-3)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const C = Rv32.Cpu;
+    const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").? });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x8000_0000);
+    // MSIP, MTIP and MEIP pending in M-mode with MIE: MSIP (3) first.
+    const c = &cpu.csr;
+    c.mstatus |= MsOf(u32).mie;
+    c.mie = 0x888;
+    c.ip_hw = 0x888;
+    try testing.expectEqual(@as(?u32, 3), cpu.pendingInterrupt());
+    c.ip_hw = 0x880;
+    try testing.expectEqual(@as(?u32, 7), cpu.pendingInterrupt());
 }

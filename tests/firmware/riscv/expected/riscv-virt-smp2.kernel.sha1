@@ -1,7 +1,7 @@
-# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks)
+# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks; re-recorded for M29 EX: QEMU 11's round-robin, PLAN.md)
 6fcf112d586c477339f7f11c16a3d39df1fdf58d
 c6051b5f501096bec86a6d3a4073ba2e4b3c3883
-6634f481cf00a1a2a3c50cad2f8862079c631d77
+59bf7a48eebddf96c52542676bc07a02410d3709
 d302ddac1471a49d232fa456ccda2e3df15bbe7e
 2e2b2e38d16397b55381735a50c860a87b650bca
 1d7d4b1f8cde7dffa7237ad92c91a33617e7e31a

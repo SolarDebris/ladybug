@@ -50,6 +50,6 @@
   "timebase": {
     "tick_ns": 16,
     "count_hz": 62500000,
-    "boot_ticks": 0
+    "boot_ticks": 6
   }
 }

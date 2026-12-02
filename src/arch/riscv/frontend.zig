@@ -99,6 +99,9 @@ pub fn For(comptime XLEN: u8) type {
                 return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
             };
             errdefer cpu.destroy(gpa);
+            // Each raise of a PLIC source pends it, a line already high too
+            // (sifive_plic_irq_request; PLAN.md M29 EX-2).
+            if (cpu.cfg.plic_base != null) b.s.sys.repeat_raises = true;
             b.adopt(@This(), cpu);
             try b.loadImage(@This(), cpu, kernel_at);
             errdefer b.s.image.deinit();
