@@ -7422,6 +7422,24 @@ the fork's 9.2 sources beside them.
   riscv t_plic2 (RV32 and RV64): pending 0 between claim and completion,
   the source idle after completion until the UART raises THRE again --
   QEMU's; before, pending stayed 0x400 and the source was claimable again.
+- *EX-3.* Each finding a suite test against QEMU first, then the fix
+  (riscv/cpu.zig): t_qemu11 (RV32 and RV64: MRET to S with no PMP entry an
+  instruction access fault at the MRET, MPP M; MSIP, MTIP, MEIP taken in
+  that order and SSIP, STIP, SEIP in theirs; sip shows none of the VS bits
+  or LCOFIP mip holds; RV64's SXL and UXL take 1 and 2 as written, 3 as
+  2, 0 leaving them), t_fszero (gc hart: CSRRS/CSRRC of fcsr, fflags, frm
+  from a register holding 0 leave FS Clean). One more the fuzz differ
+  found: with SXL written 1, QEMU's sstatus puts SD at bit 31
+  (add_status_sd with riscv_cpu_sxl). riscv_fuzz_diff.py `--csr` (with
+  --oracle qemu --fp): CSRRS/CSRRC/CSRRSI/CSRRCI on the F, S and M
+  interrupt CSRs from random registers, mstatus written with random
+  SXL/UXL, MPRV, MXR, SUM, TW and FS Initial/Clean/Dirty, mstatus read back
+  after each; before the fixes 10 of 10 RV32 and 8 of 10 RV64 programs
+  differed, after 0 of 30 each (gate: riscv-csr-fuzz, riscv64-csr-fuzz).
+  The interrupt order and MRET are the suite's (a random program with no
+  trap handler cannot take them); CSRRS/CSRRC of a read-only CSR from a
+  zero register is illegal on QEMU 11 too (riscv_csrrw_check looks at the
+  instruction, not the value), as ladybug had it.
 
 ---
 

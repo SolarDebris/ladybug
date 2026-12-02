@@ -34,7 +34,7 @@ import qemu_oracle  # noqa: E402
 MALTA_ICOUNT = "-icount shift=3,sleep=off"
 
 # The RISC-V tests of the gc hart (PLAN.md M24).
-RISCV_GC_TESTS = ("t_fp", "t_bitmanip")
+RISCV_GC_TESTS = ("t_fp", "t_bitmanip", "t_fszero")
 # ... and of the RV64 hart with H (M24 RVF-4).
 RISCV_H_TESTS = ("t_hyp", "t_hyp2", "t_hyp3")
 

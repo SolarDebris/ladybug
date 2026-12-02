@@ -244,6 +244,11 @@ tracecheck.json):
                  programs of H/VS/S/M CSR instructions, HLV/HSV, fences and
                  mode changes into VS/VU against QEMU 11's rv64 with h=on,
                  every instruction's x (PLAN.md M24 RVF-4)
+  riscv-csr-fuzz, riscv64-csr-fuzz
+                 tools/riscv_fuzz_diff.py --oracle qemu --fp --csr: 30
+                 random F/D programs per XLEN with CSR instructions and
+                 mstatus writes mixed in, against QEMU 11's gc hart
+                 (PLAN.md M29 EX-3)
   riscv64h-kvm   linux/riscv_virt.py --h: Linux with KVM on the H hart boots
                  a nested kernel under kvmtool to its panic, then the shell;
                  the whole console QEMU's byte for byte (the ReleaseFast
@@ -450,6 +455,12 @@ CHECKS = [
     # VS and VU included, against QEMU 11's rv64 with h=on.
     C("riscv64-h-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--hyp",
                          "--programs", "30", "--length", "80", "--xlen", "64"], est=120),
+    # QEMU 11's CSR ways on the older harts (PLAN.md M29 EX-3): CSRRS/CSRRC
+    # of a zero register writing nothing, mstatus's SXL/UXL, sie/sip.
+    C("riscv-csr-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
+                         "--csr", "--programs", "30", "--length", "60"], est=60),
+    C("riscv64-csr-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
+                           "--csr", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     # Xtensa's reference is binutils' objdump (capstone 5 has none), from
     # firmware/build_xtensa.sh's toolchain: skipped without it.

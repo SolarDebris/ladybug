@@ -1,0 +1,27 @@
+t_qemu11: mret cause 00000001
+t_qemu11: mret where 00000001
+t_qemu11: mret mpp 00000003
+t_qemu11: csrrs zero ro 00000002
+t_qemu11: csrrs zero hart 00000009
+t_qemu11: csrrc zero ro 00000002
+t_qemu11: m taken 00000003
+t_qemu11: m order 00000103
+t_qemu11: m order 00000107
+t_qemu11: m order 0000010b
+t_qemu11: s taken 00000003
+t_qemu11: s order 00000101
+t_qemu11: s order 00000105
+t_qemu11: s order 00000109
+t_qemu11: mideleg 00002666
+t_qemu11: sie 00000222
+t_qemu11: sip 00000222
+t_qemu11: mip 00002666
+t_qemu11: mideleg hi 00000000
+t_qemu11: sie hi 00000000
+t_qemu11: sip hi 00000000
+t_qemu11: xl 00000009
+t_qemu11: xl 00000006
+t_qemu11: xl 0000000a
+t_qemu11: xl 0000000a
+t_qemu11: xl 0000000a
+DONE b37ff209
