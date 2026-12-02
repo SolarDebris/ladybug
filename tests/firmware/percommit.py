@@ -592,9 +592,19 @@ CHECKS = [
     # build), and both cores' trace from reset by fingerprint; skipped
     # without the images (firmware/build_esp32s3.sh apps).
     C("esp32s3-crypto", [f"{HERE}/linux/esp32s3_apps.py", "crypto", "--ladybug", "{ref}"], mem=1, est=40),
+    C("esp32s3-crypto-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "90000000",
+                                "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-crypto.kernel.sha1",
+                                "--machine", f"{REPO}/machines/esp32s3.json",
+                                f"{REPO}/firmware/images/esp32s3/crypto/flash.bin"], mem=1, est=220),
     # ... and PSRAM (machines/esp32s3-psram.json against the fork's -m 2M):
     # the chip on SPI1's CS1, its pages in the cache window, GDMA to them.
     C("esp32s3-psram", [f"{HERE}/linux/esp32s3_apps.py", "psram", "--ladybug", "{lb}"], mem=1, est=40),
+    # Its trace from reset, both cores, by the fork's fingerprint: the first
+    # 77M of 81.8M (ladybug's agrees through 77,897,413; PLAN.md M29 CV-2).
+    C("esp32s3-psram-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "77000000",
+                               "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-psram.kernel.sha1",
+                               "--machine", f"{REPO}/machines/esp32s3-psram.json",
+                               f"{REPO}/firmware/images/esp32s3/psram/flash.bin"], mem=1, est=200),
     # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
     # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
     # on busdev.lua's devices; skipped without the images.

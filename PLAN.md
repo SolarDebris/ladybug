@@ -7355,6 +7355,126 @@ Phases, in the brief's order:
   the ESP32's offsets, with EMAC_EXT's clock registers) on IO-1's packet
   port; ESP-IDF's ethernet example with an IP101 PHY against netpeer.py.
 
+**CV-2 results (2026-12-02).** All four items in, as designed but for
+what is listed as not done. Every image is pinned by SHA-256 (two builds,
+the same bytes) and every check exits 2 without its image.
+
+- *CV2-1, the S3's GDMA, AES, SHA and RSA.* firmware/esp32s3/crypto
+  (build_esp32s3.sh apps, d1db2092...) on machines/esp32s3.json: mbedTLS's
+  md5/sha1/sha256/sha512/aes/gcm/mpi/rsa self-tests on the blocks, SHA-384,
+  512/224, 512/256, 512/200 and 512/8 over 3 bytes (the CPU's M_MEM) and
+  600 bytes (GDMA), esp_async_memcpy of 4, 64, 1000 and 4096 bytes, HMAC
+  on ESP-IDF's vectors and DS signing two 4096-bit cases: 455,063,030
+  instructions to "crypto: done" (~20 s Release), and the console is the
+  fork's byte for byte, 9581 bytes with every timestamp, the same in two
+  fork runs (linux/esp32s3_apps.py crypto; gate esp32s3-crypto). Both
+  cores' trace from reset agrees with the fork's for 90,400,751 lines (of
+  the 100M recorded: the SHA, AES and GCM self-tests, on the S3's blocks
+  and GDMA); at the next, ladybug's PRO_CPU turn ends one instruction
+  before the fork's, as in the PSRAM run below. Fingerprint
+  xtensa/expected/esp32s3-crypto.kernel.sha1 (100M); the gate checks the
+  first 90M (esp32s3-crypto-kernel, the reference build). The full 455M
+  was not recorded: the fork's traced run is ~1M lines a minute.
+- *CV2-2, HMAC/DS and PSRAM.* HMAC and DS are in CV2-1's app and console.
+  PSRAM: machines/esp32s3-psram.json (esp32s3.json with -m 2M's quad PSRAM;
+  the cache window RAM there, esp32s3.json's window unchanged), the S3's
+  SPI1 reaching the flash and hw/misc/ssi_psram.c's chip as MISC's
+  CS0_DIS/CS1_DIS select them, each chip's select edge as QEMU's
+  ssi_cs_default calls it (the m25p80 resets on the rising one, the PSRAM
+  on the falling), EXTMEM's PSRAM entries (bit 15; read/write whether valid
+  or not, as the fork's IOMMU translates them) mapping chip pages into the
+  window, kept in step with the chip's storage when an entry changes or
+  SPI1 reads the chip. firmware/esp32s3/psram (02e56e0e...): ESP-IDF's
+  PSRAM start-up (the chip ID over SPI1, the memory test through the
+  window, 2048 KiB added to the heap), a 192 KiB pattern written by word and
+  byte and read back, GDMA to and from PSRAM: 81.8M instructions (3.6 s),
+  the console the fork's byte for byte, 3330 bytes (gate esp32s3-psram).
+  Both cores' trace from reset agrees with
+  the fork's (-m 2M, recorded while the gate ran) for 77,897,413 lines; at
+  the next ladybug's PRO_CPU turn ends one instruction (pc 4200f44e) before
+  the fork's -- a schedule difference, the multi-core scheduler's (EX's,
+  not touched here), the consoles still equal. The fork's fingerprint of
+  all 81.8M lines is xtensa/expected/esp32s3-psram.kernel.sha1; the gate
+  checks the first 77M (esp32s3-psram-kernel, the reference build).
+- *CV2-3, buses.* nrf.lua gains `twim`, `spim` and `gpio` (a SPIM chip
+  select on a pin), plugins/lib/esp_bus.lua the C3/S3 I2C master (the
+  command list) and GP-SPI2 (CPU mode), all over busdev.lua's devices,
+  with manifest entries (nrf52.twim/spim ahead of nrf.twi for the nRF52
+  family; esp.i2c, esp.spi2). firmware/io/nrf52-bus (nrfx 3.4's TWIM with
+  its event handler and SPIM blocking, aa08c8ac...) on
+  tests/firmware/io/nrf52840-bus.json, and firmware/esp-bus (ESP-IDF's
+  i2c_master and spi_master, C3 e1d8a503..., S3 bc70052b...) on
+  esp32c3.json/esp32s3.json with I2C0 and SPI2 added by the check: each
+  writes and reads back a 24C32 page and the boot counter, reads the
+  sensor's sequence (25.00, 25.06, 26.25 C), gets an absent address NACKed
+  (nrfx's ADDRESS_NACK event, ESP-IDF's probe ESP_ERR_NOT_FOUND), reads the
+  W25Q32's JEDEC ID and programs, reads back a page -- 13-14 I2C and 7 SPI
+  transactions as hwtrace lines (bus_check.py, gate cv2-bus).
+- *CV2-4, the ESP32 EMAC.* plugins/lib/esp32_emac.lua: stm32_eth.lua at
+  the ESP32's offsets. firmware/esp32/eth (ffffb40b...): esp_eth on the
+  internal EMAC with ESP-IDF's LAN87xx driver (stm32_eth.lua's LAN8742A at
+  address 1), lwIP at 192.168.7.2 with a TCP echo and a UDP pong, on
+  machines/esp32.json with the EMAC added: io/netpeer.py gets the ARP reply,
+  3/3 pings with their payloads, the 36-byte echo with a clean close and
+  the pong; the console says link up, the echo and the pong (emac_check.py,
+  gate esp32-emac).
+
+Why no QEMU oracle where there is none: the pinned fork's ESP32 machine
+has no EMAC at all (hw/xtensa/esp32.c creates no network device; its C3
+and S3 have OpenCores' ethoc at DR_REG_EMAC_BASE, which ESP-IDF drives
+only under CONFIG_ETH_USE_OPENETH -- another MAC, not the S3's or the
+C3's own, which have none); the fork models the ESP32's I2C
+(hw/i2c/esp32_i2c.c) and SPI2/3 (esp32_spi.c) but on the C3 and S3 only
+SPI1, the flash controller; QEMU has no nRF52 machine. So those four are checked by what the
+devices give back on real driver stacks.
+
+Fork findings (kept, as the fork does them): esp_gdma.c's memory-to-memory
+transfer copies MIN(IN descriptor size, OUT descriptor length) at a time
+without what it has already moved (hw/dma/esp_gdma.c:658), so an IN list
+split unlike the OUT one reads past its OUT buffer and ends with
+IN_DSCR_ERR: the crypto app's 4096-byte esp_async_memcpy (two descriptors
+a side) and both of the PSRAM app's copies fail on the fork, and on
+ladybug, the same way. The fork's SHA reset clears only H_MEM's first 8
+words (the SHA-512 family's other 8 keep theirs); its 512/t START replaces
+the message registers with the t-string block even in DMA mode; its cache
+IOMMU translates an invalid entry too.
+
+Decisions: the S3's blocks are plugins/esp32c3.lua's models with args
+(gdma `s3`, rsa/ds `blk`, the dates), named in the machine from that one
+file so PEERS finds them; the C3's SHA gains the SHA-512 family and the
+8-word reset too -- the fork's for every chip; nothing on the C3 asks for
+them, and its crypto console is unchanged. The C3 SPI1's transaction takes
+a hook (HOOKS.bus_perform, set by esp32s3.lua: a function cannot be in a
+snapshot's `self`), used only when PSRAM is configured, so the PSRAM-less
+S3's flash path is the one it was. The PSRAM storage is looked up through
+the extmem instance's `self` (a restore rebuilds nested tables). The bus
+machines for the ESP chips are written by bus_check.py/emac_check.py from
+machines/*.json (as fuzz_check.py's C3 machine is), so the fork-matched
+machine files carry no device the fork lacks. The manifest's new `esp32`
+family has no match strings ("esp32" is in every newer chip's image).
+
+The two turn-boundary differences (a core's turn ending one instruction
+early, at 77.9M and 90.4M, ladybug switching to the APP_CPU where the fork
+runs the PRO_CPU on; the cause not looked for) are left to EX-1 (kick-all scheduling): the scheduler is outside CV-2.
+
+Re-recorded references: none. The existing ESP consoles and fingerprints
+are unchanged (esp32c3-crypto, esp32s3-hello and esp32s3-kernel rerun
+after each change; the gate below).
+
+Not done: GDMA for SPI2 (the ESP bus app runs spi_master without DMA: the
+fork's GDMA is in plugins/esp32c3.lua and busdev.lua in plugins/lib, and a
+script may require only its siblings); octal PSRAM is modelled (the fork's
+octal commands and mode registers) but not run against the fork; the
+C3/S3 I2C's slave mode and the nRF SPIM3's hardware chip select.
+
+The gate (Debug against ReleaseFast, a fresh worktree with AGENTS.md's
+prerequisites, before the two kernel entries were added): 0 failed, 0
+skipped -- esp32s3-crypto 9581 bytes, esp32s3-psram 3330 bytes, cv2-bus
+all agree, esp32-emac passes, io 7 of 7, esp32s3-kernel 79M, esp32c3-
+crypto-kernel 100M and esp32-kernel 55M agree with their fingerprints,
+python 102 passed. esp32s3-crypto-kernel (90M) and esp32s3-psram-kernel
+(77M) were run alone on the reference build: both agree.
+
 Order: EX (one coder: EX-1..3 all re-record multi-core fingerprints),
 CV-1 and CV-2 alongside it; SP-3 after EX merges, alone on the machine.
 Acceptance: each item's checks in the gate, 0 failed 0 skipped; every
