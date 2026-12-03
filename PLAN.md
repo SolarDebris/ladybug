@@ -8109,6 +8109,35 @@ bytes show brings ladybug closer; the cause goes beside it here.
   only through its start-up race). No fingerprint changes: no gate check
   traced the one-core ARM boots; snapboot, a64-aa32-linux, the KVM boots,
   formats and replay unchanged.
+- *The ESP32 on kick-all: the fork's turn list, and not switched.* The
+  fork's turns recorded under gdb (breakpoints on icount_prepare_for_run
+  and icount_process_data: each turn's vCPU, qemu_icount, budget and
+  instructions run; the binary has its debug info) for 130M instructions,
+  9,949 turns, and ladybug's printed the same way. With `rr_kick_one` the
+  lists part at 12.5M (39 turns): the fork's PRO_CPU turn after the rr
+  kick timer ends 69 instructions in, at an eFuse read command. The fork's
+  kicks, found by breaking on qemu_cpu_kick and icount_notify_exit with
+  their backtraces, are four more than ladybug has: (1) the eFuse READ/PGM
+  command's blk_pread/blk_pwrite, whose thread-pool bottom half is
+  icount_notify_exit; (2) the cache's esp32_cache_data_sync reading a page
+  from the flash, the same way; (3) memory_region_set_enabled on a cache
+  window (esp32_cache_state_update), whose transaction commit queues
+  tcg_commit on each vCPU -- and the windows' regions start *enabled*
+  (memory_region_init's default) whatever the cache, so the first state
+  update turns them off and kicks, and turning one on that is on brings no
+  page in; (4) the UARTs' qemu_chr_fe_accept_input (an RX FIFO reset), as
+  on the S3. With the S3's kick-all and the four, the lists agree for 493
+  turns, 39.5M instructions, to the APP_CPU's first turn: the fork runs its
+  whole budget (5,234,253), where ladybug's "fresh turn" rule (one short,
+  its time added back unless the next instruction is I/O) runs one less
+  and here adds nothing back, so the clock is one behind from there and the
+  next round differs. The esp32-kernel fingerprint (the fork's trace, 55M)
+  still agreed, but the console had 17 lines' timestamps unlike the fork's
+  (10 with `rr_kick_one`) and esp32-emac failed, so the ESP32 stays on
+  `rr_kick_one` (the brief: switch only if it closes the ten). The
+  experiment is kept as a patch in the coder's notes, not in the tree; the
+  next step is the fresh turn's time against the fork's icount (gdb: the
+  APP_CPU's first turn ran its budget, the trace shows one line less).
 
 ## 5. Lessons carried over
 
