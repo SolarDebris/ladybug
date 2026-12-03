@@ -244,6 +244,10 @@ const Asm = struct {
             try a.rex(false, 0, reg, false);
             try a.byte(0xb8 + @as(u8, reg & 7));
             try a.int(u32, @intCast(v));
+        } else if (fitsS32(v)) {
+            // mov reg, simm32 (sign-extended)
+            try a.rr(true, &.{0xc7}, 0, reg);
+            try a.int(u32, @truncate(v));
         } else {
             try a.rex(true, 0, reg, false);
             try a.byte(0xb8 + @as(u8, reg & 7));
@@ -292,11 +296,19 @@ fn cc(c: op.Cond) u8 {
     };
 }
 
+fn fitsS32(v: u64) bool {
+    const s: i64 = @bitCast(v);
+    return s >= std.math.minInt(i32) and s <= std.math.maxInt(i32);
+}
+
 const Bases = struct {
     state: usize,
     state_len: usize,
     frame: usize,
     frame_len: usize,
+    /// The block's temps, slot n of the frame being temp n's: a
+    /// constant's slot is never written, so its value goes into the code.
+    temps: []const @import("block.zig").Temp,
 
     /// Where an operand pointer is, as `[r12|r13 + disp]`.
     fn at(self: Bases, p: [*]u8, size: usize) ?M {
@@ -305,7 +317,24 @@ const Bases = struct {
         if (x >= self.frame and x - self.frame + size <= self.frame_len) return .{ .base = r13, .disp = @intCast(x - self.frame) };
         return null;
     }
+
+    /// An operand to read: a constant of the block (its value, as the
+    /// frame holds it), or where it is.
+    fn src(self: Bases, p: [*]u8, size: usize) ?Src {
+        const m = self.at(p, size) orelse return null;
+        if (m.base == r13 and @rem(m.disp, 8) == 0) {
+            const i: usize = @intCast(@divExact(m.disp, 8));
+            if (i < self.temps.len and self.temps[i].kind == .constant) {
+                const slot: *const u64 = @ptrCast(@alignCast(p));
+                if (slot.* == self.temps[i].value) return .{ .i = slot.* };
+            }
+        }
+        return .{ .m = m };
+    }
 };
+
+/// An operand read: an immediate, or in memory.
+const Src = union(enum) { m: M, i: u64 };
 
 /// An operand: in memory, or a copy of it in a register.
 const Opd = union(enum) { m: M, r: Reg };
@@ -374,6 +403,26 @@ const Vals = struct {
         try a.opd(false, w, &.{0x8b}, reg, v.get(m, if (w) 8 else 4));
     }
 
+    /// `reg = s`: an immediate, or as `ld`.
+    fn ldS(v: *Vals, a: Asm, w: bool, reg: Reg, s: Src) Allocator.Error!void {
+        switch (s) {
+            .m => |m| try v.ld(a, w, reg, m),
+            .i => |x| try a.movImm(reg, if (w) x else x & 0xffff_ffff),
+        }
+    }
+
+    /// `s` as the r/m operand of an instruction: a copy or memory, or the
+    /// immediate put in `scratch`.
+    fn opdS(v: *Vals, a: Asm, s: Src, n: usize, scratch: Reg) Allocator.Error!Opd {
+        switch (s) {
+            .m => |m| return v.get(m, n),
+            .i => |x| {
+                try a.movImm(scratch, if (n == 8) x else x & 0xffff_ffff);
+                return .{ .r = scratch };
+            },
+        }
+    }
+
     /// Store `reg` to `m` and keep the copy.
     fn st(v: *Vals, a: Asm, w: bool, reg: Reg, m: M) Allocator.Error!void {
         try a.store(w, reg, m);
@@ -391,6 +440,7 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
         .state_len = code.state_len,
         .frame = @intFromPtr(code.frame.ptr),
         .frame_len = code.frame.len * 8,
+        .temps = if (code.frame.len == block.temps.items.len) block.temps.items else &.{},
     };
 
     // Prologue.
@@ -719,8 +769,8 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         // i64 only: A64's W-register results and REV.
         .ext32s, .ext32u, .bswap64 => {
             const d = bs.at(o.d, 8) orelse return false;
-            const s = bs.at(o.a, 8) orelse return false;
-            try v.ld(a, true, rax, s);
+            const s = bs.src(o.a, 8) orelse return false;
+            try v.ldS(a, true, rax, s);
             switch (inst.op) {
                 .ext32s => try a.rr(true, &.{0x63}, rax, rax), // movsxd rax, eax
                 .ext32u => try a.rr(false, &.{0x8b}, rax, rax), // mov eax, eax
@@ -731,8 +781,8 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         },
         .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .bswap32 => {
             const d = bs.at(o.d, n) orelse return false;
-            const s = bs.at(o.a, n) orelse return false;
-            try v.ld(a, w, rax, s);
+            const s = bs.src(o.a, n) orelse return false;
+            try v.ldS(a, w, rax, s);
             switch (inst.op) {
                 .mov => {},
                 .neg => try a.rr(w, &.{0xf7}, 3, rax),
@@ -748,22 +798,37 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         },
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .bit_andc, .bit_orc => {
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            try v.ld(a, w, rax, x);
-            switch (inst.op) {
-                .add => try a.opd(false, w, &.{0x03}, rax, y),
-                .sub => try a.opd(false, w, &.{0x2b}, rax, y),
-                .mul => try a.opd(false, w, &.{ 0x0f, 0xaf }, rax, y),
-                .bit_and => try a.opd(false, w, &.{0x23}, rax, y),
-                .bit_or => try a.opd(false, w, &.{0x0b}, rax, y),
-                .bit_xor => try a.opd(false, w, &.{0x33}, rax, y),
-                .bit_andc, .bit_orc => {
-                    try a.opd(false, w, &.{0x8b}, rcx, y);
-                    try a.rr(w, &.{0xf7}, 2, rcx); // not rcx
-                    try a.rr(w, &.{if (inst.op == .bit_andc) 0x21 else 0x09}, rcx, rax);
-                },
-                else => unreachable,
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            try v.ldS(a, w, rax, x);
+            // An immediate the group-1 form takes (sign-extended to 64).
+            const grp: ?u3 = switch (inst.op) {
+                .add => 0,
+                .bit_or => 1,
+                .bit_and => 4,
+                .sub => 5,
+                .bit_xor => 6,
+                else => null,
+            };
+            if (ys == .i and grp != null and (!w or fitsS32(ys.i))) {
+                try a.rr(w, &.{0x81}, grp.?, rax);
+                try a.int(u32, @truncate(ys.i));
+            } else {
+                const y = try v.opdS(a, ys, n, rcx);
+                switch (inst.op) {
+                    .add => try a.opd(false, w, &.{0x03}, rax, y),
+                    .sub => try a.opd(false, w, &.{0x2b}, rax, y),
+                    .mul => try a.opd(false, w, &.{ 0x0f, 0xaf }, rax, y),
+                    .bit_and => try a.opd(false, w, &.{0x23}, rax, y),
+                    .bit_or => try a.opd(false, w, &.{0x0b}, rax, y),
+                    .bit_xor => try a.opd(false, w, &.{0x33}, rax, y),
+                    .bit_andc, .bit_orc => {
+                        try a.opd(false, w, &.{0x8b}, rcx, y);
+                        try a.rr(w, &.{0xf7}, 2, rcx); // not rcx
+                        try a.rr(w, &.{if (inst.op == .bit_andc) 0x21 else 0x09}, rcx, rax);
+                    },
+                    else => unreachable,
+                }
             }
             try v.st(a, w, rax, d);
         },
@@ -771,10 +836,9 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
             // The hardware masks the count to 5 or 6 bits: `b % bits`, as
             // the compact form computes it.
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = bs.at(o.b, 4) orelse return false;
-            try v.ld(a, w, rax, x);
-            try v.ld(a, false, rcx, y);
+            const x = bs.src(o.a, n) orelse return false;
+            const y = bs.src(o.b, 4) orelse return false;
+            try v.ldS(a, w, rax, x);
             const ext: u3 = switch (inst.op) {
                 .shl => 4,
                 .shr => 5,
@@ -783,31 +847,37 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
                 .rotr => 1,
                 else => unreachable,
             };
-            try a.rr(w, &.{0xd3}, ext, rax);
+            switch (y) {
+                .i => |c| try a.shiftImm(w, ext, rax, @intCast(c % @as(u64, if (w) 64 else 32))),
+                .m => |m| {
+                    try v.ld(a, false, rcx, m);
+                    try a.rr(w, &.{0xd3}, ext, rax);
+                },
+            }
             try v.st(a, w, rax, d);
         },
         .setcond => {
             if (inst.cond == .never or inst.cond == .always) return false;
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            try v.ld(a, w, rcx, x);
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            try v.ldS(a, w, rcx, x);
             try a.rr(false, &.{0x31}, rax, rax); // xor eax, eax
-            try a.opd(false, w, &.{0x3b}, rcx, y); // cmp rcx, y
+            try cmpWith(a, v, w, rcx, ys, rdx);
             try a.bytes(&.{ 0x0f, 0x90 + cc(inst.cond), 0xc0 }); // setcc al
             try v.st(a, w, rax, d);
         },
         .movcond => {
             if (inst.cond == .never or inst.cond == .always) return false;
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            const t = bs.at(o.c, n) orelse return false;
-            const f = bs.at(o.e, n) orelse return false;
-            try v.ld(a, w, rax, f);
-            try v.ld(a, w, rcx, t);
-            try v.ld(a, w, rdx, x);
-            try a.opd(false, w, &.{0x3b}, rdx, y);
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            const t = bs.src(o.c, n) orelse return false;
+            const f = bs.src(o.e, n) orelse return false;
+            try v.ldS(a, w, rax, f);
+            try v.ldS(a, w, rcx, t);
+            try v.ldS(a, w, rdx, x);
+            try cmpWith(a, v, w, rdx, ys, rdi);
             try a.rr(w, &.{ 0x0f, 0x40 + cc(inst.cond) }, rax, rcx); // cmovcc rax, rcx
             try v.st(a, w, rax, d);
         },
@@ -818,25 +888,34 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
                 v.drop();
                 return true;
             }
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            try v.ld(a, w, rax, x);
-            try a.opd(false, w, &.{0x3b}, rax, y);
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            try v.ldS(a, w, rax, x);
+            try cmpWith(a, v, w, rax, ys, rcx);
             try a.toOp(&.{ 0x0f, 0x80 + cc(inst.cond) }, o.x);
         },
         .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => {
             const src_n: usize = if (inst.op == .extu_i32_i64 or inst.op == .ext_i32_i64) 4 else 8;
             const dst_n: usize = 12 - src_n;
             const d = bs.at(o.d, dst_n) orelse return false;
-            var s = bs.at(o.a, src_n) orelse return false;
-            switch (inst.op) {
-                .extu_i32_i64, .extrl_i64_i32 => try v.ld(a, false, rax, s),
-                .ext_i32_i64 => try a.opd(false, true, &.{0x63}, rax, v.get(s, 4)), // movsxd
-                .extrh_i64_i32 => {
-                    s.disp += 4;
-                    try a.load(false, rax, s);
+            const s = bs.src(o.a, src_n) orelse return false;
+            switch (s) {
+                .i => |c| try a.movImm(rax, switch (inst.op) {
+                    .extu_i32_i64, .extrl_i64_i32 => c & 0xffff_ffff,
+                    .ext_i32_i64 => @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(c)))))),
+                    .extrh_i64_i32 => c >> 32,
+                    else => unreachable,
+                }),
+                .m => |m| switch (inst.op) {
+                    .extu_i32_i64, .extrl_i64_i32 => try v.ld(a, false, rax, m),
+                    .ext_i32_i64 => try a.opd(false, true, &.{0x63}, rax, v.get(m, 4)), // movsxd
+                    .extrh_i64_i32 => {
+                        var hi = m;
+                        hi.disp += 4;
+                        try a.load(false, rax, hi);
+                    },
+                    else => unreachable,
                 },
-                else => unreachable,
             }
             try v.st(a, dst_n == 8, rax, d);
         },
@@ -845,11 +924,11 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
             const p: u8 = inst.field.pos;
             const len: u8 = inst.field.len;
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
+            const x = bs.src(o.a, n) orelse return false;
             const all: u64 = if (w) std.math.maxInt(u64) else std.math.maxInt(u32);
             const m: u64 = if (len >= bits) all else (@as(u64, 1) << @intCast(len)) - 1;
-            const y = if (inst.op == .deposit) (bs.at(o.b, n) orelse return false) else undefined;
-            try v.ld(a, w, rax, x);
+            const y = if (inst.op == .deposit) (bs.src(o.b, n) orelse return false) else undefined;
+            try v.ldS(a, w, rax, x);
             switch (inst.op) {
                 .extract => {
                     if (p != 0) try a.shiftImm(w, 5, rax, p);
@@ -866,7 +945,7 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
                     const fm = (m << @intCast(p)) & all;
                     try a.movImm(rcx, ~fm & all);
                     try a.rr(w, &.{0x21}, rcx, rax); // and rax, ~mask
-                    try v.ld(a, w, rdx, y);
+                    try v.ldS(a, w, rdx, y);
                     if (p != 0) try a.shiftImm(w, 4, rdx, p);
                     try a.movImm(rcx, fm);
                     try a.rr(w, &.{0x21}, rcx, rdx); // and rdx, mask
@@ -894,9 +973,9 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         .st => {
             if (inst.mem.size == .o) return false;
             const size = inst.mem.size.bytes();
-            const x = bs.at(o.b, n) orelse return false;
+            const x = bs.src(o.b, n) orelse return false;
             const t = bs.at(o.a, size) orelse return false;
-            try v.ld(a, w, rax, x);
+            try v.ldS(a, w, rax, x);
             switch (inst.mem.size) {
                 .b => try a.mem(false, false, &.{0x88}, rax, t),
                 .w => try a.mem(true, false, &.{0x89}, rax, t),
@@ -909,6 +988,17 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         else => return false,
     }
     return true;
+}
+
+/// `cmp reg, y`: an immediate the instruction takes, else `y` as an
+/// operand (a constant that does not fit put in `scratch`).
+fn cmpWith(a: Asm, v: *Vals, w: bool, reg: Reg, y: Src, scratch: Reg) Allocator.Error!void {
+    if (y == .i and (!w or fitsS32(y.i))) {
+        try a.rr(w, &.{0x81}, 7, reg);
+        try a.int(u32, @truncate(y.i));
+        return;
+    }
+    try a.opd(false, w, &.{0x3b}, reg, try v.opdS(a, y, if (w) 8 else 4, scratch));
 }
 
 /// A guest load or store with the TLB's fast path inline: a naturally
@@ -929,9 +1019,14 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     const size = m.size.bytes();
     if (size > n) return false;
     const aw = block.temps.items[inst.args[0].index()].ty == .i64;
-    const addr = bs.at(o.a, if (aw) 8 else 4) orelse return false;
+    const addr = bs.src(o.a, if (aw) 8 else 4) orelse return false;
     const store = inst.op == .guest_st;
-    const val = bs.at(if (store) o.b else o.d, n) orelse return false;
+    // A store's value may be a constant; a load's result is a temp.
+    const val_src: Src = if (store) (bs.src(o.b, n) orelse return false) else .{ .m = bs.at(o.d, n) orelse return false };
+    const val: M = switch (val_src) {
+        .m => |at| at,
+        .i => undefined, // a store's, which `val` is never used for
+    };
 
     const E = interp.Tlb.Entry;
     const ents: i32 = @offsetOf(interp.Tlb, "entries");
@@ -940,7 +1035,7 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     try a.rr(true, &.{0x85}, rdx, rdx);
     const slow1 = try a.fwd(&.{ 0x0f, 0x84 });
     // rax = the address; misaligned: the step.
-    try v.ld(a, aw, rax, addr);
+    try v.ldS(a, aw, rax, addr);
     var slow2: ?u32 = null;
     if (size > 1) {
         try a.byte(0xa8); // test al, size-1
@@ -976,7 +1071,7 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     try a.mem(false, true, &.{0x03}, rax, .{ .base = rdi, .disp = ents + @offsetOf(E, "host") }); // add rax, [host]
     const at = M{ .base = rax, .disp = 0 };
     if (store) {
-        try v.ld(a, w, rcx, val);
+        try v.ldS(a, w, rcx, val_src);
         if (be) switch (m.size) {
             .b, .o => {},
             .w => try a.bytes(&.{ 0x66, 0xc1, 0xc1, 0x08 }), // rol cx, 8
