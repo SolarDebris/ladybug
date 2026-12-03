@@ -682,9 +682,13 @@ pub const Cpu = struct {
     fn evtOne(control: u32, count_now: u64, offset: u64) ?u64 {
         if (control & (1 << 2) == 0) return null;
         const bit: u6 = @intCast((control >> 4) & 0xf);
+        // EVNTI 0: QEMU's MAKE_64BIT_MASK(0, bit - 1) shifts by 65, which
+        // x86-64 takes as 1: the next event is so far ahead its timer never
+        // fires (PLAN.md M30 EX-4, v7a t_smp's first form).
+        if (bit == 0) return null;
         const count = count_now -% offset;
         const target: u64 = @as(u64, 1) << bit;
-        const lower: u64 = if (bit == 0) 0 else (@as(u64, 1) << (bit - 1)) - 1;
+        const lower: u64 = (@as(u64, 1) << (bit - 1)) - 1;
         var next = target - (count & lower);
         if ((count & target != 0) != (control & (1 << 3) != 0)) next += target;
         return next +% offset;

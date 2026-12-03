@@ -1,0 +1,27 @@
+id: midr 414fc0f0
+id: ctr 8444c004
+id: tcmtr 00000000
+id: tlbtr 00000000
+id: mpidr 80000000
+id: revidr 414fc0f0
+id: pfr0 00001131
+id: pfr1 00010001
+id: dfr0 02000505
+id: afr0 00000000
+id: mmfr0 10201105
+id: mmfr1 20000000
+id: mmfr2 01240000
+id: mmfr3 02102211
+id: isar0 02101110
+id: isar1 13112111
+id: isar2 21232041
+id: isar3 11112131
+id: isar4 10011142
+id: isar5 00000000
+id: clidr 0a200023
+id: aidr 00000000
+id: ccsidr_l1d 701fe00a
+id: ccsidr_l1i 201fe00a
+id: ccsidr_l2 711fe07a
+id: csselr 00000002
+DONE 73acad52

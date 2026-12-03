@@ -57,8 +57,11 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         load_at = ram.base + 0x10000;
         dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
     }
-    // One core: QEMU's boot stub runs first, from reset (`writeBootStub`).
-    const stub = desc.boot == .linux and desc.cpus == 1;
+    // QEMU's boot stub runs first, from reset (`writeBootStub`): on one
+    // core, and on several with exact time (a timebase), where QEMU's
+    // -icount turn list has core 0's first turn start at the stub and run
+    // through it (PLAN.md M30 EX-4).
+    const stub = desc.boot == .linux and (desc.cpus == 1 or desc.timebase != null);
     if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
         return b.fail("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
     };
@@ -76,6 +79,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .psci = desc.psci,
         .linux_dtb = if (stub) null else dtb_at,
         .cpus = desc.cpus,
+        .exact_time = desc.timebase != null,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
@@ -100,7 +104,8 @@ pub fn create(b: *Setup) session.Error!*Cpu {
 /// it) at the bottom of RAM, and the core's reset there: r0 0, r1 the
 /// board id (virt's -1: a tree), r2 the tree, then the kernel -- four
 /// instructions a trace from reset has as QEMU's does (PLAN.md M30 EX-4).
-/// One core only, as on the AArch64 frontend.
+/// One core, or several with a timebase: the stub's four instructions are
+/// core 0's, at the start of its first turn, as in QEMU's -icount turn list.
 fn writeBootStub(b: *Setup, at: u32, dtb: u32, entry: u32) session.Error!void {
     const words = [_]u32{
         0xe3a00000, // mov r0, #0

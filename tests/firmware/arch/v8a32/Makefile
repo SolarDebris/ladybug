@@ -10,7 +10,7 @@ FP := -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp
 # t_v82: what QEMU's max adds (FP16, RDM, DotProd, FHM, FCMA, BF16, I8MM,
 # JSCVT, SB; PLAN.md M30 CV-3).
 FPX := -march=armv8.6-a+fp16+fp16fml+bf16+i8mm+dotprod
-TESTS := t_v8 t_v8_t t_v82 t_v82_t
+TESTS := t_v8 t_v8_t t_v82 t_v82_t t_wfe t_wfe_t
 all: $(TESTS:%=build/%.elf)
 build/start.o: $(RT)/start.S
 	@mkdir -p build
@@ -34,6 +34,13 @@ build/t_v82.o: src/t_v82.c $(RT)/rt.h
 build/t_v82_t.o: src/t_v82.c $(RT)/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(FPX) $(FP) -mthumb -c -o $@ $<
+build/t_wfe.o: src/t_wfe.c $(RT)/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c -o $@ $<
+# t_wfe again as Thumb (PLAN.md M30 EX-4).
+build/t_wfe_t.o: src/t_wfe.c $(RT)/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
 build/%.elf: build/%.o build/rt.o build/svc.o build/start.o $(RT)/link.ld
 	ld.lld -T $(RT)/link.ld -o $@ build/start.o $< build/rt.o build/svc.o
 clean:

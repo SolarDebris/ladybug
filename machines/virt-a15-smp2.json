@@ -1,0 +1,38 @@
+{
+  "name": "virt-a15-smp2",
+  "description": "virt-a15 with two Cortex-A15s, as qemu-system-arm -M virt -cpu cortex-a15 -m 256 -smp 2 -icount shift=3,sleep=off has them for a bare -kernel ELF (tests/firmware/arch/v7a t_smp; PLAN.md M30 EX-4): core 0 enters the image in SVC mode, core 1 starts powered off until PSCI's CPU_ON over HVC (QEMU's virt answers PSCI itself for a guest with no EL2 or EL3). The cores take turns as QEMU's round-robin TCG does under -icount; time is QEMU's under -icount shift=3: 8 ns an instruction, the generic timer's 62.5 MHz. The rest as virt-a15.",
+  "arch": "armv7a",
+  "cpu": "cortex-a15",
+  "cpus": 2,
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "256M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000",
+    "msi_base": "0x08020000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm"
+      }
+    }
+  ],
+  "unmapped": "log",
+  "psci": true,
+  "timebase": { "tick_ns": 8, "count_hz": 62500000 }
+}

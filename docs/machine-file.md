@@ -30,7 +30,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
 | `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
 | `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |
-| `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI; on AArch64 a WFE with no event pending and the exclusive monitor clear, as QEMU 11's) or yields (YIELD), and a kick -- a timer armed that becomes the soonest, a TLB maintenance broadcast, PSCI CPU_ON/OFF, a UART's received byte read -- ends it with every other core's next turn (QEMU 11's rr_kick_vcpu_thread); the clock is all the cores' instructions together, from the AArch64 machine's `timebase.boot_ticks` (QEMU's six-instruction `-kernel` boot stub) (PLAN.md M29 EX-1). Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
+| `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI; on AArch64 and the A32 cores a WFE with no event pending and the exclusive monitor clear, as QEMU 11's) or yields (YIELD), and a kick -- a timer armed that becomes the soonest, a TLB maintenance broadcast, PSCI CPU_ON/OFF, a UART's received byte read -- ends it with every other core's next turn (QEMU 11's rr_kick_vcpu_thread); the clock is all the cores' instructions together, from the AArch64 machine's `timebase.boot_ticks` (QEMU's six-instruction `-kernel` boot stub) (PLAN.md M29 EX-1). Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
 | `initrd` | RISC-V with `"boot": "linux"`: an initramfs (QEMU's `-initrd`), relative to the machine file, loaded where QEMU's riscv_load_initrd puts it (the kernel's address plus half of RAM, at most 128 MiB) and named in the device tree's `/chosen` (`linux,initrd-start`/`-end`, added to the `dtb`). The kernel unpacks it over its built-in initramfs: how tests/firmware/fuzz/machines/fz-linux-rv32.json adds a program and an inittab without rebuilding the kernel (PLAN.md M23 FZ-2). |
 | `idau_nsc` | With `"armsse"`: the security controller's NSCCFG, 0-3 (bit 0 lets the Secure code region 0x1xxxxxxx be Non-secure callable, bit 1 the Secure RAM region 0x3xxxxxxx). Fixed for the run: ladybug does not model the NSCCFG register itself. |
 
@@ -104,8 +104,23 @@ no `bios` starts from reset as QEMU's `-kernel` does: QEMU's boot stub at
 the bottom of RAM (hw/arm/boot.c's -- on AArch64 six instructions loading
 x0 with the tree, clearing x1-x3 and branching to the Image; on AArch32
 four, r0 0, r1 -1, r2 the tree, then the kernel), so a trace's first lines
-are the stub's, as QEMU's are. With several cores the stub is time, not
-instructions (`timebase.boot_ticks`) (PLAN.md M30 EX-4).
+are the stub's, as QEMU's are. With several cores the AArch64 stub is
+time, not instructions (`timebase.boot_ticks`); the AArch32 one with a
+`timebase` runs on core 0 from reset, as QEMU's -icount turn list has it
+(PLAN.md M30 EX-4).
+
+An `"armv7a"` machine with a `timebase` (`{ "tick_ns": 16, "count_hz":
+62500000 }` is QEMU's `-icount shift=4`) has exact time, as the AArch64
+core with one: CNTPCT, CNTVCT and the CP15 timer registers are read and
+written at the instruction's own count (QEMU's ARM_CP_IO), the timers are
+deadlines of the scheduler as QEMU's timer list holds them, a faulting
+instruction's time is QEMU's icount's, and an Inner Shareable TLB
+maintenance operation kicks every core. On the ARMv7-A and ARMv8-A AArch32
+cores WFE is QEMU 11's helper_wfe on one core or several -- an event
+pending (SEV, SEVL on ARMv8, the event stream) is taken, the exclusive
+monitor set goes on, else the core halts until an event or an interrupt --
+and the Cortex-A15's identification registers and ACTLR are QEMU's
+(PLAN.md M30 EX-4).
 
 ## MIPS
 

@@ -8161,6 +8161,112 @@ bytes show brings ladybug closer; the cause goes beside it here.
   in M29's note compares an -icount run with a real-time one; the two-CPU
   timestamps can only be judged against an -icount reference.
 
+**EX-4, WFE and the A32 generic timer: design (2026-12-03, the second
+coder).** From the not-done paragraph above, with QEMU 11.1.1's sources
+(target/arm/tcg/op_helper.c helper_wfe/helper_sev/gt_recalc_one_evt,
+translate.c's trans_WFE/SEV/SEVL, helper.c's gt_* and ACTLR, cpu32.c's
+cortex_a15_initfn, hw/arm/boot.c, system/vl.c's -seed) and M29's scratch
+QEMU with the turn log, judged by armv7's two-CPU turn list against QEMU's
+(-icount shift=4) and by its console:
+- *Exact time on the A32 core* (a `timebase` on the machine, `exact_time`):
+  the timer registers (CNTPCT, CNTVCT by MRRC, CNTP/CNTV_TVAL/CTL/CVAL) read
+  and written at the instruction's own count (the clock brought up
+  mid-block, `+1`, as the A64 core's `syncClock`); a faulting instruction's
+  time as QEMU's icount (a helper's UNDEFINED takes its time, a memory abort
+  none: `exceptionTimed`); a TLBI*IS kicks every core (QEMU's
+  async_safe_run_on_cpu -- M29 SP-3 took the kick out because without exact
+  time it cost 600 s; with QEMU's turns it is QEMU's 31 guest seconds).
+- *The timer list:* a TVAL/CVAL write re-arms (the scheduler hears of it
+  when it heads this core's two timers), a CTL write only when ENABLE
+  toggles, and a masked timer is still a deadline (`nextDue`): the A64
+  core's three fixes.
+- *WFE, SEV, SEVL:* the common lifter hands the hint to the `yield` helper
+  (pc, hint): WFE on ARMv7-A/ARMv8-A (QEMU's V6K) ends its block and is
+  helper_wfe on one core or several (an event taken; PL0's nTWE trap on
+  ARMv8; the exclusive monitor set goes on; else halt, `sleeping = .wfe`,
+  with the event stream's timer armed); SEV sets every core's event
+  register and goes on; SEVL (ARMv8 only: `Op.sevl`, a NOP before) this
+  core's. YIELD as before (several cores only).
+- *The boot:* the tree QEMU passes (`.qemu.dtb`, dumpdtb as for armv8) and
+  QEMU's A32 -kernel stub executed on core 0 from reset (not boot_ticks:
+  QEMU's turn list has core 0's first turn start at 0x40000000 and run
+  through it).
+- *Checks:* v7a t_smp (two A15s, PSCI CPU_ON: SEV/WFE across the cores, a
+  pending SGI waking a masked WFE, the event stream, the monitor, and how
+  many times each WFE loop goes round -- 2/2/2/1 on QEMU, 1/1/1/0 with
+  M29's WFE-as-yield), v8a32 t_wfe/t_wfe_t (SEVL, one core), the
+  armsr_armv7.py --smp 2 console against QEMU's -icount console in a new
+  gate check, and the two-CPU fingerprint re-recorded for its cause.
+
+**EX-4, WFE and the A32 generic timer: results (2026-12-03).**
+- *Turn lists.* QEMU's (`-icount shift=4,sleep=off`, the scratch build with
+  its start-up kick absorbed, as M29's reference runs) and ladybug's agree
+  turn for turn for **16,454 turns, 2,065,535,231 instructions** -- the
+  zImage's decompressor (2.045G on core 0 alone), the kernel's early boot,
+  core 1's bring-up by PSCI at 2.0598G and both cores to the device probes.
+  Before (M29's A32 core: no exact time, WFE a yield, the machine's own
+  tree) the lists were not comparable at all. Found on the way, each by the
+  first state that differed between QEMU's `-d exec,nochain,cpu` log and
+  ladybug's trace (scratch qcmp.py: each QEMU TB's entry state against the
+  ladybug line before its pc):
+  1. the Cortex-A15's ID registers were ladybug's own: ID_MMFR3's
+     maintenance-broadcast field 1 made Linux's tlb_ops_need_broadcast()
+     send TLB maintenance by IPI; CCSIDR answered one geometry for every
+     level; ID_MMFR0/1/2, ID_ISAR0-4, ID_PFR1, ID_DFR0, REVIDR differed.
+     Now QEMU's (cortex_a15_initfn, less EL2/EL3's fields as virt clears
+     them; `Model.ids`), read back by a new v7a test, t_idregs, traced;
+  2. ACTLR: QEMU's is a constant (reset_auxcr, 0) that ignores writes;
+     Linux's secondary_startup read back the SMP bit it set (the A15 only,
+     with its `ids`);
+  3. the tree's /chosen rng-seed: QEMU writes 32 random bytes into the tree
+     at every reset (qemu_fdt_randomize_seeds), after dumpdtb, so two QEMU
+     runs differ from the kernel's of_fdt_crc32 on -- and with them every
+     random value the kernel draws. `-seed 1` makes them QEMU's every run:
+     machines/virt-a15-linux-smp2.qemu.dtb is the tree in guest memory after
+     reset (the monitor's pmemsave), and armsr_armv7.py --smp 2 runs QEMU
+     with `-seed 1`. (A finding for armv8 too: its turn lists parted at
+     18.8M where cpu 1's BPF JIT got another size -- bpf_jit_binary_alloc
+     places a program at a random offset; its QEMU runs have no -seed. Not
+     followed here.)
+  4. QEMU's EVNTI 0 never wakes WFE: gt_recalc_one_evt's
+     MAKE_64BIT_MASK(0, bit - 1) shifts by 65, which x86-64 takes as 1, so
+     the next event is ~2^63 ticks away (t_smp's first form hung on QEMU);
+     both cores now arm no wake for it.
+  Where the lists part: QEMU's turn at 2,065,535,231 runs 1,321 instructions
+  on cpu 0, ladybug's 2,274; the states parted earlier, at 2.0644G, where
+  the kernel probes the PL061 GPIO at 0x09030000 (its peripheral ID reads
+  0x61 on QEMU, 0 here: the machine has no PL061). The kernel goes on to the
+  PCIe host bridge (ECAM at 0x3f000000, QEMU's 1b36:0008 at 00:00.0) and 32
+  empty virtio-mmio transports (magic "virt", device ID 0), neither of which
+  the machine has either -- the next item for armv7 and armv8 alike (see
+  Not done).
+- *Console.* armsr_armv7.py --smp 2 now runs QEMU with -icount shift=4,
+  sleep=off, -rtc base=2026-10-01T00:00:00,clock=vm and -seed 1; two stock
+  qemu-system-arm runs and the turn-log build's give the same console to the
+  first input (133 lines, 130 timestamped), which is
+  expected/armsr-armv7-smp2.qemu.console now (it was a real-time run).
+  ladybug's console: the first **68 lines** QEMU's, 68 of 130 timestamps
+  equal (M29's console against the same: the first 26 lines, 53 timestamps,
+  most of them 0.000000), the first different QEMU's PL011 line, where
+  ladybug's kernel reports the missing PL061. The boot takes 139 s
+  (ReleaseFast) to the shell. Gate: a32-smp-console (`--agree 68`: the
+  first 68 lines must be QEMU's; the expected/...ladybug.console record is
+  this run's).
+- *Suite.* v7a 20/20 (t_idregs traced, t_smp UART only, as a64's t_smp3),
+  v8a32 6/6 (t_wfe, t_wfe_t traced: SEVL, SEV, the monitor, the event stream
+  on one core). Unit tests in a/cpu.zig: WFE/SEV/SEVL, the timer list, the
+  IS TLBI's kick, the A15's IDs and ACTLR.
+- *Re-recorded.* expected/armsr-armv7-smp2.kernel.sha1 (ladybug-own, both
+  cores, 20 chunks, all changed from chunk 0): QEMU's -kernel boot stub now
+  runs on core 0 from reset, four lines before the zImage's -- the turn list
+  above shows the new schedule is QEMU's for 2.06G instructions, these 20M
+  among them (core 0's decompressor). expected/armsr-armv7-smp2.qemu.console
+  (QEMU's -icount run, above) and .ladybug.console (a record).
+- *Single core.* WFE now halts on one core as QEMU's does (it was a NOP),
+  and ends its block. No single-core A32 trace the gate holds executes a
+  WFE that halts: v7a/v8a32's traces are unchanged (t_wfe's are new), the
+  one-core Linux boots have no gated trace.
+
 **EX-4 gate (2026-12-03, Debug against ReleaseFast, a fresh worktree, all
 five commits).** 1 failed, 0 skipped: esp32-isa's t_smp, whose reference is
 the fork run live, differed at its line 723 (a CCOUNT read) while the gate

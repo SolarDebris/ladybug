@@ -271,6 +271,13 @@ tracecheck.json):
                  shell, the whole console QEMU 11's -icount one byte for
                  byte, every timestamp (PLAN.md M30 EX-4; the ReleaseFast
                  build; skipped without firmware/build_riscv32.sh's images)
+  a32-smp-console
+                 linux/armsr_armv7.py --smp 2: armsr armv7 on two A15s to
+                 the shell, its console to the first console input against
+                 QEMU 11's -icount one (-seed 1) line for line, timestamps
+                 included -- the first 68 lines, to QEMU's PL061, which the
+                 machine does not have (PLAN.md M30 EX-4; the ReleaseFast
+                 build; skipped without the image)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -714,6 +721,12 @@ CHECKS = [
                                   "--machine", f"{REPO}/machines/virt-a15-linux-smp2.json",
                                   f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin"],
       mem=1, est=230),
+    # ... and its boot to the shell, the console to the first input QEMU
+    # -icount's line for line to QEMU's PL061 (PLAN.md M30 EX-4).
+    C("a32-smp-console", [f"{HERE}/linux/armsr_armv7.py", "--smp", "2", "--ladybug", "{ref}",
+                          "--record", "{scratch}/armv7-smp2.console", "--timeout", "1200",
+                          "--compare", f"{HERE}/linux/expected/armsr-armv7-smp2.qemu.console", "--agree", "68"],
+      mem=1, est=150),
     # ... and on the GICv3, a redistributor per core (PLAN.md M25 MC-1).
     C("a64-smp-gicv3-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.kernel.sha1",
                                         "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",

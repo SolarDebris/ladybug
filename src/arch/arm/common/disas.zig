@@ -293,7 +293,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .rfe => try w.print("{s} {s}{s}", .{ ldmSuffix(i.imm2), reg_names[i.rn], if (i.imm2 & 1 != 0) "!" else "" }),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),
         .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
-        .isb, .sb, .nop, .yield, .wfe, .wfi, .sev, .clrex, .sg => {},
+        .isb, .sb, .nop, .yield, .wfe, .wfi, .sev, .sevl, .clrex, .sg => {},
         .undefined => try w.print(" 0x{x}", .{i.raw}),
         .vfp, .vldst, .vxfer => unreachable, // formatted above
     }

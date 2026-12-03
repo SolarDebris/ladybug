@@ -237,8 +237,9 @@ pub const HelperId = enum(u32) {
     /// (cpsr, target): RFE -- CPSR = `cpsr` (the instruction set too),
     /// then branch to `target`.
     rfe,
-    /// (pc): WFE or YIELD on one of several cores: its turn ends (A
-    /// profile, `Target.smp`).
+    /// (pc, hint): the A profile's hints -- YIELD (1) on one of several
+    /// cores, its turn ends (`Target.smp`); WFE (2), SEV (4), SEVL (5) as
+    /// QEMU 11's helpers have them (PLAN.md M30 EX-4).
     yield,
     /// (accumulator, data, bytes | castagnoli << 8) -> value: ARMv8-A's
     /// CRC32 and CRC32C (`crc32Helper`, the same for every core). Pure.
@@ -1197,14 +1198,25 @@ const L = struct {
                 try self.call(.setend, null, &.{try self.c(i.imm)}, .{ .writes_globals = false });
                 break :blk .end;
             },
+            // YIELD on one of several cores ends its turn (QEMU's
+            // DISAS_YIELD); WFE on the A profile from ARMv6K (QEMU's
+            // DISAS_WFE: helper_wfe, then the TB ends), on one core or
+            // several. SEV and SEVL set event registers and go on
+            // (helper_sev, gen_event_reg). PLAN.md M30 EX-4.
             .yield, .wfe => blk: {
-                if (!self.smp) break :blk .next;
+                const wfe = i.op == .wfe and self.a_arch != null and self.a_arch.?.atLeast(.v7a);
+                if (!self.smp and !wfe) break :blk .next;
                 try self.b.movi(.i32, self.g.r[15], self.next);
-                try self.call(.yield, null, &.{try self.c(self.pc)}, .{});
+                try self.call(.yield, null, &.{ try self.c(self.pc), try self.c(if (i.op == .wfe) 2 else 1) }, .{});
                 try self.b.exitTb(0);
                 break :blk .jumped;
             },
-            .it, .nop, .sev, .pld, .dmb, .dsb => .next,
+            .sev, .sevl => blk: {
+                if (self.a_arch == null or !self.a_arch.?.atLeast(.v7a)) break :blk .next;
+                try self.call(.yield, null, &.{ try self.c(self.pc), try self.c(if (i.op == .sev) 4 else 5) }, .{});
+                break :blk .next;
+            },
+            .it, .nop, .pld, .dmb, .dsb => .next,
             // ISB: whatever came before must be visible to the next fetch,
             // so end the block.
             .isb, .sb => .end,

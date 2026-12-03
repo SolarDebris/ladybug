@@ -71,7 +71,10 @@ ARCHES = {
         trace="pc r0-r12 sp lr cpsr  (as A32; --trace-sys adds SCTLR/TTBR/DACR)",
         oracle="oracle_a32.py", omachine="virt", oflags=["--mem", "256"],
         qemu_extra=["-icount", "shift=3,sleep=off"],   # as a32's
-        lmachine="../../../machines/virt-a15.json"),
+        lmachine="../../../machines/virt-a15.json",
+        # t_smp has two cores, core 1 started by PSCI (PLAN.md M30 EX-4).
+        qemu_test_extra={"t_smp": ["-smp", "2"]},
+        lmachines={"t_smp": "../../../machines/virt-a15-smp2.json"}),
     # ARMv8-A's AArch32 on QEMU's 32-bit `max` (PLAN.md M29 CV-1).
     "v8a32": dict(
         dir="v8a32", make=["make", "-s"],
@@ -301,9 +304,9 @@ UNICORN_UNSUPPORTED = {"t_modes", "t_mmu", "t_gic_timer", "t_asid", "t_lpae",
 # `oracle_retries` overrides it (Malta's, on -icount, needs none).
 ORACLE_RETRIES = 2
 
-# t_cnthctl reads the counters (QEMU's real time); t_smp3's two cores
-# interleave as each scheduler has them.
-TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3", "t_cnthctl", "t_smp3", "t_smp4"}
+# t_cnthctl reads the counters (QEMU's real time); t_smp3's two cores (and
+# v7a t_smp's) interleave as each scheduler has them.
+TIMING_DEPENDENT = {"t_irq", "t_gic_timer", "t_gic2", "t_timer", "t_gicv3", "t_cnthctl", "t_smp3", "t_smp4", "t_smp"}
 FIRMWARE = os.path.dirname(HERE)
 
 
