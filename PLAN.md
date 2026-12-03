@@ -8138,6 +8138,40 @@ bytes show brings ladybug closer; the cause goes beside it here.
   experiment is kept as a patch in the coder's notes, not in the tree; the
   next step is the fresh turn's time against the fork's icount (gdb: the
   APP_CPU's first turn ran its budget, the trace shows one line less).
+- *Not done: WFE and the A32 generic timer as QEMU 11's.* Left for its
+  size, after the others were gated. What it needs, from the A64 core's
+  versions (M29 EX-1, and this item's timer fixes): the A32 core's exact
+  time (`timebase` on machines/virt-a15-linux-smp2.json: tick 16, 62.5 MHz,
+  boot_ticks 4 -- the A32 stub's four instructions); CNTPCT/CNTVCT and
+  the CP15 timer registers read and written at the instruction's own count
+  (the clock brought up mid-block, `+1` as on A64; today `last_retired`,
+  the block's start); the scheduler told of a channel's timer_mod (CVAL or
+  TVAL written, CTL only when ENABLE toggles) and a masked timer still a
+  deadline; WFE as helper_wfe (an event pending taken; the exclusive
+  monitor set: go on; else halt until an event or an interrupt, the event
+  stream armed), SEV setting every core's event register -- which needs the
+  common A32 lifter to hand the hint to the helper (today WFE and YIELD are
+  one `yield`, SEV a no-op); the tree QEMU passes (a .qemu.dtb, as for
+  armv8); and armsr_armv7.py --smp 2 under -icount shift=4 with its QEMU
+  console re-recorded. What QEMU 11 does there, from its turn list (the
+  scratch build, qemu-system-aarch64 -M virt,highmem=off -cpu cortex-a15
+  -smp 2 -icount shift=4,sleep=off): 3.1M turns in the first 120 s of host
+  time, its console at 71 guest seconds still loading modules -- the
+  -icount boot is long in guest time on QEMU too, so the 15 s against 0.4
+  in M29's note compares an -icount run with a real-time one; the two-CPU
+  timestamps can only be judged against an -icount reference.
+
+**EX-4 gate (2026-12-03, Debug against ReleaseFast, a fresh worktree, all
+five commits).** 1 failed, 0 skipped: esp32-isa's t_smp, whose reference is
+the fork run live, differed at its line 723 (a CCOUNT read) while the gate
+loaded the machine -- 4/4 alone, on the same builds. New checks:
+rv32-smp-console (identical to QEMU's), riscv-trap-fuzz and
+riscv64-trap-fuzz (0 of 30), a64-boot-stub (250,000 instructions from
+reset). Fingerprints: armsr-armv8-smp2 and armsr-armv8-gicv3-smp2
+re-recorded (above); every other kernel fingerprint unchanged and agreeing,
+the QEMU-recorded ones among them (rv32, rv64, gc, h, the secure chain,
+Malta, x86, Xtensa, the ESP32/S3/C3); trace 122 of 122, arch all (a64 27/27,
+riscv 20/20, riscv64 25/25), snapboot 8 identical, unit 999 of 999.
 
 ## 5. Lessons carried over
 
