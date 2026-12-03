@@ -7289,7 +7289,10 @@ allowed here, and only with the cause written beside it.
   page-to-blocks index (M26: O(cache) per call); the per-block cost in
   `chainStep`; the TLB flush on every core switch (a TLB per core);
   armv7's 3.5x and the secure chain's 5.7x by profile. Target: every
-  Linux boot at 3x QEMU or better, traces unchanged.
+  Linux boot at 3x QEMU or better, traces unchanged. *(Done 2026-12-02, but
+  for the target: SP-3 results below -- armv7-smp2 from 108x (an EX-1
+  regression) to 5.4x, xtensa 3.8x to 2.1x, malta-be 5.1x to 4.1x; the
+  rest 3.5-7x.)*
 - **CV-1. ARM coverage.** ARMv8's AArch32 additions (LDA/STL and the
   exclusives' acquire/release forms, CRC32, AES/SHA, VSEL, VMAXNM,
   VRINT, VCVTA...) on the A64 core's AArch32 EL0 and on the v8 A32
@@ -7807,6 +7810,144 @@ the A64 core; GICv4 (virtual LPIs, VMAPP...) -- QEMU's virt GIC is v3 by
 default; the ICC_*_EL3 registers on a GICv3 with EL3 (no such machine);
 the physical ICC_AP0R1-3/AP1R1-3 still read as zero where QEMU (five
 priority bits) has no such registers.
+
+**SP-3 design (2026-12-02).** M26's harness and method (`bench.py
+--boots`, ReleaseFast, alternating runs, medians), with one change: the
+builds compared run interleaved in one session (`--ladybug A B`), every
+commit timed against its parent, because this host's background load
+(a browser's tabs, 2-3 cores busy) moved a build's time by up to 15%
+between sessions. Profiles by src/hostprof.zig (tools/hostprof.py, and
+per-instruction sample counts inside a function where the flat profile
+was not enough). The reference for "what runs" is afa6d1f: every change
+is one that cannot change a trace, and the gate runs against afa6d1f's
+ReleaseFast build. The items as the spec has them, each kept only if it
+measured.
+
+**SP-3 results (2026-12-02).** The table: `bench.py --boots --runs 3`,
+afa6d1f (*before*) and 430e2e4 (*after*: SP-3's code but for 47c7dae,
+which moves the computed exits' links to the heap) interleaved with QEMU
+in one session, seconds to the end point, medians (armv7-smp2's *before*
+from the baseline session, 3 runs: 596-600 s).
+
+| boot (end point) | QEMU | before | ratio | after | ratio |
+|---|---|---|---|---|---|
+| armv7 (press Enter) | 5.37 | 19.79 | 3.69x | 19.31 | 3.60x |
+| armv7-smp2 | 5.53 | 599.17 | 108.4x | 29.78 | 5.38x |
+| armv8 | 6.34 | 10.34 | 1.63x | 9.97 | 1.57x |
+| armv8-smp2 | 4.28 | 15.45 | 3.61x | 14.80 | 3.45x |
+| armv8-gicv3 | 6.35 | 10.58 | 1.66x | 10.40 | 1.64x |
+| armv8-gicv3-smp2 | 4.42 | 14.68 | 3.32x | 15.40 | 3.48x |
+| arm64-compat (login) | 0.72 | 3.93 | 5.44x | 3.92 | 5.42x |
+| arm64-kvm (host login) | 0.77 | 4.17 | 5.42x | 4.25 | 5.54x |
+| arm64-kvm (nested guest's first line) | 1.40 | 6.72 | 4.80x | 6.83 | 4.88x |
+| malta-be (press Enter) | 3.61 | 18.31 | 5.07x | 14.82 | 4.10x |
+| malta-le | 4.05 | 18.42 | 4.54x | 16.39 | 4.04x |
+| rv32 (login) | 1.80 | 7.81 | 4.34x | 7.20 | 4.00x |
+| rv32-smp2 | 2.20 | 12.03 | 5.48x | 11.71 | 5.33x |
+| rv64 | 1.24 | 6.32 | 5.10x | 6.34 | 5.11x |
+| rv64-smp2 | 1.64 | 10.87 | 6.63x | 10.60 | 6.47x |
+| rv64gc | 1.37 | 7.04 | 5.15x | 6.83 | 4.99x |
+| rv64h (host to lkvm) | 2.00 | 10.16 | 5.08x | 9.75 | 4.87x |
+| rv64h (nested guest's end) | 4.94 | 21.45 | 4.34x | 21.32 | 4.31x |
+| rv64h (login) | 5.01 | 21.84 | 4.36x | 21.70 | 4.34x |
+| x86 microvm (login) | 1.55 | 6.30 | 4.06x | 6.18 | 3.99x |
+| xtensa lx60 (login) | 3.79 | 14.35 | 3.78x | 7.85 | 2.07x |
+| secure chain (login) | 0.83 | 5.03 | 6.04x | 5.95 | 7.14x |
+| esp32 (second reset) | 9.71 | 9.12 | 0.94x | 9.13 | 0.94x |
+| esp32c3 | 0.25 | 0.55 | 2.16x | 0.53 | 2.09x |
+| esp32s3 | 3.99 | 3.38 | 0.85x | 3.23 | 0.81x |
+
+The secure chain's 5.95 is that session's: 5 runs of afa6d1f, the first
+commit, the index's and the last, interleaved, gave 5.13, 5.28, 5.36 and
+5.38 s -- within this host's noise, though the index's upkeep (a hash
+insert per translated page, a list search per freed block) is a plausible
+few percent in a boot that is mostly translation. Every commit's own
+before/after is in its message; what each was:
+
+- *armv7-smp2 was 600 s, a regression of EX-1's* (1d15289). The boot
+  stalled RCU twice (400 and 270 guest seconds) around free_initmem: its
+  stop_machine runs flush_tlb_kernel_range over 10 MiB of initmem, a
+  TLBIMVAAIS per page, and EX-1 had every Inner Shareable TLBI on the A32
+  core kick every core (QEMU 11's async_safe_run_on_cpu cpu_exit): each
+  page ended core 0's turn and gave core 1, spinning in multi_cpu_stop, a
+  whole budget of up to 50M instructions. Found by a scheduler turn log (a
+  scratch patch printing each turn) and bisected to 60489c4 (ddc07f1:
+  28.8 s). QEMU's own two-CPU run takes 0.06 s between those two console
+  lines: it runs without -icount, and its turns are bounded by host time,
+  which ladybug's A32 core does not model (no exact time, no turn list to
+  match). The A32 core's broadcast now reaches the other cores' TLBs
+  without a kick; the A64 core keeps it (its turn lists are QEMU's -icount
+  ones, and arm64's flush_tlb_kernel_range caps its per-page loop). The
+  gate's a32-smp-kernel fingerprint is the first 20M instructions, the
+  decompressor on core 0 alone, which this cannot move.
+- *The page-to-blocks index* (2a04b0d): a code write takes the blocks
+  and traces of the written pages from a per-page index; chains and
+  optimised exits hold a `TbRef` (block and serial) and dropped blocks go
+  on a free list, so dropping needs no scan of the survivors. Xtensa's
+  boot had 54% of its host samples in invalidateWritten/dropDead: 15.7 ->
+  8.1 s.
+- *MIPS and x86 blocks chain* (04c7815, 430e2e4): neither core had a
+  quietBoundary, so every block went back to the loop (35% of malta-be's
+  samples in runLoop). Both now have one, the same tests as their
+  beforeBlock's: malta 21.0 -> 19.1 s, x86 6.6 -> 5.9.
+- *Big-endian guest accesses inline in machine code* (d1a5cd3): the JIT's
+  TLB fast path took only little-endian ones; malta-be's loads and stores
+  all went to their steps (17% of samples): 19.1 -> 17.9 s.
+- *chainStep's per-block cost* (c56d4a7): the device timer's deadline and
+  the health flag read through pointers instead of three indirect calls,
+  and a computed exit's link kept per jump-cache slot instead of built from
+  the target block each time: rv64 7.17 -> 6.60 s, arm64-kvm 4.48 -> 4.05,
+  2-8% elsewhere. The links (80 KiB) first lived in the engine, which a
+  Debug build copies by value onto the stack in places (`inline else =>
+  |c|` over a session's cores): the bindings' pytest suite segfaulted in
+  lb_snapshot_take; they are on the heap since 47c7dae.
+
+The gate (Debug build of 47c7dae against afa6d1f's ReleaseFast build as
+the reference, a fresh worktree with AGENTS.md's prerequisites): 0
+failed, 0 skipped -- trace, trace-opt1 and trace-defer 123 identical of
+123, snapshot 123 restore exactly, fastmem 250, tracejoin 123, jit 246
+identical, snapboot 8, fuzz 17/17, fuzz-boot 3/3, every kernel
+fingerprint agreeing (the two-core ones included), every console check
+the fork's or QEMU's as before, python 102 passed, arch all. (The run
+before 47c7dae failed python, python-harness and esp32s3-psram: the
+links' 80 KiB in the engine, above.)
+
+*Tried and dropped* (each measured interleaved against its parent, no
+gain, not committed):
+
+- *The TLB flush on every core switch.* The two-core boots switch cores
+  every 42 instructions at the median (208k turns in armv8-smp2's first
+  2G instructions, many of them a sleeping core's empty turn), so a TLB
+  per core looked worth having -- but the bound, a build that did not
+  flush at all on a switch (wrong, and armv7-smp2 did not boot), was no
+  faster than flushing: armv8-smp2 17.1/17.3 s, rv64-smp2 10.5/10.8. The
+  refills are not where the turn changes cost.
+- *The JIT counting a budget down inline.* Every run of a multi-core
+  machine has a budget, which sent every `insn_start` of machine code to
+  its step (fast.sInsnStart: a fifth of the two-core boots' samples).
+  Counting it inline moved those samples into the machine code and saved
+  nothing measurable (armv8-smp2 15.6/16.2 s, rv64-smp2 10.5/10.5), and
+  the first form of it (an extra test on the path without a budget) cost
+  the single-core boots 5-15%.
+- *Emptying only a dropped block's jump-cache slot* rather than the whole
+  jump cache on every drop and code write: no change on any boot.
+
+*Not done -- the 3x target.* Reached by xtensa (2.1x), armv8 and
+armv8-gicv3 (1.6x) and the ESP boards; the rest are 3.5-5.5x, the secure
+chain 6x. What their profiles show now: the JIT's own code is the
+largest single line (15-35%), then the engine's loop (10-15%: computed
+exits that miss the jump cache, boundaries that are not quiet -- an
+interrupt, a timer, a remap), chainStep (6-10%), lookup with its fetch
+translation (4-7%; RISC-V's page walk under it, mapVa, another 5%), and
+on the translation-bound boots (the secure chain, arm64-kvm) the
+translation pipeline itself -- lifting, verifying, optimising, compiling,
+libc's malloc under all of them (10-12% of the secure chain's samples).
+None is one fix: the next pass is the JIT's code quality (it calls a
+step for every op it does not inline) and the cost of a translation.
+The two-core boots are 1.5-2x their one-core boot's time, mostly from
+the turn count itself (above); armv7-smp2's timestamps still run ahead
+of QEMU's (15 guest seconds to the prompt against QEMU's 0.4), since its
+schedule is not QEMU's (EX-1's "not done").
 
 ---
 
