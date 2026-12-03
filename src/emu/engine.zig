@@ -404,8 +404,11 @@ pub fn Engine(comptime Arch: type) type {
         /// Per jump-cache slot, the link a computed exit takes into the
         /// block there (`chainStep`), made the first time and kept while
         /// that slot holds that block and `link_gen` stands -- so a
-        /// computed exit need not read the block it goes on into.
-        jump_links: [jump_cache_size]chain_mod.Link = @splat(.{}),
+        /// computed exit need not read the block it goes on into. On the
+        /// heap (80 KiB: the engine is copied by value in places), made as
+        /// a run that may chain starts; without it a computed exit does
+        /// not chain.
+        jump_links: ?*[jump_cache_size]chain_mod.Link = null,
         /// How the last block ended, for the next lookup: its direct exit
         /// (to fill or follow `Tb.next`), or a computed branch.
         last_exit: Exited = .none,
@@ -618,6 +621,7 @@ pub fn Engine(comptime Arch: type) type {
 
         pub fn deinit(self: *Self) void {
             self.flush();
+            if (self.jump_links) |j| self.gpa.destroy(j);
             self.cache.deinit(self.gpa);
             self.clearIndex();
             self.page_tbs.deinit(self.gpa);
@@ -1219,6 +1223,12 @@ pub fn Engine(comptime Arch: type) type {
                 self.env.on_insn == null and !self.debug_exact and self.coverage == null and
                 self.on_block == null and self.on_pc == null and self.stop_at == null and
                 self.space.models == null;
+            if (self.chain_quiet and self.jump_links == null) {
+                if (self.gpa.create([jump_cache_size]chain_mod.Link)) |j| {
+                    j.* = @splat(.{});
+                    self.jump_links = j;
+                } else |_| {}
+            }
             defer if (self.tracing()) {
                 if (!self.hold_trace) {
                     const held = self.trace_held != null;

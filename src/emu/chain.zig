@@ -244,7 +244,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 // link while it is that block's (`jump_links`).
                 const slot = jumpSlot(self.arch.pc());
                 const to = self.jump_cache[slot] orelse return 0;
-                const jl = &self.jump_links[slot];
+                const jl = &(self.jump_links orelse return 0)[slot];
                 // Made again, as it was every time before, unless it is
                 // still this block's and would pass every test below that
                 // a fresh one could pass differently.
