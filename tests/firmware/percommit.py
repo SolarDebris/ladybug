@@ -236,6 +236,12 @@ tracecheck.json):
                  without firmware/build_xtensa.sh's toolchain, and the
                  ESP32's against ESP-IDF's objdump, skipped without
                  firmware/build_esp32.sh's)
+  a32-max-fuzz, a32-max-fuzz-t
+                 tools/a32_fuzz_diff.py --max: 40 random programs of what
+                 QEMU's max adds to AArch32 (FP16, RDM, DotProd, FHM, FCMA,
+                 BF16, I8MM, JSCVT, SB), A32 and T32, against QEMU 11's
+                 virt -cpu max, D0-D7/D16-D23 and FPSCR folded into every
+                 line (PLAN.md M30 CV-3)
   riscv-gc-fuzz, riscv64-gc-fuzz
                  tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
                  programs per XLEN against QEMU 11's gc hart, every
@@ -327,10 +333,16 @@ tracecheck.json):
                  S3's AES, SHA (the SHA-512 family), RSA, HMAC, DS and GDMA,
                  its console the fork's byte for byte (the reference build);
                  esp32s3-crypto-kernel, both cores' trace by fingerprint;
-                 esp32s3-psram, the PSRAM app's console (the fork's -m 2M)
+                 esp32s3-psram, the PSRAM app's console (the fork's -m 2M);
+                 esp32s3-psram-oct(-kernel), the app on octal PSRAM (-m 4M
+                 is_octal): console (timestamps masked) and 59M lines
   cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
                  S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
                  app's console and hwtrace lines (no QEMU models them)
+  cv3-bus        bus_check.py: M30 CV-3's -- the nRF52840's SPIM3 hardware
+                 chip select (nrfx), ESP-IDF's spi_master with DMA (GDMA's
+                 SPI2 channel) and i2c_slave answering a master, on the
+                 ESP32-C3 and S3
   esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
                  (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
                  echo and UDP (the reference build)
@@ -475,6 +487,11 @@ CHECKS = [
                            "--xlen", "64"], est=4),
     # ... and random F/D/B programs against QEMU 11 itself, every
     # instruction's x, f and fcsr compared.
+    # QEMU max's AArch32 additions against QEMU 11 itself (PLAN.md M30 CV-3).
+    C("a32-max-fuzz", [f"{TOOLS}/a32_fuzz_diff.py", "--ladybug", "{lb}", "--max", "--programs", "40",
+                       "--length", "20"], est=30),
+    C("a32-max-fuzz-t", [f"{TOOLS}/a32_fuzz_diff.py", "--ladybug", "{lb}", "--max", "--thumb", "--programs", "40",
+                         "--length", "20", "--seed", "2"], est=30),
     C("riscv-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
                         "--bitmanip", "--programs", "30", "--length", "60"], est=60),
     C("riscv64-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
@@ -635,6 +652,14 @@ CHECKS = [
     C("esp32s3-psram", [f"{HERE}/linux/esp32s3_apps.py", "psram", "--ladybug", "{lb}"], mem=1, est=40),
     # Its trace from reset, both cores, by the fork's fingerprint: the first
     # 77M of 81.8M (ladybug's agrees through 77,897,413; PLAN.md M29 CV-2).
+    # ... and on octal PSRAM (PLAN.md M30 CV-3): the console (its log
+    # timestamps from 258 ms on masked) and both cores' trace from reset by
+    # the fork's fingerprint, the first 59M lines.
+    C("esp32s3-psram-oct", [f"{HERE}/linux/esp32s3_apps.py", "psram-oct", "--ladybug", "{lb}"], mem=1, est=40),
+    C("esp32s3-psram-oct-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "59000000",
+                                   "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-psram-oct.kernel.sha1",
+                                   "--machine", f"{REPO}/machines/esp32s3-psram-oct.json",
+                                   f"{REPO}/firmware/images/esp32s3/psram-oct/flash.bin"], mem=1, est=200),
     C("esp32s3-psram-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "77000000",
                                "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-psram.kernel.sha1",
                                "--machine", f"{REPO}/machines/esp32s3-psram.json",
@@ -642,7 +667,11 @@ CHECKS = [
     # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
     # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
     # on busdev.lua's devices; skipped without the images.
-    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}"], mem=1, est=60),
+    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52,esp32c3,esp32s3"], mem=1, est=60),
+    # ... and M30 CV-3's: SPIM3's hardware chip select, GP-SPI2 by GDMA,
+    # the C3/S3 I2C as a slave.
+    C("cv3-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52-spim3,esp32c3-bus2,esp32s3-bus2"],
+      mem=1, est=60),
     # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
     # io/netpeer.py (no QEMU has it); skipped without the image.
     C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),

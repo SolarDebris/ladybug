@@ -44,6 +44,14 @@ APPS = {
                    max_insns=600_000_000),
     "psram": dict(mark=b"psram: done", end="failed\r\n", machine="esp32s3-psram.json", qemu="-m 2M",
                   max_insns=600_000_000),
+    # M30 CV-3: the psram app built for octal PSRAM, on the fork's octal chip.
+    # Its log timestamps from the memory test's end on differ (a ROM CCOUNT
+    # delay loop leaves at another iteration, 59.4M lines in: the two-core
+    # schedule, EX's), so they are compared with the stamps masked and
+    # the stamps that differ counted.
+    "psram-oct": dict(mark=b"psram: done", end="failed\r\n", machine="esp32s3-psram-oct.json",
+                      qemu="-m 4M -global driver=ssi_psram,property=is_octal,value=true",
+                      max_insns=600_000_000, mask_stamps=True),
 }
 
 
@@ -95,6 +103,13 @@ def main(argv=None):
         return 0
     with open(os.path.join(HERE, "expected", f"esp32s3-{a.app}.qemu.console"), "rb") as f:
         want = f.read()
+    if app.get("mask_stamps") and console != want:
+        import re
+        stamp = re.compile(rb"^([IWE]) \(\d+\)", re.M)
+        n = sum(1 for x, y in zip(console.split(b"\n"), want.split(b"\n")) if x != y)
+        if stamp.sub(rb"\1 (-)", console) == stamp.sub(rb"\1 (-)", want):
+            print(f"{name}: the console is the fork's but for {n} log timestamps, {len(want)} bytes")
+            return 0
     if console == want:
         print(f"{name}: the console is the fork's, {len(want)} bytes")
         return 0

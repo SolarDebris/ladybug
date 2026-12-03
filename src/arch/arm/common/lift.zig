@@ -713,6 +713,22 @@ const L = struct {
     fn fpLoadStore(self: *L) !Flow {
         const l = self.i.fp.ls;
         try self.fpCheck();
+        if (l.hp) {
+            // VLDR/VSTR.16: one aligned halfword, zero-extended into Sd /
+            // Sd's bottom half (QEMU's MO_UW | MO_ALIGN).
+            const base = if (l.rn == 15) try self.c(self.pcRead() & ~@as(u32, 3)) else try self.reg(l.rn);
+            const addr = try self.bin(.add, base, try self.c(@bitCast(l.offset)));
+            const mo = ir.MemOp{ .size = .w, .align_required = true };
+            const v = try self.tmp();
+            if (l.load) {
+                try self.b.guestLoad(.i32, v, addr, mo);
+                try self.b.storeState(.i32, v, self.fpWord(l.first), .{ .size = .l });
+            } else {
+                try self.b.loadState(.i32, v, self.fpWord(l.first), .{ .size = .l });
+                try self.b.guestStore(.i32, addr, v, mo);
+            }
+            return .next;
+        }
         const per: u32 = if (l.dp) 2 else 1;
         const first_word: u32 = @as(u32, l.first) * per;
         const words: u32 = @as(u32, l.count) * per;
@@ -761,6 +777,15 @@ const L = struct {
         if (!sys) try self.fpCheck();
         switch (self.i.fp.xfer) {
             .core_single => |x| return self.fpMove(x.to_core, x.rt, x.s),
+            .core_half => |x| {
+                const v = try self.tmp();
+                if (x.to_core) {
+                    try self.b.loadState(.i32, v, self.fpWord(x.s), .{ .size = .l });
+                    return self.writeReg(x.rt, try self.bin(.bit_and, v, try self.c(0xffff)));
+                }
+                try self.b.storeState(.i32, try self.bin(.bit_and, try self.reg(x.rt), try self.c(0xffff)), self.fpWord(x.s), .{ .size = .l });
+                return .next;
+            },
             .core_scalar => |x| return self.fpMove(x.to_core, x.rt, @as(u32, x.d) * 2 + x.index),
             .core_pair => |x| {
                 const w0: u32 = if (x.dp) @as(u32, x.m) * 2 else x.m;
@@ -1182,7 +1207,7 @@ const L = struct {
             .it, .nop, .sev, .pld, .dmb, .dsb => .next,
             // ISB: whatever came before must be visible to the next fetch,
             // so end the block.
-            .isb => .end,
+            .isb, .sb => .end,
             .wfi => blk: {
                 try self.b.movi(.i32, self.g.r[15], self.next);
                 try self.call(.wfi, null, &.{try self.c(self.pc)}, .{});

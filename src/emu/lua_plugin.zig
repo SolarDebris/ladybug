@@ -37,7 +37,8 @@
 //!
 //! Sandbox: base (minus load, dofile, loadfile, and collectgarbage beyond
 //! "count"), string, table, math, utf8, and a `require` that loads only
-//! sibling `.lua` files, as text. No io, os, debug, package or coroutine.
+//! sibling `.lua` files (or ones in the script's `lib/`), as text. No io,
+//! os, debug, package or coroutine.
 //! `print` goes to ladybug's stderr. `math.random` is a per-instance
 //! generator that is part of the snapshot. Lua's string-hash seed is fixed
 //! at build time, so `pairs` over string and number keys visits in the same
@@ -888,10 +889,15 @@ fn luaRequire(L0: ?*State) callconv(.c) c_int {
     if (c.lua_getfield(L, -1, nptr) != c.LUA_TNIL) return 1;
     pop(L, 1);
 
+    // The script's own directory, then its `lib` subdirectory (the model
+    // library, plugins/lib, beside the shipped models: PLAN.md M30 CV-3), so
+    // a model can take a library one into its own state -- esp32c3.lua's
+    // GP-SPI2, which is esp_bus.lua's with this script's GDMA.
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}.lua", .{ s.dir, name }) catch return c.luaL_error(L, "require: path too long");
-    const src = std.Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .limited(1 << 22)) catch
-        return c.luaL_error(L, "require '%s': no %s.lua beside the plugin", nptr, nptr);
+    const src = for ([_][]const u8{ "", "lib/" }) |sub| {
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}{s}.lua", .{ s.dir, sub, name }) catch return c.luaL_error(L, "require: path too long");
+        break std.Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .limited(1 << 22)) catch continue;
+    } else return c.luaL_error(L, "require '%s': no %s.lua beside the plugin or in its lib/", nptr, nptr);
     var chunk_buf: [80]u8 = undefined;
     const chunk = std.fmt.bufPrintZ(&chunk_buf, "@{s}.lua", .{name}) catch unreachable;
     const rc = c.luaL_loadbufferx(L, src.ptr, src.len, chunk.ptr, "t");
@@ -2658,6 +2664,7 @@ test "Lua: create sees dev and args, require loads siblings, the sandbox holds" 
     try testing.expectEqual(1, try ts.load(0x4000_0050)); // no io/os/debug/load...
     try testing.expectEqual(0, try ts.load(0x4000_0054)); // require "../evil" refused
     try testing.expectEqual(0, try ts.load(0x4000_0058)); // collectgarbage("collect") refused
+    try testing.expectEqual(15, try ts.load(0x4000_00e0)); // lib/libmod.lua, and its lib/libmod2.lua
     try ts.sys.space.store(0x4000_0010, 8, .little, 0xdead_beef_1234);
     try testing.expectEqual(0xdead_beef_1234, try ts.sys.space.load(0x4000_0010, 8, .little));
 }

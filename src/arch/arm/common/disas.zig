@@ -131,6 +131,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .xfer => |x| return formatFpXfer(w, x),
         .none => {},
     }
+    if (i.op == .neon and neon.isMax(i.imm)) return neon.formatMax(w, i.imm);
     if (i.op == .neon and neon.isV8(i.imm)) return neon.formatV8(w, i.imm);
     var mbuf: [16]u8 = undefined;
     const mn = mnemonic(i, &mbuf);
@@ -292,7 +293,7 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
         .rfe => try w.print("{s} {s}{s}", .{ ldmSuffix(i.imm2), reg_names[i.rn], if (i.imm2 & 1 != 0) "!" else "" }),
         .cpsie, .cpsid => try w.print(" {s}{s}", .{ if (i.imm & 2 != 0) "i" else "", if (i.imm & 1 != 0) "f" else "" }),
         .dmb, .dsb => try w.print(" {s}", .{barrierOption(i.imm)}),
-        .isb, .nop, .yield, .wfe, .wfi, .sev, .clrex, .sg => {},
+        .isb, .sb, .nop, .yield, .wfe, .wfi, .sev, .clrex, .sg => {},
         .undefined => try w.print(" 0x{x}", .{i.raw}),
         .vfp, .vldst, .vxfer => unreachable, // formatted above
     }
@@ -444,8 +445,18 @@ fn fpReg(w: *std.Io.Writer, dp: bool, n: u8) !void {
     try w.print("{c}{d}", .{ @as(u8, if (dp) 'd' else 's'), n });
 }
 
+/// A floating-point immediate as capstone prints it: C's `%.6e`
+/// ("#2.000000e+00"). VFP's immediates are exact in six digits.
+pub fn formatFpImm(w: *std.Io.Writer, v: f64) !void {
+    var buf: [64]u8 = undefined;
+    const t = try std.fmt.bufPrint(&buf, "{e:.6}", .{v});
+    const at = std.mem.indexOfScalar(u8, t, 'e') orelse return w.writeAll(t);
+    const exp = try std.fmt.parseInt(i32, t[at + 1 ..], 10);
+    try w.print("{s}e{c}{d:0>2}", .{ t[0..at], @as(u8, if (exp < 0) '-' else '+'), @abs(exp) });
+}
+
 fn formatFpDp(w: *std.Io.Writer, d: vfp.Insn) !void {
-    const ty: []const u8 = if (d.dp) "f64" else "f32";
+    const ty: []const u8 = if (d.hp) "f16" else if (d.dp) "f64" else "f32";
     const itype: []const u8 = if (d.signed) "s32" else "u32";
     switch (d.op) {
         .vmla, .vmls, .vnmla, .vnmls, .vmul, .vnmul, .vadd, .vsub, .vdiv, .vfma, .vfms, .vfnma, .vfnms, .vmaxnm, .vminnm => {
@@ -468,8 +479,9 @@ fn formatFpDp(w: *std.Io.Writer, d: vfp.Insn) !void {
         .vmov_imm => {
             try w.print("vmov.{s} ", .{ty});
             try fpReg(w, d.dp, d.d);
-            const val: f64 = if (d.dp) @bitCast(d.imm64) else @as(f32, @bitCast(@as(u32, @truncate(d.imm64))));
-            try w.print(", #{d}", .{val});
+            const val: f64 = if (d.hp) @as(f16, @bitCast(@as(u16, @truncate(d.imm64)))) else if (d.dp) @bitCast(d.imm64) else @as(f32, @bitCast(@as(u32, @truncate(d.imm64))));
+            try w.writeAll(", #");
+            try formatFpImm(w, val);
         },
         .vmov, .vabs, .vneg, .vsqrt, .vcmp, .vcmpe => {
             try w.print("{s}.{s} ", .{ @tagName(d.op), ty });
@@ -531,17 +543,40 @@ fn formatFpDp(w: *std.Io.Writer, d: vfp.Insn) !void {
             try fpReg(w, d.dp, d.d);
             try w.writeAll(", ");
             try fpReg(w, d.dp, d.d);
-            try w.print(", #{d}", .{d.imm});
+            try w.writeAll(", ");
+            try neon.capImm(w, d.imm);
+        },
+        .vmovx, .vins => {
+            try w.print("{s}.f16 ", .{@tagName(d.op)});
+            try fpReg(w, false, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, false, d.m);
+        },
+        .vjcvt => {
+            try w.writeAll("vjcvt.s32.f64 ");
+            try fpReg(w, false, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, true, d.m);
+        },
+        .vcvt_to_bf16 => {
+            try w.print("vcvt{s}.bf16.f32 ", .{if (d.top) "t" else "b"});
+            try fpReg(w, false, d.d);
+            try w.writeAll(", ");
+            try fpReg(w, false, d.m);
         },
     }
 }
 
 fn formatFpLs(w: *std.Io.Writer, l: vfp.LoadStore) !void {
     if (l.single) {
-        try w.print("{s} ", .{if (l.load) "vldr" else "vstr"});
+        try w.print("{s}{s} ", .{ if (l.load) "vldr" else "vstr", if (l.hp) ".16" else "" });
         try fpReg(w, l.dp, l.first);
         try w.print(", [{s}", .{reg_names[l.rn]});
-        if (l.offset != 0) try w.print(", #{d}", .{l.offset});
+        if (l.offset != 0) {
+            // The .16 form's offset as capstone writes it (hex past 9).
+            const mag: u32 = @abs(l.offset);
+            if (l.hp and mag > 9) try w.print(", #{s}0x{x}", .{ if (l.offset < 0) "-" else "", mag }) else try w.print(", #{d}", .{l.offset});
+        }
         try w.writeByte(']');
         return;
     }
@@ -570,6 +605,10 @@ fn formatFpXfer(w: *std.Io.Writer, x: vfp.Transfer) !void {
                 try fpReg(w, false, c.s);
                 try w.print(", {s}", .{reg_names[c.rt]});
             }
+        },
+        .core_half => |c| {
+            try w.writeAll("vmov.f16 ");
+            if (c.to_core) try w.print("{s}, s{d}", .{ reg_names[c.rt], c.s }) else try w.print("s{d}, {s}", .{ c.s, reg_names[c.rt] });
         },
         .core_pair => |c| {
             try w.writeAll("vmov ");

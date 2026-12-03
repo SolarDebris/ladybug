@@ -108,6 +108,8 @@ pub const Model = struct {
     /// ARMv8: MVFR2 (VMRS reg 5) and ID_ISAR5 (CRC32, AES, SHA1, SHA2).
     mvfr2: u32 = 0,
     isar5: u32 = 0,
+    /// ID_ISAR6 (JSCVT, DotProd, FHM, SB, SPECRES, BF16, I8MM): QEMU's max.
+    isar6: u32 = 0,
     /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
     /// has them; without, neither (0).
     idiv: bool = false,
@@ -125,10 +127,11 @@ pub const Model = struct {
         if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111 };
         // QEMU's qemu-system-arm `-cpu max`: its Cortex-A57 in AArch32
         // only (aarch64_aa32_a57_init) -- ARMv8-A's AArch32 with the
-        // Cryptographic Extension and CRC32. QEMU's max adds later
-        // features on top (aa32_max_features: FP16, RDM, DotProd, ...)
-        // which ladybug does not run, so the ID registers are the A57's.
-        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1211_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x0001_1121 };
+        // Cryptographic Extension and CRC32 -- and what aa32_max_features
+        // adds (PLAN.md M30 CV-3): FP16, RDM, DotProd, FHM, BF16, I8MM,
+        // FCMA, JSCVT, SB, as ID_ISAR5 (RDM, VCMA), ID_ISAR6 and MVFR1
+        // (FPHP 3, SIMDHP 2) say.
+        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1321_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x1101_1121, .isar6 = 0x0111_1111 };
         return null;
     }
 
@@ -1004,8 +1007,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const at: u32 = @truncate(args[0]);
         const raw: u32 = @truncate(args[1]);
-        const len: u32 = if (!self.thumb()) 4 else if (raw > 0xffff) 4 else 2;
-        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
     }
 
     /// Where mode `m`'s SP lives now: r13 if it is the current bank's,
@@ -1018,12 +1020,11 @@ pub const Cpu = struct {
         const self = from(ctx);
         const m: u5 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
-        const next: u32 = @truncate(args[2]);
         // SRS is UNDEFINED in User mode; in System mode, or to a mode that
         // does not exist, UNPREDICTABLE -- undefined here too.
         if (bankOf(self.curMode()) == 0 or !validMode(m) or m == MODE_USR or m == MODE_SYS) {
             self.state.r[15] = at;
-            return self.raise(.undef, next, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
         return self.bankedSp(m).*;
     }
@@ -1067,7 +1068,7 @@ pub const Cpu = struct {
         const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
         const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
         if (!self.cfg.psci) {
-            return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
         // With PSCI on the HVC conduit every HVC is a PSCI call, as in
         // QEMU: a function it does not know answers NOT_SUPPORTED.
@@ -1311,6 +1312,7 @@ pub const Cpu = struct {
                         3 => 0x1111_2131, // ID_ISAR3
                         4 => 0x0010_1142, // ID_ISAR4
                         5 => self.cfg.model.isar5, // ID_ISAR5
+                        7 => self.cfg.model.isar6, // ID_ISAR6
                         else => 0,
                     },
                     else => 0,
@@ -1792,8 +1794,14 @@ pub const Cpu = struct {
 
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
         self.state.r[15] = at;
-        const len: u32 = if (self.thumb()) 2 else 4;
-        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// LR_und for an UNDEFINED instruction at `at`: +4 in ARM state, +2 in
+    /// Thumb whatever the instruction's length (QEMU's EXCP_UDEF offset; a
+    /// 32-bit T32 one got +4 before PLAN.md M30 CV-3's fuzzer found it).
+    fn undefLr(self: *const Cpu, at: u32) u32 {
+        return at +% @as(u32, if (self.thumb()) 2 else 4);
     }
 
     /// Helpers only the M profile has: an A-profile block never calls them.
@@ -1810,7 +1818,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         if (self.fpReady()) return 0;
         const at: u32 = @truncate(args[0]);
-        return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     /// May VMRS/VMSR reach `reg` now? FPSCR needs the FPU on; FPSID, MVFR0/1
@@ -1829,7 +1837,7 @@ pub const Cpu = struct {
     fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[1]);
-        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         const m = &self.cfg.model;
         return switch (args[0]) {
             0 => m.fpsid,
@@ -1845,12 +1853,13 @@ pub const Cpu = struct {
     fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[2]);
-        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         const v: u32 = @truncate(args[1]);
         switch (args[0]) {
             // NZCV, QC, AHP, DN, FZ, RMode and the cumulative flags; no
-            // short vectors and no trapped exceptions on these cores.
-            1 => self.state.fpscr = v & 0xffc0_009f,
+            // short vectors and no trapped exceptions on these cores; FZ16
+            // with FEAT_FP16 (`max`).
+            1 => self.state.fpscr = v & (0xffc0_009f | @as(u32, if (self.cfg.model.fpu != null and self.cfg.model.fpu.?.max) 0x0008_0000 else 0)),
             8 => self.state.fpexc = v & 0x4000_0000,
             else => {},
         }

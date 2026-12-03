@@ -219,6 +219,9 @@ pub const Op = enum {
     dmb,
     dsb,
     isb,
+    /// SB, the speculation barrier (FEAT_SB, QEMU's max): ends the block,
+    /// as QEMU's trans_SB ends its TB.
+    sb,
     pld,
     svc,
     bkpt,
@@ -489,6 +492,9 @@ pub fn decodeFor(profile: Profile, hw1: u16, hw2: u16, in_it: bool) Insn {
 /// every FP encoding is UNDEFINED -- a NOCP fault is the CPU's business,
 /// when the FPU exists but is disabled).
 pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_it: bool) Insn {
+    // SB (FEAT_SB): 1111 0011 1011 1111 1000 1111 0111 0000, on QEMU's max.
+    if (profile == .a_v8a and hw1 == 0xf3bf and hw2 == 0x8f70) if (fpu) |f| if (f.max)
+        return .{ .op = .sb, .len = 4, .raw = 0xf3bf_8f70 };
     const i = decode(hw1, hw2, in_it);
     switch (profile) {
         .a_v4t, .a_v5te => return if (thumb1Has(profile, i)) i else undef(i.raw, i.len),
@@ -517,17 +523,20 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
         if (!validSysm(profile, i.imm)) return undef(i.raw, i.len);
     }
     if (fpu) |f| if (f.neon and i.len == 4) {
+        // QEMU max's neon-shared space is the same word in T32 and A32.
+        if (neon.isShared(i.raw)) return if (neon.validFor(i.raw, profile == .a_v8a, f.max)) .{ .op = .neon, .len = 4, .raw = i.raw, .imm = i.raw } else undef(i.raw, 4);
         // Advanced SIMD in T32: data processing and loads/stores map onto
         // their A32 forms; transfers are in the coprocessor space below.
         if (neon.fromT32(i.raw)) |a| {
-            if (neon.isDataProcessing(a) and neon.validFor(a, profile == .a_v8a)) return .{ .op = .neon, .len = 4, .raw = i.raw, .imm = a };
+            if (neon.isDataProcessing(a) and neon.validFor(a, profile == .a_v8a, f.max)) return .{ .op = .neon, .len = 4, .raw = i.raw, .imm = a };
             if (!neon.isDataProcessing(a) and neon.decodeLoadStore(a) != null) return .{ .op = .neon_ls, .len = 4, .raw = i.raw, .imm = a };
             return undef(i.raw, 4);
         }
     };
     // Coprocessors 10 and 11 again, with this core's features; also what
     // plain `decode` left undefined there, which may be Advanced SIMD's.
-    const fp_space = i.op == .undefined and i.len == 4 and hw1 & 0xec00 == 0xec00 and bits(hw2, 11, 9) == 0b101;
+    const fp_space = i.op == .undefined and i.len == 4 and hw1 & 0xec00 == 0xec00 and
+        (bits(hw2, 11, 9) == 0b101 or bits(hw2, 11, 8) == 0b1001);
     if (i.op == .vfp or i.op == .vldst or i.op == .vxfer or fp_space) {
         const f = fpu orelse return undef(i.raw, i.len);
         const v = coprocessor(hw1, hw2, i.raw, f);
@@ -649,7 +658,8 @@ fn coprocessor(h1: u32, h2: u32, raw: u32, f: vfp.Features) Insn {
     const hw1 = h1;
     const hw2 = h2;
     var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
-    if (bits(hw2, 11, 9) != 0b101) return i;
+    // Coprocessors 10 and 11, and 9 for FEAT_FP16's half-precision forms.
+    if (bits(hw2, 11, 9) != 0b101 and !(f.max and bits(hw2, 11, 8) == 0b1001)) return i;
     if (bit(hw1, 12) == 1) {
         // 1111 11..: only FPv5's unconditional data-processing forms.
         if (bits(hw1, 9, 8) != 0b10 or bit(hw2, 4) != 0) return i;

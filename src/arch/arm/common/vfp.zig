@@ -29,6 +29,13 @@ pub const Features = struct {
     d32: bool = false,
     /// Advanced SIMD (NEON), on the same register file.
     neon: bool = false,
+    /// What QEMU's `-cpu max` adds to ARMv8's AArch32 (PLAN.md M30 CV-3):
+    /// half-precision arithmetic (FEAT_FP16: the scalar forms in
+    /// coprocessor 9's encodings, VMOV/VLDR/VSTR of a half, VMOVX, VINS,
+    /// and Advanced SIMD's .f16 forms), JSCVT (VJCVT), BF16 (VCVTB/T.BF16
+    /// and the Advanced SIMD forms), and the Advanced SIMD RDM, DotProd,
+    /// FHM, FCMA and I8MM instructions; SB on the core. Needs `v8`.
+    max: bool = false,
 };
 
 pub const Op = enum {
@@ -77,12 +84,25 @@ pub const Op = enum {
     vcvt_to_fixed,
     /// Round to integral: `rmode` null = FPSCR; `exact` raises inexact.
     vrint,
+    // FEAT_FP16 (`max`): Sd = Sm's top half (zero-extended); Sd's top half
+    // = Sm's bottom half, Sd's bottom half kept.
+    vmovx,
+    vins,
+    /// JSCVT: Sd = the double Dm as a JavaScript int32 (toward zero,
+    /// modulo 2^32); FPSCR.NZCV = 0Z00, Z when exact.
+    vjcvt,
+    /// BF16: the single Sm to bfloat16, into the bottom (`top` false) or
+    /// top half of Sd.
+    vcvt_to_bf16,
 };
 
 pub const Insn = struct {
     op: Op,
     /// Double precision (the operand size; for vcvt_ds the source size).
     dp: bool = false,
+    /// Half precision (FEAT_FP16, coprocessor 9): the operands are S
+    /// registers' bottom halves, the result written zero-extended.
+    hp: bool = false,
     /// Register numbers in their size: S0-S31 or D0-D31.
     d: u8 = 0,
     n: u8 = 0,
@@ -114,6 +134,13 @@ fn dreg(v: u32, x: u32) u8 {
     return @intCast((x << 4) | v);
 }
 
+/// VFPExpandImm(N = 16): the 8-bit modified immediate as a half.
+pub fn expandImmHalf(imm8: u32) u32 {
+    const b6 = bit(imm8, 6);
+    const exp: u32 = ((b6 ^ 1) << 4) | (if (b6 == 1) @as(u32, 0b11) << 2 else 0) | bits(imm8, 5, 4);
+    return (bit(imm8, 7) << 15) | (exp << 10) | (bits(imm8, 3, 0) << 6);
+}
+
 /// VFPExpandImm: the 8-bit modified immediate as a single or double.
 pub fn expandImm(imm8: u32, dp: bool) u64 {
     const sign: u64 = bit(imm8, 7);
@@ -143,7 +170,7 @@ fn regsFit(i: Insn) bool {
     };
     // Which operands are double registers (conversions mix sizes).
     const d_is_d = i.dp and switch (i.op) {
-        .vcvt_to_int, .vcvt_to_f16 => false,
+        .vcvt_to_int, .vcvt_to_f16, .vjcvt => false,
         .vcvt_ds => false, // double source -> single destination
         else => true,
     } or (!i.dp and i.op == .vcvt_ds);
@@ -158,8 +185,12 @@ fn regsFit(i: Insn) bool {
 }
 
 fn decodeDpRaw(hw1: u32, hw2: u32, f: Features) ?Insn {
-    if (bits(hw2, 11, 9) != 0b101 or bit(hw2, 4) != 0) return null;
-    const dp = bit(hw2, 8) == 1;
+    if (bit(hw2, 4) != 0) return null;
+    // Coprocessor 9 is half precision (FEAT_FP16, `max`); 10 single, 11 double.
+    const hp = bits(hw2, 11, 8) == 0b1001;
+    if (hp and !f.max) return null;
+    if (!hp and bits(hw2, 11, 9) != 0b101) return null;
+    const dp = !hp and bit(hw2, 8) == 1;
     if (dp and !f.double) return null;
     const D = bit(hw1, 6);
     const N = bit(hw2, 7);
@@ -170,6 +201,7 @@ fn decodeDpRaw(hw1: u32, hw2: u32, f: Features) ?Insn {
     var i = Insn{
         .op = .vmov,
         .dp = dp,
+        .hp = hp,
         .d = if (dp) dreg(Vd, D) else sreg(Vd, D),
         .n = if (dp) dreg(Vn, N) else sreg(Vn, N),
         .m = if (dp) dreg(Vm, M) else sreg(Vm, M),
@@ -190,6 +222,13 @@ fn decodeDpRaw(hw1: u32, hw2: u32, f: Features) ?Insn {
                 return i;
             },
             0b11 => {
+                // VMOVX / VINS (FEAT_FP16): 1111 1110 1.11 0000 .... 1010 x1.0 ....,
+                // in the single-precision encoding.
+                if (bits(hw1, 3, 0) == 0) {
+                    if (!f.max or hp or dp or bit(hw2, 6) != 1) return null;
+                    i.op = if (bit(hw2, 7) == 0) .vmovx else .vins;
+                    return i;
+                }
                 const rm: u2 = @intCast(bits(hw1, 1, 0));
                 const mode: sf.RMode = switch (rm) {
                     0 => .nearest, // A: ties away
@@ -251,10 +290,26 @@ fn other(hw1: u32, hw2: u32, base: Insn, f: Features) ?Insn {
         // VMOV (immediate). Bits 7:6... opc3[0] = 0; hw2 bits 5,4 must be 0.
         if (bits(hw2, 7, 4) != 0) return null;
         i.op = .vmov_imm;
-        i.imm64 = expandImm((opc2 << 4) | Vm, i.dp);
+        i.imm64 = if (i.hp) expandImmHalf((opc2 << 4) | Vm) else expandImm((opc2 << 4) | Vm, i.dp);
         return i;
     }
     const hi = opc3 == 0b11; // opc3<1>
+    if (i.hp) switch (opc2) {
+        // Half precision has no register VMOV, no VCVTB/T to or from a
+        // half (bfloat16's VCVTB/T are here instead), no VCVT between
+        // sizes (QEMU's vfp.decode).
+        0b0000 => if (!hi) return null,
+        0b0010 => return null,
+        0b0011 => {
+            i.op = .vcvt_to_bf16;
+            i.top = hi;
+            i.m = sreg(Vm, M);
+            return i;
+        },
+        0b0111 => if (hi) return null,
+        0b1001 => return null,
+        else => {},
+    };
     switch (opc2) {
         0b0000 => i.op = if (hi) .vabs else .vmov,
         0b0001 => i.op = if (hi) .vsqrt else .vneg,
@@ -300,6 +355,12 @@ fn other(hw1: u32, hw2: u32, base: Insn, f: Features) ?Insn {
             i.op = .vcvt_from_int;
             i.signed = hi;
             i.m = sreg(Vm, M); // the integer is in an S register
+        },
+        0b1001 => {
+            // VJCVT (JSCVT, `max`): a double to an S register.
+            if (!f.max or !i.dp or !hi) return null;
+            i.op = .vjcvt;
+            i.d = sreg(Vd, D);
         },
         0b1010, 0b1011, 0b1110, 0b1111 => {
             // VCVT between floating point and fixed point, in place.
@@ -507,6 +568,9 @@ fn condHolds(c: u32, nzcv: u4) bool {
 pub const LoadStore = struct {
     load: bool,
     dp: bool,
+    /// VLDR/VSTR.16 (FEAT_FP16's encoding, `max`): one halfword, aligned,
+    /// zero-extended into the S register; the store takes its bottom half.
+    hp: bool = false,
     /// First register (S or D number).
     first: u8,
     /// Number of registers (1 for VLDR/VSTR).
@@ -523,6 +587,21 @@ pub const LoadStore = struct {
 /// Decode the extension-register load/store space (`1110 110x`).
 /// Null if not one (or UNDEFINED).
 pub fn decodeLoadStore(hw1: u32, hw2: u32, f: Features) ?LoadStore {
+    if (bits(hw2, 11, 8) == 0b1001) {
+        // VLDR/VSTR.16: imm8 counts halfwords. No VLDM/VSTM of halves.
+        if (!f.max or bit(hw1, 8) != 1 or bit(hw1, 5) != 0) return null;
+        const off: i32 = @intCast(bits(hw2, 7, 0) << 1);
+        return .{
+            .load = bit(hw1, 4) == 1,
+            .dp = false,
+            .hp = true,
+            .first = sreg(bits(hw2, 15, 12), bit(hw1, 6)),
+            .count = 1,
+            .rn = @intCast(bits(hw1, 3, 0)),
+            .offset = if (bit(hw1, 7) == 1) off else -off,
+            .single = true,
+        };
+    }
     if (bits(hw2, 11, 9) != 0b101) return null;
     // D registers load and store even on a single-precision FPU (they are
     // pairs of S registers): `vpush {d8}` is how the EABI saves s16/s17.
@@ -563,6 +642,9 @@ pub fn decodeLoadStore(hw1: u32, hw2: u32, f: Features) ?LoadStore {
 pub const Transfer = union(enum) {
     /// Sn <-> Rt.
     core_single: struct { to_core: bool, s: u8, rt: u4 },
+    /// VMOV.F16 (FEAT_FP16, `max`): Sn's bottom half to Rt (zero-extended),
+    /// or Rt's bottom half to Sn (its top half cleared).
+    core_half: struct { to_core: bool, s: u8, rt: u4 },
     /// Two singles Sm, Sm+1 (or Dm) <-> Rt, Rt2.
     core_pair: struct { to_core: bool, dp: bool, m: u8, rt: u4, rt2: u4 },
     /// Dd[index] <-> Rt (32-bit scalar).
@@ -575,6 +657,13 @@ pub const Transfer = union(enum) {
 
 /// The 8/16/32-bit transfer space (`1110 1110 ... xxxx 101x ...1 ....`).
 pub fn decodeTransfer(hw1: u32, hw2: u32, f: Features) ?Transfer {
+    if (bits(hw2, 11, 8) == 0b1001) {
+        // VMOV between a core register and a half: 1110 000L Vn Rt 1001 N001 0000.
+        if (!f.max or bits(hw1, 7, 5) != 0 or bits(hw2, 6, 0) != 0b001_0000) return null;
+        const rt: u4 = @intCast(bits(hw2, 15, 12));
+        if (rt == 15) return null; // UNPREDICTABLE: QEMU UNDEFs
+        return .{ .core_half = .{ .to_core = bit(hw1, 4) == 1, .s = sreg(bits(hw1, 3, 0), bit(hw2, 7)), .rt = rt } };
+    }
     if (bits(hw2, 11, 9) != 0b101 or bit(hw2, 4) != 1) return null;
     const A = bits(hw1, 7, 5);
     const L = bit(hw1, 4) == 1;

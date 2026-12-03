@@ -99,10 +99,13 @@ ARCHES = {
                 "t_cnthctl": "virt,virtualization=on", "t_smp3": "virt,secure=on,virtualization=on",
                 "t_smp4": "virt,secure=on,virtualization=on"},
         # t_smp3 and t_smp4 have two cores.
-        qemu_test_extra={"t_smp3": ["-smp", "2"], "t_smp4": ["-smp", "2"]},
+        qemu_test_extra={"t_smp3": ["-smp", "2"], "t_smp4": ["-smp", "2"],
+                         # QEMU's max, for its AArch32 additions (PLAN.md M30 CV-3).
+                         "t_aa32v82": ["-cpu", "max"]},
         # ... and ladybug runs t_gicv3 on a GICv3 machine of its own, the
         # EL2/EL3 tests on cores with EL2 and EL3 (PLAN.md M20, EL3-1..3).
-        lmachines={"t_gicv3": "../../../machines/virt-a53-gicv3.json",
+        lmachines={"t_aa32v82": "../../../machines/virt-max64.json",
+                   "t_gicv3": "../../../machines/virt-a53-gicv3.json",
                    "t_its": "../../../machines/virt-a53-gicv3.json",
                    "t_el3": "../../../machines/virt-a53-secure.json",
                    "t_el2": "../../../machines/virt-a53-el2.json",
@@ -122,7 +125,8 @@ ARCHES = {
                      "t_vgic": ["--board", "virt,virtualization=on"],
                      "t_vgic3": ["--board", "virt,gic-version=3,virtualization=on"],
                      "t_its": ["--board", "virt,gic-version=3"],
-                     "t_cnthctl": ["--board", "virt,virtualization=on"]}),
+                     "t_cnthctl": ["--board", "virt,virtualization=on"],
+                     "t_aa32v82": ["--cpu", "max"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).
     "mips": dict(
         dir="../mips", make=["make", "-s"],

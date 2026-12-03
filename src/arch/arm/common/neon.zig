@@ -18,6 +18,7 @@
 const std = @import("std");
 const sf = @import("../../../ir/softfloat.zig");
 const F32 = sf.F32;
+const F16 = sf.F16;
 const crypto = @import("../a64/crypto.zig");
 
 pub const Error = error{Undefined};
@@ -55,13 +56,15 @@ pub fn isTransfer(x: u32) bool {
 
 /// Does `exec` define this encoding, on an ARMv7-A core?
 pub fn valid(x: u32) bool {
-    return validFor(x, false);
+    return validFor(x, false, false);
 }
 
-/// Does `exec` define this encoding, on an ARMv7-A core or (`v8`) on
-/// ARMv8-A's AArch32, which adds the `isV8` forms?
-pub fn validFor(x: u32, v8: bool) bool {
+/// Does `exec` define this encoding, on an ARMv7-A core, on ARMv8-A's
+/// AArch32 (`v8`: the `isV8` forms), or with what QEMU's `-cpu max` adds
+/// (`max`: the `isMax` forms)?
+pub fn validFor(x: u32, v8: bool, max: bool) bool {
     if (!v8 and isV8(x)) return false;
+    if (!max and isMax(x)) return false;
     var r: [64]u32 = @splat(0);
     var f: u32 = 0;
     _ = exec(x, &r, &f, 0) catch return false;
@@ -72,6 +75,10 @@ pub fn validFor(x: u32, v8: bool) bool {
 /// register a VMOV/VDUP from the core reads; the result is what a VMOV to
 /// the core writes (zero otherwise).
 pub fn exec(x: u32, r: *[64]u32, fpscr: *u32, core: u32) Error!u32 {
+    if (isShared(x)) {
+        try shared(x, r, fpscr);
+        return 0;
+    }
     if (isDataProcessing(x)) {
         try dataProcessing(x, r, fpscr);
         return 0;
@@ -195,6 +202,384 @@ pub fn isV8(x: u32) bool {
     };
 }
 
+// -- what QEMU's -cpu max adds ----------------------------------------------
+
+/// The Advanced SIMD encodings only QEMU's `-cpu max` defines on AArch32
+/// (PLAN.md M30 CV-3), UNDEFINED on ARMv7-A and on ARMv8.0: FEAT_FP16's
+/// half-precision forms of the floating-point instructions, FEAT_RDM's
+/// VQRDMLAH/VQRDMLSH, and the whole `isShared` space (FCMA, DotProd, FHM,
+/// BF16, I8MM). As `isV8`, an encoding in these slots that is reserved
+/// anyway (a bad size or register) is classed here too.
+pub fn isMax(x: u32) bool {
+    if (isShared(x)) return true;
+    if (!isDataProcessing(x)) return false;
+    const a = bits(x, 11, 8);
+    const b4 = bit(x, 4);
+    if (bit(x, 23) == 0) {
+        // Three registers of the same length: RDM, and the FP ops on halves.
+        if (bit(x, 24) == 1 and b4 == 1 and (a == 0b1011 or a == 0b1100)) return true;
+        return (a >= 0b1101 or (a == 0b1100 and b4 == 1)) and bit(x, 20) == 1;
+    }
+    if (b4 == 1) {
+        // Shift and immediate: VCVT between fixed point and halves.
+        if (bits(x, 21, 19) == 0 and bit(x, 7) == 0) return false; // one register and an immediate
+        return a == 0b1100 or a == 0b1101;
+    }
+    if (bits(x, 21, 20) != 0b11) {
+        if (bit(x, 6) == 0) return false; // three registers of different lengths
+        // By scalar: RDM, and VMLA/VMLS/VMUL.F16.
+        if (a == 0b1110 or a == 0b1111) return true;
+        return (a == 0b0001 or a == 0b0101 or a == 0b1001) and bits(x, 21, 20) == 0b01;
+    }
+    if (bit(x, 24) == 0 or bit(x, 11) == 1) return false;
+    // Two registers, miscellaneous: the FP forms with size 01 (halves),
+    // and VCVT.BF16.F32.
+    const size = bits(x, 19, 18);
+    const opc = bits(x, 10, 7);
+    return switch (bits(x, 17, 16)) {
+        0b01 => bit(x, 10) == 1 and size == 1,
+        0b10 => bits(x, 10, 6) == 0b11001 or (size == 1 and opc >= 0b1000 and opc != 0b1100 and opc != 0b1110),
+        0b11 => size == 1 and (opc <= 0b0111 or opc >= 0b1010),
+        else => false,
+    };
+}
+
+/// QEMU's neon-shared.decode space, the same in A32 and T32: 1111 110x and
+/// 1111 1110 with coprocessor field 1000, 1100 or 1101 -- VCMLA, VCADD
+/// (FCMA), VSDOT/VUDOT (DotProd), VFMAL/VFMSL (FHM), VUSDOT/VSUDOT and the
+/// matrix multiplies (I8MM), VDOT/VMMLA/VFMAB/VFMAT.BF16 (BF16).
+pub fn isShared(x: u32) bool {
+    const cp = bits(x, 11, 8);
+    if (cp != 0b1000 and cp != 0b1100 and cp != 0b1101) return false;
+    return bits(x, 31, 25) == 0b1111110 or bits(x, 31, 24) == 0b1111_1110;
+}
+
+/// Q-register operands for each set bit of `qmask` (d 4, n 2, m 1), as
+/// QEMU's do_neon_ddda checks them.
+fn evensQ(qmask: u32, d: u32, n: u32, m: u32) Error!void {
+    if (((d & 1) * 4 | (n & 1) * 2 | (m & 1)) & qmask != 0) return error.Undefined;
+}
+
+/// A bfloat16 as the single it widens to.
+fn bfToF32(h: u32) u32 {
+    return (h & 0xffff) << 16;
+}
+
+/// QEMU's bfdotadd with is_ebf's AArch32 status: products and sums
+/// rounded to odd (overflowing to infinity), FZ, default NaN, and no
+/// exception flags kept.
+fn bfDotAdd(sum: u32, e1: u32, e2: u32) u32 {
+    const m = sf.Mode{ .rmode = .zero, .odd = true, .fz = true, .dn = true };
+    const t1 = sf.mul(F32, e1 << 16, e2 << 16, m).value;
+    const t2 = sf.mul(F32, e1 & 0xffff_0000, e2 & 0xffff_0000, m).value;
+    const t = sf.add(F32, t1, t2, m).value;
+    return sf.add(F32, sum, t, m).value;
+}
+
+/// float16_to_float32_by_bits: a half widened exactly, its exceptional
+/// values kept (a signalling NaN too), a denormal zero if `fz16`; no flags.
+fn h2fBits(h0: u32, fz16: bool) u32 {
+    const h = h0 & 0xffff;
+    const sign = (h >> 15) << 31;
+    var exp: u32 = (h >> 10) & 0x1f;
+    var frac: u32 = h & 0x3ff;
+    if (exp == 0x1f) {
+        exp = 0xff;
+    } else if (exp == 0) {
+        if (frac != 0) {
+            if (fz16) {
+                frac = 0;
+            } else {
+                const shift: u5 = @intCast(@clz(frac) - 21);
+                frac = (frac << shift) & 0x3ff;
+                exp = 127 - 15 - @as(u32, shift) + 1;
+            }
+        }
+    } else {
+        exp += 127 - 15;
+    }
+    return sign | (exp << 23) | (frac << 13);
+}
+
+fn dotLane(n: u32, m: u32, n_signed: bool, m_signed: bool) i64 {
+    var acc: i64 = 0;
+    for (0..4) |k| {
+        const sh: u5 = @intCast(8 * k);
+        const nb: u8 = @truncate(n >> sh);
+        const mb: u8 = @truncate(m >> sh);
+        const nv: i64 = if (n_signed) @as(i8, @bitCast(nb)) else nb;
+        const mv: i64 = if (m_signed) @as(i8, @bitCast(mb)) else mb;
+        acc += nv * mv;
+    }
+    return acc;
+}
+
+/// The neon-shared space (`isShared`), as QEMU's translate-neon.c and
+/// vec_helper.c run it.
+fn shared(x: u32, r: *[64]u32, fpscr: *u32) Error!void {
+    var fp = Fp{ .ahp = fpscr.* & (1 << 26) != 0, .fz16 = fpscr.* & (1 << 19) != 0 };
+    defer fpscr.* |= fp.flags;
+    const d = vd(x);
+    const n = vn(x);
+    const m = vm(x);
+    const q = bit(x, 6) == 1;
+    const cp = bits(x, 11, 8);
+    const b4 = bit(x, 4);
+    const qm: u32 = if (q) 7 else 0;
+    if (bits(x, 31, 25) == 0b1111110) {
+        const b2423 = bits(x, 24, 23);
+        const b2120 = bits(x, 21, 20);
+        if (cp == 0b1000 and b4 == 0) {
+            const h = bit(x, 20) == 0; // size: half (0) or single (1)
+            const es: u32 = if (h) 16 else 32;
+            if (bit(x, 21) == 1) {
+                // VCMLA #rot (bits 24:23).
+                try evensQ(qm, d, n, m);
+                return fcmla(x, r, &fp, h, es, q, d, n, get(r, m, q), b2423, false);
+            }
+            if (bit(x, 23) != 1) return error.Undefined;
+            // VCADD #90 (bit 24 0) / #270.
+            try evensQ(qm, d, n, m);
+            const N = get(r, n, q);
+            const M = get(r, m, q);
+            const sign: u32 = if (h) 0x8000 else 0x8000_0000;
+            const rot = bit(x, 24) == 1;
+            var res: u128 = 0;
+            var i: u32 = 0;
+            while (i < (if (q) @as(u32, 128) else 64) / es) : (i += 2) {
+                const e0: u32 = @truncate(elem(N, i, es));
+                var e1: u32 = @truncate(elem(M, i + 1, es));
+                const e2: u32 = @truncate(elem(N, i + 1, es));
+                var e3: u32 = @truncate(elem(M, i, es));
+                if (rot) e3 ^= sign else e1 ^= sign;
+                put(&res, i, es, fp.addL(h, e0, e1));
+                put(&res, i + 1, es, fp.addL(h, e2, e3));
+            }
+            set(r, d, q, res);
+            return;
+        }
+        if (cp == 0b1101 and (b2120 == 0b10 or b2120 == 0b00)) {
+            // VSDOT/VUDOT (00 10, U bit 4), VUSDOT (01 10), VDOT.BF16 (00 00).
+            if (b2120 == 0b10 and b2423 == 0b01 and b4 == 1) return error.Undefined;
+            if (b2120 == 0b00 and (b2423 != 0b00 or b4 == 1)) return error.Undefined;
+            if (b2120 == 0b10 and b2423 > 0b01) return error.Undefined;
+            try evensQ(qm, d, n, m);
+            const N = get(r, n, q);
+            const M = get(r, m, q);
+            const D = get(r, d, q);
+            var res: u128 = 0;
+            for (0..(if (q) @as(u32, 4) else 2)) |k| {
+                const i: u32 = @intCast(k);
+                const en: u32 = @truncate(elem(N, i, 32));
+                const em: u32 = @truncate(elem(M, i, 32));
+                const ed: u32 = @truncate(elem(D, i, 32));
+                const v: u32 = if (b2120 == 0b00)
+                    bfDotAdd(ed, en, em)
+                else if (b2423 == 0b01)
+                    ed +% @as(u32, @truncate(@as(u64, @bitCast(dotLane(en, em, false, true)))))
+                else
+                    ed +% @as(u32, @truncate(@as(u64, @bitCast(dotLane(en, em, b4 == 0, b4 == 0)))));
+                put(&res, i, 32, v);
+            }
+            set(r, d, q, res);
+            return;
+        }
+        if (cp == 0b1000 and b4 == 1 and bit(x, 24) == 0 and b2120 == 0b10) {
+            // VFMAL/VFMSL (bit 23 S): Dd += the halves of Sn, Sm widened
+            // (Q: Qd += Dn, Dm), unrounded products.
+            if (q and d & 1 != 0) return error.Undefined;
+            const sub = bit(x, 23) == 1;
+            const sn = (bits(x, 19, 16) << 1) | bit(x, 7);
+            const sm = (bits(x, 3, 0) << 1) | bit(x, 5);
+            const nv: u64 = if (q) getD(r, n) else r[sn];
+            const mv: u64 = if (q) getD(r, m) else r[sm];
+            return fmlal(r, &fp, d, q, nv, mv, null, sub);
+        }
+        if (cp == 0b1000 and b4 == 1 and b2423 == 0b00 and b2120 == 0b11) {
+            // VFMAB (Q 0) / VFMAT (Q 1).BF16 Qd, Qn, Qm: even or odd lanes.
+            try evensQ(7, d, n, m);
+            return bfmlal(r, &fp, d, get(r, n, true), get(r, m, true), @intFromBool(q), null);
+        }
+        if (cp == 0b1100 and q and bit(x, 24) == 0) {
+            // VSMMLA, VUMMLA (bit 4), VUSMMLA (bit 23), VMMLA.BF16 (21:20 00).
+            try evensQ(7, d, n, m);
+            const N = get(r, n, true);
+            const M = get(r, m, true);
+            const D = get(r, d, true);
+            var res: u128 = 0;
+            if (b2120 == 0b00) {
+                if (bit(x, 23) != 0 or b4 != 0) return error.Undefined;
+                // sum[i][j] += bfdot(n row i, m row j), two pairs each.
+                for (0..2) |ii| for (0..2) |jj| {
+                    const i: u32 = @intCast(ii);
+                    const j: u32 = @intCast(jj);
+                    var sum: u32 = @truncate(elem(D, 2 * i + j, 32));
+                    sum = bfDotAdd(sum, @truncate(elem(N, 2 * i, 32)), @truncate(elem(M, 2 * j, 32)));
+                    sum = bfDotAdd(sum, @truncate(elem(N, 2 * i + 1, 32)), @truncate(elem(M, 2 * j + 1, 32)));
+                    put(&res, 2 * i + j, 32, sum);
+                };
+                set(r, d, true, res);
+                return;
+            }
+            if (b2120 != 0b10) return error.Undefined;
+            if (bit(x, 23) == 1 and b4 == 1) return error.Undefined;
+            const n_signed = bit(x, 23) == 0 and b4 == 0;
+            const m_signed = b4 == 0;
+            for (0..2) |ii| for (0..2) |jj| {
+                const i: u32 = @intCast(ii);
+                const j: u32 = @intCast(jj);
+                var sum: u32 = @truncate(elem(D, 2 * i + j, 32));
+                // Eight byte products of n's row i and m's row j.
+                const nrow: u64 = @truncate(N >> @intCast(64 * i));
+                const mrow: u64 = @truncate(M >> @intCast(64 * j));
+                sum +%= @truncate(@as(u64, @bitCast(dotLane(@truncate(nrow), @truncate(mrow), n_signed, m_signed) +
+                    dotLane(@truncate(nrow >> 32), @truncate(mrow >> 32), n_signed, m_signed))));
+                put(&res, 2 * i + j, 32, sum);
+            };
+            set(r, d, true, res);
+            return;
+        }
+        return error.Undefined;
+    }
+    // 1111 1110: the by-element forms.
+    const b23 = bit(x, 23);
+    const b2120 = bits(x, 21, 20);
+    if (cp == 0b1000 and b4 == 0) {
+        // VCMLA (by element) #rot (bits 21:20): F16 Dm[bit 5] (bit 23 0),
+        // F32 Dm[0] (bit 23 1).
+        const h = b23 == 0;
+        const es: u32 = if (h) 16 else 32;
+        const mreg = if (h) bits(x, 3, 0) else m;
+        const index: u32 = if (h) bit(x, 5) else 0;
+        try evensQ(if (q) 6 else 0, d, n, mreg);
+        // The pair at `index`, from Dm (and on: QEMU's index within a
+        // 16-byte segment).
+        const M = get(r, mreg, false);
+        const mr: u32 = @truncate(elem(M, 2 * index, es));
+        const mi: u32 = @truncate(elem(M, 2 * index + 1, es));
+        var pair: u128 = 0;
+        var k: u32 = 0;
+        while (k < 128 / es) : (k += 2) {
+            put(&pair, k, es, mr);
+            put(&pair, k + 1, es, mi);
+        }
+        return fcmla(x, r, &fp, h, es, q, d, n, pair, b2120, true);
+    }
+    if (cp == 0b1101) {
+        // VSDOT/VUDOT Dm[index] (bit 23 0, 21:20 10), VUSDOT/VSUDOT (bit 23
+        // 1, 21:20 00), VDOT.BF16 (bit 23 0, 21:20 00).
+        const index = bit(x, 5);
+        const mreg = bits(x, 3, 0);
+        const kind: enum { sdot, udot, usdot, sudot, bfdot } = if (b23 == 0 and b2120 == 0b10)
+            (if (b4 == 0) .sdot else .udot)
+        else if (b23 == 1 and b2120 == 0b00)
+            (if (b4 == 0) .usdot else .sudot)
+        else if (b23 == 0 and b2120 == 0b00 and b4 == 0)
+            .bfdot
+        else
+            return error.Undefined;
+        try evensQ(if (q) 6 else 0, d, n, mreg);
+        const N = get(r, n, q);
+        const D = get(r, d, q);
+        const em: u32 = r[2 * mreg + index];
+        var res: u128 = 0;
+        for (0..(if (q) @as(u32, 4) else 2)) |kk| {
+            const i: u32 = @intCast(kk);
+            const en: u32 = @truncate(elem(N, i, 32));
+            const ed: u32 = @truncate(elem(D, i, 32));
+            const v: u32 = switch (kind) {
+                .bfdot => bfDotAdd(ed, en, em),
+                .sdot => ed +% @as(u32, @truncate(@as(u64, @bitCast(dotLane(en, em, true, true))))),
+                .udot => ed +% @as(u32, @truncate(@as(u64, @bitCast(dotLane(en, em, false, false))))),
+                .usdot => ed +% @as(u32, @truncate(@as(u64, @bitCast(dotLane(en, em, false, true))))),
+                .sudot => ed +% @as(u32, @truncate(@as(u64, @bitCast(dotLane(en, em, true, false))))),
+            };
+            put(&res, i, 32, v);
+        }
+        set(r, d, q, res);
+        return;
+    }
+    if (cp == 0b1000 and b4 == 1 and b23 == 0 and bit(x, 21) == 0) {
+        // VFMAL/VFMSL (by element; bit 20 S): D form Dd, Sn, Sm[index]
+        // (Sm = Vm<2:0>:M, index bit 3), Q form Qd, Dn, Dm[index] (Dm
+        // Vm<2:0>, index M:bit 3).
+        if (q and d & 1 != 0) return error.Undefined;
+        const sub = bit(x, 20) == 1;
+        const nv: u64 = if (q) getD(r, n) else r[(bits(x, 19, 16) << 1) | bit(x, 7)];
+        const mh: u32 = if (q)
+            @truncate(getD(r, bits(x, 2, 0)) >> @intCast(16 * ((bit(x, 5) << 1) | bit(x, 3))))
+        else
+            @truncate(r[(bits(x, 2, 0) << 1) | bit(x, 5)] >> @intCast(16 * bit(x, 3)));
+        return fmlal(r, &fp, d, q, nv, 0, mh & 0xffff, sub);
+    }
+    if (cp == 0b1000 and b4 == 1 and b23 == 0 and b2120 == 0b11) {
+        // VFMAB/VFMAT.BF16 Qd, Qn, Dm[index] (Dm Vm<2:0>, index M:bit 3).
+        try evensQ(6, d, n, 0);
+        const mh: u32 = @truncate(getD(r, bits(x, 2, 0)) >> @intCast(16 * ((bit(x, 5) << 1) | bit(x, 3))));
+        return bfmlal(r, &fp, d, get(r, n, true), 0, @intFromBool(q), mh & 0xffff);
+    }
+    return error.Undefined;
+}
+
+/// VCMLA, by vector or (with `pair` holding the element pair in every
+/// slot) by element: QEMU's gvec_fcmla{h,s}[_idx] under the standard
+/// value (FPST_STD or FPST_STD_F16), fused.
+fn fcmla(x: u32, r: *[64]u32, fp: *Fp, h: bool, es: u32, q: bool, d: u32, n: u32, M: u128, rot: u32, idx: bool) Error!void {
+    _ = x;
+    _ = idx;
+    const flip: u32 = rot & 1;
+    const negf_imag: u32 = rot >> 1;
+    const negf_real = flip ^ negf_imag;
+    const sh: u5 = @intCast(es - 1);
+    const negx_real: u32 = negf_real << sh;
+    const negx_imag: u32 = negf_imag << sh;
+    const N = get(r, n, q);
+    const D = get(r, d, q);
+    var res: u128 = 0;
+    var i: u32 = 0;
+    while (i < (if (q) @as(u32, 128) else 64) / es) : (i += 2) {
+        const e2: u32 = @truncate(elem(N, i + flip, es));
+        const e1: u32 = @as(u32, @truncate(elem(M, i + flip, es))) ^ negx_real;
+        const e3: u32 = @as(u32, @truncate(elem(M, i + 1 - flip, es))) ^ negx_imag;
+        put(&res, i, es, fp.fmaL(h, @truncate(elem(D, i, es)), e2, e1));
+        put(&res, i + 1, es, fp.fmaL(h, @truncate(elem(D, i + 1, es)), e2, e3));
+    }
+    set(r, d, q, res);
+}
+
+/// VFMAL/VFMSL: QEMU's do_fmlal[_idx] (FPST_STD) -- the halves of `nv`
+/// (the low two, four with Q) widened exactly, negated for VFMSL, times
+/// the halves of `mv` or the element `idx_m`, fused into the singles of
+/// Dd/Qd.
+fn fmlal(r: *[64]u32, fp: *Fp, d: u32, q: bool, nv0: u64, mv: u64, idx_m: ?u32, sub: bool) Error!void {
+    const nv = if (sub) nv0 ^ 0x8000_8000_8000_8000 else nv0;
+    const D = get(r, d, q);
+    var res: u128 = 0;
+    for (0..(if (q) @as(u32, 4) else 2)) |k| {
+        const i: u32 = @intCast(k);
+        const sh: u6 = @intCast(16 * i);
+        const n1 = h2fBits(@truncate(nv >> sh), fp.fz16);
+        const m1 = h2fBits(if (idx_m) |v| v else @as(u32, @truncate(mv >> sh)), fp.fz16);
+        put(&res, i, 32, fp.fma(@truncate(elem(D, i, 32)), n1, m1));
+    }
+    set(r, d, q, res);
+}
+
+/// VFMAB/VFMAT: QEMU's do_bfmlal[_idx] (FPST_STD): the bfloat16 lanes
+/// 2i + `sel` of Qn (and Qm, or the element `idx_m`) widened, fused into
+/// the singles of Qd.
+fn bfmlal(r: *[64]u32, fp: *Fp, d: u32, N: u128, M: u128, sel: u32, idx_m: ?u32) Error!void {
+    const D = get(r, d, true);
+    var res: u128 = 0;
+    for (0..4) |k| {
+        const i: u32 = @intCast(k);
+        const nn = bfToF32(@truncate(elem(N, 2 * i + sel, 16)));
+        const mm = bfToF32(if (idx_m) |v| v else @as(u32, @truncate(elem(M, 2 * i + sel, 16))));
+        put(&res, i, 32, fp.fma(@truncate(elem(D, i, 32)), nn, mm));
+    }
+    set(r, d, true, res);
+}
+
 fn v8Ops(x: u32, r: *[64]u32, fp: *Fp) Error!void {
     const d = vd(x);
     const n = vn(x);
@@ -222,21 +607,22 @@ fn v8Ops(x: u32, r: *[64]u32, fp: *Fp) Error!void {
         return;
     }
     if (bit(x, 23) == 0) {
-        // VMAXNM/VMINNM (bit 21), single precision only (bit 20 is half:
-        // FEAT_FP16, which these cores do not have).
-        if (bit(x, 20) != 0) return error.Undefined;
+        // VMAXNM/VMINNM (bit 21); bit 20 is half precision (FEAT_FP16,
+        // `max` only).
+        const h = bit(x, 20) != 0;
+        const es: u32 = if (h) 16 else 32;
         const q = bit(x, 6) == 1;
         if (q) try evens(&.{ d, n, m });
         const N = get(r, n, q);
         const M = get(r, m, q);
         var res: u128 = 0;
-        const lanes: u32 = if (q) 4 else 2;
+        const lanes: u32 = (if (q) @as(u32, 128) else 64) / es;
         for (0..lanes) |k| {
             const i: u32 = @intCast(k);
-            const e1: u32 = @truncate(elem(N, i, 32));
-            const e2: u32 = @truncate(elem(M, i, 32));
-            const v = if (bit(x, 21) == 0) fp.take(sf.maxNum(F32, e1, e2, standard)) else fp.take(sf.minNum(F32, e1, e2, standard));
-            put(&res, i, 32, v);
+            const e1: u32 = @truncate(elem(N, i, es));
+            const e2: u32 = @truncate(elem(M, i, es));
+            const v = if (bit(x, 21) == 0) fp.maxNumL(h, e1, e2) else fp.minNumL(h, e1, e2);
+            put(&res, i, es, v);
         }
         set(r, d, q, res);
         return;
@@ -277,8 +663,11 @@ fn v8Ops(x: u32, r: *[64]u32, fp: *Fp) Error!void {
                 set(r, d, true, if (op == 0) crypto.sha1su1(D, M) else crypto.sha256su0(D, M));
                 return;
             }
-            // VRINT{N,X,A,Z,M,P}: opc 1000, 1001, 1010, 1011, 1101, 1111.
-            if (size != 2) return error.Undefined;
+            // VRINT{N,X,A,Z,M,P}: opc 1000, 1001, 1010, 1011, 1101, 1111;
+            // size 1 half precision (FEAT_FP16, `max` only).
+            if (size != 2 and size != 1) return error.Undefined;
+            const h = size == 1;
+            const es: u32 = if (h) 16 else 32;
             const q = op == 1;
             if (q) try evens(&.{ d, m });
             const M = get(r, m, q);
@@ -289,18 +678,25 @@ fn v8Ops(x: u32, r: *[64]u32, fp: *Fp) Error!void {
                 0b1101 => .minus,
                 else => .plus,
             };
-            const lanes: u32 = if (q) 4 else 2;
+            const lanes: u32 = (if (q) @as(u32, 128) else 64) / es;
             for (0..lanes) |k| {
                 const i: u32 = @intCast(k);
-                const e: u32 = @truncate(elem(M, i, 32));
-                put(&res, i, 32, fp.take(sf.roundInt(F32, e, rm, opc == 0b1010, opc == 0b1001, standard)));
+                const e: u32 = @truncate(elem(M, i, es));
+                const v = if (h)
+                    fp.takeH(sf.roundInt(F16, @truncate(e), rm, opc == 0b1010, opc == 0b1001, fp.m16()))
+                else
+                    fp.take(sf.roundInt(F32, e, rm, opc == 0b1010, opc == 0b1001, standard));
+                put(&res, i, es, v);
             }
             set(r, d, q, res);
             return;
         },
         else => {
-            // VCVT{A,N,P,M}{S,U}.F32: opc 00 rm U.
-            if (size != 2) return error.Undefined;
+            // VCVT{A,N,P,M}{S,U}.F32: opc 00 rm U; size 1 the .F16 forms
+            // (16-bit integers; FEAT_FP16, `max` only).
+            if (size != 2 and size != 1) return error.Undefined;
+            const h = size == 1;
+            const es: u32 = if (h) 16 else 32;
             const q = op == 1;
             if (q) try evens(&.{ d, m });
             const M = get(r, m, q);
@@ -311,10 +707,16 @@ fn v8Ops(x: u32, r: *[64]u32, fp: *Fp) Error!void {
                 else => .minus,
             };
             const signed = bit(x, 7) == 0;
-            const lanes: u32 = if (q) 4 else 2;
+            const lanes: u32 = (if (q) @as(u32, 128) else 64) / es;
             for (0..lanes) |k| {
                 const i: u32 = @intCast(k);
-                const e: u32 = @truncate(elem(M, i, 32));
+                const e: u32 = @truncate(elem(M, i, es));
+                if (h) {
+                    const c = sf.toIntRounded(F16, @truncate(squashH(fp, e)), 16, signed, 0, rm, bits(x, 9, 8) == 0, fp.m16());
+                    fp.flags |= c.flags & ~sf.IDC;
+                    put(&res, i, 16, c.value);
+                    continue;
+                }
                 const c = sf.toIntRounded(F32, e, 32, signed, 0, rm, bits(x, 9, 8) == 0, standard);
                 fp.flags |= c.flags;
                 put(&res, i, 32, c.value);
@@ -390,6 +792,181 @@ pub fn formatV8(w: *std.Io.Writer, x: u32) !void {
     }
 }
 
+/// An immediate as capstone prints it: decimal up to 9, else hex.
+pub fn capImm(w: *std.Io.Writer, v: u32) !void {
+    if (v > 9) return w.print("#0x{x}", .{v});
+    return w.print("#{d}", .{v});
+}
+
+fn regMax(w: *std.Io.Writer, q: bool, n: u32) !void {
+    if (q) try w.print("q{d}", .{n / 2}) else try w.print("d{d}", .{n});
+}
+
+/// An `isMax` encoding (one `validFor` admits with `max`) as capstone 5
+/// writes it, or -- where capstone has no decoding (FHM, BF16, I8MM) --
+/// as LLVM's disassembler does (PLAN.md M30 CV-3's disassembler check).
+pub fn formatMax(w: *std.Io.Writer, x: u32) !void {
+    const d = vd(x);
+    const n = vn(x);
+    const m = vm(x);
+    const q = bit(x, 6) == 1;
+    const a = bits(x, 11, 8);
+    const b4 = bit(x, 4);
+    if (isShared(x)) return formatShared(w, x);
+    if (bit(x, 23) == 0) {
+        const u = bit(x, 24) == 1;
+        if (u and b4 == 1 and (a == 0b1011 or a == 0b1100)) {
+            try w.print("{s}.s{d} ", .{ if (a == 0b1011) "vqrdmlah" else "vqrdmlsh", @as(u32, 8) << @intCast(bits(x, 21, 20)) });
+            return regsV8(w, q, &.{ d, n, m });
+        }
+        const op = bit(x, 21);
+        const name: []const u8 = switch (a) {
+            0b1100 => if (op == 0) "vfma" else "vfms",
+            0b1101 => if (b4 == 0) (if (!u) (if (op == 0) "vadd" else "vsub") else (if (op == 0) "vpadd" else "vabd")) else (if (!u) (if (op == 0) "vmla" else "vmls") else "vmul"),
+            0b1110 => if (b4 == 0) (if (!u) "vceq" else if (op == 0) "vcge" else "vcgt") else (if (op == 0) "vacge" else "vacgt"),
+            else => if (b4 == 0) (if (!u) (if (op == 0) "vmax" else "vmin") else (if (op == 0) "vpmax" else "vpmin")) else (if (!u) (if (op == 0) "vrecps" else "vrsqrts") else (if (op == 0) "vmaxnm" else "vminnm")),
+        };
+        try w.print("{s}.f16 ", .{name});
+        return regsV8(w, q, &.{ d, n, m });
+    }
+    if (b4 == 1) {
+        // VCVT between fixed point and halves.
+        const t: []const u8 = if (bit(x, 24) == 1) "u16" else "s16";
+        if (a == 0b1100) try w.print("vcvt.f16.{s} ", .{t}) else try w.print("vcvt.{s}.f16 ", .{t});
+        try regsV8(w, q, &.{ d, m });
+        try w.writeAll(", ");
+        return capImm(w, 16 - bits(x, 19, 16));
+    }
+    if (bits(x, 21, 20) != 0b11) {
+        // By scalar: Q is bit 24.
+        const qq = bit(x, 24) == 1;
+        const size = bits(x, 21, 20);
+        const sm = if (size == 1) bits(x, 2, 0) else bits(x, 3, 0);
+        const idx = if (size == 1) (bit(x, 5) << 1) | bit(x, 3) else bit(x, 5);
+        if (a == 0b1110 or a == 0b1111) {
+            try w.print("{s}.s{d} ", .{ if (a == 0b1110) "vqrdmlah" else "vqrdmlsh", @as(u32, 8) << @intCast(size) });
+        } else {
+            try w.print("{s}.f16 ", .{switch (a) {
+                0b0001 => "vmla",
+                0b0101 => "vmls",
+                else => "vmul",
+            }});
+        }
+        try regsV8(w, qq, &.{ d, n });
+        return w.print(", d{d}[{d}]", .{ sm, idx });
+    }
+    const opc = bits(x, 10, 7);
+    switch (bits(x, 17, 16)) {
+        0b01 => {
+            const names = [8][]const u8{ "vcgt", "vcge", "vceq", "vcle", "vclt", "", "vabs", "vneg" };
+            const op = bits(x, 9, 7);
+            try w.print("{s}.f16 ", .{names[op]});
+            try regsV8(w, q, &.{ d, m });
+            if (op <= 0b100) try w.writeAll(", #0");
+        },
+        0b10 => {
+            if (bits(x, 10, 6) == 0b11001) return w.print("vcvt.bf16.f32 d{d}, q{d}", .{ d, m / 2 });
+            const name = switch (opc) {
+                0b1000 => "vrintn",
+                0b1001 => "vrintx",
+                0b1010 => "vrinta",
+                0b1011 => "vrintz",
+                0b1101 => "vrintm",
+                else => "vrintp",
+            };
+            try w.print("{s}.f16 ", .{name});
+            try regsV8(w, q, &.{ d, m });
+        },
+        else => {
+            const u: []const u8 = if (bit(x, 7) == 1) "u16" else "s16";
+            if (opc <= 0b0111) {
+                try w.print("vcvt{c}.{s}.f16 ", .{ "anpm"[bits(x, 9, 8)], u });
+            } else if (opc == 0b1010 or opc == 0b1011) {
+                try w.print("{s}.f16 ", .{if (opc == 0b1010) "vrecpe" else "vrsqrte"});
+            } else {
+                const t: []const u8 = switch (bits(x, 8, 7)) {
+                    0 => "f16.s16",
+                    1 => "f16.u16",
+                    2 => "s16.f16",
+                    else => "u16.f16",
+                };
+                try w.print("vcvt.{s} ", .{t});
+            }
+            try regsV8(w, q, &.{ d, m });
+        },
+    }
+}
+
+fn formatShared(w: *std.Io.Writer, x: u32) !void {
+    const d = vd(x);
+    const n = vn(x);
+    const m = vm(x);
+    const q = bit(x, 6) == 1;
+    const cp = bits(x, 11, 8);
+    const b4 = bit(x, 4);
+    if (bits(x, 31, 25) == 0b1111110) {
+        const b2423 = bits(x, 24, 23);
+        const b2120 = bits(x, 21, 20);
+        if (cp == 0b1000 and b4 == 0) {
+            const ty: []const u8 = if (bit(x, 20) == 0) "f16" else "f32";
+            if (bit(x, 21) == 1) {
+                try w.print("vcmla.{s} ", .{ty});
+                try regsV8(w, q, &.{ d, n, m });
+                try w.writeAll(", ");
+                return capImm(w, 90 * b2423);
+            }
+            try w.print("vcadd.{s} ", .{ty});
+            try regsV8(w, q, &.{ d, n, m });
+            try w.writeAll(", ");
+            return capImm(w, if (bit(x, 24) == 1) 270 else 90);
+        }
+        if (cp == 0b1101) {
+            const name: []const u8 = if (b2120 == 0b00) "vdot.bf16" else if (b2423 == 0b01) "vusdot.s8" else if (b4 == 1) "vudot.u8" else "vsdot.s8";
+            try w.print("{s} ", .{name});
+            return regsV8(w, q, &.{ d, n, m });
+        }
+        if (cp == 0b1000 and b2120 == 0b10) {
+            try w.print("{s}.f16 ", .{if (bit(x, 23) == 1) "vfmsl" else "vfmal"});
+            if (q) return w.print("q{d}, d{d}, d{d}", .{ d / 2, n, m });
+            return w.print("d{d}, s{d}, s{d}", .{ d, (bits(x, 19, 16) << 1) | bit(x, 7), (bits(x, 3, 0) << 1) | bit(x, 5) });
+        }
+        if (cp == 0b1000) {
+            try w.print("{s}.bf16 ", .{if (q) "vfmat" else "vfmab"});
+            return regsV8(w, true, &.{ d, n, m });
+        }
+        const name: []const u8 = if (b2120 == 0b00) "vmmla.bf16" else if (bit(x, 23) == 1) "vusmmla.s8" else if (b4 == 1) "vummla.u8" else "vsmmla.s8";
+        try w.print("{s} ", .{name});
+        return regsV8(w, true, &.{ d, n, m });
+    }
+    const b23 = bit(x, 23);
+    const b2120 = bits(x, 21, 20);
+    if (cp == 0b1000 and b4 == 0) {
+        const h = b23 == 0;
+        try w.print("vcmla.{s} ", .{if (h) "f16" else "f32"});
+        try regsV8(w, q, &.{ d, n });
+        if (h) try w.print(", d{d}[{d}], ", .{ bits(x, 3, 0), bit(x, 5) }) else try w.print(", d{d}[0], ", .{m});
+        return capImm(w, 90 * b2120);
+    }
+    if (cp == 0b1101) {
+        const name: []const u8 = if (b23 == 0 and b2120 == 0b10)
+            (if (b4 == 0) "vsdot.s8" else "vudot.u8")
+        else if (b23 == 1)
+            (if (b4 == 0) "vusdot.s8" else "vsudot.u8")
+        else
+            "vdot.bf16";
+        try w.print("{s} ", .{name});
+        try regsV8(w, q, &.{ d, n });
+        return w.print(", d{d}[{d}]", .{ bits(x, 3, 0), bit(x, 5) });
+    }
+    if (b2120 == 0b11) {
+        try w.print("{s}.bf16 q{d}, q{d}, d{d}[{d}]", .{ if (q) "vfmat" else "vfmab", d / 2, n / 2, bits(x, 2, 0), (bit(x, 5) << 1) | bit(x, 3) });
+        return;
+    }
+    try w.print("{s}.f16 ", .{if (bit(x, 20) == 1) "vfmsl" else "vfmal"});
+    if (q) return w.print("q{d}, d{d}, d{d}[{d}]", .{ d / 2, n, bits(x, 2, 0), (bit(x, 5) << 1) | bit(x, 3) });
+    return w.print("d{d}, s{d}, s{d}[{d}]", .{ d, (bits(x, 19, 16) << 1) | bit(x, 7), (bits(x, 2, 0) << 1) | bit(x, 5), bit(x, 3) });
+}
+
 fn badV8(w: *std.Io.Writer, x: u32) !void {
     return w.print(".word 0x{x:0>8}", .{x});
 }
@@ -408,6 +985,52 @@ const Fp = struct {
     /// FPSCR.AHP: the standard FPSCR value keeps it, so the half
     /// conversions follow it.
     ahp: bool = false,
+    /// FPSCR.FZ16: half-precision lanes (FEAT_FP16) use QEMU's
+    /// FPST_STD_F16 -- round to nearest, default NaN, FZ16's flush (which
+    /// raises no IDC) -- not the single-precision standard value.
+    fz16: bool = false,
+
+    fn m16(self: *const Fp) sf.Mode {
+        return .{ .dn = true, .fz = self.fz16 };
+    }
+    fn takeH(self: *Fp, res: sf.Result(u16)) u32 {
+        self.flags |= res.flags & ~sf.IDC;
+        return res.value;
+    }
+    // Lane ops at either precision: `h` half (the low 16 bits), else single.
+    fn addL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.add(F16, @truncate(a), @truncate(b), self.m16())) else self.add(a, b);
+    }
+    fn subL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.sub(F16, @truncate(a), @truncate(b), self.m16())) else self.sub(a, b);
+    }
+    fn mulL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.mul(F16, @truncate(a), @truncate(b), self.m16())) else self.mul(a, b);
+    }
+    fn divL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.div(F16, @truncate(a), @truncate(b), self.m16())) else self.take(sf.div(F32, a, b, standard));
+    }
+    fn fmaL(self: *Fp, h: bool, acc: u32, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.mulAdd(F16, @truncate(acc), @truncate(a), @truncate(b), self.m16())) else self.fma(acc, a, b);
+    }
+    fn maxL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.max(F16, @truncate(a), @truncate(b), self.m16())) else self.max(a, b);
+    }
+    fn minL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.min(F16, @truncate(a), @truncate(b), self.m16())) else self.min(a, b);
+    }
+    fn maxNumL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.maxNum(F16, @truncate(a), @truncate(b), self.m16())) else self.take(sf.maxNum(F32, a, b, standard));
+    }
+    fn minNumL(self: *Fp, h: bool, a: u32, b: u32) u32 {
+        return if (h) self.takeH(sf.minNum(F16, @truncate(a), @truncate(b), self.m16())) else self.take(sf.minNum(F32, a, b, standard));
+    }
+    fn cmpL(self: *Fp, h: bool, a: u32, b: u32, signal: bool) u4 {
+        if (!h) return self.cmp(a, b, signal);
+        const res = sf.compare(F16, @truncate(a), @truncate(b), signal, self.m16());
+        self.flags |= res.flags & ~sf.IDC;
+        return res.value;
+    }
 
     fn take(self: *Fp, res: sf.Result(u32)) u32 {
         self.flags |= res.flags;
@@ -485,6 +1108,137 @@ fn rsqrtStep(fp: *Fp, a: u32, b: u32) u32 {
     // Halve exactly: the architecture divides by two without rounding
     // error beyond what the subtraction made.
     return fp.mul(d, 0x3f00_0000);
+}
+
+/// VRECPS.F16 (QEMU's float16_recps_nf): inputs flushed by FZ16, then
+/// 2 - a*b, infinity times zero giving 2.
+fn recipStepH(fp: *Fp, a0: u32, b0: u32) u32 {
+    const a = squashH(fp, a0);
+    const b = squashH(fp, b0);
+    if ((isInfH(a) and b & 0x7fff == 0) or (isInfH(b) and a & 0x7fff == 0)) return 0x4000;
+    return fp.subL(true, 0x4000, fp.mulL(true, a, b));
+}
+
+/// VRSQRTS.F16 (float16_rsqrts_nf): (3 - a*b) / 2, infinity times zero 1.5.
+fn rsqrtStepH(fp: *Fp, a0: u32, b0: u32) u32 {
+    const a = squashH(fp, a0);
+    const b = squashH(fp, b0);
+    if ((isInfH(a) and b & 0x7fff == 0) or (isInfH(b) and a & 0x7fff == 0)) return 0x3e00;
+    return fp.divL(true, fp.subL(true, 0x4200, fp.mulL(true, a, b)), 0x4000);
+}
+
+fn isInfH(a: u32) bool {
+    return a & 0x7fff == 0x7c00;
+}
+
+fn isNanH(a: u32) bool {
+    return a & 0x7c00 == 0x7c00 and a & 0x3ff != 0;
+}
+
+/// float16_squash_input_denormal under FPST_STD_F16: a denormal is zero
+/// when FZ16 is set (no IDC: FZ16's flush raises none).
+fn squashH(fp: *const Fp, a: u32) u32 {
+    const v = a & 0xffff;
+    if (fp.fz16 and v & 0x7c00 == 0 and v & 0x3ff != 0) return v & 0x8000;
+    return v;
+}
+
+/// FEAT_RDM's VQRDMLAH/VQRDMLSH lane (QEMU's do_sqrdmlah_h/_s): the
+/// rounded doubled product's high half added to (or, `sub`, the negated
+/// product to) the accumulator, saturated.
+fn rdmlah(n: u64, m: u64, acc: u64, esize: u32, sub: bool, qc: *bool) u64 {
+    var p: i128 = sext(n, esize) * sext(m, esize);
+    if (sub) p = -p;
+    const sh: u7 = @intCast(esize - 1);
+    p += (sext(acc, esize) << sh) + (@as(i128, 1) << (sh - 1));
+    return sat(p >> sh, esize, false, qc);
+}
+
+/// VRECPE.F16 (QEMU's HELPER(recpe_f16) with FPST_STD_F16).
+fn recpeF16(fp: *Fp, x0: u32) u32 {
+    const x = squashH(fp, x0);
+    const sign = x & 0x8000;
+    if (isNanH(x)) {
+        if (x & 0x200 == 0) fp.flags |= sf.IOC;
+        return 0x7e00;
+    }
+    if (isInfH(x)) return sign;
+    if (x & 0x7fff == 0) {
+        fp.flags |= sf.DZC;
+        return sign | 0x7c00;
+    }
+    if (x & 0x7fff < (1 << 8)) {
+        // Below 2^-16: overflows; round to nearest goes to infinity.
+        fp.flags |= sf.OFC | sf.IXC;
+        return sign | 0x7c00;
+    }
+    var exp: i32 = @intCast((x >> 10) & 0x1f);
+    if (exp >= 29 and fp.fz16) {
+        fp.flags |= sf.UFC;
+        return sign;
+    }
+    const frac = callRecipEstimate(&exp, 29, @as(u64, x & 0x3ff) << 42);
+    return sign | (@as(u32, @intCast(exp & 0x1f)) << 10) | @as(u32, @intCast((frac >> 42) & 0x3ff));
+}
+
+/// call_recip_estimate (8-bit precision): `exp` and the fraction with its
+/// binary point at bit 52; the result's fraction, `exp` the result's.
+fn callRecipEstimate(exp: *i32, exp_off: i32, frac0: u64) u64 {
+    var frac = frac0;
+    if (exp.* == 0) {
+        if ((frac >> 51) & 1 == 0) {
+            exp.* = -1;
+            frac <<= 2;
+        } else {
+            frac <<= 1;
+        }
+    }
+    const scaled: u32 = (1 << 8) | @as(u32, @intCast((frac >> 44) & 0xff));
+    const est = recipEstimate(scaled);
+    var rexp = exp_off - exp.*;
+    var rfrac: u64 = @as(u64, est & 0xff) << 44;
+    if (rexp == 0) {
+        rfrac = (rfrac >> 1) | (@as(u64, 1) << 51);
+    } else if (rexp == -1) {
+        rfrac = (rfrac >> 2) | (@as(u64, 1) << 50);
+        rexp = 0;
+    }
+    exp.* = rexp;
+    return rfrac;
+}
+
+/// VRSQRTE.F16 (QEMU's HELPER(rsqrte_f16)).
+fn rsqrteF16(fp: *Fp, x0: u32) u32 {
+    const x = squashH(fp, x0);
+    if (isNanH(x)) {
+        if (x & 0x200 == 0) fp.flags |= sf.IOC;
+        return 0x7e00;
+    }
+    if (x & 0x7fff == 0) {
+        fp.flags |= sf.DZC;
+        return (x & 0x8000) | 0x7c00;
+    }
+    if (x & 0x8000 != 0) {
+        fp.flags |= sf.IOC;
+        return 0x7e00;
+    }
+    if (isInfH(x)) return 0;
+    var exp: i32 = @intCast((x >> 10) & 0x1f);
+    var frac: u64 = @as(u64, x & 0x3ff) << 42;
+    if (exp == 0) {
+        while ((frac >> 51) & 1 == 0) {
+            frac <<= 1;
+            exp -= 1;
+        }
+        frac = (frac & ((@as(u64, 1) << 51) - 1)) << 1;
+    }
+    const scaled: u32 = if (exp & 1 != 0)
+        (1 << 7) | @as(u32, @intCast((frac >> 45) & 0x7f))
+    else
+        (1 << 8) | @as(u32, @intCast((frac >> 44) & 0xff));
+    const est = rsqrtEstimate(scaled);
+    const rexp = @divTrunc(44 - exp, 2);
+    return (@as(u32, @intCast(rexp & 0x1f)) << 10) | ((est & 0xff) << 2);
 }
 
 /// The 9-bit reciprocal estimate (RecipEstimate, ARMv7).
@@ -575,7 +1329,7 @@ pub fn rsqrteU32(x: u32) u32 {
 
 fn dataProcessing(x: u32, r: *[64]u32, fpscr: *u32) Error!void {
     var qc = false;
-    var fp = Fp{ .ahp = fpscr.* & (1 << 26) != 0 };
+    var fp = Fp{ .ahp = fpscr.* & (1 << 26) != 0, .fz16 = fpscr.* & (1 << 19) != 0 };
     defer {
         if (qc) fpscr.* |= QC;
         fpscr.* |= fp.flags;
@@ -649,65 +1403,86 @@ fn threeSame(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
         return;
     }
 
-    // Floating point: size<0> is the precision (only single exists).
+    // VQRDMLAH (1011) and VQRDMLSH (1100), U 1 and bit 4 set (FEAT_RDM).
+    if (u and b == 1 and (a == 0b1011 or a == 0b1100)) {
+        if (size != 1 and size != 2) return error.Undefined;
+        const esize = @as(u32, 8) << @intCast(size);
+        var res: u128 = 0;
+        for (0..64 * regs / esize) |k| {
+            const i: u32 = @intCast(k);
+            put(&res, i, esize, rdmlah(elem(N, i, esize), elem(M, i, esize), elem(D, i, esize), esize, a == 0b1100, qc));
+        }
+        set(r, d, q, res);
+        return;
+    }
+
+    // Floating point: size<0> is the precision -- single, or half
+    // (FEAT_FP16, which `validFor` admits only with `max`).
     if (a >= 0b1101 or (a == 0b1100 and b == 1)) {
-        if (size & 1 != 0) return error.Undefined;
+        const h = size & 1 != 0;
+        const es: u32 = if (h) 16 else 32;
+        const sign: u32 = if (h) 0x8000 else 0x8000_0000;
+        const ones: u32 = @truncate(mask(es));
         const op = size >> 1;
-        const lanes = 2 * regs;
+        const lanes = (64 / es) * regs;
         var res: u128 = D;
         const pairwise = a == 0b1101 and b == 0 and u and op == 0 or (a == 0b1111 and b == 0 and u);
         if (pairwise) {
             if (q) return error.Undefined;
-            for (0..2) |k| {
+            // The low half of the result from N's pairs, the high from M's.
+            const per = 64 / es;
+            for (0..per) |k| {
                 const i: u32 = @intCast(k);
-                const src = if (i == 0) N else M;
-                const e0: u32 = @truncate(elem(src, 0, 32));
-                const e1: u32 = @truncate(elem(src, 1, 32));
-                const v = if (a == 0b1101) fp.add(e0, e1) else if (op == 0) fp.max(e0, e1) else fp.min(e0, e1);
-                put(&res, i, 32, v);
+                const src = if (i < per / 2) N else M;
+                const j = (i % (per / 2)) * 2;
+                const e0: u32 = @truncate(elem(src, j, es));
+                const e1: u32 = @truncate(elem(src, j + 1, es));
+                const v = if (a == 0b1101) fp.addL(h, e0, e1) else if (op == 0) fp.maxL(h, e0, e1) else fp.minL(h, e0, e1);
+                put(&res, i, es, v);
             }
             set(r, d, q, res);
             return;
         }
         for (0..lanes) |k| {
             const i: u32 = @intCast(k);
-            const e1: u32 = @truncate(elem(N, i, 32));
-            const e2: u32 = @truncate(elem(M, i, 32));
-            const ed: u32 = @truncate(elem(D, i, 32));
+            const e1: u32 = @truncate(elem(N, i, es));
+            const e2: u32 = @truncate(elem(M, i, es));
+            const ed: u32 = @truncate(elem(D, i, es));
             const v: u32 = switch (a) {
-                0b1100 => if (u) return error.Undefined else fp.fma(ed, if (op == 1) e1 ^ 0x8000_0000 else e1, e2), // VFMA/VFMS
+                0b1100 => if (u) return error.Undefined else fp.fmaL(h, ed, if (op == 1) e1 ^ sign else e1, e2), // VFMA/VFMS
                 0b1101 => if (b == 0) blk: {
-                    if (!u) break :blk if (op == 0) fp.add(e1, e2) else fp.sub(e1, e2);
+                    if (!u) break :blk if (op == 0) fp.addL(h, e1, e2) else fp.subL(h, e1, e2);
                     // VABD: |a - b|
-                    break :blk Fp.abs(fp.sub(e1, e2));
+                    break :blk fp.subL(h, e1, e2) & ~sign;
                 } else blk: {
                     if (!u) {
-                        const p = fp.mul(e1, e2);
-                        break :blk if (op == 0) fp.add(ed, p) else fp.sub(ed, p);
+                        const p = fp.mulL(h, e1, e2);
+                        break :blk if (op == 0) fp.addL(h, ed, p) else fp.subL(h, ed, p);
                     }
                     if (op != 0) return error.Undefined;
-                    break :blk fp.mul(e1, e2);
+                    break :blk fp.mulL(h, e1, e2);
                 },
                 0b1110 => if (b == 0) blk: {
                     if (!u) {
                         if (op != 0) return error.Undefined;
-                        break :blk if (fp.cmp(e1, e2, false) == 0b0110) 0xffff_ffff else 0; // VCEQ
+                        break :blk if (fp.cmpL(h, e1, e2, false) == 0b0110) ones else 0; // VCEQ
                     }
-                    const c = fp.cmp(e1, e2, true);
+                    const c = fp.cmpL(h, e1, e2, true);
                     const ge = c == 0b0110 or c == 0b0010;
-                    break :blk if ((op == 0 and ge) or (op == 1 and c == 0b0010)) 0xffff_ffff else 0; // VCGE, VCGT
+                    break :blk if ((op == 0 and ge) or (op == 1 and c == 0b0010)) ones else 0; // VCGE, VCGT
                 } else blk: {
                     if (!u) return error.Undefined;
-                    const c = fp.cmp(Fp.abs(e1), Fp.abs(e2), true);
+                    const c = fp.cmpL(h, e1 & ~sign, e2 & ~sign, true);
                     const ge = c == 0b0110 or c == 0b0010;
-                    break :blk if ((op == 0 and ge) or (op == 1 and c == 0b0010)) 0xffff_ffff else 0; // VACGE, VACGT
+                    break :blk if ((op == 0 and ge) or (op == 1 and c == 0b0010)) ones else 0; // VACGE, VACGT
                 },
-                else => if (b == 0) (if (op == 0) fp.max(e1, e2) else fp.min(e1, e2)) else blk: {
+                else => if (b == 0) (if (op == 0) fp.maxL(h, e1, e2) else fp.minL(h, e1, e2)) else blk: {
                     if (u) return error.Undefined;
+                    if (h) break :blk if (op == 0) recipStepH(fp, e1, e2) else rsqrtStepH(fp, e1, e2);
                     break :blk if (op == 0) recipStep(fp, e1, e2) else rsqrtStep(fp, e1, e2);
                 },
             };
-            put(&res, i, 32, v);
+            put(&res, i, es, v);
         }
         set(r, d, q, res);
         return;
@@ -911,6 +1686,28 @@ fn shiftImmediate(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
     const M = get(r, m, q);
     const D = get(r, d, q);
 
+    if (a == 0b1100 or a == 0b1101) {
+        // VCVT between 16-bit fixed point and halves (FEAT_FP16, `max`
+        // only): imm6 11xxxx, 16 - imm6<3:0> fraction bits; to a half
+        // rounded to nearest, from one toward zero.
+        if (l == 1 or bits(x, 21, 20) != 0b11) return error.Undefined;
+        const fbits: u8 = @intCast(16 - bits(x, 19, 16));
+        var res: u128 = 0;
+        for (0..(if (q) @as(u32, 8) else 4)) |k| {
+            const i: u32 = @intCast(k);
+            const e = elem(M, i, 16);
+            const v: u64 = if (a == 0b1100)
+                fp.takeH(sf.fromInt(F16, if (u) e else @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(e)))))), 16, !u, fbits, fp.m16()))
+            else blk: {
+                const c = sf.toInt(F16, @truncate(e), 16, !u, fbits, .zero, fp.m16());
+                fp.flags |= c.flags & ~sf.IDC;
+                break :blk c.value & 0xffff;
+            };
+            put(&res, i, 16, v);
+        }
+        set(r, d, q, res);
+        return;
+    }
     if (a >= 0b1110) {
         // VCVT between fixed point and single precision: esize 32 only.
         if (imm6 < 32) return error.Undefined;
@@ -1078,8 +1875,11 @@ fn byScalar(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
     // The rest: Q is bit 24 here.
     const q = u;
     if (q) try evens(&.{ d, n });
-    const float = (a & 0b1110 != 0b1100) and bit(x, 8) == 1;
-    if (float and size != 2) return error.Undefined;
+    const rdm = a == 0b1110 or a == 0b1111; // VQRDMLAH, VQRDMLSH (FEAT_RDM)
+    const float = !rdm and (a & 0b1110 != 0b1100) and bit(x, 8) == 1;
+    // Single precision, or half (FEAT_FP16, `max` only).
+    if (float and size == 3) return error.Undefined;
+    const h = float and size == 1;
     const N = get(r, n, q);
     const D = get(r, d, q);
     var res: u128 = D;
@@ -1089,9 +1889,10 @@ fn byScalar(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
         const e = elem(N, i, esize);
         const ed = elem(D, i, esize);
         const v: u64 = switch (a) {
-            0b0000, 0b0001 => if (float) fp.add(@truncate(ed), fp.mul(@truncate(e), @truncate(scalar))) else trunc(@as(i128, ed) + @as(i128, e) * scalar), // VMLA
-            0b0100, 0b0101 => if (float) fp.sub(@truncate(ed), fp.mul(@truncate(e), @truncate(scalar))) else trunc(@as(i128, ed) - @as(i128, e) * scalar), // VMLS
-            0b1000, 0b1001 => if (float) fp.mul(@truncate(e), @truncate(scalar)) else trunc(@as(i128, e) * scalar), // VMUL
+            0b0000, 0b0001 => if (float) fp.addL(h, @truncate(ed), fp.mulL(h, @truncate(e), @truncate(scalar))) else trunc(@as(i128, ed) + @as(i128, e) * scalar), // VMLA
+            0b0100, 0b0101 => if (float) fp.subL(h, @truncate(ed), fp.mulL(h, @truncate(e), @truncate(scalar))) else trunc(@as(i128, ed) - @as(i128, e) * scalar), // VMLS
+            0b1000, 0b1001 => if (float) fp.mulL(h, @truncate(e), @truncate(scalar)) else trunc(@as(i128, e) * scalar), // VMUL
+            0b1110, 0b1111 => rdmlah(e, scalar, ed, esize, a == 0b1111, qc),
             0b1100, 0b1101 => blk: {
                 // VQDMULH, VQRDMULH.
                 const rnd: i128 = if (a == 0b1101) @as(i128, 1) << @intCast(esize - 1) else 0;
@@ -1145,6 +1946,21 @@ fn twoMisc(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
                 else => sat(@as(i128, e), esize, true, qc),
             };
             put(&res, i, esize, v);
+        }
+        set(r, d, false, res);
+        return;
+    }
+    if (a == 0b10 and b == 0b11001) {
+        // VCVT.BF16.F32 Dd, Qm (FEAT_BF16): QEMU's bfcvt_pair under the
+        // standard value (FZ, default NaN, round to nearest).
+        if (size != 1 or m & 1 != 0) return error.Undefined;
+        const M = get(r, m, true);
+        var res: u128 = 0;
+        for (0..4) |k| {
+            const i: u32 = @intCast(k);
+            const c = sf.convert(sf.BF16, F32, @truncate(elem(M, i, 32)), standard);
+            fp.flags |= c.flags;
+            put(&res, i, 16, c.value);
         }
         set(r, d, false, res);
         return;
@@ -1240,27 +2056,31 @@ fn twoMisc(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
             else => return error.Undefined,
         },
         0b01 => {
-            // Compares with zero, VABS and VNEG; bit 10 F for single precision.
+            // Compares with zero, VABS and VNEG; bit 10 F for floating
+            // point: single, or half (FEAT_FP16, `max` only).
             const float = bit(x, 10) == 1;
             const op = (b >> 1) & 0b0111;
-            if (size == 3 or (float and size != 2)) return error.Undefined;
+            if (size == 3 or (float and size != 2 and size != 1)) return error.Undefined;
+            const h = float and size == 1;
+            const sign: u32 = if (h) 0x8000 else 0x8000_0000;
+            const ones: u64 = mask(esize);
             for (0..count) |k| {
                 const i: u32 = @intCast(k);
                 const e = elem(M, i, esize);
                 const v: u64 = if (float) blk: {
                     const f: u32 = @truncate(e);
-                    const c = if (op <= 0b100) fp.cmp(f, 0, op != 0b010) else 0;
+                    const c = if (op <= 0b100) fp.cmpL(h, f, 0, op != 0b010) else 0;
                     const gt = c == 0b0010;
                     const eq = c == 0b0110;
                     const lt = c == 0b1000;
                     break :blk switch (op) {
-                        0b000 => if (gt) 0xffff_ffff else 0,
-                        0b001 => if (gt or eq) 0xffff_ffff else 0,
-                        0b010 => if (eq) 0xffff_ffff else 0,
-                        0b011 => if (lt or eq) 0xffff_ffff else 0,
-                        0b100 => if (lt) 0xffff_ffff else 0,
-                        0b110 => f & 0x7fff_ffff,
-                        0b111 => f ^ 0x8000_0000,
+                        0b000 => if (gt) ones else 0,
+                        0b001 => if (gt or eq) ones else 0,
+                        0b010 => if (eq) ones else 0,
+                        0b011 => if (lt or eq) ones else 0,
+                        0b100 => if (lt) ones else 0,
+                        0b110 => f & ~sign,
+                        0b111 => f ^ sign,
                         else => return error.Undefined,
                     };
                 } else blk: {
@@ -1326,7 +2146,32 @@ fn twoMisc(x: u32, r: *[64]u32, qc: *bool, fp: *Fp) Error!void {
         },
         else => {
             // VRECPE, VRSQRTE (10x0x / 10x1x, bit 8 F), VCVT (11xxx).
-            if (b >> 3 == 0b10) {
+            if (b >> 3 == 0b10 and size == 1 and bit(x, 8) == 1) {
+                // VRECPE.F16, VRSQRTE.F16 (FEAT_FP16).
+                for (0..count) |k| {
+                    const i: u32 = @intCast(k);
+                    const e: u32 = @truncate(elem(M, i, 16));
+                    put(&res, i, 16, if (bit(x, 7) == 1) rsqrteF16(fp, e) else recpeF16(fp, e));
+                }
+            } else if (b >> 3 == 0b11 and size == 1) {
+                // VCVT between halves and 16-bit integers (FEAT_FP16):
+                // from S/U rounded to nearest, to S/U toward zero.
+                const op = bits(x, 8, 7);
+                for (0..count) |k| {
+                    const i: u32 = @intCast(k);
+                    const e = elem(M, i, 16);
+                    const v: u64 = if (op < 2) blk: {
+                        const signed = op == 0;
+                        const c = sf.fromInt(F16, if (signed) @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(e)))))) else e, 16, signed, 0, fp.m16());
+                        break :blk fp.takeH(c);
+                    } else blk: {
+                        const c = sf.toInt(F16, @truncate(squashH(fp, @truncate(e))), 16, op == 2, 0, .zero, fp.m16());
+                        fp.flags |= c.flags & ~sf.IDC;
+                        break :blk c.value & 0xffff;
+                    };
+                    put(&res, i, 16, v);
+                }
+            } else if (b >> 3 == 0b10) {
                 if (size != 2) return error.Undefined;
                 const float = bit(x, 8) == 1;
                 const sqrt = bit(x, 7) == 1;

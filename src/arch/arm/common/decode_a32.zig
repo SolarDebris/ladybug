@@ -81,20 +81,22 @@ pub fn decodeA32(arch: Arch, x: u32) Insn {
 pub fn decodeA32With(arch: Arch, fpu: ?decode.vfp.Features, x: u32) Insn {
     const cond = bits(x, 31, 28);
     if (cond == 0xf) {
+        // SB (FEAT_SB, QEMU's max): 1111 0101 0111 1111 1111 0000 0111 0000.
+        if (x == 0xf57f_f070) if (fpu) |f| if (f.max) return .{ .op = .sb, .len = 4, .raw = x };
         if (fpu) |f| if (f.neon) {
-            if (neon.isDataProcessing(x)) return if (neon.validFor(x, arch == .v8a)) .{ .op = .neon, .len = 4, .raw = x, .imm = x } else undef(x);
+            if (neon.isDataProcessing(x) or neon.isShared(x)) return if (neon.validFor(x, arch == .v8a, f.max)) .{ .op = .neon, .len = 4, .raw = x, .imm = x } else undef(x);
             if (bits(x, 27, 24) == 0b0100 and bit(x, 20) == 0) return if (neon.decodeLoadStore(x) != null) .{ .op = .neon_ls, .len = 4, .raw = x, .imm = x } else undef(x);
         };
         // ARMv8's unconditional VFP data processing (VSEL, VMAXNM/VMINNM,
         // VRINTA/N/P/M, VCVTA/N/P/M): 1111 1110 ... 101x ...0 ...., the
         // FPv5 encodings the T32 decoder knows.
-        if (fpu) |f| if (arch == .v8a and f.v8 and bits(x, 27, 24) == 0b1110 and bits(x, 11, 9) == 0b101 and bit(x, 4) == 0) {
+        if (fpu) |f| if (arch == .v8a and f.v8 and bits(x, 27, 24) == 0b1110 and fpCoproc(f, x) and bit(x, 4) == 0) {
             return decode.coprocessorA32(x, f);
         };
         return unconditional(arch, x);
     }
     const op = bits(x, 27, 25);
-    if ((op == 0b110 or (op == 0b111 and bit(x, 24) == 0)) and bits(x, 11, 9) == 0b101) {
+    if ((op == 0b110 or (op == 0b111 and bit(x, 24) == 0)) and (bits(x, 11, 9) == 0b101 or (fpu != null and fpCoproc(fpu.?, x)))) {
         // Coprocessors 10 and 11: the FPU, or nothing.
         const f = fpu orelse return undef(x);
         var v = decode.coprocessorA32(x, f);
@@ -111,6 +113,11 @@ pub fn decodeA32With(arch: Arch, fpu: ?decode.vfp.Features, x: u32) Insn {
     // Branches carry the condition in `cond` too; everything else as well.
     i.cond = @enumFromInt(cond);
     return i;
+}
+
+/// Coprocessors 10 and 11, and 9 (FEAT_FP16's halves) on a `max` FPU.
+fn fpCoproc(f: decode.vfp.Features, x: u32) bool {
+    return bits(x, 11, 9) == 0b101 or (f.max and bits(x, 11, 8) == 0b1001);
 }
 
 fn unconditional(arch: Arch, x: u32) Insn {
@@ -1217,6 +1224,32 @@ test "SRS and RFE: T32 forms decode as their A32 twins" {
         try testing.expect(decode.decodeWith(.v7em, null, @intCast(p[1]), @intCast(p[2]), false).op != a.op);
         try testing.expectEqual(Op.undefined, decodeA32(.v5te, p[0]).op);
     }
+}
+
+test "what QEMU's max adds to AArch32 decodes with max alone and prints as the reference does" {
+    const cases = @import("max_disas_tests.zig").cases;
+    const disas = @import("disas.zig");
+    const maxfp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true };
+    const v8fp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true, .v8 = true };
+    var bad: usize = 0;
+    for (cases) |c| {
+        const hw1: u16 = @truncate(c.word >> 16);
+        const hw2: u16 = @truncate(c.word);
+        const i = if (c.t32) decode.decodeWith(.a_v8a, maxfp, hw1, hw2, false) else decodeA32With(.v8a, maxfp, c.word);
+        const old = if (c.t32) decode.decodeWith(.a_v8a, v8fp, hw1, hw2, false) else decodeA32With(.v8a, v8fp, c.word);
+        var buf: [96]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try disas.format(&w, i, 0);
+        // Without max, A32's VMOV.F16 is a coprocessor-9 MRC/MCR, which
+        // the core makes UNDEFINED when it runs.
+        const old_undef = old.op == .undefined or (!c.t32 and (old.op == .mrc or old.op == .mcr) and (c.word >> 8) & 0xf == 9);
+        const ok = i.op != .undefined and std.mem.eql(u8, w.buffered(), c.text) and old_undef;
+        if (!ok) {
+            bad += 1;
+            std.debug.print("{s} {x:0>8}: ladybug '{s}' ({s}; v8: {s}), reference '{s}'\n", .{ if (c.t32) "t32" else "a32", c.word, w.buffered(), @tagName(i.op), @tagName(old.op), c.text });
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
 }
 
 test "ARMv8-A's AArch32 additions decode on ARMv8 alone and print as capstone does" {
