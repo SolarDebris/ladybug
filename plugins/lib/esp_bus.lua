@@ -17,9 +17,22 @@
 --        ending the list with the bus released; INT_RAW/ENA/CLR/STATUS and
 --        the line; SR's FIFO counts and BUS_BUSY; FIFO resets; the bus-clear
 --        pulses done at once (SCL_SP_CONF's enable reads back clear).
---        Leaves out: slave mode, the non-FIFO RAM view (TXFIFO/RXFIFO_START
---        read and written as storage), timing, timeouts, arbitration, 10-bit
---        addresses.
+--        Slave mode (CTR.MS_MODE clear; PLAN.md M30 CV-3) against a master
+--        on the bus, args.peer = { addr = 0x28, steps = { {write = bytes
+--        or "text"}, {read = n}, ... }, delay = clock ticks (2000) }: a
+--        patient master with no clock of its own. A write step happens
+--        `delay` after the slave arms its receive (TRANS_COMPLETE enabled):
+--        the address byte against SLAVE_ADDR (no ACK, nothing received, if
+--        it differs), the bytes into the RX FIFO, TRANS_COMPLETE at its
+--        stop; a read step `delay` after the TX FIFO holds n bytes, taking
+--        them out, TRANS_COMPLETE again. RXFIFO_WM (count >= RXFIFO_WM_
+--        THRHD) and TXFIFO_WM (count < TXFIFO_WM_THRHD) are levels, set
+--        again after a clear while they hold -- only in slave mode with a
+--        peer, so a master-only machine's interrupt bits are what they were.
+--        Each step is a hwtrace line (op "w" or "r", the master's view).
+--        Leaves out: the non-FIFO RAM view (TXFIFO/RXFIFO_START read and
+--        written as storage), clock stretching and its interrupt, timing,
+--        timeouts, arbitration, 10-bit addresses, general calls.
 --   spi  a user transaction on CMD.USR, done at once: the command
 --        (USER2's value, low byte first), address (ADDR's top bits), dummy
 --        and data phases, full duplex (USER.DOUTDIN: MS_DLEN's bytes out of
@@ -27,12 +40,23 @@
 --        W0); the device on chip select n (args.devices[].cs = 0..5)
 --        selected while MISC's CSn_DIS is clear, for the transaction (or on
 --        while CS_KEEP_ACTIVE); DMA_INT_RAW.TRANS_DONE and its interrupt;
---        CMD.UPDATE reads back clear. Leaves out: DMA (GDMA's SPI2 channel),
+--        CMD.UPDATE reads back clear. DMA (PLAN.md M30 CV-3): with
+--        DMA_CONF's DMA_TX_ENA the MOSI bytes come from GDMA's OUT channel
+--        for the SPI2 peripheral (args.dma_periph, 0 on both chips), with
+--        DMA_RX_ENA the MISO bytes go to its IN channel, MS_DLEN then not
+--        capped at W0-W15's 64 bytes -- through HOOKS.dma, which only
+--        plugins/esp32c3.lua's `spi2` sets (this model, required into that
+--        script's state, where the GDMA is): loaded on its own, a DMA
+--        transaction sends 0xff and drops what it reads. Leaves out:
 --        dual/quad/octal lines (sent as single), LSB-first, slave mode,
 --        segmented transfers, timing.
 
 local busdev = require("busdev")
 local M = {}
+-- Set by a script that requires this one (plugins/esp32c3.lua): `dma.read(
+-- periph, n)` gives n bytes from GDMA's OUT channel or nil, `dma.write(periph,
+-- data)` puts them in its IN channel.
+local HOOKS = {}
 
 local function u32(v) return v & 0xffffffff end
 
@@ -43,13 +67,32 @@ local i2c = {}
 local I_CTR, I_SR, I_FIFO_CONF, I_DATA = 0x04, 0x08, 0x18, 0x1c
 local I_RAW, I_CLR, I_ENA, I_STATUS = 0x20, 0x24, 0x28, 0x2c
 local I_COMD0, I_SP_CONF, I_DATE = 0x58, 0x80, 0xf8
+local I_SLAVE_ADDR = 0x10
 local INT_END_DETECT, INT_TRANS_COMPLETE, INT_NACK = 1 << 3, 1 << 7, 1 << 10
+local INT_RXFIFO_WM, INT_TXFIFO_WM, INT_RXFIFO_OVF = 1 << 0, 1 << 1, 1 << 2
 local OP_RSTART, OP_WRITE, OP_STOP, OP_READ, OP_END = 6, 1, 2, 3, 4
 
 function i2c.create(dev, args)
   local s = { devices = {}, log = args.log and true or false, transactions = 0, nacks = 0,
               date = busdev.num(args.date) or 0x20070201 }
   for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  if args.peer then
+    local p = { addr = busdev.num(args.peer.addr) or 0, delay = busdev.num(args.peer.delay) or 2000, steps = {} }
+    for i, st in ipairs(args.peer.steps or {}) do
+      if st.write ~= nil then
+        local b = {}
+        if type(st.write) == "string" then
+          for k = 1, #st.write do b[k] = st.write:byte(k) end
+        else
+          for k, v in ipairs(st.write) do b[k] = busdev.num(v) & 0xff end
+        end
+        p.steps[i] = { write = b }
+      else
+        p.steps[i] = { read = busdev.num(st.read) or 0 }
+      end
+    end
+    s.peer = p
+  end
   i2c.reset(s, dev)
   return s
 end
@@ -62,10 +105,72 @@ function i2c.reset(self, dev, kind)
   self.raw, self.ena = 0, 0
   self.cur, self.addressing, self.busy = nil, false, false
   self.txn = nil
+  self.step, self.step_due = 1, false
   dev:irq(0, false)
 end
 
-local function i_irq(self, dev) dev:irq(0, (self.raw & self.ena) ~= 0) end
+-- Slave mode with a peer: the FIFO watermarks, levels.
+local function i_slave(self) return self.peer ~= nil and ((self.r[I_CTR] or 0) >> 4) & 1 == 0 end
+local function i_levels(self)
+  if not i_slave(self) then return end
+  local conf = self.r[I_FIFO_CONF] or 0
+  local rx_thr, tx_thr = conf & 0x1f, (conf >> 5) & 0x1f
+  if #self.rx > 0 and #self.rx >= rx_thr then self.raw = self.raw | INT_RXFIFO_WM end
+  if #self.tx < tx_thr then self.raw = self.raw | INT_TXFIFO_WM end
+end
+
+local function i_irq(self, dev)
+  i_levels(self)
+  dev:irq(0, (self.raw & self.ena) ~= 0)
+end
+
+-- The peer's next step, scheduled when its condition holds.
+local function i_peer_poll(self, dev)
+  local p = self.peer
+  if not p or self.step_due or not i_slave(self) then return end
+  local st = p.steps[self.step]
+  if not st then return end
+  local ready
+  if st.write then ready = self.ena & INT_TRANS_COMPLETE ~= 0
+  else ready = #self.tx >= st.read end
+  if ready then
+    self.step_due = true
+    dev:schedule(0, dev:icount() + p.delay)
+  end
+end
+
+function i2c.tick(self, dev, key, now)
+  local p = self.peer
+  self.step_due = false
+  local st = p and p.steps[self.step]
+  if not st then return end
+  self.step = self.step + 1
+  local mine = ((self.r[I_SLAVE_ADDR] or 0) & 0x7f) == p.addr
+  if st.write then
+    if mine then
+      for _, b in ipairs(st.write) do
+        if #self.rx < 32 then self.rx[#self.rx + 1] = b else self.raw = self.raw | INT_RXFIFO_OVF end
+      end
+      self.raw = self.raw | INT_TRANS_COMPLETE
+    end
+    if self.log then
+      local line = busdev.trace_line("i2c", "w", p.addr, mine and st.write or {}, dev:icount())
+      dev:log(mine and line or line:sub(1, -2) .. ', "nack": true}')
+    end
+  else
+    local got = {}
+    if mine then
+      for k = 1, st.read do got[k] = table.remove(self.tx, 1) or 0xff end
+      self.raw = self.raw | INT_TRANS_COMPLETE
+    end
+    if self.log then
+      local line = busdev.trace_line("i2c", "r", p.addr, got, dev:icount())
+      dev:log(mine and line or line:sub(1, -2) .. ', "nack": true}')
+    end
+  end
+  i_irq(self, dev)
+  i_peer_poll(self, dev)
+end
 
 local function txn_flush(self, dev)
   local t = self.txn
@@ -150,11 +255,14 @@ local function i_run(self, dev)
   end
 end
 
+local i2c_write
+
 function i2c.read(self, dev, offset, size)
   if offset == I_SR then
     return (self.busy and (1 << 4) or 0) | ((#self.rx & 0x3f) << 8) | ((#self.tx & 0x3f) << 18)
   elseif offset == I_DATA then
     local v = table.remove(self.rx, 1) or 0
+    if self.peer then i_irq(self, dev) end
     return v
   elseif offset == I_RAW then return self.raw
   elseif offset == I_ENA then return self.ena
@@ -168,6 +276,14 @@ function i2c.read(self, dev, offset, size)
 end
 
 function i2c.write(self, dev, offset, size, value)
+  i2c_write(self, dev, offset, size, value)
+  if self.peer then
+    i_irq(self, dev)
+    i_peer_poll(self, dev)
+  end
+end
+
+i2c_write = function(self, dev, offset, size, value)
   value = u32(value)
   if offset == I_DATA then
     if #self.tx < 32 then self.tx[#self.tx + 1] = value & 0xff end
@@ -209,11 +325,13 @@ M.i2c = i2c
 local spi = {}
 local S_CMD, S_ADDR, S_USER, S_USER1, S_USER2, S_DLEN, S_MISC = 0x00, 0x04, 0x10, 0x14, 0x18, 0x1c, 0x20
 local S_INT_ENA, S_INT_CLR, S_INT_RAW, S_INT_ST, S_W0, S_DATE = 0x34, 0x38, 0x3c, 0x40, 0x98, 0xf0
+local S_DMA_CONF = 0x30
+local DMA_RX_ENA, DMA_TX_ENA = 1 << 27, 1 << 28
 local TRANS_DONE = 1 << 12
 
 function spi.create(dev, args)
   local s = { devices = {}, log = args.log and true or false, transactions = 0,
-              date = busdev.num(args.date) or 0x2007220 }
+              date = busdev.num(args.date) or 0x2007220, dma_periph = busdev.num(args.dma_periph) or 0 }
   for i, spec in ipairs(args.devices or {}) do
     local d = busdev.new(spec, dev)
     d.csn = busdev.num(spec.cs) or 0
@@ -295,19 +413,31 @@ local function s_run(self, dev)
     for _ = 1, ((user1 & 0xff) + 1) // 8 do s_xfer(self, dev, 0xff) end
   end
   local n = (((self.r[S_DLEN] or 0) & 0x3ffff) + 1 + 7) // 8
-  if n > 64 then n = 64 end
+  local dconf = self.r[S_DMA_CONF] or 0
   local mosi, miso = (user >> 27) & 1 == 1, (user >> 28) & 1 == 1
+  local dtx, drx = mosi and dconf & DMA_TX_ENA ~= 0, miso and dconf & DMA_RX_ENA ~= 0
+  if not (dtx or drx) and n > 64 then n = 64 end
+  -- The MOSI bytes: W0-W15's, or GDMA's.
+  local out
+  if dtx then
+    out = HOOKS.dma and HOOKS.dma.read(self.dma_periph, n)
+    if not out then out = string.rep("\xff", n) end
+  end
+  local function tx(i) if dtx then return out:byte(i + 1) end return w_byte(self, i) end
+  local got = drx and {} or nil
+  local function rx(i, r) if drx then got[i + 1] = string.char(r) else w_set(self, i, r) end end
   if user & 1 == 1 then                              -- full duplex
     if mosi or miso then
       for i = 0, n - 1 do
-        local r = s_xfer(self, dev, mosi and w_byte(self, i) or 0xff)
-        if miso then w_set(self, i, r) end
+        local r = s_xfer(self, dev, mosi and tx(i) or 0xff)
+        if miso then rx(i, r) end
       end
     end
   else
-    if mosi then for i = 0, n - 1 do s_xfer(self, dev, w_byte(self, i)) end end
-    if miso then for i = 0, n - 1 do w_set(self, i, s_xfer(self, dev, 0xff)) end end
+    if mosi then for i = 0, n - 1 do s_xfer(self, dev, tx(i)) end end
+    if miso then for i = 0, n - 1 do rx(i, s_xfer(self, dev, 0xff)) end end
   end
+  if drx and HOOKS.dma then HOOKS.dma.write(self.dma_periph, table.concat(got)) end
   self.transactions = self.transactions + 1
   if ((self.r[S_MISC] or 0) >> 30) & 1 == 0 then s_select(self, dev, false) end
   self.raw = self.raw | TRANS_DONE
@@ -350,4 +480,4 @@ end
 
 M.spi = spi
 
-return { name = "lib-esp-bus", models = M }
+return { name = "lib-esp-bus", models = M, hooks = HOOKS }

@@ -3107,4 +3107,44 @@ end
 
 M.timg = timg
 
+---------------------------------------------------------------------------
+-- spi2: GP-SPI2 as plugins/lib/esp_bus.lua models it, with its DMA on this
+-- script's GDMA (PLAN.md M30 CV-3). Scripts do not share a Lua state, so the
+-- library model is required into this one (require's lib/ fallback) and
+-- given HOOKS.dma: GDMA's channel for the SPI2 peripheral (esp_gdma_get_
+-- channel_periph, as the AES and SHA blocks find theirs), read for MOSI and
+-- written with MISO -- the fork's esp_gdma_read_channel/write_channel. Loaded
+-- at the first call, so a machine without spi2 never loads the library.
+-- args: esp_bus.lua's spi's (devices, log, date, dma_periph).
+
+local BUS
+local function bus_spi()
+  if not BUS then
+    BUS = require("esp_bus")
+    BUS.hooks.dma = {
+      read = function(periph, n)
+        local g = PEERS.gdma
+        if not g then return nil end
+        local chan = GD.channel(g.self, periph, GD_OUT)
+        if not chan then return nil end
+        return GD.read(g.self, g.dev, chan, n)
+      end,
+      write = function(periph, data)
+        local g = PEERS.gdma
+        if not g then return end
+        local chan = GD.channel(g.self, periph, GD_IN)
+        if chan then GD.write(g.self, g.dev, chan, data) end
+      end,
+    }
+  end
+  return BUS.models.spi
+end
+
+M.spi2 = {
+  create = function(dev, args) return bus_spi().create(dev, args) end,
+  reset = function(self, dev, kind) return bus_spi().reset(self, dev, kind) end,
+  read = function(self, dev, offset, size) return bus_spi().read(self, dev, offset, size) end,
+  write = function(self, dev, offset, size, value) return bus_spi().write(self, dev, offset, size, value) end,
+}
+
 return { name = "esp32c3", models = M, m25p80 = M25P80, hooks = HOOKS }

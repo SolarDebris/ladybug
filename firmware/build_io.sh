@@ -37,6 +37,7 @@
 #   firmware/build_io.sh            build all (a few minutes)
 #   firmware/build_io.sh --verify   only check what is present
 #   firmware/build_io.sh g474bus | an385net | f407net | f407usb | f407tusb | n52usb | n52bus
+#                        | n52spim3
 #
 # Inputs are pinned by SHA-256 (GitHub tarballs by commit); the Arm GNU
 # Toolchain is build_agent_trial.sh's. Downloads and builds go to a tmpfs
@@ -83,6 +84,7 @@ F407USB_SHA=758040d694e2379faed1206320ac974cdf66b47aa0496d4a3ceef4815bb1afa7
 F407TUSB_SHA=40bfa82c6b97e2ade670f2a25d0928a03aa3425aad9cc94dc1071a0fef9fbfe2
 N52USB_SHA=13635fd21c9fafd042b9ae08d07da14f04256ba0a633d3bd3a596befbddab419
 N52BUS_SHA=aa08c8acbf45ed53364706d4efd21cb45a636d591ac27e56bd48f73544718294
+N52SPIM3_SHA=dc369611ceec7d7a84739214bb6c274dbd6563c95168f19d040fa46be3af10cf
 
 say() { printf '==> %s\n' "$*" >&2; }
 
@@ -132,6 +134,7 @@ verify() {
     if [[ -f "$DEST/stm32f407-tinyusb/app.elf" || -n "$F407TUSB_SHA" ]]; then check "$F407TUSB_SHA" "$DEST/stm32f407-tinyusb/app.elf"; fi
     if [[ -f "$DEST/nrf52840-usb/app.elf" || -n "$N52USB_SHA" ]]; then check "$N52USB_SHA" "$DEST/nrf52840-usb/app.elf"; fi
     if [[ -f "$DEST/nrf52840-bus/app.elf" || -n "$N52BUS_SHA" ]]; then check "$N52BUS_SHA" "$DEST/nrf52840-bus/app.elf"; fi
+    if [[ -f "$DEST/nrf52840-spim3/app.elf" || -n "$N52SPIM3_SHA" ]]; then check "$N52SPIM3_SHA" "$DEST/nrf52840-spim3/app.elf"; fi
 }
 
 arm_toolchain() {
@@ -406,18 +409,50 @@ build_n52bus() {
     check "$N52BUS_SHA" "$DEST/nrf52840-bus/app.elf"
 }
 
+# M30 CV-3: SPIM3's hardware chip select under nrfx (firmware/io/nrf52-spim3;
+# nrfx_glue.h is the bus app's).
+build_n52spim3() {
+    local bin; bin="$(arm_toolchain)"
+    local core nrfx
+    core="$(gh STMicroelectronics/cmsis_core "$CORE_COMMIT" "$CORE_SHA" core)"
+    nrfx="$(gh NordicSemiconductor/nrfx "$NRFX_COMMIT" "$NRFX_SHA" nrfx)"
+    local b="$WORK/build/nrf52840-spim3" u="$SRCDIR/nrf52-spim3"
+    rm -rf "$b"; mkdir -p "$b"
+    local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
+        -ffunction-sections -fdata-sections -Wall -DNRF52840_XXAA -D__STARTUP_CLEAR_BSS -D__HEAP_SIZE=0 -D__START=main
+        -ffile-prefix-map="$PWD"=. -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -ffile-prefix-map="${bin%/bin}"=toolchain
+        -I"$u" -I"$SRCDIR/nrf52-bus" -I"$nrfx" -I"$nrfx/templates" -I"$nrfx/mdk" -I"$nrfx/hal" -I"$nrfx/drivers/include"
+        -I"$nrfx/drivers" -I"$core/Include")
+    local objs=() f o
+    for f in "$u/main.c" "$nrfx/drivers/src/nrfx_spim.c" "$nrfx/mdk/system_nrf52840.c"; do
+        o="$b/$(basename "$f" .c).o"
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+        objs+=("$o")
+    done
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$nrfx/mdk/gcc_startup_nrf52840.S" -o "$b/startup.o"
+    objs+=("$b/startup.o")
+    "$bin/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -nostartfiles \
+        -L"$nrfx/mdk" -T "$nrfx/mdk/nrf52840_xxaa.ld" --specs=nano.specs --specs=nosys.specs \
+        -Wl,--gc-sections -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
+    mkdir -p "$DEST/nrf52840-spim3"
+    cp "$b/app.elf" "$DEST/nrf52840-spim3/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/nrf52840-spim3/app.elf"
+    check "$N52SPIM3_SHA" "$DEST/nrf52840-spim3/app.elf"
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; build_an385net; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_an385net; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     f407net) build_f407net ;;
     f407usb) build_f407usb ;;
     f407tusb) build_f407tusb ;;
     n52usb) build_n52usb ;;
     n52bus) build_n52bus ;;
+    n52spim3) build_n52spim3 ;;
     f407src)  # only fetch and unpack the F4 sources (for reading)
         gh STMicroelectronics/stm32f4xx_hal_driver "$F4HAL_COMMIT" "$F4HAL_SHA" f4hal
         gh STMicroelectronics/cmsis_device_f4 "$F4DEV_COMMIT" "$F4DEV_SHA" f4dev ;;
     g474bus) build_g474bus ;;
     an385net) build_an385net ;;
-    *) echo "usage: $0 [--verify|g474bus|an385net|f407net|f407usb|f407tusb|n52usb|n52bus]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--verify|g474bus|an385net|f407net|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
 esac

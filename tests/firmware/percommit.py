@@ -315,6 +315,10 @@ tracecheck.json):
   cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
                  S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
                  app's console and hwtrace lines (no QEMU models them)
+  cv3-bus        bus_check.py: M30 CV-3's -- the nRF52840's SPIM3 hardware
+                 chip select (nrfx), ESP-IDF's spi_master with DMA (GDMA's
+                 SPI2 channel) and i2c_slave answering a master, on the
+                 ESP32-C3 and S3
   esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
                  (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
                  echo and UDP (the reference build)
@@ -620,7 +624,11 @@ CHECKS = [
     # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
     # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
     # on busdev.lua's devices; skipped without the images.
-    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}"], mem=1, est=60),
+    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52,esp32c3,esp32s3"], mem=1, est=60),
+    # ... and M30 CV-3's: SPIM3's hardware chip select, GP-SPI2 by GDMA,
+    # the C3/S3 I2C as a slave.
+    C("cv3-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52-spim3,esp32c3-bus2,esp32s3-bus2"],
+      mem=1, est=60),
     # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
     # io/netpeer.py (no QEMU has it); skipped without the image.
     C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),

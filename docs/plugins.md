@@ -284,9 +284,14 @@ Available: the base library (without `load`, `dofile`, `loadfile`; and
 `collectgarbage` only as `collectgarbage("count")`), `string`, `table`,
 `math`, `utf8`, and `require`. Not available: `io`, `os`, `debug`, `package`,
 `coroutine`, or loading precompiled bytecode. `require("name")` loads
-`name.lua` from the script's own directory (a plain name: letters, digits,
-underscore), once, and caches it. `print` writes to stderr, prefixed with the
-instance (or script) name.
+`name.lua` from the script's own directory, or failing that from its `lib/`
+subdirectory (a plain name: letters, digits, underscore), once, and caches
+it. The second place is how a shipped model takes one of the model library's
+(plugins/lib) into its own Lua state, where it can reach the script's other
+instances: `esp32c3.lua`'s `spi2` is `lib/esp_bus.lua`'s GP-SPI2 with the
+script's GDMA behind it. A module in `lib/` that requires another finds it
+the same way, from the script's directory. `print` writes to stderr,
+prefixed with the instance (or script) name.
 
 Determinism, which fuzzing and replay depend on:
 

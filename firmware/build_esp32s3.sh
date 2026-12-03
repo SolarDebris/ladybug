@@ -44,6 +44,10 @@ CRYPTOS3_SHA=d1db2092175e1788a49cfb45cbb13e68f4b89ff1b36c3fee64dc83fb9b1441c8
 PSRAMS3_SHA=02e56e0ee632df6dcccf38706f4f5470baf452b54fb362ec045bc7442b923147
 BUSC3_SHA=e1d8a5038abf7c9b8496e81bfe8df3858b93e51b8f693e75c513368a25ac2133
 BUSS3_SHA=bc70052b9ef313292116abcbf9f5bc674fede92a3d82644f0dc2939da908272a
+# M30 CV-3's (build_psram_oct_s3, build_bus2).
+PSRAMOCT_SHA=7708b4f873df34c2e7d9dd068562fd9a0b1779065d7aec8b9c8a25b03d9e888b
+BUS2C3_SHA=6de6d5518d9316d6c0088861c9d36c458a5adaf599e604184dbfa59189ff209a
+BUS2S3_SHA=e3e5546e2f8d3cbec2b8704ca164ca632da1e98d4fcb16acd15f7e69740e292c
 
 build_qemu_s3() {
     if [[ -x "$QEMU_PREFIX/bin/qemu-system-xtensa" ]]; then
@@ -100,6 +104,15 @@ build_psram_s3() {
     check "$PSRAMS3_SHA" "$DEST/psram/flash.bin"
 }
 
+# M30 CV-3: the same app on octal PSRAM (CONFIG_SPIRAM_MODE_OCT; the fork
+# runs it with -m 4M -global driver=ssi_psram,property=is_octal,value=true).
+build_psram_oct_s3() {
+    build_project esp32s3 xtensa-esp-elf "$HERE/esp32s3/psram" psram "$DEST/psram-oct" \
+        CONFIG_ESP_TASK_WDT_INIT=n CONFIG_SPIRAM=y CONFIG_SPIRAM_MODE_OCT=y
+    write_efuse_s3 "$DEST/psram-oct/efuse.bin"
+    check "$PSRAMOCT_SHA" "$DEST/psram-oct/flash.bin"
+}
+
 # M29 CV-2: ESP-IDF's i2c_master and spi_master on I2C0 and SPI2, which the
 # fork does not model on these chips (firmware/esp-bus), for both.
 build_bus() {
@@ -111,6 +124,17 @@ build_bus() {
     check "$BUSS3_SHA" "$DEST/bus/flash.bin"
 }
 
+# M30 CV-3: spi_master with DMA (GDMA's SPI2 channel) and the i2c_slave
+# driver (firmware/esp-bus2), for both.
+build_bus2() {
+    build_project esp32c3 riscv32-esp-elf "$HERE/esp-bus2" bus2 "$IMG/esp32c3/bus2" CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse "$IMG/esp32c3/bus2/efuse.bin"
+    check "$BUS2C3_SHA" "$IMG/esp32c3/bus2/flash.bin"
+    build_project esp32s3 xtensa-esp-elf "$HERE/esp-bus2" bus2 "$DEST/bus2" CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse_s3 "$DEST/bus2/efuse.bin"
+    check "$BUS2S3_SHA" "$DEST/bus2/flash.bin"
+}
+
 case "${1:-all}" in
     --verify)
         check "$ROMS3_SHA" "$DEST/esp32s3_rev0_rom.bin"
@@ -119,12 +143,16 @@ case "${1:-all}" in
         check "$PSRAMS3_SHA" "$DEST/psram/flash.bin"
         check "$BUSC3_SHA" "$IMG/esp32c3/bus/flash.bin"
         check "$BUSS3_SHA" "$DEST/bus/flash.bin"
+        check "$BUS2C3_SHA" "$IMG/esp32c3/bus2/flash.bin"
+        check "$BUS2S3_SHA" "$DEST/bus2/flash.bin"
         ;;
     qemu) build_qemu_s3 ;;
     idf) build_idf_s3 ;;
     app) build_app_s3 ;;
     apps) build_apps_s3 ;;
     psram) build_psram_s3 ;;
+    psram-oct) build_psram_oct_s3 ;;
+    bus2) build_bus2 ;;
     bus) build_bus ;;
     all) build_qemu_s3; build_idf_s3; build_app_s3; build_apps_s3; build_bus ;;
     *) echo "usage: $0 [qemu|idf|app|apps|psram|bus|--verify]" >&2; exit 2 ;;

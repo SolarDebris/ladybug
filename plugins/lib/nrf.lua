@@ -351,11 +351,22 @@ end
 -- ("P0.13") on nrf.lua's gpio model in the same machine (low: selected), or
 -- with none the transfer (START to END). args.log: a hwtrace line per
 -- transaction (docs/hw-trace.md). irq line 0.
+--
+-- `"spim3": true` (PLAN.md M30 CV-3) is the nRF52840's SPIM3 with its
+-- hardware chip select: PSEL.CSN (0x514), CSNPOL (0x568), IFTIMING.RXDELAY
+-- and CSNDUR (0x560, 0x564), PSELDCX and DCXCNT (0x56c, 0x570) with their
+-- reset values (PSEL.CSN and PSELDCX disconnected, RXDELAY and CSNDUR 2).
+-- While the SPIM is enabled and PSEL.CSN connected, it drives that pin --
+-- active (CSNPOL's level) from START to END, inactive otherwise -- over
+-- the gpio's OUT, so a device whose "cs" is that pin (low: selected) sees
+-- it. Leaves out: CSNDUR and RXDELAY's timing, the D/C pin.
 local busdev = require("busdev")
 
 -- gpio instances by port number, for SPIM chip selects; SPIMs watching them.
 local GPIO = {}
 local CS_WATCH = {}
+-- SPIM3s, whose hardware chip select drives a pin over the gpio's OUT.
+local HW_CS = {}
 
 local function pin_ref(s)
   if type(s) ~= "string" then return nil end
@@ -363,7 +374,19 @@ local function pin_ref(s)
   if not port then return nil end
   return tonumber(port), tonumber(pin)
 end
+-- A SPIM3's driven pin: port, pin and level, or nil.
+local function hw_cs_drive(s)
+  if s.regs[0x500 // 4] ~= 7 then return nil end
+  local psel = s.regs[0x514 // 4]
+  if psel >> 31 ~= 0 then return nil end
+  local active = s.regs[0x568 // 4] & 1
+  return (psel >> 5) & 1, psel & 0x1f, s.cs_active and active or (1 - active)
+end
 local function pin_level(port, pin)
+  for _, h in ipairs(HW_CS) do
+    local hp, hn, level = hw_cs_drive(h.s)
+    if hp == port and hn == pin then return level end
+  end
   local g = GPIO[port]
   if not g then return 1 end
   return (g.out >> pin) & 1
@@ -506,10 +529,13 @@ local function sp_cs(self, dev, during)
   end
 end
 
+local sp_hw_cs_changed
+
 local function sp_task(self, dev, off)
   if R(self, 0x500) ~= 7 then return end
   if off == 0x010 then                                 -- START
     bus_fire(self, SP_STARTED)
+    if self.spim3 then self.cs_active = true; sp_hw_cs_changed() end
     sp_cs(self, dev, true)
     local txp, txn = R(self, 0x544), R(self, 0x548) & 0xffff
     local rxp, rxn = R(self, 0x534), R(self, 0x538) & 0xffff
@@ -534,6 +560,7 @@ local function sp_task(self, dev, off)
     self.transactions = self.transactions + 1
     setR(self, 0x54c, txn)
     setR(self, 0x53c, rxn)
+    if self.spim3 then self.cs_active = false; sp_hw_cs_changed() end
     sp_cs(self, dev, false)
     bus_fire(self, SP_ENDTX)
     bus_fire(self, SP_ENDRX)
@@ -551,6 +578,21 @@ local function bus_irq(self, dev)
   dev:irq(0, pend)
 end
 
+-- Every SPIM watching a pin a SPIM3 now drives differently re-checks it.
+sp_hw_cs_changed = function()
+  for _, list in pairs(CS_WATCH) do
+    for _, c in ipairs(list) do sp_cs(c.s, c.dev, false) end
+  end
+end
+
+local function spim3_reset(self)
+  self.regs[0x514 // 4] = 0xffffffff                  -- PSEL.CSN
+  self.regs[0x560 // 4] = 2                           -- IFTIMING.RXDELAY
+  self.regs[0x564 // 4] = 2                           -- IFTIMING.CSNDUR
+  self.regs[0x56c // 4] = 0xffffffff                  -- PSELDCX
+  self.cs_active = false
+end
+
 local function bus_model(kind)
   local t = {}
   function t.create(dev, args)
@@ -560,11 +602,17 @@ local function bus_model(kind)
         local port = pin_ref(d.cs)
         if port then CS_WATCH[port] = CS_WATCH[port] or {}; table.insert(CS_WATCH[port], { s = s, dev = dev }) end
       end
+      if args.spim3 == true then
+        s.spim3 = true
+        spim3_reset(s)
+        table.insert(HW_CS, { s = s })
+      end
     end
     return s
   end
   function t.reset(self, dev, k)
     for i = 0, NREGS - 1 do self.regs[i] = 0 end
+    if self.spim3 then spim3_reset(self) end
     self.inten = 0
     if kind == "twim" and self.cur then busdev.i2c_stop(self.devices[self.cur], dev) end
     self.cur = nil
@@ -592,7 +640,10 @@ local function bus_model(kind)
     elseif w == 0x304 then self.inten = self.inten | v
     elseif w == 0x308 then self.inten = self.inten & ~v
     elseif kind == "twim" and w == 0x4c4 then setR(self, w, R(self, w) & ~v)  -- ERRORSRC: write 1 to clear
-    else setR(self, w, v) end
+    else
+      setR(self, w, v)
+      if self.spim3 and (w == 0x500 or w == 0x514 or w == 0x568) then sp_hw_cs_changed() end
+    end
     bus_irq(self, dev)
   end
   return t

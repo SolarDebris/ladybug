@@ -8008,6 +8008,58 @@ Order: EX-4 and CV-3 in parallel (CV-3 touches the A32 lifter and the ESP
 plugins; EX-4 the scheduler, the timers and the boot path), then SP-4
 alone on a quiet machine.
 
+**CV-3 design, the devices (2026-12-03).** The device items first (the
+FP16/v8.x item is the larger), each with the check CV-2 gave its kind:
+the fork's console where the fork has the device, the device's own
+read-back where nothing does.
+
+- *GP-SPI2 by GDMA: how a lib plugin reaches esp32c3.lua's GDMA.* Every
+  script has its own Lua state, so esp_bus.lua (plugins/lib) cannot see the
+  GDMA instance in esp32c3.lua's state (CV-2's PEERS works only inside one
+  state). Considered: a host-level call between states (a new dev API,
+  values copied across -- general, but Zig and a cross-state protocol for
+  one user); moving GP-SPI2 into esp32c3.lua (a second copy of esp_bus's
+  SPI). Chosen: `require` looks in the script's own directory and then in
+  its `lib/` subdirectory, so esp32c3.lua takes the library's model into
+  its own state -- `M.spi2` forwards to `require("esp_bus").models.spi`
+  (loaded at the first call: a machine without spi2 never loads it) and
+  sets the library's HOOKS.dma to GDMA's channel functions (the fork's
+  esp_gdma_get_channel_periph / read_channel / write_channel, as the AES
+  and SHA blocks use them). esp_bus.lua's SPI: with DMA_CONF.DMA_TX_ENA
+  the MOSI bytes come from GDMA's OUT channel for the SPI2 peripheral (0 on
+  both chips), with DMA_RX_ENA the MISO bytes go to its IN channel, and
+  MS_DLEN is no longer capped at W0-W15's 64 bytes. The machine names
+  `spi2` from esp32c3.lua (the S3's GDMA is that script's model too).
+  The fork has no GP-SPI2 on these chips: the check is the flash's
+  read-back, by an ESP-IDF app (firmware/esp-bus2) moving a 256-byte page
+  out and back with SPI_DMA_CH_AUTO.
+- *Octal PSRAM against the fork.* The fork's octal chip is
+  `-global driver=ssi_psram,property=is_octal,value=true` with an octal
+  size (-m 4M: its density table has 4, 8, 16, 32, 64 MiB);
+  machines/esp32s3-psram-oct.json is the PSRAM machine with spi1's
+  `"octal": true` and 4 MiB; the material is CV-2's psram app built with
+  CONFIG_SPIRAM_MODE_OCT (firmware/build_esp32s3.sh psram-oct); the check
+  its console against the fork's, byte for byte (esp32s3_apps.py
+  psram-oct).
+- *C3/S3 I2C slave mode.* The fork has no C3/S3 I2C: a scripted master
+  on the bus (esp_bus.lua's `args.peer`: an address and write/read steps)
+  that waits for the slave -- a write `delay` after the slave enables
+  TRANS_COMPLETE (i2c_slave_receive armed), a read once the TX FIFO holds
+  its bytes (i2c_slave_transmit's ISR filled it) -- with the FIFO
+  watermark interrupts as levels (slave mode with a peer only, so a
+  master-only machine's interrupt bits stay what they were). Check: ESP-IDF's
+  i2c_slave (v1) receives "hello, i2c slave" and answers it upper-cased;
+  the master's read (a hwtrace line) must be "HELLO, I2C SLAVE".
+- *nRF SPIM3's hardware chip select.* nrf.lua's spim with `"spim3": true`:
+  PSEL.CSN, CSNPOL, IFTIMING, PSELDCX/DCXCNT with their reset values, and
+  the pin PSEL.CSN names driven by the SPIM (active from START to END,
+  inactive otherwise) over the gpio's OUT, so a busdev device whose cs is
+  that pin follows it. Check: nrfx's SPIM3 with use_hw_ss on a W25Q32 at
+  P0.20 (firmware/io/nrf52-spim3): the CSN registers read back, the ID and
+  a 256-byte page through it, and with CSNPOL active-high the flash not
+  selected for the transfer (ff ff ff) -- which fails if the pin is not
+  driven by the SPIM.
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM

@@ -25,6 +25,7 @@ function regs.read(self, dev, off, size)
   if off == 0x54 then return pcall(require, "../evil") and 1 or 0 end
   if off == 0x58 then return pcall(collectgarbage, "collect") and 1 or 0 end
   if off == 0x5c then return 1.5 end -- not an integer: a script bug
+  if off == 0xe0 then return require("libmod").thrice(5) end -- lib/libmod.lua
   if off == 0x70 then return dev.base end
   if off == 0x74 then return dev.size end
   if off == 0x78 then return #dev.name end
