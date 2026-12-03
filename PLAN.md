@@ -8060,6 +8060,62 @@ read-back where nothing does.
   selected for the transfer (ff ff ff) -- which fails if the pin is not
   driven by the SPIM.
 
+**CV-3 design, QEMU max's AArch32 (2026-12-03).** Read from QEMU 11.1.1
+(target/arm/cpu-max.c aa32_max_features; tcg/vfp.decode, vfp-uncond.decode,
+neon-dp.decode, neon-shared.decode; translate-vfp.c, translate-neon.c,
+vfp_helper.c, vec_helper.c; fpu/softfloat.c's float64_to_int32_modulo).
+QEMU's max adds, to AArch32: FEAT_FP16 (MVFR1 FPHP 3, SIMDHP 2), RDM and
+FCMA (ID_ISAR5), JSCVT, DotProd, FHM, SB, SPECRES, BF16 and I8MM
+(ID_ISAR6), and system-level features EL0 does not see (PAN2, HPDS2, CSV2,
+DIT, RAS, SSBS, Debug v8.8...). The plan:
+
+- *Where the feature lives.* One FPU feature, `vfp.Features.max` -- both
+  decoders take the FPU's features, so this needs no new `Arch` or T32
+  `Profile` (whose `v8a` the machine files and frontends switch on); SB,
+  the one core instruction, is decoded under it too. The A32 core's `max`
+  sets it, with QEMU max's ID_ISAR5 (0x11011121), ID_ISAR6 (0x01111111) and
+  MVFR1 (0x13211111). The A64 core gets a `max` model: the Cortex-A57 in
+  AArch64 (none of max's later AArch64 features; the A57's ID registers)
+  with `aa32_max`, which the AArch32 EL0 lifter passes on.
+- *FP16 VFP* (coprocessor 9): vfp.zig decodes QEMU's _hp patterns (no
+  register VMOV, VCVTB/T or size-changing VCVT of halves; VCVTB/T.BF16.F32
+  in their place), VMOV.F16 to and from a core register (Rt 15 UNDEFINED),
+  VLDR/VSTR.16 (imm8 in halfwords, MO_ALIGN), VMOVX/VINS (in the
+  single-precision unconditional encoding), VJCVT. vfp_lift.zig lifts them
+  on the IR's f16: operands are an S register's bottom half
+  (vfp_load_reg16), results written zero-extended (vfp_store_reg32 of a
+  half). The IR's half-precision ops and half/integer conversions flush by
+  FPSCR.FZ16 and raise no IDC (QEMU's FPST_A32_F16/STD_F16), conversions
+  between float formats stay FPConvert's; FZ16 becomes writable with `max`
+  (both cores). VJCVT is an `fcvt` with `js` (sf.jsConvert: the modulo
+  conversion, overflow only invalid), FPSCR.NZCV = 0Z00 from its flags;
+  BFCVT an `fcvt` to a new FpKind `bf16`.
+- *Advanced SIMD*: neon.zig's float paths take a lane size (half lanes on
+  QEMU's FPST_STD_F16: nearest, default NaN, FZ16, no IDC), for the 3-same,
+  by-scalar, 2-misc (compares with zero, VABS/VNEG, VRINT, VCVTA/N/P/M,
+  VRECPE/VRSQRTE -- ported from recpe_f16/rsqrte_f16 -- and VCVT to and
+  from 16-bit integers) and shift (VCVT with fixed point) groups; RDM's
+  VQRDMLAH/VQRDMLSH (do_sqrdmlah_h/_s), vector and by scalar; QEMU's
+  neon-shared space (1111 110x and 1111 1110 with coprocessor field 8, 12,
+  13, the same word in T32) as its own decoder: VCMLA/VCADD (fcmla/fcadd,
+  vector and by element), VSDOT/VUDOT/VUSDOT/VSUDOT, VFMAL/VFMSL
+  (do_fmlal: halves widened exactly, FZ16 on the widening, fused into
+  singles under FPST_STD), VSMMLA/VUMMLA/VUSMMLA, and BF16's VDOT/VMMLA
+  (bfdotadd with is_ebf's AArch32 status: round to odd overflowing to
+  infinity -- a new softfloat mode --, FZ, default NaN, flags discarded),
+  VFMAB/VFMAT (bfmlal, FPST_STD) and VCVT.BF16.F32. `isMax` classes every
+  such encoding and `validFor(x, v8, max)` keeps them UNDEFINED elsewhere.
+- *Disassembler*: capstone 5's text where it decodes an encoding (FP16,
+  RDM, FCMA, DotProd, JSCVT), LLVM 23's (`llvm-mc --disassemble`, armv8.6a
+  with the features) where it does not (FHM, BF16, I8MM, SB) or where the
+  two disagree on the mnemonic (capstone reads some T32 neon-shared words as
+  SHA256H): tools/gen_a32max_disas_tests.py, 565 encodings A32 and T32.
+- *Checks*: v8a32 t_v82 (A32) and t_v82_t (T32) on `-cpu max`, every
+  instruction on D0-D15 tables of special values under seven FPSCR
+  settings, hashed; a64 t_aa32v82 at AArch32 EL0 under qemu-system-aarch64
+  `-cpu max` (oracle_a64.py gains --cpu); tools/a32_fuzz_diff.py --max
+  against QEMU 11 itself (unicorn has none of this).
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM

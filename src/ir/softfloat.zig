@@ -982,3 +982,31 @@ test "half precision and round-to-integral" {
     try testing.expectEqual(@as(u32, 0), max(F32, 0, F32.sign_bit, m).value);
     try testing.expectEqual(F32.sign_bit, min(F32, 0, F32.sign_bit, m).value);
 }
+
+test "JSCVT's conversion: modulo 2^32, inexact, out of range only invalid" {
+    // 2.5 -> 2, inexact; -2^31 exactly; 2^31 + 3 -> wraps, invalid only.
+    try testing.expectEqual(Result(u32){ .value = 2, .flags = IXC }, jsConvert(0x4004_0000_0000_0000, .{}));
+    try testing.expectEqual(Result(u32){ .value = 0x8000_0000, .flags = 0 }, jsConvert(0xc1e0_0000_0000_0000, .{}));
+    try testing.expectEqual(Result(u32){ .value = 0x8000_0003, .flags = IOC }, jsConvert(0x41e0_0000_0060_0000, .{}));
+    // -2^31 - 0.5 truncates into range: inexact, not invalid.
+    try testing.expectEqual(Result(u32){ .value = 0x8000_0000, .flags = IXC }, jsConvert(0xc1e0_0000_0010_0000, .{}));
+    // A NaN or infinity is 0 and invalid; a huge value's low bits are 0.
+    try testing.expectEqual(Result(u32){ .value = 0, .flags = IOC }, jsConvert(0x7ff8_0000_0000_0000, .{}));
+    try testing.expectEqual(Result(u32){ .value = 0, .flags = IOC }, jsConvert(0x4400_0000_0000_0000, .{}));
+    // A denormal under FZ is IDC and 0.
+    try testing.expectEqual(Result(u32){ .value = 0, .flags = IDC }, jsConvert(1, .{ .fz = true }));
+}
+
+test "round to odd: an inexact result's last bit set, overflow to infinity" {
+    const odd = Mode{ .rmode = .zero, .odd = true };
+    // 1 + 2^-24 is not a single: rounded to odd it is 1 + 2^-23.
+    try testing.expectEqual(@as(u32, 0x3f80_0001), add(F32, 0x3f80_0000, 0x3380_0000, odd).value);
+    // 1 + 2^-23 + 2^-24 -> odd already: kept.
+    try testing.expectEqual(@as(u32, 0x3f80_0001), add(F32, 0x3f80_0001, 0x3380_0000, odd).value);
+    // Exact sums are untouched.
+    try testing.expectEqual(@as(u32, 0x4000_0000), add(F32, 0x3f80_0000, 0x3f80_0000, odd).value);
+    try testing.expectEqual(F32.inf, mul(F32, F32.max_finite, 0x4000_0000, odd).value);
+    // bfloat16 from a single, to nearest even.
+    try testing.expectEqual(@as(u16, 0x3f80), convert(BF16, F32, 0x3f80_7fff, .{}).value);
+    try testing.expectEqual(@as(u16, 0x3f81), convert(BF16, F32, 0x3f80_c000, .{}).value);
+}
