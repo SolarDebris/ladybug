@@ -236,6 +236,12 @@ tracecheck.json):
                  without firmware/build_xtensa.sh's toolchain, and the
                  ESP32's against ESP-IDF's objdump, skipped without
                  firmware/build_esp32.sh's)
+  a32-max-fuzz, a32-max-fuzz-t
+                 tools/a32_fuzz_diff.py --max: 40 random programs of what
+                 QEMU's max adds to AArch32 (FP16, RDM, DotProd, FHM, FCMA,
+                 BF16, I8MM, JSCVT, SB), A32 and T32, against QEMU 11's
+                 virt -cpu max, D0-D7/D16-D23 and FPSCR folded into every
+                 line (PLAN.md M30 CV-3)
   riscv-gc-fuzz, riscv64-gc-fuzz
                  tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
                  programs per XLEN against QEMU 11's gc hart, every
@@ -463,6 +469,11 @@ CHECKS = [
                            "--xlen", "64"], est=4),
     # ... and random F/D/B programs against QEMU 11 itself, every
     # instruction's x, f and fcsr compared.
+    # QEMU max's AArch32 additions against QEMU 11 itself (PLAN.md M30 CV-3).
+    C("a32-max-fuzz", [f"{TOOLS}/a32_fuzz_diff.py", "--ladybug", "{lb}", "--max", "--programs", "40",
+                       "--length", "20"], est=30),
+    C("a32-max-fuzz-t", [f"{TOOLS}/a32_fuzz_diff.py", "--ladybug", "{lb}", "--max", "--thumb", "--programs", "40",
+                         "--length", "20", "--seed", "2"], est=30),
     C("riscv-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
                         "--bitmanip", "--programs", "30", "--length", "60"], est=60),
     C("riscv64-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",

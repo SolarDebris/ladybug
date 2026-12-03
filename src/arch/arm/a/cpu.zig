@@ -1007,8 +1007,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const at: u32 = @truncate(args[0]);
         const raw: u32 = @truncate(args[1]);
-        const len: u32 = if (!self.thumb()) 4 else if (raw > 0xffff) 4 else 2;
-        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
     }
 
     /// Where mode `m`'s SP lives now: r13 if it is the current bank's,
@@ -1021,12 +1020,11 @@ pub const Cpu = struct {
         const self = from(ctx);
         const m: u5 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
-        const next: u32 = @truncate(args[2]);
         // SRS is UNDEFINED in User mode; in System mode, or to a mode that
         // does not exist, UNPREDICTABLE -- undefined here too.
         if (bankOf(self.curMode()) == 0 or !validMode(m) or m == MODE_USR or m == MODE_SYS) {
             self.state.r[15] = at;
-            return self.raise(.undef, next, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
         return self.bankedSp(m).*;
     }
@@ -1070,7 +1068,7 @@ pub const Cpu = struct {
         const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
         const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
         if (!self.cfg.psci) {
-            return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
         // With PSCI on the HVC conduit every HVC is a PSCI call, as in
         // QEMU: a function it does not know answers NOT_SUPPORTED.
@@ -1796,8 +1794,14 @@ pub const Cpu = struct {
 
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
         self.state.r[15] = at;
-        const len: u32 = if (self.thumb()) 2 else 4;
-        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// LR_und for an UNDEFINED instruction at `at`: +4 in ARM state, +2 in
+    /// Thumb whatever the instruction's length (QEMU's EXCP_UDEF offset; a
+    /// 32-bit T32 one got +4 before PLAN.md M30 CV-3's fuzzer found it).
+    fn undefLr(self: *const Cpu, at: u32) u32 {
+        return at +% @as(u32, if (self.thumb()) 2 else 4);
     }
 
     /// Helpers only the M profile has: an A-profile block never calls them.
@@ -1814,7 +1818,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         if (self.fpReady()) return 0;
         const at: u32 = @truncate(args[0]);
-        return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     /// May VMRS/VMSR reach `reg` now? FPSCR needs the FPU on; FPSID, MVFR0/1
@@ -1833,7 +1837,7 @@ pub const Cpu = struct {
     fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[1]);
-        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         const m = &self.cfg.model;
         return switch (args[0]) {
             0 => m.fpsid,
@@ -1849,7 +1853,7 @@ pub const Cpu = struct {
     fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[2]);
-        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         const v: u32 = @truncate(args[1]);
         switch (args[0]) {
             // NZCV, QC, AHP, DN, FZ, RMode and the cumulative flags; no
