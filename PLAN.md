@@ -8266,6 +8266,26 @@ QEMU with the turn log, judged by armv7's two-CPU turn list against QEMU's
   and ends its block. No single-core A32 trace the gate holds executes a
   WFE that halts: v7a/v8a32's traces are unchanged (t_wfe's are new), the
   one-core Linux boots have no gated trace.
+- *Then the devices the probes read* (second commit): plugins/virt.lua's
+  `pl061` (virt's: pullups 0, pulldowns 0xff; ID 0x61; the level interrupt
+  as pl061_update), `virtio_mmio` (32 transports with no backend: magic,
+  version 1 -- force-legacy --, vendor "QEMU", device ID 0) and `gpex` (the
+  ECAM, 00:00.0 QEMU's gpex-root 1b36:0008 with QEMU's wmask, all ones
+  elsewhere), each from QEMU 11's source, on virt-a15-linux-smp2.json. The
+  turn lists then agree for **50,770 turns, 5,438,673,031 instructions**
+  (87 guest seconds, procd's init scripts after the console's prompt):
+  there QEMU's cpu 0, halted in the idle loop's WFI at the end of its turn,
+  runs again at once while ladybug's sleeps to the next deadline (33,186
+  ticks later) -- what wakes it on QEMU not looked for. The console to the
+  first input is QEMU's -icount one **byte for byte, 133 of 133 lines,
+  130 of 130 timestamps**; a32-smp-console now wants all of it (`--agree`
+  0); its boot to the shell takes 185 s. Re-recorded:
+  expected/armsr-armv7-smp2.ladybug.console (a record); the fingerprint
+  (its first 20M instructions, the decompressor) is unchanged by the
+  devices, which the kernel probes from 2.0644G on. The armv8 machines
+  have none of these devices either (their turn lists part earlier, at the
+  BPF JIT's random offset, PLAN above); not added there -- that wants
+  their own turn lists with -seed first.
 
 **EX-4 gate (2026-12-03, Debug against ReleaseFast, a fresh worktree, all
 five commits).** 1 failed, 0 skipped: esp32-isa's t_smp, whose reference is
