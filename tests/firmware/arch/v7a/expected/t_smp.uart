@@ -1,0 +1,15 @@
+wfe: after_sev 00000001
+wfe: exclusive 00000001
+wfe: event_stream 00000001
+psci: cpu_on 00000000
+smp: c1_mpidr 80000001
+smp: c1_mode 000001d3
+smp: c1_masked 00000001
+smp: c1_iar 00000005
+psci: affinity1 00000000
+spins: c0_wait_start 00000000
+spins: c0_wait_flag 00000002
+spins: c0_wait_sgi 00000002
+spins: c1_wait_flag 00000002
+spins: c1_wait_sgi 00000001
+DONE 131b3261

@@ -1,6 +1,6 @@
 {
   "name": "virt-a15-linux-smp2",
-  "description": "virt-a15-linux with two Cortex-A15s (PLAN.md M25 MC-2), as qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 256 -smp 2 -dtb machines/virt-a15-linux-smp2.dtb -kernel <zImage> (tests/firmware/linux/armsr_armv7.py --smp 2): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv7-virt-smp2.dts, its seeds virt-a15-linux's). Core 0 enters in SVC mode with r0=0, r1=0xffffffff, r2=the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does; the GICv2 has both CPUs' banked parts and the GICv2m frame. No timebase: the A32 core has no exact time, so the consoles' timestamps are not QEMU's.",
+  "description": "virt-a15-linux with two Cortex-A15s (PLAN.md M25 MC-2), as qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 256 -smp 2 -icount shift=4,sleep=off -rtc base=2026-10-01T00:00:00,clock=vm -seed 1 -dtb machines/virt-a15-linux-smp2.dtb -kernel <zImage> (tests/firmware/linux/armsr_armv7.py --smp 2): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv7-virt-smp2.dts, its seeds virt-a15-linux's). Core 0 enters in SVC mode with r0=0, r1=0xffffffff, r2=the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does; the GICv2 has both CPUs' banked parts and the GICv2m frame. Time is QEMU's under -icount shift=4,sleep=off (tests/firmware/linux/armsr_armv7.py --smp 2 runs QEMU so): 16 ns an instruction (both cores' together), the generic timer's 62.5 MHz one tick each; QEMU's -kernel boot stub (four instructions at 0x40000000) runs first on core 0, as in QEMU's -icount turn list. The tree ladybug passes is virt-a15-linux-smp2.qemu.dtb: the bytes QEMU 11 hands the kernel given -dtb virt-a15-linux-smp2.dtb and -seed 1 (the tree in guest memory after its reset), whose /memory node arm_load_dtb NOPs out and adds again, in a tree opened to twice its size, and whose /chosen rng-seed qemu_fdt_randomize_seeds writes from the seeded random source (PLAN.md M30 EX-4). The PL061 GPIO, the 32 empty virtio-mmio transports and the PCIe host's ECAM with QEMU's host bridge are plugins/virt.lua's, as QEMU 11's answer a kernel's probes of them.",
   "arch": "armv7a",
   "cpu": "cortex-a15",
   "cpus": 2,
@@ -40,12 +40,35 @@
       "size": "0x1000",
       "irq": 2,
       "args": {
-        "epoch": 1790535667
+        "epoch": 1790812800
       }
+    },
+    {
+      "name": "gpio",
+      "plugin": "../plugins/virt.lua",
+      "model": "pl061",
+      "base": "0x09030000",
+      "size": "0x1000",
+      "irq": 7
+    },
+    {
+      "name": "virtio",
+      "plugin": "../plugins/virt.lua",
+      "model": "virtio_mmio",
+      "base": "0x0a000000",
+      "size": "0x4000"
+    },
+    {
+      "name": "pcie_ecam",
+      "plugin": "../plugins/virt.lua",
+      "model": "gpex",
+      "base": "0x3f000000",
+      "size": "0x1000000"
     }
   ],
   "unmapped": "log",
   "boot": "linux",
-  "dtb": "virt-a15-linux-smp2.dtb",
-  "psci": true
+  "dtb": "virt-a15-linux-smp2.qemu.dtb",
+  "psci": true,
+  "timebase": { "tick_ns": 16, "count_hz": 62500000 }
 }

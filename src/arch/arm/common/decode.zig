@@ -216,6 +216,8 @@ pub const Op = enum {
     wfe,
     wfi,
     sev,
+    /// SEVL (ARMv8-A's AArch32 only; an unallocated NOP hint before).
+    sevl,
     dmb,
     dsb,
     isb,
@@ -495,7 +497,9 @@ pub fn decodeWith(profile: Profile, fpu: ?vfp.Features, hw1: u16, hw2: u16, in_i
     // SB (FEAT_SB): 1111 0011 1011 1111 1000 1111 0111 0000, on QEMU's max.
     if (profile == .a_v8a and hw1 == 0xf3bf and hw2 == 0x8f70) if (fpu) |f| if (f.max)
         return .{ .op = .sb, .len = 4, .raw = 0xf3bf_8f70 };
-    const i = decode(hw1, hw2, in_it);
+    var i = decode(hw1, hw2, in_it);
+    // SEVL, the hint ARMv8-A adds (QEMU's trans_SEVL): a NOP before.
+    if (profile == .a_v8a and i.op == .nop and ((i.len == 2 and hw1 == 0xbf50) or (i.len == 4 and hw1 == 0xf3af and hw2 == 0x8005))) i.op = .sevl;
     switch (profile) {
         .a_v4t, .a_v5te => return if (thumb1Has(profile, i)) i else undef(i.raw, i.len),
         .v6m => if (!v6mHas(i)) return undef(i.raw, i.len),

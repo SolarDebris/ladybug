@@ -276,7 +276,7 @@ fn dataOrMisc(arch: Arch, x: u32, imm: bool) Insn {
         // MSR immediate (opc 1x01 / 1x11), MOVW (1000), MOVT (1010).
         switch (bits(x, 22, 20)) {
             0b010, 0b110 => {
-                if (bits(x, 22, 16) == 0b010_0000 and arch.atLeast(.v7a)) return hint(x);
+                if (bits(x, 22, 16) == 0b010_0000 and arch.atLeast(.v7a)) return hint(arch, x);
                 var i = Insn{ .op = .msr_psr, .len = 4, .raw = x };
                 i.imm2 = bit(x, 22);
                 i.imm = bits(x, 19, 16);
@@ -364,13 +364,15 @@ fn dataOrMisc(arch: Arch, x: u32, imm: bool) Insn {
 /// The hints, MSR immediate's encoding with no fields written (ARMv6K
 /// and ARMv7, A5.2.11): NOP, YIELD, WFE, WFI, SEV and DBG. Anything else
 /// in the space is a NOP too, as the architecture reserves it.
-fn hint(x: u32) Insn {
+fn hint(arch: Arch, x: u32) Insn {
     var i = Insn{ .op = .nop, .len = 4, .raw = x };
     i.op = switch (bits(x, 7, 0)) {
         1 => .yield,
         2 => .wfe,
         3 => .wfi,
         4 => .sev,
+        // SEVL: ARMv8-A's (QEMU's trans_SEVL); a NOP before.
+        5 => if (arch == .v8a) .sevl else .nop,
         else => .nop,
     };
     return i;
