@@ -8500,6 +8500,49 @@ fpsp_v2), which ladybug's ARMv7/v8.0 cores leave UNDEFINED; the octal
 PSRAM run's timestamp difference (above); the Advanced SIMD disassembly
 outside the v8 and max forms (still the word).
 
+**SP-4 design (2026-12-03).** SP-3's method: ReleaseFast builds compared
+only interleaved in one `bench.py --boots --ladybug A B` session, every
+commit against its parent; profiles by LADYBUG_HOSTPROF (tools/hostprof.py,
+and per-instruction sample counts inside a function); the gate against the
+ReleaseFast build of 9a6f457 (the code before) as the reference, so every
+trace, snapshot and fingerprint must be its. First, measured (scratch
+patches, not in the tree):
+- *The ops the JIT calls a step for, by dynamic count per boot* (a counter
+  per op kind in the machine code before each call). On the one-core boots
+  they are few: 4-93M calls per boot of 2-8G instructions (armv7's 93M the
+  most: 54M of them the trace's `clock_sync` helper, 16M `exit_tb`, 14M
+  `bx_write_pc`), then guest accesses' slow paths, the exclusive pair and
+  the arch's commonest helpers (A64's MRS, RISC-V's CSR helper). On the
+  two-core boots one op is 93-95% of them: `insn_start`'s step, called for
+  every instruction because those runs have a budget (315M calls in
+  armv8-smp2's boot), and `sInsnStart` is 20-23% of those boots' samples.
+  Inlining what is called is worth little on one core; `insn_start` with a
+  budget is the one.
+- *Where the machine code's own time goes* (its bytes dumped at exit, the
+  samples placed on its instructions): spread thin over hundreds of
+  thousands of blocks (no address with more than a few samples), on the
+  reads of the block's frame -- its constants and temps, `[r13+disp]`,
+  a third of the samples -- and the state, i.e. on memory, not on the
+  instructions' number. Between blocks: `chainStep`'s reads of the block's
+  `Tb` (its link, 1.4 KiB into the struct) and `sGotoTb`'s call.
+- *libc's malloc* (the libc samples placed on its symbols): 8% of the
+  secure chain's samples in malloc's internals, 4% in its memcpy/memset,
+  under the translation pipeline.
+
+So, in order, each its own commit, timed against its parent:
+1. `insn_start` inline with a budget too: the retired count and the budget
+   in registers (r15, rbp) for the whole run, written back around each call
+   and at the exit (a step, the engine and every exit see them exact), the
+   per-instruction count a register add instead of a read-modify-write of
+   `Env.retired` the next instruction's must wait on; `Run.cur` and
+   `in_insn` written only before a call, where no branch crosses an
+   `insn_start` (else at each, as before); `goto_tb`, `lookup_and_goto_ptr`
+   and `exit_tb` without their step (the exit set only on the way out).
+2. Constants as immediates in the machine code instead of frame reads.
+3. An arena per translation for the pipeline's scratch.
+4. The two-core boots' boundaries: what makes a chained exit go back to
+   the loop (computed exits missing the jump cache, boundaries not quiet).
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM
