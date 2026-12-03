@@ -70,7 +70,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             // most its instruction count.
             const until = self.clock + tr.insns;
             if (self.timer) |t| {
-                if (t.dueBy(t.ctx) <= until) return false;
+                if (t.dueNow() <= until) return false;
             }
             if (comptime @hasDecl(Arch, "nextDue")) {
                 if (self.arch.nextDue() <= until) return false;
@@ -140,8 +140,9 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot, clock_helper);
             errdefer joined.deinit();
             try joined.verify();
-            const tr = try self.gpa.create(Tb);
-            errdefer self.gpa.destroy(tr);
+            const tr = try self.newTb(.{ .raw = undefined });
+            errdefer self.releaseTb(tr);
+            const serial = tr.serial;
             var pages: [4]u64 = undefined;
             var np: u8 = 0;
             if (head.npages == Tb.pages_unknown or tail.npages == Tb.pages_unknown) {
@@ -198,8 +199,11 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 // Hot from the start: it exists because the chain is hot.
                 .runs = self.hot,
                 .trace_owner = owner,
+                .serial = serial,
             };
             if (self.optimize) try self.optimizeTb(tr, false);
+            errdefer self.unindexTb(tr);
+            try self.indexTb(tr);
             // Replacing a trace: nothing may still owe it an epilogue, and
             // nothing else can be holding a pointer -- a trace is never in
             // the cache, never a chain target, and never a recorded
@@ -229,7 +233,6 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             const r: *ir.fast.Run = @ptrCast(@alignCast(rp));
             const self: *Self = @ptrCast(@alignCast(r.env.chain_ctx.?));
             const from = self.chain_tb orelse return 0;
-            var found: Link = undefined;
             const l: *const Link = if (n < 2) direct: {
                 const l = &from.links[n & 1];
                 if (l.to == null or l.gen != self.link_gen) return 0;
@@ -237,13 +240,24 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             } else computed: {
                 // A computed exit (`lookup_and_goto_ptr`, n = 2): the
                 // block the jump cache holds for the pc, if a direct exit
-                // could have been linked to it.
-                const pc = self.arch.pc();
-                const to = self.jump_cache[jumpSlot(pc)] orelse return 0;
-                if (to.opt == null or to.fast == null or to.trace_blocks != 0 or to.hot_written) return 0;
-                if (self.optimize and to.runs < self.defer_after) return 0;
-                found = self.linkTo(to) orelse return 0;
-                break :computed &found;
+                // could have been linked to it -- through the slot's own
+                // link while it is that block's (`jump_links`).
+                const slot = jumpSlot(self.arch.pc());
+                const to = self.jump_cache[slot] orelse return 0;
+                const jl = &(self.jump_links orelse return 0)[slot];
+                // Made again, as it was every time before, unless it is
+                // still this block's and would pass every test below that
+                // a fresh one could pass differently.
+                var stale = jl.to != to or jl.gen != self.link_gen or jl.jit_gen != self.jit.?.gen;
+                inline for (0..2) |h| {
+                    if (jl.halves >> h & 1 != 0 and jl.seen[h] != self.epochs[h]) stale = true;
+                }
+                if (stale) {
+                    if (to.opt == null or to.fast == null or to.trace_blocks != 0 or to.hot_written) return 0;
+                    if (self.optimize and to.runs < self.defer_after) return 0;
+                    jl.* = self.linkTo(to) orelse return 0;
+                }
+                break :computed jl;
             };
             const to = l.to.?;
             // Still its translation (as `current`), at the pc and in the
@@ -262,15 +276,16 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             // one already spent, the loop's stop at the boundary).
             if (self.env.budget) |left| if (left < l.insns or left == 0) return 0;
             const now = self.env.retired +% self.sleep_offset;
-            if (self.timer) |t| if (t.dueBy(t.ctx) <= now) return 0;
-            if (self.health) |h| if (h.func(h.ctx) != null) return 0;
+            const due = if (self.timer) |t| t.dueNow() else std.math.maxInt(u64);
+            if (due <= now) return 0;
+            if (self.health) |h| if (!h.ok()) return 0;
             if (!self.arch.quietBoundary(now)) return 0;
             // With exact time, a deadline inside the block wants the exact
             // form, which stops on its instruction (`deadlineInside`).
             if (comptime @hasDecl(Arch, "exactTime")) if (self.arch.exactTime()) {
                 var d: u64 = std.math.maxInt(u64);
                 if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
-                if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
+                d = @min(d, due);
                 if (d > now and d - now < l.insns) return 0;
             };
             self.clock = now;

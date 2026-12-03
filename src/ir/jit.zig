@@ -743,7 +743,10 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
 /// more than their size, always call.
 fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const Block, inst: *const op.Inst, v: *Vals) Allocator.Error!bool {
     const m = inst.mem;
-    if (m.unpriv or m.endian != .little or m.size == .o or m.align_to > m.size.bytes()) return false;
+    if (m.unpriv or m.size == .o or m.align_to > m.size.bytes()) return false;
+    // Big-endian (MIPS BE, PLAN.md M29 SP-3): the same, the bytes swapped
+    // in a register on the way.
+    const be = m.endian == .big;
     const w = inst.ty == .i64;
     const n: usize = if (w) 8 else 4;
     const size = m.size.bytes();
@@ -797,6 +800,12 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     const at = M{ .base = rax, .disp = 0 };
     if (store) {
         try v.ld(a, w, rcx, val);
+        if (be) switch (m.size) {
+            .b, .o => {},
+            .w => try a.bytes(&.{ 0x66, 0xc1, 0xc1, 0x08 }), // rol cx, 8
+            .l => try a.bytes(&.{ 0x0f, 0xc9 }), // bswap ecx
+            .q => try a.bytes(&.{ 0x48, 0x0f, 0xc9 }), // bswap rcx
+        };
         switch (m.size) {
             .b => try a.mem(false, false, &.{0x88}, rcx, at),
             .w => try a.mem(true, false, &.{0x89}, rcx, at),
@@ -804,6 +813,31 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
             .q => try a.store(true, rcx, at),
             .o => unreachable,
         }
+    } else if (be and m.size != .b) {
+        // Load the bytes as they are, swap them, then extend.
+        const sg = m.signed;
+        switch (m.size) {
+            .w => {
+                try a.mem(false, false, &.{ 0x0f, 0xb7 }, rax, at); // movzx eax, word [rax]
+                try a.bytes(&.{ 0x66, 0xc1, 0xc0, 0x08 }); // rol ax, 8
+                if (sg) {
+                    try a.rr(w, &.{ 0x0f, 0xbf }, rax, rax); // movsx rax/eax, ax
+                } else {
+                    try a.rr(false, &.{ 0x0f, 0xb7 }, rax, rax); // movzx eax, ax
+                }
+            },
+            .l => {
+                try a.load(false, rax, at);
+                try a.bytes(&.{ 0x0f, 0xc8 }); // bswap eax
+                if (w and sg) try a.rr(true, &.{0x63}, rax, rax); // movsxd rax, eax
+            },
+            .q => {
+                try a.load(true, rax, at);
+                try a.bytes(&.{ 0x48, 0x0f, 0xc8 }); // bswap rax
+            },
+            .b, .o => unreachable,
+        }
+        try a.store(w, rax, val);
     } else {
         const sg = m.signed;
         switch (m.size) {
