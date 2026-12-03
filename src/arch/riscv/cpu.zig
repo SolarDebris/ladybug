@@ -409,6 +409,11 @@ pub fn Hart(comptime xlen: u8) type {
             /// Instructions QEMU's icount counted that did not run (a WFI's
             /// TB's tail, `wfiTail`), for the engine to add to the clock.
             extra_ticks: u64 = 0,
+            /// QEMU's helper_wfi halts whatever is pending (cpu_loop_exit
+            /// with EXCP_HLT), so with several harts a WFI ends the turn even
+            /// when an interrupt wakes it at once: cpu_has_work lets it go on
+            /// in its next turn (PLAN.md M30 EX-4).
+            yielded: bool = false,
             /// Every hart of a machine with several, hart 0's to own.
             peers: ?*Peers = null,
             /// This hart, as the one-element `harts()` of a machine with one.
@@ -973,6 +978,13 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// The time of instructions counted and not run, once (the engine
             /// adds it to the machine clock).
+            /// A WFI with an interrupt pending on one of several harts: the
+            /// turn is over (`yielded`).
+            pub fn takeYield(self: *Cpu) bool {
+                defer self.yielded = false;
+                return self.yielded;
+            }
+
             pub fn takeExtraTicks(self: *Cpu) u64 {
                 const k = self.extra_ticks;
                 self.extra_ticks = 0;
@@ -3022,7 +3034,7 @@ pub fn Hart(comptime xlen: u8) type {
                             self.sleeping = .wfi;
                             self.sleep_pc = at;
                             c.sleep_at = self.last_retired + 1;
-                        }
+                        } else if (self.peers != null) self.yielded = true;
                         return 0;
                     },
                     lift.Sys.sfence_vma => {
@@ -3291,7 +3303,7 @@ pub fn Hart(comptime xlen: u8) type {
                             self.sleeping = .wfi;
                             self.sleep_pc = at;
                             c.sleep_at = self.last_retired + 1;
-                        }
+                        } else if (self.peers != null) self.yielded = true;
                         return 0;
                     },
                     lift.Sys.sfence_vma => {
@@ -3487,6 +3499,30 @@ test "a WFI's TB tail: the instructions after it to QEMU's TB end (PLAN.md M29 E
     // ... and a CSR instruction ends it too: wfi; csrr a0, mie.
     try space.writeBytes(0x8000_0200, &.{ 0x73, 0x00, 0x50, 0x10, 0x73, 0x25, 0x40, 0x30 });
     try testing.expectEqual(@as(u64, 1), cpu.wfiTail(0x8000_0200));
+}
+
+test "a WFI with an interrupt pending ends a hart's turn when there are several (PLAN.md M30 EX-4)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const C = Rv32.Cpu;
+    for ([_]u8{ 1, 2 }) |n| {
+        const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").?, .harts = n });
+        defer cpu.destroy(testing.allocator);
+        _ = cpu.resetAt(0x8000_0000);
+        // wfi; jal ra, .: MSIP pending and enabled, so the hart stays awake.
+        try space.writeBytes(0x8000_0100, &.{ 0x73, 0x00, 0x50, 0x10, 0xef, 0x00, 0x00, 0x00 });
+        cpu.csr.ip_hw |= IP.msi;
+        cpu.csr.mie = IP.msi;
+        _ = try C.hSystem(cpu, &.{ lift.Sys.wfi, 0x8000_0100, 0x1050_0073 });
+        try testing.expect(!cpu.isSleeping());
+        // QEMU's helper_wfi halts all the same: with two harts the turn is
+        // over (and the hart goes on in its next, cpu_has_work); with one
+        // nothing changes.
+        try testing.expectEqual(n == 2, cpu.takeYield());
+        try testing.expect(!cpu.takeYield());
+    }
 }
 
 test "the lowest-numbered interrupt of a level first (PLAN.md M29 EX-3)" {

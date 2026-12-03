@@ -8008,6 +8008,37 @@ Order: EX-4 and CV-3 in parallel (CV-3 touches the A32 lifter and the ESP
 plugins; EX-4 the scheduler, the timers and the boot path), then SP-4
 alone on a quiet machine.
 
+**EX-4 design (2026-12-03).** Each sub-item in the brief's order, one
+commit each, judged as EX-1 was: QEMU 11.1.1 with the turn log (M29's
+scratch build) against ladybug's schedule printed the same way, turn by
+turn, and the consoles' timestamps against QEMU's. A fingerprint is
+re-recorded only for a change the turn lists, a suite test or QEMU's own
+bytes show brings ladybug closer; the cause goes beside it here.
+
+**EX-4 results (2026-12-03).**
+
+- *RV32 two harts: WFI halts whatever is pending.* The turn at
+  319,517,851: hart 0 runs from c00a8d74, takes the timer, and reaches the
+  idle loop's WFI (c0959c88) 332 instructions in with STIP pending and
+  enabled (mip 0xa0, mie 0x22a). ladybug's WFI went on (nothing to wait
+  for); QEMU's helper_wfi sets `halted` and leaves by cpu_loop_exit
+  (EXCP_HLT) whatever is pending -- cpu_has_work only lets the hart go on
+  at its next cpu_exec -- so the turn ends there, 332 + the TB's 10-
+  instruction tail = QEMU's 342. Now a WFI on one of several harts with an
+  interrupt pending ends the turn (riscv/cpu.zig `yielded`, the engine's
+  `takeYield`); one hart unchanged (no turn to end; the single-hart
+  fingerprints are QEMU's traces). The turn lists then agree for 39,472
+  turns, 650.7M instructions -- to the first console input, which QEMU's
+  main loop takes at a wall-clock moment (its `bh`). The console is QEMU's
+  byte for byte, 151 of 151 timestamps (149 before); a new gate check,
+  rv32-smp-console, boots it to the shell and compares the whole console
+  (the extension past 319.5M: a 650M-instruction trace fingerprint would
+  cost the gate minutes; the console's timestamps are the schedule's
+  clock). expected/riscv-virt-smp2.ladybug.console re-recorded (now QEMU's
+  bytes). The rv32 and rv64 two-hart fingerprints (first 20M) unchanged;
+  RV64's console 81 of 189 as before (its reference is QEMU's start-up race,
+  M29).
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM

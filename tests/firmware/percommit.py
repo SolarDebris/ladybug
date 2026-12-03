@@ -253,6 +253,11 @@ tracecheck.json):
                  a nested kernel under kvmtool to its panic, then the shell;
                  the whole console QEMU's byte for byte (the ReleaseFast
                  build; skipped without firmware/build_riscv64h.sh's images)
+  rv32-smp-console
+                 linux/riscv_virt.py --smp 2: the RV32 two-hart boot to the
+                 shell, the whole console QEMU 11's -icount one byte for
+                 byte, every timestamp (PLAN.md M30 EX-4; the ReleaseFast
+                 build; skipped without firmware/build_riscv32.sh's images)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -643,6 +648,13 @@ CHECKS = [
                                    "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
                                    f"{REPO}/firmware/images/linux/riscv32/Image"],
       mem=1, est=230),
+    # ... and the RV32 one's whole boot to the shell, its console QEMU's
+    # byte for byte, every timestamp (PLAN.md M30 EX-4: the schedule is
+    # QEMU -icount's turn for turn to the first console input).
+    C("rv32-smp-console", [f"{HERE}/linux/riscv_virt.py", "--smp", "2", "--ladybug", "{ref}",
+                           "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
+                           "--record", "{scratch}/rv32-smp2.console",
+                           "--compare", f"{HERE}/linux/expected/riscv-virt-smp2.qemu.console"], mem=1, est=30),
     C("rv64-smp-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt-smp2.kernel.sha1",
                                    "--machine", f"{REPO}/machines/riscv64-virt-linux-smp2.json",
                                    f"{REPO}/firmware/images/linux/riscv64/Image"],
