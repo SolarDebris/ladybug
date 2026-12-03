@@ -504,11 +504,18 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             errdefer self.releaseTb(tb);
             errdefer tb.raw.deinit();
             const b = &tb.raw;
-            b.pc = pc;
+            // Lifted into the translation's scratch, where its lists grow,
+            // and copied out at the size they reached (PLAN.md M30 SP-4).
+            const tx = try self.txScratch();
+            const lifted = &tx.lift;
+            lifted.pc = pc;
             self.space.beginFetchPages();
-            const translated = self.arch.translate(self.space, pc, mode, self.max_block_insns, b);
+            const translated = self.arch.translate(self.space, pc, mode, self.max_block_insns, lifted);
             const pages = self.space.endFetchPages();
             try translated;
+            b.* = try lifted.clone(self.gpa);
+            b.const_table = lifted.const_table;
+            b.const_count = lifted.const_count;
             if (pages) |ps| {
                 @memcpy(tb.pages[0..ps.len], ps);
                 tb.npages = @intCast(ps.len);

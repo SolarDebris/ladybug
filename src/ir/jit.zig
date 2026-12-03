@@ -50,6 +50,7 @@ pub const Cache = struct {
     buf: std.ArrayList(u8) = .empty,
     fixups: std.ArrayList(Fixup) = .empty,
     labels: std.ArrayList(u32) = .empty,
+    targets: std.ArrayList(bool) = .empty,
 
     const Fixup = struct { at: u32, op: u32 };
 
@@ -69,6 +70,7 @@ pub const Cache = struct {
         self.buf.deinit(gpa);
         self.fixups.deinit(gpa);
         self.labels.deinit(gpa);
+        self.targets.deinit(gpa);
         self.* = undefined;
     }
 
@@ -468,9 +470,9 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
     try a.int(u64, bases.frame);
 
     // Ops something jumps to: no register copies survive into them.
-    const is_target = try gpa.alloc(bool, code.ops.len + 1);
-    defer gpa.free(is_target);
-    @memset(is_target, false);
+    c.targets.clearRetainingCapacity();
+    try c.targets.appendNTimes(gpa, false, code.ops.len + 1);
+    const is_target = c.targets.items;
     for (code.ops, code.steps) |o, st| {
         if (st.flow == .jump or st.flow == .branch) is_target[o.x] = true;
     }
