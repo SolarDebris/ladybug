@@ -8116,6 +8116,37 @@ DIT, RAS, SSBS, Debug v8.8...). The plan:
   `-cpu max` (oracle_a64.py gains --cpu); tools/a32_fuzz_diff.py --max
   against QEMU 11 itself (unicorn has none of this).
 
+**CV-3 results (2026-12-03).**
+
+- *QEMU max's AArch32.* As designed. v8a32 t_v82 and t_v82_t agree with
+  QEMU 11.1.1's `-M virt -cpu max`, UART (15 hashed groups) and trace:
+  1,249,846 and 1,281,288 instructions; a64 t_aa32v82 (all of it at
+  AArch32 EL0, A32 then T32) agrees with qemu-system-aarch64 `-cpu max`,
+  8940 instructions. The first trace run found FPSCR.FZ16 not writable
+  (VMSR's mask; on the A64 core the FPSCR/FPCR sync and MSR FPCR too).
+  Disassembler: 565 encodings, 146 of them with LLVM's text; every one
+  UNDEFINED without `max` (A32's VMOV.F16 is then a coprocessor-9 MCR/MRC,
+  which the core UNDEFs when it runs). tools/a32_fuzz_diff.py --max: 150
+  programs of 20 instructions each way (A32 seed 7, T32 seed 8), 150,770
+  and 150,955 trace lines, all agreeing; gate a32-max-fuzz(-t), 40 each.
+  Existing v8a32 (t_v8, t_v8_t) and a64 (t_aa32, t_aa32v8, t_fp16,
+  t_simd) traces unchanged.
+- *Two older differences found and fixed* (both QEMU's way now): A32's
+  VCVT from fixed point rounded with FPSCR's mode where QEMU always rounds
+  to nearest (the IR's fcvt from an integer now honours `round`); an
+  UNDEFINED 32-bit T32 instruction (and the FPU-disabled, VMRS/VMSR, HVC
+  and SRS UNDEFs, which used + 4 in both states) left LR_und at + 4 where
+  QEMU has + 2 in Thumb -- found by the T32 fuzz run's first 150 programs
+  (123 differing).
+- *GP-SPI2 by GDMA, the I2C slave, SPIM3's chip select.* As designed.
+  firmware/esp-bus2 (pinned, C3 6de6d551..., S3 e3e5546e...): the 256-byte
+  page out and back by GDMA (two SPI transactions past 64 bytes, the page
+  in their MOSI and MISO), the slave receiving "hello, i2c slave" and the
+  master reading back "HELLO, I2C SLAVE"; firmware/io/nrf52-spim3
+  (dc369611...): PSEL.CSN 0x14, CSNPOL 0, CSNDUR 16 read back, JEDEC ef 40
+  16 and the page through the hardware chip select, ff ff ff active-high.
+  Gate cv3-bus; cv2-bus's consoles unchanged.
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM
