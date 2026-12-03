@@ -7951,6 +7951,63 @@ schedule is not QEMU's (EX-1's "not done").
 
 ---
 
+### M30 — The schedule's last differences, the coverage QEMU's `max` has, the JIT's code (proposed 2026-12-03)
+
+M29 closed the recorded interrupt-controller and RISC-V differences and put
+every multi-core machine on QEMU's round-robin, but each item left a
+not-done list, and SP-3 missed its 3x target with a profile that points at
+the JIT's own code and the cost of a translation. M30 is those lists. As
+in M29, a fingerprint or reference may be re-recorded only with its cause
+written beside it.
+
+- **EX-4. The schedule and boot differences left.**
+  - *RV32 two harts:* the next difference, hart 0 halting in WFI 342
+    instructions into its turn at 319,517,851 on QEMU while ladybug's runs
+    on. Find why (the timer's deadline, the turn length, WFI's wake
+    condition) and extend the fingerprint past it.
+  - *armsr armv8's FDT walk* (another branch at cpu 0's instruction
+    38,136): QEMU rewrites /chosen in the tree it passes. Compare with
+    QEMU's `dumpdtb`, and pass the tree QEMU passes (or make the same
+    rewrite).
+  - *WFE and the A32 generic timer as QEMU 11's:* the A32 core's timer
+    telling the scheduler when it is armed, WFE halting on a single core
+    as QEMU 11's does. Then armv7's two-CPU timestamps become comparable
+    with QEMU's (now 15 guest seconds to the prompt against 0.4); judge
+    them against QEMU's -icount turn lists as EX-1 did on A64.
+  - *The ESP32 on kick-all:* record the fork's turn list first (the S3's
+    method in ESP-3), then switch the ESP32 over if it closes the 10
+    console timestamps (ESP-2).
+  - *QEMU's -kernel boot stub* on the single-core ARM machines, so their
+    fingerprints start at reset as QEMU's do and not at the Image's entry.
+  - *riscv_fuzz_diff.py with a trap handler,* so the fuzz differ reaches
+    the interrupt order and MRET (M29 EX-3's suite tests have them; the
+    fuzzer does not).
+- **CV-3. The rest of QEMU's `max` on AArch32, and the device leftovers.**
+  - FP16 on the ARMv8 AArch32 cores (the half-precision VMAXNM, VRINT,
+    VCVT forms, VMOVX, VINS), then RDM, DotProd, FHM, BF16, I8MM, FCMA,
+    JSCVT and SB, each as QEMU's `max` decodes it. Suite tests against
+    QEMU, the disassembler against its reference, and the A32 fuzz
+    differ extended to each.
+  - GDMA for the ESP's GP-SPI2 (spi_master with DMA): a plugin may today
+    `require` only its siblings, so the lib's busdev.lua cannot reach
+    esp32c3.lua's GDMA. Choose the lookup path in the design.
+  - Octal PSRAM run against the fork (modelled in CV-2, never run).
+  - The C3/S3 I2C's slave mode, the nRF SPIM3's hardware chip select.
+- **SP-4. The JIT's code and the cost of a translation** (after EX-4,
+  which changes the schedules it measures).
+  - The JIT calls a step for every op it does not inline: count the
+    called ops per boot (by dynamic frequency) and inline the top ones.
+  - The translation pipeline allocates through libc's malloc (10-12% of
+    the secure chain's samples): an arena per translation.
+  - Computed exits that miss the jump cache, and the boundaries that are
+    not quiet, on the profile's two-core boots.
+  - Target unchanged: every Linux boot at 3x QEMU or better, traces
+    unchanged (the gate against a ReleaseFast build of the code before).
+
+Order: EX-4 and CV-3 in parallel (CV-3 touches the A32 lifter and the ESP
+plugins; EX-4 the scheduler, the timers and the boot path), then SP-4
+alone on a quiet machine.
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM
