@@ -61,6 +61,8 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         load_at = ram.base + (if (text_offset < 2 << 20) text_offset + (2 << 20) else text_offset);
         dtb_at = ram.base + @min(ram.size / 2, 128 << 20);
     }
+    // One core: QEMU's boot stub runs first, from reset (`writeBootStub`).
+    const stub = desc.boot == .linux and desc.bios == null and desc.cpus == 1;
     const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
         .model = model,
         .fault_log = opts.fault_log,
@@ -73,7 +75,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             .pl190, .clint, .plic, .microvm, .pc => null,
         } else null,
         .trace_fp = desc.fpu != null,
-        .linux_dtb = dtb_at,
+        .linux_dtb = if (stub) null else dtb_at,
         .el_max = desc.el_max,
         .exact_time = desc.timebase != null,
         .cpus = desc.cpus,
@@ -106,6 +108,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(@intCast(at));
+    if (stub) try writeBootStub(b, desc.flashRegion().?.base, dtb_at.?, b.s.image.entry);
     if (firmware) |f| {
         b.s.sys.space.writeBytes(0, f) catch |e| {
             return b.fail("the firmware does not fit at 0: {t}", .{e});
@@ -114,6 +117,30 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         b.s.image.entry = 0;
     }
     return cpu;
+}
+
+/// QEMU's `-kernel` boot stub (hw/arm/boot.c's bootloader_aarch64,
+/// write_bootloader) at the bottom of RAM, and the core's reset there: x0
+/// the tree, x1-x3 zero, a branch to the Image -- six instructions a trace
+/// from reset has as QEMU's does (PLAN.md M30 EX-4). One core only: with
+/// several the stub is time (`smp_boot_ticks`), not instructions.
+fn writeBootStub(b: *Setup, at: u64, dtb: u64, entry: u64) session.Error!void {
+    const words = [_]u32{
+        0x580000c0, // ldr x0, arg
+        0xaa1f03e1, // mov x1, xzr
+        0xaa1f03e2, // mov x2, xzr
+        0xaa1f03e3, // mov x3, xzr
+        0x58000084, // ldr x4, entry
+        0xd61f0080, // br x4
+        @truncate(dtb),
+        @truncate(dtb >> 32),
+        @truncate(entry),
+        @truncate(entry >> 32),
+    };
+    var bytes: [words.len * 4]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
+    b.s.sys.space.writeBytes(at, &bytes) catch |e| return b.fail("the boot stub does not fit at {x}: {t}", .{ at, e });
+    b.s.image.entry = at;
 }
 
 /// With several cores the machine clock starts at the timebase's

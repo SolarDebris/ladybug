@@ -57,6 +57,8 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         load_at = ram.base + 0x10000;
         dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
     }
+    // One core: QEMU's boot stub runs first, from reset (`writeBootStub`).
+    const stub = desc.boot == .linux and desc.cpus == 1;
     if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
         return b.fail("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
     };
@@ -72,7 +74,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .stop_on_fault = opts.stop_on_fault,
         .console = opts.console,
         .psci = desc.psci,
-        .linux_dtb = dtb_at,
+        .linux_dtb = if (stub) null else dtb_at,
         .cpus = desc.cpus,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
@@ -89,7 +91,30 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(at);
+    if (stub) try writeBootStub(b, @truncate(desc.flashRegion().?.base), dtb_at.?, @truncate(b.s.image.entry));
     return cpu;
+}
+
+/// QEMU's `-kernel` boot stub for a board with no board setup (hw/arm/
+/// boot.c's bootloader from BOOTLOADER_NO_BOARD_SETUP_OFFSET, as virt has
+/// it) at the bottom of RAM, and the core's reset there: r0 0, r1 the
+/// board id (virt's -1: a tree), r2 the tree, then the kernel -- four
+/// instructions a trace from reset has as QEMU's does (PLAN.md M30 EX-4).
+/// One core only, as on the AArch64 frontend.
+fn writeBootStub(b: *Setup, at: u32, dtb: u32, entry: u32) session.Error!void {
+    const words = [_]u32{
+        0xe3a00000, // mov r0, #0
+        0xe59f1004, // ldr r1, [pc, #4]
+        0xe59f2004, // ldr r2, [pc, #4]
+        0xe59ff004, // ldr pc, [pc, #4]
+        0xffff_ffff, // the board id
+        dtb,
+        entry,
+    };
+    var bytes: [words.len * 4]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
+    b.s.sys.space.writeBytes(at, &bytes) catch |e| return b.fail("the boot stub does not fit at {x}: {t}", .{ at, e });
+    b.s.image.entry = at;
 }
 
 /// Core `index` of a machine with several (PLAN.md M25 MC-2): powered off

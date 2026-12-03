@@ -8089,6 +8089,26 @@ bytes show brings ladybug closer; the cause goes beside it here.
   it as the H hart did (`csr.h.badaddr`: every memory fault, EBREAK).
   Before 4 of 30 programs differed per XLEN, after 0 of 30 (gate:
   riscv-trap-fuzz, riscv64-trap-fuzz). Unit test in riscv/cpu.zig.
+- *QEMU's -kernel boot stub on one core.* The AArch64 and A32 frontends
+  write hw/arm/boot.c's stub at the bottom of RAM for a one-core Linux boot
+  (no `bios`) and reset the core there with QEMU's reset registers: on
+  AArch64 bootloader_aarch64's six instructions (ldr x0 the tree; x1-x3
+  zero; ldr x4 the entry; br x4), on A32 the four virt runs (no board
+  setup: mov r0, #0; ldr r1 -1; ldr r2 the tree; ldr pc). A trace now
+  starts at 0x40000000 as QEMU's does. Judged by a new check,
+  a64-boot-stub (linux/boot_stub_check.py): QEMU 11 on one A57 under
+  -icount with -dtb machines/virt-a57-linux.dtb, ladybug with the tree QEMU
+  passes for that -- 250,000 instructions from reset agree (by hand: the
+  first 268,377, where a register read back differs -- not chased; the
+  machine's own tree is QEMU's generated one recompiled, whose /chosen
+  seeds QEMU makes random, so the machines keep it). The A32 stub's four
+  lines checked by hand against qemu-system-arm's -d cpu (r1 0xffffffff,
+  r2 0x48000000, then 0x40010000). Two-core machines keep
+  `boot_ticks` (their stub is time; executing it would move core 0's
+  first turn, which QEMU's turn list ends at the stub's six instructions
+  only through its start-up race). No fingerprint changes: no gate check
+  traced the one-core ARM boots; snapboot, a64-aa32-linux, the KVM boots,
+  formats and replay unchanged.
 
 ## 5. Lessons carried over
 

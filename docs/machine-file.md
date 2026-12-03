@@ -95,6 +95,14 @@ ICH_*_EL2 registers, ICV_* for EL1 under HCR_EL2.IMO/FMO, the maintenance
 interrupt on PPI 25) -- `machines/virt-a57-gicv3-el2-linux.json` runs KVM
 on it.
 
+An `"armv8a"` or `"armv7a"` machine with `"boot": "linux"`, one core and
+no `bios` starts from reset as QEMU's `-kernel` does: QEMU's boot stub at
+the bottom of RAM (hw/arm/boot.c's -- on AArch64 six instructions loading
+x0 with the tree, clearing x1-x3 and branching to the Image; on AArch32
+four, r0 0, r1 -1, r2 the tree, then the kernel), so a trace's first lines
+are the stub's, as QEMU's are. With several cores the stub is time, not
+instructions (`timebase.boot_ticks`) (PLAN.md M30 EX-4).
+
 ## MIPS
 
 `"arch": "mips32r2"` (big-endian) or `"mips32r2el"`, `"cpu": "24kc"`: a

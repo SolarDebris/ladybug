@@ -282,6 +282,10 @@ tracecheck.json):
                  a64-smp-gicv3- and a32-smp-kernel the two-core boots
                  (PLAN.md M19, M25), both
                  cores' trace by ladybug's own fingerprint
+  a64-boot-stub  linux/boot_stub_check.py: armsr armv8 on one core from
+                 reset, QEMU's -kernel boot stub first, its first 250,000
+                 instructions against QEMU 11's trace (-icount, the tree it
+                 passes; PLAN.md M30 EX-4; skipped without the image)
   a64-aa32-linux linux/arm64_aa32.py: a 32-bit static program under an arm64
                  Linux with COMPAT (PLAN.md M25 EL-2), its console and its
                  AArch32 instruction trace against QEMU's (the reference
@@ -686,6 +690,10 @@ CHECKS = [
                                         "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
                                         f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
+    # The one-core arm64 boot from reset, QEMU's -kernel boot stub first
+    # (PLAN.md M30 EX-4): 250,000 instructions against QEMU's trace.
+    C("a64-boot-stub", [f"{HERE}/linux/boot_stub_check.py", "--ladybug", "{lb}", "--work", "{scratch}/stub"],
+      mem=1, est=60),
     # A 32-bit process under an arm64 Linux with COMPAT (PLAN.md M25 EL-2):
     # its console and its AArch32 instructions against QEMU's; skipped
     # without firmware/build_arm64.sh's image.
