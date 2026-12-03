@@ -1,6 +1,7 @@
 //! `ladybug` -- command-line front end.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const ladybug = @import("ladybug");
 const hostprof = @import("hostprof.zig");
@@ -265,6 +266,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const io = init.io;
     hostprof.start();
+    heapTopPad();
 
     var out_buf: [4096]u8 = undefined;
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
@@ -284,6 +286,23 @@ pub fn main(init: std.process.Init) !void {
     hostprof.finish();
     std.process.exit(code);
 }
+
+/// glibc's malloc moves its heap's top by brk 128 KiB at a time, up as
+/// it fills and down again as soon as the top 128 KiB are free. A
+/// translation keeps freeing what the last one made (a Linux guest drops
+/// its blocks on every exec, the cache on a flush), so the top went down
+/// and back up through the run, each time a syscall and the pages faulted
+/// in afresh: 8% of the secure chain's samples were in malloc, most on its
+/// first store into a chunk carved from a top it had just grown (PLAN.md
+/// M30 SP-4). A 64 MiB pad makes each move of the top 64 MiB. Address
+/// space, not memory: the pages are only touched as they are used.
+fn heapTopPad() void {
+    if (comptime !(builtin.os.tag == .linux and builtin.abi.isGnu() and builtin.link_libc)) return;
+    const M_TOP_PAD: c_int = -2;
+    _ = mallopt(M_TOP_PAD, 64 << 20);
+}
+
+extern "c" fn mallopt(param: c_int, value: c_int) c_int;
 
 fn dispatch(
     gpa: std.mem.Allocator,
