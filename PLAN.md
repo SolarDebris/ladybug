@@ -8072,6 +8072,23 @@ bytes show brings ladybug closer; the cause goes beside it here.
   secure chain's QEMU fingerprint (one core with exact time: its 20M agree),
   arch a64 27/27 (t_smp3, t_smp4 on the timebase machine), the armv7 two-CPU
   fingerprint (its tree is left for the A32 timer item, below).
+- *riscv_fuzz_diff.py `--trap`.* Programs with an M and an S trap handler
+  (each keeps cause and tval in s2-s5, returns past an exception, clears
+  an interrupt's enable bit so it is taken once; an access fault from an
+  MRET goes on at the target in M; an ECALL with s1 = 0x5a comes back in
+  M), and gadgets for what needs them: SSIP/STIP/SEIP set and cleared in
+  mip, mie (often all six), mideleg and medeleg, MSIP through the ACLINT
+  and MTIP by mtimecmp 0, MIE/SIE/MPIE, ECALL, EBREAK, illegal words, MRET
+  to M/S/U and SRET to S/U, the PMP open or, in 3 programs of 10, with no
+  rule. Every trace line compared, handlers' included, on the gc hart
+  under -icount shift=3. Over 30 RV32 programs the M handler takes ~1,100
+  traps, 63 of them interrupts (MSIP, MTIP, SSIP, STIP, SEIP), the S one
+  ~30. Found: an MRET's instruction access fault (check_ret_from_m_mode)
+  reports QEMU's `env->badaddr` as tval, stale -- the last memory fault's
+  address or EBREAK's pc -- where ladybug gave 0; the plain harts now keep
+  it as the H hart did (`csr.h.badaddr`: every memory fault, EBREAK).
+  Before 4 of 30 programs differed per XLEN, after 0 of 30 (gate:
+  riscv-trap-fuzz, riscv64-trap-fuzz). Unit test in riscv/cpu.zig.
 
 ## 5. Lessons carried over
 

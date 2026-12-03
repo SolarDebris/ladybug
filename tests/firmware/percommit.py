@@ -249,6 +249,13 @@ tracecheck.json):
                  random F/D programs per XLEN with CSR instructions and
                  mstatus writes mixed in, against QEMU 11's gc hart
                  (PLAN.md M29 EX-3)
+  riscv-trap-fuzz, riscv64-trap-fuzz
+                 tools/riscv_fuzz_diff.py --oracle qemu --trap: 30 random
+                 programs per XLEN of mip/mie/mideleg/medeleg writes, the
+                 ACLINT's MSIP and mtimecmp, MIE/SIE, ECALL/EBREAK and
+                 MRET/SRET to M, S and U (PMP open or not), with M and S
+                 trap handlers, every instruction's trace line against
+                 QEMU 11's gc hart on -icount (PLAN.md M30 EX-4)
   riscv64h-kvm   linux/riscv_virt.py --h: Linux with KVM on the H hart boots
                  a nested kernel under kvmtool to its panic, then the shell;
                  the whole console QEMU's byte for byte (the ReleaseFast
@@ -478,6 +485,12 @@ CHECKS = [
                          "--csr", "--programs", "30", "--length", "60"], est=60),
     C("riscv64-csr-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
                            "--csr", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
+    # ... and interrupts, delegation and xRET with trap handlers (PLAN.md
+    # M30 EX-4): the interrupt order, MRET's fault and its stale tval.
+    C("riscv-trap-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--trap",
+                          "--programs", "30", "--length", "60"], est=60),
+    C("riscv64-trap-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--trap",
+                            "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     # Xtensa's reference is binutils' objdump (capstone 5 has none), from
     # firmware/build_xtensa.sh's toolchain: skipped without it.

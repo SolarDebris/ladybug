@@ -56,9 +56,18 @@ a trap handler at each of M, HS and VS that keeps what the trap left
 (cause, tval, htval/mtval2, htinst/mtinst, status) in registers and
 returns past the instruction; x1-x31 compared after every instruction.
 
+--trap (PLAN.md M30 EX-4, --oracle qemu): what a program needs trap
+handlers for -- mip's SSIP/STIP/SEIP, mie, mideleg and medeleg written,
+MSIP through the ACLINT and MTIP by mtimecmp, MIE/SIE/MPIE set and
+cleared, ECALL, EBREAK, illegal words, MRET to M, S or U and SRET to S or
+U, PMP open or (sometimes) no rule at all (MRET's access fault) -- with an
+M and an S handler that keep cause and tval in registers and clear an
+interrupt's enable bit; every instruction's line (handlers included)
+compared on the gc hart under -icount shift=3.
+
 Usage: tools/riscv_fuzz_diff.py [--programs N] [--length L] [--seed S]
                                 [--mem] [--rvc] [--branch] [--xlen 32|64]
-                                [--oracle unicorn|qemu [--fp] [--bitmanip] [--hyp]]
+                                [--oracle unicorn|qemu [--fp] [--bitmanip] [--hyp] [--csr] [--trap]]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, struct, subprocess, sys, tempfile
@@ -891,6 +900,197 @@ def main_hyp(a):
     return 1 if failures else 0
 
 
+# -- --trap: interrupts, delegation and xRET against QEMU 11 (PLAN.md M30 EX-4) --
+
+# The image: code to 0x3000, the M handler at 0x3000, the S handler at 0x3100.
+T_HANDLERS = 0x3000
+T_SIZE = 0x4000
+# s1 and t6 the gadgets' temporaries; s2-s6 what the handlers keep (mcause,
+# mtval, scause, stval, mstatus at the M trap); s7 the handlers' own. A
+# handler touches nothing else, so an interrupt between a gadget's words
+# leaves its temporaries alone.
+T_RESERVED = {9, 18, 19, 20, 21, 22, 23, 31}
+T_FREE = [r for r in range(1, 32) if r not in T_RESERVED]
+T6 = 31
+ACLINT_MSIP, ACLINT_MTIMECMP = 0x2000000, 0x2004000
+
+
+def t_handlers():
+    """The M and S handlers (word lists). Each keeps the cause and tval; an
+    exception returns past its instruction (an instruction access fault --
+    an MRET below M with no PMP rule -- goes on at the target, in M), an
+    interrupt returns to it with its enable bit cleared (so it is taken
+    once); an ECALL with s1 = 0x5a returns in M."""
+    csrr = lambda rd, n: n << 20 | 2 << 12 | rd << 7 | 0x73
+    csrw = lambda n, rs: n << 20 | rs << 15 | 1 << 12 | 0x73
+    csrs = lambda n, rs: n << 20 | rs << 15 | 2 << 12 | 0x73
+    csrc = lambda n, rs: n << 20 | rs << 15 | 3 << 12 | 0x73
+    addi = lambda rd, rs, i: (i & 0xfff) << 20 | rs << 15 | rd << 7 | 0x13
+    sll = lambda rd, a, b: b << 20 | a << 15 | 1 << 12 | rd << 7 | 0x33
+    S7 = 23
+    mpp_m = li(S7, 0x1800) + [csrs(0x300, S7)]
+    m = [csrr(18, 0x342), csrr(19, 0x343), csrr(22, 0x300)]
+    irq_m = [addi(S7, 0, 1), sll(S7, S7, 18), csrc(0x304, S7), 0x30200073]
+    fetch_m = mpp_m + [0x30200073]
+    exc_m = [csrr(S7, 0x341), addi(S7, S7, 4), csrw(0x341, S7), addi(S7, 9, -0x5a)]
+    tail_m = mpp_m                         # s1 = 0x5a: back in M
+    # m; bltz s2 -> irq; addi s7, s2, -1; beqz s7 -> fetch; exc; bnez s7 -> out;
+    # tail; out: mret; irq; fetch.
+    exc_at = len(m) + 3
+    bnez_at = exc_at + len(exc_m)
+    out_at = bnez_at + 1 + len(tail_m)
+    irq_at = out_at + 1
+    fetch_at = irq_at + len(irq_m)
+    words = m + [enc_b(4, 18, 0, 4 * (irq_at - len(m))),
+                 addi(S7, 18, -1), enc_b(0, S7, 0, 4 * (fetch_at - (len(m) + 2)))]
+    words += exc_m + [enc_b(1, S7, 0, 4 * (out_at - bnez_at))] + tail_m + [0x30200073] + irq_m + fetch_m
+    s_ = [csrr(20, 0x142), csrr(21, 0x143), enc_b(4, 20, 0, 4 * 5),
+          csrr(S7, 0x141), addi(S7, S7, 4), csrw(0x141, S7), 0x10200073,
+          addi(S7, 0, 1), sll(S7, S7, 20), csrc(0x104, S7), 0x10200073]
+    return words, s_
+
+
+def trap_word(rng):
+    """One random instruction, or a gadget (a list of words)."""
+    rd = rng.choice(T_FREE)
+    k = rng.random()
+    csr = lambda n, rs, f3: n << 20 | rs << 15 | f3 << 12 | 0x73
+    if k < 0.2:
+        # ALU noise: add/sub/xor/or/and/sll/srl/addi on the free registers.
+        if rng.random() < 0.5:
+            f3, f7 = rng.choice([(0, 0), (0, 0x20), (4, 0), (6, 0), (7, 0), (1, 0), (5, 0)])
+            return f7 << 25 | rng.choice(T_FREE) << 20 | rng.choice(T_FREE) << 15 | f3 << 12 | rd << 7 | 0x33
+        return rng.randrange(4096) << 20 | rng.choice(T_FREE) << 15 | rd << 7 | 0x13
+    if k < 0.35:
+        # Pending bits software writes in mip (SSIP, STIP, SEIP), set or cleared.
+        v = rng.choice([0x2, 0x20, 0x200, 0x22, 0x202, 0x220, 0x222])
+        return li(9, v) + [csr(0x344, 9, rng.choice([2, 2, 3]))]
+    if k < 0.47:
+        # mie: all six, or a random subset, written, set or cleared.
+        v = sum(b for b in (0x2, 0x8, 0x20, 0x80, 0x200, 0x800) if rng.random() < 0.5)
+        if rng.random() < 0.4:
+            v = 0xaaa
+        return li(9, v) + [csr(0x304, 9, rng.choice([1, 2, 3]))]
+    if k < 0.53:
+        # mideleg (the S ones) and medeleg (ECALL from U, illegal, breakpoint).
+        if rng.random() < 0.6:
+            return li(9, rng.choice([0, 0x2, 0x20, 0x200, 0x222])) + [csr(0x303, 9, 1)]
+        return li(9, rng.choice([0, 0x100, 0x104, 0x10c])) + [csr(0x302, 9, 1)]
+    if k < 0.61:
+        # MSIP through the ACLINT, or MTIP: mtimecmp 0 (due at once) or far.
+        if rng.random() < 0.5:
+            return li(9, ACLINT_MSIP) + li(T6, rng.choice([0, 1])) + [T6 << 20 | 9 << 15 | 2 << 12 | 0x23]
+        hi = rng.choice([0, 0xffffffff])
+        return li(9, ACLINT_MTIMECMP) + li(T6, hi) + [T6 << 20 | 9 << 15 | 2 << 12 | 4 << 7 | 0x23,
+                                                      0 << 20 | 9 << 15 | 2 << 12 | 0x23]
+    if k < 0.76:
+        # mstatus MIE, SIE or MPIE (SIE through sstatus too), set or cleared.
+        n, b = rng.choice([(0x300, 8), (0x300, 2), (0x100, 2), (0x300, 0x80)])
+        if b < 32:
+            return csr(n, b, rng.choice([6, 7]))
+        return li(9, b) + [csr(n, 9, rng.choice([2, 3]))]
+    if k < 0.82:
+        # ECALL, EBREAK, an illegal word (a CSR that does not exist).
+        return rng.choice([0x00000073, 0x00100073, 0x7ff02073 | rd << 7])
+    ret_to = [9 << 7 | 0x17, 16 << 20 | 9 << 15 | 9 << 7 | 0x13]
+    if rng.random() < 0.65:
+        # MRET to M, S or U, MPIE as it falls.
+        mode = rng.choice([0, 1, 3])
+        mpie = rng.choice([0, 0x80])
+        return li(9, 0x1880) + [csr(0x300, 9, 3)] + li(9, mode << 11 | mpie) + [csr(0x300, 9, 2)] + \
+            ret_to + [csr(0x341, 9, 1), 0x30200073]
+    if rng.random() < 0.5:
+        # SRET (from M or S) to S or U.
+        spp = rng.choice([0, 0x100])
+        return li(9, 0x100) + [csr(0x100, 9, 3)] + li(9, spp) + [csr(0x100, 9, 2)] + ret_to + \
+            [csr(0x141, 9, 1), 0x10200073]
+    # Back to M: the M handler returns there for an ECALL with s1 = 0x5a.
+    return li(9, 0x5a) + [0x00000073]
+
+
+def trap_program(rng, args):
+    """The preamble (PMP open or not, the vectors, mtimecmp far, the
+    registers), the random body, then `j .`; and the handlers. Returns the
+    code, the preamble's length and the body."""
+    body = [trap_word(rng) for _ in range(args.length)]
+    flat = []
+    for w in body:
+        flat += w if isinstance(w, list) else [w]
+    csrw = lambda n, rs: n << 20 | rs << 15 | 1 << 12 | 0x73
+    pre = []
+    # PMP: one rule over everything (S and U run), or none -- an MRET below
+    # M then faults at the target (QEMU 11's check_ret_from_m_mode).
+    if rng.random() < 0.7:
+        pre += li(9, 0x1f) + [csrw(0x3a0, 9)]
+        pre += (li64(9, (1 << 54) - 1) if XLEN == 64 else li(9, 0xffffffff)) + [csrw(0x3b0, 9)]
+    pre += auipc_addi(9, T_HANDLERS - 4 * len(pre)) + [csrw(0x305, 9)]
+    pre += auipc_addi(9, T_HANDLERS + 0x100 - 4 * len(pre)) + [csrw(0x105, 9)]
+    pre += li(9, ACLINT_MTIMECMP) + li(T6, 0xffffffff) + [T6 << 20 | 9 << 15 | 2 << 12 | 0x23,
+                                                         T6 << 20 | 9 << 15 | 2 << 12 | 4 << 7 | 0x23]
+    for r in T_FREE + [18, 19, 20, 21, 22, 23]:
+        v = rng.choice([0, 1, 0x80000000, 0xffffffff, 0x5a]) if rng.random() < 0.6 else rng.randrange(1 << 32)
+        pre += li64(r, v) if XLEN == 64 else li(r, v)
+    pre += [0x13]
+    words = pre + flat + [0x6F]
+    assert len(words) * 4 <= T_HANDLERS, len(words)
+    code = b"".join(struct.pack("<I", w) for w in words)
+    code += b"\0" * (T_HANDLERS - len(code))
+    for ws in t_handlers():
+        blob = b"".join(struct.pack("<I", w) for w in ws)
+        assert len(blob) <= 0x100
+        code += blob + b"\0" * (0x100 - len(blob))
+    code += b"\0" * (T_SIZE - len(code))
+    return code, len(pre), body
+
+
+def main_trap(a):
+    """--trap: every instruction's trace line (x, f, pc) against QEMU's, on
+    -icount time, the handlers' included."""
+    rng = random.Random(a.seed)
+    failures = checked = 0
+    machine = GC_MACHINE.format("64" if XLEN == 64 else "")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "fw.elf")
+        for prog in range(a.programs):
+            code, n_pre, body = trap_program(rng, a)
+            open(path, "wb").write(qemu_elf(code))
+            n = n_pre + 3 * sum(len(w) if isinstance(w, list) else 1 for w in body)
+            q = os.path.join(d, "q.trace")
+            subprocess.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--gc", "--fpu",
+                            "--qemu-args", "-icount shift=3,sleep=off",
+                            "--xlen", str(XLEN), "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
+                            path], capture_output=True, timeout=300)
+            ref = [l for l in open(q).read().splitlines() if l.startswith("pc=")] if os.path.exists(q) else []
+            lb = subprocess.run([a.ladybug, "emu", "--machine", machine, "--trace", "--max-insns", str(n), path],
+                                capture_output=True, text=True, timeout=300)
+            got = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
+            if len(ref) < n:
+                failures += 1
+                print(f"program {prog}: QEMU traced {len(ref)} of {n} instructions")
+                continue
+            bad = None
+            for i in range(n):
+                if i >= len(got) or got[i] != ref[i]:
+                    bad = i
+                    break
+            checked += max(0, n - n_pre)
+            if bad is None:
+                continue
+            failures += 1
+            if failures > 10:
+                continue
+            A = parse(ref[bad])
+            B = parse(got[bad]) if bad < len(got) else {}
+            diff = ", ".join(f"{k} ladybug={B.get(k, 0):x} qemu={A[k]:x}" for k in A if A[k] != B.get(k))
+            print(f"program {prog}, line {bad} at {A.get('pc', 0):x}: {diff or 'ladybug stopped'}")
+            for j in range(max(0, bad - 5), bad + 1):
+                pc = parse(ref[j]).get("pc", 0)
+                w = struct.unpack_from("<I", code, pc - QBASE)[0] if QBASE <= pc < QBASE + T_SIZE - 3 else 0
+                print(f"      {pc:x}: {w:08x}")
+    print(f"{a.programs} programs, {checked} instructions compared, {failures} programs differing")
+    return 1 if failures else 0
+
+
 def main_qemu(a):
     rng = random.Random(a.seed)
     failures = checked = 0
@@ -963,6 +1163,8 @@ def main():
     ap.add_argument("--bitmanip", action="store_true", help="--oracle qemu: Zba, Zbb, Zbc, Zbs, Zicond")
     ap.add_argument("--hyp", action="store_true", help="--oracle qemu --xlen 64: the H extension")
     ap.add_argument("--csr", action="store_true", help="--oracle qemu: CSR instructions and mstatus writes mixed in")
+    ap.add_argument("--trap", action="store_true",
+                    help="--oracle qemu: interrupts, delegation, MRET/SRET with trap handlers (PLAN.md M30 EX-4)")
     a = ap.parse_args()
     if a.oracle == "qemu":
         global XLEN
@@ -971,6 +1173,8 @@ def main():
             if XLEN != 64:
                 ap.error("--hyp is RV64's")
             return main_hyp(a)
+        if a.trap:
+            return main_trap(a)
         if not (a.fp or a.bitmanip):
             ap.error("--oracle qemu wants --fp and/or --bitmanip")
         return main_qemu(a)
