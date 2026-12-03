@@ -8272,11 +8272,19 @@ QEMU with the turn log, judged by armv7's two-CPU turn list against QEMU's
   version 1 -- force-legacy --, vendor "QEMU", device ID 0) and `gpex` (the
   ECAM, 00:00.0 QEMU's gpex-root 1b36:0008 with QEMU's wmask, all ones
   elsewhere), each from QEMU 11's source, on virt-a15-linux-smp2.json. The
-  turn lists then agree for **50,770 turns, 5,438,673,031 instructions**
-  (87 guest seconds, procd's init scripts after the console's prompt):
-  there QEMU's cpu 0, halted in the idle loop's WFI at the end of its turn,
-  runs again at once while ladybug's sleeps to the next deadline (33,186
-  ticks later) -- what wakes it on QEMU not looked for. The console to the
+  turn lists then agree for **325,893 turns, 7,098,945,740 instructions**
+  (both cores, 113 guest seconds, into init's scripts after the console's
+  prompt) by cpu, budget, instructions run and pc. Their start column parts
+  first, at 5,438,673,031, where both cores are idle for the first time
+  with a deadline ahead: QEMU's log prints the raw icount, which
+  icount_start_warp_timer's warp (sleep=off: the bias, not the count) does
+  not move, and ladybug's clock has the time slept -- 151M ticks of it by
+  7.1G (scratch tcmp4.py leaves the column out). Where they part: a turn
+  of cpu 1 in user space, after one of 3 instructions that spent its
+  budget: QEMU's starts at the Prefetch Abort vector (ffff000c, its pc read
+  before tcg_cpu_exec) and runs 18,601 instructions, ladybug's at b6ee4114
+  and runs 18,568 -- not followed (where each takes that abort, and its
+  IFSR/IFAR, are the first things to look at). The console to the
   first input is QEMU's -icount one **byte for byte, 133 of 133 lines,
   130 of 130 timestamps**; a32-smp-console now wants all of it (`--agree`
   0); its boot to the shell takes 185 s. Re-recorded:
@@ -8286,6 +8294,24 @@ QEMU with the turn log, judged by armv7's two-CPU turn list against QEMU's
   have none of these devices either (their turn lists part earlier, at the
   BPF JIT's random offset, PLAN above); not added there -- that wants
   their own turn lists with -seed first.
+- *QEMU's own repeatability there.* Two more runs of the turn-log build
+  with -seed 1: one agreed with the reference for 2,137,802 turns (to
+  15.9G instructions, well past ladybug's 5.44G), the other had the
+  start-up race M29 described (core 0 kicked after 4 instructions) despite
+  the build's absorbing of it -- so QEMU's list at 5.44G is not noise.
+- *Not done (this sub-item):* the armv7 turn lists' next difference at
+  7,098,945,740 instructions (the Prefetch Abort at a turn boundary,
+  above). The armv8 machines: -seed 1 and virt.lua's devices (above). One-core WFE on
+  the AArch64 core is still a NOP (the A32 cores' halts now). The Cortex-A9's
+  and max's identification registers and ACTLR are still ladybug's own
+  (only the A15's are QEMU's: v7a's machine; v8a32's t_v82 reads max's
+  ID_ISAR5/6, which were QEMU's already).
+- *Gate* (2026-12-03, Debug against ReleaseFast, both commits): 0 failed,
+  0 skipped. a32-smp-console PASS (the whole console to the first input,
+  230 s under the gate's load), a32-smp-kernel as re-recorded, every other
+  fingerprint unchanged (the QEMU-recorded ones and the armv8 two-CPU
+  ones among them), trace 122 of 122, arch all (v7a 20/20, v8a32 6/6, a64
+  28/28, a32 6/6), snapboot 8 identical, unit and python pass.
 
 **EX-4 gate (2026-12-03, Debug against ReleaseFast, a fresh worktree, all
 five commits).** 1 failed, 0 skipped: esp32-isa's t_smp, whose reference is
