@@ -7,7 +7,10 @@ RT := ../v7a/src
 CFLAGS := --target=armv8a-none-eabi -march=armv8-a+crc+crypto -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -DUART_BASE=0x09000000 -I$(RT)
 FP := -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp
-TESTS := t_v8 t_v8_t
+# t_v82: what QEMU's max adds (FP16, RDM, DotProd, FHM, FCMA, BF16, I8MM,
+# JSCVT, SB; PLAN.md M30 CV-3).
+FPX := -march=armv8.6-a+fp16+fp16fml+bf16+i8mm+dotprod
+TESTS := t_v8 t_v8_t t_v82 t_v82_t
 all: $(TESTS:%=build/%.elf)
 build/start.o: $(RT)/start.S
 	@mkdir -p build
@@ -25,6 +28,12 @@ build/t_v8.o: src/t_v8.c $(RT)/rt.h
 build/t_v8_t.o: src/t_v8.c $(RT)/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(FP) -mthumb -c -o $@ $<
+build/t_v82.o: src/t_v82.c $(RT)/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(FPX) $(FP) -c -o $@ $<
+build/t_v82_t.o: src/t_v82.c $(RT)/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(FPX) $(FP) -mthumb -c -o $@ $<
 build/%.elf: build/%.o build/rt.o build/svc.o build/start.o $(RT)/link.ld
 	ld.lld -T $(RT)/link.ld -o $@ build/start.o $< build/rt.o build/svc.o
 clean:

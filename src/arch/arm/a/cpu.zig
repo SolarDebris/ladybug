@@ -108,6 +108,8 @@ pub const Model = struct {
     /// ARMv8: MVFR2 (VMRS reg 5) and ID_ISAR5 (CRC32, AES, SHA1, SHA2).
     mvfr2: u32 = 0,
     isar5: u32 = 0,
+    /// ID_ISAR6 (JSCVT, DotProd, FHM, SB, SPECRES, BF16, I8MM): QEMU's max.
+    isar6: u32 = 0,
     /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
     /// has them; without, neither (0).
     idiv: bool = false,
@@ -125,10 +127,11 @@ pub const Model = struct {
         if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111 };
         // QEMU's qemu-system-arm `-cpu max`: its Cortex-A57 in AArch32
         // only (aarch64_aa32_a57_init) -- ARMv8-A's AArch32 with the
-        // Cryptographic Extension and CRC32. QEMU's max adds later
-        // features on top (aa32_max_features: FP16, RDM, DotProd, ...)
-        // which ladybug does not run, so the ID registers are the A57's.
-        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1211_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x0001_1121 };
+        // Cryptographic Extension and CRC32 -- and what aa32_max_features
+        // adds (PLAN.md M30 CV-3): FP16, RDM, DotProd, FHM, BF16, I8MM,
+        // FCMA, JSCVT, SB, as ID_ISAR5 (RDM, VCMA), ID_ISAR6 and MVFR1
+        // (FPHP 3, SIMDHP 2) say.
+        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1321_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x1101_1121, .isar6 = 0x0111_1111 };
         return null;
     }
 
@@ -1311,6 +1314,7 @@ pub const Cpu = struct {
                         3 => 0x1111_2131, // ID_ISAR3
                         4 => 0x0010_1142, // ID_ISAR4
                         5 => self.cfg.model.isar5, // ID_ISAR5
+                        7 => self.cfg.model.isar6, // ID_ISAR6
                         else => 0,
                     },
                     else => 0,
@@ -1849,8 +1853,9 @@ pub const Cpu = struct {
         const v: u32 = @truncate(args[1]);
         switch (args[0]) {
             // NZCV, QC, AHP, DN, FZ, RMode and the cumulative flags; no
-            // short vectors and no trapped exceptions on these cores.
-            1 => self.state.fpscr = v & 0xffc0_009f,
+            // short vectors and no trapped exceptions on these cores; FZ16
+            // with FEAT_FP16 (`max`).
+            1 => self.state.fpscr = v & (0xffc0_009f | @as(u32, if (self.cfg.model.fpu != null and self.cfg.model.fpu.?.max) 0x0008_0000 else 0)),
             8 => self.state.fpexc = v & 0x4000_0000,
             else => {},
         }

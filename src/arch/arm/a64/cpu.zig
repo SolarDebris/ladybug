@@ -126,6 +126,10 @@ pub const Model = struct {
     dcz_bs: u6 = 4,
     /// PMCR_EL0 at reset: IMP Arm, the core's IDCODE, 6 counters.
     pmcr: u64 = 0x4105_3000,
+    /// AArch32 (EL0) decodes what QEMU's `-cpu max` adds to it
+    /// (aa32_max_features: FP16, RDM, DotProd, FHM, BF16, I8MM, FCMA,
+    /// JSCVT, SB; PLAN.md M30 CV-3).
+    aa32_max: bool = false,
 
     pub fn named(name: []const u8) ?Model {
         const eql = std.mem.eql;
@@ -145,10 +149,18 @@ pub const Model = struct {
             .pmcr = 0x4101_3000,
             .ccsidr = .{ 0x701f_e00a, 0x201f_e012, 0x70ff_e07a },
         };
+        // QEMU's `-cpu max` as far as this core goes (PLAN.md M30 CV-3):
+        // the A57 in AArch64 -- none of max's later AArch64 features, and
+        // the A57's ID registers -- with max's AArch32 additions at EL0.
+        if (eql(u8, name, "max")) {
+            var m = named("cortex-a57").?;
+            m.aa32_max = true;
+            return m;
+        }
         return null;
     }
 
-    pub const known = "cortex-a53, cortex-a57";
+    pub const known = "cortex-a53, cortex-a57, max";
 };
 
 pub const Config = struct {
@@ -961,7 +973,7 @@ pub const Cpu = struct {
             .layout = aa32_layout,
             .a_arch = .v8a,
             .idiv = true,
-            .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true },
+            .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = self.cfg.model.aa32_max },
             .smp = self.cfg.cpus > 1,
         }, @truncate(at), m & ~(lift.MODE_AA32 | lift.MODE_AA32_IL), max_insns, b);
         try aa32Calls(b);
@@ -2630,7 +2642,7 @@ pub const Cpu = struct {
                 return true;
             },
             sysreg(3, 3, 4, 4, 0) => {
-                self.state.fpcr = @truncate(v & 0x07f7_9f00);
+                self.state.fpcr = @truncate(v & (0x07f7_9f00 | @as(u64, if (self.cfg.model.aa32_max) 0x0008_0000 else 0)));
                 return true;
             },
             sysreg(3, 3, 4, 4, 1) => {
@@ -3097,7 +3109,7 @@ pub const Cpu = struct {
         s.ge = (spsr >> 16) & 0xf;
         s.itstate = ((spsr >> 25) & 3) | ((spsr >> 8) & 0xfc);
         s.daif = (s.daif & 8) | ((spsr >> 6) & 7);
-        s.fpscr = (s.fpcr & FPSCR_FPCR) | (s.fpsr & FPSCR_FPSR);
+        s.fpscr = (s.fpcr & self.fpscrFpcr()) | (s.fpsr & FPSCR_FPSR);
         const pc32: u32 = @truncate(elr);
         s.pc = pc32 & ~@as(u32, if (spsr & CPSR_T != 0) 1 else 3);
     }
@@ -3111,13 +3123,18 @@ pub const Cpu = struct {
         const s = &self.state;
         for (&s.x) |*r| r.* &= 0xffff_ffff;
         s.fpsr = s.fpscr & FPSCR_FPSR;
-        s.fpcr = (s.fpcr & ~FPSCR_FPCR) | (s.fpscr & FPSCR_FPCR);
+        s.fpcr = (s.fpcr & ~self.fpscrFpcr()) | (s.fpscr & self.fpscrFpcr());
         s.aa32 = 0;
         s.cpsr_ctl = 0;
         s.itstate = 0;
         s.qf = 0;
         s.ge = 0;
         s.fpscr = 0;
+    }
+
+    /// FPSCR's FPCR bits: and FZ16 where AArch32 has FEAT_FP16 (`max`).
+    fn fpscrFpcr(self: *const Cpu) u32 {
+        return FPSCR_FPCR | @as(u32, if (self.cfg.model.aa32_max) 0x0008_0000 else 0);
     }
 
     fn thumb32(self: *const Cpu) bool {
@@ -3429,7 +3446,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         if (args[0] != 1) return self.undef32(args[2], args[3]);
         if (self.fpTrapEl() != null) return self.fpTrap32(args[2], args[3]);
-        self.state.fpscr = @as(u32, @truncate(args[1])) & 0xffc0_009f;
+        self.state.fpscr = @as(u32, @truncate(args[1])) & (0xffc0_009f | @as(u32, if (self.cfg.model.aa32_max) 0x0008_0000 else 0));
         return 0;
     }
 

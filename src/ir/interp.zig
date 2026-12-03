@@ -962,12 +962,27 @@ fn fpCompute(inst: *const Inst, v: []const u64, ctl: u32) FpResult {
         }
     }
     const a = inst.fp;
-    return switch (a.fmt) {
+    // Half-precision arithmetic, and conversions between halves and
+    // integers, flush by FPSCR.FZ16 (bit 19), and that flush raises no IDC
+    // (QEMU's FPST_*_F16); a conversion between float formats is FPConvert's.
+    const half = (a.fmt == .f16 and !(inst.op == .fcvt and a.to.isFloat())) or (!a.fmt.isFloat() and a.to == .f16);
+    if (half) {
+        m.fz = ctl & (1 << 19) != 0;
+        var r = fpComputeIn(inst, v, m, ctl);
+        r.flags &= ~sf.IDC;
+        return r;
+    }
+    return fpComputeIn(inst, v, m, ctl);
+}
+
+fn fpComputeIn(inst: *const Inst, v: []const u64, m: sf.Mode, ctl: u32) FpResult {
+    return switch (inst.fp.fmt) {
         .f16 => fpIn(sf.F16, inst, v, m, ctl),
         .f32 => fpIn(sf.F32, inst, v, m, ctl),
         .f64 => fpIn(sf.F64, inst, v, m, ctl),
+        .bf16 => unreachable, // only a result
         // fcvt from an integer.
-        else => fromInteger(inst, v[0], m),
+        else => fromInteger(inst, v[0], m, ctl),
     };
 }
 
@@ -998,7 +1013,15 @@ fn fpIn(comptime F: type, inst: *const Inst, v: []const u64, m: sf.Mode, ctl: u3
 
 fn convertFrom(comptime F: type, inst: *const Inst, x: F.Bits, m: sf.Mode, ctl: u32) FpResult {
     const to = inst.fp.to;
+    if (inst.fp.js) {
+        const r = sf.jsConvert(x, m);
+        return .{ .value = r.value, .flags = r.flags };
+    }
     switch (to) {
+        .bf16 => {
+            const r = sf.convert(sf.BF16, F, x, m);
+            return .{ .value = r.value, .flags = r.flags };
+        },
         .f16 => {
             const r = sf.convert(sf.F16, F, x, m);
             return .{ .value = r.value, .flags = r.flags };
@@ -1026,8 +1049,12 @@ fn convertFrom(comptime F: type, inst: *const Inst, x: F.Bits, m: sf.Mode, ctl: 
     }
 }
 
-fn fromInteger(inst: *const Inst, x: u64, m: sf.Mode) FpResult {
+fn fromInteger(inst: *const Inst, x: u64, m0: sf.Mode, ctl: u32) FpResult {
     const k = inst.fp.fmt;
+    // A fixed rounding (A32's VCVT from fixed point rounds to nearest,
+    // whatever FPSCR says).
+    var m = m0;
+    if (inst.fp.round != .control) m.rmode = sfRound(inst.fp.round, ctl);
     const bits: u8 = switch (k) {
         .s16, .u16 => 16,
         .s32, .u32 => 32,

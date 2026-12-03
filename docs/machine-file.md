@@ -80,10 +80,14 @@ AArch32 only (`"arch": "armv7a"`, MIDR 0x411FD070, `machines/virt-max.json`),
 which adds to ARMv7-A load-acquire/store-release and the acquire/release
 exclusives, CRC32, VSEL, VMAXNM/VMINNM, VRINT, VCVTA/N/P/M, VCVTB/T with
 doubles, and the Advanced SIMD crypto (AES, SHA-1, SHA-256, VMULL.P64),
-VMAXNM, VRINT and VCVT forms. QEMU's `max` has later features too (FP16,
-RDM, DotProd, BF16, ...) which ladybug does not: its ID registers are the
-Cortex-A57's. The AArch32 EL0 of the `"armv8a"` cores runs the same ARMv8
-instruction sets.
+VMAXNM, VRINT and VCVT forms -- and what QEMU's max adds on top
+(aa32_max_features): FEAT_FP16 (half-precision VFP arithmetic, VMOV/VLDR/
+VSTR of a half, VMOVX, VINS, and the Advanced SIMD .f16 forms; FPSCR.FZ16),
+RDM, DotProd, FHM, FCMA, BF16, I8MM, JSCVT and SB, with QEMU's ID_ISAR5,
+ID_ISAR6 and MVFR1. The AArch32 EL0 of the `"armv8a"` cores runs the same
+ARMv8 instruction sets; their `"cpu"` `max` (the Cortex-A57 in AArch64,
+none of QEMU max's later AArch64 features and the A57's ID registers) runs
+max's AArch32 additions at EL0 too (`machines/virt-max64.json`).
 
 An `"armv8a"` machine's `interrupt_controller` of kind `"gicv3"` (`base`
 the distributor, `redist_base` the first redistributor) may name an ITS

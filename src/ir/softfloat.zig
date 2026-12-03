@@ -52,6 +52,10 @@ pub const Mode = struct {
     /// largest integer, and minNum/maxNum are IEEE 754-2019's
     /// minimumNumber/maximumNumber. Not an FPSCR field: `FpAttr.rv`.
     riscv: bool = false,
+    /// Round to odd, overflowing to infinity (QEMU's float_round_to_odd_inf,
+    /// which AArch32's BF16 dot products use): an inexact result's last
+    /// bit is set. Overrides `rmode`.
+    odd: bool = false,
 
     pub fn fromFpscr(fpscr: u32) Mode {
         return .{
@@ -131,6 +135,8 @@ pub fn Format(comptime exp_bits: u16, comptime frac_bits: u16, comptime B: type)
 pub const F16 = Format(5, 10, u16);
 pub const F32 = Format(8, 23, u32);
 pub const F64 = Format(11, 52, u64);
+/// bfloat16: f32's exponent, 7 fraction bits (FEAT_BF16).
+pub const BF16 = Format(8, 7, u16);
 
 // -- the building blocks ------------------------------------------------------
 
@@ -269,6 +275,7 @@ fn roundFmt(comptime M: u16, comptime bias: i32, comptime field_limit: i64, sign
 /// Does dropping the low `s` bits of a value (`kept` above them, `rem` the
 /// bits dropped, nonzero) round its magnitude up, in `m`'s mode?
 fn roundsUp(m: Mode, sign: bool, kept: u128, rem: u128, s: u32) bool {
+    if (m.odd) return kept & 1 == 0;
     return switch (m.rmode) {
         // Ties to even (or away). With 129+ bits dropped, sig is below half.
         .nearest => s <= 128 and blk: {
@@ -298,7 +305,7 @@ fn tinyAfterRounding(comptime M: u16, sign: bool, sig: u128, exp: i32, top: i32,
 
 fn overflow(comptime F: type, sign: bool, m: Mode, flags: *u32) F.Bits {
     flags.* |= OFC | IXC;
-    const to_inf = switch (m.rmode) {
+    const to_inf = m.odd or switch (m.rmode) {
         .nearest => true,
         .plus => !sign,
         .minus => sign,
@@ -654,6 +661,32 @@ fn fromAhp(comptime To: type, x: u16) To.Bits {
         .{ .sign = sign, .sig = frac | 0x400, .exp = @as(i32, e) - 15 - 10 };
     var f: u32 = 0;
     return round(To, sign, u.sig, u.exp, .{}, &f); // exact
+}
+
+/// FEAT_JSCVT's conversion of a double to a 32-bit integer (QEMU's
+/// float64_to_int32_modulo, round to zero): the integer part modulo 2^32;
+/// a fraction is inexact, a NaN, an infinity or a value outside int32 only
+/// invalid (then the low 32 bits of the integer part, 0 for a NaN or
+/// infinity); a flushed denormal input is IDC and 0.
+pub fn jsConvert(x0: u64, m: Mode) Result(u32) {
+    var fl: u32 = 0;
+    const x = flushIn(F64, x0, m, &fl);
+    if (F64.isNan(x) or F64.isInf(x)) return .{ .value = 0, .flags = fl | IOC };
+    if (F64.isZero(x)) return .{ .value = 0, .flags = fl };
+    const u = unpack(F64, x);
+    var ip: u128 = undefined;
+    if (u.exp >= 0) {
+        ip = if (u.exp >= 64) 0 else (u.sig << @intCast(u.exp)) & 0xffff_ffff_ffff_ffff;
+    } else {
+        const s: u32 = @intCast(-u.exp);
+        ip = if (s >= 128) 0 else u.sig >> @intCast(s);
+        if (s >= 128 or u.sig & ((@as(u128, 1) << @intCast(s)) - 1) != 0) fl |= IXC;
+    }
+    // In range: below 2^31, or exactly -2^31 (the integer part, as rounded).
+    const big = u.exp + 52 >= 63 or (ip > 0x7fff_ffff and !(u.sign and ip == 0x8000_0000));
+    if (big) fl = (fl & ~IXC) | IOC;
+    const lo: u32 = @truncate(ip);
+    return .{ .value = if (u.sign) 0 -% lo else lo, .flags = fl };
 }
 
 /// FPToFixed: `x` * 2^fbits to a `bits`-bit integer, signed or not, rounded
