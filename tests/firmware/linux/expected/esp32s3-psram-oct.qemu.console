@@ -1,0 +1,82 @@
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x1 (POWERON),boot:0x4 (SPI_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2820,len:0x13d0
+load:0x403c8700,len:0xcb4
+load:0x403cb700,len:0x2edc
+entry 0x403c8914
+I (48) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (49) boot: chip revision: v0.3
+I (49) boot.esp32s3: Boot SPI Speed : 80MHz
+I (49) boot.esp32s3: SPI Mode       : SLOW READ
+I (49) boot.esp32s3: SPI Flash Size : 2MB
+I (49) boot: Partition Table:
+I (49) boot: ## Label            Usage          Type ST Offset   Length
+I (49) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (49) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (50) boot:  2 factory          factory app      00 00 00010000 00100000
+I (75) esp_image: segment 0: paddr=00010020 vaddr=3c020020 size=08950h ( 35152) map
+I (94) esp_image: segment 1: paddr=00018978 vaddr=3fc93100 size=0324ch ( 12876) load
+I (98) esp_image: segment 2: paddr=0001bbcc vaddr=40374000 size=0444ch ( 17484) load
+I (125) esp_image: segment 3: paddr=00020020 vaddr=42000020 size=12834h ( 75828) map
+I (147) esp_image: segment 4: paddr=0003285c vaddr=4037844c size=0ac18h ( 44056) load
+I (175) esp_image: segment 5: paddr=0003d47c vaddr=50000000 size=00020h (    32) load
+I (194) boot: Loaded app from partition at offset 0x10000
+W (409) rtcinit: o_code calibration fail
+
+I (205) octal_psram: vendor id    : 0x0d (AP)
+I (205) octal_psram: dev id       : 0x02 (generation 3)
+I (205) octal_psram: density      : 0x01 (32 Mbit)
+I (205) octal_psram: good-die     : 0x01 (Pass)
+I (205) octal_psram: Latency      : 0x01 (Fixed)
+I (205) octal_psram: VCC          : 0x00 (1.8V)
+I (205) octal_psram: SRF          : 0x01 (Fast Refresh)
+I (205) octal_psram: BurstType    : 0x01 (Hybrid Wrap)
+I (205) octal_psram: BurstLen     : 0x01 (32 Byte)
+I (205) octal_psram: Readlatency  : 0x02 (10 cycles@Fixed)
+I (205) octal_psram: DriveStrength: 0x00 (1/1)
+I (205) esp_psram: Found 4MB PSRAM device
+I (205) esp_psram: Speed: 40MHz
+I (205) cpu_start: Multicore app
+I (264) esp_psram: SPI SRAM memory test OK
+I (279) cpu_start: GPIO 44 and 43 are used as console UART I/O pins
+I (279) cpu_start: Pro cpu start user code
+I (279) cpu_start: cpu freq: 160000000 Hz
+I (279) app_init: Application information:
+I (279) app_init: Project name:     psram
+I (279) app_init: App version:      1
+I (279) app_init: ELF file SHA256:  a99b839d3...
+I (279) app_init: ESP-IDF:          v5.5.6
+I (279) efuse_init: Min chip rev:     v0.0
+I (279) efuse_init: Max chip rev:     v0.99 
+I (279) efuse_init: Chip rev:         v0.3
+I (279) heap_init: Initializing. RAM available for dynamic allocation:
+I (279) heap_init: At 3FC96BF8 len 00052B18 (330 KiB): RAM
+I (279) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM
+I (279) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM
+I (279) heap_init: At 600FE000 len 00001FE8 (7 KiB): RTCRAM
+I (279) esp_psram: Adding pool of 4096K of PSRAM memory to heap allocator
+I (279) spi_flash: detected chip: gd
+I (279) spi_flash: flash io: dio
+W (279) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+I (279) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (279) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (288) main_task: Started on CPU0
+I (288) esp_psram: Reserving pool of 32K of internal memory for DMA/internal allocations
+I (288) main_task: Calling app_main()
+psram: start
+psram size: 4194304
+spiram heap: 4192136 free
+buffer in psram: yes
+pattern sum: 11405401
+pattern: ok
+async memcpy: ESP_OK
+dma to psram: ESP_OK, no interrupt, sum 10b0f800
+dma to psram: FAILED
+dma from psram: ESP_OK, no interrupt, sum 00000000
+dma from psram: FAILED
+ext sum: 20b0f800
+spiram heap: 4183940 free
+psram: done, 2 failed

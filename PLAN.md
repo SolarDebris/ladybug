@@ -8146,6 +8146,42 @@ DIT, RAS, SSBS, Debug v8.8...). The plan:
   (dc369611...): PSEL.CSN 0x14, CSNPOL 0, CSNDUR 16 read back, JEDEC ef 40
   16 and the page through the hardware chip select, ff ff ff active-high.
   Gate cv3-bus; cv2-bus's consoles unchanged.
+- *Octal PSRAM against the fork.* firmware/esp32s3/psram built with
+  CONFIG_SPIRAM_MODE_OCT (build_esp32s3.sh psram-oct, 7708b4f8..., two
+  builds the same) on machines/esp32s3-psram-oct.json against the fork's
+  `-m 4M -global driver=ssi_psram,property=is_octal,value=true`: ESP-IDF's
+  octal start-up reads the chip's mode registers (vendor AP, generation 3,
+  32 Mbit, the latencies) as the fork's, the 4 MiB memory test passes, the
+  app's pattern and GDMA results are the fork's, 3907 bytes of console --
+  equal but for 26 log timestamps from the memory test's end on (fork 264
+  ms, ladybug 258). Both cores' trace from reset agrees with the fork's
+  for 59,374,996 lines; at the next, a CCOUNT delay loop in the ROM
+  (0x40041a76) leaves one iteration apart: the timing of the two cores'
+  schedule (as CV-2's two turn-boundary differences), the scheduler's
+  area -- EX's, not looked into here. Gate esp32s3-psram-oct (console,
+  stamps masked, the number of differing ones printed) and
+  esp32s3-psram-oct-kernel (the fork's fingerprint of 74M lines, the first
+  59M checked).
+
+The gate (Debug against ReleaseFast, a fresh worktree with AGENTS.md's
+prerequisites, at 074089c plus the octal checks run after): 0 failed, 0
+skipped -- trace 122/122, arch with v8a32 4/4 (t_v82, t_v82_t new) and
+a64 28/28 (t_aa32v82 new), a32-max-fuzz 40 programs (40,210 lines) and
+a32-max-fuzz-t 40 (40,260), cv2-bus and cv3-bus all agree, every kernel
+fingerprint unchanged, unit, python 102. (formats failed once on a full
+/tmp quota -- an uncompressed trace of mine -- and passed rerun.)
+Re-recorded references: none.
+
+Not done in CV-3: SPECRES (CFPRCTX/DVPRCTX/CPPRCTX), which QEMU's max has
+in ID_ISAR6 -- UNDEFINED here; the AArch32 system-level features max
+reports (PAN2, HPDS2, AC2, CNP, XNX, EVT, ETS2, CSV2/3, DIT, RAS, SSBS,
+the Debug v8.8 and PMUv3p5 registers, HPMN0) -- the A32 core's other ID
+registers stay its own; the A64 `max` model has none of QEMU max's
+AArch64 features (its ID_AA64 registers are the A57's); QEMU decodes
+VLDR/VSTR.16 even on cores without FP16 (its vfp.decode checks only
+fpsp_v2), which ladybug's ARMv7/v8.0 cores leave UNDEFINED; the octal
+PSRAM run's timestamp difference (above); the Advanced SIMD disassembly
+outside the v8 and max forms (still the word).
 
 ## 5. Lessons carried over
 

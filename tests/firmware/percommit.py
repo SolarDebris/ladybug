@@ -317,7 +317,9 @@ tracecheck.json):
                  S3's AES, SHA (the SHA-512 family), RSA, HMAC, DS and GDMA,
                  its console the fork's byte for byte (the reference build);
                  esp32s3-crypto-kernel, both cores' trace by fingerprint;
-                 esp32s3-psram, the PSRAM app's console (the fork's -m 2M)
+                 esp32s3-psram, the PSRAM app's console (the fork's -m 2M);
+                 esp32s3-psram-oct(-kernel), the app on octal PSRAM (-m 4M
+                 is_octal): console (timestamps masked) and 59M lines
   cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
                  S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
                  app's console and hwtrace lines (no QEMU models them)
@@ -628,6 +630,14 @@ CHECKS = [
     C("esp32s3-psram", [f"{HERE}/linux/esp32s3_apps.py", "psram", "--ladybug", "{lb}"], mem=1, est=40),
     # Its trace from reset, both cores, by the fork's fingerprint: the first
     # 77M of 81.8M (ladybug's agrees through 77,897,413; PLAN.md M29 CV-2).
+    # ... and on octal PSRAM (PLAN.md M30 CV-3): the console (its log
+    # timestamps from 258 ms on masked) and both cores' trace from reset by
+    # the fork's fingerprint, the first 59M lines.
+    C("esp32s3-psram-oct", [f"{HERE}/linux/esp32s3_apps.py", "psram-oct", "--ladybug", "{lb}"], mem=1, est=40),
+    C("esp32s3-psram-oct-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "59000000",
+                                   "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-psram-oct.kernel.sha1",
+                                   "--machine", f"{REPO}/machines/esp32s3-psram-oct.json",
+                                   f"{REPO}/firmware/images/esp32s3/psram-oct/flash.bin"], mem=1, est=200),
     C("esp32s3-psram-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "77000000",
                                "--fingerprint", f"{HERE}/xtensa/expected/esp32s3-psram.kernel.sha1",
                                "--machine", f"{REPO}/machines/esp32s3-psram.json",

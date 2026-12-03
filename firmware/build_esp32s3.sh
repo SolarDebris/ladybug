@@ -12,6 +12,8 @@
 #   firmware/build_esp32s3.sh apps       only M29 CV-2's crypto and psram apps
 #   firmware/build_esp32s3.sh bus        only M29 CV-2's bus app, for the esp32c3
 #                                        and the esp32s3 (firmware/esp-bus)
+#   firmware/build_esp32s3.sh psram-oct  only M30 CV-3's psram app on octal PSRAM
+#   firmware/build_esp32s3.sh bus2       only M30 CV-3's second bus app (esp-bus2)
 #   firmware/build_esp32s3.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -141,6 +143,7 @@ case "${1:-all}" in
         check "$FLASHS3_SHA" "$DEST/hello_world/flash.bin"
         check "$CRYPTOS3_SHA" "$DEST/crypto/flash.bin"
         check "$PSRAMS3_SHA" "$DEST/psram/flash.bin"
+        check "$PSRAMOCT_SHA" "$DEST/psram-oct/flash.bin"
         check "$BUSC3_SHA" "$IMG/esp32c3/bus/flash.bin"
         check "$BUSS3_SHA" "$DEST/bus/flash.bin"
         check "$BUS2C3_SHA" "$IMG/esp32c3/bus2/flash.bin"
@@ -155,6 +158,6 @@ case "${1:-all}" in
     bus2) build_bus2 ;;
     bus) build_bus ;;
     all) build_qemu_s3; build_idf_s3; build_app_s3; build_apps_s3; build_bus ;;
-    *) echo "usage: $0 [qemu|idf|app|apps|psram|bus|--verify]" >&2; exit 2 ;;
+    *) echo "usage: $0 [qemu|idf|app|apps|psram|psram-oct|bus|bus2|--verify]" >&2; exit 2 ;;
 esac
 say "done"
