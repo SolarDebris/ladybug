@@ -932,6 +932,23 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Would `beforeBlock` at `now` do anything but note the time (PLAN.md
+    /// M26, M29 SP-3)? Not with a stop owed, an interrupt shadow to age, a
+    /// timer (the LAPIC's, the PIT's) due, an interrupt line up, the core
+    /// asleep, translation to check again (`remap`), or a code write or a
+    /// device having asked to be looked at (`exit_request`): then machine
+    /// code may jump straight on into the next block.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.remap != 0 or self.sleeping) return false;
+        if (self.deferred_stop != null or self.sys.shadow != 0) return false;
+        if (self.cfg.board) {
+            if (now >= self.timer_due or now >= self.pit_due) return false;
+            if (self.board.hard) return false;
+        }
+        self.last_retired = now;
+        return true;
+    }
+
     pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
         return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
     }
