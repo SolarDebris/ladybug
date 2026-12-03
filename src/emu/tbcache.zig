@@ -513,9 +513,9 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             const translated = self.arch.translate(self.space, pc, mode, self.max_block_insns, lifted);
             const pages = self.space.endFetchPages();
             try translated;
+            // (Its constant table stays behind: nothing adds to a lifted
+            // block, and a copy of one starts without, as before.)
             b.* = try lifted.clone(self.gpa);
-            b.const_table = lifted.const_table;
-            b.const_count = lifted.const_count;
             if (pages) |ps| {
                 @memcpy(tb.pages[0..ps.len], ps);
                 tb.npages = @intCast(ps.len);
