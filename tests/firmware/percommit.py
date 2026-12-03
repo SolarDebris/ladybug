@@ -249,10 +249,22 @@ tracecheck.json):
                  random F/D programs per XLEN with CSR instructions and
                  mstatus writes mixed in, against QEMU 11's gc hart
                  (PLAN.md M29 EX-3)
+  riscv-trap-fuzz, riscv64-trap-fuzz
+                 tools/riscv_fuzz_diff.py --oracle qemu --trap: 30 random
+                 programs per XLEN of mip/mie/mideleg/medeleg writes, the
+                 ACLINT's MSIP and mtimecmp, MIE/SIE, ECALL/EBREAK and
+                 MRET/SRET to M, S and U (PMP open or not), with M and S
+                 trap handlers, every instruction's trace line against
+                 QEMU 11's gc hart on -icount (PLAN.md M30 EX-4)
   riscv64h-kvm   linux/riscv_virt.py --h: Linux with KVM on the H hart boots
                  a nested kernel under kvmtool to its panic, then the shell;
                  the whole console QEMU's byte for byte (the ReleaseFast
                  build; skipped without firmware/build_riscv64h.sh's images)
+  rv32-smp-console
+                 linux/riscv_virt.py --smp 2: the RV32 two-hart boot to the
+                 shell, the whole console QEMU 11's -icount one byte for
+                 byte, every timestamp (PLAN.md M30 EX-4; the ReleaseFast
+                 build; skipped without firmware/build_riscv32.sh's images)
   python         tools/pycheck.py: the Python bindings' pytest suite
                  (python/tests, docs/python.md) against that build
   python-harness python_harness_check.py: this harness's bench and GRBL
@@ -270,6 +282,10 @@ tracecheck.json):
                  a64-smp-gicv3- and a32-smp-kernel the two-core boots
                  (PLAN.md M19, M25), both
                  cores' trace by ladybug's own fingerprint
+  a64-boot-stub  linux/boot_stub_check.py: armsr armv8 on one core from
+                 reset, QEMU's -kernel boot stub first, its first 250,000
+                 instructions against QEMU 11's trace (-icount, the tree it
+                 passes; PLAN.md M30 EX-4; skipped without the image)
   a64-aa32-linux linux/arm64_aa32.py: a 32-bit static program under an arm64
                  Linux with COMPAT (PLAN.md M25 EL-2), its console and its
                  AArch32 instruction trace against QEMU's (the reference
@@ -473,6 +489,12 @@ CHECKS = [
                          "--csr", "--programs", "30", "--length", "60"], est=60),
     C("riscv64-csr-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
                            "--csr", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
+    # ... and interrupts, delegation and xRET with trap handlers (PLAN.md
+    # M30 EX-4): the interrupt order, MRET's fault and its stale tval.
+    C("riscv-trap-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--trap",
+                          "--programs", "30", "--length", "60"], est=60),
+    C("riscv64-trap-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--trap",
+                            "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
     C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
     # Xtensa's reference is binutils' objdump (capstone 5 has none), from
     # firmware/build_xtensa.sh's toolchain: skipped without it.
@@ -643,6 +665,13 @@ CHECKS = [
                                    "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
                                    f"{REPO}/firmware/images/linux/riscv32/Image"],
       mem=1, est=230),
+    # ... and the RV32 one's whole boot to the shell, its console QEMU's
+    # byte for byte, every timestamp (PLAN.md M30 EX-4: the schedule is
+    # QEMU -icount's turn for turn to the first console input).
+    C("rv32-smp-console", [f"{HERE}/linux/riscv_virt.py", "--smp", "2", "--ladybug", "{ref}",
+                           "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
+                           "--record", "{scratch}/rv32-smp2.console",
+                           "--compare", f"{HERE}/linux/expected/riscv-virt-smp2.qemu.console"], mem=1, est=30),
     C("rv64-smp-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt-smp2.kernel.sha1",
                                    "--machine", f"{REPO}/machines/riscv64-virt-linux-smp2.json",
                                    f"{REPO}/firmware/images/linux/riscv64/Image"],
@@ -661,6 +690,10 @@ CHECKS = [
                                         "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
                                         f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
       mem=1, est=230),
+    # The one-core arm64 boot from reset, QEMU's -kernel boot stub first
+    # (PLAN.md M30 EX-4): 250,000 instructions against QEMU's trace.
+    C("a64-boot-stub", [f"{HERE}/linux/boot_stub_check.py", "--ladybug", "{lb}", "--work", "{scratch}/stub"],
+      mem=1, est=60),
     # A 32-bit process under an arm64 Linux with COMPAT (PLAN.md M25 EL-2):
     # its console and its AArch32 instructions against QEMU's; skipped
     # without firmware/build_arm64.sh's image.

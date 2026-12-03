@@ -1,6 +1,6 @@
 {
   "name": "virt-a57-linux",
-  "description": "virt with a Cortex-A57 set up to boot an arm64 Linux Image as qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -kernel <Image> does: 256 MiB of DRAM at 0x40000000, the Image at RAM + 2 MiB (its text_offset 0 moved past QEMU's boot stub), the device tree at 0x48000000 (virt-a57-linux.dtb, compiled from tests/firmware/linux/expected/armsr-armv8-virt.dts, QEMU's for that command line with its random seeds fixed), entry at EL1 with x0 = the tree; the GICv2, PL011 (console receive), PL031 RTC and PSCI over HVC.",
+  "description": "virt with a Cortex-A57 set up to boot an arm64 Linux Image as qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -kernel <Image> does: 256 MiB of DRAM at 0x40000000, the Image at RAM + 2 MiB (its text_offset 0 moved past QEMU's boot stub), the device tree at 0x48000000 (virt-a57-linux.dtb, compiled from tests/firmware/linux/expected/armsr-armv8-virt.dts, QEMU's for that command line with its random seeds fixed), entry at EL1 with x0 = the tree; the GICv2, PL011 (console receive), PL031 RTC and PSCI over HVC. From reset, as QEMU's: its -kernel boot stub at the bottom of RAM first (six instructions: x0 the tree, x1-x3 zero, a branch to the Image; PLAN.md M30 EX-4).",
   "arch": "armv8a",
   "cpu": "cortex-a57",
   "memory": [

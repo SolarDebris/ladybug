@@ -117,101 +117,101 @@ Boot HART MEDELEG           : 0x0004b109
 [    0.006601] LSM: initializing lsm=capability
 [    0.007348] Mount-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
 [    0.007575] Mountpoint-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
-[    0.018733] ASID allocator using 9 bits (512 entries)
-[    0.019508] rcu: Hierarchical SRCU implementation.
+[    0.018734] ASID allocator using 9 bits (512 entries)
+[    0.019509] rcu: Hierarchical SRCU implementation.
 [    0.019634] rcu: 	Max phase no-delay instances is 1000.
 [    0.021270] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
-[    0.022206] EFI services will not be available.
-[    0.023254] smp: Bringing up secondary CPUs ...
-[    0.026913] smp: Brought up 1 node, 2 CPUs
+[    0.022207] EFI services will not be available.
+[    0.023255] smp: Bringing up secondary CPUs ...
+[    0.026914] smp: Brought up 1 node, 2 CPUs
 [    0.030246] Memory: 220140K/258048K available (9611K kernel code, 5711K rwdata, 4096K rodata, 11493K init, 338K bss, 36840K reserved, 0K cma-reserved)
-[    0.032882] devtmpfs: initialized
-[    0.041864] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
-[    0.042114] futex hash table entries: 512 (order: 3, 32768 bytes, linear)
-[    0.043207] pinctrl core: initialized pinctrl subsystem
-[    0.046296] DMI not present or invalid.
-[    0.051417] NET: Registered PF_NETLINK/PF_ROUTE protocol family
-[    0.053134] DMA: preallocated 128 KiB GFP_KERNEL pool for atomic allocations
-[    0.053471] audit: initializing netlink subsys (disabled)
-[    0.056553] thermal_sys: Registered thermal governor 'step_wise'
-[    0.056703] audit: type=2000 audit(0.052:1): state=initialized audit_enabled=0 res=1
-[    0.057379] cpuidle: using governor menu
-[    0.163211] cpu1: Ratio of byte access time to unaligned word access is 3.98, unaligned accesses are fast
-[    0.187407] cpu0: Ratio of byte access time to unaligned word access is 3.98, unaligned accesses are fast
-[    0.202168] HugeTLB: registered 4.00 MiB page size, pre-allocated 0 pages
-[    0.202317] HugeTLB: 0 KiB vmemmap can be freed for a 4.00 MiB page
-[    0.209924] iommu: Default domain type: Translated
-[    0.210056] iommu: DMA domain TLB invalidation policy: strict mode
-[    0.212501] SCSI subsystem initialized
-[    0.214510] usbcore: registered new interface driver usbfs
-[    0.214854] usbcore: registered new interface driver hub
-[    0.215130] usbcore: registered new device driver usb
-[    0.218393] Advanced Linux Sound Architecture Driver Initialized.
-[    0.222852] vgaarb: loaded
-[    0.292875] clocksource: Switched to clocksource riscv_clocksource
-[    0.363371] NET: Registered PF_INET protocol family
-[    0.364648] IP idents hash table entries: 4096 (order: 3, 32768 bytes, linear)
-[    0.371298] tcp_listen_portaddr_hash hash table entries: 256 (order: 0, 5120 bytes, linear)
-[    0.371727] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
-[    0.371986] TCP established hash table entries: 2048 (order: 1, 8192 bytes, linear)
-[    0.372501] TCP bind hash table entries: 2048 (order: 4, 81920 bytes, linear)
-[    0.373635] TCP: Hash tables configured (established 2048 bind 2048)
-[    0.373983] UDP hash table entries: 256 (order: 1, 12288 bytes, linear)
-[    0.374335] UDP-Lite hash table entries: 256 (order: 1, 12288 bytes, linear)
-[    0.375228] NET: Registered PF_UNIX/PF_LOCAL protocol family
-[    0.378293] RPC: Registered named UNIX socket transport module.
-[    0.378432] RPC: Registered udp transport module.
-[    0.378562] RPC: Registered tcp transport module.
-[    0.378692] RPC: Registered tcp-with-tls transport module.
-[    0.378828] RPC: Registered tcp NFSv4.1 backchannel transport module.
-[    0.378987] PCI: CLS 0 bytes, default 64
-[    0.389914] workingset: timestamp_bits=14 max_order=16 bucket_order=2
-[    0.395556] NFS: Registering the id_resolver key type
-[    0.396065] Key type id_resolver registered
-[    0.396191] Key type id_legacy registered
-[    0.396437] nfs4filelayout_init: NFSv4 File Layout Driver Registering...
-[    0.396585] nfs4flexfilelayout_init: NFSv4 Flexfile Layout Driver Registering...
-[    0.401998] 9p: Installing v9fs 9p2000 file system support
-[    0.403750] NET: Registered PF_ALG protocol family
-[    0.404093] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 247)
-[    0.406242] io scheduler mq-deadline registered
-[    0.406375] io scheduler kyber registered
-[    0.406647] io scheduler bfq registered
-[    0.417779] riscv-plic: interrupt-controller@c000000: mapped 95 interrupts with 2 handlers for 4 contexts.
-[    0.816334] Serial: 8250/16550 driver, 4 ports, IRQ sharing disabled
-[    0.833863] 10000000.serial: ttyS0 at MMIO 0x10000000 (irq = 12, base_baud = 230400) is a 16550A
-[    0.834139] printk: legacy console [ttyS0] enabled
-[    0.909269] loop: module loaded
-[    0.929575] e1000e: Intel(R) PRO/1000 Network Driver
-[    0.929780] e1000e: Copyright(c) 1999 - 2015 Intel Corporation.
-[    0.935193] usbcore: registered new interface driver uas
-[    0.935995] usbcore: registered new interface driver usb-storage
-[    0.937090] mousedev: PS/2 mouse device common for all mice
-[    0.941054] goldfish_rtc 101000.rtc: registered as rtc0
-[    0.942915] goldfish_rtc 101000.rtc: setting system clock to 2026-10-01T00:00:01 UTC (1790812801)
-[    0.947724] sdhci: Secure Digital Host Controller Interface driver
-[    0.947956] sdhci: Copyright(c) Pierre Ossman
-[    0.948273] Synopsys Designware Multimedia Card Interface Driver
-[    0.949394] sdhci-pltfm: SDHCI platform and OF driver helper
-[    0.951033] usbcore: registered new interface driver usbhid
-[    0.951260] usbhid: USB HID core driver
-[    0.952437] riscv-pmu-sbi: SBI PMU extension is available
-[    0.952778] riscv-pmu-sbi: 16 firmware and 18 hardware counters
-[    0.953015] riscv-pmu-sbi: Perf sampling/filtering is not supported as sscof extension is not available
-[    0.959317] NET: Registered PF_INET6 protocol family
-[    0.967150] Segment Routing with IPv6
-[    0.969812] In-situ OAM (IOAM) with IPv6
-[    0.970346] sit: IPv6, IPv4 and MPLS over IPv4 tunneling driver
-[    0.974013] NET: Registered PF_PACKET protocol family
-[    0.974762] 9pnet: Installing 9P2000 support
-[    0.975230] Key type dns_resolver registered
-[    1.192999] debug_vm_pgtable: [debug_vm_pgtable         ]: Validating architecture page table helpers
-[    1.215427] clk: Disabling unused clocks
-[    1.215761] PM: genpd: Disabling unused power domains
-[    1.215991] ALSA device list:
-[    1.216164]   No soundcards found.
-[    4.256896] Freeing unused kernel image (initmem) memory: 11492K
-[    4.258642] Run /init as init process
+[    0.032883] devtmpfs: initialized
+[    0.041866] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+[    0.042116] futex hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    0.043209] pinctrl core: initialized pinctrl subsystem
+[    0.046298] DMI not present or invalid.
+[    0.051419] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.053136] DMA: preallocated 128 KiB GFP_KERNEL pool for atomic allocations
+[    0.053473] audit: initializing netlink subsys (disabled)
+[    0.056555] thermal_sys: Registered thermal governor 'step_wise'
+[    0.056704] audit: type=2000 audit(0.052:1): state=initialized audit_enabled=0 res=1
+[    0.057381] cpuidle: using governor menu
+[    0.081885] cpu1: Ratio of byte access time to unaligned word access is 3.98, unaligned accesses are fast
+[    0.106177] cpu0: Ratio of byte access time to unaligned word access is 3.98, unaligned accesses are fast
+[    0.123312] HugeTLB: registered 4.00 MiB page size, pre-allocated 0 pages
+[    0.123461] HugeTLB: 0 KiB vmemmap can be freed for a 4.00 MiB page
+[    0.127482] iommu: Default domain type: Translated
+[    0.127614] iommu: DMA domain TLB invalidation policy: strict mode
+[    0.129940] SCSI subsystem initialized
+[    0.132037] usbcore: registered new interface driver usbfs
+[    0.132381] usbcore: registered new interface driver hub
+[    0.132787] usbcore: registered new device driver usb
+[    0.135894] Advanced Linux Sound Architecture Driver Initialized.
+[    0.140360] vgaarb: loaded
+[    0.142496] clocksource: Switched to clocksource riscv_clocksource
+[    0.212795] NET: Registered PF_INET protocol family
+[    0.213971] IP idents hash table entries: 4096 (order: 3, 32768 bytes, linear)
+[    0.220747] tcp_listen_portaddr_hash hash table entries: 256 (order: 0, 5120 bytes, linear)
+[    0.221057] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.221316] TCP established hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    0.221831] TCP bind hash table entries: 2048 (order: 4, 81920 bytes, linear)
+[    0.223084] TCP: Hash tables configured (established 2048 bind 2048)
+[    0.223432] UDP hash table entries: 256 (order: 1, 12288 bytes, linear)
+[    0.223783] UDP-Lite hash table entries: 256 (order: 1, 12288 bytes, linear)
+[    0.224677] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.228340] RPC: Registered named UNIX socket transport module.
+[    0.228479] RPC: Registered udp transport module.
+[    0.228609] RPC: Registered tcp transport module.
+[    0.228739] RPC: Registered tcp-with-tls transport module.
+[    0.228875] RPC: Registered tcp NFSv4.1 backchannel transport module.
+[    0.229034] PCI: CLS 0 bytes, default 64
+[    0.239038] workingset: timestamp_bits=14 max_order=16 bucket_order=2
+[    0.248790] NFS: Registering the id_resolver key type
+[    0.249196] Key type id_resolver registered
+[    0.250429] Key type id_legacy registered
+[    0.250674] nfs4filelayout_init: NFSv4 File Layout Driver Registering...
+[    0.250823] nfs4flexfilelayout_init: NFSv4 Flexfile Layout Driver Registering...
+[    0.251782] 9p: Installing v9fs 9p2000 file system support
+[    0.256498] NET: Registered PF_ALG protocol family
+[    0.256871] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 247)
+[    0.258939] io scheduler mq-deadline registered
+[    0.259073] io scheduler kyber registered
+[    0.259345] io scheduler bfq registered
+[    0.272341] riscv-plic: interrupt-controller@c000000: mapped 95 interrupts with 2 handlers for 4 contexts.
+[    0.986576] Serial: 8250/16550 driver, 4 ports, IRQ sharing disabled
+[    1.018469] 10000000.serial: ttyS0 at MMIO 0x10000000 (irq = 12, base_baud = 230400) is a 16550A
+[    1.018746] printk: legacy console [ttyS0] enabled
+[    1.138561] loop: module loaded
+[    1.170389] e1000e: Intel(R) PRO/1000 Network Driver
+[    1.170595] e1000e: Copyright(c) 1999 - 2015 Intel Corporation.
+[    1.180404] usbcore: registered new interface driver uas
+[    1.180872] usbcore: registered new interface driver usb-storage
+[    1.185098] mousedev: PS/2 mouse device common for all mice
+[    1.189435] goldfish_rtc 101000.rtc: registered as rtc0
+[    1.192224] goldfish_rtc 101000.rtc: setting system clock to 2026-10-01T00:00:01 UTC (1790812801)
+[    1.204283] sdhci: Secure Digital Host Controller Interface driver
+[    1.204515] sdhci: Copyright(c) Pierre Ossman
+[    1.204832] Synopsys Designware Multimedia Card Interface Driver
+[    1.209001] sdhci-pltfm: SDHCI platform and OF driver helper
+[    1.216701] usbcore: registered new interface driver usbhid
+[    1.216927] usbhid: USB HID core driver
+[    1.219098] riscv-pmu-sbi: SBI PMU extension is available
+[    1.219450] riscv-pmu-sbi: 16 firmware and 18 hardware counters
+[    1.219687] riscv-pmu-sbi: Perf sampling/filtering is not supported as sscof extension is not available
+[    1.228106] NET: Registered PF_INET6 protocol family
+[    1.244612] Segment Routing with IPv6
+[    1.245186] In-situ OAM (IOAM) with IPv6
+[    1.248733] sit: IPv6, IPv4 and MPLS over IPv4 tunneling driver
+[    1.256397] NET: Registered PF_PACKET protocol family
+[    1.257145] 9pnet: Installing 9P2000 support
+[    1.258689] Key type dns_resolver registered
+[    1.623290] debug_vm_pgtable: [debug_vm_pgtable         ]: Validating architecture page table helpers
+[    1.639632] clk: Disabling unused clocks
+[    1.639823] PM: genpd: Disabling unused power domains
+[    1.640053] ALSA device list:
+[    1.641225]   No soundcards found.
+[    4.169688] Freeing unused kernel image (initmem) memory: 11492K
+[    4.172265] Run /init as init process
 Saving 256 bits of non-creditable seed for next boot
 Starting syslogd: OK
 Starting klogd: OK

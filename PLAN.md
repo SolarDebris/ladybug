@@ -8008,6 +8008,171 @@ Order: EX-4 and CV-3 in parallel (CV-3 touches the A32 lifter and the ESP
 plugins; EX-4 the scheduler, the timers and the boot path), then SP-4
 alone on a quiet machine.
 
+**EX-4 design (2026-12-03).** Each sub-item in the brief's order, one
+commit each, judged as EX-1 was: QEMU 11.1.1 with the turn log (M29's
+scratch build) against ladybug's schedule printed the same way, turn by
+turn, and the consoles' timestamps against QEMU's. A fingerprint is
+re-recorded only for a change the turn lists, a suite test or QEMU's own
+bytes show brings ladybug closer; the cause goes beside it here.
+
+**EX-4 results (2026-12-03).**
+
+- *RV32 two harts: WFI halts whatever is pending.* The turn at
+  319,517,851: hart 0 runs from c00a8d74, takes the timer, and reaches the
+  idle loop's WFI (c0959c88) 332 instructions in with STIP pending and
+  enabled (mip 0xa0, mie 0x22a). ladybug's WFI went on (nothing to wait
+  for); QEMU's helper_wfi sets `halted` and leaves by cpu_loop_exit
+  (EXCP_HLT) whatever is pending -- cpu_has_work only lets the hart go on
+  at its next cpu_exec -- so the turn ends there, 332 + the TB's 10-
+  instruction tail = QEMU's 342. Now a WFI on one of several harts with an
+  interrupt pending ends the turn (riscv/cpu.zig `yielded`, the engine's
+  `takeYield`); one hart unchanged (no turn to end; the single-hart
+  fingerprints are QEMU's traces). The turn lists then agree for 39,472
+  turns, 650.7M instructions -- to the first console input, which QEMU's
+  main loop takes at a wall-clock moment (its `bh`). The console is QEMU's
+  byte for byte, 151 of 151 timestamps (149 before); a new gate check,
+  rv32-smp-console, boots it to the shell and compares the whole console
+  (the extension past 319.5M: a 650M-instruction trace fingerprint would
+  cost the gate minutes; the console's timestamps are the schedule's
+  clock). expected/riscv-virt-smp2.ladybug.console re-recorded (now QEMU's
+  bytes). The rv32 and rv64 two-hart fingerprints (first 20M) unchanged;
+  RV64's console 81 of 189 as before (its reference is QEMU's start-up race,
+  M29).
+- *armsr armv8's FDT walk: the tree QEMU passes.* QEMU's dumpdtb of
+  `-dtb machines/virt-a57-linux-smp2.dtb` (and the GICv3 one) decompiles to
+  the same source, but the bytes differ: arm_load_dtb opens the tree at
+  twice its size (8,112 to 36,224 bytes) and NOPs the /memory node out to
+  add it again (54 FDT_NOP tags, 216 bytes, after it) -- what the kernel's
+  fdt_next_tag walked into at cpu 0's instruction 38,136. machines/
+  virt-a57-linux-smp2.qemu.dtb and virt-a57-gicv3-linux-smp2.qemu.dtb are
+  those bytes, and the two machines pass them (QEMU's command line keeps
+  `-dtb` of the originals: the rewrite is not idempotent). The turn lists
+  then agree to 13.75M instructions, where two timer differences showed,
+  both fixed (a64/cpu.zig):
+  1. a timer register access in the middle of a block read the block's
+     start as the counter (the timer registers are ARM_CP_IO on QEMU: the
+     access ends its TB, so its count is exact); now the clock is brought
+     up to the instruction first (`syncClock`, as the RISC-V harts do). The
+     kernel's set_next_event (mrs ctl; orr; and; msr tval) wrote CVAL 4
+     short;
+  2. QEMU's timer list: gt_ctl_write re-arms (timer_mod, the kick when it
+     heads the list) only when ENABLE toggles, not for IMASK; and a masked
+     timer stays on the list, so the round's budget runs to it -- the
+     scheduler's deadline (`nextDue`, several cores) now counts every
+     channel enabled and not met. Unit test in a64/cpu.zig.
+  Now the lists agree for 9,101 turns, 18.8M instructions (before: 38,136),
+  where cpu 1's BPF JIT (bpf_int_jit_compile's cache flush) gets 2,656
+  bytes of code on ladybug and 2,500 on QEMU (execlog of QEMU's cpu 1 at
+  the flush: x1 0x...19c4 against 0x...1a60): the program JITted, or its
+  constants, differ -- not chased further. Consoles: armv8 67 of 155
+  timestamps equal (54), first different line 57 (56) by 1 us; GICv3 86 of
+  170 (56), first different line 68. Re-recorded (ladybug-own, both cores):
+  armsr-armv8-smp2 and armsr-armv8-gicv3-smp2.kernel.sha1 from chunk 0 (the
+  tree's bytes, then the timer), and their .ladybug.console. Unchanged: the
+  secure chain's QEMU fingerprint (one core with exact time: its 20M agree),
+  arch a64 27/27 (t_smp3, t_smp4 on the timebase machine), the armv7 two-CPU
+  fingerprint (its tree is left for the A32 timer item, below).
+- *riscv_fuzz_diff.py `--trap`.* Programs with an M and an S trap handler
+  (each keeps cause and tval in s2-s5, returns past an exception, clears
+  an interrupt's enable bit so it is taken once; an access fault from an
+  MRET goes on at the target in M; an ECALL with s1 = 0x5a comes back in
+  M), and gadgets for what needs them: SSIP/STIP/SEIP set and cleared in
+  mip, mie (often all six), mideleg and medeleg, MSIP through the ACLINT
+  and MTIP by mtimecmp 0, MIE/SIE/MPIE, ECALL, EBREAK, illegal words, MRET
+  to M/S/U and SRET to S/U, the PMP open or, in 3 programs of 10, with no
+  rule. Every trace line compared, handlers' included, on the gc hart
+  under -icount shift=3. Over 30 RV32 programs the M handler takes ~1,100
+  traps, 63 of them interrupts (MSIP, MTIP, SSIP, STIP, SEIP), the S one
+  ~30. Found: an MRET's instruction access fault (check_ret_from_m_mode)
+  reports QEMU's `env->badaddr` as tval, stale -- the last memory fault's
+  address or EBREAK's pc -- where ladybug gave 0; the plain harts now keep
+  it as the H hart did (`csr.h.badaddr`: every memory fault, EBREAK).
+  Before 4 of 30 programs differed per XLEN, after 0 of 30 (gate:
+  riscv-trap-fuzz, riscv64-trap-fuzz). Unit test in riscv/cpu.zig.
+- *QEMU's -kernel boot stub on one core.* The AArch64 and A32 frontends
+  write hw/arm/boot.c's stub at the bottom of RAM for a one-core Linux boot
+  (no `bios`) and reset the core there with QEMU's reset registers: on
+  AArch64 bootloader_aarch64's six instructions (ldr x0 the tree; x1-x3
+  zero; ldr x4 the entry; br x4), on A32 the four virt runs (no board
+  setup: mov r0, #0; ldr r1 -1; ldr r2 the tree; ldr pc). A trace now
+  starts at 0x40000000 as QEMU's does. Judged by a new check,
+  a64-boot-stub (linux/boot_stub_check.py): QEMU 11 on one A57 under
+  -icount with -dtb machines/virt-a57-linux.dtb, ladybug with the tree QEMU
+  passes for that -- 250,000 instructions from reset agree (by hand: the
+  first 268,377, where a register read back differs -- not chased; the
+  machine's own tree is QEMU's generated one recompiled, whose /chosen
+  seeds QEMU makes random, so the machines keep it). The A32 stub's four
+  lines checked by hand against qemu-system-arm's -d cpu (r1 0xffffffff,
+  r2 0x48000000, then 0x40010000). Two-core machines keep
+  `boot_ticks` (their stub is time; executing it would move core 0's
+  first turn, which QEMU's turn list ends at the stub's six instructions
+  only through its start-up race). No fingerprint changes: no gate check
+  traced the one-core ARM boots; snapboot, a64-aa32-linux, the KVM boots,
+  formats and replay unchanged.
+- *The ESP32 on kick-all: the fork's turn list, and not switched.* The
+  fork's turns recorded under gdb (breakpoints on icount_prepare_for_run
+  and icount_process_data: each turn's vCPU, qemu_icount, budget and
+  instructions run; the binary has its debug info) for 130M instructions,
+  9,949 turns, and ladybug's printed the same way. With `rr_kick_one` the
+  lists part at 12.5M (39 turns): the fork's PRO_CPU turn after the rr
+  kick timer ends 69 instructions in, at an eFuse read command. The fork's
+  kicks, found by breaking on qemu_cpu_kick and icount_notify_exit with
+  their backtraces, are four more than ladybug has: (1) the eFuse READ/PGM
+  command's blk_pread/blk_pwrite, whose thread-pool bottom half is
+  icount_notify_exit; (2) the cache's esp32_cache_data_sync reading a page
+  from the flash, the same way; (3) memory_region_set_enabled on a cache
+  window (esp32_cache_state_update), whose transaction commit queues
+  tcg_commit on each vCPU -- and the windows' regions start *enabled*
+  (memory_region_init's default) whatever the cache, so the first state
+  update turns them off and kicks, and turning one on that is on brings no
+  page in; (4) the UARTs' qemu_chr_fe_accept_input (an RX FIFO reset), as
+  on the S3. With the S3's kick-all and the four, the lists agree for 493
+  turns, 39.5M instructions, to the APP_CPU's first turn: the fork runs its
+  whole budget (5,234,253), where ladybug's "fresh turn" rule (one short,
+  its time added back unless the next instruction is I/O) runs one less
+  and here adds nothing back, so the clock is one behind from there and the
+  next round differs. The esp32-kernel fingerprint (the fork's trace, 55M)
+  still agreed, but the console had 17 lines' timestamps unlike the fork's
+  (10 with `rr_kick_one`) and esp32-emac failed, so the ESP32 stays on
+  `rr_kick_one` (the brief: switch only if it closes the ten). The
+  experiment is kept as a patch in the coder's notes, not in the tree; the
+  next step is the fresh turn's time against the fork's icount (gdb: the
+  APP_CPU's first turn ran its budget, the trace shows one line less).
+- *Not done: WFE and the A32 generic timer as QEMU 11's.* Left for its
+  size, after the others were gated. What it needs, from the A64 core's
+  versions (M29 EX-1, and this item's timer fixes): the A32 core's exact
+  time (`timebase` on machines/virt-a15-linux-smp2.json: tick 16, 62.5 MHz,
+  boot_ticks 4 -- the A32 stub's four instructions); CNTPCT/CNTVCT and
+  the CP15 timer registers read and written at the instruction's own count
+  (the clock brought up mid-block, `+1` as on A64; today `last_retired`,
+  the block's start); the scheduler told of a channel's timer_mod (CVAL or
+  TVAL written, CTL only when ENABLE toggles) and a masked timer still a
+  deadline; WFE as helper_wfe (an event pending taken; the exclusive
+  monitor set: go on; else halt until an event or an interrupt, the event
+  stream armed), SEV setting every core's event register -- which needs the
+  common A32 lifter to hand the hint to the helper (today WFE and YIELD are
+  one `yield`, SEV a no-op); the tree QEMU passes (a .qemu.dtb, as for
+  armv8); and armsr_armv7.py --smp 2 under -icount shift=4 with its QEMU
+  console re-recorded. What QEMU 11 does there, from its turn list (the
+  scratch build, qemu-system-aarch64 -M virt,highmem=off -cpu cortex-a15
+  -smp 2 -icount shift=4,sleep=off): 3.1M turns in the first 120 s of host
+  time, its console at 71 guest seconds still loading modules -- the
+  -icount boot is long in guest time on QEMU too, so the 15 s against 0.4
+  in M29's note compares an -icount run with a real-time one; the two-CPU
+  timestamps can only be judged against an -icount reference.
+
+**EX-4 gate (2026-12-03, Debug against ReleaseFast, a fresh worktree, all
+five commits).** 1 failed, 0 skipped: esp32-isa's t_smp, whose reference is
+the fork run live, differed at its line 723 (a CCOUNT read) while the gate
+loaded the machine -- 4/4 alone, on the same builds. New checks:
+rv32-smp-console (identical to QEMU's), riscv-trap-fuzz and
+riscv64-trap-fuzz (0 of 30), a64-boot-stub (250,000 instructions from
+reset). Fingerprints: armsr-armv8-smp2 and armsr-armv8-gicv3-smp2
+re-recorded (above); every other kernel fingerprint unchanged and agreeing,
+the QEMU-recorded ones among them (rv32, rv64, gc, h, the secure chain,
+Malta, x86, Xtensa, the ESP32/S3/C3); trace 122 of 122, arch all (a64 27/27,
+riscv 20/20, riscv64 25/25), snapboot 8 identical, unit 999 of 999.
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM

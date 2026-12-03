@@ -1,6 +1,6 @@
 {
   "name": "virt-a57-gicv3-linux-smp2",
-  "description": "virt-a57-gicv3-linux with two Cortex-A57s (PLAN.md M25 MC-1), in step with qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a57 -m 256 -smp 2 -icount shift=4,sleep=off -rtc base=2026-10-01T00:00:00,clock=vm -dtb machines/virt-a57-gicv3-linux-smp2.dtb -kernel <Image> (tests/firmware/linux/armsr_armv8.py --smp 2 --gic 3): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv8-virt-gicv3-smp2.dts, its seeds virt-a57-gicv3-linux's). Core 0 enters the Image at EL1 with x0 = the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does under -icount; the GICv3 has a redistributor per core (0x080a0000, 0x080c0000) and routes SPIs by GICD_IROUTER. The ITS at 0x08080000 with LPIs in each redistributor (PLAN.md M29 CV-1). Time is QEMU's under -icount shift=4.",
+  "description": "virt-a57-gicv3-linux with two Cortex-A57s (PLAN.md M25 MC-1), in step with qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a57 -m 256 -smp 2 -icount shift=4,sleep=off -rtc base=2026-10-01T00:00:00,clock=vm -dtb machines/virt-a57-gicv3-linux-smp2.dtb -kernel <Image> (tests/firmware/linux/armsr_armv8.py --smp 2 --gic 3): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv8-virt-gicv3-smp2.dts, its seeds virt-a57-gicv3-linux's). Core 0 enters the Image at EL1 with x0 = the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does under -icount; the GICv3 has a redistributor per core (0x080a0000, 0x080c0000) and routes SPIs by GICD_IROUTER. The ITS at 0x08080000 with LPIs in each redistributor (PLAN.md M29 CV-1). Time is QEMU's under -icount shift=4. The tree ladybug passes is virt-a57-gicv3-linux-smp2.qemu.dtb: the bytes QEMU 11 hands the kernel given -dtb virt-a57-gicv3-linux-smp2.dtb (its dumpdtb), whose /memory node arm_load_dtb NOPs out and adds again, in a tree opened to twice its size (PLAN.md M30 EX-4).",
   "arch": "armv8a",
   "cpu": "cortex-a57",
   "cpus": 2,
@@ -46,7 +46,7 @@
   ],
   "unmapped": "log",
   "boot": "linux",
-  "dtb": "virt-a57-gicv3-linux-smp2.dtb",
+  "dtb": "virt-a57-gicv3-linux-smp2.qemu.dtb",
   "psci": true,
   "timebase": {
     "tick_ns": 16,

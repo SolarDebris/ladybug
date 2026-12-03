@@ -409,6 +409,11 @@ pub fn Hart(comptime xlen: u8) type {
             /// Instructions QEMU's icount counted that did not run (a WFI's
             /// TB's tail, `wfiTail`), for the engine to add to the clock.
             extra_ticks: u64 = 0,
+            /// QEMU's helper_wfi halts whatever is pending (cpu_loop_exit
+            /// with EXCP_HLT), so with several harts a WFI ends the turn even
+            /// when an interrupt wakes it at once: cpu_has_work lets it go on
+            /// in its next turn (PLAN.md M30 EX-4).
+            yielded: bool = false,
             /// Every hart of a machine with several, hart 0's to own.
             peers: ?*Peers = null,
             /// This hart, as the one-element `harts()` of a machine with one.
@@ -973,6 +978,13 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// The time of instructions counted and not run, once (the engine
             /// adds it to the machine clock).
+            /// A WFI with an interrupt pending on one of several harts: the
+            /// turn is over (`yielded`).
+            pub fn takeYield(self: *Cpu) bool {
+                defer self.yielded = false;
+                return self.yielded;
+            }
+
             pub fn takeExtraTicks(self: *Cpu) u64 {
                 const k = self.extra_ticks;
                 self.extra_ticks = 0;
@@ -1086,6 +1098,7 @@ pub fn Hart(comptime xlen: u8) type {
                     Exc.store_page => "store/AMO page fault",
                     else => "store/AMO access fault",
                 }, f.pc, 0);
+                self.csr.h.badaddr = @truncate(f.va);
                 self.trap(cause, false, @truncate(f.pc), @truncate(f.va));
                 return null;
             }
@@ -3022,7 +3035,7 @@ pub fn Hart(comptime xlen: u8) type {
                             self.sleeping = .wfi;
                             self.sleep_pc = at;
                             c.sleep_at = self.last_retired + 1;
-                        }
+                        } else if (self.peers != null) self.yielded = true;
                         return 0;
                     },
                     lift.Sys.sfence_vma => {
@@ -3186,8 +3199,9 @@ pub fn Hart(comptime xlen: u8) type {
                 if (cause == lift.Cause.ecall_u) cause += @intFromEnum(self.csr.priv);
                 // ECALL from VS-mode (the H extension's cause 10).
                 if (cause == lift.Cause.ecall_u + 1 and self.hasH() and self.csr.h.virt) cause += 1;
-                // EBREAK sets QEMU's badaddr.
-                if (cause == lift.Cause.breakpoint and self.hasH()) self.csr.h.badaddr = tval;
+                // EBREAK sets QEMU's badaddr (every hart: an MRET's fault
+                // reports it, PLAN.md M30 EX-4).
+                if (cause == lift.Cause.breakpoint) self.csr.h.badaddr = tval;
                 return self.raise(cause, at, tval, @truncate(tval), true);
             }
 
@@ -3253,8 +3267,10 @@ pub fn Hart(comptime xlen: u8) type {
                         // check_ret_from_m_mode (QEMU 11's, and the fork's 9.2):
                         // leaving M-mode with PMP and no PMP entry set is an
                         // instruction access fault (PLAN.md M29 EX-3).
+                        // Its tval is QEMU's badaddr, stale: the last fault's
+                        // address or EBREAK's pc (PLAN.md M30 EX-4).
                         if (to != .machine and !self.pmpAnySet())
-                            return self.raise(Exc.fetch_access, at, 0, word, false);
+                            return self.raise(Exc.fetch_access, at, self.csr.h.badaddr, word, false);
                         var st = c.mstatus & ~(MS.mie | MS.mpp);
                         if (c.mstatus & MS.mpie != 0) st |= MS.mie;
                         st |= MS.mpie;
@@ -3291,7 +3307,7 @@ pub fn Hart(comptime xlen: u8) type {
                             self.sleeping = .wfi;
                             self.sleep_pc = at;
                             c.sleep_at = self.last_retired + 1;
-                        }
+                        } else if (self.peers != null) self.yielded = true;
                         return 0;
                     },
                     lift.Sys.sfence_vma => {
@@ -3487,6 +3503,53 @@ test "a WFI's TB tail: the instructions after it to QEMU's TB end (PLAN.md M29 E
     // ... and a CSR instruction ends it too: wfi; csrr a0, mie.
     try space.writeBytes(0x8000_0200, &.{ 0x73, 0x00, 0x50, 0x10, 0x73, 0x25, 0x40, 0x30 });
     try testing.expectEqual(@as(u64, 1), cpu.wfiTail(0x8000_0200));
+}
+
+test "a WFI with an interrupt pending ends a hart's turn when there are several (PLAN.md M30 EX-4)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const C = Rv32.Cpu;
+    for ([_]u8{ 1, 2 }) |n| {
+        const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").?, .harts = n });
+        defer cpu.destroy(testing.allocator);
+        _ = cpu.resetAt(0x8000_0000);
+        // wfi; jal ra, .: MSIP pending and enabled, so the hart stays awake.
+        try space.writeBytes(0x8000_0100, &.{ 0x73, 0x00, 0x50, 0x10, 0xef, 0x00, 0x00, 0x00 });
+        cpu.csr.ip_hw |= IP.msi;
+        cpu.csr.mie = IP.msi;
+        _ = try C.hSystem(cpu, &.{ lift.Sys.wfi, 0x8000_0100, 0x1050_0073 });
+        try testing.expect(!cpu.isSleeping());
+        // QEMU's helper_wfi halts all the same: with two harts the turn is
+        // over (and the hart goes on in its next, cpu_has_work); with one
+        // nothing changes.
+        try testing.expectEqual(n == 2, cpu.takeYield());
+        try testing.expect(!cpu.takeYield());
+    }
+}
+
+test "an MRET's instruction access fault reports QEMU's stale badaddr (PLAN.md M30 EX-4)" {
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x8000_0000, 0x10000);
+    const C = Rv32.Cpu;
+    const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").? });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x8000_0000);
+    // An EBREAK at 0x80000040 (badaddr its pc), back in M ...
+    _ = C.hException(cpu, &.{ 0x8000_0040, lift.Cause.breakpoint, 0x8000_0040 }) catch {};
+    try testing.expectEqual(@as(u32, 0x8000_0040), cpu.csr.mtval);
+    cpu.csr.priv = .machine;
+    // ... then an MRET to S with no PMP rule: the fault at the MRET, its
+    // tval the EBREAK's pc (check_ret_from_m_mode raises with env->badaddr).
+    cpu.csr.mstatus = (cpu.csr.mstatus & ~@as(u32, 0x1800)) | 0x0800;
+    cpu.csr.mtval = 0;
+    _ = C.hSystem(cpu, &.{ lift.Sys.mret, 0x8000_0100, 0x3020_0073 }) catch {};
+    try testing.expectEqual(@as(u32, 1), cpu.csr.mcause);
+    try testing.expectEqual(@as(u32, 0x8000_0100), cpu.csr.mepc);
+    try testing.expectEqual(@as(u32, 0x8000_0040), cpu.csr.mtval);
 }
 
 test "the lowest-numbered interrupt of a level first (PLAN.md M29 EX-3)" {
