@@ -8038,6 +8038,40 @@ bytes show brings ladybug closer; the cause goes beside it here.
   bytes). The rv32 and rv64 two-hart fingerprints (first 20M) unchanged;
   RV64's console 81 of 189 as before (its reference is QEMU's start-up race,
   M29).
+- *armsr armv8's FDT walk: the tree QEMU passes.* QEMU's dumpdtb of
+  `-dtb machines/virt-a57-linux-smp2.dtb` (and the GICv3 one) decompiles to
+  the same source, but the bytes differ: arm_load_dtb opens the tree at
+  twice its size (8,112 to 36,224 bytes) and NOPs the /memory node out to
+  add it again (54 FDT_NOP tags, 216 bytes, after it) -- what the kernel's
+  fdt_next_tag walked into at cpu 0's instruction 38,136. machines/
+  virt-a57-linux-smp2.qemu.dtb and virt-a57-gicv3-linux-smp2.qemu.dtb are
+  those bytes, and the two machines pass them (QEMU's command line keeps
+  `-dtb` of the originals: the rewrite is not idempotent). The turn lists
+  then agree to 13.75M instructions, where two timer differences showed,
+  both fixed (a64/cpu.zig):
+  1. a timer register access in the middle of a block read the block's
+     start as the counter (the timer registers are ARM_CP_IO on QEMU: the
+     access ends its TB, so its count is exact); now the clock is brought
+     up to the instruction first (`syncClock`, as the RISC-V harts do). The
+     kernel's set_next_event (mrs ctl; orr; and; msr tval) wrote CVAL 4
+     short;
+  2. QEMU's timer list: gt_ctl_write re-arms (timer_mod, the kick when it
+     heads the list) only when ENABLE toggles, not for IMASK; and a masked
+     timer stays on the list, so the round's budget runs to it -- the
+     scheduler's deadline (`nextDue`, several cores) now counts every
+     channel enabled and not met. Unit test in a64/cpu.zig.
+  Now the lists agree for 9,101 turns, 18.8M instructions (before: 38,136),
+  where cpu 1's BPF JIT (bpf_int_jit_compile's cache flush) gets 2,656
+  bytes of code on ladybug and 2,500 on QEMU (execlog of QEMU's cpu 1 at
+  the flush: x1 0x...19c4 against 0x...1a60): the program JITted, or its
+  constants, differ -- not chased further. Consoles: armv8 67 of 155
+  timestamps equal (54), first different line 57 (56) by 1 us; GICv3 86 of
+  170 (56), first different line 68. Re-recorded (ladybug-own, both cores):
+  armsr-armv8-smp2 and armsr-armv8-gicv3-smp2.kernel.sha1 from chunk 0 (the
+  tree's bytes, then the timer), and their .ladybug.console. Unchanged: the
+  secure chain's QEMU fingerprint (one core with exact time: its 20M agree),
+  arch a64 27/27 (t_smp3, t_smp4 on the timebase machine), the armv7 two-CPU
+  fingerprint (its tree is left for the A32 timer item, below).
 
 ## 5. Lessons carried over
 

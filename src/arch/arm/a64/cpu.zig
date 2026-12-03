@@ -1159,6 +1159,16 @@ pub const Cpu = struct {
         };
     }
 
+    /// Channel `ch`'s CTL (as `channelOf` numbers them).
+    fn channelCtl(self: *const Cpu, ch: usize) u32 {
+        return switch (ch) {
+            0 => self.sys.timer.phys.ctl,
+            1 => self.sys.timer.virt.ctl,
+            2 => self.sys.cnthp.ctl,
+            else => self.sys.cntps.ctl,
+        };
+    }
+
     /// When channel `ch`'s QEMU timer is armed for, on the machine clock, as
     /// gt_recalc_timer arms it: enabled and its condition not met yet --
     /// IMASK or not -- or null (timer_del; met, it is armed for the
@@ -1197,7 +1207,13 @@ pub const Cpu = struct {
     /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        const t = self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
+        var t = self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
+        // Several cores: the deadlines QEMU's timer list holds, which the
+        // round's budget runs to -- every channel enabled and not met,
+        // IMASK or not (gt_recalc_timer; PLAN.md M30 EX-4).
+        if (self.peers != null) for (0..4) |ch| {
+            if (self.channelArmed(ch, self.last_retired)) |d| t = @min(t, d);
+        };
         return @min(t, self.wfe_due orelse std.math.maxInt(u64));
     }
 
@@ -1213,6 +1229,17 @@ pub const Cpu = struct {
 
     pub fn sleepStop(self: *Cpu) Stop {
         return .{ .wfi = self.sleep_pc };
+    }
+
+    /// With exact time, the machine clock brought up to the instruction
+    /// running, mid-block (PLAN.md M30 EX-4: a timer register access in the
+    /// middle of a block read the block's start).
+    fn syncClock(self: *Cpu) void {
+        if (!self.cfg.exact_time) return;
+        if (self.clock_hook) |h| {
+            h.func(h.ctx);
+            self.last_retired = h.now.*;
+        }
     }
 
     pub fn resyncClock(self: *Cpu, now: u64) void {
@@ -2504,7 +2531,10 @@ pub const Cpu = struct {
             if (!self.highTimerOk(which)) return null;
             const t = &r.timer;
             // The counter as the reading (or TVAL-writing) instruction sees
-            // it: with itself counted, as QEMU's icount has it.
+            // it: with itself counted, as QEMU's icount has it (the timer
+            // registers are ARM_CP_IO: the instruction ends its TB, so the
+            // count is exact -- here, the clock brought up to it).
+            self.syncClock();
             const now = self.last_retired + 1;
             return switch (which) {
                 .hp_tval => r.cnthp.readTval(now),
@@ -2653,8 +2683,17 @@ pub const Cpu = struct {
             if (!self.highTimerOk(which)) return false;
             const t = &r.timer;
             // The counter as the reading (or TVAL-writing) instruction sees
-            // it: with itself counted, as QEMU's icount has it.
+            // it: with itself counted, as QEMU's icount has it (the timer
+            // registers are ARM_CP_IO: the instruction ends its TB, so the
+            // count is exact -- here, the clock brought up to it).
+            self.syncClock();
             const now = self.last_retired + 1;
+            // gt_ctl_write recalculates (timer_mod) only when ENABLE
+            // toggles; an IMASK change leaves QEMU's timer as it was.
+            const recalc = switch (which) {
+                .p_ctl, .v_ctl, .hp_ctl, .ps_ctl => (self.channelCtl(channelOf(which).?) ^ v) & 1 != 0,
+                else => true,
+            };
             switch (which) {
                 .hp_tval => r.cnthp.writeTval(now, @truncate(v)),
                 .hp_ctl => r.cnthp.writeCtl(@truncate(v)),
@@ -2679,7 +2718,7 @@ pub const Cpu = struct {
             // gt_recalc_timer: timer_mod of that channel's timer, any write
             // to it) when it comes before this core's other channels -- the
             // scheduler counts every other deadline (PLAN.md M29 EX-1).
-            if (self.peers != null) if (channelOf(which)) |ch| if (self.channelArmed(ch, self.last_retired)) |at| {
+            if (self.peers != null and recalc) if (channelOf(which)) |ch| if (self.channelArmed(ch, self.last_retired)) |at| {
                 var others: u64 = std.math.maxInt(u64);
                 for (0..4) |k| {
                     if (k == ch) continue;
@@ -3625,6 +3664,46 @@ test "an AArch32 state's trace line is QEMU's AArch32 dump" {
     var w = std.Io.Writer.fixed(&buf);
     try Cpu.formatTrace(std.mem.asBytes(&st), 0, &w, 0x4000_2002);
     try testing.expectEqualStrings("pc=0000000040002002 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=40008000 lr=00000000 cpsr=80000c30\n", w.buffered());
+}
+
+test "two cores: QEMU's timer list -- an IMASK change re-arms nothing, a masked timer is still a deadline (PLAN.md M30 EX-4)" {
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0x4000_0000, 0x10000);
+    const cpu = try Cpu.create(testing.allocator, &space, .{
+        .model = Model.named("cortex-a57").?,
+        .cpus = 2,
+        .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 },
+    });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x4000_0000);
+    cpu.state.el = 1;
+    const Rec = struct {
+        n: u32 = 0,
+        at: u64 = 0,
+        fn hook(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = core;
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.n += 1;
+            r.at = at;
+        }
+    };
+    var rec: Rec = .{};
+    space.deadline_hook = .{ .ctx = &rec, .func = Rec.hook };
+    cpu.last_retired = 1000;
+    const tval = sysreg(3, 3, 14, 3, 0);
+    const ctl = sysreg(3, 3, 14, 3, 1);
+    try testing.expect(cpu.writeSys(ctl, 1)); // enable: no deadline yet (CVAL 0, met)
+    try testing.expect(cpu.writeSys(tval, 500)); // armed for 1001 + 500
+    try testing.expectEqual(@as(u32, 1), rec.n);
+    try testing.expectEqual(@as(u64, 1501), rec.at);
+    // IMASK set and cleared: gt_ctl_write recalculates only on ENABLE.
+    try testing.expect(cpu.writeSys(ctl, 3));
+    try testing.expect(cpu.writeSys(ctl, 1));
+    try testing.expectEqual(@as(u32, 1), rec.n);
+    // Masked, the timer is still on QEMU's list: the round's budget runs to it.
+    try testing.expect(cpu.writeSys(ctl, 3));
+    try testing.expectEqual(@as(u64, 1501), cpu.nextDue());
 }
 
 test "the event stream's next event as QEMU 11's gt_recalc_one_evt computes it (PLAN.md M29 EX-1)" {
