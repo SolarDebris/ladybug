@@ -582,7 +582,14 @@ const L = struct {
     /// BXWritePC / LoadWritePC: interworking, and exception return.
     fn bxTo(self: *L, v: TempRef) !Flow {
         try self.call(.bx_write_pc, null, &.{ v, try self.c(self.pc) }, .{});
-        try self.b.exitTb(0);
+        // On an A-profile core the helper only writes PC and the T bit: the
+        // next block is found by PC (and mode), as QEMU's gen_bx does
+        // (DISAS_JUMP), so a return or an interworking call chains through
+        // the jump cache (PLAN.md M30 SP-4). M-profile's may return from an
+        // exception.
+        if (self.a_arch != null) {
+            try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+        } else try self.b.exitTb(0);
         return .jumped;
     }
 

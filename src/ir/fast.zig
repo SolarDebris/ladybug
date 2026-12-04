@@ -119,9 +119,15 @@ pub const Run = struct {
     in_insn: bool = false,
     exit: Exit = .{ .exit_tb = 0 },
     err: ?Err = null,
-    /// Machine code (`ir.jit`) takes `insn_start`'s inline path only when
-    /// this is false: no budget, no retire hook.
-    jit_slow: bool = false,
+    /// Machine code (`ir.jit`) only. It keeps the budget in a register
+    /// while it runs and writes it back through `left` around every call
+    /// and at its exit: the `Env`'s budget, or `spare_left` when there is
+    /// none. It takes `insn_start`'s inline path only while `slow` reads
+    /// false: the `Env`'s exit request, or a constant (true when a retire
+    /// hook wants every instruction's step).
+    left: *u64 = undefined,
+    spare_left: u64 = std.math.maxInt(u64),
+    slow: *const bool = undefined,
 };
 
 pub const Code = struct {

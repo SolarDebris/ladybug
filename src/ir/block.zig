@@ -122,8 +122,10 @@ pub const Block = struct {
     cur_src: u16 = op.Inst.no_src,
     /// Constant interning: an open-addressed table of temp index + 1 (0
     /// empty), so `constant` does not scan the temp table. When it fills,
-    /// `constant` falls back to the scan.
-    const_table: [const_slots]u32 = @splat(0),
+    /// `constant` falls back to the scan. Made by the first `constant`
+    /// (a block that is only copied or read never has one: a Block is a
+    /// small value to move about -- PLAN.md M30 SP-4).
+    const_table: ?*[const_slots]u32 = null,
     const_count: u32 = 0,
 
     const const_slots = 256;
@@ -137,6 +139,7 @@ pub const Block = struct {
         self.insts.deinit(self.gpa);
         self.labels.deinit(self.gpa);
         self.insn_pcs.deinit(self.gpa);
+        if (self.const_table) |tab| self.gpa.destroy(tab);
         self.* = undefined;
     }
 
@@ -198,13 +201,19 @@ pub const Block = struct {
         if (ty == .v128) return self.constantV128(value);
         const truncated = value & ty.mask();
         if (self.const_count < const_slots / 2) {
+            const tab = self.const_table orelse blk: {
+                const tab = try self.gpa.create([const_slots]u32);
+                tab.* = @splat(0);
+                self.const_table = tab;
+                break :blk tab;
+            };
             const key = truncated ^ (@as(u64, @intFromEnum(ty)) << 63);
             var h: usize = @intCast((key *% 0x9e37_79b9_7f4a_7c15) >> 56);
             while (true) : (h = (h + 1) % const_slots) {
-                const e = self.const_table[h];
+                const e = tab[h];
                 if (e == 0) {
                     const ref = try self.push(.{ .kind = .constant, .ty = ty, .value = truncated });
-                    self.const_table[h] = @intCast(ref.index() + 1);
+                    tab[h] = @intCast(ref.index() + 1);
                     self.const_count += 1;
                     return ref;
                 }

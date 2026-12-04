@@ -50,6 +50,7 @@ pub const Cache = struct {
     buf: std.ArrayList(u8) = .empty,
     fixups: std.ArrayList(Fixup) = .empty,
     labels: std.ArrayList(u32) = .empty,
+    targets: std.ArrayList(bool) = .empty,
 
     const Fixup = struct { at: u32, op: u32 };
 
@@ -69,6 +70,7 @@ pub const Cache = struct {
         self.buf.deinit(gpa);
         self.fixups.deinit(gpa);
         self.labels.deinit(gpa);
+        self.targets.deinit(gpa);
         self.* = undefined;
     }
 
@@ -116,11 +118,30 @@ pub const Cache = struct {
 /// `fast.run` runs it through the threaded form.
 pub fn run(e: *const fast.Entry, code: *const fast.Code, block: *const Block, env: *interp.Env) interp.Error!interp.Exit {
     std.debug.assert(env.state.ptr == code.state);
+    // A retire hook wants every instruction's own step: the machine code
+    // counts them in a register. (The engine never asks for it: a block
+    // with a hook about runs in the exact form.)
+    if (env.on_retire != null) return fast.run(code, block, env);
     var r = fast.Run{ .env = env, .block = block, .code = code, .cur = .{ .pc = block.pc } };
-    r.jit_slow = env.budget != null or env.on_retire != null;
+    r.left = if (env.budget) |*left| left else &r.spare_left;
+    r.slow = env.exit_request orelse &never;
     e(&r);
     if (r.err) |err| return err;
     return r.exit;
+}
+
+const never: bool = false;
+
+// The exits machine code takes without the step: `Run.exit` set, the last
+// instruction already counted retired in r15.
+fn exitTb(r: *fast.Run, imm: u64) callconv(.c) void {
+    r.exit = .{ .exit_tb = imm };
+}
+fn exitGoto(r: *fast.Run, imm: u64) callconv(.c) void {
+    r.exit = .{ .goto_tb = imm };
+}
+fn exitLookup(r: *fast.Run, _: u64) callconv(.c) void {
+    r.exit = .lookup_and_goto_ptr;
 }
 
 // -- x86-64 -------------------------------------------------------------------
@@ -130,8 +151,14 @@ pub fn run(e: *const fast.Entry, code: *const fast.Code, block: *const Block, en
 // to steps. Every operand of an op is in the state or the frame, so it is
 // `[r12 + disp32]` or `[r13 + disp32]`; rax, rcx, rdx and rdi are scratch,
 // rdi and rsi carry a step's arguments, and rsi and r8-r11 hold copies of
-// recently written operands (`Vals`). Four pushes and an 8-byte
-// adjustment keep the stack 16-aligned at every call.
+// recently written operands (`Vals`). r15 holds the `Env`'s retired count
+// and rbp the budget left (`Run.left`) while the code runs: both are
+// written back before every call to a step (which may read them) and read
+// again after it (which may have changed them), and written back at the
+// exit -- so a step, the engine and every exit see them exact, and the
+// count of each instruction is a register add, not a read-modify-write of
+// memory that the next instruction's must wait on (PLAN.md M30 SP-4). Six
+// pushes and an 8-byte adjustment keep the stack 16-aligned at every call.
 //
 // Inline: `insn_start` (its common path), moves, the integer ALU ops,
 // shifts and rotates, compares, `setcond`, `movcond`, branches, the width
@@ -144,11 +171,13 @@ const rax: Reg = 0;
 const rcx: Reg = 1;
 const rdx: Reg = 2;
 const rbx: Reg = 3;
+const rbp: Reg = 5;
 const rsi: Reg = 6;
 const rdi: Reg = 7;
 const r12: Reg = 12;
 const r13: Reg = 13;
 const r14: Reg = 14;
+const r15: Reg = 15;
 
 /// `[base + disp]`.
 const M = struct { base: Reg, disp: i32 };
@@ -217,6 +246,10 @@ const Asm = struct {
             try a.rex(false, 0, reg, false);
             try a.byte(0xb8 + @as(u8, reg & 7));
             try a.int(u32, @intCast(v));
+        } else if (fitsS32(v)) {
+            // mov reg, simm32 (sign-extended)
+            try a.rr(true, &.{0xc7}, 0, reg);
+            try a.int(u32, @truncate(v));
         } else {
             try a.rex(true, 0, reg, false);
             try a.byte(0xb8 + @as(u8, reg & 7));
@@ -265,11 +298,19 @@ fn cc(c: op.Cond) u8 {
     };
 }
 
+fn fitsS32(v: u64) bool {
+    const s: i64 = @bitCast(v);
+    return s >= std.math.minInt(i32) and s <= std.math.maxInt(i32);
+}
+
 const Bases = struct {
     state: usize,
     state_len: usize,
     frame: usize,
     frame_len: usize,
+    /// The block's temps, slot n of the frame being temp n's: a
+    /// constant's slot is never written, so its value goes into the code.
+    temps: []const @import("block.zig").Temp,
 
     /// Where an operand pointer is, as `[r12|r13 + disp]`.
     fn at(self: Bases, p: [*]u8, size: usize) ?M {
@@ -278,7 +319,24 @@ const Bases = struct {
         if (x >= self.frame and x - self.frame + size <= self.frame_len) return .{ .base = r13, .disp = @intCast(x - self.frame) };
         return null;
     }
+
+    /// An operand to read: a constant of the block (its value, as the
+    /// frame holds it), or where it is.
+    fn src(self: Bases, p: [*]u8, size: usize) ?Src {
+        const m = self.at(p, size) orelse return null;
+        if (m.base == r13 and @rem(m.disp, 8) == 0) {
+            const i: usize = @intCast(@divExact(m.disp, 8));
+            if (i < self.temps.len and self.temps[i].kind == .constant) {
+                const slot: *const u64 = @ptrCast(@alignCast(p));
+                if (slot.* == self.temps[i].value) return .{ .i = slot.* };
+            }
+        }
+        return .{ .m = m };
+    }
 };
+
+/// An operand read: an immediate, or in memory.
+const Src = union(enum) { m: M, i: u64 };
 
 /// An operand: in memory, or a copy of it in a register.
 const Opd = union(enum) { m: M, r: Reg };
@@ -347,6 +405,26 @@ const Vals = struct {
         try a.opd(false, w, &.{0x8b}, reg, v.get(m, if (w) 8 else 4));
     }
 
+    /// `reg = s`: an immediate, or as `ld`.
+    fn ldS(v: *Vals, a: Asm, w: bool, reg: Reg, s: Src) Allocator.Error!void {
+        switch (s) {
+            .m => |m| try v.ld(a, w, reg, m),
+            .i => |x| try a.movImm(reg, if (w) x else x & 0xffff_ffff),
+        }
+    }
+
+    /// `s` as the r/m operand of an instruction: a copy or memory, or the
+    /// immediate put in `scratch`.
+    fn opdS(v: *Vals, a: Asm, s: Src, n: usize, scratch: Reg) Allocator.Error!Opd {
+        switch (s) {
+            .m => |m| return v.get(m, n),
+            .i => |x| {
+                try a.movImm(scratch, if (n == 8) x else x & 0xffff_ffff);
+                return .{ .r = scratch };
+            },
+        }
+    }
+
     /// Store `reg` to `m` and keep the copy.
     fn st(v: *Vals, a: Asm, w: bool, reg: Reg, m: M) Allocator.Error!void {
         try a.store(w, reg, m);
@@ -364,19 +442,25 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
         .state_len = code.state_len,
         .frame = @intFromPtr(code.frame.ptr),
         .frame_len = code.frame.len * 8,
+        .temps = if (code.frame.len == block.temps.items.len) block.temps.items else &.{},
     };
 
     // Prologue.
     try a.bytes(&.{
         0x53, // push rbx
+        0x55, // push rbp
         0x41, 0x54, // push r12
         0x41, 0x55, // push r13
         0x41, 0x56, // push r14
+        0x41, 0x57, // push r15
         0x48, 0x83, 0xec, 0x08, // sub rsp, 8
         0x48, 0x89, 0xfb, // mov rbx, rdi
     });
-    // Where a chained jump enters (`chain_entry`): the stack and rbx are
-    // the caller's, the bases this block's own.
+    try a.load(true, r14, .{ .base = rbx, .disp = @offsetOf(fast.Run, "env") });
+    try reloadCounts(a);
+    // Where a chained jump enters (`chain_entry`): the stack, rbx, r14
+    // and the counts are the caller's (the same run, and `chainStep`
+    // changes neither count), the bases this block's own.
     std.debug.assert(a.pos() == chain_entry);
     try a.rex(true, 0, r12, false);
     try a.byte(0xb8 + @as(u8, r12 & 7));
@@ -384,19 +468,22 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
     try a.rex(true, 0, r13, false);
     try a.byte(0xb8 + @as(u8, r13 & 7));
     try a.int(u64, bases.frame);
-    try a.load(true, r14, .{ .base = rbx, .disp = @offsetOf(fast.Run, "env") });
 
     // Ops something jumps to: no register copies survive into them.
-    const is_target = try gpa.alloc(bool, code.ops.len + 1);
-    defer gpa.free(is_target);
-    @memset(is_target, false);
+    c.targets.clearRetainingCapacity();
+    try c.targets.appendNTimes(gpa, false, code.ops.len + 1);
+    const is_target = c.targets.items;
     for (code.ops, code.steps) |o, st| {
         if (st.flow == .jump or st.flow == .branch) is_target[o.x] = true;
     }
+    var k = Insn{ .lazy = lazyInsns(code, block) };
     var v = Vals{};
     for (code.ops, code.steps, 0..) |*o, st, i| {
         c.labels.items[i] = a.pos();
-        if (is_target[i]) v.drop();
+        if (is_target[i]) {
+            v.drop();
+            k.merge();
+        }
         if (st.flow == .jump) {
             try a.toOp(&.{0xe9}, o.x);
             v.drop();
@@ -405,26 +492,39 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
         if (st.native) {
             const inst = &block.insts.items[st.inst];
             if (inst.op == .insn_start) {
-                try insnStart(a, o, st, &v);
+                try insnStart(a, o, st, &v, &k);
                 continue;
             }
             if (try inline1(a, bases, o, inst, &v)) continue;
-            if ((inst.op == .guest_ld or inst.op == .guest_st) and try guest(a, bases, o, st, block, inst, &v)) continue;
+            if ((inst.op == .guest_ld or inst.op == .guest_st) and try guest(a, bases, o, st, block, inst, &v, &k)) continue;
             if (inst.op == .goto_tb or inst.op == .lookup_and_goto_ptr) {
-                try gotoTb(a, o, st, if (inst.op == .goto_tb) @intCast(inst.imm & 1) else 2);
+                try gotoTb(a, if (inst.op == .goto_tb) @intCast(inst.imm & 1) else 2, o.imm, &k);
+                v.drop();
+                continue;
+            }
+            if (inst.op == .exit_tb) {
+                try retireLast(a, &k);
+                try setExit(a, &exitTb, o.imm);
                 v.drop();
                 continue;
             }
         }
+        try k.settle(a, st.flow != .exit);
         try callStep(a, o, st);
         v.drop();
     }
     const out: u32 = a.pos();
+    // The counts held in registers go back to the `Env` and the budget.
+    try a.store(true, r15, .{ .base = r14, .disp = @offsetOf(interp.Env, "retired") });
+    try a.load(true, rax, .{ .base = rbx, .disp = @offsetOf(fast.Run, "left") });
+    try a.store(true, rbp, .{ .base = rax, .disp = 0 });
     try a.bytes(&.{
         0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+        0x41, 0x5f, // pop r15
         0x41, 0x5e, // pop r14
         0x41, 0x5d, // pop r13
         0x41, 0x5c, // pop r12
+        0x5d, // pop rbp
         0x5b, // pop rbx
         0xc3, // ret
     });
@@ -439,41 +539,158 @@ const out_label = std.math.maxInt(u32);
 
 /// The offset into a block's machine code a chained jump enters at: past
 /// the pushes and the stack adjustment (the first block's are still in
-/// place, and its epilogue is the one every block shares), at the loads of
-/// the state, frame and `Env` bases (M12.P S4 step 5).
-pub const chain_entry = 14;
+/// place, and its epilogue is the one every block shares), the `Env` and
+/// the counts (already in their registers), at the loads of the state and
+/// frame bases (M12.P S4 step 5).
+pub const chain_entry = 17 + 4 * 7;
 
-/// `goto_tb n` (or `lookup_and_goto_ptr`, n = 2): its step (which counts
-/// the last instruction retired and sets the exit), then, if the engine
-/// allows chaining, ask it where to go:
-/// the next block's machine code, entered at `chain_entry`, or out.
-fn gotoTb(a: Asm, o: *const fast.Op, st: fast.Stepper, n: u32) Allocator.Error!void {
-    try a.bytes(&.{ 0x48, 0xbf });
-    try a.int(u64, @intFromPtr(o));
-    try a.bytes(&.{ 0x48, 0x89, 0xde, 0x48, 0xb8 });
-    try a.int(u64, @intFromPtr(st.s));
-    try a.bytes(&.{ 0xff, 0xd0 });
-    // mov rax, [r14+chain]; test rax, rax; jz out
+/// r15 = the `Env`'s retired count, rbp = the budget left: at the entry,
+/// and after every call. Leaves eax (a step's answer) and the flags alone.
+fn reloadCounts(a: Asm) Allocator.Error!void {
+    try a.load(true, r15, .{ .base = r14, .disp = @offsetOf(interp.Env, "retired") });
+    try a.load(true, rcx, .{ .base = rbx, .disp = @offsetOf(fast.Run, "left") });
+    try a.load(true, rbp, .{ .base = rcx, .disp = 0 });
+}
+
+/// The counts back to memory, before a call.
+fn flushCounts(a: Asm) Allocator.Error!void {
+    try a.store(true, r15, .{ .base = r14, .disp = @offsetOf(interp.Env, "retired") });
+    try a.load(true, rcx, .{ .base = rbx, .disp = @offsetOf(fast.Run, "left") });
+    try a.store(true, rbp, .{ .base = rcx, .disp = 0 });
+}
+
+/// What the threaded form keeps in `Run` at every `insn_start` -- where
+/// the instruction running is (`cur`) and that one is (`in_insn`) -- and
+/// that only a step reads: written only before a call, when what is there
+/// is not already the instruction's. Exact as long as every path to an op
+/// has passed the same `insn_start`s, which holds where no branch crosses
+/// one (`lazyInsns`); else (`lazy` false) both are written at every
+/// `insn_start`, as before.
+const Insn = struct {
+    lazy: bool,
+    /// The `insn_start` of the instruction now running (none yet: the
+    /// block's own start, which `Run` holds).
+    cur: ?*const fast.Op = null,
+    /// `Run.cur` holds `cur`'s place.
+    cur_stored: bool = true,
+    /// `Run.in_insn` holds true.
+    in_stored: bool = false,
+
+    /// At a branch target: whatever a path stored, assume nothing.
+    fn merge(k: *Insn) void {
+        if (!k.lazy) return;
+        k.cur_stored = k.cur == null;
+        k.in_stored = false;
+    }
+
+    /// Write what a step reads, before a call on the path every later op
+    /// takes (`keep`: and remember it is written). `with_cur` false: only
+    /// `in_insn` (an exit's step reads nothing else).
+    fn store(k: *Insn, a: Asm, with_cur: bool, keep: bool) Allocator.Error!void {
+        const o = k.cur orelse return;
+        if (with_cur and !k.cur_stored) {
+            try storeCur(a, o);
+            if (keep) k.cur_stored = true;
+        }
+        if (!k.in_stored) {
+            try a.mem(false, false, &.{0xc6}, 0, .{ .base = rbx, .disp = @offsetOf(fast.Run, "in_insn") });
+            try a.byte(1);
+            if (keep) k.in_stored = true;
+        }
+    }
+
+    /// Before an op's step, called on every path.
+    fn settle(k: *Insn, a: Asm, with_cur: bool) Allocator.Error!void {
+        try k.store(a, with_cur, true);
+    }
+};
+
+/// `Run.cur = .{ pc, extra, op }` of the `insn_start` `o`.
+fn storeCur(a: Asm, o: *const fast.Op) Allocator.Error!void {
+    const cur = @offsetOf(fast.Run, "cur");
+    try a.movImm(rax, o.imm);
+    try a.store(true, rax, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "pc") });
+    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "extra") });
+    try a.int(u32, o.extra);
+    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "op") });
+    try a.int(u32, o.x);
+}
+
+/// Can `cur` and `in_insn` be kept lazily: does every branch leave from
+/// and arrive at the same instruction (no `insn_start` between them, in
+/// either direction)? Then by induction each op is reached having passed
+/// the `insn_start`s before it in the code, and those alone.
+fn lazyInsns(code: *const fast.Code, block: *const Block) bool {
+    // The `insn_start`s before each op, counted up to the branch and up
+    // to its target: equal, or one lies between them.
+    for (code.ops, code.steps, 0..) |o, st, j| {
+        if (st.flow != .jump and st.flow != .branch) continue;
+        const lo = @min(j, o.x);
+        const hi = @min(@max(j, o.x), code.ops.len);
+        for (code.steps[lo..hi], lo..) |s, i| {
+            if (i == j) continue;
+            if (s.native and block.insts.items[s.inst].op == .insn_start) return false;
+        }
+    }
+    return true;
+}
+
+/// `goto_tb n` (or `lookup_and_goto_ptr`, n = 2): what its step does --
+/// count the last instruction retired, set the exit -- with the exit set
+/// only on the way out: if the engine allows chaining, ask it where to go
+/// first, the next block's machine code (entered at `chain_entry`; it
+/// sets its own exit) or out.
+fn gotoTb(a: Asm, n: u32, imm: u64, k: *Insn) Allocator.Error!void {
+    try retireLast(a, k);
+    // mov rax, [r14+chain]; test rax, rax; jz exit
     try a.load(true, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain") });
     try a.rr(true, &.{0x85}, rax, rax);
-    try a.toOp(&.{ 0x0f, 0x84 }, out_label);
-    // mov rdi, rbx; mov esi, n; call rax; test rax, rax; jz out; jmp rax
+    const no_chain = try a.fwd(&.{ 0x0f, 0x84 });
+    // chainStep reads the counts and changes neither: written back, they
+    // stay good in their registers for the block it goes on to.
+    try flushCounts(a);
+    // mov rdi, rbx; mov esi, n; call rax; test rax, rax; jz exit; jmp rax
     try a.bytes(&.{ 0x48, 0x89, 0xdf, 0xbe });
     try a.int(u32, n);
     try a.bytes(&.{ 0xff, 0xd0 });
     try a.rr(true, &.{0x85}, rax, rax);
-    try a.toOp(&.{ 0x0f, 0x84 }, out_label);
+    const no_link = try a.fwd(&.{ 0x0f, 0x84 });
     try a.bytes(&.{ 0xff, 0xe0 });
+    a.land(no_chain);
+    a.land(no_link);
+    if (n == 2) try setExit(a, &exitLookup, 0) else try setExit(a, &exitGoto, imm);
 }
 
-/// Call the op's step and do the control its flow can need.
+/// The instruction running retires, if one is (`in_insn`): r15 += 1.
+fn retireLast(a: Asm, k: *const Insn) Allocator.Error!void {
+    if (k.lazy) {
+        if (k.cur != null) try a.bytes(&.{ 0x49, 0xff, 0xc7 }); // inc r15
+    } else {
+        try a.mem(false, false, &.{ 0x0f, 0xb6 }, rax, .{ .base = rbx, .disp = @offsetOf(fast.Run, "in_insn") }); // movzx eax, byte [in_insn]
+        try a.rr(true, &.{0x01}, rax, r15); // add r15, rax
+    }
+}
+
+/// `f(run, imm)` -- the exit -- then out.
+fn setExit(a: Asm, f: *const fn (*fast.Run, u64) callconv(.c) void, imm: u64) Allocator.Error!void {
+    try a.bytes(&.{ 0x48, 0x89, 0xdf }); // mov rdi, rbx
+    try a.movImm(rsi, imm);
+    try a.movImm(rax, @intFromPtr(f));
+    try a.bytes(&.{ 0xff, 0xd0 }); // call rax
+    try a.toOp(&.{0xe9}, out_label);
+}
+
+/// Call the op's step and do the control its flow can need. What the step
+/// reads of `Run` must be written first (`Insn`).
 fn callStep(a: Asm, o: *const fast.Op, st: fast.Stepper) Allocator.Error!void {
+    try flushCounts(a);
     // mov rdi, imm64 (the op); mov rsi, rbx; mov rax, imm64 (the step); call rax
     try a.bytes(&.{ 0x48, 0xbf });
     try a.int(u64, @intFromPtr(o));
     try a.bytes(&.{ 0x48, 0x89, 0xde, 0x48, 0xb8 });
     try a.int(u64, @intFromPtr(st.s));
     try a.bytes(&.{ 0xff, 0xd0 });
+    try reloadCounts(a);
     switch (st.flow) {
         .next => {},
         .may_stop => {
@@ -489,48 +706,60 @@ fn callStep(a: Asm, o: *const fast.Op, st: fast.Stepper) Allocator.Error!void {
     }
 }
 
-/// `insn_start`: inline when there is no budget, no retire hook and no
-/// pending interrupt request -- count the previous instruction retired,
-/// note where this one is -- else the step, which does all of it.
-fn insnStart(a: Asm, o: *const fast.Op, st: fast.Stepper, v: *Vals) Allocator.Error!void {
-    const run_slow = M{ .base = rbx, .disp = @offsetOf(fast.Run, "jit_slow") };
-    const in_insn = M{ .base = rbx, .disp = @offsetOf(fast.Run, "in_insn") };
-    const cur = @offsetOf(fast.Run, "cur");
-    // cmp byte [rbx+jit_slow], 0; jne slow
-    try a.mem(false, false, &.{0x80}, 7, run_slow);
-    try a.byte(0);
-    const slow1 = try a.fwd(&.{ 0x0f, 0x85 });
-    // mov rax, [r14+exit_request]; test rax, rax; jz fast; cmp byte [rax], 0; jne slow
-    try a.load(true, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "exit_request") });
-    try a.rr(true, &.{0x85}, rax, rax);
-    const fast1 = try a.fwd(&.{ 0x0f, 0x84 });
+/// `insn_start`: inline when there is no pending interrupt request and
+/// budget left -- count the previous instruction retired and this one
+/// started, in the registers -- else the step, which does all of it.
+fn insnStart(a: Asm, o: *const fast.Op, st: fast.Stepper, v: *Vals, k: *Insn) Allocator.Error!void {
+    const first = k.cur == null;
+    // mov rax, [rbx+slow]; cmp byte [rax], 0; jne slow
+    try a.load(true, rax, .{ .base = rbx, .disp = @offsetOf(fast.Run, "slow") });
     try a.mem(false, false, &.{0x80}, 7, .{ .base = rax, .disp = 0 });
     try a.byte(0);
-    const slow2 = try a.fwd(&.{ 0x0f, 0x85 });
-    a.land(fast1);
-    // retired += in_insn + merged
-    try a.mem(false, false, &.{ 0x0f, 0xb6 }, rax, in_insn); // movzx eax, byte [in_insn]
-    if (o.y != 0) {
-        try a.bytes(&.{ 0x48, 0x05 }); // add rax, imm32
-        try a.int(u32, o.y);
+    const slow1 = try a.fwd(&.{ 0x0f, 0x85 });
+    // Less budget left than this takes (none: the step stops; some: it
+    // takes what there is): the step. cmp rbp, n; jb slow; sub rbp, n
+    try a.rr(true, &.{0x81}, 7, rbp);
+    try a.int(u32, 1 + o.y);
+    const slow2 = try a.fwd(&.{ 0x0f, 0x82 });
+    try a.rr(true, &.{0x81}, 5, rbp);
+    try a.int(u32, 1 + o.y);
+    // r15 += in_insn + merged
+    if (k.lazy) {
+        const n: u32 = @as(u32, @intFromBool(!first)) + o.y;
+        if (n != 0) {
+            try a.rr(true, &.{0x81}, 0, r15); // add r15, imm32
+            try a.int(u32, n);
+        }
+    } else {
+        const in_insn = M{ .base = rbx, .disp = @offsetOf(fast.Run, "in_insn") };
+        try a.mem(false, false, &.{ 0x0f, 0xb6 }, rax, in_insn); // movzx eax, byte [in_insn]
+        try a.rr(true, &.{0x01}, rax, r15); // add r15, rax
+        if (o.y != 0) {
+            try a.rr(true, &.{0x81}, 0, r15);
+            try a.int(u32, o.y);
+        }
+        try storeCur(a, o);
+        try a.mem(false, false, &.{0xc6}, 0, in_insn);
+        try a.byte(1);
     }
-    try a.mem(false, true, &.{0x01}, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "retired") });
-    // cur = .{ pc, extra, op }
-    try a.movImm(rax, o.imm);
-    try a.store(true, rax, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "pc") });
-    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "extra") });
-    try a.int(u32, o.extra);
-    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = cur + @offsetOf(interp.Loc, "op") });
-    try a.int(u32, o.x);
-    // in_insn = true
-    try a.mem(false, false, &.{0xc6}, 0, in_insn);
-    try a.byte(1);
     const done = try a.fwd(&.{0xe9});
     a.land(slow1);
     a.land(slow2);
+    // The step starts from the previous instruction's `Run`.
+    try k.store(a, true, false);
     try callStep(a, o, st);
     try v.reload(a);
     a.land(done);
+    // Both paths are at this instruction now; the step's path wrote its
+    // `Run` fields, the inline one not.
+    k.cur = o;
+    if (k.lazy) {
+        k.cur_stored = false;
+        k.in_stored = k.in_stored and !first;
+    } else {
+        k.cur_stored = true;
+        k.in_stored = true;
+    }
 }
 
 /// An op inline, if it is one of the shapes this knows and its operands
@@ -542,8 +771,8 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         // i64 only: A64's W-register results and REV.
         .ext32s, .ext32u, .bswap64 => {
             const d = bs.at(o.d, 8) orelse return false;
-            const s = bs.at(o.a, 8) orelse return false;
-            try v.ld(a, true, rax, s);
+            const s = bs.src(o.a, 8) orelse return false;
+            try v.ldS(a, true, rax, s);
             switch (inst.op) {
                 .ext32s => try a.rr(true, &.{0x63}, rax, rax), // movsxd rax, eax
                 .ext32u => try a.rr(false, &.{0x8b}, rax, rax), // mov eax, eax
@@ -554,8 +783,8 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         },
         .mov, .neg, .bit_not, .ext8s, .ext8u, .ext16s, .ext16u, .bswap32 => {
             const d = bs.at(o.d, n) orelse return false;
-            const s = bs.at(o.a, n) orelse return false;
-            try v.ld(a, w, rax, s);
+            const s = bs.src(o.a, n) orelse return false;
+            try v.ldS(a, w, rax, s);
             switch (inst.op) {
                 .mov => {},
                 .neg => try a.rr(w, &.{0xf7}, 3, rax),
@@ -571,22 +800,37 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         },
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .bit_andc, .bit_orc => {
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            try v.ld(a, w, rax, x);
-            switch (inst.op) {
-                .add => try a.opd(false, w, &.{0x03}, rax, y),
-                .sub => try a.opd(false, w, &.{0x2b}, rax, y),
-                .mul => try a.opd(false, w, &.{ 0x0f, 0xaf }, rax, y),
-                .bit_and => try a.opd(false, w, &.{0x23}, rax, y),
-                .bit_or => try a.opd(false, w, &.{0x0b}, rax, y),
-                .bit_xor => try a.opd(false, w, &.{0x33}, rax, y),
-                .bit_andc, .bit_orc => {
-                    try a.opd(false, w, &.{0x8b}, rcx, y);
-                    try a.rr(w, &.{0xf7}, 2, rcx); // not rcx
-                    try a.rr(w, &.{if (inst.op == .bit_andc) 0x21 else 0x09}, rcx, rax);
-                },
-                else => unreachable,
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            try v.ldS(a, w, rax, x);
+            // An immediate the group-1 form takes (sign-extended to 64).
+            const grp: ?u3 = switch (inst.op) {
+                .add => 0,
+                .bit_or => 1,
+                .bit_and => 4,
+                .sub => 5,
+                .bit_xor => 6,
+                else => null,
+            };
+            if (ys == .i and grp != null and (!w or fitsS32(ys.i))) {
+                try a.rr(w, &.{0x81}, grp.?, rax);
+                try a.int(u32, @truncate(ys.i));
+            } else {
+                const y = try v.opdS(a, ys, n, rcx);
+                switch (inst.op) {
+                    .add => try a.opd(false, w, &.{0x03}, rax, y),
+                    .sub => try a.opd(false, w, &.{0x2b}, rax, y),
+                    .mul => try a.opd(false, w, &.{ 0x0f, 0xaf }, rax, y),
+                    .bit_and => try a.opd(false, w, &.{0x23}, rax, y),
+                    .bit_or => try a.opd(false, w, &.{0x0b}, rax, y),
+                    .bit_xor => try a.opd(false, w, &.{0x33}, rax, y),
+                    .bit_andc, .bit_orc => {
+                        try a.opd(false, w, &.{0x8b}, rcx, y);
+                        try a.rr(w, &.{0xf7}, 2, rcx); // not rcx
+                        try a.rr(w, &.{if (inst.op == .bit_andc) 0x21 else 0x09}, rcx, rax);
+                    },
+                    else => unreachable,
+                }
             }
             try v.st(a, w, rax, d);
         },
@@ -594,10 +838,9 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
             // The hardware masks the count to 5 or 6 bits: `b % bits`, as
             // the compact form computes it.
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = bs.at(o.b, 4) orelse return false;
-            try v.ld(a, w, rax, x);
-            try v.ld(a, false, rcx, y);
+            const x = bs.src(o.a, n) orelse return false;
+            const y = bs.src(o.b, 4) orelse return false;
+            try v.ldS(a, w, rax, x);
             const ext: u3 = switch (inst.op) {
                 .shl => 4,
                 .shr => 5,
@@ -606,31 +849,37 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
                 .rotr => 1,
                 else => unreachable,
             };
-            try a.rr(w, &.{0xd3}, ext, rax);
+            switch (y) {
+                .i => |c| try a.shiftImm(w, ext, rax, @intCast(c % @as(u64, if (w) 64 else 32))),
+                .m => |m| {
+                    try v.ld(a, false, rcx, m);
+                    try a.rr(w, &.{0xd3}, ext, rax);
+                },
+            }
             try v.st(a, w, rax, d);
         },
         .setcond => {
             if (inst.cond == .never or inst.cond == .always) return false;
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            try v.ld(a, w, rcx, x);
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            try v.ldS(a, w, rcx, x);
             try a.rr(false, &.{0x31}, rax, rax); // xor eax, eax
-            try a.opd(false, w, &.{0x3b}, rcx, y); // cmp rcx, y
+            try cmpWith(a, v, w, rcx, ys, rdx);
             try a.bytes(&.{ 0x0f, 0x90 + cc(inst.cond), 0xc0 }); // setcc al
             try v.st(a, w, rax, d);
         },
         .movcond => {
             if (inst.cond == .never or inst.cond == .always) return false;
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            const t = bs.at(o.c, n) orelse return false;
-            const f = bs.at(o.e, n) orelse return false;
-            try v.ld(a, w, rax, f);
-            try v.ld(a, w, rcx, t);
-            try v.ld(a, w, rdx, x);
-            try a.opd(false, w, &.{0x3b}, rdx, y);
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            const t = bs.src(o.c, n) orelse return false;
+            const f = bs.src(o.e, n) orelse return false;
+            try v.ldS(a, w, rax, f);
+            try v.ldS(a, w, rcx, t);
+            try v.ldS(a, w, rdx, x);
+            try cmpWith(a, v, w, rdx, ys, rdi);
             try a.rr(w, &.{ 0x0f, 0x40 + cc(inst.cond) }, rax, rcx); // cmovcc rax, rcx
             try v.st(a, w, rax, d);
         },
@@ -641,25 +890,34 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
                 v.drop();
                 return true;
             }
-            const x = bs.at(o.a, n) orelse return false;
-            const y = v.get(bs.at(o.b, n) orelse return false, n);
-            try v.ld(a, w, rax, x);
-            try a.opd(false, w, &.{0x3b}, rax, y);
+            const x = bs.src(o.a, n) orelse return false;
+            const ys = bs.src(o.b, n) orelse return false;
+            try v.ldS(a, w, rax, x);
+            try cmpWith(a, v, w, rax, ys, rcx);
             try a.toOp(&.{ 0x0f, 0x80 + cc(inst.cond) }, o.x);
         },
         .extu_i32_i64, .ext_i32_i64, .extrl_i64_i32, .extrh_i64_i32 => {
             const src_n: usize = if (inst.op == .extu_i32_i64 or inst.op == .ext_i32_i64) 4 else 8;
             const dst_n: usize = 12 - src_n;
             const d = bs.at(o.d, dst_n) orelse return false;
-            var s = bs.at(o.a, src_n) orelse return false;
-            switch (inst.op) {
-                .extu_i32_i64, .extrl_i64_i32 => try v.ld(a, false, rax, s),
-                .ext_i32_i64 => try a.opd(false, true, &.{0x63}, rax, v.get(s, 4)), // movsxd
-                .extrh_i64_i32 => {
-                    s.disp += 4;
-                    try a.load(false, rax, s);
+            const s = bs.src(o.a, src_n) orelse return false;
+            switch (s) {
+                .i => |c| try a.movImm(rax, switch (inst.op) {
+                    .extu_i32_i64, .extrl_i64_i32 => c & 0xffff_ffff,
+                    .ext_i32_i64 => @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(c)))))),
+                    .extrh_i64_i32 => c >> 32,
+                    else => unreachable,
+                }),
+                .m => |m| switch (inst.op) {
+                    .extu_i32_i64, .extrl_i64_i32 => try v.ld(a, false, rax, m),
+                    .ext_i32_i64 => try a.opd(false, true, &.{0x63}, rax, v.get(m, 4)), // movsxd
+                    .extrh_i64_i32 => {
+                        var hi = m;
+                        hi.disp += 4;
+                        try a.load(false, rax, hi);
+                    },
+                    else => unreachable,
                 },
-                else => unreachable,
             }
             try v.st(a, dst_n == 8, rax, d);
         },
@@ -668,11 +926,11 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
             const p: u8 = inst.field.pos;
             const len: u8 = inst.field.len;
             const d = bs.at(o.d, n) orelse return false;
-            const x = bs.at(o.a, n) orelse return false;
+            const x = bs.src(o.a, n) orelse return false;
             const all: u64 = if (w) std.math.maxInt(u64) else std.math.maxInt(u32);
             const m: u64 = if (len >= bits) all else (@as(u64, 1) << @intCast(len)) - 1;
-            const y = if (inst.op == .deposit) (bs.at(o.b, n) orelse return false) else undefined;
-            try v.ld(a, w, rax, x);
+            const y = if (inst.op == .deposit) (bs.src(o.b, n) orelse return false) else undefined;
+            try v.ldS(a, w, rax, x);
             switch (inst.op) {
                 .extract => {
                     if (p != 0) try a.shiftImm(w, 5, rax, p);
@@ -689,7 +947,7 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
                     const fm = (m << @intCast(p)) & all;
                     try a.movImm(rcx, ~fm & all);
                     try a.rr(w, &.{0x21}, rcx, rax); // and rax, ~mask
-                    try v.ld(a, w, rdx, y);
+                    try v.ldS(a, w, rdx, y);
                     if (p != 0) try a.shiftImm(w, 4, rdx, p);
                     try a.movImm(rcx, fm);
                     try a.rr(w, &.{0x21}, rcx, rdx); // and rdx, mask
@@ -717,9 +975,9 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
         .st => {
             if (inst.mem.size == .o) return false;
             const size = inst.mem.size.bytes();
-            const x = bs.at(o.b, n) orelse return false;
+            const x = bs.src(o.b, n) orelse return false;
             const t = bs.at(o.a, size) orelse return false;
-            try v.ld(a, w, rax, x);
+            try v.ldS(a, w, rax, x);
             switch (inst.mem.size) {
                 .b => try a.mem(false, false, &.{0x88}, rax, t),
                 .w => try a.mem(true, false, &.{0x89}, rax, t),
@@ -734,6 +992,17 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
     return true;
 }
 
+/// `cmp reg, y`: an immediate the instruction takes, else `y` as an
+/// operand (a constant that does not fit put in `scratch`).
+fn cmpWith(a: Asm, v: *Vals, w: bool, reg: Reg, y: Src, scratch: Reg) Allocator.Error!void {
+    if (y == .i and (!w or fitsS32(y.i))) {
+        try a.rr(w, &.{0x81}, 7, reg);
+        try a.int(u32, @truncate(y.i));
+        return;
+    }
+    try a.opd(false, w, &.{0x3b}, reg, try v.opdS(a, y, if (w) 8 else 4, scratch));
+}
+
 /// A guest load or store with the TLB's fast path inline: a naturally
 /// aligned access (so it stays in its page) to a page the TLB holds with
 /// the permission it needs goes straight to the host bytes; anything else
@@ -741,7 +1010,7 @@ fn inline1(a: Asm, bs: Bases, o: *const fast.Op, inst: *const op.Inst, v: *Vals)
 /// calls the step, which does all of it from the start. Little-endian
 /// accesses only; unprivileged ones, and those that must be aligned to
 /// more than their size, always call.
-fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const Block, inst: *const op.Inst, v: *Vals) Allocator.Error!bool {
+fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const Block, inst: *const op.Inst, v: *Vals, k: *Insn) Allocator.Error!bool {
     const m = inst.mem;
     if (m.unpriv or m.size == .o or m.align_to > m.size.bytes()) return false;
     // Big-endian (MIPS BE, PLAN.md M29 SP-3): the same, the bytes swapped
@@ -752,9 +1021,14 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     const size = m.size.bytes();
     if (size > n) return false;
     const aw = block.temps.items[inst.args[0].index()].ty == .i64;
-    const addr = bs.at(o.a, if (aw) 8 else 4) orelse return false;
+    const addr = bs.src(o.a, if (aw) 8 else 4) orelse return false;
     const store = inst.op == .guest_st;
-    const val = bs.at(if (store) o.b else o.d, n) orelse return false;
+    // A store's value may be a constant; a load's result is a temp.
+    const val_src: Src = if (store) (bs.src(o.b, n) orelse return false) else .{ .m = bs.at(o.d, n) orelse return false };
+    const val: M = switch (val_src) {
+        .m => |at| at,
+        .i => undefined, // a store's, which `val` is never used for
+    };
 
     const E = interp.Tlb.Entry;
     const ents: i32 = @offsetOf(interp.Tlb, "entries");
@@ -763,7 +1037,7 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     try a.rr(true, &.{0x85}, rdx, rdx);
     const slow1 = try a.fwd(&.{ 0x0f, 0x84 });
     // rax = the address; misaligned: the step.
-    try v.ld(a, aw, rax, addr);
+    try v.ldS(a, aw, rax, addr);
     var slow2: ?u32 = null;
     if (size > 1) {
         try a.byte(0xa8); // test al, size-1
@@ -799,7 +1073,7 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     try a.mem(false, true, &.{0x03}, rax, .{ .base = rdi, .disp = ents + @offsetOf(E, "host") }); // add rax, [host]
     const at = M{ .base = rax, .disp = 0 };
     if (store) {
-        try v.ld(a, w, rcx, val);
+        try v.ldS(a, w, rcx, val_src);
         if (be) switch (m.size) {
             .b, .o => {},
             .w => try a.bytes(&.{ 0x66, 0xc1, 0xc1, 0x08 }), // rol cx, 8
@@ -855,6 +1129,7 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
     a.land(slow3);
     a.land(slow4);
     if (slow5) |x| a.land(x);
+    try k.store(a, true, false);
     try callStep(a, o, st);
     try v.reload(a);
     a.land(done);
@@ -882,6 +1157,60 @@ test "a full cache resets, and stale code is not used" {
     defer cache.deinit(testing.allocator);
     try fast.checkAgainst(testing.allocator, 200, 0x7e5e7, JitRunner{ .cache = &cache });
     try testing.expect(cache.resets > 0);
+}
+
+test "machine code keeps the count, the budget and the place exact over a branch back across an insn_start" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var cache = try Cache.init(1 << 20);
+    defer cache.deinit(gpa);
+    // A loop of one instruction the verifier would not pass (a branch
+    // back over its `insn_start`): `lazyInsns` says no, and `Run`'s place
+    // is written at every `insn_start`. The helper stops at 7.
+    const H = struct {
+        fn step(_: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+            if (args[0] == 7) return error.Stop;
+            return args[0] + 1;
+        }
+        const helpers = [_]interp.Helper{step};
+        fn noMem(_: *anyopaque, _: u64, _: interp.AccessInfo) interp.MemError!u64 {
+            return interp.MemError.Unmapped;
+        }
+        fn noStore(_: *anyopaque, _: u64, _: interp.AccessInfo, _: u64) interp.MemError!void {
+            return interp.MemError.Unmapped;
+        }
+    };
+    var b = Block.init(gpa);
+    defer b.deinit();
+    const g = try b.addGlobal("g", .i32, 0);
+    const seven = try b.constant(.i32, 7);
+    try b.insnStart(0x100, 1);
+    const top = try b.newLabel();
+    try b.setLabel(top);
+    try b.insnStart(0x104, 2);
+    try b.callHelper(0, .i32, g, &.{g}, .{});
+    try b.brcond(.i32, .ne, g, seven, top);
+    try b.insnStart(0x108, 3);
+    try b.callHelper(0, .i32, g, &.{g}, .{});
+    try b.exitTb(1);
+    for ([_]?u64{ null, 0, 1, 2, 3, 4, 5, 6 }) |budget| {
+        var s1 = [_]u8{ 3, 0, 0, 0, 0, 0, 0, 0 };
+        var s2 = s1;
+        var dummy: u8 = 0;
+        const mem = interp.Memory{ .ctx = &dummy, .load = H.noMem, .store = H.noStore };
+        var e1 = interp.Env{ .state = &s1, .memory = mem, .budget = budget, .helpers = &H.helpers };
+        var scratch: [16]u64 = undefined;
+        const x1 = try interp.run(&b, &e1, &scratch);
+        var code = try fast.compile(gpa, &b, &s2);
+        defer code.deinit(gpa);
+        try testing.expect(!lazyInsns(&code, &b));
+        var e2 = interp.Env{ .state = &s2, .memory = mem, .budget = budget, .helpers = &H.helpers };
+        const x2 = try (JitRunner{ .cache = &cache }).run(&code, &b, &e2);
+        try testing.expectEqualDeep(x1, x2);
+        try testing.expectEqualSlices(u8, &s1, &s2);
+        try testing.expectEqual(e1.retired, e2.retired);
+        try testing.expectEqual(e1.budget, e2.budget);
+    }
 }
 
 const JitRunner = struct {

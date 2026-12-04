@@ -309,6 +309,13 @@ pub const TimerSource = struct {
     }
 };
 
+/// A translation's scratch (`Engine.txScratch`): the arena, and the block
+/// a lifter writes into, on it.
+pub const TxScratch = struct {
+    arena: std.heap.ArenaAllocator,
+    lift: ir.Block,
+};
+
 pub fn Engine(comptime Arch: type) type {
     return struct {
         const Self = @This();
@@ -513,6 +520,8 @@ pub fn Engine(comptime Arch: type) type {
         dump_out: ?*std.Io.Writer = null,
         dump: struct { op: bool = false, op_opt: bool = false } = .{},
         scratch: std.ArrayList(u64) = .empty,
+        /// A translation's scratch (`TxScratch`), made at the first one.
+        tx: ?*TxScratch = null,
         env: interp.Env,
 
         /// Edge coverage, if a fuzzer wants it.
@@ -631,7 +640,27 @@ pub fn Engine(comptime Arch: type) type {
             self.scratch.deinit(self.gpa);
             self.smc_counts.deinit(self.gpa);
             if (self.jit) |*j| j.deinit(self.gpa);
+            if (self.tx) |t| {
+                t.arena.deinit();
+                self.gpa.destroy(t);
+            }
             self.* = undefined;
+        }
+
+        /// The translation's scratch, emptied: an arena for what lifting
+        /// and optimising make and drop again, so a translation costs a
+        /// few allocations of what it keeps rather than one per list and
+        /// bit set it ever grew (PLAN.md M30 SP-4).
+        pub fn txScratch(self: *Self) Allocator.Error!*TxScratch {
+            const t = self.tx orelse blk: {
+                const t = try self.gpa.create(TxScratch);
+                t.* = .{ .arena = .init(self.gpa), .lift = undefined };
+                self.tx = t;
+                break :blk t;
+            };
+            _ = t.arena.reset(.retain_capacity);
+            t.lift = ir.Block.init(t.arena.allocator());
+            return t;
         }
 
         /// Run epilogue `e` of `tb` (on the block's own temps, which must
@@ -912,7 +941,11 @@ pub fn Engine(comptime Arch: type) type {
                 succ[n] = s;
                 self_succ[n] = s == tb;
             };
-            var o = try ir.opt.optimizeExits(self.gpa, &tb.raw, opts, el, self_succ, self.env.state.len);
+            // The passes' own lists and sets go with the arena; what is
+            // kept is copied out of it.
+            const tx = try self.txScratch();
+            const ran = try ir.opt.optimizeExits(tx.arena.allocator(), &tb.raw, opts, el, self_succ, self.env.state.len);
+            var o = try ran.dupe(self.gpa);
             errdefer o.deinit(self.gpa);
             // The optimiser's output is checked like the lifter's; a
             // failure is its bug (fatal in a safe build), and the raw block

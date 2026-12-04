@@ -114,6 +114,26 @@ pub const Optimized = struct {
         gpa.free(self.stops);
     }
 
+    /// A deep copy in `gpa`: what the engine keeps of an optimisation it
+    /// ran in a scratch arena (PLAN.md M30 SP-4), every list exactly as
+    /// long as it is.
+    pub fn dupe(self: *const Optimized, gpa: Allocator) Allocator.Error!Optimized {
+        // Each part empty until copied, so `deinit` undoes a partial copy.
+        var out = Optimized{ .block = try self.block.clone(gpa) };
+        errdefer out.deinit(gpa);
+        out.epis = try gpa.alloc(deferred.Epilogue, self.epis.len);
+        for (out.epis, self.epis) |*e, src| e.* = .{ .key = src.key, .insts = &.{}, .writes = &.{}, .wbits = .{} };
+        out.stops = try gpa.alloc(deferred.Stop, self.stops.len);
+        for (out.stops, self.stops) |*st, src| st.* = .{ .index = src.index, .key = src.key, .must = .{} };
+        for (out.epis, self.epis) |*e, src| {
+            e.insts = try gpa.dupe(Inst, src.insts);
+            e.writes = try gpa.dupe(deferred.Write, src.writes);
+            e.wbits = try src.wbits.clone(gpa);
+        }
+        for (out.stops, self.stops) |*st, src| st.must = try src.must.clone(gpa);
+        return out;
+    }
+
     /// The epilogue for stop key `key`, if any.
     pub fn epilogueFor(self: *const Optimized, key: deferred.Key) ?*const deferred.Epilogue {
         for (self.epis) |*e| if (e.key.eql(key)) return e;
@@ -924,6 +944,52 @@ test "exit liveness: flags the successor overwrites go to the exit's epilogue" {
     try testing.expect(!std.mem.eql(u8, &s1, &s2)); // the flags are still owed
     try applyEpilogue(testing.allocator, &o, e, &env, &scratch);
     try testing.expectEqualSlices(u8, &s1, &s2);
+}
+
+test "an optimisation run in an arena, duplicated, is the same optimisation" {
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r0 = try b.addGlobal("r0", .i32, 0);
+    const nf = try b.addGlobal("nf", .i32, 4);
+    const r1 = try b.addGlobal("r1", .i32, 8);
+    try b.insnStart(0x100, 0);
+    try b.binop(.add, .i32, r0, r0, try b.constant(.i32, 1));
+    const t1 = try b.newTemp(.i32);
+    try b.binop(.shr, .i32, t1, r0, try b.constant(.i32, 31));
+    try b.binop(.bit_and, .i32, nf, t1, try b.constant(.i32, 1));
+    try b.insnStart(0x102, 0);
+    try b.guestLoad(.i32, r1, try b.constant(.i32, 0x1000), .{ .size = .l });
+    try b.insnStart(0x104, 0);
+    try b.binop(.sub, .i32, r0, r0, r1);
+    try b.binop(.shr, .i32, nf, r0, try b.constant(.i32, 31));
+    try b.exitTb(0);
+    try b.verify();
+    var want = try optimizeExits(testing.allocator, &b, .{ .deferral = true }, .{ null, null }, .{ false, false }, 12);
+    defer want.deinit(testing.allocator);
+    try testing.expect(want.epis.len > 0 and want.stops.len > 0);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var got = blk: {
+        defer arena.deinit();
+        const o = try optimizeExits(arena.allocator(), &b, .{ .deferral = true }, .{ null, null }, .{ false, false }, 12);
+        break :blk try o.dupe(testing.allocator);
+    };
+    defer got.deinit(testing.allocator);
+    try testing.expectEqualSlices(Inst, want.block.insts.items, got.block.insts.items);
+    try testing.expectEqualSlices(block_mod.Temp, want.block.temps.items, got.block.temps.items);
+    try testing.expectEqualSlices(u64, want.block.insn_pcs.items, got.block.insn_pcs.items);
+    try testing.expectEqual(want.epis.len, got.epis.len);
+    for (want.epis, got.epis) |x, y| {
+        try testing.expect(x.key.eql(y.key));
+        try testing.expectEqualSlices(Inst, x.insts, y.insts);
+        try testing.expectEqualSlices(deferred.Write, x.writes, y.writes);
+        try testing.expect(x.wbits.eql(y.wbits));
+    }
+    try testing.expectEqual(want.stops.len, got.stops.len);
+    for (want.stops, got.stops) |x, y| {
+        try testing.expectEqual(x.index, y.index);
+        try testing.expect(x.key.eql(y.key));
+        try testing.expect(x.must.eql(y.must));
+    }
 }
 
 test "deferral: flags overwritten before anything reads them move to the stop's epilogue" {

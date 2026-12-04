@@ -8003,6 +8003,9 @@ written beside it.
     not quiet, on the profile's two-core boots.
   - Target unchanged: every Linux boot at 3x QEMU or better, traces
     unchanged (the gate against a ReleaseFast build of the code before).
+  *(Done 2026-12-03, but for the target: SP-4 results below -- every boot
+  faster, 7-48%; armv7 at 2.99x and the armv8 boots at 1.4-2.8x, the rest
+  3.4-4.6x, the secure chain 5.5x.)*
 
 Order: EX-4 and CV-3 in parallel (CV-3 touches the A32 lifter and the ESP
 plugins; EX-4 the scheduler, the timers and the boot path), then SP-4
@@ -8499,6 +8502,181 @@ VLDR/VSTR.16 even on cores without FP16 (its vfp.decode checks only
 fpsp_v2), which ladybug's ARMv7/v8.0 cores leave UNDEFINED; the octal
 PSRAM run's timestamp difference (above); the Advanced SIMD disassembly
 outside the v8 and max forms (still the word).
+
+**SP-4 design (2026-12-03).** SP-3's method: ReleaseFast builds compared
+only interleaved in one `bench.py --boots --ladybug A B` session, every
+commit against its parent; profiles by LADYBUG_HOSTPROF (tools/hostprof.py,
+and per-instruction sample counts inside a function); the gate against the
+ReleaseFast build of 9a6f457 (the code before) as the reference, so every
+trace, snapshot and fingerprint must be its. First, measured (scratch
+patches, not in the tree):
+- *The ops the JIT calls a step for, by dynamic count per boot* (a counter
+  per op kind in the machine code before each call). On the one-core boots
+  they are few: 4-93M calls per boot of 2-8G instructions (armv7's 93M the
+  most: 54M of them the trace's `clock_sync` helper, 16M `exit_tb`, 14M
+  `bx_write_pc`), then guest accesses' slow paths, the exclusive pair and
+  the arch's commonest helpers (A64's MRS, RISC-V's CSR helper). On the
+  two-core boots one op is 93-95% of them: `insn_start`'s step, called for
+  every instruction because those runs have a budget (315M calls in
+  armv8-smp2's boot), and `sInsnStart` is 20-23% of those boots' samples.
+  Inlining what is called is worth little on one core; `insn_start` with a
+  budget is the one.
+- *Where the machine code's own time goes* (its bytes dumped at exit, the
+  samples placed on its instructions): spread thin over hundreds of
+  thousands of blocks (no address with more than a few samples), on the
+  reads of the block's frame -- its constants and temps, `[r13+disp]`,
+  a third of the samples -- and the state, i.e. on memory, not on the
+  instructions' number. Between blocks: `chainStep`'s reads of the block's
+  `Tb` (its link, 1.4 KiB into the struct) and `sGotoTb`'s call.
+- *libc's malloc* (the libc samples placed on its symbols): 8% of the
+  secure chain's samples in malloc's internals, 4% in its memcpy/memset,
+  under the translation pipeline.
+
+So, in order, each its own commit, timed against its parent:
+1. `insn_start` inline with a budget too: the retired count and the budget
+   in registers (r15, rbp) for the whole run, written back around each call
+   and at the exit (a step, the engine and every exit see them exact), the
+   per-instruction count a register add instead of a read-modify-write of
+   `Env.retired` the next instruction's must wait on; `Run.cur` and
+   `in_insn` written only before a call, where no branch crosses an
+   `insn_start` (else at each, as before); `goto_tb`, `lookup_and_goto_ptr`
+   and `exit_tb` without their step (the exit set only on the way out).
+2. Constants as immediates in the machine code instead of frame reads.
+3. An arena per translation for the pipeline's scratch.
+4. The two-core boots' boundaries: what makes a chained exit go back to
+   the loop (computed exits missing the jump cache, boundaries not quiet).
+
+**SP-4 results (2026-12-03).** Six commits, each timed interleaved
+against its parent (its message has the numbers); every one cannot change
+what runs, and state hashes at 300M instructions (5G on armv7 for the
+BX one) agreed with 9a6f457's on ten boots before each was kept.
+
+- *The counts in registers, the exits without their step* (9a0b02d): the
+  machine code keeps `Env.retired` in r15 and the budget in rbp for the
+  whole run, written back around each call and at the exit; the inline
+  `insn_start` now takes a budget too (the step only for an exit request
+  or less budget than the instruction), `Run.cur` and `in_insn` are
+  written only before a call where no branch crosses an `insn_start`
+  (the verifier forbids it forward; `lazyInsns` checks, else they are
+  written at each, as before -- a unit test runs a block with a branch
+  back over one), and `goto_tb`, `lookup_and_goto_ptr` and `exit_tb` set
+  their exit only on the way out, a chained block keeping the counts in
+  their registers. The two-core boots: armv8-smp2 15.58 -> 13.75 s,
+  rv64-smp2 10.30 -> 8.80; `sInsnStart` is gone from their profiles.
+- *Constants as immediates* (b00bf42): a frame slot that is a constant
+  temp goes into the code (group-1 ALU forms and CMP take it where it
+  fits, shifts by a constant count the immediate form). 2-5% on armv8,
+  armv7, malta.
+- *An arena per translation* (f403e85): lifting and `optimizeExits` run
+  on an arena the engine keeps, what is kept copied out at its size
+  (`Optimized.dupe`). Malloc calls to 400M instructions of the secure
+  chain 6.59M -> 3.07M, bytes asked for 3.75 GB -> 2.19 GB -- but the
+  times moved within the noise: the calls were not what cost.
+- *What the libc samples were* (a5f0d6b): glibc's heap top moving by brk
+  128 KiB at a time, up and back down through the run, each time a
+  syscall and the pages faulted in again (75 of the secure chain's 190
+  libc samples on one store in `_int_malloc`, into a chunk carved from a
+  top just grown). M_TOP_PAD 64 MiB at the start of main: minor faults to
+  1G instructions 199,266 -> 19,812, max RSS 852 -> 855 MiB, and 8-19% off
+  every boot measured (secure 5.51 -> 4.48 s, x86 6.36 -> 5.25, arm64-kvm
+  6.95 -> 5.91 to its guest). Found with GLIBC_TUNABLES on one binary
+  first: top_pad alone gave it all.
+- *An A-profile BX chains* (4bc1102): counting why chained code went back
+  to the loop (a counter per `chainStep` answer, scratch) showed the quiet
+  boundaries are not the cause on any boot, one-core or two (`not quiet`
+  under 0.1% of the answers), nor computed exits missing the jump cache
+  (under 0.2%); 86-95% chain, the rest mostly direct exits not yet (or no
+  longer, `link_gen`) linked, targets not yet hot enough to link (2-3%),
+  and targets whose translation a remap made uncurrent (1-6%, malta the
+  most). But armv7 left its machine code 25.9M times, 15.5M of them by
+  the `exit_tb` after every interworking branch (BX LR, POP {..PC}),
+  which the A32 lifter ends that way for M-profile's exception return.
+  On an A-profile core the helper only writes PC and T, and QEMU's gen_bx
+  ends with DISAS_JUMP: now `lookup_and_goto_ptr` there. armv7 17.65 ->
+  16.58 s.
+- *A block's constant table made by its first constant* (fca3f17): the
+  1 KiB interning table was inline in every `ir.Block`, zeroed and copied
+  some ten times per translation (memset and memcpy 2.4% and 3.3% of the
+  secure chain). Secure 4.82 -> 4.44 s, arm64-kvm 3.72 -> 3.40 to login.
+
+*Measured and dropped:* a prefetch of the block's exit links at its entry
+(`chainStep`'s hottest instruction is its read of `from.links[n]`, 1.4
+KiB into the `Tb`; 35-45% of its samples): no gain on armv7, armv8,
+armv8-smp2, malta or rv64 (blocks run a few dozen nanoseconds, less than
+the miss).
+
+The table: `bench.py --boots --runs 3`, 9a6f457 (*before*, the gate's
+reference build) and fca3f17 (*after*) interleaved with QEMU in one
+session, seconds to the end point, medians.
+
+| boot (end point) | QEMU | before | ratio | after | ratio |
+|---|---|---|---|---|---|
+| armv7 (press Enter) | 5.42 | 19.62 | 3.62x | 16.22 | 2.99x |
+| armv7-smp2 (QEMU -icount, below) | 10.45 | 76.16 | 7.29x | 39.44 | 3.77x |
+| armv8 | 6.42 | 10.11 | 1.57x | 8.84 | 1.38x |
+| armv8-smp2 | 4.38 | 15.02 | 3.43x | 11.55 | 2.63x |
+| armv8-gicv3 | 6.36 | 9.98 | 1.57x | 8.81 | 1.38x |
+| armv8-gicv3-smp2 | 4.25 | 16.20 | 3.81x | 11.87 | 2.79x |
+| arm64-compat (login) | 0.72 | 3.82 | 5.28x | 3.36 | 4.64x |
+| arm64-kvm (host login) | 0.81 | 4.41 | 5.47x | 3.37 | 4.19x |
+| arm64-kvm (nested guest's first line) | 1.45 | 7.12 | 4.90x | 5.80 | 3.99x |
+| malta-be (press Enter) | 3.67 | 14.77 | 4.03x | 12.69 | 3.46x |
+| malta-le | 4.18 | 17.27 | 4.13x | 15.54 | 3.72x |
+| rv32 (login) | 1.85 | 7.92 | 4.28x | 6.46 | 3.49x |
+| rv32-smp2 | 2.24 | 12.01 | 5.36x | 8.08 | 3.60x |
+| rv64 | 1.27 | 6.79 | 5.34x | 5.82 | 4.57x |
+| rv64-smp2 | 1.71 | 10.85 | 6.36x | 7.67 | 4.50x |
+| rv64gc | 1.36 | 7.17 | 5.26x | 5.97 | 4.38x |
+| rv64h (host to lkvm) | 2.08 | 10.07 | 4.85x | 8.52 | 4.10x |
+| rv64h (nested guest's end) | 5.06 | 21.84 | 4.31x | 19.22 | 3.80x |
+| rv64h (login) | 5.12 | 22.29 | 4.35x | 19.59 | 3.83x |
+| x86 microvm (login) | 1.57 | 6.14 | 3.92x | 5.34 | 3.41x |
+| xtensa lx60 (login) | 3.87 | 7.97 | 2.06x | 7.23 | 1.87x |
+| secure chain (login) | 0.87 | 5.07 | 5.86x | 4.75 | 5.49x |
+| esp32 (second reset) | 10.45 | 9.11 | 0.87x | 8.51 | 0.81x |
+| esp32c3 | 0.27 | 0.56 | 2.07x | 0.54 | 1.98x |
+| esp32s3 | 4.19 | 3.24 | 0.77x | 3.04 | 0.72x |
+
+*armv7-smp2 since EX-4.* Its QEMU column is now
+`armsr_armv7.py --smp 2`'s own command -- `-icount shift=4,sleep=off`,
+`-seed 1`, the tree EX-4 recorded -- the run whose turn list and console
+ladybug follows, so both execute the same instructions in the same turns
+and the ratio is like for like. It is not comparable with M29's 5.4x,
+which was against QEMU's default multi-threaded run (0.4 guest seconds to
+the prompt against ladybug's 15, two different schedules); the -icount
+QEMU itself takes 10.45 s here, twice its one-core boot. Before this item
+ladybug took 76 s on it (EX-4's exact time, WFE and the kicking TLBIs:
+QEMU's schedule, far longer than M29's 30 s on its own), now 39 s.
+
+The gate (Debug build of fca3f17 against 9a6f457's ReleaseFast build as
+the reference, a fresh worktree with AGENTS.md's prerequisites): 0
+failed, 0 skipped -- trace, trace-opt1 and trace-defer 122 identical of
+122, snapshot 122 restore exactly, fastmem 248, tracejoin 123, jit 246
+identical, snapboot 8, fuzz 17/17, fuzz-boot 3/3, every kernel
+fingerprint agreeing (the two-core ones and the secure chain's among
+them), a32-smp-console and rv32-smp-console QEMU's, every ESP console as
+before, python 102 passed, arch all, unit.
+
+*Not done -- the 3x target.* Reached now by armv7 (2.99x), the four
+armv8 boots (1.4-2.8x), xtensa and the ESP boards; malta-be, x86, rv32,
+rv32-smp2, armv7-smp2 and rv64h's later marks are 3.4-3.8x; arm64-compat,
+arm64-kvm, rv64, rv64-smp2 and rv64gc 4-4.6x; the secure chain 5.5x.
+What is left, from the profiles after these commits: the machine code
+(20-37%) is spread over hundreds of thousands of cold blocks and spends
+its time on the frame's temps and the state in memory -- a register
+allocator for a block's temps is the next step for it; `chainStep`
+(10-14%), a third of it its read of the exit's link in the `Tb`, which a
+prefetch did not hide -- patching direct jumps into the code (QEMU's
+goto_tb, which wants a writable view of the code cache and the
+boundary's checks folded into one deadline) is the change that removes
+it; the loop and `lookup` (15-20%) on the block runs that do not chain
+(5-14% of them: exits not yet linked or unlinked by `link_gen`, which
+every freed or reoptimised block bumps for all; targets not yet hot);
+and on the translation-bound boots (the secure chain, arm64-kvm, the
+RISC-V H guest) translation itself -- verify, the optimiser, the compact
+compile and the JIT -- with the secure chain's 67M block rechecks per 1G
+instructions (`recheck`'s translate per page, after 735k remaps) the
+first thing to look at there.
 
 ## 5. Lessons carried over
 
