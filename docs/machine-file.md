@@ -143,6 +143,7 @@ ladybug knows needs a policy here, not a change to a core.
 | A turn with no budget kicks every core (icount_notify_aio_contexts) | no | yes | yes | no | no |
 | A timer armed that heads the list kicks every core (qemu_timer_notify_cb) | no | yes | yes | yes | no: the running one |
 | A deadline due at the top of the loop kicks every core | no | yes | yes | yes | no |
+| A top that finds every core idle kicks every core (qemu_notify_event's bottom half, icount_notify_exit) | no | yes | yes | no | no |
 | A machine reset keeps the virtual clock | no | no | no | yes | no |
 | A core just released starts a round one instruction short | no | no | no | yes | yes |
 | The trace pairs a line with the core's next instruction start (the fork's dumps) | no | no | no | yes | yes |

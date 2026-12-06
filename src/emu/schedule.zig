@@ -139,6 +139,16 @@ pub const Schedule = enum {
         return self.takesTurns() and self != .esp_fork_kick_one;
     }
 
+    /// A round's top that finds every core idle kicks every core: rr's
+    /// qemu_notify_event for the warp (all_cpu_threads_idle), whose bottom
+    /// half is icount_notify_exit -- qemu_cpu_kick of the last core run,
+    /// rr_kick_vcpu_thread on QEMU 11, and qemu_clock_notify -- so the next
+    /// round breaks at its first core and the round after at every other
+    /// core still holding the request (PLAN.md M31 EX-6).
+    pub fn idleTopKicksAll(self: Schedule) bool {
+        return self.takesTurns() and !self.isFork();
+    }
+
     /// A machine reset keeps the virtual clock (and the turn under way):
     /// QEMU's system reset does not touch it, as the fork's S3 shows.
     pub fn resetKeepsClock(self: Schedule) bool {
@@ -232,6 +242,10 @@ test "schedule deadlineKicksAll: every schedule but M19-M25's kick-one" {
 
 test "schedule dueAtTopKicksAll: every schedule but M19-M25's kick-one" {
     try expectEach(Schedule.dueAtTopKicksAll, .{ false, true, true, true, false });
+}
+
+test "schedule idleTopKicksAll: QEMU 11's notify bottom half at an idle top (M31 EX-6)" {
+    try expectEach(Schedule.idleTopKicksAll, .{ false, true, true, false, false });
 }
 
 test "schedule resetKeepsClock: the fork's S3 alone" {
