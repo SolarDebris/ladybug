@@ -9156,6 +9156,53 @@ core; the ESP32's APP_CPU fresh-turn rule, then kick-all again.
     --base-ref` with a passing check, a check v2 breaks and a QEMU diff;
     the summary and JSON checked, and the comment posted to a local HTTP
     server standing in for api.github.com (created, then edited).
+
+  *Done.* `ladybug ci` (python/ladybug/ci.py; `ci` in cli.zig, main.zig,
+  pylaunch), `tools/action/action.yml`, docs/ci.md (linked from AGENTS.md
+  and packaging.md), `ladybug.ci/1` in docs/json.md, python/tests/test_ci.py
+  (14 tests: the checks file and its errors, verdicts, the Markdown, the comment cap), and
+  the gate's `ci` check (13 checks, ~75 s on Debug):
+  - The bdiff app, base v1 against head v2 by `--base-ref HEAD~1`: exit 1,
+    2 of 4 checks passed; `set-ctrl` and `trace-v1` marked regressions
+    (both pass on the base); `qemu-riscv` the same as QEMU for 557
+    instructions; bdiff's three divergences, the second "in `cmd_set`,
+    base goes to `pwm_write`, this build to `log_reject`", the CTRL write
+    only the base makes, the output diff. The comment created on the
+    stand-in API and edited by the second run, which goes through
+    action.yml's own `run:` scripts (read out of the file by indentation:
+    no YAML library) with `fail-on-check: false` (step exit 0).
+  - By hand, AG-7's STM32G474 HAL application against a modified build
+    (its `tick %lu` patched to `tock %lu`), committed in a throwaway
+    repository with the agents' machine file and model, `ladybug ci
+    --build --base-ref HEAD~1 --base-checks`: the `boot` check
+    (expected.txt to `tick 2`) a regression at console byte 97, `banner`
+    passing, bdiff over 200,000 instructions: the same control flow, the
+    one UART data-register write that differs (0x69 against 0x6f in
+    HAL_UART_Transmit), the output diff `-tick 0 / +tock 0`; 87 s on
+    Debug (the failed boot runs its 400M budget, never seeing `tick 2`).
+  - The Docker image: `safe.directory '*'` (a mounted checkout belongs to
+    the runner's user) and a build.sh smoke check (`ladybug ci` on a
+    checks file holding the QEMU diff of t_hello; run here outside the
+    image with the paths substituted -- the image itself was not rebuilt).
+  Gate (Debug against r63's ReleaseFast reference, 139 jobs, wall 50
+  min): 0 skipped, 1 failed -- snapboot's armv8 case, `[uart.lua] time
+  limit exceeded` (the Lua plugin's wall-clock limit, under the load of
+  three gates at once; nothing here touches the engine or plugins), 8 of 8
+  identical rerun alone. `ci` took 318 s under that load (75 s alone).
+  Decisions: the device rows in the summary are grouped by register (a
+  console's bytes are one row); a bdiff divergence does not fail the run
+  unless `bdiff.fail` (a pull request is meant to change behaviour); the
+  config and machine file are the head's for the base too; tools run in
+  the checks file's directory, so relative paths in `emu_args` mean what
+  they say there.
+  Not done: the Action has not run on GitHub (no `act` here): its `run:`
+  scripts are exercised by the gate, its `uses:` wiring (inputs'
+  defaults from `github.event`, outputs) only by reading. The QEMU
+  Cortex-M diff (`qemu-m:lm3s6965evb`) of the bdiff app hung past 100 s
+  for 5000 instructions (the app polls the UART for input QEMU never
+  gives; not investigated), so the gate's QEMU check is the RISC-V
+  suite's t_hello. A comment is cut at 65,000 characters (GitHub's
+  limit is 65,536); the step summary and summary.md keep it whole.
 - **RE-2. Models from recordings.** IO-4 records a board's MMIO; turn a
   recording into a draft Lua model (register map, read values, the
   interrupt it raises), checked by replaying the recording.

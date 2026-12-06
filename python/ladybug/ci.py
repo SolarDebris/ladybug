@@ -60,6 +60,7 @@ SCHEMA = "ladybug.ci/1"
 CONFIG_SCHEMA = "ladybug.ci-config/1"
 MARKER = "<!-- ladybug-ci -->"
 DEFAULT_CONFIG = "ladybug-ci.json"
+COMMENT_MAX = 65000
 
 EMU_KEYS = {"name", "kind", "machine", "image", "console_in", "input", "max_insns", "end_output", "crash_output",
             "emu_args", "expect_exit", "expect_console", "contains", "not_contains", "timeout"}
@@ -605,8 +606,11 @@ def _api(method: str, url: str, token: str, body: dict | None = None):
 def post_comment(body: str, *, repo: str, pr: int, token: str, api: str, dry_run: bool, outdir: str) -> dict:
     """Create ladybug's comment on the PR, or edit the one it left before
     (found by MARKER among the first 100 comments ... and on, page by page)."""
+    # GitHub refuses a comment over 65536 characters.
+    if len(body) > COMMENT_MAX:
+        body = body[:COMMENT_MAX - 200] + "\n\n(cut: the whole summary is summary.md in the job's output)\n"
     base = api.rstrip("/")
-    listing = f"{base}/repos/{repo}/issues/{pr}/comments"
+    listing =f"{base}/repos/{repo}/issues/{pr}/comments"
     if dry_run:
         plan = {"dry_run": True, "find": f"GET {listing}?per_page=100 (a comment holding {MARKER!r})",
                 "then": [{"method": "PATCH", "url": f"{base}/repos/{repo}/issues/comments/ID"},

@@ -95,3 +95,11 @@ def test_pr_number_from_event(tmp_path, monkeypatch):
     assert CI.pr_number(None) == 12 and CI.pr_number(5) == 5
     ev.write_text(json.dumps({"ref": "refs/heads/main"}))
     assert CI.pr_number(None) is None
+
+
+def test_comment_dry_run_and_size_cap(tmp_path):
+    r = CI.post_comment("x" * 70000, repo="o/r", pr=3, token="", api="https://api.example/", dry_run=True,
+                        outdir=str(tmp_path))
+    plan = json.loads((tmp_path / "comment.json").read_text())
+    assert r == {"posted": False, "dry_run": True, "url": "https://api.example/repos/o/r/issues/3/comments"}
+    assert len(plan["body"]) <= CI.COMMENT_MAX and plan["body"].endswith("job's output)\n")
