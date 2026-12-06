@@ -19,6 +19,7 @@ const interp = @import("../ir/interp.zig");
 const MemOp = @import("../ir/op.zig").MemOp;
 const mmio_model = @import("modelling/mmio_model.zig");
 const input_log = @import("io/input_log.zig");
+const Schedule = @import("schedule.zig").Schedule;
 
 /// Pages for dirty tracking and code invalidation. 4 KiB matches the host and
 /// is fine-grained enough that a fuzz input dirties a handful, not thousands.
@@ -463,6 +464,11 @@ pub const AddressSpace = struct {
     /// round-robin mode: rr_kick_vcpu_thread exits whichever runs), as a
     /// core released from RunStall does.
     kick_hook: ?DeadlineHook = null,
+    /// How the cores take turns (the machine file's "schedule", put here
+    /// by `System.create`: the space is every core's handle on the
+    /// machine). The cores ask it instead of testing flags of their own
+    /// (PLAN.md M31 ST-3).
+    schedule: Schedule = .single,
     peer_written: [max_cores]PeerWritten = @splat(.{}),
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush

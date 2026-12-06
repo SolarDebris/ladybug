@@ -529,7 +529,7 @@ pub const Session = struct {
         } else {
             const gpa = self.gpa;
             self.smp = try gpa.create(Smp);
-            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1, .fork = comptime @hasDecl(F, "rr_fork"), .kick_one = comptime @hasDecl(F, "rr_kick_one") };
+            self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1, .schedule = self.desc.schedule };
             // QEMU's boot stub ran before the image's entry (the frontend's
             // `smp_boot_ticks`): the machine clock starts that far on.
             if (comptime @hasDecl(F, "smp_boot_ticks")) self.smp.?.boot = if (self.desc.timebase) |t| t.boot_ticks else 0;
@@ -605,9 +605,9 @@ pub const Session = struct {
                 self.sys.setClock(&c.engine.clock);
                 // Several cores: a core asleep or yielding ends its turn
                 // (`runSmp`), and the clock is the scheduler's.
-                c.engine.smp = self.extra.len > 0;
+                c.engine.smp = self.desc.schedule.takesTurns();
                 c.engine.core_index = @intCast(ci);
-                if (comptime @hasDecl(@TypeOf(c.cpu.*), "smp_trace_by_arrival")) c.engine.hold_trace = c.engine.smp;
+                c.engine.hold_trace = self.desc.schedule.traceByArrival();
                 if (comptime @hasDecl(@TypeOf(c.cpu.*), "exactTime")) {
                     if (c.cpu.exactTime()) {
                         const h = c.engine.clockHook();
@@ -1593,23 +1593,22 @@ pub const Session = struct {
         fresh: [max_cores]bool = @splat(false),
         /// The turn under way is such a first one.
         fresh_turn: bool = false,
-        /// Every kick is round-robin TCG's kick of all the vCPUs
-        /// (rr_kick_vcpu_thread: qemu_cpu_kick, qemu_timer_notify_cb, the due
-        /// deadline icount_handle_deadline notifies at the top of rr's loop;
-        /// PLAN.md M23 ESP-3, M29 EX-1), on every machine. What happens to
-        /// the exit requests then is QEMU 11.1.1's (accel/tcg/cpu-exec.c's
+        /// Whose round-robin this is (the machine file's "schedule",
+        /// PLAN.md M31 ST-3). Every kick is round-robin TCG's kick of all
+        /// the vCPUs (rr_kick_vcpu_thread: qemu_cpu_kick, qemu_timer_notify_cb,
+        /// the due deadline icount_handle_deadline notifies at the top of
+        /// rr's loop; PLAN.md M23 ESP-3, M29 EX-1). What happens to the exit
+        /// requests then is QEMU 11.1.1's (accel/tcg/cpu-exec.c's
         /// cpu_handle_interrupt leaves the running core's set, so it skips
         /// its next turn too; cpu_exit kicks every vCPU, rr's kick timer's
-        /// included), unless the frontend declares `rr_fork`: Espressif's
-        /// fork, on QEMU 9.2, where the running core takes its own exit
-        /// request, rr's kick timer exits the running core alone, and a
-        /// machine reset keeps the clock (the ESP32 and ESP32-S3).
-        fork: bool = false,
-        /// The schedule M19-M25 had, kept for the ESP32 (a frontend's
-        /// `rr_kick_one`): a kick ends the running core's turn alone, and
-        /// nothing kicks at the top of the loop. PLAN.md M29 EX-1: the
-        /// S3's kick-all made the ESP32's console further from the fork's.
-        kick_one: bool = false,
+        /// included), or on Espressif's fork (QEMU 9.2) the running core
+        /// takes its own exit request, rr's kick timer exits the running core
+        /// alone, and a machine reset keeps the clock (`esp_fork`); or
+        /// M19-M25's, kept for the ESP32 (`esp_fork_kick_one`): a kick ends
+        /// the running core's turn alone, and nothing kicks at the top of the
+        /// loop (PLAN.md M29 EX-1: the S3's kick-all made the ESP32's console
+        /// further from the fork's).
+        schedule: emu.schedule.Schedule = .single,
         /// Where the clock starts (`smp_boot_ticks`).
         boot: u64 = 0,
         /// The clock of the last top of rr's loop that kicked every core for a
@@ -1687,9 +1686,8 @@ pub const Session = struct {
         fn resetSchedule(self: *Smp) void {
             const n = self.n;
             const tick = self.tick_ns;
-            const ka = self.fork;
-            const one = self.kick_one;
-            const keep = ka and !one;
+            const sched = self.schedule;
+            const keep = sched.resetKeepsClock();
             // A machine reset under way (the fork's machines: the ESP32-S3)
             // keeps the virtual clock, which QEMU's system reset does not
             // touch; the vCPUs paused for it, rr's kick timer starts afresh.
@@ -1699,7 +1697,7 @@ pub const Session = struct {
             // ... and the turn the reset came in goes on (the engine carries
             // the reset out in the middle of its run).
             const slice = if (keep) self.slice_left else null;
-            self.* = .{ .n = n, .tick_ns = tick, .fork = ka, .kick_one = one, .boot = start, .clock = clock, .warped = warped, .slice_left = slice };
+            self.* = .{ .n = n, .tick_ns = tick, .schedule = sched, .boot = start, .clock = clock, .warped = warped, .slice_left = slice };
             // rr_start_kick_timer, as the vCPU thread starts (before QEMU's
             // boot stub: `boot`).
             self.kick_at = (if (keep) self.clock else self.clock - start) + self.kickPeriod();
@@ -1740,7 +1738,7 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const sm = self.smp orelse return;
         if (sm.slice_left == null) return; // between turns: no core runs
-        if (sm.kick_one) return self.deadlineArmedOne(at, core);
+        if (!sm.schedule.deadlineKicksAll()) return self.deadlineArmedOne(at, core);
         if (at == emu.device.NOTIFY_ALL or at == 0) return self.kickAll();
         if (core == null) {
             // timer_mod_ns's rearm: the device's new timer heads QEMU's list
@@ -1797,7 +1795,7 @@ pub const Session = struct {
         self.kickAll();
     }
 
-    /// `deadlineArmed` as M19-M25 had it, for `Smp.kick_one`: a kick ends the
+    /// `deadlineArmed` as M19-M25 had it (`esp_fork_kick_one`): a kick ends the
     /// running core's turn alone (and leaves its exit request).
     fn deadlineArmedOne(self: *Session, at: u64, core: ?u8) void {
         const sm = self.smp.?;
@@ -1831,14 +1829,14 @@ pub const Session = struct {
     /// exit request is left set -- the round ends when it reaches the next,
     /// which starts a new one (`Instance.notifyEventAll`). The running
     /// core's own stays set too on QEMU 11.1.1 (`kicked`: it skips its next
-    /// turn); the fork's cpu_exec takes it (`Smp.fork`).
+    /// turn); the fork's cpu_exec takes it (`kickedKeepsExitRequest`).
     fn kickAll(self: *Session) void {
         const sm = self.smp.?;
         const i = sm.next orelse return;
         for (0..self.coreCount()) |k| {
             if (k != i) sm.exit_req[k] = true;
         }
-        if (!sm.fork) sm.kicked = true;
+        if (sm.schedule.kickedKeepsExitRequest()) sm.kicked = true;
         switch (self.coreAt(i).*) {
             inline else => |*c| {
                 c.engine.kicked = true;
@@ -1866,11 +1864,11 @@ pub const Session = struct {
         if (sm.slice_left == null) return;
         // QEMU 11.1.1's qemu_cpu_kick is rr_kick_vcpu_thread (an exit
         // request on every vCPU): `kickAll`.
-        if (!sm.fork) return self.kickAll();
+        if (sm.schedule.kickWakesAll()) return self.kickAll();
         const i = sm.next orelse return;
         if (core) |k| if (k != i) {
             sm.exit_req[k] = true;
-            sm.fresh[k] = true;
+            if (sm.schedule.freshTurnShort()) sm.fresh[k] = true;
         };
         sm.kicked = true;
         switch (self.coreAt(i).*) {
@@ -1983,7 +1981,7 @@ pub const Session = struct {
         if (sm.top_kick != sm.clock) if (self.soonest(true)) |d| {
             due_now = due_now or d <= sm.clock;
         };
-        if (due_now and !sm.kick_one) {
+        if (due_now and sm.schedule.dueAtTopKicksAll()) {
             for (0..sm.n) |k| sm.exit_req[k] = true;
             sm.top_kick = sm.clock;
         }
@@ -2009,7 +2007,7 @@ pub const Session = struct {
             inline else => |*c| c.engine.clock = now,
         }
         self.sys.serviceTimers(now);
-        if (!sm.fork) for (0..self.coreCount()) |k| switch (self.coreAt(k).*) {
+        if (sm.schedule.serviceFiresCoreTimers()) for (0..self.coreCount()) |k| switch (self.coreAt(k).*) {
             inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "fireTimers")) c.cpu.fireTimers(now),
         };
     }
@@ -2056,7 +2054,7 @@ pub const Session = struct {
             // The core that ran is the one reset (the fork's ESP32: the
             // APP_CPU by the PRO_CPU): its first turn after starts a round.
             sm.exit_req[i] = true;
-            sm.fresh[i] = true;
+            if (sm.schedule.freshTurnShort()) sm.fresh[i] = true;
             sm.kick_at = sm.clock + sm.kickPeriod();
             sm.next = 0;
             sm.in_round = false;
@@ -2119,7 +2117,7 @@ pub const Session = struct {
                         sm.kick_at = sm.clock + sm.kickPeriod();
                         sm.exit_req[i] = true;
                     };
-                    if (!sm.fork) {
+                    if (sm.schedule.emptyTurnKicksAll()) {
                         @memset(sm.exit_req[0..sm.n], true);
                         self.serviceAt(sm.clock);
                     }

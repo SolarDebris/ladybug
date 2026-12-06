@@ -8755,6 +8755,106 @@ and not-done lists point at.
   cores (`policy.kickOnBroadcastTlbi()`, ...) instead of each core testing
   its own flags. Traces unchanged; a unit test per policy decision; the
   next machine of either kind then needs a policy, not a core edit.
+
+  *ST-3 design (2026-12-06).* Every place M19-M30 made the schedule a
+  condition on a flag, found by grepping the cores, the lifters,
+  session.zig's `Smp` and the frontends for `exact_time`, `timebase`,
+  `cpus > 1`, `peers != null`, `space.cores`, `rr_fork`, `rr_kick_one`,
+  `fresh`, `kick`:
+
+  | # | Where | Condition today | What it decides (QEMU) |
+  |---|---|---|---|
+  | 1 | a/cpu.zig TLB c8 | `peers` and `cfg.exact_time` | an Inner Shareable TLBI kicks every core (async_safe_run_on_cpu's cpu_exit; M30 EX-4; left out without a timebase for M29 SP-3's 600 s) |
+  | 2 | a64/cpu.zig `tlbi` | `peers` alone | the same, on every two-core A64 machine (M29 EX-1) |
+  | 3 | riscv/cpu.zig WFI (twice: H and not) | `peers != null` | a WFI ends the hart's turn, its TB's tail counted, even when an interrupt wakes it at once (helper_wfi's EXCP_HLT; M30 EX-4) |
+  | 4 | a/cpu.zig, a64/cpu.zig lifter `smp` | `cfg.cpus > 1` | YIELD ends the turn (EXCP_YIELD); on A64 WFE halts and SEV/SEVL reach the helper only with several cores (one A64 core's WFE is EX-6's debt) |
+  | 5 | xtensa/cpu.zig `updateCcompare` | `soc != null and space.cores > 1` | a CCOMPARE write tells the scheduler of a new timer head |
+  | 6 | xtensa/cpu.zig `smp_trace_by_arrival` | the frontend's decl, with several cores | the trace pairs a line with the core's next instruction start, as the fork's oracle dumps |
+  | 7 | session.zig `Smp.fork` | the frontend's `rr_fork` (ESP32, S3) | QEMU 9.2's rr: the running core takes its own exit request (`kickAll` leaves no `kicked`), a qemu_cpu_kick exits the running core alone (`kickRunning`), the cores' own timers are not fired at the top (`serviceAt`), a turn with no budget does not kick every core |
+  | 8 | session.zig `Smp.kick_one` | the frontend's `rr_kick_one` (ESP32) | M19-M25's kicks: a timer armed kicks the running core alone (`deadlineArmedOne`), and nothing kicks at the top of the loop |
+  | 9 | session.zig `resetSchedule` | `fork and !kick_one` | a machine reset keeps the virtual clock (the S3) |
+  | 10 | session.zig `kickRunning`, `endTurn` | the fork's branch, a reset cut | the fresh turn: a core just released starts a round, its first turn one instruction short of the budget (the fork's traces) |
+  | 11 | session.zig `finish` | `extra.len > 0` | the engine ends a turn at a sleep or a yield (`Engine.smp`) |
+
+  Not policy, left where they are: `smp_boot_ticks` (A64: QEMU's boot
+  stub is time, not instructions -- a fact of the frontend's boot, not
+  of the schedule); PSCI CPU_ON/OFF's and RunStall's kicks, SEV's events
+  and the WFE event stream's `deadlineArmed` (each an event QEMU kicks
+  for on every schedule; what a kick then does is the policy's, rows 7-8);
+  `exact_time` itself (time to the instruction: a timebase, which also
+  times one-core machines).
+
+  The policy, `emu/schedule.zig`'s `Schedule`, an enum the machine file
+  picks with `"schedule"`:
+  - `single`: one core, no turns (every decision false).
+  - `qemu-rr-icount`: QEMU 11.1.1's round-robin TCG under `-icount`
+    (needs a `timebase`): kick-all (M29 EX-1), a broadcast TLBI kicks,
+    WFI ends a hart's turn. Every two-core ARM and RISC-V machine.
+  - `qemu-rr`: the same without `-icount`, whose reference turns are
+    bounded by host time and cannot be matched: no kick on a broadcast
+    TLBI (M29 SP-3's 600 s). The default for several cores with no
+    timebase (no machine in the tree).
+  - `esp-fork`: Espressif's QEMU 9.2 fork (rows 6, 7, 9, 10): the S3.
+  - `esp-fork-kick-one`: the fork with M19-M25's kick-one (row 8): the
+    ESP32, which stays there until its fresh-turn time is found (M30
+    EX-4).
+  The names say whose schedule is reproduced, as the rest of the machine
+  file names QEMU's boards. Each row is one method (`kickOnBroadcastTlbi`,
+  `wfiEndsTurn`, `takesTurns`, `kickWakesAll`, `kickedKeepsExitRequest`,
+  `serviceFiresCoreTimers`, `emptyTurnKicksAll`, `deadlineKicksAll`,
+  `dueAtTopKicksAll`, `resetKeepsClock`, `freshTurnShort`,
+  `traceByArrival`), a switch on the enum: a field read and a compare,
+  asked on a TLBI, a WFI, a kick, a turn's start, a translation -- never
+  per instruction. `System.create` puts the machine's policy on the address
+  space (`space.schedule`, as `space.policy` holds the unmapped policy):
+  the space is the one handle every core has, and a unit test's bare
+  space can be given one. The session's `Smp` keeps its copy for the
+  scheduler. `rr_fork` and `rr_kick_one` go from the xtensa frontends.
+
+  Defaults reproduce today: one core `single`; `"cpu": "esp32"` with
+  several `esp-fork-kick-one`, `"esp32s3"` `esp-fork`; any other with a
+  timebase `qemu-rr-icount`, without `qemu-rr`. Checked: `single` only
+  with one core, the others only with several; `qemu-rr-icount` only
+  with a timebase. The one behaviour that moves is on no machine in the tree: a two-core
+  A64 machine without a timebase no longer kicks on a broadcast TLBI
+  (row 2), as the A32 one did not -- the same reason holds.
+
+  *ST-3 results (2026-12-06).* As designed: `emu/schedule.zig`'s
+  `Schedule` (five members, twelve decisions), `"schedule"` in the
+  machine file (parsed, defaulted, refused when it does not fit),
+  `AddressSpace.schedule` set by `System.create`, session.zig's `Smp`
+  holding a `schedule` in place of `fork` and `kick_one`, and the cores
+  asking it at rows 1-6 and 11. The xtensa frontends lost `rr_fork`,
+  `rr_kick_one` and the core `smp_trace_by_arrival`. docs/machine-file.md
+  has the key, a "Schedule" section with every decision per policy, and
+  how a new machine picks one.
+  - *The machine files do not name their schedule yet.* Every one gets
+    today's by default; naming it in machines/*.json made the gate's
+    reference build (f6ff3f3, before the key) refuse those files as an
+    unknown key. To do once the reference is a build that reads it:
+    `"schedule": "qemu-rr-icount"` on the seven ARM and RISC-V `-smp2`
+    files, `"esp-fork"` on the three S3s, `"esp-fork-kick-one"` on
+    esp32.json.
+  - *Tests.* `zig build test`: 1010 before, 1042 after (810/2/36/7/171/16):
+    17 new declarations -- the policy's 15 (names, default, refusal, one
+    per decision), the machine file's schedule test, an A64 broadcast-TLBI
+    kick per schedule -- of which schedule.zig's 15 run twice, also under
+    plugin_abi_verify's root (it reaches schedule.zig through space.zig,
+    as it runs space.zig's own tests). The existing two-core unit tests on
+    a bare address space now set its schedule (the A32 TLBI pair is named
+    by schedule, `qemu-rr` and `qemu-rr-icount`, in place of exact time).
+  - *Speed.* armv8-smp2 to 'press Enter', `bench.py --boots --no-qemu
+    --runs 3`, ReleaseFast of 78a40e6 and of ST-3 interleaved: 25.76 s
+    (25.8, 25.9, 24.4) before, 23.92 s (23.9, 24.1, 22.9) after -- no cost
+    (the difference is noise: other coders' gates ran meanwhile, load
+    average 33-34 on 24 threads before and after; none of mine).
+  - *Gate* (Debug against the ReleaseFast f6ff3f3 reference, a fresh
+    worktree with AGENTS.md's prerequisites): **0 failed, 0 skipped**.
+    trace/trace-opt1/trace-defer 122 of 122 identical, tracejoin 123,
+    snapboot 8 identical, every kernel fingerprint agrees (esp32 55M,
+    esp32s3 79M, the A64 smp ones), the arch suites all pass, esp32-hello
+    the fork's console but for the same 10 lines' timestamps as before,
+    the S3 consoles the fork's.
 - **ST-4. Generated tables apart.** tie_esp32s3.zig, a64/sysnames.zig and
   any other generated source under `gen/` beside their frontend, each
   with a "generated by tools/..." header; a gate check regenerates each

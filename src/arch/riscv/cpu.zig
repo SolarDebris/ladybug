@@ -410,7 +410,8 @@ pub fn Hart(comptime xlen: u8) type {
             /// TB's tail, `wfiTail`), for the engine to add to the clock.
             extra_ticks: u64 = 0,
             /// QEMU's helper_wfi halts whatever is pending (cpu_loop_exit
-            /// with EXCP_HLT), so with several harts a WFI ends the turn even
+            /// with EXCP_HLT), so with several harts (the schedule's `wfiEndsTurn`,
+            /// PLAN.md M31 ST-3) a WFI ends the turn even
             /// when an interrupt wakes it at once: cpu_has_work lets it go on
             /// in its next turn (PLAN.md M30 EX-4).
             yielded: bool = false,
@@ -3026,7 +3027,7 @@ pub fn Hart(comptime xlen: u8) type {
                         const s = c.priv == .supervisor;
                         if ((s and c.mstatus & MS.tw != 0) or (u and !virt)) return self.raiseH(lift.Cause.illegal, at, word, .{});
                         if (virt and (u or (s and h.hstatus & HS.vtw != 0))) return self.raiseH(22, at, word, .{});
-                        if (self.peers != null) {
+                        if (self.space.schedule.wfiEndsTurn()) {
                             self.extra_ticks = self.wfiTail(at);
                             self.exit_request = true;
                         }
@@ -3035,7 +3036,7 @@ pub fn Hart(comptime xlen: u8) type {
                             self.sleeping = .wfi;
                             self.sleep_pc = at;
                             c.sleep_at = self.last_retired + 1;
-                        } else if (self.peers != null) self.yielded = true;
+                        } else if (self.space.schedule.wfiEndsTurn()) self.yielded = true;
                         return 0;
                     },
                     lift.Sys.sfence_vma => {
@@ -3298,7 +3299,7 @@ pub fn Hart(comptime xlen: u8) type {
                         if (c.priv == .user or (c.priv == .supervisor and c.mstatus & MS.tw != 0))
                             return self.raise(lift.Cause.illegal, at, word, word, false);
                         // With several harts, the time of QEMU's TB's tail.
-                        if (self.peers != null) {
+                        if (self.space.schedule.wfiEndsTurn()) {
                             self.extra_ticks = self.wfiTail(at);
                             self.exit_request = true;
                         }
@@ -3307,7 +3308,7 @@ pub fn Hart(comptime xlen: u8) type {
                             self.sleeping = .wfi;
                             self.sleep_pc = at;
                             c.sleep_at = self.last_retired + 1;
-                        } else if (self.peers != null) self.yielded = true;
+                        } else if (self.space.schedule.wfiEndsTurn()) self.yielded = true;
                         return 0;
                     },
                     lift.Sys.sfence_vma => {
@@ -3512,6 +3513,7 @@ test "a WFI with an interrupt pending ends a hart's turn when there are several 
     try space.addRam("ram", 0x8000_0000, 0x10000);
     const C = Rv32.Cpu;
     for ([_]u8{ 1, 2 }) |n| {
+        space.schedule = if (n == 2) .qemu_rr_icount else .single;
         const cpu = try C.create(testing.allocator, &space, .{ .model = Model.named(32, "rv32").?, .harts = n });
         defer cpu.destroy(testing.allocator);
         _ = cpu.resetAt(0x8000_0000);

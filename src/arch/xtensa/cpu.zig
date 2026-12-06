@@ -589,7 +589,7 @@ pub fn Core(comptime cfg: Config) type {
                 // Several cores: the scheduler hears of a new head of the
                 // timers first (QEMU's timer_mod notifying), this core's other
                 // timers counted.
-                if (self.soc != null and self.space.cores > 1) {
+                if (self.soc != null and self.space.schedule.takesTurns()) {
                     const at = self.clockFor(self.regs.deadline[i]);
                     var others: u64 = std.math.maxInt(u64);
                     for (0..cfg.timerint.len) |j| {
@@ -621,11 +621,6 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             pub const fetch_fault_uncounted = {};
-
-            /// Several cores: the trace pairs each line with the core's next
-            /// instruction start, as the ESP32 oracle pairs QEMU's dumps
-            /// (`Engine.hold_trace`).
-            pub const smp_trace_by_arrival = {};
 
             /// What `pc`, `mode` and `beforeBlock` read between blocks (the
             /// interrupt check: INTSET, INTENABLE, PS).

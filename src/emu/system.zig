@@ -23,6 +23,9 @@ const IrqSink = device.IrqSink;
 const hostio = @import("io/hostio.zig");
 const netdev = @import("io/netdev.zig");
 const usbdev = @import("io/usbdev.zig");
+/// The machine's scheduling policy: the machine file picks it, the
+/// address space carries it to the cores (`AddressSpace.schedule`).
+pub const Schedule = @import("schedule.zig").Schedule;
 
 pub const Options = struct {
     /// Plugins to load before looking at the machine file, in addition to
@@ -175,6 +178,7 @@ pub const System = struct {
         errdefer self.destroy();
 
         self.space.policy = desc.unmapped;
+        self.space.schedule = desc.schedule;
         self.space.log_out = opts.log_out;
 
         for (desc.memory) |r| {

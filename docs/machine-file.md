@@ -31,6 +31,7 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
 | `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |
 | `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI; on AArch64 and the A32 cores a WFE with no event pending and the exclusive monitor clear, as QEMU 11's) or yields (YIELD), and a kick -- a timer armed that becomes the soonest, a TLB maintenance broadcast, PSCI CPU_ON/OFF, a UART's received byte read -- ends it with every other core's next turn (QEMU 11's rr_kick_vcpu_thread); the clock is all the cores' instructions together, from the AArch64 machine's `timebase.boot_ticks` (QEMU's six-instruction `-kernel` boot stub) (PLAN.md M29 EX-1). Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
+| `schedule` | With several `cpus`: whose round-robin the cores take turns by -- `"qemu-rr-icount"`, `"qemu-rr"`, `"esp-fork"`, `"esp-fork-kick-one"` -- or `"single"` with one core. Without it, the machine's default, which is what ladybug did before the key existed. See [Schedule](#schedule) (PLAN.md M31 ST-3). |
 | `initrd` | RISC-V with `"boot": "linux"`: an initramfs (QEMU's `-initrd`), relative to the machine file, loaded where QEMU's riscv_load_initrd puts it (the kernel's address plus half of RAM, at most 128 MiB) and named in the device tree's `/chosen` (`linux,initrd-start`/`-end`, added to the `dtb`). The kernel unpacks it over its built-in initramfs: how tests/firmware/fuzz/machines/fz-linux-rv32.json adds a program and an inittab without rebuilding the kernel (PLAN.md M23 FZ-2). |
 | `idau_nsc` | With `"armsse"`: the security controller's NSCCFG, 0-3 (bit 0 lets the Secure code region 0x1xxxxxxx be Non-secure callable, bit 1 the Secure RAM region 0x3xxxxxxx). Fixed for the run: ladybug does not model the NSCCFG register itself. |
 
@@ -115,12 +116,59 @@ core with one: CNTPCT, CNTVCT and the CP15 timer registers are read and
 written at the instruction's own count (QEMU's ARM_CP_IO), the timers are
 deadlines of the scheduler as QEMU's timer list holds them, a faulting
 instruction's time is QEMU's icount's, and an Inner Shareable TLB
-maintenance operation kicks every core. On the ARMv7-A and ARMv8-A AArch32
+maintenance operation kicks every core (the `qemu-rr-icount` schedule's
+`kickOnBroadcastTlbi`, below). On the ARMv7-A and ARMv8-A AArch32
 cores WFE is QEMU 11's helper_wfe on one core or several -- an event
 pending (SEV, SEVL on ARMv8, the event stream) is taken, the exclusive
 monitor set goes on, else the core halts until an event or an interrupt --
 and the Cortex-A15's identification registers and ACTLR are QEMU's
 (PLAN.md M30 EX-4).
+
+## Schedule
+
+A machine with several cores names whose scheduler it reproduces, as the
+rest of the file names QEMU's board: `"schedule"`. The cores and the
+scheduler ask this policy (src/emu/schedule.zig) for each decision
+below instead of testing flags of their own, so a new board of a kind
+ladybug knows needs a policy here, not a change to a core.
+
+| Decision | `single` | `qemu-rr-icount` | `qemu-rr` | `esp-fork` | `esp-fork-kick-one` |
+|---|---|---|---|---|---|
+| The cores take turns; YIELD (and on AArch64 WFE) ends one (EXCP_YIELD) | no | yes | yes | yes | yes |
+| An Inner Shareable TLBI kicks every core (async_safe_run_on_cpu) | no | yes | no | no | no |
+| A RISC-V WFI ends the hart's turn, even when woken at once (helper_wfi's EXCP_HLT) | no | yes | yes | yes | yes |
+| A qemu_cpu_kick (PSCI CPU_ON/OFF, RunStall released) kicks every core | no | yes | yes | no: the running one | no: the running one |
+| The kicked core keeps its exit request, skipping its next turn too | no | yes | yes | no | no |
+| The top of the loop fires the cores' own timers, not only the devices' | no | yes | yes | no | no |
+| A turn with no budget kicks every core (icount_notify_aio_contexts) | no | yes | yes | no | no |
+| A timer armed that heads the list kicks every core (qemu_timer_notify_cb) | no | yes | yes | yes | no: the running one |
+| A deadline due at the top of the loop kicks every core | no | yes | yes | yes | no |
+| A machine reset keeps the virtual clock | no | no | no | yes | no |
+| A core just released starts a round one instruction short | no | no | no | yes | yes |
+| The trace pairs a line with the core's next instruction start (the fork's dumps) | no | no | no | yes | yes |
+
+- `qemu-rr-icount`: QEMU 11.1.1's round-robin TCG under `-icount`, judged
+  by its turn lists (PLAN.md M29 EX-1, M30 EX-4). Needs a `timebase`.
+- `qemu-rr`: the same without `-icount`. QEMU's turns are then bounded by
+  host time and cannot be matched, and a kick per broadcast TLBI costs
+  more than it buys (PLAN.md M29 SP-3: armv7-smp2 600 s to its prompt).
+- `esp-fork`: Espressif's QEMU 9.2 fork, as `-M esp32s3`'s traces show it
+  (PLAN.md M23 ESP-3).
+- `esp-fork-kick-one`: the fork with the kicks M19-M25 had, which keep
+  the ESP32's console nearest the fork's (PLAN.md M30 EX-4).
+
+Without the key: one core `single`; `"cpu": "esp32"` `esp-fork-kick-one`;
+`"esp32s3"` `esp-fork`; any other `qemu-rr-icount` with a `timebase`,
+`qemu-rr` without. A schedule that does not fit the machine is refused
+(`single` with several cores, the others with one, `qemu-rr-icount`
+without a timebase).
+
+**A new machine.** Pick the schedule of the emulator whose traces it is
+checked against: QEMU proper under `-icount` (the gate's reference runs)
+is `qemu-rr-icount`; Espressif's fork is `esp-fork`. Only when the
+reference schedules in a way no policy has does `schedule.zig` get a
+new member -- one row of each method's switch and a unit test per
+decision -- and the cores stay as they are.
 
 ## MIPS
 

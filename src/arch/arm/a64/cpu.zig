@@ -968,7 +968,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        const target: lift.Target = .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.cfg.cpus > 1 };
+        const target: lift.Target = .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.space.schedule.takesTurns() };
         if (m & lift.MODE_AA32 == 0) return lift.translate(space, layout, target, at, m, max_insns, b);
         // AArch32 with PSTATE.IL: the Illegal State exception, as A64's.
         if (m & lift.MODE_AA32_IL != 0) return lift.translate(space, layout, target, at, lift.MODE_IL, 1, b);
@@ -978,7 +978,7 @@ pub const Cpu = struct {
             .a_arch = .v8a,
             .idiv = true,
             .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = self.cfg.model.aa32_max },
-            .smp = self.cfg.cpus > 1,
+            .smp = self.space.schedule.takesTurns(),
         }, @truncate(at), m & ~(lift.MODE_AA32 | lift.MODE_AA32_IL), max_insns, b);
         try aa32Calls(b);
     }
@@ -2252,8 +2252,9 @@ pub const Cpu = struct {
             for (p.cpus[0..p.n]) |c| if (c != self) c.tlbiLocal(op1, crm, op2, xt);
             // ... through async_run_on_cpu on the others and
             // async_safe_run_on_cpu on this one (tlb_flush_*_all_cpus_synced),
-            // whose cpu_exit kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1).
-            self.space.kickRunning(null);
+            // whose cpu_exit kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1),
+            // where the machine's schedule models it (PLAN.md M31 ST-3).
+            if (self.space.schedule.kickOnBroadcastTlbi()) self.space.kickRunning(null);
         };
         self.tlbiLocal(op1, crm, op2, xt);
     }
@@ -3586,6 +3587,7 @@ pub const Cpu = struct {
 // -- tests -----------------------------------------------------------------------
 
 const testing = std.testing;
+const Schedule = emu.schedule.Schedule;
 
 /// A Cortex-A53 at EL1 with RAM at 0x40000000, `code` words written at
 /// their addresses; with `stop_on_fault`, BRK stops.
@@ -3687,9 +3689,38 @@ test "an AArch32 state's trace line is QEMU's AArch32 dump" {
     try testing.expectEqualStrings("pc=0000000040002002 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=40008000 lr=00000000 cpsr=80000c30\n", w.buffered());
 }
 
+test "two cores: an Inner Shareable TLBI kicks every core as the schedule says (PLAN.md M31 ST-3)" {
+    const Kicks = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = at;
+            _ = core;
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            k.n += 1;
+        }
+    };
+    for ([_]Schedule{ .qemu_rr_icount, .qemu_rr }) |sched| {
+        var space = AddressSpace.init(testing.allocator);
+        defer space.deinit();
+        space.schedule = sched;
+        const cfg: Config = .{ .model = Model.named("cortex-a57").?, .cpus = 2, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 } };
+        const c0 = try Cpu.create(testing.allocator, &space, cfg);
+        defer c0.destroy(testing.allocator);
+        const c1 = try Cpu.createSecondary(testing.allocator, c0, 1);
+        defer c1.destroy(testing.allocator);
+        var kicks: Kicks = .{};
+        space.kick_hook = .{ .ctx = &kicks, .func = Kicks.f };
+        c0.tlbi(0, 3, 0, 0); // TLBI VMALLE1IS
+        try testing.expectEqual(@as(u32, @intFromBool(sched == .qemu_rr_icount)), kicks.n);
+        c0.tlbi(0, 7, 0, 0); // TLBI VMALLE1: local, no kick
+        try testing.expectEqual(@as(u32, @intFromBool(sched == .qemu_rr_icount)), kicks.n);
+    }
+}
+
 test "two cores: QEMU's timer list -- an IMASK change re-arms nothing, a masked timer is still a deadline (PLAN.md M30 EX-4)" {
     var space = AddressSpace.init(testing.allocator);
     defer space.deinit();
+    space.schedule = .qemu_rr_icount;
     try space.addRam("ram", 0x4000_0000, 0x10000);
     const cpu = try Cpu.create(testing.allocator, &space, .{
         .model = Model.named("cortex-a57").?,
