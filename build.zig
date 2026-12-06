@@ -190,6 +190,18 @@ pub fn build(b: *std.Build) void {
     const plugin_verify = b.addTest(.{ .root_module = plugin_verify_mod });
     test_step.dependOn(&b.addRunArtifact(plugin_verify).step);
 
+    // The frontend contract (src/emu/contract.zig), from the side a test
+    // cannot see: a frontend missing `pc` and with a wrong `mode` must not
+    // compile, and the error must name both.
+    const contract_fail = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-fno-emit-bin" });
+    contract_fail.addFileArg(b.path("src/contract_fail.zig"));
+    contract_fail.addFileInput(b.path("src/emu/contract.zig"));
+    contract_fail.addFileInput(b.path("src/emu/engine.zig"));
+    contract_fail.expectExitCode(1);
+    contract_fail.expectStdErrMatch("missing pub fn pc -- the guest pc");
+    contract_fail.expectStdErrMatch("fn mode: is fn (*contract_fail.Half) u32, expected fn (*Half) u64");
+    test_step.dependOn(&contract_fail.step);
+
     // Cross-check the hand-written KVM ABI against the kernel's own headers.
     //
     // This needs libc and linux/kvm.h, which a machine that only consumes

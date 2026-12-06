@@ -1,7 +1,9 @@
 //! The execution engine: find or translate a block, run it, repeat.
 //!
 //! Generic over the architecture, and that is the whole of the frontend
-//! interface. An architecture is a type in `src/arch/<name>/` that provides:
+//! interface (checked at compile time by contract.zig, whose lists are the
+//! authority; docs/frontends.md is the reference). An architecture is a
+//! type in `src/arch/<name>/` that provides:
 //!
 //!     fn stateBytes(self: *Arch) []u8        the CPU state IR globals address
 //!     fn pc(self: *Arch) u64
@@ -93,6 +95,7 @@ const Coverage = @import("coverage.zig").Coverage;
 const mmio_infer = @import("modelling/mmio_infer.zig");
 const tbcache = @import("tbcache.zig");
 const chain_mod = @import("chain.zig");
+const contract = @import("contract.zig");
 
 /// Why the guest stopped. Shared by every architecture, so a harness can
 /// branch on it without knowing which one it is running.
@@ -317,6 +320,7 @@ pub const TxScratch = struct {
 };
 
 pub fn Engine(comptime Arch: type) type {
+    comptime contract.checkCpu(Arch);
     return struct {
         const Self = @This();
 

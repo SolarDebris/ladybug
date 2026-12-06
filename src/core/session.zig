@@ -65,6 +65,7 @@ pub const frontends = [_]type{
 
 /// A core of frontend `F`: its CPU and the engine running it.
 pub fn Slot(comptime F: type) type {
+    comptime emu.contract.checkFrontend(F);
     return struct {
         pub const Frontend = F;
         cpu: *F.Cpu,
