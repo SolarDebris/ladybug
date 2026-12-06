@@ -9112,6 +9112,33 @@ ladybug-own fingerprints, with the cause written down); armv7's next
 difference at 7.10G (a cpu1 Prefetch Abort turn); WFE on a single A64
 core; the ESP32's APP_CPU fresh-turn rule, then kick-all again.
 
+*EX-6 design (2026-12-06).* In the brief's order, each its own commit,
+judged as EX-4 was: a suite test against QEMU for WFE; for the two-core
+boots QEMU 11.1.1's turn list (M29's scratch build with its turn log,
+`QEMU_TURNLOG`) against ladybug's printed the same way (a scratch patch to
+session.zig, not in the tree), turn by turn, and the consoles against
+QEMU's -icount ones; for the ESP32 the fork's turn list (EX-4's gdb
+recording) and its console's timestamps.
+1. *WFE on one A64 core.* QEMU 11's trans_WFE is DISAS_WFE whatever the
+   core count, helper_wfe halts on one core as on several, SEV and SEVL
+   reach their helpers: the A64 lifter hands WFE, SEV and SEVL to the
+   `yield` helper on one core too (YIELD stays a turn's end of several),
+   and the core's `wakeDeadline` counts the event stream's wake (as the A32
+   core's). Not a schedule decision (ST-3): no schedule makes WFE a NOP.
+   Checked by a64 t_wfe on one A53 against QEMU, UART and trace.
+2. *armv8 two CPUs with -seed and virt.lua's devices*, as EX-4 did for
+   armv7: armsr_armv8.py --smp 2 runs QEMU with `-seed 1`; the
+   .qemu.dtb files are the tree in guest memory after QEMU's reset (the
+   seeded rng-seed); the machines get virt.lua's pl061, virtio_mmio and gpex
+   (the highmem ECAM, at 0x4010000000 on aarch64's virt); then the turn
+   lists, and the fingerprints re-recorded with the cause.
+3. *armv7's next difference at 7.10G*: the turn where cpu 1 starts at the
+   Prefetch Abort vector on QEMU: where each takes that abort, its IFSR and
+   IFAR, from QEMU's -d exec,cpu,int around it.
+4. *The ESP32's fresh turn, then kick-all*: the APP_CPU's first turn
+   against the fork's icount (gdb), then EX-4's kick-all patch again,
+   judged by the console's last 10 differing timestamps.
+
 **Reach (RE-1..3).**
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)
   that runs a firmware's checks and `ladybug diff` / `bdiff` on a pull

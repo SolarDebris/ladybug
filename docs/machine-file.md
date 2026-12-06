@@ -117,12 +117,12 @@ written at the instruction's own count (QEMU's ARM_CP_IO), the timers are
 deadlines of the scheduler as QEMU's timer list holds them, a faulting
 instruction's time is QEMU's icount's, and an Inner Shareable TLB
 maintenance operation kicks every core (the `qemu-rr-icount` schedule's
-`kickOnBroadcastTlbi`, below). On the ARMv7-A and ARMv8-A AArch32
-cores WFE is QEMU 11's helper_wfe on one core or several -- an event
+`kickOnBroadcastTlbi`, below). On the ARMv7-A, ARMv8-A AArch32
+and AArch64 cores WFE is QEMU 11's helper_wfe on one core or several -- an event
 pending (SEV, SEVL on ARMv8, the event stream) is taken, the exclusive
 monitor set goes on, else the core halts until an event or an interrupt --
 and the Cortex-A15's identification registers and ACTLR are QEMU's
-(PLAN.md M30 EX-4).
+(PLAN.md M30 EX-4; the AArch64 core's one-core WFE M31 EX-6).
 
 ## Schedule
 
@@ -134,7 +134,7 @@ ladybug knows needs a policy here, not a change to a core.
 
 | Decision | `single` | `qemu-rr-icount` | `qemu-rr` | `esp-fork` | `esp-fork-kick-one` |
 |---|---|---|---|---|---|
-| The cores take turns; YIELD (and on AArch64 WFE) ends one (EXCP_YIELD) | no | yes | yes | yes | yes |
+| The cores take turns; YIELD ends one (EXCP_YIELD), as does a WFE that halts | no | yes | yes | yes | yes |
 | An Inner Shareable TLBI kicks every core (async_safe_run_on_cpu) | no | yes | no | no | no |
 | A RISC-V WFI ends the hart's turn, even when woken at once (helper_wfi's EXCP_HLT) | no | yes | yes | yes | yes |
 | A qemu_cpu_kick (PSCI CPU_ON/OFF, RunStall released) kicks every core | no | yes | yes | no: the running one | no: the running one |

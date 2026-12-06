@@ -81,9 +81,9 @@ pub const Schedule = enum {
     }
 
     /// The cores take turns: the engine ends a turn at a sleep or a yield,
-    /// YIELD ends the turn (QEMU's EXCP_YIELD), on A64 WFE halts and SEV
-    /// reaches every core (one A64 core's WFE is a NOP: PLAN.md M31
-    /// EX-6), and a timer armed tells the scheduler.
+    /// YIELD ends the turn (QEMU's EXCP_YIELD), and a timer armed tells the
+    /// scheduler. (WFE halts and SEV reaches every core on one core too:
+    /// QEMU's helpers do not ask; PLAN.md M31 EX-6.)
     pub fn takesTurns(self: Schedule) bool {
         return self != .single;
     }
