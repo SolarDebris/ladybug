@@ -8706,6 +8706,46 @@ and not-done lists point at.
   mmio_stats, inject), `emu/plugins/` (lua_plugin, lua_bignum,
   lua_pattern, plugin, native_mmio, device), `emu/io/` (usbdev, usbip,
   netdev, hostio, i2s, input_log, output_watch). Rename only, as ST-1.
+
+  *Done (ST-1 and ST-2, one commit `M31 ST-1, ST-2`).* 67 files moved
+  with `git mv` (each shows as a rename, R097-R100; the only content
+  edits are relative `@import`/`@embedFile` paths and path mentions in
+  comments, docs and scripts). The public names do not change:
+  `ladybug.session`, `ladybug.emu.fuzz`, `ladybug.emu.lua_plugin`, ...
+  are what they were, root.zig and emu.zig only pointing at the new
+  paths. Files the spec did not name, placed by role:
+  - `emu/machine_file.zig` -> `core/` (a machine is data: the board
+    description beside machine.zig and session.zig; it is not engine).
+  - `emu/triage.zig` (crash triage by taint replay) -> `fuzz/triage.zig`,
+    beside crashes and fuzz_triage that use it.
+  - `dump.zig` (hexdumps), `host.zig` (the host calls outside KVM),
+    `x86_kvm.zig` (KVM to the interpreter, `kvmcheck`) -> `core/`.
+  - `instrument.zig` (the hooks every observer attaches to) and
+    `lua_instr.zig` (Lua analysis scripts) -> `analysis/`.
+  - `capi_lib.zig` (the C library's root, beside capi.zig) and
+    `hostprof.zig` (the host profiler main starts) -> `frontend/`.
+  - `devices.zig` + `devices/` -> `core/`, `gdbstub.zig` + `gdbstub/` ->
+    `frontend/`, `sigs/` -> `analysis/sigs/` (tools/sigs/build_sigs.sh
+    and identify_check.py follow).
+  - Stay at the top: main.zig and root.zig (the entry points); emu.zig,
+    ir.zig, kvm.zig (each its directory's namespace root, Zig's
+    convention); and `plugin_abi_verify.zig`, which the spec put in
+    `rehost/`: it is a test root of its own module (build.zig) and
+    imports `emu/plugins/plugin.zig`, and Zig refuses an import outside a
+    module's root directory, so from `rehost/` it cannot reach `emu/`.
+    Moving it needs plugin.zig (and its `space.zig`, `device.zig`) as a
+    named module: a build change, not a rename.
+  - "main's dispatch" to `frontend/`: not split out. main.zig is the
+    dispatch; moving its body is an edit, not a rename (ST-1 is renames
+    only), left for whoever next changes it.
+
+  `zig build test`: 1010 tests before (f6ff3f3) and after, per step
+  793/2/36/7/156/16. Not reformatted: `zig fmt --check` already lists
+  main.zig, session.zig, svd.zig and others at f6ff3f3. The full gate,
+  Debug against a ReleaseFast build of f6ff3f3: 0 failed, 0 skipped
+  (every trace, snapshot and fingerprint agrees). ReleaseFast and
+  `tools/release.py build --targets macos-arm64,linux-x86_64` build
+  (release.py walks directories, it lists no sources).
 - **ST-3. Scheduling policy out of the cores.** M29-M30 put machine
   behaviour into the frontends: the A32 Inner Shareable TLBI kicks every
   core only with a timebase, a RISC-V WFI ends its turn only with several
