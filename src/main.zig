@@ -64,6 +64,10 @@ const usage =
     \\                  recorded hardware (docs/hw-trace.md): convert a
     \\                  debugger log, an ITM/SWO capture or a logic
     \\                  analyser's export, and summarise one
+    \\  model --from-log REC [-o DRAFT.lua] [-M MACHINE] [--check IMAGE]
+    \\                  draft a Lua device model from a recording: register
+    \\                  map, read values, status bits, the interrupt
+    \\                  (docs/hw-trace.md; `ladybug model --help`)
     \\  bdiff -M MACHINE OLD NEW [--console-in F] [--input F]
     \\                  run two versions of a firmware on the same input,
     \\                  align them by function, and report where control
@@ -105,7 +109,8 @@ const usage =
     \\                         may be repeated
     \\      --mmio-log FILE    every device access to FILE as hw-trace JSON lines
     \\                         (docs/hw-trace.md); --mmio-log-range LO-HI (or
-    \\                         LO+LEN, repeatable) keeps only those addresses
+    \\                         LO+LEN, repeatable) keeps only those addresses;
+    \\                         exception entries and returns are lines too
     \\      --hle LIB[:FN,...] replace functions with high-level handlers
     \\                         (docs/hle.md): LIB a library in plugins/hle/ or
     \\                         a .lua file; FN a symbol, SYM=HANDLER or
@@ -377,6 +382,11 @@ fn dispatch(
         .ci => blk: {
             out.flush() catch {};
             break :blk ladybug.pylaunch.exec(gpa, io, env, .ci, rest, err);
+        },
+        // A draft model from a recording (PLAN.md M31 RE-2).
+        .model => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .model, rest, err);
         },
     };
 }
@@ -1247,6 +1257,10 @@ fn emuRun(
         mlog.clock = s.sys.clock.src;
         try mlog.header();
         try s.sys.space.addHook(mlog.hook());
+        // Exception entries and returns as lines too (PLAN.md M31 RE-2),
+        // passed on to whatever sink was there (a binary trace's).
+        mlog.next = s.eventSink();
+        s.setEventSink(mlog.eventSink());
     }
 
     // Crash triage: attach a taint tracker so the fault, if any, can be traced

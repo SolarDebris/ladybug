@@ -21,6 +21,9 @@ then one record per line, either a register access
 or a bus transaction
   {"bus": "i2c", "op": "r"|"w", "addr7": INT, "data": [INT, ...], "nack": true?}
   {"bus": "spi", "mosi": [INT, ...], "miso": [INT, ...]}
+or an exception entry or return (PLAN.md M31 RE-2; `load` leaves them out
+unless asked)
+  {"exc": INT, "event": "enter"|"return", "t": INT?, "pc": INT?}
 `t` is a time in the recorder's own unit (only its order matters); `pc`
 the instruction that made the access when the recorder knows it.
 """
@@ -61,8 +64,10 @@ def num(v) -> int:
     return int(s, 10)
 
 
-def load(path: str) -> tuple[dict, list[dict]]:
-    """The header and the records of a hw-trace file."""
+def load(path: str, exc: bool = False) -> tuple[dict, list[dict]]:
+    """The header and the records of a hw-trace file; exception records
+    only with `exc` (what reads only accesses and bus transactions never
+    sees them)."""
     header: dict = {}
     recs: list[dict] = []
     with open(path) as f:
@@ -79,13 +84,23 @@ def load(path: str) -> tuple[dict, list[dict]]:
                     raise TraceError(f"{path}:{n}: schema {o['schema']!r}, expected {SCHEMA}")
                 header = o
                 continue
-            recs.append(validate(o, f"{path}:{n}"))
+            o = validate(o, f"{path}:{n}")
+            if exc or "exc" not in o:
+                recs.append(o)
     if not header:
         raise TraceError(f"{path}: no header line ({{\"schema\": \"{SCHEMA}\"}})")
     return header, recs
 
 
 def validate(o: dict, where: str = "") -> dict:
+    if "exc" in o:
+        o["exc"] = num(o["exc"])
+        if o.get("event") not in ("enter", "return"):
+            raise TraceError(f"{where}: exception event must be enter or return")
+        for k in ("t", "pc"):
+            if k in o and o[k] is not None:
+                o[k] = num(o[k])
+        return o
     if "bus" in o:
         if o["bus"] not in ("i2c", "spi"):
             raise TraceError(f"{where}: bus {o['bus']!r} (i2c or spi)")
@@ -223,6 +238,8 @@ def from_itm(data: bytes, dwt: dict[int, int] | None = None, **_) -> list[dict]:
     address (what DWT_COMPn was set to). Address offset packets (9-15,
     odd) refine the address's low 16 bits; a PC value packet (8-14, even)
     before a data value gives its `pc`; local timestamps give `t`.
+    Exception trace packets (discriminator 1: the exception number and
+    entered/exited/returned) are exception records (`load(exc=True)`).
     Synchronisation, overflow, instrumentation (software) packets and
     extension packets are skipped."""
     dwt = dwt or {}
@@ -284,6 +301,11 @@ def from_itm(data: bytes, dwt: dict[int, int] | None = None, **_) -> list[dict]:
         if not h & 0x4:
             continue  # instrumentation (software source) packet
         disc = h >> 3
+        if disc == 1 and nbytes == 2:
+            fn = (v >> 12) & 3
+            if fn in (1, 2):  # 3, "returned to", is the next one's resumption
+                out.append({"exc": v & 0x1FF, "event": "enter" if fn == 1 else "return", "t": t})
+            continue
         if 8 <= disc <= 15:
             comp = (disc >> 1) & 3
             if disc & 1:
@@ -372,7 +394,7 @@ def import_file(fmt: str, path: str, **kw) -> list[dict]:
         text = f.read()
     if fmt == "ladybug":
         return ladybug_bus_lines(text) + [validate(json.loads(line)) for line in text.splitlines()
-                                          if line.startswith("{\"op\"")]
+                                          if line.startswith(("{\"op\"", "{\"exc\""))]
     fn = {"csv": from_csv, "openocd": from_openocd, "gdb": from_gdb, "saleae-i2c": from_saleae_i2c,
           "saleae-spi": from_saleae_spi}[fmt]
     return fn(text, **kw)
@@ -399,7 +421,12 @@ def info(header: dict, recs: list[dict]) -> dict:
     regs: dict[int, dict] = {}
     bus = {"i2c": 0, "spi": 0}
     addrs7: dict[int, int] = {}
+    exceptions: dict[int, int] = {}
     for r in recs:
+        if "exc" in r:
+            if r["event"] == "enter":
+                exceptions[r["exc"]] = exceptions.get(r["exc"], 0) + 1
+            continue
         if "bus" in r:
             bus[r["bus"]] += 1
             if r["bus"] == "i2c":
@@ -411,7 +438,8 @@ def info(header: dict, recs: list[dict]) -> dict:
             e["values"].append(r["value"])
     windows = sorted({a & ~0x3FF for a in regs})
     return {"schema": INFO_SCHEMA, "header": header, "records": len(recs),
-            "accesses": sum(1 for r in recs if "bus" not in r), "registers": len(regs),
+            "accesses": sum(1 for r in recs if "bus" not in r and "exc" not in r), "registers": len(regs),
+            "exceptions": {str(k): v for k, v in sorted(exceptions.items())},
             "windows": [hex(w) for w in windows], "bus": bus,
             "i2c_addresses": {hex(k): v for k, v in sorted(addrs7.items())},
             "busiest": sorted(regs.values(), key=lambda e: -(e["reads"] + e["writes"]))[:16]}
@@ -709,14 +737,16 @@ def main(argv=None) -> int:
                 dump(header, recs, f)
             print(json.dumps({"schema": "ladybug.hw-trace-import/1", "output": a.output, "records": len(recs)}))
             return 0 if recs else 1
-        header, recs = load(a.file)
+        header, recs = load(a.file, exc=True)
         obj = info(header, recs)
         if a.json:
             print(json.dumps(obj, indent=1))
         else:
             print(f"{a.file}: {obj['records']} records ({obj['accesses']} register accesses to "
                   f"{obj['registers']} registers in {len(obj['windows'])} windows; "
-                  f"{obj['bus']['i2c']} I2C, {obj['bus']['spi']} SPI transactions)")
+                  f"{obj['bus']['i2c']} I2C, {obj['bus']['spi']} SPI transactions"
+                  + ("; exceptions entered: " + ", ".join(f"{k} x{v}" for k, v in obj["exceptions"].items())
+                     if obj["exceptions"] else "") + ")")
             for e in obj["busiest"][:8]:
                 print(f"  {hex(e['addr'])}: {e['reads']} reads {e['writes']} writes values "
                       + " ".join(hex(v) for v in e["values"]))

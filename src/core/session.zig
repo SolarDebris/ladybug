@@ -856,6 +856,14 @@ pub const Session = struct {
         };
     }
 
+    /// Where the cores send exception events now (core 0's: they all
+    /// share one), so a new sink can pass them on.
+    pub fn eventSink(self: *Session) ?emu.trace.EventSink {
+        return switch (self.coreAt(0).*) {
+            inline else => |*c| c.cpu.trace_events,
+        };
+    }
+
     /// Where the cores send exception entry, return and reset.
     pub fn setEventSink(self: *Session, sink: ?emu.trace.EventSink) void {
         for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {

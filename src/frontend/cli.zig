@@ -30,6 +30,8 @@ pub const Command = enum {
     bdiff,
     // PLAN.md M31 RE-1.
     ci,
+    // PLAN.md M31 RE-2.
+    model,
     help,
     version,
 
@@ -53,6 +55,7 @@ pub const Command = enum {
             .{ "hwtrace", Command.hwtrace },
             .{ "bdiff", Command.bdiff },
             .{ "ci", Command.ci },
+            .{ "model", Command.model },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },

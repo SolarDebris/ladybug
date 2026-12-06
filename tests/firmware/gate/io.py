@@ -30,6 +30,14 @@ M31 ST-6).
                  chip select (nrfx), ESP-IDF's spi_master with DMA (GDMA's
                  SPI2 channel) and i2c_slave answering a master, on the
                  ESP32-C3 and S3
+  model-draft    model_check.py (PLAN.md M31 RE-2): `ladybug model --from-log`
+                 on recordings of the rehosting targets (the G474 bus
+                 application's I2C1 and LPUART1, the AG-7 G474 trial's RCC,
+                 the FE310's UART, MicroPython's TIMER1 with its interrupt),
+                 each draft run in place of the hand-written model against
+                 the recording, the Lua's answers against modelgen's
+                 simulator, whole boards drafted, and drafts carried to the
+                 other G474 firmware (skipped without the images)
   esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
                  (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
                  echo and UDP (the reference build)
@@ -51,6 +59,9 @@ CHECKS = [
     # the C3/S3 I2C as a slave.
     C("cv3-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52-spim3,esp32c3-bus2,esp32s3-bus2"],
       mem=1, est=60),
+    # PLAN.md M31 RE-2: draft models from recordings; skipped without the
+    # images.
+    C("model-draft", [f"{HERE}/model_check.py", "--ladybug", "{lb}"], mem=1, est=90),
     # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
     # io/netpeer.py (no QEMU has it); skipped without the image.
     C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),

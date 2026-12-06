@@ -235,7 +235,13 @@ gets URBs through `"usb"`: `"usbip":
 class traffic), `"record"` the session -- or `"fuzz": true` fuzzes setup
 packets and OUT data from that recording (`fuzz --start pc=<main loop>`).
 A device you have a hardware recording of can be `replay.lua` instead of a
-model (docs/hw-trace.md).
+model (docs/hw-trace.md), or better a draft model of it: `ladybug model
+--from-log REC -M machine.json -o dev.lua --machine-out m2.json` (MCP
+`model_from_log`, `load: true`) writes each register's rule -- read-back,
+fixed bits, status bits that follow a write, a console, the interrupt --
+and replays only what no rule explains; each register's comment says
+which. `--check IMAGE` runs the firmware on it against the recording and
+names the polls it leaves waiting: edit those entries of REGS.
 
 A built-in model needs no Lua for a register you only need to stub:
 `"plugin": "builtin"`, model `constant`, `set`, `passthrough` or
