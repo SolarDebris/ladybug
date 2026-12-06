@@ -8815,6 +8815,78 @@ and not-done lists point at.
   (arch, linux, esp, io, tooling, fuzz) behind the same CLI, `--quick` and
   full tiers kept; each check's duration written to the output, and a
   summary of the slowest, so what slows the gate shows.
+
+  *Done (one commit `M31 ST-6`).* tests/firmware/gate/ is a package of
+  seven area modules -- `engine` (unit, gen-tables, the trace family,
+  optcheck, fastmem, snapshots and readers, instr, replay, memwatch,
+  gdbstub, formats, tracejoin, jit, a-fastmem, irqfz, hazard, run-c/-lua),
+  `fuzz` (fuzz, fuzz-boot, fuzz-bugs), `tooling` (agent, mcp, agent_trial,
+  library, hle, identify, triage, ghidra, analysis, fork, agent_bench,
+  package, bdiff, python, python-harness), `io` (io's four jobs, cv2/cv3-bus,
+  esp32-emac), `arch` (the disassemblers, the differential fuzzers,
+  x86-kvm, the arch-* jobs), `linux` (the kernels, consoles, KVM, AArch32
+  under arm64, snapboot, SeaBIOS) and `esp` (the ESP32/C3/S3 apps, kernels
+  and ISA tests). Each holds its `CHECKS`, its share of the quick tier
+  (`QUICK_TIER`) and of --quick's narrowing (`QUICK`), any check-specific
+  verdict reading (`SUMMARY`: run.py's whitelist and pass floor,
+  determinism, snapshot, unit), and its --list entries as its docstring.
+  gate/__init__.py has `Check`, `C`, `TRACE`, `KERNEL` and the area order;
+  percommit.py keeps the CLI, the pool, the reference traces and the
+  report, and builds `percommit.CHECKS` (and `QUICK_TIER`, `QUICK`,
+  `ARCHES`, `Check`, `C`) from the modules, so `import percommit;
+  percommit.CHECKS` works as before. Nothing in percommit.py names a
+  check any more: a new one goes into its area's module.
+
+  The move was done by a script from the source text (each `C(...)` with
+  the comments above it, verbatim), then checked against the old
+  percommit.py loaded beside the new: the same 138 jobs with the same
+  command, cpu, mem, est, script and group; the same QUICK_TIER and QUICK;
+  the same verdicts from the summary functions on sample outputs; and the
+  same 71 --list entries, word for word. What changes: the report is by
+  area (engine, fuzz, tooling, io, arch, linux, esp; it was the historical
+  order, areas interleaved), so --list prints each area's entries under a
+  `-- area (gate/area.py)` heading; every line of a check that ran ends
+  in `[Ns]` (the arch line its jobs' total, exit-2 skips too; it was only
+  the ordinary lines); and the run ends, before its `N failed, M skipped`
+  line, with `percommit: slowest of N jobs (wall Ws): ...`, the ten
+  slowest jobs. jobs.txt is unchanged.
+
+  Full gate (Debug against the ReleaseFast f6ff3f3 reference, -j 12 on a
+  machine other agents were loading): 0 failed, 0 skipped, wall 1799 s;
+  every check name and line as the gate before the split (run on the ST-4
+  commit) but for the run counts below. The slowest ten jobs:
+
+  | job | s |
+  |---|---|
+  | arch-a64 | 1130 |
+  | instr-observe | 442 |
+  | render | 398 |
+  | fastmem | 355 |
+  | irqfz | 354 |
+  | snapfile | 348 |
+  | arch-v7a | 327 |
+  | arch-riscv64 | 323 |
+  | instr-bench | 314 |
+  | snapshot | 293 |
+
+  arch-a64 is the pole by itself, nearly 3x the next: under load its QEMU
+  oracle runs dominate, and the ST-4 gate's run of it hit the oracle's
+  timeout (2136 s, then 965 s alone). Splitting it into jobs (as arch is
+  by architecture) is the obvious next step; then the per-run sweeps
+  (render, fastmem, snapfile, snapshot, reader: each re-runs the 123-run
+  corpus) are the next ten minutes.
+
+  Found on the way (not fixed, not ST-6's): the trace corpus is 122 runs
+  in a fresh worktree's first gate and 123 after: `fuzz/parser-overflow`'s
+  image (tests/firmware/fuzz/parser.elf) is built by the fuzz checks
+  during the run, not by prebuild(), so the reference traces and the
+  trace/snapshot/reader family see it only from the second gate on
+  (fastmem 248 -> 250, the others 122 -> 123). prebuild() should make it.
+  The ST-4 gate's three failures were the load: esp32-isa's t_smp at its
+  line 723 (the CCOUNT read EX-4 recorded; 4/4 alone on the same build,
+  and on 78a40e6's Debug build), a64-kvm-gicv3-linux's PL031 clock a
+  second apart from QEMU's live run (PASS alone), arch-a64's oracle
+  timeout (28/28 alone).
 - **ST-7. The largest files split when next touched:** lua_plugin.zig
   (bindings, sandbox, scheduling), arm/a/gic.zig (distributor, CPU
   interface, virtual interface, ITS), a64/cpu.zig and riscv/cpu.zig

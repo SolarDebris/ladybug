@@ -59,7 +59,7 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
 | `src/analysis/`, `tools/sigs/` | static analysis: library functions by signature (`identify.zig`, `sigs/`), triage and the static device map (docs/static-analysis.md); data flow, instrumentation and Lua analysis scripts |
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
-| `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
+| `tests/firmware/` | the firmware checks and the gate (`percommit.py`; its checks by area in `gate/`, a new check goes into its area's module) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
 | `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |
 
