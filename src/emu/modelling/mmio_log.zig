@@ -7,7 +7,13 @@
 //!   {"op": "r", "addr": 1073874968, "size": 4, "value": 192, "t": 1234, "pc": 134218000}
 //!
 //! `t` is the machine clock (instructions), `pc` the instruction that made
-//! the access. Only accesses that land on a peripheral (MMIO) or on
+//! the access. Exception entries and returns are lines too (PLAN.md M31
+//! RE-2: what a model drafted from the log learns its interrupt from):
+//!
+//!   {"exc": 53, "event": "enter", "t": 1300, "pc": 134218200}
+//!
+//! `exc` in the architecture's numbering (the trace's events), `pc` where
+//! execution continues (the handler, or the code returned to). Only accesses that land on a peripheral (MMIO) or on
 //! unmapped space are logged, optionally only those inside the windows of
 //! `--mmio-log-range LO-HI` (repeatable). `ladybug diff --reference
 //! hw:FILE` compares this against a recording made on real hardware.
@@ -17,6 +23,7 @@ const Allocator = std.mem.Allocator;
 const space_mod = @import("../space.zig");
 const AddressSpace = space_mod.AddressSpace;
 const Access = space_mod.Access;
+const trace = @import("../trace.zig");
 
 pub const Range = struct { lo: u64, hi: u64 };
 
@@ -27,6 +34,11 @@ pub const MmioLog = struct {
     count: u64 = 0,
     /// The machine clock, read per access.
     clock: ?*const u64 = null,
+    /// Exception lines written.
+    exceptions: u64 = 0,
+    /// The event sink that was there before `eventSink` took its place
+    /// (a binary trace's): every event goes on to it.
+    next: ?trace.EventSink = null,
 
     pub fn init(space: *AddressSpace, out: *std.Io.Writer, ranges: []const Range) MmioLog {
         return .{ .space = space, .out = out, .ranges = ranges };
@@ -38,6 +50,27 @@ pub const MmioLog = struct {
 
     pub fn hook(self: *MmioLog) space_mod.Hook {
         return .{ .ctx = self, .func = onAccess };
+    }
+
+    /// The sink for the cores' exception events: a line per entry and
+    /// return, then on to `next`.
+    pub fn eventSink(self: *MmioLog) trace.EventSink {
+        return .{ .ctx = self, .func = onEvent };
+    }
+
+    fn onEvent(ctx: *anyopaque, e: trace.Event) void {
+        const self: *MmioLog = @ptrCast(@alignCast(ctx));
+        const what: ?[]const u8 = switch (e.kind) {
+            .exception_entry => "enter",
+            .exception_return => "return",
+            else => null,
+        };
+        if (what) |w| {
+            const t: u64 = if (self.clock) |c| c.* else 0;
+            self.out.print("{{\"exc\": {d}, \"event\": \"{s}\", \"t\": {d}, \"pc\": {d}}}\n", .{ e.number, w, t, e.to }) catch {};
+            self.exceptions += 1;
+        }
+        if (self.next) |n| n.emit(e);
     }
 
     fn wanted(self: *const MmioLog, addr: u64) bool {
@@ -114,6 +147,32 @@ test "mmio log: device accesses as hw-trace lines, filtered by range" {
     try testing.expectEqualStrings(
         "{\"op\": \"r\", \"addr\": 1073741828, \"size\": 4, \"value\": 68, \"t\": 0, \"pc\": 0}\n" ++
             "{\"op\": \"w\", \"addr\": 1073741832, \"size\": 2, \"value\": 4660, \"t\": 0, \"pc\": 0}\n",
+        w.buffered(),
+    );
+    // Exception entries and returns are lines, and go on to the sink
+    // that was there before.
+    const Count = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, e: trace.Event) void {
+            _ = e;
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.n += 1;
+        }
+    };
+    var cnt: Count = .{};
+    log.next = .{ .ctx = &cnt, .func = Count.f };
+    var clk: u64 = 77;
+    log.clock = &clk;
+    w.end = 0;
+    const sink = log.eventSink();
+    sink.emit(.{ .kind = .exception_entry, .number = 53, .from = 0x100, .to = 0x200 });
+    sink.emit(.{ .kind = .reset });
+    sink.emit(.{ .kind = .exception_return, .number = 53, .from = 0x210, .to = 0x100 });
+    try testing.expectEqual(@as(u32, 3), cnt.n);
+    try testing.expectEqual(@as(u64, 2), log.exceptions);
+    try testing.expectEqualStrings(
+        "{\"exc\": 53, \"event\": \"enter\", \"t\": 77, \"pc\": 512}\n" ++
+            "{\"exc\": 53, \"event\": \"return\", \"t\": 77, \"pc\": 256}\n",
         w.buffered(),
     );
     try testing.expectEqual(Range{ .lo = 0x10, .hi = 0x1f }, parseRange("0x10+16").?);

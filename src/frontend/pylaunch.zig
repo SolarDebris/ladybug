@@ -22,7 +22,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 
-pub const Tool = enum { mcp, diff, hwtrace, bdiff };
+pub const Tool = enum { mcp, diff, hwtrace, bdiff, model };
 
 fn exists(io: Io, path: []const u8) bool {
     Io.Dir.accessAbsolute(io, path, .{}) catch return false;
@@ -82,6 +82,7 @@ pub fn exec(gpa: Allocator, io: Io, env: *std.process.Environ.Map, tool: Tool, a
         .diff => "ladybug.diff",
         .hwtrace => "ladybug.hwtrace",
         .bdiff => "ladybug.bdiff",
+        .model => "ladybug.modelgen",
     } });
     try argv.appendSlice(gpa, args);
     try err.flush();
