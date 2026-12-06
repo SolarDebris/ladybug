@@ -8,7 +8,7 @@ const std = @import("std");
 
 pub const kvm = @import("kvm.zig");
 
-pub const mem = @import("mem.zig");
+pub const mem = @import("core/mem.zig");
 pub const arch = @import("arch/x86_64.zig");
 pub const arm = @import("arch/arm.zig");
 /// The M-profile ARM frontend (Cortex-M0 to M7).
@@ -20,54 +20,54 @@ pub const riscv = @import("arch/riscv.zig");
 pub const xtensa = @import("arch/xtensa.zig");
 /// The x86 frontend's decoder and disassembler (16-, 32- and 64-bit).
 pub const x86 = @import("arch/x86.zig");
-pub const loader = @import("loader.zig");
+pub const loader = @import("core/loader.zig");
 /// Firmware containers: Intel HEX, S-records, uImage, FIT, Android boot.
-pub const image_formats = @import("image_formats.zig");
-pub const fdt = @import("fdt.zig");
+pub const image_formats = @import("core/image_formats.zig");
+pub const fdt = @import("core/fdt.zig");
 /// Finding a raw image's load address (`--base auto`).
-pub const basefind = @import("basefind.zig");
+pub const basefind = @import("analysis/basefind.zig");
 /// `ladybug inspect`.
-pub const inspect = @import("inspect.zig");
-pub const devices = @import("devices.zig");
-pub const machine = @import("machine.zig");
-pub const snapshot = @import("snapshot.zig");
+pub const inspect = @import("analysis/inspect.zig");
+pub const devices = @import("core/devices.zig");
+pub const machine = @import("core/machine.zig");
+pub const snapshot = @import("core/snapshot.zig");
 /// KVM to the interpreter: `emu --from-kvm` and `kvmcheck` (x86).
-pub const x86_kvm = @import("x86_kvm.zig");
-pub const dump = @import("dump.zig");
+pub const x86_kvm = @import("core/x86_kvm.zig");
+pub const dump = @import("core/dump.zig");
 pub const ir = @import("ir.zig");
 pub const emu = @import("emu.zig");
-pub const session = @import("session.zig");
-pub const snaptree = @import("snaptree.zig");
-pub const emu_debug = @import("emu_debug.zig");
+pub const session = @import("core/session.zig");
+pub const snaptree = @import("core/snaptree.zig");
+pub const emu_debug = @import("frontend/emu_debug.zig");
 /// The GDB stub over the emu debugger (`emu --gdb`).
-pub const gdbstub = @import("gdbstub.zig");
-pub const instrument = @import("instrument.zig");
-pub const lua_instr = @import("lua_instr.zig");
-pub const hle = @import("hle.zig");
+pub const gdbstub = @import("frontend/gdbstub.zig");
+pub const instrument = @import("analysis/instrument.zig");
+pub const lua_instr = @import("analysis/lua_instr.zig");
+pub const hle = @import("rehost/hle.zig");
 /// Reverse execution for a driven session (PLAN.md M28 AN-2).
-pub const timeline = @import("timeline.zig");
+pub const timeline = @import("core/timeline.zig");
 /// Data-flow queries over the taint tracker (PLAN.md M28 AN-1).
-pub const dataflow = @import("dataflow.zig");
-pub const capi = @import("capi.zig");
+pub const dataflow = @import("analysis/dataflow.zig");
+pub const capi = @import("frontend/capi.zig");
 /// Host calls outside the KVM layer, portable to a non-Linux build (PLAN.md M28 PK-1).
-pub const host = @import("host.zig");
-pub const debugger = @import("debugger.zig");
-pub const cli = @import("cli.zig");
+pub const host = @import("core/host.zig");
+pub const debugger = @import("frontend/debugger.zig");
+pub const cli = @import("frontend/cli.zig");
 /// `--json` output (PLAN.md M27 AG-1).
-pub const agent_json = @import("agent_json.zig");
+pub const agent_json = @import("frontend/agent_json.zig");
 /// The calling conventions the fuzzer needs (PLAN.md M28 FZ-3..5).
-pub const fuzz_abi = @import("fuzz_abi.zig");
+pub const fuzz_abi = @import("fuzz/fuzz_abi.zig");
 /// CMSIS-SVD (PLAN.md M27 AG-2).
-pub const svd = @import("svd.zig");
+pub const svd = @import("analysis/svd.zig");
 /// `ladybug scaffold` (PLAN.md M27 AG-3).
-pub const scaffold = @import("scaffold.zig");
-pub const modellib = @import("modellib.zig");
+pub const scaffold = @import("rehost/scaffold.zig");
+pub const modellib = @import("rehost/modellib.zig");
 /// `ladybug mcp` and `ladybug diff`: the Python package (PLAN.md M27 AG-4/5).
-pub const pylaunch = @import("pylaunch.zig");
+pub const pylaunch = @import("frontend/pylaunch.zig");
 /// `ladybug identify`: library functions by signature (PLAN.md M28 RH-3).
-pub const identify = @import("identify.zig");
+pub const identify = @import("analysis/identify.zig");
 /// `ladybug triage`: what an image is, statically (PLAN.md M28 RH-4).
-pub const triage = @import("triage.zig");
+pub const triage = @import("analysis/triage.zig");
 
 pub const GuestMemory = mem.GuestMemory;
 pub const CpuMode = arch.CpuMode;

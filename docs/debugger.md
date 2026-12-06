@@ -3,7 +3,7 @@
 `ladybug emu --debug` (`-i`) stops before the first instruction and gives
 you a prompt; `--break ADDR` (`-b`, repeatable) runs until that address
 instead. Both take the same commands, and so does `ladybug run -i` on a
-KVM guest, which shares the REPL (`src/debugger.zig`) over a smaller set
+KVM guest, which shares the REPL (`src/frontend/debugger.zig`) over a smaller set
 of them.
 
     ladybug emu -M board.json -b main fw.elf

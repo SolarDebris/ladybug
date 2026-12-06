@@ -115,7 +115,7 @@ pub const EventKind = enum(u8) {
     exception_entry = 1,
     exception_return = 2,
     reset = 3,
-    /// A call replaced by a high-level handler (src/hle.zig): `number` the
+    /// A call replaced by a high-level handler (src/rehost/hle.zig): `number` the
     /// replacement's index, `from` the function, `to` the return address.
     hle = 4,
     _,

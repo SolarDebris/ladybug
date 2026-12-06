@@ -8,8 +8,8 @@
 const std = @import("std");
 
 const emu = @import("../../emu.zig");
-const loader = @import("../../loader.zig");
-const session = @import("../../session.zig");
+const loader = @import("../../core/loader.zig");
+const session = @import("../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;

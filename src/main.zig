@@ -4,7 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const ladybug = @import("ladybug");
-const hostprof = @import("hostprof.zig");
+const hostprof = @import("frontend/hostprof.zig");
 
 const cli = ladybug.cli;
 const loader = ladybug.loader;
@@ -344,13 +344,13 @@ fn dispatch(
         .trace => cmdTrace(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
         .emu => cmdEmu(gpa, io, rest, out, err),
-        .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
+        .fuzz => @import("fuzz/fuzz_cli.zig").run(gpa, io, rest, out, err),
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .identify => ladybug.identify.run(gpa, io, rest, out, err),
         .triage => ladybug.triage.run(gpa, io, rest, out, err),
         .kvmcheck => if (ladybug.host.is_linux) cmdKvmcheck(gpa, io, rest, out, err) else kvmOnly(err),
-        // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
+        // Python over the C API (src/frontend/pylaunch.zig): an MCP server on stdio,
         // and the first divergence from a reference.
         .mcp => blk: {
             out.flush() catch {};
@@ -982,7 +982,7 @@ fn emuRun(
         };
         s.sys.space.console_in.reset(console_data);
     }
-    // Console input with a timeline (src/emu/input_log.zig): replayed from
+    // Console input with a timeline (src/emu/io/input_log.zig): replayed from
     // a log, recorded to one, or live -- which keeps it in memory, so the
     // debugger's reverse execution feeds the input at the times it came.
     const InputLog = ladybug.emu.input_log;

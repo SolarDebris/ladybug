@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The signatures `ladybug identify` compiles in (src/sigs/*.sig.gz), from
+# The signatures `ladybug identify` compiles in (src/analysis/sigs/*.sig.gz), from
 # pinned sources (PLAN.md M28 RH-3). Each input is pinned by SHA-256 (the
 # toolchains' release tarballs, GitHub tarballs by commit) or, for ESP-IDF,
 # by the tag firmware/build_esp32c3.sh installs.
@@ -35,7 +35,7 @@ REPO="$(cd "$HERE/../.." && pwd)"
 IMG="$REPO/firmware/images"
 WORK="${1:-${TMPDIR:-/tmp}/ladybug-sigs}"
 DL="$WORK/dl"
-OUT="$REPO/src/sigs"
+OUT="$REPO/src/analysis/sigs"
 GEN=(python3 "$HERE/gen_sigs.py")
 mkdir -p "$DL" "$WORK/src" "$WORK/obj" "$WORK/sig" "$OUT"
 

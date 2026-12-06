@@ -648,7 +648,7 @@ def test_machine_json_leaves_no_file_behind(lb, tmp_path):
     exclusively and deleted before lb_open returns."""
     import glob
 
-    # Where lb_open writes it: $TMPDIR, else /tmp (src/capi.zig, tmpDir).
+    # Where lb_open writes it: $TMPDIR, else /tmp (src/frontend/capi.zig, tmpDir).
     pattern = os.path.join(os.environ.get("TMPDIR") or "/tmp", "ladybug-capi-*.json")
     before = set(glob.glob(pattern))
     with open(MACHINE) as f:

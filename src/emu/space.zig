@@ -17,8 +17,8 @@ const Allocator = std.mem.Allocator;
 
 const interp = @import("../ir/interp.zig");
 const MemOp = @import("../ir/op.zig").MemOp;
-const mmio_model = @import("mmio_model.zig");
-const input_log = @import("input_log.zig");
+const mmio_model = @import("modelling/mmio_model.zig");
+const input_log = @import("io/input_log.zig");
 
 /// Pages for dirty tracking and code invalidation. 4 KiB matches the host and
 /// is fine-grained enough that a fuzz input dirties a handful, not thousands.

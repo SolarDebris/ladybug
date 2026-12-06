@@ -8,7 +8,7 @@ A run can be watched and steered from outside the guest:
 
 `--script` may be repeated; each script gets its own sandbox and they run
 in the order given. All three are built on one set of hooks
-(`src/instrument.zig`), the same ones the C API exposes, so what a script
+(`src/analysis/instrument.zig`), the same ones the C API exposes, so what a script
 sees is what any other observer would.
 
 ## A script
@@ -195,7 +195,7 @@ address.
 
 ## The same hooks from Zig and C
 
-`src/instrument.zig` is the core: a `Hook` is a set of callbacks plus a
+`src/analysis/instrument.zig` is the core: a `Hook` is a set of callbacks plus a
 filter (which pcs, which address ranges), and a `Ctx` is what a callback
 is handed -- registers by name, memory, the pc, `stopRun`, the log. The
 engine settles any deferred writes before calling a hook, so the state a

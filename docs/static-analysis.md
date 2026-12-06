@@ -36,7 +36,7 @@ decide. Then:
 
 ### The signatures
 
-Compiled into the binary from `src/sigs/*.sig.gz`, which
+Compiled into the binary from `src/analysis/sigs/*.sig.gz`, which
 `tools/sigs/build_sigs.sh [WORK]` regenerates from pinned sources (each
 input's SHA-256 is in the script):
 

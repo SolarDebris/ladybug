@@ -33,7 +33,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const trace = @import("trace.zig");
-const device = @import("device.zig");
+const device = @import("plugins/device.zig");
 const system = @import("system.zig");
 
 pub const magic = "LBSNAP\x00\x00";

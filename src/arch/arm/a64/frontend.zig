@@ -6,14 +6,14 @@ const std = @import("std");
 const Io = std.Io;
 
 const emu = @import("../../../emu.zig");
-const loader = @import("../../../loader.zig");
-const session = @import("../../../session.zig");
+const loader = @import("../../../core/loader.zig");
+const session = @import("../../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const cpu_mod = @import("cpu.zig");
-const regs = @import("../../../gdbstub/regs.zig");
+const regs = @import("../../../frontend/gdbstub/regs.zig");
 
 pub const name = "arm-a64";
 pub const arch_names = "armv8a";
@@ -202,7 +202,7 @@ pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !
     try disas.listing(w, bytes, addr);
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's AArch64 core
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's AArch64 core
 /// (CPSR as SPSR holds PSTATE) and FPU features, V<n> over the state's
 /// two words of Q<n>.
 pub const gdb = struct {
