@@ -2723,11 +2723,11 @@ test "random code runs to a stop without a panic" {
         var space = AddressSpace.init(t.allocator);
         defer space.deinit();
         try space.addRam("ram", 0, 0x10000);
-        try @import("tests.zig").identityMap(&space);
+        try @import("gen/tests.zig").identityMap(&space);
         var code: [4096]u8 = undefined;
         rnd.bytes(&code);
         try space.writeBytes(0x1000, &code);
-        var e = @import("tests.zig").longMode(0x1000);
+        var e = @import("gen/tests.zig").longMode(0x1000);
         for (&e.r) |*r| r.* = if (rnd.boolean()) rnd.int(u64) else rnd.uintLessThan(u64, 0x10000);
         e.r[4] = 0x8000;
         e.rflags = 2 | (rnd.int(u64) & 0x8d5);
@@ -2769,7 +2769,7 @@ test "long mode: a #PF is delivered with its error code and CR2" {
     var space = AddressSpace.init(t.allocator);
     defer space.deinit();
     try space.addRam("ram", 0, 0x10000);
-    const tests = @import("tests.zig");
+    const tests = @import("gen/tests.zig");
     try tests.identityMap(&space);
     // A 4 KiB page table for the first 2 MiB with page 5 not present.
     var q: [8]u8 = undefined;
@@ -2828,7 +2828,7 @@ const SysTest = struct {
 
     fn run(code: []const u8, setup: ?*const fn (*Entry) void) !*SysTest {
         const t = std.testing;
-        const tests = @import("tests.zig");
+        const tests = @import("gen/tests.zig");
         const self = try t.allocator.create(SysTest);
         self.space = AddressSpace.init(t.allocator);
         try self.space.addRam("ram", 0, 0x20000);

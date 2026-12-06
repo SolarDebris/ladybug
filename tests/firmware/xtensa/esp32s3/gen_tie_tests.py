@@ -4,7 +4,7 @@
     gen_tie_tests.py OUTDIR
 
 Writes t_tie0.S .. t_tieN.S: every TIE opcode the fork translates
-(src/arch/xtensa/tie_esp32s3.zig, from translate_tie_esp32s3.c), each
+(src/arch/xtensa/gen/tie_esp32s3.zig, from translate_tie_esp32s3.c), each
 several times with random operands -- Q registers (aliasing allowed),
 immediates from the operand's own encodings, address registers in the
 test's buffer, data registers random -- from a fixed seed. Each case loads
@@ -23,7 +23,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
-ISA = os.path.join(REPO, "src", "arch", "xtensa", "tie_esp32s3.zig")
+ISA = os.path.join(REPO, "src", "arch", "xtensa", "gen", "tie_esp32s3.zig")
 SEED = 0x53e3
 PER_OP = 3
 FILES = 5

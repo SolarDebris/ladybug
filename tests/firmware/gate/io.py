@@ -1,0 +1,61 @@
+"""The gate's checks of the target's world: buses, recorded hardware,
+networking and USB, and the bus controllers and EMAC no QEMU models (PLAN.md
+M31 ST-6).
+
+--list's entries:
+
+  io             io_check.py: the target's world (PLAN.md M28 W4) on
+                 firmware/build_io.sh's images, as jobs on one line --
+                 io (bus: an STM32G474 HAL application with the library's
+                 I2C/SPI and busdev's EEPROM, sensor, SSD1306 and NOR
+                 flash holding FAT and LittleFS, host files written back,
+                 the display's PNG), io-hw (recorded hardware: every
+                 importer, diff --ref hw: agreeing and each divergence
+                 kind, bus-level compares, the replay model), io-net
+                 (lwIP on the MPS2-AN385's LAN9118: a scripted peer's
+                 ARP, pings, TCP echo and UDP over a socket on ladybug and
+                 on QEMU, a pcap replayed twice to the same bytes, packet
+                 fuzzing finding the planted overflow, TAP refused with the
+                 reason), io-usb (PLAN.md M28 IO-3: ST's USB Device
+                 library CDC-ACM on the F407's OTG_FS, stm32_otg.lua,
+                 exported over USB/IP and enumerated by a user-mode client
+                 with CDC echoes and an unlink; the session recorded as a
+                 seed; fuzzing it finds the planted overflow at the same
+                 exec twice and the crash replays) (skipped without the
+                 images; ~2 min)
+  cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
+                 S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
+                 app's console and hwtrace lines (no QEMU models them)
+  cv3-bus        bus_check.py: M30 CV-3's -- the nRF52840's SPIM3 hardware
+                 chip select (nrfx), ESP-IDF's spi_master with DMA (GDMA's
+                 SPI2 channel) and i2c_slave answering a master, on the
+                 ESP32-C3 and S3
+  esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
+                 (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
+                 echo and UDP (the reference build)
+"""
+
+from . import C, HERE
+
+CHECKS = [
+    # PLAN.md M28 W4 (IO-1..IO-4): one line, a job per part.
+    C("io", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "bus"], group="io", est=30),
+    C("io-hw", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "hw"], group="io", est=60),
+    C("io-net", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "net"], group="io", est=40),
+    C("io-usb", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "usb"], group="io", est=150),
+    # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
+    # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
+    # on busdev.lua's devices; skipped without the images.
+    C("cv2-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52,esp32c3,esp32s3"], mem=1, est=60),
+    # ... and M30 CV-3's: SPIM3's hardware chip select, GP-SPI2 by GDMA,
+    # the C3/S3 I2C as a slave.
+    C("cv3-bus", [f"{HERE}/bus_check.py", "--ladybug", "{lb}", "--only", "nrf52-spim3,esp32c3-bus2,esp32s3-bus2"],
+      mem=1, est=60),
+    # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
+    # io/netpeer.py (no QEMU has it); skipped without the image.
+    C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),
+]
+
+QUICK_TIER = ()
+QUICK = {}
+SUMMARY = {}

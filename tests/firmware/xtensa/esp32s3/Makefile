@@ -8,7 +8,7 @@ CROSS := $(XT_ESP)/xtensa-esp32s3-elf-
 GEN := t_tie0 t_tie1 t_tie2 t_tie3 t_tie4
 TESTS := t_smoke $(GEN)
 OUT := build
-TABLE := ../../../../src/arch/xtensa/tie_esp32s3.zig
+TABLE := ../../../../src/arch/xtensa/gen/tie_esp32s3.zig
 
 all: $(TESTS:%=$(OUT)/%.elf)
 

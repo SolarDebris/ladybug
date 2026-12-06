@@ -50,7 +50,7 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `src/emu/` | the engine: address space (`space.zig`), engine and block cache, chaining, the system, traces, snapshot files, coverage; `emu/modelling/` the MMIO report and inferred models, `emu/plugins/` Lua and native plugins, `emu/io/` USB, network, host I/O, console input |
 | `src/fuzz/` | the fuzzer, crash buckets and triage, the sanitizer, `ladybug fuzz` |
 | `src/rehost/` | scaffold, the model library, high-level handlers |
-| `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86`; the contract each meets, and the checklist for adding one, is docs/frontends.md (checked at compile time by `src/emu/contract.zig`) |
+| `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86`; the contract each meets, and the checklist for adding one, is docs/frontends.md (checked at compile time by `src/emu/contract.zig`); a frontend's generated tables and tests in its `gen/`, written by `tools/gen_*.py` (do not edit; the gate's gen-tables check regenerates them) |
 | `src/ir/` | the IR, its optimiser, interpreter and JIT (docs/ir.md) |
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
 | `plugins/` | shipped peripheral models (Lua, C); `plugins/lib/` the model library scaffold wires in (docs/model-library.md), `plugins/hle/` the high-level handler libraries (docs/hle.md) |
@@ -59,7 +59,7 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
 | `src/analysis/`, `tools/sigs/` | static analysis: library functions by signature (`identify.zig`, `sigs/`), triage and the static device map (docs/static-analysis.md); data flow, instrumentation and Lua analysis scripts |
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
-| `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
+| `tests/firmware/` | the firmware checks and the gate (`percommit.py`; its checks by area in `gate/`, a new check goes into its area's module) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
 | `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |
 

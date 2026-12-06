@@ -1229,7 +1229,7 @@ test "SRS and RFE: T32 forms decode as their A32 twins" {
 }
 
 test "what QEMU's max adds to AArch32 decodes with max alone and prints as the reference does" {
-    const cases = @import("max_disas_tests.zig").cases;
+    const cases = @import("gen/max_disas_tests.zig").cases;
     const disas = @import("disas.zig");
     const maxfp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true };
     const v8fp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true, .v8 = true };
@@ -1255,7 +1255,7 @@ test "what QEMU's max adds to AArch32 decodes with max alone and prints as the r
 }
 
 test "ARMv8-A's AArch32 additions decode on ARMv8 alone and print as capstone does" {
-    const cases = @import("v8_disas_tests.zig").cases;
+    const cases = @import("gen/v8_disas_tests.zig").cases;
     const disas = @import("disas.zig");
     const v8fp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true, .v8 = true };
     const v7fp = decode.vfp.Features{ .double = true, .d32 = true, .neon = true };

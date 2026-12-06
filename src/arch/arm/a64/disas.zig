@@ -6,11 +6,11 @@
 //! holds every line it does print to capstone's.
 //!
 //! The names of system registers, SYS operations, hints, barriers and
-//! PSTATE fields come from `sysnames.zig`, generated from capstone.
+//! PSTATE fields come from `gen/sysnames.zig`, generated from capstone.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
-const names = @import("sysnames.zig");
+const names = @import("gen/sysnames.zig");
 
 const Error = Writer.Error;
 
