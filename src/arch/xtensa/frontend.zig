@@ -129,12 +129,8 @@ pub const Esp32 = struct {
 
     pub const name = "xtensa_esp32";
     pub const arch_names = "xtensa (cpu esp32)";
-    /// Espressif's fork's round-robin (QEMU 9.2's: session.zig's
-    /// `Smp.fork`), its kicks the running core's alone (`Smp.kick_one`):
-    /// the S3's kick-all made the console further from the fork's (PLAN.md
-    /// M29 EX-1).
-    pub const rr_fork = {};
-    pub const rr_kick_one = {};
+    // Its cores take turns as the machine file's "schedule" says
+    // (emu/schedule.zig; by default `esp_fork_kick_one`, PLAN.md M31 ST-3).
     pub const Cpu = C.Cpu;
     pub const State = cpu_mod.State;
     pub const status_reg = "ps";
@@ -279,9 +275,8 @@ pub const Esp32s3 = struct {
 
     pub const name = "xtensa_esp32s3";
     pub const arch_names = "xtensa (cpu esp32s3)";
-    /// Espressif's fork's round-robin (QEMU 9.2's: session.zig's
-    /// `Smp.fork`), as -M esp32s3's traces show it.
-    pub const rr_fork = {};
+    // Its cores take turns as the machine file's "schedule" says
+    // (emu/schedule.zig; by default `esp_fork`, PLAN.md M31 ST-3).
     pub const Cpu = C.Cpu;
     pub const State = cpu_mod.State;
     pub const status_reg = "ps";

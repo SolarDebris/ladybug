@@ -32,6 +32,7 @@ const usbdev = @import("../emu/io/usbdev.zig");
 const Allocator = std.mem.Allocator;
 
 const UnmappedPolicy = @import("../emu/space.zig").UnmappedPolicy;
+pub const Schedule = @import("../emu/schedule.zig").Schedule;
 const inject = @import("../emu/modelling/inject.zig");
 
 /// The most cores a machine may have (`Machine.cpus`).
@@ -205,6 +206,10 @@ pub const Machine = struct {
     /// ACLINT's mtime frequency (virt's is 10 MHz) and `boot_ticks` the
     /// reset ROM's 6 instructions.
     timebase: ?Timebase = null,
+    /// How several cores take turns ("schedule": "qemu-rr-icount",
+    /// "qemu-rr", "esp-fork", "esp-fork-kick-one", "single"; PLAN.md M31
+    /// ST-3). Without it, `Schedule.default`: today's for the machine.
+    schedule: Schedule = .single,
     /// MIPS Malta, a Linux boot: the kernel command line (argv[1] of the
     /// PROM environment QEMU's -append fills), and the environment's
     /// "rngseed" (64 hex digits; QEMU makes it from -seed).
@@ -461,7 +466,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
         "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
         "entry_state",          "exception_levels", "cpus",     "initrd",
-        "hle",
+        "hle",                  "schedule",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -610,6 +615,16 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             },
         };
     }
+    if (try optString(obj, "schedule", diag)) |v| {
+        m.schedule = Schedule.parse(v) orelse {
+            diag.set("schedule (one of qemu-rr-icount, qemu-rr, esp-fork, esp-fork-kick-one, single)", .{});
+            return Error.BadValue;
+        };
+        if (m.schedule.refusal(m.cpus, m.timebase != null)) |why| {
+            diag.set("schedule: {s}", .{why});
+            return Error.BadValue;
+        }
+    } else m.schedule = Schedule.default(m.cpus, m.arch, m.cpu, m.timebase != null);
     m.cmdline = try optString(obj, "cmdline", diag) orelse "";
     m.rngseed = try optString(obj, "rngseed", diag);
     m.entry_state = try optString(obj, "entry_state", diag);
@@ -1280,6 +1295,36 @@ test "a bad interrupts config is rejected, not a panic" {
     , &diag));
     try testing.expectError(Error.BadValue, parse(testing.allocator,
         \\{ "arch": "armv7m", "memory": [], "interrupts": { "irqs": [4294967295] } }
+    , &diag));
+}
+
+test "a schedule is named, or the machine's default; one that does not fit is refused (PLAN.md M31 ST-3)" {
+    var diag = Diagnostic{};
+    var a = try parse(testing.allocator,
+        \\{ "arch": "armv8a", "memory": [], "cpus": 2, "schedule": "qemu-rr" }
+    , &diag);
+    try testing.expectEqual(Schedule.qemu_rr, a.schedule);
+    a.deinit();
+    var b = try parse(testing.allocator,
+        \\{ "arch": "xtensa", "cpu": "esp32s3", "memory": [], "cpus": 2,
+        \\  "timebase": { "tick_ns": 8, "count_hz": 10000000 } }
+    , &diag);
+    try testing.expectEqual(Schedule.esp_fork, b.schedule);
+    b.deinit();
+    var c = try parse(testing.allocator,
+        \\{ "arch": "armv7a", "memory": [] }
+    , &diag);
+    try testing.expectEqual(Schedule.single, c.schedule);
+    c.deinit();
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv8a", "memory": [], "cpus": 2, "schedule": "qemu-rr-icount" }
+    , &diag));
+    try testing.expectEqualStrings("schedule: \"qemu-rr-icount\" needs a \"timebase\" (QEMU's -icount)", diag.fieldName());
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv8a", "memory": [], "schedule": "esp-fork" }
+    , &diag));
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv8a", "memory": [], "cpus": 2, "schedule": "mttcg" }
     , &diag));
 }
 

@@ -737,7 +737,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.cfg.cpus > 1 }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.space.schedule.takesTurns() }, @truncate(at), m, max_insns, b);
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -1881,19 +1881,18 @@ pub const Cpu = struct {
                 // as QEMU's *_all_cpus do; with one they are the local ones.
                 // QEMU 11 does this through async_run_on_cpu on the others
                 // and async_safe_run_on_cpu on this one, whose cpu_exit kicks
-                // every vCPU; the A64 core models that kick (PLAN.md M29
-                // EX-1, judged against QEMU's -icount turn lists), and so
-                // does this one with exact time (a timebase: QEMU's -icount,
-                // PLAN.md M30 EX-4 -- whose armv7 boot spends 31 guest
-                // seconds in free_initmem's flush_tlb_kernel_range, a
-                // TLBIMVAAIS and a kick per page while the other core
-                // spins in stop_machine, as QEMU's does). Without one it
-                // does not: its reference runs without -icount, its turns
-                // bounded by host time, and a kick per page made armv7-smp2
-                // take 600 s to its prompt (PLAN.md M29 SP-3).
+                // every vCPU; the machine's schedule says whether that kick
+                // is modelled (`kickOnBroadcastTlbi`, PLAN.md M31 ST-3): on
+                // QEMU's -icount, yes (PLAN.md M30 EX-4 -- whose armv7 boot
+                // spends 31 guest seconds in free_initmem's
+                // flush_tlb_kernel_range, a TLBIMVAAIS and a kick per page
+                // while the other core spins in stop_machine, as QEMU's
+                // does); without it, no: its reference turns are bounded by
+                // host time, and a kick per page made armv7-smp2 take 600 s
+                // to its prompt (PLAN.md M29 SP-3).
                 if (self.peers) |p| if (crm == 3) {
                     for (p.cpus[0..p.n]) |o| if (o != self) o.tlbMaint(op2, v);
-                    if (self.cfg.exact_time) self.space.kickRunning(null);
+                    if (self.space.schedule.kickOnBroadcastTlbi()) self.space.kickRunning(null);
                 };
                 self.tlbMaint(op2, v);
             },
@@ -2193,10 +2192,11 @@ pub const Cpu = struct {
     }
 };
 
-test "two cores: an Inner Shareable TLBI reaches the other core's TLB and kicks no core" {
+test "two cores on qemu-rr: an Inner Shareable TLBI reaches the other core's TLB and kicks no core" {
     const gpa = std.testing.allocator;
     var space = AddressSpace.init(gpa);
     defer space.deinit();
+    space.schedule = .qemu_rr;
     const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2 };
     const c0 = try Cpu.create(gpa, &space, cfg);
     defer c0.destroy(gpa);
@@ -2220,10 +2220,11 @@ test "two cores: an Inner Shareable TLBI reaches the other core's TLB and kicks 
     try std.testing.expectEqual(@as(u32, 0), kicks.n);
 }
 
-test "two cores with exact time: an Inner Shareable TLBI kicks every core, as QEMU 11's async_safe_run_on_cpu (PLAN.md M30 EX-4)" {
+test "two cores on qemu-rr-icount: an Inner Shareable TLBI kicks every core, as QEMU 11's async_safe_run_on_cpu (PLAN.md M30 EX-4)" {
     const gpa = std.testing.allocator;
     var space = AddressSpace.init(gpa);
     defer space.deinit();
+    space.schedule = .qemu_rr_icount;
     const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2, .exact_time = true };
     const c0 = try Cpu.create(gpa, &space, cfg);
     defer c0.destroy(gpa);
@@ -2251,6 +2252,7 @@ test "WFE, SEV and SEVL as QEMU 11's helpers: an event taken, the monitor, a hal
     const gpa = std.testing.allocator;
     var space = AddressSpace.init(gpa);
     defer space.deinit();
+    space.schedule = .qemu_rr_icount;
     try space.addRam("ram", 0x4000_0000, 0x10000);
     const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2, .psci = true };
     const c0 = try Cpu.create(gpa, &space, cfg);
@@ -2294,6 +2296,7 @@ test "the A32 generic timer on exact time: QEMU's timer list -- an IMASK change 
     const gpa = std.testing.allocator;
     var space = AddressSpace.init(gpa);
     defer space.deinit();
+    space.schedule = .qemu_rr_icount;
     const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2, .exact_time = true };
     const c0 = try Cpu.create(gpa, &space, cfg);
     defer c0.destroy(gpa);
