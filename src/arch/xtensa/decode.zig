@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const Config = @import("config.zig").Config;
-pub const tie_isa = @import("tie_esp32s3.zig");
+pub const tie_isa = @import("gen/tie_esp32s3.zig");
 
 pub const Op = enum {
     invalid,

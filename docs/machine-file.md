@@ -248,7 +248,7 @@ its QEMU fork's `-M esp32s3` models it (PLAN.md M23, ESP-3;
 `machines/esp32s3.json`). Both cores are the fork's `esp32s3` LX7: the ESP32's
 options less the DFP accelerator, plus SALT/SALTU, ERACCESS and the TIE (the
 vector unit's Q0-Q7, accumulators and GPIO_OUT; its instructions decoded from
-the fork's libisa tables, `src/arch/xtensa/tie_esp32s3.zig`). Both run from
+the fork's libisa tables, `src/arch/xtensa/gen/tie_esp32s3.zig`). Both run from
 power-on (the APP_CPU's ROM polls SYSTEM_CORE_1_CONTROL_1 for its entry). The
 core maps the interrupt matrix at 0x600c2000 and RTC_CNTL at 0x60008000
 (`src/arch/xtensa/esp32s3.zig`: the software resets and stalls, a core reset

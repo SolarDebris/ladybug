@@ -13,7 +13,7 @@ pub const board = @import("x86/board.zig");
 pub const fw_cfg = @import("x86/fw_cfg.zig");
 pub const pc = @import("x86/pc.zig");
 pub const kvm_state = @import("x86/kvm_state.zig");
-pub const tests = @import("x86/tests.zig");
+pub const tests = @import("x86/gen/tests.zig");
 
 pub const Cpu = cpu.Cpu;
 pub const State = cpu.State;

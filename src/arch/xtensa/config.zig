@@ -64,7 +64,7 @@ pub const Config = struct {
     unaligned_hw: bool = false,
     /// The ESP32-S3's TIE (PLAN.md M23, ESP-3): the vector unit's
     /// instructions as the fork's libisa tables decode them
-    /// (tie_esp32s3.zig) and translate_tie_esp32s3.c executes them (tie.zig);
+    /// (gen/tie_esp32s3.zig) and translate_tie_esp32s3.c executes them (tie.zig);
     /// an encoding those tables do not decode is illegal, and format_32's
     /// (op0 14, 15) are 4 bytes long.
     tie: bool = false,
