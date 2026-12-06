@@ -304,6 +304,25 @@ TOOLS = [
            "format": {"type": "string"}, "output": {"type": "string"}, "device": {"type": "string"},
            "dwt": {"type": "object"}},
           required=["action", "input"]),
+    # PLAN.md M31 RE-2: a draft model from a recording.
+    _tool("model_from_log", "Draft a device model from a recording",
+          "`ladybug model --from-log` (ladybug.model-draft/1, docs/hw-trace.md): from a ladybug.hw-trace/1 "
+          "recording (`emu --mmio-log`, or hwtrace import of a debugger log or ITM capture), draft a Lua model "
+          "of each device window -- per register the bits a read echoes from the last write, fixed bits, a "
+          "counter, status bits that follow an event (v0 for K reads after it, then v1), a console register, "
+          "and the recording replayed only for the bits no rule explains; the interrupt from the recording's "
+          "exception records (raised after a trigger access, periodically, or at the recorded instants). "
+          "`machine` (default: the open machine's) names the windows and registers; `window` "
+          "([NAME=]LO+LEN, repeatable) picks devices. load=true puts the draft in place of the window's "
+          "peripheral in the open machine and reloads it (fresh state); check=true runs the open machine's "
+          "image on the drafted machine against the recording (the first divergence, and the polls the draft "
+          "leaves stuck: what to edit). Each register's `rule` says what it does in words; edit the Lua's "
+          "REGS table to change it.",
+          {"recording": {"type": "string"}, "output": {"type": "string", "description": "The draft's Lua file."},
+           "machine": {"type": "string"}, "window": {"type": "array", "items": {"type": "string"}},
+           "name": {"type": "string"}, "load": {"type": "boolean"}, "check": {"type": "boolean"},
+           "max_insns": {"type": "integer", "minimum": 1}},
+          required=["recording"]),
     # PLAN.md M28 IO-3: a USB device controller over USB/IP.
     _tool("usb", "Enumerate the firmware's USB device",
           "Run the open machine's image with its USB device controller (a peripheral with a \"usb\" port, or "
@@ -1283,10 +1302,50 @@ class Session:
                 with open(a["output"], "w") as f:
                     hwtrace.dump(header, recs, f)
                 return {"schema": "ladybug.hw-trace-import/1", "output": a["output"], "records": len(recs)}
-            header, recs = hwtrace.load(a["input"])
+            header, recs = hwtrace.load(a["input"], exc=True)
             return hwtrace.info(header, recs)
         except (hwtrace.TraceError, OSError, KeyError, ValueError) as e:
             raise ToolError(f"hwtrace: {e}") from None
+
+    def t_model_from_log(self, a):
+        """PLAN.md M31 RE-2: draft a model from a recording; optionally
+        load it into the open machine, or check it against the recording."""
+        from . import hwtrace, modelgen
+        machine = a.get("machine") or self.args.get("machine")
+        if machine is None and self.args.get("machine_json"):
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        if (a.get("load") or a.get("check")) and not machine:
+            raise ToolError("model_from_log: load and check need a machine: `open` one or give `machine`")
+        self.draft_seq = getattr(self, "draft_seq", 0) + 1
+        out = a.get("output") or os.path.join(self.dir, f"draft-{self.draft_seq}.lua")
+        mout = os.path.join(self.dir, f"machine-draft-{self.draft_seq}.json") if (a.get("load") or a.get("check")) \
+            else None
+        image = self.args.get("image")
+        if a.get("check") and not image:
+            raise ToolError("model_from_log: check runs the open machine's image: `open` one first")
+        try:
+            obj = modelgen.draft(a["recording"], output=out, machine=machine, window=a.get("window") or (),
+                                 name=a.get("name"), machine_out=mout,
+                                 check_image=image if a.get("check") else None,
+                                 max_insns=int(a.get("max_insns") or 30_000_000))
+        except (modelgen.DraftError, hwtrace.TraceError, OSError, ValueError, KeyError) as e:
+            raise ToolError(f"model_from_log: {e}") from None
+        if a.get("load"):
+            self.live()
+            old = dict(self.args)
+            self.args["machine"], self.args["machine_json"] = mout, None
+            try:
+                obj["reload"] = self.t_reload({"keep_state": False})
+            except ToolError as e:
+                self.args = old
+                try:
+                    self.t_reload({"keep_state": False})
+                except ToolError:
+                    pass
+                raise ToolError(f"model_from_log: the drafted machine did not load: {e}") from None
+        return obj
 
     def t_bdiff(self, a):
         """PLAN.md M28 PK-3: `ladybug bdiff` between two versions; the

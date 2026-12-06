@@ -241,6 +241,35 @@ def test_hle_replaces_a_function(server, tmp_path):
     assert ok(server, "status")["machine"] == h["machine_file"]
 
 
+def test_model_from_log_drafts_and_loads(server, tmp_path):
+    """M31 RE-2: `model_from_log` drafts the UART from a recording of the
+    example firmware (its data register a console) and, with load, puts
+    the draft in place of the PL011: the run prints what it printed."""
+    lb = ladybug_bin()
+    if not lb:
+        pytest.skip("no ladybug binary beside the library")
+    rec = tmp_path / "rec.jsonl"
+    r = subprocess.run(["timeout", "-s", "KILL", "120", lb, "emu", "-M", MACHINE, IMAGE, "--mmio-log", str(rec)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and rec.exists(), r.stderr[-300:]
+    ok(server, "open", machine=MACHINE, image=IMAGE)
+    d = ok(server, "model_from_log", recording=str(rec), load=True)
+    assert d["schema"] == "ladybug.model-draft/1"
+    (m,) = d["models"]
+    assert m["name"] == "uart0" and m["base"] == "0x4000c000"
+    assert any("console" in x["kind"] for x in m["registers"]) and os.path.exists(m["lua"])
+    assert m["agreement"]["agree"] == m["agreement"]["reads"]
+    assert ok(server, "status")["machine"].endswith(".json")
+    r = ok(server, "run")
+    assert r["stop"]["kind"] == "halt"
+    assert ok(server, "console")["output"] == "hello\n"
+    # A recording that is not one: an error, nothing loaded.
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{}\n")
+    _, msg = call(server, "model_from_log", recording=str(bad))
+    assert "model_from_log" in msg
+
+
 def test_diff_against_a_recorded_trace(server, tmp_path):
     lb = ladybug_bin()
     if not lb:

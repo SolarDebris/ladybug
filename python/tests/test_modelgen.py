@@ -151,7 +151,7 @@ def test_replay_follows_the_events_that_change_it():
     m = model(recs)
     rp = reg(m, 4)["replay"]
     assert set(rp["on"]) == {"reset", "w:0x0"}
-    assert rp["on"]["w:0x0"][0] == [0x10, 1, 0x99, 1, 0x07, 1]
+    assert rp["on"]["w:0x0"] == [[1, [0x10, 1, 0x99, 1, 0x07, 1]], [1, [0x42, 1]]]
     assert replays_exactly(m, recs)
     # Polled a different number of times, the bytes stay in order.
     s = G.Sim(m)
@@ -183,10 +183,29 @@ def test_irq_after_a_write():
         t += 1000
     m = model(recs)
     (q,) = m["irqs"]
-    assert q["exc"] == 37 and q["mode"] == "after" and q["on"] == {"w:0x28": 50}
+    # One delay after every occurrence: a rule.
+    assert q["exc"] == 37 and q["mode"] == "after" and q["on"] == {"w:0x28": [[4, 50]]}
     assert q["lower"] == ["r:0x1c"]
     assert q["precision"] == {"w:0x28": [4, 4]}
     assert G.machine_irq(37, "cortex-m4") == 21 and G.machine_irq(37, "rv32") is None
+
+
+def test_irq_delays_replayed_per_occurrence():
+    # A compare timer: a write of CC (+0x240) then the interrupt a value-
+    # dependent while later, the status (+0x100) polled in between (not a
+    # trigger: polls are the firmware's timing); the second write raised
+    # nothing.
+    recs = []
+    t = 0
+    for i, d in enumerate((300, None, 700, 300)):
+        recs += [R("w", 0x240, i, t=t), R("r", 0x100, 0, t=t + 5), R("r", 0x100, 0, t=t + 9)]
+        if d is not None:
+            recs += [X(24, "enter", t + d), R("r", 0x140, 1, t=t + d + 2), X(24, "return", t + d + 5)]
+        t += 2000
+    (q,) = model(recs)["irqs"]
+    assert q["mode"] == "after" and q["on"] == {"w:0x240": [[1, 300], [1, -1], [1, 700], [1, 300]]}
+    assert q["precision"] == {"w:0x240": [3, 4]}
+    assert "(the delays replayed per occurrence" in G.lua_source(model(recs), "rec.jsonl")
 
 
 def test_irq_periodic():
@@ -202,6 +221,20 @@ def test_irq_not_this_devices():
     # An exception whose handler never touches the window is not the device's.
     recs = [R("w", 0, 1, t=0), X(15, "enter", 10), X(15, "return", 20), R("r", 0, 1, t=30)]
     assert model(recs)["irqs"] == []
+
+
+def test_irq_belongs_to_the_device_its_handler_starts_with():
+    # A timer's handler reads its event register, then drives a GPIO port
+    # (another window): the interrupt is the timer's, not the GPIO's.
+    gpio = 0x40002000
+    recs = []
+    for i in range(4):
+        t = 100 + 1000 * i
+        recs += [R("w", 0x40, 1, t=t - 50), X(24, "enter", t), R("r", 0x140, 1, t=t + 2),
+                 {"op": "w", "addr": gpio + 0x504, "size": 4, "value": i, "t": t + 4}, X(24, "return", t + 9)]
+    assert G.irq_owners(recs) == {24: BASE + 0x140}
+    assert [q["exc"] for q in model(recs)["irqs"]] == [24]
+    assert G.infer(recs, {"name": "gpio", "base": gpio, "size": 0x1000})["irqs"] == []
 
 
 def test_windows_from_records_and_machine():

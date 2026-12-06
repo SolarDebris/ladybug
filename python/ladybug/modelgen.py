@@ -67,6 +67,12 @@ def windows(recs: list[dict], machine: dict | None = None, given=()) -> list[dic
     cpu = (machine or {}).get("cpu") or ""
     if cpu.startswith("cortex-m") or str((machine or {}).get("arch", "")).endswith("m"):
         addrs = [a for a in addrs if a < 0xE0000000]
+    # A machine-level interrupt controller (the CLINT's mtime) is the
+    # machine file's, not a peripheral.
+    ic = (machine or {}).get("interrupt_controller")
+    if isinstance(ic, dict) and ic.get("base") is not None:
+        lo = hwtrace.num(ic["base"])
+        addrs = [a for a in addrs if not lo <= a < lo + 0x10000]
     if given:
         out = []
         for g in given:
@@ -259,8 +265,9 @@ def _counter(reads: list[dict], width: int):
 
 
 def _console(writes: list[dict]) -> bool:
-    """Written only, bytes, mostly text: a transmit register."""
-    if len(writes) < 8 or any(w["value"] > 0xFF for w in writes) or len({w["value"] for w in writes}) < 5:
+    """Bytes, mostly text: a transmit register (if reads do not give
+    them back: the FE310's txdata is read for its FULL bit)."""
+    if len(writes) < 4 or any(w["value"] > 0xFF for w in writes) or len({w["value"] for w in writes}) < 4:
         return False
     if not any(65 <= w["value"] <= 122 for w in writes):
         return False
@@ -318,6 +325,9 @@ def infer_register(evs: list[dict], off: int) -> dict:
     varying = rest & ~fixedmask
     d.update(echo=echo, reset=reset, fixed=fixed)
     parts = []
+    if not echo & 0xFF and _console(writes):
+        d["console"] = True
+        parts.append("console")
     if echo:
         parts.append("rw")
     if not varying:
@@ -394,26 +404,69 @@ def _replay(evs: list[dict], off: int, mask: int) -> dict:
     for t in order:
         if not t:
             t += [prev if prev is not None else 0, 1]
-    return {"mask": mask, "on": on}
+    # Consecutive occurrences with the same trajectory: [times, trajectory].
+    packed: dict[str, list] = {}
+    for k, ts in on.items():
+        out: list = []
+        for t in ts:
+            if out and out[-1][1] == t:
+                out[-1][0] += 1
+            else:
+                out.append([1, t])
+        packed[k] = out
+    return {"mask": mask, "on": packed}
 
 
 # -- the interrupt -------------------------------------------------------------------------
 
 
-def infer_irqs(evs: list[dict]) -> list[dict]:
+def irq_owners(recs: list[dict]) -> dict[int, int]:
+    """Exception number -> the address its handler accesses first, most
+    often: the device that raised it starts its handler (its status or
+    event register), while the devices the handler then drives (a display
+    timer writing GPIO) do not."""
+    stack: list[list] = []
+    firsts: dict[int, dict[int, int]] = {}
+    for r in recs:
+        if "exc" in r:
+            if r["event"] == "enter":
+                stack.append([r["exc"], None])
+            elif stack:
+                n, a = stack.pop()
+                if a is not None:
+                    c = firsts.setdefault(n, {})
+                    c[a] = c.get(a, 0) + 1
+            continue
+        if "op" in r and stack and stack[-1][1] is None:
+            stack[-1][1] = r["addr"]
+    return {n: max(c.items(), key=lambda kv: (kv[1], -kv[0]))[0] for n, c in firsts.items()}
+
+
+def infer_irqs(evs: list[dict], owned=None) -> list[dict]:
     """The exceptions whose handlers touch the window, each with when the
-    device raises it and what lowers it."""
+    device raises it and what lowers it. `owned`: only these exception
+    numbers (`irq_owners`: the ones whose handlers begin here).
+
+    The trigger of an entry is the window's last access before it (not a
+    read of a polled register: how often that happens is the firmware's
+    timing); "reset" when there is none. One delay per trigger event is a
+    rule ("after"); else entries at a steady interval are "periodic";
+    else the delay is replayed per occurrence of each trigger event (an
+    occurrence that raised nothing: -1)."""
     if not any("exc" in e for e in evs):
         return []
+    acc = [e for e in evs if "op" in e]
+    polled = {a["off"] for a, b in zip(acc, acc[1:]) if a["op"] == b["op"] == "r" and a["off"] == b["off"]}
     stack: list[int] = []
     episodes: dict[int, list[dict]] = {}
     cur: dict[int, dict] = {}
-    last_access = None
-    for i, e in enumerate(evs):
+    trigger = None              # (key, occurrence, t)
+    count: dict[str, int] = {}  # occurrences of each event so far
+    for e in evs:
         if "exc" in e:
             n = e["exc"]
             if e["event"] == "enter":
-                ep = {"exc": n, "t": e.get("t"), "trigger": last_access, "first": None, "accesses": 0}
+                ep = {"exc": n, "t": e.get("t"), "trigger": trigger, "first": None, "accesses": 0}
                 stack.append(n)
                 cur[len(stack)] = ep
                 episodes.setdefault(n, []).append(ep)
@@ -425,52 +478,59 @@ def infer_irqs(evs: list[dict]) -> list[dict]:
             ep["accesses"] += 1
             if ep["first"] is None:
                 ep["first"] = e
-        last_access = e
+        if e["op"] == "r" and e["off"] in polled:
+            continue
+        k = _key(e["op"], e["off"])
+        trigger = (k, count.get(k, 0), e.get("t"))
+        count[k] = count.get(k, 0) + 1
     out = []
     for n, eps in sorted(episodes.items()):
         mine = [ep for ep in eps if ep["accesses"]]
-        if not mine:
+        if not mine or (owned is not None and n not in owned):
             continue
         irq: dict = {"exc": n, "entries": len(mine)}
         # Lowered by the access the handler starts with.
         firsts = {_key(ep["first"]["op"], ep["first"]["off"]) for ep in mine}
         irq["lower"] = sorted(firsts) if len(firsts) == 1 else ["any"]
-        trig = [ep["trigger"] for ep in mine]
         ts = [ep["t"] for ep in mine]
-        if all(t is not None for t in trig) and all(ep["t"] is not None and t.get("t") is not None
-                                                     for ep, t in zip(mine, trig)):
-            coarse = {_key(t["op"], t["off"]) for t in trig}
-            on: dict[str, int] = {}
-            for ep, t in zip(mine, trig):
-                k = _key(t["op"], t["off"])
-                delay = max(0, ep["t"] - t["t"])
-                on[k] = min(on.get(k, delay), delay)
-            irq["mode"] = "after"
-            irq["on"] = dict(sorted(on.items()))
-            # How often each trigger is followed by the interrupt.
-            occ = {k: 0 for k in on}
-            for e in evs:
-                if "op" in e:
-                    k = _key(e["op"], e["off"])
-                    if k in occ:
-                        occ[k] += 1
-            irq["precision"] = {k: [sum(1 for t in trig if _key(t["op"], t["off"]) == k), occ[k]] for k in on}
-            if len(coarse) > 1 or any(a < b for a, b in irq["precision"].values()):
-                # Steady intervals: a periodic interrupt explains it better.
-                per = _periodic(ts)
-                if per is not None:
-                    irq.pop("on")
-                    irq.pop("precision")
-                    irq.update(mode="periodic", first=ts[0], period=per)
+        if any(t is None for t in ts):
+            irq["mode"] = "none"
             out.append(irq)
             continue
-        per = _periodic(ts) if all(t is not None for t in ts) else None
+        delays: dict[str, dict[int, int]] = {}
+        for ep in mine:
+            k, j, t0 = ep["trigger"] or ("reset", 0, 0)
+            if t0 is None:
+                break
+            delays.setdefault(k, {}).setdefault(j, max(0, ep["t"] - t0))
+        else:
+            occ = {k: (count.get(k, 0) if k != "reset" else 1) for k in delays}
+            irq["precision"] = {k: [len(d), occ[k]] for k, d in sorted(delays.items())}
+            clean = all(len(set(d.values())) == 1 and len(d) == occ[k] for k, d in delays.items())
+            per = None if clean else _periodic(ts)
+            if per is None:
+                on = {}
+                for k, d in sorted(delays.items()):
+                    seq = [d.get(j, -1) for j in range(occ[k])]
+                    rle: list[list[int]] = []
+                    for x in seq:
+                        if rle and rle[-1][1] == x:
+                            rle[-1][0] += 1
+                        else:
+                            rle.append([1, x])
+                    on[k] = rle
+                irq.update(mode="after", on=on)
+                out.append(irq)
+                continue
+            irq.pop("precision")
+            irq.update(mode="periodic", first=ts[0], period=per)
+            out.append(irq)
+            continue
+        per = _periodic(ts)
         if per is not None:
             irq.update(mode="periodic", first=ts[0], period=per)
-        elif all(t is not None for t in ts):
-            irq.update(mode="times", times=ts)
         else:
-            irq.update(mode="none")
+            irq.update(mode="times", times=ts)
         out.append(irq)
     return out
 
@@ -496,9 +556,13 @@ def machine_irq(exc: int, cpu: str | None) -> int | None:
 # -- the draft as a whole ------------------------------------------------------------------
 
 
-def infer(recs: list[dict], window: dict, names=None) -> dict:
-    """One window's draft: its registers and interrupts."""
+def infer(recs: list[dict], window: dict, names=None, owners=None) -> dict:
+    """One window's draft: its registers and interrupts (`owners`:
+    `irq_owners` of the recording, computed here if not given)."""
     evs = device_events(recs, window["base"], window["size"])
+    if owners is None:
+        owners = irq_owners(recs)
+    owned = {n for n, a in owners.items() if window["base"] <= a < window["base"] + window["size"]}
     offs = sorted({e["off"] for e in evs if "op" in e})
     regs = [infer_register(evs, o) for o in offs]
     if names:
@@ -508,7 +572,7 @@ def infer(recs: list[dict], window: dict, names=None) -> dict:
                 r["name"] = nm
     model = dict(window)
     model["registers"] = regs
-    model["irqs"] = infer_irqs(evs)
+    model["irqs"] = infer_irqs(evs, owned)
     model["accesses"] = sum(1 for e in evs if "op" in e)
     return model
 
@@ -528,7 +592,7 @@ class Sim:
         self.rkey = {o: "reset" for o in self.regs}
         self.ridx = {o: 0 for o in self.regs}
         self.rpos = {o: [0, 0] for o in self.regs}
-        self.occ: dict[int, dict[str, int]] = {o: {} for o in self.regs}
+        self.occ: dict[int, dict[str, list]] = {o: {} for o in self.regs}
 
     def _event(self, op, off, value):
         k = _key(op, off)
@@ -543,13 +607,20 @@ class Sim:
                     self.cnt[ro][gi] = 0
             rp = r.get("replay")
             if rp and k in rp["on"]:
-                n = self.occ[ro].get(k, 0)
-                self.occ[ro][k] = n + 1
-                self.rkey[ro], self.ridx[ro] = k, min(n, len(rp["on"][k]) - 1)
+                ents = rp["on"][k]
+                p = self.occ[ro].get(k)
+                if p is None:
+                    p = [0, 1]
+                else:
+                    p[1] += 1
+                    if p[1] > ents[p[0]][0] and p[0] + 1 < len(ents):
+                        p = [p[0] + 1, 1]
+                self.occ[ro][k] = p
+                self.rkey[ro], self.ridx[ro] = k, p[0]
                 self.rpos[ro] = [0, 0]
 
     def _replayed(self, off, r):
-        t = r["replay"]["on"][self.rkey[off]][self.ridx[off]]
+        t = r["replay"]["on"][self.rkey[off]][self.ridx[off]][1]
         pos = self.rpos[off]
         i = pos[0]
         v = t[i]
@@ -645,11 +716,17 @@ local function event(self, dev, op, off, value)
         end
       end
       local rp = r.replay
-      if rp and rp.on[k] then
-        local occ = self.occ[roff]
-        local n = (occ[k] or 0) + 1
-        occ[k] = n
-        self.rkey[roff], self.ridx[roff] = k, math.min(n, #rp.on[k])
+      local ents = rp and rp.on[k]
+      if ents then
+        local p = self.occ[roff][k]
+        if not p then
+          p = { 1, 1 }
+          self.occ[roff][k] = p
+        else
+          p[2] = p[2] + 1
+          if p[2] > ents[p[1]][1] and p[1] < #ents then p[1], p[2] = p[1] + 1, 1 end
+        end
+        self.rkey[roff], self.ridx[roff] = k, p[1]
         self.rpos[roff][1], self.rpos[roff][2] = 1, 0
       end
     end
@@ -659,9 +736,19 @@ local function event(self, dev, op, off, value)
       self.high[line] = false
       dev:irq(line - 1, false)
     end
-    if q.mode == "after" then
-      local d = q.on[k]
-      if d then dev:schedule(line - 1, dev:icount() + d) end
+    local ents = q.mode == "after" and q.on[k]
+    if ents then
+      local occ = self.iocc[line]
+      local p = occ[k]
+      if not p then
+        p = { 1, 1 }
+        occ[k] = p
+      else
+        p[2] = p[2] + 1
+        if p[2] > ents[p[1]][1] and p[1] < #ents then p[1], p[2] = p[1] + 1, 1 end
+      end
+      local d = ents[p[1]][2]
+      if d >= 0 then dev:schedule(line - 1, dev:icount() + d) end
     end
   end
 end
@@ -669,7 +756,9 @@ end
 local function arm(self, dev)
   for line, q in ipairs(IRQS) do
     self.next_time[line] = 1
-    if q.mode == "periodic" then dev:schedule(line - 1, q.first)
+    self.iocc[line] = {}
+    if q.mode == "after" and q.on.reset and q.on.reset[1][2] >= 0 then dev:schedule(line - 1, q.on.reset[1][2])
+    elseif q.mode == "periodic" then dev:schedule(line - 1, q.first)
     elseif q.mode == "times" and #q.times > 0 then dev:schedule(line - 1, q.times[1]) end
   end
 end
@@ -677,7 +766,7 @@ end
 local function fresh(self)
   self.store, self.mem, self.nreads, self.state, self.cnt = {}, {}, {}, {}, {}
   self.rkey, self.ridx, self.rpos, self.occ = {}, {}, {}, {}
-  self.high, self.next_time = {}, {}
+  self.high, self.next_time, self.iocc = {}, {}, {}
   for off, r in pairs(REGS) do
     self.store[off] = r.reset or 0
     self.nreads[off] = 0
@@ -703,7 +792,7 @@ function draft.reset(self, dev, kind)
 end
 
 local function replayed(self, off, rp)
-  local t = rp.on[self.rkey[off]][self.ridx[off]]
+  local t = rp.on[self.rkey[off]][self.ridx[off]][2]
   local pos = self.rpos[off]
   local i = pos[1]
   local v = t[i]
@@ -818,7 +907,7 @@ def _say(r: dict) -> list[str]:
     rp = r.get("replay")
     if rp:
         evs = [k for k in rp["on"] if k != "reset"]
-        n = sum(sum(t[1::2]) for ts in rp["on"].values() for t in ts)
+        n = sum(c * sum(t[1::2]) for ts in rp["on"].values() for c, t in ts)
         if evs:
             out.append(f"  {_bits(rp['mask'])}: no rule fits; the recording's {n} values replayed, from each "
                        f"{', '.join(evs)} on")
@@ -851,10 +940,10 @@ def _replay_lua(rp: dict) -> str:
     for k, ts in rp["on"].items():
         key = k if k.isidentifier() else f"[{json.dumps(k)}]"
         out.append(f"      {key} = {{")
-        for t in ts:
+        for n, t in ts:
             pairs = [f"{_hex(t[i])}, {t[i + 1]}" for i in range(0, len(t), 2)]
             chunks = [", ".join(pairs[i:i + 8]) for i in range(0, len(pairs), 8)]
-            out.append("        { " + ",\n          ".join(chunks) + " },")
+            out.append(f"        {{ {n}, {{ " + ",\n            ".join(chunks) + " } },")
         out.append("      },")
     out.append("    } }")
     return "\n".join(out)
@@ -877,8 +966,9 @@ def lua_source(model: dict, recording: str) -> str:
         "--           bits read v0 for K reads after the event, then v1; init: before",
         "--           any event",
         "--   replay  the bits in mask no rule explains, as recorded: per event",
-        "--           that changes them, one trajectory per occurrence ({value,",
-        "--           times, ...}, the last value held); \"reset\": before any",
+        "--           that changes them, the trajectory after each occurrence as",
+        "--           {occurrences, {value, reads, ...}} (the last value held, the",
+        "--           last entry for any further occurrence); \"reset\": before any",
         "",
         "local REGS = {",
     ]
@@ -905,9 +995,12 @@ def lua_source(model: dict, recording: str) -> str:
     lines.append("}")
     lines.append("")
     lines.append("-- Interrupts: line i-1 (the machine file's \"irq\"/\"irqs\" in order). mode")
-    lines.append("-- \"after\": raised `on[event]` clock units after the event; \"periodic\": at")
-    lines.append("-- `first`, then every `period`; \"times\": at the recorded instants. Lowered")
-    lines.append("-- by the `lower` event (the access the handler begins with), or any access.")
+    lines.append("-- \"after\": raised a delay (clock units) after an event -- `on[event]` is")
+    lines.append("-- {occurrences, delay} per occurrence of the event in order, -1 raising")
+    lines.append("-- nothing, the last entry for any further one; \"reset\" counts from 0;")
+    lines.append("-- \"periodic\": at `first`, then every `period`; \"times\": at the recorded")
+    lines.append("-- instants. Lowered by the `lower` event (the access the handler begins")
+    lines.append("-- with), or any access.")
     lines.append("local IRQS = {")
     for q in model["irqs"]:
         if q["mode"] == "none":
@@ -917,6 +1010,10 @@ def lua_source(model: dict, recording: str) -> str:
             d["on"] = q["on"]
             lines.append(f"  -- exception {q['exc']}, {q['entries']} entries in the recording; each trigger "
                          "followed by it / seen: " + ", ".join(f"{k} {a}/{b}" for k, (a, b) in q["precision"].items()))
+            if all(len(v) == 1 for v in q["on"].values()):
+                lines.append("  -- (a rule: the same delay after every occurrence)")
+            else:
+                lines.append("  -- (the delays replayed per occurrence: no one delay fits)")
         elif q["mode"] == "periodic":
             d["first"], d["period"] = q["first"], q["period"]
             lines.append(f"  -- exception {q['exc']}, {q['entries']} entries at a steady interval")
@@ -1021,12 +1118,19 @@ def library_entry(lib_dir: str, model: dict, lua_name: str, family: str | None, 
 
 
 def check(image: str, machine: str, recording: str, *, lb: str, max_insns: int, emu_args=(),
-          timeout: float = 600, workdir: str | None = None) -> dict:
-    """`diff --ref hw:REC` on the machine with the draft, and the draft's
-    stuck polls from a peripheral report of the same run."""
+          timeout: float = 600, workdir: str | None = None, windows_=None) -> dict:
+    """`diff --ref hw:REC` on the machine with the draft -- over the
+    drafted windows only (`windows_`: (base, size) pairs) -- and the
+    draft's stuck polls from a peripheral report of the same run."""
     tmpdir = None if workdir else tempfile.TemporaryDirectory(prefix="lb-model-")
     tmp = workdir or tmpdir.name
     report = os.path.join(tmp, "report.json")
+    if windows_:
+        header, recs = hwtrace.load(recording)
+        mine = [r for r in recs if "op" in r and any(b <= r["addr"] < b + s for b, s in windows_)]
+        recording = os.path.join(tmp, "drafted.jsonl")
+        with open(recording, "w") as f:
+            hwtrace.dump(header, mine, f)
     obj = hwtrace.diff_reference(image, recording, machine=machine, lb=lb, max_insns=max_insns,
                                  emu_args=list(emu_args) + ["--mmio-report", report], timeout=timeout,
                                  workdir=tmp)
@@ -1086,7 +1190,8 @@ def draft(recording: str, *, output: str | None = None, machine: str | None = No
     cpu = (m or {}).get("cpu")
     names = hwtrace.machine_names(os.path.join(machine, "machine.json") if machine and os.path.isdir(machine)
                                   else machine)
-    models = [infer(recs, w, names) for w in wins]
+    owners = irq_owners(recs)
+    models = [infer(recs, w, names, owners) for w in wins]
     obj: dict = {"schema": SCHEMA, "recording": recording, "source": header.get("source"), "models": []}
     if library:
         os.makedirs(library, exist_ok=True)
@@ -1144,7 +1249,7 @@ def draft(recording: str, *, output: str | None = None, machine: str | None = No
         if not machine_out:
             raise DraftError("--check needs --machine-out (the machine to run)")
         obj["check"] = check(check_image, machine_out, recording, lb=lb or _lb(), max_insns=max_insns,
-                             emu_args=emu_args)
+                             emu_args=emu_args, windows_=[(md["base"], md["size"]) for md in models])
     obj["exit_code"] = 0
     return obj
 
@@ -1160,7 +1265,9 @@ def summary(obj: dict) -> str:
         for r in m["registers"]:
             out.append(f"  +{r['offset']}{' ' + r['name'] if r.get('name') else ''}: {r['kind']}")
         for q in m["irqs"]:
-            how = {"after": lambda q: "after " + ", ".join(f"{k} (+{v})" for k, v in q["on"].items()),
+            how = {"after": lambda q: "after " + ", ".join(
+                       f"{k} (+{v[0][1]})" if len(v) == 1 else f"{k} ({len(v)} delays replayed)"
+                       for k, v in q["on"].items()),
                    "periodic": lambda q: f"every {q['period']} from {q['first']}",
                    "times": lambda q: f"at {q['times']} recorded instants",
                    "none": lambda q: "no clock: when unknown"}[q["mode"]](q)

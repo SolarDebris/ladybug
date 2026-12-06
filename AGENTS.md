@@ -55,7 +55,7 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
 | `plugins/` | shipped peripheral models (Lua, C); `plugins/lib/` the model library scaffold wires in (docs/model-library.md), `plugins/hle/` the high-level handler libraries (docs/hle.md) |
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
-| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`) and `ladybug bdiff` (`bdiff.py`, docs/bdiff.md) |
+| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`), `ladybug bdiff` (`bdiff.py`, docs/bdiff.md), recorded hardware (`hwtrace.py`) and `ladybug model` (`modelgen.py`: draft models from recordings, docs/hw-trace.md) |
 | `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
 | `src/analysis/`, `tools/sigs/` | static analysis: library functions by signature (`identify.zig`, `sigs/`), triage and the static device map (docs/static-analysis.md); data flow, instrumentation and Lua analysis scripts |
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |

@@ -19,6 +19,7 @@ output is the default and does not change.
 | `identify IMAGE --json` | the library functions named by signature | `ladybug.identify/1` |
 | `triage IMAGE --json` | what the image is, and its static device map | `ladybug.triage/1` |
 | `bdiff -M M OLD NEW` | where two versions' behaviour parts (docs/bdiff.md) | `ladybug.bdiff/1` |
+| `model --from-log REC --json` | a draft model drafted from a recording (docs/hw-trace.md) | `ladybug.model-draft/1` |
 | C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
 ## Conventions
@@ -449,11 +450,51 @@ against device accesses recorded on real hardware (docs/hw-trace.md).
 `ladybug hwtrace info FILE --json` and the MCP `hwtrace` tool's `info`
 give `ladybug.hw-trace-info/1`: `header`, `records`, `accesses`,
 `registers`, `windows` (hex bases), `bus` (`i2c`, `spi` counts),
+`exceptions` (exception number -> entries recorded),
 `i2c_addresses` (address -> transactions), `busiest` (per register:
 `addr`, `reads`, `writes`, up to 8 `values`). `hwtrace import` prints
 `ladybug.hw-trace-import/1`: `output`, `records` (exit 1 when there were
 none). The recording format itself, `ladybug.hw-trace/1`, is in
 docs/hw-trace.md.
+
+## `ladybug.model-draft/1`
+
+`ladybug model --from-log REC --json` and the MCP `model_from_log` tool:
+the draft models of a recording's device windows (PLAN.md M31 RE-2;
+docs/hw-trace.md, "A model from a recording").
+
+```json
+{
+  "schema": "ladybug.model-draft/1", "recording": "board.jsonl", "source": "ladybug",
+  "models": [
+    { "name": "timer1", "base": "0x40009000", "size": "0x1000", "lua": "timer1.lua", "accesses": 59343,
+      "registers": [
+        { "offset": "0x14c", "kind": "status", "reads": 18890, "writes": 243,
+          "rule": ["bit 0: after w:0x48, 0x0", "..."] },
+        { "offset": "0x548", "kind": "replay", "reads": 15984, "writes": 0, "replayed_bits": "0xffffffff",
+          "rule": ["bits 0-31: no rule fits; the recording's 15984 values replayed, from each w:0x48 on"] } ],
+      "irqs": [ { "exc": 25, "entries": 2906, "mode": "after", "on": { "r:0x14c": 124452 },
+                  "lower": ["r:0x140"], "precision": { "r:0x14c": [2662, 18890] }, "machine_irq": 9 } ],
+      "kinds": { "replay": 2, "status": 1, "wo": 10 }, "replayed_registers": 2,
+      "agreement": { "reads": 34874, "agree": 34874, "first_difference": null, "registers": { "0x14c": { "reads": 18890, "agree": 18890 } } },
+      "peripheral": { "name": "timer1", "plugin": "/abs/timer1.lua", "model": "timer1",
+                      "base": "0x40009000", "size": "0x1000", "irq": 9 } } ],
+  "machine": "board-draft.json",
+  "check": { "diverged": false, "exit_code": 0, "matched": 59343, "events": { "reference": 59343, "ladybug": 59343 },
+             "first_divergence": null, "stuck_polls": [], "retired": 3000000 },
+  "exit_code": 0
+}
+```
+
+| Field | |
+|---|---|
+| `models[]` | one per device window: the machine file's peripheral the records fall in, else the 1 KiB windows touched (adjacent ones merged), else `--window`. `lua` is where the draft was written (`null` without `-o`/`--library`) |
+| `registers[].kind` | what the register is, `+`-joined: `const`, `rw` (bits read back from the last write), `wo` (never read), `console` (written bytes are text: printed), `counter`, `status` (bits that follow events), `replay` (bits no rule explains, replayed). `rule` says it in words, a line per rule; `replayed_bits` the mask replayed |
+| `irqs[]` | each exception whose handler touched the window: `mode` `after` (raised `on[event]` clock units after the event; `precision`: per event, the entries it preceded and the times it occurred), `periodic` (`first`, `period`), `times` (how many recorded instants), `none` (the recording has no clock); `lower` the event that lowers the line (`any`); `machine_irq` the machine file's `irq` on the M profile |
+| `agreement` | the recording replayed through the draft (modelgen's simulator of the Lua runtime): reads answered as recorded. All of them unless a counter is off by a tick: a check of the inference, not of the device |
+| `peripheral` | the machine file entry for the draft; `machine` the copy of `-M` with it in place (`--machine-out`) |
+| `check` | `--check IMAGE`: the image run on `machine` against the recording's drafted windows (as `diff --ref hw:`): `matched`, `events`, `first_divergence` (`ladybug.hw-diff/1`'s), `stuck_polls` (the peripheral report's, in words), `retired` |
+| `exit_code` | 0, 2 a bad command line, 3 the recording could not be read or has no accesses (`error`) |
 
 ## `ladybug.usb-session/1`
 
