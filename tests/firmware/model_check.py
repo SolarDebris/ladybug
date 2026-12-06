@@ -169,6 +169,8 @@ def measure(t: Target, machine, windows_, rec_recs, ref_console):
     """One arm: run, then the console in common with the hand run's and
     the device accesses aligned with the recording's."""
     log = os.path.join(t.d, "arm.jsonl")
+    if os.path.exists(log):
+        os.remove(log)
     o = t.run(machine, log, [(b, s) for b, s, _ in windows_])
     _, mine = hwtrace.load(log) if os.path.exists(log) else ({}, [])
     ref = [r for r in rec_recs if "op" in r and any(b <= r["addr"] < b + s for b, s, _ in windows_)]
@@ -272,6 +274,39 @@ def t_cross(lb, src, dst, devs, tmp, table_rows):
         table_rows.append((f"{dst} (recorded on {src})", dev, hand, rm, dm, obj["models"][0]))
 
 
+def t_library(lb, tmp):
+    """A draft written as a library (`--library DIR --family`) that
+    scaffold wires in: the AG-7 G474 trial's machine without LPUART1, its
+    report, scaffold with the drafted library, and the console back."""
+    t = Target(lb, "g474-trial-lib", TARGETS["g474-trial"], tmp)
+    hand = t.record()
+    lib = os.path.join(t.d, "lib")
+    modelgen.draft(t.rec, machine=t.machine, window=[t.window("lpuart1")], library=lib, family="stm32g4")
+    m = dict(t.mdesc)
+    m["peripherals"] = [p for p in m["peripherals"] if p["name"] != "lpuart1"]
+    base = os.path.dirname(t.machine)
+    for p in m["peripherals"]:
+        if p["plugin"].endswith(".lua") and not os.path.isabs(p["plugin"]):
+            p["plugin"] = os.path.join(base, p["plugin"])
+    nolp = os.path.join(t.d, "without-lpuart1.json")
+    with open(nolp, "w") as f:
+        json.dump(m, f, indent=1)
+    rep = os.path.join(t.d, "report.json")
+    subprocess.run(["timeout", "-s", "KILL", "300", lb, "emu", "-M", nolp, t.spec["image"], "--max-insns", "300000",
+                    "--mmio-report", rep], capture_output=True, cwd=t.d)
+    r = subprocess.run(["timeout", "-s", "KILL", "300", lb, "scaffold", t.spec["image"], "--machine", nolp, "--report",
+                        rep, "--out", os.path.join(t.d, "r2"), "--library", lib, "--family", "stm32g4", "--json",
+                        "--force"], capture_output=True, text=True, cwd=t.d)
+    try:
+        wired = [p.get("library") for p in json.loads(r.stdout).get("plugins", []) if p.get("library")]
+    except ValueError:
+        wired = []
+    o = t.run(os.path.join(t.d, "r2", "machine.json"))
+    check(wired == ["stm32g4.lpuart1"] and o["console"] == hand["console"] and o.get("retired") == hand.get("retired"),
+          f"g474-trial: scaffold --library wires the drafted LPUART1 ({wired}); the console back in "
+          f"{o.get('retired')} insns (hand: {hand.get('retired')})")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
@@ -331,9 +366,12 @@ def main():
             check(md["irqs"] and md["irqs"][0]["exc"] == 25 and dm["matched"] == dm["events"] and not dm["first"]
                   and rm["first"],
                   f"upy-run/timer1: the draft raises exception 25 (IRQ 9) as recorded: {dm['matched']} of "
-                  f"{dm['events']} accesses in {dm['retired']} insns; replay.lua stops at {rm['first']}")
+                  f"{dm['events']} accesses in {dm['retired']} insns; replay.lua stops at {rm['first']}"
+                  + (f" (replay run: exit {rm['exit']}: {rm['plugin_error']})" if rm["exit"] else ""))
         for n in names if a.table else [x for x in ("g474-bus", "fe310", "upy-run") if x in names]:
             t_all(lb, n, tmp, rows)
+        if "g474-trial" in names:
+            t_library(lb, tmp)
         for src, dst, devs in CROSS:
             if src in names and dst in names:
                 t_cross(lb, src, dst, devs if a.table else devs[:1], tmp, rows)

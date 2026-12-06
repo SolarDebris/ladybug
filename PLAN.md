@@ -9216,6 +9216,122 @@ from the check's run. New:
   matched, the first divergence). Gate: `model-draft` in gate/io.py
   (model_check.py), exit 2 without the images.
 
+**RE-2 results (2026-12-06).** Done as designed, with three changes the
+measurements forced:
+
+- *Replay keyed by events, not by order.* A register's unexplained bits
+  were first one sequence in recorded order (replay.lua's rule). Keyed
+  instead by the events that change them -- the last event before a read
+  that differs from the read before it; a read of a register the firmware
+  polls (read twice in a row anywhere) is never such an event -- each
+  occurrence starting a trajectory (run-length coded, the last value held,
+  identical consecutive trajectories packed as `{occurrences, {...}}`):
+  the I2C RXDR's bytes follow each CR2 write, not the ISR polls between
+  them, and a status register polled more or less than in the recording
+  stays in step with the writes.
+- *An exception is the device's whose register its handler reads first*
+  (`irq_owners`, over the whole recording). MicroPython's TIMER0 handler
+  drives the display's GPIO, and the GPIO draft raised TIMER0's
+  interrupt as well: the whole-board draft parted at event 924.
+- *Interrupt delays per occurrence.* The trigger is the window's last
+  access before the entry, polled reads skipped. One delay after every
+  occurrence of every trigger is a rule (`{n, d}`); else entries at a
+  steady interval are periodic; else the delays are replayed per
+  occurrence of the trigger (-1: that occurrence raised nothing). A
+  compare timer's delay depends on the value written (nRF TIMER CC): with
+  the smallest delay as the rule TIMER0 fired early and the whole-board
+  draft parted; per occurrence it runs MicroPython's 3M instructions with
+  all 105,491 accesses as recorded.
+
+Also: a console register is one whose writes are mostly text and are not
+read back (`console`: `dev:console_write`), read or not -- the FE310's
+txdata is read for its FULL bit; the M profile's private peripheral bus
+and a machine's CLINT are not drafted.
+
+The measure (model_check.py --table, Debug build): each device run alone
+in place of its hand-written model; instructions to the hand run's end
+marker (`end`) or the budget, console bytes in common with the hand run,
+and the device's accesses aligned with the recording (`hwtrace.compare`,
+as `diff --ref hw:`):
+
+| Target, device | hand | replay.lua | draft (registers by kind; interrupt) |
+|---|---|---|---|
+| G474 bus app (IO-4), I2C1 | 402,184 end | 402,184 end, 430/430, 2584/2584 | 402,184 end, 430/430, 2584/2584 (const 2, rw 1, wo 3, replay 1, rw+replay 1, status+replay 1) |
+| G474 bus app, SPI1 | 402,184 end | the same, 11239/11239 | the same, 11239/11239 (const 1, rw 2, replay 2) |
+| G474 bus app, LPUART1 | 402,184 end | 30M budget, console 0/430, 914/914 | 402,184 end, 430/430, 914/914 (console 1, const 4, rw 1, wo 1) |
+| G474 bus app, RCC / PWR / FLASH | 402,184 end | the same, 69/69, 5/5, 3/3 | the same (RCC: rw 5, const 2, rw+status 1 -- the ready bits after the enables --, rw+replay 1) |
+| AG-7 G474 trial, RCC / PWR / FLASH | 14,290 end | the same, 55/55, 5/5, 3/3 | the same |
+| AG-7 G474 trial, LPUART1 | 14,290 end | 3M budget, console 0/99 | 14,290 end, 99/99, 238/238 |
+| AG-7 FE310, PRCI | 522,110 end | the same, 11/11 | the same (const 1, rw 1, wo 1) |
+| AG-7 FE310, UART0 | 522,110 end | 3M budget, console 0/39 | 522,110 end, 39/39, 83/83 (console 1) |
+| MicroPython nRF51 to `>>> `, UART0 | 139,007 end | 3M budget, console 0/120 | 139,007 end, 120/120, 376/376 |
+| ... TIMER0 / TIMER1 / CLOCK / RNG | 139,007 end | the same | the same |
+| MicroPython 3M past the prompt, TIMER0 | 3M | 120/120, 22/31175: ladybug-short (no interrupt) | 3M, 120/120, 31175/31175 (status 1, replay 1, ...; exception 24 after, delays per occurrence) |
+| ... TIMER1 | 3M | 120/120, 28/59343: ladybug-short | 3M, 120/120, 59343/59343 (exception 25 after) |
+| G474 bus app, every device drafted (8) | 402,184 end | - | 402,184 end, 430/430, 15015/15015 |
+| G474 trial, every device drafted (5) | 14,290 end | - | 14,290 end, 99/99, 337/337 |
+| FE310, every device drafted (5) | 522,110 end | - | 522,110 end, 39/39, 101/101 |
+| MicroPython 3M, every device drafted (12) | 3M | - | 3M, 120/120, 105491/105491 |
+| G474 trial on the bus app's recording: RCC | 14,290 end | 14,290 end, 50/55: read-value at 50 | 14,290 end, 55/55 |
+| ... LPUART1 | 14,290 end | 3M budget, console 0/99 | 14,290 end, 99/99, 238/238 |
+| G474 bus app on the trial's recording: RCC | 402,184 end | 402,184 end, 44/69: read-value at 44 | 402,184 end, 44/69: read-value at 44 |
+| ... LPUART1 | 402,184 end | 30M budget, console 0/430 | 402,184 end, 430/430, 914/914 |
+
+On its own recording a draft reproduces the hand run exactly: the same
+instruction count, console and accesses, every device and every board
+drafted whole. Where it beats replay.lua is what a rule says and a replay
+cannot: the console (every UART), the interrupt (replay.lua raises none,
+so MicroPython's ticker stops at the first timer wait), and another
+firmware on the same part (the bus app's RCC answers the trial's polls
+to the end; replayed, the trial's 50th access reads a value the bus app
+saw). The trial's recording on the bus app parts at the same access for
+both: the bus app enables GPIOB too (AHB2ENR, +0x4c, bit 1), a bit the
+trial never wrote, so the draft's echo mask (bit 0, what the trial
+wrote) reads it back as 0 -- a draft knows what its recording showed;
+the firmware does not check it and reaches its end anyway. A drafted
+library works with scaffold: `--library DIR --family stm32g4` from the
+trial's LPUART1, and scaffold on the machine without it wires
+`stm32g4.lpuart1` back, the console the same in 14,290 instructions.
+The Lua and the simulator agreed on every read of every draft run
+(model_check replays each run's own `--mmio-log` through `Sim`).
+
+Reused vs new: hw-trace/1, its loader and importers, `--mmio-log`,
+replay.lua's per-register queues (the fallback, then keyed by events),
+`diff --ref hw:`'s alignment (`hwtrace.compare`, the check and the
+measure), the machine file's names, MCP's machine copy
+(`absolutise_machine`), and the peripheral report (M27 AG-2) -- its stuck
+polls, from M10f's IR inference of the tested bits, are what `--check`
+reports as left waiting. New: the exception records (mmio_log's event
+sink, chained; the ITM exception trace importer), the inference (echo,
+fixed, counter, event rules, replay by event, console, the interrupt and
+its owner), the Lua runtime and its Python simulator, `ladybug model`,
+MCP `model_from_log`, model_check.py. mmio_infer itself is not called:
+it reads a site's model off lifted IR, and a recording from hardware has
+no image to lift -- the draft's per-bit rules are the recording's
+counterpart of its bitextract (which bits, and when they flip).
+
+Not done: state a value depends on beyond the last event (the I2C
+controller's NBYTES countdown: its ISR's TXIS/TC/STOPF are replayed keyed
+by the writes, not derived); a captured counter (the nRF TIMER's
+CAPTURE into CC is read 15,984 times and replayed, not recognised as
+the counter it samples); a compare timer's delay from the value written
+(replayed per occurrence); delays in a recorder's own time unit (no
+`--t-scale`: only `--mmio-log`'s clock is the draft's); the machine
+file's interrupt number off the M profile (the JSON gives the exception
+number); DMA; a device another model reads through the script registry
+(the bus app's SPI reads its GPIO model's chip select: a drafted GPIOA
+leaves the flash deselected, so the bus app's GPIOA is not in the table);
+a recording from real hardware (none here, as for IO-4).
+
+The gate (Debug against the ReleaseFast reference, a fresh worktree with
+AGENTS.md's prerequisites): every check passed, 0 skipped, but one of
+model-draft's own: under the full gate's load replay.lua's run of
+MicroPython's TIMER1 exited 3 (not reproduced alone, three times) and
+model_check then read the draft run's stale `--mmio-log` as the replay's.
+Fixed (each arm's log removed first; a failed arm's error in the line);
+model-draft, python, mcp and io rerun through percommit: 0 failed, 0
+skipped (model-draft 21 of 21 in 42 s).
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM
