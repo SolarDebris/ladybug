@@ -8766,6 +8766,100 @@ and not-done lists point at.
   function and lists the optional ones a frontend provides, called from
   Engine(Arch), and docs/frontends.md as the contract's reference -- for a
   person or an agent adding an ISA.
+
+  *Design.* The contract has two sides, and both are checked: the CPU
+  (`Engine(Arch)`'s `Arch`, the engine's side, also asked things by the
+  session and the fuzzer) and the frontend namespace (the session's
+  `frontends` entry, whose contract was only a comment in session.zig).
+  `src/emu/contract.zig` holds six lists of entries -- engine required and
+  optional, session-required and optional on the CPU, frontend required
+  and optional -- each entry a name, its kind (fn, value, type, marker
+  `= {}`, field), what it is for, who asks, and where cheap its signature
+  (the engine's: exact parameter and return types, `self` as `*Cpu` or
+  `*const Cpu`, `!void` matched on its payload; the session's: arity).
+  `checkCpu(Arch)` is called at the top of `Engine(Arch)` and
+  `checkFrontend(F)` (namespace, then its CPU for the session and the
+  engine) at the top of session's `Slot(F)`; each gathers every problem
+  into one `@compileError` naming each missing or mistyped declaration and
+  what it is for. Optional hooks present with a wrong signature are
+  errors too (a hook whose signature drifted is otherwise a compile error
+  deep in engine.zig, or for a marker, silently a different meaning).
+  `takeRemap` with `codeEpochs` is refused here as well as in the engine.
+  The engine's, chain's, tbcache's and session's `@hasDecl` calls are left
+  as they were (the brief: engine.zig's change is the check and its
+  call; ST-3 edits the same lines). Instead of routing them through the
+  list, a unit test reads those files (`@embedFile`) and fails on any
+  `@hasDecl(Arch|F|@TypeOf(c.cpu.*)|@TypeOf(c).Frontend, "x")` whose name
+  is in no list: a new hook cannot be added without listing it. The other
+  direction -- a frontend's typo'd hook, silently absent -- is a test over
+  every shipped frontend's and CPU's pub declarations: none may be within
+  two edits (or a case change) of a hook name without being one. Not a
+  compile error, as the spec asked: a real declaration may come close one
+  day, and a test is where that is judged.
+
+  The contract today (`all` = arm-m, arm-a, arm-a64, mips32, riscv32/64,
+  the four Xtensa frontends, x86; riscv32 and riscv64 have the same hooks,
+  as do xtensa dc233c and lx106):
+
+  | | Declaration | Who |
+  |---|---|---|
+  | engine, required | engine_state, stateBytes, pc, mode, restoreState, translate, helpers, takeStop, redirected, trapUnalignedPtr, onMemFault, beforeBlock, isSleeping, wakeDeadline, sleepStop, writeTrace | all |
+  | session, required (CPU) | Core, saveCore, restoreCore, destroy, regSink, field trace_events | all |
+  | session, required (namespace) | name, arch_names, Cpu, State, status_reg, status, claims, create, elfArch, loadAddr, reset, traceFlags, saveCore, listing | all |
+  | engine, optional | nextDue, clockSyncHelper, setClockHook, exitRequestPtr | all |
+  | | monitorPtr | all but x86 |
+  | | exactTime, exceptionTimed | all but arm-m |
+  | | takeTbFlush | arm-m, arm-a, arm-a64 |
+  | | takeRemap | arm-a, mips32, riscv, xtensa, x86 |
+  | | codeEpochs | arm-a64 |
+  | | codeHalf | arm-a64, mips32, riscv, xtensa |
+  | | quietBoundary | arm-a, arm-a64, mips32, riscv, x86 |
+  | | fetch_fault_uncounted | arm-a64, riscv, xtensa, x86 |
+  | | takeYield | arm-a, arm-a64, riscv |
+  | | takeYieldTick | xtensa |
+  | | takeExtraTicks | riscv |
+  | session, optional (CPU) | bindSpace, hasWork | arm-a, arm-a64, riscv, xtensa |
+  | | hasQueuedWork, runQueuedWork | arm-a, arm-a64 |
+  | | fireTimers | arm-a, arm-a64, riscv |
+  | | nextDueNs, onWarp | riscv |
+  | | releaseReset, nextIsIo, smp_trace_by_arrival | xtensa |
+  | session, optional (namespace) | createSecondary | arm-a, arm-a64, riscv, xtensa esp32, esp32s3 |
+  | | gdb | arm-m, arm-a, arm-a64, mips32, riscv, x86 |
+  | | rr_fork | xtensa esp32, esp32s3 |
+  | | rr_kick_one | xtensa esp32 |
+  | | smp_boot_ticks | arm-a64 |
+
+  Beside these, the GDB stub asks its `gdb` namespace for `has`,
+  `bigEndian` and `watch_before`: that sub-contract stays the stub's
+  (src/frontend/gdbstub.zig), not listed.
+
+  *Done.* `src/emu/contract.zig` (the lists, the checks, eight unit tests:
+  every shipped frontend meets the contract; the problems text for an
+  empty type names every required declaration; a wrong signature, a
+  non-marker marker and takeRemap with codeEpochs are named; near misses
+  caught, real names and strangers not; no shipped frontend has a near
+  miss; every `@hasDecl` in engine, chain, tbcache, session, gdbstub and
+  fuzz is listed; the hooks a frontend provides, by `providedBy(F)`).
+  A negative compile test is practical in Zig 0.16 through the build
+  system: `zig build test` runs `zig build-obj -fno-emit-bin
+  src/contract_fail.zig` (a CPU missing `pc`, with `mode` returning u32),
+  expects exit 1 and both lines in the error (`Run.expectStdErrMatch`).
+  The fixture sits at the top of src/ for the reason plugin_abi_verify.zig
+  does: its imports must stay inside its module's directory. The engine
+  changes by one import and one line (and a pointer in its doc comment),
+  session.zig by one line, emu.zig names the module. docs/frontends.md:
+  the contract (each required declaration, each optional hook with what it
+  enables and who has it), how the lifter, the IR and the backends fit,
+  and an eight-step checklist for a new ISA (CPU and lifter, namespace and
+  session entry, machine files, disassembler checked against a reference,
+  the suite against QEMU through run_arch.py, the gate's checks, the tools,
+  docs); linked from AGENTS.md's layout table and docs/ir.md.
+
+  Merging with ST-3: if ST-3 renames or removes the scheduling hooks
+  (rr_fork, rr_kick_one, smp_boot_ticks, smp_trace_by_arrival, takeYield,
+  ...), the source-scan test fails on any new `@hasDecl` name until it is
+  listed, and stale entries are harmless but should go with them (and
+  docs/frontends.md's "Several cores" table).
 - **ST-6. The gate in modules.** percommit.py's checks split by area
   (arch, linux, esp, io, tooling, fuzz) behind the same CLI, `--quick` and
   full tiers kept; each check's duration written to the output, and a

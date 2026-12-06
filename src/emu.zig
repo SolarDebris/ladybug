@@ -9,6 +9,7 @@
 pub const space = @import("emu/space.zig");
 pub const coverage = @import("emu/coverage.zig");
 pub const engine = @import("emu/engine.zig");
+pub const contract = @import("emu/contract.zig");
 pub const plugin = @import("emu/plugins/plugin.zig");
 pub const device = @import("emu/plugins/device.zig");
 pub const lua_plugin = @import("emu/plugins/lua_plugin.zig");
@@ -47,6 +48,7 @@ test {
     _ = space;
     _ = coverage;
     _ = engine;
+    _ = contract;
     _ = plugin;
     _ = device;
     _ = lua_plugin;
