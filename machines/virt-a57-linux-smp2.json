@@ -4,6 +4,7 @@
   "arch": "armv8a",
   "cpu": "cortex-a57",
   "cpus": 2,
+  "schedule": "qemu-rr-icount",
   "memory": [
     {
       "name": "dram",

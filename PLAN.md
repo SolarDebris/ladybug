@@ -8828,13 +8828,12 @@ and not-done lists point at.
   `rr_kick_one` and the core `smp_trace_by_arrival`. docs/machine-file.md
   has the key, a "Schedule" section with every decision per policy, and
   how a new machine picks one.
-  - *The machine files do not name their schedule yet.* Every one gets
-    today's by default; naming it in machines/*.json made the gate's
-    reference build (f6ff3f3, before the key) refuse those files as an
-    unknown key. To do once the reference is a build that reads it:
-    `"schedule": "qemu-rr-icount"` on the seven ARM and RISC-V `-smp2`
-    files, `"esp-fork"` on the three S3s, `"esp-fork-kick-one"` on
-    esp32.json.
+  - *The machine files name their schedule* since the merge of ST-3..6
+    (bb82e9b): naming it before made the gate's reference build (f6ff3f3,
+    before the key) refuse those files as an unknown key, so it came after,
+    gated against a ReleaseFast build of bb82e9b. `"qemu-rr-icount"` on the
+    seven ARM and RISC-V `-smp2` files, `"esp-fork"` on the three S3s,
+    `"esp-fork-kick-one"` on esp32.json -- each what the default gave.
   - *Tests.* `zig build test`: 1010 before, 1042 after (810/2/36/7/171/16):
     17 new declarations -- the policy's 15 (names, default, refusal, one
     per decision), the machine file's schedule test, an A64 broadcast-TLBI

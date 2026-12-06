@@ -4,6 +4,7 @@
   "arch": "xtensa",
   "cpu": "esp32s3",
   "cpus": 2,
+  "schedule": "esp-fork",
   "memory": [
     { "name": "irom-pro", "kind": "rom", "base": "0x72000000", "size": "0x60000", "fill": 0 },
     { "name": "irom-app", "kind": "rom", "base": "0x72100000", "size": "0x60000", "fill": 0 },

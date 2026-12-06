@@ -4,6 +4,7 @@
   "arch": "rv64imac",
   "cpu": "rv64",
   "cpus": 2,
+  "schedule": "qemu-rr-icount",
   "memory": [
     { "name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M" },
     { "name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00" }
