@@ -9139,6 +9139,95 @@ recording) and its console's timestamps.
    against the fork's icount (gdb), then EX-4's kick-all patch again,
    judged by the console's last 10 differing timestamps.
 
+*EX-6 results (2026-12-06).*
+- *WFE on one A64 core* (316e991). As designed: WFE, SEV and SEVL reach
+  the `yield` helper on one core too (YIELD still ends a turn only with
+  several), `wakeDeadline` counts the event stream's wake. a64 t_wfe (one
+  A53 on virt's GICv2): SEVL, SEV, two SEVs, SEVL twice, the exclusive
+  monitor, the event stream, and a timer interrupt waking WFE though
+  PSTATE.I masks it -- UART and trace QEMU's (3,009 instructions); the
+  reference build parts at instruction 1,722 (WFE a NOP). Found writing it:
+  on QEMU without -icount whether an event stream wake leaves the event
+  register set is a race (arm_wfxt_timer_cb sets it only if the core has
+  halted by then; the first form of the test hung QEMU one run in three),
+  so the test clears it with SEVL; WFE before a known register. The
+  secure chain's 20M-instruction QEMU fingerprint, a64-boot-stub's 250,000
+  and the one-core armv8 console are unchanged. Not changed: AArch32 EL0
+  under the A64 core already took WFE to the helper (the common lifter
+  hands it on for ARMv7/v8 since M30), with the A64 helper's pc arithmetic
+  (`pc - 4` of the *next* pc, where the A32 lifter passes the WFE's own):
+  a trapped WFE at AArch32 EL0 (SCTLR_EL1.nTWE clear; Linux sets it)
+  would report the instruction before -- not reached by any boot, left.
+- *armv8 two CPUs, -seed and virt.lua's devices* (b84e33e). QEMU's -seed 1
+  tree is the one in guest memory after its reset (pmemsave at 0x48000000:
+  only the 32 rng-seed bytes differ from the dumpdtb bytes M30 recorded);
+  pl061, virtio_mmio and gpex from virt.lua, the ECAM at aarch64 virt's
+  high 0x4010000000 (256 buses). **The BPF JIT difference was the seed**:
+  with it alone the turn lists went past 18.8M to 25.4M, where the kernel
+  reads the PL061's peripheral ID (0x61 on QEMU); with the devices to
+  379.8M. Then, each found by QEMU's turn log interleaved with its
+  `-d exec,nochain,cpu,int` (scratch qtrig.py: the monitor's `log` turned
+  on at a turn) against ladybug's trace from a snapshot (scratch
+  qcmp64.py):
+  1. *379.8M: an idle top kicks every core* (c43c29c). QEMU 11's rr loop
+     calls qemu_notify_event when all_cpu_threads_idle(); its bottom half
+     (icount_notify_exit) kicks every core and notifies the clock, so the
+     next round breaks at its first core and the one after at every core
+     that has not run since (`break 1`, then a fresh round: cpu 1's
+     budget 3,125,000, ladybug's 312,500). A schedule decision,
+     `idleTopKicksAll` (QEMU 11's rr, with and without -icount; not the
+     fork's). To 2.91G.
+  2. *2.91G: a page-crossing access's fault address* (b37db67). The
+     kernel's copy_to_user (`sttr x10, [x6, #8]` at ...6fff) faulted on
+     the next user page: QEMU's FAR_EL1 0xffff87287000 (mmu_lookup fills
+     the second page at its start), ladybug's the access's 0xffff87286fff.
+     The engine now names the second page when the address space's record
+     does. Generic: every frontend's fault address register (DFAR, stval,
+     BadVAddr, CR2) gets it. To 5.14G.
+  3. *5.14G: the lookup's fetch fault* (item 3's fix, below): QEMU's turn
+     starts at the EL0 synchronous vector, ladybug's at the user pc.
+  Now: GICv2 the same for **524,936 turns, 6.00G instructions** (the end
+  of ladybug's run; QEMU's log goes to 11.4G), one budget not binding
+  that differs (below); GICv3 the same for **391,710 turns, 6.00G**.
+  Consoles to the first input: **160 of 160 lines, 157 of 157 timestamps**
+  QEMU's (GICv2; EX-4: 67 of 155) and **175 of 175, 172 of 172** (GICv3;
+  86 of 170); armsr_armv8.py gains armsr_armv7.py's --compare/--agree.
+  Re-recorded: armsr-armv8-smp2 and armsr-armv8-gicv3-smp2.kernel.sha1,
+  10 of 20 chunks each from chunk 0 -- the tree's seeded rng-seed (the
+  reference build of aea4471 with the new machine files gives the same 20
+  hashes: no code change of this item reaches the first 20M); the
+  .qemu.console files (QEMU with -seed 1; two runs agree to the first
+  input) and the .ladybug.console records.
+  *The budget that differs*, at turn 358,208 (4.82G): QEMU's round after
+  an idle stretch has a budget of 2,812,500, ladybug's 3,125,000; both run
+  2,374 instructions, and the lists go on alike. QEMU's main loop warped
+  the clock and ran the timer (icount_start_warp_timer, in host time)
+  before its vCPU thread reached the top, so the top did not find every
+  core idle and the kick timer was not restarted (its deadline 90 ms on);
+  elsewhere the vCPU thread wins and the timer restarts (100 ms, as
+  ladybug). A host race, not reproducible turn for turn; the scratch
+  comparer counts a difference of budget where neither binds as soft.
+- *armv7's difference at 7.10G* (item 3). The QEMU log of that turn: the
+  block before the turn's end (budget spent) branched to a user page not
+  yet mapped; QEMU took the Prefetch Abort *in that turn* -- the TB's exit
+  is lookup_and_goto_ptr, whose helper_lookup_tb_ptr translates the next
+  pc for a fetch with a fault (get_page_addr_code: probe_access_internal,
+  nonfault false) -- so its next turn starts at the vector. ladybug took
+  the abort at the next turn's start, after the interrupts were looked
+  at: here a timer IRQ, which QEMU took at the vector with the abort's
+  PSTATE.I set and ladybug at the user pc, so the paths parted (18,601
+  instructions against 18,568). Now the engine does QEMU's lookup: after
+  a block that left by `lookup_and_goto_ptr`, or by a direct exit to a
+  page other than the block's (QEMU's translator_use_goto_tb refuses those
+  goto_tb), the next pc is translated for a fetch, and a fault there is
+  taken before the interrupts, a kick or the budget end the turn
+  (`probeLookup`). For the frontends with the marker `lookup_probes_fetch`
+  (arm-a, arm-a64: checked against QEMU's turn lists); the others keep
+  taking it at the next block (left for whoever checks them). Unit test
+  in engine.zig (the Toy arch has the marker). armv7: the turn lists the
+  same for **2,117,113 turns, 15.80G instructions** (EX-4: 325,893 turns,
+  7.10G); armv8 past its 5.14G.
+
 **Reach (RE-1..3).**
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)
   that runs a firmware's checks and `ladybug diff` / `bdiff` on a pull

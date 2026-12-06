@@ -115,6 +115,7 @@ pub const engine_optional = [_]Entry{
     .{ .name = "exactTime", .kind = .func, .by = "engine.zig, chain.zig, session.zig", .sig = m(&.{.self}, .{ .is = bool }), .what = "QEMU's -icount: a deadline inside a block stops the block on its instruction" },
     .{ .name = "exceptionTimed", .kind = .func, .by = "engine.zig", .sig = m(&.{.self}, .{ .is = bool }), .what = "with exact time: does the exception just raised count as an instruction (QEMU raised it without rewinding)?" },
     .{ .name = "fetch_fault_uncounted", .kind = .marker, .by = "engine.zig", .what = "a fetch fault retires no instruction (QEMU's icount leaves it out)" },
+    .{ .name = "lookup_probes_fetch", .kind = .marker, .by = "engine.zig", .what = "a block leaving through a lookup of its successor (computed, or to another page) takes a fetch fault there at its end, as QEMU's helper_lookup_tb_ptr" },
     .{ .name = "takeExtraTicks", .kind = .func, .by = "engine.zig", .sig = m(&.{.self}, .{ .is = u64 }), .what = "instructions QEMU counts without running them (a RISC-V WFI's TB tail): their time" },
     .{ .name = "takeYield", .kind = .func, .by = "engine.zig", .sig = m(&.{.self}, .{ .is = bool }), .what = "WFE or YIELD on one of several cores: its turn is over" },
     .{ .name = "takeYieldTick", .kind = .func, .by = "engine.zig", .sig = m(&.{.self}, .{ .is = bool }), .what = "an instruction's time with no instruction run (Xtensa's yield under -icount); with several cores the turn is over" },

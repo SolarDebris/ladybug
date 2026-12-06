@@ -833,6 +833,13 @@ pub const Cpu = struct {
         return self.cfg.exact_time;
     }
 
+    /// A block that leaves through a lookup of its successor (a computed
+    /// branch, or a direct one to another page) has QEMU's
+    /// helper_lookup_tb_ptr translate the next pc with a fault: a Prefetch
+    /// Abort there is taken at that block's end, before the interrupts and
+    /// before a turn ends (PLAN.md M31 EX-6).
+    pub const lookup_probes_fetch = {};
+
     /// The exception a helper raised takes its instruction's time, as
     /// QEMU's does for one it raises without rewinding (an UNDEFINED
     /// instruction or coprocessor access, decided at translation or in a
