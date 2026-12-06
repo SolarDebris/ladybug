@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const abi = @import("../kvm/abi.zig");
-const GuestMemory = @import("../mem.zig").GuestMemory;
+const GuestMemory = @import("../core/mem.zig").GuestMemory;
 
 // --- CR0 -------------------------------------------------------------------
 pub const CR0_PE: u64 = 1 << 0; // protected mode enable

@@ -5,8 +5,8 @@
 const std = @import("std");
 
 const emu = @import("../../emu.zig");
-const loader = @import("../../loader.zig");
-const session = @import("../../session.zig");
+const loader = @import("../../core/loader.zig");
+const session = @import("../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
@@ -14,7 +14,7 @@ const disas = @import("disas.zig");
 const lift = @import("lift.zig");
 const cpu_mod = @import("cpu.zig");
 const fw_cfg_mod = @import("fw_cfg.zig");
-const regs = @import("../../gdbstub/regs.zig");
+const regs = @import("../../frontend/gdbstub/regs.zig");
 
 pub const name = "x86";
 pub const arch_names = "x86_64";
@@ -148,7 +148,7 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
     try disas.listing(w, bytes, addr, m);
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's x86-64 core
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's x86-64 core
 /// (64bit-core.xml: the GPRs in GDB's order, RIP, EFLAGS, the selectors,
 /// then the x87's: ST0-7 read as zeros, FCTRL, FSTAT and FTAG as they are,
 /// the instruction and operand pointers as zeros), SSE (XMM0-15, MXCSR)

@@ -10,19 +10,19 @@ const Allocator = std.mem.Allocator;
 
 const space_mod = @import("space.zig");
 const AddressSpace = space_mod.AddressSpace;
-const machine_file = @import("machine_file.zig");
+const machine_file = @import("../core/machine_file.zig");
 const engine_mod = @import("engine.zig");
-const plugin_mod = @import("plugin.zig");
-const native_mmio = @import("native_mmio.zig");
-const lua_plugin = @import("lua_plugin.zig");
+const plugin_mod = @import("plugins/plugin.zig");
+const native_mmio = @import("plugins/native_mmio.zig");
+const lua_plugin = @import("plugins/lua_plugin.zig");
 const Script = lua_plugin.Script;
 const Plugin = plugin_mod.Plugin;
-const device = @import("device.zig");
+const device = @import("plugins/device.zig");
 const Instance = device.Instance;
 const IrqSink = device.IrqSink;
-const hostio = @import("hostio.zig");
-const netdev = @import("netdev.zig");
-const usbdev = @import("usbdev.zig");
+const hostio = @import("io/hostio.zig");
+const netdev = @import("io/netdev.zig");
+const usbdev = @import("io/usbdev.zig");
 
 pub const Options = struct {
     /// Plugins to load before looking at the machine file, in addition to

@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOptionPath("lua_uart", b.path("plugins/uart.lua"));
     build_options.addOptionPath("lua_timer", b.path("plugins/timer.lua"));
     build_options.addOptionPath("lua_testdir", b.path("tests/plugins/lua"));
-    // `ladybug mcp` and `ladybug diff` (src/pylaunch.zig) run the Python
+    // `ladybug mcp` and `ladybug diff` (src/frontend/pylaunch.zig) run the Python
     // package and the QEMU oracles from the tree they were built from.
     build_options.addOption([]const u8, "src_root", b.pathFromRoot("."));
 
@@ -71,7 +71,7 @@ pub fn build(b: *std.Build) void {
     // drives, shared and static, for a program that wants to embed the
     // emulator. Installed with the header.
     const capi_mod = b.createModule(.{
-        .root_source_file = b.path("src/capi_lib.zig"),
+        .root_source_file = b.path("src/frontend/capi_lib.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -96,7 +96,7 @@ pub fn build(b: *std.Build) void {
     // The model library (plugins/lib, PLAN.md M28 RH-1) and the high-level
     // handler libraries (plugins/hle, RH-2), with the shipped Lua models the
     // library's manifest names: found there by a ladybug installed away from
-    // its source tree (src/modellib.zig, src/hle.zig).
+    // its source tree (src/rehost/modellib.zig, src/rehost/hle.zig).
     b.getInstallStep().dependOn(&b.addInstallDirectory(.{
         .source_dir = b.path("plugins"),
         .install_dir = .{ .custom = "share/ladybug" },

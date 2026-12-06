@@ -59,7 +59,7 @@ IMAGES = [
     ("esp32c3-fuzz", f"{IMG}/esp32c3/fuzz/fuzz.elf", 0.98, 0.93),
 ]
 UPY = os.path.join(IMG, "cortex-m/micropython-microbit.elf")
-SIGS = os.path.join(ROOT, "src", "sigs")
+SIGS = os.path.join(ROOT, "src", "analysis", "sigs")
 
 results: list[tuple[bool, str]] = []
 

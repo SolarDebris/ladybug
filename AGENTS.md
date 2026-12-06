@@ -44,9 +44,12 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 
 | Where | What |
 |---|---|
-| `src/main.zig`, `src/cli.zig` | the `ladybug` command and its option parsing |
-| `src/session.zig` | one emulated machine: build it from a machine file, run, snapshot |
-| `src/emu/` | the emulator core: address space (`space.zig`), engine and block cache, machine files, Lua and native plugins, fuzzing, traces, snapshots, the MMIO report |
+| `src/main.zig`, `src/root.zig` | the two entry points: the `ladybug` command's dispatch, the library root |
+| `src/frontend/` | what a person or program talks to: option parsing (`cli.zig`), `--json` objects, the C API, the GDB stub, the debuggers, the Python launcher |
+| `src/core/` | one emulated machine (`session.zig`: build it from a machine file, run, snapshot), machine files, loaders and image formats, snapshots and the snapshot tree, the timeline, the KVM machine |
+| `src/emu/` | the engine: address space (`space.zig`), engine and block cache, chaining, the system, traces, snapshot files, coverage; `emu/modelling/` the MMIO report and inferred models, `emu/plugins/` Lua and native plugins, `emu/io/` USB, network, host I/O, console input |
+| `src/fuzz/` | the fuzzer, crash buckets and triage, the sanitizer, `ladybug fuzz` |
+| `src/rehost/` | scaffold, the model library, high-level handlers |
 | `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86` |
 | `src/ir/` | the IR, its optimiser, interpreter and JIT (docs/ir.md) |
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
@@ -54,7 +57,7 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
 | `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`) and `ladybug bdiff` (`bdiff.py`, docs/bdiff.md) |
 | `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
-| `src/identify.zig`, `src/triage.zig`, `src/sigs/`, `tools/sigs/` | static analysis: library functions by signature, triage and the static device map (docs/static-analysis.md) |
+| `src/analysis/`, `tools/sigs/` | static analysis: library functions by signature (`identify.zig`, `sigs/`), triage and the static device map (docs/static-analysis.md); data flow, instrumentation and Lua analysis scripts |
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |

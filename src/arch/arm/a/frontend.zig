@@ -5,15 +5,15 @@
 const std = @import("std");
 
 const emu = @import("../../../emu.zig");
-const loader = @import("../../../loader.zig");
-const session = @import("../../../session.zig");
+const loader = @import("../../../core/loader.zig");
+const session = @import("../../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("../common/disas.zig");
 const decode_a32 = @import("../common/decode_a32.zig");
 const cpu_mod = @import("cpu.zig");
-const regs = @import("../../../gdbstub/regs.zig");
+const regs = @import("../../../frontend/gdbstub/regs.zig");
 
 pub const name = "arm-a";
 pub const arch_names = "armv4t, armv5te, armv7a";
@@ -169,7 +169,7 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
     }
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's ARM core
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's ARM core
 /// feature (CPSR at 25, after the FPA registers GDB still numbers), the
 /// VFP's D registers over the state's words, and the NEON feature, which
 /// only says the Q registers can be made from them.

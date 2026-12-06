@@ -509,10 +509,10 @@ src/emu/engine.zig       run loop, the frontend interface
 src/emu/tbcache.zig      block cache: lookup, invalidation, code-write counts
 src/emu/chain.zig        superblock traces, direct chaining
 src/emu/coverage.zig     AFL-style edge coverage
-src/emu/device.zig       a peripheral instance: timers, IRQs, snapshots, ...
-src/emu/lua_plugin.zig   Lua plugins: the script API and sandbox
-src/emu/plugin.zig       native plugins: the C ABI loader
-src/emu/machine_file.zig machine descriptions
+src/emu/plugins/device.zig a peripheral instance: timers, IRQs, snapshots, ...
+src/emu/plugins/lua_plugin.zig Lua plugins: the script API and sandbox
+src/emu/plugins/plugin.zig native plugins: the C ABI loader
+src/core/machine_file.zig machine descriptions
 src/emu/system.zig       a machine file, assembled
 src/arch/arm/common/     ARM T32: decode, disas, lift (shared by the profiles)
 src/arch/arm/m/          Cortex-M: cpu, nvic (M-profile system model)
@@ -521,18 +521,18 @@ tools/                   decoder/lifter differential tests, QEMU trace diff
 tests/emu.zig            the emulator end to end
 examples/cortex-m/       example firmware
 src/main.zig             CLI front end
-src/cli.zig              argument parsing
+src/frontend/cli.zig     argument parsing
 src/root.zig             library root -- the binary is a thin shell over this
-src/machine.zig          memory + vCPU + the exit loop
-src/mem.zig              guest physical memory
+src/core/machine.zig     memory + vCPU + the exit loop
+src/core/mem.zig         guest physical memory
 src/arch/x86_64.zig      CPU modes, GDT, page tables
-src/loader.zig           flat and ELF images
-src/devices.zig          port I/O and MMIO buses
-src/devices/serial.zig   16550A UART
-src/devices/debug.zig    exit port, debug console, control port
-src/snapshot.zig         whole-machine save and restore
-src/debugger.zig         the interactive REPL
-src/dump.zig             hexdumps
+src/core/loader.zig      flat and ELF images
+src/core/devices.zig     port I/O and MMIO buses
+src/core/devices/serial.zig 16550A UART
+src/core/devices/debug.zig exit port, debug console, control port
+src/core/snapshot.zig    whole-machine save and restore
+src/frontend/debugger.zig the interactive REPL
+src/core/dump.zig        hexdumps
 src/ir.zig               the intermediate representation
 src/ir/op.zig            opcodes, operands, validation
 src/ir/block.zig         temporaries, labels, translation blocks

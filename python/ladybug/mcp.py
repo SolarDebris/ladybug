@@ -1772,7 +1772,7 @@ class Hub:
         c2p_r, c2p_w = os.pipe()
         sys.stdout.flush()
         sys.stderr.flush()
-        # The only other thread is the Lua watchdog's (src/emu/lua_plugin.zig),
+        # The only other thread is the Lua watchdog's (src/emu/plugins/lua_plugin.zig),
         # which marks a forked child with pthread_atfork and stays off there:
         # nothing holds a lock across the fork.
         import warnings

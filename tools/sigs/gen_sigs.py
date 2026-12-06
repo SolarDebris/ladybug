@@ -34,7 +34,7 @@ Inputs:
         each gets its archive's name as its library.
 
 Output goes to stdout (or --out); `build_sigs.sh` runs the pinned recipes
-into src/sigs/. Needs pyelftools (as the oracles do).
+into src/analysis/sigs/. Needs pyelftools (as the oracles do).
 """
 
 import argparse

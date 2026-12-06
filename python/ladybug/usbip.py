@@ -18,7 +18,7 @@ As a module: Client(addr).devlist(), .imp(busid), .control(...), .bulk_in,
 .bulk_out, .unlink; enumerate_device(client) runs a host's enumeration and
 returns what it learnt; cdc_echo(client, ...) the CDC-ACM class traffic;
 session(...) the --run mode; parse_records/control_record the fuzz input's
-records (src/emu/usbdev.zig).
+records (src/emu/io/usbdev.zig).
 """
 from __future__ import annotations
 
@@ -296,7 +296,7 @@ def cdc_echo(c: Client, info: dict, messages=(b"hello, usb", b"x" * 64 + b"yz", 
     return out
 
 
-# -- the fuzz input's records (src/emu/usbdev.zig) ---------------------------------------
+# -- the fuzz input's records (src/emu/io/usbdev.zig) ---------------------------------------
 
 def parse_records(data: bytes) -> list[dict]:
     """A `"usb": {"fuzz": true}` input (or a `"record"` file) as records."""

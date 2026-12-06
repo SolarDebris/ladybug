@@ -144,7 +144,7 @@ def run_identify(lb: str, image: str, timeout: float) -> list[tuple[int, int, st
 
 def names_from_obj(obj: dict) -> list[tuple[int, int, str]]:
     """identify's or triage's --json, read as `emu --names` reads it
-    (src/identify.zig namesFromJson)."""
+    (src/analysis/identify.zig namesFromJson)."""
     sch = str(obj.get("schema", ""))
     if not (sch.startswith("ladybug.identify/") or sch.startswith("ladybug.triage/")):
         raise DiffError("a names file is identify's or triage's --json output")

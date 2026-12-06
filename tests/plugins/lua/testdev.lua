@@ -1,4 +1,4 @@
--- Exercises the Lua plugin API for the host's tests (src/emu/lua_plugin.zig).
+-- Exercises the Lua plugin API for the host's tests (src/emu/plugins/lua_plugin.zig).
 local helper = require("helper")
 
 local regs = {}

@@ -5,7 +5,7 @@ FILE`, `ladybug fuzz --start snapshot:FILE` and the debugger's `restore
 FILE` read, a snapshot of a whole emulated machine. `ladybug snapshot
 info FILE` describes one; `ladybug snapshot diff A B` compares two. The
 reference implementation is `src/emu/snapfile.zig`; a snapshot is taken
-and applied by `Session.capture` and `Session.apply` (src/session.zig).
+and applied by `Session.capture` and `Session.apply` (src/core/session.zig).
 
 A snapshot is of one machine: the machine file, the image and every
 plugin are recorded as SHA-256 hashes of their contents, and a restore on
@@ -155,7 +155,7 @@ region implies, or more pages in total than the regions could hold.
     fault_retired  u64  `retired` just after that fault -- "in a row"
                         means nothing retired in between
     console_seen   u64  console input with a timeline (live, recorded or
-                        replayed: src/emu/input_log.zig): bytes arrived
+                        replayed: src/emu/io/input_log.zig): bytes arrived
                         as of the last query -- the input log position
     console_hash   u64  Wyhash (seed 0) of those bytes
     console_q_at   u64  the last console query's clock
@@ -171,7 +171,7 @@ console fields came after them (M18), and read as zeros when absent.
 A machine with several cores (`"cpus"`, PLAN.md M19) writes this after
 ENGN; CPUS, CORE and ENGN hold core 0. Absent with one core.
 
-    len      u32, bytes  the scheduler's state (src/session.zig `Smp.encode`:
+    len      u32, bytes  the scheduler's state (src/core/session.zig `Smp.encode`:
                          the machine clock, the time warped, the core
                          whose turn is next, the round's budget, what is
                          left of the turn under way, rr's kick timer, a

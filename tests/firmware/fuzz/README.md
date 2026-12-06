@@ -268,7 +268,7 @@ Still open:
 
 - The README's fuzz section documents `--corpus/--out`, `--afl` and injections,
   but not `--start`, `--iters`, `--max-insns` or `--map-size`; I had to read
-  `src/cli.zig`. `ladybug fuzz --help` prints "unknown option" instead of usage.
+  `src/frontend/cli.zig`. `ladybug fuzz --help` prints "unknown option" instead of usage.
 - Injection is shown as a machine-file `"injections"` block, but making it work
   also needs `fuzz --start pc=<addr>` so the snapshot is taken there, and the
   firmware must be able to *reach* that pc during the boot-to-snapshot phase --

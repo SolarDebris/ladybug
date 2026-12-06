@@ -90,7 +90,7 @@ const AddressSpace = space_mod.AddressSpace;
 const AccessKind = space_mod.AccessKind;
 const AccessError = space_mod.AccessError;
 const Coverage = @import("coverage.zig").Coverage;
-const mmio_infer = @import("mmio_infer.zig");
+const mmio_infer = @import("modelling/mmio_infer.zig");
 const tbcache = @import("tbcache.zig");
 const chain_mod = @import("chain.zig");
 
@@ -1686,7 +1686,7 @@ pub fn Engine(comptime Arch: type) type {
         /// Analyse the block that just ran for each newly discovered MMIO read
         /// site and record an inferred model, so later reads at that site fuzz
         /// only what the firmware uses.
-        fn inferPending(block: *const ir.Block, m: *@import("mmio_model.zig").Registry) void {
+        fn inferPending(block: *const ir.Block, m: *@import("modelling/mmio_model.zig").Registry) void {
             var i: usize = 0;
             while (i < m.pending.items.len) {
                 const key = m.pending.items[i];
