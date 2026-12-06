@@ -9116,6 +9116,46 @@ core; the ESP32's APP_CPU fresh-turn rule, then kick-all again.
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)
   that runs a firmware's checks and `ladybug diff` / `bdiff` on a pull
   request and posts the result.
+
+  *Design.* An Action for users' firmware repositories, not CI for this
+  one (this repository's `.github/` is not touched). The logic is
+  Python in the package, `python/ladybug/ci.py`, started as `ladybug ci`
+  (pylaunch, as `diff`/`bdiff`), so the same command runs on a laptop, in
+  a runner, from a release tarball or wheel, and in the Docker image
+  (whose entry point is `ladybug`). The Action is a composite
+  (`tools/action/action.yml`, used as `OWNER/ladybug/tools/action@REF`):
+  it gets a ladybug (an input path, a release's tarball/wheel through
+  setup.sh, `docker` to run inside an image, else `zig build` of the
+  Action's own checkout) and calls `ladybug ci` with its inputs.
+  - The checks file (`ladybug-ci.json`, `ladybug.ci-config/1`): no
+    format existed -- agent-trial and the rehost skill leave a machine
+    file, models and "the command that shows it working", i.e. an `emu`
+    line with `--end-output`/`--console-in` and an expected console. The
+    minimum that holds that: `machine`, `image`, `build` (a shell
+    command), and `checks`, each an `emu` run (`console_in`, `max_insns`,
+    `end_output`, `crash_output`, `emu_args`; passes on its exit code
+    (default 0) and `expect_console` (a file, exact), `contains`,
+    `not_contains`) or a `diff` (`ref`, as `ladybug diff --ref`; passes
+    when it does not diverge); `bdiff` settings for the PR's base
+    (`console_in`, `input`, `max_insns`, `fail`).
+  - The PR's base: `--base IMAGE` (built by the user's steps), or
+    `--base-ref REF` -- ci.py adds a git worktree at REF, runs `build`
+    there and takes the config's `image` from it. bdiff runs base against
+    head; the checks run on head, and with `--base-checks` on the base too,
+    so a check that newly fails is marked a regression.
+  - Results: `result.json` (`ladybug.ci/1`: each check's verdict, its
+    command and the JSON it gave; the bdiff object), `summary.md`,
+    appended to `$GITHUB_STEP_SUMMARY` when set, and a PR comment through
+    the REST API (urllib, `GITHUB_TOKEN`; no `gh`), one per PR, found by a
+    marker and edited on the next push. `--dry-run` writes the request to
+    `comment.json` instead of sending it. Exit 0 all passed, 1 a check
+    failed (or bdiff diverged with `fail`), 2 a bad config or command
+    line, 3 a build or a tool could not run.
+  - Gate: `ci` (tooling): the bdiff app built twice by a throwaway git
+    repository's `build` (v1 the base commit, v2 the head), `ladybug ci
+    --base-ref` with a passing check, a check v2 breaks and a QEMU diff;
+    the summary and JSON checked, and the comment posted to a local HTTP
+    server standing in for api.github.com (created, then edited).
 - **RE-2. Models from recordings.** IO-4 records a board's MMIO; turn a
   recording into a draft Lua model (register map, read values, the
   interrupt it raises), checked by replaying the recording.

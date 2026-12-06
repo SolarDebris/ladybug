@@ -1,6 +1,6 @@
-//! `ladybug mcp`, `ladybug diff` and `ladybug bdiff` (PLAN.md M27 AG-4,
-//! AG-5, M28 PK-3): all are Python (python/ladybug/mcp.py, diff.py,
-//! bdiff.py) over the C API's
+//! `ladybug mcp`, `ladybug diff`, `ladybug bdiff` and `ladybug ci` (PLAN.md M27 AG-4,
+//! AG-5, M28 PK-3, M31 RE-1): all are Python (python/ladybug/mcp.py, diff.py,
+//! bdiff.py, ci.py) over the C API's
 //! bindings, so this command only finds them and replaces the process with
 //! the interpreter -- stdin and stdout pass straight through, which an MCP
 //! client on stdio needs.
@@ -22,7 +22,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 
-pub const Tool = enum { mcp, diff, hwtrace, bdiff };
+pub const Tool = enum { mcp, diff, hwtrace, bdiff, ci };
 
 fn exists(io: Io, path: []const u8) bool {
     Io.Dir.accessAbsolute(io, path, .{}) catch return false;
@@ -82,6 +82,7 @@ pub fn exec(gpa: Allocator, io: Io, env: *std.process.Environ.Map, tool: Tool, a
         .diff => "ladybug.diff",
         .hwtrace => "ladybug.hwtrace",
         .bdiff => "ladybug.bdiff",
+        .ci => "ladybug.ci",
     } });
     try argv.appendSlice(gpa, args);
     try err.flush();

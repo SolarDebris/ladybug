@@ -35,6 +35,10 @@ goes back in time (`reverse`). `tests/agent-bench/` measures agents
 rehosting with these tools (it spends agent tokens: not in the gate).
 `ladybug diff` is the same divergence finder on the command line.
 
+A firmware project runs its ladybug checks, and `bdiff` against a pull
+request's base, in its own CI with `ladybug ci` and the GitHub Action in
+`tools/action/` (docs/ci.md; the gate's `ci` check drives both).
+
 On a machine without this checkout, `tools/setup.sh --from DIST/` (a
 release directory from `tools/release.py build`) or `tools/setup.sh
 --docker` installs ladybug, checks it and registers the MCP server
@@ -55,8 +59,9 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
 | `plugins/` | shipped peripheral models (Lua, C); `plugins/lib/` the model library scaffold wires in (docs/model-library.md), `plugins/hle/` the high-level handler libraries (docs/hle.md) |
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
-| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`) and `ladybug bdiff` (`bdiff.py`, docs/bdiff.md) |
+| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`), `ladybug bdiff` (`bdiff.py`, docs/bdiff.md) and `ladybug ci` (`ci.py`) |
 | `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
+| `tools/action/` | the GitHub Action for firmware projects: `ladybug ci` on a push or pull request (docs/ci.md) |
 | `src/analysis/`, `tools/sigs/` | static analysis: library functions by signature (`identify.zig`, `sigs/`), triage and the static device map (docs/static-analysis.md); data flow, instrumentation and Lua analysis scripts |
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`; its checks by area in `gate/`, a new check goes into its area's module) |

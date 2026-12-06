@@ -13,7 +13,8 @@
 # The smoke tests, in the image: `ladybug version`; the example firmware
 # prints hello; the MCP server answers initialize; `ladybug diff` against
 # QEMU on the RISC-V suite's t_hello (the oracles, QEMU and the suite's
-# build all present); the Python bindings' tests (pytest).
+# build all present); `ladybug ci` on a checks file holding that diff;
+# the Python bindings' tests (pytest).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,6 +58,8 @@ check "the MCP server answers initialize" \
     sh_in "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"build.sh\",\"version\":\"1\"}}}' | ladybug mcp | grep -q '\"ladybug\"'"
 check "ladybug diff against QEMU: the RISC-V suite's t_hello, no differences" \
     sh_in 'cd /opt/ladybug/src/tests/firmware/riscv && timeout -s KILL 300 ladybug diff build/t_hello.elf --ref qemu:riscv --max-insns 2000 > /tmp/d.json && grep -q "\"diverged\": false" /tmp/d.json'
+check "ladybug ci: a checks file with a QEMU diff of t_hello passes" \
+    sh_in 'mkdir -p /tmp/ci && cd /tmp/ci && printf "%s" "{\"image\": \"/opt/ladybug/src/tests/firmware/riscv/build/t_hello.elf\", \"checks\": [{\"name\": \"qemu\", \"kind\": \"diff\", \"ref\": \"qemu:riscv\", \"machine\": \"preset\", \"max_insns\": 2000}]}" > ladybug-ci.json && timeout -s KILL 300 ladybug ci --json > r.json && grep -q "\"passed\": true" r.json'
 check "the Python bindings' tests" \
     sh_in 'cd /opt/ladybug/src && LADYBUG_LIB=/opt/ladybug/lib/libladybug.so LADYBUG_IMAGE=/opt/ladybug/bin/hello LADYBUG_BIN=/opt/ladybug/bin/ladybug python3 -m pytest -q -p no:cacheprovider python/tests > /tmp/py.log 2>&1 || { tail -20 /tmp/py.log; exit 1; }'
 [[ $fail -eq 0 ]] && echo "image $TAG: all checks passed" || { echo "image $TAG: a check failed"; exit 1; }

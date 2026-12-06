@@ -95,6 +95,14 @@ M31 ST-6).
   python-harness python_harness_check.py: this harness's bench and GRBL
                  analysis paths ported to the bindings, against the CLI's
                  own answers for the same runs
+  ci             ci_check.py: `ladybug ci`, the GitHub Action's command
+                 (PLAN.md M31 RE-1, docs/ci.md), on a throwaway repository
+                 of the bdiff app (base v1, head v2): --build --base-ref
+                 with four checks (console, a regression, a recorded-trace
+                 diff, QEMU), bdiff's divergence in the summary, the step
+                 summary, the dry-run comment and a local stand-in for the
+                 GitHub API (created, then edited) (skipped without zig,
+                 git or qemu-system-riscv32; ~80 s)
 """
 
 from . import C, HERE, TOOLS
@@ -117,6 +125,8 @@ CHECKS = [
     C("bdiff", [f"{HERE}/bdiff_check.py", "--ladybug", "{lb}"], est=60),
     C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
+    # PLAN.md M31 RE-1.
+    C("ci", [f"{HERE}/ci_check.py", "--ladybug", "{lb}"], est=80),
 ]
 
 QUICK_TIER = ()

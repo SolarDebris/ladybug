@@ -23,6 +23,10 @@ configuration (`--mcp print`; `--mcp none` skips it). `--dry-run` says what
 it would do. The wheel installs with `pip --no-index`: no network.
 setup.sh is a bash script and needs only `python3` (for the venv) or `tar`.
 
+A CI runner gets it the same way: the GitHub Action (`tools/action/`,
+[ci.md](ci.md)) calls setup.sh with a release's tarball or wheel, or
+builds its own checkout.
+
 An agent then has `ladybug` (the CLI), `ladybug mcp` (docs/mcp.md), the
 Python bindings (docs/python.md) and the rehosting guide
 (`share/ladybug/skills/rehost/SKILL.md` in an install, or
@@ -106,7 +110,13 @@ checks. The entry point is `ladybug`.
 build.sh sends the checkout's files git does not ignore as the context
 (no firmware images, no build output), and checks the image: the version,
 hello, the MCP handshake, `ladybug diff` against QEMU on the RISC-V suite's
-`t_hello` (no differences), and the Python bindings' tests. x86-64 only:
+`t_hello` (no differences), `ladybug ci` on a checks file for that
+program, and the Python bindings' tests.
+
+In CI the image runs a firmware project's checks (`docker run ... ladybug
+ci`, or the GitHub Action's `docker-image` input): [ci.md](ci.md). Git
+trusts any directory in it (`safe.directory`), since a mounted checkout
+belongs to the runner's user, not the container's. x86-64 only:
 Arch Linux publishes no arm64 image.
 
 ## Building the pieces by hand
