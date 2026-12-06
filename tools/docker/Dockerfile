@@ -61,6 +61,10 @@ RUN zig build -Doptimize=ReleaseFast -p /opt/ladybug --cache-dir /tmp/zig-local 
 RUN if [ "$WITH_ESP" = 1 ]; then firmware/build_esp32c3.sh qemu && firmware/build_esp32.sh qemu \
         && rm -rf firmware/images/_build firmware/images/dl; fi
 
+# `ladybug ci --base-ref` (docs/ci.md) runs git in a checkout mounted from
+# the host, owned by another user than the container's.
+RUN git config --system safe.directory '*'
+
 ENV PATH=/opt/ladybug/bin:$PATH \
     LADYBUG_SRC=/opt/ladybug/src \
     LADYBUG_PYTHON=/usr/bin/python3

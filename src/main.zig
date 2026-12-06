@@ -69,6 +69,10 @@ const usage =
     \\                  align them by function, and report where control
     \\                  flow, device accesses or output diverge as JSON
     \\                  (`ladybug bdiff --help`)
+    \\  ci [--config ladybug-ci.json] [--base OLD | --base-ref REF]
+    \\                  a firmware project's checks, and bdiff against a
+    \\                  pull request's base, as Markdown (a GitHub step
+    \\                  summary, a PR comment) and JSON (docs/ci.md)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -368,6 +372,11 @@ fn dispatch(
         .bdiff => blk: {
             out.flush() catch {};
             break :blk ladybug.pylaunch.exec(gpa, io, env, .bdiff, rest, err);
+        },
+        // A firmware project's checks in CI (PLAN.md M31 RE-1).
+        .ci => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .ci, rest, err);
         },
     };
 }

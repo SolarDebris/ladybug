@@ -19,6 +19,7 @@ output is the default and does not change.
 | `identify IMAGE --json` | the library functions named by signature | `ladybug.identify/1` |
 | `triage IMAGE --json` | what the image is, and its static device map | `ladybug.triage/1` |
 | `bdiff -M M OLD NEW` | where two versions' behaviour parts (docs/bdiff.md) | `ladybug.bdiff/1` |
+| `ci [--base OLD]` | a firmware project's checks and bdiff against its base (docs/ci.md); written to `--out`/result.json, stdout with `--json` | `ladybug.ci/1` |
 | C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
 ## Conventions
@@ -815,3 +816,41 @@ is NEW throughout.
 | `output` | The console (stdout): the first differing byte, 32 bytes either side of it from each, and a unified line diff (`diff_omitted` beyond `--limit` lines). |
 | `static` | The function tables: names only one has, and same-named functions whose size changed. |
 | `exit_code` | 0 the versions behave the same on this input, 1 they diverge, 2 a bad command line (`--align`), 3 a version could not be run or named (`error`). |
+
+## `ladybug.ci/1`
+
+`ladybug ci` (PLAN.md M31 RE-1, [ci.md](ci.md)): a firmware project's
+checks and, with a base, bdiff against it. Written to `--out`/result.json;
+`--json` prints it too.
+
+```json
+{
+  "schema": "ladybug.ci/1", "exit_code": 1, "error": null, "passed": false, "name": "bdiff-app",
+  "config": "/w/fw/ladybug-ci.json", "root": "/w/fw", "out": "/w/fw/ladybug-ci-out",
+  "machine": "/w/fw/board.json", "image": "/w/fw/build/fw.elf", "ladybug": "/opt/ladybug/bin/ladybug",
+  "head_sha": "14616a9de0ff...", "base": "/w/fw/ladybug-ci-out/base/build/fw.elf",
+  "base_label": "HEAD~1 at a815a640e3c6", "base_sha": "a815a640e3c6...",
+  "checks": [
+    { "name": "set-ctrl", "kind": "emu", "passed": false,
+      "reasons": ["console lacks 'OK\\nOK\\n5'", "console has 'ERR'"], "exit": 0, "seconds": 9.56,
+      "retired": 1120, "stop": "halt at pc=0x000001b4", "stop_kind": "halt", "console": "pwm ready\n...",
+      "console_bytes": 31, "command": ["ladybug", "emu", "..."], "json": "set-ctrl.json", "stderr_tail": "..." },
+    { "name": "trace-v1", "kind": "diff", "passed": false, "reasons": ["diverges from trace:... at instruction 6, ..."],
+      "exit": 1, "seconds": 0.17, "ref": "trace:/w/fw/test/v1.lbt", "compared": 7, "ended": null,
+      "divergence": { "...": "ladybug.diff/1's" }, "command": ["..."], "json": "trace-v1.json", "stderr_tail": "" }
+  ],
+  "base_checks": [ { "name": "set-ctrl", "passed": true, "...": "..." } ],
+  "bdiff": { "exit": 1, "seconds": 3.1, "command": ["..."], "result": { "schema": "ladybug.bdiff/1", "...": "..." } },
+  "comment": { "posted": true, "action": "edited", "id": 101, "url": "https://github.com/..." },
+  "seconds": 70.7
+}
+```
+
+| Field | |
+|---|---|
+| `exit_code`, `passed` | 0 every check passed; 1 a check failed (or bdiff diverged with the config's `bdiff.fail`); 3 a build, the base's worktree, bdiff or the comment could not be done (`error` says which). 2 (a bad command line or checks file) has no result. |
+| `checks[]` | In the checks file's order. `reasons`: why it failed, empty when it passed. `exit`: the tool's exit status (137: killed at its `timeout`). An `emu` check has the run's `retired`, `stop` (its text), `console` (the last 4000 bytes); a `diff` check `ref`, `compared`, `ended` and `divergence` as `ladybug.diff/1`'s. `json`: the tool's own output in `--out`. `stderr_tail`: the end of its stderr, for a failed check. |
+| `base_checks` | The same checks on the base (`--base-checks`), else `null`. |
+| `base`, `base_label`, `base_sha` | The base image, and with `--base-ref` the ref and commit; `null` without a base. |
+| `bdiff` | With a base: bdiff's exit status and its `ladybug.bdiff/1` object (`result`; `result.error` when it could not compare), else `null`. |
+| `comment` | With `--comment`: `posted`, and `action` (`created`/`edited`), `id`, `url`; or `dry_run`, or `why` it was not posted. Else `null`. |
