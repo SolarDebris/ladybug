@@ -3587,6 +3587,7 @@ pub const Cpu = struct {
 // -- tests -----------------------------------------------------------------------
 
 const testing = std.testing;
+const Schedule = emu.schedule.Schedule;
 
 /// A Cortex-A53 at EL1 with RAM at 0x40000000, `code` words written at
 /// their addresses; with `stop_on_fault`, BRK stops.
@@ -3686,6 +3687,34 @@ test "an AArch32 state's trace line is QEMU's AArch32 dump" {
     var w = std.Io.Writer.fixed(&buf);
     try Cpu.formatTrace(std.mem.asBytes(&st), 0, &w, 0x4000_2002);
     try testing.expectEqualStrings("pc=0000000040002002 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=40008000 lr=00000000 cpsr=80000c30\n", w.buffered());
+}
+
+test "two cores: an Inner Shareable TLBI kicks every core as the schedule says (PLAN.md M31 ST-3)" {
+    const Kicks = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = at;
+            _ = core;
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            k.n += 1;
+        }
+    };
+    for ([_]Schedule{ .qemu_rr_icount, .qemu_rr }) |sched| {
+        var space = AddressSpace.init(testing.allocator);
+        defer space.deinit();
+        space.schedule = sched;
+        const cfg: Config = .{ .model = Model.named("cortex-a57").?, .cpus = 2, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 } };
+        const c0 = try Cpu.create(testing.allocator, &space, cfg);
+        defer c0.destroy(testing.allocator);
+        const c1 = try Cpu.createSecondary(testing.allocator, c0, 1);
+        defer c1.destroy(testing.allocator);
+        var kicks: Kicks = .{};
+        space.kick_hook = .{ .ctx = &kicks, .func = Kicks.f };
+        c0.tlbi(0, 3, 0, 0); // TLBI VMALLE1IS
+        try testing.expectEqual(@as(u32, @intFromBool(sched == .qemu_rr_icount)), kicks.n);
+        c0.tlbi(0, 7, 0, 0); // TLBI VMALLE1: local, no kick
+        try testing.expectEqual(@as(u32, @intFromBool(sched == .qemu_rr_icount)), kicks.n);
+    }
 }
 
 test "two cores: QEMU's timer list -- an IMASK change re-arms nothing, a masked timer is still a deadline (PLAN.md M30 EX-4)" {
