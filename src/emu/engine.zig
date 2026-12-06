@@ -116,6 +116,22 @@ pub const MemFault = struct {
     err: AccessError,
 };
 
+/// Is `at` the first byte of the page after the one `va` is in, within an
+/// access of at most 16 bytes from `va`: the half of a page-crossing access
+/// (`AddressSpace.splitAccess`) that faulted.
+fn secondPage(va: u64, at: u64) bool {
+    const page = AddressSpace.PAGE;
+    return at > va and at - va < 16 and at & (page - 1) == 0 and (va & ~(page - 1)) +% page == at;
+}
+
+test "a page-crossing access's fault names the second page's first byte (PLAN.md M31 EX-6)" {
+    try std.testing.expect(secondPage(0xffff87286fff, 0xffff87287000));
+    try std.testing.expect(secondPage(0x1ff9, 0x2000));
+    try std.testing.expect(!secondPage(0x2000, 0x2000));
+    try std.testing.expect(!secondPage(0x1000, 0x2000));
+    try std.testing.expect(!secondPage(0x1ffe, 0x2001));
+}
+
 /// Something outside the CPU that can stop a run: a peripheral script error.
 pub const Health = struct {
     ctx: *anyopaque,
@@ -1155,9 +1171,13 @@ pub fn Engine(comptime Arch: type) type {
         /// fetch the MMU refused is a translation fault, whatever the lifter
         /// saw, and an LDRT's fault keeps its unprivileged translation.
         fn fault(self: *Self, kind: AccessKind, va: u64, pc: u64, err: AccessError) MemFault {
-            if (self.space.last_fault) |f| if (f.kind == kind and f.va == va and (kind == .fetch or f.err == err)) {
+            if (self.space.last_fault) |f| if (f.kind == kind and (f.va == va or secondPage(va, f.va)) and (kind == .fetch or f.err == err)) {
                 self.space.last_fault = null;
-                return .{ .kind = kind, .va = va, .pa = f.pa, .pc = pc, .err = f.err };
+                // An access across a page whose second page faulted names
+                // that page's first byte, as QEMU's softmmu does (mmu_lookup
+                // fills the second page's TLB entry at its start): the
+                // fault address register gets it (PLAN.md M31 EX-6).
+                return .{ .kind = kind, .va = f.va, .pa = f.pa, .pc = pc, .err = f.err };
             };
             // No record (a fault raised outside the access path): the VA
             // is all there is.
