@@ -113,9 +113,12 @@ pub const Tb = struct {
     /// is built for it is about to be thrown away.
     hot_written: bool = false,
     /// Direct chaining (M12.P S4 step 5): per direct exit, the
-    /// block its machine code may jump straight into, while the
-    /// engine's `link_gen` is still `gen`.
+    /// block its machine code may jump straight into.
     links: [2]Link = .{ .{}, .{} },
+    /// The links into this block (its predecessors' exits' and the jump
+    /// cache's), cut when it is freed or loses its machine code
+    /// (`unlinkTb`).
+    jmp_in: ?*Link = null,
 
     /// Which virtual pages it was fetched through, to which
     /// physical ones; `nvmap == pages_unknown`: more than fit, so
@@ -332,7 +335,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
 
         /// Free `dead` (already out of the cache). What the survivors
         /// hold of them (`next`, `exit_succ`) are `TbRef`s, which see the
-        /// serial gone; the direct links (`links`) go with `link_gen`.
+        /// serial gone; the links into them are cut (`unlinkTb`).
         pub fn dropDead(self: *Self, dead: []const *Tb) void {
             for (dead) |tb| self.freeTb(tb);
         }
@@ -413,8 +416,9 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             // The trace hanging off it is a Tb of its own.
             if (tb.trace) |tr| self.freeTb(tr);
             self.unindexTb(tb);
+            Self.unlinkTb(tb);
             self.releaseTb(tb);
-            self.link_gen +%= 1;
+            self.free_gen +%= 1;
         }
 
         pub fn freeDeferred(self: *Self, d: *Deferred) void {

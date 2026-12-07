@@ -9306,6 +9306,67 @@ recording) and its console's timestamps.
   espgdb.py) beside them.
 
 
+*SP-5 design (2026-12-06).* SP-3's and SP-4's method: ReleaseFast builds
+compared only interleaved in one `bench.py --boots --ladybug A B` session,
+every commit against its parent; profiles by LADYBUG_HOSTPROF; before each
+commit is kept, `--state-hash` at 300M instructions on all 19 Linux boots
+the same as ca4ed74's (the gate's reference build); the gate against that
+build. Measured first (a scratch counter per `chainStep` answer, 0.5-1G
+instructions of armv7, armv8, armv8-smp2, malta-be, rv64, rv64-smp2, x86
+and the secure chain):
+- *Why a direct exit does not chain.* Not yet linked 0.6-3%; unlinked by
+  `link_gen` (any block freed or reoptimised cuts every link) 0.1-3.8%,
+  armv7 the most; the target's epochs moved since it was linked 0-31% --
+  the secure chain's 52M of 168M (its 735k remaps per 1G), malta 8% --
+  and of those 78-91% are targets on the source's own pages, which a
+  remap cannot have changed while the source is current.
+- *Cross-page direct links* (the target's pages not all among the
+  source's): 4-19% of the direct chains.
+- *The pc and the mode at a direct exit.* The pc never differed from the
+  link's (the IR's contract: `goto_tb`'s pc is a constant of the exit).
+  The mode differed on x86 alone (1.5M times), never where the boundary
+  was otherwise quiet: the interrupt shadow (STI, MOV SS) is in x86's mode
+  and makes the boundary not quiet; but x86's mode also holds the flat
+  segments bit, which an inline segment load can change by data, so x86
+  keeps the full check (below).
+
+So, in order, each its own commit, timed against its parent:
+1. *Per-target link validity.* Every link into a block (its predecessors'
+   direct exits, the jump cache's) is on that block's list (QEMU's
+   jmp_list, an intrusive doubly linked list through the `Link`s), and
+   freeing the block or dropping its optimised form cuts those and its own
+   exits' links; `link_gen` goes (a `free_gen` stays for the loop's test of
+   whether the block it just left still exists).
+2. *Patched direct jumps, one deadline.* The code cache mapped twice from
+   a memfd -- read-execute where it runs, read-write where it is written
+   -- so a jump can be patched without an mprotect (the writes of a
+   compile need none either; W^X holds per mapping). A machine-code
+   `goto_tb n` whose slot appears once in its block ends in a patch site:
+   `r15 + I <= Env.chain_until` (I the target's instruction count), `rbp
+   >= I` (the budget), the engine's epochs masked equal to the target's
+   when linked, then the clock noted (the engine's clock and the arch's
+   `last_retired`, as `chainStep` and `quietBoundary` do), the chain
+   counted, and `jmp` into the target -- or, unpatched, on to the call of
+   `chainStep` as before. The block's own entry stores what `chainStep`
+   stored for it (`Run.block`, `code`, `cur`, `in_insn`, the block that
+   runs). `Env.chain_until` is the one deadline: `chainStep`, when it
+   chains, sets it to the earliest of the budget-free deadlines it
+   checked -- the device timer, with exact time the core's `nextDue`, and
+   the arch's new `quietUntil` (the clock at which `quietBoundary` could
+   first answer otherwise without anything being called: the timer
+   outputs' rises on ARM, `timer_due` on MIPS and RISC-V, the LAPIC and
+   PIT deadlines on x86) -- less the sleep offset; every call out of the
+   machine code zeroes it (a helper, a TLB miss, a device may change any
+   flag `quietBoundary` reads), as do `requestStop` and the start of a
+   run. A target on the source's own pages is patched with no epoch test
+   (the source is current, so its pages map as they did); one elsewhere
+   with its halves' epochs. Patched only on arches that say a direct
+   exit's mode is fixed by its block (`direct_exit_mode_fixed`: arm-a,
+   arm-a64, MIPS, RISC-V); x86 keeps `chainStep`'s check.
+3. *A register allocator for a block's temps*, 4. *translations cached on
+   disk*, 5. *one host thread per core*: designed after 1 and 2 measure,
+   below.
+
 **Reach (RE-1..3).**
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)
   that runs a firmware's checks and `ladybug diff` / `bdiff` on a pull

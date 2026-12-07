@@ -21,13 +21,18 @@ const jumpSlot = tbcache.jumpSlot;
 /// A direct exit linked to the block it last led to, with what
 /// `chainStep` checks and needs of that block copied in, so going
 /// on reads this line of the block it leaves rather than the
-/// scattered fields of the one it enters. Valid while `gen` is
-/// `link_gen` (every block freed or reoptimised bumps it); `seen`
-/// is the target's at the time, which matches the epochs only
-/// while the target is still current.
+/// scattered fields of the one it enters. Valid while `to` is set:
+/// every link into a block is on that block's list (`Tb.jmp_in`, QEMU's
+/// jmp_list), and the block cuts them when it is freed or loses the
+/// machine code they enter (`unlinkTb`) -- per target, where a global
+/// generation (`link_gen`, before PLAN.md M31 SP-5) cut every link in the
+/// cache whenever any block went. `seen` is the target's at the time,
+/// which matches the epochs only while the target is still current.
 pub const Link = struct {
     to: ?*Tb = null,
-    gen: u32 = 0,
+    /// The target's list of the links into it, through this link.
+    in_next: ?*Link = null,
+    in_prev: ?*?*Link = null,
     halves: u2 = 0,
     seen: [2]u32 = .{ 0, 0 },
     jit_gen: u32 = 0,
@@ -235,7 +240,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             const from = self.chain_tb orelse return 0;
             const l: *const Link = if (n < 2) direct: {
                 const l = &from.links[n & 1];
-                if (l.to == null or l.gen != self.link_gen) return 0;
+                if (l.to == null) return 0;
                 break :direct l;
             } else computed: {
                 // A computed exit (`lookup_and_goto_ptr`, n = 2): the
@@ -248,14 +253,17 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 // Made again, as it was every time before, unless it is
                 // still this block's and would pass every test below that
                 // a fresh one could pass differently.
-                var stale = jl.to != to or jl.gen != self.link_gen or jl.jit_gen != self.jit.?.gen;
+                var stale = jl.to != to or jl.jit_gen != self.jit.?.gen;
                 inline for (0..2) |h| {
                     if (jl.halves >> h & 1 != 0 and jl.seen[h] != self.epochs[h]) stale = true;
                 }
                 if (stale) {
                     if (to.opt == null or to.fast == null or to.trace_blocks != 0 or to.hot_written) return 0;
                     if (self.optimize and to.runs < self.defer_after) return 0;
-                    jl.* = self.linkTo(to) orelse return 0;
+                    setLink(jl, self.linkTo(to) orelse {
+                        clearLink(jl);
+                        return 0;
+                    });
                 }
                 break :computed jl;
             };
@@ -314,7 +322,34 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             if (self.jit.?.entry(&tb.fast.?) == null) return;
             const from = d.tb.opt orelse return;
             if (from.deferred.exit_epi[d.slot] != null) return;
-            d.tb.links[d.slot] = self.linkTo(tb) orelse return;
+            setLink(&d.tb.links[d.slot], self.linkTo(tb) orelse return);
+        }
+
+        /// Make `l` the link `new` (to a block), on its target's list.
+        pub fn setLink(l: *Link, new: Link) void {
+            clearLink(l);
+            l.* = new;
+            const to = new.to.?;
+            l.in_next = to.jmp_in;
+            l.in_prev = &to.jmp_in;
+            if (to.jmp_in) |h| h.in_prev = &l.in_next;
+            to.jmp_in = l;
+        }
+
+        /// Cut `l`, taking it off its target's list.
+        pub fn clearLink(l: *Link) void {
+            if (l.to == null) return;
+            l.in_prev.?.* = l.in_next;
+            if (l.in_next) |nx| nx.in_prev = l.in_prev;
+            l.* = .{};
+        }
+
+        /// `tb` is going, or its machine code is: cut every link into it,
+        /// and its own direct exits' links (the code they leave from goes
+        /// with it).
+        pub fn unlinkTb(tb: *Tb) void {
+            while (tb.jmp_in) |l| clearLink(l);
+            for (&tb.links) |*l| clearLink(l);
         }
 
         /// The link a direct exit keeps to `tb`, current and compiled
@@ -324,7 +359,6 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             const e = self.jit.?.entry(f) orelse return null;
             return .{
                 .to = tb,
-                .gen = self.link_gen,
                 .halves = tb.halves,
                 .seen = tb.seen,
                 .jit_gen = self.jit.?.gen,
