@@ -9489,6 +9489,13 @@ device models ~12%.
   scheduler's kicks -- made thread-safe or owned by one thread. Not
   started.
 
+*SP-5 merge gate (68f1e9a, gate 67, Debug against a ReleaseFast build of
+ca4ed74).* 1 failed, 0 skipped: snapshot's netduinoplus2 t_it, whose
+restored run came back empty (no state, no lines) under the full gate's
+load. The check alone, then twice more side by side, gave 123 of 123
+restoring exactly. Read as a run timing out under load, not as a
+patched-jump fault; if it recurs, run that restore alone in a loop.
+
 **Reach (RE-1..3).**
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)
   that runs a firmware's checks and `ladybug diff` / `bdiff` on a pull
