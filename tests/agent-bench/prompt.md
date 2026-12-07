@@ -3,7 +3,7 @@ no machine file for it yet: your job is to write one, with the peripheral
 models it needs, so the firmware reaches its goal.
 
 - **Image:** `{image}`
-- **SVD:** {svd}
+- **SVD:** {svd}{inputs}
 - **What it is:** {about}
 - **Goal:** {goal_text}, within {budget} instructions.
 - **Output:** write the machine file to `{out}/machine.json` and every model

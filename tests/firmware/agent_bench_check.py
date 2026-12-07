@@ -18,7 +18,7 @@ never an agent (tests/agent-bench/run.py spends tokens; this does not).
              mode and none in cli mode, no path to an answer
 
 Exit 2 (skipped) without the images (firmware/fetch.sh,
-firmware/build_agent_trial.sh).
+firmware/build_agent_trial.sh, firmware/build_agent_bench.sh).
 """
 from __future__ import annotations
 
@@ -61,9 +61,10 @@ def main():
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     tasks = S.load_tasks()
-    missing = [t["image"] for t in tasks.values() if not os.path.exists(os.path.join(ROOT, t["image"]))]
+    missing = [p for t in tasks.values() for p in [t["image"]] + [x["path"] for x in t.get("inputs", [])]
+               if not os.path.exists(os.path.join(ROOT, p))]
     if missing:
-        print(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh)")
+        print(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh, build_agent_bench.sh)")
         return 2
     bad = S.validate(tasks)
     check(not bad, f"tasks: {len(tasks)} tasks, valid{': ' + '; '.join(bad) if bad else ''}")
@@ -77,7 +78,7 @@ def main():
 
     tmp = tempfile.mkdtemp(prefix="lb-bench-")
     try:
-        for tid in ("g474-hal", "fe310-hello"):
+        for tid in ("g474-hal", "fe310-hello", "zephyr-nrf52840", "freertos-rp2040"):
             t = tasks[tid]
             out = os.path.join(tmp, f"neg-{tid}")
             cmd = [lb, "scaffold", os.path.join(ROOT, t["image"]), "--out", out, "--no-library", "--json"]
@@ -110,8 +111,11 @@ def main():
             cfgs = [os.path.exists(os.path.join(r["dir"], "mcp.json")) for r in rows]
             cmds_ok = all(("--mcp-config" in r["command"]) == (mode == "mcp") and "--strict-mcp-config" in r["command"]
                           for r in rows)
+            # A task's other inputs (the RP2040's mask ROM) are named in its prompt.
+            inputs_ok = all(os.path.join(ROOT, x["path"]) in pr for r, pr in zip(rows, prompts)
+                            for x in tasks[r["task"]].get("inputs", []))
             check(p.returncode == 0 and len(rows) == len(tasks) and not leaks and all(c == (mode == "mcp") for c in cfgs)
-                  and cmds_ok and all(R.SKILL in pr and "/out/machine.json" in pr for pr in prompts),
+                  and cmds_ok and inputs_ok and all(R.SKILL in pr and "/out/machine.json" in pr for pr in prompts),
                   f"prompts: {mode} mode, {len(rows)} prompts and commands"
                   f"{', leaking ' + str(leaks) if leaks else ''}")
     finally:
