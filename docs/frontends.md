@@ -149,6 +149,9 @@ the default named. "Who" is the frontends that have it today.
 | Hook | Enables | Who |
 |---|---|---|
 | `quietBoundary(*Cpu, now) bool` | would `beforeBlock` at `now` only note the time? If so, JIT code may jump straight into the next block (without it, it never does) | arm-a, arm-a64, mips32, riscv, x86 |
+| `quietUntil(*const Cpu, now) u64` | the clock from which `quietBoundary` could first answer otherwise with only time passing (a timer's rise), or a deadline of `nextDue`'s still to come could bind a boundary: a patched jump between blocks runs to it without asking (PLAN.md M31 SP-5) | arm-a, arm-a64, mips32, riscv |
+| `lastRetiredPtr(*Cpu) *u64` | the time `quietBoundary` notes, which a patched jump notes as it does | arm-a, arm-a64, mips32, riscv |
+| `direct_exit_mode_fixed` (marker) | the mode at a direct exit is fixed by its block, as its pc is (what changes the mode is a helper call or ends the block otherwise, or changes it alike on every path: IT, a delay slot): with the two above, machine code's direct exit is patched straight into its target (QEMU's goto_tb); without, every boundary asks `quietBoundary` | arm-a, arm-a64, mips32, riscv |
 | `nextDue(*const Cpu) u64` | when the core's own timer is next due: a trace or chained jump does not run past it, and the SMP scheduler counts it | all |
 | `clockSyncHelper() u64` | the helper a joined superblock trace calls where a block boundary was, to keep the clock exact | all |
 | `setClockHook(*Cpu, ClockHook) void` | the engine's clock, for a helper that reads time mid-block | all |

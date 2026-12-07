@@ -1120,6 +1120,34 @@ pub const Cpu = struct {
         return true;
     }
 
+    /// The clock from which `quietBoundary` could first answer otherwise
+    /// with nothing changed but time -- a timer output's rise, which the GIC
+    /// has not seen yet -- or `nextDue` could bind a block boundary: what
+    /// of it is still to come (a deadline passed binds none).
+    pub fn quietUntil(self: *const Cpu, now: u64) u64 {
+        if (self.gic == null) return std.math.maxInt(u64);
+        var t = self.cp15.timer.nextDue(now) orelse std.math.maxInt(u64);
+        if (self.peers != null) for (0..2) |ch| {
+            if (self.channelArmed(ch, now)) |d| t = @min(t, d);
+        };
+        if (self.wfe_due) |d| if (d > now) {
+            t = @min(t, d);
+        };
+        return t;
+    }
+
+    /// The time `quietBoundary` notes, for a patched jump between blocks
+    /// to note it as it does (PLAN.md M31 SP-5).
+    pub fn lastRetiredPtr(self: *Cpu) *u64 {
+        return &self.last_retired;
+    }
+
+    /// The mode at a direct exit is its block's: every instruction that
+    /// changes it is a helper call or ends its block otherwise, or changes
+    /// it the same way on every path (the IT state's advance), so a direct exit
+    /// may be patched to its target once (PLAN.md M31 SP-5).
+    pub const direct_exit_mode_fixed = {};
+
     fn vicLines(ctx: ?*anyopaque) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         self.exit_request = true;

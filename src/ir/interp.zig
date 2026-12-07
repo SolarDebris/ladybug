@@ -168,6 +168,25 @@ pub const Env = struct {
     /// the engine's.
     chain: ?*const fn (run: *anyopaque, n: u32) callconv(.c) usize = null,
     chain_ctx: ?*anyopaque = null,
+    /// What a patched direct jump (`ir.jit`'s site, PLAN.md M31 SP-5)
+    /// reads and writes in place of calling `chain`. `chain_until`: the
+    /// one deadline -- it may jump while the retired count with the
+    /// target's instructions is at most this; 0 (nothing may) at the start
+    /// of a run and after every call out of the machine code, set by
+    /// `chain` when it lets a jump through. `chain_epochs`: the engine's
+    /// translation epochs (half 0 low, half 1 high), which a jump to a
+    /// block on other pages than its source's compares. The clock noted
+    /// at the boundary, the retired count plus `chain_off`, goes to
+    /// `chain_clock` and `chain_note` (the engine's clock, the core's);
+    /// `chained` counts the jumps. `chain_tb`: the block the machine code
+    /// is in (its entry stores it), the engine's own.
+    chain_until: u64 = 0,
+    chain_epochs: u64 = 0,
+    chain_off: u64 = 0,
+    chain_clock: ?*u64 = null,
+    chain_note: ?*u64 = null,
+    chained: u64 = 0,
+    chain_tb: ?*anyopaque = null,
     /// Optional taint tracker for crash triage. Null on the fuzzing hot path
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.

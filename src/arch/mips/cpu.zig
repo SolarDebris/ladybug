@@ -616,6 +616,25 @@ pub const Cpu = struct {
         return true;
     }
 
+    /// The clock from which `quietBoundary` could first answer otherwise
+    /// with nothing changed but time: the timer's.
+    pub fn quietUntil(self: *const Cpu, now: u64) u64 {
+        _ = now;
+        return self.cp0.timer_due;
+    }
+
+    /// The time `quietBoundary` notes, for a patched jump between blocks
+    /// to note it as it does (PLAN.md M31 SP-5).
+    pub fn lastRetiredPtr(self: *Cpu) *u64 {
+        return &self.last_retired;
+    }
+
+    /// The mode at a direct exit is its block's: every instruction that
+    /// changes it is a helper call or ends its block otherwise, or changes
+    /// it the same way on every path (a delay slot's state), so a direct exit
+    /// may be patched to its target once (PLAN.md M31 SP-5).
+    pub const direct_exit_mode_fixed = {};
+
     /// Would fetching the instruction at the pc fault (a misaligned
     /// MIPS32 pc, a segment the mode may not use, a TLB miss)?
     fn fetchFaults(self: *const Cpu) bool {

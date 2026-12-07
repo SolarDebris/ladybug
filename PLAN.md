@@ -9105,6 +9105,10 @@ reviewable); then ST-3, ST-5, ST-4, ST-6 in parallel; ST-7 as it comes.
   hash) for the translation-bound boots (the secure chain 5.5x, arm64-kvm
   4x) and fuzzing restarts.
 Target unchanged: every Linux boot at 3x QEMU or better.
+*(2026-12-06: link validity per target and patched jumps done, every
+chaining boot 2-16% faster, armv7 2.66x; the register allocator, the disk
+cache and the threads not done, the target not reached -- SP-5 results
+below.)*
 
 **Exactness (EX-6), M30's not-done.** armv8 two CPUs with `-seed` and
 virt.lua's devices (the likely cause of the BPF JIT difference; moves its
@@ -9305,6 +9309,185 @@ recording) and its console's timestamps.
   qcmp64.py: QEMU's TB entries against a ladybug trace; tcmp4.py --soft;
   espgdb.py) beside them.
 
+
+*SP-5 design (2026-12-06).* SP-3's and SP-4's method: ReleaseFast builds
+compared only interleaved in one `bench.py --boots --ladybug A B` session,
+every commit against its parent; profiles by LADYBUG_HOSTPROF; before each
+commit is kept, `--state-hash` at 300M instructions on all 19 Linux boots
+the same as ca4ed74's (the gate's reference build); the gate against that
+build. Measured first (a scratch counter per `chainStep` answer, 0.5-1G
+instructions of armv7, armv8, armv8-smp2, malta-be, rv64, rv64-smp2, x86
+and the secure chain):
+- *Why a direct exit does not chain.* Not yet linked 0.6-3%; unlinked by
+  `link_gen` (any block freed or reoptimised cuts every link) 0.1-3.8%,
+  armv7 the most; the target's epochs moved since it was linked 0-31% --
+  the secure chain's 52M of 168M (its 735k remaps per 1G), malta 8% --
+  and of those 78-91% are targets on the source's own pages, which a
+  remap cannot have changed while the source is current.
+- *Cross-page direct links* (the target's pages not all among the
+  source's): 4-19% of the direct chains.
+- *The pc and the mode at a direct exit.* The pc never differed from the
+  link's (the IR's contract: `goto_tb`'s pc is a constant of the exit).
+  The mode differed on x86 alone (1.5M times), never where the boundary
+  was otherwise quiet: the interrupt shadow (STI, MOV SS) is in x86's mode
+  and makes the boundary not quiet; but x86's mode also holds the flat
+  segments bit, which an inline segment load can change by data, so x86
+  keeps the full check (below).
+
+So, in order, each its own commit, timed against its parent:
+1. *Per-target link validity.* Every link into a block (its predecessors'
+   direct exits, the jump cache's) is on that block's list (QEMU's
+   jmp_list, an intrusive doubly linked list through the `Link`s), and
+   freeing the block or dropping its optimised form cuts those and its own
+   exits' links; `link_gen` goes (a `free_gen` stays for the loop's test of
+   whether the block it just left still exists).
+2. *Patched direct jumps, one deadline.* The code cache mapped twice from
+   a memfd -- read-execute where it runs, read-write where it is written
+   -- so a jump can be patched without an mprotect (the writes of a
+   compile need none either; W^X holds per mapping). A machine-code
+   `goto_tb n` whose slot appears once in its block ends in a patch site:
+   `r15 + I <= Env.chain_until` (I the target's instruction count), `rbp
+   >= I` (the budget), the engine's epochs masked equal to the target's
+   when linked, then the clock noted (the engine's clock and the arch's
+   `last_retired`, as `chainStep` and `quietBoundary` do), the chain
+   counted, and `jmp` into the target -- or, unpatched, on to the call of
+   `chainStep` as before. The block's own entry stores what `chainStep`
+   stored for it (`Run.block`, `code`, `cur`, `in_insn`, the block that
+   runs). `Env.chain_until` is the one deadline: `chainStep`, when it
+   chains, sets it to the earliest of the budget-free deadlines it
+   checked -- the device timer, with exact time the core's `nextDue`, and
+   the arch's new `quietUntil` (the clock at which `quietBoundary` could
+   first answer otherwise without anything being called: the timer
+   outputs' rises on ARM, `timer_due` on MIPS and RISC-V, the LAPIC and
+   PIT deadlines on x86) -- less the sleep offset; every call out of the
+   machine code zeroes it (a helper, a TLB miss, a device may change any
+   flag `quietBoundary` reads), as do `requestStop` and the start of a
+   run. A target on the source's own pages is patched with no epoch test
+   (the source is current, so its pages map as they did); one elsewhere
+   with its halves' epochs. Patched only on arches that say a direct
+   exit's mode is fixed by its block (`direct_exit_mode_fixed`: arm-a,
+   arm-a64, MIPS, RISC-V); x86 keeps `chainStep`'s check.
+3. *A register allocator for a block's temps*, 4. *translations cached on
+   disk*, 5. *one host thread per core*: designed after 1 and 2 measure,
+   below.
+
+*SP-5 results (2026-12-06).* Items 1 and 2 done; 3, 4 and 5 not (below).
+Each commit timed interleaved against its parent (its message has the
+numbers) and kept only with `--state-hash` the same as ca4ed74's at 300M
+instructions on all 19 Linux boots (2G on ten for the second).
+- *Per-target link validity* (7095559). As designed. Alone it measured
+  within the noise on eight boots (armv7 16.32 -> 16.28 s, secure 4.59 ->
+  4.59): the links it keeps were a few percent of the exits, and the
+  boundary they save is chainStep's own. It is what patched jumps need.
+- *Patched direct jumps, one deadline* (16e9fb3, and 0ea0da0: the cache's
+  reset through std.os.linux.madvise, which the package check's macOS
+  cross build wanted). As designed, with one finding: the deadline is in
+  retired instructions, the clock the retired count plus the sleep
+  offset, which a fault not counted under exact time takes below zero
+  (`retireFault` wraps it); computed as a plain difference it came out 0
+  on rv64 and Malta and hardly a jump was taken (rv64 0.3M of 22M chained
+  block runs); saturated both ways, 18.4M of 22M, Malta 23.7M of 30M,
+  armv8 33.4M of 46M to 300M instructions. Every call out of the machine
+  code zeroes the deadline (16e9fb3's message says "every side-effecting
+  call": restricting it to `Inst.hasSideEffects` was measured afterwards,
+  with chaining-free arches' blocks left without the entry stores, and
+  gave nothing measurable -- armv8 8.56/9.40 s, Malta 13.76/12.76 --, so
+  it is not in the tree). The code grows ~20% (a site is 119 bytes, an
+  entry's stores ~50), a JIT cache reset or two more per boot.
+
+The table: `bench.py --boots --runs 3`, ca4ed74 (*before*, the gate's
+reference build) and 0ea0da0 (*after*) interleaved with QEMU in one
+session, seconds to the end point, medians.
+
+| boot (end point) | QEMU | before | ratio | after | ratio |
+|---|---|---|---|---|---|
+| armv7 (press Enter) | 5.34 | 16.58 | 3.10x | 14.21 | 2.66x |
+| armv7-smp2 (QEMU -icount) | 10.54 | 39.75 | 3.77x | 33.42 | 3.17x |
+| armv8 | 6.38 | 8.74 | 1.37x | 8.04 | 1.26x |
+| armv8-smp2 | 4.30 | 11.40 | 2.65x | 10.67 | 2.48x |
+| armv8-gicv3 | 6.44 | 8.87 | 1.38x | 8.46 | 1.31x |
+| armv8-gicv3-smp2 | 4.33 | 11.86 | 2.74x | 10.79 | 2.49x |
+| arm64-compat (login) | 0.75 | 3.29 | 4.39x | 3.09 | 4.12x |
+| arm64-kvm (host login) | 0.81 | 3.77 | 4.65x | 3.48 | 4.30x |
+| arm64-kvm (nested guest's first line) | 1.46 | 5.94 | 4.07x | 5.89 | 4.03x |
+| malta-be (press Enter) | 3.69 | 12.61 | 3.42x | 12.14 | 3.29x |
+| malta-le | 4.18 | 14.47 | 3.46x | 14.34 | 3.43x |
+| rv32 (login) | 1.79 | 6.28 | 3.51x | 5.76 | 3.22x |
+| rv32-smp2 | 2.16 | 8.39 | 3.88x | 7.18 | 3.32x |
+| rv64 | 1.23 | 5.63 | 4.58x | 5.22 | 4.24x |
+| rv64-smp2 | 1.69 | 7.59 | 4.49x | 7.50 | 4.44x |
+| rv64gc | 1.36 | 6.12 | 4.50x | 5.68 | 4.18x |
+| rv64h (host to lkvm) | 2.03 | 8.38 | 4.13x | 7.18 | 3.54x |
+| rv64h (nested guest's end) | 5.00 | 18.90 | 3.78x | 17.23 | 3.45x |
+| rv64h (login) | 5.05 | 19.27 | 3.82x | 17.57 | 3.48x |
+| x86 microvm (login) | 1.57 | 5.33 | 3.39x | 5.13 | 3.27x |
+| xtensa lx60 (login) | 3.83 | 7.39 | 1.93x | 8.00 | 2.09x |
+| secure chain (login) | 0.87 | 4.43 | 5.09x | 4.33 | 4.98x |
+| esp32 (second reset) | 9.89 | 8.89 | 0.90x | 8.54 | 0.86x |
+| esp32c3 | 0.27 | 0.54 | 2.00x | 0.54 | 2.00x |
+| esp32s3 | 4.09 | 3.05 | 0.75x | 2.92 | 0.71x |
+
+Xtensa does not chain (no `quietBoundary`), so nothing of this reaches
+it; its 7.39/8.00 here (runs 7.4 7.3 7.7 / 7.6 8.0 8.4) was 7.48/7.51 in
+a session of its own afterwards: the host's noise.
+
+The gate (Debug build of 16e9fb3 against ca4ed74's ReleaseFast build as
+the reference, the worktree with AGENTS.md's prerequisites): 1 failed, 0
+skipped -- package, the aarch64-macos cross build (0ea0da0); with it,
+package and every check that runs `{ref}` again with 0ea0da0's
+ReleaseFast build as the reference (a32-smp-console, rv32-smp-console,
+riscv64h-kvm, a64-aa32-linux, both a64-kvm boots, esp32-emac, the
+ESP32/S3/C3 consoles and kernels): 0 failed, 0 skipped. In the full run
+trace, trace-opt1 and trace-defer 122 identical of 122, snapshot 122
+restore exactly, fastmem 248, tracejoin 123, jit 246 identical,
+snapboot 8, fuzz 17/17, fuzz-bugs 16/16, fuzz-boot 3/3, every kernel
+fingerprint agreeing, python 136 passed, arch all, unit. No fingerprint
+or fuzz number moved.
+
+*Measured and dropped:*
+- *Skipping the re-patch of a link already patched into the same
+  target* (the loop relinks a direct exit at every dispatch through it;
+  the secure chain re-patches 8.9M times per 300M instructions): the
+  skip did not fire -- those relinks are of cross-page links whose
+  epochs moved (codeEpochs changes on every kernel entry and exit), which
+  need the new `seen`.
+- *Keeping loaded state in the machine code's register copies*
+  (`Vals.ld` putting what it loaded, not only what was stored): armv8
+  7.95/8.40 against 7.90/7.76 s, Malta 4.83/5.39 against 5.56/5.30 to
+  400M -- no gain measurable.
+
+*Not done -- the 3x target, and items 3-5.* At or under 3x now: armv7
+(2.66x), the four armv8 boots (1.3-2.5x), xtensa and the ESP boards;
+3.2-3.5x: armv7-smp2, Malta, rv32, rv32-smp2, rv64h, x86; 4.0-4.4x:
+arm64-compat, arm64-kvm, rv64, rv64-smp2, rv64gc; the secure chain 5x.
+Profiles after 16e9fb3 (600M instructions): the machine code 24% of
+rv64's samples, 38% of Malta's, 15% of the secure chain's; the loop
+9-14%, lookup 4-7%, chainStep 4-6% (the computed exits and each run's
+first boundary), RISC-V's page walk (mapVa) 10%, the secure chain's Lua
+device models ~12%.
+- *3. A register allocator for a block's temps.* It has to keep a temp
+  in a register across the ops that use it and store it only where
+  something reads the frame: an op's step (every call: the steps read
+  their operands through `Op`'s pointers), an exit epilogue (which runs
+  after the successor, on the block's temps), a stop's deferred writes.
+  So it needs per temp its last use and whether a step, an epilogue or a
+  stop mask reads it, over the six caller-saved registers the inline
+  forms do not take as scratch. The read-caching experiment above says
+  the gain is not in reloading globals; what is left is the frame temps'
+  stores and reloads between the inline ALU ops. Not started.
+- *4. Translations cached on disk.* A block's machine code holds absolute
+  addresses (the state and frame bases, each op's `Op`, the steps), so
+  what can be kept across runs is the lifted IR, keyed by the code bytes'
+  hash, the mode and the frontend's version; verifying, optimising, the
+  compact form and the JIT run again. How much of the secure chain's and
+  arm64-kvm's translation time is the lift alone was not measured. Not
+  started.
+- *5. One host thread per core (non-exact).* Needs everything the cores
+  share -- the address space's code-page tracking and `peer_written`,
+  the devices and the plugin host (Lua is single-threaded), the
+  interrupt controllers, the exclusive monitor (as a host cmpxchg), the
+  scheduler's kicks -- made thread-safe or owned by one thread. Not
+  started.
 
 **Reach (RE-1..3).**
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)

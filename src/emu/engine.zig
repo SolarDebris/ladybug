@@ -381,6 +381,7 @@ pub fn Engine(comptime Arch: type) type {
         pub const chainStep = chain_ops.chainStep;
         pub const linkTo = chain_ops.linkTo;
         pub const linkExit = chain_ops.linkExit;
+        pub const unlinkTb = chain_ops.unlinkTb;
 
         pub const Resume = enum(u8) {
             fresh,
@@ -430,7 +431,7 @@ pub fn Engine(comptime Arch: type) type {
         jump_cache: [jump_cache_size]?*Tb = @splat(null),
         /// Per jump-cache slot, the link a computed exit takes into the
         /// block there (`chainStep`), made the first time and kept while
-        /// that slot holds that block and `link_gen` stands -- so a
+        /// that slot holds that block and the link stands -- so a
         /// computed exit need not read the block it goes on into. On the
         /// heap (80 KiB: the engine is copied by value in places), made as
         /// a run that may chain starts; without it a computed exit does
@@ -518,12 +519,15 @@ pub fn Engine(comptime Arch: type) type {
         jit: ?ir.jit.Cache = null,
         /// Direct chaining between machine-code blocks (`--no-jit-chain`).
         jit_chain: bool = true,
-        /// Every link (`Tb.links`) made before this moved on is dead: it
-        /// does whenever a block is freed or loses its optimised form.
-        link_gen: u32 = 1,
-        /// While machine code runs: the block it is in, which chaining
-        /// moves on. The exit the engine sees is this block's.
-        chain_tb: ?*Tb = null,
+        /// A direct exit's jump patched straight into its target's machine
+        /// code (PLAN.md M31 SP-5); without, every chained boundary goes
+        /// through `chainStep`.
+        jit_patch: bool = true,
+        /// Moves on whenever a block is freed or loses its optimised form:
+        /// the loop's test of whether the block it just left still is one
+        /// to link from. (The links themselves are cut per target,
+        /// `Tb.jmp_in`.)
+        free_gen: u32 = 1,
         /// Chaining is allowed this run (`runLoop`): nothing that wants
         /// every block boundary is attached.
         chain_quiet: bool = false,
@@ -636,7 +640,7 @@ pub fn Engine(comptime Arch: type) type {
         /// in between) from a pager (a handler ran in between).
         last_fault_retired: u64 = 0,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0, evictions: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0, patched: u64 = 0, evictions: u64 = 0 } = .{},
         /// Per half of the address space, bumped when its translation may
         /// have changed (`takeRemap`); see `Tb.seen`.
         epochs: [2]u32 = .{ 0, 0 },
@@ -782,6 +786,8 @@ pub fn Engine(comptime Arch: type) type {
         /// Safe to call from a memory hook: it takes effect between blocks.
         pub fn requestStop(self: *Self) void {
             self.stop_requested = true;
+            // A patched jump between blocks reads only the deadline.
+            self.env.chain_until = 0;
         }
 
         /// Instructions retired since the engine was created.
@@ -911,18 +917,26 @@ pub fn Engine(comptime Arch: type) type {
                     // to this block's predecessor is discharged at its
                     // exit by the loop, which a chained jump would skip.
                     const chain = comptime @hasDecl(Arch, "quietBoundary");
+                    // Nothing may take a patched jump until `chainStep`
+                    // has let one through (`Env.chain_until`).
+                    self.env.chain_until = 0;
                     if (chain and self.chain_quiet and self.pending == null) {
                         self.env.chain = chainStep;
                         self.env.chain_ctx = self;
-                        self.chain_tb = tb;
+                        self.env.chain_epochs = @as(u64, self.epochs[0]) | @as(u64, self.epochs[1]) << 32;
+                        self.env.chain_clock = &self.clock;
+                        if (comptime @hasDecl(Arch, "lastRetiredPtr")) self.env.chain_note = self.arch.lastRetiredPtr();
                     }
-                    defer self.env.chain = null;
+                    defer {
+                        self.env.chain = null;
+                        self.env.chain_until = 0;
+                    }
                     return ir.jit.run(e, f, block, &self.env);
                 }
                 f.runs += 1;
                 if (f.runs < self.jit_after) break :jit;
                 f.runs = 0;
-                jc.compile(self.gpa, f, block) catch break :jit;
+                jc.compile(self.gpa, f, block, @intFromPtr(tb)) catch break :jit;
                 if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
             }
             return ir.fast.run(f, block, &self.env);
@@ -950,7 +964,8 @@ pub fn Engine(comptime Arch: type) type {
             }
             if (tb.fast) |*f| f.deinit(self.gpa);
             tb.fast = null;
-            self.link_gen +%= 1;
+            self.unlinkTb(tb);
+            self.free_gen +%= 1;
         }
 
         pub fn optimizeTb(self: *Self, tb: *Tb, deferral: bool) Allocator.Error!void {
@@ -1535,7 +1550,7 @@ pub fn Engine(comptime Arch: type) type {
                 // what a trace is formed from. Cleared above wherever
                 // something other than the exit itself decided the pc.
                 var came_from = self.last_exit;
-                const gen_before = self.link_gen;
+                const gen_before = self.free_gen;
                 const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
@@ -1548,7 +1563,7 @@ pub fn Engine(comptime Arch: type) type {
                 };
                 // A lookup that dropped blocks (a stale one, or the whole
                 // cache at its cap) may have dropped the one just left.
-                if (self.link_gen != gen_before) came_from = .none;
+                if (self.free_gen != gen_before) came_from = .none;
 
                 // A chain that keeps repeating is worth joining into one
                 // block (M12.P S1). Counted on the predecessor, which is
@@ -1562,7 +1577,7 @@ pub fn Engine(comptime Arch: type) type {
                     // that led here may have been the old trace's own (a
                     // trace looping to its head): not to be linked from
                     // (PLAN.md M29 CV-1's finding).
-                    if (self.link_gen != gen_before) came_from = .none;
+                    if (self.free_gen != gen_before) came_from = .none;
                 }
 
                 if (self.coverage) |c| c.visit(pc);
@@ -1636,7 +1651,7 @@ pub fn Engine(comptime Arch: type) type {
                 // block's machine code next time (M12.P S4 step 5).
                 self.linkExit(came_from, tb, use_opt);
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
-                self.chain_tb = null;
+                self.env.chain_tb = null;
                 self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;
                 const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
                     try self.runCompact(tb, block)
@@ -1647,9 +1662,17 @@ pub fn Engine(comptime Arch: type) type {
                 self.env.stop_retired = null;
                 // Machine code may have chained on: the exit, or the stop,
                 // is the last block's.
-                const ran = self.chain_tb orelse tb;
+                const ran: *Tb = if (self.env.chain_tb) |p| @ptrCast(@alignCast(p)) else tb;
                 const ran_block = if (ran == tb) block else &ran.opt.?.block;
-                self.chain_tb = null;
+                self.env.chain_tb = null;
+                // The jumps patched machine code took (`chainStep` counts
+                // its own).
+                if (self.env.chained != 0) {
+                    self.stats.blocks_run += self.env.chained;
+                    self.stats.chained += self.env.chained;
+                    self.stats.patched += self.env.chained;
+                    self.env.chained = 0;
+                }
                 // Deferred writes (ir.defer): at an exit, what the block
                 // did not write itself is discharged from the predecessor's
                 // pending epilogue (masked by what this block wrote), and
@@ -2392,4 +2415,190 @@ test "the page index: a code write finds its blocks there, and a chain into a dr
     e.flush();
     try testing.expectEqual(0, e.page_tbs.count());
     try testing.expectEqual(0, e.unknown_tbs.items.len);
+}
+
+/// `Toy` with what chaining between machine-code blocks needs: a quiet
+/// boundary, a deadline (a timer that adds 1000 and the low byte of the
+/// clock last noted, every `period`), and the noted clock (PLAN.md M31
+/// SP-5).
+const ToyChain = struct {
+    toy: Toy = .{},
+    last_retired: u64 = 0,
+    due: u64 = 37,
+    period: u64 = 37,
+    fires: u64 = 0,
+    pub const engine_state = Toy.engine_state;
+
+    pub const direct_exit_mode_fixed = {};
+    pub fn stateBytes(self: *ToyChain) []u8 {
+        return self.toy.stateBytes();
+    }
+    pub fn pc(self: *ToyChain) u64 {
+        return self.toy.pc();
+    }
+    pub fn restoreState(self: *ToyChain, v: u64, extra: u64) void {
+        self.toy.restoreState(v, extra);
+    }
+    pub fn mode(self: *ToyChain) u64 {
+        return self.toy.mode();
+    }
+    pub fn helpers(self: *ToyChain) []const interp.Helper {
+        _ = self;
+        return &.{};
+    }
+    pub fn takeStop(self: *ToyChain) ?Stop {
+        return self.toy.takeStop();
+    }
+    pub fn redirected(self: *ToyChain) bool {
+        return self.toy.redirected();
+    }
+    pub fn trapUnalignedPtr(self: *ToyChain) *const bool {
+        return self.toy.trapUnalignedPtr();
+    }
+    pub fn onMemFault(self: *ToyChain, f: MemFault) ?Stop {
+        return self.toy.onMemFault(f);
+    }
+    pub fn beforeBlock(self: *ToyChain, space: *AddressSpace, now: u64, settle: Settle) ?Stop {
+        _ = space;
+        _ = settle;
+        if (now >= self.due) {
+            self.toy.state.r0 +%= 1000 + @as(u32, @truncate(self.last_retired & 0xff));
+            self.due += self.period;
+            self.fires += 1;
+        }
+        self.last_retired = now;
+        return null;
+    }
+    pub fn quietBoundary(self: *ToyChain, now: u64) bool {
+        if (now >= self.due) return false;
+        self.last_retired = now;
+        return true;
+    }
+    pub fn quietUntil(self: *const ToyChain, now: u64) u64 {
+        _ = now;
+        return self.due;
+    }
+    pub fn lastRetiredPtr(self: *ToyChain) *u64 {
+        return &self.last_retired;
+    }
+    pub fn isSleeping(self: *ToyChain) bool {
+        return self.toy.isSleeping();
+    }
+    pub fn wakeDeadline(self: *ToyChain, now: u64) ?u64 {
+        return self.toy.wakeDeadline(now);
+    }
+    pub fn sleepStop(self: *ToyChain) Stop {
+        return self.toy.sleepStop();
+    }
+    pub fn writeTrace(self: *ToyChain, w: *std.Io.Writer, at: u64) !void {
+        return self.toy.writeTrace(w, at);
+    }
+    pub fn translate(self: *ToyChain, space: *AddressSpace, start: u64, m: u64, max: u32, b: *ir.Block) TranslateError!void {
+        return self.toy.translate(space, start, m, max, b);
+    }
+};
+
+/// Page 0: A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; r0 += 3 ; jump C
+/// Page 1: C (0x1000): r0 += 7 ; jump A -- a jump to another page, and
+/// back.
+fn toyChainProgram(s: *AddressSpace) !void {
+    try toyProgram(s, &.{ 0x0101, 0x0202, 0x0102, 0x0103, 0x0800 });
+    try toyProgramAt(s, 0x1000, &.{ 0x0107, 0x0200 });
+}
+
+fn toyChainEngine(e: *Engine(ToyChain), chain: bool) void {
+    e.hot = 2;
+    e.defer_after = 2;
+    e.jit_after = 1;
+    e.trace_opt = false; // the blocks themselves, so their exits chain
+    e.jit_chain = chain;
+}
+
+/// Run `n` instructions in budgets ending everywhere: between blocks and
+/// inside them.
+fn toyChainRun(e: *Engine(ToyChain), n: u64) !void {
+    var left = n;
+    var step: u64 = 1;
+    while (left > 0) {
+        const k = @min(left, 997 + step % 13);
+        _ = try e.run(k);
+        left -= k;
+        step += 1;
+    }
+}
+
+test "a link is cut with its target, and only its own (PLAN.md M31 SP-5)" {
+    if (!ir.jit.supported) return error.SkipZigTest;
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    try toyChainProgram(&s);
+    var toy = ToyChain{};
+    var e = Engine(ToyChain).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    toyChainEngine(&e, true);
+    try toyChainRun(&e, 5000);
+    try testing.expect(e.stats.chained > 500);
+    const a = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    const b = e.cache.get(.{ .pc = 4, .mode = 0, .pa = 4 }).?;
+    const c = e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }).?;
+    try testing.expectEqual(b, a.links[0].to.?);
+    try testing.expectEqual(a, c.links[0].to.?);
+    try testing.expectEqual(&a.links[0], b.jmp_in.?);
+    // Rewrite C: it goes, with the link into it (B's) and its own (into
+    // A); A's into B stands.
+    try s.store(0x1000, 2, .little, 0x0109);
+    e.space.code_written = true;
+    try e.invalidateWritten();
+    try testing.expectEqual(null, b.links[0].to);
+    try testing.expectEqual(null, a.jmp_in);
+    try testing.expectEqual(b, a.links[0].to.?);
+    try testing.expectEqual(&a.links[0], b.jmp_in.?);
+    // And the run goes on as an unchained one does.
+    try toyChainRun(&e, 5000);
+    var toy2 = ToyChain{};
+    var e2 = Engine(ToyChain).init(testing.allocator, &toy2, &s);
+    defer e2.deinit();
+    toyChainEngine(&e2, false);
+    try s.store(0x1000, 2, .little, 0x0107);
+    try toyChainRun(&e2, 5000);
+    try s.store(0x1000, 2, .little, 0x0109);
+    e2.space.code_written = true;
+    try toyChainRun(&e2, 5000);
+    try testing.expectEqual(toy2.toy.state.r0, toy.toy.state.r0);
+    try testing.expectEqual(toy2.fires, toy.fires);
+    try testing.expectEqual(0, e2.stats.chained);
+}
+
+test "patched jumps between blocks run as chainStep and the loop do: deadlines, budgets, the noted clock, a target cut (PLAN.md M31 SP-5)" {
+    if (!ir.jit.supported) return error.SkipZigTest;
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    try toyChainProgram(&s);
+    var got: [3]struct { r0: u32, fires: u64, chained: u64, patched: u64, patches: u64 } = undefined;
+    // Patched; chained through chainStep only; not chained at all.
+    for (0..3) |i| {
+        var toy = ToyChain{};
+        var e = Engine(ToyChain).init(testing.allocator, &toy, &s);
+        defer e.deinit();
+        toyChainEngine(&e, i != 2);
+        if (i == 1) e.jit_patch = false;
+        try s.store(0x1000, 2, .little, 0x0107);
+        try toyChainRun(&e, 20_000);
+        // Rewrite C: the jump from B into it is unpatched with it.
+        try s.store(0x1000, 2, .little, 0x0109);
+        e.space.code_written = true;
+        try toyChainRun(&e, 20_000);
+        got[i] = .{ .r0 = toy.toy.state.r0, .fires = toy.fires, .chained = e.stats.chained, .patched = e.stats.patched, .patches = if (e.jit) |j| j.patches else 0 };
+    }
+    try testing.expect(got[0].patches >= 3);
+    try testing.expect(got[0].patched > 1000);
+    try testing.expectEqual(0, got[1].patched);
+    try testing.expect(got[1].chained > 1000);
+    try testing.expectEqual(0, got[2].chained);
+    for (got[1..]) |g| {
+        try testing.expectEqual(got[0].r0, g.r0);
+        try testing.expectEqual(got[0].fires, g.fires);
+    }
 }

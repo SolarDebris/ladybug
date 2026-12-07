@@ -14,10 +14,11 @@
 //! alone. Correct by construction; what it removes is the threaded form's
 //! indirect tail call per op. Later steps put the common ops inline.
 //!
-//! The cache is one reserved range of address space, committed page by
-//! page as code is written. Never writable and executable at once: the
-//! pages a block is written into are made read-write, written, and made
-//! read-execute again before anything runs. When the cache is full it is
+//! The cache is one memory file (memfd) mapped twice: read-execute where
+//! the code runs, read-write where it is written -- a block as it is
+//! compiled, a direct jump as it is patched to its target or back
+//! (PLAN.md M31 SP-5). No mapping is writable and executable at once, and
+//! neither a compile nor a patch needs an mprotect. When the cache is full it is
 //! reset whole -- its generation moves on, so every block's machine code
 //! is stale at once and the block falls back to its compact form until it
 //! is hot again (QEMU's policy; no per-block bookkeeping). A block's bytes
@@ -37,7 +38,11 @@ pub const supported = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
 const page = std.heap.page_size_min;
 
 pub const Cache = struct {
+    /// The read-execute view, where the code runs.
     mem: []align(page) u8,
+    /// The read-write view of the same pages, where it is written.
+    rw: []align(page) u8,
+    fd: i32,
     /// Bytes written since the last reset.
     used: usize = 0,
     /// Moves on at every reset; a `Code` whose `jit_gen` differs has no
@@ -46,6 +51,7 @@ pub const Cache = struct {
     /// For `--engine-stats`.
     blocks: u64 = 0,
     resets: u64 = 0,
+    patches: u64 = 0,
     /// The emitter's buffer, reused.
     buf: std.ArrayList(u8) = .empty,
     fixups: std.ArrayList(Fixup) = .empty,
@@ -56,17 +62,27 @@ pub const Cache = struct {
 
     pub const Error = error{ Unsupported, OutOfMemory };
 
-    /// Reserve `size` bytes of address space (rounded up to pages), none of
-    /// it committed.
+    /// A memory file of `size` bytes (rounded up to pages), none of it
+    /// backed until written, and its two views.
     pub fn init(size: usize) Error!Cache {
         if (!supported) return error.Unsupported;
+        const linux = std.os.linux;
         const len = std.mem.alignForward(usize, @max(size, page), page);
-        const m = std.posix.mmap(null, len, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0) catch return error.OutOfMemory;
-        return .{ .mem = m };
+        const fd_rc = linux.memfd_create("ladybug-jit", linux.MFD.CLOEXEC);
+        if (linux.errno(fd_rc) != .SUCCESS) return error.OutOfMemory;
+        const fd: i32 = @intCast(fd_rc);
+        errdefer _ = linux.close(fd);
+        if (linux.errno(linux.ftruncate(fd, @intCast(len))) != .SUCCESS) return error.OutOfMemory;
+        const x = std.posix.mmap(null, len, .{ .READ = true, .EXEC = true }, .{ .TYPE = .SHARED }, fd, 0) catch return error.OutOfMemory;
+        errdefer std.posix.munmap(x);
+        const w = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch return error.OutOfMemory;
+        return .{ .mem = x, .rw = w, .fd = fd };
     }
 
     pub fn deinit(self: *Cache, gpa: Allocator) void {
         std.posix.munmap(self.mem);
+        std.posix.munmap(self.rw);
+        _ = std.os.linux.close(self.fd);
         self.buf.deinit(gpa);
         self.fixups.deinit(gpa);
         self.labels.deinit(gpa);
@@ -80,9 +96,8 @@ pub const Cache = struct {
         self.gen +%= 1;
         if (self.gen == 0) self.gen = 1;
         self.resets += 1;
-        // Give the pages back; they come back zeroed and inaccessible.
-        _ = std.os.linux.mprotect(self.mem.ptr, self.mem.len, .{});
-        std.posix.madvise(self.mem.ptr, self.mem.len, std.posix.MADV.DONTNEED) catch {};
+        // Give the pages back to the file's hole; they read as zeroes.
+        if (comptime supported) _ = std.os.linux.madvise(self.rw.ptr, self.rw.len, std.os.linux.MADV.REMOVE);
     }
 
     /// The machine code of `code`, if it has some in this generation.
@@ -93,24 +108,57 @@ pub const Cache = struct {
 
     /// Compile `code` and record its entry in it. Resets the cache once if
     /// it is full; a block too big for an empty cache stays compact.
-    pub fn compile(self: *Cache, gpa: Allocator, code: *fast.Code, block: *const Block) Error!void {
+    /// `owner` is what the block's entry stores in `Env.chain_tb` (the
+    /// engine's block).
+    pub fn compile(self: *Cache, gpa: Allocator, code: *fast.Code, block: *const Block, owner: usize) Error!void {
         self.buf.clearRetainingCapacity();
-        try emit(self, gpa, code, block);
+        var sites: [2]u32 = .{ fast.no_site, fast.no_site };
+        try emit(self, gpa, code, block, owner, &sites);
         const n = self.buf.items.len;
         if (n > self.mem.len) return;
         if (self.used + n > self.mem.len) self.reset();
         const at = self.used;
-        // W^X: the pages this lands on are writable only while it is copied.
-        const lo = std.mem.alignBackward(usize, at, page);
-        const hi = std.mem.alignForward(usize, at + n, page);
-        if (std.os.linux.mprotect(self.mem.ptr + lo, hi - lo, .{ .READ = true, .WRITE = true }) != 0) return error.OutOfMemory;
-        @memcpy(self.mem[at..][0..n], self.buf.items);
-        if (std.os.linux.mprotect(self.mem.ptr + lo, hi - lo, .{ .READ = true, .EXEC = true }) != 0) @panic("jit: cannot make the code cache executable");
+        @memcpy(self.rw[at..][0..n], self.buf.items);
         // The next block starts 16-aligned.
         self.used = std.mem.alignForward(usize, at + n, 16);
         code.jit = @ptrCast(@alignCast(self.mem.ptr + at)); // 16-aligned (above); x86-64 needs no cast, aarch64 does
         code.jit_gen = self.gen;
+        code.sites = sites;
         self.blocks += 1;
+    }
+
+    /// The patchable jump of `code`'s direct exit `n` (its machine code in
+    /// this generation), as an address in the executable view; null if it
+    /// has none.
+    pub fn site(self: *const Cache, code: *const fast.Code, n: u1) ?usize {
+        const e = self.entry(code) orelse return null;
+        if (code.sites[n] == fast.no_site) return null;
+        return @intFromPtr(e) + code.sites[n];
+    }
+
+    /// Patch the jump at `at` (`site`) straight into `to`'s machine code
+    /// (`chain_entry`), for a block of `insns` instructions; with a
+    /// nonzero `mask`: only while `Env.chain_epochs & mask == seen`.
+    pub fn link(self: *Cache, at: usize, to: *const fast.Entry, insns: u64, mask: u64, seen: u64) void {
+        const w = self.rw.ptr + (at - @intFromPtr(self.mem.ptr));
+        const i: u32 = @intCast(@min(@max(insns, 1), std.math.maxInt(i32)));
+        std.mem.writeInt(u32, w[site_insns0..][0..4], i, .little);
+        std.mem.writeInt(u32, w[site_insns1..][0..4], i, .little);
+        std.mem.writeInt(u64, w[site_mask..][0..8], mask, .little);
+        std.mem.writeInt(u64, w[site_seen..][0..8], seen, .little);
+        const rel: i64 = @as(i64, @intCast(@intFromPtr(to) + chain_entry)) - @as(i64, @intCast(at + site_len));
+        std.mem.writeInt(i32, w[site_jmp..][0..4], @intCast(rel), .little);
+        // The gate last: on into the epochs' test, or past it.
+        const gate: i32 = if (mask != 0) 0 else site_body - (site_gate + 4);
+        std.mem.writeInt(i32, w[site_gate..][0..4], gate, .little);
+        self.patches += 1;
+    }
+
+    /// Unpatch the jump at `at`: its gate straight on to the call of the
+    /// engine's `chain`.
+    pub fn unlink(self: *Cache, at: usize) void {
+        const w = self.rw.ptr + (at - @intFromPtr(self.mem.ptr));
+        std.mem.writeInt(i32, w[site_gate..][0..4], site_len - (site_gate + 4), .little);
     }
 };
 
@@ -432,7 +480,7 @@ const Vals = struct {
     }
 };
 
-fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) Allocator.Error!void {
+fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block, owner: usize, sites: *[2]u32) Allocator.Error!void {
     const a = Asm{ .c = c, .gpa = gpa };
     c.fixups.clearRetainingCapacity();
     c.labels.clearRetainingCapacity();
@@ -468,6 +516,29 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
     try a.rex(true, 0, r13, false);
     try a.byte(0xb8 + @as(u8, r13 & 7));
     try a.int(u64, bases.frame);
+    // What the run needs of the block it is in, which a jump into it from
+    // another block's machine code must set (`chainStep` did, before
+    // PLAN.md M31 SP-5): `Run.block`, `code`, the place (the block's
+    // start, no instruction yet), and the engine's block.
+    try entryStore(a, rbx, @offsetOf(fast.Run, "block"), @intFromPtr(block));
+    try entryStore(a, rbx, @offsetOf(fast.Run, "code"), @intFromPtr(code));
+    try entryStore(a, rbx, @offsetOf(fast.Run, "cur") + @offsetOf(interp.Loc, "pc"), block.pc);
+    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = @offsetOf(fast.Run, "cur") + @offsetOf(interp.Loc, "extra") });
+    try a.int(u32, 0);
+    try a.mem(false, false, &.{0xc7}, 0, .{ .base = rbx, .disp = @offsetOf(fast.Run, "cur") + @offsetOf(interp.Loc, "op") });
+    try a.int(u32, 0);
+    try a.mem(false, false, &.{0xc6}, 0, .{ .base = rbx, .disp = @offsetOf(fast.Run, "in_insn") });
+    try a.byte(0);
+    try entryStore(a, r14, @offsetOf(interp.Env, "chain_tb"), owner);
+    // A direct exit gets a patchable jump if its slot is the only one of
+    // that number in the block (a trace's or a lifter's second `goto_tb n`
+    // could lead elsewhere).
+    var slot_count: [2]u8 = .{ 0, 0 };
+    for (code.steps) |st| {
+        if (!st.native) continue;
+        const inst = &block.insts.items[st.inst];
+        if (inst.op == .goto_tb) slot_count[@intCast(inst.imm & 1)] +|= 1;
+    }
 
     // Ops something jumps to: no register copies survive into them.
     c.targets.clearRetainingCapacity();
@@ -498,7 +569,9 @@ fn emit(c: *Cache, gpa: Allocator, code: *const fast.Code, block: *const Block) 
             if (try inline1(a, bases, o, inst, &v)) continue;
             if ((inst.op == .guest_ld or inst.op == .guest_st) and try guest(a, bases, o, st, block, inst, &v, &k)) continue;
             if (inst.op == .goto_tb or inst.op == .lookup_and_goto_ptr) {
-                try gotoTb(a, if (inst.op == .goto_tb) @intCast(inst.imm & 1) else 2, o.imm, &k);
+                const n: u32 = if (inst.op == .goto_tb) @intCast(inst.imm & 1) else 2;
+                const site: ?*u32 = if (n < 2 and slot_count[n] == 1) &sites[n] else null;
+                try gotoTb(a, n, o.imm, &k, site);
                 v.drop();
                 continue;
             }
@@ -543,6 +616,91 @@ const out_label = std.math.maxInt(u32);
 /// the counts (already in their registers), at the loads of the state and
 /// frame bases (M12.P S4 step 5).
 pub const chain_entry = 17 + 4 * 7;
+
+/// `mov rax, v; mov [base + disp], rax`.
+fn entryStore(a: Asm, base: Reg, disp: usize, v: u64) Allocator.Error!void {
+    try a.movImm(rax, v);
+    try a.store(true, rax, .{ .base = base, .disp = @intCast(disp) });
+}
+
+/// A direct exit's patchable jump (PLAN.md M31 SP-5): `site_len` bytes
+/// before the call of the engine's `chain`, which its first jump (the
+/// gate, at `site_gate`) skips while it is unpatched. Patched
+/// (`Cache.link`), the gate goes on into the test of the engine's epochs
+/// (masked, `site_mask`, against `site_seen`) for a target on other pages
+/// than the source's, or past it (`site_body`) for one on the same; then,
+/// while the one deadline allows a block of the target's size (`I`, at
+/// `site_insns0` and `site_insns1`) and the budget does too, the clock is
+/// noted as `chainStep` and `quietBoundary` note it, the jump counted, and
+/// the last jump (`site_jmp`) goes straight into the target:
+///
+///     jmp slow | jmp epochs | jmp body           ; the gate
+///   epochs:
+///     mov rax, [r14 + chain_epochs]; mov rcx, MASK; and rax, rcx
+///     mov rcx, SEEN; cmp rax, rcx; jne slow
+///   body:
+///     lea rax, [r15 + I]; cmp rax, [r14 + chain_until]; ja slow
+///     cmp rbp, I; jb slow
+///     mov rax, r15; add rax, [r14 + chain_off]
+///     mov rcx, [r14 + chain_clock]; mov [rcx], rax
+///     mov rcx, [r14 + chain_note]; mov [rcx], rax
+///     inc qword [r14 + chained]
+///     jmp TARGET
+///   slow:
+pub const site_gate = 1;
+pub const site_mask = 14;
+pub const site_seen = 27;
+pub const site_body = 44;
+pub const site_insns0 = 47;
+pub const site_insns1 = 67;
+pub const site_jmp = 115;
+pub const site_len = 119;
+
+fn patchSite(a: Asm) Allocator.Error!void {
+    const s = a.pos();
+    var slow: [4]u32 = undefined;
+    slow[0] = try a.fwd(&.{0xe9}); // the gate: unpatched, jmp slow
+    std.debug.assert(slow[0] - s == site_gate);
+    try a.load(true, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain_epochs") });
+    try a.bytes(&.{ 0x48, 0xb9 }); // mov rcx, MASK
+    std.debug.assert(a.pos() - s == site_mask);
+    try a.int(u64, 0);
+    try a.bytes(&.{ 0x48, 0x21, 0xc8 }); // and rax, rcx
+    try a.bytes(&.{ 0x48, 0xb9 }); // mov rcx, SEEN
+    std.debug.assert(a.pos() - s == site_seen);
+    try a.int(u64, 0);
+    try a.bytes(&.{ 0x48, 0x39, 0xc8 }); // cmp rax, rcx
+    slow[1] = try a.fwd(&.{ 0x0f, 0x85 }); // jne slow
+    std.debug.assert(a.pos() - s == site_body);
+    try a.bytes(&.{ 0x49, 0x8d, 0x87 }); // lea rax, [r15 + I]
+    std.debug.assert(a.pos() - s == site_insns0);
+    try a.int(u32, 1);
+    try a.mem(false, true, &.{0x3b}, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain_until") }); // cmp rax, [..]
+    slow[2] = try a.fwd(&.{ 0x0f, 0x87 }); // ja slow
+    try a.bytes(&.{ 0x48, 0x81, 0xfd }); // cmp rbp, I
+    std.debug.assert(a.pos() - s == site_insns1);
+    try a.int(u32, 1);
+    slow[3] = try a.fwd(&.{ 0x0f, 0x82 }); // jb slow
+    try a.bytes(&.{ 0x4c, 0x89, 0xf8 }); // mov rax, r15
+    try a.mem(false, true, &.{0x03}, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain_off") }); // add rax, [..]
+    try a.load(true, rcx, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain_clock") });
+    try a.bytes(&.{ 0x48, 0x89, 0x01 }); // mov [rcx], rax
+    try a.load(true, rcx, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain_note") });
+    try a.bytes(&.{ 0x48, 0x89, 0x01 }); // mov [rcx], rax
+    try a.mem(false, true, &.{0xff}, 0, .{ .base = r14, .disp = @offsetOf(interp.Env, "chained") }); // inc qword [..]
+    try a.byte(0xe9); // jmp TARGET
+    std.debug.assert(a.pos() - s == site_jmp);
+    try a.int(i32, 0);
+    std.debug.assert(a.pos() - s == site_len);
+    for (slow) |x| a.land(x);
+}
+
+/// After a call out of the machine code: the deadline is gone (a helper, a
+/// device, a fill may have changed what the boundary's checks read).
+fn dropDeadline(a: Asm) Allocator.Error!void {
+    try a.mem(false, true, &.{0xc7}, 0, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain_until") });
+    try a.int(u32, 0);
+}
 
 /// r15 = the `Env`'s retired count, rbp = the budget left: at the entry,
 /// and after every call. Leaves eax (a step's answer) and the flags alone.
@@ -639,9 +797,14 @@ fn lazyInsns(code: *const fast.Code, block: *const Block) bool {
 /// count the last instruction retired, set the exit -- with the exit set
 /// only on the way out: if the engine allows chaining, ask it where to go
 /// first, the next block's machine code (entered at `chain_entry`; it
-/// sets its own exit) or out.
-fn gotoTb(a: Asm, n: u32, imm: u64, k: *Insn) Allocator.Error!void {
+/// sets its own exit) or out. A direct exit with a `site` first goes
+/// through its patchable jump (`patchSite`).
+fn gotoTb(a: Asm, n: u32, imm: u64, k: *Insn, site: ?*u32) Allocator.Error!void {
     try retireLast(a, k);
+    if (site) |s| {
+        s.* = a.pos();
+        try patchSite(a);
+    }
     // mov rax, [r14+chain]; test rax, rax; jz exit
     try a.load(true, rax, .{ .base = r14, .disp = @offsetOf(interp.Env, "chain") });
     try a.rr(true, &.{0x85}, rax, rax);
@@ -691,6 +854,7 @@ fn callStep(a: Asm, o: *const fast.Op, st: fast.Stepper) Allocator.Error!void {
     try a.int(u64, @intFromPtr(st.s));
     try a.bytes(&.{ 0xff, 0xd0 });
     try reloadCounts(a);
+    try dropDeadline(a);
     switch (st.flow) {
         .next => {},
         .may_stop => {
@@ -1216,7 +1380,7 @@ test "machine code keeps the count, the budget and the place exact over a branch
 const JitRunner = struct {
     cache: *Cache,
     pub fn run(self: JitRunner, code: *fast.Code, b: *const Block, env: *interp.Env) interp.Error!interp.Exit {
-        self.cache.compile(testing.allocator, code, b) catch @panic("jit: compile failed");
+        self.cache.compile(testing.allocator, code, b, 0) catch @panic("jit: compile failed");
         const e = self.cache.entry(code) orelse return fast.run(code, b, env);
         return @import("jit.zig").run(e, code, b, env);
     }
