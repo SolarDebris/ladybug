@@ -629,6 +629,18 @@ pub const System = struct {
     /// A plugin by name among those loaded, else by path, else by searching:
     /// a native shared object or a Lua script.
     fn resolve(self: *System, ref: []const u8, opts: Options, diag: *Diagnostic) Error!Provider {
+        // A script file beside the machine file is that file, even when a
+        // script of the same file name was loaded from elsewhere first: a
+        // local copy of a library script (nrf.lua edited in the rehost
+        // directory) is not the library's (PLAN.md M31 RE-3).
+        if (std.mem.endsWith(u8, ref, ".lua") and !std.fs.path.isAbsolute(ref)) {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const local = std.fmt.bufPrint(&buf, "{s}/{s}", .{ opts.machine_dir, ref }) catch return Error.PluginNotFound;
+            for (self.scripts.items) |sc| {
+                if (std.mem.eql(u8, sc.path, local)) return .{ .script = sc };
+            }
+            if (self.loadScript(local, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
+        }
         for (self.scripts.items) |sc| {
             if (std.mem.eql(u8, sc.name, ref) or std.mem.eql(u8, std.fs.path.basename(sc.path), ref)) return .{ .script = sc };
         }
