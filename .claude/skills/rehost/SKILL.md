@@ -114,6 +114,12 @@ step needs.
   declares (`interrupt_controller`, `timebase`: docs/machine-file.md,
   "RISC-V") -- without it a delay or a clock measurement against the RTC
   spins.
+- A mask ROM the firmware calls into -- the RP2040's boot ROM, where the
+  pico-sdk's memcpy and float library live (`rom_func_lookup`) -- needs
+  its bytes in its region: `"file": "bootrom.bin"` on that memory region.
+  A Cortex-M image whose vector table is not at its start (an RP2040's
+  boot2 before it) starts from that table, as the boot ROM would leave it:
+  scaffold finds it and says so (`vector_table`).
 
 ## 3. Run
 
@@ -160,7 +166,10 @@ useful first.
   RCC.CR [HSERDY] to be set`). This is the stall to fix first. When it
   says `guess: true` ("what it tests was not inferred"), the bit is a
   guess: disassemble the poll's `pc` (the MCP `disassemble` tool, or objdump
-  `--start-address`) and read the test before you trust it.
+  `--start-address`) and read the test before you trust it. A poll that
+  compares the whole register (`while (selected != 1)`: `cmp r3, #1;
+  bne`) wants that exact value, and holding bits set never ends it (the
+  RP2040's CLK_SYS_SELECTED, one-hot of the source just chosen).
 - **poll, `stuck: false`**: a wait it left (or timed out of: `then went on
   with the value unchanged`). A timeout usually still matters: HAL code
   returns an error and takes a different path.
@@ -185,7 +194,7 @@ ladybug scaffold IMAGE --svd PART.svd --machine board/r1/machine.json \
 
 Where the model library (plugins/lib, docs/model-library.md) has the
 part's block -- STM32 RCC/PWR/FLASH/GPIO/USART/TIM, nRF CLOCK/UART/RTC/
-TIMER/NVMC..., the FE310's, the ESP32-C3's UART/timers -- scaffold wires
+TIMER/NVMC/PPI..., the FE310's, the RP2040's, the ESP32-C3's UART/timers -- scaffold wires
 the library model in (`plugins[].library` in the JSON, with `covers` and
 `leaves_out`): a real model, not a guess, so prefer it and read what it
 leaves out. Everything else gets a stub: each `board/r2/periph_<name>.lua`
@@ -209,6 +218,20 @@ the API; worked examples:
   TIMER and UART with `dev:schedule` timers;
 - `plugins/uart.lua` (PL011), `plugins/ns16550.lua`,
   `plugins/esp32c3.lua` (a whole SoC).
+
+To change a library model, copy its file into your directory and name
+the copy by its file name (`"plugin": "nrf.lua"`) in every peripheral
+that should use it, with the files it `require`s (nrf.lua needs
+busdev.lua): a script beside the machine file is the one loaded. Devices
+can drive each other: an nRF driver connects one device's event to
+another's task through the PPI (Zephyr's UARTE connects ENDTX to STOPTX
+and then waits for TXSTOPPED), so keep the PPI the library's `ppi`
+model, not storage.
+
+An RTOS idles in WFI (Zephyr, FreeRTOS's tickless idle): the clock skips
+to the next timer deadline, so a 500 ms sleep costs no instructions. A
+`wfi` stop with a timer modelled means nothing is armed: its interrupt
+enable (INTEN, EVTEN), its NVIC enable or its compare value.
 
 **Or skip the device: replace the driver call.** When the firmware has
 symbols (or you know a function's address) and a device only matters
