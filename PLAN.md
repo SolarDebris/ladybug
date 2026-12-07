@@ -9299,7 +9299,7 @@ recording) and its console's timestamps.
   Not re-recorded and unchanged: armsr-armv7-smp2.kernel.sha1 and every
   other fingerprint.
 - *Scratch.* QEMU 11's turn lists with -seed 1 (armv8 GICv2 to 11.4G,
-  GICv3 to ~11G) are ex6/q2.turns.gz and g1.turns.gz; armv7's remains
+  GICv3 to 27.4G) are ex6/q2.turns.gz and g1.turns.gz; armv7's remains
   ex5/qs1.turns; the fork's ESP32 turns to 230M ex6/f3; the tools
   (qtrig.py: QEMU's log turned on at a turn through the monitor;
   qcmp64.py: QEMU's TB entries against a ladybug trace; tcmp4.py --soft;
