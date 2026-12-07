@@ -50,7 +50,8 @@ ANSWERS = ("tests/agent-bench/reference", "tests/firmware/agent-trial", "tests/f
            "tests/firmware/fuzz/machines", "tests/agent-bench/tasks.json")
 RUN_TOOLS = {"run", "step", "compare", "dataflow"}
 SHELL_TOOLS = ("ls", "cat", "head", "tail", "grep", "wc", "file", "xxd", "od", "nm", "readelf", "objdump",
-                   "arm-none-eabi-objdump", "arm-none-eabi-nm", "riscv32-esp-elf-objdump", "strings", "diff",
+                   "arm-none-eabi-objdump", "arm-none-eabi-nm", "riscv32-esp-elf-objdump", "llvm-objdump", "llvm-nm",
+                   "strings", "diff",
                    "mkdir", "cp", "python3", "sed", "find")
 
 

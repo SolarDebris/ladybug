@@ -9803,6 +9803,153 @@ Fixed (each arm's log removed first; a failed arm's error in the line);
 model-draft, python, mcp and io rerun through percommit: 0 failed, 0
 skipped (model-draft 21 of 21 in 42 s).
 
+**RE-3 design (2026-12-07).** Two tasks, each an RTOS on a family the
+bench lacks, so one task covers both of the brief's asks and an agent's
+stall is either the family's or the RTOS's:
+
+- *zephyr-nrf52840*: Zephyr 3.7.1 (LTS) for the nRF52840 DK, a small
+  application (firmware/agent-bench/zephyr-nrf52840/): a k_timer every
+  100 ms into a k_msgq, a thread printing `tick N at T ms`, main in
+  k_msleep. The model library has the nRF52's CLOCK, RTC, UART(E), NVMC:
+  a part it "partly covers". Zephyr's own system timer is RTC1, its idle
+  is WFI.
+- *freertos-rp2040*: FreeRTOS V11.1.0's RP2040 port on one core with the
+  pico-sdk 1.5.1 (firmware/agent-bench/freertos-rp2040/): a software
+  timer every 100 ms into a queue, a task printing `tick N at T ms`, a
+  vTaskDelay task. A Cortex-M0+, no library models, every peripheral with
+  the RP2040's atomic SET/CLR/XOR aliases, the SIO's divider under every
+  `/`, and a mask ROM the SDK calls into: the agent is given it
+  (tasks.json `inputs`, a line in the prompt), as a person rehosting it
+  would have it.
+
+Goal `tick 3 at 300 ms` for both: the timer interrupt, the scheduler and
+the queue all work, and the uptime is the RTOS's own count, so a machine's
+clock rate does not change the text. QEMU has neither board: the
+reference is each application's console (expected.txt) and a hand-written
+machine (tests/agent-bench/reference/: the library's nRF models plus a
+UARTE; an rp2040.lua), scored by the gate's agent_bench (which also has
+scaffold's stubs alone fail both). Images from pinned sources by
+firmware/build_agent_bench.sh (the Arm GNU 14.2.rel1 toolchain; Zephyr's
+CMake scripts need PyYAML, pyelftools and pykwalify -- a build-time
+virtualenv, pinned, like ESP-IDF's python_env; nothing ladybug runs).
+
+Runs: the bench's runner, MCP mode, ReleaseFast, round a with the tools as
+they are, then the fixes for what stalled, then round b -- at most two
+agent runs per task. Recorded per run: solved, rounds, tool calls, wall,
+where it stalled and on what.
+
+**RE-3 results (2026-12-07).** Both tasks in, both solved in both
+rounds; the stalls were the family's and the RTOS's, as hoped, and each
+recurring one is now a library entry, a tool fix or a skill line.
+
+*Found before any agent ran (writing the references).* Zephyr slept to
+the end of every run after its first k_msleep: its ARMv7-M idle is
+`cpsid i; wfi; cpsie i`, and an M-profile WFI woke only on an exception
+it could take. WFI now ends on any pending enabled exception above the
+running priority, PRIMASK/BASEPRI/FAULTMASK aside (B1.5.19; QEMU's
+nvic_irq_update raises the NVIC's output on the running priority alone),
+the exception taken once cpsie allows; SysTick's wake deadline likewise
+(52e025d, a unit test of the sequence). No agent could have modelled
+around it.
+
+*The runs* (tests/agent-bench/run.py, MCP mode, the default model, a
+ReleaseFast build of the commit named; wall is the agent's own run;
+"rounds" are firmware runs). Round a had the tools of 77be8d0 (the two
+tasks and the WFI fix, nothing else of RE-3); round b those of b9c9c93
+(the follow-ups below).
+
+| Task | Round | Commit | Success | Rounds | Tool calls | Errors | Wall | Cost | Stalled on |
+|---|---|---|---|---|---|---|---|---|---|
+| zephyr-nrf52840 | a | 77be8d0 | yes | 8 | 19 | 0 | 1.9 min | $0.77 | UICR reset loop; UARTE TXSTOPPED (the PPI); a local copy of nrf.lua ignored; busdev.lua not beside the copy |
+| freertos-rp2040 | a | 77be8d0 | yes | 3 | 11 | 0 | 2.4 min | $0.82 | no RP2040 in the library (wrote all of rp2040.lua at once, the ROM loaded by a Lua model); CLK_SYS_SELECTED's exact value |
+| zephyr-nrf52840 | b | b9c9c93 | yes | 4 | 6 | 1 | 0.6 min | $0.38 | `"cpu": "cortex-m4f"` refused (one retry) |
+| freertos-rp2040 | b | b9c9c93 | yes | 3 | 9 | 0 | 0.9 min | $0.46 | none: scaffold's family map, vector table and note, then the library's models wired by hand all at once |
+
+No agent read an answer (`looked_at_answers` empty), none used an MCP
+tool (the CLI loop again, as AG-9 found), every machine scored by
+score.py: Zephyr's goal at 29,174 instructions (the uptime is RTC1's
+count, so the agents' 488 instructions a tick and the reference's 1953
+print the same), the RP2040's at 37,565,088-132.
+
+*Where they stalled, round a, and what each became:*
+- *Zephyr's UICR reset loop* (one round). The MDK's SystemInit sees
+  PSELRESET unprogrammed (scaffold's stub: the SVD's 0xffffffff),
+  programs it through the NVMC and resets; the stub's reset puts it back:
+  a loop at SystemInit+0x172 (`reset_loop`). The agent set both to 0x12.
+  Now: the library's `nrf52.uicr` (PSELRESET connected to P0.18, the DK's
+  pin).
+- *TXSTOPPED* (two rounds and a disassembly). Zephyr's UARTE poll_out
+  connects ENDTX to STOPTX through a PPI channel ("enhanced poll out")
+  and waits for TXSTOPPED; the library's PPI was storage. The agent
+  copied nrf.lua and fired TXSTOPPED after ENDTX. Now: the library's
+  `nrf.ppi` -- CHEN/CHENSET/CHENCLR, CH[0-19].EEP/TEP, FORK, the groups --
+  with an nrf.lua model's event running the tasks of the enabled channels
+  that name it (instances found by base address; a chain stops at 8
+  deep); the RTC's EVTENSET/EVTENCLR reach EVTEN too. Measured: the
+  reference with the library's UART and PPI reaches the goal at the same
+  instruction as with the agent's TXSTOPPED-after-ENDTX.
+- *A local copy of a library script ignored* (one round). The agent named
+  its copy `"nrf.lua"` for UARTE0 while the other devices named the
+  library's by its path: resolve() matched a bare `X.lua` against any
+  loaded script's file name, so UARTE0 got the library's, silently. A
+  script file beside the machine file is now that file (bfd37d3, a Lua
+  test with a copy of args.lua). And the copy needed busdev.lua beside it
+  (one error): a skill line.
+- *No RP2040 in the library* (the run's one big step, no stall): the agent
+  read docs/plugins.md and docs/machine-file.md and wrote a 200-line
+  rp2040.lua -- the aliases, RESETS, XOSC, the PLLs, a TIMER, a PL011, the
+  SIO's divider -- and a Lua model that dev:mem_write's the boot ROM
+  file at create, the core started at the image's vector table
+  (0x10000100) by reading the ELF. Now: the library's `rp2040` family
+  (plugins/lib/rp2040.lua, nine manifest entries, the memory map with the
+  boot ROM's region); a memory region's `"file"` (bbbd155); scaffold
+  finds a Cortex-M vector table past a boot2 (VTOR-aligned, reset/NMI/
+  HardFault in the segment), uses a Cortex-M family's map, prints a
+  family's `note` (the ROM's file), takes an instance's `"irqs"` (the
+  TIMER's four alarms) and no longer stubs the alias windows of a model
+  that spans them (db2d00a).
+- *CLK_SYS_SELECTED* (one round): the agent held every bit set; clocks_init
+  waits `while (selected != 0x1)`. Now the library's clocks model, and a
+  skill line on polls that compare the whole register.
+- *Tools at hand*: `arm-none-eabi-*` is not on this host (both agents
+  tried it; they used host nm/readelf/objdump and `ladybug disas`, whose
+  ELF output has no symbol labels, so `grep poll_out` found nothing).
+  run.py's allowed tools now include llvm-objdump/llvm-nm.
+
+Round b, after the follow-ups: Zephyr went scaffold, run, scaffold, run to
+the goal (the PPI and UICR from the library) and its one error was a
+`cortex-m4f` of its own; the RP2040 agent read scaffold's note, gave the
+boot ROM its file, and wired the library's models for every block at
+once rather than one stuck poll a round. Scaffold alone does the same:
+agent_bench now runs scaffold's rounds with the library to both goals --
+Zephyr on round 2, the RP2040 on round 6 with the ROM's file added (one
+device a round: RESETS, then XOSC, then each PLL, ...).
+
+*The gate's agent_bench* (no tokens): 7 tasks; both references (now on
+the library: the hand-written UARTE and rp2040.lua of the first
+references are gone) reach their goals; scaffold's stubs alone do not;
+the two library runs above; every prompt names the RP2040's ROM
+(`inputs`). 18 checks.
+
+Not done, listed:
+- Scaffold wires only the devices a run reached, so a part whose boot
+  touches its devices one stuck poll at a time takes a round each (the
+  RP2040: six). It could wire every library model of the family, or the
+  ones triage's static device map names (`--triage`), on the first
+  round.
+- `ladybug disas` of an ELF prints no symbol labels; both round-a agents
+  wanted to find a function in it.
+- `"cpu": "cortex-m4f"` (and `cortex-m7f`, the vendor names) could be
+  accepted as the cores they are; the refusal names the right ones and
+  costs one retry.
+- No MCP tool was used, again: these boots take seconds, so a round is
+  cheap. A task where a round is expensive (a long boot past a snapshot)
+  is still what would measure the MCP loop.
+- The PPI reaches nrf.lua's own models only (not twim/spim/usbd, not a
+  stub); channels 20-31 are not modelled. The RP2040's core 1, PIO, DMA,
+  USB, XIP/SSI (the flash is executed in place, boot2 never runs) are not
+  in the library.
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM
