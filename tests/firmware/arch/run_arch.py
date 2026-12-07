@@ -94,7 +94,7 @@ ARCHES = {
         # Tests of the GICv2 run on virt's default GIC (oracle_a64.py's
         # board too); the rest keep gic-version=3 for t_gicv3. t_fp16
         # reports ID_AA64PFR0, whose GIC field says which.
-        boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt",
+        boards={"t_gic2": "virt", "t_timer": "virt", "t_fp16": "virt", "t_wfe": "virt",
                 "t_el3": "virt,secure=on,virtualization=on", "t_el2": "virt,virtualization=on",
                 "t_el3b": "virt,secure=on,virtualization=on", "t_el2b": "virt,virtualization=on",
                 "t_el2c": "virt,virtualization=on", "t_vgic": "virt,virtualization=on",

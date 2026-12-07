@@ -1,5 +1,5 @@
-# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks; re-recorded for M29 EX: QEMU 11's round-robin, PLAN.md; and for M29 CV-1's ITS and LPIs on top of EX, which change it from the 12th million on; re-recorded for M30 EX-4: the tree QEMU passes, the timer's exact counter and QEMU's timer list, PLAN.md)
-92ce0a6334e276cf6d2e105268ccf73caad9a669
+# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks; re-recorded for M29 EX: QEMU 11's round-robin, PLAN.md; and for M29 CV-1's ITS and LPIs on top of EX, which change it from the 12th million on; re-recorded for M30 EX-4: the tree QEMU passes, the timer's exact counter and QEMU's timer list, PLAN.md; re-recorded for M31 EX-6: the tree QEMU passes with -seed 1, its rng-seed, PLAN.md)
+3d2156aafda78bf96b82ede4c208fe18af4e702b
 c0e4b487b283edea7deeb697bce95ad882eef3f4
 c55c0b0c44d2f631524075025270f048433473be
 eb5a35b7e48096f1ccdd9406d362fceeeb98c874
@@ -9,13 +9,13 @@ b1aefae9768180d2dc106da10c3da397017a82e4
 2ed71ad762094c5dae5c89b085e40fa4b3a5fde8
 8570efd2d574c97c673fa0d159cdcbecccfa29af
 cd895166b39b7b21ec89ec6a768a0a28ae6bdbb8
-7e800dd8d5123a77a8c107bd4e7d4a295ed82f8f
-d1fb2c59788fce02e9ba9099f56c189c035058a3
+6447a9bb8668380afb68bee3040fc641c3d9c206
+21982ddfc6e6348c77ba6c76e893f474e0904b05
 4a05a1cbaa999578f93c452289da7a2be42b994a
-32e1ff4617f6939fbc339c34a342982fb98f8de0
-225b1487a47bd5791d948fc965afa51346d04f00
-aaa5d61513892168e113dfcd9a6ecf5fc1804bc6
-fd39810e6cb889a13ce1a8c8ae71a67f68288534
-943141f728bc09cb2e6e1bb0497487250eade722
-387534c666eb7076b0e34e214adcbb410aeaed57
-2e95f9b582fd4eed54f39ea706bbd36219b92710
+94e271bdece5ce0d81e8eee9940edd3eafa6ceb6
+9c503ba7c13eb731197016bad66d1ef97e228b1c
+565735baead5cf1822c9a6a403c7d554b40d82f4
+81284692cd0ac183f443cb7541b470932d9effce
+6af5eb9931f143d9333b03c4b41ab546dd3f727b
+1db430a2110b0892bfe9c5c3ca72a2de49aecf33
+f785ec246fb5f573b7d339fe3815755ed44303a7

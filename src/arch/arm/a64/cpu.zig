@@ -388,10 +388,10 @@ pub const Cpu = struct {
     stop: ?Stop = null,
     redirect: bool = false,
     trace_events: ?emu.trace.EventSink = null,
-    /// Awake, in WFI, (one of several cores) in WFE, or powered off.
+    /// Awake, in WFI, in WFE, or (one of several cores) powered off.
     sleeping: enum { awake, wfi, off, wfe } = .awake,
-    /// Several cores (PLAN.md M29 EX-1): the event register (SEV, SEVL, the
-    /// event stream) and, while in WFE with the event stream on, when its
+    /// The event register (SEV, SEVL, the event stream; PLAN.md M29 EX-1,
+    /// one core too since M31 EX-6) and, while in WFE with the event stream on, when its
     /// timer fires (QEMU's wfxt_timer), on the machine clock.
     event_reg: bool = false,
     wfe_due: ?u64 = null,
@@ -607,9 +607,10 @@ pub const Cpu = struct {
         return 0;
     }
 
-    /// The hints on one of several cores (args: pc of the next instruction,
-    /// the hint): YIELD ends the turn (QEMU's EXCP_YIELD); WFE, SEV and SEVL
-    /// as QEMU 11 has them (PLAN.md M29 EX-1).
+    /// The hints (args: pc of the next instruction, the hint): YIELD ends
+    /// the turn of one of several cores (QEMU's EXCP_YIELD); WFE, SEV and
+    /// SEVL as QEMU 11 has them, on one core or several (PLAN.md M29 EX-1,
+    /// M31 EX-6).
     fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const hint = if (args.len > 1) args[1] else 1;
@@ -1045,6 +1046,13 @@ pub const Cpu = struct {
     /// fold_fetch_faults made of ladybug's old extra line).
     pub const fetch_fault_uncounted = {};
 
+    /// A block that leaves through a lookup of its successor (a computed
+    /// branch, or a direct one to another page) has QEMU's
+    /// helper_lookup_tb_ptr translate the next pc with a fault: a Prefetch
+    /// Abort there is taken at that block's end, before the interrupts and
+    /// before a turn ends (PLAN.md M31 EX-6).
+    pub const lookup_probes_fetch = {};
+
     pub fn exactTime(self: *const Cpu) bool {
         return self.cfg.exact_time;
     }
@@ -1146,11 +1154,13 @@ pub const Cpu = struct {
         return self.sleeping != .awake;
     }
 
-    /// The generic timer's next rising output, the only thing the core
-    /// wakes itself for.
+    /// The generic timer's next rising output and, in WFE, the event
+    /// stream's next event: what the core wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         if (self.gic == null) return null;
-        return self.timerDue(now);
+        const t = self.timerDue(now);
+        const w = self.wfe_due orelse return t;
+        return if (t) |x| @min(x, w) else w;
     }
 
     /// The soonest a timer output rises: EL1's physical and virtual
@@ -3756,6 +3766,58 @@ test "two cores: QEMU's timer list -- an IMASK change re-arms nothing, a masked 
     // Masked, the timer is still on QEMU's list: the round's budget runs to it.
     try testing.expect(cpu.writeSys(ctl, 3));
     try testing.expectEqual(@as(u64, 1501), cpu.nextDue());
+}
+
+test "one core: WFE halts as QEMU 11's helper_wfe, SEV and SEVL reach it, the event stream wakes it (PLAN.md M31 EX-6)" {
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try testing.expectEqual(Schedule.single, space.schedule);
+    try space.addRam("ram", 0x4000_0000, 0x10000);
+    const cpu = try Cpu.create(testing.allocator, &space, .{
+        .model = Model.named("cortex-a57").?,
+        .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 },
+    });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x4000_0000);
+    cpu.state.el = 1;
+    // The lifter hands WFE, SEV and SEVL to the helper on one core too
+    // (YIELD only with several): WFE (d503205f) ends its block.
+    var b = ir.Block.init(testing.allocator);
+    defer b.deinit();
+    try space.writeBytes(0x4000_0000, &.{ 0x5f, 0x20, 0x03, 0xd5 });
+    try cpu.translate(&space, 0x4000_0000, cpu.mode(), 1, &b);
+    var calls: u32 = 0;
+    for (b.insts.items) |inst| if (inst.op == .call) {
+        calls += 1;
+    };
+    try testing.expectEqual(@as(u32, 1), calls);
+    const hint = struct {
+        fn f(c: *Cpu, h: u64) void {
+            _ = Cpu.hYield(c, &.{ 0x4000_0104, h }) catch unreachable;
+        }
+    }.f;
+    hint(cpu, 5); // SEVL: WFE takes the event and goes on
+    hint(cpu, 2);
+    try testing.expect(cpu.sleeping == .awake and !cpu.event_reg);
+    hint(cpu, 4); // SEV: the same
+    hint(cpu, 2);
+    try testing.expect(cpu.sleeping == .awake);
+    hint(cpu, 2); // nothing: it halts
+    try testing.expect(cpu.sleeping == .wfe and cpu.isSleeping());
+    // The event stream (EVNTEN, EVNTI 4) arms a wake the engine sleeps to.
+    cpu.sleeping = .awake;
+    cpu.sys.timer.kctl = 0x44;
+    cpu.last_retired = 100;
+    hint(cpu, 2);
+    try testing.expect(cpu.sleeping == .wfe);
+    const due = cpu.wakeDeadline(100).?;
+    try testing.expectEqual(cpu.wfe_due.?, due);
+    const nop = struct {
+        fn f(_: *anyopaque) void {}
+    }.f;
+    var dummy: u8 = 0;
+    _ = cpu.beforeBlock(&space, due, .{ .ctx = &dummy, .func = nop });
+    try testing.expect(cpu.sleeping == .awake);
 }
 
 test "the event stream's next event as QEMU 11's gt_recalc_one_evt computes it (PLAN.md M29 EX-1)" {

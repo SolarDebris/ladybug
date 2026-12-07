@@ -9112,6 +9112,200 @@ ladybug-own fingerprints, with the cause written down); armv7's next
 difference at 7.10G (a cpu1 Prefetch Abort turn); WFE on a single A64
 core; the ESP32's APP_CPU fresh-turn rule, then kick-all again.
 
+*EX-6 design (2026-12-06).* In the brief's order, each its own commit,
+judged as EX-4 was: a suite test against QEMU for WFE; for the two-core
+boots QEMU 11.1.1's turn list (M29's scratch build with its turn log,
+`QEMU_TURNLOG`) against ladybug's printed the same way (a scratch patch to
+session.zig, not in the tree), turn by turn, and the consoles against
+QEMU's -icount ones; for the ESP32 the fork's turn list (EX-4's gdb
+recording) and its console's timestamps.
+1. *WFE on one A64 core.* QEMU 11's trans_WFE is DISAS_WFE whatever the
+   core count, helper_wfe halts on one core as on several, SEV and SEVL
+   reach their helpers: the A64 lifter hands WFE, SEV and SEVL to the
+   `yield` helper on one core too (YIELD stays a turn's end of several),
+   and the core's `wakeDeadline` counts the event stream's wake (as the A32
+   core's). Not a schedule decision (ST-3): no schedule makes WFE a NOP.
+   Checked by a64 t_wfe on one A53 against QEMU, UART and trace.
+2. *armv8 two CPUs with -seed and virt.lua's devices*, as EX-4 did for
+   armv7: armsr_armv8.py --smp 2 runs QEMU with `-seed 1`; the
+   .qemu.dtb files are the tree in guest memory after QEMU's reset (the
+   seeded rng-seed); the machines get virt.lua's pl061, virtio_mmio and gpex
+   (the highmem ECAM, at 0x4010000000 on aarch64's virt); then the turn
+   lists, and the fingerprints re-recorded with the cause.
+3. *armv7's next difference at 7.10G*: the turn where cpu 1 starts at the
+   Prefetch Abort vector on QEMU: where each takes that abort, its IFSR and
+   IFAR, from QEMU's -d exec,cpu,int around it.
+4. *The ESP32's fresh turn, then kick-all*: the APP_CPU's first turn
+   against the fork's icount (gdb), then EX-4's kick-all patch again,
+   judged by the console's last 10 differing timestamps.
+
+*EX-6 results (2026-12-06).*
+- *WFE on one A64 core* (316e991). As designed: WFE, SEV and SEVL reach
+  the `yield` helper on one core too (YIELD still ends a turn only with
+  several), `wakeDeadline` counts the event stream's wake. a64 t_wfe (one
+  A53 on virt's GICv2): SEVL, SEV, two SEVs, SEVL twice, the exclusive
+  monitor, the event stream, and a timer interrupt waking WFE though
+  PSTATE.I masks it -- UART and trace QEMU's (3,009 instructions); the
+  reference build parts at instruction 1,722 (WFE a NOP). Found writing it:
+  on QEMU without -icount whether an event stream wake leaves the event
+  register set is a race (arm_wfxt_timer_cb sets it only if the core has
+  halted by then; the first form of the test hung QEMU one run in three),
+  so the test clears it with SEVL; WFE before a known register. The
+  secure chain's 20M-instruction QEMU fingerprint, a64-boot-stub's 250,000
+  and the one-core armv8 console are unchanged. Not changed: AArch32 EL0
+  under the A64 core already took WFE to the helper (the common lifter
+  hands it on for ARMv7/v8 since M30), with the A64 helper's pc arithmetic
+  (`pc - 4` of the *next* pc, where the A32 lifter passes the WFE's own):
+  a trapped WFE at AArch32 EL0 (SCTLR_EL1.nTWE clear; Linux sets it)
+  would report the instruction before -- not reached by any boot, left.
+- *armv8 two CPUs, -seed and virt.lua's devices* (b84e33e). QEMU's -seed 1
+  tree is the one in guest memory after its reset (pmemsave at 0x48000000:
+  only the 32 rng-seed bytes differ from the dumpdtb bytes M30 recorded);
+  pl061, virtio_mmio and gpex from virt.lua, the ECAM at aarch64 virt's
+  high 0x4010000000 (256 buses). **The BPF JIT difference was the seed**:
+  with it alone the turn lists went past 18.8M to 25.4M, where the kernel
+  reads the PL061's peripheral ID (0x61 on QEMU); with the devices to
+  379.8M. Then, each found by QEMU's turn log interleaved with its
+  `-d exec,nochain,cpu,int` (scratch qtrig.py: the monitor's `log` turned
+  on at a turn) against ladybug's trace from a snapshot (scratch
+  qcmp64.py):
+  1. *379.8M: an idle top kicks every core* (c43c29c). QEMU 11's rr loop
+     calls qemu_notify_event when all_cpu_threads_idle(); its bottom half
+     (icount_notify_exit) kicks every core and notifies the clock, so the
+     next round breaks at its first core and the one after at every core
+     that has not run since (`break 1`, then a fresh round: cpu 1's
+     budget 3,125,000, ladybug's 312,500). A schedule decision,
+     `idleTopKicksAll` (QEMU 11's rr, with and without -icount; not the
+     fork's). To 2.91G.
+  2. *2.91G: a page-crossing access's fault address* (b37db67). The
+     kernel's copy_to_user (`sttr x10, [x6, #8]` at ...6fff) faulted on
+     the next user page: QEMU's FAR_EL1 0xffff87287000 (mmu_lookup fills
+     the second page at its start), ladybug's the access's 0xffff87286fff.
+     The engine now names the second page when the address space's record
+     does. Generic: every frontend's fault address register (DFAR, stval,
+     BadVAddr, CR2) gets it. To 5.14G.
+  3. *5.14G: the lookup's fetch fault* (item 3's fix, below): QEMU's turn
+     starts at the EL0 synchronous vector, ladybug's at the user pc.
+  Now: GICv2 the same for **856,000 turns, 8.34G instructions** (where
+  ladybug's run stopped on its 50-minute limit -- past the boot the guest
+  idles, which ladybug runs far slower than QEMU; QEMU's log goes to
+  11.4G), two budgets not binding that differ (below); GICv3 the same for
+  **391,710 turns, 6.00G** (the end of that run).
+  Consoles to the first input: **160 of 160 lines, 157 of 157 timestamps**
+  QEMU's (GICv2; EX-4: 67 of 155) and **175 of 175, 172 of 172** (GICv3;
+  86 of 170); armsr_armv8.py gains armsr_armv7.py's --compare/--agree.
+  Not a gate check yet: a32-smp-console and rv32-smp-console run the
+  gate's reference build (`{ref}`), which judges the code under test only
+  when the reference is a ReleaseFast build of it; against an older
+  reference an a64-smp-console check would fail on the new machine files
+  alone. (Those {ref} checks were run by hand with this item's ReleaseFast
+  build: a32-smp-console 133 of 133 lines, rv32-smp-console identical,
+  a64-aa32-linux, both a64-kvm boots, esp32-hello and esp32-kernel as
+  before.)
+  Re-recorded: armsr-armv8-smp2 and armsr-armv8-gicv3-smp2.kernel.sha1,
+  10 of 20 chunks each from chunk 0 -- the tree's seeded rng-seed (the
+  reference build of aea4471 with the new machine files gives the same 20
+  hashes: no code change of this item reaches the first 20M); the
+  .qemu.console files (QEMU with -seed 1; two runs agree to the first
+  input) and the .ladybug.console records.
+  *The budgets that differ*, at turns 358,208 (4.82G) and 830,408: QEMU's
+  round after an idle stretch has a budget of 2,812,500, ladybug's
+  3,125,000; both run what they ran (2,374, 1,669), and the lists go on
+  alike. QEMU's main loop warped
+  the clock and ran the timer (icount_start_warp_timer, in host time)
+  before its vCPU thread reached the top, so the top did not find every
+  core idle and the kick timer was not restarted (its deadline 90 ms on);
+  elsewhere the vCPU thread wins and the timer restarts (100 ms, as
+  ladybug). A host race, not reproducible turn for turn; the scratch
+  comparer counts a difference of budget where neither binds as soft.
+- *armv7's difference at 7.10G* (item 3). The QEMU log of that turn: the
+  block before the turn's end (budget spent) branched to a user page not
+  yet mapped; QEMU took the Prefetch Abort *in that turn* -- the TB's exit
+  is lookup_and_goto_ptr, whose helper_lookup_tb_ptr translates the next
+  pc for a fetch with a fault (get_page_addr_code: probe_access_internal,
+  nonfault false) -- so its next turn starts at the vector. ladybug took
+  the abort at the next turn's start, after the interrupts were looked
+  at: here a timer IRQ, which QEMU took at the vector with the abort's
+  PSTATE.I set and ladybug at the user pc, so the paths parted (18,601
+  instructions against 18,568). Now the engine does QEMU's lookup: after
+  a block that left by `lookup_and_goto_ptr`, or by a direct exit to a
+  page other than the block's (QEMU's translator_use_goto_tb refuses those
+  goto_tb), the next pc is translated for a fetch, and a fault there is
+  taken before the interrupts, a kick or the budget end the turn
+  (`probeLookup`). For the frontends with the marker `lookup_probes_fetch`
+  (arm-a, arm-a64: checked against QEMU's turn lists); the others keep
+  taking it at the next block (left for whoever checks them). Unit test
+  in engine.zig (the Toy arch has the marker). armv7: the turn lists the
+  same for **3,025,077 turns, 19.40G instructions** (EX-4: 325,893 turns,
+  7.10G); armv8 past its 5.14G. Where armv7's part at 19.40G is the host
+  race above, this time binding: both cores idle, QEMU's cpu 1 gets a
+  fresh round's 2,812,500 (its main loop won the warp: no idle top, the
+  kick timer not restarted) and runs 1,473 instructions; ladybug's top
+  finds every core idle and cpu 1's turn is the rest of the round, where
+  it runs none. Not reproducible without QEMU's host timing; not followed.
+- *gdbstub_check's raw Ctrl-C run* (9d4960f): it ran a64 t_hello free and
+  relied on its end -- rt.c's finish, a WFE loop -- to spin; with WFE
+  halting one core the run stops by itself (T05 where Ctrl-C's T02 was
+  wanted). The check now runs a `b .` of its own (M, then P of pc): the
+  same protocol, both builds pass.
+- *Not done: the ESP32's fresh turn, and kick-all* (item 4). EX-4's patch
+  (the S3's kick-all and the fork's four more kicks: the eFuse command's
+  and the cache's flash reads through the block layer's bottom half, the
+  cache windows' memory_region_set_enabled starting enabled, the UARTs'
+  accept_input) applies to this tree as it was; with `"schedule":
+  "esp-fork"` on esp32.json it is the kick-all run (scratch
+  ex6/esp_kickall.patch). Found:
+  1. *The fresh turn.* Under gdb (scratch espgdb.py: each turn's end pc and
+     icount state) the fork's APP_CPU first turn (39,531,493) runs its whole
+     budget, 5,234,253, and ends at 0x400076e2: the `l32i.n a2, a3, 0` at
+     0x400076e0 (a DPORT read in the ROM's wait for the PRO_CPU) ran in it --
+     where ladybug's rule runs one less and, that next instruction being
+     I/O, adds no time. But adding it (the rule without the I/O exception)
+     breaks the esp32-kernel fingerprint at chunk 44 (the fork's *traced*
+     run, the 55M reference, agrees with the exception). And the APP_CPU's
+     reset by the PRO_CPU at 44,765,746 (DPORT, qemu_system_reset_request)
+     gives the APP_CPU two more instructions in the traced run (ladybug's
+     `reset_cut`, M23) and none in the gdb run (pause_all_vcpus first):
+     both are the fork's vCPU thread racing its main loop, and differ
+     between a plain, a traced and a gdb run. The rule is left as it is.
+  2. *Kick-all's console.* With the patch the ten timestamps that differ
+     today (each boot's spi_flash and main_task lines, 46-50 and 111-115)
+     are the fork's -- with or without the fresh turn's time -- but the
+     second boot's first 17 lines (94-110, cpu_start to heap_init) come 4
+     ms early (453 against the fork's 457): 17 lines unlike the fork's
+     against 10 today, so the ESP32 stays on `esp-fork-kick-one`, as EX-4
+     found. Neither keeping the clock at the SW reset nor keeping rr's
+     kick timer across it changes the 17. What the fork's second boot has
+     that ladybug's has not: its post-reset rounds' budgets are 2,173,476,
+     halving (a deadline 34.8 ms on), ladybug's 6,249,988 (the kick timer's
+     100 ms); the fork's timer list at the reset (gdb, main_loop_tlg) holds
+     both cores' CCOMPARE timers (+0 and +4.8 ms) and rr's kick at +65.2 ms,
+     none 34.8 ms on -- which is the length of the warp just before the
+     reset, so the next thing to read is icount_percpu_budget's deadline at
+     that top (QEMU_TIMER_ATTR filters, the warp's accounting order). gdb's
+     timer walk at the reset's own turn stopped the run (a call into the
+     fork mid-reset); the next attempt should break after it.
+- *Gate* (2026-12-06, Debug against the ReleaseFast reference of bb82e9b
+  -- aea4471's behaviour --, a fresh worktree with AGENTS.md's
+  prerequisites): **0 failed, 0 skipped**. arch all (a64 29/29 with
+  t_wfe), trace 123 of 123, snapboot 8 identical, unit and python pass,
+  every kernel fingerprint agrees -- the QEMU-recorded ones (Malta, RV32,
+  RV64, gc, H, x86, Xtensa, the secure chain, the ESP32/S3/C3) unchanged
+  by the fault address and the lookup's fetch fault, the two armv8
+  two-CPU ones as re-recorded (b84e33e). The first run had one failure,
+  gdbstub's raw Ctrl-C (above). Re-recorded, each for the cause written
+  above: armsr-armv8-smp2 and armsr-armv8-gicv3-smp2 .kernel.sha1,
+  .qemu.console and .ladybug.console; new: a64 t_wfe.uart (QEMU's).
+  Not re-recorded and unchanged: armsr-armv7-smp2.kernel.sha1 and every
+  other fingerprint.
+- *Scratch.* QEMU 11's turn lists with -seed 1 (armv8 GICv2 to 11.4G,
+  GICv3 to 27.4G) are ex6/q2.turns.gz and g1.turns.gz; armv7's remains
+  ex5/qs1.turns; the fork's ESP32 turns to 230M ex6/f3; the tools
+  (qtrig.py: QEMU's log turned on at a turn through the monitor;
+  qcmp64.py: QEMU's TB entries against a ladybug trace; tcmp4.py --soft;
+  espgdb.py) beside them.
+
+
 **Reach (RE-1..3).**
 - **RE-1. ladybug in CI.** A GitHub Action (and the release Docker image)
   that runs a firmware's checks and `ladybug diff` / `bdiff` on a pull

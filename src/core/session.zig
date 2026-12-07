@@ -1938,6 +1938,7 @@ pub const Session = struct {
         const sm = self.smp.?;
         if (sm.next) |c| sm.exit_req[c] = false;
         var spins: u32 = 0;
+        const was_idle = self.allIdle();
         while (self.allIdle()) {
             if (self.stopAsked()) |s| return s;
             sm.kick_at = null; // rr_stop_kick_timer
@@ -1971,6 +1972,11 @@ pub const Session = struct {
                 spins = 0;
             }
         }
+        // Every core was idle: QEMU 11's rr loop calls qemu_notify_event,
+        // whose bottom half (icount_notify_exit) kicks every core -- each
+        // exit request set, so this round ends at its first core and the
+        // next at every other that has not run since (PLAN.md M31 EX-6).
+        if (was_idle and sm.schedule.idleTopKicksAll()) @memset(sm.exit_req[0..sm.n], true);
         if (sm.kick_at == null) sm.kick_at = sm.clock + sm.kickPeriod(); // rr_start_kick_timer
         // Each core's queued work (a PSCI CPU_ON), as rr_wait_io_event runs it.
         for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {

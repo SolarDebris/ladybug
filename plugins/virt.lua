@@ -13,6 +13,8 @@
 --     "base": "0x0a000000", "size": "0x4000" }
 --   { "name": "pcie_ecam", "plugin": "../plugins/virt.lua", "model": "gpex",
 --     "base": "0x3f000000", "size": "0x1000000" }
+-- (qemu-system-aarch64's virt, highmem on: the ECAM is the high one, 256
+-- buses at 0x4010000000, "size": "0x10000000"; PLAN.md M31 EX-6.)
 --
 -- pl061: virt's (pullups 0, pulldowns 0xff: an input reads 0); nothing is
 -- connected to its lines but the power button QEMU's gpio-keys node names,

@@ -116,6 +116,22 @@ pub const MemFault = struct {
     err: AccessError,
 };
 
+/// Is `at` the first byte of the page after the one `va` is in, within an
+/// access of at most 16 bytes from `va`: the half of a page-crossing access
+/// (`AddressSpace.splitAccess`) that faulted.
+fn secondPage(va: u64, at: u64) bool {
+    const page = AddressSpace.PAGE;
+    return at > va and at - va < 16 and at & (page - 1) == 0 and (va & ~(page - 1)) +% page == at;
+}
+
+test "a page-crossing access's fault names the second page's first byte (PLAN.md M31 EX-6)" {
+    try std.testing.expect(secondPage(0xffff87286fff, 0xffff87287000));
+    try std.testing.expect(secondPage(0x1ff9, 0x2000));
+    try std.testing.expect(!secondPage(0x2000, 0x2000));
+    try std.testing.expect(!secondPage(0x1000, 0x2000));
+    try std.testing.expect(!secondPage(0x1ffe, 0x2001));
+}
+
 /// Something outside the CPU that can stop a run: a peripheral script error.
 pub const Health = struct {
     ctx: *anyopaque,
@@ -423,6 +439,12 @@ pub fn Engine(comptime Arch: type) type {
         /// How the last block ended, for the next lookup: its direct exit
         /// (to fill or follow `Tb.next`), or a computed branch.
         last_exit: Exited = .none,
+        /// The block just run left by a lookup of its successor (QEMU's
+        /// lookup_and_goto_ptr: a computed exit, or a direct one to
+        /// another page than the block's): the page it started in, or
+        /// `probe_any` for a computed exit. Read at the next boundary by
+        /// a frontend with `lookup_probes_fetch` (PLAN.md M31 EX-6).
+        lookup_probe: ?u64 = null,
         /// Chaining on (off: every block through the hash table).
         chain: bool = true,
         /// The fast memory path (`interp.Tlb`) for the compact form.
@@ -1155,9 +1177,13 @@ pub fn Engine(comptime Arch: type) type {
         /// fetch the MMU refused is a translation fault, whatever the lifter
         /// saw, and an LDRT's fault keeps its unprivileged translation.
         fn fault(self: *Self, kind: AccessKind, va: u64, pc: u64, err: AccessError) MemFault {
-            if (self.space.last_fault) |f| if (f.kind == kind and f.va == va and (kind == .fetch or f.err == err)) {
+            if (self.space.last_fault) |f| if (f.kind == kind and (f.va == va or secondPage(va, f.va)) and (kind == .fetch or f.err == err)) {
                 self.space.last_fault = null;
-                return .{ .kind = kind, .va = va, .pa = f.pa, .pc = pc, .err = f.err };
+                // An access across a page whose second page faulted names
+                // that page's first byte, as QEMU's softmmu does (mmu_lookup
+                // fills the second page's TLB entry at its start): the
+                // fault address register gets it (PLAN.md M31 EX-6).
+                return .{ .kind = kind, .va = f.va, .pa = f.pa, .pc = pc, .err = f.err };
             };
             // No record (a fault raised outside the access path): the VA
             // is all there is.
@@ -1186,6 +1212,53 @@ pub fn Engine(comptime Arch: type) type {
         /// `counted`: the fault is an instruction of the count (and the
         /// budget) and has its trace line; a fetch that never ran is not,
         /// on an arch whose traces (QEMU's) leave it out.
+        /// The fetch of the block at `pc` faulted (`space.last_fault` says
+        /// how): deliver it, and the stop that follows, if any.
+        fn fetchFaulted(self: *Self, pc: u64) ?Stop {
+            // Which halfword failed, and why: a Thumb-2 instruction can
+            // straddle into another page, and then the faulting address is
+            // not the instruction's own. The fault registers want the
+            // address that failed; the exception return address is still
+            // the instruction.
+            const rec = self.space.last_fault;
+            const va = if (rec) |f| (if (f.kind == .fetch) f.va else pc) else pc;
+            const err = if (rec) |f| (if (f.kind == .fetch) f.err else error.Unmapped) else error.Unmapped;
+            if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
+            // The fetch faulted: no `insn_start` ran, so this one still owes
+            // the budget. Its trace line holds the state the fault left --
+            // unless the arch counts, as QEMU does for it, no instruction
+            // for a fetch that never ran (RISC-V: the trap changes no
+            // register a line shows, and icount leaves it out).
+            const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
+            // Uncounted, the fault's state belongs to the line of the
+            // instruction before (QEMU's: x86's CALL into an NX page shows
+            // the #PF taken), as an exception taken between blocks does.
+            if (!counted) if (self.trace_held) |held| {
+                if (self.trace_rec) |r| r.rehold(self.env.state);
+                self.traceHold(held);
+            };
+            return self.retireFault(pc, true, false, counted);
+        }
+
+        /// `lookup_probe`'s value for a computed exit: any pc is looked up.
+        const probe_any: u64 = 1;
+
+        /// QEMU's helper_lookup_tb_ptr at the end of a block that left
+        /// through it (`lookup_probe`: the page the block started in, or
+        /// `probe_any`): the next pc translated for a fetch, a fault there
+        /// taken now. A direct exit within the block's page is goto_tb on
+        /// QEMU (translator_use_goto_tb): no lookup.
+        fn probeLookup(self: *Self, from: u64) ?Stop {
+            const pc = self.arch.pc();
+            if (from != probe_any and pc & ~(AddressSpace.PAGE - 1) == from) return null;
+            _ = self.space.translate(.fetch, pc, false) catch |e| {
+                self.space.last_fault = .{ .kind = .fetch, .va = pc, .pa = null, .err = e };
+                self.last_exit = .none;
+                return self.fetchFaulted(pc);
+            };
+            return null;
+        }
+
         fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool, counted: bool) ?Stop {
             if (counted) self.env.retired += 1;
             // The faulting instruction has its trace line, but with exact
@@ -1288,6 +1361,16 @@ pub fn Engine(comptime Arch: type) type {
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
+                // The block left through a lookup of its successor: QEMU's
+                // helper_lookup_tb_ptr translates the next pc for its fetch
+                // with a fault (get_page_addr_code), so a Prefetch Abort
+                // there is taken at the end of this block -- before the
+                // interrupts are looked at, and before a turn that ran out
+                // of budget or was kicked ends (PLAN.md M31 EX-6).
+                if (comptime @hasDecl(Arch, "lookup_probes_fetch")) if (self.lookup_probe) |from| {
+                    self.lookup_probe = null;
+                    if (self.probeLookup(from)) |stop| return stop;
+                };
                 // WFE or YIELD on one of several cores: its turn is over
                 // (QEMU's EXCP_YIELD in a round-robin, non-parallel TB).
                 if (comptime @hasDecl(Arch, "takeYield")) {
@@ -1456,33 +1539,7 @@ pub fn Engine(comptime Arch: type) type {
                 const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
-                            // Which halfword failed, and why: a Thumb-2
-                            // instruction can straddle into another page,
-                            // and then the faulting address is not the
-                            // instruction's own. The fault registers want
-                            // the address that failed; the exception
-                            // return address is still the instruction.
-                            const rec = self.space.last_fault;
-                            const va = if (rec) |f| (if (f.kind == .fetch) f.va else pc) else pc;
-                            const err = if (rec) |f| (if (f.kind == .fetch) f.err else error.Unmapped) else error.Unmapped;
-                            if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
-                            // The fetch faulted: no `insn_start` ran, so
-                            // this one still owes the budget. Its trace
-                            // line holds the state the fault left -- unless
-                            // the arch counts, as QEMU does for it, no
-                            // instruction for a fetch that never ran
-                            // (RISC-V: the trap changes no register a line
-                            // shows, and icount leaves it out).
-                            const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
-                            // Uncounted, the fault's state belongs to the
-                            // line of the instruction before (QEMU's: x86's
-                            // CALL into an NX page shows the #PF taken), as
-                            // an exception taken between blocks does.
-                            if (!counted) if (self.trace_held) |held| {
-                                if (self.trace_rec) |r| r.rehold(self.env.state);
-                                self.traceHold(held);
-                            };
-                            if (self.retireFault(pc, true, false, counted)) |stop| return stop;
+                            if (self.fetchFaulted(pc)) |stop| return stop;
                             continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },
@@ -1604,6 +1661,7 @@ pub fn Engine(comptime Arch: type) type {
                     },
                     .goto_tb => |n| {
                         self.last_exit = .{ .direct = .{ .tb = ran, .slot = @intCast(n & 1) } };
+                        if (comptime @hasDecl(Arch, "lookup_probes_fetch")) self.lookup_probe = ran.key.pc & ~(AddressSpace.PAGE - 1);
                         if (use_opt) {
                             if (self.pending != null) {
                                 if (self.ensureStops(ran)) |dd| self.discharge(dd.exit_must[n & 1]);
@@ -1614,6 +1672,7 @@ pub fn Engine(comptime Arch: type) type {
                     },
                     .lookup_and_goto_ptr => {
                         self.last_exit = .computed;
+                        if (comptime @hasDecl(Arch, "lookup_probes_fetch")) self.lookup_probe = probe_any;
                         if (use_opt and self.pending != null) {
                             if (self.ensureStops(ran)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
                         }
@@ -1785,6 +1844,9 @@ const Toy = struct {
         _ = self;
         return &toy_no_trap;
     }
+    /// QEMU's helper_lookup_tb_ptr: an exit to another page looks its
+    /// target up, a fetch fault there taken at once (PLAN.md M31 EX-6).
+    pub const lookup_probes_fetch = {};
     pub fn onMemFault(self: *Toy, f: MemFault) ?Stop {
         _ = self;
         if (f.kind == .fetch) return .{ .unmapped_fetch = f.pc };
@@ -2055,6 +2117,30 @@ const ToyMmu = struct {
         return .{ .ctx = self, .translate = translate };
     }
 };
+
+test "an exit to an unmapped page faults at the block's end, budget or not (QEMU's lookup, PLAN.md M31 EX-6)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x3000);
+    // Page 0 only is mapped: r0 += 1, then jump to 0x1000 (another page).
+    const PageZero = struct {
+        fn translate(_: *anyopaque, va: u64, _: space_mod.AccessKind, _: bool) space_mod.AccessError!u64 {
+            return if (va < 0x1000) va else error.Translation;
+        }
+    };
+    var dummy: u8 = 0;
+    s.mmu = .{ .ctx = &dummy, .translate = PageZero.translate };
+    try toyProgramAt(&s, 0, &.{ 0x0101, 0x0800 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    // The budget is spent with the block, and still the lookup of 0x1000
+    // faults before the run returns: QEMU's turn ends at the abort's
+    // vector, not at the branch target.
+    const stop = try e.run(2);
+    try testing.expectEqual(Stop{ .unmapped_fetch = 0x1000 }, stop);
+    try testing.expectEqual(1, toy.state.r0);
+}
 
 test "a remap keeps the blocks: each physical page's code at one VA, and no chain into the old one" {
     var s = AddressSpace.init(testing.allocator);

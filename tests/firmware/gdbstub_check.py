@@ -364,7 +364,8 @@ def raw_check(lb, tests):
     elf = os.path.join(tests, "arch/a64/build/t_hello.elf")
     if not os.path.exists(elf):
         return None, "skipped (no a64 t_hello)"
-    # No --max-insns: the test spins at its end, so only Ctrl-C stops it.
+    # No --max-insns: the run below spins on a loop of its own, so only
+    # Ctrl-C stops it.
     lbp = subprocess.Popen([lb, "emu", "--machine", machine, "--gdb", "127.0.0.1:0", elf],
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     bad = []
@@ -407,7 +408,12 @@ def raw_check(lb, tests):
         # P then p: x5 (register 5) is 8 bytes, little-endian.
         if r.ask(b"P5=efbeadde00000000") != b"OK" or r.ask(b"p5") != b"efbeadde00000000":
             bad.append("P/p x5 does not round-trip")
-        # Run free, then Ctrl-C.
+        # Run free, then Ctrl-C: on a `b .` of its own (t_hello's end is a
+        # WFE, which halts the core as QEMU's does since PLAN.md M31 EX-6, and
+        # a core asleep for good stops the run).
+        spin = 0x40090100
+        if r.ask(b"M%x,4:00000014" % spin) != b"OK" or r.ask(b"P20=%s" % spin.to_bytes(8, "little").hex().encode()) != b"OK":
+            bad.append("M/P of the spin loop refused")
         r.send(b"vCont;c")
         time.sleep(0.3)
         r.raw(b"\x03")

@@ -1,5 +1,5 @@
-# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks; re-recorded for M29 EX: QEMU 11's round-robin, PLAN.md; re-recorded for M30 EX-4: the tree QEMU passes, the timer's exact counter and QEMU's timer list, PLAN.md)
-d2f1ecc35ba8541f78a9f0100000ad5213bc2fd7
+# kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of ladybug's own --trace, both cores (PLAN.md M19; re-recorded for M25's GICv3 per core, GICv2m and UART-read kicks; re-recorded for M29 EX: QEMU 11's round-robin, PLAN.md; re-recorded for M30 EX-4: the tree QEMU passes, the timer's exact counter and QEMU's timer list, PLAN.md; re-recorded for M31 EX-6: the tree QEMU passes with -seed 1, its rng-seed, PLAN.md)
+ba70d274b6204dd7b2016626b5a1857d9c80b36d
 96f140f838f758b6fd3bf42ac14e2c6d47ed865f
 ebb6a29ef0a80fcf80ffd1ec4e8995892b62226c
 548d615a09bb66593cf94dffaa970319c434e809
@@ -9,13 +9,13 @@ c50a26309498402a79f8c207fecb9ae034ae8074
 4a3f4bb1bcb2c2740810f02a96f6d54bb0de102f
 7347b13bb52a7da70c2077f00122bca724eb3f45
 7d832465bb683d70021d007a30e9829ac783da7b
-c6948b48752306a9fa37108df7c660dee7f8aab1
-c53cc8f7640819714d518c922bbb9779fede6a14
+111bb7c2d29c5700770654c8ee093026b285de7c
+68140394f583a28367fe176145e0628a62cc9b3d
 e533f0067f932317df90129e794e91aa5b6dd848
-1b05d5e3d3ac5f7e849dd75eefafd0a3627e32da
-48251d39d219ecd734019ba255d5ae181f7b8c74
-3ddd35232013b6b77e47a4de957fcd3733fbd469
-1261ad5dbb810c8986d108a5d7463e0ef29e1fb2
-df34ab057f809e6f4c7507ac4fdb7bd8c949aea6
-6f4d4257dff7d6fa16ccb92ce4930394908ebd73
-9464c1a080cbbf0f9dc17beaaf0919a80b91f5f6
+c8e387b18798c2b75a789eb48a1e7f3ee980d1f0
+06809104077ffc688de54bbccabf9abd1c42bc28
+9945b4cd330fdf01c9d69c1535495a92133f329c
+10cddb78ec0d62736e425af59443ede9ed51b737
+f561d6751f4e054b71fa00201a28079142fa5740
+daad5b5c631a88f3643e55b1f336c12ba47dfdd9
+f8005764148716c276f96c6af397adb9eb6e7308

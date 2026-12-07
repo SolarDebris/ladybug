@@ -102,8 +102,8 @@ pub const Layout = struct {
 pub const Target = struct {
     /// DC ZVA zeroes this many bytes (DCZID_EL0: 4 << BS).
     dcz_bytes: u64 = 64,
-    /// One of several cores (PLAN.md M19): YIELD and WFE end the core's
-    /// turn, as they do in QEMU's round-robin (non-parallel) TCG.
+    /// One of several cores (PLAN.md M19): YIELD ends the core's turn, as
+    /// it does in QEMU's round-robin (non-parallel) TCG.
     smp: bool = false,
 };
 
@@ -753,18 +753,21 @@ pub const L = struct {
         const rt = bits(x, 4, 0);
         if (l == 0 and op0 == 0) {
             if (crn == 0b0010 and rt == 31) {
-                // Hints. WFI waits; the rest (NOP, YIELD, WFE, SEV, SEVL,
-                // and those this core does not have) do nothing here.
+                // Hints. WFI and WFE wait; SEV and SEVL set the event
+                // register; YIELD ends the turn of one of several cores; the
+                // rest (NOP and those this core does not have) do nothing.
                 const hint = (crm << 3) | op2;
-                // Several cores (PLAN.md M29 EX-1): YIELD and WFE end the
-                // block (QEMU's DISAS_YIELD, DISAS_WFE), SEV and SEVL do not.
-                if ((hint == 1 or hint == 2) and self.target.smp) {
+                // WFE on one core or several (QEMU 11's helper_wfe halts
+                // either way; PLAN.md M31 EX-6), YIELD of several cores
+                // (PLAN.md M29 EX-1): each ends the block (QEMU's DISAS_WFE,
+                // DISAS_YIELD), SEV and SEVL do not.
+                if (hint == 2 or (hint == 1 and self.target.smp)) {
                     try self.b.movi(.i64, self.g.pc, self.next);
                     try self.call(.yield, .i64, null, &.{ try self.k(.i64, self.next), try self.k(.i64, hint) }, .{});
                     try self.b.exitTb(0);
                     return .jumped;
                 }
-                if ((hint == 4 or hint == 5) and self.target.smp) {
+                if (hint == 4 or hint == 5) {
                     try self.call(.yield, .i64, null, &.{ try self.k(.i64, self.next), try self.k(.i64, hint) }, .{});
                     return .next;
                 }
