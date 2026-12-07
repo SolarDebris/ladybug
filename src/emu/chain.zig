@@ -33,6 +33,10 @@ pub const Link = struct {
     /// The target's list of the links into it, through this link.
     in_next: ?*Link = null,
     in_prev: ?*?*Link = null,
+    /// The source's patchable jump (`ir.jit.Cache.site`) patched into the
+    /// target, in code generation `site_gen`; 0: none.
+    site: usize = 0,
+    site_gen: u32 = 0,
     halves: u2 = 0,
     seen: [2]u32 = .{ 0, 0 },
     jit_gen: u32 = 0,
@@ -237,7 +241,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
         pub fn chainStep(rp: *anyopaque, n: u32) callconv(.c) usize {
             const r: *ir.fast.Run = @ptrCast(@alignCast(rp));
             const self: *Self = @ptrCast(@alignCast(r.env.chain_ctx.?));
-            const from = self.chain_tb orelse return 0;
+            const from: *Tb = @ptrCast(@alignCast(r.env.chain_tb orelse return 0));
             const l: *const Link = if (n < 2) direct: {
                 const l = &from.links[n & 1];
                 if (l.to == null) return 0;
@@ -260,14 +264,13 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 if (stale) {
                     if (to.opt == null or to.fast == null or to.trace_blocks != 0 or to.hot_written) return 0;
                     if (self.optimize and to.runs < self.defer_after) return 0;
-                    setLink(jl, self.linkTo(to) orelse {
-                        clearLink(jl);
+                    setLink(self, jl, self.linkTo(to) orelse {
+                        clearLink(self, jl);
                         return 0;
                     });
                 }
                 break :computed jl;
             };
-            const to = l.to.?;
             // Still its translation (as `current`), at the pc and in the
             // mode the guest is now in, with its machine code.
             inline for (0..2) |h| {
@@ -290,18 +293,34 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             if (!self.arch.quietBoundary(now)) return 0;
             // With exact time, a deadline inside the block wants the exact
             // form, which stops on its instruction (`deadlineInside`).
+            var until = due;
             if (comptime @hasDecl(Arch, "exactTime")) if (self.arch.exactTime()) {
                 var d: u64 = std.math.maxInt(u64);
                 if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
                 d = @min(d, due);
                 if (d > now and d - now < l.insns) return 0;
+                // (One already passed binds no later boundary either: the
+                // core's own deadlines move only when it is serviced, at a
+                // boundary that is not quiet, or by a call.)
+                if (d > now) until = d;
             };
             self.clock = now;
-            self.chain_tb = to;
-            r.block = l.block.?;
-            r.code = l.code.?;
-            r.cur = .{ .pc = l.pc };
-            r.in_insn = false;
+            // The one deadline the patched jumps read (`Env.chain_until`):
+            // until then, with nothing called out of the machine code, every
+            // boundary is as quiet as this one -- the device timer and the
+            // core's own deadlines not reached, the flags above unchanged.
+            // In retired instructions; a jump needs the target's whole
+            // block before it. (The machine code entered stores the run's
+            // block, code and place, and the engine's block.)
+            if (comptime @hasDecl(Arch, "quietUntil")) {
+                until = @min(until, self.arch.quietUntil(now));
+                // The clock is the retired count plus the sleep offset,
+                // which a fault not counted with exact time takes below
+                // zero (`retireFault`: it wraps).
+                const off = self.sleep_offset;
+                self.env.chain_until = if (@as(i64, @bitCast(off)) >= 0) until -| off else until +| (0 -% off);
+                self.env.chain_off = off;
+            }
             self.stats.blocks_run += 1;
             self.stats.chained += 1;
             return @intFromPtr(e) + ir.jit.chain_entry;
@@ -322,12 +341,55 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             if (self.jit.?.entry(&tb.fast.?) == null) return;
             const from = d.tb.opt orelse return;
             if (from.deferred.exit_epi[d.slot] != null) return;
-            setLink(&d.tb.links[d.slot], self.linkTo(tb) orelse return);
+            const l = &d.tb.links[d.slot];
+            setLink(self, l, self.linkTo(tb) orelse return);
+            patch(self, d.tb, d.slot, l);
+        }
+
+        /// Patch the source's direct exit `slot` (its machine code's site)
+        /// straight into `l`'s target (PLAN.md M31 SP-5): when the arch
+        /// says the mode at a direct exit is its block's
+        /// (`direct_exit_mode_fixed`; the pc is, by the IR's contract) and
+        /// lets the jump note the clock (`lastRetiredPtr`) and bound it
+        /// (`quietUntil`). A target on the source's own pages needs no
+        /// epoch test: the source runs current, so they map as when both
+        /// were translated. Else the jump is taken only while the epochs
+        /// of the target's halves are those it was linked at, as
+        /// `chainStep` tests.
+        fn patch(self: *Self, src: *Tb, slot: u1, l: *Link) void {
+            if (comptime !(@hasDecl(Arch, "direct_exit_mode_fixed") and @hasDecl(Arch, "lastRetiredPtr") and @hasDecl(Arch, "quietUntil"))) return;
+            if (!self.jit_patch) return;
+            const jc = &(self.jit orelse return);
+            const f = &(src.fast orelse return);
+            const at = jc.site(f, slot) orelse return;
+            const to = l.to.?;
+            var mask: u64 = 0;
+            if (!pagesWithin(to, src)) {
+                if (to.halves & 1 != 0) mask |= 0xffff_ffff;
+                if (to.halves & 2 != 0) mask |= 0xffff_ffff << 32;
+            }
+            const seen = (@as(u64, l.seen[0]) | @as(u64, l.seen[1]) << 32) & mask;
+            jc.link(at, l.entry.?, l.insns, mask, seen);
+            l.site = at;
+            l.site_gen = jc.gen;
+        }
+
+        /// Is every page `to` was fetched from one `from` was, to the same
+        /// physical page?
+        fn pagesWithin(to: *const Tb, from: *const Tb) bool {
+            if (to.nvmap == Tb.pages_unknown or from.nvmap == Tb.pages_unknown) return false;
+            for (to.vmap[0..to.nvmap]) |m| {
+                const have = for (from.vmap[0..from.nvmap]) |q| {
+                    if (q.va == m.va and q.pa == m.pa) break true;
+                } else false;
+                if (!have) return false;
+            }
+            return true;
         }
 
         /// Make `l` the link `new` (to a block), on its target's list.
-        pub fn setLink(l: *Link, new: Link) void {
-            clearLink(l);
+        pub fn setLink(self: *Self, l: *Link, new: Link) void {
+            clearLink(self, l);
             l.* = new;
             const to = new.to.?;
             l.in_next = to.jmp_in;
@@ -336,20 +398,22 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             to.jmp_in = l;
         }
 
-        /// Cut `l`, taking it off its target's list.
-        pub fn clearLink(l: *Link) void {
+        /// Cut `l`, taking it off its target's list, and unpatch its jump
+        /// if that machine code is still the cache's.
+        pub fn clearLink(self: *Self, l: *Link) void {
             if (l.to == null) return;
             l.in_prev.?.* = l.in_next;
             if (l.in_next) |nx| nx.in_prev = l.in_prev;
+            if (l.site != 0) if (self.jit) |*jc| if (jc.gen == l.site_gen) jc.unlink(l.site);
             l.* = .{};
         }
 
         /// `tb` is going, or its machine code is: cut every link into it,
         /// and its own direct exits' links (the code they leave from goes
         /// with it).
-        pub fn unlinkTb(tb: *Tb) void {
-            while (tb.jmp_in) |l| clearLink(l);
-            for (&tb.links) |*l| clearLink(l);
+        pub fn unlinkTb(self: *Self, tb: *Tb) void {
+            while (tb.jmp_in) |l| clearLink(self, l);
+            for (&tb.links) |*l| clearLink(self, l);
         }
 
         /// The link a direct exit keeps to `tb`, current and compiled

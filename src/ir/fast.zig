@@ -130,6 +130,9 @@ pub const Run = struct {
     slow: *const bool = undefined,
 };
 
+/// `Code.sites`: no patchable jump for that exit.
+pub const no_site = std.math.maxInt(u32);
+
 pub const Code = struct {
     ops: []Op,
     /// Slot n is temp n: constants filled in once, temps and locals written
@@ -148,6 +151,10 @@ pub const Code = struct {
     /// is still in generation `jit_gen`. Its bytes belong to the cache.
     jit: ?*const Entry = null,
     jit_gen: u32 = 0,
+    /// Per direct exit (`goto_tb` 0 and 1), where in the machine code its
+    /// patchable jump is (`ir.jit.site_len` bytes from `jit`), or
+    /// `no_site`: the slot is not in the block, or is in it more than once.
+    sites: [2]u32 = .{ no_site, no_site },
     /// Runs in this form since it was compiled (or since its machine code
     /// went with a cache reset), up to the JIT's threshold.
     runs: u32 = 0,

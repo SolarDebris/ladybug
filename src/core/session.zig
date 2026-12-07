@@ -689,7 +689,7 @@ pub const Session = struct {
     }
 
     /// Superblock traces built and how often one ran, for `--engine-stats`.
-    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, evictions: u64, invalidations: u64, remaps: u64, rechecks: u64, chained: u64, jit_blocks: u64, jit_bytes: u64, jit_resets: u64 } {
+    pub fn traceStats(self: *Session) struct { built: u64, runs: u64, blocks: u64, insns: u64, translations: u64, flushes: u64, evictions: u64, invalidations: u64, remaps: u64, rechecks: u64, chained: u64, jit_blocks: u64, jit_bytes: u64, jit_resets: u64, patched: u64, patches: u64 } {
         return switch (self.core) {
             inline else => |*c| .{
                 .built = c.engine.stats.traces,
@@ -706,6 +706,8 @@ pub const Session = struct {
                 .jit_blocks = if (c.engine.jit) |j| j.blocks else 0,
                 .jit_bytes = if (c.engine.jit) |j| j.used else 0,
                 .jit_resets = if (c.engine.jit) |j| j.resets else 0,
+                .patched = c.engine.stats.patched,
+                .patches = if (c.engine.jit) |j| j.patches else 0,
             },
         };
     }

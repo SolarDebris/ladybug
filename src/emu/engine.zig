@@ -519,14 +519,15 @@ pub fn Engine(comptime Arch: type) type {
         jit: ?ir.jit.Cache = null,
         /// Direct chaining between machine-code blocks (`--no-jit-chain`).
         jit_chain: bool = true,
+        /// A direct exit's jump patched straight into its target's machine
+        /// code (PLAN.md M31 SP-5); without, every chained boundary goes
+        /// through `chainStep`.
+        jit_patch: bool = true,
         /// Moves on whenever a block is freed or loses its optimised form:
         /// the loop's test of whether the block it just left still is one
         /// to link from. (The links themselves are cut per target,
         /// `Tb.jmp_in`.)
         free_gen: u32 = 1,
-        /// While machine code runs: the block it is in, which chaining
-        /// moves on. The exit the engine sees is this block's.
-        chain_tb: ?*Tb = null,
         /// Chaining is allowed this run (`runLoop`): nothing that wants
         /// every block boundary is attached.
         chain_quiet: bool = false,
@@ -639,7 +640,7 @@ pub fn Engine(comptime Arch: type) type {
         /// in between) from a pager (a handler ran in between).
         last_fault_retired: u64 = 0,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0, evictions: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0, patched: u64 = 0, evictions: u64 = 0 } = .{},
         /// Per half of the address space, bumped when its translation may
         /// have changed (`takeRemap`); see `Tb.seen`.
         epochs: [2]u32 = .{ 0, 0 },
@@ -785,6 +786,8 @@ pub fn Engine(comptime Arch: type) type {
         /// Safe to call from a memory hook: it takes effect between blocks.
         pub fn requestStop(self: *Self) void {
             self.stop_requested = true;
+            // A patched jump between blocks reads only the deadline.
+            self.env.chain_until = 0;
         }
 
         /// Instructions retired since the engine was created.
@@ -914,18 +917,26 @@ pub fn Engine(comptime Arch: type) type {
                     // to this block's predecessor is discharged at its
                     // exit by the loop, which a chained jump would skip.
                     const chain = comptime @hasDecl(Arch, "quietBoundary");
+                    // Nothing may take a patched jump until `chainStep`
+                    // has let one through (`Env.chain_until`).
+                    self.env.chain_until = 0;
                     if (chain and self.chain_quiet and self.pending == null) {
                         self.env.chain = chainStep;
                         self.env.chain_ctx = self;
-                        self.chain_tb = tb;
+                        self.env.chain_epochs = @as(u64, self.epochs[0]) | @as(u64, self.epochs[1]) << 32;
+                        self.env.chain_clock = &self.clock;
+                        if (comptime @hasDecl(Arch, "lastRetiredPtr")) self.env.chain_note = self.arch.lastRetiredPtr();
                     }
-                    defer self.env.chain = null;
+                    defer {
+                        self.env.chain = null;
+                        self.env.chain_until = 0;
+                    }
                     return ir.jit.run(e, f, block, &self.env);
                 }
                 f.runs += 1;
                 if (f.runs < self.jit_after) break :jit;
                 f.runs = 0;
-                jc.compile(self.gpa, f, block) catch break :jit;
+                jc.compile(self.gpa, f, block, @intFromPtr(tb)) catch break :jit;
                 if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
             }
             return ir.fast.run(f, block, &self.env);
@@ -953,7 +964,7 @@ pub fn Engine(comptime Arch: type) type {
             }
             if (tb.fast) |*f| f.deinit(self.gpa);
             tb.fast = null;
-            Self.unlinkTb(tb);
+            self.unlinkTb(tb);
             self.free_gen +%= 1;
         }
 
@@ -1640,7 +1651,7 @@ pub fn Engine(comptime Arch: type) type {
                 // block's machine code next time (M12.P S4 step 5).
                 self.linkExit(came_from, tb, use_opt);
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
-                self.chain_tb = null;
+                self.env.chain_tb = null;
                 self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;
                 const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
                     try self.runCompact(tb, block)
@@ -1651,9 +1662,17 @@ pub fn Engine(comptime Arch: type) type {
                 self.env.stop_retired = null;
                 // Machine code may have chained on: the exit, or the stop,
                 // is the last block's.
-                const ran = self.chain_tb orelse tb;
+                const ran: *Tb = if (self.env.chain_tb) |p| @ptrCast(@alignCast(p)) else tb;
                 const ran_block = if (ran == tb) block else &ran.opt.?.block;
-                self.chain_tb = null;
+                self.env.chain_tb = null;
+                // The jumps patched machine code took (`chainStep` counts
+                // its own).
+                if (self.env.chained != 0) {
+                    self.stats.blocks_run += self.env.chained;
+                    self.stats.chained += self.env.chained;
+                    self.stats.patched += self.env.chained;
+                    self.env.chained = 0;
+                }
                 // Deferred writes (ir.defer): at an exit, what the block
                 // did not write itself is discharged from the predecessor's
                 // pending epilogue (masked by what this block wrote), and
@@ -2410,6 +2429,7 @@ const ToyChain = struct {
     fires: u64 = 0,
     pub const engine_state = Toy.engine_state;
 
+    pub const direct_exit_mode_fixed = {};
     pub fn stateBytes(self: *ToyChain) []u8 {
         return self.toy.stateBytes();
     }
@@ -2453,6 +2473,13 @@ const ToyChain = struct {
         if (now >= self.due) return false;
         self.last_retired = now;
         return true;
+    }
+    pub fn quietUntil(self: *const ToyChain, now: u64) u64 {
+        _ = now;
+        return self.due;
+    }
+    pub fn lastRetiredPtr(self: *ToyChain) *u64 {
+        return &self.last_retired;
     }
     pub fn isSleeping(self: *ToyChain) bool {
         return self.toy.isSleeping();
@@ -2541,4 +2568,37 @@ test "a link is cut with its target, and only its own (PLAN.md M31 SP-5)" {
     try testing.expectEqual(toy2.toy.state.r0, toy.toy.state.r0);
     try testing.expectEqual(toy2.fires, toy.fires);
     try testing.expectEqual(0, e2.stats.chained);
+}
+
+test "patched jumps between blocks run as chainStep and the loop do: deadlines, budgets, the noted clock, a target cut (PLAN.md M31 SP-5)" {
+    if (!ir.jit.supported) return error.SkipZigTest;
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    try toyChainProgram(&s);
+    var got: [3]struct { r0: u32, fires: u64, chained: u64, patched: u64, patches: u64 } = undefined;
+    // Patched; chained through chainStep only; not chained at all.
+    for (0..3) |i| {
+        var toy = ToyChain{};
+        var e = Engine(ToyChain).init(testing.allocator, &toy, &s);
+        defer e.deinit();
+        toyChainEngine(&e, i != 2);
+        if (i == 1) e.jit_patch = false;
+        try s.store(0x1000, 2, .little, 0x0107);
+        try toyChainRun(&e, 20_000);
+        // Rewrite C: the jump from B into it is unpatched with it.
+        try s.store(0x1000, 2, .little, 0x0109);
+        e.space.code_written = true;
+        try toyChainRun(&e, 20_000);
+        got[i] = .{ .r0 = toy.toy.state.r0, .fires = toy.fires, .chained = e.stats.chained, .patched = e.stats.patched, .patches = if (e.jit) |j| j.patches else 0 };
+    }
+    try testing.expect(got[0].patches >= 3);
+    try testing.expect(got[0].patched > 1000);
+    try testing.expectEqual(0, got[1].patched);
+    try testing.expect(got[1].chained > 1000);
+    try testing.expectEqual(0, got[2].chained);
+    for (got[1..]) |g| {
+        try testing.expectEqual(got[0].r0, g.r0);
+        try testing.expectEqual(got[0].fires, g.fires);
+    }
 }

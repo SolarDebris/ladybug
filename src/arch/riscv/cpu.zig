@@ -1163,6 +1163,25 @@ pub fn Hart(comptime xlen: u8) type {
                 return true;
             }
 
+            /// The clock from which `quietBoundary` could first answer
+            /// otherwise with nothing changed but time: the timer's.
+            pub fn quietUntil(self: *const Cpu, now: u64) u64 {
+                _ = now;
+                return self.csr.timer_due;
+            }
+
+            /// The time `quietBoundary` notes, for a patched jump between
+            /// blocks to note it as it does (PLAN.md M31 SP-5).
+            pub fn lastRetiredPtr(self: *Cpu) *u64 {
+                return &self.last_retired;
+            }
+
+            /// The mode at a direct exit is its block's: every instruction
+            /// that changes it is a helper call or ends its block
+            /// otherwise, so a direct exit may be patched to its target
+            /// once (PLAN.md M31 SP-5).
+            pub const direct_exit_mode_fixed = {};
+
             pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
                 return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
             }

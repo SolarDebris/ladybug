@@ -416,7 +416,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             // The trace hanging off it is a Tb of its own.
             if (tb.trace) |tr| self.freeTb(tr);
             self.unindexTb(tb);
-            Self.unlinkTb(tb);
+            self.unlinkTb(tb);
             self.releaseTb(tb);
             self.free_gen +%= 1;
         }
