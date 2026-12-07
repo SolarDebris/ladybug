@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.13)
+include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+include($ENV{FREERTOS_KERNEL_PATH}/portable/ThirdParty/GCC/RP2040/FreeRTOS_Kernel_import.cmake)
+project(re3_freertos_rp2040 C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+pico_sdk_init()
+
+add_executable(app main.c)
+target_include_directories(app PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(app pico_stdlib FreeRTOS-Kernel FreeRTOS-Kernel-Heap4)
+pico_enable_stdio_uart(app 1)
+pico_enable_stdio_usb(app 0)

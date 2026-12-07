@@ -77,6 +77,10 @@ pub const MemRegion = struct {
     /// ROM only: the peripheral (by name) guest stores are routed to -- a
     /// flash controller (`"writes"`). Without it, ROM stores are bus faults.
     writes: ?[]const u8 = null,
+    /// RAM/ROM: a host file, relative to the machine file, loaded at the
+    /// region's base before the image (`"file"`): a mask ROM the firmware
+    /// calls into, such as the RP2040's (PLAN.md M31 RE-3).
+    file: ?[]const u8 = null,
     /// The cores that see the region (`"cores": [0]`, bit n core n; all by
     /// default): per-CPU memory, which another region at the same addresses
     /// may give the other cores (the ESP32's ROMs and cache windows).
@@ -697,6 +701,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             }
             regions[i].writes = w;
         }
+        if (try optString(r, "file", diag)) |f| {
+            if (regions[i].kind == .alias) {
+                diag.set("memory[{d}].file (only a ram or rom region holds a file)", .{i});
+                return Error.BadValue;
+            }
+            regions[i].file = f;
+        }
     }
     m.memory = regions;
 
@@ -1141,6 +1152,23 @@ test "a machine file parses into regions and peripherals" {
     try testing.expectEqualStrings("{\"rx\":\"fuzz\"}", p.args_json);
 
     try testing.expectEqualStrings("flash", m.flashRegion().?.name);
+}
+
+test "a ram or rom region may start as a file; an alias may not" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv6m", "memory": [
+        \\    { "name": "bootrom", "kind": "rom", "base": 0, "size": "16K", "file": "bootrom.bin" },
+        \\    { "name": "flash", "kind": "rom", "base": "0x10000000", "size": "2M" } ] }
+    , &diag);
+    defer m.deinit();
+    try testing.expectEqualStrings("bootrom.bin", m.memory[0].file.?);
+    try testing.expect(m.memory[1].file == null);
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv6m", "memory": [
+        \\    { "name": "a", "kind": "alias", "base": 0, "size": "16K", "target": 0, "file": "x.bin" } ] }
+    , &diag));
+    try testing.expectEqualStrings("memory[0].file (only a ram or rom region holds a file)", diag.fieldName());
 }
 
 test "numbers accept hex, decimal and size suffixes" {

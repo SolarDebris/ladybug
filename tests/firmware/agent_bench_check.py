@@ -18,7 +18,7 @@ never an agent (tests/agent-bench/run.py spends tokens; this does not).
              mode and none in cli mode, no path to an answer
 
 Exit 2 (skipped) without the images (firmware/fetch.sh,
-firmware/build_agent_trial.sh).
+firmware/build_agent_trial.sh, firmware/build_agent_bench.sh).
 """
 from __future__ import annotations
 
@@ -55,15 +55,52 @@ def score(lb, tid, machine, budget=None):
         return p.returncode, {"error": p.stderr[-400:]}
 
 
+def library_rounds(lb, task, out, most):
+    """Scaffold, run, scaffold from the report, ... until score.py says the
+    goal is reached (at most `most` machines). Each round's run is short:
+    a stuck poll shows in a few million instructions. Returns (rounds,
+    reached, the last score)."""
+    image = os.path.join(ROOT, task["image"])
+    svd = ["--svd", os.path.join(ROOT, task["svd"])] if task.get("svd") else []
+    roms = [os.path.join(ROOT, x["path"]) for x in task.get("inputs", []) if x["path"].endswith(".bin")]
+    prev, r = None, {}
+    for k in range(1, most + 1):
+        d = os.path.join(out, f"r{k}")
+        cmd = [lb, "scaffold", image, "--out", d, "--json"] + svd
+        if prev:
+            cmd += ["--machine", os.path.join(prev, "machine.json"), "--report", os.path.join(prev, "report.json")]
+        subprocess.run(["timeout", "-s", "KILL", "300"] + cmd, capture_output=True)
+        mpath = os.path.join(d, "machine.json")
+        if not os.path.exists(mpath):
+            return k, False, {"error": f"scaffold wrote no {mpath}"}
+        if roms:
+            # The family's note: the boot ROM's region takes its file.
+            m = json.load(open(mpath))
+            for reg in m.get("memory", []):
+                if reg.get("name") == "bootrom":
+                    reg["file"] = roms[0]
+            json.dump(m, open(mpath, "w"), indent=1)
+        rc, r = score(lb, task["id"], d)
+        if rc == 0 and r.get("success"):
+            return k, True, r
+        with open(os.path.join(d, "run.err"), "w") as ef:
+            subprocess.run(["timeout", "-s", "KILL", "300", lb, "emu", "-M", mpath, "--max-insns", "5000000", "--json",
+                            "--mmio-report", os.path.join(d, "report.json")] + svd + [image],
+                           stdout=subprocess.DEVNULL, stderr=ef)
+        prev = d
+    return most, False, r
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ladybug", required=True)
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     tasks = S.load_tasks()
-    missing = [t["image"] for t in tasks.values() if not os.path.exists(os.path.join(ROOT, t["image"]))]
+    missing = [p for t in tasks.values() for p in [t["image"]] + [x["path"] for x in t.get("inputs", [])]
+               if not os.path.exists(os.path.join(ROOT, p))]
     if missing:
-        print(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh)")
+        print(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh, build_agent_bench.sh)")
         return 2
     bad = S.validate(tasks)
     check(not bad, f"tasks: {len(tasks)} tasks, valid{': ' + '; '.join(bad) if bad else ''}")
@@ -77,7 +114,7 @@ def main():
 
     tmp = tempfile.mkdtemp(prefix="lb-bench-")
     try:
-        for tid in ("g474-hal", "fe310-hello"):
+        for tid in ("g474-hal", "fe310-hello", "zephyr-nrf52840", "freertos-rp2040"):
             t = tasks[tid]
             out = os.path.join(tmp, f"neg-{tid}")
             cmd = [lb, "scaffold", os.path.join(ROOT, t["image"]), "--out", out, "--no-library", "--json"]
@@ -89,6 +126,16 @@ def main():
             check(p.returncode == 0 and rc == 1 and not r.get("success") and not r.get("error"),
                   f"negative: {tid} on scaffold's stubs does not reach its goal (exit {rc}, {r.get('stop')} at "
                   f"{r.get('symbol')})")
+
+        # RE-3's follow-ups: scaffold's rounds with the model library alone
+        # (the nRF PPI and UICR, the RP2040 family) reach both RTOS goals;
+        # the RP2040's boot ROM is the one thing given by hand, as the
+        # family's note says.
+        for tid, most in (("zephyr-nrf52840", 2), ("freertos-rp2040", 8)):
+            t = tasks[tid]
+            rounds, ok, r = library_rounds(lb, t, os.path.join(tmp, f"lib-{tid}"), most)
+            check(ok, f"library: {tid} reaches {t['goal']['text']} on scaffold's round {rounds} with the model "
+                  f"library ({r.get('stop')} at {r.get('symbol')}{', ' + r['error'] if r.get('error') else ''})")
 
         with open(os.path.join(BENCH, "fixtures", "stream.jsonl")) as f:
             m = R.parse_stream(f)
@@ -110,8 +157,11 @@ def main():
             cfgs = [os.path.exists(os.path.join(r["dir"], "mcp.json")) for r in rows]
             cmds_ok = all(("--mcp-config" in r["command"]) == (mode == "mcp") and "--strict-mcp-config" in r["command"]
                           for r in rows)
+            # A task's other inputs (the RP2040's mask ROM) are named in its prompt.
+            inputs_ok = all(os.path.join(ROOT, x["path"]) in pr for r, pr in zip(rows, prompts)
+                            for x in tasks[r["task"]].get("inputs", []))
             check(p.returncode == 0 and len(rows) == len(tasks) and not leaks and all(c == (mode == "mcp") for c in cfgs)
-                  and cmds_ok and all(R.SKILL in pr and "/out/machine.json" in pr for pr in prompts),
+                  and cmds_ok and inputs_ok and all(R.SKILL in pr and "/out/machine.json" in pr for pr in prompts),
                   f"prompts: {mode} mode, {len(rows)} prompts and commands"
                   f"{', leaking ' + str(leaks) if leaks else ''}")
     finally:

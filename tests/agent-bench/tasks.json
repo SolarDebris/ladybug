@@ -53,6 +53,29 @@
       "time_limit_s": 1800,
       "reference": "tests/firmware/machines/nrf51-microbit.json",
       "source": "RH-1"
+    },
+    {
+      "id": "zephyr-nrf52840",
+      "image": "firmware/images/agent-bench/zephyr-nrf52840/zephyr.elf",
+      "svd": "firmware/images/agent-bench/zephyr-nrf52840/nrf52840.svd",
+      "about": "A Zephyr 3.7.1 application on the nRF52840 DK: a kernel timer every 100 ms feeds a message queue that a thread prints from (`tick N at T ms`), on the UARTE0 console.",
+      "goal": {"kind": "console", "text": "tick 3 at 300 ms"},
+      "budget": 20000000,
+      "time_limit_s": 1800,
+      "reference": "tests/agent-bench/reference/zephyr-nrf52840/machine.json",
+      "source": "RE-3"
+    },
+    {
+      "id": "freertos-rp2040",
+      "image": "firmware/images/agent-bench/freertos-rp2040/app.elf",
+      "svd": "firmware/images/agent-bench/freertos-rp2040/rp2040.svd",
+      "inputs": [{"path": "firmware/images/agent-bench/freertos-rp2040/bootrom.bin", "about": "the RP2040's mask ROM (B2, 16 KiB), at address 0 on the chip"}],
+      "about": "A FreeRTOS V11.1.0 application on the Raspberry Pi Pico (RP2040, pico-sdk 1.5.1): a software timer every 100 ms feeds a queue that a task prints from (`tick N at T ms`), on UART0.",
+      "goal": {"kind": "console", "text": "tick 3 at 300 ms"},
+      "budget": 100000000,
+      "time_limit_s": 1800,
+      "reference": "tests/agent-bench/reference/freertos-rp2040/machine.json",
+      "source": "RE-3"
     }
   ]
 }

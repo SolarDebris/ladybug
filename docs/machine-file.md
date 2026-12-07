@@ -341,6 +341,10 @@ Each entry in `memory`:
 - `cores` (optional): the cores that see the region, as a list of core
   numbers (all by default). Regions seen by different cores may share
   addresses: per-CPU memory, such as the ESP32's ROMs and cache windows.
+- `file` (ram/rom, optional): a host file, relative to the machine file,
+  loaded at the region's base before the image -- a mask ROM the firmware
+  calls into, such as the RP2040's boot ROM (`"file": "bootrom.bin"`). It
+  may be shorter than the region, not longer.
 - `writes` (rom only, optional): the name of a plugin peripheral acting as the
   flash controller. Guest stores to the region are then passed to its
   `rom_write` callback instead of faulting -- see

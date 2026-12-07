@@ -479,3 +479,18 @@ builds give the same bytes. Ladybug has no machine file for either part.
 |---|---|---|---|---|
 | `stm32g474/app.elf` (sha256 `5dd0b6f121944b2b49efb7819aefaf9b5e64cbd0abfd80af4d79d913136ec160`), `STM32G474xx.svd` | STM32G474RE (NUCLEO-G474RE), Cortex-M4F | `firmware/agent-trial/stm32g474/` on ST's stm32g4xx_hal_driver v1.2.7 and cmsis_device_g4 v1.2.6; SVD from cmsis-svd-data | BSD-3 (ST HAL), Apache-2.0 (CMSIS, the SVD) | LPUART1 at 115200: `expected.txt` -- the HAL version, `SYSCLK 170000000 Hz, ...`, then `tick N` every 100 ms. QEMU has no G4 board |
 | `fe310/hello.elf` (sha256 `23fd6e98b27404844ce2e92d93d68ef0e01b422740323c9001e8bcf59220112a`) | SiFive FE310-G000 (HiFive1), RV32IMAC | freedom-e-sdk v20180402's `software/hello` and BSP, plus `firmware/agent-trial/fe310/newlib_esp.c` (Espressif's newlib) | Apache-2.0 / MIT (SiFive) | `qemu-system-riscv32 -M sifive_e -kernel hello.elf`: `core freq at N Hz`, `hello world!`, `Progam has exited with code:0x00000000` (`expected.txt`; N is measured against the RTC and differs between emulators) |
+
+`firmware/build_agent_bench.sh` builds the two RTOS images PLAN.md M31 RE-3
+added to the rehosting benchmark (tests/agent-bench/) into
+`images/agent-bench/`, from sources pinned by SHA-256 (GitHub tarballs by
+tag or commit) with the Arm GNU 14.2.rel1 toolchain (under
+`images/_tools/`), downloads in `images/dl/agent-bench/`; Zephyr's CMake
+scripts run in a virtualenv with PyYAML, pyelftools and pykwalify, pinned.
+Two clean builds in different directories give the same bytes. Ladybug has
+no machine file for either part; the benchmark's hand-written references
+are in `tests/agent-bench/reference/`.
+
+| Image | Part | Source | Licence | Expected behaviour |
+|---|---|---|---|---|
+| `zephyr-nrf52840/zephyr.elf` (sha256 `bdb0650806878179f3d2cb516d97520ddc1156ed16f4950ca553abce6e5004f9`), `nrf52840.svd` | nRF52840 (nRF52840 DK), Cortex-M4F | `firmware/agent-bench/zephyr-nrf52840/` on Zephyr v3.7.1 with the cmsis and hal_nordic modules at the revisions its west.yml names; the SVD is hal_nordic's `nrfx/mdk/nrf52840.svd` | Apache-2.0 (Zephyr, CMSIS), BSD-3 (hal_nordic, the SVD) | UARTE0: `expected.txt` -- Zephyr's banner, `zephyr demo on nrf52840dk`, `tick N at T ms` every 100 ms from a k_timer through a k_msgq, `main: T ms` every 250 ms. No QEMU board |
+| `freertos-rp2040/app.elf` (sha256 `c0dc469df2d5b94690b5082569dea3adb04da9c16ee973bddc2435edadaf78dd`), `rp2040.svd`, `bootrom.bin` (sha256 `9c19b46f068c21f90d200c514faad4a0d5cecfc978f155b8c9d25cb6bc2efd81`) | RP2040 (Raspberry Pi Pico), Cortex-M0+ | `firmware/agent-bench/freertos-rp2040/` on FreeRTOS-Kernel V11.1.0 (its RP2040 port, one core) and the pico-sdk 1.5.1; the SVD is the SDK's; `bootrom.bin` the B2 mask ROM, objcopy of raspberrypi/pico-bootrom-rp2040's b2 release `b2.elf` | MIT (FreeRTOS), BSD-3 (pico-sdk, the SVD, the boot ROM) | UART0 at 115200: `expected.txt` -- `FreeRTOS V11.1.0 on RP2040, sys clock 125000000 Hz`, `tick N at T ms` every 100 ms from a software timer through a queue, `blink N at T ms` every 250 ms. No QEMU board |

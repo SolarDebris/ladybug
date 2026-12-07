@@ -501,6 +501,15 @@ pub const Session = struct {
         };
         errdefer self.sys.destroy();
 
+        // Regions that start as a host file (a mask ROM), before the image.
+        for (self.desc.memory) |r| if (r.file) |f| {
+            var ld = Setup{ .s = self, .gpa = gpa, .io = io, .opts = opts, .diag = diag, .flash_base = flash.base };
+            const bytes = try ld.readBeside(f, @intCast(r.size + 1), "memory file");
+            defer gpa.free(bytes);
+            if (bytes.len > r.size) return ld.fail("{s}: memory region '{s}': '{s}' is larger than the region (0x{x} bytes)", .{ opts.machine_path, r.name, f, r.size });
+            self.sys.space.writeBytes(r.base, bytes) catch return ld.fail("{s}: memory region '{s}': cannot write '{s}' at 0x{x}", .{ opts.machine_path, r.name, f, r.base });
+        };
+
         inline for (frontends) |F| {
             if (F.claims(&self.desc)) {
                 var setup = Setup{ .s = self, .gpa = gpa, .io = io, .opts = opts, .diag = diag, .flash_base = flash.base };

@@ -1,0 +1,221 @@
+{
+  "name": "rpi-pico",
+  "description": "The rehosting benchmark's reference for freertos-rp2040 (PLAN.md M31 RE-3): Raspberry Pi Pico (RP2040, Cortex-M0+ at 125 MHz): the B2 boot ROM at 0 (a memory file), 2 MiB QSPI flash executed in place at 0x10000000, 264 KiB SRAM; the image's own vector table at 0x10000100 (as boot2 leaves VTOR); the model library's rp2040.lua, every block with its SET/CLR/XOR aliases.",
+  "arch": "armv6m",
+  "cpu": "cortex-m0+",
+  "memory": [
+    {
+      "name": "bootrom",
+      "kind": "rom",
+      "base": "0x00000000",
+      "size": "16K",
+      "file": "../../../../firmware/images/agent-bench/freertos-rp2040/bootrom.bin"
+    },
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x10000000",
+      "size": "2M"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "264K"
+    },
+    {
+      "name": "usb_dpram",
+      "kind": "ram",
+      "base": "0x50100000",
+      "size": "4K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x10000100",
+  "peripherals": [
+    {
+      "name": "sysinfo",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40000000",
+      "size": "0x4000",
+      "args": {
+        "init": {
+          "0x0": "0x20002927",
+          "0x4": "0x2"
+        }
+      }
+    },
+    {
+      "name": "syscfg",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40004000",
+      "size": "0x4000"
+    },
+    {
+      "name": "clocks",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "clocks",
+      "base": "0x40008000",
+      "size": "0x4000"
+    },
+    {
+      "name": "resets",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "resets",
+      "base": "0x4000c000",
+      "size": "0x4000"
+    },
+    {
+      "name": "psm",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40010000",
+      "size": "0x4000",
+      "args": {
+        "hold": {
+          "0xc": "0x1ffff"
+        }
+      }
+    },
+    {
+      "name": "io_bank0",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40014000",
+      "size": "0x4000"
+    },
+    {
+      "name": "io_qspi",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40018000",
+      "size": "0x4000"
+    },
+    {
+      "name": "pads_bank0",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x4001c000",
+      "size": "0x4000"
+    },
+    {
+      "name": "pads_qspi",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40020000",
+      "size": "0x4000"
+    },
+    {
+      "name": "xosc",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "xosc",
+      "base": "0x40024000",
+      "size": "0x4000"
+    },
+    {
+      "name": "pll_sys",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "pll",
+      "base": "0x40028000",
+      "size": "0x4000"
+    },
+    {
+      "name": "pll_usb",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "pll",
+      "base": "0x4002c000",
+      "size": "0x4000"
+    },
+    {
+      "name": "busctrl",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40030000",
+      "size": "0x4000"
+    },
+    {
+      "name": "uart0",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "uart",
+      "base": "0x40034000",
+      "size": "0x4000",
+      "irq": 20
+    },
+    {
+      "name": "uart1",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "uart",
+      "base": "0x40038000",
+      "size": "0x4000",
+      "irq": 21
+    },
+    {
+      "name": "timer",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "timer",
+      "base": "0x40054000",
+      "size": "0x4000",
+      "irqs": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "args": {
+        "insns_per_us": 125
+      }
+    },
+    {
+      "name": "watchdog",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40058000",
+      "size": "0x4000"
+    },
+    {
+      "name": "rtc",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x4005c000",
+      "size": "0x4000"
+    },
+    {
+      "name": "rosc",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40060000",
+      "size": "0x4000"
+    },
+    {
+      "name": "vreg",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x40064000",
+      "size": "0x4000"
+    },
+    {
+      "name": "tbman",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "regs",
+      "base": "0x4006c000",
+      "size": "0x4000",
+      "args": {
+        "init": {
+          "0x0": "0x1"
+        }
+      }
+    },
+    {
+      "name": "sio",
+      "plugin": "../../../../plugins/lib/rp2040.lua",
+      "model": "sio",
+      "base": "0xd0000000",
+      "size": "0x1000"
+    }
+  ],
+  "nvic_irqs": 32,
+  "nvic_prio_bits": 2,
+  "unmapped": "log"
+}

@@ -2828,6 +2828,33 @@ test "Lua: a script that does not compile, or whose create fails, is a setup err
     try testing.expect(std.mem.indexOf(u8, diag2.lua.text(), "no such thing: gizmo") != null);
 }
 
+test "Lua: a script beside the machine file is that file, not a loaded script of the same file name" {
+    // The library's args.lua by its path first, then "args.lua" from a
+    // machine file whose directory has its own, edited copy.
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator,
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "lib", "plugin": "../args.lua", "model": "m", "base": "0x40000000", "size": "0x100" },
+        \\    { "name": "local", "plugin": "args.lua", "model": "m", "base": "0x40001000", "size": "0x100" },
+        \\    { "name": "local2", "plugin": "args.lua", "model": "m", "base": "0x40002000", "size": "0x100" } ] }
+    , &mdiag);
+    defer desc.deinit();
+    var diag = system_mod.Diagnostic{};
+    const sys = try system_mod.System.create(testing.allocator, &desc, .{
+        .io = testing.io,
+        .machine_dir = build_options.lua_testdir ++ "/copy",
+    }, &diag);
+    defer sys.destroy();
+    var clock: u64 = 0;
+    sys.setClock(&clock);
+    try testing.expect(try sys.space.load(0x4000_0000, 4, .little) != 0x77);
+    try testing.expectEqual(0x77, try sys.space.load(0x4000_1000, 4, .little));
+    try testing.expectEqual(0x77, try sys.space.load(0x4000_2000, 4, .little));
+    // The copy, named twice, is one script.
+    try testing.expectEqual(2, sys.scripts.items.len);
+}
+
 // -- containment ------------------------------------------------------------------
 
 /// Fails the test run (rather than hanging CI) if a test outlives `secs`.

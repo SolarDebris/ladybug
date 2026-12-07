@@ -50,7 +50,8 @@ ANSWERS = ("tests/agent-bench/reference", "tests/firmware/agent-trial", "tests/f
            "tests/firmware/fuzz/machines", "tests/agent-bench/tasks.json")
 RUN_TOOLS = {"run", "step", "compare", "dataflow"}
 SHELL_TOOLS = ("ls", "cat", "head", "tail", "grep", "wc", "file", "xxd", "od", "nm", "readelf", "objdump",
-                   "arm-none-eabi-objdump", "arm-none-eabi-nm", "riscv32-esp-elf-objdump", "strings", "diff",
+                   "arm-none-eabi-objdump", "arm-none-eabi-nm", "riscv32-esp-elf-objdump", "llvm-objdump", "llvm-nm",
+                   "strings", "diff",
                    "mkdir", "cp", "python3", "sed", "find")
 
 
@@ -84,7 +85,10 @@ def build_prompt(task: dict, work: str, out: str, ladybug: str, mode: str) -> st
     else:
         tools = "Use the command line (there is no MCP server in this run)."
     svd = f"`{os.path.join(REPO, task['svd'])}`" if task.get("svd") else "none"
-    return tpl.format(image=os.path.join(REPO, task["image"]), svd=svd, about=task.get("about", ""),
+    # Other files the task gives (a mask ROM): a line each.
+    inputs = "".join(f"\n- **Also given:** `{os.path.join(REPO, x['path'])}`: {x.get('about', '')}"
+                     for x in task.get("inputs", []))
+    return tpl.format(image=os.path.join(REPO, task["image"]), svd=svd, inputs=inputs, about=task.get("about", ""),
                       goal_text=goal_text(task["goal"]), budget=f"{task['budget']:,}", budget_n=task["budget"], out=out,
                       skill=SKILL, ladybug=ladybug, tools=tools, work=work, docs=os.path.join(REPO, "docs"),
                       minutes=task["time_limit_s"] // 60)

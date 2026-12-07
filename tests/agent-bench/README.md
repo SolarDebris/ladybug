@@ -6,16 +6,21 @@ catching a change to the tools or the skill that makes agents slower.
 
 | File | What |
 |---|---|
-| `tasks.json` | the tasks (`ladybug.agent-bench-tasks/1`): image, SVD, goal (console text, or a function reached), budget in instructions, time limit, a reference machine |
+| `tasks.json` | the tasks (`ladybug.agent-bench-tasks/1`): image, SVD, other inputs (`inputs`: a mask ROM), goal (console text, or a function reached), budget in instructions, time limit, a reference machine |
 | `prompt.md` | what an agent is told: the image, the goal, the output contract (`OUT/machine.json`), the skill, the tools, the rules |
 | `score.py` | runs a machine on a task's image and says whether it reaches the goal (`ladybug.agent-bench-score/1`) |
 | `run.py` | the runner: a headless Claude Code per task, the stream parsed, the result scored (`ladybug.agent-bench/1`) |
-| `reference/` | known-good machines where the repository has none (the PLC's, from the model library) |
+| `reference/` | known-good machines where the repository has none (the PLC's, from the model library; RE-3's two, written by hand) |
 | `fixtures/stream.jsonl` | a recorded agent stream, for the parser's test |
 
 The tasks: AG-7's two trial images (an STM32G474 HAL application, an FE310
-bare-metal hello) and RH-1's targets (GRBL on an STM32F407, the Modbus PLC
-on an STM32F429, MicroPython on the micro:bit).
+bare-metal hello), RH-1's targets (GRBL on an STM32F407, the Modbus PLC
+on an STM32F429, MicroPython on the micro:bit) and M31 RE-3's two RTOS
+images on SoC families the others lack (`firmware/build_agent_bench.sh`):
+a Zephyr 3.7.1 application on the nRF52840 and a FreeRTOS V11.1.0 one on
+the RP2040, the latter with the chip's mask ROM as a second input
+(`inputs` in tasks.json: each is named in the prompt). Both references
+are hand-written machines in `reference/`.
 
 ## Running it
 

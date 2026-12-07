@@ -149,6 +149,24 @@ pub fn pow2Ceil(n: u64, min: u64) u64 {
 
 /// A Cortex-M vector table at `bytes`: the initial SP (in SRAM, word
 /// aligned) and an odd reset handler.
+/// A vector table inside a segment, past something else at its start (an
+/// RP2040's 256-byte boot2): the first VTOR-aligned (128-byte) offset in the
+/// first 4 KiB whose SP is plausible and whose reset, NMI and HardFault
+/// vectors are Thumb addresses in the segment.
+pub fn vectorTableWithin(addr: u64, bytes: []const u8) ?struct { at: u64, sp: u32, reset: u32 } {
+    var off: usize = 0x80;
+    while (off + 16 <= @min(bytes.len, 0x1000)) : (off += 0x80) {
+        const vt = vectorTable(bytes[off..]) orelse continue;
+        var ok = true;
+        for (1..4) |i| {
+            const v = std.mem.readInt(u32, bytes[off + 4 * i ..][0..4], .little);
+            ok = ok and v & 1 == 1 and v - 1 >= addr and v - 1 < addr + bytes.len;
+        }
+        if (ok) return .{ .at = addr + off, .sp = vt.sp, .reset = vt.reset };
+    }
+    return null;
+}
+
 pub fn vectorTable(bytes: []const u8) ?struct { sp: u32, reset: u32 } {
     if (bytes.len < 8) return null;
     // The core loads SP with its low two bits clear (ARMv7-M B1.5.5): a
@@ -551,7 +569,7 @@ const Gen = struct {
         try p.put(a, "model", .{ .string = m.model orelse name });
         try p.put(a, "base", try hexStr(a, mt.base));
         try p.put(a, "size", try hexStr(a, mt.size));
-        if (mt.irq orelse svd_irq) |n| try p.put(a, "irq", .{ .integer = n });
+        if (mt.irqs) |v| try p.put(a, "irqs", v) else if (mt.irq orelse svd_irq) |n| try p.put(a, "irq", .{ .integer = n });
         if (mt.args) |args| try p.put(a, "args", args);
         try p.put(a, "comment", .{ .string = try std.fmt.allocPrint(a, "model library {s} (matched by {s}): {s}. Leaves out: {s}", .{ m.id, mt.by, m.covers, m.leaves_out }) });
         try (try self.peripherals()).append(.{ .object = p });
@@ -780,11 +798,24 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                     sp = vt.sp;
                     plan.vector_table = im.segments[0].addr;
                 };
+                if (plan.vector_table == null) if (im.segments.len > 0) if (vectorTableWithin(im.segments[0].addr, im.segments[0].data)) |vt| {
+                    sp = vt.sp;
+                    plan.vector_table = vt.at;
+                    try plan.note("vector_table 0x{x:0>8}: the first vector table in the image, 0x{x} bytes into it (a second-stage boot loader before it, as an RP2040's boot2?): the core starts there, as the boot ROM would leave it", .{ vt.at, vt.at - im.segments[0].addr });
+                };
                 const mm = cortexMMap(im.segments, sp);
                 plan.flash = mm.flash;
                 plan.ram = mm.ram;
                 plan.extra = mm.extra;
-                try plan.note("memory: flash and RAM from the ELF's segments{s}, sizes rounded up to a power of two: check them against the part's datasheet", .{if (sp != null) " and the initial stack pointer" else ""});
+                // A family's own map (the RP2040's boot ROM, flash and
+                // SRAM) over what the segments say.
+                if (family) |f| if (library) |*lib| if (lib.family(f)) |fam| if (fam.memory) |mem| {
+                    plan.family_memory = mem;
+                    try plan.note("memory: the {s} family's map from the model library ({s})", .{ f, fam.description });
+                    if (fam.note) |n| try plan.note("{s}: {s}", .{ f, n });
+                };
+                if (plan.family_memory == null)
+                    try plan.note("memory: flash and RAM from the ELF's segments{s}, sizes rounded up to a power of two: check them against the part's datasheet", .{if (sp != null) " and the initial stack pointer" else ""});
             } else {
                 // A raw image: where the vector table puts it.
                 const vt = vectorTable(bytes) orelse {
@@ -1028,9 +1059,14 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                     for (existing.items) |e| clash = clash or (mt.base < e.base + e.size and e.base < mt.base + mt.size);
                     for (gen.placed.items) |e| clash = clash or (mt.base < e.base + e.size and e.base < mt.base + mt.size);
                     if (clash) continue;
-                    if (try gen.library(mt, if (mt.irq == null) irq else null)) try placed.append(a, .{ .base = mt.base, .size = mt.size });
+                    if (try gen.library(mt, if (mt.irq == null and mt.irqs == null) irq else null)) try placed.append(a, .{ .base = mt.base, .size = mt.size });
                 }
             }
+
+            // A library model placed for an earlier window may span this one
+            // too: the RP2040's SET/CLR/XOR aliases of a block, 0x1000 apart,
+            // are one model 0x4000 long.
+            for (gen.placed.items) |p| if (p.base < base + size and base < p.base + p.size) try placed.append(a, p);
 
             // What no library model covers: a stub per run of 1 KiB blocks
             // (the whole window when nothing matched).
@@ -1413,4 +1449,18 @@ test "a vector table's stack pointer has its low bits cleared, as the core does"
     // The P2IM CNC's: 0x2001ffff.
     const vt = vectorTable(&[_]u8{ 0xff, 0xff, 0x01, 0x20, 0x61, 0x92, 0x00, 0x08 }).?;
     try testing.expectEqual(0x2001_fffc, vt.sp);
+}
+
+test "a vector table past a boot2 is found at its VTOR-aligned offset (M31 RE-3)" {
+    // An RP2040 image: 256 bytes of boot2 code, then the table at +0x100.
+    var seg = [_]u8{0} ** 0x200;
+    for (0..0x100) |i| seg[i] = @truncate(i *% 37 +% 1); // not a table at 0 or 0x80
+    const words = [_]u32{ 0x2004_2000, 0x1000_01f7, 0x1000_01c3, 0x1000_01c5 };
+    for (words, 0..) |w, i| std.mem.writeInt(u32, seg[0x100 + 4 * i ..][0..4], w, .little);
+    const vt = vectorTableWithin(0x1000_0000, &seg).?;
+    try testing.expectEqual(0x1000_0100, vt.at);
+    try testing.expectEqual(0x1000_01f7, vt.reset);
+    // A reset vector outside the segment is not one.
+    std.mem.writeInt(u32, seg[0x104..][0..4], 0x0800_01f7, .little);
+    try testing.expect(vectorTableWithin(0x1000_0000, &seg) == null);
 }
