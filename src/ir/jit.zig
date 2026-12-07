@@ -97,7 +97,7 @@ pub const Cache = struct {
         if (self.gen == 0) self.gen = 1;
         self.resets += 1;
         // Give the pages back to the file's hole; they read as zeroes.
-        std.posix.madvise(self.rw.ptr, self.rw.len, std.posix.MADV.REMOVE) catch {};
+        if (comptime supported) _ = std.os.linux.madvise(self.rw.ptr, self.rw.len, std.os.linux.MADV.REMOVE);
     }
 
     /// The machine code of `code`, if it has some in this generation.
