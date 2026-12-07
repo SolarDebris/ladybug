@@ -9592,7 +9592,8 @@ patched-jump fault; if it recurs, run that restore alone in a loop.
   interrupt it raises), checked by replaying the recording.
 - **RE-3. A wider agent benchmark.** tests/agent-bench/ covers STM32G4 and
   FE310: add other SoC families and an RTOS (Zephyr, FreeRTOS) to find
-  where agents still stall.
+  where agents still stall. *(Done 2026-12-07: Zephyr on the nRF52840,
+  FreeRTOS on the RP2040, two rounds of agents, RE-3 results below.)*
 
 **RE-2 design (2026-12-06).** A recording is the device's behaviour
 observed once; the draft says it as rules a person can read and edit,
@@ -9949,6 +9950,14 @@ Not done, listed:
   stub); channels 20-31 are not modelled. The RP2040's core 1, PIO, DMA,
   USB, XIP/SSI (the flash is executed in place, boot2 never runs) are not
   in the library.
+
+The gate (Debug of b5a7b7e against the ReleaseFast reference of 68f1e9a,
+a fresh worktree with AGENTS.md's prerequisites): 0 failed, 0 skipped --
+unit, trace 122 of 122 identical (opt1, defer the same; tracejoin 123),
+snapshot 122 restore exactly, fuzz 17 of 17, agent_bench 18 of 18,
+library 16 of 16 (the micro:bit's run now wires nrf.ppi, the console the
+same), agent_trial 7 of 7, mcp 19 of 19, every kernel fingerprint and
+QEMU console. The WFI change moved no trace or fingerprint.
 
 ## 5. Lessons carried over
 
