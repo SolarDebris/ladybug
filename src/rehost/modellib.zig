@@ -27,12 +27,18 @@ pub const Family = struct {
     /// A memory map, for an image whose segments do not say (`"memory"`,
     /// as a machine file's).
     memory: ?Value = null,
+    /// What scaffold says about the family's map (`"note"`): a mask ROM it
+    /// cannot supply, say.
+    note: ?[]const u8 = null,
 };
 
 pub const Instance = struct {
     name: ?[]const u8,
     base: u64,
     irq: ?u32 = null,
+    /// A device with several interrupt lines (the RP2040's TIMER, one per
+    /// alarm): the machine file's `"irqs"`, as given (`irq` is then unused).
+    irqs: ?Value = null,
     /// Empty: every family of its model.
     families: []const []const u8 = &.{},
     /// Merged over the model's args.
@@ -72,6 +78,7 @@ pub const Match = struct {
     size: u64,
     name: ?[]const u8,
     irq: ?u32,
+    irqs: ?Value = null,
     /// The model's args with the instance's merged over them, as JSON.
     args: ?Value,
     /// How it matched: "svd" (the SVD's peripheral name) or "address".
@@ -164,6 +171,7 @@ pub const Library = struct {
                     .size = if (m.size > 0) m.size else size,
                     .name = name,
                     .irq = if (inst) |in| in.irq else null,
+                    .irqs = if (inst) |in| in.irqs else null,
                     .args = try mergeArgs(a, m.args, if (inst) |in| in.args else null),
                     .by = "svd",
                 });
@@ -191,6 +199,7 @@ pub const Library = struct {
                 .size = m.size,
                 .name = in.name,
                 .irq = in.irq,
+                .irqs = in.irqs,
                 .args = try mergeArgs(a, m.args, in.args),
                 .by = "address",
             });
@@ -314,6 +323,7 @@ fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadEr
                 .match = try strings(a, f.object.get("match")),
                 .description = str(f.object.get("description")) orelse "",
                 .memory = f.object.get("memory"),
+                .note = str(f.object.get("note")),
             });
         }
     };
@@ -338,6 +348,7 @@ fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadEr
                 .name = str(inv.object.get("name")),
                 .base = b,
                 .irq = if (hex(inv.object.get("irq"))) |n| @intCast(n) else null,
+                .irqs = inv.object.get("irqs"),
                 .families = try strings(a, inv.object.get("families")),
                 .args = inv.object.get("args"),
             });
@@ -479,4 +490,25 @@ test "the shipped manifest parses, and every plugin it names exists" {
             };
         };
     }
+}
+
+test "an instance's several interrupt lines and a family's note (M31 RE-3)" {
+    var diag: []const u8 = "";
+    var lib = try parse(testing.allocator, "/lib",
+        \\{ "schema": "ladybug.model-library/1",
+        \\  "families": { "rp2040": { "match": ["rp2040"], "note": "give the boot ROM a file",
+        \\                            "memory": [ { "name": "flash", "kind": "rom", "base": "0x10000000", "size": "2M" } ] } },
+        \\  "models": [
+        \\    { "id": "rp2040.timer", "families": ["rp2040"], "svd": ["TIMER"], "plugin": "rp2040.lua", "model": "timer",
+        \\      "size": "0x4000", "instances": [{ "name": "TIMER", "base": "0x40054000", "irqs": [0, 1, 2, 3] }] } ] }
+    , &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("give the boot ROM a file", lib.family("rp2040").?.note.?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var amb = false;
+    const m = try lib.match(arena.allocator(), "rp2040", "TIMER", 0x4005_4000, 0x1000, &amb);
+    try testing.expectEqual(1, m.len);
+    try testing.expectEqual(4, m[0].irqs.?.array.items.len);
+    try testing.expectEqual(0x4000, m[0].size);
 }

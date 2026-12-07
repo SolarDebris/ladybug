@@ -51,12 +51,20 @@ local function irq(self, dev)
   end
   dev:irq(0, pend)
 end
+-- The PPI (PLAN.md M31 RE-3): an event of one of this script's instances
+-- triggers the tasks the enabled channels connect it to. DEVS finds an
+-- instance by its base address; PPIS holds the ppi instances. Both are
+-- wiring, set at create: the channels themselves are in the ppi's self.
+local DEVS = {}
+local PPIS = {}
+local ppi_event
 local function fire(self, ev, dev)
   setR(self, ev, 1, dev)
   -- TWI SHORTS BB_STOP (bit 1): a byte-boundary event also stops the bus.
   if self.kind == "twi" and (R(self, 0x200) & 2) ~= 0 and (ev == 0x108 or ev == 0x11c) then
     setR(self, 0x104, 1)
   end
+  if dev and PPIS[1] then ppi_event(dev.base + ev) end
 end
 
 -- clock of the machine
@@ -286,6 +294,8 @@ function common.write(self, dev, offset, size, value)
   if w < 0x100 then if (v & 1) ~= 0 then task(self, dev, w) end
   elseif w == 0x304 then self.inten = self.inten | v
   elseif w == 0x308 then self.inten = self.inten & ~v
+  elseif self.kind == "rtc" and w == 0x344 then setR(self, 0x340, R(self, 0x340) | v)
+  elseif self.kind == "rtc" and w == 0x348 then setR(self, 0x340, R(self, 0x340) & ~v)
   else
     setR(self, w, v, dev)
     if self.kind == "uart" and w == 0x51c and R(self,0x500) ~= 0 and R(self,0x500) ~= 8 then
@@ -320,9 +330,37 @@ function common.rom_write(self, dev, addr, size, value)
   return dev:mem_write(addr, table.concat(bytes)) and 0 or 1
 end
 
+-- An event at `addr`: every enabled channel whose EEP it is triggers its
+-- TEP and FORK.TEP (a task of an instance of this script; another
+-- script's task is not reached). A chain of events and tasks stops at 8
+-- deep, against a channel loop.
+local ppi_depth = 0
+local function ppi_task(addr)
+  local d = DEVS[addr & ~0xfff]
+  if not d or (addr & 0xfff) >= 0x100 then return end
+  common.write(d.s, d.dev, addr & 0xfff, 4, 1)
+end
+ppi_event = function(addr)
+  if ppi_depth >= 8 then return end
+  ppi_depth = ppi_depth + 1
+  for _, p in ipairs(PPIS) do
+    local en = p.chen
+    if en ~= 0 then
+      for ch = 0, 19 do
+        if (en >> ch) & 1 ~= 0 and p.eep[ch] == addr then
+          ppi_task(p.tep[ch])
+          if p.fork[ch] ~= 0 then ppi_task(p.fork[ch]) end
+        end
+      end
+    end
+  end
+  ppi_depth = ppi_depth - 1
+end
+
 local function model(kind)
   local t = { create = function(dev, args)
     local self = newdev(kind, args)
+    DEVS[dev.base] = { s = self, dev = dev }
     -- dev:counter's positional form is newer than this model: use it where
     -- the host has it, so the same file still runs on older builds (which
     -- is how bench.py compares commits).
@@ -700,8 +738,61 @@ function gpio.write(self, dev, offset, size, value)
   end
 end
 
+-- ---------------- ppi: the nRF51/nRF52 PPI (PLAN.md M31 RE-3) ------------
+-- CHEN/CHENSET/CHENCLR, CH[n].EEP/TEP (channels 0-19), FORK[n].TEP, the
+-- channel groups CHG[n] with TASKS_CHG[n].EN/DIS. An event of another
+-- instance of this script (fire) runs the tasks of the enabled channels
+-- whose EEP is its address -- Zephyr's UARTE driver connects ENDTX to
+-- STOPTX so, and waits for TXSTOPPED. Channels 20-31 (the radio's fixed
+-- ones) are not modelled.
+local ppi = {}
+local function ppi_new()
+  local s = { chen = 0, eep = {}, tep = {}, fork = {}, chg = {} }
+  for i = 0, 31 do s.eep[i], s.tep[i], s.fork[i] = 0, 0, 0 end
+  for i = 0, 5 do s.chg[i] = 0 end
+  return s
+end
+function ppi.create(dev, args)
+  local s = ppi_new()
+  PPIS[#PPIS + 1] = s
+  return s
+end
+function ppi.reset(self, dev, kind)
+  local n = ppi_new()
+  for k, v in pairs(n) do self[k] = v end
+end
+function ppi.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w == 0x500 or w == 0x504 or w == 0x508 then v = self.chen
+  elseif w >= 0x510 and w < 0x5b0 then
+    local n = (w - 0x510) // 8
+    v = (w % 8 == 0) and self.eep[n] or self.tep[n]
+  elseif w >= 0x800 and w < 0x818 then v = self.chg[(w - 0x800) // 4]
+  elseif w >= 0x910 and w < 0x990 then v = self.fork[(w - 0x910) // 4] end
+  if size < 4 then v = (v >> ((offset & 3) * 8)) & ((1 << (size * 8)) - 1) end
+  return v & 0xffffffff
+end
+function ppi.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local v = value & 0xffffffff
+  if w < 0x030 then                                   -- TASKS_CHG[n].EN/DIS
+    if v & 1 ~= 0 then
+      local g = self.chg[w // 8]
+      if w % 8 == 0 then self.chen = self.chen | g else self.chen = self.chen & ~g end
+    end
+  elseif w == 0x500 then self.chen = v
+  elseif w == 0x504 then self.chen = self.chen | v
+  elseif w == 0x508 then self.chen = self.chen & ~v
+  elseif w >= 0x510 and w < 0x5b0 then
+    local n = (w - 0x510) // 8
+    if w % 8 == 0 then self.eep[n] = v else self.tep[n] = v end
+  elseif w >= 0x800 and w < 0x818 then self.chg[(w - 0x800) // 4] = v
+  elseif w >= 0x910 and w < 0x990 then self.fork[(w - 0x910) // 4] = v end
+end
+
 return { name = "lib-nrf", models = {
   clock = model("clock"), uart = model("uart"), rng = model("rng"),
   rtc = model("rtc"), timer = model("timer"), twi = model("twi"),
   instant = model("instant"), nvmc = model("nvmc"),
-  twim = bus_model("twim"), spim = bus_model("spim"), gpio = gpio } }
+  twim = bus_model("twim"), spim = bus_model("spim"), gpio = gpio, ppi = ppi } }

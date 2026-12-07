@@ -24,10 +24,11 @@ names the part's family; `--library DIR` uses another library.
 | STM32F1 | RCC, PWR, FLASH, GPIO (CRL/CRH), USART v1, TIM |
 | STM32F2/F4/F7 | RCC, PWR (over-drive), FLASH, GPIO, USART v1 (F7: v2), TIM |
 | STM32L4/G4 | RCC (L4 with MSI; G4), PWR, FLASH, GPIO, USART/LPUART v2, TIM |
-| nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), GPIO/WDT/PPI as storage, nRF51 FICR |
+| nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
 | SiFive FE310 | PRCI, UART, AON/GPIO/QSPI as storage, the CLINT (ladybug's own, at the 32768 Hz RTC rate); the memory map (XIP flash, DTIM) |
+| Raspberry Pi RP2040 (M31 RE-3) | RESETS, CLOCKS, XOSC, PLL_SYS/PLL_USB, TIMER (four alarms, four interrupt lines), UART0/1 (a PL011), SIO (spinlocks, the divider), SYSINFO, the rest as storage -- every block with its SET/CLR/XOR aliases (`plugins/lib/rp2040.lua`); the memory map (XIP flash, SRAM, the boot ROM's region, which the B2 ROM's file fills: `"file"`, docs/machine-file.md) |
 | QEMU boards (`--family` only) | 16550 (riscv virt), PL011 (versatilepb, arm virt), SP804 (versatilepb) |
 | nRF52 and ESP32-C3/S3 buses (M29 CV-2) | the nRF52's TWIM and SPIM (`nrf.lua`'s `twim`, `spim`, and `gpio` for a SPIM chip select), the C3's and S3's I2C master and GP-SPI2 (`esp_bus.lua`): masters with `plugins/lib/busdev.lua`'s devices in `args.devices` (docs/devices.md). Scaffold wires the controller with no devices: add them |
 | STM32 buses (M28 IO-2) | I2C v1 (F1/F2/F4) and v2 (F7/L4/G4), SPI v1 and v2: masters with `plugins/lib/busdev.lua`'s devices in `args.devices` -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306 (docs/devices.md). Scaffold wires the controller with no devices: add them |
@@ -61,8 +62,12 @@ receiving from the console), the FE310's in `plugins/lib/sifive.lua`
 A model whose window the machine already maps is not added again; a model
 of machine-file keys (the FE310's CLINT: `interrupt_controller`,
 `timebase`) sets them only if the machine has none. A family with a
-`memory` map (the FE310's) gives a new machine its memory, for an image
-whose segments do not say where its RAM is.
+`memory` map (the FE310's, the RP2040's) gives a new machine its memory,
+for an image whose segments do not say where its RAM is, or (a Cortex-M
+part) do not say where its boot ROM is; the family's `note` is one of
+scaffold's notes. A model placed for one window covers the windows it
+spans: the RP2040's aliases 0x1000 apart are one model 0x4000 long, not
+four.
 
 ## The manifest
 
@@ -80,10 +85,11 @@ whose segments do not say where its RAM is.
 |---|---|
 | `families.<id>.match` | lower-case strings naming the family: a prefix of an SVD device name, or a string in the image |
 | `families.<id>.memory` | optional: a machine file's `memory` for a new machine |
+| `families.<id>.note` | optional: what scaffold says about the family's machine (a ROM file it cannot supply) |
 | `models[].plugin`, `model`, `args` | what the machine file's peripheral entry gets (`plugin` relative to the manifest, or `builtin`) |
 | `models[].machine` | instead of a plugin: machine-file keys to set |
 | `models[].svd` | SVD peripheral-name globs |
-| `models[].instances` | `name`, `base`, optional `irq`, `families` (a subset of the model's) and `args` (merged over the model's) |
+| `models[].instances` | `name`, `base`, optional `irq` (or `irqs`, a list, for a device with several lines: the RP2040's TIMER), `families` (a subset of the model's) and `args` (merged over the model's) |
 | `models[].size` | the window the model takes |
 | `models[].rom_writes` | a flash controller: the machine's flash region sends its stores here (`"writes"`) |
 | `covers`, `leaves_out` | for the reader, and the scaffold JSON |
