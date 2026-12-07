@@ -247,6 +247,66 @@ test "SysTick interrupts wake WFI, and a WFI nothing can wake stops the run" {
     try testing.expectEqual(3, s.cpu.state.r[5]);
 }
 
+test "WFI with PRIMASK set wakes on the masked interrupt and goes on without taking it" {
+    // Zephyr's idle on ARMv7-M: cpsid i; wfi; cpsie i. The SysTick that
+    // ends the WFI stays pending until cpsie takes it (B1.5.19; QEMU's
+    // NVIC wakes the core on the running priority alone).
+    //   reset:
+    //     ldr r0, =0xe000e010
+    //     movs r1, #99
+    //     str r1, [r0, #4]
+    //     movs r1, #0
+    //     str r1, [r0, #8]
+    //     movs r5, #0
+    //     cpsid i
+    //     movs r1, #7
+    //     str r1, [r0]
+    //     wfi
+    //     movs r6, r5      @ 0: the handler has not run
+    //     movs r1, #0
+    //     str r1, [r0]     @ SysTick off; its interrupt stays pending
+    //     cpsie i          @ taken here: r5 = 1
+    //     wfi              @ nothing left to wake it
+    //   systick:
+    //     adds r5, #1
+    //     bx lr
+    //   hardfault: (and nmi, svc, pendsv)
+    //     bkpt #0xee
+    const code = [_]u16{
+        0x8000, 0x2000, // 0000: .word 0x20008000
+        0x0041, 0x0000, // 0004: .word 0x00000041
+        0x0063, 0x0000, // 0008: .word 0x00000063
+        0x0063, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 000c
+        0x0063, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 002c: .word 0x00000063
+        0x0063, 0x0000, // 0038: .word 0x00000063
+        0x005f, 0x0000, // 003c: .word 0x0000005f
+        0x4808, // 0040: ldr r0, [pc, #32]
+        0x2163, // 0042: movs r1, #99
+        0x6041, // 0044: str r1, [r0, #4]
+        0x2100, // 0046: movs r1, #0
+        0x6081, // 0048: str r1, [r0, #8]
+        0x2500, // 004a: movs r5, #0
+        0xb672, // 004c: cpsid i
+        0x2107, // 004e: movs r1, #7
+        0x6001, // 0050: str r1, [r0]
+        0xbf30, // 0052: wfi
+        0x002e, // 0054: movs r6, r5
+        0x2100, // 0056: movs r1, #0
+        0x6001, // 0058: str r1, [r0]
+        0xb662, // 005a: cpsie i
+        0xbf30, // 005c: wfi
+        0x3501, // 005e: adds r5, #1
+        0x4770, // 0060: bx lr
+        0xbeee, // 0062: bkpt 0xee
+        0xe010, 0xe000, // 0064: .word 0xe000e010
+    };
+    const s = try Sys.init(&code);
+    defer s.deinit();
+    try testing.expectEqual(Stop{ .wfi = 0x5c }, try s.run(100_000));
+    try testing.expectEqual(0, s.cpu.state.r[6]);
+    try testing.expectEqual(1, s.cpu.state.r[5]);
+}
+
 test "the NVIC takes pended interrupts in priority order once unmasked" {
     // Source (tools/thumb_blob.py, with the vector table in the file header):
     //   .thumb_func

@@ -1064,6 +1064,12 @@ pub const Cpu = struct {
 
         // Take a pending exception that can preempt; this wakes the core.
         if (self.takeException(settle)) |s| return s;
+        // WFI also ends on one PRIMASK, FAULTMASK or BASEPRI keeps from
+        // being taken: the core goes on after the WFI with the exception
+        // still pending (B1.5.19 "Wait For Interrupt"; QEMU's NVIC raises
+        // its output on the running priority alone, nvic_irq_update).
+        // Zephyr's idle on ARMv7-M sleeps so: cpsid i; wfi; cpsie i.
+        if (self.sleeping == .wfi and self.nvic.preemptingM(.{}) != null) self.sleeping = .awake;
         return null;
     }
 
@@ -1111,7 +1117,8 @@ pub const Cpu = struct {
     /// minimum of this and any plugin deadline.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         var wake: ?u64 = null;
-        const m = self.masks();
+        // A WFI wakes on a masked exception too (beforeBlock).
+        const m: nvic_mod.Masks = if (self.sleeping == .wfi) .{} else self.masks();
         if (self.nvic.canPreemptM(nvic_mod.SYSTICK, m)) {
             if (self.nvic.systick.ticksUntilInterrupt()) |ticks| wake = now + ticks;
         }
